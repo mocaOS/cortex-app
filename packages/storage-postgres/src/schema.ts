@@ -10,10 +10,11 @@
  * derived surfaces (`subject_mentions`, `semantic_gain_edges`, `evidence_links`,
  * `claim_facets`, `traversal_traces`, `enrichment_state`, `entity_degrees`,
  * `evidence_context`, `triple_vectors`, `entity_vectors`, `synonym_edges`,
- * `import_checkpoints`) and the Wave 4/Wave 7 covering and partial belief
- * indexes are part of the same 1:1 mapping, because a hub scope that cannot
- * scrub them is not an erasure-complete hub (`hub.export_roundtrip`,
- * `adapter.deletion_13`).
+ * `community_summaries`, `community_summary_vectors`, `join_key_mentions`,
+ * `entity_aliases`, `import_checkpoints`) and the Wave 4/Wave 7 covering and
+ * partial belief indexes are part of the same 1:1 mapping, because a hub scope
+ * that cannot scrub them is not an erasure-complete hub
+ * (`hub.export_roundtrip`, `adapter.deletion_13`).
  *
  * Every statement is idempotent (`IF NOT EXISTS` / `CREATE OR REPLACE`), so
  * `migrate()` may run on every boot. The only interpolated value is a
@@ -37,6 +38,10 @@ export const ADDITIVE_DERIVED_TABLES = [
   "entity_vectors",
   "triple_vectors",
   "synonym_edges",
+  "community_summaries",
+  "community_summary_vectors",
+  "join_key_mentions",
+  "entity_aliases",
   "subject_mentions",
   "semantic_gain_edges",
   "evidence_links",
@@ -555,6 +560,67 @@ CREATE INDEX IF NOT EXISTS idx_synonym_edges_a_cos
   ON synonym_edges(scope_id, entity_a, cosine DESC, entity_b ASC);
 CREATE INDEX IF NOT EXISTS idx_synonym_edges_b_cos
   ON synonym_edges(scope_id, entity_b, cosine DESC, entity_a ASC);
+
+CREATE TABLE IF NOT EXISTS community_summaries (
+  scope_id text NOT NULL,
+  community_id text NOT NULL,
+  title text NOT NULL,
+  summary text NOT NULL,
+  entity_names_json text NOT NULL,
+  evidence_ids_json text NOT NULL,
+  size integer NOT NULL,
+  cohesion real NOT NULL,
+  belief_id text,
+  model_id text NOT NULL,
+  updated_at bigint NOT NULL,
+  PRIMARY KEY (scope_id, community_id)
+);
+CREATE INDEX IF NOT EXISTS idx_community_summaries_scope
+  ON community_summaries(scope_id, updated_at);
+
+CREATE TABLE IF NOT EXISTS community_summary_vectors (
+  scope_id text NOT NULL,
+  community_id text NOT NULL,
+  embedder_id text NOT NULL,
+  dim integer NOT NULL,
+  binary_bits bytea NOT NULL,
+  float_bits bytea NOT NULL,
+  updated_at bigint NOT NULL,
+  PRIMARY KEY (scope_id, community_id, embedder_id)
+);
+CREATE INDEX IF NOT EXISTS idx_community_summary_vectors_scope
+  ON community_summary_vectors(scope_id, embedder_id, dim);
+
+-- Wave 35 (W35-J3): the rare cross-document join-key index. content_hash is
+-- the idempotency witness, so a re-extracted chunk short-circuits.
+CREATE TABLE IF NOT EXISTS join_key_mentions (
+  id text PRIMARY KEY,
+  scope_id text NOT NULL,
+  evidence_id text NOT NULL,
+  family text NOT NULL,
+  normalized_key text NOT NULL,
+  surface text NOT NULL,
+  start_offset integer NOT NULL,
+  content_hash text NOT NULL,
+  created_at bigint NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_join_key_mentions_scope_key
+  ON join_key_mentions(scope_id, normalized_key, family);
+CREATE INDEX IF NOT EXISTS idx_join_key_mentions_scope_evidence
+  ON join_key_mentions(scope_id, evidence_id);
+
+-- Known-entity aliases. Scope-first PK so the dictionary probe and the forget
+-- scrub both seek; the entity index serves the alias cascade by entity id.
+CREATE TABLE IF NOT EXISTS entity_aliases (
+  scope_id text NOT NULL,
+  normalized_alias text NOT NULL,
+  entity_id text NOT NULL,
+  alias_display text NOT NULL,
+  PRIMARY KEY (scope_id, normalized_alias)
+);
+CREATE INDEX IF NOT EXISTS idx_entity_aliases_entity ON entity_aliases(entity_id);
+CREATE INDEX IF NOT EXISTS idx_entity_aliases_scope_entity
+  ON entity_aliases(scope_id, entity_id);
 
 -- Wave 28: proposition layer. Evidence-keyed, therefore scrubbed by forget.
 CREATE TABLE IF NOT EXISTS subject_mentions (

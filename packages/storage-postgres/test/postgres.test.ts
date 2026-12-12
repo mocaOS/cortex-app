@@ -182,6 +182,10 @@ const EXPECTED_TABLES = [
   "claim_facets",
   "traversal_traces",
   "entity_degrees",
+  "community_summaries",
+  "community_summary_vectors",
+  "join_key_mentions",
+  "entity_aliases",
   "import_checkpoints",
 ] as const;
 

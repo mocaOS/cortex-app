@@ -184,6 +184,45 @@ describe.skipIf(!PG_URL)("live postgres 16 + pgvector", () => {
       ],
     );
     await client.query(
+      `INSERT INTO join_key_mentions (
+         id, scope_id, evidence_id, family, normalized_key, surface,
+         start_offset, content_hash, created_at
+       ) VALUES ($1, $2, $3, 'invoice', $4, 'INV-42', 0, $5, 1)`,
+      [`jkm_${suffix}`, scopeId, evidenceId, `key-${suffix}`, `hash-${suffix}`],
+    );
+    await client.query(
+      `INSERT INTO community_summaries (
+         scope_id, community_id, title, summary, entity_names_json,
+         evidence_ids_json, size, cohesion, belief_id, model_id, updated_at
+       ) VALUES ($1, $2, $3, $4, '[]', $5, 1, 0.5, NULL, $6, 1)`,
+      [
+        scopeId,
+        `comm_${suffix}`,
+        `Community ${suffix}`,
+        `Summary ${suffix}`,
+        JSON.stringify([evidenceId]),
+        `model-${RUN}`,
+      ],
+    );
+    await client.query(
+      `INSERT INTO community_summary_vectors (
+         scope_id, community_id, embedder_id, dim, binary_bits, float_bits, updated_at
+       ) VALUES ($1, $2, $3, $4, $5, $6, 1)`,
+      [
+        scopeId,
+        `comm_${suffix}`,
+        EMBEDDER,
+        DIM,
+        new Uint8Array(DIM / 8),
+        new Uint8Array(DIM * 4),
+      ],
+    );
+    await client.query(
+      `INSERT INTO entity_aliases (scope_id, normalized_alias, entity_id, alias_display)
+       VALUES ($1, $2, $3, $4)`,
+      [scopeId, `alias_${suffix}`, `ent_${suffix}`, `Alias ${suffix}`],
+    );
+    await client.query(
       `INSERT INTO subject_mentions (
          id, scope_id, evidence_id, sentence_index, start_offset, end_offset,
          entity_id, surface, normalized_surface, mention_class, sentence_text, created_at
@@ -648,6 +687,10 @@ describe.skipIf(!PG_URL)("live postgres 16 + pgvector", () => {
       "idx_claim_facets_scope_subject",
       "idx_traversal_traces_beyond",
       "idx_entity_degrees_rank",
+      "idx_community_summaries_scope",
+      "idx_community_summary_vectors_scope",
+      "idx_join_key_mentions_scope_key",
+      "idx_entity_aliases_entity",
       "import_checkpoints_scope_idx",
     ]) {
       expect(names).toContain(required);
@@ -691,6 +734,71 @@ describe.skipIf(!PG_URL)("live postgres 16 + pgvector", () => {
     for (const id of ids(alphaRows)) expect(betaIds.has(id)).toBe(false);
   });
 
+  test("a tombstone in one scope never suppresses the same value in another", async () => {
+    const sharedContent = `Reisekostenrichtlinie shared ${RUN}`;
+    const alphaShared = makeEvidence({
+      id: `ev_shared_alpha_${RUN}`,
+      scopeId: SCOPE_ALPHA,
+      content: sharedContent,
+      seq: 60,
+    });
+    const betaShared = makeEvidence({
+      id: `ev_shared_beta_${RUN}`,
+      scopeId: SCOPE_BETA,
+      content: sharedContent,
+      contentHash: sha256Hex(`shared-beta-${RUN}`),
+      seq: 60,
+    });
+    expect((await adapter.recordEvidence(alphaShared)).inserted).toBe(true);
+    expect((await adapter.recordEvidence(betaShared)).inserted).toBe(true);
+
+    const valueHash = normalizeValueKey(sharedContent);
+    const tombstone = await adapter.insertTombstone({
+      scopeId: SCOPE_BETA,
+      valueHash,
+      targetId: betaShared.id,
+      reason: "gdpr_erasure",
+      signedBy: signer.principalId,
+      signature: "sig_shared",
+      createdAt: 1_700_000_007_000,
+    });
+    expect(tombstone.inserted).toBe(true);
+    expect(tombstone.valueHash).toBe(valueHash);
+
+    // Multi-scope [A, B]: A's live row survives, B's tombstoned row is gone.
+    const multi = adapter.hybridSearchSql({
+      scopeIds: [SCOPE_ALPHA, SCOPE_BETA],
+      query: sharedContent,
+      k: 10,
+    });
+    const multiIds = ids((await client.query(multi.sql, multi.params)).rows);
+    expect(multiIds).toContain(alphaShared.id);
+    expect(multiIds).not.toContain(betaShared.id);
+
+    const alphaOnly = adapter.hybridSearchSql({
+      scopeId: SCOPE_ALPHA,
+      query: sharedContent,
+      k: 10,
+    });
+    expect(ids((await client.query(alphaOnly.sql, alphaOnly.params)).rows)).toContain(
+      alphaShared.id,
+    );
+    const betaOnly = adapter.hybridSearchSql({
+      scopeId: SCOPE_BETA,
+      query: sharedContent,
+      k: 10,
+    });
+    expect(ids((await client.query(betaOnly.sql, betaOnly.params)).rows)).not.toContain(
+      betaShared.id,
+    );
+
+    // The alpha export still carries its live row: the beta tombstone is
+    // scope-local policy, so it is not a leak in A.
+    const alphaExport = await adapter.exportScopeLogicalSnapshot(SCOPE_ALPHA);
+    expect(alphaExport.evidence.map((row) => row.evidenceId)).toContain(alphaShared.id);
+    expect(alphaExport.tombstoneFiltered).toEqual([]);
+  });
+
   test("binary shortlist is exact, embedder-keyed and scope-first", async () => {
     const zeroBits = new Uint8Array(DIM / 8);
     const multi = adapter.binaryShortlistSql({
@@ -720,6 +828,35 @@ describe.skipIf(!PG_URL)("live postgres 16 + pgvector", () => {
     const alphaRows = (await client.query(alphaOnly.sql, alphaOnly.params)).rows;
     expect(alphaRows).toHaveLength(2);
     for (const id of ids(alphaRows)) expect(betaIds.has(id)).toBe(false);
+
+    // 380-d and 384-d both occupy 48 bytes: only v.dim keeps them apart.
+    const narrowOwner = `ev_narrow_${RUN}`;
+    await client.query(
+      `INSERT INTO vectors (
+         owner_id, owner_type, scope_id, embedder_id, dim, vec,
+         binary_bits, int8_bits, float_bits
+       ) VALUES ($1, 'evidence', $2, $3, 380, NULL, $4, NULL, NULL)
+       ON CONFLICT (owner_id) DO NOTHING`,
+      [narrowOwner, SCOPE_ALPHA, EMBEDDER, new Uint8Array(48)],
+    );
+    const wide = adapter.binaryShortlistSql({
+      scopeId: SCOPE_ALPHA,
+      embedderId: EMBEDDER,
+      queryBits: new Uint8Array(48),
+      dim: 384,
+      k: 10,
+    });
+    expect(ids((await client.query(wide.sql, wide.params)).rows)).not.toContain(narrowOwner);
+    const narrow = adapter.binaryShortlistSql({
+      scopeId: SCOPE_ALPHA,
+      embedderId: EMBEDDER,
+      queryBits: new Uint8Array(48),
+      dim: 380,
+      k: 10,
+    });
+    const narrowRows = await client.query(narrow.sql, narrow.params);
+    expect(ids(narrowRows.rows)).toContain(narrowOwner);
+    expect(ids(narrowRows.rows)).not.toContain(alphaEvidence.id);
   });
 
   test("hub export round-trips into SQLite with an equal logical digest", async () => {
@@ -731,21 +868,27 @@ describe.skipIf(!PG_URL)("live postgres 16 + pgvector", () => {
     expect(first.tombstoneFiltered).toEqual([]);
     expect(verifyLogicalDigest(first).failures).toEqual([]);
 
-    const sqlite = openDatabase(":memory:");
-    try {
-      const target = createSqliteLogicalTarget(sqlite);
-      const imported = importScopeIntoSqlite(first, target);
-      expect(imported.failures).toEqual([]);
-      expect(imported.ok).toBe(true);
-      expect(imported.readBackDigest).toBe(first.logicalDigest);
-      expect(imported.tombstoneLeaks).toEqual([]);
-    } finally {
-      sqlite.close();
-    }
-
     const beta = await adapter.exportScopeLogicalSnapshot(SCOPE_BETA);
     expect(beta.logicalDigest).not.toBe(first.logicalDigest);
     expect(beta.evidence.map((row) => row.evidenceId)).not.toContain(alphaEvidence.id);
+
+    // Both scopes land in ONE embedded database and keep their own digests.
+    const sqlite = openDatabase(":memory:");
+    try {
+      const target = createSqliteLogicalTarget(sqlite);
+      const importedAlpha = importScopeIntoSqlite(first, target);
+      const importedBeta = importScopeIntoSqlite(beta, target);
+      expect(importedAlpha.failures).toEqual([]);
+      expect(importedBeta.failures).toEqual([]);
+      expect(importedAlpha.readBackDigest).toBe(first.logicalDigest);
+      expect(importedBeta.readBackDigest).toBe(beta.logicalDigest);
+      expect(importedAlpha.tombstoneLeaks).toEqual([]);
+      expect(importedBeta.tombstoneLeaks).toEqual([]);
+      expect(target.readAll(SCOPE_ALPHA).some((row) => row.id === alphaEvidence.id)).toBe(true);
+      expect(target.readAll(SCOPE_BETA).some((row) => row.id === alphaEvidence.id)).toBe(false);
+    } finally {
+      sqlite.close();
+    }
   });
 
   test("forget scrubs every derived row for one scope and leaves the other tenant", async () => {
@@ -761,12 +904,16 @@ describe.skipIf(!PG_URL)("live postgres 16 + pgvector", () => {
       "enrichment_state",
       "evidence_context",
       "subject_mentions",
+      "join_key_mentions",
       "claim_facets",
       "semantic_gain_edges",
       "evidence_links",
       "traversal_traces",
       "triple_vectors",
       "vectors",
+      "community_summary_vectors",
+      "community_summaries",
+      "entity_aliases",
       "entity_links",
       "derivations",
     ]) {
@@ -781,8 +928,16 @@ describe.skipIf(!PG_URL)("live postgres 16 + pgvector", () => {
            WHERE scope_id = $1 AND evidence_id = $2) AS evidence_context,
          (SELECT count(*)::int FROM subject_mentions
            WHERE scope_id = $1 AND evidence_id = $2) AS subject_mentions,
+         (SELECT count(*)::int FROM join_key_mentions
+           WHERE scope_id = $1 AND evidence_id = $2) AS join_key_mentions,
          (SELECT count(*)::int FROM claim_facets
            WHERE scope_id = $1 AND evidence_id = $2) AS claim_facets,
+         (SELECT count(*)::int FROM community_summaries
+           WHERE scope_id = $1 AND community_id = $3) AS community_summaries,
+         (SELECT count(*)::int FROM community_summary_vectors
+           WHERE scope_id = $1 AND community_id = $3) AS community_summary_vectors,
+         (SELECT count(*)::int FROM entity_aliases
+           WHERE scope_id = $1 AND normalized_alias = $4) AS entity_aliases,
          (SELECT count(*)::int FROM semantic_gain_edges
            WHERE scope_id = $1
              AND (src_evidence_id = $2 OR dst_evidence_id = $2)) AS semantic_gain_edges,
@@ -799,13 +954,22 @@ describe.skipIf(!PG_URL)("live postgres 16 + pgvector", () => {
            WHERE scope_id = $1 AND subject_id = $2) AS entity_links,
          (SELECT count(*)::int FROM derivations
            WHERE scope_id = $1 AND parent_id = $2) AS derivations`,
-      [SCOPE_ALPHA, alphaEvidence.id],
+      [
+        SCOPE_ALPHA,
+        alphaEvidence.id,
+        `comm_alpha_${RUN}`,
+        `alias_alpha_${RUN}`,
+      ],
     );
     expect(alphaCounts.rows[0]).toMatchObject({
       enrichment_state: 0,
       evidence_context: 0,
       subject_mentions: 0,
+      join_key_mentions: 0,
       claim_facets: 0,
+      community_summaries: 0,
+      community_summary_vectors: 0,
+      entity_aliases: 0,
       semantic_gain_edges: 0,
       evidence_links: 0,
       traversal_traces: 0,
@@ -823,8 +987,16 @@ describe.skipIf(!PG_URL)("live postgres 16 + pgvector", () => {
            WHERE scope_id = $1 AND evidence_id = $2) AS evidence_context,
          (SELECT count(*)::int FROM subject_mentions
            WHERE scope_id = $1 AND evidence_id = $2) AS subject_mentions,
+         (SELECT count(*)::int FROM join_key_mentions
+           WHERE scope_id = $1 AND evidence_id = $2) AS join_key_mentions,
          (SELECT count(*)::int FROM claim_facets
            WHERE scope_id = $1 AND evidence_id = $2) AS claim_facets,
+         (SELECT count(*)::int FROM community_summaries
+           WHERE scope_id = $1 AND community_id = $5) AS community_summaries,
+         (SELECT count(*)::int FROM community_summary_vectors
+           WHERE scope_id = $1 AND community_id = $5) AS community_summary_vectors,
+         (SELECT count(*)::int FROM entity_aliases
+           WHERE scope_id = $1 AND normalized_alias = $6) AS entity_aliases,
          (SELECT count(*)::int FROM semantic_gain_edges
            WHERE scope_id = $1 AND src_evidence_id = $2) AS semantic_gain_edges,
          (SELECT count(*)::int FROM evidence_links
@@ -839,13 +1011,24 @@ describe.skipIf(!PG_URL)("live postgres 16 + pgvector", () => {
            WHERE scope_id = $1 AND subject_id = $2) AS entity_links,
          (SELECT count(*)::int FROM derivations
            WHERE scope_id = $1 AND parent_id = $2) AS derivations`,
-      [SCOPE_BETA, betaEvidence.id, `tt_beta_${RUN}`, `tv_beta_${RUN}`],
+      [
+        SCOPE_BETA,
+        betaEvidence.id,
+        `tt_beta_${RUN}`,
+        `tv_beta_${RUN}`,
+        `comm_beta_${RUN}`,
+        `alias_beta_${RUN}`,
+      ],
     );
     expect(betaCounts.rows[0]).toMatchObject({
       enrichment_state: 1,
       evidence_context: 1,
       subject_mentions: 1,
+      join_key_mentions: 1,
       claim_facets: 1,
+      community_summaries: 1,
+      community_summary_vectors: 1,
+      entity_aliases: 1,
       semantic_gain_edges: 1,
       evidence_links: 1,
       traversal_traces: 1,

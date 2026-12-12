@@ -184,11 +184,16 @@ export interface HybridSearchSql {
  * byte-for-byte; `scopeIds` switches every arm to `scope_id = ANY($1::text[])`.
  * Both forms are parameterised, so the guard is applied before `LIMIT` and no
  * caller-supplied scope id ever reaches the SQL text.
+ *
+ * The tombstone exclusion is always **row-correlated** (`t.scope_id = e.scope_id`)
+ * even in multi-scope mode: a tombstone in scope B must never suppress a live
+ * record in scope A that happens to share a `value_hash` (tombstones are
+ * scope-local policy, not a global value blacklist).
  */
 interface ScopeFilter {
   readonly value: string | string[];
   predicate(alias: string): string;
-  /** Tombstone exclusion: same scope as the row, or inside the queried set. */
+  /** Tombstone exclusion: the tombstone must live in the same scope as the row. */
   tombstonePredicate(ownerAlias: string, tombstoneAlias: string): string;
 }
 
@@ -200,6 +205,21 @@ function compareStrings(left: string, right: string): number {
 
 function invalidRequest(message: string): CortexError {
   return new CortexError("invalid_request", message);
+}
+
+function tombstonePredicate(ownerAlias: string, tombstoneAlias: string): string {
+  return `${tombstoneAlias}.scope_id = ${ownerAlias}.scope_id`;
+}
+
+function assertConcreteScope(candidate: string): string {
+  if (candidate === "*") {
+    // SQL callers expand the authorized wildcard before invoking the adapter,
+    // so a literal "*" here would silently match zero scopes.
+    throw invalidRequest(
+      'scope "*" must be expanded to concrete scope ids before calling the adapter',
+    );
+  }
+  return candidate;
 }
 
 function resolveScopeFilter(request: {
@@ -224,12 +244,13 @@ function resolveScopeFilter(request: {
       if (typeof candidate !== "string" || candidate.length === 0) {
         throw invalidRequest("scopeIds must contain non-empty strings");
       }
+      assertConcreteScope(candidate);
       if (!deduped.includes(candidate)) deduped.push(candidate);
     }
     return {
       value: deduped,
       predicate: (alias) => `${alias}.scope_id = ANY($1::text[])`,
-      tombstonePredicate: (_owner, tombstone) => `${tombstone}.scope_id = ANY($1::text[])`,
+      tombstonePredicate,
     };
   }
   if (hasSingle) {
@@ -237,10 +258,11 @@ function resolveScopeFilter(request: {
     if (typeof scopeId !== "string" || scopeId.length === 0) {
       throw invalidRequest("scopeId must be a non-empty string");
     }
+    assertConcreteScope(scopeId);
     return {
       value: scopeId,
       predicate: (alias) => `${alias}.scope_id = $1`,
-      tombstonePredicate: (owner, tombstone) => `${tombstone}.scope_id = ${owner}.scope_id`,
+      tombstonePredicate,
     };
   }
   throw invalidRequest("one of scopeId or scopeIds is required");
@@ -293,6 +315,11 @@ export interface ForgetInput {
   scopeId: string;
   /** Evidence ids whose derived rows must be scrubbed in one transaction. */
   evidenceIds: readonly string[];
+  /**
+   * `statement_timeout` for the cascade transaction, in ms (doc 11 §3.2).
+   * Defaults to 60 s; a larger scope may raise it explicitly.
+   */
+  statementTimeoutMs?: number;
 }
 
 export interface DerivedScrubResult {
@@ -310,6 +337,9 @@ export interface ForgetResult extends DerivedScrubResult {
 // ---- hub -> embedded logical export (`hub.export_roundtrip`) ---------------
 
 export const LOGICAL_EXPORT_SCHEMA_VERSION = "cortex/hub-export@1" as const;
+
+/** Default `statement_timeout` guard for one `forget` cascade transaction. */
+export const DEFAULT_FORGET_STATEMENT_TIMEOUT_MS = 60_000;
 
 export type LogicalTable =
   | "scopes"
@@ -473,12 +503,18 @@ export interface LogicalDigestVerification {
   tombstoneLeaks: string[];
 }
 
-/** Minimal SQLite-shaped sink for `importScopeIntoSqlite`. */
+/**
+ * Minimal SQLite-shaped sink for `importScopeIntoSqlite`.
+ *
+ * The target is per-scope: one SQLite database may hold the exports of several
+ * hub scopes side by side, so every write and read is keyed by `scopeId` and
+ * the logical digest stays comparable per scope.
+ */
 export interface SqliteLogicalTarget {
-  /** Persist one canonical logical record (idempotent on `(table, id)`). */
-  write(record: ScopeLogicalRecord): void;
-  /** Read back every logical record the target now holds, in any order. */
-  readAll(): ScopeLogicalRecord[];
+  /** Persist one record for `scopeId` (idempotent on `(scope, table, id)`). */
+  write(scopeId: string, record: ScopeLogicalRecord): void;
+  /** Read back `scopeId`'s logical records, in any order. */
+  readAll(scopeId: string): ScopeLogicalRecord[];
 }
 
 export interface ScopeImportResult {
@@ -513,11 +549,25 @@ function logicalTableRank(table: LogicalTable): number {
 export function logicalSnapshotRecords(
   snapshot: Pick<
     ScopeLogicalSnapshot,
-    "scope" | "principals" | "evidence" | "beliefs" | "derivations" | "tombstones" | "auditLog"
+    | "scopeId"
+    | "scope"
+    | "principals"
+    | "evidence"
+    | "beliefs"
+    | "derivations"
+    | "tombstones"
+    | "auditLog"
   >,
 ): ScopeLogicalRecord[] {
   const records: ScopeLogicalRecord[] = [];
-  if (snapshot.scope) {
+  // The top-level scope label is part of the logical identity: relabelling an
+  // export must change the digest even when the scope row is absent.
+  records.push({
+    table: "scopes",
+    id: snapshot.scopeId,
+    data: snapshot.scope ? { ...snapshot.scope } : { scopeId: snapshot.scopeId },
+  });
+  if (snapshot.scope && snapshot.scope.scopeId !== snapshot.scopeId) {
     records.push({
       table: "scopes",
       id: snapshot.scope.scopeId,
@@ -1206,7 +1256,9 @@ LIMIT $6`;
    * 16 has no `bytea -> bit` cast, so the XOR is taken byte-by-byte
    * (`get_byte(a, i) # get_byte(b, i)`) and each byte's `bit_count(bit(8))` is
    * summed: still an exact popcount of the XOR, never a float. Scope, embedder,
-   * key bytes, limits and vector are all bound as `$n`.
+   * dimension, key bytes, limits and vector are all bound as `$n`; the explicit
+   * `v.dim = $4` is what stops a 380-d row (also 48 bytes) from entering a
+   * 384-d shortlist.
    */
   binaryShortlistSql(request: BinaryShortlistRequest): HybridSearchSql {
     if (!request.embedderId) {
@@ -1239,37 +1291,39 @@ LIMIT $6`;
       scope.value, // $1
       request.embedderId, // $2
       bytes, // $3
-      request.queryBits, // $4
-      shortlist, // $5
+      dim, // $4
+      request.queryBits, // $5
+      shortlist, // $6
     ];
-    if (vectorLiteral !== null) params.push(vectorLiteral); // $6 (stage-2 only)
-    params.push(k); // $6 (shortlist-only) or $7 (rescored)
+    if (vectorLiteral !== null) params.push(vectorLiteral); // $7 (stage-2 only)
+    params.push(k); // $7 (shortlist-only) or $8 (rescored)
     const shortlistSql = `shortlist AS (
   SELECT v.owner_id AS id,
          v.owner_type AS record_type,
          v.scope_id AS scope_id,
-         (SELECT COALESCE(sum(bit_count((get_byte(v.binary_bits, gs.pos) # get_byte($4::bytea, gs.pos))::bit(8))), 0)
+         (SELECT COALESCE(sum(bit_count((get_byte(v.binary_bits, gs.pos) # get_byte($5::bytea, gs.pos))::bit(8))), 0)
           FROM generate_series(0, octet_length(v.binary_bits) - 1) AS gs(pos)) AS distance
   FROM vectors AS v
   WHERE ${scope.predicate("v")}
     AND v.embedder_id = $2
+    AND v.dim = $4
     AND v.binary_bits IS NOT NULL
     AND octet_length(v.binary_bits) = $3
   ORDER BY distance ASC, v.owner_type ASC, v.owner_id ASC
-  LIMIT $5
+  LIMIT $6
 )`;
     const rescoreSql = `WITH ${shortlistSql}
 SELECT s.id,
        s.record_type,
        s.scope_id,
        s.distance,
-       1 - (v.vec <=> $6::vector) AS cosine
+       1 - (v.vec <=> $7::vector) AS cosine
 FROM shortlist AS s
 JOIN vectors AS v ON v.owner_id = s.id
 WHERE v.vec IS NOT NULL
-  AND vector_dims($6::vector) = v.dim
+  AND vector_dims($7::vector) = v.dim
 ORDER BY cosine DESC, s.id ASC
-LIMIT $7`;
+LIMIT $8`;
     const shortlistOnlySql = `WITH ${shortlistSql}
 SELECT s.id,
        s.record_type,
@@ -1278,7 +1332,7 @@ SELECT s.id,
        NULL::double precision AS cosine
 FROM shortlist AS s
 ORDER BY s.distance ASC, s.id ASC
-LIMIT $6`;
+LIMIT $7`;
     return { sql: vectorLiteral === null ? shortlistOnlySql : rescoreSql, params };
   }
 
@@ -1289,9 +1343,10 @@ LIMIT $6`;
    *
    * One transaction, one `pg_advisory_xact_lock(hashtext(scope_id))` (the
    * withdraw → compute → rebuild order is not composable across concurrent
-   * deletes), then a parameterised `DELETE` from every derived table that
-   * carries an evidence id. Nothing is interpolated: the scope is `$1` and
-   * the id list is `$2::text[]`.
+   * deletes), then `SET LOCAL statement_timeout` (via the transaction-local
+   * `set_config`, so the value is bound, never spliced), then a parameterised
+   * `DELETE` from every derived table that carries an evidence id. Nothing is
+   * interpolated: the scope is `$1` and the id list is `$2::text[]`.
    */
   async forget(input: ForgetInput): Promise<ForgetResult> {
     const scopeId = input.scopeId;
@@ -1301,9 +1356,18 @@ LIMIT $6`;
     if (scopeId === "*" || Array.isArray(scopeId)) {
       throw invalidRequest("forget: wildcards and scope arrays are not allowed on a write");
     }
+    const statementTimeoutMs = input.statementTimeoutMs ?? DEFAULT_FORGET_STATEMENT_TIMEOUT_MS;
+    if (!Number.isInteger(statementTimeoutMs) || statementTimeoutMs < 1) {
+      throw invalidRequest("forget: statementTimeoutMs must be a positive integer");
+    }
     const evidenceIds = uniqueExact(input.evidenceIds ?? []);
     return await this.withTransaction(async (tx) => {
       await tx.query("SELECT pg_advisory_xact_lock(hashtext($1))", [scopeId]);
+      // `SET LOCAL statement_timeout` cannot take a bind parameter; the
+      // transaction-local `set_config` can, and it is the same guard.
+      await tx.query("SELECT set_config('statement_timeout', $1, true)", [
+        String(statementTimeoutMs),
+      ]);
       const scrubbed = await this.scrubDerivedForEvidence(tx, scopeId, evidenceIds);
       return { ...scrubbed, advisoryLocked: true };
     });
@@ -1328,7 +1392,11 @@ LIMIT $6`;
     // `entity_vectors`, `synonym_edges` and `entity_degrees` are keyed by
     // entity, not evidence, so they follow the entity cascade (the embedded
     // `scrubEvidenceProvenance` deletes them only when the entity itself is
-    // removed). Every table below carries an evidence id directly.
+    // removed). Every table below is evidence-keyed, evidence-provenance-keyed,
+    // or derived from the entity links of the retracted evidence. Order matters
+    // in three places: community vectors before the summaries they reference,
+    // entity aliases before the links they count, and links last among the
+    // entity-keyed arms.
     const statements: ReadonlyArray<readonly [string, string]> = [
       [
         "enrichment_state",
@@ -1341,6 +1409,10 @@ LIMIT $6`;
       [
         "subject_mentions",
         "DELETE FROM subject_mentions WHERE scope_id = $1 AND evidence_id = ANY($2::text[])",
+      ],
+      [
+        "join_key_mentions",
+        "DELETE FROM join_key_mentions WHERE scope_id = $1 AND evidence_id = ANY($2::text[])",
       ],
       [
         "claim_facets",
@@ -1386,6 +1458,57 @@ LIMIT $6`;
         "vectors",
         `DELETE FROM vectors
          WHERE scope_id = $1 AND owner_type = 'evidence' AND owner_id = ANY($2::text[])`,
+      ],
+      [
+        "community_summary_vectors",
+        `DELETE FROM community_summary_vectors AS cv
+         WHERE cv.scope_id = $1
+           AND EXISTS (
+             SELECT 1
+             FROM community_summaries AS cs
+             WHERE cs.scope_id = cv.scope_id
+               AND cs.community_id = cv.community_id
+               AND CASE WHEN jsonb_typeof(cs.evidence_ids_json::jsonb) = 'array'
+                        THEN EXISTS (
+                          SELECT 1
+                          FROM jsonb_array_elements_text(cs.evidence_ids_json::jsonb) AS evidence(id)
+                          WHERE evidence.id = ANY($2::text[])
+                        )
+                        ELSE false END
+           )`,
+      ],
+      [
+        "community_summaries",
+        `DELETE FROM community_summaries AS cs
+         WHERE cs.scope_id = $1
+           AND CASE WHEN jsonb_typeof(cs.evidence_ids_json::jsonb) = 'array'
+                    THEN EXISTS (
+                      SELECT 1
+                      FROM jsonb_array_elements_text(cs.evidence_ids_json::jsonb) AS evidence(id)
+                      WHERE evidence.id = ANY($2::text[])
+                    )
+                    ELSE false END`,
+      ],
+      [
+        "entity_aliases",
+        `DELETE FROM entity_aliases AS ea
+         WHERE ea.scope_id = $1
+           AND EXISTS (
+             SELECT 1 FROM entity_links AS el
+             WHERE el.scope_id = ea.scope_id
+               AND el.entity_id = ea.entity_id
+               AND el.subject_type = 'evidence'
+               AND el.subject_id = ANY($2::text[])
+           )
+           AND NOT EXISTS (
+             SELECT 1 FROM entity_links AS survivor
+             WHERE survivor.scope_id = ea.scope_id
+               AND survivor.entity_id = ea.entity_id
+               AND NOT (
+                 survivor.subject_type = 'evidence'
+                 AND survivor.subject_id = ANY($2::text[])
+               )
+           )`,
       ],
       [
         "entity_links",
@@ -1522,6 +1645,9 @@ LIMIT $6`;
       .sort((left, right) => left.seq - right.seq);
 
     const referenced = new Set<string>();
+    // The scope's creator is a logical participant even when no record's
+    // signed_by/owner column names it (a freshly created, still-empty scope).
+    if (scopeResult.rows[0]) referenced.add(asString(scopeResult.rows[0].created_by));
     for (const row of evidence) {
       referenced.add(row.recordedBy);
       referenced.add(row.assertedBy);
@@ -1869,9 +1995,9 @@ export function importScopeIntoSqlite(
       const rightRank = right.table === "tombstones" ? -1 : logicalTableRank(right.table);
       return leftRank - rightRank || compareStrings(left.id, right.id);
     });
-  for (const record of records) target.write(record);
+  for (const record of records) target.write(snapshot.scopeId, record);
 
-  const readBack = target.readAll();
+  const readBack = target.readAll(snapshot.scopeId);
   const readBackDigest = logicalRecordsDigest(readBack);
   const readBackLeaks = findTombstoneLeaks(
     readBack.filter((r) => r.table === "evidence").map((r) => r.data as unknown as LogicalEvidenceRow),
@@ -1906,32 +2032,43 @@ export function importScopeIntoSqlite(
  * idempotent on `(table_name, record_id)`, so a repeated import converges.
  */
 export function createSqliteLogicalTarget(db: DatabaseHandle): SqliteLogicalTarget {
+  // The staging table is per scope: importing scope A then scope B into the
+  // same embedded database must not collide on `(table, id)` (ids are only
+  // unique inside a scope), and `readAll(scope)` must never return a foreign
+  // scope's rows.
   db.exec(
     `CREATE TABLE IF NOT EXISTS hub_export_records (
+       scope_id text NOT NULL,
        table_name text NOT NULL,
        record_id text NOT NULL,
        canonical_json text NOT NULL,
-       PRIMARY KEY (table_name, record_id)
+       PRIMARY KEY (scope_id, table_name, record_id)
      )`,
   );
+  db.exec(
+    `CREATE INDEX IF NOT EXISTS hub_export_records_scope_idx
+       ON hub_export_records(scope_id)`,
+  );
   const insert = db.prepare(
-    `INSERT INTO hub_export_records (table_name, record_id, canonical_json)
-     VALUES (?, ?, ?)
-     ON CONFLICT (table_name, record_id) DO NOTHING`,
+    `INSERT INTO hub_export_records (scope_id, table_name, record_id, canonical_json)
+     VALUES (?, ?, ?, ?)
+     ON CONFLICT (scope_id, table_name, record_id) DO NOTHING`,
   );
   const selectAll = db.prepare(
-    `SELECT table_name, record_id, canonical_json FROM hub_export_records`,
+    `SELECT table_name, record_id, canonical_json
+     FROM hub_export_records
+     WHERE scope_id = ?`,
   );
   return {
-    write(record: ScopeLogicalRecord): void {
-      insert.run(record.table, record.id, canonicalize(record.data));
+    write(scopeId: string, record: ScopeLogicalRecord): void {
+      insert.run(scopeId, record.table, record.id, canonicalize(record.data));
     },
-    readAll(): ScopeLogicalRecord[] {
+    readAll(scopeId: string): ScopeLogicalRecord[] {
       const rows = selectAll.all<{
         table_name: string;
         record_id: string;
         canonical_json: string;
-      }>();
+      }>(scopeId);
       return rows.map((row) => ({
         table: row.table_name as LogicalTable,
         id: String(row.record_id),

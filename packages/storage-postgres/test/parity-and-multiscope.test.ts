@@ -15,6 +15,7 @@ import { CortexError, canonicalize, openDatabase, sha256Hex } from "@mocaos/cort
 import {
   ADDITIVE_DERIVED_TABLES,
   DEFAULT_EMBEDDING_DIM,
+  DEFAULT_FORGET_STATEMENT_TIMEOUT_MS,
   LOGICAL_EXPORT_SCHEMA_VERSION,
   POSTGRES_SCHEMA_SQL,
   PostgresHubAdapter,
@@ -114,6 +115,11 @@ const REQUIRED_ADDITIVE_INDEXES = [
   "idx_synonym_edges_b",
   "idx_synonym_edges_a_cos",
   "idx_synonym_edges_b_cos",
+  "idx_community_summaries_scope",
+  "idx_community_summary_vectors_scope",
+  "idx_join_key_mentions_scope_key",
+  "idx_join_key_mentions_scope_evidence",
+  "idx_entity_aliases_scope_entity",
   "idx_subject_mentions_scope_entity",
   "idx_subject_mentions_scope_evidence",
   "idx_subject_mentions_entity_order_v2",
@@ -133,8 +139,8 @@ const REQUIRED_ADDITIVE_INDEXES = [
 ] as const;
 
 describe("schema: full v2 additive parity", () => {
-  test("all 12 additive tables are created exactly once, idempotently", () => {
-    expect(ADDITIVE_DERIVED_TABLES).toHaveLength(12);
+  test("all 16 additive tables are created exactly once, idempotently", () => {
+    expect(ADDITIVE_DERIVED_TABLES).toHaveLength(16);
     const statements = postgresMigrationStatements();
     for (const table of ADDITIVE_DERIVED_TABLES) {
       const creates = statements.filter((statement) =>
@@ -166,6 +172,15 @@ describe("schema: full v2 additive parity", () => {
       // trailing comma, so assert the prefix rather than a composite tuple).
       expect(created).toContain("(scope_id");
     }
+  });
+
+  test("entity aliases keep the global entity index and a scope-first seek", () => {
+    expect(POSTGRES_SCHEMA_SQL).toContain(
+      "CREATE INDEX IF NOT EXISTS idx_entity_aliases_entity ON entity_aliases(entity_id)",
+    );
+    expect(POSTGRES_SCHEMA_SQL).toContain(
+      "CREATE INDEX IF NOT EXISTS idx_entity_aliases_scope_entity\n  ON entity_aliases(scope_id, entity_id)",
+    );
   });
 
   test("traversal traces carry the indexed beyond_reachability flag", () => {
@@ -217,12 +232,16 @@ const EXPECTED_SCRUB_TABLES = [
   "enrichment_state",
   "evidence_context",
   "subject_mentions",
+  "join_key_mentions",
   "claim_facets",
   "semantic_gain_edges",
   "evidence_links",
   "traversal_traces",
   "triple_vectors",
   "vectors",
+  "community_summary_vectors",
+  "community_summaries",
+  "entity_aliases",
   "entity_links",
   "derivations",
 ] as const;
@@ -238,11 +257,13 @@ describe("forget(): atomic derived scrub", () => {
     const result = await adapter.forget({ scopeId: SCOPE, evidenceIds: [EV1, EV2, EV1] });
 
     expect(db.transactions).toBe(1);
-    expect(db.calls).toHaveLength(1 + EXPECTED_SCRUB_TABLES.length);
-    const [lock, ...deletes] = db.calls;
+    expect(db.calls).toHaveLength(2 + EXPECTED_SCRUB_TABLES.length);
+    const [lock, timeout, ...deletes] = db.calls;
 
     expect(lock?.sql).toContain("pg_advisory_xact_lock(hashtext($1))");
     expect(lock?.params).toEqual([SCOPE]);
+    expect(timeout?.sql).toContain("set_config('statement_timeout', $1, true)");
+    expect(timeout?.params).toEqual([String(DEFAULT_FORGET_STATEMENT_TIMEOUT_MS)]);
 
     expect(result.advisoryLocked).toBe(true);
     expect(result.scopeId).toBe(SCOPE);
@@ -269,6 +290,21 @@ describe("forget(): atomic derived scrub", () => {
     expect(byTable.get("semantic_gain_edges")).toContain("dst_evidence_id = ANY");
     expect(byTable.get("traversal_traces")).toContain("jsonb_array_elements_text");
     expect(byTable.get("triple_vectors")).toContain("jsonb_array_elements_text");
+    expect(byTable.get("join_key_mentions")).toContain("evidence_id = ANY");
+    expect(byTable.get("community_summaries")).toContain("jsonb_array_elements_text");
+    expect(byTable.get("community_summary_vectors")).toContain("community_summaries");
+    expect(byTable.get("entity_aliases")).toContain("NOT EXISTS");
+    expect(byTable.get("entity_aliases")).toContain("subject_id = ANY");
+  });
+
+  test("honours an explicit statement_timeout and rejects junk", async () => {
+    const db = new RecordingPg();
+    const adapter = new PostgresHubAdapter(db);
+    await adapter.forget({ scopeId: SCOPE, evidenceIds: [EV1], statementTimeoutMs: 5_000 });
+    expect(db.calls[1]?.params).toEqual(["5000"]);
+    await expect(
+      adapter.forget({ scopeId: SCOPE, evidenceIds: [EV1], statementTimeoutMs: 0 }),
+    ).rejects.toBeInstanceOf(CortexError);
   });
 
   test("reports per-table deletion counts from the driver", async () => {
@@ -292,7 +328,7 @@ describe("forget(): atomic derived scrub", () => {
     const db = new RecordingPg();
     const adapter = new PostgresHubAdapter(db);
     const result = await adapter.forget({ scopeId: SCOPE, evidenceIds: [] });
-    expect(db.calls).toHaveLength(1); // the advisory lock only
+    expect(db.calls).toHaveLength(2); // advisory lock + statement_timeout guard
     expect(result.deleted).toEqual({});
   });
 
@@ -325,13 +361,19 @@ describe("hybridSearchSql: multi-scope", () => {
     // Deduplicated, caller order preserved, bound as one text[] parameter.
     expect(params[0]).toEqual([SCOPE, SCOPE_B]);
     const anyPredicates = sql.match(/scope_id = ANY\(\$1::text\[\]\)/g) ?? [];
-    expect(anyPredicates).toHaveLength(5); // evidence, belief, vector, 2 tombstones
+    expect(anyPredicates).toHaveLength(3); // evidence, belief, vector arms only
     expect(sql).not.toContain("scope_id = $1");
+    // Tombstones are scope-local policy: correlated to the row, never to the
+    // queried set, or a tombstone in B would suppress a live row in A.
+    expect(sql).not.toContain("t.scope_id = ANY");
+    expect(sql.match(/t\.scope_id = e\.scope_id/g)).toHaveLength(1);
+    expect(sql.match(/t\.scope_id = b\.scope_id/g)).toHaveLength(1);
 
     const lexLimit = sql.indexOf("LIMIT $3");
     expect(sql.indexOf("e.scope_id = ANY($1::text[])")).toBeLessThan(lexLimit);
     expect(sql.indexOf("b.scope_id = ANY($1::text[])")).toBeLessThan(lexLimit);
-    expect(sql.indexOf("t.scope_id = ANY($1::text[])")).toBeLessThan(lexLimit);
+    expect(sql.indexOf("t.scope_id = e.scope_id")).toBeLessThan(lexLimit);
+    expect(sql.indexOf("t.scope_id = b.scope_id")).toBeLessThan(lexLimit);
     const vectorArm = sql.indexOf("vec AS (");
     expect(sql.indexOf("v.scope_id = ANY($1::text[])", vectorArm)).toBeLessThan(
       sql.indexOf("LIMIT $3", vectorArm),
@@ -343,6 +385,50 @@ describe("hybridSearchSql: multi-scope", () => {
     expect(sql).toContain("v.scope_id AS scope_id");
     expect(sql).toContain("fused.scope_id");
     expect(sql).toContain("COALESCE(l.scope_id, v.scope_id) AS scope_id");
+  });
+
+  test("a tombstone in one scope never suppresses the same value in another", () => {
+    // Fixture: identical value_hash in scope A and scope B, tombstone only in B.
+    const rowA = { id: "ev_a", scopeId: SCOPE, valueHash: "vh-shared" };
+    const rowB = { id: "ev_b", scopeId: SCOPE_B, valueHash: "vh-shared" };
+    const tombstones = [{ scopeId: SCOPE_B, valueHash: "vh-shared" }];
+    const tombstoneSuppresses = (row: typeof rowA, correlated: boolean): boolean =>
+      tombstones.some((tombstone) =>
+        correlated
+          ? tombstone.scopeId === row.scopeId && tombstone.valueHash === row.valueHash
+          : [SCOPE, SCOPE_B].includes(tombstone.scopeId) &&
+            tombstone.valueHash === row.valueHash,
+      );
+
+    // The rejected `ANY($1)` shape would hide A's live record...
+    expect(tombstoneSuppresses(rowA, false)).toBe(true);
+    // ...the shipped row-correlated predicate only hides B's tombstoned one.
+    expect(tombstoneSuppresses(rowA, true)).toBe(false);
+    expect(tombstoneSuppresses(rowB, true)).toBe(true);
+
+    // And the emitted SQL is exactly the correlated predicate.
+    const { sql } = new PostgresHubAdapter(new RecordingPg()).hybridSearchSql({
+      scopeIds: [SCOPE, SCOPE_B],
+      query: QUERY,
+      k: 5,
+    });
+    expect(sql).toContain("t.scope_id = e.scope_id");
+    expect(sql).toContain("t.scope_id = b.scope_id");
+  });
+
+  test("rejects the unexpanded wildcard instead of returning zero rows", async () => {
+    const adapter = new PostgresHubAdapter(new RecordingPg());
+    await expectInvalidRequest(() => adapter.hybridSearchSql({ scopeId: "*", query: QUERY }));
+    await expectInvalidRequest(() =>
+      adapter.hybridSearchSql({ scopeIds: [SCOPE, "*"], query: QUERY }),
+    );
+    const binary = () =>
+      adapter.binaryShortlistSql({
+        scopeId: "*",
+        embedderId: EMBEDDER,
+        queryBits: new Uint8Array(DEFAULT_EMBEDDING_DIM / 8),
+      });
+    await expectInvalidRequest(binary);
   });
 
   test("rejects conflicting, empty and junk scope inputs fail-closed", async () => {
@@ -412,25 +498,27 @@ describe("binaryShortlistSql", () => {
     });
 
     expect(sql).toContain("bit_count(");
-    expect(sql).toContain("get_byte(v.binary_bits, gs.pos) # get_byte($4::bytea, gs.pos)");
+    expect(sql).toContain("get_byte(v.binary_bits, gs.pos) # get_byte($5::bytea, gs.pos)");
     expect(sql).toContain("::bit(8)");
     expect(sql).toContain("ORDER BY distance ASC");
-    expect(sql).toContain("LIMIT $5");
+    expect(sql).toContain("LIMIT $6");
     expect(sql).toContain("v.embedder_id = $2");
+    expect(sql).toContain("v.dim = $4");
     expect(sql).toContain("v.scope_id = ANY($1::text[])");
     expect(sql).toContain("octet_length(v.binary_bits) = $3");
     // Stage 2: exact cosine over the shortlist only.
-    expect(sql).toContain("1 - (v.vec <=> $6::vector) AS cosine");
+    expect(sql).toContain("1 - (v.vec <=> $7::vector) AS cosine");
     expect(sql).toContain("ORDER BY cosine DESC, s.id ASC");
-    expect(sql).toContain("LIMIT $7");
+    expect(sql).toContain("LIMIT $8");
     expect(sql.indexOf("shortlist AS (")).toBeLessThan(sql.indexOf("<=>"));
 
     expect(params[0]).toEqual([SCOPE, SCOPE_B]);
     expect(params[1]).toBe(EMBEDDER);
     expect(params[2]).toBe(DEFAULT_EMBEDDING_DIM / 8);
-    expect(params[3]).toBe(bits);
-    expect(params[4]).toBe(80); // max(64, 8 * k)
-    expect(params[6]).toBe(10);
+    expect(params[3]).toBe(DEFAULT_EMBEDDING_DIM);
+    expect(params[4]).toBe(bits);
+    expect(params[5]).toBe(80); // max(64, 8 * k)
+    expect(params[7]).toBe(10);
     assertParameterized({ sql, params });
     assertNoInterpolation({ sql, params }, [SCOPE, SCOPE_B, EMBEDDER, "0.01"]);
   });
@@ -446,7 +534,30 @@ describe("binaryShortlistSql", () => {
     expect(sql).toContain("NULL::double precision AS cosine");
     expect(sql).not.toContain("<=>");
     expect(sql).toContain("v.scope_id = $1");
+    expect(sql).toContain("v.dim = $4");
+    expect(sql).toContain("LIMIT $7");
     expect(sql).toContain("ORDER BY s.distance ASC, s.id ASC");
+  });
+
+  test("same-byte-bucket dimensions are never mixed", () => {
+    // 380-d and 384-d both occupy 48 bytes, so only v.dim separates them.
+    const adapter = new PostgresHubAdapter(new RecordingPg(), { dim: 384 });
+    const wide = adapter.binaryShortlistSql({
+      scopeId: SCOPE,
+      embedderId: EMBEDDER,
+      queryBits: new Uint8Array(48),
+      dim: 384,
+    });
+    expect(wide.params[3]).toBe(384);
+    expect(wide.sql).toContain("v.dim = $4");
+    const narrow = adapter.binaryShortlistSql({
+      scopeId: SCOPE,
+      embedderId: EMBEDDER,
+      queryBits: new Uint8Array(48),
+      dim: 380,
+    });
+    expect(narrow.params[3]).toBe(380);
+    expect(narrow.sql).toContain("v.dim = $4");
   });
 
   test("honours an explicit shortlist window and rejects junk", () => {
@@ -458,7 +569,7 @@ describe("binaryShortlistSql", () => {
       shortlist: 64,
       k: 2,
     });
-    expect(params[4]).toBe(64);
+    expect(params[5]).toBe(64);
 
     expect(() =>
       adapter.binaryShortlistSql({ scopeId: SCOPE, embedderId: "", queryBits: new Uint8Array(32) }),
@@ -481,6 +592,7 @@ describe("binaryShortlistSql", () => {
 // ---------------------------------------------------------------------------
 
 const PRINCIPAL = "pr_parity_alice";
+const SCOPE_CREATOR = "pr_parity_curator";
 const TOMBSTONED_HASH = sha256Hex("tombstoned-value");
 const SURVIVOR_HASH = sha256Hex("survivor-value");
 
@@ -491,7 +603,9 @@ const SCOPE_ROW: PgRow = {
   parent_scope_id: null,
   policy_json: canonicalize({ visibility: "private" }),
   created_at: 1_700_000_000_000,
-  created_by: PRINCIPAL,
+  // Deliberately not referenced by any signed record: the export must still
+  // carry the scope creator as a logical principal.
+  created_by: SCOPE_CREATOR,
 };
 
 const EVIDENCE_ROWS: PgRow[] = [
@@ -629,6 +743,16 @@ const PRINCIPAL_ROWS: PgRow[] = [
     revoked_at: null,
     created_at: 1_699_000_000_000,
   },
+  {
+    principal_id: SCOPE_CREATOR,
+    kind: "human",
+    public_key_pem: "-----BEGIN PUBLIC KEY-----creator-----END PUBLIC KEY-----",
+    key_id: "ed25519:creator",
+    machine_id: null,
+    owner_principal_id: null,
+    revoked_at: null,
+    created_at: 1_699_000_000_001,
+  },
 ];
 
 function exportMock(rows: {
@@ -678,7 +802,10 @@ describe("exportScopeLogicalSnapshot / hub.export_roundtrip", () => {
     expect(snapshot.evidence.map((row) => row.evidenceId)).toEqual([EV1]);
     expect(snapshot.tombstoneFiltered).toEqual([EV2]);
     expect(snapshot.tombstones.map((row) => row.tombstoneId)).toEqual(["ts_parity_a8"]);
-    expect(snapshot.principals.map((row) => row.principalId)).toEqual([PRINCIPAL]);
+    expect(snapshot.principals.map((row) => row.principalId)).toEqual([
+      PRINCIPAL,
+      SCOPE_CREATOR,
+    ]);
     expect(snapshot.derivations).toHaveLength(1);
     expect(snapshot.auditLog).toHaveLength(1);
     // Signed record content (metadata/media) is logical and must round-trip.
@@ -792,7 +919,57 @@ describe("exportScopeLogicalSnapshot / hub.export_roundtrip", () => {
       const again = importScopeIntoSqlite(snapshot, target);
       expect(again.ok).toBe(true);
       expect(again.imported).toBe(result.imported);
-      expect(target.readAll()).toHaveLength(result.imported);
+      expect(target.readAll(SCOPE)).toHaveLength(result.imported);
+    } finally {
+      sqlite.close();
+    }
+  });
+
+  test("relabelling the top-level scope changes the digest", async () => {
+    const snapshot = await new PostgresHubAdapter(exportMock()).exportScopeLogicalSnapshot(SCOPE);
+    const relabelled: ScopeLogicalSnapshot = { ...snapshot, scopeId: "scope:other-tenant" };
+    const verification = verifyLogicalDigest(relabelled);
+    expect(verification.ok).toBe(false);
+    expect(verification.failures.some((failure) => failure.includes("logical digest mismatch"))).toBe(
+      true,
+    );
+  });
+
+  test("two scopes import into one SQLite database with per-scope digests", async () => {
+    const snapshotA = await new PostgresHubAdapter(exportMock()).exportScopeLogicalSnapshot(SCOPE);
+    const snapshotB = buildSnapshot({
+      scopeId: SCOPE_B,
+      scope: { ...(snapshotA.scope as NonNullable<typeof snapshotA.scope>), scopeId: SCOPE_B },
+      evidence: [
+        {
+          ...(snapshotA.evidence[0] as NonNullable<(typeof snapshotA.evidence)[0]>),
+          evidenceId: "ev_scope_b_1",
+          scopeId: SCOPE_B,
+          valueHash: sha256Hex("scope-b-value"),
+          metadataJson: null,
+        },
+      ],
+    });
+    expect(snapshotB.logicalDigest).not.toBe(snapshotA.logicalDigest);
+
+    const sqlite = openDatabase(":memory:");
+    try {
+      const target = createSqliteLogicalTarget(sqlite);
+      const importedA = importScopeIntoSqlite(snapshotA, target);
+      const importedB = importScopeIntoSqlite(snapshotB, target);
+      expect(importedA.failures).toEqual([]);
+      expect(importedB.failures).toEqual([]);
+      expect(importedA.ok).toBe(true);
+      expect(importedB.ok).toBe(true);
+      expect(importedA.readBackDigest).toBe(snapshotA.logicalDigest);
+      expect(importedB.readBackDigest).toBe(snapshotB.logicalDigest);
+
+      const rowsA = target.readAll(SCOPE);
+      const rowsB = target.readAll(SCOPE_B);
+      expect(rowsA.every((row) => row.id !== "ev_scope_b_1")).toBe(true);
+      expect(rowsB.some((row) => row.id === "ev_scope_b_1")).toBe(true);
+      expect(logicalRecordsDigest(rowsA)).toBe(snapshotA.logicalDigest);
+      expect(logicalRecordsDigest(rowsB)).toBe(snapshotB.logicalDigest);
     } finally {
       sqlite.close();
     }
@@ -807,7 +984,7 @@ describe("exportScopeLogicalSnapshot / hub.export_roundtrip", () => {
       const result = importScopeIntoSqlite(tampered, target);
       expect(result.ok).toBe(false);
       expect(result.imported).toBe(0);
-      expect(target.readAll()).toEqual([]);
+      expect(target.readAll(SCOPE)).toEqual([]);
       expect(result.failures.some((failure) => failure.includes("digest mismatch"))).toBe(true);
     } finally {
       sqlite.close();
