@@ -139,15 +139,24 @@ gateway.
 
 - An HTTP error answer (`status is not None`, any 4xx/5xx) proves the daemon
   is reachable: it is surfaced unchanged and never trips the breaker.
-- A transport failure (connection refused, timeout) opens the breaker. While
-  it is open, ambient prefetch fails **fast** (`code="circuit_open"`, ~0 ms,
-  zero socket) and explicit tools/writes keep the existing loopback CLI
-  fallback (serialized, so a dead daemon cannot fork a storm of subprocesses).
+- A real transport failure (connection refused, DNS failure, or a full-budget
+  explicit timeout) opens the breaker and includes the concise cause in the
+  `circuit_open` error. While open, ambient prefetch fails **fast**
+  (`code="circuit_open"`, ~0 ms, zero socket) and explicit tools/writes keep the
+  existing loopback CLI fallback (serialized, so a dead daemon cannot fork a
+  storm of subprocesses).
 - Ambient `prefetch()` / `queue_prefetch()` are **HTTP-only**: they pass
   `allow_cli=False` and `timeout_ceiling_s=2.0`, so a cold-start `cortex`
-  subprocess never eats Hermes's 8 s prefetch budget. `queue_prefetch` is
-  single-flight (max `1` in-flight per instance, `15 s` negative failure TTL,
-  guaranteed `finally` release); a down daemon spawns **0** threads.
+  subprocess never eats Hermes's 8 s prefetch budget. When the 2.0 s ceiling
+  actually tightens the op's budget and a slow daemon hits a read timeout,
+  prefetch records `code="timeout"` (with its own `15 s` per-query failure TTL)
+  **without** opening the shared breaker, so explicit `cortex_recall` tool calls
+  (10–20 s budget) continue succeeding immediately. `queue_prefetch` is
+  single-flight (max `1` in-flight per instance, guaranteed `finally` release);
+  a down daemon spawns **0** threads.
+- Recall items preserve `source_uri` on both evidence and belief records and
+  render `scope=<id>`, `source: <uri>`, and compact human-readable citations
+  inside the fenced context.
 - `on_pre_compress(require_checkpoint=True)` still fails closed
   (`BLOCKED_MISSING_PREREQUISITE`) when the daemon is down and the CLI is
   disabled — the breaker never weakens the checkpoint gate.

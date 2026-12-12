@@ -111,6 +111,26 @@ export function beliefFtsText(claimKey: string, content: string): string {
 }
 
 /**
+ * Wave 7 (perf): partial indexes for contested-surface dispute discovery.
+ *
+ * Shared between `SCHEMA` (fresh databases) and `ensureContestedSurfaceIndexes`
+ * (pre-existing databases opened via `WriteGateway`) so the two definitions
+ * can never drift. `instr(...) > 0` is deterministic, so SQLite's partial-index
+ * planner always recognises the predicate. Purely additive; no schema bump.
+ */
+const CONTESTED_SURFACE_PARTIAL_INDEXES_SQL = `
+CREATE INDEX IF NOT EXISTS idx_beliefs_scope_contested
+  ON beliefs(scope_id, id)
+  WHERE standing = 'contested' AND expired_at IS NULL;
+CREATE INDEX IF NOT EXISTS idx_beliefs_scope_contradicts
+  ON beliefs(scope_id, id)
+  WHERE metadata_json IS NOT NULL
+    AND instr(metadata_json, 'contradictsBeliefIds') > 0
+    AND standing NOT IN ('retracted', 'superseded')
+    AND expired_at IS NULL;
+`;
+
+/**
  * Full schema. `auto_entity_links` holds the automatically extracted entity
  * mentions (see `auto-graph.ts`); it is deliberately separate from the curated
  * `entities` / `entity_links` graph so curation stats, v1 imports and deletion
@@ -235,21 +255,7 @@ CREATE INDEX IF NOT EXISTS idx_beliefs_scope_seq ON beliefs(scope_id, seq);
 -- filters read only that claim's handful of rows instead of the whole scope.
 CREATE INDEX IF NOT EXISTS idx_beliefs_scope_claim_seq ON beliefs(scope_id, claim_key, seq);
 CREATE INDEX IF NOT EXISTS idx_beliefs_scope_normclaim_seq ON beliefs(scope_id, normalized_claim, seq);
--- Wave 7 (perf): contested-surface dispute discovery reads two tiny slices of a
--- scope — its live contested beliefs and its live beliefs that carry an
--- explicit contradictsBeliefIds reference. Both are partial indexes so the
--- read is proportional to the dispute rows, never to every belief in the
--- scope. instr(...) > 0 is deterministic, so SQLite's partial-index planner
--- always recognises the predicate. Purely additive; no schema version bump.
-CREATE INDEX IF NOT EXISTS idx_beliefs_scope_contested
-  ON beliefs(scope_id, id)
-  WHERE standing = 'contested' AND expired_at IS NULL;
-CREATE INDEX IF NOT EXISTS idx_beliefs_scope_contradicts
-  ON beliefs(scope_id, id)
-  WHERE metadata_json IS NOT NULL
-    AND instr(metadata_json, 'contradictsBeliefIds') > 0
-    AND standing NOT IN ('retracted', 'superseded')
-    AND expired_at IS NULL;
+${CONTESTED_SURFACE_PARTIAL_INDEXES_SQL}
 
 ${ftsTableDDL("belief_fts", true)}
 
@@ -617,17 +623,12 @@ export class WriteGateway {
    * schema version bump and no table rewrite.
    */
   private ensureContestedSurfaceIndexes(): void {
-    this.db.exec(`
-      CREATE INDEX IF NOT EXISTS idx_beliefs_scope_contested
-        ON beliefs(scope_id, id)
-        WHERE standing = 'contested' AND expired_at IS NULL;
-      CREATE INDEX IF NOT EXISTS idx_beliefs_scope_contradicts
-        ON beliefs(scope_id, id)
-        WHERE metadata_json IS NOT NULL
-          AND instr(metadata_json, 'contradictsBeliefIds') > 0
-          AND standing NOT IN ('retracted', 'superseded')
-          AND expired_at IS NULL;
-    `);
+    try {
+      this.db.exec(CONTESTED_SURFACE_PARTIAL_INDEXES_SQL);
+    } catch {
+      // Read-only or pre-beliefs handles can proceed without the partial index;
+      // the query predicates remain semantically identical either way.
+    }
   }
 
   /**
