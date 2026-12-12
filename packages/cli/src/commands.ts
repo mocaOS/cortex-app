@@ -94,8 +94,11 @@ import {
 import {
   DEFAULT_ENV_FILE,
   defaultCliEntrypoint,
+  defaultLaunchdEnvFile,
   installUserService,
+  resolveLaunchdEnvFilePath,
   resolveServeBinding,
+  serviceBackendFor,
   uninstallUserService,
   userServiceStatus,
   type ServiceInstallResult,
@@ -645,7 +648,7 @@ Usage: cortex <command> [options]
 Commands:
   init                        Create identity.json + cortex.db + scope:private
   serve                       Start the local HTTP/MCP daemon
-  service [install|status|uninstall]  Manage the systemd --user daemon unit
+  service [install|status|uninstall]  Manage the systemd --user unit or macOS LaunchAgent
   record <text>               Record immutable evidence
   recall <query>              Evidence-first, fenced recall
   assert                      Assert a belief from evidence or beliefs
@@ -718,15 +721,16 @@ Serve options:
   127.0.0.1:8787; explicit flags always win.
 
 Service options:
-  install                     Write ~/.config/systemd/user/cortex.service and enable it
-  status                      Show unit file presence, enabled state and active state
-  uninstall                   Disable and remove the unit file
-  --dir <dataDir>             Data directory rendered into the unit's serve command
-  --host <addr> --port <n>    Bind address rendered into the unit
+  install                     Write the systemd unit (Linux) or LaunchAgent plist (macOS), then load it
+  status                      Show unit/plist presence, enabled state and active state
+  uninstall                   Disable and remove the systemd unit or LaunchAgent plist
+  --dir <dataDir>             Data directory rendered into the service's serve command
+  --host <addr> --port <n>    Bind address rendered into the service definition
   --env-file <path>           EnvironmentFile= written into the unit, loaded with - (optional)
-  --unit-dir <dir>            Unit directory (default ~/.config/systemd/user)
-  --name <name>               Unit basename (default cortex)
-  --dry-run                   Render the unit and report, write nothing
+                              macOS loads the file's values into the plist at install time
+  --unit-dir <dir>            Unit dir (default ~/.config/systemd/user or ~/Library/LaunchAgents)
+  --name <name>               Unit basename (default cortex; macOS label eco.cortex.cortex)
+  --dry-run                   Render the unit/plist and report, write nothing
 
 Approve options:
   --curator-id <principal>    Curator principal id (default human:curator)
@@ -3109,20 +3113,23 @@ function serviceAction(raw: string | undefined): ServiceAction {
 }
 
 /**
- * `cortex service install|status|uninstall` — the `systemd --user` lifecycle of
- * the local daemon.
+ * `cortex service install|status|uninstall` — the daemon's service lifecycle.
  *
- * The unit is rendered from exactly the values `cortex serve` would use: the
- * same `--dir`, the same host/port precedence (flag > daemon env > default) and
- * the same absolute interpreter. `--dry-run` prints the unit and touches
- * nothing; an absent user systemd bus installs the unit and reports the manual
- * activation command instead of pretending the service is running.
+ * Linux gets a `systemd --user` unit; macOS gets a `launchd` LaunchAgent
+ * (`~/Library/LaunchAgents/eco.cortex.<name>.plist`). Both are rendered from
+ * exactly the values `cortex serve` would use: the same `--dir`, the same
+ * host/port precedence (flag > daemon env > default) and the same absolute
+ * interpreter. `--dry-run` prints the definition and touches nothing; an absent
+ * supervisor installs the definition and reports the manual activation command
+ * instead of pretending the service is running. The wording follows the
+ * platform so Linux output is unchanged.
  */
 async function commandService(
   args: ParsedInvocation,
   env: Record<string, string | undefined>,
 ): Promise<CommandOutcome> {
   const action = serviceAction(args.positionals[0]);
+  const launchd = serviceBackendFor() === "launchd";
   const serviceName = flag(args, "name", "service-name");
   const unitDirFlag = flag(args, "unit-dir");
   // `--unit-dir` follows the same `~` expansion as `--dir`; a relative value is
@@ -3161,8 +3168,15 @@ async function commandService(
       ...(envFilePath !== undefined ? { envFilePath } : {}),
       ...manage,
     });
+    // `launchctl` has no optional EnvironmentFile=: the values are loaded into
+    // the plist at install time. Dry-run/JSON print `result.unit`, whose env
+    // values are `[REDACTED]`; the real ones live only in the 0600 plist.
+    const launchdEnvFile = launchd ? resolveLaunchdEnvFilePath(envFileFlag) : undefined;
+    const unitLabel = launchd
+      ? (result.label ?? `${result.serviceName}.plist`)
+      : `${result.serviceName}.service`;
     const headline = result.dryRun
-      ? `Cortex service dry run for ${result.serviceName}.service (nothing written)`
+      ? `Cortex service dry run for ${unitLabel} (nothing written)`
       : `Cortex service installed at ${result.unitPath}`;
     const text = [
       headline,
@@ -3170,13 +3184,18 @@ async function commandService(
       `  data dir: ${dataDir}`,
       `  bind    : ${binding.host}:${binding.port} ` +
         `(host from ${binding.hostSource}, port from ${binding.portSource})`,
-      `  env file: ${envFilePath ?? DEFAULT_ENV_FILE} (optional, EnvironmentFile=-)`,
+      launchd
+        ? `  env file: ${launchdEnvFile ?? defaultLaunchdEnvFile()} ` +
+          `(optional, loaded into the LaunchAgent at install time)`
+        : `  env file: ${envFilePath ?? DEFAULT_ENV_FILE} (optional, EnvironmentFile=-)`,
       `  enabled : ${result.enabled ? "yes" : "no"}`,
       `  active  : ${result.active ? "yes" : "no"}`,
       ...(result.enabled && result.active
         ? []
         : [`  manual  : ${result.manualCommand}`]),
       ...result.warnings.map((warning) => `  warning: ${warning}`),
+      // The dry-run body is the redacted render (env values shown as
+      // [REDACTED]); real values never appear in stdout or --json.
       ...(result.dryRun ? ["", result.unit.trimEnd()] : []),
     ].join("\n");
     return {
@@ -3187,9 +3206,12 @@ async function commandService(
 
   if (action === "uninstall") {
     const result: ServiceUninstallResult = await uninstallUserService(manage);
+    const unitLabel = launchd
+      ? (result.label ?? `${result.serviceName}.plist`)
+      : `${result.serviceName}.service`;
     const text = [
       result.dryRun
-        ? `Cortex service dry run for ${result.serviceName}.service (nothing removed)`
+        ? `Cortex service dry run for ${unitLabel} (nothing removed)`
         : result.removed
           ? `Cortex service removed at ${result.unitPath}`
           : `Cortex service already absent at ${result.unitPath}`,
@@ -3202,13 +3224,23 @@ async function commandService(
 
   const result: ServiceStatusResult = await userServiceStatus({
     ...manage,
+    ...(envFilePath !== undefined ? { envFilePath } : {}),
     runtimePath: process.execPath,
   });
+  const unitLabel = launchd
+    ? (result.label ?? `${result.serviceName}.plist`)
+    : `${result.serviceName}.service`;
+  const presence = result.unitFilePresent
+    ? launchd
+      ? "plist present"
+      : "unit file present"
+    : launchd
+      ? "plist missing"
+      : "unit file missing";
   const text = [
-    `Cortex service ${result.serviceName}.service: ` +
-      `${result.unitFilePresent ? "unit file present" : "unit file missing"}, ` +
-      `${result.enabledState}, ${result.activeState}`,
-    `  unit file: ${result.unitPath}`,
+    `Cortex service ${unitLabel}: ` +
+      `${presence}, ${result.enabledState}, ${result.activeState}`,
+    `  ${launchd ? "plist file" : "unit file"}: ${result.unitPath}`,
     `  enabled  : ${result.enabledState}`,
     `  active   : ${result.activeState}`,
     `  runtime  : ${result.runtimePath ?? process.execPath} ` +
