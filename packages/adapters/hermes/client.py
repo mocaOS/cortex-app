@@ -50,13 +50,20 @@ Circuit breaker (doc 21 §3): each client instance keeps its own
 ``closed | open | half_open`` state with a monotonic ``30 s → 60 s → 120 s``
 backoff and a single ``1.5 s`` ``GET /health`` probe when the deadline passes.
 An HTTP answer (``status is not None``) proves the daemon is reachable and never
-trips the breaker; a transport failure opens it. Ambient prefetch passes
-``allow_cli=False`` + ``timeout_ceiling_s`` so a dead daemon never spawns a
-cold-start CLI subprocess, while explicit loopback tools/writes keep the
-serialized CLI fallback. :meth:`CortexClient.circuit_status` reports the
-transport truth (``daemon_reachable``, ``circuit_state``,
-``circuit_open_until``, ``circuit_retry_in_s``, ``last_error``,
-``last_error_code``).
+trips the breaker; a transport failure opens it. A **pure read timeout under a
+tightened ceiling** (``timeout_ceiling_s`` below the op's own budget — ambient
+prefetch's 2 s against recall's 20 s) is reported as ``code="timeout"`` and does
+**not** open the breaker: a healthy daemon that is cold or searching many
+scopes at 2.2 s must not disable every explicit ``cortex_recall`` (10–20 s
+budget) for the next 30 s. A refused connection, DNS failure, reset pipe — even
+during prefetch — and a timeout past the op's full budget still open it.
+Ambient prefetch passes ``allow_cli=False`` + ``timeout_ceiling_s`` so a dead
+daemon never spawns a cold-start CLI subprocess, while explicit loopback
+tools/writes keep the serialized CLI fallback. The ``circuit_open`` error names
+the last transport error so operators see *why* the breaker opened.
+:meth:`CortexClient.circuit_status` reports the transport truth
+(``daemon_reachable``, ``circuit_state``, ``circuit_open_until``,
+``circuit_retry_in_s``, ``last_error``, ``last_error_code``).
 
 Multi-scope reads (``cortex/multi-scope@1``, doc 20 §5)
 ======================================================
@@ -89,6 +96,7 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import socket
 import subprocess
 import threading
 import time
@@ -177,6 +185,7 @@ class CortexError(RuntimeError):
         code: str = "",
         detail: str = "",
         transport: str = "http",
+        timeout: bool = False,
     ) -> None:
         super().__init__(message)
         self.status = status
@@ -185,6 +194,10 @@ class CortexError(RuntimeError):
         self.code = code
         self.detail = detail
         self.transport = transport
+        #: True when the failure was a *pure read timeout* — the socket was
+        #: accepted and the daemon simply did not answer in time. A refused
+        #: connection / DNS failure / reset pipe is not a timeout.
+        self.timeout = bool(timeout)
 
     def __str__(self) -> str:  # keep messages single-line for logs
         base = super().__str__()
@@ -193,6 +206,45 @@ class CortexError(RuntimeError):
 
 def _clean(value: Any) -> str:
     return str(value or "").strip()
+
+
+def _is_timeout_exc(exc: BaseException) -> bool:
+    """True when ``exc`` is a *read timeout*, not a connection failure.
+
+    ``urlopen`` surfaces a tight budget in three shapes: a bare
+    ``TimeoutError``/``socket.timeout``, or a ``URLError`` whose ``reason`` is
+    one of those. A refused connection, a DNS failure or a reset pipe is a
+    different beast and must stay a real transport failure.
+    """
+    timeouts = (TimeoutError, socket.timeout)
+    if isinstance(exc, timeouts):
+        return True
+    if isinstance(exc, urllib.error.URLError):
+        return isinstance(getattr(exc, "reason", None), timeouts)
+    return False
+
+
+def _transport_error(
+    url: str, method: str, path: str, timeout: float, exc: BaseException
+) -> "CortexError":
+    """Wrap a transport exception, flagging a *pure read timeout*.
+
+    The ``code`` stays ``unreachable`` for backward compatibility with callers
+    (and the operator CLI) that already branch on it; ``error.timeout`` marks
+    the narrower case so :meth:`CortexClient._call` can decide whether the
+    shared circuit breaker should open.
+    """
+    is_timeout = _is_timeout_exc(exc)
+    if is_timeout:
+        return CortexError(
+            f"cortex timed out at {url} after {timeout:g}s ({method} {path}): {exc}",
+            code="unreachable",
+            timeout=True,
+        )
+    return CortexError(
+        f"cortex unreachable at {url} ({method} {path}): {exc}",
+        code="unreachable",
+    )
 
 
 def _normalize_scope_ids(value: Any) -> Any:
@@ -634,8 +686,13 @@ class CortexClient:
         with self._circuit_lock:
             remaining = self._circuit_open_until - time.monotonic()
         retry_in_s = max(0, int(round(remaining)))
+        # Name the cause: an operator who sees "circuit open" needs to know
+        # whether the socket was refused or the daemon merely missed a tight
+        # ambient budget. Truncated so the message stays one readable line.
+        reason = _clean(self.last_error)[:120]
+        suffix = f"; last error: {reason}" if reason else ""
         return CortexError(
-            f"Cortex daemon circuit open (retry in {retry_in_s}s)",
+            f"Cortex daemon circuit open (retry in {retry_in_s}s{suffix})",
             code="circuit_open",
             transport="http",
         )
@@ -919,11 +976,18 @@ class CortexClient:
         allow_cli: Optional[bool] = None,
         timeout_ceiling_s: Optional[float] = None,
     ) -> Dict[str, Any]:
-        timeout = self._config.timeout_for(op)
+        base_timeout = self._config.timeout_for(op)
+        timeout = base_timeout
+        #: True only when the caller's ceiling *shortened* the op's own budget
+        #: (ambient prefetch passes 2 s against recall's 20 s default). A pure
+        #: read timeout under a tightened ceiling means "too slow for this
+        #: budget", not "daemon dead", so it must not trip the shared breaker.
+        ceiling_applied = False
         if timeout_ceiling_s is not None:
             timeout = min(
-                timeout, max(float(timeout_ceiling_s), MIN_TIMEOUT_S)
+                base_timeout, max(float(timeout_ceiling_s), MIN_TIMEOUT_S)
             )
+            ceiling_applied = timeout < base_timeout
 
         # --- circuit gate ---------------------------------------------------
         gate = self._circuit_gate()
@@ -936,7 +1000,15 @@ class CortexClient:
         # --- the real HTTP attempt -----------------------------------------
         self.last_transport = "http"
         try:
-            payload = self._http(method, path, body, timeout)
+            try:
+                payload = self._http(method, path, body, timeout)
+            except (urllib.error.URLError, TimeoutError, OSError) as exc:
+                # A transport exception that escaped ``_http`` (a wrapped
+                # transport or a stdlib timeout raised between reads):
+                # classify it exactly like ``_http`` would have.
+                raise _transport_error(
+                    self._config.url, method, path, timeout, exc
+                ) from exc
         except CortexError as error:
             if error.status is not None:
                 # Any HTTP answer (4xx/5xx) proves the daemon is reachable; an
@@ -947,12 +1019,31 @@ class CortexClient:
                 self.last_error = str(error)
                 self.last_error_code = error.code
                 raise
+            if error.timeout and ceiling_applied:
+                # Healthy-but-slow daemon on a tight ambient budget: record the
+                # timeout and raise ``code="timeout"`` WITHOUT opening the
+                # shared 30 s breaker, so the next explicit cortex_recall
+                # (10–20 s budget) still works. Prefetch's own per-query
+                # cooldown (PREFETCH_FAILURE_TTL_S) keeps a genuinely slow
+                # daemon from being hammered.
+                timeout_error = CortexError(
+                    str(error),
+                    code="timeout",
+                    detail=error.detail,
+                    transport=error.transport,
+                    timeout=True,
+                )
+                self.last_error = str(timeout_error)
+                self.last_error_code = "timeout"
+                raise timeout_error from error
             if error.code != "unreachable":
                 # Configuration/protocol errors (invalid_url, invalid_json…)
                 # are not a dead socket: record and re-raise without tripping.
                 self.last_error = str(error)
                 self.last_error_code = error.code
                 raise
+            # A real connection failure (refused, DNS, reset, broken pipe) — or
+            # a timeout past the op's full budget — is a dead/hung daemon.
             self._record_transport_failure(error)
             if allow_cli is False or not self._config.cli_fallback_permitted():
                 raise self._explain_no_fallback(error)
@@ -974,6 +1065,7 @@ class CortexClient:
             code=error.code,
             detail=error.detail,
             transport=error.transport,
+            timeout=error.timeout,
         )
 
     def _http(
@@ -1020,9 +1112,11 @@ class CortexClient:
                 detail=body_text[:400],
             ) from exc
         except (urllib.error.URLError, TimeoutError, OSError) as exc:
-            raise CortexError(
-                f"cortex unreachable at {self._config.url} ({method} {path}): {exc}",
-                code="unreachable",
+            # A pure read timeout is flagged on the error (``error.timeout``)
+            # so ``_call`` can keep the shared breaker closed when only a tight
+            # ambient budget was missed; the ``code`` stays ``unreachable``.
+            raise _transport_error(
+                self._config.url, method, path, timeout, exc
             ) from exc
 
         if not raw.strip():

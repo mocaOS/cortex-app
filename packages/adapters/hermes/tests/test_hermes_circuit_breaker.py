@@ -15,6 +15,7 @@ import os
 import socket
 import time
 import unittest
+import urllib.error
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -125,6 +126,164 @@ class _DownDaemonBase(unittest.TestCase):
 
         client._http = counting_http  # type: ignore[assignment]
         return client, attempts
+
+
+class TestTightPrefetchTimeoutKeepsTheBreakerClosed(unittest.TestCase):
+    """Dogfooding fix (W7C): a slow-but-healthy daemon on a 2 s ambient budget
+    must never disable explicit recall for 30 s.
+
+    A genuine read timeout under a *tightened* ceiling (prefetch: 2 s against
+    recall's 20 s default) is a scheduler fact, not a dead socket. Only a
+    connection failure — or a timeout past the op's own full budget — may open
+    the shared breaker.
+    """
+
+    def _client(self) -> "CortexClient":
+        # No explicit timeout: recall keeps its 20 s op default, so the 2 s
+        # prefetch ceiling genuinely tightens it (the live dogfooding shape).
+        return CortexClient(
+            CortexConfig(url="http://127.0.0.1:8787", allow_cli_fallback=False)
+        )
+
+    def _timeout_transport(self, client, *, raw: BaseException) -> list:
+        """Replace ``_http`` with one that raises a real transport shape."""
+        calls: list = []
+
+        def failing_http(method, path, body, timeout):
+            calls.append((method, path, timeout))
+            raise raw
+
+        client._http = failing_http  # type: ignore[assignment]
+        return calls
+
+    def test_tight_prefetch_timeout_does_not_open_circuit(self) -> None:
+        for raw in (
+            TimeoutError("timed out"),
+            socket.timeout("timed out"),
+            urllib.error.URLError(TimeoutError("timed out")),
+        ):
+            with self.subTest(raw=type(raw).__name__):
+                client = self._client()
+                calls = self._timeout_transport(client, raw=raw)
+
+                with self.assertRaises(CortexError) as caught:
+                    client.recall(
+                        "release train", allow_cli=False, timeout_ceiling_s=2.0
+                    )
+                self.assertEqual("timeout", caught.exception.code)
+                self.assertEqual("http", caught.exception.transport)
+                self.assertIsNone(caught.exception.status)
+                # The ceiling really was applied to the socket.
+                self.assertEqual(2.0, calls[-1][2])
+
+                self.assertFalse(
+                    client.is_circuit_open(), "a tight-budget timeout tripped the breaker"
+                )
+                status = client.circuit_status()
+                self.assertEqual("closed", status["circuit_state"])
+                self.assertEqual(0, status["consecutive_failures"])
+                self.assertEqual("timeout", status["last_error_code"])
+                self.assertIn("timed out", status["last_error"])
+
+                # An explicit recall (20 s budget) still reaches the transport.
+                client._http = lambda method, path, body, timeout: {  # type: ignore
+                    "status": "nothing_known",
+                    "items": [],
+                }
+                self.assertEqual(
+                    {"status": "nothing_known", "items": []},
+                    client.recall("release train"),
+                )
+                self.assertEqual("closed", client.circuit_status()["circuit_state"])
+
+    def test_prefetch_connection_refused_still_opens_circuit(self) -> None:
+        client = self._client()
+        self._timeout_transport(
+            client, raw=urllib.error.URLError(ConnectionRefusedError(111, "refused"))
+        )
+        with self.assertRaises(CortexError) as caught:
+            client.recall("release train", allow_cli=False, timeout_ceiling_s=2.0)
+        self.assertEqual("unreachable", caught.exception.code)
+        self.assertTrue(
+            client.is_circuit_open(), "a refused connection must still open the breaker"
+        )
+        status = client.circuit_status()
+        self.assertEqual("open", status["circuit_state"])
+        self.assertEqual(1, status["consecutive_failures"])
+        self.assertEqual("unreachable", status["last_error_code"])
+
+    def test_explicit_full_timeout_still_opens_circuit(self) -> None:
+        client = self._client()
+        self._timeout_transport(client, raw=TimeoutError("timed out"))
+        with self.assertRaises(CortexError) as caught:
+            # No ceiling: this is the explicit tool's own 20 s budget expiring.
+            client.recall("release train")
+        # The legacy transport code is kept; the flag names the narrow case.
+        self.assertEqual("unreachable", caught.exception.code)
+        self.assertTrue(caught.exception.timeout)
+        self.assertTrue(
+            client.is_circuit_open(), "a full-budget timeout must open the breaker"
+        )
+        status = client.circuit_status()
+        self.assertEqual("open", status["circuit_state"])
+        self.assertEqual(1, status["consecutive_failures"])
+        self.assertEqual("unreachable", status["last_error_code"])
+
+    def test_circuit_open_error_includes_last_error_reason(self) -> None:
+        client = self._client()
+        self._timeout_transport(
+            client, raw=urllib.error.URLError(ConnectionRefusedError(111, "refused"))
+        )
+        with self.assertRaises(CortexError):
+            client.recall("release train", allow_cli=False)
+        self.assertTrue(client.is_circuit_open())
+
+        with self.assertRaises(CortexError) as caught:
+            client.recall("release train again", allow_cli=False)
+        error = caught.exception
+        self.assertEqual("circuit_open", error.code)
+        message = str(error)
+        self.assertIn("circuit open", message)
+        self.assertIn("last error:", message)
+        self.assertIn("unreachable", message)
+        # One readable line, not a JSON blob or a newline-spliced trace.
+        self.assertNotIn("\n", message)
+        self.assertLess(len(message), 260)
+
+    def test_prefetch_survives_a_slow_daemon_and_stays_cacheable(self) -> None:
+        """End-to-end: provider prefetch gets "" but keeps the breaker closed.
+
+        The per-query negative cache (``PREFETCH_FAILURE_TTL_S``) still stops a
+        genuinely slow daemon from being probed on every pre-turn prefetch.
+        """
+        provider = plugin.CortexMemoryProvider()
+        provider._client = self._client()
+        attempts: list = []
+
+        def timed_out_http(method, path, body, timeout):
+            attempts.append((method, path, timeout))
+            raise urllib.error.URLError(TimeoutError("timed out"))
+
+        provider._client._http = timed_out_http  # type: ignore[assignment]
+        self.assertEqual("", provider.prefetch("when do releases train leave?"))
+        self.assertEqual(1, len(attempts))
+        self.assertEqual(2.0, attempts[0][2])
+        status = provider.recall_status()
+        self.assertEqual("closed", status["circuit_state"])
+        self.assertIn("timed out", status["last_recall_error"])
+        self.assertEqual("timeout", status["last_error_code"])
+        self.assertEqual("timeout", status["state"])
+
+        # Negative cache: no second socket attempt inside the TTL.
+        self.assertEqual("", provider.prefetch("when do releases train leave?"))
+        self.assertEqual(1, len(attempts))
+
+        # The explicit tool path is unaffected: full 20 s budget, one socket.
+        provider._client._http = lambda method, path, body, timeout: {  # type: ignore
+            "status": "nothing_known",
+            "items": [],
+        }
+        self.assertFalse(provider._client.is_circuit_open())
 
 
 class TestAmbientPrefetchIsHttpOnly(_DownDaemonBase):

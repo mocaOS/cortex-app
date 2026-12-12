@@ -47,7 +47,18 @@ Design contract (verified against ``agent/memory_provider.py`` at HEAD):
   2 s ceiling), single-flight (max 1 in-flight, 15 s negative failure TTL,
   guaranteed release) and skips entirely while the client's circuit breaker is
   open, so a dead daemon never spawns a cold-start CLI inside Hermes's 8 s
-  prefetch budget (doc 21 §3).
+  prefetch budget (doc 21 §3). A healthy daemon that merely exceeds the 2 s
+  ceiling (cold cache, many scopes) raises ``code="timeout"`` and leaves the
+  shared breaker **closed**, so the next explicit ``cortex_recall`` still gets
+  its full 10–20 s budget; only a real connection failure (or a timeout past
+  the op's own budget) opens it.
+* Every normalized recall item carries ``source_uri`` (from ``sourceUri`` /
+  ``source_uri``) on evidence *and* belief records, plus its ``scope_id`` when
+  the server reports one. Structured v2 citations
+  (``{"evidenceId", "sourceUri", "contentHash"}``) render as
+  ``"<source_uri> (<evidence_id>)"`` instead of a Python dict repr, and the
+  fenced text shows ``scope=…`` in the item header and a ``source: …`` line
+  under the quote, so multi-scope provenance is visible to the agent.
 * Read-only roles are honoured: sidecar ``read_only``/``sync_turns`` (or a
   per-instance latch set by an ``insufficient_role`` write) stop automatic
   transcript writes without weakening ``on_pre_compress`` fail-closed
@@ -323,6 +334,31 @@ def _extract_id(payload: Mapping[str, Any], nested: str, keys: Sequence[str]) ->
 
 def _iso_now() -> str:
     return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+
+
+def _format_citation(cite: Any) -> str:
+    """Render one citation as a clean, citeable string.
+
+    Cortex v2 returns structured citations
+    (``{"evidenceId": "ev_…", "sourceUri": "…", "contentHash": "…"}``). A raw
+    ``str(dict)`` leaked Python repr into the fenced block, so a dict becomes
+    ``"<source_uri> (<evidence_id>)"`` — or whichever half is present. Plain
+    string citations stay verbatim, and any other shape keeps the old
+    rendering instead of silently vanishing.
+    """
+    if isinstance(cite, Mapping):
+        evidence_id = str(
+            cite.get("evidenceId") or cite.get("evidence_id") or ""
+        ).strip()
+        source_uri = str(cite.get("sourceUri") or cite.get("source_uri") or "").strip()
+        if source_uri and evidence_id:
+            return f"{source_uri} ({evidence_id})"
+        if evidence_id:
+            return evidence_id
+        if source_uri:
+            return source_uri
+        return str(cite)
+    return str(cite)
 
 
 def _is_erasure_text(text: str) -> bool:
@@ -1530,9 +1566,13 @@ class CortexMemoryProvider(MemoryProvider):
                 self._last_recall_error = str(exc)
                 self._last_recall_error_code = code
             self._status["last_error"] = str(exc)
-            self._status["state"] = (
-                "circuit_open" if code == "circuit_open" else "unreachable"
-            )
+            # Honest state: a tight-budget read timeout is not a dead daemon
+            # (the circuit breaker stays closed and explicit recall keeps the
+            # full 20 s budget), so it must not report ``unreachable``.
+            self._status["state"] = {
+                "circuit_open": "circuit_open",
+                "timeout": "timeout",
+            }.get(code, "unreachable")
             return ""
         elapsed_ms = (time.monotonic() - started) * 1000.0
         items, status = self._normalize_items(response)
@@ -1576,8 +1616,11 @@ class CortexMemoryProvider(MemoryProvider):
                 "text": text,
                 "standing": str(raw.get("standing") or ""),
                 "scope_id": str(raw.get("scopeId") or raw.get("scope_id") or raw.get("scope") or ""),
+                # Provenance is first-class on every record (evidence *and*
+                # belief): a Hermes agent cites the exact source it relied on.
+                "source_uri": str(raw.get("sourceUri") or raw.get("source_uri") or ""),
                 "citations": [
-                    str(cite)
+                    _format_citation(cite)
                     for cite in (
                         raw.get("citations")
                         or raw.get("derived_from")
@@ -1606,13 +1649,22 @@ class CortexMemoryProvider(MemoryProvider):
             label = item.get("type") or "evidence"
             ident = item.get("id") or "unidentified"
             standing = item.get("standing") or ""
-            head = f"- [{label} {ident}]"
+            scope_id = item.get("scope_id") or ""
+            head_parts = [f"{label}", f"{ident}"]
             if standing:
-                head = f"- [{label} {ident} standing={standing}]"
+                head_parts.append(f"standing={standing}")
+            # Multi-scope recalls must make provenance immediately visible: an
+            # accepted belief can differ per scope, so the header names it.
+            if scope_id:
+                head_parts.append(f"scope={scope_id}")
+            head = f"- [{' '.join(head_parts)}]"
             quote = item.get("text", "")
             if len(quote) > 400:
                 quote = quote[:400].rstrip() + "…"
             lines.append(f'{head} "{quote}"')
+            source_uri = item.get("source_uri") or ""
+            if source_uri:
+                lines.append(f"  source: {source_uri}")
             citations = [cite for cite in item.get("citations") or [] if cite]
             if citations:
                 lines.append(f"  cites: {', '.join(citations[:6])}")
