@@ -16,6 +16,11 @@
  *    pre-migration databases.
  * 4. A second daemon on an already-bound port rejects with an actionable
  *    `EADDRINUSE` message (and keeps `code = "EADDRINUSE"`).
+ * 5. The store counts and `abstentions` are cached *independently*: a new
+ *    `traversal_traces` row (a recall with `recordTrace: true`) is reflected on
+ *    the very next probe while not one `COUNT(*)` runs against `evidence`,
+ *    `beliefs`, `subject_mentions`, `semantic_gain_edges`, `evidence_links` or
+ *    `claim_facets`.
  */
 
 import { mkdtempSync, rmSync } from "node:fs";
@@ -142,6 +147,12 @@ function recordPrepared(engine: CortexEngine): string[] {
 
 /** The store-wide table walks `/health` may run at most once per cache window. */
 const COUNT_WALK = /COUNT\(\*\) AS n FROM (evidence|beliefs|semantic_gain_edges|evidence_links|subject_mentions|claim_facets|traversal_traces)\b/u;
+
+/**
+ * Store-wide counts that a *trace* write must never invalidate. `scopes` is
+ * absent on purpose: its `COUNT(*)` is the O(1) store watermark seek itself.
+ */
+const STORE_COUNT_WALK = /COUNT\(\*\) AS n FROM (evidence|beliefs|semantic_gain_edges|evidence_links|subject_mentions|claim_facets)\b/u;
 
 interface TraceRow {
   id: string;
@@ -342,6 +353,107 @@ describe("/health counters are cached but never stale", () => {
     const after = await probeHealth(server);
     expect(after.body.evidenceCount).toBe(3);
     expectCountsMatchStore(engine, after.body);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 2b. Store counts and abstentions are cached independently (Wave 5B)
+// ---------------------------------------------------------------------------
+
+describe("/health trace and store counts are cached independently", () => {
+  test("a new traversal trace refreshes abstentions without recounting the store", async () => {
+    const { engine, signer } = setup();
+    for (let index = 0; index < 2; index += 1) {
+      await engine.recordEvidence(
+        {
+          scopeId: DEFAULT_PRIVATE_SCOPE_ID,
+          content: `Orchid protocol memo ${index}.`,
+          sourceUri: `test://orchid/memo-${index}.md`,
+          sourceClass: "test",
+          assertedBy: signer.principalId,
+        },
+        signer,
+      );
+    }
+    const server = startServer(engine, signer);
+    // Prime the cache: both parts are warm from here on.
+    const primed = await probeHealth(server);
+    expect(primed.status).toBe(200);
+    expect(primed.body.abstentions).toBe(0);
+    expectCountsMatchStore(engine, primed.body);
+
+    // A recall with `recordTrace: true` advances `traceMaxRowid` and touches no
+    // store table at all.
+    insertTraces(engine, DEFAULT_PRIVATE_SCOPE_ID, [
+      { id: "trace:recall-abstain", reasonCodes: '["beyond_reachability"]', beyondReachability: 1 },
+    ]);
+
+    const seen = recordPrepared(engine);
+    const response = await probeHealth(server);
+    // Snapshot before any test-side SQL joins the same spy.
+    const statements = [...seen];
+
+    // (a) `abstentions` is exact on the very next probe — no TTL wait.
+    expect(response.status).toBe(200);
+    expect(response.body.abstentions).toBe(1);
+    expect(
+      response.body.abstentions,
+    ).toBe(
+      sqlCount(
+        engine,
+        "SELECT COUNT(*) AS n FROM traversal_traces WHERE beyond_reachability = 1",
+      ),
+    );
+
+    // (b) Not one store-wide table was walked: the ~37 MB recount is gone.
+    expect(statements.filter((sql) => STORE_COUNT_WALK.test(sql))).toEqual([]);
+
+    // Exactly one `traversal_traces` count ran, and it is the indexed scalar.
+    const traceWalks = statements.filter((sql) =>
+      /COUNT\(\*\) AS n FROM traversal_traces\b/u.test(sql),
+    );
+    expect(traceWalks).toHaveLength(1);
+    expect(traceWalks[0]).toContain("beyond_reachability = 1");
+
+    // The untouched store counts are still exact and unchanged.
+    expect(response.body.evidenceCount).toBe(2);
+    expectCountsMatchStore(engine, response.body);
+  });
+
+  test("a store write refreshes the store counts without counting traces", async () => {
+    const { engine, signer } = setup();
+    insertTraces(engine, DEFAULT_PRIVATE_SCOPE_ID, [
+      { id: "trace:before-store-write", reasonCodes: '["covered"]', beyondReachability: 0 },
+    ]);
+    const server = startServer(engine, signer);
+    const primed = await probeHealth(server);
+    expect(primed.body.abstentions).toBe(0);
+    expectCountsMatchStore(engine, primed.body);
+
+    await engine.recordEvidence(
+      {
+        scopeId: DEFAULT_PRIVATE_SCOPE_ID,
+        content: "Orchid protocol approval after the trace was recorded.",
+        sourceUri: "test://orchid/after-trace.md",
+        sourceClass: "test",
+        assertedBy: signer.principalId,
+      },
+      signer,
+    );
+
+    const seen = recordPrepared(engine);
+    const response = await probeHealth(server);
+    const statements = [...seen];
+
+    // The store part is exact immediately (audit watermark moved) …
+    expect(response.body.evidenceCount).toBe(1);
+    expect(statements.filter((sql) => STORE_COUNT_WALK.test(sql)).length).toBeGreaterThan(0);
+    // … while the trace part stays cached: no `traversal_traces` walk at all.
+    expect(
+      statements.filter((sql) => /COUNT\(\*\) AS n FROM traversal_traces\b/u.test(sql)),
+    ).toEqual([]);
+    expect(response.body.abstentions).toBe(0);
+    expectCountsMatchStore(engine, response.body);
   });
 });
 
