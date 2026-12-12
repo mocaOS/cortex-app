@@ -1910,7 +1910,7 @@ function forgetStatusBody(
   if (latest) return forgetJobView(latest);
   let record: DaemonJobRecord | undefined;
   try {
-    record = daemonActivity(ctx).store.latestForScope("forget", scopeId);
+    record = daemonActivity(ctx).store?.latestForScope("forget", scopeId);
   } catch {
     record = undefined;
   }
@@ -4870,7 +4870,13 @@ function computeAbstentions(engine: CortexEngine): number {
  * about what this daemon is doing.
  */
 interface DaemonActivityState {
-  store: DaemonJobStore;
+  /**
+   * The ledger, or `undefined` when the database could not accept the additive
+   * `daemon_jobs` DDL/read (read-only file, locked handle, legacy driver). A
+   * daemon must keep answering `/health` and every route in that case, so the
+   * durable half degrades to "no rows" instead of a 500.
+   */
+  store?: DaemonJobStore;
   active: Map<string, DaemonJobSummaryItem>;
   /** `interrupted` rows retained by the ledger; primed once per boot. */
   interrupted: number;
@@ -4886,26 +4892,26 @@ const DAEMON_ACTIVITY = new WeakMap<CortexEngine, DaemonActivityState>();
  * Construction runs `recoverOrphans()` exactly once: a `queued`/`running` row
  * left by a previous boot becomes `interrupted` with a terminal timestamp and
  * the documented error, so an operator can tell a crashed run from one that
- * never started. Recovery can never take the daemon down (the ledger is
- * operational metadata, not knowledge), hence the guard.
+ * never started. Construction, recovery and the startup snapshot all sit inside
+ * one guard: a read-only/locked database degrades to an empty job summary — the
+ * ledger is operational metadata, never knowledge, so it must not take the
+ * daemon down.
  */
 function daemonActivity(ctx: CortexHttpContext): DaemonActivityState {
   const cached = DAEMON_ACTIVITY.get(ctx.engine);
   if (cached) return cached;
-  const store = new DaemonJobStore(ctx.engine.db);
-  try {
-    store.recoverOrphans();
-  } catch {
-    /* a locked/legacy database must still answer /health and every route */
-  }
+  let store: DaemonJobStore | undefined;
   let interrupted = 0;
   let queued = 0;
   try {
+    store = new DaemonJobStore(ctx.engine.db);
+    store.recoverOrphans();
     const snapshot = store.activeSummary();
     interrupted = snapshot.interrupted;
     queued = snapshot.queued;
   } catch {
-    /* no snapshot: an honest zero is better than a 500 */
+    /* read-only/locked DB: no ledger, an honest zero summary, no 500 */
+    store = undefined;
   }
   const state: DaemonActivityState = { store, active: new Map(), interrupted, queued };
   DAEMON_ACTIVITY.set(ctx.engine, state);
@@ -4924,7 +4930,7 @@ function daemonMirrorCreate(
   input: Parameters<DaemonJobStore["create"]>[0],
 ): void {
   try {
-    daemonActivity(ctx).store.create(input);
+    daemonActivity(ctx).store?.create(input);
   } catch {
     /* the run must continue even when the ledger cannot be written */
   }
@@ -4937,7 +4943,7 @@ function daemonMirrorUpdate(
   patch: Parameters<DaemonJobStore["update"]>[1],
 ): void {
   try {
-    daemonActivity(ctx).store.update(id, patch);
+    daemonActivity(ctx).store?.update(id, patch);
   } catch {
     /* best effort: operational metadata only */
   }
@@ -5003,7 +5009,7 @@ export function daemonJobsSummary(
   if (allowed !== undefined) {
     let durable: DaemonJobsSummary = { busy: false, running: [], queued: 0, interrupted: 0 };
     try {
-      durable = state.store.activeSummary(allowed);
+      durable = state.store?.activeSummary(allowed) ?? durable;
     } catch {
       /* clipped to nothing rather than another tenant's busy: true */
     }
@@ -5061,7 +5067,7 @@ function durableJobOfKind(
 ): DaemonJobRecord | undefined {
   let record: DaemonJobRecord | undefined;
   try {
-    record = daemonActivity(ctx).store.get(jobId);
+    record = daemonActivity(ctx).store?.get(jobId);
   } catch {
     record = undefined;
   }
@@ -5397,9 +5403,9 @@ export function statsBody(
   const jobs = daemonJobsSummary(ctx, auth);
   let recent: JsonObject[] = [];
   try {
-    recent = daemonActivity(ctx)
-      .store.list({ scopeIds, limit: STATS_RECENT_JOB_LIMIT })
-      .map(durableJobView);
+    recent = (daemonActivity(ctx).store?.list({ scopeIds, limit: STATS_RECENT_JOB_LIMIT }) ?? []).map(
+      durableJobView,
+    );
   } catch {
     recent = [];
   }
@@ -7663,6 +7669,13 @@ function recordArray<T>(value: unknown): T[] {
  * Project an untrusted JSON payload onto the exact `SyncBundle` shape. Peer
  * envelopes carry extra metadata (`exporter`); keeping only the documented
  * fields preserves the exporter's canonical signature.
+ *
+ * `signedTemporalBoundaries` is the one signed field that is **not** optional
+ * decoration: D1 carries each exported belief's signed `invalidAt` so a replica
+ * keeps `verifyAuditChain()` exact after a supersede. Dropping it while coercing
+ * the wire payload changes the canonical body, so every Ed25519 verification
+ * fails; an array is therefore preserved entry-for-entry (`beliefId` must be a
+ * string, `invalidAt` is a finite number or `null`).
  */
 export function coerceSyncBundle(value: unknown): SyncBundle {
   if (typeof value !== "object" || value === null || Array.isArray(value)) {
@@ -7687,6 +7700,18 @@ export function coerceSyncBundle(value: unknown): SyncBundle {
     entityLinks: recordArray<EntityLink>(record["entityLinks"]),
     relations: recordArray<RelationEdge>(record["relations"]),
     tombstones: recordArray<TombstoneRecord>(record["tombstones"]),
+    ...(Array.isArray(record["signedTemporalBoundaries"])
+      ? {
+          signedTemporalBoundaries: (
+            record["signedTemporalBoundaries"] as Array<Record<string, unknown>>
+          )
+            .filter((entry) => typeof entry?.["beliefId"] === "string")
+            .map((entry) => ({
+              beliefId: entry["beliefId"] as string,
+              invalidAt: typeof entry["invalidAt"] === "number" ? entry["invalidAt"] : null,
+            })),
+        }
+      : {}),
     ...(signature ? { signature } : {}),
   };
 }
@@ -8838,7 +8863,7 @@ function ingestStatusBody(
   if (latest) return ingestJobBody(latest);
   let record: DaemonJobRecord | undefined;
   try {
-    record = daemonActivity(ctx).store.latestForScope("ingest", scopeId);
+    record = daemonActivity(ctx).store?.latestForScope("ingest", scopeId);
   } catch {
     record = undefined;
   }
@@ -8867,11 +8892,12 @@ function ingestJobsBody(
   const merged: JsonObject[] = live.map((job) => ingestJobBody(job));
   if (merged.length < limit) {
     try {
-      const durable = daemonActivity(ctx).store.list({
-        kind: "ingest",
-        limit,
-        ...(allowed !== undefined ? { scopeIds: allowed } : {}),
-      });
+      const durable =
+        daemonActivity(ctx).store?.list({
+          kind: "ingest",
+          limit,
+          ...(allowed !== undefined ? { scopeIds: allowed } : {}),
+        }) ?? [];
       for (const record of durable) {
         if (seen.has(record.id)) continue;
         merged.push(durableIngestJobBody(record));
@@ -8959,12 +8985,38 @@ function newBackgroundJobId(prefix: string): string {
   return `${prefix}_${Date.now().toString(36)}_${BACKGROUND_JOB_COUNTER.toString(36)}`;
 }
 
-function rememberBackgroundJob<T extends { id: string }>(map: Map<string, T>, job: T): void {
+/** Statuses after which a background job has nothing left to drive. */
+function isTerminalBackgroundStatus(status: unknown): boolean {
+  return (
+    status === "completed" ||
+    status === "failed" ||
+    status === "aborted" ||
+    status === "interrupted" ||
+    status === "cancelled"
+  );
+}
+
+/**
+ * Remember a background job, evicting only **terminal** history past
+ * {@link BACKGROUND_JOB_HISTORY}.
+ *
+ * The old FIFO eviction could drop the oldest *running* job from the map, which
+ * also dropped its `AbortController` — `POST …/abort` would then answer `idle`
+ * for work that is still committing, and `/v1/…/status?jobId=` 404'd mid-run.
+ * Live jobs are never evicted; an oversized history is strictly better than a
+ * forgotten controller.
+ */
+function rememberBackgroundJob<T extends { id: string; status?: string }>(
+  map: Map<string, T>,
+  job: T,
+): void {
   map.set(job.id, job);
-  while (map.size > BACKGROUND_JOB_HISTORY) {
-    const oldest = map.keys().next();
-    if (oldest.done) break;
-    map.delete(oldest.value);
+  if (map.size <= BACKGROUND_JOB_HISTORY) return;
+  // Oldest-first: Map iteration is insertion order, and the job just added is
+  // last. Only completed/failed/aborted/cancelled rows are candidates.
+  for (const [id, entry] of map) {
+    if (map.size <= BACKGROUND_JOB_HISTORY) return;
+    if (isTerminalBackgroundStatus(entry.status)) map.delete(id);
   }
 }
 
@@ -9529,7 +9581,7 @@ function enrichStatusBody(
     if (!active) {
       let durable: DaemonJobRecord | undefined;
       try {
-        durable = daemonActivity(ctx).store.latestForScope("enrich", scopeId);
+        durable = daemonActivity(ctx).store?.latestForScope("enrich", scopeId);
       } catch {
         durable = undefined;
       }
@@ -9983,7 +10035,7 @@ function reembedStatusBody(
     assertAuthAllowsScope(auth, scopeId);
     let durable: DaemonJobRecord | undefined;
     try {
-      durable = daemonActivity(ctx).store.latestForScope("reembed", scopeId);
+      durable = daemonActivity(ctx).store?.latestForScope("reembed", scopeId);
     } catch {
       durable = undefined;
     }
