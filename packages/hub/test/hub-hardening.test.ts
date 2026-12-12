@@ -873,3 +873,496 @@ describe("GET /v1/audit/siem", () => {
     expect(recall.json?.["code"]).toBe("insufficient_role");
   });
 });
+
+// ---------------------------------------------------------------------------
+// security review regressions: replica identity binding + receipt provenance
+// ---------------------------------------------------------------------------
+
+describe("replica identity binding and receipt provenance", () => {
+  let running: RunningHub;
+  let curatorSigner: PrincipalKeypair;
+  let goodSigner: PrincipalKeypair;
+  let badSigner: PrincipalKeypair;
+  let euSigner: PrincipalKeypair;
+  let usSigner: PrincipalKeypair;
+  let curatorKey: string;
+  let goodKey: string;
+  let badKey: string;
+  let ghostKey: string;
+  let usKey: string;
+  let auditorKey: string;
+  let badTombstone: string;
+  let badValueHash: string;
+  let badSeq: number;
+  let badTombstoneA: string;
+  let badValueHashA: string;
+  let badSeqA: number;
+
+  beforeAll(async () => {
+    const started = await startHub({});
+    running = started.running;
+    curatorSigner = started.curatorSigner;
+    goodSigner = generateKeypair("pr_replica_good", "agent", "replica_good", "pr_owner_hardening");
+    badSigner = generateKeypair("pr_replica_bad", "agent", "replica_bad", "pr_owner_hardening");
+    euSigner = generateKeypair("pr_replica_eu2", "agent", "replica_eu2", "pr_owner_hardening");
+    usSigner = generateKeypair("pr_replica_us2", "agent", "replica_us2", "pr_owner_hardening");
+    for (const principal of [goodSigner, badSigner, euSigner, usSigner]) {
+      if (!running.engine.getPrincipal(principal.principalId)) running.engine.registerPrincipal(principal);
+    }
+    curatorKey = running.hub.auth.mintKey({
+      name: "security-curator",
+      role: "curator",
+      allowedScopes: ["dept:finance", "org:finance"],
+      principalId: curatorSigner.principalId,
+    }).key;
+    goodKey = running.hub.auth.mintKey({
+      name: "rep-good-key",
+      role: "writer",
+      allowedScopes: ["dept:finance"],
+      kind: "agent",
+      principalId: goodSigner.principalId,
+      replicaId: "rep-good",
+    }).key;
+    badKey = running.hub.auth.mintKey({
+      name: "rep-bad-key",
+      role: "writer",
+      allowedScopes: ["dept:finance"],
+      kind: "agent",
+      principalId: badSigner.principalId,
+      replicaId: "rep-bad",
+    }).key;
+    ghostKey = running.hub.auth.mintKey({
+      name: "rep-ghost-key",
+      role: "writer",
+      allowedScopes: ["dept:finance"],
+      kind: "agent",
+      replicaId: "rep-ghost",
+    }).key;
+    usKey = running.hub.auth.mintKey({
+      name: "rep-us-key",
+      role: "writer",
+      allowedScopes: ["org:finance"],
+      kind: "agent",
+      principalId: usSigner.principalId,
+      replicaId: "rep-us",
+    }).key;
+    auditorKey = running.hub.auth.mintKey({
+      name: "security-auditor",
+      role: "auditor",
+      allowedScopes: ["dept:finance", "org:finance"],
+    }).key;
+
+    for (const [replicaId, signer, scopeIds, region] of [
+      ["rep-good", goodSigner, ["dept:finance"], "eu"],
+      ["rep-bad", badSigner, ["dept:finance"], "eu"],
+      ["rep-eu", euSigner, ["org:finance"], "eu-west-1"],
+      ["rep-us", usSigner, ["org:finance"], "us-east-1"],
+    ] as const) {
+      const registered = await http(running.baseUrl, "POST", "/v1/hub/replicas", {
+        replicaId,
+        principalId: signer.principalId,
+        scopeIds,
+        region,
+      }, auth(curatorKey));
+      expect(registered.status).toBe(201);
+    }
+    const residency = await http(running.baseUrl, "POST", "/v1/hub/residency", {
+      scope: "org:finance",
+      regions: ["eu"],
+    }, auth(curatorKey));
+    expect(residency.status).toBe(200);
+  });
+
+  afterAll(async () => {
+    await running?.close();
+  });
+
+  /** Record one subject and return the tombstone the hub will certify. */
+  async function recordAndProbe(content: string, subject: string): Promise<{
+    evidenceId: string;
+    tombstoneId: string;
+    valueHash: string;
+    seq: number;
+  }> {
+    const recorded = await http(running.baseUrl, "POST", "/v1/record", {
+      scope: "dept:finance",
+      content,
+      cryptoShred: true,
+    }, auth(curatorKey));
+    expect(recorded.status).toBe(201);
+    const evidenceId = recorded.json?.["evidenceId"] as string;
+    const probe = await http(running.baseUrl, "POST", "/v1/hub/erasure-certificate", {
+      scope: "dept:finance",
+      evidenceId,
+      subject,
+      reason: "gdpr.article17",
+    }, auth(curatorKey));
+    expect(probe.status).toBe(201);
+    const certificate = probe.json?.["certificate"] as ErasureCertificate;
+    return {
+      evidenceId,
+      tombstoneId: certificate.hubReceipt.tombstoneId,
+      valueHash: certificate.hubReceipt.valueHash,
+      seq: certificate.hubReceipt.seq,
+    };
+  }
+
+  test("a header can never override a bound key; unregistered bindings fail closed", async () => {
+    const target = await recordAndProbe("payload-secret-A salary band L5", "subject:A");
+    badTombstoneA = target.tombstoneId;
+    badValueHashA = target.valueHash;
+    badSeqA = target.seq;
+    const goodReceipt: DeletionReceipt = createDeletionReceipt(
+      {
+        tombstoneId: target.tombstoneId,
+        scopeId: "dept:finance",
+        valueHash: target.valueHash,
+        replicaId: "rep-good",
+        transport: "test-loopback",
+        seq: target.seq,
+        appliedAt: Date.now(),
+      },
+      goodSigner,
+    );
+    const sealed = await http(running.baseUrl, "POST", "/v1/hub/erasure-certificate", {
+      scope: "dept:finance",
+      evidenceId: target.evidenceId,
+      subject: "subject:A",
+      reason: "gdpr.article17",
+      receiptDeadlineHours: 0,
+      replicaReceipts: [goodReceipt],
+    }, auth(curatorKey));
+    expect(sealed.status).toBe(201);
+    const certificate = sealed.json?.["certificate"] as ErasureCertificate;
+    expect(certificate.replicas.verified).toBe(1);
+    expect(certificate.replicas.nonCompliant).toContain("rep-bad");
+    expect(certificate.replicas.nonCompliant).not.toContain("rep-good");
+
+    // A key bound to non-compliant rep-bad cannot launder its identity through
+    // the header, and no payload is emitted either way.
+    const byBoundKey = await http(running.baseUrl, "POST", "/v1/recall", {
+      scope: "dept:finance",
+      query: "payload-secret-A",
+    }, auth(badKey));
+    expect(byBoundKey.status).toBe(403);
+    expect(byBoundKey.json?.["code"]).toBe("replica_non_compliant");
+
+    const headerOverride = await http(running.baseUrl, "POST", "/v1/recall", {
+      scope: "dept:finance",
+      query: "payload-secret-A",
+    }, { ...auth(badKey), "x-cortex-replica-id": "rep-good" });
+    expect(headerOverride.status).toBe(403);
+    expect(headerOverride.json?.["code"]).toBe("replica_mismatch");
+    expect(headerOverride.text).not.toContain("payload-secret-A");
+
+    // A key bound to a replica that was never registered fails closed.
+    const unregisteredBinding = await http(running.baseUrl, "POST", "/v1/recall", {
+      scope: "dept:finance",
+      query: "payload-secret-A",
+    }, auth(ghostKey));
+    expect(unregisteredBinding.status).toBe(403);
+    expect(unregisteredBinding.json?.["code"]).toBe("replica_unknown");
+
+    // A US-bound key claiming to be the EU replica cannot escape residency.
+    const residencyClaim = await http(
+      running.baseUrl,
+      "GET",
+      "/v1/sync/export?scope=org%3Afinance",
+      undefined,
+      { ...auth(usKey), "x-cortex-replica-id": "rep-eu" },
+    );
+    expect(residencyClaim.status).toBe(403);
+    expect(residencyClaim.json?.["code"]).toBe("replica_mismatch");
+
+    // Positive controls: the compliant replica reads, and an unbound key may
+    // still present a registered replica header.
+    const goodRecall = await http(running.baseUrl, "POST", "/v1/recall", {
+      scope: "dept:finance",
+      query: "payload-secret-A",
+    }, auth(goodKey));
+    expect(goodRecall.status).toBe(200);
+
+    const euReplicaExport = await http(
+      running.baseUrl,
+      "GET",
+      "/v1/sync/export?scope=org%3Afinance",
+      undefined,
+      { ...auth(curatorKey), "x-cortex-replica-id": "rep-eu" },
+    );
+    expect(euReplicaExport.status).toBe(200);
+  });
+
+  test("receipts must be signed by the replica's registered principal", async () => {
+    const target = await recordAndProbe("payload-secret-B salary band L6", "subject:B");
+    badTombstone = target.tombstoneId;
+    badValueHash = target.valueHash;
+    badSeq = target.seq;
+
+    // A negative receipt for rep-bad signed by rep-good's principal is refused
+    // and never satisfies the deadline.
+    const wrongNegative = negativeReceipt({
+      replicaId: "rep-bad",
+      scopeId: "dept:finance",
+      tombstoneId: target.tombstoneId,
+      signer: goodSigner,
+    });
+    const rejectedNegative = await http(running.baseUrl, "POST", "/v1/hub/erasure-certificate", {
+      scope: "dept:finance",
+      evidenceId: target.evidenceId,
+      subject: "subject:B",
+      reason: "gdpr.article17",
+      receiptDeadlineHours: 0,
+      negativeReceipts: [wrongNegative],
+    }, auth(curatorKey));
+    expect(rejectedNegative.status).toBe(403);
+    expect(rejectedNegative.json?.["code"]).toBe("sync.receipt_principal_mismatch");
+
+    // The same forgery shape as a positive receipt on the sync endpoint.
+    const wrongPositive: DeletionReceipt = createDeletionReceipt(
+      {
+        tombstoneId: target.tombstoneId,
+        scopeId: "dept:finance",
+        valueHash: target.valueHash,
+        replicaId: "rep-bad",
+        transport: "forged-positive",
+        seq: target.seq,
+        appliedAt: Date.now(),
+      },
+      goodSigner,
+    );
+    const rejectedPositive = await http(running.baseUrl, "POST", "/v1/sync/receipts", {
+      receipt: wrongPositive,
+    }, auth(curatorKey));
+    expect(rejectedPositive.status).toBe(403);
+    expect(rejectedPositive.json?.["code"]).toBe("sync.receipt_principal_mismatch");
+
+    // Seal with an overdue deadline: the forged receipt did not unblock rep-bad.
+    // rep-good files a valid receipt so it stays a compliant positive control.
+    const goodReceiptB: DeletionReceipt = createDeletionReceipt(
+      {
+        tombstoneId: target.tombstoneId,
+        scopeId: "dept:finance",
+        valueHash: target.valueHash,
+        replicaId: "rep-good",
+        transport: "test-loopback",
+        seq: target.seq,
+        appliedAt: Date.now(),
+      },
+      goodSigner,
+    );
+    const sealed = await http(running.baseUrl, "POST", "/v1/hub/erasure-certificate", {
+      scope: "dept:finance",
+      evidenceId: target.evidenceId,
+      subject: "subject:B",
+      reason: "gdpr.article17",
+      receiptDeadlineHours: 0,
+      replicaReceipts: [goodReceiptB],
+    }, auth(curatorKey));
+    expect(sealed.status).toBe(201);
+    const certificate = sealed.json?.["certificate"] as ErasureCertificate;
+    expect(certificate.replicas.nonCompliant).toContain("rep-bad");
+
+    const stillBlocked = await http(running.baseUrl, "POST", "/v1/recall", {
+      scope: "dept:finance",
+      query: "payload-secret-B",
+    }, auth(badKey));
+    expect(stillBlocked.status).toBe(403);
+    expect(stillBlocked.json?.["code"]).toBe("replica_non_compliant");
+
+    // An unregistered replica cannot submit a receipt at all.
+    const ghostReceipt: DeletionReceipt = createDeletionReceipt(
+      {
+        tombstoneId: target.tombstoneId,
+        scopeId: "dept:finance",
+        valueHash: target.valueHash,
+        replicaId: "rep-ghost",
+        transport: "ghost",
+        seq: target.seq,
+        appliedAt: Date.now(),
+      },
+      badSigner,
+    );
+    const ghostRejected = await http(running.baseUrl, "POST", "/v1/sync/receipts", {
+      receipt: ghostReceipt,
+    }, auth(curatorKey));
+    expect(ghostRejected.status).toBe(403);
+    expect(ghostRejected.json?.["code"]).toBe("replica_unknown");
+
+    const manifest = await http(
+      running.baseUrl,
+      "GET",
+      "/v1/hub/erasure-requests?scope=dept%3Afinance",
+      undefined,
+      auth(auditorKey),
+    );
+    expect(manifest.status).toBe(200);
+    expect(manifest.text).not.toContain("payload-secret-B");
+    const manifests = manifest.json?.["requests"] as Array<{
+      requestId: string;
+      replicas: Array<{ replicaId: string; status: string }>;
+    }>;
+    expect(
+      manifests.some((entry) =>
+        entry.replicas.some((replica) => replica.replicaId === "rep-bad" && replica.status === "non_compliant"),
+      ),
+    ).toBe(true);
+  });
+
+  test("a non_compliant replica cannot read through /mcp, /v1/work or /v1/watch", async () => {
+    const mcpRecall = {
+      jsonrpc: "2.0",
+      id: 11,
+      method: "tools/call",
+      params: {
+        name: "cortex_recall",
+        arguments: { scope_id: "dept:finance", query: "payload-secret-B" },
+      },
+    };
+
+    const mcpDenied = await http(running.baseUrl, "POST", "/mcp", mcpRecall, auth(badKey));
+    expect(mcpDenied.status).toBe(403);
+    expect(mcpDenied.json?.["code"]).toBe("replica_non_compliant");
+    expect(mcpDenied.text).not.toContain("payload-secret-B");
+
+    const workDenied = await http(
+      running.baseUrl,
+      "GET",
+      "/v1/work?scope=dept%3Afinance",
+      undefined,
+      auth(badKey),
+    );
+    expect(workDenied.status).toBe(403);
+    expect(workDenied.json?.["code"]).toBe("replica_non_compliant");
+
+    const watchDenied = await http(
+      running.baseUrl,
+      "GET",
+      "/v1/watch?scope=dept%3Afinance",
+      undefined,
+      auth(badKey),
+    );
+    expect(watchDenied.status).toBe(403);
+    expect(watchDenied.json?.["code"]).toBe("replica_non_compliant");
+
+    // Positive control: the compliant replica is unaffected.
+    const mcpAllowed = await http(running.baseUrl, "POST", "/mcp", mcpRecall, auth(goodKey));
+    expect(mcpAllowed.status).toBe(200);
+
+    // The replica comes back with authentic receipts signed by its own
+    // principal for every outstanding deadline; every read surface recovers.
+    const authenticA: DeletionReceipt = createDeletionReceipt(
+      {
+        tombstoneId: badTombstoneA,
+        scopeId: "dept:finance",
+        valueHash: badValueHashA,
+        replicaId: "rep-bad",
+        transport: "test-loopback-late-a",
+        seq: badSeqA,
+        appliedAt: Date.now(),
+      },
+      badSigner,
+    );
+    const acceptedA = await http(running.baseUrl, "POST", "/v1/sync/receipts", {
+      receipt: authenticA,
+    }, auth(curatorKey));
+    expect(acceptedA.status).toBe(201);
+
+    const authentic: DeletionReceipt = createDeletionReceipt(
+      {
+        tombstoneId: badTombstone,
+        scopeId: "dept:finance",
+        valueHash: badValueHash,
+        replicaId: "rep-bad",
+        transport: "test-loopback-late",
+        seq: badSeq,
+        appliedAt: Date.now(),
+      },
+      badSigner,
+    );
+    const accepted = await http(running.baseUrl, "POST", "/v1/sync/receipts", {
+      receipt: authentic,
+    }, auth(curatorKey));
+    expect(accepted.status).toBe(201);
+    expect(Number(accepted.json?.["erasureRequestsSatisfied"])).toBeGreaterThanOrEqual(1);
+
+    const openRecall = await http(running.baseUrl, "POST", "/v1/recall", {
+      scope: "dept:finance",
+      query: "payload-secret-B",
+    }, auth(badKey));
+    expect(openRecall.status).toBe(200);
+
+    const openMcp = await http(running.baseUrl, "POST", "/mcp", mcpRecall, auth(badKey));
+    expect(openMcp.status).toBe(200);
+
+    const openWork = await http(
+      running.baseUrl,
+      "GET",
+      "/v1/work?scope=dept%3Afinance",
+      undefined,
+      auth(badKey),
+    );
+    expect(openWork.status).toBe(200);
+
+    const openWatch = await http(
+      running.baseUrl,
+      "GET",
+      "/v1/watch?scope=dept%3Afinance",
+      undefined,
+      auth(badKey),
+    );
+    expect(openWatch.status).toBe(200);
+  });
+
+  test("duplicate or unregistered receipts never inflate the verified replica count", async () => {
+    const target = await recordAndProbe("payload-secret-D salary band L7", "subject:D");
+    const goodReceipt: DeletionReceipt = createDeletionReceipt(
+      {
+        tombstoneId: target.tombstoneId,
+        scopeId: "dept:finance",
+        valueHash: target.valueHash,
+        replicaId: "rep-good",
+        transport: "loopback-a",
+        seq: target.seq,
+        appliedAt: Date.now(),
+      },
+      goodSigner,
+    );
+    const duplicateGood: DeletionReceipt = createDeletionReceipt(
+      {
+        tombstoneId: target.tombstoneId,
+        scopeId: "dept:finance",
+        valueHash: target.valueHash,
+        replicaId: "rep-good",
+        transport: "loopback-b",
+        seq: target.seq,
+        appliedAt: Date.now(),
+      },
+      goodSigner,
+    );
+    const unregistered: DeletionReceipt = createDeletionReceipt(
+      {
+        tombstoneId: target.tombstoneId,
+        scopeId: "dept:finance",
+        valueHash: target.valueHash,
+        replicaId: "rep-ghost",
+        transport: "ghost",
+        seq: target.seq,
+        appliedAt: Date.now(),
+      },
+      badSigner,
+    );
+    const sealed = await http(running.baseUrl, "POST", "/v1/hub/erasure-certificate", {
+      scope: "dept:finance",
+      evidenceId: target.evidenceId,
+      subject: "subject:D",
+      reason: "gdpr.article17",
+      receiptDeadlineHours: 0,
+      replicaReceipts: [goodReceipt, duplicateGood, unregistered],
+    }, auth(curatorKey));
+    expect(sealed.status).toBe(201);
+    const certificate = sealed.json?.["certificate"] as ErasureCertificate;
+    expect(certificate.manifest).toHaveLength(3);
+    expect(certificate.replicas.verified).toBe(1);
+    expect(certificate.replicas.nonCompliant).toContain("rep-bad");
+  });
+});

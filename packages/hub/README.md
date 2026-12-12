@@ -61,19 +61,19 @@ and scopes. `sub` binds to the token's `principal_id` claim or a stable derived
 |---|---|---|
 | `POST /v1/record`, `/v1/assert`, `/v1/forget` | writer | scope-checked |
 | `POST /v1/recall` | reader | records `cortex_hub_recall_latency_ms` |
-| `GET\|POST /v1/graph`, `/v1/work`, `/v1/watch` | reader/writer | direct ids scope-checked |
+| `GET\|POST /v1/graph`, `/v1/work`, `/v1/watch` | reader/writer | direct ids scope-checked; replica compliance enforced |
 | `GET\|POST /v1/scopes` | reader/writer | filtered inventory |
-| `GET /v1/sync/export`, `POST /v1/sync/import` | reader/writer | signed bundles; replica residency enforced |
+| `GET /v1/sync/export`, `POST /v1/sync/import` | reader/writer | signed bundles; replica residency + compliance enforced |
 | `GET\|POST /v1/sync/receipts` | reader/writer (auditor may read) | verified `DeletionReceipt`s; a verified receipt satisfies erasure deadlines |
 | `GET /v1/curator/pending`, `POST /v1/approve` | curator | off-agent human approval |
 | `POST /v1/hub/erasure-certificate` | curator/admin | crypto-shred + sealed certificate + per-replica deadlines |
-| `GET /v1/hub/erasure-requests` | curator/admin | erasure manifest: verified vs pending vs `non_compliant` |
+| `GET /v1/hub/erasure-requests` | reader/writer/auditor | content-free erasure manifest: verified vs pending vs `non_compliant` |
 | `GET\|POST /v1/hub/replicas` | curator/admin | registered replicas, region and held scopes |
 | `GET\|POST /v1/hub/residency` | curator/admin | declare/read `scope.policy.residency` |
 | `GET /v1/audit/siem` | auditor/curator/admin | content-free NDJSON audit export |
 | `GET /metrics` | admin | Prometheus text exposition 0.0.4 |
 | `GET\|POST\|DELETE /v1/admin/keys[/:keyId]` | admin | mint / list / revoke (durable) |
-| `POST /mcp` | reader/writer | tool args scope-checked |
+| `POST /mcp` | reader/writer | tool args scope-checked; replica compliance enforced |
 | `GET /ui` | public | Inspector workbench |
 
 ## GDPR erasure certificate
@@ -98,19 +98,37 @@ curl -s localhost:7420/v1/hub/replicas \
 
 Each erasure certificate then records a hub-authoritative deadline
 (`receiptDeadlineHours`, default `72`) for **every registered replica holding
-the scope** and reports per replica:
+the scope** at seal time (the holder list is a snapshot; replicas registered
+later are not retroactively bound to earlier requests) and reports per replica:
 
 - `verified` — a signed positive `DeletionReceipt`, or an explicit negative
   receipt (`targets: []`, `reason: "never_held"`); silence is never a receipt.
+  `replicas.verified` counts **distinct registered replicas**, so duplicate
+  receipts and receipts from unregistered replicas never inflate it.
 - `pending` — the deadline is still open.
 - `non_compliant` — the deadline was missed. Reads of that scope attributed to
-  the replica (`X-Cortex-Replica-Id` header, or a key minted with `replicaId`)
-  are refused on `POST /v1/recall`, `GET|POST /v1/graph` and
-  `GET /v1/sync/export` with **403 `replica_non_compliant`** until a verified
-  receipt lands via `POST /v1/sync/receipts`; then the replica returns to
-  `compliant` and reads succeed again.
+  the replica are refused on `POST /v1/recall`, `GET|POST /v1/graph`,
+  `GET /v1/sync/export`, `POST /mcp` (payload tools, including
+  `cortex_recall`, `cortex_graph`, `cortex_watch`, `cortex_work`) and
+  `GET|POST /v1/work` / `/v1/watch` with **403 `replica_non_compliant`** until
+  a verified receipt lands via `POST /v1/sync/receipts`; then the replica
+  returns to `compliant` and reads succeed again.
 
-`GET /v1/hub/erasure-requests?scope=…` prints the same manifest at any time.
+Receipt provenance is bound to the registry: a receipt for a registered replica
+**must** be signed by that replica's `principalId` (`403
+sync.receipt_principal_mismatch` otherwise), and `POST /v1/sync/receipts`
+rejects receipts from unregistered replicas (`403 replica_unknown`). The
+certificate endpoint still accepts an unregistered replica's receipt as
+offline-verifiable evidence, but it never counts toward compliance.
+
+Attribution is explicit: a key minted with `replicaId` is authoritative, and an
+`X-Cortex-Replica-Id` header that conflicts with it is `403 replica_mismatch`
+(never an override); a key bound to an unregistered replica fails closed with
+`403 replica_unknown`. An unbound key may name any registered replica.
+
+`GET /v1/hub/erasure-requests?scope=…` prints the same content-free manifest
+(deadlines and replica statuses, no payload) and is readable by `reader`,
+`auditor`, `curator` and `admin`, matching doc 11 §4.2.
 
 ## Residency (`hub.residency`)
 

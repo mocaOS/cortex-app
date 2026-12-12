@@ -124,6 +124,21 @@ const WORK_ORDER_STATUSES: readonly WorkOrderStatus[] = [
 ];
 const REVIEWABLE_STANDINGS: readonly Standing[] = ["proposed", "corroborated", "contested"];
 
+/**
+ * MCP tools that read or write a scope's payload. A non-compliant replica is
+ * refused these even when it omits `scope_id` (the tool then targets the hub's
+ * default scope).
+ */
+const MCP_SCOPE_TOOLS: ReadonlySet<string> = new Set([
+  "cortex_recall",
+  "cortex_graph",
+  "cortex_watch",
+  "cortex_work",
+  "cortex_assert",
+  "cortex_record",
+  "cortex_forget",
+]);
+
 const CORS_HEADERS: Record<string, string> = {
   "access-control-allow-origin": "*",
   "access-control-allow-methods": "GET, POST, DELETE, OPTIONS",
@@ -665,19 +680,64 @@ export function createTeamHub(options: TeamHubOptions): TeamHub {
   }
 
   /**
-   * Resolve which registered replica a request is attributed to. The explicit
-   * `X-Cortex-Replica-Id` header wins; otherwise a key minted with a bound
-   * replica id speaks for that replica. An unknown explicitly claimed replica
-   * fails closed.
+   * Receipt provenance: a receipt for a registered replica may only be signed
+   * by that replica's registered principal. Otherwise any other registered
+   * principal could sign a receipt "on behalf of" a replica it does not own.
+   * Unregistered replicas return `undefined` (certificate evidence only).
+   */
+  function assertReceiptProvenance(
+    replicaId: string,
+    signedBy: string,
+  ): RegisteredReplica | undefined {
+    const registered = compliance.getReplica(replicaId);
+    if (registered && registered.principalId !== signedBy) {
+      throw new HubAuthError(
+        403,
+        "sync.receipt_principal_mismatch",
+        `receipt for replica ${replicaId} must be signed by ${registered.principalId}, not ${signedBy}`,
+        { replicaId, signedBy, expectedSigner: registered.principalId },
+      );
+    }
+    return registered;
+  }
+
+  /**
+   * Resolve which registered replica a request is attributed to.
+   *
+   * A replica bound at key-mint time is **authoritative**: an explicit
+   * `X-Cortex-Replica-Id` may never override it. A conflicting header is
+   * `403 replica_mismatch`, and a bound replica that is not registered fails
+   * closed (`403 replica_unknown`) rather than silently skipping enforcement.
+   * An unbound key may name a registered replica via the header.
    */
   function replicaFor(request: Request, authCtx: HubAuthContext): RegisteredReplica | undefined {
     const header = request.headers.get("x-cortex-replica-id")?.trim();
-    const claimed = header && header.length > 0 ? header : authCtx.replicaId;
-    if (!claimed) return undefined;
-    const registered = compliance.getReplica(claimed);
-    if (!registered && header) {
-      throw new HubAuthError(403, "replica_unknown", `replica ${claimed} is not registered`, {
-        replicaId: claimed,
+    const claimedHeader = header && header.length > 0 ? header : undefined;
+    if (authCtx.replicaId) {
+      if (claimedHeader && claimedHeader !== authCtx.replicaId) {
+        throw new HubAuthError(
+          403,
+          "replica_mismatch",
+          `X-Cortex-Replica-Id ${claimedHeader} conflicts with the key-bound replica ${authCtx.replicaId}`,
+          { boundReplicaId: authCtx.replicaId, headerReplicaId: claimedHeader },
+        );
+      }
+      const registered = compliance.getReplica(authCtx.replicaId);
+      if (!registered) {
+        throw new HubAuthError(
+          403,
+          "replica_unknown",
+          `key is bound to replica ${authCtx.replicaId}, which is not registered`,
+          { replicaId: authCtx.replicaId },
+        );
+      }
+      return registered;
+    }
+    if (!claimedHeader) return undefined;
+    const registered = compliance.getReplica(claimedHeader);
+    if (!registered) {
+      throw new HubAuthError(403, "replica_unknown", `replica ${claimedHeader} is not registered`, {
+        replicaId: claimedHeader,
       });
     }
     return registered;
@@ -775,6 +835,7 @@ export function createTeamHub(options: TeamHubOptions): TeamHub {
     if (!verifyDeletionReceipt(normalized, principal.publicKeyPem)) {
       throw new CortexError("erasure.invalid_receipt", `receipt signature invalid for ${normalized.signedBy}`);
     }
+    assertReceiptProvenance(normalized.replicaId, normalized.signedBy);
     return {
       receipt: normalized,
       entry: {
@@ -854,6 +915,7 @@ export function createTeamHub(options: TeamHubOptions): TeamHub {
         `negative receipt signature invalid for ${receipt.signedBy}`,
       );
     }
+    assertReceiptProvenance(receipt.replicaId, receipt.signedBy);
     return {
       receipt,
       entry: {
@@ -1272,7 +1334,9 @@ export function createTeamHub(options: TeamHubOptions): TeamHub {
           },
           replicas: {
             registered: holders.length,
-            verified: replicaReceipts.length + negativeReceipts.length,
+            // Distinct registered replicas with a verified receipt. Duplicate
+            // receipts and unregistered evidence never inflate this count.
+            verified: requestManifest.verified.length,
             nonCompliant: requestManifest.nonCompliant,
             pending: requestManifest.pending,
             neverHeld: requestManifest.neverHeld,
@@ -1429,7 +1493,10 @@ export function createTeamHub(options: TeamHubOptions): TeamHub {
       }
 
       if (path === "/v1/hub/erasure-requests") {
-        requireCuratorOrAdmin(authCtx, "erasure manifest");
+        // Content-free manifest (deadlines, replica ids, hashes only): readers
+        // and auditors may read it, matching doc 11 §4.2 (`verify`, receipts,
+        // manifests, SIEM export are auditor surfaces).
+        requireReceiptReader(authCtx);
         if (method !== "GET" && method !== "HEAD") return methodNotAllowed(path, method);
         const requested = url.searchParams.get("scope") ?? url.searchParams.get("scope_id");
         let requests: ErasureRequestManifest[];
@@ -1731,6 +1798,7 @@ export function createTeamHub(options: TeamHubOptions): TeamHub {
               : undefined;
         if (!payload) return methodNotAllowed(path, method);
         const requested = scopeFrom(payload, authCtx, options);
+        enforceReplicaAccess(replicaFor(request, authCtx), requested);
         const action = str(payload, ["action", "op"])?.toLowerCase() ?? (str(payload, ["kind"]) ? "create" : "list");
         if (method === "GET" || action === "list") {
           const statusFilter = oneOf(str(payload, ["status"]), WORK_ORDER_STATUSES, "status");
@@ -1754,7 +1822,9 @@ export function createTeamHub(options: TeamHubOptions): TeamHub {
         }
         const workOrderId = str(payload, ["workOrderId", "work_order_id", "id"]);
         if (!workOrderId) throw new CortexError("invalid_request", "workOrderId is required");
-        scopeOfDirect(authCtx, workOrderScope(workOrderId), "workOrderId");
+        const ownedScope = workOrderScope(workOrderId);
+        scopeOfDirect(authCtx, ownedScope, "workOrderId");
+        if (ownedScope) enforceReplicaAccess(replicaFor(request, authCtx), ownedScope);
         if (action === "claim") {
           const ttl = num(payload, ["ttlMs", "ttl_ms", "ttl"]);
           const workOrder = engine.claimWorkOrder(
@@ -1787,6 +1857,7 @@ export function createTeamHub(options: TeamHubOptions): TeamHub {
               : undefined;
         if (!payload) return methodNotAllowed(path, method);
         const requested = scopeFrom(payload, authCtx, options);
+        enforceReplicaAccess(replicaFor(request, authCtx), requested);
         if (method === "GET") {
           const since = Math.max(0, Math.trunc(num(payload, ["sinceSeq", "since_seq"]) ?? 0));
           const watches = engine.listWatches(requested);
@@ -2005,6 +2076,29 @@ export function createTeamHub(options: TeamHubOptions): TeamHub {
           if (!principal || !verifyDeletionReceipt(receipt, principal.publicKeyPem)) {
             throw new CortexError("sync.invalid_receipt_signature", "receipt signature is invalid");
           }
+          // Receipt provenance: only a registered replica can submit a receipt,
+          // and only its registered principal may sign it.
+          const registered = compliance.getReplica(receipt.replicaId);
+          if (!registered) {
+            throw new HubAuthError(
+              403,
+              "replica_unknown",
+              `replica ${receipt.replicaId} is not registered on this hub`,
+              { replicaId: receipt.replicaId },
+            );
+          }
+          if (registered.principalId !== receipt.signedBy) {
+            throw new HubAuthError(
+              403,
+              "sync.receipt_principal_mismatch",
+              `receipt for replica ${receipt.replicaId} must be signed by ${registered.principalId}, not ${receipt.signedBy}`,
+              {
+                replicaId: receipt.replicaId,
+                signedBy: receipt.signedBy,
+                expectedSigner: registered.principalId,
+              },
+            );
+          }
           receipts.add(receipt);
           metrics.setSyncReceipts(receipts.size);
           // `hub.erasure_receipt`: a verified receipt from a registered replica
@@ -2051,6 +2145,10 @@ export function createTeamHub(options: TeamHubOptions): TeamHub {
       if (path === "/mcp") {
         requireRole(authCtx, "reader");
         if (method !== "POST") return methodNotAllowed(path, method);
+        // Replica attribution is resolved once; a bound key never lets the
+        // header choose a different replica, and an unregistered binding fails
+        // closed before any tool runs.
+        const callerReplica = replicaFor(request, authCtx);
         // Enforce the same scope allowlist inside JSON-RPC tool arguments.
         let cloneOk = true;
         let message: unknown;
@@ -2072,6 +2170,14 @@ export function createTeamHub(options: TeamHubOptions): TeamHub {
             }
             const scopeArg = args ? str(args, ["scope_id", "scopeId", "scope"]) : undefined;
             if (scopeArg) assertScopeAccess(authCtx, scopeArg);
+            // `hub.erasure_receipt` data-plane enforcement: a non-compliant
+            // replica may not read payload through MCP, even without scope_id.
+            const enforcedScope =
+              scopeArg ??
+              (name && MCP_SCOPE_TOOLS.has(name)
+                ? options.defaultScopeId ?? DEFAULT_PRIVATE_SCOPE_ID
+                : undefined);
+            if (enforcedScope) enforceReplicaAccess(callerReplica, enforcedScope);
           }
         }
         const response = await mcp(request);
