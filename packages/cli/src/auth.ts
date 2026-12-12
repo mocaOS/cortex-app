@@ -180,6 +180,19 @@ export function requiredRoleForHttp(method: string, path: string): ApiKeyRole {
   if (route === "/v1/assert" || route === "/v1/forget" || route === "/v1/forget/by-source") {
     return "write";
   }
+  // Wave D4b — async bulk forget: supervising a job is a `read`, stopping it is
+  // the same `write` rung as starting one (idempotent, so re-aborting is safe).
+  if (route === "/v1/forget/status") {
+    return verb === "GET" || verb === "HEAD" ? "read" : "write";
+  }
+  if (route === "/v1/forget/abort") return "write";
+  // Wave D4b — archive is the reversible middle state between active and
+  // retracted, and every form mutates: `write`.
+  if (route === "/v1/archive" || route === "/v1/archive/by-source" || route === "/v1/unarchive") {
+    return "write";
+  }
+  // Wave D4b — read-only statistics, clipped to the caller's scopes.
+  if (route === "/v1/stats") return "read";
   // Read-only graph/recall POSTs are still `read`: they compute, never write.
   if (route === "/v1/recall" || route === "/v1/graph" || route === "/v1/graph/entity") {
     return "read";
@@ -210,6 +223,8 @@ const MCP_TOOL_ROLES: Record<string, ApiKeyRole> = {
   cortex_enrich: "ingest",
   cortex_assert: "write",
   cortex_forget: "write",
+  cortex_archive: "write",
+  cortex_stats: "read",
   cortex_watch: "write",
   // Self-configuration tools are multi-action; their tool-level role is the
   // strictest rung of the per-action ladder in `MCP_TOOL_ACTION_ROLES`.
