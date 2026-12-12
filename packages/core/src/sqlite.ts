@@ -28,21 +28,30 @@ export type SqliteDriver = "bun:sqlite" | "node:sqlite";
 /**
  * In-process storage telemetry of one database handle (doc 11 §8.5).
  *
- * `journalBusyRate` is the share of executed statements that raised
- * `SQLITE_BUSY` / `database is locked` *after* the configured `busy_timeout`
- * — the H2 trigger's `journal_busy_rate`, expressed in percent so it compares
- * directly against the documented `> 0.5 %` threshold. Every number here is a
- * counter incremented on the statement path; reading it costs zero syscalls.
+ * `journalBusyRate` is H2's `journal_busy_rate`: the share of **write**
+ * statements that raised `SQLITE_BUSY` / `database is locked` after the
+ * configured `busy_timeout` expired, in percent. The denominator is
+ * `totalWrites` (`.run()` calls plus mutating `.exec()` batches), never
+ * `totalStatements`, so a read-heavy process cannot dilute the trigger below
+ * the documented `> 0.5 %` threshold. `totalStatements` stays available as the
+ * denominator-free activity counter. Every number here is an in-process integer
+ * incremented on the statement path; reading it costs zero syscalls.
  */
 export interface BusyMetrics {
+  /** Every `run`/`get`/`all`/`exec` this handle issued. */
   totalStatements: number;
+  /** The subset that can contend for the journal: `.run()` + mutating `exec`. */
+  totalWrites: number;
+  /** Statements that lost the journal race (`SQLITE_BUSY` / `database is locked`). */
   busyErrors: number;
+  /** `busyErrors / totalWrites * 100` — percent, not a 0–1 fraction. */
   journalBusyRate: number;
 }
 
 /** All-zero {@link BusyMetrics} for a handle that does not track them. */
 export const ZERO_BUSY_METRICS: Readonly<BusyMetrics> = Object.freeze({
   totalStatements: 0,
+  totalWrites: 0,
   busyErrors: 0,
   journalBusyRate: 0,
 });
@@ -70,6 +79,75 @@ type DatabaseCtor = new (path: string) => {
 };
 
 const requireFromHere = createRequire(import.meta.url);
+
+/**
+ * Keywords whose statement can contend for the write lock: DML, DDL, VACUUM and
+ * transaction control. A leading `SELECT` (or a read-only `PRAGMA`) never
+ * enters the H2 write denominator.
+ */
+const WRITE_KEYWORDS: ReadonlySet<string> = new Set([
+  "ALTER",
+  "ANALYZE",
+  "ATTACH",
+  "BEGIN",
+  "COMMIT",
+  "CREATE",
+  "DELETE",
+  "DETACH",
+  "DROP",
+  "END",
+  "INSERT",
+  "REINDEX",
+  "RELEASE",
+  "REPLACE",
+  "ROLLBACK",
+  "SAVEPOINT",
+  "UPDATE",
+  "VACUUM",
+]);
+
+/**
+ * Strip leading whitespace, `--` line comments and `/* … *&#47;` block comments
+ * so the first keyword of a statement is reachable with a plain regex. Bounded
+ * (20 strips) so a pathological input can never loop.
+ */
+function stripSqlLead(sql: string): string {
+  let rest = sql;
+  for (let guard = 0; guard < 20; guard += 1) {
+    rest = rest.replace(/^\s+/u, "");
+    if (rest.startsWith("--")) {
+      const newline = rest.indexOf("\n");
+      if (newline < 0) return "";
+      rest = rest.slice(newline + 1);
+      continue;
+    }
+    if (rest.startsWith("/*")) {
+      const close = rest.indexOf("*/", 2);
+      if (close < 0) return "";
+      rest = rest.slice(close + 2);
+      continue;
+    }
+    break;
+  }
+  return rest;
+}
+
+/**
+ * Whether one SQL string can take the write lock (H2's denominator).
+ *
+ * `.run()` is a write call by construction on every driver this wrapper
+ * supports, so only `exec()` needs classification: its first keyword decides,
+ * with `PRAGMA … = …` assignments counted (they change database or connection
+ * state) and read-only pragmas (`PRAGMA data_version`) excluded. A multi-
+ * statement `exec()` batch (the schema DDL) counts once, as one write call.
+ */
+function isWriteStatement(sql: string): boolean {
+  const code = stripSqlLead(sql);
+  const keyword = /^([A-Za-z]+)/u.exec(code)?.[1]?.toUpperCase();
+  if (!keyword) return false;
+  if (keyword === "PRAGMA") return code.includes("=");
+  return WRITE_KEYWORDS.has(keyword);
+}
 
 function isBunRuntime(): boolean {
   return typeof (globalThis as { Bun?: unknown }).Bun !== "undefined";
@@ -139,14 +217,18 @@ class UniversalDatabase implements DatabaseHandle {
   /**
    * Zero-syscall `journal_busy_rate` (doc 11 §8.1 H2 / §8.5).
    *
-   * `totalStatements` counts every `run`/`get`/`all`/`exec` this handle
-   * issued; `busyErrors` counts the subset that threw `SQLITE_BUSY` (or the
-   * `database is locked` message) after `busy_timeout` expired. Both are plain
-   * in-process integers — the success path pays one `++` and no syscall — and
-   * the error path only pattern-matches the message before rethrowing the
-   * original error object unchanged.
+   * `totalStatements` counts every `run`/`get`/`all`/`exec` this handle issued;
+   * `totalWrites` narrows that to the calls that can contend for the journal
+   * (every `.run()` plus a mutating `exec()`, see {@link isWriteStatement}) so
+   * H2's "`SQLITE_BUSY` share of writes" is never diluted by read traffic;
+   * `busyErrors` counts the statements that threw `SQLITE_BUSY` (or the
+   * `database is locked` message). All three are plain in-process integers —
+   * the success path pays one `++` and no syscall — and the error path only
+   * pattern-matches the message before rethrowing the original error object
+   * unchanged.
    */
   private totalStatements = 0;
+  private totalWrites = 0;
   private busyErrors = 0;
 
   constructor(path: string) {
@@ -180,6 +262,7 @@ class UniversalDatabase implements DatabaseHandle {
 
   exec(sql: string): void {
     this.totalStatements += 1;
+    if (isWriteStatement(sql)) this.totalWrites += 1;
     try {
       this.db.exec(sql);
     } catch (err) {
@@ -202,10 +285,11 @@ class UniversalDatabase implements DatabaseHandle {
   busyMetrics(): BusyMetrics {
     return {
       totalStatements: this.totalStatements,
+      totalWrites: this.totalWrites,
       busyErrors: this.busyErrors,
       journalBusyRate:
-        this.totalStatements > 0
-          ? Number(((this.busyErrors / this.totalStatements) * 100).toFixed(4))
+        this.totalWrites > 0
+          ? Number(((this.busyErrors / this.totalWrites) * 100).toFixed(4))
           : 0,
     };
   }
@@ -217,6 +301,7 @@ class UniversalDatabase implements DatabaseHandle {
     const stmt: Statement = {
       run: (...params: SqlValue[]) => {
         this.totalStatements += 1;
+        this.totalWrites += 1;
         try {
           const result = raw.run(...params);
           let changes = Number(result.changes);

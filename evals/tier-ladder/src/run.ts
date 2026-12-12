@@ -92,7 +92,8 @@ import {
   type AnySuiteId,
   type GraphRichness,
   type QueryLatencySample,
-  type RouterTierStats,
+  type RouterSuiteAttribution,
+  type RouterTierAttribution,
   type SuiteScore,
   type TierEnrichmentStats,
   type TierReport,
@@ -101,6 +102,10 @@ import {
 } from "./report.ts";
 
 export type {
+  RouterAttribution,
+  RouterSuiteAttribution,
+  RouterTierAttribution,
+  RouterTierStats,
   TierLadderReport,
   TierReport,
   SuiteScore,
@@ -2443,45 +2448,6 @@ function percentile(values: number[], p: number): number {
   const index = Math.min(sorted.length - 1, Math.max(0, Math.ceil((p / 100) * sorted.length) - 1));
   return Number((sorted[index] ?? 0).toFixed(3));
 }
-
-/**
- * One suite's router attribution inside one tier.
- *
- * The counts come from the suite's `RouterRunAccumulator` (the same numbers the
- * tier-level fields are folded from, so the breakdown always sums to the
- * headline); `byReason` comes from the per-query `reasonCodes` the engine
- * stamped, which is the only place the *why* exists.
- */
-export interface RouterSuiteAttribution {
-  suite: AnySuiteId;
-  routedFast: number;
-  escalated: number;
-  escalationRate: number;
-  abstentions: number;
-  /** Decision count this suite contributed (`routedFast + escalated`). */
-  decisions: number;
-  /** Reason code → number of this suite's queries the router stamped it on. */
-  byReason: Record<string, number>;
-}
-
-/**
- * Additive router attribution carried beside the tier's `RouterTierStats`.
- *
- * Backwards-compatible by construction: `RouterTierStats` keeps every existing
- * field with the same meaning, and this only adds the two breakdowns a receipt
- * reader needs to attribute escalation to a suite and to a reason code.
- */
-export interface RouterAttribution {
-  /** Per-suite breakdown, in suite execution order. */
-  bySuite: RouterSuiteAttribution[];
-  /** Union of every reason code, strongest first (deterministic tie-break). */
-  byReason: Record<string, number>;
-  /** Queries whose decision carried at least one reason code. */
-  attributedDecisions: number;
-}
-
-/** `RouterTierStats` plus the additive attribution block. */
-export type RouterTierAttribution = RouterTierStats & RouterAttribution;
 
 /**
  * Reason codes in descending count order, ties broken alphabetically.

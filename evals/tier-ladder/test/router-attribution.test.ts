@@ -27,7 +27,6 @@ import {
   summarizeRouter,
   type QueryTelemetry,
   type RouterSuiteAttribution,
-  type RouterTierAttribution,
   type SuiteRunResult,
 } from "../src/run.ts";
 
@@ -221,11 +220,13 @@ describe("summarizeRouter attributes escalation per suite and per reason", () =>
     });
     const tier = report.tiers[0];
     expect(tier).toBeDefined();
-    // `TierReport.routerStats` is declared as the narrow `RouterTierStats` in
-    // `report.ts`; the ladder returns the wider attribution type.
-    const stats = tier?.routerStats as RouterTierAttribution | undefined;
-    expect(stats).toBeDefined();
-    if (!stats) return;
+    // `TierReport.routerStats` admits both the pre-attribution `RouterTierStats`
+    // and the wider attribution shape, so the narrowing is an honest `in`
+    // check rather than a cast.
+    const stats = tier?.routerStats;
+    if (!stats || !("bySuite" in stats)) {
+      throw new Error("a tier-D mock run must carry the router attribution block");
+    }
     expect(stats.escalated + stats.routedFast).toBeGreaterThan(0);
     expect(stats.bySuite.length).toBeGreaterThan(0);
     expect(stats.bySuite[0]?.suite).toBe("multihop_hidden_bridge");

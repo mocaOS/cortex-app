@@ -112,6 +112,15 @@ function sqlCount(engine: CortexEngine, sql: string): number {
   return engine.db.prepare(sql).get<{ n: number }>()?.n ?? 0;
 }
 
+/** One scope's row count in one table — the independent oracle for `facts`. */
+function scopeSqlCount(engine: CortexEngine, table: string, scopeId: string): number {
+  return (
+    engine.db
+      .prepare(`SELECT COUNT(*) AS n FROM ${table} WHERE scope_id = ?`)
+      .get<{ n: number }>(scopeId)?.n ?? 0
+  );
+}
+
 /** Record one SQL statement per `prepare`, so cache hits are observable. */
 function recordPrepared(engine: CortexEngine): string[] {
   const seen: string[] = [];
@@ -139,7 +148,7 @@ const WARM_PROBE_ALLOWED = [
 ];
 
 /** A store-wide table walk the H1/`/health` contract forbids on a warm probe. */
-const STORE_WALK = /COUNT\(\*\) AS n FROM (evidence|beliefs|semantic_gain_edges|evidence_links|subject_mentions|claim_facets|traversal_traces)\b/u;
+const STORE_WALK = /COUNT\(\*\) AS n FROM (evidence|beliefs|tombstones|semantic_gain_edges|evidence_links|subject_mentions|claim_facets|traversal_traces)\b/u;
 
 // ---------------------------------------------------------------------------
 // 1. `operational` on GET /health
@@ -157,6 +166,7 @@ describe("GET /health exposes zero-syscall operational counters", () => {
       journalBusyRate: 0,
       busyErrors: 0,
       totalStatements: engine.db.busyMetrics?.().totalStatements ?? 0,
+      totalWrites: engine.db.busyMetrics?.().totalWrites ?? 0,
       totalFacts: 0,
     });
     // Control: the storage counter is live even though the write counter is 0,
@@ -216,14 +226,22 @@ describe("GET /health exposes zero-syscall operational counters", () => {
       journalBusyRate: storage?.journalBusyRate ?? 0,
       busyErrors: storage?.busyErrors ?? 0,
       totalStatements: storage?.totalStatements ?? 0,
+      totalWrites: storage?.totalWrites ?? 0,
       // The watermarked store counts the same probe already reads: no new walk.
-      totalFacts: health.body.evidenceCount + health.body.beliefCount,
+      totalFacts:
+        health.body.evidenceCount + health.body.beliefCount + health.body.tombstoneCount,
     });
-    // One evidence row plus two belief rows (the displaced belief stays as
-    // history, the superseding one is new): the watermarked counts, summed.
+    // One evidence row plus two belief rows and no tombstone yet: the
+    // watermarked counts, summed under the one `facts` definition.
     expect(health.body.operational.totalFacts).toBe(3);
     expect(health.body.operational.totalFacts).toBe(
-      health.body.evidenceCount + health.body.beliefCount,
+      health.body.evidenceCount + health.body.beliefCount + health.body.tombstoneCount,
+    );
+    // The pieces are the store itself, not a status-filtered subset.
+    expect(health.body.evidenceCount).toBe(sqlCount(engine, "SELECT COUNT(*) AS n FROM evidence"));
+    expect(health.body.beliefCount).toBe(sqlCount(engine, "SELECT COUNT(*) AS n FROM beliefs"));
+    expect(health.body.tombstoneCount).toBe(
+      sqlCount(engine, "SELECT COUNT(*) AS n FROM tombstones"),
     );
     expect(health.body.operational.writes).toBe(
       sqlCount(engine, "SELECT COUNT(*) AS n FROM audit_log"),
@@ -239,8 +257,12 @@ describe("GET /health exposes zero-syscall operational counters", () => {
     expect(after.body.operational.writes).toBe(5);
     expect(after.body.operational.correctionsPer100Writes).toBe(60);
     expect(after.body.operational.totalFacts).toBe(
-      after.body.evidenceCount + after.body.beliefCount,
+      after.body.evidenceCount + after.body.beliefCount + after.body.tombstoneCount,
     );
+    // `forget` writes a value tombstone and retracts the row without deleting
+    // it, so `facts` grows by exactly that tombstone.
+    expect(after.body.tombstoneCount).toBe(1);
+    expect(after.body.operational.totalFacts).toBe(4);
   });
 
   test("a warm repeat runs only the O(1) watermark seeks — zero extra SQL", async () => {
@@ -451,16 +473,21 @@ describe("facts_per_scope is derived from counts the routes already read", () =>
     const scopes = response.body.scopes as Json[];
     expect(scopes.length).toBe(2);
     for (const entry of scopes) {
-      const counts = entry.counts as Json;
-      const factsCount = counts.evidence + counts.beliefs + counts.retractedEvidence;
-      expect(entry.factsCount).toBe(factsCount);
-      expect(entry.factsBucket).toBe(factsPerScopeBucket(factsCount));
+      // Doc 11 §3's single formula, per scope: total evidence rows (active +
+      // retracted) plus beliefs plus tombstones.
+      const expected =
+        scopeSqlCount(engine, "evidence", entry.id as string) +
+        scopeSqlCount(engine, "beliefs", entry.id as string) +
+        scopeSqlCount(engine, "tombstones", entry.id as string);
+      expect(entry.factsCount).toBe(expected);
+      expect(entry.factsBucket).toBe(factsPerScopeBucket(expected));
     }
 
     const populated = scopes.find((entry) => entry.id === DEFAULT_PRIVATE_SCOPE_ID);
     expect(populated?.factsCount).toBe(
       sqlCount(engine, "SELECT COUNT(*) AS n FROM evidence") +
-        sqlCount(engine, "SELECT COUNT(*) AS n FROM beliefs"),
+        sqlCount(engine, "SELECT COUNT(*) AS n FROM beliefs") +
+        sqlCount(engine, "SELECT COUNT(*) AS n FROM tombstones"),
     );
     expect(populated?.factsBucket).toBe("<1k");
 
@@ -469,5 +496,70 @@ describe("facts_per_scope is derived from counts the routes already read", () =>
     const empty = scopes.find((entry) => entry.id === "scope:b1-empty");
     expect(empty?.factsCount).toBe(0);
     expect(empty?.factsBucket).toBe("<1k");
+  });
+
+  test("the three surfaces agree on `facts` before and after a forget()", async () => {
+    const { engine, signer, server } = setup();
+    const evidence = await engine.recordEvidence(
+      {
+        scopeId: DEFAULT_PRIVATE_SCOPE_ID,
+        content: "The release is Friday.",
+        sourceUri: "test://b1/agree.md",
+        sourceClass: "test",
+        assertedBy: signer.principalId,
+      },
+      signer,
+    );
+    await engine.assertBelief(
+      {
+        scopeId: DEFAULT_PRIVATE_SCOPE_ID,
+        kind: "fact",
+        claimKey: "release.day",
+        content: "Release is Friday.",
+        derivedFrom: [evidence.id],
+      },
+      signer,
+    );
+
+    /**
+     * One reader for the three surfaces. The store holds exactly one scope, so
+     * the wildcard graph sum, the scope-stats row and the store-wide `/health`
+     * figure must be the same integer.
+     */
+    const readFacts = async (): Promise<{
+      graph: number;
+      scopes: number;
+      health: number;
+      store: number;
+    }> => {
+      const graph = await get(server, "/v1/graph?mode=stats");
+      const perScope = await get(server, "/v1/scopes/stats");
+      const health = await get(server, "/health");
+      const rows = perScope.body.scopes as Json[];
+      return {
+        graph: graph.body.stats.factsCount as number,
+        scopes: rows.reduce((sum, row) => sum + (row.factsCount as number), 0),
+        health: health.body.operational.totalFacts as number,
+        store:
+          sqlCount(engine, "SELECT COUNT(*) AS n FROM evidence") +
+          sqlCount(engine, "SELECT COUNT(*) AS n FROM beliefs") +
+          sqlCount(engine, "SELECT COUNT(*) AS n FROM tombstones"),
+      };
+    };
+
+    const before = await readFacts();
+    expect(before).toEqual({ graph: 2, scopes: 2, health: 2, store: 2 });
+
+    // `forget` writes a value tombstone and retracts (never deletes) the row:
+    // `facts` grows by exactly one, on every surface at once.
+    engine.forget(
+      { evidenceId: evidence.id, reason: "b1: unified facts probe", cryptoShred: false },
+      signer,
+    );
+    const after = await readFacts();
+    expect(after).toEqual({ graph: 3, scopes: 3, health: 3, store: 3 });
+    expect(after.graph).toBe(after.health);
+    expect(after.graph).toBe(after.scopes);
+    expect(after.graph).toBe(after.store);
   });
 });

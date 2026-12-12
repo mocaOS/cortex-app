@@ -1200,11 +1200,12 @@ export type FactsPerScopeBucket = "<1k" | "1k-10k" | "10k-100k" | "100k-1M" | ">
 
 /**
  * Additive `facts_per_scope` reading of one scope or of a scope set: the raw
- * count (`evidence + beliefs + tombstones`, doc 11 §8.1) plus the bucket it
- * falls into. Derived from counts the reporting route already read, so it adds
- * no query to `GET /v1/graph?mode=stats` or `GET /v1/scopes/stats`.
+ * count (`evidence + beliefs + tombstones`, doc 11 §3 and §8.1) plus the bucket
+ * it falls into. Derived from counts the reporting route already read, so it
+ * adds no query to `GET /v1/graph?mode=stats`.
  */
 export interface FactsPerScopeBuckets {
+  /** `count(evidence) + count(beliefs) + count(tombstones)` — never a subset. */
   factsCount: number;
   factsBucket: FactsPerScopeBucket;
 }
@@ -1224,13 +1225,20 @@ export interface OperationalMetrics {
   corrections: number;
   /** `corrections / writes * 100`, two decimals. */
   correctionsPer100Writes: number;
-  /** Share of statements that lost the journal race, in percent (doc 11 §8.1 H2). */
+  /**
+   * H2's `journal_busy_rate` in **percent of writes**: `busyErrors /
+   * totalWrites * 100`. The denominator is write statements only, so a
+   * read-heavy process cannot dilute the trigger below the documented
+   * `> 0.5 %` threshold.
+   */
   journalBusyRate: number;
   /** `SQLITE_BUSY` / `database is locked` errors observed after `busy_timeout`. */
   busyErrors: number;
-  /** Statements this process executed (denominator of `journalBusyRate`). */
+  /** Statements this process executed (activity, not the H2 denominator). */
   totalStatements: number;
-  /** Watermarked `evidenceCount + beliefCount` — no extra store walk. */
+  /** The subset that can contend for the journal (`.run()` + mutating `exec`). */
+  totalWrites: number;
+  /** `evidenceCount + beliefCount + tombstoneCount` — no extra store walk. */
   totalFacts: number;
 }
 

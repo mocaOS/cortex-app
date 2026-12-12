@@ -332,8 +332,16 @@ describe("journal_busy_rate counts SQLITE_BUSY on the statement path only", () =
     const after = blocked.busyMetrics?.();
     expect(after?.busyErrors).toBe(1);
     expect(after?.totalStatements).toBe((before?.totalStatements ?? Number.NaN) + 1);
+    // `.run()` is a write call, so the H2 denominator moved with it.
+    expect(after?.totalWrites).toBe((before?.totalWrites ?? Number.NaN) + 1);
     expect(after?.journalBusyRate).toBe(
-      Number((((after?.busyErrors ?? 0) / (after?.totalStatements ?? 1)) * 100).toFixed(4)),
+      Number((((after?.busyErrors ?? 0) / (after?.totalWrites ?? 1)) * 100).toFixed(4)),
+    );
+    // One busy write out of every write this handle ever issued — the rate is
+    // a share of writes, never of statements.
+    expect(after?.journalBusyRate).toBeGreaterThan(0);
+    expect(after?.journalBusyRate).toBe(
+      Number(((1 / (after?.totalWrites ?? 1)) * 100).toFixed(4)),
     );
   });
 
@@ -361,12 +369,15 @@ END;`);
     const afterBusy = db.busyMetrics?.();
     expect(afterBusy?.busyErrors).toBe(1);
     expect(afterBusy?.totalStatements).toBe((beforeBusy?.totalStatements ?? Number.NaN) + 1);
+    expect(afterBusy?.totalWrites).toBe((beforeBusy?.totalWrites ?? Number.NaN) + 1);
     expect(afterBusy?.journalBusyRate).toBe(
-      Number(((1 / (afterBusy?.totalStatements ?? 1)) * 100).toFixed(4)),
+      Number(((1 / (afterBusy?.totalWrites ?? 1)) * 100).toFixed(4)),
     );
 
-    // Negative control: a throw that is NOT a journal race moves the
-    // denominator only, so the rate can discriminate rather than count throws.
+    // Negative control: a throw that is NOT a journal race moves the activity
+    // counter only, so the rate can discriminate rather than count throws. The
+    // DDL batches are writes, the two reads are not: treating a read as a write
+    // would dilute H2 and make this assertion false.
     db.exec("CREATE TABLE gone (id TEXT PRIMARY KEY)");
     const readGone = db.prepare("SELECT * FROM gone");
     expect(readGone.all()).toEqual([]);
@@ -375,8 +386,9 @@ END;`);
     const afterControl = db.busyMetrics?.();
     expect(afterControl?.busyErrors).toBe(1);
     expect(afterControl?.totalStatements).toBe((afterBusy?.totalStatements ?? Number.NaN) + 4);
+    expect(afterControl?.totalWrites).toBe((afterBusy?.totalWrites ?? Number.NaN) + 2);
     expect(afterControl?.journalBusyRate).toBe(
-      Number(((1 / (afterControl?.totalStatements ?? 1)) * 100).toFixed(4)),
+      Number(((1 / (afterControl?.totalWrites ?? 1)) * 100).toFixed(4)),
     );
 
     // And the getter itself is free: no prepare, no statement count change.
@@ -392,12 +404,78 @@ END;`);
     expect(db.busyMetrics?.()).toEqual(before as never);
   });
 
+  test("the H2 denominator counts writes, not reads", () => {
+    const db = openDatabase(":memory:");
+    handles.push(db);
+    db.exec("CREATE TABLE probe (id TEXT PRIMARY KEY)");
+    const insert = db.prepare("INSERT INTO probe (id) VALUES (?)");
+    const select = db.prepare("SELECT COUNT(*) AS n FROM probe");
+    const before = db.busyMetrics?.();
+    if (!before) throw new Error("busyMetrics missing");
+
+    // Reads: activity moves, the H2 denominator never does.
+    for (let read = 0; read < 5; read += 1) select.get();
+    select.all();
+    expect(db.busyMetrics?.()).toMatchObject({
+      totalStatements: before.totalStatements + 6,
+      totalWrites: before.totalWrites,
+      journalBusyRate: 0,
+    });
+
+    // A parameterised write and a mutating `exec()` batch both count.
+    insert.run("a");
+    db.exec("INSERT INTO probe (id) VALUES ('b')");
+    // A read-only PRAGMA is not a write; a `PRAGMA … = …` assignment is.
+    db.exec("PRAGMA data_version");
+    const afterPragmas = db.busyMetrics?.();
+    expect(afterPragmas?.totalWrites).toBe(before.totalWrites + 2);
+    db.exec("PRAGMA temp_store = MEMORY");
+    expect(db.busyMetrics?.().totalWrites).toBe(before.totalWrites + 3);
+
+    // A 10k-statement read burst cannot dilute the trigger below 0.5 %.
+    for (let read = 0; read < 10_000; read += 1) select.get();
+    const readsOnly = db.busyMetrics?.();
+    expect(readsOnly?.totalWrites).toBe(before.totalWrites + 3);
+    expect(readsOnly?.journalBusyRate).toBe(0);
+
+    db.exec(`CREATE TRIGGER probe_busy BEFORE INSERT ON probe
+BEGIN
+  SELECT RAISE(ABORT, 'SQLITE_BUSY: database is locked');
+END;`);
+    const beforeBusyWrite = db.busyMetrics?.();
+    expect(() => insert.run("c")).toThrow();
+    const mixed = db.busyMetrics?.();
+    expect(mixed?.busyErrors).toBe(1);
+    expect(mixed?.totalWrites).toBe((beforeBusyWrite?.totalWrites ?? Number.NaN) + 1);
+    expect(mixed?.journalBusyRate).toBe(
+      Number(((1 / (mixed?.totalWrites ?? 1)) * 100).toFixed(4)),
+    );
+
+    // The whole point of H2's write denominator: in this read-heavy process the
+    // honest rate fires the documented `> 0.5 %` trigger while the same error
+    // divided by statements would read as noise and never fire.
+    expect(mixed?.journalBusyRate).toBeGreaterThanOrEqual(0.5);
+    const dilutedRate = Number(((1 / (mixed?.totalStatements ?? 1)) * 100).toFixed(4));
+    expect(dilutedRate).toBeLessThan(0.5);
+
+    // Comments do not hide the keyword: a comment-led DDL batch is a write, a
+    // comment-led `SELECT` is not.
+    const beforeComments = db.busyMetrics?.();
+    db.exec("-- a batch\n-- with two comments\nCREATE TABLE t2 (id TEXT PRIMARY KEY)");
+    expect(db.busyMetrics?.().totalWrites).toBe((beforeComments?.totalWrites ?? Number.NaN) + 1);
+    const beforeCommentRead = db.busyMetrics?.();
+    db.exec("/* read-only */ SELECT COUNT(*) FROM probe");
+    expect(db.busyMetrics?.().totalWrites).toBe(beforeCommentRead?.totalWrites ?? Number.NaN);
+  });
+
   test("the engine's own handle reports a rate but never a false positive", async () => {
     const { engine, human, scopeId } = setup();
     await engine.recordEvidence({ scopeId, content: "The release is Friday." }, human);
     const metrics = engine.db.busyMetrics?.();
     expect(metrics).toBeDefined();
     expect(metrics?.totalStatements).toBeGreaterThan(0);
+    expect(metrics?.totalWrites).toBeGreaterThan(0);
+    expect(metrics?.totalWrites).toBeLessThanOrEqual(metrics?.totalStatements ?? 0);
     expect(metrics?.busyErrors).toBe(0);
     expect(metrics?.journalBusyRate).toBe(0);
   });
