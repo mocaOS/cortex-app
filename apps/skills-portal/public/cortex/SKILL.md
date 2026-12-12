@@ -95,8 +95,8 @@ understand, and you can assert a belief whose evidence was recorded by another a
 
 1. **Progressive tier onboarding.** Your very first upload lands on **Tier A** immediately
    (zero keys, zero sockets) — never queue it behind a model. Then read `/health`'s three
-   lights and offer upgrades to a GPU reranker (Tier B, +4.94 pts 5-core), dense embeddings
-   (Tier C, +13.49) and parallel LLM graph ingest (Tier D, +1.24 headline but +8.73 pp on
+   lights and offer upgrades to a GPU reranker (Tier B, +3.08 pts 5-core), dense embeddings
+   (Tier C, +13.82) and parallel LLM graph ingest (Tier D, +3.78 headline but +13.01 pp on
    multi-hop/synthesis) only when the corpus and the machine justify them. None of them
    re-uploads a document.
 2. **Graph inspection** with `cortex_graph`: `mode` is one of `entity`, `neighborhood`,
@@ -658,73 +658,74 @@ roles `Qwen/Qwen3-VL-Reranker-2B` (rerank), `Qwen/Qwen3-VL-Embedding-2B` (2048-d
 embeddings) and `jcartu/WARMIND-1017-DUO-FLARE-gb202` (parallel LLM graph ingest, 32×).
 `--cache-off` disables the durable **disk L2** cache, so no vectors survive from one run to the
 next; repeated texts inside a single run are still answered from that run's in-memory **L1**,
-shared across tiers and counted as in-run dedupe (`1,764` L1 hits across the run, all in Tier D).
+shared across tiers and counted as in-run dedupe (`2,218` L1 hits across the run: `7` in Tier C
+and `2,211` in Tier D).
 Composite (5-core) = 100 × mean of the five frozen 5-core suite scores, so it stays
 apples-to-apples with the prior frozen baseline; the all-suite composite adds the two
 Cortex-authored multi-hop & synthesis separation suites.
-Δ is percentage points against Tier A. This run was measured under shared background endpoint
-load and four of seven suites resumed from saved clean snapshots, so treat its latency and
-enrichment figures as an upper bound. Receipts:
+Δ is percentage points against Tier A. This is one uninterrupted 100% cold run — every suite
+ingested from scratch with no snapshot resumed — so the ingest and enrichment figures are
+direct measurements, not bounds. Receipts:
 `evals/tier-ladder/results/tier-comparison.md`.
 
 | Tier | You add | 5-core | All suites | Δ vs A | Query p50 / p95 | Ingest cost |
 |---|---|---|---|---|---|---|
-| **A** Basic | nothing — CPU rerank, 0 keys, 0 sockets | **72.62** | 67.53 | 0.00 pts | 65.5 / 491.3 ms | none |
-| **B** Improved | a GPU reranker (`Qwen/Qwen3-VL-Reranker-2B`) | **76.59** | 70.26 | +3.97 pts | 863.4 / 2210.1 ms | none — no ingest model |
-| **C** Embeddings | + 2048-d dense embeddings (`Qwen/Qwen3-VL-Embedding-2B`) | **89.65** | 81.07 | +17.03 pts | 634.2 / 1544.3 ms | in-place `POST /v1/reembed`, zero re-uploads |
-| **D** Full Stack | + 32× parallel LLM graph (`jcartu/WARMIND-1017-DUO-FLARE-gb202`) | **93.86** | 88.16 | +21.24 pts | 1352.7 / 6417.0 ms | background `POST /v1/enrich`, LLM tokens |
+| **A** Basic | nothing — CPU rerank, 0 keys, 0 sockets | **72.71** | 67.59 | 0.00 pts | 42.9 / 299.8 ms | none |
+| **B** Improved | a GPU reranker (`Qwen/Qwen3-VL-Reranker-2B`) | **75.79** | 69.97 | +3.08 pts | 782.3 / 2170.0 ms | none — no ingest model |
+| **C** Embeddings | + 2048-d dense embeddings (`Qwen/Qwen3-VL-Embedding-2B`) | **89.61** | 81.37 | +16.90 pts | 597.4 / 1411.4 ms | in-place `POST /v1/reembed`, zero re-uploads |
+| **D** Full Stack | + 32× parallel LLM graph (`jcartu/WARMIND-1017-DUO-FLARE-gb202`) | **93.39** | 88.35 | +20.68 pts | 1231.7 / 5902.1 ms | background `POST /v1/enrich`, LLM tokens |
 
 Per-suite primary scores from the same clean uncached run:
 
 | Tier | musique_2wiki | beir_scifact | longmemeval | crosslingual | graphrag_governance | multihop_hidden_bridge | crossdoc_synthesis |
 |---|---|---|---|---|---|---|---|
-| **A** | 0.765 | 0.737 | 0.764 | 0.428 | 0.936 | 0.252 | 0.844 |
-| **B** | 0.775 | 0.796 | 0.814 | 0.531 | 0.912 | 0.284 | 0.805 |
-| **C** | 0.818 | 0.856 | 0.897 | 0.975 | 0.936 | 0.343 | 0.849 |
-| **D** | 0.917 | 0.919 | 0.912 | 0.975 | 0.969 | 0.619 | 0.858 |
+| **A** | 0.766 | 0.743 | 0.762 | 0.428 | 0.936 | 0.252 | 0.844 |
+| **B** | 0.773 | 0.739 | 0.828 | 0.527 | 0.922 | 0.302 | 0.806 |
+| **C** | 0.820 | 0.858 | 0.891 | 0.975 | 0.936 | 0.369 | 0.847 |
+| **D** | 0.911 | 0.921 | 0.909 | 0.975 | 0.953 | 0.650 | 0.865 |
 
 **Multi-hop and synthesis separation (D vs C).** On the three suites that need traversal and
 cross-document synthesis — `musique_2wiki`, `multihop_hidden_bridge`, `crossdoc_synthesis` —
-Tier D scores **79.84** against Tier C's **67.01**: **+12.82 pp**, **1.191× C**. The lift lands
-where reasoning should land: `musique_2wiki 0.818 → 0.917` with `allSupport5 65.0% → 82.5%`
-(4-hop `0.927`), `multihop_hidden_bridge 0.343 → 0.619` (3-hop `0.396 → 0.707`, 4-hop `0.264 →
-0.488`) and `crossdoc_synthesis 0.849 → 0.858` (non-redundancy `78.4% → 86.3%`), with
-`graphrag_governance 0.936 → 0.969` (`95.0%` alias resolution), community-summary quality `0 →
-58.7%` and 140 community summaries. Treat `multihop_hidden_bridge` and `crossdoc_synthesis` as
+Tier D scores **80.85** against Tier C's **67.84**: **+13.01 pp**, **1.192× C**. The lift lands
+where reasoning should land: `musique_2wiki 0.820 → 0.911` with `allSupport5 60.0% → 87.5%`
+(4-hop `0.994`), `multihop_hidden_bridge 0.369 → 0.650` (3-hop `0.446 → 0.676`, 4-hop `0.253 →
+0.611`) and `crossdoc_synthesis 0.847 → 0.865` (non-redundancy `79.4% → 87.5%`), with
+`graphrag_governance 0.936 → 0.953` (`90.0%` alias resolution), community-summary quality `0 →
+53.8%` and 139 community summaries. Treat `multihop_hidden_bridge` and `crossdoc_synthesis` as
 **Cortex-authored multi-hop & synthesis separation suites**, not external vendor claims.
 
 **Single-hop deltas stay tight — 7 of 7.** Tier D meets or beats Tier C on **all seven suites**
-(`scifact 0.919` vs `0.856`, `longmemeval 0.912` vs `0.897` — `94.2%` Session Recall@5,
-`graphrag_governance 0.969` vs `0.936`, `xling` at exact parity `0.975 == 0.975` with `100.0%`
+(`scifact 0.921` vs `0.858`, `longmemeval 0.909` vs `0.891` — `94.2%` Session Recall@5,
+`graphrag_governance 0.953` vs `0.936`, `xling` at exact parity `0.975 == 0.975` with `100.0%`
 Recall@5 and `96.7%` MRR@10). The graph buys hop depth, synthesis, and governance, not just
 headline points.
 
-**Router escalation, fast versus escalated.** Tier D routed 113 of 280 queries fast at p50
-**449.4 ms** against matched Tier C **407.8 ms** — **`1.102×`** (an upper bound under shared
-endpoint load; the dedicated `quick` run measured `0.964×`) — and escalated 167 (`59.6%`) to at
-most **3 Heavy LLM calls** on escalated queries only (465 in total), at p95 **7092.1 ms**, with
-`0` abstentions and `0` beyond-reachability abstentions. Escalations are reported, never folded
-into the composite.
+**Router escalation, fast versus escalated.** Tier D routed 117 of 280 queries fast at p50
+**399.4 ms** against matched Tier C **393.2 ms** — **`1.016×`** — and escalated 163 (`58.2%`)
+to at most **3 Heavy LLM calls** on escalated queries only (463 in total), at p95 **6277.9 ms**,
+with `0` abstentions and `0` beyond-reachability abstentions. Escalations are reported, never
+folded into the composite.
 
 - **A** is the shipped default and the honest floor: FTS5 BM25 + zero-LLM Auto-KG + PPR +
   bilingual anchor matching + built-in CPU cross-feature rerank, offline and unplugged, no key
   and no socket.
-- **B** buys ranking on conversational and factual recall (`longmemeval 0.764 → 0.814`,
-  `scifact 0.737 → 0.796`, `xling 0.428 → 0.531`) at **zero ingest cost**; the price is
-  query-path latency (`p50 65.5 → 863.4 ms`), and `crossdoc 0.844 → 0.805` gives back a little.
-- **C** buys paraphrase and cross-lingual recall: `xling 0.428 → 0.975`, `scifact 0.856`,
-  `longmemeval 0.897`, `musique 0.818`. Vectors are written beside the existing rows by
+- **B** buys ranking on conversational and cross-lingual recall (`longmemeval 0.762 → 0.828`,
+  `xling 0.428 → 0.527`, `scifact 0.743 → 0.739` effectively flat) at **zero ingest cost**; the price is
+  query-path latency (`p50 42.9 → 782.3 ms`), and `crossdoc 0.844 → 0.806` gives back a little.
+- **C** buys paraphrase and cross-lingual recall: `xling 0.428 → 0.975`, `scifact 0.858`,
+  `longmemeval 0.891`, `musique 0.820`. Vectors are written beside the existing rows by
   in-place `POST /v1/reembed`: zero re-uploads, no schema change.
-- **D** buys multi-hop and graph structure: `musique 0.917` (`allSupport5 82.5%`, 4-hop `0.927`),
-  `multihop_hidden_bridge 0.619` (`allSupport5 7.5% → 40.0%`), `crossdoc_synthesis 0.858`
-  (non-redundancy `86.3%`), `graphrag_governance 0.969` (`95.0%` alias resolution), community-summary
-  quality `0.0 → 58.7%`, and an enriched graph of 6,465 quote-verified beliefs, 6,211/6,859 typed
-  entities (`90.6%`), 4,155 typed relations, 5,514 evidence links, and 140 community summaries
-  (`graphComplete: true`, `589` enriched + `0` `skipped_low_signal` / `589` active chunks). It pays in
-  background ingest tokens (`165` LLM calls, ≈308k in / 126k out at `32×` concurrency on the
-  unified pipeline, `1` dropped quote, `0` failed chunks) and a heavier escalated tail (`p95
-  7092.1 ms`), never in a rewritten corpus: `POST /v1/enrich` runs after the write commits and is
-  safe to kill.
+- **D** buys multi-hop and graph structure: `musique 0.911` (`allSupport5 87.5%`, 4-hop `0.994`),
+  `multihop_hidden_bridge 0.650` (`allSupport5 12.5% → 45.0%`), `crossdoc_synthesis 0.865`
+  (non-redundancy `87.5%`), `graphrag_governance 0.953` (`90.0%` alias resolution), community-summary
+  quality `0.0 → 53.8%`, and an enriched graph of 6,315 quote-verified beliefs, 6,187/6,852 typed
+  entities (`90.3%`), 4,278 typed relations, 6,511 semantic-gain edges, 5,420 evidence links,
+  33,440 subject mentions and 139 community summaries (`graphComplete: true`, `1,763` enriched +
+  `13` `skipped_low_signal` / `1,776` active chunks). It pays in background ingest tokens
+  (`580` LLM calls, `1,343,402` in / `438,633` out, `248.8` tok/chunk across `526.5 s` of
+  enrichment at `32×` concurrency on the unified pipeline, `4` dropped quotes, `0` failed chunks)
+  and a heavier escalated tail (`p95 6277.9 ms`), never in a rewritten corpus: `POST /v1/enrich`
+  runs after the write commits and is safe to kill.
 
 **Tier D is one canonical pipeline.** There is no `fast` versus `full` split any more: compact
 typed extraction packs up to **12 chunks** per call (`14,000` chars), so same-document windows
@@ -791,7 +792,7 @@ Three steps, and the first upload never waits:
    enrichment are written beside them, so B/C/D is an environment edit plus a backfill.
 
 Then say what you configured, what it scores, and what the next rung would buy. Grounded in the
-verified ladder: **A 72.62 → B 76.59 → C 89.65 → D 93.86** (5-core composite). Offer the
+verified ladder: **A 72.71 → B 75.79 → C 89.61 → D 93.39** (5-core composite). Offer the
 upgrade; do not force it.
 
 ### Interactive optimization — "Optimize my Cortex config"
@@ -811,14 +812,14 @@ Then recommend against the measured table, including when not to move:
 
 | Move | Measured gain | What it costs | Reach for it when |
 |---|---|---|---|
-| A → B | **+3.97 pts** 5-core (`longmemeval 0.764 → 0.814`, `scifact 0.737 → 0.796`, `xling 0.428 → 0.531`) | zero ingest cost; query p50 `65.5 → 863.4 ms` | conversational recall dominates and a GPU reranker is already reachable |
-| B → C | **+13.06 pts** 5-core, above all cross-lingual `0.531 → 0.975` (`scifact → 0.856`, `longmemeval → 0.897`, `musique → 0.818`) | one in-place `POST /v1/reembed`, zero re-uploads, no ingest model | documents or queries are multilingual, paraphrased, or image-bearing |
-| C → D | **+4.21 pts** 5-core, and **+12.82 pp** on the multi-hop/synthesis block (`79.84` vs `67.01`, `1.191× C`): `musique_2wiki 0.818 → 0.917` (`allSupport5 65.0% → 82.5%`, 4-hop `0.927`), `multihop_hidden_bridge 0.343 → 0.619` (3-hop `0.396 → 0.707`, 4-hop `0.264 → 0.488`), `crossdoc_synthesis 0.849 → 0.858` (non-redundancy `78.4% → 86.3%`), `graphrag_governance 0.936 → 0.969` (`95.0%` alias resolution), community summaries `0 → 58.7%` | background ingest LLM tokens (`165` calls, ≈308k in / 126k out per 1,776-doc run at `32×` on the unified pipeline); escalated p95 `7092.1 ms` at a `59.6%` escalation rate, fast path still `449.4 ms` p50 (`1.102×` matched C, an upper bound under shared endpoint load) | multi-hop research, entity-heavy corpora, or community summaries and alias resolution are the job |
-| stay at A | 0.00 pts | nothing | zero keys, offline, air-gapped, or sub-500 ms p95 (`491.3 ms` measured) is a hard requirement |
+| A → B | **+3.08 pts** 5-core (`longmemeval 0.762 → 0.828`, `xling 0.428 → 0.527`, `scifact 0.743 → 0.739` flat) | zero ingest cost; query p50 `42.9 → 782.3 ms` | conversational recall dominates and a GPU reranker is already reachable |
+| B → C | **+13.82 pts** 5-core, above all cross-lingual `0.527 → 0.975` (`scifact → 0.858`, `longmemeval → 0.891`, `musique → 0.820`) | one in-place `POST /v1/reembed`, zero re-uploads, no ingest model | documents or queries are multilingual, paraphrased, or image-bearing |
+| C → D | **+3.78 pts** 5-core, and **+13.01 pp** on the multi-hop/synthesis block (`80.85` vs `67.84`, `1.192× C`): `musique_2wiki 0.820 → 0.911` (`allSupport5 60.0% → 87.5%`, 4-hop `0.994`), `multihop_hidden_bridge 0.369 → 0.650` (3-hop `0.446 → 0.676`, 4-hop `0.253 → 0.611`), `crossdoc_synthesis 0.847 → 0.865` (non-redundancy `79.4% → 87.5%`), `graphrag_governance 0.936 → 0.953` (`90.0%` alias resolution), community summaries `0 → 53.8%` | background ingest LLM tokens (`580` calls, `1,343,402` in / `438,633` out per 1,776-doc run at `32×` on the unified pipeline); escalated p95 `6277.9 ms` at a `58.2%` escalation rate, fast path still `399.4 ms` p50 (`1.016×` matched C) | multi-hop research, entity-heavy corpora, or community summaries and alias resolution are the job |
+| stay at A | 0.00 pts | nothing | zero keys, offline, air-gapped, or sub-300 ms p95 (`299.8 ms` measured) is a hard requirement |
 
-Quote the number and its tier. "Tier B is +4 points at zero ingest cost" is grounded advice;
+Quote the number and its tier. "Tier B is +3 points at zero ingest cost" is grounded advice;
 "bigger models are better" is not. And name the honest tradeoff: C → D moves the 5-core
-composite `+4.21` pts, so sell it on `multihop_hidden_bridge`, `musique_2wiki` and graph
+composite `+3.78` pts, so sell it on `multihop_hidden_bridge`, `musique_2wiki` and graph
 structure, not on a headline number.
 
 ## Next
