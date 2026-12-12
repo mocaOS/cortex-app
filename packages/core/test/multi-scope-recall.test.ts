@@ -19,10 +19,14 @@ import {
   generateKeypair,
   MULTI_SCOPE_MAX_ACTIVE,
   MULTI_SCOPE_PRESCREEN_THRESHOLD,
+  recallAcrossScopes,
   resolveCoreRecallScopes,
   type Embedder,
+  type MultiScopeRecallAdapter,
   type PrincipalKeypair,
   type RecallItem,
+  type RecallResponse,
+  type RecallStats,
   type Reranker,
   type ScopeRecord,
   type ScopeKind,
@@ -672,5 +676,267 @@ describe("budgets, pre-screening and watch deltas", () => {
       const current = response.watchDeltas[index]!;
       expect(previous.createdAt).toBeGreaterThanOrEqual(current.createdAt);
     }
+  });
+});
+
+describe("recall phase symmetry across scopes (doc 21 §1.3)", () => {
+  const PHASE_MS_FIELDS = [
+    "visibilityMs",
+    "embedMs",
+    "ftsMs",
+    "vectorMs",
+    "contextMs",
+    "tripleMs",
+    "pprMs",
+    "propositionLiftMs",
+    "fusionMs",
+    "rerankHttpMs",
+    "chainScoringMs",
+    "excerptMs",
+    "decryptMs",
+    "dbMs",
+  ] as const;
+
+  /** Every multi-scope response carries the same 16-field breakdown. */
+  function expectCompletePhases(response: RecallResponse): void {
+    const phases = response.stats.phases;
+    expect(phases).toBeDefined();
+    const present = phases as Record<string, unknown>;
+    expect(Object.keys(present).sort()).toEqual(
+      [...PHASE_MS_FIELDS, "embedCacheHit", "rerankCacheHits"].sort(),
+    );
+    for (const field of PHASE_MS_FIELDS) {
+      const value = present[field];
+      expect(typeof value).toBe("number");
+      expect(Number.isFinite(value as number)).toBe(true);
+      expect(value as number).toBeGreaterThanOrEqual(0);
+      // Doc 21 §1.3: two decimals, never sub-cent noise.
+      expect(Math.abs((value as number) * 100 - Math.round((value as number) * 100))).toBeLessThan(
+        1e-6,
+      );
+    }
+    expect(typeof present.embedCacheHit).toBe("boolean");
+    expect(typeof present.rerankCacheHits).toBe("number");
+  }
+
+  test('wildcard "*" recall emits a complete stats.phases breakdown', async () => {
+    const { engine, human, scope } = setup();
+    const a = scope();
+    const b = scope();
+    const harness = { engine, human, scope };
+    await record(harness, a.id, "Orchid budget approval for the platform team.");
+    await record(harness, b.id, "Orchid budget approval for the payroll team.");
+
+    const response = await engine.recall({
+      scopeIds: "*",
+      query: "orchid budget approval",
+      k: 5,
+      ...FTS_ONLY,
+    });
+    expect(response.status).toBe("ok");
+    expectCompletePhases(response);
+  });
+
+  test("a subset scopeIds recall emits stats.phases", async () => {
+    const { engine, human, scope } = setup();
+    const a = scope();
+    const b = scope();
+    const harness = { engine, human, scope };
+    await record(harness, a.id, "Orchid protocol budget approval document alpha.");
+    await record(harness, b.id, "Orchid protocol budget approval document beta.");
+
+    const response = await engine.recall({
+      scopeIds: [a.id, b.id],
+      query: "orchid protocol budget approval",
+      k: 5,
+      ...FTS_ONLY,
+    });
+    expect(response.status).toBe("ok");
+    expect(response.scopesQueried).toEqual([a.id, b.id]);
+    expectCompletePhases(response);
+  });
+
+  test("the cross-scope reranker pass is visible in stats.phases", async () => {
+    const reranker: Reranker = {
+      id: "mock:cross-encoder",
+      async rerank(_query, documents) {
+        return documents.map((document, index) => ({
+          index,
+          score: document.includes("QX-42") ? 6.2 : 2.1,
+        }));
+      },
+    };
+    const { engine, human, scope } = setup({ reranker });
+    const a = scope("team", "scope_a");
+    const b = scope("team", "scope_b");
+    const harness = { engine, human, scope };
+    await record(harness, a.id, "The calibration meeting reviewed flux metrics.");
+    await record(
+      harness,
+      b.id,
+      "The quantum flux capacitor calibration procedure is documented in runbook QX-42.",
+    );
+
+    const response = await engine.recall({
+      scopeIds: [a.id, b.id],
+      query: "quantum flux capacitor calibration procedure",
+      k: 5,
+      rerank: true,
+      ...FTS_ONLY,
+    });
+    expect(response.status).toBe("ok");
+    expect(response.stats.crossScopeScoring).toBe("reranker");
+    expect(response.stats.reranked).toBe(true);
+    expectCompletePhases(response);
+    const phases = response.stats.phases!;
+    expect(phases.rerankHttpMs).toBeGreaterThanOrEqual(0);
+    expect(typeof response.stats.rerankMs).toBe("number");
+    // `phases.rerankHttpMs` separates the cross-encoder call out of `rerankMs`
+    // (which keeps its historical whole-block meaning), so the two agree here.
+    expect(Math.abs((phases.rerankHttpMs ?? 0) - (response.stats.rerankMs ?? 0))).toBeLessThan(
+      0.02,
+    );
+  });
+
+  test("an empty authorized scope list emits zeroed stats.phases", async () => {
+    let scopeWasQueried = false;
+    const adapter: MultiScopeRecallAdapter = {
+      recallSingleScope: async () => {
+        scopeWasQueried = true;
+        throw new Error("no scope may run without an authorized target");
+      },
+      hasReranker: () => false,
+      isCalibratedEmbedder: () => false,
+      embedQueryVector: async () => undefined,
+      prescreenScopes: async () => [],
+      rerankCandidates: async () => [],
+      lexicalScores: async () => new Map<string, number>(),
+      denseScores: async () => new Map<string, number>(),
+      now: () => Date.now(),
+    };
+
+    const response = await recallAcrossScopes(adapter, { query: "orchid", k: 5 }, []);
+    expect(scopeWasQueried).toBe(false);
+    expect(response.status).toBe("nothing_known");
+    expect(response.abstentionReason).toBe("scope_empty");
+    expect(response.stats.phases).toEqual({
+      visibilityMs: 0,
+      embedMs: 0,
+      ftsMs: 0,
+      vectorMs: 0,
+      contextMs: 0,
+      tripleMs: 0,
+      pprMs: 0,
+      propositionLiftMs: 0,
+      fusionMs: 0,
+      rerankHttpMs: 0,
+      chainScoringMs: 0,
+      excerptMs: 0,
+      decryptMs: 0,
+      dbMs: 0,
+      embedCacheHit: false,
+      rerankCacheHits: 0,
+    });
+  });
+
+  test("a 20-scope prescreened recall aggregates prescreen and per-scope phases", async () => {
+    const scopeIds = Array.from(
+      { length: 20 },
+      (_, index) => `scope:s${String(index).padStart(2, "0")}`,
+    );
+    // A tick-per-call clock makes every measured window deterministic.
+    let clock = 0;
+    const perScopePhases = {
+      visibilityMs: 1,
+      embedMs: 10,
+      ftsMs: 20,
+      vectorMs: 30,
+      contextMs: 40,
+      tripleMs: 50,
+      pprMs: 60,
+      propositionLiftMs: 70,
+      fusionMs: 80,
+      rerankHttpMs: 90,
+      chainScoringMs: 100,
+      excerptMs: 110,
+      decryptMs: 120,
+      dbMs: 130,
+      embedCacheHit: true,
+      rerankCacheHits: 2,
+    } satisfies NonNullable<RecallStats["phases"]>;
+
+    const scopeResponse = (scopeId: string): RecallResponse => ({
+      status: "ok",
+      items: [
+        {
+          id: `ev_${scopeId}`,
+          type: "evidence",
+          scopeId,
+          score: 1,
+          content: "The xylophone quasar needle calibration token is XQ-77.",
+          instruction: false,
+          contentHash: `hash_${scopeId}`,
+          integrity: "agent_derived",
+          recordedAt: 1,
+        },
+      ],
+      watchDeltas: [],
+      fencedContext: "",
+      instruction: false,
+      stats: {
+        scopeId,
+        query: "xylophone quasar needle calibration XQ-77",
+        k: 8,
+        fts: { candidates: 1, bestScore: 1 },
+        vector: { candidates: 1, bestScore: 0.5 },
+        ppr: { candidates: 0, bestScore: 0 },
+        fusedCandidates: 1,
+        returned: 1,
+        abstained: false,
+        elapsedMs: 1,
+        phases: { ...perScopePhases },
+      },
+    });
+
+    const adapter: MultiScopeRecallAdapter = {
+      recallSingleScope: async (request) => scopeResponse(String(request.scopeId)),
+      hasReranker: () => false,
+      isCalibratedEmbedder: () => false,
+      embedQueryVector: async () => new Float32Array([1, 0, 0, 0]),
+      prescreenScopes: async (ids) =>
+        ids.map((scopeId) => ({ scopeId, lexical: 1, dense: 0.5, nonEmpty: true })),
+      rerankCandidates: async () => [],
+      lexicalScores: async () => new Map<string, number>(),
+      denseScores: async () => new Map<string, number>(),
+      now: () => {
+        clock += 1;
+        return clock;
+      },
+    };
+
+    const response = await recallAcrossScopes(
+      adapter,
+      { query: "xylophone quasar needle calibration XQ-77", k: 5 },
+      scopeIds,
+    );
+    expect(response.status).toBe("ok");
+    expect(response.stats.scopesScreened).toBe(20);
+    expect(response.scopesQueried).toHaveLength(MULTI_SCOPE_MAX_ACTIVE);
+    expectCompletePhases(response);
+
+    const phases = response.stats.phases!;
+    const active = MULTI_SCOPE_MAX_ACTIVE;
+    // The 8 active per-scope passes are summed exactly.
+    expect(phases.ftsMs).toBe(active * perScopePhases.ftsMs);
+    expect(phases.decryptMs).toBe(active * perScopePhases.decryptMs);
+    expect(phases.rerankCacheHits).toBe(active * perScopePhases.rerankCacheHits);
+    expect(phases.embedCacheHit).toBe(true);
+    // Coordinator work is added on top: the single query embed (~+1 tick),
+    // the pre-screen probe (vector + db) and the Regime-2 global scoring.
+    expect(phases.embedMs).toBeGreaterThan(active * perScopePhases.embedMs);
+    expect(phases.vectorMs).toBeGreaterThan(active * perScopePhases.vectorMs);
+    expect(phases.dbMs).toBeGreaterThan(active * perScopePhases.dbMs);
+    expect(phases.fusionMs).toBeGreaterThanOrEqual(active * perScopePhases.fusionMs);
+    expect(phases.excerptMs).toBeGreaterThanOrEqual(active * perScopePhases.excerptMs);
   });
 });
