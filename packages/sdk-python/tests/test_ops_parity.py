@@ -6,7 +6,8 @@ Python SDK must mirror one-to-one with the daemon:
 * ``recall`` source-prefix filters (``sourcePrefix``, ``includeSourcePrefixes``,
   ``excludeSourcePrefixes``) forwarded in the JSON body;
 * ``forget_by_source`` on ``POST /v1/forget/by-source``, sync (200) and async
-  (202, ``async: true``) alike, with ``cryptoShred`` and a bounded ``limit``;
+  (202, ``async: true``) alike, with an optional ``cryptoShred`` and a bounded
+  ``limit``;
 * ``forget_status`` / ``forget_abort`` job control;
 * ``archive`` / ``unarchive`` over ``POST /v1/archive``, ``/v1/archive/by-source``
   and ``/v1/unarchive``;
@@ -29,7 +30,6 @@ from __future__ import annotations
 import json
 import sys
 import threading
-import tomllib
 import unittest
 import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -154,7 +154,7 @@ class _Handler(BaseHTTPRequestHandler):
                     {
                         "success": True,
                         "jobId": "fjob_async_1",
-                        "scopeId": payload.get("scopeId"),
+                        "scopeId": payload.get("scope"),
                         "sourcePrefix": payload.get("sourcePrefix"),
                         "status": "queued",
                         "accepted": True,
@@ -165,13 +165,12 @@ class _Handler(BaseHTTPRequestHandler):
                 200,
                 {
                     "success": True,
-                    "jobId": "fjob_sync_1",
-                    "scopeId": payload.get("scopeId"),
+                    "scopeId": payload.get("scope"),
                     "sourcePrefix": payload.get("sourcePrefix"),
-                    "retractedEvidenceIds": ["ev_0001"],
-                    "retractedBeliefIds": [],
-                    "tombstoneIds": ["ts_0001"],
+                    "matched": 1,
+                    "retracted": 1,
                     "failed": 0,
+                    "evidenceIds": ["ev_0001"],
                 },
             )
             return
@@ -197,7 +196,7 @@ class _Handler(BaseHTTPRequestHandler):
                 {
                     "success": True,
                     "jobId": payload.get("jobId"),
-                    "scopeId": payload.get("scopeId"),
+                    "scopeId": payload.get("scope"),
                     "status": "aborted" if payload.get("jobId") else "idle",
                     "aborted": payload.get("jobId") is not None,
                 },
@@ -209,7 +208,7 @@ class _Handler(BaseHTTPRequestHandler):
                 200,
                 {
                     "success": True,
-                    "scopeId": payload.get("scopeId"),
+                    "scopeId": payload.get("scope"),
                     "evidenceId": payload.get("evidenceId"),
                     "archivedEvidenceIds": [payload.get("evidenceId")],
                     "archived": 1,
@@ -222,7 +221,7 @@ class _Handler(BaseHTTPRequestHandler):
                 200,
                 {
                     "success": True,
-                    "scopeId": payload.get("scopeId"),
+                    "scopeId": payload.get("scope"),
                     "sourcePrefix": payload.get("sourcePrefix"),
                     "archivedEvidenceIds": ["ev_0001", "ev_0002"],
                     "archived": 2,
@@ -236,7 +235,7 @@ class _Handler(BaseHTTPRequestHandler):
                 200,
                 {
                     "success": True,
-                    "scopeId": payload.get("scopeId"),
+                    "scopeId": payload.get("scope"),
                     "evidenceId": payload.get("evidenceId"),
                     "sourcePrefix": payload.get("sourcePrefix"),
                     "unarchivedEvidenceIds": [target],
@@ -251,7 +250,7 @@ class _Handler(BaseHTTPRequestHandler):
                 {
                     "success": True,
                     "jobId": "job_0001",
-                    "scopeId": payload.get("scope") or payload.get("scopeId"),
+                    "scopeId": payload.get("scope"),
                     "status": "running",
                     "dryRun": payload.get("dryRun"),
                 },
@@ -276,7 +275,7 @@ class _Handler(BaseHTTPRequestHandler):
                 {
                     "success": True,
                     "jobId": payload.get("jobId"),
-                    "scopeId": payload.get("scopeId"),
+                    "scopeId": payload.get("scope"),
                     "status": "aborted" if payload.get("jobId") else "idle",
                     "aborted": payload.get("jobId") is not None,
                 },
@@ -460,26 +459,30 @@ class ForgetBySourceTest(OpsParityTestBase):
         self.assertEqual(
             call["body"],
             {
-                "scopeId": "scope:team",
+                "scope": "scope:team",
                 "sourcePrefix": "upload://notes/",
                 "reason": "bucket retired",
-                "cryptoShred": True,
                 "limit": 250,
             },
         )
-        self.assertEqual(payload["jobId"], "fjob_sync_1")
-        self.assertEqual(payload["retractedEvidenceIds"], ["ev_0001"])
+        # The published ForgetBySourceResult keys, decoded unchanged.
+        self.assertEqual(payload["scopeId"], "scope:team")
+        self.assertEqual(payload["matched"], 1)
+        self.assertEqual(payload["retracted"], 1)
+        self.assertEqual(payload["failed"], 0)
+        self.assertEqual(payload["evidenceIds"], ["ev_0001"])
+        self.assertNotIn("retractedEvidenceIds", payload)
 
     def test_default_scope_is_the_clients_single_scope(self) -> None:
         self.client().forget_by_source(source_prefix="upload://notes/")
         self.assertEqual(
-            self.state.last("/v1/forget/by-source")["body"]["scopeId"], DEFAULT_SCOPE
+            self.state.last("/v1/forget/by-source")["body"]["scope"], DEFAULT_SCOPE
         )
 
     def test_pinned_client_scope_is_the_default_write_scope(self) -> None:
         self.client(scope="scope:team").forget_by_source(source_prefix="upload://notes/")
         self.assertEqual(
-            self.state.last("/v1/forget/by-source")["body"]["scopeId"], "scope:team"
+            self.state.last("/v1/forget/by-source")["body"]["scope"], "scope:team"
         )
 
     def test_async_mode_requests_the_202_path_and_returns_it_unchanged(self) -> None:
@@ -487,6 +490,7 @@ class ForgetBySourceTest(OpsParityTestBase):
             source_prefix="upload://notes/", async_mode=True
         )
         body = self.state.last("/v1/forget/by-source")["body"]
+        self.assertEqual(body["scope"], DEFAULT_SCOPE)
         self.assertIs(body["async"], True)
         self.assertEqual(payload["jobId"], "fjob_async_1")
         self.assertEqual(payload["status"], "queued")
@@ -495,6 +499,20 @@ class ForgetBySourceTest(OpsParityTestBase):
     def test_async_key_is_absent_unless_requested(self) -> None:
         self.client().forget_by_source(source_prefix="upload://notes/", async_mode=False)
         self.assertNotIn("async", self.state.last("/v1/forget/by-source")["body"])
+
+    def test_crypto_shred_is_omitted_by_default(self) -> None:
+        self.client().forget_by_source(source_prefix="upload://notes/", crypto_shred=None)
+        self.assertNotIn(
+            "cryptoShred", self.state.last("/v1/forget/by-source")["body"]
+        )
+
+    def test_crypto_shred_true_is_sent_when_requested(self) -> None:
+        self.client().forget_by_source(
+            source_prefix="upload://notes/", crypto_shred=True
+        )
+        self.assertIs(
+            self.state.last("/v1/forget/by-source")["body"]["cryptoShred"], True
+        )
 
     def test_crypto_shred_can_be_disabled(self) -> None:
         self.client().forget_by_source(
@@ -591,7 +609,7 @@ class ForgetJobControlTest(OpsParityTestBase):
     def test_abort_without_a_job_id_targets_the_write_scope(self) -> None:
         payload = self.client().forget_abort()
         self.assertEqual(
-            self.state.last("/v1/forget/abort")["body"], {"scopeId": DEFAULT_SCOPE}
+            self.state.last("/v1/forget/abort")["body"], {"scope": DEFAULT_SCOPE}
         )
         self.assertEqual(payload["status"], "idle")
         self.assertIs(payload["aborted"], False)
@@ -600,7 +618,7 @@ class ForgetJobControlTest(OpsParityTestBase):
         self.client().forget_abort(job_id="fjob_1", scope="scope:repo-a")
         self.assertEqual(
             self.state.last("/v1/forget/abort")["body"],
-            {"jobId": "fjob_1", "scopeId": "scope:repo-a"},
+            {"jobId": "fjob_1", "scope": "scope:repo-a"},
         )
 
     def test_abort_rejects_wildcard_and_array_scopes(self) -> None:
@@ -621,7 +639,7 @@ class ArchiveTest(OpsParityTestBase):
         self.assertEqual(
             call["body"],
             {
-                "scopeId": "scope:team",
+                "scope": "scope:team",
                 "evidenceId": "ev_0001",
                 "reason": "superseded",
             },
@@ -637,7 +655,7 @@ class ArchiveTest(OpsParityTestBase):
         self.assertEqual(
             call["body"],
             {
-                "scopeId": DEFAULT_SCOPE,
+                "scope": DEFAULT_SCOPE,
                 "sourcePrefix": "upload://notes/",
                 "reason": "bucket retired",
                 "limit": 100,
@@ -683,7 +701,7 @@ class ArchiveTest(OpsParityTestBase):
         payload = self.client().unarchive(evidence_id="ev_0001", scope="scope:team")
         self.assertEqual(
             self.state.last("/v1/unarchive")["body"],
-            {"scopeId": "scope:team", "evidenceId": "ev_0001"},
+            {"scope": "scope:team", "evidenceId": "ev_0001"},
         )
         self.assertEqual(payload["unarchived"], 1)
 
@@ -692,7 +710,7 @@ class ArchiveTest(OpsParityTestBase):
         self.assertEqual(
             self.state.last("/v1/unarchive")["body"],
             {
-                "scopeId": DEFAULT_SCOPE,
+                "scope": DEFAULT_SCOPE,
                 "sourcePrefix": "upload://notes/",
                 "limit": 50,
             },
@@ -805,7 +823,7 @@ class EnrichOpsTest(OpsParityTestBase):
     def test_enrich_abort_by_scope(self) -> None:
         self.client().enrich_abort(scope="scope:team")
         self.assertEqual(
-            self.state.last("/v1/enrich/abort")["body"], {"scopeId": "scope:team"}
+            self.state.last("/v1/enrich/abort")["body"], {"scope": "scope:team"}
         )
 
     def test_enrich_abort_rejects_wildcard_and_array_scopes(self) -> None:
@@ -892,8 +910,16 @@ class BackwardsCompatibilityTest(OpsParityTestBase):
         )
 
     def test_pyproject_still_declares_zero_dependencies(self) -> None:
-        pyproject = tomllib.loads((PACKAGE_ROOT / "pyproject.toml").read_text("utf-8"))
-        self.assertEqual(pyproject["project"]["dependencies"], [])
+        # ``tomllib`` is 3.11+, while the wheel supports 3.10 — inspect the one
+        # line instead of importing a version-gated module.
+        text = (PACKAGE_ROOT / "pyproject.toml").read_text("utf-8")
+        self.assertIn("[project]", text)
+        dependency_lines = [
+            line.strip()
+            for line in text.splitlines()
+            if line.strip().startswith("dependencies")
+        ]
+        self.assertEqual(dependency_lines, ["dependencies = []"])
 
     def test_ops_methods_are_keyword_only(self) -> None:
         client = self.client()

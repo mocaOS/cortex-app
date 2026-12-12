@@ -94,14 +94,14 @@ client.recall("deploy cadence", source_prefix="upload://runbooks/")
 client.recall("deploy cadence", include_source_prefixes=["upload://runbooks/", "upload://wiki/"])
 client.recall("deploy cadence", exclude_source_prefixes="upload://archive/")
 
-# Forget a whole source prefix. Sync answers retracted ids + tombstones:
+# Forget a whole source prefix. Sync answers the published counts + evidence ids:
 sync = client.forget_by_source(source_prefix="upload://legacy/", reason="bucket retired")
-print(sync["retractedEvidenceIds"], sync["tombstoneIds"])
+print(sync["matched"], sync["retracted"], sync["failed"], sync["evidenceIds"])
 
 # ...or run it in the background and supervise the job (HTTP 202 under the hood):
 job = client.forget_by_source(source_prefix="upload://legacy/", reason="bucket retired",
                               async_mode=True, crypto_shred=True, limit=5000)
-client.forget_status(job_id=job["jobId"])   # status, processed, retractedEvidenceIds, failed
+client.forget_status(job_id=job["jobId"])   # status, processed, matched, retracted, failed
 client.forget_status()                      # newest prefix-forget job of the pinned scope
 client.forget_abort(job_id=job["jobId"])    # idempotent: status "aborted" or "idle"
 
@@ -126,11 +126,13 @@ client.stats(scope="scope:repo-auth")
 client.stats(scope_ids=["scope:repo-auth", "scope:repo-billing"])
 ```
 
-- `forget_by_source` sends `scopeId`, `sourcePrefix`, `cryptoShred` and an
-  optional `reason`/`limit` to `POST /v1/forget/by-source`. `async_mode=True`
-  adds `async: true`; both the sync 200 payload and the async 202 payload are
-  returned decoded and unchanged, so callers branch on `jobId`/`status` instead
-  of an HTTP status they never see.
+- `forget_by_source` sends `scope`, `sourcePrefix` and an optional
+  `reason`/`limit` to `POST /v1/forget/by-source`; `cryptoShred` is sent only
+  when `crypto_shred` is passed explicitly. A sync answer is the published
+  `ForgetBySourceResult` (`matched`, `retracted`, `failed`, `evidenceIds`).
+  `async_mode=True` adds `async: true`; both the sync 200 payload and the async
+  202 payload are returned decoded and unchanged, so callers branch on
+  `jobId`/`status` instead of an HTTP status they never see.
 - `forget_status` / `forget_abort` and `enrich_abort` name one job by `job_id`,
   or fall back to the (single) write scope. A wildcard or array scope is
   rejected before the request.

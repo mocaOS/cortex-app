@@ -709,7 +709,7 @@ class CortexClient:
         scope_id: Optional[str] = None,
         scope: Optional[str] = None,
         limit: Optional[int] = None,
-        crypto_shred: bool = True,
+        crypto_shred: Optional[bool] = None,
         async_mode: bool = False,
     ) -> Dict[str, Any]:
         """``POST /v1/forget/by-source`` — retract every row under one prefix.
@@ -721,17 +721,23 @@ class CortexClient:
 
         ``async_mode=True`` asks the daemon for the background path: the body
         carries ``async: true`` and the daemon answers 202 with a job id. The
-        decoded payload is returned unchanged either way — sync answers carry
-        ``retractedEvidenceIds``/``tombstoneIds``, async answers carry
+        decoded payload is returned unchanged either way — a sync answer is the
+        published ``ForgetBySourceResult`` (``matched``, ``retracted``,
+        ``failed``, ``evidenceIds``), an async answer carries
         ``jobId``/``status`` — so the caller can branch on the payload, not on
         the HTTP status it never sees. Supervise an async run with
         :meth:`forget_status` / :meth:`forget_abort`.
+
+        ``crypto_shred`` is omitted from the body when left as ``None`` (the
+        faithful default for ``ForgetBySourceRequest``); pass ``True``/``False``
+        to send ``cryptoShred`` explicitly.
         """
         body: Dict[str, Any] = {
-            "scopeId": self._write_scope(scope_id, scope),
+            "scope": self._write_scope(scope_id, scope),
             "sourcePrefix": _write_source_prefix(source_prefix),
-            "cryptoShred": bool(crypto_shred),
         }
+        if crypto_shred is not None:
+            body["cryptoShred"] = bool(crypto_shred)
         if reason is not None:
             body["reason"] = validate_forget_reason(reason)
         if limit is not None:
@@ -780,7 +786,7 @@ class CortexClient:
         if job:
             body["jobId"] = job
         if scope_id is not None or scope is not None or not job:
-            body["scopeId"] = self._write_scope(scope_id, scope)
+            body["scope"] = self._write_scope(scope_id, scope)
         return self._request("POST", "/v1/forget/abort", body)
 
     def archive(
@@ -806,7 +812,7 @@ class CortexClient:
         and a wildcard ``source_prefix="*"`` is rejected, because a write never
         fans out beyond the target the caller named.
         """
-        body: Dict[str, Any] = {"scopeId": self._write_scope(scope_id, scope)}
+        body: Dict[str, Any] = {"scope": self._write_scope(scope_id, scope)}
         target = _clean_id(evidence_id)
         prefix = _source_prefix(source_prefix)
         if target and prefix:
@@ -846,7 +852,7 @@ class CortexClient:
         The scope is strictly single and a wildcard prefix is rejected before
         the request.
         """
-        body: Dict[str, Any] = {"scopeId": self._write_scope(scope_id, scope)}
+        body: Dict[str, Any] = {"scope": self._write_scope(scope_id, scope)}
         target = _clean_id(evidence_id)
         prefix = _source_prefix(source_prefix)
         if target and prefix:
@@ -1125,7 +1131,7 @@ class CortexClient:
         if job:
             body["jobId"] = job
         if scope_id is not None or scope is not None or not job:
-            body["scopeId"] = self._write_scope(scope_id, scope)
+            body["scope"] = self._write_scope(scope_id, scope)
         return self._request("POST", "/v1/enrich/abort", body)
 
     # -- transport -----------------------------------------------------------
