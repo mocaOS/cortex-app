@@ -111,6 +111,24 @@ when the operator really does share one store between the two.
 It also prints `cli_fallback_permitted`, `cli_fallback_forced`,
 `url_is_loopback` and the circuit-breaker fields.
 
+Plain `hermes cortex status` never touches the network, so it has **not probed**
+the daemon yet. The human lines say exactly that instead of a misleading
+`transport: none` / `daemon_reachable=unknown` — an operator whose daemon is up
+and healthy would otherwise read it as "no transport configured":
+
+```
+cortex: available (url=http://127.0.0.1:8787, scope=private)
+transport: http+cli (not probed; config-only)
+circuit: closed (daemon_reachable=not probed (run 'hermes cortex verify' to probe))
+```
+
+Once something actually reached the daemon in this process — `hermes cortex
+status --advice` or `hermes cortex verify` — both lines carry the real values
+(`transport: http`, `daemon_reachable=yes|no`). `--json` stays machine-stable
+either way: `configured_transport` is always the configured value, while
+`transport` is `"none"` and `daemon_reachable` is `null` until a probe runs,
+and `reachability_probed` reports `false`/`true` accordingly.
+
 ### Circuit breaker and HTTP-only ambient prefetch
 
 Every `CortexClient` carries its **own** HTTP circuit breaker (`closed →
@@ -350,7 +368,7 @@ automatically; `register_cli(subparser)` is the entry point):
 
 | Command | What it does | Network |
 |---|---|---|
-| `hermes cortex status` | Local config/availability probe (URL, scope, CLI, transport) | none |
+| `hermes cortex status` | Local config/availability probe (URL, scope, CLI, transport); reports `not probed` until `--advice`/`verify` runs | none |
 | `hermes cortex status --advice` | the same, plus one `/health` probe and live tier advice | yes |
 | `hermes cortex verify` | `/health` + one-item recall probe + tier advice | yes |
 | `hermes cortex recall <query>` | Evidence-first recall; all authorized scopes unless `CORTEX_SCOPE` pins one (`--scope ID`, `--scopes A,B`, `--all-scopes` overrides a pin) | yes |
