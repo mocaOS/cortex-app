@@ -366,6 +366,27 @@ function ipv4Parts(ip: string): [number, number, number, number] | undefined {
 }
 
 /**
+ * Loopback bind/peer host: `localhost`, `127.0.0.0/8`, `::1`.
+ *
+ * Case-insensitive, tolerant of a `[::1]` bracket pair and of a trailing dot
+ * (`localhost.`), and never true for a wildcard (`0.0.0.0`, `::`) — a wildcard
+ * is reachable from the network even though its address family is local.
+ */
+export function isLoopbackHost(host: string): boolean {
+  const raw = typeof host === "string" ? host.trim() : "";
+  if (raw.length === 0) return false;
+  let value = raw;
+  if (value.startsWith("[") && value.endsWith("]")) value = value.slice(1, -1);
+  value = value.toLowerCase();
+  if (value.endsWith(".")) value = value.slice(0, -1);
+  if (value === "localhost") return true;
+  if (value === "::1" || value === "0:0:0:0:0:0:0:1") return true;
+  if (value === "::ffff:127.0.0.1") return true;
+  const v4 = ipv4Parts(value);
+  return v4 !== undefined && v4[0] === 127;
+}
+
+/**
  * Loopback, RFC1918, CGNAT/link-local and ULA space: the peers a local proxy
  * plausibly connects from, i.e. the only peers whose forwarded headers mean
  * anything.
