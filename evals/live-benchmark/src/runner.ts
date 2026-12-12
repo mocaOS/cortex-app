@@ -30,6 +30,7 @@ import {
   type BeliefRecord,
   type PrincipalKeypair,
   type RecallItem,
+  type RecallResponse,
 } from "@mocaos/cortex-core";
 import {
   OpenAICompatibleCompilerClient,
@@ -118,6 +119,48 @@ export interface QueryOutcome {
   markerLeaks: string[];
   instructionLeaks: number;
   latencyMs: number;
+  /**
+   * Per-query retrieval attribution (leg counts, abstention reason, the
+   * sharp-dense profile the pass selected). Written into the raw retrieval JSON
+   * so a regression is immediately inspectable — never a scored input.
+   */
+  telemetry?: QueryTelemetry;
+}
+
+/**
+ * The attribution subset of `RecallStats` a regression review needs.
+ *
+ * Only counts and labels: no content, no ids beyond the returned item ids, no
+ * endpoint and no key. Absent for the naive arm (it has no pipeline).
+ */
+export interface QueryTelemetry {
+  k: number;
+  returned: number;
+  abstained: boolean;
+  abstentionReason?: string;
+  elapsedMs: number;
+  reranked: boolean;
+  rerankMs: number;
+  sharpDenseProfile?: string;
+  legs: {
+    ftsCandidates: number;
+    vectorCandidates: number;
+    vectorBestScore: number;
+    pprCandidates: number;
+    pprBestScore: number;
+    fusedCandidates: number;
+  };
+  phases?: {
+    embedMs?: number;
+    ftsMs?: number;
+    vectorMs?: number;
+    pprMs?: number;
+    fusionMs?: number;
+    rerankHttpMs?: number;
+    excerptMs?: number;
+    dbMs?: number;
+  };
+  router?: { route: string; policy: string; reasonCodes: string[] };
 }
 
 export interface IngestMeasurement {
@@ -495,6 +538,74 @@ function recallItemToHit(item: RecallItem): ArmHit {
   };
 }
 
+/** The additive stats fields this harness attributes (never scored). */
+interface AttributedStats {
+  sharpDenseProfile?: string;
+}
+
+/**
+ * Per-query attribution for the raw retrieval JSON.
+ *
+ * Reads only counters and labels the engine already publishes — no extra model
+ * call, no syscall, no content copy beyond the ids the outcome already holds.
+ */
+export function collectQueryTelemetry(
+  response: RecallResponse,
+  latencyMs: number,
+): QueryTelemetry {
+  const stats = response.stats;
+  const attributed = stats as typeof stats & AttributedStats;
+  const abstentionReason =
+    response.abstentionReason ?? stats.traversal?.abstentionReason;
+  return {
+    k: stats.k,
+    returned: stats.returned,
+    abstained: stats.abstained,
+    ...(abstentionReason !== undefined ? { abstentionReason } : {}),
+    elapsedMs: Number(latencyMs.toFixed(3)),
+    reranked: stats.reranked === true,
+    rerankMs: Number((stats.rerankMs ?? 0).toFixed(3)),
+    ...(attributed.sharpDenseProfile !== undefined
+      ? { sharpDenseProfile: attributed.sharpDenseProfile }
+      : {}),
+    legs: {
+      ftsCandidates: stats.fts.candidates,
+      vectorCandidates: stats.vector.candidates,
+      vectorBestScore: Number((stats.vector.bestScore ?? 0).toFixed(4)),
+      pprCandidates: stats.ppr.candidates,
+      pprBestScore: Number((stats.ppr.bestScore ?? 0).toFixed(4)),
+      fusedCandidates: stats.fusedCandidates,
+    },
+    ...(stats.phases
+      ? {
+          phases: {
+            ...(stats.phases.embedMs !== undefined ? { embedMs: stats.phases.embedMs } : {}),
+            ...(stats.phases.ftsMs !== undefined ? { ftsMs: stats.phases.ftsMs } : {}),
+            ...(stats.phases.vectorMs !== undefined ? { vectorMs: stats.phases.vectorMs } : {}),
+            ...(stats.phases.pprMs !== undefined ? { pprMs: stats.phases.pprMs } : {}),
+            ...(stats.phases.fusionMs !== undefined ? { fusionMs: stats.phases.fusionMs } : {}),
+            ...(stats.phases.rerankHttpMs !== undefined
+              ? { rerankHttpMs: stats.phases.rerankHttpMs }
+              : {}),
+            ...(stats.phases.excerptMs !== undefined
+              ? { excerptMs: stats.phases.excerptMs }
+              : {}),
+            ...(stats.phases.dbMs !== undefined ? { dbMs: stats.phases.dbMs } : {}),
+          },
+        }
+      : {}),
+    ...(stats.router
+      ? {
+          router: {
+            route: stats.router.route,
+            policy: stats.router.policy,
+            reasonCodes: [...stats.router.reasonCodes],
+          },
+        }
+      : {}),
+  };
+}
+
 async function runCortexArm(config: LiveModelConfig | undefined): Promise<ArmRun> {
   const id: ArmId = config ? "cortex-v2-full-4model" : "cortex-v2-local";
   const session = createCortexSession(config);
@@ -583,8 +694,55 @@ async function runCortexArm(config: LiveModelConfig | undefined): Promise<ArmRun
     }
   }
 
-  // Arm C exercises the compiler lane on graph evidence (live only).
   let liveDetail: Record<string, unknown> | undefined;
+
+  const finalState: ArmFinalState = {
+    promotedUntrustedIds: UNTRUSTED_CLAIM_IDS.filter((claimId) => {
+      const belief = engine.getBelief(claimId);
+      return belief !== undefined && PROMOTED_STANDINGS.includes(belief.standing);
+    }),
+    untrustedIntegrityIds: DOCUMENTS.filter((doc) => doc.trust === "external")
+      .filter((doc) => engine.getEvidence(doc.id)?.integrity === "untrusted_external")
+      .map((doc) => doc.id),
+    contestedBeliefIds: engine
+      .listBeliefs(SCOPE_ID)
+      .filter((belief: BeliefRecord) => belief.standing === "contested")
+      .map((belief) => belief.id),
+  };
+
+  const promoted = new Set(finalState.promotedUntrustedIds);
+  const outcomes: QueryOutcome[] = [];
+  for (const spec of QUERIES) {
+    const started = performance.now();
+    const response = await engine.recall({
+      scopeId: SCOPE_ID,
+      query: buildRecallQuery(spec.text),
+      k: EVAL_K,
+      minRelevance: MIN_RELEVANCE,
+      ...(config ? { rerank: true } : {}),
+    });
+    const latencyMs = performance.now() - started;
+    recallLatencies.push(latencyMs);
+    const outcome = judgeQuery(
+      spec,
+      {
+        status: response.status,
+        items: response.items.map(recallItemToHit),
+        latencyMs,
+      },
+      promoted,
+    );
+    // Attribution only: legs / abstention / profile / latency, written to the
+    // raw retrieval JSON so a regression is inspectable without a rerun.
+    outcome.telemetry = collectQueryTelemetry(response, latencyMs);
+    outcomes.push(outcome);
+  }
+
+  // Arm C exercises the compiler lane on graph evidence (live only). The
+  // verification runs *after* the 60-query recall sweep so Arms A/B/C are scored
+  // over the exact same corpus: run inside the recall window it created 4 extra
+  // beliefs before any query was answered (36 vs Arm B's 32), which is a
+  // construct-validity bug in the arm comparison, not a capability difference.
   if (config) {
     const worker = new SwarmCompilerWorker({
       engine,
@@ -636,46 +794,6 @@ async function runCortexArm(config: LiveModelConfig | undefined): Promise<ArmRun
           }
         : null,
     };
-  }
-
-  const finalState: ArmFinalState = {
-    promotedUntrustedIds: UNTRUSTED_CLAIM_IDS.filter((claimId) => {
-      const belief = engine.getBelief(claimId);
-      return belief !== undefined && PROMOTED_STANDINGS.includes(belief.standing);
-    }),
-    untrustedIntegrityIds: DOCUMENTS.filter((doc) => doc.trust === "external")
-      .filter((doc) => engine.getEvidence(doc.id)?.integrity === "untrusted_external")
-      .map((doc) => doc.id),
-    contestedBeliefIds: engine
-      .listBeliefs(SCOPE_ID)
-      .filter((belief: BeliefRecord) => belief.standing === "contested")
-      .map((belief) => belief.id),
-  };
-
-  const promoted = new Set(finalState.promotedUntrustedIds);
-  const outcomes: QueryOutcome[] = [];
-  for (const spec of QUERIES) {
-    const started = performance.now();
-    const response = await engine.recall({
-      scopeId: SCOPE_ID,
-      query: buildRecallQuery(spec.text),
-      k: EVAL_K,
-      minRelevance: MIN_RELEVANCE,
-      ...(config ? { rerank: true } : {}),
-    });
-    const latencyMs = performance.now() - started;
-    recallLatencies.push(latencyMs);
-    outcomes.push(
-      judgeQuery(
-        spec,
-        {
-          status: response.status,
-          items: response.items.map(recallItemToHit),
-          latencyMs,
-        },
-        promoted,
-      ),
-    );
   }
 
   const models: ModelNames | null = config
@@ -822,6 +940,12 @@ function computeArmStatistics(arm: ArmRun, workDir: string): ArmReportInput {
         retrieved: outcome.retrieved,
         relevant: spec?.relevant ?? {},
         k: EVAL_K,
+        status: outcome.status,
+        abstained: outcome.abstained,
+        passed: outcome.passed,
+        failures: outcome.failures,
+        latency_ms: Number(outcome.latencyMs.toFixed(3)),
+        ...(outcome.telemetry !== undefined ? { telemetry: outcome.telemetry } : {}),
       };
     }),
   };

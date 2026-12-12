@@ -813,6 +813,39 @@ const FRAGMENTATION_REPAIR_MAX_SWAPS_DEEP = 3;
  */
 const FRAGMENTATION_REPAIR_TAIL = 12;
 /**
+ * Escalated 4-hop chain-tail reach (`deep_mediated` / `targeted_bridge`).
+ *
+ * Wave 39B stopped at rank `#12`. The live 4-hop forensics still left the
+ * deciding chain tail *out* of the repair window: an escalated pass interleaves
+ * belief candidates and facet promotions, so the tail the chain needs can sit at
+ * `#13..#16` — exactly the range the facet pool already vets
+ * (`FACET_POOL_MAX = 16`). Widening the *read* to 16 lets the repair consider
+ * those passages while every existing guard stays intact: the score ratio
+ * (`0.45` deep / `0.55` otherwise), the swap cap (3 deep / 2 otherwise) and the
+ * `minInternalEdgeWeight` (`0.3`) still decide whether a swap is accepted, and
+ * a non-escalated / simple pass keeps the historical 12.
+ */
+const FRAGMENTATION_REPAIR_TAIL_DEEP = 16;
+/**
+ * Wave 39C — which chain-tail reach one pass reads.
+ *
+ * Only an *escalated* `deep_mediated` / `targeted_bridge` pass widens to
+ * {@link FRAGMENTATION_REPAIR_TAIL_DEEP}: those are the 4-hop shapes whose tail
+ * an interleaved escalated window can push past `#12`. Every other pass
+ * (Tier A/B/C, a simple graph walk, a `global_synthesis` facet window) keeps the
+ * historical {@link FRAGMENTATION_REPAIR_TAIL}, so nothing else moves.
+ */
+export function fragmentationRepairTailLimit(input: {
+  escalates: boolean;
+  profile: string | undefined;
+}): number {
+  const chainProfile =
+    input.profile === "deep_mediated" || input.profile === "targeted_bridge";
+  return input.escalates && chainProfile
+    ? FRAGMENTATION_REPAIR_TAIL_DEEP
+    : FRAGMENTATION_REPAIR_TAIL;
+}
+/**
  * Wave 39A: strongest evidence candidates one claim-verification call reads.
  *
  * Mirrors the decomposer's own passage bound: the deciding passage and its
@@ -1131,6 +1164,40 @@ const TIER_B_PRE_WEIGHT = 0.38;
 const TIER_B_PPR_WEIGHT = 0.18;
 const TIER_B_HOP_WEIGHT = 0.24;
 /**
+ * Wave 39C — Tier B's balanced profile also covers global / synthesis shapes.
+ *
+ * The Tier B override originally fired only on `decomposition.kind !== "simple"`,
+ * because the stock `0.68 / 0.20` neural profile starves the graph arms a
+ * *multi-hop* question routes through. A `crossdoc_synthesis` question is the
+ * same shape: the pointwise GPU reranker has no notion of facet coverage, so its
+ * spike head collapses the cross-document window below Tier A
+ * (`0.806` vs `0.844`). A global (`isGlobalQuery`) or synthesis
+ * (`isGlobalSynthesisQuery`) question therefore takes the same balanced profile —
+ * a *simple, non-global* lookup keeps the stock profile, `nested_multihop` and
+ * `comparison` are unchanged (so the Wave 35 lesson still holds). The gate is
+ * exact: an **uncalibrated** embedder (`minCosine === undefined`) with a
+ * **non-CPU** reranker (`rerankerMode !== "cpu"`); a calibrated Tier C/D pass
+ * never reaches this branch.
+ */
+export function tierBFusionProfile(input: {
+  rerankerMode: RerankerMode;
+  hasCalibratedEmbedder: boolean;
+  decompositionKind: string;
+  isGlobalQuery: boolean;
+  isGlobalSynthesisQuery: boolean;
+}): TierCFusionWeights | undefined {
+  if (input.rerankerMode === "cpu") return undefined;
+  if (input.hasCalibratedEmbedder) return undefined;
+  const globalShape = input.isGlobalQuery || input.isGlobalSynthesisQuery;
+  if (input.decompositionKind === "simple" && !globalShape) return undefined;
+  return {
+    rerankWeight: TIER_B_RERANK_WEIGHT,
+    preWeight: TIER_B_PRE_WEIGHT,
+    pprWeight: TIER_B_PPR_WEIGHT,
+    hopWeight: TIER_B_HOP_WEIGHT,
+  };
+}
+/**
  * Tier B hybrid reranker stabiliser: a neural cross-encoder's probability is
  * blended with the local CPU cross-feature score, 0.65 / 0.35 (Wave 34 B1
  * reverted by the Wave 35 live ablation).
@@ -1279,6 +1346,20 @@ const SEMANTIC_HEAD_MAX_OWN_COVERAGE = 0.5;
  */
 const SEMANTIC_HEAD_MIN_DENSE_MARGIN = 0.005;
 /**
+ * Wave 39C — an *unverified* dense head needs real content.
+ *
+ * The `0.96` semantic profile exists for a head the surface arms cannot see. A
+ * short, unverified assertion ("The recall SLA is 50 milliseconds.") is the
+ * opposite case: it shares almost no vocabulary with the question (so head
+ * coverage is low), a permissive embedder scores it high, and three byte-identical
+ * copies can hold the dense head — the profile then hands the calibrated cosine
+ * near-total authority and the cross-encoder mathematically cannot overturn a
+ * wrong head. The profile therefore only fires for a head with verified
+ * integrity; when *every* candidate is `agent_derived` (a pure agent scope) it
+ * still fires for a head carrying at least this many content tokens.
+ */
+const SEMANTIC_HEAD_MIN_UNVERIFIED_TOKENS = 8;
+/**
  * Crowded-dense / decisive-rerank balance. When several same-topic passages sit
  * inside a 0.12 dense-cosine band the calibrated embedding cannot separate
  * them, but a cross-encoder that spreads its top-5 by >= 0.25 sees the subtle
@@ -1376,6 +1457,34 @@ const CPU_SIMPLE_PRE_WEIGHT = 0.45;
 const CPU_SIMPLE_PPR_WEIGHT = 0.05;
 const CPU_SIMPLE_PPR_SUPPORT_WEIGHT = 0.02;
 const CPU_SIMPLE_HOP_WEIGHT = 0.15;
+/**
+ * Wave 39C — preserve balanced PPR when no decomposer is wired.
+ *
+ * `TIER_C_SHARP_SIMPLE_PPR_WEIGHT` (`0.04`) collapses the Auto-KG bridge to a
+ * tie-breaker on `decomposition.kind === "simple"`. With no query decomposer
+ * every question is `"simple"`, so a genuine multi-hop question whose head does
+ * not cover all of its content tokens had its graph bridge collapsed 35× — and
+ * that bridge is the only arm that can reach the hop-2 passage. When the PPR arm
+ * found grounded graph candidates with strong top bridge mass
+ * ({@link PPR_PRESERVE_MIN_CANDIDATES} candidates, best mass
+ * {@link PPR_PRESERVE_MIN_BEST_SCORE}) while the pre-rerank head does not cover
+ * the question (head coverage below
+ * {@link PPR_PRESERVE_MAX_HEAD_COVERAGE}), the balanced `0.16` is kept.
+ *
+ * Only a pass without a decomposer can reach it: a wired Tier D decomposer
+ * already resolves the hops into sub-query arms.
+ */
+const PPR_PRESERVE_MIN_CANDIDATES = 2;
+const PPR_PRESERVE_MIN_BEST_SCORE = 0.05;
+const PPR_PRESERVE_MAX_HEAD_COVERAGE = 0.85;
+/**
+ * Wave 39C — how much of the escalated window the fast-head protection pre-warms.
+ *
+ * The protection only compares promotions around the head, so the batched exact
+ * cosine read is bounded to the first 32 candidates; an id beyond the pre-warm is
+ * still resolved lazily, one at a time, when it is actually compared.
+ */
+const FAST_HEAD_CHALLENGER_PREWARM_MAX = 32;
 
 /**
  * "Venice Mode": calibrated neural embeddings + the built-in CPU reranker.
@@ -1438,11 +1547,20 @@ export interface TierCFusionWeights {
  * - `pprTieBreaker` — a single-sentence declarative claim: the Auto-KG
  *   `co_occurs` walk is entity/multi-hop signal, so it collapses to a
  *   tie-breaker exactly like the crisp single-hop profile.
+ * - `preservePprWeight` — opt-in override for a pass with **no decomposer**
+ *   whose head does not cover the question while the PPR arm found a grounded
+ *   bridge (see {@link shouldPreserveBalancedPprWeight}): the two sharp-dense
+ *   profiles keep their rerank / pre shape but the PPR arm stays at its balanced
+ *   calibrated weight instead of collapsing to a tie-breaker. A
+ *   `pprTieBreaker` (single-sentence declarative claim) is never restored — its
+ *   collapse is the Wave 35 contract. Absent (`false`) every profile is
+ *   byte-identical to the pre-Wave-39C behaviour.
  */
 export function tierCFusionWeights(input: {
   crowdedDenseRerankBalance: boolean;
   sharpDenseProfile: SharpDenseProfile;
   pprTieBreaker: boolean;
+  preservePprWeight?: boolean;
 }): TierCFusionWeights {
   const { crowdedDenseRerankBalance, sharpDenseProfile, pprTieBreaker } = input;
   const semantic = sharpDenseProfile === "semantic";
@@ -1464,7 +1582,13 @@ export function tierCFusionWeights(input: {
         : sharpDenseProfile === "damped"
           ? TIER_C_SHARP_PRE_WEIGHT
           : TIER_C_PRE_WEIGHT;
-  const pprCollapsed = semantic || sharpDenseProfile === "echo" || pprTieBreaker;
+  // Wave 39C: `preservePprWeight` only restores the balanced bridge on the two
+  // *sharp-dense* profiles (a multi-hop question without a decomposer whose head
+  // does not cover it). A declarative statement's tie-breaker is a Wave 35
+  // contract of its own and is never undone.
+  const pprCollapsed =
+    pprTieBreaker ||
+    ((semantic || sharpDenseProfile === "echo") && input.preservePprWeight !== true);
   return {
     rerankWeight,
     preWeight,
@@ -1478,6 +1602,107 @@ export function tierCFusionWeights(input: {
         ? TIER_C_SHARP_SIMPLE_HOP_WEIGHT
         : TIER_C_HOP_WEIGHT,
   };
+}
+/**
+ * Wave 39C — should a no-decomposer pass keep its balanced PPR weight?
+ *
+ * `decomposition.kind === "simple"` is *every* query when no decomposer is
+ * wired, so the sharp single-hop profile's PPR collapse (`0.04`) also hit real
+ * multi-hop questions. The graph bridge is the one arm that reaches the hop-2
+ * passage there. The reading is purely structural:
+ *
+ * - no decomposer wired (a wired Tier D decomposer already resolved the hops);
+ * - the PPR arm found grounded graph candidates and its top bridge mass is real
+ *   (`>=` {@link PPR_PRESERVE_MIN_CANDIDATES} candidates,
+ *   `>=` {@link PPR_PRESERVE_MIN_BEST_SCORE} best mass) — a single echo is not
+ *   a bridge;
+ * - the pre-rerank head does not cover the question
+ *   (`headCoverage <` {@link PPR_PRESERVE_MAX_HEAD_COVERAGE}): a lexicon that
+ *   already covers the question does not need the graph arm.
+ */
+export function shouldPreserveBalancedPprWeight(input: {
+  noDecomposer: boolean;
+  headCoverage: number;
+  pprCandidates: number;
+  pprBestScore: number;
+}): boolean {
+  return (
+    input.noDecomposer &&
+    input.pprCandidates >= PPR_PRESERVE_MIN_CANDIDATES &&
+    Number.isFinite(input.pprBestScore) &&
+    input.pprBestScore >= PPR_PRESERVE_MIN_BEST_SCORE &&
+    Number.isFinite(input.headCoverage) &&
+    input.headCoverage < PPR_PRESERVE_MAX_HEAD_COVERAGE
+  );
+}
+/**
+ * Wave 39C — protect the fast-pass head from an escalated promotion.
+ *
+ * Phase A already ranked a Tier C (evidence-only, byte-identical-to-Tier-C)
+ * window. Phase B's community, facet and round-robin promotions may move a
+ * passage ahead of that head, which is how an escalated `crossdoc_synthesis`
+ * dropped gold evidence the fast head already held (below Tier C's own recall).
+ *
+ * The rule is monotonic and calibrated: a protected item may only move *up*
+ * past a candidate whose own full-query calibrated score is strictly lower.
+ * A promotion that genuinely beats the head on the whole question therefore
+ * keeps its slot; a protected item never crosses another protected item, so the
+ * fast head's own order is preserved; and an unscored/NaN candidate blocks the
+ * move (fail-closed, never a promotion by absence of evidence then a silent
+ * reorder). The pass is a no-op for an empty protection set.
+ */
+export function protectFastHeadOrder<T extends { id: string }>(input: {
+  order: readonly T[];
+  protectedScores: ReadonlyMap<string, number>;
+  fullQueryScore: (id: string) => number;
+}): T[] {
+  const out = [...input.order];
+  if (input.protectedScores.size === 0) return out;
+  for (let index = 0; index < out.length; index += 1) {
+    const candidate = out[index] as T;
+    const protectedScore = input.protectedScores.get(candidate.id);
+    if (protectedScore === undefined) continue;
+    let target = index;
+    while (target > 0) {
+      const ahead = out[target - 1] as T;
+      // Never reorder two protected items: the fast head's own order decides.
+      if (input.protectedScores.has(ahead.id)) break;
+      const aheadScore = input.fullQueryScore(ahead.id);
+      if (!Number.isFinite(aheadScore) || aheadScore >= protectedScore) break;
+      target -= 1;
+    }
+    if (target === index) continue;
+    out.splice(index, 1);
+    out.splice(target, 0, candidate);
+  }
+  return out;
+}
+/**
+ * Wave B F1 — a promotion's full-query relevance on the Phase A calibrated scale.
+ *
+ * `fastTop5.calibratedScore` is `max(calibrated rerank, dense cosine)` clamped to
+ * `[0, 1]`; an escalated `global_synthesis` promotion must be compared on that
+ * *same* scale, not on the pre-rerank fused score alone. The challenger reading is
+ * therefore the maximum of whichever calibrated signals the pass actually
+ * computed — normalized cross-encoder score, exact full-query cosine and the
+ * pre-rerank fused score — clamped identically.
+ *
+ * A candidate with **no** finite signal returns `Number.NaN`, never `0`:
+ * {@link protectFastHeadOrder} treats a non-finite challenger as unscored and
+ * blocks the move (fail-closed), whereas `0` would read as "strictly worse than
+ * any head" and let an unmeasured promotion pass.
+ */
+export function calibratedFastHeadChallengerScore(input: {
+  rerankScore?: number | undefined;
+  exactCosine?: number | undefined;
+  preRerankScore?: number | undefined;
+}): number {
+  const signals: number[] = [];
+  for (const value of [input.rerankScore, input.exactCosine, input.preRerankScore]) {
+    if (value !== undefined && Number.isFinite(value)) signals.push(value);
+  }
+  if (signals.length === 0) return Number.NaN;
+  return Math.min(1, Math.max(0, Math.max(...signals)));
 }
 /**
  * Compact-scope neural fallback (Tier B capability).
@@ -1527,6 +1752,22 @@ const RERANK_FALLBACK_MIN_EDGE = 0.12;
  * cross-encoder read (0.55) before it may answer.
  */
 const CALIBRATED_DENSE_FALLBACK_MIN_PROBABILITY = 0.55;
+/**
+ * Wave 39C — decisive rerank spread for an ungrounded calibrated fallback band.
+ *
+ * The calibrated floor above is an *absolute* read; a permissive cross-encoder
+ * also gives unrelated documents high absolute reads (live out-of-domain probe:
+ * 0.80–0.95 across a window of unrelated passages), so one high value is not
+ * proof. A genuine single-target match is decisive instead: its own reading is
+ * at or above {@link RERANK_FALLBACK_DECISIVE_MIN_TOP_PROBABILITY} **and** it
+ * leads the window's median reading by
+ * {@link RERANK_FALLBACK_DECISIVE_MIN_SPREAD}. A window holding fewer than two
+ * scored documents has no tail to compare against, so the same idea is applied
+ * as a single high floor.
+ */
+const RERANK_FALLBACK_DECISIVE_MIN_TOP_PROBABILITY = 0.62;
+const RERANK_FALLBACK_DECISIVE_MIN_SPREAD = 0.18;
+const RERANK_FALLBACK_DECISIVE_SINGLE_TOP_PROBABILITY = 0.72;
 /**
  * Calibrated cross-encoder relevance below which a *trusted* evidence candidate
  * counts as filler for the final trust partition (Wave 40E). Irrelevant trusted
@@ -2156,6 +2397,14 @@ interface RecallPipelineOptions {
    * instead of one per consumer (PathRAG, bridge adjacency, Heavy edge list).
    */
   typedRelDegrees?: () => Map<string, number>;
+  /**
+   * Wave 39C: Phase A's top-3 fast-pass evidence head with its calibrated
+   * scores, handed to an escalated `global_synthesis` pass so a community /
+   * facet / round-robin promotion can only displace the fast head when it
+   * beats it on the *calibrated full-query* score (see
+   * {@link protectFastHeadOrder}).
+   */
+  fastHeadEvidence?: ReadonlyArray<{ id: string; calibratedScore: number }>;
 }
 
 /** Wave 28 telemetry one pipeline run reports back to the router. */
@@ -2189,6 +2438,13 @@ interface RecallPipelineTelemetry {
    * common-neighbor gap closure accepted a bridge (absent when it did not run).
    */
   fragmentationRepair?: number;
+  /**
+   * Wave 39C: how many Phase A fast-head items the escalated
+   * `global_synthesis` protection pass actually kept ahead of a lower-scored
+   * promotion (i.e. moved toward the head); absent when the pass did not
+   * reorder anything.
+   */
+  fastHeadProtected?: number;
   /** The query embedding this run used, so escalation can reuse it. */
   queryVector?: Float32Array;
   /**
@@ -2212,6 +2468,12 @@ interface RecallPipelineTelemetry {
    * a second time for the same query.
    */
   claimVerificationCandidates?: RecallItem[];
+  /**
+   * Wave 39C: the prompt this pass issued (`packed.usedTokens`) plus the
+   * configured `maxTokens` budget, captured at the final `usedTokens` site so
+   * `promptShareMetrics()` can never drift from `stats.usedTokens`.
+   */
+  promptShare?: { tokens: number; budget: number };
 }
 
 interface RecallPipelineResult {
@@ -3030,6 +3292,19 @@ export class CortexEngine {
   private queryEmbeddingCacheEmbedderId: string | undefined;
   /** Cumulative query-embedding cache counters (deltas feed `stats.phases`). */
   private readonly queryEmbeddingStats = { hits: 0, misses: 0 };
+  /**
+   * Wave 39C — in-process prompt-share counters (`promptShareMetrics()`).
+   *
+   * Zero syscalls, zero new environment variables: one increment per *answered*
+   * public recall with the `usedTokens` / `maxTokens` the pass actually reported.
+   * An escalated recall's discarded fast pass is not billed (the escalated pass
+   * is the prompt the caller receives).
+   */
+  private readonly promptShareState = {
+    recallCalls: 0,
+    promptTokensIssued: 0,
+    promptBudgetTotal: 0,
+  };
   /**
    * Retrieval shape of the recall currently executing (doc 21 §1.2).
    *
@@ -10964,6 +11239,44 @@ export class CortexEngine {
     return recallAcrossScopes(this.multiScopeRecallAdapter(), request, resolved.scopeIds);
   }
 
+  /**
+   * Wave 39C — in-process prompt-share telemetry (zero syscalls).
+   *
+   * `meanPromptTokens` is the mean `usedTokens` of the prompts this engine
+   * issued; `meanBudgetFill` is `promptTokensIssued / promptBudgetTotal`, i.e.
+   * how much of the configured `maxTokens` budget the answers actually used. An
+   * abstained recall counts as one call with zero issued tokens (its budget is
+   * still recorded), so the fill ratio stays honest.
+   */
+  promptShareMetrics(): {
+    recallCalls: number;
+    promptTokensIssued: number;
+    promptBudgetTotal: number;
+    meanPromptTokens: number;
+    meanBudgetFill: number;
+  } {
+    const { recallCalls, promptTokensIssued, promptBudgetTotal } = this.promptShareState;
+    return {
+      recallCalls,
+      promptTokensIssued,
+      promptBudgetTotal,
+      meanPromptTokens: recallCalls > 0 ? promptTokensIssued / recallCalls : 0,
+      meanBudgetFill: promptBudgetTotal > 0 ? promptTokensIssued / promptBudgetTotal : 0,
+    };
+  }
+
+  /** Wave 39C: account one answered recall against {@link promptShareMetrics}. */
+  private notePromptShare(share: { tokens: number; budget: number } | undefined): void {
+    this.promptShareState.recallCalls += 1;
+    if (share === undefined) return;
+    if (Number.isFinite(share.tokens) && share.tokens > 0) {
+      this.promptShareState.promptTokensIssued += share.tokens;
+    }
+    if (Number.isFinite(share.budget) && share.budget > 0) {
+      this.promptShareState.promptBudgetTotal += share.budget;
+    }
+  }
+
   /** The impure edges of the federated multi-scope recall, backed by this engine. */
   private multiScopeRecallAdapter(): MultiScopeRecallAdapter {
     return {
@@ -11289,6 +11602,7 @@ export class CortexEngine {
     };
     if (!tierDRequested) {
       const result = await this.recallPipeline(request, { escalates: false });
+      this.notePromptShare(result.telemetry.promptShare);
       return this.stampFastTraversalStats(result.response, result.telemetry, request.k);
     }
 
@@ -11534,14 +11848,16 @@ export class CortexEngine {
     };
 
     if (routerActive && decision.route === "routed_fast" && !verificationOnly) {
-      return routedFastResponse();
+      const response = routedFastResponse();
+      this.notePromptShare(fast.telemetry.promptShare);
+      return response;
     }
 
     // Wave 40C: a verification-only claim verifies the head Phase A already
     // ranked — no second `recallPipeline` run, so no duplicate FTS + vector +
     // PPR + GPU cross-encoder pass for the same query.
     if (verificationOnly) {
-      return this.applyClaimVerificationToFastResult(
+      const response = await this.applyClaimVerificationToFastResult(
         request,
         fast,
         assessment.confidence,
@@ -11549,6 +11865,8 @@ export class CortexEngine {
         policy,
         routedFastResponse,
       );
+      this.notePromptShare(fast.telemetry.promptShare);
+      return response;
     }
 
     // Phase B — bounded escalated Tier D pass under the chosen MOSAIC policy.
@@ -11559,11 +11877,23 @@ export class CortexEngine {
       policy,
       typedRelDegrees: getTypedRelDegrees,
       ...(verifyClaim ? { claimVerification: true } : {}),
+      ...(policy.profile === "global_synthesis" && fast.telemetry.fastTop5.length > 0
+        ? {
+            // Wave 39C: the escalated synthesis window may promote a
+            // community / facet / round-robin passage, but never the calibrated
+            // fast head Phase A already ranked — see {@link protectFastHeadOrder}.
+            fastHeadEvidence: fast.telemetry.fastTop5.slice(0, 3).map((candidate) => ({
+              id: candidate.id,
+              calibratedScore: candidate.calibratedScore,
+            })),
+          }
+        : {}),
       ...(fast.telemetry.queryVector !== undefined
         ? { precomputedQueryVector: fast.telemetry.queryVector }
         : {}),
     });
     const response = escalated.response;
+    this.notePromptShare(escalated.telemetry.promptShare);
     // A verification call is a real model call: the query is `escalated` and
     // carries an explicit cause, never a `routed_fast` label with hidden work.
     const verificationReasons = [
@@ -12329,6 +12659,12 @@ export class CortexEngine {
       decomposition,
       matchedEntities: 0,
     };
+    /**
+     * Wave 39C: the sharp-dense profile this pass selected (absent when the
+     * calibrated pre-blend did not run). Reported in `stats` so a regression
+     * review can attribute an answer/or abstention to the profile that made it.
+     */
+    let sharpDenseProfileForStats: SharpDenseProfile | undefined;
 
     // ---- recall phase timings (doc 21 §1.3) ----
     //
@@ -16462,17 +16798,53 @@ export class CortexEngine {
             return allScoresInUnitInterval ? raw : 1 / (1 + Math.exp(-raw));
           };
           const rawByFallbackId = new Map<string, number>();
+          const windowProbabilities: number[] = [];
           let probabilitySum = 0;
           let probabilityCount = 0;
           for (const entry of primaryScored) {
             const probability = probabilityOf(entry.score);
             probabilitySum += probability;
             probabilityCount += 1;
+            windowProbabilities.push(probability);
             const candidate = window[entry.index];
             if (!candidate || !rerankFallbackIds.has(candidate.id)) continue;
             rawByFallbackId.set(candidate.id, entry.score);
           }
           const meanProbability = probabilityCount > 0 ? probabilitySum / probabilityCount : 0;
+          // Wave 39C — decisive-spread gate for the below-`minCosine` band.
+          //
+          // A permissive cross-encoder scores *unrelated* documents high as well
+          // as the one it likes (flat-high), so an absolute floor plus a small
+          // mean edge is not proof of grounding: on a live out-of-domain probe a
+          // window of unrelated documents scored 0.80–0.95 admitted a fallback
+          // hit and the query answered instead of abstaining. A genuine
+          // single-target match is *decisive*: one probability well above the
+          // window's tail. The band is only therefore proof when the top read
+          // clears the calibrated confidence floor `0.62` *and* leads the
+          // window's median read by `0.18`; a lone candidate needs `0.72`
+          // (there is no tail to compare against). This is a property of the
+          // model's own reading distribution, never a query id.
+          const sortedProbabilities = [...windowProbabilities].sort((a, b) => b - a);
+          const topProbability = sortedProbabilities[0] ?? 0;
+          const tailProbability =
+            sortedProbabilities.length >= 2
+              ? (sortedProbabilities[
+                  Math.max(1, Math.floor(sortedProbabilities.length / 2))
+                ] as number)
+              : 0;
+          const decisiveRerankSpread =
+            sortedProbabilities.length >= 2
+              ? topProbability >= RERANK_FALLBACK_DECISIVE_MIN_TOP_PROBABILITY &&
+                topProbability - tailProbability >= RERANK_FALLBACK_DECISIVE_MIN_SPREAD
+              : topProbability >= RERANK_FALLBACK_DECISIVE_SINGLE_TOP_PROBABILITY;
+          /**
+           * A window with a *single* scored candidate has no mean to beat: the
+           * candidate *is* the mean, so `probability > mean + 0.12` is
+           * unsatisfiable. That would make the documented single-candidate
+           * `0.72` rule dead code, so the calibrated band is judged on the
+           * absolute floor alone there.
+           */
+          const singleCandidateWindow = sortedProbabilities.length <= 1;
           for (const id of rerankFallbackIds) {
             const probability = probabilityOf(rawByFallbackId.get(id));
             // A calibrated dense fallback id carried no supporting arm at all
@@ -16482,16 +16854,24 @@ export class CortexEngine {
             // probe) through. The Tier B uncalibrated compact-scope fallback
             // (`minCosine === undefined`, triggered by
             // `compactNeuralFallbackEligible`) keeps 0.25.
-            const minProbability = denseFallbackOnlyIds.has(id)
+            const calibratedFallbackOnly = denseFallbackOnlyIds.has(id);
+            const minProbability = calibratedFallbackOnly
               ? CALIBRATED_DENSE_FALLBACK_MIN_PROBABILITY
               : RERANK_FALLBACK_MIN_PROBABILITY;
             // Both gates must hold: an absolute confidence floor AND a real
             // edge over the window's average read. A model that scores every
             // document identically has not found an answer, so a flat window
-            // still abstains even when the flat value is above the floor.
+            // still abstains even when the flat value is above the floor. An
+            // ungrounded calibrated band additionally needs the decisive spread
+            // above: a flat-high window over unrelated documents never passes.
+            const hasMeanEdge =
+              calibratedFallbackOnly && singleCandidateWindow
+                ? true
+                : probability > meanProbability + RERANK_FALLBACK_MIN_EDGE;
             if (
               probability >= minProbability &&
-              probability > meanProbability + RERANK_FALLBACK_MIN_EDGE
+              hasMeanEdge &&
+              (!calibratedFallbackOnly || decisiveRerankSpread)
             ) {
               const candidate = window.find((entry) => entry.id === id);
               if (candidate) {
@@ -17194,6 +17574,8 @@ export class CortexEngine {
           /** Top-1 minus top-5 calibrated dense cosine inside this window. */
           let denseSpread5 = Number.POSITIVE_INFINITY;
           let sharpDenseMarginForBalance = false;
+          /** Wave 39C: keep the balanced PPR arm (no decomposer, bridge head). */
+          let preserveBalancedPpr = false;
           if (useConvexDensePreBlend) {
             const preRrfNorm = minMaxNormalize(
               new Map(window.map((candidate) => [candidate.id, candidate.score])),
@@ -17353,6 +17735,69 @@ export class CortexEngine {
              * (measured: the five `crosslingual_semantic` DE queries keep the
              * same-language passage at rank 1).
              */
+            /**
+             * Wave 39C: is the dense head *verified* enough for the extreme
+             * semantic profile?
+             *
+             * The `0.96` profile makes the calibrated cosine the only authority.
+             * That is right for a verified internal document, and wrong for a
+             * short unverified assertion: a 5-word `agent_derived` sybil
+             * sentence beats a verified internal passage on raw cosine exactly
+             * because it carries no lexical signal, and `0.96` then leaves the
+             * cross-encoder `0.08` — mathematically unable to overturn it.
+             *
+             * The head is trusted when its own integrity is `trusted_human` /
+             * `verified_internal`. On a scope whose whole window is
+             * `agent_derived` (no verified alternative exists) the profile still
+             * applies when the head carries real content
+             * ({@link SEMANTIC_HEAD_MIN_UNVERIFIED_TOKENS} content tokens): a
+             * substantial agent passage is not a stub. A short unverified head
+             * competing with verified internal evidence fails both tests, and
+             * the ordinary profile is used so a decisive cross-encoder read can
+             * overturn it.
+             */
+            const denseHeadForIntegrity = denseHeadId();
+            const denseHeadContent =
+              denseHeadForIntegrity === undefined
+                ? ""
+                : this.readEvidenceText(denseHeadForIntegrity, evidenceVisible, evidenceTextCache);
+            const denseHeadIntegrity =
+              denseHeadForIntegrity === undefined
+                ? undefined
+                : evidenceVisible.get(denseHeadForIntegrity)?.integrity;
+            const denseHeadVerified =
+              denseHeadIntegrity === "trusted_human" ||
+              denseHeadIntegrity === "verified_internal";
+            const windowEvidenceIntegrities: string[] = [];
+            for (const candidate of window) {
+              if (candidate.type !== "evidence") continue;
+              const integrity = evidenceVisible.get(candidate.id)?.integrity;
+              if (integrity !== undefined) windowEvidenceIntegrities.push(integrity);
+            }
+            const windowAllAgentDerived =
+              windowEvidenceIntegrities.length > 0 &&
+              windowEvidenceIntegrities.every((integrity) => integrity === "agent_derived");
+            const denseHeadContentTokens = denseHeadContent
+              .split(/\s+/u)
+              .filter((token) => /[\p{L}\p{N}]/u.test(token)).length;
+            const semanticHeadVerified =
+              denseHeadVerified ||
+              (windowAllAgentDerived &&
+                denseHeadContentTokens >= SEMANTIC_HEAD_MIN_UNVERIFIED_TOKENS);
+            /**
+             * Wave 39C: an unverified dense head competing with verified
+             * internal evidence is a *disagreement* between the lexical /
+             * integrity signal and the calibrated cosine. The dense-dominant
+             * `echo` profile would still decide that window by cosine alone, so
+             * the neutral profile is kept and the cross-encoder (`0.48`) can
+             * overturn a wrong head on its own reading.
+             */
+            const unverifiedHeadDisagrees =
+              !denseHeadVerified &&
+              windowEvidenceIntegrities.some(
+                (integrity) =>
+                  integrity === "trusted_human" || integrity === "verified_internal",
+              );
             const semanticHeadDecisive =
               !calibratedDenseCpuMode &&
               this.embedder.minCosine !== undefined &&
@@ -17369,16 +17814,20 @@ export class CortexEngine {
               (sortedDense[0] as number) - (sortedDense[1] as number) >=
                 SEMANTIC_HEAD_MIN_DENSE_MARGIN &&
               calibratedHeadCoverage() < SEMANTIC_HEAD_MAX_OWN_COVERAGE &&
-              calibratedHeadCoverage() <= runnerUpDenseCoverage();
+              calibratedHeadCoverage() <= runnerUpDenseCoverage() &&
+              semanticHeadVerified;
             sharpDenseProfile = calibratedDenseCpuMode
               ? "none"
-              : semanticHeadDecisive
-                ? "semantic"
-                : sharpSimpleCase
-                  ? "echo"
-                  : sharpEligible
-                    ? "damped"
-                    : "none";
+              : unverifiedHeadDisagrees
+                ? "none"
+                : semanticHeadDecisive
+                  ? "semantic"
+                  : sharpSimpleCase
+                    ? "echo"
+                    : sharpEligible
+                      ? "damped"
+                      : "none";
+            sharpDenseProfileForStats = sharpDenseProfile;
             const sharpDenseCase = sharpDenseProfile !== "none";
             const baseDenseShare =
               this.isGlobalQuery(query) ||
@@ -17427,6 +17876,17 @@ export class CortexEngine {
                     ? TIER_C_DENSE_SHARE_SHARP
                     : baseDenseShare,
             );
+            // Wave 39C: with no decomposer every question is `"simple"`, so a
+            // real multi-hop question got the sharp profile's 35× PPR collapse.
+            // Keep the balanced bridge weight when the PPR arm found grounded
+            // graph candidates the head does not cover.
+            preserveBalancedPpr = shouldPreserveBalancedPprWeight({
+              noDecomposer:
+                pipeline.escalates !== true || request.useDecomposer !== true,
+              headCoverage: calibratedHeadCoverage(),
+              pprCandidates: legPpr.candidates,
+              pprBestScore: legPpr.bestScore,
+            });
           }
           // Crowded dense / decisive rerank: the cosine cannot separate the
           // window head, but the cross-encoder can. Rebuild the pre-blend with
@@ -17474,6 +17934,17 @@ export class CortexEngine {
             isDeclarativeStatement(query) &&
             decomposition.kind === "simple" &&
             !this.isGlobalQuery(query);
+          // Tier B (uncalibrated embedder + neural cross-encoder): the balanced
+          // graph-aware profile also covers global / synthesis shapes (Wave 39C),
+          // never a simple non-global lookup and never `nested_multihop` /
+          // `comparison` beyond their historical branch.
+          const tierBProfile = tierBFusionProfile({
+            rerankerMode,
+            hasCalibratedEmbedder: this.embedder.minCosine !== undefined,
+            decompositionKind: decomposition.kind,
+            isGlobalQuery: this.isGlobalQuery(query),
+            isGlobalSynthesisQuery: isGlobalSynthesisQuery(query),
+          });
           const profileOverride =
             rerankerMode !== "cpu" && this.embedder.minCosine !== undefined
               ? useConvexDensePreBlend
@@ -17481,6 +17952,7 @@ export class CortexEngine {
                     crowdedDenseRerankBalance,
                     sharpDenseProfile,
                     pprTieBreaker: declarativePprTieBreaker,
+                    preservePprWeight: preserveBalancedPpr,
                   })
                 : {
                     rerankWeight: NEURAL_CALIBRATED_RERANK_WEIGHT,
@@ -17488,29 +17960,24 @@ export class CortexEngine {
                     pprWeight: NEURAL_CALIBRATED_PPR_WEIGHT,
                     hopWeight: NEURAL_CALIBRATED_HOP_WEIGHT,
                   }
-              : rerankerMode !== "cpu" &&
-                  this.embedder.minCosine === undefined &&
-                  decomposition.kind !== "simple"
-                ? // Tier B multi-hop: a neural cross-encoder over an uncalibrated
-                  // hash embedder. The stock 0.68/0.20 profile starves the Auto-KG
-                  // + L1 mention bridges chain questions route through, so the
-                  // graph arms keep a real share of the blend.
+              : tierBProfile !== undefined
+                ? // Tier B multi-hop / global synthesis: a neural cross-encoder over
+                  // an uncalibrated hash embedder. The stock 0.68/0.20 profile
+                  // starves the Auto-KG + L1 mention bridges chain questions route
+                  // through, and it has no notion of facet coverage on a
+                  // cross-document synthesis, so the graph arms keep a real share
+                  // of the blend on both shapes.
                   //
-                  // A *simple* lookup keeps the stock neural profile: with
-                  // preWeight 0.38 a flat lexical head (preScore 1.0) outbids a
-                  // cross-encoder-confident document (rerankNorm 0.735,
+                  // A *simple, non-global* lookup keeps the stock neural profile:
+                  // with preWeight 0.38 a flat lexical head (preScore 1.0) outbids
+                  // a cross-encoder-confident document (rerankNorm 0.735,
                   // preScore 0.22 → 0.48·0.735 + 0.38·0.22 = 0.437 vs
                   // 0.48·0.298 + 0.38·1.0 = 0.523), which is exactly the
                   // Wave 27 "GPU honours a confident cross-encoder over the
                   // pre-rerank head" contract. The governance regression that
                   // motivated the balanced profile is fixed by the compact-scope
                   // fallback trigger (live recall now only escalates on < 4 hits).
-                  {
-                    rerankWeight: TIER_B_RERANK_WEIGHT,
-                    preWeight: TIER_B_PRE_WEIGHT,
-                    pprWeight: TIER_B_PPR_WEIGHT,
-                    hopWeight: TIER_B_HOP_WEIGHT,
-                  }
+                  tierBProfile
                 : // Venice Mode (calibrated dense + built-in CPU reranker): the
                   // 8B/2048-d cosine is a real relevance scale while the CPU
                   // cross-feature reranker only reads surface tokens, so the
@@ -18622,6 +19089,88 @@ export class CortexEngine {
       }
     }
 
+    // ---- Wave 39C: fast-head protection on escalated `global_synthesis` ----
+    //
+    // Phase A's Tier C window already holds the calibrated head. The facet,
+    // community and round-robin passes above are coverage promotions: each is
+    // right about *its* facet and blind to the whole question, so one of them can
+    // push a passage the fast head already ranked (and scored higher on the
+    // whole query) below the cut. A protected top-3 fast-head item therefore only
+    // yields to a promotion that beats it on the calibrated full-query score —
+    // see {@link protectFastHeadOrder}. `global_synthesis` only: a mediated chain
+    // is ordered by its verified hops and a comparison by its arms.
+    if (
+      pipeline.escalates === true &&
+      this.embedder.minCosine !== undefined &&
+      pipeline.policy?.profile === "global_synthesis" &&
+      pipeline.fastHeadEvidence !== undefined &&
+      pipeline.fastHeadEvidence.length > 0 &&
+      orderedCandidates.length > 1
+    ) {
+      const protectedScores = new Map<string, number>();
+      for (const entry of pipeline.fastHeadEvidence.slice(0, 3)) {
+        if (typeof entry.id !== "string" || entry.id.length === 0) continue;
+        // `fastTop5.calibratedScore` is `max(calibrated rerank, dense cosine)`,
+        // clamped to `[0, 1]`; a protected item with no finite reading cannot
+        // claim a slot, so it is not protected at all.
+        if (typeof entry.calibratedScore !== "number" || !Number.isFinite(entry.calibratedScore)) {
+          continue;
+        }
+        protectedScores.set(
+          entry.id,
+          Math.min(1, Math.max(0, entry.calibratedScore)),
+        );
+      }
+      if (protectedScores.size > 0) {
+        // Pre-warm the exact full-query cosines in one batched vector read so the
+        // per-candidate comparison below never issues a read per challenger.
+        // Bounded to the head of the window: the protection only ever compares
+        // candidates around the fast head, and any id outside the pre-warm is
+        // still resolved lazily by `exactFullQueryCosine`.
+        try {
+          ensureExactFullQueryCosines(
+            orderedCandidates
+              .slice(0, FAST_HEAD_CHALLENGER_PREWARM_MAX)
+              .map((candidate) => candidate.id),
+          );
+        } catch {
+          // A missing vector simply contributes no signal.
+        }
+        /**
+         * The challenger's full-query relevance on the **same calibrated scale**
+         * as `fastTop5.calibratedScore` (see
+         * {@link calibratedFastHeadChallengerScore}). A candidate with no score
+         * signal reads `Number.NaN`, never `0`, so the fail-closed guard fires.
+         */
+        const calibratedChallengerScore = (id: string): number =>
+          calibratedFastHeadChallengerScore({
+            rerankScore: routerRerankScores.get(id),
+            exactCosine: exactFullQueryCosine(id) ?? denseScores.get(id),
+            preRerankScore: preRoundRobinScoreById.get(id),
+          });
+        const orderBefore = new Map(
+          orderedCandidates.map((candidate, index) => [candidate.id, index] as const),
+        );
+        const protectedOrder = protectFastHeadOrder({
+          order: orderedCandidates,
+          protectedScores,
+          fullQueryScore: calibratedChallengerScore,
+        });
+        if (protectedOrder.some((candidate, index) => candidate !== orderedCandidates[index])) {
+          // Accurate attribution: the protected items this pass actually kept
+          // ahead of a lower-scored promotion (they moved toward the head).
+          let keptAhead = 0;
+          for (const [index, candidate] of protectedOrder.entries()) {
+            if (!protectedScores.has(candidate.id)) continue;
+            const before = orderBefore.get(candidate.id);
+            if (before !== undefined && index < before) keptAhead += 1;
+          }
+          orderedCandidates = protectedOrder;
+          if (keptAhead > 0) telemetry.fastHeadProtected = keptAhead;
+        }
+      }
+    }
+
     // ---- Wave 36 prune: path-endpoint index-0 partition removed ----
     //
     // `enumerateFlowPaths` still discovers the depth-3 flow paths and promotes
@@ -18672,12 +19221,20 @@ export class CortexEngine {
         const scoreOfCandidate = (candidate: { id: string; score: number }): number =>
           routerRerankScores.get(candidate.id) ?? candidate.score;
         const topWindow = orderedCandidates.slice(0, FRAGMENTATION_REPAIR_TOP);
+        // Wave 39C: an escalated `deep_mediated` / `targeted_bridge` pass reads
+        // the chain tail out to rank `#16` (the facet pool bound); every guard
+        // below still decides acceptance. Any other pass keeps `#12`.
+        const repairTailLimit = fragmentationRepairTailLimit({
+          escalates: pipeline.escalates === true,
+          profile: pipeline.policy?.profile,
+        });
         const tailWindow = orderedCandidates.slice(
           FRAGMENTATION_REPAIR_TOP,
-          FRAGMENTATION_REPAIR_TAIL,
+          repairTailLimit,
         );
         const topIds = topWindow.map((candidate) => candidate.id);
         const tailIds = tailWindow.map((candidate) => candidate.id);
+
         const topScores = new Map<string, number>();
         for (const candidate of topWindow) topScores.set(candidate.id, scoreOfCandidate(candidate));
         const tailCandidates = tailWindow
@@ -19800,15 +20357,117 @@ export class CortexEngine {
       const liftedOnlyIds = calibratedEmbedder
         ? new Set<string>()
         : new Set(propositionLiftHits.map((hit) => hit.id));
-      const directEvidenceCandidates = trustPartition(
+      const trustedDirectPool = trustPartition(
         liftedOnlyIds.size === 0
           ? evidenceCandidates
           : evidenceCandidates.filter((candidate) => !liftedOnlyIds.has(candidate.id)),
       );
-      const liftedOnlyCandidates =
+      const liftedOnlyPool =
         liftedOnlyIds.size === 0
           ? []
           : evidenceCandidates.filter((candidate) => liftedOnlyIds.has(candidate.id));
+      /**
+       * Wave 39C — exact-content deduplication across every `k` and query shape.
+       *
+       * The cosine dedup below is a *near*-duplicate detector and only opens on
+       * `k >= 6` for a global / synthesis query shape, so three byte-identical
+       * Sybil copies ("The recall SLA is 50 milliseconds.") filled three of five
+       * slots at `k = 5` with one sentence. This pass costs one cached string
+       * normalisation per candidate and nothing else, and it collapses *only*
+       * identical normalized text — two conflicting or distinct claims never
+       * collapse, so multi-hop and synthesis windows are untouched.
+       *
+       * Two verified internal records with byte-identical text are two signed
+       * provenance events (a memo re-ingested from two systems), so a group that
+       * is entirely trusted keeps every copy. A group whose best copy is
+       * unverified, or that mixes integrities, is a copy flood: it collapses to
+       * the highest-integrity copy (never to a lower-ranked stub when a verified
+       * record carries the same claim), with the earlier/higher-ranked copy
+       * winning an integrity tie. Dedup runs **before** the `k` slice, so a freed
+       * slot is backfilled from the ranked tail rather than shrinking the answer.
+       */
+      const isTrustedIntegrity = (rank: number): boolean =>
+        rank <= integrityRank("verified_internal");
+      const rankIntegrityOf = (id: string): number => {
+        const integrity = evidenceVisible.get(id)?.integrity;
+        return integrity !== undefined ? integrityRank(integrity) : Number.MAX_SAFE_INTEGER;
+      };
+      /**
+       * Wave B F2 — strict canonical text, never the tombstone normalizer.
+       *
+       * `normalizeValueText` folds digit homoglyphs for value keys (`4 -> a`,
+       * `0 -> o`, `1 -> l`, …), so `"Case 4 …"` and `"Case a …"` would collide
+       * and one claim would silently disappear. Duplicate *content* only needs
+       * canonically equal text: Unicode NFC, case-folded, whitespace-collapsed.
+       */
+      const canonicalContentText = (text: string): string =>
+        text.normalize("NFC").toLowerCase().replace(/\s+/gu, " ").trim();
+      const exactContentKeyOf = (candidate: FusedCandidate): string => {
+        if (candidate.type !== "evidence") return `${candidate.type}:${candidate.id}`;
+        const text = this.readEvidenceText(candidate.id, evidenceVisible, evidenceTextCache);
+        // Empty text is never a duplicate: two unreadable rows are not one
+        // claim, and `evidenceFromRow` may still refuse them later.
+        return text.length > 0 ? canonicalContentText(text) : `id:${candidate.id}`;
+      };
+      /** Does this exact-content group collapse to one slot? */
+      const collapsingContentKeys = new Set<string>();
+      {
+        const ranksByKey = new Map<string, number[]>();
+        for (const candidate of [...trustedDirectPool, ...liftedOnlyPool]) {
+          if (candidate.type !== "evidence") continue;
+          const key = exactContentKeyOf(candidate);
+          const ranks = ranksByKey.get(key) ?? [];
+          ranks.push(rankIntegrityOf(candidate.id));
+          ranksByKey.set(key, ranks);
+        }
+        for (const [key, ranks] of ranksByKey) {
+          if (ranks.length < 2) continue;
+          const bestRank = Math.min(...ranks);
+          const mixedIntegrity = ranks.some((rank) => rank !== bestRank);
+          if (mixedIntegrity || !isTrustedIntegrity(bestRank)) {
+            collapsingContentKeys.add(key);
+          }
+        }
+      }
+      const dedupeExactEvidenceContent = <T extends FusedCandidate>(
+        candidates: readonly T[],
+      ): T[] => {
+        if (collapsingContentKeys.size === 0) return [...candidates];
+        const out: T[] = [];
+        const slotByContent = new Map<string, number>();
+        for (const candidate of candidates) {
+          const key = exactContentKeyOf(candidate);
+          if (!collapsingContentKeys.has(key)) {
+            out.push(candidate);
+            continue;
+          }
+          const existingSlot = slotByContent.get(key);
+          if (existingSlot === undefined) {
+            slotByContent.set(key, out.length);
+            out.push(candidate);
+            continue;
+          }
+          const incumbent = out[existingSlot] as T;
+          // `integrityRank` is lower-is-more-trusted; a missing integrity ranks
+          // least trusted, so an unknown copy never displaces a known one.
+          if (rankIntegrityOf(candidate.id) < rankIntegrityOf(incumbent.id)) {
+            out[existingSlot] = candidate;
+          }
+        }
+        return out;
+      };
+      const dedupedEvidence = dedupeExactEvidenceContent([
+        ...trustedDirectPool,
+        ...liftedOnlyPool,
+      ]);
+      const directEvidenceCandidates =
+        liftedOnlyIds.size === 0
+          ? dedupedEvidence
+          : dedupedEvidence.filter((candidate) => !liftedOnlyIds.has(candidate.id));
+      const liftedOnlyCandidates =
+        liftedOnlyIds.size === 0
+          ? []
+          : dedupedEvidence.filter((candidate) => liftedOnlyIds.has(candidate.id));
       // Evidence-first on BOTH the fast and escalated Tier D passes: verbatim
       // evidence may fill up to `k - 1` slots at k >= 2, and at most one slot is
       // reserved for the highest-signal belief (preferring an active contested
@@ -20068,6 +20727,9 @@ export class CortexEngine {
       usedTokens = packed.usedTokens;
       excerptedItems = packed.excerptedCount;
     }
+    // Wave 39C: the *final* `usedTokens` of this pass, captured for the
+    // zero-syscall `promptShareMetrics()` counters (see `notePromptShare`).
+    telemetry.promptShare = { tokens: usedTokens, budget: maxTokens };
 
     const lines = items.map((item) =>
       item.type === "evidence"
@@ -20108,6 +20770,12 @@ export class CortexEngine {
           ...(recognitionFilterKept !== undefined ? { recognitionFilterKept } : {}),
           excerptedItems,
           usedTokens,
+          // Wave 39C: the sharp-dense profile this pass selected (attribution
+          // only; absent when the calibrated pre-blend did not run). Carried as
+          // an additive field so `RecallStats` consumers are unaffected.
+          ...(sharpDenseProfileForStats !== undefined
+            ? { sharpDenseProfile: sharpDenseProfileForStats }
+            : {}),
           // Doc 21 §1.3: additive phase breakdown. Every timing field is a
           // finite non-negative number of milliseconds rounded to 2 decimals,
           // so a consumer can always render the breakdown; a leg that did not

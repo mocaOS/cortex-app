@@ -4,6 +4,7 @@ import { join } from "node:path";
 
 import {
   CORPUS_STATS,
+  EVAL_K,
   QUERIES,
   SLICES,
   validateCorpus,
@@ -177,6 +178,28 @@ describe("offline Arms A vs B", () => {
     expect(markdown).toContain("Paired comparisons");
     expect(markdown).toContain("Safety and honesty");
     expect(markdown).not.toMatch(/api[_-]?key\s*[:=]\s*[A-Za-z0-9]/iu);
+  });
+
+  test("every Cortex arm query carries retrieval attribution for regression review", () => {
+    const localRun = runArm("cortex-v2-local");
+    expect(localRun.outcomes).toHaveLength(60);
+    for (const outcome of localRun.outcomes) {
+      expect(outcome.telemetry).toBeDefined();
+      const telemetry = outcome.telemetry;
+      if (!telemetry) continue;
+      // Attribution, not scoring: leg counts, abstention and latency.
+      expect(telemetry.k).toBe(EVAL_K);
+      expect(telemetry.abstained).toBe(outcome.abstained);
+      expect(telemetry.legs.fusedCandidates).toBeGreaterThanOrEqual(0);
+      expect(telemetry.legs.vectorCandidates).toBeGreaterThanOrEqual(0);
+      expect(telemetry.legs.pprCandidates).toBeGreaterThanOrEqual(0);
+      expect(telemetry.elapsedMs).toBeGreaterThanOrEqual(0);
+      expect(Number.isFinite(telemetry.rerankMs)).toBe(true);
+    }
+    // The naive arm has no pipeline, so it reports no attribution.
+    for (const outcome of runArm("naive-flat").outcomes) {
+      expect(outcome.telemetry).toBeUndefined();
+    }
   });
 
   test("Arm C is gated on live configuration and records model names only", () => {
