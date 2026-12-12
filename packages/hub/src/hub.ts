@@ -247,6 +247,83 @@ function mcpScopeArguments(args: JsonObject | undefined): McpScopeArguments {
   };
 }
 
+/**
+ * Parsed `cortex://` resource target (MCP `resources/read` / subscribe).
+ *
+ * Only the advertised URIs are recognised; anything else is a payload URI the
+ * hub refuses to guess about. Every path segment is percent-decoded and then
+ * validated, so `%2F`, `.`/`..` or an encoded separator can never create a
+ * traversal or a scope the caller did not explicitly name.
+ */
+type CortexResourceTarget =
+  | { kind: "static"; uri: string }
+  | { kind: "audit" }
+  | { kind: "scope"; scopeId: string; rest: string }
+  | { kind: "belief"; beliefId: string };
+
+function decodeCortexSegment(segment: string): string {
+  let decoded: string;
+  try {
+    decoded = decodeURIComponent(segment);
+  } catch {
+    throw new HubAuthError(
+      403,
+      "resource_uri_invalid",
+      "cortex resource uri has malformed percent-encoding",
+    );
+  }
+  if (
+    decoded.length === 0 ||
+    decoded === "." ||
+    decoded === ".." ||
+    decoded.includes("/") ||
+    decoded.includes("\\")
+  ) {
+    throw new HubAuthError(
+      403,
+      "resource_uri_invalid",
+      "cortex resource uri contains an invalid path segment",
+      { segment },
+    );
+  }
+  return decoded;
+}
+
+function parseCortexResourceUri(raw: string): CortexResourceTarget {
+  if (!raw.startsWith("cortex://")) {
+    throw new HubAuthError(403, "resource_uri_unknown", `unknown resource uri ${raw}`, { uri: raw });
+  }
+  const path = raw.slice("cortex://".length);
+  if (path.includes("?") || path.includes("#")) {
+    throw new HubAuthError(403, "resource_uri_invalid", "cortex resource uri must not carry a query or fragment", {
+      uri: raw,
+    });
+  }
+  const segments = path.split("/").map(decodeCortexSegment);
+  if (segments.length === 1) {
+    const name = segments[0] as string;
+    if (name === "scopes" || name === "stats") return { kind: "static", uri: raw };
+    throw new HubAuthError(403, "resource_uri_unknown", `unknown resource uri ${raw}`, { uri: raw });
+  }
+  if (segments.length === 2 && segments[0] === "audit" && segments[1] === "verify") {
+    return { kind: "audit" };
+  }
+  if (segments[0] === "belief" && segments.length === 3 && segments[2] === "why") {
+    return { kind: "belief", beliefId: segments[1] as string };
+  }
+  if (segments[0] === "scope" && segments.length >= 3) {
+    const scopeId = segments[1] as string;
+    const rest = segments.slice(2);
+    if (rest.length === 1 && (rest[0] === "graph" || rest[0] === "communities" || rest[0] === "contested")) {
+      return { kind: "scope", scopeId, rest: rest[0] as string };
+    }
+    if (rest.length === 2 && (rest[0] === "belief" || rest[0] === "evidence")) {
+      return { kind: "scope", scopeId, rest: `${rest[0] as string}/${rest[1] as string}` };
+    }
+  }
+  throw new HubAuthError(403, "resource_uri_unknown", `unknown resource uri ${raw}`, { uri: raw });
+}
+
 function oneOf<T extends string>(value: string | undefined, allowed: readonly T[], field: string): T | undefined {
   if (value === undefined) return undefined;
   if ((allowed as readonly string[]).includes(value)) return value as T;
@@ -706,6 +783,43 @@ export function createTeamHub(options: TeamHubOptions): TeamHub {
     return engine.db
       .prepare("SELECT scope_id FROM work_orders WHERE id = ?")
       .get<{ scope_id: string }>(workOrderId)?.scope_id;
+  }
+
+  /**
+   * `hub.erasure_receipt` for the MCP resource surface: a `resources/read` (or
+   * subscribe) URI names a scope or belief directly, so it must be authorized
+   * and replica-enforced exactly like `tools/call`. Unknown payload URIs fail
+   * closed; the advertised non-payload statics stay readable and the audit view
+   * requires an auditor/curator/admin credential.
+   */
+  function enforceMcpResourceAccess(
+    authCtx: HubAuthContext,
+    callerReplica: RegisteredReplica | undefined,
+    uri: string,
+    authorizedScopeIds: readonly string[],
+  ): void {
+    const target = parseCortexResourceUri(uri);
+    if (target.kind === "static") return;
+    if (target.kind === "audit") {
+      requireAuditReader(authCtx);
+      return;
+    }
+    if (target.kind === "scope") {
+      assertScopeAccess(authCtx, target.scopeId);
+      enforceReplicaAccess(callerReplica, target.scopeId);
+      return;
+    }
+    const belief = engine.getBelief(target.beliefId);
+    if (belief) {
+      assertScopeAccess(authCtx, belief.scopeId);
+      enforceReplicaAccess(callerReplica, belief.scopeId);
+      return;
+    }
+    // Unknown belief id: fail closed when the replica is non-compliant on any
+    // scope it can reach, otherwise let the handler answer not_found.
+    for (const scopeId of authorizedScopeIds) {
+      enforceReplicaAccess(callerReplica, scopeId);
+    }
   }
 
   /** `curator` or `admin` — the hub-governance credential class. */
@@ -2232,6 +2346,21 @@ export function createTeamHub(options: TeamHubOptions): TeamHub {
             const params = record["params"] as JsonObject | undefined;
             const name = typeof params?.["name"] === "string" ? (params["name"] as string) : undefined;
             const args = params?.["arguments"] as JsonObject | undefined;
+            const messageMethod =
+              typeof record["method"] === "string" ? (record["method"] as string) : undefined;
+            // `resources/read` / subscribe name a scope or belief in `uri`; that
+            // direct read surface is authorized and enforced exactly like a tool.
+            if (
+              (messageMethod === "resources/read" || messageMethod === "resources/subscribe") &&
+              typeof params?.["uri"] === "string"
+            ) {
+              enforceMcpResourceAccess(
+                authCtx,
+                callerReplica,
+                params["uri"] as string,
+                authorizedScopeIds,
+              );
+            }
             if (name && name !== "cortex_recall") {
               requireWrite(authCtx);
             }

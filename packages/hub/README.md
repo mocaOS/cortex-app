@@ -50,7 +50,12 @@ curl -s localhost:7420/v1/admin/keys \
   scope allowlist; the MCP handler is clipped to those scopes and
   `enforceReplicaAccess` runs against every reachable scope, so a
   non-compliant replica cannot read payload through `cortex_recall`,
-  `cortex_graph`, `cortex_watch` or `cortex_work`.
+  `cortex_graph`, `cortex_watch` or `cortex_work`. `resources/read` (and
+  subscribe) URIs are parsed and enforced the same way:
+  `cortex://scope/<scope>/…` and `cortex://belief/<id>/why` are scope-checked
+  and replica-checked, `cortex://scopes` / `cortex://stats` stay readable,
+  `cortex://audit/verify` requires auditor/curator/admin, and unknown or
+  malformed (traversal, encoded separators) URIs fail closed.
 
 ## OIDC / JWT
 

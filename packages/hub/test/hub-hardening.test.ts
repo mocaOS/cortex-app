@@ -1382,6 +1382,8 @@ describe("MCP multi-scope, wildcard and omitted-scope enforcement", () => {
   let goodKey: string;
   let badKey: string;
   let otherScopeKey: string;
+  let probeEvidenceId: string;
+  let probeBeliefId: string;
 
   beforeAll(async () => {
     const started = await startHub({});
@@ -1448,6 +1450,16 @@ describe("MCP multi-scope, wildcard and omitted-scope enforcement", () => {
       content: PROBE_PAYLOAD,
     }, auth(curatorKey));
     expect(survivor.status).toBe(201);
+    probeEvidenceId = survivor.json?.["evidenceId"] as string;
+
+    const survivorBelief = await http(running.baseUrl, "POST", "/v1/assert", {
+      scope: PROBE_SCOPE,
+      claimKey: "probe.claim",
+      content: "probe claim survives erasure of another subject",
+      derivedFrom: [probeEvidenceId],
+    }, auth(curatorKey));
+    expect(survivorBelief.status).toBe(201);
+    probeBeliefId = survivorBelief.json?.["beliefId"] as string;
 
     const recorded = await http(running.baseUrl, "POST", "/v1/record", {
       scope: PROBE_SCOPE,
@@ -1615,5 +1627,106 @@ describe("MCP multi-scope, wildcard and omitted-scope enforcement", () => {
     );
     expect(omitted.status).toBe(200);
     expect(omitted.text).not.toContain("mcp-probe-payload");
+  });
+
+  function mcpRead(uri: string): Record<string, unknown> {
+    return {
+      jsonrpc: "2.0",
+      id: 31,
+      method: "resources/read",
+      params: { uri },
+    };
+  }
+
+  test("resources/read is refused for a non_compliant replica and allowed for a compliant one", async () => {
+    const evidenceUri = `cortex://scope/${PROBE_SCOPE}/evidence/${probeEvidenceId}`;
+    const graphUri = `cortex://scope/${PROBE_SCOPE}/graph`;
+    const beliefUri = `cortex://belief/${probeBeliefId}/why`;
+
+    for (const uri of [evidenceUri, graphUri, beliefUri]) {
+      const denied = await http(running.baseUrl, "POST", "/mcp", mcpRead(uri), auth(badKey));
+      expect(denied.status).toBe(403);
+      expect(denied.json?.["code"]).toBe("replica_non_compliant");
+      expect(denied.text).not.toContain("mcp-probe-payload");
+      expect(denied.text).not.toContain("probe claim survives");
+    }
+
+    // Positive controls: the compliant replica reads real content.
+    const evidenceAllowed = await http(
+      running.baseUrl,
+      "POST",
+      "/mcp",
+      mcpRead(evidenceUri),
+      auth(goodKey),
+    );
+    expect(evidenceAllowed.status).toBe(200);
+    expect(evidenceAllowed.text).toContain("mcp-probe-payload");
+
+    const graphAllowed = await http(
+      running.baseUrl,
+      "POST",
+      "/mcp",
+      mcpRead(graphUri),
+      auth(goodKey),
+    );
+    expect(graphAllowed.status).toBe(200);
+
+    const beliefAllowed = await http(
+      running.baseUrl,
+      "POST",
+      "/mcp",
+      mcpRead(beliefUri),
+      auth(goodKey),
+    );
+    expect(beliefAllowed.status).toBe(200);
+    expect(beliefAllowed.text).toContain(probeBeliefId);
+  });
+
+  test("a scoped key cannot resources/read another scope", async () => {
+    const foreignUri = `cortex://scope/${PROBE_SCOPE}/evidence/${probeEvidenceId}`;
+    const denied = await http(running.baseUrl, "POST", "/mcp", mcpRead(foreignUri), auth(otherScopeKey));
+    expect(denied.status).toBe(403);
+    expect(denied.json?.["code"]).toBe("scope_violation");
+    expect(denied.text).not.toContain("mcp-probe-payload");
+
+    // Unknown/malformed cortex URIs fail closed rather than falling through.
+    for (const uri of [
+      `cortex://scope/${PROBE_SCOPE}/not-a-resource`,
+      `cortex://scope/..%2F${PROBE_SCOPE}/graph`,
+      "cortex://unknown/thing",
+    ]) {
+      const refused = await http(running.baseUrl, "POST", "/mcp", mcpRead(uri), auth(goodKey));
+      expect(refused.status).toBe(403);
+      expect(refused.text).not.toContain("mcp-probe-payload");
+    }
+
+    // Payload-free static resources stay readable; the audit view is an
+    // auditor/curator surface.
+    const statsAllowed = await http(
+      running.baseUrl,
+      "POST",
+      "/mcp",
+      mcpRead("cortex://stats"),
+      auth(goodKey),
+    );
+    expect(statsAllowed.status).toBe(200);
+
+    const auditDenied = await http(
+      running.baseUrl,
+      "POST",
+      "/mcp",
+      mcpRead("cortex://audit/verify"),
+      auth(goodKey),
+    );
+    expect(auditDenied.status).toBe(403);
+
+    const auditAllowed = await http(
+      running.baseUrl,
+      "POST",
+      "/mcp",
+      mcpRead("cortex://audit/verify"),
+      auth(curatorKey),
+    );
+    expect(auditAllowed.status).toBe(200);
   });
 });
