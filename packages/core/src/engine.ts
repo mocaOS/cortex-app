@@ -10806,24 +10806,32 @@ export class CortexEngine {
         const form = searchTokens.join(separator);
         if (form.length > 0) forms.add(form);
       }
-      const claimForms = [...forms];
-      if (claimForms.length > 0) {
+      // Wave 7B: one exact-equality seek per form. Both equality limbs used
+      // to be `claim_key IN (...) ORDER BY seq` / `normalized_claim IN (...)
+      // ORDER BY seq` lists; with `IN` + `ORDER BY seq` SQLite abandons the
+      // `(scope_id, claim_key, seq)` / `(scope_id, normalized_claim, seq)`
+      // composite indexes and walks `idx_beliefs_scope_seq (scope_id=?)` —
+      // every belief in the scope, on every recall, to serve <= 64 rows. A
+      // per-form `=` keeps the seek, keeps `ORDER BY seq` (so the rows arrive
+      // in exactly the old seq order with no temp B-tree), and lets no single
+      // hot form starve the others out of a shared `LIMIT`.
+      for (const form of forms) {
         collect(
           `SELECT id, claim_key, normalized_claim, seq FROM beliefs
-            WHERE scope_id = ? AND claim_key IN (${claimForms.map(() => "?").join(", ")})
+            WHERE scope_id = ? AND claim_key = ?
             ORDER BY seq LIMIT ${CLAIM_KEY_LOOKUP_LIMIT}`,
-          [scopeId, ...claimForms],
+          [scopeId, form],
         );
       }
       const normalizedForms = [
         ...new Set([normalizedQuery, normalizedTokenText].filter((form) => form.length > 0)),
       ];
-      if (normalizedForms.length > 0) {
+      for (const form of normalizedForms) {
         collect(
           `SELECT id, claim_key, normalized_claim, seq FROM beliefs
-            WHERE scope_id = ? AND normalized_claim IN (${normalizedForms.map(() => "?").join(", ")})
+            WHERE scope_id = ? AND normalized_claim = ?
             ORDER BY seq LIMIT ${CLAIM_KEY_LOOKUP_LIMIT}`,
-          [scopeId, ...normalizedForms],
+          [scopeId, form],
         );
       }
       // (2) Token-presence pass: every query token must occur in the key.
@@ -10881,6 +10889,11 @@ export class CortexEngine {
       // A malformed lookup contributes nothing; every other leg still ranks.
       return [];
     }
+    // Wave 7B: each equality limb arrives in seq order from its own composite
+    // index seek; the merge across forms is re-ordered here so the scoring
+    // pass (and its deterministic score/seq/id tie-break) does not depend on
+    // the order the per-form seeks were issued in.
+    rows.sort((a, b) => a.seq - b.seq);
     const best = new Map<string, { id: string; score: number; seq: number }>();
     for (const row of rows) {
       if (!beliefsVisible.has(row.id)) continue;
@@ -17828,6 +17841,12 @@ export class CortexEngine {
         .filter((candidate) => candidate.type === "evidence")
         .map((candidate) => candidate.id);
       if (topIds.length > 0) {
+        // Wave 7B: the contested-surface survey is SQL work, so its duration
+        // is charged into `phases.chainScoringMs` (the graph read that finds
+        // the opposing sibling) and `phases.dbMs` (the additive SQL leg) to
+        // keep it inside the named phase ledger; otherwise it sits untimed
+        // between the fusion and facet phases.
+        const contestedStartedAt = performance.now();
         try {
           const siblingMap = findContestedSiblingEvidence(
             this.db,
@@ -17845,6 +17864,9 @@ export class CortexEngine {
         } catch {
           // Contested surface is a ranking nicety, never a recall error.
         }
+        const contestedMs = roundMs(performance.now() - contestedStartedAt);
+        phases.chainScoringMs = roundMs((phases.chainScoringMs ?? 0) + contestedMs);
+        phases.dbMs = roundMs((phases.dbMs ?? 0) + contestedMs);
       }
     }
 

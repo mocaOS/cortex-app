@@ -28,6 +28,26 @@
  *     invalidates immediately on an entity/alias insert; multi-owner support is
  *     still detected (the `+0.05` fusion boost).
  *  6. **Zero new `CORTEX_*` env vars** (`arch.env_budget` cannot move).
+ *
+ * Wave 7B additions:
+ *
+ *  7. **Equality limbs seek, they never scan.** `claimKeyHits` Step 1 issues
+ *     one exact `claim_key = ?` (and `normalized_claim = ?`) seek per form,
+ *     each with its `ORDER BY seq`, so SQLite seeks
+ *     `idx_beliefs_scope_claim_seq` / `idx_beliefs_scope_normclaim_seq` with
+ *     zero temp B-tree and full seq-order parity. The old
+ *     `claim_key IN (…) ORDER BY seq` shape is kept as the red proof — it
+ *     drives `idx_beliefs_scope_seq (scope_id=?)`, a full walk of the scope.
+ *     A `prepare` spy over a real recall proves the engine emits no
+ *     `IN (…) ORDER BY seq` limb and that every emitted equality limb plans
+ *     on its composite index.
+ *  8. **Entity/evidence id lists seek the primary key.** The bounded
+ *     `WHERE scope_id = ? AND id IN (…)` reads already plan as
+ *     `sqlite_autoindex_entities_1` / `sqlite_autoindex_evidence_1`, never as
+ *     a scope-index scan, so the cross-scope-safe scope predicate stays.
+ *  9. **The contested-surface survey is timed.** Its duration is charged into
+ *     `phases.chainScoringMs` (and `phases.dbMs`), so the contested path
+ *     cannot sit untimed in the recall phase ledger.
  */
 
 import { describe, expect, test } from "bun:test";
@@ -78,6 +98,18 @@ function queryPlan(db: DatabaseHandle, sql: string, params: readonly (string | n
     .all<{ detail: string }>(...(params as never[]))
     .map((row) => row.detail)
     .join("\n");
+}
+
+/**
+ * Plans a statement exactly as the engine prepared it, recovering the
+ * `EXPLAIN QUERY PLAN` for the spy-captured SQL text. The spy sees the SQL but
+ * not its bound parameters; the plan depends only on the statement shape, so
+ * each placeholder is bound to a neutral text value.
+ */
+function planForPreparedSql(db: DatabaseHandle, sql: string): string {
+  const placeholders = sql.split("?").length - 1;
+  const params = Array.from({ length: placeholders }, () => "w7b-probe");
+  return queryPlan(db, sql, params);
 }
 
 /** Records every SQL string the engine prepares while `fn` runs. */
@@ -136,6 +168,7 @@ type PerfInternals = {
     evidenceVisible: Map<string, unknown>,
     beliefsVisible: Map<string, unknown>,
   ): Set<string>;
+  entityNamesByIds(scopeId: string, ids: readonly string[]): Map<string, string>;
 };
 
 function internals(engine: CortexEngine): PerfInternals {
@@ -639,6 +672,347 @@ describe("W6-A multi-owner belief support", () => {
       expect(supported.has(multiBeliefId)).toBe(true);
       // A single-author belief reaches one owner only.
       expect(supported.has(soloBeliefId)).toBe(false);
+    } finally {
+      engine.close();
+    }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// W7-B — equality limbs and id lists seek their indexes
+// ---------------------------------------------------------------------------
+
+describe("W7-B claimKeyHits equality limbs seek the composite indexes", () => {
+  test("claim_key = ? ORDER BY seq seeks idx_beliefs_scope_claim_seq with no temp B-tree", () => {
+    const { engine } = setup();
+    try {
+      const plan = queryPlan(
+        engine.db,
+        `SELECT id, claim_key, normalized_claim, seq FROM beliefs
+          WHERE scope_id = ? AND claim_key = ?
+          ORDER BY seq LIMIT 64`,
+        [SCOPE, "payments.vendor#sla"],
+      );
+      expect(plan).toContain("idx_beliefs_scope_claim_seq (scope_id=? AND claim_key=?)");
+      expect(plan).not.toContain("idx_beliefs_scope_seq");
+      expect(plan).not.toContain("SCAN beliefs");
+      expect(plan).not.toContain("USE TEMP B-TREE");
+
+      // Red proof: the pre-Wave-7B `IN (...) ORDER BY seq` shape abandons the
+      // composite seek and walks every belief in the scope through the
+      // scope-seq index — the exact full-scope scan the change removes.
+      const oldPlan = queryPlan(
+        engine.db,
+        `SELECT id, claim_key, normalized_claim, seq FROM beliefs
+          WHERE scope_id = ? AND claim_key IN (?, ?)
+          ORDER BY seq LIMIT 64`,
+        [SCOPE, "payments.vendor#sla", "billing.deploy_day"],
+      );
+      expect(oldPlan).toContain("idx_beliefs_scope_seq (scope_id=?)");
+    } finally {
+      engine.close();
+    }
+  });
+
+  test("normalized_claim = ? ORDER BY seq seeks idx_beliefs_scope_normclaim_seq", () => {
+    const { engine } = setup();
+    try {
+      const plan = queryPlan(
+        engine.db,
+        `SELECT id, claim_key, normalized_claim, seq FROM beliefs
+          WHERE scope_id = ? AND normalized_claim = ?
+          ORDER BY seq LIMIT 64`,
+        [SCOPE, "quasar ledger closes on the fourteenth day"],
+      );
+      expect(plan).toContain("idx_beliefs_scope_normclaim_seq (scope_id=? AND normalized_claim=?)");
+      expect(plan).not.toContain("idx_beliefs_scope_seq");
+      expect(plan).not.toContain("SCAN beliefs");
+      expect(plan).not.toContain("USE TEMP B-TREE");
+    } finally {
+      engine.close();
+    }
+  });
+
+  test("the emitted recall SQL never uses IN (...) + ORDER BY seq on beliefs", async () => {
+    const fixture = setup();
+    const { engine, scopeId } = fixture;
+    try {
+      await seedWarmCorpus(fixture);
+      const request = {
+        scopeId,
+        query: "payments vendor sla atlas gateway QUASAR-LEDGER settlement window",
+        k: 8,
+      };
+      await engine.recall(request);
+      const { sqls } = await capturePrepare(engine, () => engine.recall(request));
+
+      // Red proof against the engine's real statements: the old
+      // `claim_key IN (…) ORDER BY seq` / `normalized_claim IN (…)
+      // ORDER BY seq` limbs were the full-scope `idx_beliefs_scope_seq` walk.
+      const inWithOrder = sqls.filter((sql) =>
+        /(?:claim_key|normalized_claim)\s+IN\s*\([^)]*\)\s*ORDER\s+BY\s+seq/iu.test(sql),
+      );
+      expect(inWithOrder).toEqual([]);
+
+      // Every equality limb the claim-key arm actually prepared is a
+      // per-form seek on its composite index — no scope-seq walk and no
+      // temp B-tree for the mandated `ORDER BY seq`. The contested-surface
+      // cluster read shares the `claim_key = ?` shape but projects other
+      // columns and intentionally sorts by id, so the limb is identified by
+      // its own projection.
+      const limb = (pattern: RegExp): string[] =>
+        sqls.filter(
+          (sql) =>
+            pattern.test(sql) &&
+            /SELECT\s+id,\s*claim_key,\s*normalized_claim,\s*seq\s+FROM\s+beliefs/iu.test(sql),
+        );
+      const claimLimbs = limb(/claim_key\s*=\s*\?/iu);
+      const normalizedLimbs = limb(/normalized_claim\s*=\s*\?/iu);
+      expect(claimLimbs.length).toBeGreaterThan(0);
+      expect(normalizedLimbs.length).toBeGreaterThan(0);
+      for (const sql of claimLimbs) {
+        const plan = planForPreparedSql(engine.db, sql);
+        expect(plan).toContain("idx_beliefs_scope_claim_seq (scope_id=? AND claim_key=?)");
+        expect(plan).not.toContain("idx_beliefs_scope_seq");
+        expect(plan).not.toContain("TEMP B-TREE");
+      }
+      for (const sql of normalizedLimbs) {
+        const plan = planForPreparedSql(engine.db, sql);
+        expect(plan).toContain(
+          "idx_beliefs_scope_normclaim_seq (scope_id=? AND normalized_claim=?)",
+        );
+        expect(plan).not.toContain("idx_beliefs_scope_seq");
+        expect(plan).not.toContain("TEMP B-TREE");
+      }
+    } finally {
+      engine.close();
+    }
+  });
+});
+
+describe("W7-B entity/evidence id lists seek the primary key", () => {
+  test("entities WHERE scope_id = ? AND id IN (...) seeks sqlite_autoindex_entities_1", () => {
+    const { engine } = setup();
+    try {
+      const plan = queryPlan(
+        engine.db,
+        `SELECT id, name FROM entities WHERE scope_id = ? AND id IN (?, ?)`,
+        [SCOPE, "ent_w7b_atlas", "ent_w7b_museum"],
+      );
+      expect(plan).toContain("sqlite_autoindex_entities_1 (id=?)");
+      expect(plan).not.toContain("idx_entities_scope_name");
+      expect(plan).not.toContain("SCAN entities");
+    } finally {
+      engine.close();
+    }
+  });
+
+  test("evidence WHERE scope_id = ? AND id IN (...) seeks sqlite_autoindex_evidence_1", () => {
+    const { engine } = setup();
+    try {
+      const plan = queryPlan(
+        engine.db,
+        `SELECT id, integrity FROM evidence
+          WHERE scope_id = ? AND id IN (?, ?)
+          ORDER BY id ASC`,
+        [SCOPE, "ev_w7b_a", "ev_w7b_b"],
+      );
+      expect(plan).toContain("sqlite_autoindex_evidence_1 (id=?)");
+      expect(plan).not.toContain("idx_evidence_scope_seq");
+      expect(plan).not.toContain("SCAN evidence");
+    } finally {
+      engine.close();
+    }
+  });
+});
+
+describe("W7-B entityNamesByIds cross-scope isolation", () => {
+  test("drops ids from another scope and keeps the requested scope's names", () => {
+    const fixture = setup();
+    const { engine, human, scopeId } = fixture;
+    try {
+      const other = engine.createScope(
+        { id: "scope:w7b-other", name: "W7-B other", kind: "team" },
+        human,
+      );
+      insertEntity(engine, scopeId, human, "ent_w7b_atlas", "Atlas Ingest Gateway", "org");
+      insertEntity(engine, other.id, human, "ent_w7b_foreign", "Foreign Ledger", "org");
+      const perf = internals(engine);
+
+      const names = perf.entityNamesByIds(scopeId, ["ent_w7b_atlas", "ent_w7b_foreign"]);
+      expect(names.has("ent_w7b_atlas")).toBe(true);
+      expect(names.has("ent_w7b_foreign")).toBe(false);
+      expect(names.get("ent_w7b_atlas")).toBe("Atlas Ingest Gateway");
+
+      // The same bounded id set is scope-filtered, not order-dependent.
+      const reversed = perf.entityNamesByIds(scopeId, ["ent_w7b_foreign", "ent_w7b_atlas"]);
+      expect([...reversed.keys()]).toEqual(["ent_w7b_atlas"]);
+
+      // And the foreign scope resolves its own id.
+      expect(perf.entityNamesByIds(other.id, ["ent_w7b_foreign"]).has("ent_w7b_foreign")).toBe(
+        true,
+      );
+    } finally {
+      engine.close();
+    }
+  });
+});
+
+describe("W7-B claimKeyHits ordering parity", () => {
+  test("beliefs sharing an exact claim_key rank deterministically in seq order", async () => {
+    const fixture = setup();
+    const { engine, human, second, scopeId } = fixture;
+    try {
+      const firstEvidence = await engine.recordEvidence(
+        {
+          scopeId,
+          content: "The retention window for settlement records is thirty days.",
+          sourceClass: "test",
+          assertedBy: human.principalId,
+        },
+        human,
+      );
+      const secondEvidence = await engine.recordEvidence(
+        {
+          scopeId,
+          content: "A later review says the retention window for settlement records is ninety days.",
+          sourceClass: "test",
+          assertedBy: second.principalId,
+        },
+        second,
+      );
+      const first = await engine.assertBelief(
+        {
+          scopeId,
+          kind: "fact",
+          claimKey: "policy.retention#days",
+          content: "Settlement records are retained for thirty days.",
+          derivedFrom: [firstEvidence.id],
+        },
+        human,
+      );
+      const secondBelief = await engine.assertBelief(
+        {
+          scopeId,
+          kind: "fact",
+          claimKey: "policy.retention#days",
+          content: "Settlement records are retained for ninety days.",
+          derivedFrom: [secondEvidence.id],
+        },
+        second,
+      );
+      // An unrelated key that must never join the equality result.
+      await engine.assertBelief(
+        {
+          scopeId,
+          kind: "fact",
+          claimKey: "cafeteria.menu#weekday",
+          content: "The cafeteria posts its menu each weekday morning.",
+          derivedFrom: [firstEvidence.id],
+        },
+        human,
+      );
+
+      const perf = internals(engine);
+      const beliefsVisible = perf.scopeLiveBeliefMap(scopeId);
+      const hits = perf.claimKeyHits(
+        scopeId,
+        "policy.retention#days",
+        ["policy", "retention", "days"],
+        beliefsVisible,
+      );
+      const ids = hits.map((row) => row.id);
+      expect(ids).toContain(first.id);
+      expect(ids).toContain(secondBelief.id);
+      // Equal exact-key scores tie-break on ascending `seq`: the earlier
+      // assertion ranks first, every time.
+      expect(ids.indexOf(first.id)).toBeLessThan(ids.indexOf(secondBelief.id));
+      const again = perf.claimKeyHits(
+        scopeId,
+        "policy.retention#days",
+        ["policy", "retention", "days"],
+        beliefsVisible,
+      );
+      expect(again.map((row) => row.id)).toEqual(ids);
+    } finally {
+      engine.close();
+    }
+  });
+});
+
+describe("W7-B contested-surface timing is inside the named phases", () => {
+  test("a recall with a same-claim dispute leaves no untimed gap", async () => {
+    const fixture = setup();
+    const { engine, human, second, scopeId } = fixture;
+    try {
+      const firstEvidence = await engine.recordEvidence(
+        {
+          scopeId,
+          content: "The vendor settlement window closes on the fourteenth day of the quarter.",
+          sourceClass: "test",
+          assertedBy: human.principalId,
+        },
+        human,
+      );
+      const secondEvidence = await engine.recordEvidence(
+        {
+          scopeId,
+          content: "The vendor settlement window closes on the twenty-first day of the quarter.",
+          sourceClass: "test",
+          assertedBy: second.principalId,
+        },
+        second,
+      );
+      await engine.assertBelief(
+        {
+          scopeId,
+          kind: "fact",
+          claimKey: "vendor.settlement#close_day",
+          content: "The vendor settlement window closes on the fourteenth day.",
+          derivedFrom: [firstEvidence.id],
+        },
+        human,
+      );
+      await engine.assertBelief(
+        {
+          scopeId,
+          kind: "fact",
+          claimKey: "vendor.settlement#close_day",
+          content: "The vendor settlement window closes on the twenty-first day.",
+          derivedFrom: [secondEvidence.id],
+        },
+        second,
+      );
+
+      const request = {
+        scopeId,
+        query: "vendor settlement window close day",
+        k: 8,
+      };
+      await engine.recall(request);
+      const startedAt = performance.now();
+      const response = await engine.recall(request);
+      const elapsed = performance.now() - startedAt;
+      const phases = response.stats.phases as RecallPhaseStats | undefined;
+      expect(phases).toBeDefined();
+      // The contested survey is charged to `chainScoringMs` and `dbMs`, so
+      // the sequential phase ledger still bounds the wall clock.
+      expect(phases?.chainScoringMs ?? 0).toBeGreaterThanOrEqual(0);
+      expect(phases?.dbMs ?? 0).toBeGreaterThanOrEqual(phases?.chainScoringMs ?? 0);
+      const named =
+        (phases?.visibilityMs ?? 0) +
+        (phases?.ftsMs ?? 0) +
+        (phases?.embedMs ?? 0) +
+        (phases?.vectorMs ?? 0) +
+        (phases?.propositionLiftMs ?? 0) +
+        (phases?.contextMs ?? 0) +
+        (phases?.tripleMs ?? 0) +
+        (phases?.fusionMs ?? 0) +
+        (phases?.rerankHttpMs ?? 0) +
+        (phases?.chainScoringMs ?? 0) +
+        (phases?.excerptMs ?? 0);
+      expect(named).toBeLessThanOrEqual(elapsed + 5);
+      expect(elapsed - named).toBeLessThan(Math.max(50, elapsed * 0.5));
     } finally {
       engine.close();
     }
