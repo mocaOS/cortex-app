@@ -41,6 +41,47 @@ export {
 } from "./fs-transport.ts";
 
 export {
+  SYNC_BLOB_SCHEMA,
+  SYNC_KEY_WRAP_SCHEMA,
+  SYNC_SEGMENT_SCHEMA,
+  SegmentEquivocationGuard,
+  generateScopeSyncKey,
+  generateSyncExchangeKeypair,
+  openSyncBlob,
+  openSyncSegment,
+  sealSyncBlob,
+  sealSyncSegment,
+  syncAuthorHash,
+  syncScopeHash,
+  syncScopeKeyId,
+  syncSegmentHash,
+  syncSegmentSigningPayload,
+  tombstoneSliceBundle,
+  unwrapScopeKeyForReplica,
+  wrapScopeKeyForReplica,
+  type OpenedSyncSegment,
+  type OpenSyncSegmentOptions,
+  type ScopeSyncKey,
+  type SealSyncBlobInput,
+  type SealSyncSegmentInput,
+  type SealedSyncBlob,
+  type SyncEncryptionOptions,
+  type SyncExchangeKeypair,
+  type SyncSegmentCipher,
+  type SyncSegmentEnvelope,
+  type SyncSegmentStream,
+  type WrappedScopeKey,
+} from "./segment.ts";
+
+export {
+  SYNC_SEGMENT_HEAD_SCHEMA,
+  EncryptedSegmentExchange,
+  type EncryptedScopeHead,
+  type EncryptedSegmentExchangeOptions,
+  type SegmentObjectStore,
+} from "./encrypted-store.ts";
+
+export {
   HttpPeerSyncTransport,
   type HttpPeerSyncTransportOptions,
 } from "./http-transport.ts";

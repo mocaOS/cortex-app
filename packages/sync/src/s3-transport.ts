@@ -13,6 +13,17 @@
  * <prefix>/<scope>/<replica>/latest.json     monotonic sequence pointer
  * <prefix>/<scope>/receipts/<receipt>.json   signed DeletionReceipts
  * ```
+ *
+ * With `encryption` configured (doc 11 §5.1–§5.2) the bucket holds only
+ * `cortex/sync-segment@1` envelopes under hashed names:
+ * ```
+ * <prefix>/v1/scopes/<scopeHash>/heads/<authorHash>.json
+ * <prefix>/v1/scopes/<scopeHash>/tombstones/<authorHash>/<seqTo>.seg
+ * <prefix>/v1/scopes/<scopeHash>/authors/<authorHash>/<seqTo>.seg
+ * <prefix>/v1/scopes/<scopeHash>/receipts/<replicaHash>/<receiptId>.json
+ * ```
+ * No plaintext scope id, scope name, title or evidence body is stored in a key
+ * or a body; the bucket operator sees opaque blobs plus two sha256 hashes.
  */
 
 import { createHash, createHmac } from "node:crypto";
@@ -24,6 +35,8 @@ import {
   type SyncBundle,
 } from "@mocaos/cortex-core";
 
+import { EncryptedSegmentExchange } from "./encrypted-store.ts";
+import { syncScopeHash, type SyncEncryptionOptions, type SyncSegmentEnvelope } from "./segment.ts";
 import {
   bundleContentHash,
   bundleWatermark,
@@ -212,6 +225,13 @@ export interface S3ObjectSyncTransportOptions {
   initialBackoffMs?: number;
   maxBackoffMs?: number;
   now?: () => number;
+  /**
+   * Opt-in `cortex/sync-segment@1` encryption. When set, object keys use
+   * `scopeHash`/`authorHash` and every stored body is a sealed segment, head or
+   * receipt — the bucket never sees plaintext scope ids, titles or payloads.
+   * Omit for the legacy plaintext layout.
+   */
+  encryption?: SyncEncryptionOptions;
 }
 
 interface S3Pointer {
@@ -246,6 +266,7 @@ export class S3ObjectSyncTransport implements SyncTransport {
   private readonly initialBackoffMs: number;
   private readonly maxBackoffMs: number;
   private readonly now: () => number;
+  private readonly exchange?: EncryptedSegmentExchange;
   private readonly peerState = new Map<string, { seq: number; hash: string }>();
   private readonly seenReceipts = new Set<string>();
 
@@ -285,6 +306,24 @@ export class S3ObjectSyncTransport implements SyncTransport {
     this.initialBackoffMs = Math.max(1, options.initialBackoffMs ?? 50);
     this.maxBackoffMs = Math.max(this.initialBackoffMs, options.maxBackoffMs ?? 2_000);
     this.now = options.now ?? Date.now;
+    if (options.encryption) {
+      const root = `${this.prefix}/v1/scopes/${syncScopeHash(this.scopeId)}`;
+      this.exchange = new EncryptedSegmentExchange({
+        scopeId: this.scopeId,
+        replicaId: this.replicaId,
+        region: this.region,
+        encryption: options.encryption,
+        now: this.now,
+        store: {
+          list: async (prefix) => {
+            const keys = await this.listKeys(`${root}/${prefix}`);
+            return keys.map((key) => key.slice(root.length + 1)).sort();
+          },
+          read: async (key) => this.getText(`${root}/${key}`),
+          write: async (key, body) => this.putObject(`${root}/${key}`, body),
+        },
+      });
+    }
   }
 
   async push(bundle: SyncBundle, _options?: SyncPushOptions): Promise<SyncPushOutcome> {
@@ -294,6 +333,7 @@ export class S3ObjectSyncTransport implements SyncTransport {
         `bundle scope ${bundle.scopeId} does not match transport scope ${this.scopeId}`,
       );
     }
+    if (this.exchange) return this.exchange.push(bundle);
     const body = canonicalize(bundle);
     const objectHash = sha256Hex(body);
     const hash = bundleContentHash(bundle);
@@ -319,6 +359,7 @@ export class S3ObjectSyncTransport implements SyncTransport {
   }
 
   async pull(): Promise<SyncPullOutcome> {
+    if (this.exchange) return this.exchange.pull();
     const keys = await this.listKeys(`${this.scopePrefix}/`);
     const bundles: PeerBundle[] = [];
     let watermark = 0;
@@ -377,11 +418,17 @@ export class S3ObjectSyncTransport implements SyncTransport {
         `receipt scope ${receipt.scopeId} does not match ${this.scopeId}`,
       );
     }
+    if (this.exchange) return this.exchange.publishReceipt(receipt);
     const name = `${safeKey(receipt.tombstoneId)}--${safeKey(receipt.replicaId)}--${safeKey(
       receipt.receiptId,
     )}.json`;
     await this.putObject(`${this.scopePrefix}/receipts/${name}`, JSON.stringify(receipt));
     return true;
+  }
+
+  /** Segments quarantined for equivocation in encrypted mode (never applied). */
+  quarantinedSegments(): SyncSegmentEnvelope[] {
+    return this.exchange?.quarantinedSegments() ?? [];
   }
 
   /** `cortex-sync/<scope>` — the shared prefix for this scope. */
