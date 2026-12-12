@@ -1139,3 +1139,69 @@ describe("legacy GET /v1/graph beliefId scope guard", () => {
     expect(own.json["success"]).toBe(true);
   });
 });
+
+// ---------------------------------------------------------------------------
+// 8. `/health.jobs` clipping for a scoped key
+// ---------------------------------------------------------------------------
+
+describe("/health jobs clipping", () => {
+  const CLIP_A = "scope:clip-a";
+  const CLIP_B = "scope:clip-b";
+  const CLIP_PREFIX = "repo://d4b/clip/";
+
+  test("a read key sees only its own scopes' jobs and cannot read a foreign job", async () => {
+    const { engine, signer, server } = await setup();
+    const clipA = engine.createScope({ id: CLIP_A, name: "clip a", kind: "team" }, signer).id;
+    const clipB = engine.createScope({ id: CLIP_B, name: "clip b", kind: "team" }, signer).id;
+    await recordBulk(engine, signer, clipB, CLIP_PREFIX, 300);
+
+    const started = await call(server, "POST", "/v1/forget/by-source", {
+      scope: clipB,
+      sourcePrefix: CLIP_PREFIX,
+      reason: "d4b clipping proof",
+      async: true,
+    });
+    expect(started.status).toBe(202);
+    const jobId = String(started.json["jobId"]);
+
+    // An open/admin caller sees the running job and a busy daemon.
+    const open = await call(server, "GET", "/health");
+    expect(open.json["jobs"]["busy"]).toBe(true);
+    const openRunning = open.json["jobs"]["running"] as Json[];
+    expect(
+      openRunning.some((entry) => entry.scopeId === clipB && entry.kind === "forget"),
+    ).toBe(true);
+
+    // A read key scoped only to clip-a sees an idle daemon and no jobs.
+    const readKey = keyFor(engine, "d4b-clip-read", [clipA], "read");
+    const clipped = await call(server, "GET", "/health", undefined, readKey);
+    expect(clipped.status).toBe(200);
+    expect(clipped.json["jobs"]["busy"]).toBe(false);
+    expect(clipped.json["jobs"]["running"]).toEqual([]);
+    expect(clipped.json["jobs"]["queued"]).toBe(0);
+
+    // …and cannot read clip-b's job status at all.
+    const denied = await call(
+      server,
+      "GET",
+      `/v1/forget/status?jobId=${encodeURIComponent(jobId)}`,
+      undefined,
+      readKey,
+    );
+    expect(denied.status).toBe(403);
+    expect(denied.json["code"]).toBe("scope_forbidden");
+
+    // An all-scope admin key still sees the very same job.
+    const adminKey = keyFor(engine, "d4b-clip-admin", ["*"], "admin");
+    const admin = await call(server, "GET", "/health", undefined, adminKey);
+    expect(admin.status).toBe(200);
+    expect(admin.json["jobs"]["busy"]).toBe(true);
+    expect(
+      (admin.json["jobs"]["running"] as Json[]).some((entry) => entry.scopeId === clipB),
+    ).toBe(true);
+
+    // Stop the run so teardown never races a chunk commit.
+    const aborted = await call(server, "POST", "/v1/forget/abort", { jobId }, adminKey);
+    expect(aborted.status).toBe(200);
+  });
+});
