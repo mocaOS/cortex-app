@@ -45,6 +45,12 @@ curl -s localhost:7420/v1/admin/keys \
   `Retry-After`.
 - `role: "auditor"` sits *below* `reader` on purpose: it may read receipts,
   manifests and the SIEM export, never evidence or belief plaintext.
+- `/mcp` authorizes **both** singular `scope_id` and plural `scope_ids` (array
+  or `"*"`), and omitted-scope calls fan out only inside the caller's resolved
+  scope allowlist; the MCP handler is clipped to those scopes and
+  `enforceReplicaAccess` runs against every reachable scope, so a
+  non-compliant replica cannot read payload through `cortex_recall`,
+  `cortex_graph`, `cortex_watch` or `cortex_work`.
 
 ## OIDC / JWT
 
@@ -67,7 +73,7 @@ and scopes. `sub` binds to the token's `principal_id` claim or a stable derived
 | `GET\|POST /v1/sync/receipts` | reader/writer (auditor may read) | verified `DeletionReceipt`s; a verified receipt satisfies erasure deadlines |
 | `GET /v1/curator/pending`, `POST /v1/approve` | curator | off-agent human approval |
 | `POST /v1/hub/erasure-certificate` | curator/admin | crypto-shred + sealed certificate + per-replica deadlines |
-| `GET /v1/hub/erasure-requests` | reader/writer/auditor | content-free erasure manifest: verified vs pending vs `non_compliant` |
+| `GET /v1/hub/erasure-requests` | reader/writer/auditor | payload-free erasure manifest (metadata + subject + per-replica receipt status) |
 | `GET\|POST /v1/hub/replicas` | curator/admin | registered replicas, region and held scopes |
 | `GET\|POST /v1/hub/residency` | curator/admin | declare/read `scope.policy.residency` |
 | `GET /v1/audit/siem` | auditor/curator/admin | content-free NDJSON audit export |
@@ -126,9 +132,11 @@ Attribution is explicit: a key minted with `replicaId` is authoritative, and an
 (never an override); a key bound to an unregistered replica fails closed with
 `403 replica_unknown`. An unbound key may name any registered replica.
 
-`GET /v1/hub/erasure-requests?scope=…` prints the same content-free manifest
-(deadlines and replica statuses, no payload) and is readable by `reader`,
-`auditor`, `curator` and `admin`, matching doc 11 §4.2.
+`GET /v1/hub/erasure-requests?scope=…` prints the same **payload-free**
+erasure manifest — request metadata (scope, tombstone, subject, deadlines) plus
+per-replica receipt status (`verified` / `pending` / `non_compliant`), never
+evidence or belief content — and is readable by `reader`, `auditor`, `curator`
+and `admin`, matching doc 11 §4.2.
 
 ## Residency (`hub.residency`)
 

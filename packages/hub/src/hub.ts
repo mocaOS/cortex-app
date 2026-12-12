@@ -206,6 +206,47 @@ function strArray(payload: JsonObject, keys: string[]): string[] {
   return [];
 }
 
+/**
+ * Every scope selector an MCP `tools/call` argument carries.
+ *
+ * Reads accept a singular `scope_id` **and** a plural `scope_ids` (array or
+ * `"*"`); a pre-check that only looked at the singular form let a non-compliant
+ * replica or a scoped key fan out through `scope_ids` / omitted scope. This
+ * normalizes both forms so the hub can authorize and enforce each one.
+ */
+interface McpScopeArguments {
+  /** Concrete scopes explicitly requested (singular and plural merged). */
+  explicit: string[];
+  /** `"*"` / `["*"]` was requested. */
+  wildcard: boolean;
+  /** Any scope selector was supplied (even an invalid one). */
+  provided: boolean;
+}
+
+function mcpScopeArguments(args: JsonObject | undefined): McpScopeArguments {
+  if (!args) return { explicit: [], wildcard: false, provided: false };
+  const single = str(args, ["scope_id", "scopeId", "scope"]);
+  const rawPlural = args["scope_ids"] ?? args["scopeIds"] ?? args["scopes"];
+  const explicit: string[] = [];
+  let wildcard = false;
+  const add = (value: string): void => {
+    if (value === "*") wildcard = true;
+    else explicit.push(value);
+  };
+  if (single !== undefined) add(single);
+  if (typeof rawPlural === "string") add(rawPlural);
+  else if (Array.isArray(rawPlural)) {
+    for (const entry of rawPlural) {
+      if (typeof entry === "string") add(entry);
+    }
+  }
+  return {
+    explicit: [...new Set(explicit)],
+    wildcard,
+    provided: single !== undefined || rawPlural !== undefined,
+  };
+}
+
 function oneOf<T extends string>(value: string | undefined, allowed: readonly T[], field: string): T | undefined {
   if (value === undefined) return undefined;
   if ((allowed as readonly string[]).includes(value)) return value as T;
@@ -623,9 +664,26 @@ export function createTeamHub(options: TeamHubOptions): TeamHub {
   }
   for (const key of options.bootstrapKeys ?? []) auth.mintKey(key, "bootstrap");
 
-  const mcp = createMcpHttpHandler(engine, signer, {
-    ...(options.defaultScopeId ? { defaultScopeId: options.defaultScopeId } : {}),
-  });
+  /**
+   * MCP handlers are created per *authorized scope set*, not once globally:
+   * the MCP layer compares exact scope ids, so wildcard patterns must be
+   * resolved against the engine's inventory and every caller must be clipped
+   * to its own allowlist. Cached per scope set so subscription state survives
+   * across requests for the same credential class.
+   */
+  type McpHttpHandler = (request: Request) => Promise<Response>;
+  const mcpHandlers = new Map<string, McpHttpHandler>();
+  function mcpHandlerFor(allowedScopes: readonly string[]): McpHttpHandler {
+    const cacheKey = JSON.stringify([...allowedScopes].sort());
+    const cached = mcpHandlers.get(cacheKey);
+    if (cached) return cached;
+    const handler = createMcpHttpHandler(engine, signer, {
+      ...(options.defaultScopeId ? { defaultScopeId: options.defaultScopeId } : {}),
+      allowedScopes: [...allowedScopes],
+    });
+    mcpHandlers.set(cacheKey, handler);
+    return handler;
+  }
   const inspector = createInspectorHandler({
     ...(options.defaultScopeId ? { defaultScope: options.defaultScopeId } : {}),
   });
@@ -1493,9 +1551,10 @@ export function createTeamHub(options: TeamHubOptions): TeamHub {
       }
 
       if (path === "/v1/hub/erasure-requests") {
-        // Content-free manifest (deadlines, replica ids, hashes only): readers
-        // and auditors may read it, matching doc 11 §4.2 (`verify`, receipts,
-        // manifests, SIEM export are auditor surfaces).
+        // Payload-free manifest (request metadata + subject + per-replica
+        // receipt status, no evidence/belief content): readers and auditors may
+        // read it, matching doc 11 §4.2 (`verify`, receipts, manifests, SIEM
+        // export are auditor surfaces).
         requireReceiptReader(authCtx);
         if (method !== "GET" && method !== "HEAD") return methodNotAllowed(path, method);
         const requested = url.searchParams.get("scope") ?? url.searchParams.get("scope_id");
@@ -2149,6 +2208,14 @@ export function createTeamHub(options: TeamHubOptions): TeamHub {
         // header choose a different replica, and an unregistered binding fails
         // closed before any tool runs.
         const callerReplica = replicaFor(request, authCtx);
+        // The caller's authorized scope inventory, resolved from the allowlist
+        // (including `dept:*`-style patterns) against existing scopes. It both
+        // clips the MCP handler and bounds wildcard/omitted fan-out checks.
+        const callerScopes = authCtx.allowedScopes;
+        const authorizedScopeIds = engine
+          .listScopes()
+          .map((scope) => scope.id)
+          .filter((scopeId) => scopeMatches(callerScopes, scopeId));
         // Enforce the same scope allowlist inside JSON-RPC tool arguments.
         let cloneOk = true;
         let message: unknown;
@@ -2168,19 +2235,33 @@ export function createTeamHub(options: TeamHubOptions): TeamHub {
             if (name && name !== "cortex_recall") {
               requireWrite(authCtx);
             }
-            const scopeArg = args ? str(args, ["scope_id", "scopeId", "scope"]) : undefined;
-            if (scopeArg) assertScopeAccess(authCtx, scopeArg);
-            // `hub.erasure_receipt` data-plane enforcement: a non-compliant
-            // replica may not read payload through MCP, even without scope_id.
-            const enforcedScope =
-              scopeArg ??
-              (name && MCP_SCOPE_TOOLS.has(name)
-                ? options.defaultScopeId ?? DEFAULT_PRIVATE_SCOPE_ID
-                : undefined);
-            if (enforcedScope) enforceReplicaAccess(callerReplica, enforcedScope);
+            const scopeArgs = mcpScopeArguments(args);
+            // Explicit scopes (singular `scope_id` OR plural `scope_ids`)
+            // must each be authorized and compliant — for every tool.
+            for (const scopeId of scopeArgs.explicit) {
+              assertScopeAccess(authCtx, scopeId);
+              enforceReplicaAccess(callerReplica, scopeId);
+            }
+            if (name && MCP_SCOPE_TOOLS.has(name)) {
+              // A write tool ignores `scope_ids` and falls back to the default
+              // scope when no singular scope_id is given; check that target.
+              if (str(args ?? {}, ["scope_id", "scopeId", "scope"]) === undefined) {
+                enforceReplicaAccess(
+                  callerReplica,
+                  options.defaultScopeId ?? DEFAULT_PRIVATE_SCOPE_ID,
+                );
+              }
+              // `"*"` or an omitted selector fans out to every authorized
+              // scope: the replica must be compliant on all of them.
+              if (scopeArgs.wildcard || !scopeArgs.provided) {
+                for (const scopeId of authorizedScopeIds) {
+                  enforceReplicaAccess(callerReplica, scopeId);
+                }
+              }
+            }
           }
         }
-        const response = await mcp(request);
+        const response = await mcpHandlerFor(authorizedScopeIds)(request);
         status = response.status;
         return response;
       }

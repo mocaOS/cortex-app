@@ -1366,3 +1366,254 @@ describe("replica identity binding and receipt provenance", () => {
     expect(certificate.replicas.nonCompliant).toContain("rep-bad");
   });
 });
+
+// ---------------------------------------------------------------------------
+// security re-review: MCP plural / wildcard / omitted scope fan-out
+// ---------------------------------------------------------------------------
+
+describe("MCP multi-scope, wildcard and omitted-scope enforcement", () => {
+  const PROBE_SCOPE = "scope:probe";
+  const PROBE_PAYLOAD = "mcp-probe-payload unique-token-xyz";
+  let running: RunningHub;
+  let curatorSigner: PrincipalKeypair;
+  let goodSigner: PrincipalKeypair;
+  let badSigner: PrincipalKeypair;
+  let curatorKey: string;
+  let goodKey: string;
+  let badKey: string;
+  let otherScopeKey: string;
+
+  beforeAll(async () => {
+    const started = await startHub({});
+    running = started.running;
+    curatorSigner = started.curatorSigner;
+    goodSigner = generateKeypair("pr_mcp_good", "agent", "mcp_good", "pr_owner_hardening");
+    badSigner = generateKeypair("pr_mcp_bad", "agent", "mcp_bad", "pr_owner_hardening");
+    for (const principal of [goodSigner, badSigner]) {
+      if (!running.engine.getPrincipal(principal.principalId)) running.engine.registerPrincipal(principal);
+    }
+    if (!running.engine.getScope(PROBE_SCOPE)) {
+      running.engine.createScope({ id: PROBE_SCOPE, name: "Probe", kind: "team" }, started.hubSigner);
+    }
+    if (!running.engine.getScope("scope:other")) {
+      running.engine.createScope({ id: "scope:other", name: "Other", kind: "team" }, started.hubSigner);
+    }
+
+    curatorKey = running.hub.auth.mintKey({
+      name: "mcp-curator",
+      role: "curator",
+      allowedScopes: [PROBE_SCOPE],
+      principalId: curatorSigner.principalId,
+    }).key;
+    goodKey = running.hub.auth.mintKey({
+      name: "mcp-good",
+      role: "reader",
+      allowedScopes: [PROBE_SCOPE],
+      kind: "agent",
+      principalId: goodSigner.principalId,
+      replicaId: "rep-mcp-good",
+    }).key;
+    badKey = running.hub.auth.mintKey({
+      name: "mcp-bad",
+      role: "writer",
+      allowedScopes: [PROBE_SCOPE],
+      kind: "agent",
+      principalId: badSigner.principalId,
+      replicaId: "rep-mcp-bad",
+    }).key;
+    otherScopeKey = running.hub.auth.mintKey({
+      name: "mcp-other-scope",
+      role: "reader",
+      allowedScopes: ["scope:other"],
+      kind: "agent",
+    }).key;
+
+    for (const [replicaId, signer] of [
+      ["rep-mcp-good", goodSigner],
+      ["rep-mcp-bad", badSigner],
+    ] as const) {
+      const registered = await http(running.baseUrl, "POST", "/v1/hub/replicas", {
+        replicaId,
+        principalId: signer.principalId,
+        scopeIds: [PROBE_SCOPE],
+        region: "eu",
+      }, auth(curatorKey));
+      expect(registered.status).toBe(201);
+    }
+
+    // Record a payload and drive rep-mcp-bad past its receipt deadline while
+    // rep-mcp-good files a valid receipt.
+    const survivor = await http(running.baseUrl, "POST", "/v1/record", {
+      scope: PROBE_SCOPE,
+      content: PROBE_PAYLOAD,
+    }, auth(curatorKey));
+    expect(survivor.status).toBe(201);
+
+    const recorded = await http(running.baseUrl, "POST", "/v1/record", {
+      scope: PROBE_SCOPE,
+      content: "mcp-erase-me subject:mcp-42",
+      cryptoShred: true,
+    }, auth(curatorKey));
+    expect(recorded.status).toBe(201);
+    const evidenceId = recorded.json?.["evidenceId"] as string;
+
+    const probe = await http(running.baseUrl, "POST", "/v1/hub/erasure-certificate", {
+      scope: PROBE_SCOPE,
+      evidenceId,
+      subject: "subject:mcp",
+      reason: "gdpr.article17",
+    }, auth(curatorKey));
+    expect(probe.status).toBe(201);
+    const probeCertificate = probe.json?.["certificate"] as ErasureCertificate;
+
+    const goodReceipt: DeletionReceipt = createDeletionReceipt(
+      {
+        tombstoneId: probeCertificate.hubReceipt.tombstoneId,
+        scopeId: PROBE_SCOPE,
+        valueHash: probeCertificate.hubReceipt.valueHash,
+        replicaId: "rep-mcp-good",
+        transport: "test-loopback",
+        seq: probeCertificate.hubReceipt.seq,
+        appliedAt: Date.now(),
+      },
+      goodSigner,
+    );
+    const sealed = await http(running.baseUrl, "POST", "/v1/hub/erasure-certificate", {
+      scope: PROBE_SCOPE,
+      evidenceId,
+      subject: "subject:mcp",
+      reason: "gdpr.article17",
+      receiptDeadlineHours: 0,
+      replicaReceipts: [goodReceipt],
+    }, auth(curatorKey));
+    expect(sealed.status).toBe(201);
+    const certificate = sealed.json?.["certificate"] as ErasureCertificate;
+    expect(certificate.replicas.nonCompliant).toContain("rep-mcp-bad");
+    expect(certificate.replicas.nonCompliant).not.toContain("rep-mcp-good");
+  });
+
+  afterAll(async () => {
+    await running?.close();
+  });
+
+  function mcpCall(name: string, args: Record<string, unknown>): Record<string, unknown> {
+    return {
+      jsonrpc: "2.0",
+      id: 21,
+      method: "tools/call",
+      params: { name, arguments: args },
+    };
+  }
+
+  test("compliant replica still reads payload through MCP", async () => {
+    const allowed = await http(
+      running.baseUrl,
+      "POST",
+      "/mcp",
+      mcpCall("cortex_recall", { query: "mcp-probe-payload" }),
+      auth(goodKey),
+    );
+    expect(allowed.status).toBe(200);
+    expect(allowed.text).toContain("mcp-probe-payload");
+
+    const singleScope = await http(
+      running.baseUrl,
+      "POST",
+      "/mcp",
+      mcpCall("cortex_recall", { query: "mcp-probe-payload", scope_id: PROBE_SCOPE }),
+      auth(goodKey),
+    );
+    expect(singleScope.status).toBe(200);
+    expect(singleScope.text).toContain("mcp-probe-payload");
+  });
+
+  test("non-compliant replica is refused on every MCP scope form", async () => {
+    const singular = await http(
+      running.baseUrl,
+      "POST",
+      "/mcp",
+      mcpCall("cortex_recall", { query: "mcp-probe-payload", scope_id: PROBE_SCOPE }),
+      auth(badKey),
+    );
+    expect(singular.status).toBe(403);
+    expect(singular.json?.["code"]).toBe("replica_non_compliant");
+    expect(singular.text).not.toContain("mcp-probe-payload");
+
+    const plural = await http(
+      running.baseUrl,
+      "POST",
+      "/mcp",
+      mcpCall("cortex_recall", { query: "mcp-probe-payload", scope_ids: [PROBE_SCOPE] }),
+      auth(badKey),
+    );
+    expect(plural.status).toBe(403);
+    expect(plural.json?.["code"]).toBe("replica_non_compliant");
+    expect(plural.text).not.toContain("mcp-probe-payload");
+
+    const wildcard = await http(
+      running.baseUrl,
+      "POST",
+      "/mcp",
+      mcpCall("cortex_recall", { query: "mcp-probe-payload", scope_ids: "*" }),
+      auth(badKey),
+    );
+    expect(wildcard.status).toBe(403);
+    expect(wildcard.json?.["code"]).toBe("replica_non_compliant");
+    expect(wildcard.text).not.toContain("mcp-probe-payload");
+
+    const omitted = await http(
+      running.baseUrl,
+      "POST",
+      "/mcp",
+      mcpCall("cortex_recall", { query: "mcp-probe-payload" }),
+      auth(badKey),
+    );
+    expect(omitted.status).toBe(403);
+    expect(omitted.json?.["code"]).toBe("replica_non_compliant");
+    expect(omitted.text).not.toContain("mcp-probe-payload");
+
+    const graphPlural = await http(
+      running.baseUrl,
+      "POST",
+      "/mcp",
+      mcpCall("cortex_graph", { mode: "entity", scope_ids: [PROBE_SCOPE] }),
+      auth(badKey),
+    );
+    expect(graphPlural.status).toBe(403);
+    expect(graphPlural.json?.["code"]).toBe("replica_non_compliant");
+    expect(graphPlural.text).not.toContain("mcp-probe-payload");
+  });
+
+  test("a scoped key cannot read another scope through plural or wildcard MCP args", async () => {
+    const plural = await http(
+      running.baseUrl,
+      "POST",
+      "/mcp",
+      mcpCall("cortex_recall", { query: "mcp-probe-payload", scope_ids: [PROBE_SCOPE] }),
+      auth(otherScopeKey),
+    );
+    expect(plural.status).toBe(403);
+    expect(plural.json?.["code"]).toBe("scope_violation");
+    expect(plural.text).not.toContain("mcp-probe-payload");
+
+    const wildcard = await http(
+      running.baseUrl,
+      "POST",
+      "/mcp",
+      mcpCall("cortex_recall", { query: "mcp-probe-payload", scope_ids: "*" }),
+      auth(otherScopeKey),
+    );
+    expect(wildcard.status).toBe(200);
+    expect(wildcard.text).not.toContain("mcp-probe-payload");
+
+    const omitted = await http(
+      running.baseUrl,
+      "POST",
+      "/mcp",
+      mcpCall("cortex_recall", { query: "mcp-probe-payload" }),
+      auth(otherScopeKey),
+    );
+    expect(omitted.status).toBe(200);
+    expect(omitted.text).not.toContain("mcp-probe-payload");
+  });
+});
