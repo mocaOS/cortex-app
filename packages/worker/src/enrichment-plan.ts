@@ -945,6 +945,11 @@ export interface EnrichmentPlanOptions extends BatchPlanOptions {
   excludeSourcePrefixes?: readonly string[];
   /** Chunks sampled for the low-signal estimate (default 200). */
   sampleSize?: number;
+  /**
+   * Exact cap on the eligible chunks this run would process, applied with the
+   * same `slice(0, maxChunks)` `extractPhase()` uses. Omitted means unlimited.
+   */
+  maxChunks?: number;
   /** Long-document window budget in characters (default 5 000). */
   maxWindowChars?: number;
   /** Mirror a `recomputeOnOntologyChange` run (default false). */
@@ -1175,7 +1180,13 @@ export function planEnrichment(
       sampledLowSignal += 1;
       continue;
     }
-    const chars = Math.max(row.chars, content?.length ?? 0);
+    /**
+     * The plaintext length is authoritative whenever the record is not
+     * crypto-shredded: `LENGTH(content)` and the window trigger both count
+     * decoded characters, while `metadata.contentBytes` counts UTF-8 bytes and
+     * would mis-classify a multi-byte document near the trigger.
+     */
+    const chars = content !== undefined ? content.length : row.chars;
     const chunk: PlanChunkInput = {
       id: row.id,
       documentKey: documentKeyForEvidence({ id: row.id, sourceUri: row.source_uri }),
@@ -1202,7 +1213,17 @@ export function planEnrichment(
     planned.push(chunk);
   }
 
-  const plan = planEnrichmentBatches(planned, {
+  /**
+   * Exactly the slice `extractPhase()` applies: the low-signal stubs are
+   * already excluded, and `maxChunks` then bounds what a run would send.
+   */
+  const maxChunks =
+    typeof options?.maxChunks === "number" && Number.isFinite(options.maxChunks)
+      ? Math.max(0, Math.trunc(options.maxChunks))
+      : undefined;
+  const capped = maxChunks === undefined ? planned : planned.slice(0, maxChunks);
+
+  const plan = planEnrichmentBatches(capped, {
     chunksPerCall: budgets.chunksPerCall,
     maxCrossDocChunks: budgets.maxCrossDocChunks,
     maxBatchChars: budgets.maxBatchChars,
@@ -1214,16 +1235,27 @@ export function planEnrichment(
   let estimatedInputTokens = 0;
   let estimatedOutputTokens = 0;
   let estimatedWindows = 0;
-  const byDocument = new Map<string, EnrichmentPlanDocument>();
+  /**
+   * Per document: the **unique chunks** it contributes (a cross-document pack
+   * that carries the same document once still counts one chunk, and a windowed
+   * document counts once, never once per window), the calls it takes part in,
+   * and its share of the characters sent.
+   */
+  const byDocument = new Map<
+    string,
+    { documentKey: string; chunkIndexes: Set<number>; batches: number; chars: number }
+  >();
   for (const batch of plan.batches) {
-    const documentKeys = new Set<string>();
+    const indexesByDocument = new Map<string, number[]>();
     let batchChars = 0;
     for (let slot = 0; slot < batch.chunkIndexes.length; slot += 1) {
       const index = batch.chunkIndexes[slot];
       if (index === undefined) continue;
-      const chunk = planned[index];
+      const chunk = capped[index];
       if (chunk === undefined) continue;
-      documentKeys.add(chunk.documentKey);
+      const list = indexesByDocument.get(chunk.documentKey);
+      if (list === undefined) indexesByDocument.set(chunk.documentKey, [index]);
+      else list.push(index);
       if (batch.windowed) {
         estimatedWindows += 1;
         batchChars += batch.chars / batch.chunkIndexes.length;
@@ -1238,22 +1270,22 @@ export function planEnrichment(
       batch.chunkIndexes.length,
       chars,
     );
-    for (const documentKey of documentKeys) {
+    for (const [documentKey, indexes] of indexesByDocument) {
       const entry = byDocument.get(documentKey) ?? {
         documentKey,
-        chunks: 0,
+        chunkIndexes: new Set<number>(),
         batches: 0,
         chars: 0,
       };
-      entry.chunks += 1;
+      for (const index of indexes) entry.chunkIndexes.add(index);
       entry.batches += 1;
-      entry.chars += Math.round(chars / documentKeys.size);
+      entry.chars += Math.round(chars / indexesByDocument.size);
       byDocument.set(documentKey, entry);
     }
   }
 
   const estimatedBatches = plan.batches.length;
-  const plannedChunks = planned.length;
+  const plannedChunks = capped.length;
   const lowSignalEstimated = considered.length > sampleSize;
   /**
    * A small corpus classifies every chunk exactly; a large one extrapolates
@@ -1293,6 +1325,12 @@ export function planEnrichment(
     sampleSize,
     sampledChunks,
     byDocument: [...byDocument.values()]
+      .map((entry) => ({
+        documentKey: entry.documentKey,
+        chunks: entry.chunkIndexes.size,
+        batches: entry.batches,
+        chars: entry.chars,
+      }))
       .sort(
         (left, right) =>
           right.chunks - left.chunks || left.documentKey.localeCompare(right.documentKey),

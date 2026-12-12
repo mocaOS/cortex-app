@@ -1845,6 +1845,35 @@ interface ResolutionNode {
   degree: number;
 }
 
+/** One `derivations` row as the post-run `payload_hash` verification reads it. */
+interface VerifiedDerivationEdge {
+  parent_id: string;
+  created_at: number;
+  /** Earliest-rowid fallback order for a corroborated belief. */
+  derivation_rowid: number;
+  /** D1 column: `0` signed with the belief, `1` attached after the signature. */
+  attached_after_sign?: number;
+}
+
+/** One `beliefs` row as the post-run `payload_hash` verification reads it. */
+interface VerifiedBeliefRow {
+  id: string;
+  scope_id: string;
+  kind: string;
+  claim_key: string;
+  content: string;
+  valid_at: number | null;
+  invalid_at: number | null;
+  builder_model: string | null;
+  builder_endpoint: string | null;
+  payload_hash: string;
+  recorded_at: number;
+  standing: string;
+  /** D1 columns — present only after the additive schema merge. */
+  signed_invalid_at_set?: number;
+  signed_invalid_at?: number | null;
+}
+
 /* ------------------------------------------------------------------ worker */
 
 export class GraphEnrichmentWorker {
@@ -2250,6 +2279,9 @@ export class GraphEnrichmentWorker {
    * The stored `payload_hash` is the signature body of every belief, so any
    * future drift (a merge that rewrites `derivedFrom`, a migrated row, a
    * hand-edited database) is caught here at the end of the run that touched it.
+   * `invalidAt` is passed explicitly: a supersede mutates the live
+   * `invalid_at`, while the signature covers the value the author signed (D1's
+   * `signed_invalid_at` when that column exists).
    */
   private beliefPayloadHash(
     row: {
@@ -2258,11 +2290,11 @@ export class GraphEnrichmentWorker {
       claim_key: string;
       content: string;
       valid_at: number | null;
-      invalid_at: number | null;
       builder_model: string | null;
       builder_endpoint: string | null;
     },
     derivedFrom: readonly string[],
+    invalidAt: number | null,
   ): string {
     return sha256Hex(
       canonicalize({
@@ -2272,7 +2304,7 @@ export class GraphEnrichmentWorker {
         content: row.content,
         derivedFrom: [...derivedFrom].sort(),
         validAt: row.valid_at ?? null,
-        invalidAt: row.invalid_at ?? null,
+        invalidAt: invalidAt ?? null,
         builderModel: row.builder_model ?? null,
         builderEndpoint: row.builder_endpoint ?? null,
       }),
@@ -2280,11 +2312,103 @@ export class GraphEnrichmentWorker {
   }
 
   /**
+   * Parent-id sets that could be exactly the bytes a belief's author signed.
+   *
+   * B-1 idempotent corroboration (`commitIdempotentBelief`) re-asserts the same
+   * claim/value/author into the *existing* belief: it appends a second
+   * `derivations` row and an idempotent `belief.assert` audit entry, but the
+   * row's `content` / `payload_hash` / signature stay those of the original
+   * assertion. Hashing every derivation row therefore reported a perfectly
+   * healthy two-chunk corroboration as tampered.
+   *
+   * D1's `derivations.attached_after_sign` column makes the signed set explicit;
+   * where it does not exist yet the signed set is recovered structurally — the
+   * derivations written at the belief's own `recorded_at` (its assertion
+   * instant), plus, because two assertions can share one millisecond, the
+   * earliest-rowid prefixes. A tampered `content` or `payload_hash` matches
+   * **no** candidate, so the check still fails closed.
+   */
+  private signedDerivationCandidates(
+    edges: readonly VerifiedDerivationEdge[],
+    recordedAt: number,
+    idempotentCorroboration: boolean,
+  ): string[][] {
+    const all = edges.map((edge) => edge.parent_id);
+    if (!idempotentCorroboration || edges.length < 2) return [all];
+    const candidates: string[][] = [];
+    const atAssertion = edges
+      .filter((edge) => edge.created_at === recordedAt)
+      .map((edge) => edge.parent_id);
+    if (atAssertion.length > 0) candidates.push(atAssertion);
+    const ordered = [...edges].sort(
+      (left, right) => left.derivation_rowid - right.derivation_rowid,
+    );
+    for (let length = 1; length < ordered.length; length += 1) {
+      candidates.push(ordered.slice(0, length).map((edge) => edge.parent_id));
+    }
+    return candidates;
+  }
+
+  /**
+   * Belief ids of one verification slice that carry an idempotent
+   * `belief.assert` audit entry — the written proof that a B-1 reproduction
+   * (a second derivation row) was committed onto the signed row without
+   * touching its signed payload.
+   */
+  private idempotentBeliefTargets(beliefIds: readonly string[]): Set<string> {
+    const out = new Set<string>();
+    if (beliefIds.length === 0) return out;
+    const placeholders = beliefIds.map(() => "?").join(", ");
+    try {
+      const rows = this.engine.db
+        .prepare(
+          `SELECT target_id, metadata_json FROM audit_log
+           WHERE scope_id = ? AND entry_type = 'belief.assert'
+             AND target_id IN (${placeholders})`,
+        )
+        .all<{ target_id: string | null; metadata_json: string | null }>(
+          this.scopeId,
+          ...beliefIds,
+        );
+      for (const row of rows) {
+        if (typeof row.target_id !== "string" || row.metadata_json === null) continue;
+        try {
+          const metadata = JSON.parse(row.metadata_json) as unknown;
+          if (
+            metadata !== null &&
+            typeof metadata === "object" &&
+            (metadata as { idempotent?: unknown }).idempotent === true
+          ) {
+            out.add(row.target_id);
+          }
+        } catch {
+          // Malformed audit metadata is not an idempotent proof.
+        }
+      }
+    } catch {
+      // No audit_log: no idempotent proof, so only the direct hash applies.
+    }
+    return out;
+  }
+
+  /**
    * Wave D2 — verify the `payload_hash` of every belief **this run wrote**.
    *
    * Bounded: only the ids the run tracked are read (in `SQL_IN_CHUNK` slices),
-   * plus their derivations. Records `verifyOk` / `verifyFailures` on the
-   * progress payload and never throws — an integrity check must not fail a run.
+   * plus their derivations and the idempotent audit entries behind a
+   * corroboration. Records `verifyOk` / `verifyFailures` on the progress
+   * payload and never throws — an integrity check must not fail a run.
+   *
+   * Deliberately version-tolerant, because it must be correct **before and
+   * after** D1's additive schema columns land:
+   *
+   *  - `derivations.attached_after_sign` — present: signed edges (`0`) are the
+   *    signed set and every attached edge (`1`) must be backed by an
+   *    idempotent `belief.assert` audit entry. Absent: the signed set is
+   *    recovered by instant/rowid prefix (see {@link signedDerivationCandidates}).
+   *  - `beliefs.signed_invalid_at_set` / `signed_invalid_at` — present and set
+   *    on a superseded row: the signature covers `signed_invalid_at`, not the
+   *    later mutation of `invalid_at`.
    */
   private verifyBeliefPayloadHashes(): void {
     const ids = [...this.writtenBeliefIds];
@@ -2296,47 +2420,73 @@ export class GraphEnrichmentWorker {
     }
     let failures = 0;
     try {
+      const derivationColumns = tableColumns(this.engine.db, "derivations");
+      const beliefColumns = tableColumns(this.engine.db, "beliefs");
+      const tracksAttachedAfterSign = derivationColumns.has("attached_after_sign");
+      const tracksSignedInvalidAt =
+        beliefColumns.has("signed_invalid_at_set") && beliefColumns.has("signed_invalid_at");
+      const beliefSelect = `id, scope_id, kind, claim_key, content, valid_at, invalid_at,
+                    builder_model, builder_endpoint, payload_hash, recorded_at, standing${
+                      tracksSignedInvalidAt ? ", signed_invalid_at_set, signed_invalid_at" : ""
+                    }`;
+      const derivationSelect = `child_id, parent_id, created_at,
+                    rowid AS derivation_rowid${
+                      tracksAttachedAfterSign ? ", attached_after_sign" : ""
+                    }`;
+
       for (let start = 0; start < ids.length; start += SQL_IN_CHUNK) {
         const slice = ids.slice(start, start + SQL_IN_CHUNK);
         const placeholders = slice.map(() => "?").join(", ");
         const rows = this.engine.db
-          .prepare(
-            `SELECT id, scope_id, kind, claim_key, content, valid_at, invalid_at,
-                    builder_model, builder_endpoint, payload_hash
-             FROM beliefs WHERE id IN (${placeholders})`,
-          )
-          .all<{
-            id: string;
-            scope_id: string;
-            kind: string;
-            claim_key: string;
-            content: string;
-            valid_at: number | null;
-            invalid_at: number | null;
-            builder_model: string | null;
-            builder_endpoint: string | null;
-            payload_hash: string;
-          }>(...slice);
+          .prepare(`SELECT ${beliefSelect} FROM beliefs WHERE id IN (${placeholders})`)
+          .all<VerifiedBeliefRow>(...slice);
         const byId = new Map(rows.map((row) => [row.id, row]));
-        const parents = new Map<string, string[]>();
+        const parents = new Map<string, VerifiedDerivationEdge[]>();
         const derivations = this.engine.db
-          .prepare(
-            `SELECT child_id, parent_id FROM derivations WHERE child_id IN (${placeholders})`,
-          )
-          .all<{ child_id: string; parent_id: string }>(...slice);
+          .prepare(`SELECT ${derivationSelect} FROM derivations WHERE child_id IN (${placeholders})`)
+          .all<VerifiedDerivationEdge & { child_id: string }>(...slice);
         for (const edge of derivations) {
           const list = parents.get(edge.child_id);
-          if (list === undefined) parents.set(edge.child_id, [edge.parent_id]);
-          else list.push(edge.parent_id);
+          if (list === undefined) parents.set(edge.child_id, [edge]);
+          else list.push(edge);
         }
+        const idempotentTargets = this.idempotentBeliefTargets(slice);
         for (const id of slice) {
           const row = byId.get(id);
           if (row === undefined) {
             failures += 1;
             continue;
           }
-          const expected = this.beliefPayloadHash(row, parents.get(id) ?? []);
-          if (expected !== row.payload_hash) failures += 1;
+          const invalidAt =
+            tracksSignedInvalidAt &&
+            row.signed_invalid_at_set === 1 &&
+            row.standing === "superseded"
+              ? (row.signed_invalid_at ?? null)
+              : row.invalid_at;
+          const edges = parents.get(id) ?? [];
+          if (tracksAttachedAfterSign) {
+            const signed = edges
+              .filter((edge) => (edge.attached_after_sign ?? 0) === 0)
+              .map((edge) => edge.parent_id);
+            const attached = edges.filter((edge) => edge.attached_after_sign === 1);
+            if (this.beliefPayloadHash(row, signed, invalidAt) !== row.payload_hash) {
+              failures += 1;
+              continue;
+            }
+            // Every post-signature edge must be proved by an idempotent replay.
+            if (attached.length > 0 && !idempotentTargets.has(id)) failures += 1;
+            continue;
+          }
+          const candidates = this.signedDerivationCandidates(
+            edges,
+            row.recorded_at,
+            idempotentTargets.has(id),
+          );
+          const matched = candidates.some(
+            (candidate) =>
+              this.beliefPayloadHash(row, candidate, invalidAt) === row.payload_hash,
+          );
+          if (!matched) failures += 1;
         }
       }
     } catch {

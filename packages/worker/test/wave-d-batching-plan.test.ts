@@ -587,3 +587,199 @@ describe("Wave D2 — belief payload_hash verification", () => {
     expect(result.verifyFailures).toBeGreaterThanOrEqual(1);
   }, 30_000);
 });
+
+/* ------------------------- 7. B-1 idempotent corroboration is not a drift */
+
+describe("Wave D2 — corroborated beliefs verify clean", () => {
+  const SHARED_QUOTE =
+    "The ledger keeps its audit status and owner for every settlement.";
+
+  function corroborationContent(marker: string): string {
+    return `${marker} ${SHARED_QUOTE} Reviewers sign every entry of the ${marker} rollout.`;
+  }
+
+  /**
+   * Two independent chunks re-assert the same claim/value/author. `maxCrossDocChunks: 1`
+   * forces two extraction calls, so the second assertion goes through
+   * `commitIdempotentBelief` (B-1): one belief row, a second derivations row,
+   * one idempotent audit entry, and the original author-signed payload hash.
+   */
+  async function runCorroboration(tamper: boolean): Promise<{
+    verifyOk: boolean | undefined;
+    verifyFailures: number | undefined;
+    beliefCount: number;
+    derivationCount: number;
+  }> {
+    const { engine, human, agent, scopeId } = setup();
+    await engine.recordEvidence(
+      {
+        scopeId,
+        content: corroborationContent("alpha"),
+        sourceUri: "https://docs.example.com/d2/corr-alpha.md",
+      },
+      human,
+    );
+    await engine.recordEvidence(
+      {
+        scopeId,
+        content: corroborationContent("beta"),
+        sourceUri: "https://docs.example.com/d2/corr-beta.md",
+      },
+      human,
+    );
+
+    let assertionCalls = 0;
+    const original = engine.assertBeliefBatch.bind(engine);
+    engine.assertBeliefBatch = (async (...args: Parameters<CortexEngine["assertBeliefBatch"]>) => {
+      const batch = await original(...args);
+      assertionCalls += 1;
+      const first = batch.beliefs[0];
+      // Tamper after the *corroborating* write, i.e. once the signed row and
+      // its second evidence root exist and before the verification pass reads
+      // the row back.
+      if (tamper && assertionCalls === 2 && first !== undefined) {
+        engine.db
+          .prepare(`UPDATE beliefs SET content = ? WHERE id = ?`)
+          .run("tampered content that the author never signed", first.id);
+      }
+      return batch;
+    }) as CortexEngine["assertBeliefBatch"];
+
+    const llm = mockLlm(() => ({
+      entities: [{ name: "Ledger Eleven", type: "Technology", chunks: [0] }],
+      relations: [],
+      claims: [
+        {
+          claimKey: "ledger_eleven#audit_status",
+          kind: "fact",
+          content: SHARED_QUOTE,
+          quote: SHARED_QUOTE,
+          chunk: 0,
+        },
+      ],
+    }));
+    const result = await new GraphEnrichmentWorker({
+      engine,
+      signer: agent,
+      llm: llm.client,
+      scopeId,
+      concurrency: 1,
+      maxCrossDocChunks: 1,
+    }).run();
+
+    const beliefCount = Number(
+      (
+        engine.db
+          .prepare(`SELECT COUNT(*) AS n FROM beliefs WHERE scope_id = ?`)
+          .get<{ n: number }>(scopeId)?.n ?? 0
+      ),
+    );
+    const derivationCount = Number(
+      (
+        engine.db
+          .prepare(
+            `SELECT COUNT(*) AS n FROM derivations d
+             JOIN beliefs b ON b.id = d.child_id WHERE b.scope_id = ?`,
+          )
+          .get<{ n: number }>(scopeId)?.n ?? 0
+      ),
+    );
+    return {
+      verifyOk: result.verifyOk,
+      verifyFailures: result.verifyFailures,
+      beliefCount,
+      derivationCount,
+    };
+  }
+
+  test("two chunks corroborating one belief report verifyOk with zero failures", async () => {
+    const outcome = await runCorroboration(false);
+    // B-1 really happened: one memory unit, two evidence roots.
+    expect(outcome.beliefCount).toBe(1);
+    expect(outcome.derivationCount).toBe(2);
+    expect(outcome.verifyOk).toBe(true);
+    expect(outcome.verifyFailures).toBe(0);
+  }, 30_000);
+
+  test("tampered belief content still fails verification", async () => {
+    const outcome = await runCorroboration(true);
+    expect(outcome.beliefCount).toBe(1);
+    expect(outcome.derivationCount).toBe(2);
+    expect(outcome.verifyOk).toBe(false);
+    expect(outcome.verifyFailures).toBe(1);
+  }, 30_000);
+});
+
+/* ------------------------------ 8. bounded maxChunks, per-document counts */
+
+describe("Wave D2 — dry-run bounds and breakdown", () => {
+  test("maxChunks is applied exactly like a bounded run", async () => {
+    const { engine, human, agent, scopeId } = setup();
+    for (let index = 0; index < 20; index += 1) {
+      await engine.recordEvidence(
+        {
+          scopeId,
+          content: reportChunk(index, "bounded"),
+          sourceUri: `https://docs.example.com/d2/bounded-${String(index).padStart(2, "0")}.md`,
+        },
+        human,
+      );
+    }
+    const plan = planEnrichment(engine, scopeId, { maxChunks: 5 });
+    expect(plan.plannedChunks).toBe(5);
+
+    const llm = mockLlm();
+    const result = await new GraphEnrichmentWorker({
+      engine,
+      signer: agent,
+      llm: llm.client,
+      scopeId,
+      concurrency: 1,
+      maxChunks: 5,
+    }).run();
+
+    expect(plan.estimatedBatches).toBe(llm.extractionCalls().length);
+    expect(plan.plannedChunks).toBe(result.processedChunks);
+    expect(result.processedChunks).toBe(5);
+  }, 30_000);
+
+  test("byDocument counts unique chunks, not batches", async () => {
+    const { engine, human, scopeId } = setup();
+    for (let index = 0; index < 6; index += 1) {
+      await engine.recordEvidence(
+        { scopeId, content: reportChunk(index), sourceUri: `doc://report.md#chunk-${index}` },
+        human,
+      );
+    }
+    const plan = planEnrichment(engine, scopeId);
+    expect(plan.byDocument).toHaveLength(1);
+    expect(plan.byDocument[0]).toMatchObject({ chunks: 6, batches: 1 });
+  }, 30_000);
+
+  test("a multi-byte document is classified by characters, not bytes", async () => {
+    const { engine, human } = setup();
+    const below = "記録".repeat(1_575); // 3,150 characters, 9,450 UTF-8 bytes
+    const above = "記録".repeat(1_625); // 3,250 characters
+    await engine.recordEvidence(
+      { scopeId: DEFAULT_PRIVATE_SCOPE_ID, content: below, sourceUri: "https://docs.example.com/d2/cjk-below.md" },
+      human,
+    );
+    await engine.recordEvidence(
+      { scopeId: DEFAULT_PRIVATE_SCOPE_ID, content: above, sourceUri: "https://docs.example.com/d2/cjk-above.md" },
+      human,
+    );
+    const plan = planEnrichment(engine, DEFAULT_PRIVATE_SCOPE_ID, {
+      sourceUris: ["https://docs.example.com/d2/cjk-below.md"],
+    });
+    // 3,150 characters is below the 3,200-character trigger even though it is
+    // 9,450 bytes: one call, no window.
+    expect(plan.plannedChunks).toBe(1);
+    expect(plan.estimatedWindows).toBe(0);
+    expect(plan.estimatedBatches).toBe(1);
+
+    const windowed = planEnrichment(engine, DEFAULT_PRIVATE_SCOPE_ID, {
+      sourceUris: ["https://docs.example.com/d2/cjk-above.md"],
+    });
+    expect(windowed.estimatedWindows).toBeGreaterThanOrEqual(1);
+  }, 30_000);
+});
