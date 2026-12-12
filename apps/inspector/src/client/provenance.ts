@@ -53,7 +53,18 @@ export const CLIENT_PROVENANCE = `
         ['RECORDED AT', formatTime(data.recordedAt)],
         ['SEQ', data.seq]
       ]));
-      if (data.media) body.appendChild(renderEvidenceMedia(data.media));
+      if (data.media) {
+        body.appendChild(renderEvidenceMedia(data.media, node.id));
+      } else if (typeof data.mediaType === 'string' && data.mediaType.indexOf('image/') === 0) {
+        // Metadata-only view of a raster record (e.g. an evidence summary that
+        // omits the inline payload): the route is still the safe preview, and
+        // a shredded payload degrades to the unavailable notice.
+        body.appendChild(renderEvidenceMedia({
+          mimeType: data.mediaType,
+          sha256: data.mediaSha256,
+          caption: data.title
+        }, node.id));
+      }
       body.appendChild(signatureBlock(data));
       var quote = data.quote || data.content || quotes[node.id];
       if (quote && quote !== node.content) {

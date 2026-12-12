@@ -124,7 +124,11 @@ import {
   createDefaultLoaderRegistry,
   detectCodeLanguage,
   extractCodeGraph,
+  inferImageMimeType,
+  normalizeImageMimeType,
   parseDocument,
+  parseImageMedia,
+  type SupportedImageMimeType,
 } from "@mocaos/cortex-parsers";
 
 import {
@@ -770,6 +774,85 @@ function jsonResponse(body: unknown, status = 200): Response {
     status,
     headers: corsHeaders({ "content-type": "application/json; charset=utf-8" }),
   });
+}
+
+/**
+ * Raster types the media route may serve. `image/svg+xml` is deliberately
+ * absent: SVG is executable markup, so a hostile record could smuggle script
+ * into the Inspector via `<img>`. Anything else is a 404, never a sniffed type.
+ */
+const EVIDENCE_MEDIA_MIME_TYPES = new Set([
+  "image/png",
+  "image/jpeg",
+  "image/webp",
+  "image/gif",
+]);
+
+/**
+ * `GET /v1/evidence/:id/media` — the decrypted, already-EXIF-stripped inline
+ * image of one evidence record (`docs/v2/09` §5.1).
+ *
+ * The record's key is the only way to decrypt the payload; once `forget` with
+ * `cryptoShred: true` wipes it, this route returns `404` rather than stale
+ * bytes. Retracted and no-media records are `404` too, and a scope the caller's
+ * key does not own is `403 scope_forbidden`.
+ */
+function evidenceMediaResponse(
+  request: Request,
+  ctx: CortexHttpContext,
+  requestAuth: RequestAuth | undefined,
+  evidenceId: string,
+): Response {
+  const record = ctx.engine.getEvidence(evidenceId);
+  if (!record) throw new CortexError("evidence.not_found", `evidence ${evidenceId} not found`);
+  assertAuthAllowsScope(requestAuth, record.scopeId);
+  if (record.status !== "active") {
+    throw new CortexError("evidence.media.not_found", `evidence ${evidenceId} is retracted`);
+  }
+  const media = record.media;
+  if (!media || typeof media.dataBase64 !== "string" || media.dataBase64.length === 0) {
+    throw new CortexError("evidence.media.not_found", `evidence ${evidenceId} has no inline media`);
+  }
+  const mimeType = normalizeImageMimeType(media.mimeType);
+  if (mimeType === undefined || !EVIDENCE_MEDIA_MIME_TYPES.has(mimeType)) {
+    throw new CortexError(
+      "evidence.media.not_found",
+      `evidence ${evidenceId} media type ${media.mimeType} is not a servable raster`,
+    );
+  }
+  const cleaned = media.dataBase64.replace(/\s+/gu, "");
+  if (!/^[A-Za-z0-9+/]+={0,2}$/u.test(cleaned)) {
+    throw new CortexError(
+      "evidence.media.not_found",
+      `evidence ${evidenceId} media payload is not base64`,
+    );
+  }
+  const bytes = new Uint8Array(Buffer.from(cleaned, "base64"));
+  if (bytes.byteLength === 0) {
+    throw new CortexError("evidence.media.not_found", `evidence ${evidenceId} media payload is empty`);
+  }
+  // Re-hash before trusting the bytes (docs/v2/09 §5.1): a swapped blob must
+  // never be served under the original record's signed media hash.
+  const digest = createHash("sha256").update(bytes).digest("hex");
+  if (typeof media.sha256 === "string" && media.sha256.length === 64 && digest !== media.sha256) {
+    throw new CortexError(
+      "evidence.media.hash_mismatch",
+      `evidence ${evidenceId} media does not match its signed sha256`,
+      { evidenceId, expected: media.sha256, actual: digest },
+    );
+  }
+  const headers: Record<string, string> = {
+    "content-type": mimeType,
+    "content-length": String(bytes.byteLength),
+    // Hardening mirrors the Inspector CSP posture: no sniffing, no script, no
+    // intermediary cache of a private record's pixels.
+    "x-content-type-options": "nosniff",
+    "content-security-policy": "default-src 'none'; sandbox",
+    "cache-control": "private, no-store",
+    "content-disposition": "inline",
+  };
+  const isHead = request.method.toUpperCase() === "HEAD";
+  return new Response(isHead ? null : bytes, { status: 200, headers });
 }
 
 function errorResponse(error: unknown): Response {
@@ -6485,6 +6568,11 @@ export function listDeletionReceipts(ctx: CortexHttpContext, scopeId: string): D
 /** Files above this many Markdown characters are always chunked. */
 const INGEST_CHUNK_THRESHOLD = 2_000;
 const INGEST_MAX_FILE_BYTES = 20_000_000;
+/**
+ * Images are bounded tighter than documents: a 10 MiB raster is already a
+ * multi-megapixel payload and every byte is carried inside the signed record.
+ */
+const INGEST_MAX_IMAGE_BYTES = 10 * 1024 * 1024;
 const INGEST_MAX_TOTAL_BYTES = 250 * 1024 * 1024;
 const INGEST_MAX_UPLOAD_FILES = 2_000;
 const INGEST_MAX_DIR_FILES = 10_000;
@@ -6499,6 +6587,28 @@ export type IngestJobStatus = "queued" | "running" | "completed" | "failed";
 export interface IngestJobError {
   filename: string;
   message: string;
+}
+
+/**
+ * Per-file receipt for one accepted upload/directory entry.
+ *
+ * `evidenceIds` are the records the gateway actually wrote (a chunked document
+ * has several), and `hasMedia` / `mediaType` make a raster upload visible in the
+ * batch response without leaking the bytes into the job status.
+ */
+export interface IngestItemReceipt {
+  filename: string;
+  /** Canonical source uri the record was written under (e.g. `upload://a.png`). */
+  sourceUri?: string;
+  evidenceIds: string[];
+  evidenceCount: number;
+  hasMedia: boolean;
+  mediaType?: string;
+  mediaSha256?: string;
+  width?: number;
+  height?: number;
+  caption?: string;
+  strippedSegments?: string[];
 }
 
 export interface IngestJob {
@@ -6519,6 +6629,8 @@ export interface IngestJob {
   finishedAt?: number;
   sourcePath?: string;
   errors: IngestJobError[];
+  /** One receipt per accepted file (bounded memory; first 2,000 files). */
+  items: IngestItemReceipt[];
   /** Auto-KG entities newly promoted into the visible graph by this job. */
   graphEntities?: number;
   /** Auto-KG co-occurrence relations newly promoted into the visible graph. */
@@ -6532,6 +6644,8 @@ export interface IngestJob {
 interface IngestUploadFile {
   name: string;
   bytes: Uint8Array;
+  /** Declared browser MIME type (`File.type` / JSON `mimeType`), when present. */
+  mimeType?: string;
 }
 
 interface IngestDirEntry {
@@ -6550,6 +6664,30 @@ interface IngestJobSpec {
   files?: IngestUploadFile[];
   entries?: IngestDirEntry[];
   sourcePath?: string;
+  /** Acceptance-time receipts, so the 202 body already names each image. */
+  receipts?: IngestItemReceipt[];
+}
+
+/**
+ * Build the receipts the 202 response returns. Dimensions and the stripped
+ * hash are filled once the image is actually parsed; the MIME type and
+ * `hasMedia` are known from the filename/content type at acceptance.
+ */
+function seedIngestReceipts(
+  files: Array<{ name: string; mimeType?: string }>,
+  sourceUri: (name: string) => string,
+): IngestItemReceipt[] {
+  return files.map((file) => {
+    const mime = uploadImageMimeType(file.name, file.mimeType);
+    return {
+      filename: file.name,
+      sourceUri: sourceUri(file.name),
+      evidenceIds: [],
+      evidenceCount: 0,
+      hasMedia: mime !== undefined,
+      ...(mime !== undefined ? { mediaType: mime } : {}),
+    };
+  });
 }
 
 /** In-memory job registry shared by every router instance in this process. */
@@ -6632,6 +6770,28 @@ function decodeBase64(value: string): Uint8Array {
   return new Uint8Array(Buffer.from(stripped, "base64"));
 }
 
+/**
+ * The raster MIME type of one upload, from its extension first and the declared
+ * content type second. `image/svg+xml` is intentionally not a raster here: SVG
+ * is markup and must never reach the media route.
+ */
+function uploadImageMimeType(
+  name: string,
+  declared?: string,
+): SupportedImageMimeType | undefined {
+  return inferImageMimeType(name) ?? normalizeImageMimeType(declared);
+}
+
+function assertImageUploadSize(name: string, bytes: Uint8Array, declared?: string): void {
+  if (uploadImageMimeType(name, declared) === undefined) return;
+  if (bytes.byteLength > INGEST_MAX_IMAGE_BYTES) {
+    throw new CortexError(
+      "payload_too_large",
+      `${name} is ${bytes.byteLength} bytes; images are capped at ${INGEST_MAX_IMAGE_BYTES} bytes`,
+    );
+  }
+}
+
 interface ParsedIngestUpload {
   scopeId?: string;
   chunk: boolean;
@@ -6655,7 +6815,12 @@ async function parseIngestUpload(
           `${file.name} exceeds the ${INGEST_MAX_FILE_BYTES} byte per-file cap`,
         );
       }
-      files.push({ name: file.name || "upload.bin", bytes });
+      assertImageUploadSize(file.name || "upload.bin", bytes, file.type);
+      files.push({
+        name: file.name || "upload.bin",
+        bytes,
+        ...(file.type ? { mimeType: file.type } : {}),
+      });
     }
     const scopeId = stringValue(form.get("scopeId")) ?? stringValue(form.get("scope"));
     const chunk =
@@ -6688,12 +6853,93 @@ async function parseIngestUpload(
         `${name} exceeds the ${INGEST_MAX_FILE_BYTES} byte per-file cap`,
       );
     }
-    files.push({ name, bytes });
+    const declaredMimeType = pickString(record, ["mimeType", "mime_type", "contentType", "type"]);
+    assertImageUploadSize(name, bytes, declaredMimeType);
+    files.push({
+      name,
+      bytes,
+      ...(declaredMimeType ? { mimeType: declaredMimeType } : {}),
+    });
   }
   return {
     scopeId: pickString(payload, ["scopeId", "scope"]),
     chunk: pickBoolean(payload, ["chunk"]) ?? false,
     files,
+  };
+}
+
+interface PreparedIngestEvidence {
+  input: EvidenceInput;
+  receipt: IngestItemReceipt;
+}
+
+/**
+ * One image upload → one signed evidence record carrying an `EvidenceMedia`.
+ *
+ * L1.5 ordering is enforced here: `parseImageMedia` strips EXIF/metadata first,
+ * `media.sha256` is the hash of those clean bytes, and only the clean bytes are
+ * embedded as base64 in the encrypted payload. `cryptoShred: true` means
+ * `forget(cryptoShred: true)` destroys the media key with the text.
+ */
+function preparedImageInput(
+  name: string,
+  bytes: Uint8Array,
+  mimeType: SupportedImageMimeType,
+  scopeId: string,
+  sourceUri: string,
+): PreparedIngestEvidence {
+  assertImageUploadSize(name, bytes, mimeType);
+  const parsed = parseImageMedia(bytes, name, {
+    mimeType,
+    maxBytes: INGEST_MAX_IMAGE_BYTES,
+  });
+  const caption = parsed.caption;
+  const media: EvidenceMedia = {
+    mimeType: parsed.mimeType,
+    dataBase64: Buffer.from(parsed.cleanBytes).toString("base64"),
+    caption,
+    sha256: parsed.sha256,
+  };
+  const metadata: Record<string, unknown> = {
+    filename: name,
+    format: "image",
+    title: parsed.title,
+    // The document hash is the media hash: both describe the stripped bytes.
+    sha256: parsed.sha256,
+    mediaType: parsed.mimeType,
+    mediaSha256: parsed.sha256,
+    hasMedia: true,
+    originalByteLength: bytes.byteLength,
+    byteLength: parsed.cleanBytes.byteLength,
+    ...(parsed.width !== undefined ? { width: parsed.width } : {}),
+    ...(parsed.height !== undefined ? { height: parsed.height } : {}),
+    strippedSegments: parsed.strippedSegments,
+  };
+  return {
+    input: {
+      scopeId,
+      // Caption/title is the text stand-in a text-only embedder sees; a VL
+      // embedder sees the image plus this caption.
+      content: caption,
+      sourceClass: "bulk_upload",
+      sourceUri,
+      metadata,
+      media,
+      cryptoShred: true,
+    },
+    receipt: {
+      filename: name,
+      sourceUri,
+      evidenceIds: [],
+      evidenceCount: 0,
+      hasMedia: true,
+      mediaType: parsed.mimeType,
+      mediaSha256: parsed.sha256,
+      ...(parsed.width !== undefined ? { width: parsed.width } : {}),
+      ...(parsed.height !== undefined ? { height: parsed.height } : {}),
+      caption,
+      strippedSegments: parsed.strippedSegments,
+    },
   };
 }
 
@@ -6704,7 +6950,12 @@ async function evidenceInputsForFile(
   scopeId: string,
   sourceUri: string,
   chunk: boolean,
-): Promise<EvidenceInput[]> {
+  mimeType?: string,
+): Promise<PreparedIngestEvidence[]> {
+  const imageMime = uploadImageMimeType(name, mimeType);
+  if (imageMime !== undefined) {
+    return [preparedImageInput(name, bytes, imageMime, scopeId, sourceUri)];
+  }
   const doclingUrl = process.env.DOCLING_SERVICE_URL;
   // Tracked code files route through the deterministic Code-as-Graph loader so
   // an upload carries symbols, imports and call edges as structured metadata.
@@ -6744,10 +6995,20 @@ async function evidenceInputsForFile(
     );
     metadata.codeImports = extraction.imports.map((entry) => entry.specifier);
   }
+  const receipt = (): IngestItemReceipt => ({
+    filename: name,
+    sourceUri,
+    evidenceIds: [],
+    evidenceCount: 0,
+    hasMedia: false,
+  });
   const chunked = chunk || parsed.markdown.length > INGEST_CHUNK_THRESHOLD;
   if (!chunked) {
     return [
-      { scopeId, content: parsed.markdown, sourceClass: "bulk_upload", sourceUri, metadata },
+      {
+        input: { scopeId, content: parsed.markdown, sourceClass: "bulk_upload", sourceUri, metadata },
+        receipt: receipt(),
+      },
     ];
   }
   const chunks = chunkMarkdown(sourceUri, parsed.markdown, {
@@ -6758,23 +7019,30 @@ async function evidenceInputsForFile(
   });
   if (chunks.length === 0) {
     return [
-      { scopeId, content: parsed.markdown, sourceClass: "bulk_upload", sourceUri, metadata },
+      {
+        input: { scopeId, content: parsed.markdown, sourceClass: "bulk_upload", sourceUri, metadata },
+        receipt: receipt(),
+      },
     ];
   }
+  const itemReceipt = receipt();
   return chunks.map((piece) => ({
-    scopeId,
-    content: piece.context,
-    sourceClass: "bulk_upload",
-    sourceUri,
-    metadata: {
-      ...metadata,
-      chunkId: piece.id,
-      headingPath: piece.headingPath,
-      heading: piece.headingPath[piece.headingPath.length - 1] ?? "",
-      startLine: piece.startLine,
-      endLine: piece.endLine,
-      contentHash: piece.contentHash,
+    input: {
+      scopeId,
+      content: piece.context,
+      sourceClass: "bulk_upload",
+      sourceUri,
+      metadata: {
+        ...metadata,
+        chunkId: piece.id,
+        headingPath: piece.headingPath,
+        heading: piece.headingPath[piece.headingPath.length - 1] ?? "",
+        startLine: piece.startLine,
+        endLine: piece.endLine,
+        contentHash: piece.contentHash,
+      },
     },
+    receipt: itemReceipt,
   }));
 }
 
@@ -6785,18 +7053,42 @@ async function runIngestJob(
 ): Promise<void> {
   job.status = "running";
   job.startedAt = Date.now();
-  const pending: EvidenceInput[] = [];
+  const pending: PreparedIngestEvidence[] = [];
   try {
     const flush = async (): Promise<void> => {
       while (pending.length > 0) {
         const slice = pending.splice(0, INGEST_BATCH_SIZE);
-        const result = await ctx.engine.recordEvidenceBatch(slice, ctx.signer);
+        const result = await ctx.engine.recordEvidenceBatch(
+          slice.map((entry) => entry.input),
+          ctx.signer,
+        );
         job.evidenceCount += result.records.length;
         job.duplicateFiles += result.duplicates.length;
         job.blockedFiles += result.blocked.length;
       }
     };
-    const consume = async (name: string, bytes: Uint8Array): Promise<void> => {
+    /**
+     * Fill each receipt with the ids the gateway actually wrote for its source.
+     * Doing it once at the end (by exact source URI + filename) stays correct
+     * when a chunked document spans several batches and when a duplicate
+     * re-ingest returns the existing record instead of a new one.
+     */
+    const reconcileReceipts = (): void => {
+      for (const receipt of job.items) {
+        if (!receipt.sourceUri) continue;
+        const rows = ctx.engine.listEvidenceBySource(job.scopeId, receipt.sourceUri, 500);
+        const ids = rows
+          .filter((row) => {
+            const filename = row.metadata?.["filename"];
+            return typeof filename !== "string" || filename === receipt.filename;
+          })
+          .map((row) => row.id);
+        if (ids.length === 0) continue;
+        receipt.evidenceIds = ids;
+        receipt.evidenceCount = ids.length;
+      }
+    };
+    const consume = async (name: string, bytes: Uint8Array, mimeType?: string): Promise<void> => {
       const sourceUri = spec.sourceUri(name);
       const inputs = await evidenceInputsForFile(
         name,
@@ -6804,14 +7096,34 @@ async function runIngestJob(
         job.scopeId,
         sourceUri,
         spec.chunk,
+        mimeType,
       );
       pending.push(...inputs);
+      const seeded = job.items.find(
+        (receipt) => receipt.filename === name && receipt.sourceUri === sourceUri,
+      );
+      const fresh = inputs[0]?.receipt;
+      if (seeded && fresh) {
+        // Keep the acceptance-time object (it is already in the 202 body) and
+        // enrich it with the post-strip facts.
+        seeded.hasMedia = fresh.hasMedia;
+        if (fresh.mediaType !== undefined) seeded.mediaType = fresh.mediaType;
+        if (fresh.mediaSha256 !== undefined) seeded.mediaSha256 = fresh.mediaSha256;
+        if (fresh.width !== undefined) seeded.width = fresh.width;
+        if (fresh.height !== undefined) seeded.height = fresh.height;
+        if (fresh.caption !== undefined) seeded.caption = fresh.caption;
+        if (fresh.strippedSegments !== undefined) {
+          seeded.strippedSegments = fresh.strippedSegments;
+        }
+      } else if (job.items.length < INGEST_MAX_UPLOAD_FILES) {
+        job.items.push(...inputs.map((entry) => entry.receipt));
+      }
     };
 
     if (spec.files) {
       for (const file of spec.files) {
         try {
-          await consume(file.name, file.bytes);
+          await consume(file.name, file.bytes, file.mimeType);
           job.processedFiles += 1;
         } catch (error) {
           recordIngestError(job, file.name, error);
@@ -6834,6 +7146,7 @@ async function runIngestJob(
       }
     }
     await flush();
+    reconcileReceipts();
     // Ingest ends at the visible graph, not at raw evidence: promote the head of
     // the freshly written Auto-KG layer so `/ui` and `/v1/graph` show entities
     // and relations without a separate manual step. Idempotent and bounded; a
@@ -6874,6 +7187,7 @@ function startIngestJob(ctx: CortexHttpContext, spec: IngestJobSpec): IngestJob 
     createdAt: Date.now(),
     ...(spec.sourcePath ? { sourcePath: spec.sourcePath } : {}),
     errors: [],
+    items: spec.receipts ? [...spec.receipts] : [],
   };
   rememberIngestJob(job);
   void runIngestJob(job, spec, ctx);
@@ -6930,6 +7244,8 @@ async function handleIngestBatch(
   const totalBytes = upload.files.reduce((sum, file) => sum + file.bytes.byteLength, 0);
   assertIngestLimits(upload.files.length, totalBytes, INGEST_MAX_UPLOAD_FILES);
   const scopeId = resolveIngestScope(upload.scopeId, ctx);
+  const sourceUri = (name: string): string => `upload://${name}`;
+  const receipts = seedIngestReceipts(upload.files, sourceUri);
   const job = startIngestJob(ctx, {
     kind: "upload",
     scopeId,
@@ -6937,7 +7253,8 @@ async function handleIngestBatch(
     totalFiles: upload.files.length,
     bytes: totalBytes,
     files: upload.files,
-    sourceUri: (name) => `upload://${name}`,
+    sourceUri,
+    receipts,
   });
   return jsonResponse(
     {
@@ -6946,6 +7263,8 @@ async function handleIngestBatch(
       accepted: job.accepted,
       bytes: job.bytes,
       status: job.status,
+      hasMedia: receipts.some((receipt) => receipt.hasMedia),
+      items: job.items,
     },
     202,
   );
@@ -6982,6 +7301,7 @@ async function handleIngestDir(
   const totalBytes = entries.reduce((sum, entry) => sum + entry.byteLength, 0);
   assertIngestLimits(entries.length, totalBytes, INGEST_MAX_DIR_FILES);
   const scopeId = resolveIngestScope(pickString(payload, ["scopeId", "scope"]), ctx);
+  const dirSourceUri = (name: string): string => `file://${join(candidate, name)}`;
   const job = startIngestJob(ctx, {
     kind: "directory",
     scopeId,
@@ -6990,7 +7310,8 @@ async function handleIngestDir(
     bytes: totalBytes,
     entries,
     sourcePath: candidate,
-    sourceUri: (name) => `file://${join(candidate, name)}`,
+    sourceUri: dirSourceUri,
+    receipts: seedIngestReceipts(entries, dirSourceUri),
   });
   return jsonResponse(
     {
@@ -9058,6 +9379,7 @@ async function dispatch(
         "GET /v1/scopes/stats",
         "GET /v1/evidence",
         "GET /v1/evidence/:id",
+        "GET /v1/evidence/:id/media",
         "GET /v1/evidence/by-source",
         "POST /v1/scopes",
         "GET /v1/curator/pending",
@@ -9812,6 +10134,22 @@ async function dispatch(
       Number.isFinite(limitRaw) ? limitRaw : 200,
     );
     return jsonResponse({ success: true, scope: scopeId, sourceUri, items });
+  }
+
+  // `GET /v1/evidence/:id/media` — decrypted inline raster bytes. Declared
+  // before the generic record route because the path has one extra segment.
+  const evidenceMediaMatch = /^\/v1\/evidence\/([^/]+)\/media$/u.exec(path);
+  if (evidenceMediaMatch) {
+    if (method !== "GET" && method !== "HEAD") return methodNotAllowed(path, method);
+    let evidenceId: string;
+    try {
+      evidenceId = decodeURIComponent(evidenceMediaMatch[1] as string);
+    } catch {
+      throw new CortexError("invalid_request", "malformed evidence id", {
+        evidenceId: evidenceMediaMatch[1],
+      });
+    }
+    return evidenceMediaResponse(request, ctx, requestAuth, evidenceId);
   }
 
   // `GET /v1/evidence/:id` — the path-shaped twin of `?id=` above. `by-source`

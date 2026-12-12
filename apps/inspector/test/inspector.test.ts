@@ -29,7 +29,7 @@ import {
 import { INSPECTOR_CLIENT_JS } from "../src/client/index.ts";
 import { CLIENT_CORE } from "../src/client/core.ts";
 import { AS_OF_PRESET_KEYS, CLIENT_ASOF } from "../src/client/asof.ts";
-import { CLIENT_MEDIA, SAFE_IMAGE_MIMES } from "../src/client/media.ts";
+import { CLIENT_MEDIA, ROUTE_IMAGE_MIMES, SAFE_IMAGE_MIMES } from "../src/client/media.ts";
 import { CLIENT_OKF } from "../src/client/okf.ts";
 import { CLIENT_DOCUMENTS } from "../src/client/documents.ts";
 import { CLIENT_GRAPH } from "../src/client/graph.ts";
@@ -621,7 +621,163 @@ describe("multimodal evidence preview", () => {
     expect(CLIENT_MEDIA).toContain("MEDIA CRYPTO-SHREDDED");
     expect(CLIENT_MEDIA).toContain("MEDIA PREVIEW BLOCKED");
     expect(CLIENT_MEDIA).not.toContain("innerHTML");
-    expect(INSPECTOR_CLIENT_JS).toContain("renderEvidenceMedia(data.media)");
+    expect(INSPECTOR_CLIENT_JS).toContain("renderEvidenceMedia(data.media, node.id)");
+  });
+});
+
+describe("multimodal evidence preview · media route + fallback", () => {
+  /** Minimal DOM node: exactly the surface `renderEvidenceMedia` touches. */
+  class FakeNode {
+    tag: string;
+    className = "";
+    children: FakeNode[] = [];
+    attributes = new Map<string, string>();
+    listeners = new Map<string, Array<() => void>>();
+    private text = "";
+
+    constructor(tag: string) {
+      this.tag = tag;
+    }
+
+    get textContent(): string {
+      return this.text;
+    }
+
+    set textContent(value: string) {
+      this.text = String(value ?? "");
+      // Real DOM: assigning "" also removes every child node.
+      if (this.text === "") this.children = [];
+    }
+
+    setAttribute(name: string, value: string): void {
+      this.attributes.set(name, String(value));
+    }
+
+    getAttribute(name: string): string | null {
+      return this.attributes.get(name) ?? null;
+    }
+
+    appendChild(child: FakeNode): FakeNode {
+      this.children.push(child);
+      return child;
+    }
+
+    addEventListener(type: string, handler: () => void): void {
+      const list = this.listeners.get(type) ?? [];
+      list.push(handler);
+      this.listeners.set(type, list);
+    }
+
+    dispatch(type: string): void {
+      for (const handler of this.listeners.get(type) ?? []) handler();
+    }
+  }
+
+  function evalMedia(): {
+    renderEvidenceMedia: (media: unknown, evidenceId?: string) => FakeNode;
+    mediaRouteSrc: (evidenceId: string, media: unknown) => string;
+    isSafeRouteImageMime: (mime: unknown) => boolean;
+  } {
+    const factory = new Function(
+      "document",
+      "apiBase",
+      "el",
+      `${CLIENT_MEDIA}
+      function el(tag, cls, text) {
+        var node = document.createElement(tag);
+        if (cls) node.className = cls;
+        if (text !== undefined && text !== null) node.textContent = String(text);
+        return node;
+      }
+      return { renderEvidenceMedia: renderEvidenceMedia, mediaRouteSrc: mediaRouteSrc, isSafeRouteImageMime: isSafeRouteImageMime };`,
+    );
+    return factory(
+      {
+        createElement: (tag: string) => new FakeNode(tag),
+      },
+      () => "",
+      undefined,
+    ) as any;
+  }
+
+  function find(node: FakeNode, predicate: (candidate: FakeNode) => boolean): FakeNode | undefined {
+    if (predicate(node)) return node;
+    for (const child of node.children) {
+      const match = find(child, predicate);
+      if (match) return match;
+    }
+    return undefined;
+  }
+
+  test("the route allowlist serves rasters and never SVG", () => {
+    expect([...ROUTE_IMAGE_MIMES]).toEqual(["image/png", "image/jpeg", "image/webp", "image/gif"]);
+    const media = evalMedia();
+    for (const mime of ROUTE_IMAGE_MIMES) {
+      expect(media.mediaRouteSrc("ev_01ABC", { mimeType: mime })).toBe(
+        "/v1/evidence/ev_01ABC/media",
+      );
+    }
+    expect(media.mediaRouteSrc("ev_01ABC", { mimeType: "image/svg+xml" })).toBe("");
+    expect(media.mediaRouteSrc("ev_01ABC", { mimeType: "text/html" })).toBe("");
+    expect(media.mediaRouteSrc("", { mimeType: "image/png" })).toBe("");
+  });
+
+  test("renders an authenticated route <img>, then falls back to inline bytes, then to a notice", () => {
+    const media = evalMedia();
+    const sha256 = "a".repeat(64);
+    const box = media.renderEvidenceMedia(
+      {
+        mimeType: "image/png",
+        dataBase64: "iVBORw0KGgo=",
+        caption: "Forklift incident, dock 3",
+        sha256,
+      },
+      "ev_01ABC",
+    );
+    const img = find(box, (node) => node.tag === "img") as FakeNode;
+    expect(img).toBeDefined();
+    expect(img.getAttribute("src")).toBe("/v1/evidence/ev_01ABC/media");
+    expect(img.getAttribute("data-media-source")).toBe("route");
+    expect(img.getAttribute("alt")).toBe("Forklift incident, dock 3");
+    expect(img.getAttribute("loading")).toBe("lazy");
+    expect(img.getAttribute("referrerpolicy")).toBe("no-referrer");
+    expect(find(box, (node) => node.textContent.includes("Forklift incident, dock 3"))).toBeDefined();
+    expect(find(box, (node) => node.textContent.includes("SHA256 aaaaaaaaaaaaaaaa"))).toBeDefined();
+
+    // A cookie-less/API-key-only tab cannot attach a header to <img>: the route
+    // errors and the inline base64 becomes the source.
+    img.dispatch("error");
+    expect(img.getAttribute("src")).toBe("data:image/png;base64,iVBORw0KGgo=");
+    expect(img.getAttribute("data-media-source")).toBe("inline-fallback");
+
+    // Both paths failed (e.g. the record was shredded between list and fetch).
+    img.dispatch("error");
+    const frame = find(box, (node) => node.className === "media__frame") as FakeNode;
+    expect(frame.children).toHaveLength(1);
+    expect(frame.children[0]?.textContent).toContain("MEDIA PREVIEW UNAVAILABLE");
+  });
+
+  test("a GIF-only route payload renders without an inline data URI", () => {
+    const media = evalMedia();
+    const box = media.renderEvidenceMedia(
+      { mimeType: "image/gif", sha256: "b".repeat(64) },
+      "ev_gif",
+    );
+    const img = find(box, (node) => node.tag === "img") as FakeNode;
+    expect(img.getAttribute("src")).toBe("/v1/evidence/ev_gif/media");
+    img.dispatch("error");
+    const frame = find(box, (node) => node.className === "media__frame") as FakeNode;
+    expect(frame.children[0]?.textContent).toContain("MEDIA PREVIEW UNAVAILABLE");
+  });
+
+  test("erased media renders the crypto-shredded notice without an <img>", () => {
+    const media = evalMedia();
+    const box = media.renderEvidenceMedia(
+      { mimeType: "image/png", erased: true, sha256: "c".repeat(64) },
+      "ev_shredded",
+    );
+    expect(find(box, (node) => node.tag === "img")).toBeUndefined();
+    expect(find(box, (node) => node.textContent === "MEDIA CRYPTO-SHREDDED")).toBeDefined();
   });
 });
 

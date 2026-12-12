@@ -310,9 +310,9 @@ export function renderInspectorHtml(options: InspectorOptions = {}): string {
             <div class="panel__body">
               <div class="dropzone" id="doc-drop" role="button" tabindex="0" aria-label="Drop files or folders here, or press Enter to choose files">
                 <p class="dropzone__title">Drop files or folders here</p>
-                <p class="small muted">Markdown · PDF · DOCX · PPTX · HTML · CSV · TXT</p>
+                <p class="small muted">Markdown · PDF · DOCX · PPTX · HTML · CSV · TXT · PNG · JPEG · WebP · GIF</p>
                 <label class="btn" for="doc-file-input">Choose files</label>
-                <input id="doc-file-input" class="visually-hidden" type="file" multiple webkitdirectory aria-label="Choose files or a folder to upload" />
+                <input id="doc-file-input" class="visually-hidden" type="file" multiple webkitdirectory accept=".md,.markdown,.mdx,.txt,.log,.html,.htm,.xhtml,.csv,.tsv,.tab,.pdf,.docx,.pptx,.epub,.json,.jsonl,.ndjson,.yaml,.yml,.png,.jpg,.jpeg,.webp,.gif" aria-label="Choose files or a folder to upload" />
               </div>
               <p class="dropzone__summary" id="doc-selection" role="status" aria-live="polite">No files selected</p>
               <label class="field">
@@ -1092,7 +1092,7 @@ export function renderInspectorHtml(options: InspectorOptions = {}): string {
   <div id="sync-bundle"></div>
   <button id="confirm-accept" type="button"></button>
   <div id="ingest-drop"></div>
-  <input id="ingest-file-input" type="file" multiple webkitdirectory tabindex="-1" aria-hidden="true" />
+  <input id="ingest-file-input" type="file" multiple webkitdirectory accept=".md,.markdown,.mdx,.txt,.log,.html,.htm,.xhtml,.csv,.tsv,.tab,.pdf,.docx,.pptx,.epub,.json,.jsonl,.ndjson,.yaml,.yml,.png,.jpg,.jpeg,.webp,.gif" tabindex="-1" aria-hidden="true" />
   <span id="ingest-selection"></span>
   <input id="ingest-chunk" type="checkbox" tabindex="-1" aria-hidden="true" />
   <button id="ingest-start" type="button"></button>
