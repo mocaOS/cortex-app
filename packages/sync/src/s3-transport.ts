@@ -320,7 +320,39 @@ export class S3ObjectSyncTransport implements SyncTransport {
             return keys.map((key) => key.slice(root.length + 1)).sort();
           },
           read: async (key) => this.getText(`${root}/${key}`),
-          write: async (key, body) => this.putObject(`${root}/${key}`, body),
+          write: async (key, body, writeOptions) => {
+            const objectKey = `${root}/${key}`;
+            if (!writeOptions?.ifNoneMatch) {
+              await this.putObject(objectKey, body);
+              return;
+            }
+            // Segments are immutable on the bucket too: `If-None-Match: *`
+            // makes the write append-only. 412 means the object already
+            // exists: identical bytes are an idempotent retry, different
+            // bytes are equivocation (never silently overwrite).
+            const response = await this.send("PUT", objectKey, {
+              body,
+              contentType: "application/json",
+              headers: { "if-none-match": "*" },
+            });
+            if (response.status === 412) {
+              const existing = await this.getText(objectKey);
+              if (existing === body) return;
+              throw new CortexError(
+                "equivocation",
+                `segment ${objectKey} already exists with different content; refused to overwrite`,
+                { key: objectKey },
+              );
+            }
+            if (!response.ok) {
+              throw new CortexError(
+                "sync.s3_status",
+                `PUT s3://${this.bucket}/${objectKey} failed: ${response.status}`,
+                { status: response.status },
+              );
+            }
+            await response.arrayBuffer().catch(() => undefined);
+          },
         },
       });
     }
@@ -451,7 +483,12 @@ export class S3ObjectSyncTransport implements SyncTransport {
   private async send(
     method: string,
     key: string,
-    options?: { query?: Record<string, string>; body?: string; contentType?: string },
+    options?: {
+      query?: Record<string, string>;
+      body?: string;
+      contentType?: string;
+      headers?: Record<string, string>;
+    },
   ): Promise<Response> {
     const url = this.objectUrl(key, options?.query);
     let attempt = 0;
@@ -464,6 +501,7 @@ export class S3ObjectSyncTransport implements SyncTransport {
           region: this.signingRegion,
           headers: {
             ...(options?.contentType ? { "content-type": options.contentType } : {}),
+            ...(options?.headers ?? {}),
           },
           ...(options?.body !== undefined ? { body: options.body } : {}),
         });

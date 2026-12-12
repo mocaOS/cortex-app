@@ -160,24 +160,59 @@ interface SyncSegmentEnvelope {
 ```
 
 - **Nothing plaintext leaves the replica.** Object keys and paths use
-  `scopeHash`/`authorHash`; heads are `{ seq, segmentHash, region, updatedAt }`
-  only; deletion receipts are sealed with the same scope key. The bucket
-  operator sees opaque blobs plus two sha256 hashes.
+  `scopeHash`/`authorHash`; heads carry only hashes, numbers, a region and a
+  signature; deletion receipts are sealed with the same scope key. The bucket
+  operator sees opaque blobs plus sha256 hashes, never a scope id, scope name,
+  title, evidence body or replica id.
 - **Metadata is authenticated.** The AES-GCM AAD binds `{schema, stream,
   scopeHash, authorHash, seqFrom, seqTo, prevSegmentHash, sealedAt, keyId}`, so a
   relay that rewrites `seqTo` breaks the tag even if it recomputes the public
   `segmentHash`. The Ed25519 seal additionally proves transport authorship
-  without decrypting.
-- **Tombstones first.** `push()` seals the `tombstones` stream before the full
-  `records` stream; `pull()` fetches every peer's tombstone segments before any
-  record segment, so the denylist is applied before content can be stored.
+  without decrypting. The transport also requires
+  `envelope.authorHash === head/path authorHash` (`sync.peer_key_mismatch`), so
+  a pinned peer cannot sign a segment that claims another author's name.
+- **Tombstones first, re-delivered until the whole pull succeeds.** `push()`
+  seals the `tombstones` stream before the full `records` stream; `pull()`
+  fetches every peer's tombstone segments before any record segment and commits
+  its per-peer "seen" state only after the whole pull can return, so a failed
+  record phase retries the tombstones instead of silently consuming them.
 - **Immutable names, quarantine on equivocation.** Segments are named by
-  `(authorHash, stream, seqTo)`. A second segment at the same name with a
-  different `segmentHash` raises `CortexError("equivocation")` and is held in
+  `(authorHash, stream, seqTo)`. S3 writes with `If-None-Match: *`; the shared
+  folder refuses to replace an existing segment with different bytes. A second
+  segment at the same name with a different `segmentHash` raises
+  `CortexError("equivocation")` and is held in
   `transport.quarantinedSegments()` instead of applied.
+- **Heads are signed and monotonic.** `EncryptedScopeHead` is signed by the
+  author (`syncHeadSigningPayload` minus `signature`), verified against the
+  pinned peer key, and its `seq` may never regress: a tampered head is
+  `sync.invalid_head_signature`, a rollback is `sync.head_rollback`.
 - **Fail closed.** `sync.invalid_segment_signature`, `sync.segment_corrupt`,
   `sync.segment_key_mismatch` and `sync.segment_decrypt_failed` abort the
-  segment; a missing peer key is `sync.peer_key_mismatch`.
+  segment; a missing or mismatched peer key is `sync.peer_key_mismatch`.
+- **Key wrapping.** X25519 ECDH + HKDF-SHA256 with domain-separated
+  `info = "cortex/sync-key-wrap@1:<keyId>"` and a non-empty salt derived from
+  the ephemeral public key's SPKI DER (RFC 5869), then AES-256-GCM.
+
+### Signed head
+
+```ts
+interface EncryptedScopeHead {
+  version: 1;
+  schema: "cortex/sync-head@1";
+  scopeHash: string;
+  authorHash: string;
+  seq: number;
+  recordsSeqTo: number | null;
+  recordsSegmentHash: string | null;
+  recordsHash: string | null;
+  tombstonesSeqTo: number | null;
+  tombstonesSegmentHash: string | null;
+  tombstonesHash: string | null;
+  region: string;               // transport residency, not payload
+  updatedAt: number;
+  signature: string;            // Ed25519 over canonical fields minus signature
+}
+```
 
 ### Encrypted layouts
 

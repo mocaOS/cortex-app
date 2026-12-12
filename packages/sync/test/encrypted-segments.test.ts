@@ -6,6 +6,7 @@ import {
   readdirSync,
   rmSync,
   statSync,
+  unlinkSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -34,6 +35,7 @@ import {
   openSyncSegment,
   sealSyncSegment,
   syncAuthorHash,
+  syncHeadSigningPayload,
   syncScopeHash,
   syncSegmentHash,
   syncSegmentSigningPayload,
@@ -41,6 +43,7 @@ import {
   verifyDeletionReceipt,
   wrapScopeKeyForReplica,
   type DeletionReceipt,
+  type EncryptedScopeHead,
   type ScopeSyncKey,
   type SyncSegmentEnvelope,
   type SyncTransport,
@@ -178,26 +181,35 @@ interface MeshContext {
   dir?: string;
   bucket?: Map<string, string>;
   fetchImpl?: FetchLike;
+  requests?: Array<{ method: string; key: string; headers: Record<string, string> }>;
 }
 
 interface S3Bucket {
   bucket: Map<string, string>;
   fetchImpl: FetchLike;
   authorizations: string[];
+  requests: Array<{ method: string; key: string; headers: Record<string, string> }>;
 }
 
 function s3Bucket(): S3Bucket {
   const bucket = new Map<string, string>();
   const authorizations: string[] = [];
+  const requests: Array<{ method: string; key: string; headers: Record<string, string> }> = [];
   const fetchImpl: FetchLike = async (input, init) => {
     const url = new URL(
       typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url,
     );
-    const auth = headersOf(init?.headers)["authorization"];
+    const headers = headersOf(init?.headers);
+    const auth = headers["authorization"];
     if (auth) authorizations.push(auth);
     const key = decodeURIComponent(url.pathname).replace(/^\/test-bucket\//, "");
     const method = (init?.method ?? "GET").toUpperCase();
+    requests.push({ method, key, headers });
     if (method === "PUT") {
+      // Minimal S3 conditional-write semantics (`If-None-Match: *`).
+      if (headers["if-none-match"] === "*" && bucket.has(key)) {
+        return new Response("", { status: 412 });
+      }
       bucket.set(key, String(init?.body ?? ""));
       return new Response("", { status: 200 });
     }
@@ -213,7 +225,7 @@ function s3Bucket(): S3Bucket {
     if (body === undefined) return new Response("", { status: 404 });
     return new Response(body, { status: 200 });
   };
-  return { bucket, fetchImpl, authorizations };
+  return { bucket, fetchImpl, authorizations, requests };
 }
 
 function newMesh(kind: Kind): MeshContext {
@@ -221,7 +233,13 @@ function newMesh(kind: Kind): MeshContext {
   const scope = generateScopeSyncKey();
   if (kind === "fs") return { scopeId, scope, dir: tempDir("cortex-sync-encrypted-fs-") };
   const store = s3Bucket();
-  return { scopeId, scope, bucket: store.bucket, fetchImpl: store.fetchImpl };
+  return {
+    scopeId,
+    scope,
+    bucket: store.bucket,
+    fetchImpl: store.fetchImpl,
+    requests: store.requests,
+  };
 }
 
 function makeTransport(
@@ -230,11 +248,23 @@ function makeTransport(
   self: Replica,
   peer: Replica,
 ): FilesystemSyncTransport | S3ObjectSyncTransport {
+  return makeTransportWithPeers(kind, ctx, self, [peer]);
+}
+
+function makeTransportWithPeers(
+  kind: Kind,
+  ctx: MeshContext,
+  self: Replica,
+  peers: Replica[],
+): FilesystemSyncTransport | S3ObjectSyncTransport {
+  const peerPublicKeys = Object.fromEntries(
+    peers.map((peer) => [peer.replicaId, peer.signer.publicKeyPem]),
+  );
   const encryption = {
     scopeKey: ctx.scope.scopeKey,
     keyId: ctx.scope.keyId,
     signer: self.signer,
-    peerPublicKeys: { [peer.replicaId]: peer.signer.publicKeyPem },
+    peerPublicKeys,
   };
   if (kind === "fs") {
     return new FilesystemSyncTransport({
@@ -258,6 +288,76 @@ function makeTransport(
     now: () => 1_000,
     encryption,
   });
+}
+
+// ---------------------------------------------------------------------------
+// raw encrypted-layout helpers (opaque paths, so tests must compute them)
+// ---------------------------------------------------------------------------
+
+const S3_ROOT_PREFIX = "cortex-sync";
+
+function encryptedRootPath(ctx: MeshContext): string {
+  return join(ctx.dir as string, "segments", syncScopeHash(ctx.scopeId));
+}
+
+function s3ScopePrefix(ctx: MeshContext): string {
+  return `${S3_ROOT_PREFIX}/v1/scopes/${syncScopeHash(ctx.scopeId)}`;
+}
+
+function headStorageKey(ctx: MeshContext, replicaId: string): string {
+  const name = `heads/${syncAuthorHash(replicaId)}.json`;
+  return ctx.dir ? join(encryptedRootPath(ctx), name) : `${s3ScopePrefix(ctx)}/${name}`;
+}
+
+function segmentStorageKey(
+  ctx: MeshContext,
+  stream: "tombstones" | "records",
+  replicaId: string,
+  seqTo: number,
+): string {
+  const dir = stream === "tombstones" ? "tombstones" : "authors";
+  const name = `${dir}/${syncAuthorHash(replicaId)}/${String(seqTo).padStart(10, "0")}.seg`;
+  return ctx.dir ? join(encryptedRootPath(ctx), name) : `${s3ScopePrefix(ctx)}/${name}`;
+}
+
+function readRawStorage(ctx: MeshContext, key: string): string | undefined {
+  if (ctx.dir) return existsSync(key) ? readFileSync(key, "utf8") : undefined;
+  return (ctx.bucket as Map<string, string>).get(key);
+}
+
+function writeRawStorage(ctx: MeshContext, key: string, body: string): void {
+  if (ctx.dir) {
+    writeFileSync(key, body);
+    return;
+  }
+  (ctx.bucket as Map<string, string>).set(key, body);
+}
+
+function deleteRawStorage(ctx: MeshContext, key: string): void {
+  if (ctx.dir) {
+    if (existsSync(key)) unlinkSync(key);
+    return;
+  }
+  (ctx.bucket as Map<string, string>).delete(key);
+}
+
+function readHeadObject(ctx: MeshContext, replicaId: string): EncryptedScopeHead {
+  const raw = readRawStorage(ctx, headStorageKey(ctx, replicaId));
+  expect(raw).toBeDefined();
+  return JSON.parse(raw as string) as EncryptedScopeHead;
+}
+
+function signHead(head: EncryptedScopeHead, signer: PrincipalKeypair): EncryptedScopeHead {
+  return {
+    ...head,
+    signature: signPayload(syncHeadSigningPayload(head), signer.privateKeyPem),
+  };
+}
+
+function flipSignature(signature: unknown): string {
+  const value = typeof signature === "string" ? signature : "";
+  if (value.length === 0) return "00";
+  return `${value.slice(0, -1)}${value.endsWith("0") ? "1" : "0"}`;
 }
 
 function coordinator(
@@ -328,7 +428,8 @@ function assertOpaqueBucket(bucket: Map<string, string>, secrets: string[]): voi
 }
 
 function opaqueSecrets(ctx: MeshContext, extra: string[]): string[] {
-  return [ctx.scopeId, SCOPE_NAME, ...extra];
+  // Plaintext ids are secrets too: heads/paths must expose only sha256 hashes.
+  return [ctx.scopeId, SCOPE_NAME, "replica-a", "replica-b", ...extra];
 }
 
 // ---------------------------------------------------------------------------
@@ -488,6 +589,16 @@ describe("cortex/sync-segment@1", () => {
     // Wrong replica private key: the wrapping key differs, GCM fails closed.
     expectCortexError(
       () => unwrapScopeKeyForReplica(wrapped, otherReplica.privateKeyPem),
+      "sync.segment_decrypt_failed",
+    );
+    // A swapped ephemeral public key changes the ECDH secret *and* the HKDF
+    // salt derived from its SPKI DER, so the auth tag fails closed.
+    expectCortexError(
+      () =>
+        unwrapScopeKeyForReplica(
+          { ...wrapped, ephemeralPublicKeyPem: otherReplica.publicKeyPem },
+          replicaKey.privateKeyPem,
+        ),
       "sync.segment_decrypt_failed",
     );
     // Swapped keyId breaks HKDF info + AAD.
@@ -745,15 +856,10 @@ describe("segment equivocation quarantine", () => {
     expect(firstPull.bundles.length).toBeGreaterThan(0);
 
     // A fork re-seals the same records range with different content and
-    // rewrites the head --- exactly what the immutable-segment rule forbids.
-    const root = join(ctx.dir as string, "segments", syncScopeHash(scopeId));
-    const authorHash = syncAuthorHash("replica-a");
-    const headPath = join(root, "heads", `${authorHash}.json`);
-    const head = JSON.parse(readFileSync(headPath, "utf8")) as {
-      recordsSeqTo: number;
-      recordsSegmentHash: string;
-      seq: number;
-    };
+    // rewrites the (signed) head --- exactly what the immutable-segment rule
+    // forbids.
+    const head = readHeadObject(ctx, "replica-a");
+    const seqTo = head.recordsSeqTo as number;
     const bundle = a.engine.exportSyncBundle(scopeId, 0, a.signer);
     const forked: SyncBundle = {
       ...bundle,
@@ -764,7 +870,7 @@ describe("segment equivocation quarantine", () => {
       authorId: "replica-a",
       stream: "records",
       seqFrom: 0,
-      seqTo: head.recordsSeqTo,
+      seqTo,
       prevSegmentHash: null,
       payload: forked,
       scopeKey: ctx.scope.scopeKey,
@@ -773,21 +879,25 @@ describe("segment equivocation quarantine", () => {
       sealedAt: "2026-12-12T01:00:00.000Z",
     });
     expect(forged.segmentHash).not.toBe(head.recordsSegmentHash);
-    const segmentPath = join(
-      root,
-      "authors",
-      authorHash,
-      `${String(head.recordsSeqTo).padStart(10, "0")}.seg`,
+    writeRawStorage(
+      ctx,
+      segmentStorageKey(ctx, "records", "replica-a", seqTo),
+      canonicalize(forged),
     );
-    writeFileSync(segmentPath, canonicalize(forged));
-    writeFileSync(
-      headPath,
-      JSON.stringify({
-        ...head,
-        recordsSegmentHash: forged.segmentHash,
-        recordsHash: bundleContentHash(forked),
-        updatedAt: 2_000,
-      }),
+    writeRawStorage(
+      ctx,
+      headStorageKey(ctx, "replica-a"),
+      canonicalize(
+        signHead(
+          {
+            ...head,
+            recordsSegmentHash: forged.segmentHash,
+            recordsHash: bundleContentHash(forked),
+            updatedAt: 2_000,
+          },
+          a.signer,
+        ),
+      ),
     );
 
     await expectAsyncCortexError(() => transportB.pull(), "equivocation");
@@ -795,5 +905,261 @@ describe("segment equivocation quarantine", () => {
     expect(transportB.quarantinedSegments()[0]?.segmentHash).toBe(forged.segmentHash);
     // Nothing from the fork was applied.
     expect(contentsOf(b.engine, scopeId)).toEqual([]);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// review findings F1–F4: protocol hardening regressions
+// ---------------------------------------------------------------------------
+
+describe("F1: head/path authorHash binding", () => {
+  test("a pinned peer cannot claim another author's slot or poison its equivocation key", async () => {
+    const ctx = newMesh("fs");
+    const scopeId = ctx.scopeId;
+    const a = replica("alice", scopeId, "replica-a");
+    const b = replica("bob", scopeId, "replica-b");
+    const c = replica("carol", scopeId, "replica-c");
+
+    const transportA = makeTransport("fs", ctx, a, b) as FilesystemSyncTransport;
+    const transportB = makeTransport("fs", ctx, b, a) as FilesystemSyncTransport;
+    await seed(a.engine, a.signer, scopeId, "zzq-f1-alice-record");
+    await seed(b.engine, b.signer, scopeId, "zzq-f1-bob-record");
+    await transportA.push(a.engine.exportSyncBundle(scopeId, 0, a.signer));
+    await transportB.push(b.engine.exportSyncBundle(scopeId, 0, b.signer));
+
+    // Carol pins both peers and observes both real segments first, filling
+    // the guard slots `(author-b, records, seqTo)` and `(author-a, ...)`.
+    const transportC = makeTransportWithPeers("fs", ctx, c, [a, b]) as FilesystemSyncTransport;
+    const firstPull = await transportC.pull();
+    expect(firstPull.bundles).toHaveLength(2);
+
+    const headA = readHeadObject(ctx, "replica-a");
+    const headB = readHeadObject(ctx, "replica-b");
+    const seqTo = headA.recordsSeqTo as number;
+    // The forgery only collides with the victim's slot if both peers used the
+    // same seqTo on their first segment; assert the fixture rather than assume.
+    expect(seqTo).toBe(headB.recordsSeqTo as number);
+    const headASegmentKey = segmentStorageKey(ctx, "records", "replica-a", seqTo);
+    const headAPath = headStorageKey(ctx, "replica-a");
+    const originalSegment = readRawStorage(ctx, headASegmentKey) as string;
+    const originalHead = readRawStorage(ctx, headAPath) as string;
+
+    // Alice is the pinned peer for the A path, but forges the envelope's
+    // authorHash to be Bob's, at Bob's already-seen seqTo. Without the binding
+    // this observes a different hash for `(author-b, records, seqTo)` and
+    // raises equivocation against the innocent victim.
+    const bundle = a.engine.exportSyncBundle(scopeId, 0, a.signer);
+    const forgedPayload: SyncBundle = {
+      ...bundle,
+      evidence: bundle.evidence.map((record) => ({ ...record, content: "zzq-f1-forged" })),
+    };
+    const forged = sealSyncSegment({
+      scopeId,
+      authorId: "replica-b",
+      stream: "records",
+      seqFrom: 0,
+      seqTo,
+      prevSegmentHash: null,
+      payload: forgedPayload,
+      scopeKey: ctx.scope.scopeKey,
+      keyId: ctx.scope.keyId,
+      signer: a.signer,
+      sealedAt: "2026-12-12T02:00:00.000Z",
+    });
+    writeRawStorage(ctx, headASegmentKey, canonicalize(forged));
+    writeRawStorage(
+      ctx,
+      headAPath,
+      canonicalize(
+        signHead(
+          {
+            ...headA,
+            recordsSegmentHash: forged.segmentHash,
+            recordsHash: bundleContentHash(forgedPayload),
+            updatedAt: 3_000,
+          },
+          a.signer,
+        ),
+      ),
+    );
+
+    const error = await expectAsyncCortexError(() => transportC.pull(), "sync.peer_key_mismatch");
+    expect(error.details?.["expectedAuthorHash"]).toBe(syncAuthorHash("replica-a"));
+    expect(error.details?.["receivedAuthorHash"]).toBe(syncAuthorHash("replica-b"));
+    // The victim's slot stays clean: nothing was quarantined.
+    expect(transportC.quarantinedSegments()).toEqual([]);
+
+    // Restoring the honest head/segment lets the same transport continue; the
+    // guard did not learn a false Bob hash from the forgery.
+    writeRawStorage(ctx, headASegmentKey, originalSegment);
+    writeRawStorage(ctx, headAPath, originalHead);
+    const recovered = await transportC.pull();
+    expect(recovered.bundles).toEqual([]); // heads unchanged -> no-op
+    expect(transportC.quarantinedSegments()).toEqual([]);
+  });
+});
+
+describe("F2: tombstone re-delivery after a failed pull", () => {
+  for (const kind of ["fs", "s3"] as const) {
+    test(`${kind}: Phase 2 failure does not consume Phase 1 tombstones`, async () => {
+      const ctx = newMesh(kind);
+      const scopeId = ctx.scopeId;
+      const a = replica("alice", scopeId, "replica-a");
+      const b = replica("bob", scopeId, "replica-b");
+      const transportA = makeTransport(kind, ctx, a, b);
+      const transportB = makeTransport(kind, ctx, b, a);
+
+      await seed(a.engine, a.signer, scopeId, "zzq-f2-kept");
+      const droppedId = await seed(a.engine, a.signer, scopeId, "zzq-f2-dropped");
+      a.engine.forget({ evidenceId: droppedId, reason: "retention" }, a.signer);
+      await transportA.push(a.engine.exportSyncBundle(scopeId, 0, a.signer));
+
+      const head = readHeadObject(ctx, "replica-a");
+      const recordsKey = segmentStorageKey(
+        ctx,
+        "records",
+        "replica-a",
+        head.recordsSeqTo as number,
+      );
+      const tombstoneKey = segmentStorageKey(
+        ctx,
+        "tombstones",
+        "replica-a",
+        head.tombstonesSeqTo as number,
+      );
+      const recordsBody = readRawStorage(ctx, recordsKey) as string;
+      expect(recordsBody.length).toBeGreaterThan(0);
+      writeRawStorage(ctx, recordsKey, "not-json-at-all");
+
+      // Phase 1 succeeds, Phase 2 fails: the pull must fail closed.
+      await expectAsyncCortexError(() => transportB.pull(), "sync.segment_corrupt");
+      expect(readRawStorage(ctx, tombstoneKey)).toBeDefined();
+
+      // Retry after the peer repaired its record segment: the tombstones were
+      // NOT silently marked as delivered, so they arrive first again.
+      writeRawStorage(ctx, recordsKey, recordsBody);
+      const retry = await transportB.pull();
+      expect(retry.bundles).toHaveLength(2);
+      expect(retry.bundles[0]?.bundle.tombstones).toHaveLength(1);
+      expect(retry.bundles[0]?.bundle.evidence).toHaveLength(0);
+      expect(retry.bundles[1]?.bundle.evidence.length).toBeGreaterThan(0);
+    });
+  }
+});
+
+describe("F3: immutable segments", () => {
+  test("S3 segment PUTs are conditional (If-None-Match: *)", async () => {
+    const ctx = newMesh("s3");
+    const scopeId = ctx.scopeId;
+    const a = replica("alice", scopeId, "replica-a");
+    const b = replica("bob", scopeId, "replica-b");
+    const transportA = makeTransport("s3", ctx, a, b) as S3ObjectSyncTransport;
+    await seed(a.engine, a.signer, scopeId, "zzq-f3-kept");
+    const droppedId = await seed(a.engine, a.signer, scopeId, "zzq-f3-dropped");
+    a.engine.forget({ evidenceId: droppedId, reason: "retention" }, a.signer);
+    await transportA.push(a.engine.exportSyncBundle(scopeId, 0, a.signer));
+
+    const segmentPuts = (ctx.requests ?? []).filter(
+      (request) => request.method === "PUT" && request.key.endsWith(".seg"),
+    );
+    expect(segmentPuts.length).toBeGreaterThanOrEqual(2);
+    for (const request of segmentPuts) {
+      expect(request.headers["if-none-match"]).toBe("*");
+    }
+  });
+
+  for (const kind of ["fs", "s3"] as const) {
+    test(`${kind}: refuses to overwrite a segment with different content`, async () => {
+      const ctx = newMesh(kind);
+      const scopeId = ctx.scopeId;
+      const a = replica("alice", scopeId, "replica-a");
+      const b = replica("bob", scopeId, "replica-b");
+      const transportA = makeTransport(kind, ctx, a, b);
+      await seed(a.engine, a.signer, scopeId, "zzq-f3-original");
+
+      const bundle = a.engine.exportSyncBundle(scopeId, 0, a.signer);
+      await transportA.push(bundle);
+      const head = readHeadObject(ctx, "replica-a");
+      const seqTo = head.recordsSeqTo as number;
+      const segmentKey = segmentStorageKey(ctx, "records", "replica-a", seqTo);
+      const originalSegment = readRawStorage(ctx, segmentKey) as string;
+
+      // Removing the head forces the transport to re-seal at the same
+      // (authorHash, records, seqTo) name; a different bundle must not
+      // overwrite the already sealed segment.
+      deleteRawStorage(ctx, headStorageKey(ctx, "replica-a"));
+      const forked: SyncBundle = {
+        ...bundle,
+        evidence: bundle.evidence.map((record) => ({ ...record, content: "zzq-f3-fork" })),
+      };
+      await expectAsyncCortexError(() => transportA.push(forked), "equivocation");
+      expect(readRawStorage(ctx, segmentKey)).toBe(originalSegment);
+    });
+  }
+});
+
+describe("F4: signed heads and rollback rejection", () => {
+  for (const kind of ["fs", "s3"] as const) {
+    test(`${kind}: tampered head signature and head rollback are rejected`, async () => {
+      const ctx = newMesh(kind);
+      const scopeId = ctx.scopeId;
+      const a = replica("alice", scopeId, "replica-a");
+      const b = replica("bob", scopeId, "replica-b");
+      const transportA = makeTransport(kind, ctx, a, b);
+      await seed(a.engine, a.signer, scopeId, "zzq-f4-head");
+      await transportA.push(a.engine.exportSyncBundle(scopeId, 0, a.signer));
+
+      const headPath = headStorageKey(ctx, "replica-a");
+      const head = readHeadObject(ctx, "replica-a");
+      expect(typeof head.signature).toBe("string");
+      expect(head.signature.length).toBeGreaterThan(0);
+
+      // A tampered head signature fails closed before any segment is read.
+      writeRawStorage(
+        ctx,
+        headPath,
+        canonicalize({ ...head, signature: flipSignature(head.signature) }),
+      );
+      const tamperTransport = makeTransport(kind, ctx, b, a);
+      await expectAsyncCortexError(() => tamperTransport.pull(), "sync.invalid_head_signature");
+
+      // A validly signed but older head (bucket rollback) is rejected by the
+      // monotonic-seq rule after the first successful pull observed seq N.
+      writeRawStorage(ctx, headPath, canonicalize(head));
+      const stableTransport = makeTransport(kind, ctx, b, a);
+      expect((await stableTransport.pull()).bundles.length).toBeGreaterThan(0);
+      const rolled = signHead(
+        { ...head, seq: Math.max(0, head.seq - 1), updatedAt: head.updatedAt + 1 },
+        a.signer,
+      );
+      writeRawStorage(ctx, headPath, canonicalize(rolled));
+      await expectAsyncCortexError(() => stableTransport.pull(), "sync.head_rollback");
+    });
+  }
+});
+
+describe("F7: opaque replica ids and unknown peer keys", () => {
+  test("an unpinned peer head fails closed with sync.peer_key_mismatch", async () => {
+    const ctx = newMesh("fs");
+    const scopeId = ctx.scopeId;
+    const a = replica("alice", scopeId, "replica-a");
+    const b = replica("bob", scopeId, "replica-b");
+    const transportA = makeTransport("fs", ctx, a, b);
+    await seed(a.engine, a.signer, scopeId, "zzq-f7-unknown-peer");
+    await transportA.push(a.engine.exportSyncBundle(scopeId, 0, a.signer));
+
+    const blind = new FilesystemSyncTransport({
+      dir: ctx.dir as string,
+      replicaId: "replica-c",
+      scopeId,
+      now: () => 1_000,
+      encryption: {
+        scopeKey: ctx.scope.scopeKey,
+        keyId: ctx.scope.keyId,
+        signer: b.signer,
+        // no peerPublicKeys: the head author is unpinned
+      },
+    });
+    await expectAsyncCortexError(() => blind.pull(), "sync.peer_key_mismatch");
   });
 });

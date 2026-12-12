@@ -6,11 +6,14 @@
  * identical (doc 11 §5.4), so they share one implementation:
  *
  * 1. push: seal the **tombstones** stream first, then the full bundle as the
- *    **records** stream, chained through `prevSegmentHash`; publish an opaque
- *    head named by `authorHash`;
- * 2. pull: read every peer head, fetch all `tombstones` segments **before** any
- *    `records` segment, verify the Ed25519 seal, decrypt with the scope key,
- *    and quarantine segment-layer equivocation instead of applying it.
+ *    **records** stream, chained through `prevSegmentHash`; publish a
+ *    **signed** head named by `authorHash` (segments immutable, conditional
+ *    write);
+ * 2. pull: read every peer head (verify its Ed25519 seal and monotonic `seq`),
+ *    fetch all `tombstones` segments **before** any `records` segment, verify
+ *    the segment seal, decrypt with the scope key, and quarantine segment-layer
+ *    equivocation instead of applying it. Per-peer "seen" state is committed
+ *    only when the whole pull can return.
  *
  * Every key is `sha256(...)`: no plaintext scope id, scope name, title or
  * evidence body reaches an object key, a head, a segment or a receipt slot.
@@ -20,6 +23,8 @@ import {
   canonicalize,
   CortexError,
   sha256Hex,
+  signPayload,
+  verifySignature,
   type SyncBundle,
 } from "@mocaos/cortex-core";
 
@@ -51,6 +56,16 @@ import {
 /** Signed-head schema (doc 11 §5.2 head object, hashed name). */
 export const SYNC_SEGMENT_HEAD_SCHEMA = "cortex/sync-head@1";
 
+/** Extra write semantics a store must honour for immutable segments. */
+export interface SegmentWriteOptions {
+  /**
+   * Write only if the object does not exist (`If-None-Match: *` on S3). The
+   * exchange sets this for every segment: an existing identical body is an
+   * idempotent no-op, an existing different body is `equivocation`.
+   */
+  ifNoneMatch?: boolean;
+}
+
 /**
  * Minimal object store the exchange needs. Keys are relative to the scope's
  * encrypted root (`<dir>/segments/<scopeHash>` or
@@ -59,8 +74,11 @@ export const SYNC_SEGMENT_HEAD_SCHEMA = "cortex/sync-head@1";
 export interface SegmentObjectStore {
   list(prefix: string): Promise<string[]>;
   read(key: string): Promise<string | undefined>;
-  write(key: string, body: string): Promise<void>;
+  write(key: string, body: string, options?: SegmentWriteOptions): Promise<void>;
 }
+
+/** The signed head body (everything except the detached signature). */
+export type EncryptedScopeHeadBody = Omit<EncryptedScopeHead, "signature">;
 
 /** Mutable per-author pointer, themselves hashed and opaque. */
 export interface EncryptedScopeHead {
@@ -78,6 +96,30 @@ export interface EncryptedScopeHead {
   tombstonesHash: string | null;
   region: string;
   updatedAt: number;
+  /** Ed25519 by the author over `syncHeadSigningPayload(head)`. */
+  signature: string;
+}
+
+/**
+ * Canonical bytes an author signs for a head: the documented fields only
+ * (`signature` excluded), so an unknown extra JSON key cannot be smuggled in.
+ */
+export function syncHeadSigningPayload(head: EncryptedScopeHeadBody): string {
+  return canonicalize({
+    version: head.version,
+    schema: head.schema,
+    scopeHash: head.scopeHash,
+    authorHash: head.authorHash,
+    seq: head.seq,
+    recordsSeqTo: head.recordsSeqTo,
+    recordsSegmentHash: head.recordsSegmentHash,
+    recordsHash: head.recordsHash,
+    tombstonesSeqTo: head.tombstonesSeqTo,
+    tombstonesSegmentHash: head.tombstonesSegmentHash,
+    tombstonesHash: head.tombstonesHash,
+    region: head.region,
+    updatedAt: head.updatedAt,
+  });
 }
 
 export interface EncryptedSegmentExchangeOptions {
@@ -106,6 +148,8 @@ export class EncryptedSegmentExchange {
   private readonly now: () => number;
   private readonly guard = new SegmentEquivocationGuard();
   private readonly peerState = new Map<string, StreamState>();
+  /** Highest verified `seq` per author, so a bucket rollback is detectable. */
+  private readonly headSeqs = new Map<string, number>();
   private readonly seenReceipts = new Set<string>();
 
   constructor(options: EncryptedSegmentExchangeOptions) {
@@ -146,6 +190,7 @@ export class EncryptedSegmentExchange {
       tombstonesHash: null,
       region: this.region,
       updatedAt: 0,
+      signature: "",
     };
     head.seq = Math.max(head.seq, watermark);
     head.region = this.region;
@@ -175,7 +220,11 @@ export class EncryptedSegmentExchange {
           signer: this.encryption.signer,
           sealedAt: this.sealedAt(),
         });
-        await this.store.write(this.segmentKey("tombstones", this.authorHash, seqTo), canonicalize(envelope));
+        await this.store.write(
+          this.segmentKey("tombstones", this.authorHash, seqTo),
+          canonicalize(envelope),
+          { ifNoneMatch: true },
+        );
         head.tombstonesSeqTo = seqTo;
         head.tombstonesSegmentHash = envelope.segmentHash;
         head.tombstonesHash = contentHash;
@@ -201,7 +250,11 @@ export class EncryptedSegmentExchange {
           signer: this.encryption.signer,
           sealedAt: this.sealedAt(),
         });
-        await this.store.write(this.segmentKey("records", this.authorHash, seqTo), canonicalize(envelope));
+        await this.store.write(
+          this.segmentKey("records", this.authorHash, seqTo),
+          canonicalize(envelope),
+          { ifNoneMatch: true },
+        );
         head.recordsSeqTo = seqTo;
         head.recordsSegmentHash = envelope.segmentHash;
         head.recordsHash = contentHash;
@@ -211,6 +264,10 @@ export class EncryptedSegmentExchange {
 
     if (dirty) {
       head.updatedAt = this.now();
+      head.signature = signPayload(
+        syncHeadSigningPayload(head),
+        this.encryption.signer.privateKeyPem,
+      );
       await this.store.write(this.headKey(this.authorHash), canonicalize(head));
     }
     return { seq: head.seq, hash: objectHash };
@@ -233,6 +290,10 @@ export class EncryptedSegmentExchange {
     for (const { head } of heads) watermark = Math.max(watermark, head.seq);
 
     const bundles: PeerBundle[] = [];
+    // Candidate state updates are staged, never committed mid-pull: if Phase 2
+    // throws, Phase 1 tombstone streams must be re-delivered on the retry
+    // (silently marking them seen would be an unreceipted tombstone loss).
+    const staged = new Map<string, StreamState>();
 
     // Phase 1 — every peer's tombstone stream, before any record segment.
     for (const { authorHash, head } of heads) {
@@ -246,7 +307,10 @@ export class EncryptedSegmentExchange {
         head.seq,
       );
       bundles.push({ peerReplicaId: authorHash, seq: head.seq, bundle });
-      this.state(authorHash).tombstonesHash = head.tombstonesSegmentHash;
+      staged.set(authorHash, {
+        ...(staged.get(authorHash) ?? {}),
+        tombstonesHash: head.tombstonesSegmentHash,
+      });
     }
 
     // Phase 2 — record segments, only after the denylist is on the way.
@@ -261,10 +325,19 @@ export class EncryptedSegmentExchange {
         head.seq,
       );
       bundles.push({ peerReplicaId: authorHash, seq: head.seq, bundle });
-      this.state(authorHash).recordsHash = head.recordsSegmentHash;
+      staged.set(authorHash, {
+        ...(staged.get(authorHash) ?? {}),
+        recordsHash: head.recordsSegmentHash,
+      });
     }
 
     const receipts = await this.readReceipts();
+    // Commit only now that the whole pull succeeded and is ready to return.
+    for (const [authorHash, update] of staged) {
+      const state = this.state(authorHash);
+      if (update.tombstonesHash !== undefined) state.tombstonesHash = update.tombstonesHash;
+      if (update.recordsHash !== undefined) state.recordsHash = update.recordsHash;
+    }
     return { bundles, receipts, watermark };
   }
 
@@ -337,11 +410,8 @@ export class EncryptedSegmentExchange {
       envelope,
       this.encryption.scopeKey,
       authorPublicKeyPem,
-      { scopeId: this.scopeId, stream },
+      { scopeId: this.scopeId, stream, authorHash },
     );
-    // Only an authentically sealed segment participates in equivocation
-    // tracking; a forged blob fails the signature first.
-    this.guard.observe(envelope);
     const bundle = coerceSyncBundle(opened.payload);
     if (bundle.scopeId !== this.scopeId) {
       throw new CortexError(
@@ -357,6 +427,9 @@ export class EncryptedSegmentExchange {
         `peer ${authorHash} ${stream} segment ${seqTo} exceeds its head watermark ${peerSeq}`,
       );
     }
+    // Only a fully validated, in-scope segment participates in equivocation
+    // tracking; a forged/invalid segment never poisons the guard's slots.
+    this.guard.observe(envelope);
     return bundle;
   }
 
@@ -375,9 +448,47 @@ export class EncryptedSegmentExchange {
     if (head.scopeHash !== this.scopeHash || head.authorHash !== authorHash) {
       throw new CortexError("sync.segment_corrupt", `head ${authorHash} binds another scope/author`);
     }
-    if (!Number.isFinite(head.seq) || head.seq < 0) {
+    if (!Number.isInteger(head.seq) || head.seq < 0) {
       throw new CortexError("sync.segment_corrupt", `head ${authorHash} has an invalid seq`);
     }
+    if (typeof head.region !== "string" || !Number.isFinite(head.updatedAt)) {
+      throw new CortexError("sync.segment_corrupt", `head ${authorHash} has invalid metadata`);
+    }
+    for (const seqTo of [head.recordsSeqTo, head.tombstonesSeqTo]) {
+      if (seqTo !== null && (!Number.isInteger(seqTo) || seqTo < 0)) {
+        throw new CortexError("sync.segment_corrupt", `head ${authorHash} has an invalid seqTo`);
+      }
+    }
+    const authorPublicKeyPem =
+      authorHash === this.authorHash
+        ? this.encryption.signer.publicKeyPem
+        : this.peerPublicKey(authorHash);
+    if (!authorPublicKeyPem) {
+      throw new CortexError(
+        "sync.peer_key_mismatch",
+        `no pinned Ed25519 key for head authorHash ${authorHash}`,
+      );
+    }
+    if (
+      typeof head.signature !== "string" ||
+      !verifySignature(syncHeadSigningPayload(head), head.signature, authorPublicKeyPem)
+    ) {
+      throw new CortexError(
+        "sync.invalid_head_signature",
+        `head ${authorHash} signature is not from the pinned author`,
+      );
+    }
+    // Bucket rollback is rejected: a previously verified higher seq may never
+    // regress, even with a validly signed older head.
+    const previous = this.headSeqs.get(authorHash);
+    if (previous !== undefined && head.seq < previous) {
+      throw new CortexError(
+        "sync.head_rollback",
+        `head ${authorHash} rolled back from seq ${previous} to ${head.seq}`,
+        { authorHash, previousSeq: previous, receivedSeq: head.seq },
+      );
+    }
+    this.headSeqs.set(authorHash, Math.max(previous ?? 0, head.seq));
     return head;
   }
 

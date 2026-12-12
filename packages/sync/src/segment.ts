@@ -25,6 +25,7 @@
 import {
   createCipheriv,
   createDecipheriv,
+  createHash,
   createPublicKey,
   createPrivateKey,
   diffieHellman,
@@ -148,6 +149,12 @@ export interface OpenSyncSegmentOptions {
   scopeId?: string;
   /** When set, the envelope must bind this author (`sync.scope_mismatch`). */
   authorId?: string;
+  /**
+   * When set, the envelope's `authorHash` must equal this hash
+   * (`sync.peer_key_mismatch`). A transport passes the hash taken from the
+   * peer's head/path so a pinned peer cannot forge another author's slot.
+   */
+  authorHash?: string;
   /** When set, the envelope must belong to this stream. */
   stream?: SyncSegmentStream;
 }
@@ -222,7 +229,7 @@ export function wrapScopeKeyForReplica(
   } catch {
     throw new CortexError("sync.segment_key_mismatch", "replica X25519 public key is invalid");
   }
-  const wrappingKey = deriveWrapKey(shared, keyId);
+  const wrappingKey = deriveWrapKey(shared, keyId, ephemeralPublicKeyPem);
   const iv = randomBytes(12);
   const aad = wrapAad(keyId, ephemeralPublicKeyPem);
   const cipher = createCipheriv("aes-256-gcm", wrappingKey, iv);
@@ -270,7 +277,7 @@ export function unwrapScopeKeyForReplica(
   } catch {
     throw new CortexError("sync.segment_key_mismatch", "X25519 key material is invalid");
   }
-  const wrappingKey = deriveWrapKey(shared, wrapped.keyId);
+  const wrappingKey = deriveWrapKey(shared, wrapped.keyId, wrapped.ephemeralPublicKeyPem);
   let plaintext: Buffer;
   try {
     const decipher = createDecipheriv(
@@ -400,6 +407,16 @@ export function openSyncSegment<T = SyncBundle>(
     throw new CortexError(
       "sync.invalid_segment_signature",
       `segment ${envelope.authorHash}/${envelope.seqTo} signature is not from the pinned author`,
+    );
+  }
+  // The head/path names an author; the envelope must bind that same author.
+  // Checked before the equivocation guard and before decryption, so a pinned
+  // peer cannot sign a segment that claims another peer's slot.
+  if (options.authorHash !== undefined && envelope.authorHash !== options.authorHash) {
+    throw new CortexError(
+      "sync.peer_key_mismatch",
+      `segment signed by the pinned peer claims authorHash ${envelope.authorHash}, expected ${options.authorHash}`,
+      { expectedAuthorHash: options.authorHash, receivedAuthorHash: envelope.authorHash },
     );
   }
   const key = scopeKeyBytes(scopeKey);
@@ -701,9 +718,16 @@ function scopeKeyBytes(scopeKey: Uint8Array): Buffer {
   return Buffer.from(scopeKey);
 }
 
-function deriveWrapKey(shared: Buffer, keyId: string): Buffer {
+function deriveWrapKey(shared: Buffer, keyId: string, ephemeralPublicKeyPem: string): Buffer {
+  // RFC 5869 with a non-empty salt derived deterministically from the already
+  // transmitted ephemeral public key: no extra wire field, no constant salt.
+  const ephemeralDer = createPublicKey(ephemeralPublicKeyPem).export({
+    type: "spki",
+    format: "der",
+  });
+  const salt = createHash("sha256").update(ephemeralDer).digest();
   return Buffer.from(
-    hkdfSync("sha256", shared, Buffer.alloc(0), `${SYNC_KEY_WRAP_SCHEMA}:${keyId}`, 32),
+    hkdfSync("sha256", shared, salt, `${SYNC_KEY_WRAP_SCHEMA}:${keyId}`, 32),
   );
 }
 

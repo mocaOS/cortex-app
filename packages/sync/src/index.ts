@@ -76,9 +76,12 @@ export {
 export {
   SYNC_SEGMENT_HEAD_SCHEMA,
   EncryptedSegmentExchange,
+  syncHeadSigningPayload,
   type EncryptedScopeHead,
+  type EncryptedScopeHeadBody,
   type EncryptedSegmentExchangeOptions,
   type SegmentObjectStore,
+  type SegmentWriteOptions,
 } from "./encrypted-store.ts";
 
 export {

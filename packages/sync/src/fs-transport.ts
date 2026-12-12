@@ -122,9 +122,22 @@ export class FilesystemSyncTransport implements SyncTransport {
             const path = join(segmentsDir, key);
             return existsSync(path) ? readFileSync(path, "utf8") : undefined;
           },
-          write: async (key, body) => {
+          write: async (key, body, writeOptions) => {
             const path = join(segmentsDir, key);
             mkdirSync(dirname(path), { recursive: true });
+            // Segments are immutable: re-writing the same bytes is an
+            // idempotent retry, a different body at the same name is
+            // equivocation and must never overwrite the sealed original.
+            const immutable = writeOptions?.ifNoneMatch ?? key.endsWith(".seg");
+            if (immutable && existsSync(path)) {
+              const existing = readFileSync(path, "utf8");
+              if (existing === body) return;
+              throw new CortexError(
+                "equivocation",
+                `segment ${key} already exists with different content; refused to overwrite`,
+                { key },
+              );
+            }
             writeAtomic(path, body);
           },
         },
