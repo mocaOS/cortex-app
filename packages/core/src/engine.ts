@@ -22781,7 +22781,13 @@ export class CortexEngine {
      */
     const idempotentAudits = new Map<
       string,
-      { replays: number; attachedParentIds: Set<string>; hasAttachedParentIds: boolean }
+      {
+        replays: number;
+        attachedParentIds: Set<string>;
+        hasAttachedParentIds: boolean;
+        /** At least one replay predates the `attachedParentIds` binding. */
+        hasLegacyReplay: boolean;
+      }
     >();
     /** Beliefs whose original `belief.assert` entry exists on this replica. */
     const locallyAssertedBeliefIds = new Set<string>();
@@ -22807,6 +22813,7 @@ export class CortexEngine {
             replays: 0,
             attachedParentIds: new Set<string>(),
             hasAttachedParentIds: false,
+            hasLegacyReplay: false,
           };
           info.replays += 1;
           if (Array.isArray(metadata.attachedParentIds)) {
@@ -22814,6 +22821,11 @@ export class CortexEngine {
             for (const parentId of metadata.attachedParentIds) {
               if (typeof parentId === "string") info.attachedParentIds.add(parentId);
             }
+          } else {
+            // Pre-migration replay: its support edges were inserted without the
+            // `attached_after_sign` marker, so the legacy subset reconstruction
+            // is the only way to recover the signed preimage.
+            info.hasLegacyReplay = true;
           }
           idempotentAudits.set(entry.targetId, info);
         }
@@ -23045,7 +23057,7 @@ export class CortexEngine {
         attachedEdgesValid &&
         !invalidAtLiveMismatch &&
         signedEdges.length >= 2 &&
-        idempotentAudits.has(row.id)
+        idempotentAudits.get(row.id)?.hasLegacyReplay === true
       ) {
         const legacyEdges = [...signedEdges].sort(
           (left, right) =>
@@ -23744,6 +23756,15 @@ export class CortexEngine {
         this.writeGateway.run(
           "UPDATE beliefs SET signed_invalid_at = ?, signed_invalid_at_set = 1 WHERE id = ?",
           [signedInvalidAt ?? null, record.id],
+        );
+      } else if (record.standing === "superseded") {
+        // Pre-D1 bundle (or a bundle without this belief's boundary): the
+        // exporter mutated `invalid_at` without carrying the signed
+        // pre-supersede value. Clear the insert-time stamp so verification
+        // can fall back to the signed `undefined` boundary.
+        this.writeGateway.run(
+          "UPDATE beliefs SET signed_invalid_at = NULL, signed_invalid_at_set = 0 WHERE id = ?",
+          [record.id],
         );
       }
       if (imported.kind !== "task") {

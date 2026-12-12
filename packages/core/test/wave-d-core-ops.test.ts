@@ -24,12 +24,14 @@ import {
   CortexEngine,
   CortexError,
   baseDocumentUri,
+  canonicalize,
   generateKeypair,
   isEvidenceStatusAlive,
   matchesSourceFilter,
   matchesSourcePrefix,
   parseSourceFilter,
   runStreamingV1Import,
+  signPayload,
   type BeliefRecord,
   type EvidenceRecord,
   type PrincipalKeypair,
@@ -211,10 +213,23 @@ describe("belief payload_hash integrity after enrichment-written corroboration",
     );
 
     // Simulate a database written before the additive migration: the support
-    // edge exists, but carries the default `attached_after_sign = 0`.
+    // edge exists with the default `attached_after_sign = 0` AND the replay
+    // audit entry predates the `attachedParentIds` binding.
     f.engine.db
       .prepare("UPDATE derivations SET attached_after_sign = 0 WHERE child_id = ? AND parent_id = ?")
       .run(belief.id, e2.id);
+    const replayAudit = f.engine.writeGateway.get<{ seq: number; metadata_json: string }>(
+      `SELECT seq, metadata_json FROM audit_log
+       WHERE entry_type = 'belief.assert' AND target_id = ?
+         AND metadata_json LIKE '%"idempotent":true%'
+       ORDER BY seq DESC LIMIT 1`,
+      [belief.id],
+    );
+    const replayMetadata = JSON.parse(replayAudit?.metadata_json ?? "{}") as Record<string, unknown>;
+    delete replayMetadata.attachedParentIds;
+    f.engine.db
+      .prepare("UPDATE audit_log SET metadata_json = ? WHERE seq = ?")
+      .run(JSON.stringify(replayMetadata), replayAudit?.seq ?? 0);
     expectChainVerifies(f.engine);
   });
 
@@ -418,6 +433,54 @@ describe("belief payload_hash integrity after enrichment-written corroboration",
     ).toBe(true);
   });
 
+  test("negative control: a forged attached_after_sign=0 edge on a post-migration replay fails", async () => {
+    const f = setup("scope:wave-d:chain-forged-signed");
+    f.setClock(NOW);
+    const e1 = await record(f, "post-migration replay first root");
+    const belief = await f.engine.assertBelief(
+      {
+        scopeId: f.scopeId,
+        kind: "fact",
+        claimKey: "forged.signed",
+        content: "a post-migration replay binds its attached parents",
+        derivedFrom: [e1.id],
+      },
+      f.human,
+    );
+    f.setClock(NOW + 1_000);
+    const e2 = await record(f, "post-migration replay second root");
+    await f.engine.assertBelief(
+      {
+        scopeId: f.scopeId,
+        kind: "fact",
+        claimKey: "forged.signed",
+        content: "a post-migration replay binds its attached parents",
+        derivedFrom: [e2.id],
+      },
+      f.human,
+    );
+    expectChainVerifies(f.engine);
+
+    // The replay has `attachedParentIds`, so no legacy insertion-prefix search
+    // may be used to excuse a forged *signed* (flag 0) edge.
+    const forged = await record(f, "post-migration forged signed root");
+    f.engine.db
+      .prepare(
+        `INSERT INTO derivations
+         (child_id, parent_type, parent_id, edge_strength, scope_id, created_at, attached_after_sign)
+         VALUES (?, 'evidence', ?, 'strict', ?, ?, 0)`,
+      )
+      .run(belief.id, forged.id, f.scopeId, NOW + 2_000);
+
+    const audit = f.engine.verifyAuditChain();
+    expect(audit.ok).toBe(false);
+    expect(
+      audit.failures.some((failure) =>
+        failure.startsWith(`belief ${belief.id}: payload_hash mismatch`),
+      ),
+    ).toBe(true);
+  });
+
   test("negative control: tampering signed attachedParentIds metadata fails", async () => {
     const f = setup("scope:wave-d:chain-attached-metadata");
     f.setClock(NOW);
@@ -585,6 +648,67 @@ describe("temporal / sync / unarchive security regressions", () => {
         [belief.id, e1.id],
       ),
     ).toBe(1);
+  });
+
+  test("pre-D1 sync bundle imports a superseded belief with an unsigned boundary", async () => {
+    const human = generateKeypair("human:wave-d-sync-pre-d1", "human");
+    const scopeId = "scope:wave-d:sync-pre-d1";
+    const source = new CortexEngine({ now: () => NOW });
+    const replica = new CortexEngine({ now: () => NOW });
+    source.registerPrincipal(human);
+    replica.registerPrincipal(human);
+    source.createScope({ id: scopeId, name: "pre d1 source", kind: "team" }, human);
+
+    const e1 = await source.recordEvidence(
+      { scopeId, content: "pre-D1 boundary first root", sourceUri: "pred1://one.md" },
+      human,
+    );
+    const old = await source.assertBelief(
+      {
+        scopeId,
+        kind: "fact",
+        claimKey: "pred1.tier",
+        content: "the pre-D1 tier is bronze",
+        derivedFrom: [e1.id],
+      },
+      human,
+    );
+    const e2 = await source.recordEvidence(
+      { scopeId, content: "pre-D1 boundary replacement root", sourceUri: "pred1://two.md" },
+      human,
+    );
+    await source.assertBelief(
+      {
+        scopeId,
+        kind: "fact",
+        claimKey: "pred1.tier",
+        operation: "supersede",
+        content: "the pre-D1 tier is gold",
+        derivedFrom: [e2.id],
+        validAt: NOW + 100_000,
+      },
+      human,
+    );
+    expectChainVerifies(source);
+
+    const bundle = source.exportSyncBundle(scopeId, 0, human);
+    expect(
+      bundle.signedTemporalBoundaries?.some((entry) => entry.beliefId === old.id),
+    ).toBe(true);
+    // A pre-D1 exporter never carried the signed temporal boundary.
+    delete bundle.signedTemporalBoundaries;
+    const { signature: _signature, ...body } = bundle;
+    bundle.signature = signPayload(canonicalize(body), human.privateKeyPem);
+
+    const imported = await replica.importSyncBundle(bundle, human);
+    expect(imported.beliefsImported).toBeGreaterThanOrEqual(2);
+    expectChainVerifies(replica);
+    const boundary = replica.writeGateway.get<{
+      signed_invalid_at: number | null;
+      signed_invalid_at_set: number;
+    }>("SELECT signed_invalid_at, signed_invalid_at_set FROM beliefs WHERE id = ?", [old.id]);
+    expect(boundary?.signed_invalid_at_set).toBe(0);
+    expect(boundary?.signed_invalid_at).toBeNull();
   });
 
   test("unarchive refuses a tombstoned value and keeps FTS/recall empty", async () => {
