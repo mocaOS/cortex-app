@@ -666,6 +666,12 @@ const MAX_RESOLUTION_EMBEDDINGS = 1_000;
 const SINGLETON_TRIAGE_MIN_SCOPE_ENTITIES = 250;
 /** Ids per `IN (...)` list, keeping SQLite's parameter count far below its cap. */
 const SQL_IN_CHUNK = 400;
+/**
+ * Prefix sets a corroborated belief's signed-derivation recovery may test
+ * (mirrors D1's `attached_after_sign` recovery cap; a belief carries a handful
+ * of roots, never an unbounded prefix search).
+ */
+const MAX_SIGNED_DERIVATION_PREFIXES = 16;
 /** Merger pairs applied inside one micro-transaction before yielding. */
 const CONSOLIDATION_BATCH = 100;
 /** Upper bound on how long Phase 2 may hold the event loop before yielding. */
@@ -934,6 +940,18 @@ export function ensureGraphEnrichmentSchema(db: DatabaseHandle): void {
   // community_summary_vectors) come from core's idempotent helper, so the
   // worker never drifts from `EnrichmentStore`'s layout.
   ensureEnrichmentSchema(db);
+
+  /**
+   * Wave D2 (perf guard) — the post-run `payload_hash` verification probes the
+   * audit log once per `SQL_IN_CHUNK` (400) belief ids:
+   * `(scope_id, entry_type, target_id)`. Without this index a large scope
+   * (200k audit rows) turns the integrity check into N/400 full-table sweeps.
+   * A standalone worker handle (no `CortexEngine`) has no audit log to index.
+   */
+  if (tableColumns(db, "audit_log").size > 0) {
+    db.exec(`CREATE INDEX IF NOT EXISTS idx_audit_log_scope_type_target
+             ON audit_log(scope_id, entry_type, target_id)`);
+  }
 
   db.exec(`
     CREATE TABLE IF NOT EXISTS entities (
@@ -1855,6 +1873,16 @@ interface VerifiedDerivationEdge {
   attached_after_sign?: number;
 }
 
+/** The written proof behind a B-1 replay on one belief. */
+interface IdempotentReplayProof {
+  /**
+   * Parent ids the replay recorded as attached *after* the signature (D1's
+   * `metadata.attachedParentIds`), when the audit entry carries them. An
+   * attached edge that is not listed is unproved.
+   */
+  attachedParentIds?: Set<string>;
+}
+
 /** One `beliefs` row as the post-run `payload_hash` verification reads it. */
 interface VerifiedBeliefRow {
   id: string;
@@ -2343,7 +2371,10 @@ export class GraphEnrichmentWorker {
     const ordered = [...edges].sort(
       (left, right) => left.derivation_rowid - right.derivation_rowid,
     );
-    for (let length = 1; length < ordered.length; length += 1) {
+    // Capped exactly like D1's `attached_after_sign` recovery: a corroborated
+    // belief carries a handful of roots, never an unbounded prefix search.
+    const maxPrefix = Math.min(ordered.length - 1, MAX_SIGNED_DERIVATION_PREFIXES);
+    for (let length = 1; length <= maxPrefix; length += 1) {
       candidates.push(ordered.slice(0, length).map((edge) => edge.parent_id));
     }
     return candidates;
@@ -2355,8 +2386,10 @@ export class GraphEnrichmentWorker {
    * (a second derivation row) was committed onto the signed row without
    * touching its signed payload.
    */
-  private idempotentBeliefTargets(beliefIds: readonly string[]): Set<string> {
-    const out = new Set<string>();
+  private idempotentBeliefTargets(
+    beliefIds: readonly string[],
+  ): Map<string, IdempotentReplayProof> {
+    const out = new Map<string, IdempotentReplayProof>();
     if (beliefIds.length === 0) return out;
     const placeholders = beliefIds.map(() => "?").join(", ");
     try {
@@ -2375,12 +2408,22 @@ export class GraphEnrichmentWorker {
         try {
           const metadata = JSON.parse(row.metadata_json) as unknown;
           if (
-            metadata !== null &&
-            typeof metadata === "object" &&
-            (metadata as { idempotent?: unknown }).idempotent === true
+            metadata === null ||
+            typeof metadata !== "object" ||
+            (metadata as { idempotent?: unknown }).idempotent !== true
           ) {
-            out.add(row.target_id);
+            continue;
           }
+          const proof = out.get(row.target_id) ?? {};
+          const attached = (metadata as { attachedParentIds?: unknown }).attachedParentIds;
+          if (Array.isArray(attached)) {
+            const set = proof.attachedParentIds ?? new Set<string>();
+            for (const parentId of attached) {
+              if (typeof parentId === "string") set.add(parentId);
+            }
+            if (set.size > 0) proof.attachedParentIds = set;
+          }
+          out.set(row.target_id, proof);
         } catch {
           // Malformed audit metadata is not an idempotent proof.
         }
@@ -2464,23 +2507,57 @@ export class GraphEnrichmentWorker {
               ? (row.signed_invalid_at ?? null)
               : row.invalid_at;
           const edges = parents.get(id) ?? [];
+          const proof = idempotentTargets.get(id);
           if (tracksAttachedAfterSign) {
-            const signed = edges
-              .filter((edge) => (edge.attached_after_sign ?? 0) === 0)
-              .map((edge) => edge.parent_id);
+            const signedEdges = edges.filter(
+              (edge) => (edge.attached_after_sign ?? 0) === 0,
+            );
+            const signed = signedEdges.map((edge) => edge.parent_id);
             const attached = edges.filter((edge) => edge.attached_after_sign === 1);
-            if (this.beliefPayloadHash(row, signed, invalidAt) !== row.payload_hash) {
+            let matched =
+              this.beliefPayloadHash(row, signed, invalidAt) === row.payload_hash;
+            /**
+             * A **pre-migration** corroboration is unmarked: `ALTER TABLE …
+             * DEFAULT 0` gives the legacy replay edge `attached_after_sign = 0`,
+             * so hashing every `0` edge can still fail once a later chunk
+             * re-asserts the belief. When an idempotent replay is on record,
+             * recover the signed subset exactly like the pre-D1 path.
+             */
+            if (!matched && proof !== undefined && signed.length >= 2) {
+              matched = this.signedDerivationCandidates(
+                signedEdges,
+                row.recorded_at,
+                true,
+              ).some(
+                (candidate) =>
+                  this.beliefPayloadHash(row, candidate, invalidAt) === row.payload_hash,
+              );
+            }
+            if (!matched) {
               failures += 1;
               continue;
             }
-            // Every post-signature edge must be proved by an idempotent replay.
-            if (attached.length > 0 && !idempotentTargets.has(id)) failures += 1;
+            if (attached.length > 0) {
+              // Every post-signature edge must be proved by an idempotent
+              // replay; when that replay recorded its attached parents, each
+              // attached edge must be one of them.
+              if (proof === undefined) {
+                failures += 1;
+                continue;
+              }
+              if (
+                proof.attachedParentIds !== undefined &&
+                attached.some((edge) => !proof.attachedParentIds?.has(edge.parent_id))
+              ) {
+                failures += 1;
+              }
+            }
             continue;
           }
           const candidates = this.signedDerivationCandidates(
             edges,
             row.recorded_at,
-            idempotentTargets.has(id),
+            proof !== undefined,
           );
           const matched = candidates.some(
             (candidate) =>

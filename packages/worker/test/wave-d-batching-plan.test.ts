@@ -39,6 +39,7 @@ import {
   COMMUNITY_SUMMARY_SYSTEM_PROMPT,
   GraphEnrichmentWorker,
   clusterCoherentChunks,
+  ensureGraphEnrichmentSchema,
   matchesSourcePrefix,
   planEnrichment,
   type CompilerLlmClient,
@@ -782,4 +783,202 @@ describe("Wave D2 — dry-run bounds and breakdown", () => {
     });
     expect(windowed.estimatedWindows).toBeGreaterThanOrEqual(1);
   }, 30_000);
+});
+
+/* --------------- 9. pre-D1 migrated corroboration on the D1 schema */
+
+describe("Wave D2 — migrated corroboration edges", () => {
+  const SHARED_QUOTE =
+    "The ledger keeps its audit status and owner for every settlement.";
+  const CLAIM_KEY = "ledger_twelve#audit_status";
+
+  /** Adds D1's additive columns to a database created before the merge. */
+  function migrateToD1Schema(engine: CortexEngine): void {
+    engine.db.exec(`
+      ALTER TABLE derivations ADD COLUMN attached_after_sign INTEGER NOT NULL DEFAULT 0;
+      ALTER TABLE beliefs ADD COLUMN signed_invalid_at INTEGER;
+      ALTER TABLE beliefs ADD COLUMN signed_invalid_at_set INTEGER NOT NULL DEFAULT 0;
+    `);
+  }
+
+  function chunkContent(marker: string): string {
+    return `${marker} ${SHARED_QUOTE} Reviewers sign every entry of the ${marker} rollout.`;
+  }
+
+  type MigratedTamper =
+    | "content"
+    | "payload_hash"
+    | "attached_metadata_ok"
+    | "attached_metadata_bad"
+    | null;
+
+  /**
+   * e1 = the signed original, e2 = an **unmarked legacy** corroboration
+   * (`attached_after_sign = 0`, the `ALTER TABLE` default), e3 = a chunk that
+   * re-asserts the belief after the migration (`attached_after_sign = 1`).
+   */
+  async function runMigratedCorroboration(tamper: MigratedTamper): Promise<{
+    firstVerifyOk: boolean | undefined;
+    verifyOk: boolean | undefined;
+    verifyFailures: number | undefined;
+    beliefCount: number;
+    derivationCount: number;
+  }> {
+    const { engine, human, agent, scopeId } = setup();
+    migrateToD1Schema(engine);
+    const alpha = await engine.recordEvidence(
+      { scopeId, content: chunkContent("alpha"), sourceUri: "https://docs.example.com/d2/mig-alpha.md" },
+      human,
+    );
+    const beta = await engine.recordEvidence(
+      { scopeId, content: chunkContent("beta"), sourceUri: "https://docs.example.com/d2/mig-beta.md" },
+      human,
+    );
+    const gamma = await engine.recordEvidence(
+      { scopeId, content: chunkContent("gamma"), sourceUri: "https://docs.example.com/d2/mig-gamma.md" },
+      human,
+    );
+
+    const payload = () => ({
+      entities: [{ name: "Ledger Twelve", type: "Technology", chunks: [0] }],
+      relations: [],
+      claims: [
+        { claimKey: CLAIM_KEY, kind: "fact", content: SHARED_QUOTE, quote: SHARED_QUOTE, chunk: 0 },
+      ],
+    });
+    const firstLlm = mockLlm(payload);
+    const first = await new GraphEnrichmentWorker({
+      engine,
+      signer: agent,
+      llm: firstLlm.client,
+      scopeId,
+      concurrency: 1,
+      maxCrossDocChunks: 1,
+      sourceUris: [alpha.sourceUri ?? "", beta.sourceUri ?? ""],
+    }).run();
+
+    // The baseline the real migration produces: two flag-0 derivations, one
+    // idempotent replay, and the original author-signed payload hash.
+    const firstDerivations = engine.db
+      .prepare(`SELECT parent_id, attached_after_sign FROM derivations`)
+      .all<{ parent_id: string; attached_after_sign: number }>();
+    expect(firstDerivations).toHaveLength(2);
+    expect(firstDerivations.every((edge) => edge.attached_after_sign === 0)).toBe(true);
+
+    let assertionCalls = 0;
+    const original = engine.assertBeliefBatch.bind(engine);
+    engine.assertBeliefBatch = (async (...args: Parameters<CortexEngine["assertBeliefBatch"]>) => {
+      const batch = await original(...args);
+      assertionCalls += 1;
+      const belief = batch.beliefs[0];
+      if (belief === undefined) return batch;
+      // The post-migration re-assertion: D1 marks its edge as attached.
+      engine.db
+        .prepare(`UPDATE derivations SET attached_after_sign = 1 WHERE child_id = ? AND parent_id = ?`)
+        .run(belief.id, gamma.id);
+      if (tamper === "content") {
+        engine.db
+          .prepare(`UPDATE beliefs SET content = ? WHERE id = ?`)
+          .run("tampered content that the author never signed", belief.id);
+      } else if (tamper === "payload_hash") {
+        engine.db.prepare(`UPDATE beliefs SET payload_hash = 'corrupted' WHERE id = ?`).run(belief.id);
+      } else if (tamper === "attached_metadata_ok" || tamper === "attached_metadata_bad") {
+        const latest = engine.db
+          .prepare(
+            `SELECT seq, metadata_json FROM audit_log
+             WHERE scope_id = ? AND entry_type = 'belief.assert' AND target_id = ?
+             ORDER BY seq DESC LIMIT 1`,
+          )
+          .get<{ seq: number; metadata_json: string | null }>(scopeId, belief.id);
+        if (latest !== undefined) {
+          const metadata = JSON.parse(latest.metadata_json ?? "{}") as Record<string, unknown>;
+          metadata.attachedParentIds =
+            tamper === "attached_metadata_ok" ? [gamma.id] : ["ev_not_the_attached_parent"];
+          engine.db
+            .prepare(`UPDATE audit_log SET metadata_json = ? WHERE seq = ?`)
+            .run(JSON.stringify(metadata), latest.seq);
+        }
+      }
+      return batch;
+    }) as CortexEngine["assertBeliefBatch"];
+
+    const secondLlm = mockLlm(payload);
+    const second = await new GraphEnrichmentWorker({
+      engine,
+      signer: agent,
+      llm: secondLlm.client,
+      scopeId,
+      concurrency: 1,
+      maxCrossDocChunks: 1,
+      sourceUris: [gamma.sourceUri ?? ""],
+    }).run();
+
+    expect(assertionCalls).toBe(1);
+    // The claim belief only: a community digest is a separate `kind`.
+    const beliefCount = Number(
+      engine.db
+        .prepare(`SELECT COUNT(*) AS n FROM beliefs WHERE scope_id = ? AND kind = 'fact'`)
+        .get<{ n: number }>(scopeId)?.n ?? 0,
+    );
+    const derivationCount = Number(
+      engine.db
+        .prepare(
+          `SELECT COUNT(*) AS n FROM derivations d
+           JOIN beliefs b ON b.id = d.child_id
+           WHERE b.scope_id = ? AND b.kind = 'fact'`,
+        )
+        .get<{ n: number }>(scopeId)?.n ?? 0,
+    );
+    return {
+      firstVerifyOk: first.verifyOk,
+      verifyOk: second.verifyOk,
+      verifyFailures: second.verifyFailures,
+      beliefCount,
+      derivationCount,
+    };
+  }
+
+  test("legacy unmarked corroboration + a D1 replay verifies clean", async () => {
+    const outcome = await runMigratedCorroboration(null);
+    expect(outcome.beliefCount).toBe(1);
+    expect(outcome.derivationCount).toBe(3);
+    // The run that produced the legacy flag-0 corroboration also verifies.
+    expect(outcome.firstVerifyOk).toBe(true);
+    expect(outcome.verifyOk).toBe(true);
+    expect(outcome.verifyFailures).toBe(0);
+  }, 30_000);
+
+  test("a D1 replay whose attachedParentIds prove the edge still verifies", async () => {
+    const outcome = await runMigratedCorroboration("attached_metadata_ok");
+    expect(outcome.verifyOk).toBe(true);
+    expect(outcome.verifyFailures).toBe(0);
+  }, 30_000);
+
+  test("tampered content, payload_hash or attachedParentIds still fail", async () => {
+    for (const tamper of ["content", "payload_hash", "attached_metadata_bad"] as const) {
+      const outcome = await runMigratedCorroboration(tamper);
+      expect(outcome.verifyOk).toBe(false);
+      expect(outcome.verifyFailures).toBe(1);
+    }
+  }, 60_000);
+});
+
+/* ------------------- 10. the idempotent audit probe is indexed */
+
+describe("Wave D2 — audit probe index", () => {
+  test("the verification's (scope, type, target) probe seeks an index", () => {
+    const { engine } = setup();
+    ensureGraphEnrichmentSchema(engine.db);
+    const plan = engine.db
+      .prepare(
+        `EXPLAIN QUERY PLAN
+         SELECT target_id, metadata_json FROM audit_log
+         WHERE scope_id = ? AND entry_type = 'belief.assert' AND target_id IN (?, ?)`,
+      )
+      .all<{ detail: string }>(DEFAULT_PRIVATE_SCOPE_ID, "bl_a", "bl_b");
+    const details = plan.map((row) => row.detail).join("\n");
+    // A 200k-row audit_log must not be scanned once per 400 beliefs.
+    expect(details).toContain("idx_audit_log_scope_type_target");
+    expect(details).not.toContain("SCAN audit_log");
+  });
 });
