@@ -2863,6 +2863,14 @@ paths:
         Retracts active evidence whose `source_uri` starts with `sourcePrefix`,
         each through the normal forget cascade. One call cleans a whole imported
         tree without discovering ids first. `limit` is capped at 50,000.
+
+        The default answer is **synchronous** (`200`, the byte-identical
+        `ForgetBySourceResult`). `async: true` (or `background: true`, or
+        `wait: false`) answers `202` immediately with a `jobId` and runs the same
+        cascade in bounded chunks of 25 evidence ids, yielding a macrotask
+        between chunks so `/health` and `/v1/recall` stay responsive. Every
+        chunk commits its tombstones, so an abort keeps what already landed.
+        Supervise the run with `GET /v1/forget/status` / `POST /v1/forget/abort`.
       operationId: forgetBySource
       requestBody:
         required: true
@@ -2876,11 +2884,30 @@ paths:
               reason: replaced source
       responses:
         "200":
-          description: Matched and retracted counts.
+          description: Matched and retracted counts (synchronous default).
           content:
             application/json:
               schema:
                 $ref: "#/components/schemas/ForgetBySourceResult"
+        "202":
+          description: |
+            Async mode accepted: the job continues in the background and its
+            progress is reported by `GET /v1/forget/status?jobId=`.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ForgetBySourceStarted"
+              example:
+                success: true
+                jobId: forgetjob_01H8ZQ8D4E5F6G7H
+                scopeId: scope:private
+                sourcePrefix: "upload://handbook.md"
+                status: running
+                matched: 480
+                processed: 0
+                retracted: 0
+                failed: 0
+                evidenceIds: []
         "400":
           description: Missing `sourcePrefix`.
           content:
@@ -2899,6 +2926,280 @@ paths:
           $ref: "#/components/responses/NotFound"
         "500":
           $ref: "#/components/responses/Error"
+  /v1/forget/status:
+    get:
+      tags: [Forget]
+      summary: Source-prefix forget job state
+      description: |
+        Supervises an async `POST /v1/forget/by-source`. `jobId` names one job;
+        without it the newest source-prefix forget job of the given scope is
+        reported. A job from a previous daemon boot is served from the durable
+        `daemon_jobs` ledger (`durable: true`), so a restart never 404s a job
+        that really ran. `read` role; a scoped key may only read its own scopes.
+      operationId: forgetStatus
+      parameters:
+        - name: jobId
+          in: query
+          required: false
+          description: Job id returned by the async `202` (`job_id` accepted).
+          schema:
+            type: string
+        - name: scope
+          in: query
+          required: false
+          description: Concrete scope (`scope_id` accepted); used when `jobId` is omitted.
+          schema:
+            type: string
+      responses:
+        "200":
+          description: The job's current state (or `idle` when none ran in the scope).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ForgetJobStatus"
+        "400":
+          description: |
+            The scope selector was ambiguous or invalid (`scope` with a plural
+            list, or a wildcard on this single-scope read).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorEnvelope"
+              example:
+                success: false
+                error: wildcard scope '*' is not allowed for single-scope operations
+                code: invalid_request
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+  /v1/forget/abort:
+    post:
+      tags: [Forget]
+      summary: Abort an in-flight source-prefix forget
+      description: |
+        Stops the job before its next 25-id chunk. Already-retracted tombstones
+        stay committed (the durable-deletion ledger's `OB-09` promise).
+        Idempotent: aborting a settled or unknown job answers
+        `{ success: true, status: "aborted" | "idle", aborted: false }`, never an
+        error. `write` role and strictly single-scope when `jobId` is omitted.
+      operationId: forgetAbort
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                jobId:
+                  type: string
+                scope:
+                  type: string
+                scopeId:
+                  type: string
+              additionalProperties: false
+      responses:
+        "200":
+          description: Abort outcome (idempotent).
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [success, status, aborted]
+                properties:
+                  success:
+                    type: boolean
+                    const: true
+                  jobId:
+                    type: string
+                  scopeId:
+                    type: string
+                  status:
+                    type: string
+                    enum: [aborted, idle, completed, failed, interrupted, running]
+                  aborted:
+                    type: boolean
+                  job:
+                    type: object
+                additionalProperties: true
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+  /v1/archive:
+    x-mcp-tool: cortex_archive
+    post:
+      tags: [Forget]
+      summary: Archive one evidence row (or a source prefix)
+      description: |
+        Parks evidence without forgetting it: hidden from recall, FTS, vectors
+        and document listings, but still a valid citation anchor and still
+        readable by id. Reversible via `POST /v1/unarchive`. Exactly one target
+        (`evidenceId` or `sourcePrefix`); the body for `/v1/archive/by-source`
+        takes the prefix form only. `write` role, strictly single-scope (R5).
+      operationId: archive
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ArchiveRequest"
+            example:
+              scope: scope:private
+              evidenceId: ev_01H8ZQ8D4E5F6G7H
+              reason: superseded runbook
+      responses:
+        "200":
+          description: Archived ids.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ArchiveResult"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+  /v1/archive/by-source:
+    post:
+      tags: [Forget]
+      summary: Archive every active row under a source prefix
+      description: |
+        The prefix-only form of `POST /v1/archive`. `sourcePrefix` is required;
+        `limit` is capped at 50,000. `write` role, strictly single-scope.
+      operationId: archiveBySource
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ArchiveRequest"
+            example:
+              scope: scope:private
+              sourcePrefix: "upload://handbook.md"
+      responses:
+        "200":
+          description: Archived ids.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ArchiveResult"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+  /v1/unarchive:
+    post:
+      tags: [Forget]
+      summary: Restore archived evidence to the active set
+      description: |
+        Rebuilds the lexical + dense indices from the plaintext the archive never
+        touched. A value-tombstoned row is never resurrected: a single-id
+        restore is `409 tombstone_blocked`, a prefix restore reports the ids in
+        `skippedTombstoned`. `write` role, strictly single-scope (R5).
+      operationId: unarchive
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ArchiveRequest"
+            example:
+              scope: scope:private
+              evidenceId: ev_01H8ZQ8D4E5F6G7H
+      responses:
+        "200":
+          description: Restored (and skipped) ids.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/UnarchiveResult"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          description: The row's value is tombstoned; unarchive refused.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorEnvelope"
+              example:
+                success: false
+                error: evidence ev_01H8ZQ8D4E5F6G7H is value-tombstoned; unarchive refused
+                code: tombstone_blocked
+  /v1/stats:
+    x-mcp-tool: cortex_stats
+    get:
+      tags: [Graph]
+      summary: Read-only store statistics
+      description: |
+        Watermarked whole-store counts, scoped SQL counters, the durable job
+        ledger (`busy`/`running`/`queued`/`interrupted` plus `recent`) and a
+        bounded per-scope / per-source breakdown. Multi-scope read: omit `scope`
+        or pass `"*"` for every authorized scope, or pass a comma-separated
+        `scopes` list. A scoped API key is clipped to its allowlist. Writes
+        nothing.
+      operationId: stats
+      parameters:
+        - name: scope
+          in: query
+          required: false
+          description: One scope id (alias `scope_id`), or `"*"` for all authorized scopes.
+          schema:
+            type: string
+        - name: scopes
+          in: query
+          required: false
+          description: Comma-separated scope ids, or `"*"` (`scopeIds` / `scope_ids` accepted).
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Store statistics.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/StatsResult"
+        "400":
+          description: |
+            The scope selector was ambiguous (`scope` with `scopes`, an empty
+            list, or a wildcard mixed with concrete ids).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorEnvelope"
+              example:
+                success: false
+                error: scope cannot be combined with scopes/scopeIds on a read request
+                code: invalid_request
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          description: A requested scope does not exist (`scope.not_found`).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorEnvelope"
+              example:
+                success: false
+                error: scope scope:d4b-missing does not exist
+                code: scope.not_found
   /v1/keys:
     get:
       tags: [Keys]
@@ -6379,6 +6680,16 @@ components:
             success: false
             error: unexpected failure
             code: internal_error
+    BadRequest:
+      description: Malformed or rejected request payload (missing target, plural scope on a write, conflicting source filter, …).
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorEnvelope"
+          example:
+            success: false
+            error: evidenceId or sourcePrefix is required
+            code: archive.no_target
     Unauthorized:
       description: No credential was presented while the daemon requires one.
       content:
@@ -6935,6 +7246,38 @@ components:
             path-segment match, so `org/repo-old` never matches. Beliefs follow
             their citations. The answer reports `sourceFacets` and
             `stats.abstainReason: "filtered_by_source"` when nothing survives.
+        includeSourcePrefixes:
+          type: array
+          items:
+            type: string
+          maxItems: 200
+          description: |
+            Keep only items whose evidence (or, for a belief, whose citation)
+            matches one of these path-boundary prefixes. The single
+            `sourcePrefix` shorthand is one more include. The unified
+            `@mocaos/cortex-core` matcher is used, so the rule is identical to
+            the CLI and the SDK. `include_source_prefixes` is accepted.
+        include_source_prefixes:
+          type: array
+          items:
+            type: string
+          description: snake_case alias of `includeSourcePrefixes`.
+        excludeSourcePrefixes:
+          type: array
+          items:
+            type: string
+          maxItems: 200
+          description: |
+            Drop items whose evidence (or belief citation) matches one of these
+            prefixes. **Exclude always wins over include.** The same entry on
+            both sides is `400 source_filter.conflict`. When the caller uses a
+            list, the answer echoes `sourceFilters: { include, exclude }`.
+            `exclude_source_prefixes` is accepted.
+        exclude_source_prefixes:
+          type: array
+          items:
+            type: string
+          description: snake_case alias of `excludeSourcePrefixes`.
         useDecomposer:
           type: boolean
           description: |
@@ -8711,7 +9054,7 @@ components:
       additionalProperties: false
     Health:
       type: object
-      required: [status, version, engine, driver, scopes, evidenceCount, beliefCount, tombstoneCount, principalId, scope, apiKeyRequired, curatorTokenRequired, models, capabilities, operational, uptimeMs]
+      required: [status, version, engine, driver, scopes, evidenceCount, beliefCount, tombstoneCount, principalId, scope, apiKeyRequired, curatorTokenRequired, models, capabilities, operational, jobs, storePath, uptimeMs]
       properties:
         status:
           type: string
@@ -8799,6 +9142,56 @@ components:
           type: integer
           minimum: 0
           description: Recorded traversal traces that abstained on `beyond_reachability`. `0` when the table is absent.
+        jobs:
+          type: object
+          description: |
+            The durable daemon job ledger's O(1) view (Wave D4b). `busy` is true
+            while this daemon is actively committing an `ingest`, `enrich`,
+            `reembed` or `forget` job, which is also when `health` suppresses
+            store recounts and serves the memoized count snapshot. `running`
+            carries identity/liveness only, never payload; `queued` and
+            `interrupted` are counts (a restart turns the previous boot's
+            unfinished rows into `interrupted`). A scoped API key sees only
+            jobs inside its allowlist.
+          required: [busy, running, queued, interrupted]
+          properties:
+            busy:
+              type: boolean
+            running:
+              type: array
+              maxItems: 20
+              items:
+                type: object
+                required: [id, kind, scopeId]
+                properties:
+                  id:
+                    type: string
+                  kind:
+                    type: string
+                    enum: [ingest, enrich, reembed, forget]
+                  scopeId:
+                    type: string
+                  phase:
+                    type: string
+                  startedAt:
+                    type: integer
+                  heartbeatAt:
+                    type: integer
+                additionalProperties: false
+            queued:
+              type: integer
+              minimum: 0
+            interrupted:
+              type: integer
+              minimum: 0
+          additionalProperties: false
+        storePath:
+          type: [string, "null"]
+          description: |
+            Absolute path of the SQLite file this daemon opened (`null` for a
+            `:memory:` store). Additive in Wave D4b so an operator — and the CLI
+            proxy — can cross-check `cortex serve --db` against the daemon that
+            is actually answering.
         operational:
           type: object
           description: |
@@ -9549,7 +9942,274 @@ components:
           type: integer
           minimum: 1
           maximum: 50000
+        cryptoShred:
+          type: boolean
+          description: |
+            Cryptographically erase each retracted evidence payload (`shred`
+            accepted). Omitted keeps the engine's faithful default.
+        async:
+          type: boolean
+          description: |
+            Ask for the background form: `202` plus a `jobId` instead of the
+            synchronous `200`. `background` is accepted as an alias.
+        background:
+          type: boolean
+          description: Alias of `async`.
+        wait:
+          type: boolean
+          description: |
+            `wait: false` is the third spelling of async mode; `wait: true`
+            keeps the synchronous answer.
       additionalProperties: true
+    ForgetBySourceStarted:
+      type: object
+      required: [success, jobId, scopeId, sourcePrefix, status, matched, processed, retracted, failed, evidenceIds]
+      properties:
+        success:
+          type: boolean
+          const: true
+        jobId:
+          type: string
+          description: Job id (`forgetjob_…`) for `GET /v1/forget/status?jobId=`.
+        scopeId:
+          type: string
+        sourcePrefix:
+          type: string
+        status:
+          type: string
+          enum: [running, completed, failed, aborted]
+        matched:
+          type: integer
+          minimum: 0
+          description: Active evidence ids matched when the job was accepted.
+        processed:
+          type: integer
+          minimum: 0
+        retracted:
+          type: integer
+          minimum: 0
+        failed:
+          type: integer
+          minimum: 0
+        evidenceIds:
+          type: array
+          items:
+            type: string
+          description: Retracted ids so far (empty at acceptance).
+      additionalProperties: true
+    ForgetJobStatus:
+      type: object
+      required: [success, jobId, scopeId, status, matched, processed, retracted, failed, evidenceIds]
+      properties:
+        success:
+          type: boolean
+          const: true
+        jobId:
+          type: [string, "null"]
+        scopeId:
+          type: string
+        sourcePrefix:
+          type: string
+        status:
+          type: string
+          enum: [idle, queued, running, completed, failed, aborted, interrupted]
+        lastStatus:
+          type: string
+          enum: [completed, failed, aborted, interrupted]
+        matched:
+          type: integer
+          minimum: 0
+        processed:
+          type: integer
+          minimum: 0
+        retracted:
+          type: integer
+          minimum: 0
+        failed:
+          type: integer
+          minimum: 0
+        evidenceIds:
+          type: array
+          items:
+            type: string
+        retractedEvidenceIds:
+          type: array
+          items:
+            type: string
+        heartbeatAt:
+          type: integer
+        finishedAt:
+          type: integer
+        durable:
+          type: boolean
+          description: |
+            Present (`true`) when the answer came from the durable `daemon_jobs`
+            ledger — i.e. the job was started by a previous daemon boot.
+          example: true
+        error:
+          type: string
+      additionalProperties: true
+    ArchiveRequest:
+      type: object
+      properties:
+        scope:
+          type: string
+          description: Exactly one concrete scope (`scopeId` / `scope_id` accepted); never `*`.
+        evidenceId:
+          type: string
+          description: One evidence row (`evidence_id` accepted). Mutually exclusive with `sourcePrefix`.
+        sourcePrefix:
+          type: string
+          description: Every active row whose `source_uri` starts with this prefix (`source_prefix` accepted).
+        reason:
+          type: string
+        limit:
+          type: integer
+          minimum: 1
+          maximum: 50000
+      additionalProperties: true
+    ArchiveResult:
+      type: object
+      required: [success, scopeId, archived, evidenceIds, archivedEvidenceIds, auditHash]
+      properties:
+        success:
+          type: boolean
+          const: true
+        scopeId:
+          type: string
+        evidenceId:
+          type: string
+        sourcePrefix:
+          type: string
+        archived:
+          type: integer
+          minimum: 0
+        evidenceIds:
+          type: array
+          items:
+            type: string
+        archivedEvidenceIds:
+          type: array
+          items:
+            type: string
+        auditHash:
+          type: string
+      additionalProperties: true
+    UnarchiveResult:
+      type: object
+      required: [success, scopeId, restored, evidenceIds, unarchivedEvidenceIds, skippedTombstoned, auditHash]
+      properties:
+        success:
+          type: boolean
+          const: true
+        scopeId:
+          type: string
+        evidenceId:
+          type: string
+        sourcePrefix:
+          type: string
+        restored:
+          type: integer
+          minimum: 0
+        evidenceIds:
+          type: array
+          items:
+            type: string
+        unarchivedEvidenceIds:
+          type: array
+          items:
+            type: string
+        skippedTombstoned:
+          type: array
+          items:
+            type: string
+          description: |
+            Prefix restores skip (and report) an archived row whose value is
+            tombstoned; a single-id restore fails closed with
+            `409 tombstone_blocked` instead.
+        auditHash:
+          type: string
+      additionalProperties: true
+    StatsResult:
+      type: object
+      required: [success, version, uptimeMs, scopesQueried, store, operational, jobs, byScope, bySourcePrefix]
+      properties:
+        success:
+          type: boolean
+          const: true
+        version:
+          type: string
+        uptimeMs:
+          type: number
+          minimum: 0
+        scopesQueried:
+          type: array
+          items:
+            type: string
+        store:
+          type: object
+          required: [scopes, evidence, evidenceActive, evidenceArchived, evidenceRetracted, beliefs, contested, tombstones, entities, relations, communitySummaries, factsCount, factsBucket]
+          properties:
+            scopes:
+              type: integer
+            evidence:
+              type: integer
+            evidenceActive:
+              type: integer
+            evidenceArchived:
+              type: integer
+            evidenceRetracted:
+              type: integer
+            beliefs:
+              type: integer
+            contested:
+              type: integer
+            tombstones:
+              type: integer
+            entities:
+              type: integer
+            relations:
+              type: integer
+            communitySummaries:
+              type: integer
+            factsCount:
+              type: integer
+            factsBucket:
+              type: string
+              enum: ["<1k", 1k-10k, 10k-100k, 100k-1M, ">=1M"]
+          additionalProperties: false
+        operational:
+          type: object
+          description: The same zero-syscall counters `GET /health` reports (`writes`, `corrections`, `totalFacts`, …).
+          additionalProperties: true
+        jobs:
+          type: object
+          required: [busy, running, queued, interrupted, recent]
+          properties:
+            busy:
+              type: boolean
+            running:
+              type: array
+              items:
+                type: object
+            queued:
+              type: integer
+            interrupted:
+              type: integer
+            recent:
+              type: array
+              items:
+                type: object
+          additionalProperties: false
+        byScope:
+          type: array
+          items:
+            type: object
+        bySourcePrefix:
+          type: array
+          items:
+            type: object
+      additionalProperties: false
     ForgetBySourceResult:
       type: object
       required: [success, scopeId, sourcePrefix, matched, retracted, failed, evidenceIds]
@@ -10267,6 +10927,61 @@ components:
           type: integer
           minimum: 0
           description: Optional cap on chunks processed in this run.
+        dryRun:
+          type: boolean
+          default: false
+          description: |
+            Zero-LLM estimate of the run this body would start. Parsed before
+            the LLM-configured check, so it answers `200` with
+            `{ success, scopeId, dryRun: true, plan }` on a daemon with no model
+            configured at all and touches no job map. The plan is the same
+            `planEnrichment()` math the real run uses (include/exclude filters,
+            packing budgets and `maxChunks` all apply).
+        maxBatchChars:
+          type: integer
+          minimum: 1000
+          maximum: 40000
+          description: |
+            Same-document prompt budget in characters (Wave D2). Defaults to
+            `14,000`; raising it lets short chunks of one document pack into one
+            call, and a windowed long document stays its own call unless
+            `packWindowedDocs` is set.
+        maxCrossDocPackChars:
+          type: integer
+          minimum: 500
+          maximum: 40000
+          description: |
+            Cross-document pack budget (Wave D2). Defaults to `7,500` while
+            `maxBatchChars` is at/below its default and scales with a raised
+            `maxBatchChars`.
+        longDocumentTriggerChars:
+          type: integer
+          minimum: 200
+          maximum: 100000
+          description: |
+            Documents longer than this are windowed (default `5,000`).
+        packWindowedDocs:
+          type: boolean
+          default: false
+          description: |
+            Pack several windows of ONE long document into a shared call (never
+            mixing two documents). Off by default: each window is its own call.
+        includeSourcePrefixes:
+          type: array
+          items:
+            type: string
+          maxItems: 200
+          description: |
+            Only chunks whose `sourceUri` matches one of these path-boundary
+            prefixes are queued (the same matcher the CLI uses).
+        excludeSourcePrefixes:
+          type: array
+          items:
+            type: string
+          maxItems: 200
+          description: |
+            Drop chunks whose `sourceUri` matches one of these prefixes.
+            **Exclude wins over include.**
         extractBeliefs:
           type: boolean
           default: true

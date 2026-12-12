@@ -40,6 +40,8 @@ import {
   listKnowledgePages,
   listScopeConflicts,
   loadKnowledgePage,
+  matchesSourceFilter,
+  parseSourceFilter,
   pruneExpiredRecords,
   reembedScopeVectors,
   renderDeletionCertificateMarkdown,
@@ -87,6 +89,7 @@ import {
   type ScopeOntology,
   type SignedDeletionCertificate,
   type SkillCategory,
+  type SourceFilter,
   type Standing,
   type SyncBundle,
   type TombstoneRecord,
@@ -147,6 +150,7 @@ import {
 import {
   GraphEnrichmentWorker,
   OpenAICompatibleCompilerClient,
+  planEnrichment,
   type CompilerLlmClient,
   type GraphEnrichmentProgress,
 } from "@mocaos/cortex-worker";
@@ -157,6 +161,15 @@ import {
   toErrorEnvelope,
   type ErrorEnvelope,
 } from "./errors.ts";
+import {
+  DaemonJobStore,
+  type DaemonJobKind,
+  type DaemonJobRecord,
+  type DaemonJobStatus,
+  type DaemonJobSummaryItem,
+  type DaemonJobTerminalStatus,
+  type DaemonJobsSummary,
+} from "./daemon-jobs.ts";
 import {
   allowedScopesForAuth,
   authenticateRequest,
@@ -861,8 +874,33 @@ function evidenceMediaResponse(
   return new Response(isHead ? null : bytes, { status: 200, headers });
 }
 
+/**
+ * D6 review finding #2 — a belief read outside the requested scope fails
+ * closed with `403 scope_violation`.
+ *
+ * The legacy `GET /v1/graph?scope=<a>&beliefId=<b belief>` path serialized
+ * another scope's belief because `graphInspect()` resolves the belief by id.
+ * `cortexd` already answers `403`, so the daemon carries the status on the
+ * error itself instead of relying on the generic code→status table.
+ */
+class ScopeViolationError extends CortexError {
+  readonly httpStatus = 403;
+
+  constructor(message: string, details?: Record<string, unknown>) {
+    super("scope_violation", message, details);
+    this.name = "ScopeViolationError";
+  }
+}
+
 function errorResponse(error: unknown): Response {
-  return jsonResponse(toErrorEnvelope(error), httpStatusForCode(errorCode(error)));
+  // A failure that carries its own HTTP status wins (`ScopeViolationError`),
+  // otherwise the one code→status table decides.
+  const stated = (error as { httpStatus?: unknown } | null)?.httpStatus;
+  const status =
+    typeof stated === "number" && stated >= 400 && stated < 600
+      ? stated
+      : httpStatusForCode(errorCode(error));
+  return jsonResponse(toErrorEnvelope(error), status);
 }
 
 function safeEqual(left: string, right: string): boolean {
@@ -1132,12 +1170,35 @@ export async function recallFromPayload(
     pickString(payload, ["sourcePrefix", "source_prefix"]) ?? ""
   ).trim();
   /**
-   * A `sourcePrefix` filter runs *after* ranking, so ask the engine for a wider
-   * candidate window (bounded at 100) or a narrower prefix could starve the
+   * Wave D4b — the unified source filter (`@mocaos/cortex-core`'s
+   * `parseSourceFilter`). `sourcePrefix` is the single-include shorthand every
+   * existing caller uses; `includeSourcePrefixes` / `excludeSourcePrefixes`
+   * (snake_case aliases accepted) widen it to a list where **exclude always
+   * wins**. One matcher for the CLI, the daemon, MCP and the SDK, so a filter
+   * means exactly the same thing on every surface.
+   */
+  const includeSourcePrefixes = pickStringArray(payload, [
+    "includeSourcePrefixes",
+    "include_source_prefixes",
+  ]);
+  const excludeSourcePrefixes = pickStringArray(payload, [
+    "excludeSourcePrefixes",
+    "exclude_source_prefixes",
+  ]);
+  const sourceFilter: SourceFilter = parseSourceFilterForRecall({
+    ...(requestedSourcePrefix.length > 0 ? { sourcePrefix: requestedSourcePrefix } : {}),
+    ...(includeSourcePrefixes.length > 0 ? { includeSourcePrefixes } : {}),
+    ...(excludeSourcePrefixes.length > 0 ? { excludeSourcePrefixes } : {}),
+  });
+  const hasSourceFilter = sourceFilter.include.length > 0 || sourceFilter.exclude.length > 0;
+  /**
+   * A source filter runs *after* ranking, so ask the engine for a wider
+   * candidate window (bounded at 100) or a narrowing filter could starve the
    * page while matching chunks sat just below the cut.
    */
-  const candidateK =
-    requestedSourcePrefix.length > 0 ? Math.min(100, Math.max(requestedK * 4, 40)) : requestedK;
+  const candidateK = hasSourceFilter
+    ? Math.min(100, Math.max(requestedK * 4, 40))
+    : requestedK;
   const request: RecallRequest = {
     // A single concrete request keeps the byte-identical single-scope pipeline;
     // everything else federates through the engine's multi-scope recall.
@@ -1221,20 +1282,21 @@ export async function recallFromPayload(
     }
   }
   /**
-   * Optional `sourcePrefix` narrowing: recall is scope-wide, so a question that
-   * only one repository answers still returns every peer repository's matching
-   * chunk. When the caller names a source, keep only items whose evidence (or,
-   * for a belief, whose citation) lives under that prefix, rebuild the fenced
-   * block and counters, and report the surviving source facets so the answer is
-   * attributable to one repo instead of a five-repo blend.
+   * Optional source narrowing: recall is scope-wide, so a question that only
+   * one repository answers still returns every peer repository's matching
+   * chunk. When the caller names a source (the single `sourcePrefix` shorthand
+   * or the include/exclude lists), keep only items whose evidence — or, for a
+   * belief, whose citation — lives under an included prefix and not under an
+   * excluded one, rebuild the fenced block and counters, and report the
+   * surviving source facets so the answer is attributable to one repo instead
+   * of a five-repo blend.
    */
-  const sourcePrefix = requestedSourcePrefix;
-  if (sourcePrefix.length > 0) {
+  if (hasSourceFilter) {
     const baseItems =
       (body["items"] as RecallItem[] | undefined) ?? response.items;
     const preFilterCount = baseItems.length;
     const matched = baseItems
-      .filter((item) => recallItemMatchesSource(item, sourcePrefix))
+      .filter((item) => recallItemMatchesSourceFilter(item, sourceFilter))
       .slice(0, requestedK);
     const empty = matched.length === 0;
     const filteredBySource = empty && preFilterCount > 0;
@@ -1255,7 +1317,12 @@ export async function recallFromPayload(
           : { abstained: empty }),
       },
       ...(filteredBySource ? { abstentionReason: "filtered_by_source" } : {}),
-      sourcePrefix,
+      ...(requestedSourcePrefix.length > 0 ? { sourcePrefix: requestedSourcePrefix } : {}),
+      // Echo the parsed lists only when the caller used the list form, so a
+      // legacy single-prefix answer stays byte-for-byte what it always was.
+      ...(includeSourcePrefixes.length > 0 || excludeSourcePrefixes.length > 0
+        ? { sourceFilters: { include: sourceFilter.include, exclude: sourceFilter.exclude } }
+        : {}),
       itemsFiltered: true,
       itemsReturned: matched.length,
     };
@@ -1360,38 +1427,44 @@ function fenceRecallItems(items: readonly RecallItem[], multiScope = false): str
 }
 
 /**
- * Does one recall item belong to `sourcePrefix`?
+ * Does one recall item survive the caller's source filter?
  *
- * - A prefix that carries a URI scheme is a true prefix match on a path
- *   boundary: `gitlab://org/repo-a` matches the repo itself and
- *   `gitlab://org/repo-a/CHANGELOG.md`, but never `gitlab://org/repo-ab/…`.
- * - A bare path (`org/repo`) matches on a path-segment boundary, so
- *   `acme/agent-repo` never matches `acme/agent-repo-old`.
- *
- * Beliefs match through their citations: a belief is only as attributable as
- * the evidence under it, and an uncited belief cannot prove its source.
+ * A prefix that carries a URI scheme is a true prefix match on a path boundary
+ * (`gitlab://org/repo-a` matches the repo itself and
+ * `gitlab://org/repo-a/CHANGELOG.md`, but never `gitlab://org/repo-ab/…`); a
+ * bare path (`org/repo`) matches on a path-segment boundary. The rule itself
+ * lives in `@mocaos/cortex-core`'s `matchesSourcePrefix` / `matchesSourceFilter`
+ * so the CLI, MCP server and SDK agree; here it is only applied to beliefs
+ * through their citations, because a belief is only as attributable as the
+ * evidence under it and an uncited belief cannot prove its source.
  */
-function recallItemMatchesSource(item: RecallItem, sourcePrefix: string): boolean {
-  const matches = (candidate: string | undefined): boolean =>
-    candidate !== undefined && matchesSourcePrefix(candidate, sourcePrefix);
-  if (matches(item.sourceUri)) return true;
+function recallItemMatchesSourceFilter(item: RecallItem, filter: SourceFilter): boolean {
+  if (matchesSourceFilter(item.sourceUri, filter)) return true;
   if (item.type === "belief" && item.citations) {
-    return item.citations.some((citation) => matches(citation.sourceUri));
+    return item.citations.some((citation) => matchesSourceFilter(citation.sourceUri, filter));
   }
   return false;
 }
 
-/** Path-boundary matcher shared by item and citation source filtering. */
-function matchesSourcePrefix(uri: string, sourcePrefix: string): boolean {
-  if (sourcePrefix.includes("://")) {
-    if (sourcePrefix.endsWith("/")) return uri.startsWith(sourcePrefix);
-    return uri === sourcePrefix || uri.startsWith(`${sourcePrefix}/`);
+/**
+ * Parse the shared source filter, mapping the core conflict code onto the
+ * daemon's one code→status table (`source_filter.conflict` is a caller error:
+ * 400, never a 422 engine rejection). Core keeps owning the rule; only the HTTP
+ * status is local.
+ */
+function parseSourceFilterForRecall(input: Parameters<typeof parseSourceFilter>[0]): SourceFilter {
+  try {
+    return parseSourceFilter(input);
+  } catch (error) {
+    if (
+      error instanceof CortexError &&
+      error.code === "source_filter.conflict" &&
+      !("httpStatus" in error)
+    ) {
+      Object.defineProperty(error, "httpStatus", { value: 400, enumerable: false });
+    }
+    throw error;
   }
-  // A bare path ending in `/` already stops on a segment boundary, so a plain
-  // containment check is exact (`org/repo/` never matches `org/repo-old/`).
-  if (sourcePrefix.endsWith("/")) return uri.includes(sourcePrefix);
-  const escaped = sourcePrefix.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&");
-  return new RegExp(`(^|[/:])${escaped}($|[/?#])`, "u").test(uri);
 }
 
 /** Distinct sources behind the returned items, most-cited first. */
@@ -1454,6 +1527,284 @@ export function forgetFromPayload(
   };
 }
 
+/**
+ * Wave D4b — async bulk forget.
+ *
+ * The synchronous path (`POST /v1/forget/by-source`) is the byte-identical
+ * `ForgetBySourceResult` every caller already depends on: one bounded engine
+ * pass, `200`, `{ success, scopeId, sourcePrefix, matched, retracted, failed,
+ * evidenceIds }`. `cryptoShred` is the one additive request knob (it threads
+ * straight into `forgetBySourcePrefix`).
+ *
+ * `async: true` (or `background: true`, or `wait: false`) answers `202`
+ * immediately with a `jobId` and runs the same cascade in bounded chunks of
+ * {@link FORGET_JOB_CHUNK_SIZE} evidence ids, yielding a macrotask between
+ * chunks so `/health` and `/v1/recall` stay responsive on a 10k-row forget.
+ * Every chunk commits its tombstones, so an abort keeps what already landed —
+ * exactly the durable-deletion ledger's `OB-09` promise.
+ */
+export const FORGET_JOB_CHUNK_SIZE = 25;
+
+export interface ForgetJob {
+  id: string;
+  scopeId: string;
+  sourcePrefix: string;
+  reason: string;
+  cryptoShred: boolean;
+  status: "running" | "completed" | "failed" | "aborted";
+  lastStatus?: DaemonJobTerminalStatus;
+  /** Active evidence ids the engine matched when the job was accepted. */
+  matched: number;
+  /** Evidence ids the job has handed to the engine (committed or failed). */
+  processed: number;
+  retracted: number;
+  failed: number;
+  /** Ids the job will process, in the engine's `recorded_at, seq` order. */
+  pendingEvidenceIds: string[];
+  /** Ids actually retracted so far (the durable deletion ledger). */
+  retractedEvidenceIds: string[];
+  phase: string;
+  createdAt: number;
+  startedAt: number;
+  heartbeatAt?: number;
+  finishedAt?: number;
+  abortRequested: boolean;
+  error?: string;
+}
+
+const FORGET_JOB_HISTORY = 100;
+const FORGET_JOBS = new Map<string, ForgetJob>();
+
+/** Upper bound mirrors `engine.forgetBySourcePrefix`'s own cap. */
+const FORGET_JOB_MAX_MATCHES = 50_000;
+const FORGET_JOB_DEFAULT_MATCHES = 10_000;
+
+function clampForgetMatchLimit(value: number | undefined): number {
+  if (value === undefined || !Number.isFinite(value)) return FORGET_JOB_DEFAULT_MATCHES;
+  return Math.max(1, Math.min(Math.trunc(value), FORGET_JOB_MAX_MATCHES));
+}
+
+/** True when the payload asked for the `202` background form. */
+function forgetAsyncRequested(payload: JsonObject): boolean {
+  const explicit = pickBoolean(payload, ["async", "background"]);
+  if (explicit !== undefined) return explicit;
+  return pickBoolean(payload, ["wait"]) === false;
+}
+
+/**
+ * Resolve the active evidence ids under one prefix, up front.
+ *
+ * Exactly the engine's own match predicate (`source_uri >= prefix AND
+ * source_uri < prefix + U+10FFFF`, `status = 'active'`), so the async job's
+ * `matched` count is the number the sync call would have retracted.
+ */
+function forgetSourceEvidenceIds(
+  engine: CortexEngine,
+  scopeId: string,
+  sourcePrefix: string,
+  limit: number,
+): string[] {
+  return engine.db
+    .prepare(
+      `SELECT id FROM evidence
+        WHERE scope_id = ? AND status = 'active' AND source_uri IS NOT NULL
+          AND source_uri >= ? AND source_uri < ?
+        ORDER BY recorded_at ASC, seq ASC
+        LIMIT ?`,
+    )
+    .all<{ id: string }>(
+      scopeId,
+      sourcePrefix,
+      `${sourcePrefix}${String.fromCodePoint(0x10ffff)}`,
+      limit,
+    )
+    .map((row) => row.id);
+}
+
+function forgetJobProgress(job: ForgetJob): JsonObject {
+  return {
+    matched: job.matched,
+    processed: job.processed,
+    retracted: job.retracted,
+    failed: job.failed,
+  };
+}
+
+function forgetJobView(job: ForgetJob): JsonObject {
+  return {
+    success: true,
+    jobId: job.id,
+    scopeId: job.scopeId,
+    sourcePrefix: job.sourcePrefix,
+    status: job.status,
+    ...(job.lastStatus ? { lastStatus: job.lastStatus } : {}),
+    phase: job.phase,
+    matched: job.matched,
+    processed: job.processed,
+    retracted: job.retracted,
+    failed: job.failed,
+    evidenceIds: [...job.retractedEvidenceIds],
+    // The SDK's `ForgetBySourceResult` spelling of the same list.
+    retractedEvidenceIds: [...job.retractedEvidenceIds],
+    createdAt: job.createdAt,
+    startedAt: job.startedAt,
+    ...(job.heartbeatAt !== undefined ? { heartbeatAt: job.heartbeatAt } : {}),
+    ...(job.finishedAt !== undefined ? { finishedAt: job.finishedAt } : {}),
+    ...(job.abortRequested ? { abortRequested: true } : {}),
+    ...(job.error ? { error: job.error } : {}),
+  };
+}
+
+/**
+ * Execute one accepted forget job: 25 ids per batch, one macrotask yield per
+ * batch, an `abortRequested` check before every batch.
+ */
+async function runForgetJob(job: ForgetJob, ctx: CortexHttpContext): Promise<void> {
+  try {
+    for (let offset = 0; offset < job.pendingEvidenceIds.length; offset += FORGET_JOB_CHUNK_SIZE) {
+      // The operator can cancel between any two chunks; already-retracted
+      // tombstones stay committed.
+      if (job.abortRequested || job.status !== "running") break;
+      const chunk = job.pendingEvidenceIds.slice(offset, offset + FORGET_JOB_CHUNK_SIZE);
+      if (chunk.length === 0) continue;
+      const batch = ctx.engine.forgetEvidenceBatch(
+        {
+          scopeId: job.scopeId,
+          evidenceIds: chunk,
+          reason: job.reason,
+          cryptoShred: job.cryptoShred,
+        },
+        ctx.signer,
+      );
+      job.processed += chunk.length;
+      job.retracted += batch.retractedEvidenceIds.length;
+      job.failed += batch.failedEvidenceIds.length;
+      job.retractedEvidenceIds.push(...batch.retractedEvidenceIds);
+      job.heartbeatAt = Date.now();
+      daemonMirrorUpdate(ctx, job.id, {
+        progress: forgetJobProgress(job),
+        heartbeatAt: job.heartbeatAt,
+      });
+      daemonHeartbeatJob(ctx, job.id, job.phase);
+      // Cooperative yield: `/health` and `/v1/recall` must answer in < 100 ms
+      // while a large forget is in flight.
+      await new Promise<void>((resolve) => setImmediate(resolve));
+    }
+    if (job.abortRequested || job.status === "aborted") {
+      job.status = "aborted";
+      job.lastStatus = "aborted";
+    } else {
+      job.status = "completed";
+      job.lastStatus = "completed";
+    }
+  } catch (error) {
+    job.status = "failed";
+    job.lastStatus = "failed";
+    job.error = error instanceof Error ? error.message : String(error);
+  } finally {
+    job.finishedAt = job.finishedAt ?? Date.now();
+    daemonMirrorUpdate(ctx, job.id, {
+      status: job.status,
+      lastStatus: job.lastStatus ?? (job.status === "aborted" ? "aborted" : "failed"),
+      progress: forgetJobProgress(job),
+      result: { evidenceIds: [...job.retractedEvidenceIds] },
+      heartbeatAt: job.finishedAt,
+      finishedAt: job.finishedAt,
+      ...(job.error ? { error: job.error } : {}),
+    });
+    daemonUntrackActiveJob(ctx, job.id);
+  }
+}
+
+/** Accept a `202` forget job and start it on the next macrotask. */
+function startForgetBySource(
+  payload: JsonObject,
+  ctx: CortexHttpContext,
+  auth?: RequestAuth,
+): StartedJobBody {
+  rejectPluralScopeOnWrite(payload);
+  const engine = ctx.engine;
+  const scopeId = resolveScopeId(
+    engine,
+    firstDefined(payload, ["scope", "scopeId", "scope_id"]),
+    ctx.options?.defaultScopeId,
+  );
+  assertAuthAllowsScope(auth, scopeId);
+  const sourcePrefix = pickString(payload, [
+    "sourcePrefix",
+    "source_prefix",
+    "sourceUri",
+    "source_uri",
+  ]);
+  if (!sourcePrefix) {
+    throw new CortexError("invalid_request", "sourcePrefix is required");
+  }
+  const reason = pickString(payload, ["reason"]) ?? `forget by source prefix ${sourcePrefix}`;
+  const cryptoShred = pickBoolean(payload, ["cryptoShred", "crypto_shred", "shred"]) ?? false;
+  const limit = clampForgetMatchLimit(pickNumber(payload, ["limit"]));
+  const pendingEvidenceIds = forgetSourceEvidenceIds(engine, scopeId, sourcePrefix, limit);
+  const now = Date.now();
+  const job: ForgetJob = {
+    id: newBackgroundJobId("forgetjob"),
+    scopeId,
+    sourcePrefix,
+    reason,
+    cryptoShred,
+    status: "running",
+    matched: pendingEvidenceIds.length,
+    processed: 0,
+    retracted: 0,
+    failed: 0,
+    pendingEvidenceIds,
+    retractedEvidenceIds: [],
+    phase: "forget",
+    createdAt: now,
+    startedAt: now,
+    heartbeatAt: now,
+    abortRequested: false,
+  };
+  rememberBackgroundJob(FORGET_JOBS, job);
+  daemonMirrorCreate(ctx, {
+    id: job.id,
+    kind: "forget",
+    scopeId,
+    status: "running",
+    phase: job.phase,
+    request: { sourcePrefix, reason, cryptoShred, limit },
+    progress: forgetJobProgress(job),
+    startedAt: now,
+    heartbeatAt: now,
+  });
+  daemonTrackActiveJob(ctx, {
+    id: job.id,
+    kind: "forget",
+    scopeId,
+    phase: job.phase,
+    startedAt: now,
+    heartbeatAt: now,
+  });
+  // Defer by one macrotask so the `202` reaches the socket before the first
+  // (synchronous) batch starts walking evidence rows.
+  setTimeout(() => {
+    void runForgetJob(job, ctx);
+  }, 0);
+  return {
+    status: 202,
+    body: {
+      success: true,
+      jobId: job.id,
+      scopeId,
+      sourcePrefix,
+      status: "running",
+      matched: job.matched,
+      processed: 0,
+      retracted: 0,
+      failed: 0,
+      evidenceIds: [],
+    },
+  };
+}
+
 export function forgetBySourceFromPayload(
   payload: JsonObject,
   ctx: CortexHttpContext,
@@ -1473,11 +1824,350 @@ export function forgetBySourceFromPayload(
   }
   const reason = pickString(payload, ["reason"]) ?? `forget by source prefix ${sourcePrefix}`;
   const limit = pickNumber(payload, ["limit"]);
+  const cryptoShred = pickBoolean(payload, ["cryptoShred", "crypto_shred", "shred"]);
   const result = engine.forgetBySourcePrefix(scopeId, sourcePrefix, ctx.signer, {
     reason,
     ...(limit !== undefined ? { limit } : {}),
+    ...(cryptoShred !== undefined ? { cryptoShred } : {}),
   });
   return { success: true, ...result };
+}
+
+/** `POST /v1/forget/by-source` — sync `200` by default, async `202` on request. */
+function startForgetBySourceRoute(
+  payload: JsonObject,
+  ctx: CortexHttpContext,
+  auth?: RequestAuth,
+): StartedJobBody {
+  if (!forgetAsyncRequested(payload)) {
+    return { status: 200, body: forgetBySourceFromPayload(payload, ctx, auth) };
+  }
+  return startForgetBySource(payload, ctx, auth);
+}
+
+/** Durable twin of one forget job, as `GET /v1/forget/status` reports it. */
+function durableForgetStatusView(record: DaemonJobRecord): JsonObject {
+  const progress =
+    typeof record.progress === "object" && record.progress !== null
+      ? (record.progress as JsonObject)
+      : {};
+  const retractedEvidenceIds = Array.isArray(
+    (record.result as JsonObject | undefined)?.["evidenceIds"],
+  )
+    ? ((record.result as JsonObject)["evidenceIds"] as string[])
+    : [];
+  const request =
+    typeof record.request === "object" && record.request !== null
+      ? (record.request as JsonObject)
+      : {};
+  return {
+    success: true,
+    jobId: record.id,
+    scopeId: record.scopeId,
+    ...(typeof request["sourcePrefix"] === "string"
+      ? { sourcePrefix: request["sourcePrefix"] }
+      : {}),
+    status: record.status,
+    ...(record.lastStatus ? { lastStatus: record.lastStatus } : {}),
+    matched: Number(progress["matched"] ?? 0),
+    processed: Number(progress["processed"] ?? 0),
+    retracted: Number(progress["retracted"] ?? 0),
+    failed: Number(progress["failed"] ?? 0),
+    evidenceIds: [...retractedEvidenceIds],
+    retractedEvidenceIds: [...retractedEvidenceIds],
+    ...(record.error ? { error: record.error } : {}),
+    createdAt: record.createdAt,
+    ...(record.startedAt !== undefined ? { startedAt: record.startedAt } : {}),
+    ...(record.heartbeatAt !== undefined ? { heartbeatAt: record.heartbeatAt } : {}),
+    ...(record.finishedAt !== undefined ? { finishedAt: record.finishedAt } : {}),
+    durable: true,
+  };
+}
+
+/** `GET /v1/forget/status` — live job first, durable ledger after a restart. */
+function forgetStatusBody(
+  url: URL,
+  ctx: CortexHttpContext,
+  auth?: RequestAuth,
+): JsonObject {
+  const jobId = url.searchParams.get("jobId") ?? url.searchParams.get("job_id");
+  if (jobId) {
+    const job = FORGET_JOBS.get(jobId);
+    if (job) {
+      assertAuthAllowsScope(auth, job.scopeId);
+      return forgetJobView(job);
+    }
+    const record = durableJobOfKind(ctx, "forget", jobId, auth);
+    if (record) return durableForgetStatusView(record);
+    throw new CortexError("not_found", `unknown forget job ${jobId}`);
+  }
+  const rawScope = url.searchParams.get("scope") ?? url.searchParams.get("scope_id");
+  const scopeId = resolveScopeId(ctx.engine, rawScope, ctx.options?.defaultScopeId);
+  assertAuthAllowsScope(auth, scopeId);
+  const latest = [...FORGET_JOBS.values()]
+    .filter((job) => job.scopeId === scopeId)
+    .sort((left, right) => right.createdAt - left.createdAt)[0];
+  if (latest) return forgetJobView(latest);
+  let record: DaemonJobRecord | undefined;
+  try {
+    record = daemonActivity(ctx).store?.latestForScope("forget", scopeId);
+  } catch {
+    record = undefined;
+  }
+  if (record) return durableForgetStatusView(record);
+  return {
+    success: true,
+    jobId: null,
+    scopeId,
+    status: "idle",
+    matched: 0,
+    processed: 0,
+    retracted: 0,
+    failed: 0,
+    evidenceIds: [],
+  };
+}
+
+/** `POST /v1/forget/abort` — idempotent stop before the next chunk. */
+function abortForget(
+  url: URL,
+  payload: JsonObject,
+  ctx: CortexHttpContext,
+  auth?: RequestAuth,
+): JsonObject {
+  const jobId =
+    pickString(payload, ["jobId", "job_id"]) ??
+    url.searchParams.get("jobId") ??
+    url.searchParams.get("job_id") ??
+    undefined;
+  if (jobId) {
+    const job = FORGET_JOBS.get(jobId);
+    if (job) {
+      assertAuthAllowsScope(auth, job.scopeId);
+      const aborted = job.status === "running";
+      if (aborted) {
+        job.abortRequested = true;
+        job.status = "aborted";
+        job.lastStatus = "aborted";
+        job.finishedAt = job.finishedAt ?? Date.now();
+        daemonMirrorUpdate(ctx, job.id, {
+          status: "aborted",
+          lastStatus: "aborted",
+          progress: forgetJobProgress(job),
+          finishedAt: job.finishedAt,
+        });
+        daemonUntrackActiveJob(ctx, job.id);
+      }
+      return {
+        success: true,
+        jobId,
+        scopeId: job.scopeId,
+        status: job.status,
+        aborted,
+        job: forgetJobView(job),
+      };
+    }
+    const record = durableJobOfKind(ctx, "forget", jobId, auth);
+    if (record) {
+      return {
+        success: true,
+        jobId,
+        scopeId: record.scopeId,
+        status: record.status,
+        aborted: false,
+        job: durableJobView(record),
+      };
+    }
+    // Idempotent: aborting an unknown (or long-pruned) id is never an error.
+    return { success: true, jobId, status: "idle", aborted: false };
+  }
+  const rawScope =
+    pickString(payload, ["scope", "scopeId", "scope_id"]) ??
+    url.searchParams.get("scope") ??
+    url.searchParams.get("scope_id") ??
+    undefined;
+  if (!rawScope) {
+    throw new CortexError(
+      "invalid_request",
+      "scope or jobId is required to abort a forget job",
+    );
+  }
+  const scopeId = resolveScopeId(ctx.engine, rawScope, ctx.options?.defaultScopeId);
+  assertAuthAllowsScope(auth, scopeId);
+  const running = [...FORGET_JOBS.values()].find(
+    (job) => job.scopeId === scopeId && job.status === "running",
+  );
+  if (!running) return { success: true, scopeId, status: "idle", aborted: false };
+  running.abortRequested = true;
+  running.status = "aborted";
+  running.lastStatus = "aborted";
+  running.finishedAt = running.finishedAt ?? Date.now();
+  daemonMirrorUpdate(ctx, running.id, {
+    status: "aborted",
+    lastStatus: "aborted",
+    progress: forgetJobProgress(running),
+    finishedAt: running.finishedAt,
+  });
+  daemonUntrackActiveJob(ctx, running.id);
+  return {
+    success: true,
+    jobId: running.id,
+    scopeId,
+    status: running.status,
+    aborted: true,
+    job: forgetJobView(running),
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Wave D4b — archive / unarchive (reversible middle state)
+// ---------------------------------------------------------------------------
+
+interface ArchiveTarget {
+  scopeId: string;
+  evidenceId?: string;
+  sourcePrefix?: string;
+}
+
+/**
+ * Resolve exactly one archive/unarchive target and its single scope.
+ *
+ * `evidenceId` and `sourcePrefix` are mutually exclusive; a single id owns its
+ * own scope unless the caller named one (a mismatch is `403 scope_forbidden`,
+ * never a silent cross-scope write). The daemon default scope fills in for the
+ * prefix form, exactly like every other single-scope write.
+ */
+function resolveArchiveTarget(
+  payload: JsonObject,
+  ctx: CortexHttpContext,
+  auth?: RequestAuth,
+): ArchiveTarget {
+  rejectPluralScopeOnWrite(payload);
+  const engine = ctx.engine;
+  const evidenceId = pickString(payload, ["evidenceId", "evidence_id", "evidence"]);
+  const sourcePrefix = pickString(payload, [
+    "sourcePrefix",
+    "source_prefix",
+    "sourceUri",
+    "source_uri",
+  ]);
+  if (evidenceId && sourcePrefix) {
+    throw new CortexError("invalid_request", "pass evidenceId or sourcePrefix, not both");
+  }
+  if (!evidenceId && !sourcePrefix) {
+    throw new CortexError("archive.no_target", "evidenceId or sourcePrefix is required");
+  }
+  const rawScope = firstDefined(payload, ["scope", "scopeId", "scope_id"]);
+  if (evidenceId) {
+    const record = engine.getEvidence(evidenceId);
+    if (!record) {
+      throw new CortexError("archive.evidence_not_found", `evidence ${evidenceId} not found`);
+    }
+    const scopeId =
+      rawScope !== undefined
+        ? resolveScopeId(engine, rawScope, ctx.options?.defaultScopeId)
+        : record.scopeId;
+    if (record.scopeId !== scopeId) {
+      throw new CortexError(
+        "scope_forbidden",
+        `evidence ${evidenceId} belongs to ${record.scopeId}`,
+        { scopeId, evidenceId },
+      );
+    }
+    assertAuthAllowsScope(auth, scopeId);
+    return { scopeId, evidenceId };
+  }
+  const scopeId = resolveScopeId(engine, rawScope, ctx.options?.defaultScopeId);
+  assertAuthAllowsScope(auth, scopeId);
+  return { scopeId, sourcePrefix: sourcePrefix as string };
+}
+
+function archiveLimit(payload: JsonObject): number | undefined {
+  const limit = pickNumber(payload, ["limit"]);
+  return limit !== undefined ? Math.max(1, Math.trunc(limit)) : undefined;
+}
+
+/**
+ * `POST /v1/archive` — park one evidence row (or a source prefix) without
+ * forgetting it. Hidden from recall, FTS, vectors and document listings; still a
+ * valid citation anchor, still readable by id, and restored exactly by
+ * `POST /v1/unarchive`.
+ */
+export function archiveFromPayload(
+  payload: JsonObject,
+  ctx: CortexHttpContext,
+  auth?: RequestAuth,
+): JsonObject {
+  const target = resolveArchiveTarget(payload, ctx, auth);
+  const limit = archiveLimit(payload);
+  const result = ctx.engine.archiveEvidence(
+    {
+      scopeId: target.scopeId,
+      ...(target.evidenceId ? { evidenceId: target.evidenceId } : {}),
+      ...(target.sourcePrefix ? { sourcePrefix: target.sourcePrefix } : {}),
+      ...(limit !== undefined ? { limit } : {}),
+    },
+    ctx.signer,
+  );
+  return {
+    success: true,
+    scopeId: result.scopeId,
+    ...(target.evidenceId ? { evidenceId: target.evidenceId } : {}),
+    ...(target.sourcePrefix ? { sourcePrefix: target.sourcePrefix } : {}),
+    archived: result.archived,
+    evidenceIds: result.evidenceIds,
+    // The SDK's spelling of the same list.
+    archivedEvidenceIds: result.evidenceIds,
+    auditHash: result.auditHash,
+  };
+}
+
+/** `POST /v1/archive/by-source` — the prefix-only form of {@link archiveFromPayload}. */
+export function archiveBySourceFromPayload(
+  payload: JsonObject,
+  ctx: CortexHttpContext,
+  auth?: RequestAuth,
+): JsonObject {
+  if (!pickString(payload, ["sourcePrefix", "source_prefix", "sourceUri", "source_uri"])) {
+    throw new CortexError("invalid_request", "sourcePrefix is required");
+  }
+  return archiveFromPayload(payload, ctx, auth);
+}
+
+/**
+ * `POST /v1/unarchive` — restore archived evidence to `active` and rebuild its
+ * lexical + dense indices. A value-tombstoned row is never resurrected
+ * (`tombstone_blocked`, HTTP 409); a prefix restore reports the ids it skipped
+ * instead of failing the whole batch.
+ */
+export async function unarchiveFromPayload(
+  payload: JsonObject,
+  ctx: CortexHttpContext,
+  auth?: RequestAuth,
+): Promise<JsonObject> {
+  const target = resolveArchiveTarget(payload, ctx, auth);
+  const limit = archiveLimit(payload);
+  const result = await ctx.engine.unarchiveEvidence(
+    {
+      scopeId: target.scopeId,
+      ...(target.evidenceId ? { evidenceId: target.evidenceId } : {}),
+      ...(target.sourcePrefix ? { sourcePrefix: target.sourcePrefix } : {}),
+      ...(limit !== undefined ? { limit } : {}),
+    },
+    ctx.signer,
+  );
+  return {
+    success: true,
+    scopeId: result.scopeId,
+    ...(target.evidenceId ? { evidenceId: target.evidenceId } : {}),
+    ...(target.sourcePrefix ? { sourcePrefix: target.sourcePrefix } : {}),
+    restored: result.restored,
+    evidenceIds: result.evidenceIds,
+    // The SDK's spelling of the same list.
+    unarchivedEvidenceIds: result.evidenceIds,
+    skippedTombstoned: result.skippedTombstoned,
+    auditHash: result.auditHash,
+  };
 }
 
 function watchDeltaRows(engine: CortexEngine, scopeId: string, sinceSeq: number): JsonObject[] {
@@ -1628,6 +2318,21 @@ export function graphFromPayload(
   const beliefId = pickString(payload, ["beliefId", "belief_id", "why"]);
   const entity = pickString(payload, ["entity", "query", "q"]);
   const depth = pickNumber(payload, ["depth"]);
+  /**
+   * D6 review finding #2 — `graphInspect()` resolves a `beliefId` by id alone,
+   * so `GET /v1/graph?scope=scope:a&beliefId=<scope:b belief>` used to serialize
+   * another scope's belief. Fail closed exactly like `cortexd`: `403
+   * scope_violation`, never a leaked payload.
+   */
+  if (beliefId !== undefined) {
+    const belief = engine.getBelief(beliefId);
+    if (belief !== undefined && belief.scopeId !== scopeId) {
+      throw new ScopeViolationError(
+        `belief ${beliefId} belongs to ${belief.scopeId}, not ${scopeId}`,
+        { scopeId, beliefId },
+      );
+    }
+  }
   const query =
     beliefId !== undefined
       ? { ...(entity ? { entity } : {}), beliefId, ...(depth !== undefined ? { depth } : {}) }
@@ -4150,6 +4855,227 @@ function computeAbstentions(engine: CortexEngine): number {
   }
 }
 
+// ---------------------------------------------------------------------------
+// Durable daemon job ledger (backlog D4a, wired for every job kind in D4b)
+// ---------------------------------------------------------------------------
+
+/**
+ * Per-engine operational state for the daemon job ledger.
+ *
+ * `active` is the **in-process** liveness view `/health` serves: a probe must
+ * never run a table walk, so the `jobs` block is built from this map plus the
+ * index-seek snapshot primed once at startup. Every transition (create,
+ * progress, completion, abort) updates both the map and the durable
+ * `daemon_jobs` row through the helpers below, so the two can never disagree
+ * about what this daemon is doing.
+ */
+interface DaemonActivityState {
+  /**
+   * The ledger, or `undefined` when the database could not accept the additive
+   * `daemon_jobs` DDL/read (read-only file, locked handle, legacy driver). A
+   * daemon must keep answering `/health` and every route in that case, so the
+   * durable half degrades to "no rows" instead of a 500.
+   */
+  store?: DaemonJobStore;
+  active: Map<string, DaemonJobSummaryItem>;
+  /** `interrupted` rows retained by the ledger; primed once per boot. */
+  interrupted: number;
+  /** `queued` rows retained by the ledger; primed once per boot. */
+  queued: number;
+}
+
+const DAEMON_ACTIVITY = new WeakMap<CortexEngine, DaemonActivityState>();
+
+/**
+ * The one ledger per engine (and therefore per database handle).
+ *
+ * Construction runs `recoverOrphans()` exactly once: a `queued`/`running` row
+ * left by a previous boot becomes `interrupted` with a terminal timestamp and
+ * the documented error, so an operator can tell a crashed run from one that
+ * never started. Construction, recovery and the startup snapshot all sit inside
+ * one guard: a read-only/locked database degrades to an empty job summary — the
+ * ledger is operational metadata, never knowledge, so it must not take the
+ * daemon down.
+ */
+function daemonActivity(ctx: CortexHttpContext): DaemonActivityState {
+  const cached = DAEMON_ACTIVITY.get(ctx.engine);
+  if (cached) return cached;
+  let store: DaemonJobStore | undefined;
+  let interrupted = 0;
+  let queued = 0;
+  try {
+    store = new DaemonJobStore(ctx.engine.db);
+    store.recoverOrphans();
+    const snapshot = store.activeSummary();
+    interrupted = snapshot.interrupted;
+    queued = snapshot.queued;
+  } catch {
+    /* read-only/locked DB: no ledger, an honest zero summary, no 500 */
+    store = undefined;
+  }
+  const state: DaemonActivityState = { store, active: new Map(), interrupted, queued };
+  DAEMON_ACTIVITY.set(ctx.engine, state);
+  return state;
+}
+
+/** True while this daemon is committing a background write job. */
+function daemonJobsBusy(engine: CortexEngine): boolean {
+  const state = DAEMON_ACTIVITY.get(engine);
+  return state !== undefined && state.active.size > 0;
+}
+
+/** Create the durable twin of a job this daemon just started. */
+function daemonMirrorCreate(
+  ctx: CortexHttpContext,
+  input: Parameters<DaemonJobStore["create"]>[0],
+): void {
+  try {
+    daemonActivity(ctx).store?.create(input);
+  } catch {
+    /* the run must continue even when the ledger cannot be written */
+  }
+}
+
+/** Patch the durable twin's progress/heartbeat/terminal state. */
+function daemonMirrorUpdate(
+  ctx: CortexHttpContext,
+  id: string,
+  patch: Parameters<DaemonJobStore["update"]>[1],
+): void {
+  try {
+    daemonActivity(ctx).store?.update(id, patch);
+  } catch {
+    /* best effort: operational metadata only */
+  }
+}
+
+/**
+ * Map an in-memory lifecycle status onto the ledger's vocabulary.
+ *
+ * `cancelled` is the HTTP jobs' coarse word for an operator abort; the durable
+ * ledger spells the same terminal state `aborted` (matching the engine's
+ * deletion vocabulary), so the two views never disagree.
+ */
+function ledgerStatus(status: string): DaemonJobStatus {
+  return status === "cancelled" ? "aborted" : (status as DaemonJobStatus);
+}
+
+function ledgerLastStatus(status: BackgroundJobLastStatus): DaemonJobTerminalStatus {
+  return status === "cancelled" ? "aborted" : (status as DaemonJobTerminalStatus);
+}
+
+/** Publish a job in the in-process liveness map `/health` reads. */
+function daemonTrackActiveJob(ctx: CortexHttpContext, item: DaemonJobSummaryItem): void {
+  daemonActivity(ctx).active.set(item.id, { ...item });
+}
+
+/** Move a live job's heartbeat (and optional phase) forward. */
+function daemonHeartbeatJob(ctx: CortexHttpContext, id: string, phase?: string): void {
+  const entry = daemonActivity(ctx).active.get(id);
+  if (!entry) return;
+  entry.heartbeatAt = Date.now();
+  if (phase !== undefined) entry.phase = phase;
+}
+
+/** Remove a job from the liveness map once it reached a terminal status. */
+function daemonUntrackActiveJob(ctx: CortexHttpContext, id: string): void {
+  daemonActivity(ctx).active.delete(id);
+}
+
+/** The caller's scope allowlist, or `undefined` for open/legacy callers. */
+function callerScopeAllowlist(
+  ctx: CortexHttpContext,
+  auth: RequestAuth | undefined,
+): string[] | undefined {
+  if (auth?.mode !== "scoped" || !auth.record) return undefined;
+  return allowedScopesForAuth(auth, ctx.engine.listScopes().map((scope) => scope.id));
+}
+
+/**
+ * `GET /health`'s `jobs` block, clipped to the caller's authorized scopes.
+ *
+ * An unrestricted caller is served **entirely** from the in-process liveness
+ * map plus the startup snapshot: zero SQL, zero writes, so `health-perf`'s
+ * warm-probe contract is untouched. A scoped key additionally gets the durable
+ * index seek (`idx_daemon_jobs_active` is partial on `queued`/`running`, so this
+ * is an index scan of at most `RUNNING_SUMMARY_LIMIT` rows, never a walk).
+ */
+export function daemonJobsSummary(
+  ctx: CortexHttpContext,
+  auth?: RequestAuth,
+): DaemonJobsSummary {
+  const state = daemonActivity(ctx);
+  const allowed = callerScopeAllowlist(ctx, auth);
+  if (allowed !== undefined) {
+    let durable: DaemonJobsSummary = { busy: false, running: [], queued: 0, interrupted: 0 };
+    try {
+      durable = state.store?.activeSummary(allowed) ?? durable;
+    } catch {
+      /* clipped to nothing rather than another tenant's busy: true */
+    }
+    const allowedSet = new Set(allowed);
+    const live = [...state.active.values()].filter((item) => allowedSet.has(item.scopeId));
+    const byId = new Map<string, DaemonJobSummaryItem>();
+    for (const item of [...live, ...durable.running]) byId.set(item.id, item);
+    const running = [...byId.values()].slice(0, 20);
+    return {
+      busy: running.length > 0 || durable.queued > 0,
+      running,
+      queued: durable.queued,
+      interrupted: durable.interrupted,
+    };
+  }
+  const running = [...state.active.values()].slice(0, 20);
+  return {
+    busy: running.length > 0 || state.queued > 0,
+    running,
+    queued: state.queued,
+    interrupted: state.interrupted,
+  };
+}
+
+/**
+ * A durable job as a route response: the same lifecycle vocabulary the
+ * in-memory views use, so a restart changes the answer's provenance, never its
+ * shape.
+ */
+function durableJobView(record: DaemonJobRecord): JsonObject {
+  return {
+    jobId: record.id,
+    scopeId: record.scopeId,
+    kind: record.kind,
+    status: record.status,
+    ...(record.lastStatus ? { lastStatus: record.lastStatus } : {}),
+    ...(record.phase ? { phase: record.phase } : {}),
+    progress: record.progress ?? null,
+    result: record.result ?? null,
+    error: record.error ?? null,
+    createdAt: record.createdAt,
+    ...(record.startedAt !== undefined ? { startedAt: record.startedAt } : {}),
+    ...(record.heartbeatAt !== undefined ? { heartbeatAt: record.heartbeatAt } : {}),
+    ...(record.finishedAt !== undefined ? { finishedAt: record.finishedAt } : {}),
+    durable: true,
+  };
+}
+
+/** One durable job of `kind`, scope-checked, or `undefined`. */
+function durableJobOfKind(
+  ctx: CortexHttpContext,
+  kind: DaemonJobKind,
+  jobId: string,
+  auth?: RequestAuth,
+): DaemonJobRecord | undefined {
+  let record: DaemonJobRecord | undefined;
+  try {
+    record = daemonActivity(ctx).store?.get(jobId);
+  } catch {
+    record = undefined;
+  }
+  if (!record || record.kind !== kind) return undefined;
+  assertAuthAllowsScope(auth, record.scopeId);
+  return record;
+}
+
 /** Memoized counts, or a fresh exact read of only the part that moved. */
 function healthCounts(engine: CortexEngine): HealthCounts {
   const now = Date.now();
@@ -4159,6 +5085,16 @@ function healthCounts(engine: CortexEngine): HealthCounts {
   // this read can only cause a redundant refresh, never a stale answer.
   const dataVersion = healthScalar(engine, SQL_DATA_VERSION);
   const auditMaxSeq = healthScalar(engine, SQL_AUDIT_MAX_SEQ);
+  /**
+   * Recount-storm suppression (Wave D4b): while a write job is committing
+   * chunks, every batch moves the watermarks, so an un-suppressed `/health`
+   * poll would trigger seven `COUNT(*)` walks per chunk. While `jobs.busy` is
+   * true the last exact snapshot is served (bounded by the same 5-minute safety
+   * net); the moment the job finishes the EXACT watermark refresh below resumes
+   * unchanged, so `health-perf.test.ts` keeps its O(1) contract.
+   */
+  const busy = daemonJobsBusy(engine);
+  let suppressed = false;
 
   // --- store-wide counts: complete write epoch of every counted table ---
   const storeWatermark = storeHealthWatermark(engine, dataVersion, auditMaxSeq);
@@ -4166,6 +5102,17 @@ function healthCounts(engine: CortexEngine): HealthCounts {
   let storeCachedAt: number;
   const cachedStore = cached?.store;
   if (
+    busy &&
+    cachedStore !== undefined &&
+    now - cachedStore.cachedAt < HEALTH_COUNTS_SAFETY_TTL_MS
+  ) {
+    // A live job is churning rows: serve the memoized snapshot, not a recount.
+    // The cache entry itself is left untouched, so the pre-job watermarks stay
+    // in place and the first post-job probe always recounts exactly.
+    store = cachedStore.counts;
+    storeCachedAt = cachedStore.cachedAt;
+    suppressed = true;
+  } else if (
     cachedStore !== undefined &&
     // Safety net only: an idle DB stays O(1) for 60× the retired 5 s window;
     // this bounds a rare non-audited mid-table shrink that no watermark sees.
@@ -4202,7 +5149,10 @@ function healthCounts(engine: CortexEngine): HealthCounts {
   }
 
   HEALTH_COUNTS_CACHE.set(engine, {
-    store: { watermark: storeWatermark, counts: store, cachedAt: storeCachedAt },
+    store:
+      suppressed && cachedStore !== undefined
+        ? cachedStore
+        : { watermark: storeWatermark, counts: store, cachedAt: storeCachedAt },
     trace: { watermark: traceWatermark, abstentions },
   });
   return { ...store, abstentions };
@@ -4302,7 +5252,194 @@ export function healthBody(ctx: CortexHttpContext, auth?: RequestAuth): JsonObje
     // a warm `/health` still runs no table walk; the block is documented in
     // `apps/docs/apis/openapi.yaml` under `components.schemas.Health.operational`.
     operational: operationalHealthTelemetry(engine, counts),
+    // Wave D4b: the durable job ledger's O(1) view — this daemon's live
+    // `ingest`/`enrich`/`reembed`/`forget` work, clipped to a scoped key's
+    // allowlist. Served from the in-process liveness map plus the startup
+    // snapshot, so it costs zero SQL on a warm probe.
+    jobs: daemonJobsSummary(ctx, auth),
+    // The store this daemon actually opened, so an operator (and the Inspector)
+    // can cross-check `cortex serve`'s `--db` against `/health`. `:memory:`
+    // normalizes to `null` — a RAM store has no path worth reporting.
+    storePath: engine.db.path !== "" && engine.db.path !== ":memory:" ? engine.db.path : null,
     uptimeMs: Math.max(0, Date.now() - startedAt),
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Wave D4b — read-only GET /v1/stats (and the MCP `cortex_stats` tool)
+// ---------------------------------------------------------------------------
+
+/** Bounded source breakdown: never an unbounded list of every `source_uri`. */
+const STATS_BY_SOURCE_LIMIT = 50;
+/** Bounded durable-job list echoed in `jobs.recent`. */
+const STATS_RECENT_JOB_LIMIT = 20;
+
+/**
+ * Resolve the scopes a `/v1/stats` read may touch.
+ *
+ * An empty request is the R3 wildcard clip (every authorized scope); an explicit
+ * `scope`, comma-separated `scopes` or `"*"` goes through the one R1–R3 resolver,
+ * so a scoped key can never read or even learn about another scope.
+ */
+function statsScopeIds(
+  ctx: CortexHttpContext,
+  payload: JsonObject,
+  auth: RequestAuth | undefined,
+): string[] {
+  const engine = ctx.engine;
+  const hasSelector =
+    SINGULAR_SCOPE_KEYS.some((key) => hasKey(payload, key)) || hasPluralScopeParam(payload);
+  if (!hasSelector) {
+    return allowedScopesForAuth(auth, engine.listScopes().map((scope) => scope.id));
+  }
+  return resolveReadableScopesForCaller(engine, auth, payload).scopeIds;
+}
+
+/**
+ * Read-only store statistics: watermarked whole-store counts, scoped SQL
+ * counters, the durable job ledger and an honest per-scope / per-source split.
+ * It writes nothing and never opens a job map, so it is safe to poll.
+ */
+export function statsBody(
+  payload: JsonObject,
+  ctx: CortexHttpContext,
+  auth?: RequestAuth,
+): JsonObject {
+  const engine = ctx.engine;
+  const scopeIds = statsScopeIds(ctx, payload, auth);
+  const startedAt = STARTED_AT.get(engine) ?? Date.now();
+  const counts = healthCounts(engine);
+  const inClause = scopeIds.map(() => "?").join(", ");
+  const scopedCount = (sql: string): number => {
+    if (scopeIds.length === 0) return 0;
+    try {
+      return engine.db.prepare(sql).get<{ n: number }>(...scopeIds)?.n ?? 0;
+    } catch {
+      return 0;
+    }
+  };
+  const countWhere = (table: string, where: string): number =>
+    scopedCount(`SELECT COUNT(*) AS n FROM ${table} WHERE ${where} scope_id IN (${inClause})`);
+
+  const evidenceActive = countWhere("evidence", "status = 'active' AND");
+  const evidenceArchived = countWhere("evidence", "status = 'archived' AND");
+  const evidenceRetracted = countWhere("evidence", "status = 'retracted' AND");
+  const evidence = countWhere("evidence", "");
+  const beliefs = countWhere("beliefs", "");
+  const contested = countWhere("beliefs", "standing = 'contested' AND");
+  const tombstones = countWhere("tombstones", "");
+  const entities = countWhere("entities", "");
+  const relations = countWhere("relations", "");
+  const communitySummaries = countWhere("community_summaries", "");
+  const facts = factsPerScopeCounts(evidence, beliefs, tombstones);
+
+  // Per-scope rows come from `scopeStats()` (one grouped query per table) and
+  // are filtered to the resolved set — never re-queried scope by scope.
+  const tombstoneByScope = new Map<string, number>();
+  try {
+    if (scopeIds.length > 0) {
+      for (const row of engine.db
+        .prepare(
+          `SELECT scope_id, COUNT(*) AS n FROM tombstones WHERE scope_id IN (${inClause}) GROUP BY scope_id`,
+        )
+        .all<{ scope_id: string; n: number }>(...scopeIds)) {
+        tombstoneByScope.set(row.scope_id, row.n);
+      }
+    }
+  } catch {
+    /* a database created before `tombstones` existed has none */
+  }
+  const scopeIdSet = new Set(scopeIds);
+  const byScope = engine
+    .scopeStats()
+    .filter((entry) => scopeIdSet.has(entry.id))
+    .map((entry) => ({
+      scopeId: entry.id,
+      name: entry.name,
+      kind: entry.kind,
+      evidence: entry.counts.evidence + entry.counts.retractedEvidence + entry.counts.archivedEvidence,
+      evidenceActive: entry.counts.evidence,
+      evidenceArchived: entry.counts.archivedEvidence,
+      evidenceRetracted: entry.counts.retractedEvidence,
+      beliefs: entry.counts.beliefs,
+      contested: entry.counts.contested,
+      entities: entry.counts.entities,
+      relations: entry.counts.relations,
+      tombstones: tombstoneByScope.get(entry.id) ?? 0,
+      ...factsPerScopeCounts(
+        entry.counts.evidence + entry.counts.retractedEvidence + entry.counts.archivedEvidence,
+        entry.counts.beliefs,
+        tombstoneByScope.get(entry.id) ?? 0,
+      ),
+    }));
+
+  const bySourcePrefix: JsonObject[] = [];
+  if (scopeIds.length > 0) {
+    try {
+      for (const row of engine.db
+        .prepare(
+          `SELECT scope_id, source_uri, COUNT(*) AS n FROM evidence
+            WHERE scope_id IN (${inClause}) AND status = 'active'
+              AND source_uri IS NOT NULL AND source_uri <> ''
+            GROUP BY scope_id, source_uri
+            ORDER BY n DESC, source_uri ASC
+            LIMIT ?`,
+        )
+        .all<{ scope_id: string; source_uri: string; n: number }>(
+          ...scopeIds,
+          STATS_BY_SOURCE_LIMIT,
+        )) {
+        bySourcePrefix.push({
+          scopeId: row.scope_id,
+          sourcePrefix: row.source_uri,
+          evidence: row.n,
+        });
+      }
+    } catch {
+      /* a stats read never fails on a legacy store shape */
+    }
+  }
+
+  const jobs = daemonJobsSummary(ctx, auth);
+  let recent: JsonObject[] = [];
+  try {
+    recent = (daemonActivity(ctx).store?.list({ scopeIds, limit: STATS_RECENT_JOB_LIMIT }) ?? []).map(
+      durableJobView,
+    );
+  } catch {
+    recent = [];
+  }
+
+  return {
+    success: true,
+    version: CORTEX_VERSION,
+    uptimeMs: Math.max(0, Date.now() - startedAt),
+    scopesQueried: [...scopeIds],
+    store: {
+      scopes: scopeIds.length,
+      evidence,
+      evidenceActive,
+      evidenceArchived,
+      evidenceRetracted,
+      beliefs,
+      contested,
+      tombstones,
+      entities,
+      relations,
+      communitySummaries,
+      factsCount: facts.factsCount,
+      factsBucket: facts.factsBucket,
+    },
+    operational: operationalHealthTelemetry(engine, counts),
+    jobs: {
+      busy: jobs.busy,
+      running: jobs.running,
+      queued: jobs.queued,
+      interrupted: jobs.interrupted,
+      recent,
+    },
+    byScope,
+    bySourcePrefix,
   };
 }
 
@@ -5709,6 +6846,50 @@ const MCP_TOOLS = [
     },
   },
   {
+    name: "cortex_archive",
+    description:
+      "Archive or unarchive evidence without forgetting it. `action: \"archive\"` parks the " +
+      "target (hidden from recall, FTS, vectors and document listings; still citable and " +
+      "readable by id), `action: \"unarchive\"` restores it exactly. Target exactly one of " +
+      "`evidenceId`/`evidence_id` or `sourcePrefix`/`source_prefix`. Strictly single-scope: " +
+      "a value-tombstoned row is never resurrected (`tombstone_blocked`, HTTP 409).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        action: { type: "string", enum: ["archive", "unarchive"] },
+        evidenceId: { type: "string" },
+        evidence_id: { type: "string" },
+        sourcePrefix: { type: "string" },
+        source_prefix: { type: "string" },
+        reason: { type: "string" },
+        limit: { type: "number" },
+        scope: { type: "string", description: "One concrete scope id (never `*`)." },
+        scope_id: { type: "string" },
+        scopeId: { type: "string" },
+      },
+      required: ["action"],
+    },
+  },
+  {
+    name: "cortex_stats",
+    description:
+      "Read-only store statistics for one scope, a `scopes` list, or every authorized scope " +
+      "(omit `scope` / pass `\"*\"`): watermarked evidence/belief/entity counts, the durable job " +
+      "ledger's `busy`/`running`/`queued`/`interrupted` state and `recent` jobs, a bounded " +
+      "per-scope and per-source breakdown. Writes nothing.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        scope: { type: "string", description: 'Concrete scope id, or "*" for all authorized scopes.' },
+        scope_id: { type: "string" },
+        scopeId: { type: "string" },
+        scopes: { type: ["array", "string"], items: { type: "string" } },
+        scopeIds: { type: ["array", "string"], items: { type: "string" } },
+        scope_ids: { type: ["array", "string"], items: { type: "string" } },
+      },
+    },
+  },
+  {
     name: "cortex_watch",
     description: "List recall-time change deltas for local watches.",
     inputSchema: {
@@ -6111,6 +7292,28 @@ async function callMcpTool(
         isError: false,
       };
     }
+    case "cortex_archive": {
+      const action = (pickString(args, ["action"]) ?? "archive").trim().toLowerCase();
+      if (action === "unarchive") {
+        return {
+          content: [{ type: "text", text: JSON.stringify(await unarchiveFromPayload(args, ctx, auth)) }],
+          isError: false,
+        };
+      }
+      if (action !== "archive") {
+        throw new CortexError("invalid_request", `unknown archive action ${action}`);
+      }
+      return {
+        content: [{ type: "text", text: JSON.stringify(archiveFromPayload(args, ctx, auth)) }],
+        isError: false,
+      };
+    }
+    case "cortex_stats": {
+      return {
+        content: [{ type: "text", text: JSON.stringify(statsBody(args, ctx, auth)) }],
+        isError: false,
+      };
+    }
     case "cortex_watch": {
       const scopeId = resolveScopeId(
         ctx.engine,
@@ -6156,7 +7359,7 @@ async function callMcpTool(
       };
     }
     case "cortex_enrich": {
-      const started = startEnrichment(args, ctx);
+      const started = startEnrichment(args, ctx, auth);
       return {
         content: [{ type: "text", text: JSON.stringify(started.body) }],
         isError: started.status >= 400,
@@ -6362,6 +7565,7 @@ async function handleMcpMessage(
         name === "cortex_graph_core" ||
         name === "cortex_entity_lookup" ||
         name === "cortex_community_search" ||
+        name === "cortex_stats" ||
         (name === "cortex_graph" && (graphMode === "stats" || graphMode === "entity"));
       const scopeArg = isMultiScopeRead
         ? undefined
@@ -6465,6 +7669,13 @@ function recordArray<T>(value: unknown): T[] {
  * Project an untrusted JSON payload onto the exact `SyncBundle` shape. Peer
  * envelopes carry extra metadata (`exporter`); keeping only the documented
  * fields preserves the exporter's canonical signature.
+ *
+ * `signedTemporalBoundaries` is the one signed field that is **not** optional
+ * decoration: D1 carries each exported belief's signed `invalidAt` so a replica
+ * keeps `verifyAuditChain()` exact after a supersede. Dropping it while coercing
+ * the wire payload changes the canonical body, so every Ed25519 verification
+ * fails; an array is therefore preserved entry-for-entry (`beliefId` must be a
+ * string, `invalidAt` is a finite number or `null`).
  */
 export function coerceSyncBundle(value: unknown): SyncBundle {
   if (typeof value !== "object" || value === null || Array.isArray(value)) {
@@ -6489,6 +7700,18 @@ export function coerceSyncBundle(value: unknown): SyncBundle {
     entityLinks: recordArray<EntityLink>(record["entityLinks"]),
     relations: recordArray<RelationEdge>(record["relations"]),
     tombstones: recordArray<TombstoneRecord>(record["tombstones"]),
+    ...(Array.isArray(record["signedTemporalBoundaries"])
+      ? {
+          signedTemporalBoundaries: (
+            record["signedTemporalBoundaries"] as Array<Record<string, unknown>>
+          )
+            .filter((entry) => typeof entry?.["beliefId"] === "string")
+            .map((entry) => ({
+              beliefId: entry["beliefId"] as string,
+              invalidAt: typeof entry["invalidAt"] === "number" ? entry["invalidAt"] : null,
+            })),
+        }
+      : {}),
     ...(signature ? { signature } : {}),
   };
 }
@@ -7211,6 +8434,12 @@ async function runIngestJob(
 ): Promise<void> {
   job.status = "running";
   job.startedAt = Date.now();
+  daemonMirrorUpdate(ctx, job.id, {
+    status: "running",
+    startedAt: job.startedAt,
+    heartbeatAt: job.startedAt,
+  });
+  daemonHeartbeatJob(ctx, job.id, job.kind);
   const pending: PreparedIngestEvidence[] = [];
   try {
     const flush = async (): Promise<void> => {
@@ -7246,6 +8475,13 @@ async function runIngestJob(
           entry.receipt.evidenceCount = entry.receipt.evidenceIds.length;
         }
       }
+      // Chunk progress + heartbeat: one ledger write per committed batch, so a
+      // restart knows exactly how far this ingest got.
+      daemonMirrorUpdate(ctx, job.id, {
+        progress: ingestJobProgress(job),
+        heartbeatAt: Date.now(),
+      });
+      daemonHeartbeatJob(ctx, job.id, job.kind);
     };
     const consume = async (
       name: string,
@@ -7341,7 +8577,38 @@ async function runIngestJob(
   } finally {
     job.finishedAt = Date.now();
     job.processedFiles = Math.max(job.processedFiles, 0);
+    // Terminal ledger state: success carries the final progress/result, a
+    // failure carries the error, and both stop counting as `jobs.busy`.
+    daemonMirrorUpdate(ctx, job.id, {
+      status: job.status === "completed" ? "completed" : "failed",
+      ...(job.status === "failed"
+        ? { lastStatus: "failed" as const }
+        : { lastStatus: "completed" as const }),
+      progress: ingestJobProgress(job),
+      result: {
+        evidenceCount: job.evidenceCount,
+        duplicateFiles: job.duplicateFiles,
+        blockedFiles: job.blockedFiles,
+        ...(job.graphEntities !== undefined ? { graphEntities: job.graphEntities } : {}),
+        ...(job.graphRelations !== undefined ? { graphRelations: job.graphRelations } : {}),
+      },
+      heartbeatAt: job.finishedAt,
+      finishedAt: job.finishedAt,
+      ...(job.errors.length > 0 ? { error: job.errors[0]?.message ?? "ingest failed" } : {}),
+    });
+    daemonUntrackActiveJob(ctx, job.id);
   }
+}
+
+function ingestJobProgress(job: IngestJob): JsonObject {
+  return {
+    processedFiles: job.processedFiles,
+    totalFiles: job.totalFiles,
+    evidenceCount: job.evidenceCount,
+    failedFiles: job.failedFiles,
+    duplicateFiles: job.duplicateFiles,
+    blockedFiles: job.blockedFiles,
+  };
 }
 
 function startIngestJob(ctx: CortexHttpContext, spec: IngestJobSpec): IngestJob {
@@ -7364,6 +8631,31 @@ function startIngestJob(ctx: CortexHttpContext, spec: IngestJobSpec): IngestJob 
     items: spec.receipts ? [...spec.receipts] : [],
   };
   rememberIngestJob(job);
+  // Durable twin (D4b): `GET /v1/ingest/status` and `/v1/ingest/jobs` fall back
+  // to this row after a restart, and `/health` counts it as `busy`.
+  daemonMirrorCreate(ctx, {
+    id: job.id,
+    kind: "ingest",
+    scopeId: job.scopeId,
+    status: "queued",
+    phase: job.kind,
+    request: {
+      kind: job.kind,
+      totalFiles: job.totalFiles,
+      bytes: job.bytes,
+      ...(job.sourcePath ? { sourcePath: job.sourcePath } : {}),
+    },
+    progress: ingestJobProgress(job),
+    createdAt: job.createdAt,
+  });
+  daemonTrackActiveJob(ctx, {
+    id: job.id,
+    kind: "ingest",
+    scopeId: job.scopeId,
+    phase: job.kind,
+    startedAt: job.createdAt,
+    heartbeatAt: job.createdAt,
+  });
   void runIngestJob(job, spec, ctx);
   return job;
 }
@@ -7504,12 +8796,119 @@ function allowedRootsLabel(roots: string[]): string {
   return roots.length > 0 ? roots.join(", ") : "no allowlisted roots exist yet";
 }
 
-function ingestJobFromQuery(url: URL): IngestJob {
+/** One durable ingest job, shaped like the in-memory `ingestJobBody` answer. */
+function durableIngestJobBody(record: DaemonJobRecord): JsonObject {
+  const progress =
+    typeof record.progress === "object" && record.progress !== null
+      ? (record.progress as JsonObject)
+      : {};
+  const result =
+    typeof record.result === "object" && record.result !== null
+      ? (record.result as JsonObject)
+      : {};
+  const count = (key: string): number => {
+    const value = progress[key] ?? result[key] ?? 0;
+    return typeof value === "number" ? value : 0;
+  };
+  return {
+    success: true,
+    id: record.id,
+    jobId: record.id,
+    kind: typeof record.phase === "string" ? record.phase : "upload",
+    status: record.status,
+    ...(record.lastStatus ? { lastStatus: record.lastStatus } : {}),
+    scopeId: record.scopeId,
+    totalFiles: count("totalFiles"),
+    processedFiles: count("processedFiles"),
+    evidenceCount: count("evidenceCount"),
+    failedFiles: count("failedFiles"),
+    duplicateFiles: count("duplicateFiles"),
+    blockedFiles: count("blockedFiles"),
+    createdAt: record.createdAt,
+    ...(record.startedAt !== undefined ? { startedAt: record.startedAt } : {}),
+    ...(record.heartbeatAt !== undefined ? { heartbeatAt: record.heartbeatAt } : {}),
+    ...(record.finishedAt !== undefined ? { finishedAt: record.finishedAt } : {}),
+    progress,
+    ...(record.error ? { error: record.error } : {}),
+    durable: true,
+  };
+}
+
+/**
+ * `GET /v1/ingest/status` — the live map first, the durable ledger after a
+ * restart. Every branch asserts the job's own scope against a scoped key.
+ */
+function ingestStatusBody(
+  url: URL,
+  ctx: CortexHttpContext,
+  auth?: RequestAuth,
+): JsonObject {
   const jobId = url.searchParams.get("jobId") ?? url.searchParams.get("job_id");
-  if (!jobId) throw new CortexError("invalid_request", "jobId is required");
-  const job = INGEST_JOBS.get(jobId);
-  if (!job) throw new CortexError("ingest.job_not_found", `unknown ingest job ${jobId}`);
-  return job;
+  if (jobId) {
+    const job = INGEST_JOBS.get(jobId);
+    if (job) {
+      assertAuthAllowsScope(auth, job.scopeId);
+      return ingestJobBody(job);
+    }
+    const record = durableJobOfKind(ctx, "ingest", jobId, auth);
+    if (record) return durableIngestJobBody(record);
+    throw new CortexError("ingest.job_not_found", `unknown ingest job ${jobId}`);
+  }
+  const rawScope = url.searchParams.get("scope") ?? url.searchParams.get("scope_id");
+  const scopeId = resolveScopeId(ctx.engine, rawScope, ctx.options?.defaultScopeId);
+  assertAuthAllowsScope(auth, scopeId);
+  const latest = [...INGEST_JOBS.values()]
+    .filter((job) => job.scopeId === scopeId)
+    .sort((left, right) => right.createdAt - left.createdAt)[0];
+  if (latest) return ingestJobBody(latest);
+  let record: DaemonJobRecord | undefined;
+  try {
+    record = daemonActivity(ctx).store?.latestForScope("ingest", scopeId);
+  } catch {
+    record = undefined;
+  }
+  if (record) return durableIngestJobBody(record);
+  throw new CortexError("ingest.job_not_found", `no ingest job for ${scopeId}`);
+}
+
+/**
+ * `GET /v1/ingest/jobs` — this daemon's recent jobs, topped up from the durable
+ * ledger so a restart never erases the history an operator is reading. Every
+ * row is clipped to the caller's authorized scopes.
+ */
+function ingestJobsBody(
+  url: URL,
+  ctx: CortexHttpContext,
+  auth?: RequestAuth,
+): JsonObject {
+  const requested = Number(url.searchParams.get("limit") ?? 20);
+  const limit = Math.max(1, Math.min(INGEST_JOB_HISTORY, Number.isFinite(requested) ? requested : 20));
+  const allowed = callerScopeAllowlist(ctx, auth);
+  const allowedSet = allowed !== undefined ? new Set(allowed) : undefined;
+  const live = recentIngestJobs(limit).filter(
+    (job) => allowedSet === undefined || allowedSet.has(job.scopeId),
+  );
+  const seen = new Set(live.map((job) => job.id));
+  const merged: JsonObject[] = live.map((job) => ingestJobBody(job));
+  if (merged.length < limit) {
+    try {
+      const durable =
+        daemonActivity(ctx).store?.list({
+          kind: "ingest",
+          limit,
+          ...(allowed !== undefined ? { scopeIds: allowed } : {}),
+        }) ?? [];
+      for (const record of durable) {
+        if (seen.has(record.id)) continue;
+        merged.push(durableIngestJobBody(record));
+        seen.add(record.id);
+        if (merged.length >= limit) break;
+      }
+    } catch {
+      /* the in-memory history is always a valid answer */
+    }
+  }
+  return { success: true, jobs: merged };
 }
 
 function recentIngestJobs(limit = 20): IngestJob[] {
@@ -7586,12 +8985,38 @@ function newBackgroundJobId(prefix: string): string {
   return `${prefix}_${Date.now().toString(36)}_${BACKGROUND_JOB_COUNTER.toString(36)}`;
 }
 
-function rememberBackgroundJob<T extends { id: string }>(map: Map<string, T>, job: T): void {
+/** Statuses after which a background job has nothing left to drive. */
+function isTerminalBackgroundStatus(status: unknown): boolean {
+  return (
+    status === "completed" ||
+    status === "failed" ||
+    status === "aborted" ||
+    status === "interrupted" ||
+    status === "cancelled"
+  );
+}
+
+/**
+ * Remember a background job, evicting only **terminal** history past
+ * {@link BACKGROUND_JOB_HISTORY}.
+ *
+ * The old FIFO eviction could drop the oldest *running* job from the map, which
+ * also dropped its `AbortController` — `POST …/abort` would then answer `idle`
+ * for work that is still committing, and `/v1/…/status?jobId=` 404'd mid-run.
+ * Live jobs are never evicted; an oversized history is strictly better than a
+ * forgotten controller.
+ */
+function rememberBackgroundJob<T extends { id: string; status?: string }>(
+  map: Map<string, T>,
+  job: T,
+): void {
   map.set(job.id, job);
-  while (map.size > BACKGROUND_JOB_HISTORY) {
-    const oldest = map.keys().next();
-    if (oldest.done) break;
-    map.delete(oldest.value);
+  if (map.size <= BACKGROUND_JOB_HISTORY) return;
+  // Oldest-first: Map iteration is insertion order, and the job just added is
+  // last. Only completed/failed/aborted/cancelled rows are candidates.
+  for (const [id, entry] of map) {
+    if (map.size <= BACKGROUND_JOB_HISTORY) return;
+    if (isTerminalBackgroundStatus(entry.status)) map.delete(id);
   }
 }
 
@@ -7658,8 +9083,102 @@ interface StartedJobBody {
   body: JsonObject;
 }
 
-function startEnrichment(payload: JsonObject, ctx: CortexHttpContext): StartedJobBody {
+/**
+ * The durable projection of one enrichment progress snapshot.
+ *
+ * Kept deliberately small: the ledger records how far a run got (phase, chunk
+ * counters, the Wave D2 integrity verdict and the Wave 36 community digests),
+ * never prompt text or model output.
+ */
+function enrichJobProgressRecord(progress: GraphEnrichmentProgress): JsonObject {
+  return {
+    phase: progress.phase,
+    totalChunks: progress.totalChunks,
+    processedChunks: progress.processedChunks,
+    skippedChunks: progress.skippedChunks,
+    failedChunks: progress.failedChunks,
+    entitiesUpserted: progress.entitiesUpserted,
+    relationsUpserted: progress.relationsUpserted,
+    beliefsAsserted: progress.beliefsAsserted,
+    communitiesSummarized: progress.communitiesSummarized,
+    communitySummariesReused: progress.communitySummariesReused,
+    communitySummariesGenerated: progress.communitySummariesGenerated,
+    ...(progress.batchIndexReached !== undefined
+      ? { batchIndexReached: progress.batchIndexReached }
+      : {}),
+    ...(progress.batchesCompleted !== undefined
+      ? { batchesCompleted: progress.batchesCompleted }
+      : {}),
+    ...(progress.verifyOk !== undefined ? { verifyOk: progress.verifyOk } : {}),
+    ...(progress.verifyFailures !== undefined
+      ? { verifyFailures: progress.verifyFailures }
+      : {}),
+    elapsedMs: progress.elapsedMs,
+  };
+}
+
+function startEnrichment(
+  payload: JsonObject,
+  ctx: CortexHttpContext,
+  auth?: RequestAuth,
+): StartedJobBody {
   rejectPluralScopeOnWrite(payload);
+  const scopeId = resolveScopeId(
+    ctx.engine,
+    firstDefined(payload, ["scope", "scopeId", "scope_id"]),
+    ctx.options?.defaultScopeId,
+  );
+  assertAuthAllowsScope(auth, scopeId);
+  // Parse and validate the targeted source list *before* anything else, so a
+  // malformed/oversized request is rejected even while a job is active.
+  const sourceUris = normalizeTargetSourceUris(payload);
+  const configured = ctx.options?.capabilities?.llmIngestion.concurrency;
+  const concurrency = clampInteger(
+    pickNumber(payload, ["concurrency"]),
+    typeof configured === "number"
+      ? configured
+      : envPositiveInt("CORTEX_INGEST_CONCURRENCY", DEFAULT_INGESTION_CONCURRENCY),
+    1,
+    64,
+  );
+  // Wave D2/D4b packing + source-filter knobs. Each is threaded into the real
+  // run AND into the dry-run planner, so an estimate can never drift from the
+  // calls a run would spend.
+  const maxChunks = pickNumber(payload, ["maxChunks", "max_chunks"]);
+  const maxBatchChars = pickNumber(payload, ["maxBatchChars"]);
+  const maxCrossDocPackChars = pickNumber(payload, ["maxCrossDocPackChars"]);
+  const longDocumentTriggerChars = pickNumber(payload, ["longDocumentTriggerChars"]);
+  const packWindowedDocs = pickBoolean(payload, ["packWindowedDocs"]);
+  const includeSourcePrefixes = pickStringArray(payload, ["includeSourcePrefixes"]);
+  const excludeSourcePrefixes = pickStringArray(payload, ["excludeSourcePrefixes"]);
+  const planOptions = {
+    concurrency,
+    ...(sourceUris.length > 0 ? { sourceUris } : {}),
+    ...(includeSourcePrefixes.length > 0 ? { includeSourcePrefixes } : {}),
+    ...(excludeSourcePrefixes.length > 0 ? { excludeSourcePrefixes } : {}),
+    ...(maxChunks !== undefined ? { maxChunks: Math.max(0, Math.trunc(maxChunks)) } : {}),
+    ...(maxBatchChars !== undefined ? { maxBatchChars } : {}),
+    ...(maxCrossDocPackChars !== undefined ? { maxCrossDocPackChars } : {}),
+    ...(longDocumentTriggerChars !== undefined ? { longDocumentTriggerChars } : {}),
+    ...(packWindowedDocs !== undefined ? { packWindowedDocs } : {}),
+  };
+  /**
+   * Wave D4b — zero-LLM dry run. Parsed BEFORE the LLM-configured check and
+   * before any job bookkeeping, so `POST /v1/enrich { scope, dryRun: true }`
+   * answers `200 { success, scopeId, dryRun: true, plan }` on a daemon with no
+   * model configured at all and touches no job map.
+   */
+  if (pickBoolean(payload, ["dryRun"]) === true) {
+    return {
+      status: 200,
+      body: {
+        success: true,
+        scopeId,
+        dryRun: true,
+        plan: planEnrichment(ctx.engine, scopeId, planOptions),
+      },
+    };
+  }
   const llm = enrichmentLlm(ctx);
   if (!llm) {
     return {
@@ -7672,15 +9191,6 @@ function startEnrichment(payload: JsonObject, ctx: CortexHttpContext): StartedJo
       },
     };
   }
-
-  const scopeId = resolveScopeId(
-    ctx.engine,
-    firstDefined(payload, ["scope", "scopeId", "scope_id"]),
-    ctx.options?.defaultScopeId,
-  );
-  // Parse and validate the targeted source list *before* the running-job check,
-  // so a malformed/oversized request is rejected even while a job is active.
-  const sourceUris = normalizeTargetSourceUris(payload);
   const running = activeEnrichJob(scopeId);
   if (running) {
     return {
@@ -7698,15 +9208,6 @@ function startEnrichment(payload: JsonObject, ctx: CortexHttpContext): StartedJo
     };
   }
 
-  const configured = ctx.options?.capabilities?.llmIngestion.concurrency;
-  const concurrency = clampInteger(
-    pickNumber(payload, ["concurrency"]),
-    typeof configured === "number"
-      ? configured
-      : envPositiveInt("CORTEX_INGEST_CONCURRENCY", DEFAULT_INGESTION_CONCURRENCY),
-    1,
-    64,
-  );
   // Tier D is one unified compact pipeline: `profile` is a deprecated no-op
   // request field kept only so older clients (and their `"fast"`/`"full"`
   // payloads) never get a 400. It is parsed — and therefore never rejected —
@@ -7716,7 +9217,9 @@ function startEnrichment(payload: JsonObject, ctx: CortexHttpContext): StartedJo
   const requestedChunksPerCall = pickNumber(payload, ["chunksPerCall", "chunks_per_call"]);
   const chunksPerCall =
     requestedChunksPerCall !== undefined
-      ? clampInteger(requestedChunksPerCall, 2, 1, 24)
+      ? // Wave D4b: the engine default is 12 chunks/call, not 2 — a caller who
+        // names a value keeps it, clamped to the 1..24 band.
+        clampInteger(requestedChunksPerCall, 12, 1, 24)
       : undefined;
   const retireAutoScaffolding = pickBoolean(payload, [
     "retireAutoScaffolding",
@@ -7724,7 +9227,6 @@ function startEnrichment(payload: JsonObject, ctx: CortexHttpContext): StartedJo
   ]);
   const detailPass = pickBoolean(payload, ["detailPass", "detail_pass"]);
   const mode = pickString(payload, ["mode"]) === "communities" ? "communities" : "full";
-  const maxChunks = pickNumber(payload, ["maxChunks", "max_chunks"]);
   const extractBeliefs = pickBoolean(payload, ["extractBeliefs", "extract_beliefs"]);
   const decisionClient = enrichmentDecisionClient(ctx);
 
@@ -7739,6 +9241,34 @@ function startEnrichment(payload: JsonObject, ctx: CortexHttpContext): StartedJo
     startedAt: Date.now(),
   };
   rememberBackgroundJob(ENRICH_JOBS, job);
+  // Durable twin (D4b): the row `/v1/enrich/status` can still answer from after
+  // a restart, and the one `/health` counts as `busy`.
+  daemonMirrorCreate(ctx, {
+    id: job.id,
+    kind: "enrich",
+    scopeId,
+    status: "running",
+    phase: "extract",
+    request: {
+      mode,
+      concurrency,
+      ...(chunksPerCall !== undefined ? { chunksPerCall } : {}),
+      ...(sourceUris.length > 0 ? { sourceUris } : {}),
+      ...(maxChunks !== undefined ? { maxChunks: Math.max(0, Math.trunc(maxChunks)) } : {}),
+      ...(includeSourcePrefixes.length > 0 ? { includeSourcePrefixes } : {}),
+      ...(excludeSourcePrefixes.length > 0 ? { excludeSourcePrefixes } : {}),
+    },
+    startedAt: job.startedAt,
+    heartbeatAt: job.startedAt,
+  });
+  daemonTrackActiveJob(ctx, {
+    id: job.id,
+    kind: "enrich",
+    scopeId,
+    phase: "extract",
+    startedAt: job.startedAt,
+    heartbeatAt: job.startedAt,
+  });
 
   const worker = new GraphEnrichmentWorker({
     engine: ctx.engine,
@@ -7759,9 +9289,23 @@ function startEnrichment(payload: JsonObject, ctx: CortexHttpContext): StartedJo
       ? { embedConcurrency: ctx.options.capabilities.embeddings.concurrency }
       : {}),
     ...(maxChunks !== undefined ? { maxChunks: Math.max(0, Math.trunc(maxChunks)) } : {}),
+    ...(maxBatchChars !== undefined ? { maxBatchChars } : {}),
+    ...(maxCrossDocPackChars !== undefined ? { maxCrossDocPackChars } : {}),
+    ...(longDocumentTriggerChars !== undefined ? { longDocumentTriggerChars } : {}),
+    ...(packWindowedDocs !== undefined ? { packWindowedDocs } : {}),
+    ...(includeSourcePrefixes.length > 0 ? { includeSourcePrefixes } : {}),
+    ...(excludeSourcePrefixes.length > 0 ? { excludeSourcePrefixes } : {}),
     ...(extractBeliefs !== undefined ? { extractBeliefs } : {}),
     onProgress: (progress) => {
       job.progress = progress;
+      // Mirror durable progress + heartbeat: `GET /v1/enrich/status` falls back
+      // to this ledger after a restart.
+      daemonMirrorUpdate(ctx, job.id, {
+        phase: progress.phase,
+        progress: enrichJobProgressRecord(progress),
+        heartbeatAt: Date.now(),
+      });
+      daemonHeartbeatJob(ctx, job.id, progress.phase);
     },
   });
   // Defer the run by one macrotask so the HTTP `202` can be flushed to the
@@ -7796,6 +9340,24 @@ function startEnrichment(payload: JsonObject, ctx: CortexHttpContext): StartedJo
       })
       .finally(() => {
         job.finishedAt = job.finishedAt ?? Date.now();
+        // Durable completion: the terminal status, the final progress and the
+        // heartbeat all land in the same row a restart can still read.
+        daemonMirrorUpdate(ctx, job.id, {
+          status: ledgerStatus(job.status === "running" ? "completed" : job.status),
+          lastStatus:
+            job.lastStatus !== undefined
+              ? ledgerLastStatus(job.lastStatus)
+              : job.status === "failed"
+                ? "failed"
+                : job.status === "cancelled"
+                  ? "aborted"
+                  : "completed",
+          ...(job.progress ? { progress: enrichJobProgressRecord(job.progress) } : {}),
+          heartbeatAt: job.finishedAt,
+          finishedAt: job.finishedAt,
+          ...(job.error ? { error: job.error } : {}),
+        });
+        daemonUntrackActiveJob(ctx, job.id);
       });
   }, 0);
 
@@ -7982,7 +9544,11 @@ function jobFromQuery<T extends { scopeId: string; startedAt: number }>(
   return latest;
 }
 
-function enrichStatusBody(url: URL, ctx: CortexHttpContext): JsonObject {
+function enrichStatusBody(
+  url: URL,
+  ctx: CortexHttpContext,
+  auth?: RequestAuth,
+): JsonObject {
   const enabled = lazyEnrichEnabled(ctx);
   const requestedJobId = url.searchParams.get("jobId") ?? url.searchParams.get("job_id");
   const requestedScope = url.searchParams.get("scope") ?? url.searchParams.get("scope_id");
@@ -7991,11 +9557,18 @@ function enrichStatusBody(url: URL, ctx: CortexHttpContext): JsonObject {
     job = jobFromQuery(url, ENRICH_JOBS, ctx, "enrichment");
   } catch (error) {
     // An explicit `jobId` names exactly one job: an unknown id is a 404, never a
-    // lazy-only 200 (that would silently answer a different question).
-    if (requestedJobId) throw error;
+    // lazy-only 200 (that would silently answer a different question). Before
+    // answering 404, consult the durable ledger — a job from a previous boot is
+    // still queryable after a restart.
+    if (requestedJobId) {
+      const durable = durableJobOfKind(ctx, "enrich", requestedJobId, auth);
+      if (durable) return durableEnrichStatusBody(ctx, durable);
+      throw error;
+    }
     // Resolve the *same* scope the 404 was about, so one scope's lazy counters
     // can never surface on another scope's status call.
     const scopeId = resolveScopeId(ctx.engine, requestedScope, ctx.options?.defaultScopeId);
+    assertAuthAllowsScope(auth, scopeId);
     // Preserve the long-standing `404 no enrichment job` answer — except once
     // opt-in lazy Tier D has actually done something *for this scope*, where the
     // lazy counters are the only observable state that exists.
@@ -8005,7 +9578,16 @@ function enrichStatusBody(url: URL, ctx: CortexHttpContext): JsonObject {
       Number(counters["lazySkipped"] ?? 0) > 0 ||
       Number(counters["lazyFailed"] ?? 0) > 0 ||
       Number(counters["queued"] ?? 0) > 0;
-    if (!active) throw error;
+    if (!active) {
+      let durable: DaemonJobRecord | undefined;
+      try {
+        durable = daemonActivity(ctx).store?.latestForScope("enrich", scopeId);
+      } catch {
+        durable = undefined;
+      }
+      if (durable) return durableEnrichStatusBody(ctx, durable);
+      throw error;
+    }
     return {
       success: true,
       jobId: null,
@@ -8019,6 +9601,7 @@ function enrichStatusBody(url: URL, ctx: CortexHttpContext): JsonObject {
       job: null,
     };
   }
+  assertAuthAllowsScope(auth, job.scopeId);
   const counters = lazyEnrichCounters(ctx.engine, job.scopeId, enabled);
   return {
     success: true,
@@ -8031,6 +9614,18 @@ function enrichStatusBody(url: URL, ctx: CortexHttpContext): JsonObject {
       : {}),
     ...(job.batchesCompleted !== undefined
       ? { batchesCompleted: job.batchesCompleted }
+      : {}),
+    // Wave D2/D4b integrity + community-digest telemetry, straight from the
+    // worker's own progress snapshot.
+    ...(job.progress?.verifyOk !== undefined ? { verifyOk: job.progress.verifyOk } : {}),
+    ...(job.progress?.verifyFailures !== undefined
+      ? { verifyFailures: job.progress.verifyFailures }
+      : {}),
+    ...(job.progress
+      ? {
+          communitySummariesReused: job.progress.communitySummariesReused,
+          communitySummariesGenerated: job.progress.communitySummariesGenerated,
+        }
       : {}),
     progress: job.progress ?? null,
     error: job.error ?? null,
@@ -8064,6 +9659,37 @@ function enrichStatusBody(url: URL, ctx: CortexHttpContext): JsonObject {
 }
 
 /**
+ * One durable enrichment job, shaped like {@link enrichStatusBody}'s live answer
+ * so a restart changes provenance, never the schema. `counts` is a fresh scoped
+ * read (there is no live run to memoize against).
+ */
+function durableEnrichStatusBody(ctx: CortexHttpContext, record: DaemonJobRecord): JsonObject {
+  const progress =
+    typeof record.progress === "object" && record.progress !== null
+      ? (record.progress as JsonObject)
+      : undefined;
+  return {
+    success: true,
+    jobId: record.id,
+    scopeId: record.scopeId,
+    status: record.status,
+    ...(record.lastStatus ? { lastStatus: record.lastStatus } : {}),
+    ...(progress && typeof progress["batchIndexReached"] === "number"
+      ? { batchIndexReached: progress["batchIndexReached"] }
+      : {}),
+    ...(progress && typeof progress["batchesCompleted"] === "number"
+      ? { batchesCompleted: progress["batchesCompleted"] }
+      : {}),
+    progress: progress ?? null,
+    error: record.error ?? null,
+    counts: enrichmentCounts(ctx.engine, record.scopeId),
+    lazy: lazyEnrichCounters(ctx.engine, record.scopeId, lazyEnrichEnabled(ctx)),
+    job: durableJobView(record),
+    durable: true,
+  };
+}
+
+/**
  * Cancel one running enrichment job. Returns the job when it really was
  * running, `undefined` for a terminal job (idempotent: aborting twice is a
  * no-op, never an error). The lock is released immediately, so a fresh
@@ -8074,7 +9700,7 @@ function enrichStatusBody(url: URL, ctx: CortexHttpContext): JsonObject {
  * in-flight socket down rather than awaiting it. `status` stays `"cancelled"`
  * for the coarse lifecycle; `lastStatus: "aborted"` is the Doc 18 §1.3 outcome.
  */
-function cancelEnrichJob(job: EnrichJob): EnrichJob | undefined {
+function cancelEnrichJob(job: EnrichJob, ctx: CortexHttpContext): EnrichJob | undefined {
   if (job.status !== "running") return undefined;
   job.abortRequested = true;
   job.controller.abort();
@@ -8083,16 +9709,29 @@ function cancelEnrichJob(job: EnrichJob): EnrichJob | undefined {
   job.batchIndexReached = job.progress?.batchIndexReached ?? 0;
   job.batchesCompleted = job.progress?.batchesCompleted ?? 0;
   job.finishedAt = Date.now();
+  daemonMirrorUpdate(ctx, job.id, {
+    status: "aborted",
+    lastStatus: "aborted",
+    ...(job.progress ? { progress: enrichJobProgressRecord(job.progress) } : {}),
+    finishedAt: job.finishedAt,
+  });
+  daemonUntrackActiveJob(ctx, job.id);
   return job;
 }
 
-function cancelReembedJob(job: ReembedJob): ReembedJob | undefined {
+function cancelReembedJob(job: ReembedJob, ctx: CortexHttpContext): ReembedJob | undefined {
   if (job.status !== "running") return undefined;
   job.abortRequested = true;
   job.controller.abort();
   job.status = "cancelled";
   job.lastStatus = "aborted";
   job.finishedAt = Date.now();
+  daemonMirrorUpdate(ctx, job.id, {
+    status: "aborted",
+    lastStatus: "aborted",
+    finishedAt: job.finishedAt,
+  });
+  daemonUntrackActiveJob(ctx, job.id);
   return job;
 }
 
@@ -8193,7 +9832,7 @@ function abortEnrichment(
     auth,
   );
   if (!job) return { success: true, status: "idle", aborted: false };
-  const cancelled = cancelEnrichJob(job);
+  const cancelled = cancelEnrichJob(job, ctx);
   // Doc 18 §1.3: an abort that really stopped a run answers `status: "aborted"`;
   // an idempotent repeat reports the job's settled status instead.
   return {
@@ -8220,7 +9859,7 @@ function abortReembed(
     auth,
   );
   if (!job) return { success: true, status: "idle", aborted: false };
-  const cancelled = cancelReembedJob(job);
+  const cancelled = cancelReembedJob(job, ctx);
   return {
     success: true,
     status: cancelled ? "aborted" : job.status,
@@ -8229,13 +9868,18 @@ function abortReembed(
   };
 }
 
-function startReembed(payload: JsonObject, ctx: CortexHttpContext): StartedJobBody {
+function startReembed(
+  payload: JsonObject,
+  ctx: CortexHttpContext,
+  auth?: RequestAuth,
+): StartedJobBody {
   rejectPluralScopeOnWrite(payload);
   const scopeId = resolveScopeId(
     ctx.engine,
     firstDefined(payload, ["scope", "scopeId", "scope_id"]),
     ctx.options?.defaultScopeId,
   );
+  assertAuthAllowsScope(auth, scopeId);
   const running = activeReembedJob(scopeId);
   if (running) {
     return {
@@ -8274,6 +9918,25 @@ function startReembed(payload: JsonObject, ctx: CortexHttpContext): StartedJobBo
     startedAt: Date.now(),
   };
   rememberBackgroundJob(REEMBED_JOBS, job);
+  daemonMirrorCreate(ctx, {
+    id: job.id,
+    kind: "reembed",
+    scopeId,
+    status: "running",
+    phase: "reembed",
+    request: { concurrency, batchSize, force },
+    progress: { processed: 0, total: 0 },
+    startedAt: job.startedAt,
+    heartbeatAt: job.startedAt,
+  });
+  daemonTrackActiveJob(ctx, {
+    id: job.id,
+    kind: "reembed",
+    scopeId,
+    phase: "reembed",
+    startedAt: job.startedAt,
+    heartbeatAt: job.startedAt,
+  });
 
   // Same macrotask deferral as enrichment: `reembedScopeVectors` scans every
   // evidence row of the scope synchronously before its first `await`, so the
@@ -8291,6 +9954,11 @@ function startReembed(payload: JsonObject, ctx: CortexHttpContext): StartedJobBo
       signal: job.controller.signal,
       onProgress: (progress) => {
         job.progress = progress;
+        daemonMirrorUpdate(ctx, job.id, {
+          progress: progress as unknown as JsonObject,
+          heartbeatAt: Date.now(),
+        });
+        daemonHeartbeatJob(ctx, job.id, "reembed");
       },
     })
       .then((progress) => {
@@ -8311,6 +9979,22 @@ function startReembed(payload: JsonObject, ctx: CortexHttpContext): StartedJobBo
       })
       .finally(() => {
         job.finishedAt = job.finishedAt ?? Date.now();
+        daemonMirrorUpdate(ctx, job.id, {
+          status: ledgerStatus(job.status === "running" ? "completed" : job.status),
+          lastStatus:
+            job.lastStatus !== undefined
+              ? ledgerLastStatus(job.lastStatus)
+              : job.status === "failed"
+                ? "failed"
+                : job.status === "cancelled"
+                  ? "aborted"
+                  : "completed",
+          ...(job.progress ? { progress: job.progress as unknown as JsonObject } : {}),
+          heartbeatAt: job.finishedAt,
+          finishedAt: job.finishedAt,
+          ...(job.error ? { error: job.error } : {}),
+        });
+        daemonUntrackActiveJob(ctx, job.id);
       });
   }, 0);
 
@@ -8329,8 +10013,36 @@ function startReembed(payload: JsonObject, ctx: CortexHttpContext): StartedJobBo
   };
 }
 
-function reembedStatusBody(url: URL, ctx: CortexHttpContext): JsonObject {
-  const job = jobFromQuery(url, REEMBED_JOBS, ctx, "reembed");
+function reembedStatusBody(
+  url: URL,
+  ctx: CortexHttpContext,
+  auth?: RequestAuth,
+): JsonObject {
+  let job: ReembedJob | undefined;
+  try {
+    job = jobFromQuery(url, REEMBED_JOBS, ctx, "reembed");
+  } catch (error) {
+    const requestedJobId = url.searchParams.get("jobId") ?? url.searchParams.get("job_id");
+    if (requestedJobId) {
+      // After a restart the in-memory map is empty; the durable ledger still
+      // knows how the previous boot's backfill ended.
+      const durable = durableJobOfKind(ctx, "reembed", requestedJobId, auth);
+      if (durable) return durableReembedStatusBody(durable);
+      throw error;
+    }
+    const rawScope = url.searchParams.get("scope") ?? url.searchParams.get("scope_id");
+    const scopeId = resolveScopeId(ctx.engine, rawScope, ctx.options?.defaultScopeId);
+    assertAuthAllowsScope(auth, scopeId);
+    let durable: DaemonJobRecord | undefined;
+    try {
+      durable = daemonActivity(ctx).store?.latestForScope("reembed", scopeId);
+    } catch {
+      durable = undefined;
+    }
+    if (durable) return durableReembedStatusBody(durable);
+    throw error;
+  }
+  assertAuthAllowsScope(auth, job.scopeId);
   return {
     success: true,
     jobId: job.id,
@@ -8339,6 +10051,20 @@ function reembedStatusBody(url: URL, ctx: CortexHttpContext): JsonObject {
     progress: job.progress ?? null,
     error: job.error ?? null,
     job: reembedJobView(job),
+  };
+}
+
+/** One durable reembed job, shaped like {@link reembedStatusBody}'s live answer. */
+function durableReembedStatusBody(record: DaemonJobRecord): JsonObject {
+  return {
+    success: true,
+    jobId: record.id,
+    scopeId: record.scopeId,
+    status: record.status,
+    progress: record.progress ?? null,
+    error: record.error ?? null,
+    job: durableJobView(record),
+    durable: true,
   };
 }
 
@@ -9215,6 +10941,7 @@ function mergeRecallQueryScope(url: URL, payload: JsonObject): void {
 function isMultiScopeReadRoute(method: string, path: string): boolean {
   const verb = method.toUpperCase();
   if (path === "/v1/recall") return verb === "POST";
+  if (path === "/v1/stats") return verb === "GET" || verb === "HEAD";
   if (path === "/v1/documents") return verb === "GET" || verb === "HEAD";
   if (path === "/v1/graph/core") return verb === "GET" || verb === "HEAD";
   if (path === "/v1/graph/entity") return true;
@@ -9497,6 +11224,12 @@ async function dispatch(
         "POST /v1/assert",
         "POST /v1/forget",
         "POST /v1/forget/by-source",
+        "GET /v1/forget/status",
+        "POST /v1/forget/abort",
+        "POST /v1/archive",
+        "POST /v1/archive/by-source",
+        "POST /v1/unarchive",
+        "GET /v1/stats",
         "GET /v1/watch",
         "POST /v1/watch",
         "GET /v1/graph",
@@ -10058,7 +11791,62 @@ async function dispatch(
 
   if (path === "/v1/forget/by-source") {
     if (method !== "POST") return methodNotAllowed(path, method);
-    return jsonResponse(forgetBySourceFromPayload(await readJsonBody(request, limit), ctx, requestAuth));
+    const started = startForgetBySourceRoute(
+      await readJsonBody(request, limit),
+      ctx,
+      requestAuth,
+    );
+    return jsonResponse(started.body, started.status);
+  }
+
+  if (path === "/v1/forget/status") {
+    if (method !== "GET" && method !== "HEAD") return methodNotAllowed(path, method);
+    return jsonResponse(forgetStatusBody(url, ctx, requestAuth));
+  }
+
+  if (path === "/v1/forget/abort") {
+    if (method !== "POST") return methodNotAllowed(path, method);
+    return jsonResponse(
+      abortForget(url, await readJsonBody(request, limit), ctx, requestAuth),
+    );
+  }
+
+  // Wave D4b — archive/unarchive: the reversible middle state between active
+  // and retracted. Every form is `write` and strictly single-scope.
+  if (path === "/v1/archive") {
+    if (method !== "POST") return methodNotAllowed(path, method);
+    return jsonResponse(archiveFromPayload(await readJsonBody(request, limit), ctx, requestAuth));
+  }
+
+  if (path === "/v1/archive/by-source") {
+    if (method !== "POST") return methodNotAllowed(path, method);
+    return jsonResponse(
+      archiveBySourceFromPayload(await readJsonBody(request, limit), ctx, requestAuth),
+    );
+  }
+
+  if (path === "/v1/unarchive") {
+    if (method !== "POST") return methodNotAllowed(path, method);
+    return jsonResponse(await unarchiveFromPayload(await readJsonBody(request, limit), ctx, requestAuth));
+  }
+
+  // Wave D4b — read-only store statistics (multi-scope read, R1–R3 clipped).
+  if (path === "/v1/stats") {
+    if (method !== "GET" && method !== "HEAD") return methodNotAllowed(path, method);
+    return jsonResponse(
+      statsBody(
+        queryPayload(url, [
+          "scope",
+          "scope_id",
+          "scopeId",
+          "scopes",
+          "scopeIds",
+          "scope_ids",
+        ]),
+        ctx,
+        requestAuth,
+      ),
+    );
   }
 
   if (path === "/v1/watch") {
@@ -10195,7 +11983,9 @@ async function dispatch(
       const query: JsonObject = {};
       const entity = url.searchParams.get("entity") ?? url.searchParams.get("query");
       const beliefId =
-        url.searchParams.get("belief_id") ?? url.searchParams.get("why");
+        url.searchParams.get("belief_id") ??
+        url.searchParams.get("beliefId") ??
+        url.searchParams.get("why");
       const depth = url.searchParams.get("depth");
       if (url.searchParams.get("scope") ?? url.searchParams.get("scope_id")) {
         query["scope"] = url.searchParams.get("scope") ?? url.searchParams.get("scope_id");
@@ -10469,38 +12259,34 @@ async function dispatch(
 
   if (path === "/v1/ingest/status") {
     if (method !== "GET" && method !== "HEAD") return methodNotAllowed(path, method);
-    return jsonResponse(ingestJobBody(ingestJobFromQuery(url)));
+    return jsonResponse(ingestStatusBody(url, ctx, requestAuth));
   }
 
   if (path === "/v1/ingest/jobs") {
     if (method !== "GET" && method !== "HEAD") return methodNotAllowed(path, method);
-    const requested = Number(url.searchParams.get("limit") ?? 20);
-    return jsonResponse({
-      success: true,
-      jobs: recentIngestJobs(Number.isFinite(requested) ? requested : 20),
-    });
+    return jsonResponse(ingestJobsBody(url, ctx, requestAuth));
   }
 
   if (path === "/v1/enrich") {
     if (method !== "POST") return methodNotAllowed(path, method);
-    const started = startEnrichment(await readJsonBody(request, limit), ctx);
+    const started = startEnrichment(await readJsonBody(request, limit), ctx, requestAuth);
     return jsonResponse(started.body, started.status);
   }
 
   if (path === "/v1/enrich/status") {
     if (method !== "GET" && method !== "HEAD") return methodNotAllowed(path, method);
-    return jsonResponse(enrichStatusBody(url, ctx));
+    return jsonResponse(enrichStatusBody(url, ctx, requestAuth));
   }
 
   if (path === "/v1/reembed") {
     if (method !== "POST") return methodNotAllowed(path, method);
-    const started = startReembed(await readJsonBody(request, limit), ctx);
+    const started = startReembed(await readJsonBody(request, limit), ctx, requestAuth);
     return jsonResponse(started.body, started.status);
   }
 
   if (path === "/v1/reembed/status") {
     if (method !== "GET" && method !== "HEAD") return methodNotAllowed(path, method);
-    return jsonResponse(reembedStatusBody(url, ctx));
+    return jsonResponse(reembedStatusBody(url, ctx, requestAuth));
   }
 
   if (path === "/v1/enrich/abort") {
@@ -10742,6 +12528,11 @@ export function createCortexHttpServer(
 ): CortexHttpServer {
   const ctx: CortexHttpContext = { engine, signer, options };
   STARTED_AT.set(engine, STARTED_AT.get(engine) ?? Date.now());
+  // Wave D4b — the durable job ledger exists from the first request: its table
+  // is created, the previous boot's unfinished rows become `interrupted`, and
+  // `/health`'s `jobs` block has an honest snapshot to serve. One construction
+  // per engine, so two servers over one store share the ledger.
+  daemonActivity(ctx);
   const server = createServer((request, response) => {
     void handleNodeRequest(request, response, ctx);
   });

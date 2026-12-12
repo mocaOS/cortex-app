@@ -66,6 +66,8 @@ import {
   type ModelStack,
 } from "./model-config.ts";
 import {
+  archiveBySourceFromPayload,
+  archiveFromPayload,
   coerceSyncBundle,
   createCortexHttpServer,
   createScopeFromPayload,
@@ -84,6 +86,7 @@ import {
   assertFromPayload,
   syncExporterDescriptor,
   toEpochMs,
+  unarchiveFromPayload,
   workFromPayload,
   type CortexHttpContext,
   type CortexHttpOptions,
@@ -689,6 +692,8 @@ Commands:
   recall <query>              Evidence-first, fenced recall
   assert                      Assert a belief from evidence or beliefs
   forget                      Retract with a value-keyed tombstone
+  archive [id]                 Park evidence without forgetting it
+  unarchive [id]               Restore archived evidence to the active set
   graph [query]               Inspect entities, contested beliefs and why lineage
   work [list|add|claim|submit] Coordinate work orders
   watch [list|add|intent|handoff] Local watches, intents and handoffs
@@ -725,7 +730,7 @@ Global options:
   --principal <id>            Principal id used on first init
   --env-file <path>           Load KEY=VALUE operator env for this invocation only
   --local                     Ignore a running daemon and open SQLite directly
-  --daemon <url>              Proxy record/recall/assert/forget to that daemon
+  --daemon <url>              Proxy record/recall/assert/forget/archive to that daemon
   -h, --help                  Show this help
   -V, --version               Print the version
 
@@ -752,6 +757,12 @@ Assert options:
 Forget options:
   --evidence <id> | --belief <id> | --value <text> | --source-prefix <uri>
   --reason <text> --shred
+
+Archive options:
+  cortex archive <id> | --evidence <id> | --source-prefix <uri>
+  cortex unarchive <id> | --evidence <id> | --source-prefix <uri>
+  --reason <text>             Archive only: why the evidence was parked
+  --scope <id>                Concrete scope for the --source-prefix form
 
 Serve options:
   --port <n> --host <addr> --api-key <key> --insecure-bind
@@ -1766,6 +1777,119 @@ async function commandForgetOverDaemon(
     payload,
   );
   return forgetOutcome(body, stringField(body, "scopeId") || proxyScopeLabel(args, env, target));
+}
+
+/**
+ * `cortex archive` / `cortex unarchive` payload from flags/stdin.
+ *
+ * Target precedence mirrors `cortex forget`: the positional id is the evidence
+ * id, `--evidence` names it explicitly and `--source-prefix` selects the bulk
+ * form. Archive also accepts `--reason`; unarchive does not (restoring has no
+ * tombstone to justify).
+ */
+function archivePayloadFrom(
+  args: ParsedInvocation,
+  stdin: JsonObject,
+  defaultScope: string | undefined,
+  action: "archive" | "unarchive",
+): { payload: JsonObject; bySource: boolean } {
+  const positionalId = args.positionals[0]?.trim();
+  const evidenceId =
+    flag(args, "evidence", "evidence-id") ??
+    (positionalId !== undefined && positionalId.length > 0 ? positionalId : undefined);
+  const sourcePrefix = flag(args, "source-prefix", "sourcePrefix")?.trim();
+  const payload = payloadFromFlags(stdin, {
+    evidence_id: evidenceId,
+    source_prefix:
+      sourcePrefix !== undefined && sourcePrefix.length > 0 ? sourcePrefix : undefined,
+    reason: action === "archive" ? flag(args, "reason") : undefined,
+    scope: flag(args, "scope"),
+  });
+  if (payload["evidence_id"] !== undefined && payload["source_prefix"] !== undefined) {
+    throw new UsageError("pass an evidence id or --source-prefix, not both");
+  }
+  if (payload["evidence_id"] === undefined && payload["source_prefix"] === undefined) {
+    throw new UsageError(
+      `${action} requires an evidence id (positional or --evidence) or --source-prefix`,
+    );
+  }
+  // A source prefix has no row to derive a scope from: this invocation's scope
+  // is the concrete one. A single id owns its own scope.
+  if (payload["scope"] === undefined && payload["source_prefix"] !== undefined) {
+    if (defaultScope !== undefined) payload["scope"] = defaultScope;
+  }
+  return { payload, bySource: payload["source_prefix"] !== undefined };
+}
+
+function archiveOutcome(
+  body: JsonObject,
+  action: "archive" | "unarchive",
+  scopeLabel: string,
+): CommandOutcome {
+  const restored = typeof body["restored"] === "number" ? body["restored"] : 0;
+  const archived = typeof body["archived"] === "number" ? body["archived"] : 0;
+  const unarchive = action === "unarchive";
+  const count = unarchive ? restored : archived;
+  const target =
+    typeof body["sourcePrefix"] === "string"
+      ? body["sourcePrefix"]
+      : typeof body["evidenceId"] === "string"
+        ? body["evidenceId"]
+        : scopeLabel;
+  const skipped = Array.isArray(body["skippedTombstoned"])
+    ? (body["skippedTombstoned"] as unknown[]).length
+    : 0;
+  return {
+    data: { command: action, ...body },
+    text: unarchive
+      ? `Unarchived ${count} evidence from ${target}` +
+        (skipped > 0 ? ` (${skipped} skipped: tombstoned)` : "")
+      : `Archived ${count} evidence from ${target}`,
+  };
+}
+
+/** `cortex archive` — archive one evidence row or a source prefix, locally. */
+async function commandArchive(
+  args: ParsedInvocation,
+  ctx: CliContext,
+  stdin: JsonObject,
+): Promise<CommandOutcome> {
+  assertSingleScopeWrite(args, ctx.env);
+  const action: "archive" | "unarchive" = args.command === "unarchive" ? "unarchive" : "archive";
+  const { payload, bySource } = archivePayloadFrom(args, stdin, ctx.scopeId, action);
+  const context = httpContext(ctx);
+  const body =
+    action === "unarchive"
+      ? await unarchiveFromPayload(payload, context)
+      : bySource
+        ? archiveBySourceFromPayload(payload, context)
+        : archiveFromPayload(payload, context);
+  return archiveOutcome(body, action, stringField(body, "scopeId") || ctx.scopeId);
+}
+
+/** `cortex archive` / `unarchive` against a live daemon — never opens SQLite. */
+async function commandArchiveOverDaemon(
+  args: ParsedInvocation,
+  target: DaemonTarget,
+  stdin: JsonObject,
+  env: Record<string, string | undefined>,
+): Promise<CommandOutcome> {
+  assertSingleScopeWrite(args, env);
+  const action: "archive" | "unarchive" = args.command === "unarchive" ? "unarchive" : "archive";
+  const { payload, bySource } = archivePayloadFrom(
+    args,
+    stdin,
+    proxyScopeLabel(args, env, target),
+    action,
+  );
+  const route =
+    action === "unarchive"
+      ? "/v1/unarchive"
+      : bySource
+        ? "/v1/archive/by-source"
+        : "/v1/archive";
+  const body = await proxyDaemonJson(target, "POST", route, payload);
+  return archiveOutcome(body, action, stringField(body, "scopeId") || proxyScopeLabel(args, env, target));
 }
 
 async function commandGraph(
@@ -3280,7 +3404,14 @@ function contextOptionsFromArgs(
 }
 
 /** Commands that a running daemon can execute with identical output. */
-const DAEMON_PROXY_COMMANDS = new Set(["record", "recall", "assert", "forget"]);
+const DAEMON_PROXY_COMMANDS = new Set([
+  "record",
+  "recall",
+  "assert",
+  "forget",
+  "archive",
+  "unarchive",
+]);
 
 /**
  * Human scope label for the proxy path's `… in <scope>` lines.
@@ -3866,6 +3997,13 @@ export async function runCli(argv: string[], io: CliRunIO = {}): Promise<CliRunR
         if (target) return output(await commandForgetOverDaemon(args, target, stdin, env));
         ctx = openCliContext(contextOptions);
         return output(await commandForget(args, ctx, stdin));
+      }
+      case "archive":
+      case "unarchive": {
+        const target = await proxyTarget();
+        if (target) return output(await commandArchiveOverDaemon(args, target, stdin, env));
+        ctx = openCliContext(contextOptions);
+        return output(await commandArchive(args, ctx, stdin));
       }
       case "graph": {
         ctx = openCliContext(contextOptions);

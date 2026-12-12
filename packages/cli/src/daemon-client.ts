@@ -268,8 +268,10 @@ function samePath(left: string, right: string): boolean {
  * Returns an error when it does not, `undefined` when it provably does (or the
  * daemon does not advertise the field).
  *
- * `/health` wins when it advertises a field; otherwise the lock — written by
- * the very daemon we are probing — stands in, so a `cortex serve --db other.db`
+ * The local lock — written by the very daemon we are probing, and already
+ * PID-checked — names the store this invocation targets, so it wins when it
+ * exists. `/health`'s additive `storePath` is the cross-check for a daemon the
+ * lock cannot vouch for (`--daemon <url>`), so a `cortex serve --db other.db`
  * in the same data dir can never silently receive this CLI's writes.
  */
 function mismatchedStoreReason(
@@ -282,7 +284,7 @@ function mismatchedStoreReason(
     return `daemon principal ${principal} is not ${options.expectedPrincipalId}`;
   }
   const advertisedDb =
-    nonEmpty(health.storePath) ?? nonEmpty(health.dbPath) ?? nonEmpty(lock?.dbPath);
+    nonEmpty(lock?.dbPath) ?? nonEmpty(health.storePath) ?? nonEmpty(health.dbPath);
   if (options.expectedDbPath && advertisedDb && !samePath(advertisedDb, options.expectedDbPath)) {
     return `daemon store ${advertisedDb} is not ${options.expectedDbPath}`;
   }
