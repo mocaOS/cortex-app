@@ -36,6 +36,31 @@ export {
   type GraphEnrichmentResult,
 } from "./enricher.ts";
 
+/**
+ * Wave D2 — the zero-LLM dry-run estimator and the pure packing contract it
+ * shares with a real run.
+ */
+export {
+  baseDocumentKey,
+  clusterCoherentChunks,
+  documentKeyForEvidence,
+  extractionOutputTokenBudget,
+  isLowSignalContent,
+  matchesSourcePrefix,
+  planEnrichment,
+  planEnrichmentBatches,
+  resolveBatchBudgets,
+  sourceFilterAllows,
+  type BatchPlanOptions,
+  type EnrichmentBatchPlan,
+  type EnrichmentPlan,
+  type EnrichmentPlanDocument,
+  type EnrichmentPlanOptions,
+  type PlanChunkInput,
+  type PlannedBatch,
+  type ResolvedBatchBudgets,
+} from "./enrichment-plan.ts";
+
 export {
   buildEntitySummaryText,
   buildTripleText,
