@@ -1,5 +1,5 @@
-import { categories, catalogueMeta, skills, skillsInCategory } from "@/data/skills";
-import { SkillsClient } from "./skills-client";
+import { categories, skills, skillsInCategory } from "@/data/skills";
+import { HeroCopy, SkillsClient } from "./skills-client";
 
 export default function Home() {
   const jsonLd = {
@@ -43,29 +43,18 @@ export default function Home() {
         dangerouslySetInnerHTML={{ __html: JSON.stringify(softwareJsonLd) }}
       />
 
-      <header className="site-header">
+      <header className="site-header hero">
         <p className="eyebrow">cortexskills.org</p>
         <h1>
           {/* eslint-disable-next-line @next/next/no-img-element */}
           <img className="hero-logo" src="/logo.svg" alt="" width={40} height={40} />
           Cortex Skills
         </h1>
-        <p className="lede">
-          Markdown skill files that teach AI agents to <strong>record</strong>,{" "}
-          <strong>recall</strong>, <strong>assert</strong>, and <strong>correct</strong>{" "}
-          institutional knowledge on Cortex — an accountable knowledge graph where every
-          belief traces to signed evidence and every deletion cascades deterministically.
+        <p className="hero-lede">
+          Cortex is institutional memory for AI agents — one shared, evidence-signed
+          knowledge graph that every agent and teammate can recall from.
         </p>
-        <p className="lede">
-          Start with the{" "}
-          <a href="/SKILL.md">root skill</a>, then fetch only the skill your current task
-          needs. Machine-readable manifest (versions, status, sha256 per file):{" "}
-          <a href="/index.json">/index.json</a>.
-        </p>
-        <p className="meta-line">
-          v{catalogueMeta.rootVersion} · {catalogueMeta.active} active skills ·{" "}
-          {catalogueMeta.files} hashed files
-        </p>
+        <HeroCopy />
       </header>
 
       {/* Server-rendered SEO content — visible to crawlers without JS. */}
@@ -112,6 +101,10 @@ export default function Home() {
             ))}
           </ul>
         </nav>
+        <p>
+          Root skill: <a href="/SKILL.md">/SKILL.md</a>. Machine-readable manifest:{" "}
+          <a href="/index.json">/index.json</a>.
+        </p>
       </div>
 
       <SkillsClient />
