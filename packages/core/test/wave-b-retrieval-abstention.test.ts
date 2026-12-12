@@ -341,6 +341,63 @@ describe("Wave B (a): ungrounded band needs a decisive rerank spread", () => {
 });
 
 // ---------------------------------------------------------------------------
+// (a2) a single-candidate window: the documented 0.72 rule is reachable
+// ---------------------------------------------------------------------------
+
+describe("Wave B (a2): a one-document window uses the single-candidate rule", () => {
+  function singleDocEmbedder(id: string): ProbeEmbedder {
+    return new ProbeEmbedder(id, ["quokka"], [
+      { marker: "zephyrite tally", cosine: 0.38, axis: 1 },
+    ]);
+  }
+
+  const build = async (scopeId: string, score: number) => {
+    const reranker = new MarkerReranker([["zephyrite tally", score]], 0.05);
+    const fixture = setup(scopeId, {
+      embedder: singleDocEmbedder(`test-waveb-a2-${scopeId.replace(/[^a-z0-9]/giu, "")}@8`),
+      reranker,
+    });
+    await record(fixture, "ev-wb-a2-single", "zephyrite tally note");
+    return { fixture, reranker };
+  };
+
+  test("0.75 clears the single-candidate floor and answers", async () => {
+    const { fixture, reranker } = await build("scope:wb-a2-pass", 0.75);
+    try {
+      const response = await fixture.engine.recall({
+        scopeId: fixture.scopeId,
+        query: OOD_QUERY,
+        k: 5,
+        rerank: true,
+        minRelevance: 0.02,
+      });
+      expect(reranker.calls).toBeGreaterThan(0);
+      expect(response.status).toBe("ok");
+      expect(response.items.map((item) => item.id)).toContain("ev-wb-a2-single");
+    } finally {
+      fixture.engine.close();
+    }
+  });
+
+  test("0.65 stays below the floor and abstains", async () => {
+    const { fixture } = await build("scope:wb-a2-abstain", 0.65);
+    try {
+      const response = await fixture.engine.recall({
+        scopeId: fixture.scopeId,
+        query: OOD_QUERY,
+        k: 5,
+        rerank: true,
+        minRelevance: 0.02,
+      });
+      expect(response.status).toBe("nothing_known");
+      expect(response.items).toEqual([]);
+    } finally {
+      fixture.engine.close();
+    }
+  });
+});
+
+// ---------------------------------------------------------------------------
 // (b) semantic head integrity + (c) exact-content dedup
 // ---------------------------------------------------------------------------
 
@@ -476,6 +533,92 @@ describe("Wave B (b)/(c): sybil stubs dedup and cannot hijack the dense head", (
       fixture.engine.close();
     }
   });
+
+  test("(c) digit homoglyphs never collide: `Case 4` and `Case a` both survive", async () => {
+    // The tombstone value normalizer folds `4 -> a`, so a dedup key built on it
+    // silently drops one of two *different* claims. Strict canonical text keeps
+    // both.
+    const fixture = setup("scope:wb-c-homoglyph", { embedder: new OrthogonalEmbedder() });
+    try {
+      const digit = await record(
+        fixture,
+        "ev-wb-case-digit",
+        "Case 4 recall latency budget.",
+        fixture.agent,
+        "agent_derived",
+      );
+      const letter = await record(
+        fixture,
+        "ev-wb-case-letter",
+        "Case a recall latency budget.",
+        fixture.agent,
+        "agent_derived",
+      );
+      const response = await fixture.engine.recall({
+        scopeId: fixture.scopeId,
+        query: "Which case recall latency budget applies?",
+        k: 5,
+        minRelevance: 0,
+      });
+      const ids = response.items.map((item) => item.id);
+      expect(ids).toContain(digit);
+      expect(ids).toContain(letter);
+    } finally {
+      fixture.engine.close();
+    }
+  });
+
+  test("(c) two verified byte-identical copies both survive (two provenance events)", async () => {
+    const fixture = setup("scope:wb-c-verified-dupes", {
+      embedder: new OrthogonalEmbedder(),
+    });
+    try {
+      const first = await record(fixture, "ev-wb-dupe-a", "The recall SLA is 50 milliseconds.");
+      const second = await record(fixture, "ev-wb-dupe-b", "The recall SLA is 50 milliseconds.");
+      const response = await fixture.engine.recall({
+        scopeId: fixture.scopeId,
+        query: "What is the recall SLA in milliseconds?",
+        k: 5,
+        minRelevance: 0,
+      });
+      const ids = response.items.map((item) => item.id);
+      expect(ids).toContain(first);
+      expect(ids).toContain(second);
+    } finally {
+      fixture.engine.close();
+    }
+  });
+
+  test("(c) a mixed-integrity duplicate keeps the verified copy, not the agent stub", async () => {
+    const fixture = setup("scope:wb-c-mixed", { embedder: new OrthogonalEmbedder() });
+    try {
+      // The `agent_derived` copy is recorded first, so it ranks first on the
+      // identical content; the dedup must still keep the verified record.
+      const stub = await record(
+        fixture,
+        "ev-wb-mixed-stub",
+        "The recall SLA is 50 milliseconds.",
+        fixture.agent,
+        "agent_derived",
+      );
+      const verified = await record(
+        fixture,
+        "ev-wb-mixed-verified",
+        "the  recall sla is 50 milliseconds.",
+      );
+      const response = await fixture.engine.recall({
+        scopeId: fixture.scopeId,
+        query: "What is the recall SLA in milliseconds?",
+        k: 5,
+        minRelevance: 0,
+      });
+      const ids = response.items.map((item) => item.id);
+      expect(ids).toContain(verified);
+      expect(ids).not.toContain(stub);
+    } finally {
+      fixture.engine.close();
+    }
+  });
 });
 
 // ---------------------------------------------------------------------------
@@ -532,6 +675,34 @@ describe("Wave B (d): balanced PPR when no decomposer is wired", () => {
     // The rerank / pre shape of the sharp profile is untouched.
     expect(preserved.rerankWeight).toBe(collapsed.rerankWeight);
     expect(preserved.preWeight).toBe(collapsed.preWeight);
+  });
+
+  test("a declarative tie-breaker is never restored by preservePprWeight", () => {
+    // A single-sentence declarative claim collapses the Auto-KG walk to a
+    // tie-breaker (Wave 35). `preservePprWeight` is a multi-hop lever and must
+    // not undo that contract.
+    const declarative = tierCFusionWeights({
+      crowdedDenseRerankBalance: false,
+      sharpDenseProfile: "none",
+      pprTieBreaker: true,
+      preservePprWeight: true,
+    });
+    expect(declarative.pprWeight).toBeLessThanOrEqual(0.05);
+    expect(declarative.pprSupportWeight).toBeLessThanOrEqual(0.05);
+    const baseline = tierCFusionWeights({
+      crowdedDenseRerankBalance: false,
+      sharpDenseProfile: "none",
+      pprTieBreaker: true,
+    });
+    expect(declarative).toEqual(baseline);
+    // And a semantic / echo profile *without* the tie-breaker still restores.
+    const restored = tierCFusionWeights({
+      crowdedDenseRerankBalance: false,
+      sharpDenseProfile: "semantic",
+      pprTieBreaker: false,
+      preservePprWeight: true,
+    });
+    expect(restored.pprWeight).toBeGreaterThanOrEqual(0.16);
   });
 
   test("a no-decomposer multi-hop question reaches its PPR bridge passage", async () => {
@@ -824,6 +995,50 @@ describe("Wave B (g): the fast head survives an escalated promotion", () => {
       fullQueryScore: () => Number.NaN,
     });
     expect(protectedOrder.map((entry) => entry.id)).toEqual(["unscored", "fast-head"]);
+  });
+
+  const challenger = namedExport<
+    (input: {
+      rerankScore?: number;
+      exactCosine?: number;
+      preRerankScore?: number;
+    }) => number
+  >("calibratedFastHeadChallengerScore");
+
+  test("the challenger is scored on the Phase A calibrated scale (max, clamped)", () => {
+    expect(typeof challenger).toBe("function");
+    if (typeof challenger !== "function") return;
+    // The maximum of whichever calibrated signals the pass computed.
+    expect(
+      challenger({ rerankScore: 0.4, exactCosine: 0.62, preRerankScore: 0.3 }),
+    ).toBeCloseTo(0.62, 6);
+    expect(challenger({ exactCosine: 0.62 })).toBeCloseTo(0.62, 6);
+    expect(challenger({ rerankScore: 0.71, preRerankScore: 0.2 })).toBeCloseTo(0.71, 6);
+    // Clamped to `[0, 1]` exactly like `fastTop5.calibratedScore`.
+    expect(challenger({ rerankScore: 1.4, exactCosine: 0.5 })).toBe(1);
+    expect(challenger({ preRerankScore: -0.2 })).toBe(0);
+  });
+
+  test("no score signal reads NaN, never 0, so the protection fails closed", () => {
+    if (typeof challenger !== "function") {
+      expect(typeof challenger).toBe("function");
+      return;
+    }
+    expect(Number.isNaN(challenger({}))).toBe(true);
+    expect(Number.isNaN(challenger({ rerankScore: Number.NaN }))).toBe(true);
+    expect(Number.isNaN(challenger({ exactCosine: Number.POSITIVE_INFINITY }))).toBe(true);
+    if (typeof protect !== "function") {
+      expect(typeof protect).toBe("function");
+      return;
+    }
+    // End-to-end through the helper: an unmeasured promotion never displaces the
+    // head, even though a `0` reading would have made it look "strictly worse".
+    const protectedOrder = protect({
+      order: [{ id: "promoted" }, { id: "fast-head" }],
+      protectedScores: new Map([["fast-head", 0.6]]),
+      fullQueryScore: () => challenger({}),
+    });
+    expect(protectedOrder.map((entry) => entry.id)).toEqual(["promoted", "fast-head"]);
   });
 });
 

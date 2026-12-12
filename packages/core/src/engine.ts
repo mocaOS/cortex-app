@@ -1174,8 +1174,10 @@ const TIER_B_HOP_WEIGHT = 0.24;
  * (`0.806` vs `0.844`). A global (`isGlobalQuery`) or synthesis
  * (`isGlobalSynthesisQuery`) question therefore takes the same balanced profile —
  * a *simple, non-global* lookup keeps the stock profile, `nested_multihop` and
- * `comparison` are unchanged (so the Wave 35 lesson still holds), and Tiers A,
- * C and D never enter this branch (`minCosine` / `rerankerMode` gates).
+ * `comparison` are unchanged (so the Wave 35 lesson still holds). The gate is
+ * exact: an **uncalibrated** embedder (`minCosine === undefined`) with a
+ * **non-CPU** reranker (`rerankerMode !== "cpu"`); a calibrated Tier C/D pass
+ * never reaches this branch.
  */
 export function tierBFusionProfile(input: {
   rerankerMode: RerankerMode;
@@ -1475,6 +1477,14 @@ const CPU_SIMPLE_HOP_WEIGHT = 0.15;
 const PPR_PRESERVE_MIN_CANDIDATES = 2;
 const PPR_PRESERVE_MIN_BEST_SCORE = 0.05;
 const PPR_PRESERVE_MAX_HEAD_COVERAGE = 0.85;
+/**
+ * Wave 39C — how much of the escalated window the fast-head protection pre-warms.
+ *
+ * The protection only compares promotions around the head, so the batched exact
+ * cosine read is bounded to the first 32 candidates; an id beyond the pre-warm is
+ * still resolved lazily, one at a time, when it is actually compared.
+ */
+const FAST_HEAD_CHALLENGER_PREWARM_MAX = 32;
 
 /**
  * "Venice Mode": calibrated neural embeddings + the built-in CPU reranker.
@@ -1539,10 +1549,12 @@ export interface TierCFusionWeights {
  *   tie-breaker exactly like the crisp single-hop profile.
  * - `preservePprWeight` — opt-in override for a pass with **no decomposer**
  *   whose head does not cover the question while the PPR arm found a grounded
- *   bridge (see {@link shouldPreserveBalancedPprWeight}): the sharp profiles
- *   keep their rerank / pre shape but the PPR arm stays at its balanced
- *   calibrated weight instead of collapsing to a tie-breaker. Absent (`false`)
- *   every profile is byte-identical to the pre-Wave-39C behaviour.
+ *   bridge (see {@link shouldPreserveBalancedPprWeight}): the two sharp-dense
+ *   profiles keep their rerank / pre shape but the PPR arm stays at its balanced
+ *   calibrated weight instead of collapsing to a tie-breaker. A
+ *   `pprTieBreaker` (single-sentence declarative claim) is never restored — its
+ *   collapse is the Wave 35 contract. Absent (`false`) every profile is
+ *   byte-identical to the pre-Wave-39C behaviour.
  */
 export function tierCFusionWeights(input: {
   crowdedDenseRerankBalance: boolean;
@@ -1570,9 +1582,13 @@ export function tierCFusionWeights(input: {
         : sharpDenseProfile === "damped"
           ? TIER_C_SHARP_PRE_WEIGHT
           : TIER_C_PRE_WEIGHT;
+  // Wave 39C: `preservePprWeight` only restores the balanced bridge on the two
+  // *sharp-dense* profiles (a multi-hop question without a decomposer whose head
+  // does not cover it). A declarative statement's tie-breaker is a Wave 35
+  // contract of its own and is never undone.
   const pprCollapsed =
-    (semantic || sharpDenseProfile === "echo" || pprTieBreaker) &&
-    input.preservePprWeight !== true;
+    pprTieBreaker ||
+    ((semantic || sharpDenseProfile === "echo") && input.preservePprWeight !== true);
   return {
     rerankWeight,
     preWeight,
@@ -1660,6 +1676,33 @@ export function protectFastHeadOrder<T extends { id: string }>(input: {
     out.splice(target, 0, candidate);
   }
   return out;
+}
+/**
+ * Wave B F1 — a promotion's full-query relevance on the Phase A calibrated scale.
+ *
+ * `fastTop5.calibratedScore` is `max(calibrated rerank, dense cosine)` clamped to
+ * `[0, 1]`; an escalated `global_synthesis` promotion must be compared on that
+ * *same* scale, not on the pre-rerank fused score alone. The challenger reading is
+ * therefore the maximum of whichever calibrated signals the pass actually
+ * computed — normalized cross-encoder score, exact full-query cosine and the
+ * pre-rerank fused score — clamped identically.
+ *
+ * A candidate with **no** finite signal returns `Number.NaN`, never `0`:
+ * {@link protectFastHeadOrder} treats a non-finite challenger as unscored and
+ * blocks the move (fail-closed), whereas `0` would read as "strictly worse than
+ * any head" and let an unmeasured promotion pass.
+ */
+export function calibratedFastHeadChallengerScore(input: {
+  rerankScore?: number | undefined;
+  exactCosine?: number | undefined;
+  preRerankScore?: number | undefined;
+}): number {
+  const signals: number[] = [];
+  for (const value of [input.rerankScore, input.exactCosine, input.preRerankScore]) {
+    if (value !== undefined && Number.isFinite(value)) signals.push(value);
+  }
+  if (signals.length === 0) return Number.NaN;
+  return Math.min(1, Math.max(0, Math.max(...signals)));
 }
 /**
  * Compact-scope neural fallback (Tier B capability).
@@ -2397,8 +2440,9 @@ interface RecallPipelineTelemetry {
   fragmentationRepair?: number;
   /**
    * Wave 39C: how many Phase A fast-head items the escalated
-   * `global_synthesis` protection pass kept ahead of a lower-scored promotion
-   * (absent when the pass did not reorder).
+   * `global_synthesis` protection pass actually kept ahead of a lower-scored
+   * promotion (i.e. moved toward the head); absent when the pass did not
+   * reorder anything.
    */
   fastHeadProtected?: number;
   /** The query embedding this run used, so escalation can reuse it. */
@@ -16793,6 +16837,14 @@ export class CortexEngine {
               ? topProbability >= RERANK_FALLBACK_DECISIVE_MIN_TOP_PROBABILITY &&
                 topProbability - tailProbability >= RERANK_FALLBACK_DECISIVE_MIN_SPREAD
               : topProbability >= RERANK_FALLBACK_DECISIVE_SINGLE_TOP_PROBABILITY;
+          /**
+           * A window with a *single* scored candidate has no mean to beat: the
+           * candidate *is* the mean, so `probability > mean + 0.12` is
+           * unsatisfiable. That would make the documented single-candidate
+           * `0.72` rule dead code, so the calibrated band is judged on the
+           * absolute floor alone there.
+           */
+          const singleCandidateWindow = sortedProbabilities.length <= 1;
           for (const id of rerankFallbackIds) {
             const probability = probabilityOf(rawByFallbackId.get(id));
             // A calibrated dense fallback id carried no supporting arm at all
@@ -16812,9 +16864,13 @@ export class CortexEngine {
             // still abstains even when the flat value is above the floor. An
             // ungrounded calibrated band additionally needs the decisive spread
             // above: a flat-high window over unrelated documents never passes.
+            const hasMeanEdge =
+              calibratedFallbackOnly && singleCandidateWindow
+                ? true
+                : probability > meanProbability + RERANK_FALLBACK_MIN_EDGE;
             if (
               probability >= minProbability &&
-              probability > meanProbability + RERANK_FALLBACK_MIN_EDGE &&
+              hasMeanEdge &&
               (!calibratedFallbackOnly || decisiveRerankSpread)
             ) {
               const candidate = window.find((entry) => entry.id === id);
@@ -17519,7 +17575,8 @@ export class CortexEngine {
           let denseSpread5 = Number.POSITIVE_INFINITY;
           let sharpDenseMarginForBalance = false;
           /** Wave 39C: keep the balanced PPR arm (no decomposer, bridge head). */
-          let preserveBalancedPpr = false;          if (useConvexDensePreBlend) {
+          let preserveBalancedPpr = false;
+          if (useConvexDensePreBlend) {
             const preRrfNorm = minMaxNormalize(
               new Map(window.map((candidate) => [candidate.id, candidate.score])),
             );
@@ -19053,21 +19110,63 @@ export class CortexEngine {
       const protectedScores = new Map<string, number>();
       for (const entry of pipeline.fastHeadEvidence.slice(0, 3)) {
         if (typeof entry.id !== "string" || entry.id.length === 0) continue;
-        const score =
-          typeof entry.calibratedScore === "number" && Number.isFinite(entry.calibratedScore)
-            ? entry.calibratedScore
-            : 0;
-        protectedScores.set(entry.id, score);
+        // `fastTop5.calibratedScore` is `max(calibrated rerank, dense cosine)`,
+        // clamped to `[0, 1]`; a protected item with no finite reading cannot
+        // claim a slot, so it is not protected at all.
+        if (typeof entry.calibratedScore !== "number" || !Number.isFinite(entry.calibratedScore)) {
+          continue;
+        }
+        protectedScores.set(
+          entry.id,
+          Math.min(1, Math.max(0, entry.calibratedScore)),
+        );
       }
       if (protectedScores.size > 0) {
+        // Pre-warm the exact full-query cosines in one batched vector read so the
+        // per-candidate comparison below never issues a read per challenger.
+        // Bounded to the head of the window: the protection only ever compares
+        // candidates around the fast head, and any id outside the pre-warm is
+        // still resolved lazily by `exactFullQueryCosine`.
+        try {
+          ensureExactFullQueryCosines(
+            orderedCandidates
+              .slice(0, FAST_HEAD_CHALLENGER_PREWARM_MAX)
+              .map((candidate) => candidate.id),
+          );
+        } catch {
+          // A missing vector simply contributes no signal.
+        }
+        /**
+         * The challenger's full-query relevance on the **same calibrated scale**
+         * as `fastTop5.calibratedScore` (see
+         * {@link calibratedFastHeadChallengerScore}). A candidate with no score
+         * signal reads `Number.NaN`, never `0`, so the fail-closed guard fires.
+         */
+        const calibratedChallengerScore = (id: string): number =>
+          calibratedFastHeadChallengerScore({
+            rerankScore: routerRerankScores.get(id),
+            exactCosine: exactFullQueryCosine(id) ?? denseScores.get(id),
+            preRerankScore: preRoundRobinScoreById.get(id),
+          });
+        const orderBefore = new Map(
+          orderedCandidates.map((candidate, index) => [candidate.id, index] as const),
+        );
         const protectedOrder = protectFastHeadOrder({
           order: orderedCandidates,
           protectedScores,
-          fullQueryScore: roundRobinFullQueryScore,
+          fullQueryScore: calibratedChallengerScore,
         });
         if (protectedOrder.some((candidate, index) => candidate !== orderedCandidates[index])) {
+          // Accurate attribution: the protected items this pass actually kept
+          // ahead of a lower-scored promotion (they moved toward the head).
+          let keptAhead = 0;
+          for (const [index, candidate] of protectedOrder.entries()) {
+            if (!protectedScores.has(candidate.id)) continue;
+            const before = orderBefore.get(candidate.id);
+            if (before !== undefined && index < before) keptAhead += 1;
+          }
           orderedCandidates = protectedOrder;
-          telemetry.fastHeadProtected = protectedScores.size;
+          if (keptAhead > 0) telemetry.fastHeadProtected = keptAhead;
         }
       }
     }
@@ -20293,12 +20392,22 @@ export class CortexEngine {
         const integrity = evidenceVisible.get(id)?.integrity;
         return integrity !== undefined ? integrityRank(integrity) : Number.MAX_SAFE_INTEGER;
       };
+      /**
+       * Wave B F2 — strict canonical text, never the tombstone normalizer.
+       *
+       * `normalizeValueText` folds digit homoglyphs for value keys (`4 -> a`,
+       * `0 -> o`, `1 -> l`, …), so `"Case 4 …"` and `"Case a …"` would collide
+       * and one claim would silently disappear. Duplicate *content* only needs
+       * canonically equal text: Unicode NFC, case-folded, whitespace-collapsed.
+       */
+      const canonicalContentText = (text: string): string =>
+        text.normalize("NFC").toLowerCase().replace(/\s+/gu, " ").trim();
       const exactContentKeyOf = (candidate: FusedCandidate): string => {
         if (candidate.type !== "evidence") return `${candidate.type}:${candidate.id}`;
         const text = this.readEvidenceText(candidate.id, evidenceVisible, evidenceTextCache);
         // Empty text is never a duplicate: two unreadable rows are not one
         // claim, and `evidenceFromRow` may still refuse them later.
-        return text.length > 0 ? normalizeValueText(text) : `id:${candidate.id}`;
+        return text.length > 0 ? canonicalContentText(text) : `id:${candidate.id}`;
       };
       /** Does this exact-content group collapse to one slot? */
       const collapsingContentKeys = new Set<string>();

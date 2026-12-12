@@ -202,7 +202,8 @@ describe("offline Arms A vs B", () => {
     }
   });
 
-  test("Arm C is gated on live configuration and records model names only", () => {    expect(readLiveConfig({})).toBeUndefined();
+  test("Arm C is gated on live configuration and records model names only", () => {
+    expect(readLiveConfig({})).toBeUndefined();
     expect(readLiveConfig({ CORTEX_BENCH_BASE_URL: "https://bench.example/v1" })).toBeUndefined();
     expect(readLiveConfig({ CORTEX_BENCH_API_KEY: "secret" })).toBeUndefined();
     const config = readLiveConfig({
