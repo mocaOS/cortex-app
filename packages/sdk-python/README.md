@@ -22,9 +22,10 @@ profile.forget(evidence_id=remembered["evidence_id"], reason="deploy day moved")
 
 - `CortexClient(base_url="http://127.0.0.1:8787", api_key=None, scope_id=None)`
   — the daemon's `/v1/*` surface: `health`, `record`, `assert_belief`, `recall`,
-  `forget` (3–1000 character reason), `list_documents`, `evidence_by_source`,
-  `graph_core`, `lookup_entity`, `search_communities`, `enrich`, `enrich_status`,
-  `verify`, `create_scope`, `profile`.
+  `forget` (3–1000 character reason), `forget_by_source`, `forget_status`,
+  `forget_abort`, `archive`, `unarchive`, `list_documents`, `evidence_by_source`,
+  `graph_core`, `lookup_entity`, `search_communities`, `enrich`,
+  `enrich_status`, `enrich_abort`, `stats`, `verify`, `create_scope`, `profile`.
 - `CortexProfile(client, "name")` — the five verbs `remember` / `ingest` / `recall` /
   `forget` / `list` over the deterministic `scope:profile:<slug>`. `remember` strips
   reserved provenance keys (`assertedBy`, `AssertedBy`, `integrity`, …,
@@ -66,15 +67,85 @@ pinned.recall("deploy cadence", scope_ids="*")            # an explicit argument
 - Passing a concrete `scope` **and** `scope_ids`, an empty `scope_ids=[]`, or a
   sequence through `scope` raises `CortexScopeError` — a `ValueError` that is
   also a `CortexError` with `code="invalid_request"` — before any request.
-- Writes (`record`, `assert_belief`, `forget`, `evidence_by_source`, `enrich`)
-  reject `"*"` and arrays: a mutation never fans out. They target the explicit
-  scope, then the client's pinned scope, then `scope:private`.
+- Writes (`record`, `assert_belief`, `forget`, `forget_by_source`,
+  `forget_abort`, `archive`, `unarchive`, `evidence_by_source`, `enrich`,
+  `enrich_abort`) reject `"*"` and arrays: a mutation never fans out. They
+  target the explicit scope, then the client's pinned scope, then
+  `scope:private`.
 - `CortexProfile` is **one named scope**: `profile.recall(...)` stays pinned to
   `scope:profile:<slug>` even on an unpinned client, and never widens.
 
 A forget by `value` writes a value-keyed tombstone that blocks that exact content
 from returning; a forget by `evidence_id`/`belief_id` retracts the record and
 cascades through every belief that depended on it.
+
+## Operations at scale — prefixes, jobs, archives, stats
+
+A large self-hosted instance is maintained from the same client, one scope at a
+time. Every write below rejects `scope="*"` and scope arrays locally (a
+`CortexScopeError`, which is a `ValueError` and a `CortexError` with
+`code="invalid_request"`) before an HTTP request is sent.
+
+```python
+client = CortexClient(scope="scope:team-platform")
+
+# Recall narrowed by source, without widening the scope:
+client.recall("deploy cadence", source_prefix="upload://runbooks/")
+client.recall("deploy cadence", include_source_prefixes=["upload://runbooks/", "upload://wiki/"])
+client.recall("deploy cadence", exclude_source_prefixes="upload://archive/")
+
+# Forget a whole source prefix. Sync answers the published counts + evidence ids:
+sync = client.forget_by_source(source_prefix="upload://legacy/", reason="bucket retired")
+print(sync["matched"], sync["retracted"], sync["failed"], sync["evidenceIds"])
+
+# ...or run it in the background and supervise the job (HTTP 202 under the hood):
+job = client.forget_by_source(source_prefix="upload://legacy/", reason="bucket retired",
+                              async_mode=True, crypto_shred=True, limit=5000)
+client.forget_status(job_id=job["jobId"])   # status, processed, matched, retracted, failed
+client.forget_status()                      # newest prefix-forget job of the pinned scope
+client.forget_abort(job_id=job["jobId"])    # idempotent: status "aborted" or "idle"
+
+# Archive keeps the signed row but takes it out of the active read set:
+client.archive(evidence_id="ev_0001", reason="superseded")
+client.archive(source_prefix="upload://runbooks/", reason="window closed", limit=500)
+client.unarchive(evidence_id="ev_0001")
+client.unarchive(source_prefix="upload://runbooks/", limit=500)
+
+# Enrichment: preview first, then bound one large pass.
+client.enrich(dry_run=True)                       # decision set + estimate, no mutation
+client.enrich(chunks_per_call=4, max_batch_chars=12_000,
+              max_cross_doc_pack_chars=9_000, long_document_trigger_chars=8_000,
+              pack_windowed_docs=True, concurrency=3, force=False)
+client.enrich(include_source_prefixes=["upload://runbooks/"],
+              exclude_source_prefixes=["upload://runbooks/drafts/"])
+client.enrich_abort()                             # abort the scope's running job
+
+# Counts over the same scope projection every read uses:
+client.stats()                                    # every authorized scope
+client.stats(scope="scope:repo-auth")
+client.stats(scope_ids=["scope:repo-auth", "scope:repo-billing"])
+```
+
+- `forget_by_source` sends `scope`, `sourcePrefix` and an optional
+  `reason`/`limit` to `POST /v1/forget/by-source`; `cryptoShred` is sent only
+  when `crypto_shred` is passed explicitly. A sync answer is the published
+  `ForgetBySourceResult` (`matched`, `retracted`, `failed`, `evidenceIds`).
+  `async_mode=True` adds `async: true`; both the sync 200 payload and the async
+  202 payload are returned decoded and unchanged, so callers branch on
+  `jobId`/`status` instead of an HTTP status they never see.
+- `forget_status` / `forget_abort` and `enrich_abort` name one job by `job_id`,
+  or fall back to the (single) write scope. A wildcard or array scope is
+  rejected before the request.
+- `archive` posts `POST /v1/archive` for one `evidence_id` and
+  `POST /v1/archive/by-source` for one `source_prefix`; `unarchive` posts
+  `POST /v1/unarchive`. Exactly one target is required, a wildcard
+  `source_prefix="*"` is rejected, and `reason` is validated against the same
+  3–1000 character rule as `forget`.
+- `stats` sends `GET /v1/stats` with `scope=…` for one scope, `scopes=a,b` for
+  an explicit subset, or no restriction at all for every authorized scope (a
+  pinned client defaults to its own scope).
+- Every new parameter is optional. A call that names none of them sends exactly
+  the request body an older `mocaos-cortex` sent, so upgrading is safe.
 
 Failures raise `CortexError` with the daemon's structured `code` (for example
 `tombstone_blocked`, `scope_forbidden`) plus `status` and a single-line `message`.

@@ -5,7 +5,10 @@ Two layers, both standard library only:
 ``CortexClient``
     A one-to-one view of the daemon's ``/v1/*`` JSON surface (``record``,
     ``assert_belief``, ``recall``, ``forget``, ``list_documents``,
-    ``graph_core``, ``enrich``, ``create_scope``, ``verify``, …).
+    ``graph_core``, ``enrich``, ``create_scope``, ``verify``, …), including the
+    operator routes that maintain a large instance: ``forget_by_source`` /
+    ``forget_status`` / ``forget_abort``, ``archive`` / ``unarchive``, ``stats``
+    and the dry-run/batching knobs on ``enrich``.
 
 ``CortexProfile``
     The five-verb memory facade over one deterministic profile scope:

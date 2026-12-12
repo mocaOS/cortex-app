@@ -24,10 +24,12 @@ Transport rules:
 Scopes (``cortex/multi-scope@1``):
 
 * **Writes stay strictly single-scope.** ``record``, ``assert_belief``,
-  ``forget``, ``evidence_by_source``, ``enrich`` and ``enrich_status`` target
-  exactly one concrete scope. Omitting the scope falls back to the client's
-  pinned scope, then to ``scope:private``; ``"*"`` and scope arrays raise
-  :class:`CortexScopeError` (a ``ValueError``) before a request is sent.
+  ``forget``, ``forget_by_source``, ``forget_abort``, ``archive``,
+  ``unarchive``, ``evidence_by_source``, ``enrich``, ``enrich_abort`` and
+  ``enrich_status`` target exactly one concrete scope. Omitting the scope falls
+  back to the client's pinned scope, then to ``scope:private``; ``"*"`` and
+  scope arrays raise :class:`CortexScopeError` (a ``ValueError``) before a
+  request is sent.
 * **Reads support one scope, a subset, or the full authorized scope.** A client
   constructed without a pinned ``scope`` (the default) omits the scope
   restriction so the server searches every scope the API key may read — exactly
@@ -35,6 +37,15 @@ Scopes (``cortex/multi-scope@1``):
   read scope, and an explicit ``scope`` / ``scope_ids`` argument always wins.
 * Passing both a concrete ``scope`` and ``scope_ids``, or an empty
   ``scope_ids=[]``, raises :class:`CortexScopeError`.
+
+Day-to-day maintenance of a large instance is first-class on the same client:
+``recall`` narrows by source prefix (``sourcePrefix``, ``includeSourcePrefixes``,
+``excludeSourcePrefixes``), ``forget_by_source`` retracts a whole source prefix
+synchronously or as a background job (``async_mode=True`` → HTTP 202),
+``forget_status`` / ``forget_abort`` supervise that job, ``archive`` /
+``unarchive`` move evidence out of (and back into) the active set,
+``enrich(dry_run=True)`` previews a run before paying for it, and ``stats``
+reports the same scope projection as every other read.
 
 Example::
 
@@ -208,6 +219,69 @@ def _clean_id(value: Any) -> str:
     return str(value or "").strip()
 
 
+def _source_prefix(value: Any, field: str = "source_prefix") -> Optional[str]:
+    """Normalize one optional source-prefix filter, or ``None`` when omitted.
+
+    A prefix is a single string (``"upload://notes/"``); a sequence is a caller
+    error, because a plural prefix selection belongs in
+    ``include_source_prefixes`` / ``exclude_source_prefixes``.
+    """
+    if value is None:
+        return None
+    if isinstance(value, (bytes, bytearray, list, tuple, set, frozenset, Mapping)):
+        raise CortexError(f"{field} must be a single string", code="invalid_request")
+    text = str(value).strip()
+    return text or None
+
+
+def _source_prefix_list(value: Any, field: str) -> Optional[list]:
+    """Normalize an optional prefix list, dropping blanks and duplicates.
+
+    Accepts one string or a sequence of strings; returns ``None`` when nothing
+    concrete remains so the request body stays identical to an older client's.
+    Values are never split on commas — a prefix may legitimately contain one
+    (``"upload://report, final.md"``).
+    """
+    if value is None:
+        return None
+    if isinstance(value, (bytes, bytearray)):
+        raise CortexError(f"{field} must be a string or a sequence of strings", code="invalid_request")
+    if isinstance(value, str):
+        entries: Any = [value]
+    elif isinstance(value, Sequence):
+        entries = value
+    else:
+        raise CortexError(f"{field} must be a string or a sequence of strings", code="invalid_request")
+    ordered: list = []
+    seen = set()
+    for entry in entries:
+        if not isinstance(entry, str):
+            raise CortexError(f"{field} entries must be strings", code="invalid_request")
+        text = entry.strip()
+        if text and text not in seen:
+            seen.add(text)
+            ordered.append(text)
+    return ordered or None
+
+
+def _write_source_prefix(value: Any, field: str = "source_prefix") -> str:
+    """Return the concrete prefix a mutation targets, or raise locally.
+
+    An empty prefix is a missing target and a bare ``"*"`` is a wildcard that
+    would match every document: both are rejected before a request is sent, so
+    a write never fans out beyond the prefix the caller actually named.
+    """
+    text = _source_prefix(value, field)
+    if not text:
+        raise CortexError(f"{field} is required", code="invalid_request")
+    if text == ALL_SCOPES_WILDCARD:
+        raise CortexError(
+            f'{field} "*" is a wildcard; pass a concrete prefix for a write',
+            code="invalid_request",
+        )
+    return text
+
+
 def _dict(value: Any) -> Dict[str, Any]:
     return dict(value) if isinstance(value, Mapping) else {}
 
@@ -373,11 +447,19 @@ class CortexClient:
         POST /v1/recall          evidence-first, fenced recall
         POST /v1/assert          assert a belief
         POST /v1/forget          retract + tombstone + cascade
+        POST /v1/forget/by-source    retract a whole source prefix (sync or async)
+        GET  /v1/forget/status   source-prefix forget job state
+        POST /v1/forget/abort    abort the in-flight source-prefix forget job
+        POST /v1/archive         archive one evidence row (or a source prefix)
+        POST /v1/archive/by-source   archive a whole source prefix
+        POST /v1/unarchive       unarchive one row (or a source prefix)
         GET  /v1/documents       paginated source documents
         GET  /v1/evidence/by-source  active evidence rows for one sourceUri
         GET  /v1/graph/core      highest-degree entities plus real edges
         POST /v1/enrich          start a background LLM enrichment job
         GET  /v1/enrich/status   job state
+        POST /v1/enrich/abort    abort the in-flight enrichment job
+        GET  /v1/stats           evidence/belief/entity counts for a scope read
         POST /v1/scopes          create (or re-attach to) a scope
         POST /v1/verify          audit-chain verification
         GET  /health             liveness probe
@@ -539,6 +621,9 @@ class CortexClient:
         rerank: Optional[bool] = None,
         as_of_valid: Any = None,
         include_history: Optional[bool] = None,
+        source_prefix: Optional[str] = None,
+        include_source_prefixes: Optional[Union[Sequence[str], str]] = None,
+        exclude_source_prefixes: Optional[Union[Sequence[str], str]] = None,
     ) -> Dict[str, Any]:
         """``POST /v1/recall`` — evidence-first, data-fenced, multi-scope recall.
 
@@ -547,11 +632,28 @@ class CortexClient:
         concrete ``scope`` for one scope, ``scope_ids=[...]`` for a subset,
         or either ``"*"`` for the full authorized scope. Sending a concrete
         ``scope`` together with ``scope_ids`` raises :class:`CortexScopeError`.
+
+        Source narrowing is a separate axis from scope: ``source_prefix``
+        restricts recall to one ``sourceUri`` prefix, while
+        ``include_source_prefixes`` / ``exclude_source_prefixes`` accept one
+        prefix or a list. All three are forwarded as the daemon's camelCase
+        ``sourcePrefix`` / ``includeSourcePrefixes`` / ``excludeSourcePrefixes``
+        body fields; blank values are omitted, so a recall that names none of
+        them sends exactly the body an older client sent.
         """
         body: Dict[str, Any] = {"query": str(query or "")}
         key, value = self._read_scope(scope, scope_ids, scope_id)
         if key is not None:
             body[key] = value
+        prefix = _source_prefix(source_prefix)
+        if prefix is not None:
+            body["sourcePrefix"] = prefix
+        include = _source_prefix_list(include_source_prefixes, "include_source_prefixes")
+        if include is not None:
+            body["includeSourcePrefixes"] = include
+        exclude = _source_prefix_list(exclude_source_prefixes, "exclude_source_prefixes")
+        if exclude is not None:
+            body["excludeSourcePrefixes"] = exclude
         if k is not None:
             body["k"] = max(1, int(k))
         if max_tokens is not None:
@@ -596,6 +698,179 @@ class CortexClient:
         if _clean_id(belief_id):
             body["belief_id"] = _clean_id(belief_id)
         return self._request("POST", "/v1/forget", body)
+
+    # -- source-prefix lifecycle (forget / archive) --------------------------
+
+    def forget_by_source(
+        self,
+        *,
+        source_prefix: str,
+        reason: Optional[str] = None,
+        scope_id: Optional[str] = None,
+        scope: Optional[str] = None,
+        limit: Optional[int] = None,
+        crypto_shred: Optional[bool] = None,
+        async_mode: bool = False,
+    ) -> Dict[str, Any]:
+        """``POST /v1/forget/by-source`` — retract every row under one prefix.
+
+        ``source_prefix`` is mandatory and concrete: an empty value and a bare
+        ``"*"`` wildcard are rejected locally, so one call can never retract a
+        scope it did not name. The scope is strictly single (``"*"``/arrays
+        raise :class:`CortexScopeError` before the request).
+
+        ``async_mode=True`` asks the daemon for the background path: the body
+        carries ``async: true`` and the daemon answers 202 with a job id. The
+        decoded payload is returned unchanged either way — a sync answer is the
+        published ``ForgetBySourceResult`` (``matched``, ``retracted``,
+        ``failed``, ``evidenceIds``), an async answer carries
+        ``jobId``/``status`` — so the caller can branch on the payload, not on
+        the HTTP status it never sees. Supervise an async run with
+        :meth:`forget_status` / :meth:`forget_abort`.
+
+        ``crypto_shred`` is omitted from the body when left as ``None`` (the
+        faithful default for ``ForgetBySourceRequest``); pass ``True``/``False``
+        to send ``cryptoShred`` explicitly.
+        """
+        body: Dict[str, Any] = {
+            "scope": self._write_scope(scope_id, scope),
+            "sourcePrefix": _write_source_prefix(source_prefix),
+        }
+        if crypto_shred is not None:
+            body["cryptoShred"] = bool(crypto_shred)
+        if reason is not None:
+            body["reason"] = validate_forget_reason(reason)
+        if limit is not None:
+            body["limit"] = max(1, int(limit))
+        if async_mode:
+            body["async"] = True
+        return self._request("POST", "/v1/forget/by-source", body)
+
+    def forget_status(
+        self,
+        *,
+        job_id: Optional[str] = None,
+        scope_id: Optional[str] = None,
+        scope: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """``GET /v1/forget/status`` — source-prefix forget job state.
+
+        ``job_id`` names one job; without it the daemon reports the newest
+        source-prefix forgot job of the (single) write scope. The scope is
+        resolved exactly like every other write — a wildcard or an array is
+        rejected before the request.
+        """
+        params: Dict[str, Any] = {}
+        if _clean_id(job_id):
+            params["jobId"] = _clean_id(job_id)
+        if scope_id is not None or scope is not None or not _clean_id(job_id):
+            params["scope"] = self._write_scope(scope_id, scope)
+        return self._request("GET", f"/v1/forget/status{_query_string(params)}")
+
+    def forget_abort(
+        self,
+        *,
+        job_id: Optional[str] = None,
+        scope_id: Optional[str] = None,
+        scope: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """``POST /v1/forget/abort`` — abort the in-flight prefix forget job.
+
+        With ``job_id`` the named job is aborted; without it the daemon aborts
+        whatever is running in the (single) write scope. The daemon's answer is
+        idempotent — ``{"success": true, "status": "aborted" | "idle", ...}`` —
+        and is returned unchanged.
+        """
+        body: Dict[str, Any] = {}
+        job = _clean_id(job_id)
+        if job:
+            body["jobId"] = job
+        if scope_id is not None or scope is not None or not job:
+            body["scope"] = self._write_scope(scope_id, scope)
+        return self._request("POST", "/v1/forget/abort", body)
+
+    def archive(
+        self,
+        *,
+        evidence_id: Optional[str] = None,
+        source_prefix: Optional[str] = None,
+        scope_id: Optional[str] = None,
+        scope: Optional[str] = None,
+        reason: Optional[str] = None,
+        limit: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        """Archive evidence without forgetting it.
+
+        Exactly one target is required: ``evidence_id`` posts ``POST /v1/archive``
+        while ``source_prefix`` posts ``POST /v1/archive/by-source``; passing
+        both (or neither) raises locally. Archival keeps the signed row and its
+        provenance but removes it from the default active read set, so it is the
+        right tool for "stop answering from this" as opposed to
+        :meth:`forget`'s "retract and tombstone".
+
+        The scope is strictly single (``"*"``/arrays raise before the request)
+        and a wildcard ``source_prefix="*"`` is rejected, because a write never
+        fans out beyond the target the caller named.
+        """
+        body: Dict[str, Any] = {"scope": self._write_scope(scope_id, scope)}
+        target = _clean_id(evidence_id)
+        prefix = _source_prefix(source_prefix)
+        if target and prefix:
+            raise CortexError(
+                "pass evidence_id or source_prefix, not both", code="invalid_request"
+            )
+        if not target and not prefix:
+            raise CortexError(
+                "archive requires evidence_id or source_prefix",
+                code="archive.no_target",
+            )
+        if target:
+            body["evidenceId"] = target
+            route = "/v1/archive"
+        else:
+            body["sourcePrefix"] = _write_source_prefix(source_prefix)
+            route = "/v1/archive/by-source"
+        if reason is not None:
+            body["reason"] = validate_forget_reason(reason)
+        if limit is not None:
+            body["limit"] = max(1, int(limit))
+        return self._request("POST", route, body)
+
+    def unarchive(
+        self,
+        *,
+        evidence_id: Optional[str] = None,
+        source_prefix: Optional[str] = None,
+        scope_id: Optional[str] = None,
+        scope: Optional[str] = None,
+        limit: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        """``POST /v1/unarchive`` — return archived evidence to the active set.
+
+        Exactly one target is required, the same way as :meth:`archive`:
+        ``evidence_id`` for one row or ``source_prefix`` for a whole prefix.
+        The scope is strictly single and a wildcard prefix is rejected before
+        the request.
+        """
+        body: Dict[str, Any] = {"scope": self._write_scope(scope_id, scope)}
+        target = _clean_id(evidence_id)
+        prefix = _source_prefix(source_prefix)
+        if target and prefix:
+            raise CortexError(
+                "pass evidence_id or source_prefix, not both", code="invalid_request"
+            )
+        if not target and not prefix:
+            raise CortexError(
+                "unarchive requires evidence_id or source_prefix",
+                code="archive.no_target",
+            )
+        if target:
+            body["evidenceId"] = target
+        else:
+            body["sourcePrefix"] = _write_source_prefix(source_prefix)
+        if limit is not None:
+            body["limit"] = max(1, int(limit))
+        return self._request("POST", "/v1/unarchive", body)
 
     # -- documents & graph ---------------------------------------------------
 
@@ -733,6 +1008,26 @@ class CortexClient:
             params["limit"] = max(0, int(limit))
         return self._request("GET", f"/v1/graph/communities/search{_query_string(params)}")
 
+    def stats(
+        self,
+        *,
+        scope: Optional[str] = None,
+        scope_ids: Optional[Union[Sequence[str], str]] = None,
+        scope_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """``GET /v1/stats`` — evidence/belief/entity counts for a scope read.
+
+        The scope projection is the same one every other read uses (rules
+        R1–R3): one concrete ``scope`` (including ``"*"``), an explicit
+        ``scope_ids`` subset, or — on an unpinned client with neither argument —
+        every scope the API key may read. A concrete ``scope`` together with
+        ``scope_ids``, or an empty/invalid selection, raises
+        :class:`CortexScopeError` before the request.
+        """
+        params: Dict[str, Any] = {}
+        self._apply_read_scope(params, scope, scope_ids, scope_id)
+        return self._request("GET", f"/v1/stats{_query_string(params)}")
+
     # -- tiers ---------------------------------------------------------------
 
     def enrich(
@@ -743,12 +1038,31 @@ class CortexClient:
         concurrency: Optional[int] = None,
         source_uri: Optional[str] = None,
         source_uris: Optional[Sequence[str]] = None,
+        dry_run: bool = False,
+        chunks_per_call: Optional[int] = None,
+        max_batch_chars: Optional[int] = None,
+        max_cross_doc_pack_chars: Optional[int] = None,
+        long_document_trigger_chars: Optional[int] = None,
+        pack_windowed_docs: Optional[bool] = None,
+        include_source_prefixes: Optional[Union[Sequence[str], str]] = None,
+        exclude_source_prefixes: Optional[Union[Sequence[str], str]] = None,
+        force: Optional[bool] = None,
     ) -> Dict[str, Any]:
         """``POST /v1/enrich`` — start (or re-attach to) LLM graph enrichment.
 
         Pass ``source_uri`` for one document or ``source_uris`` for a bounded
         batch; omit both to enrich the whole (single) scope. The call returns the
         job id immediately — poll :meth:`enrich_status` for progress.
+
+        ``dry_run=True`` asks for the decision set and the cost estimate without
+        mutating anything (the daemon answers 202 with ``dryRun: true``). The
+        batching knobs (``chunks_per_call``, ``max_batch_chars``,
+        ``max_cross_doc_pack_chars``, ``long_document_trigger_chars``,
+        ``pack_windowed_docs``) tune one large-document pass, and
+        ``include_source_prefixes`` / ``exclude_source_prefixes`` bound it to a
+        slice of the scope. Every knob is optional: omitting them all sends the
+        exact body an older client sent, and ``force=True`` re-runs a scope the
+        daemon would otherwise consider enriched.
         """
         if _clean_id(source_uri) and source_uris:
             raise CortexError(
@@ -761,6 +1075,26 @@ class CortexClient:
             body["sourceUri"] = _clean_id(source_uri)
         if source_uris:
             body["sourceUris"] = [_clean_id(item) for item in source_uris if _clean_id(item)]
+        if dry_run:
+            body["dryRun"] = True
+        if chunks_per_call is not None:
+            body["chunksPerCall"] = max(1, int(chunks_per_call))
+        if max_batch_chars is not None:
+            body["maxBatchChars"] = max(1, int(max_batch_chars))
+        if max_cross_doc_pack_chars is not None:
+            body["maxCrossDocPackChars"] = max(1, int(max_cross_doc_pack_chars))
+        if long_document_trigger_chars is not None:
+            body["longDocumentTriggerChars"] = max(1, int(long_document_trigger_chars))
+        if pack_windowed_docs is not None:
+            body["packWindowedDocs"] = bool(pack_windowed_docs)
+        include = _source_prefix_list(include_source_prefixes, "include_source_prefixes")
+        if include is not None:
+            body["includeSourcePrefixes"] = include
+        exclude = _source_prefix_list(exclude_source_prefixes, "exclude_source_prefixes")
+        if exclude is not None:
+            body["excludeSourcePrefixes"] = exclude
+        if force is not None:
+            body["force"] = bool(force)
         return self._request("POST", "/v1/enrich", body)
 
     def enrich_status(
@@ -777,6 +1111,28 @@ class CortexClient:
         if scope_id is not None or scope is not None or not _clean_id(job_id):
             params["scope"] = self._write_scope(scope_id, scope)
         return self._request("GET", f"/v1/enrich/status{_query_string(params)}")
+
+    def enrich_abort(
+        self,
+        *,
+        job_id: Optional[str] = None,
+        scope_id: Optional[str] = None,
+        scope: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """``POST /v1/enrich/abort`` — abort the in-flight enrichment job.
+
+        With ``job_id`` the named job is aborted; without it the daemon aborts
+        whatever is running in the (single) write scope. Idempotent on an idle
+        daemon: the answer is ``{"success": true, "status": "aborted" | "idle",
+        ...}`` and is returned unchanged.
+        """
+        body: Dict[str, Any] = {}
+        job = _clean_id(job_id)
+        if job:
+            body["jobId"] = job
+        if scope_id is not None or scope is not None or not job:
+            body["scope"] = self._write_scope(scope_id, scope)
+        return self._request("POST", "/v1/enrich/abort", body)
 
     # -- transport -----------------------------------------------------------
 
