@@ -141,6 +141,13 @@ export function httpStatusForCode(code: string): number {
   // request was wrong" (that would be `422`). `vision_unavailable` is the
   // provider's own verdict, `vision_unconfigured` the operator's missing role.
   if (code === "vision_unconfigured" || code === "vision_unavailable") return 503;
+  // A PDF the runtime understood but could not read: scanned, CID-garbled or
+  // otherwise text-free is a caller-visible `422` (the payload is real, its text
+  // is not), while a crashed `pdftotext` extractor is an upstream `502`. Both
+  // codes are typed by the parser, so ingest reports them instead of a bare
+  // `evidence.empty`.
+  if (code === "pdf.no_extractable_text") return 422;
+  if (code === "pdf.pdftotext_failed") return 502;
   if (code === "method_not_allowed") return 405;
   if (code === "not_found") return 404;
   if (code === "internal_error") return 500;
