@@ -710,7 +710,8 @@ curl -s <baseUrl>/health | jq '{tier: .capabilities.tier, ingest, docling: .capa
   `{ active, mode: "dedicated" | "fallback" | "off", model, concurrency, reason }`. `dedicated`
   is `CORTEX_VISION_MODEL` (plus `CORTEX_VISION_BASE_URL` / `CORTEX_VISION_API_KEY`),
   `fallback` reuses a vision-capable builder role (`CORTEX_INGEST_MODEL`), `off` means no
-  captions yet. **Absent or `active: false`** means vision is off, and `reason` says why —
+  captions yet. **Absent or `active: false`** means vision is off; when the block is present,
+  `reason` says why —
   `vision_unconfigured` (no role at all), `vision_unavailable` (the model proved it rejects
   image input) or `vision_probe_failed` (the probe could not decide). `CORTEX_EMBEDDING_MULTIMODAL`
   is a different switch: it embeds images, it does not caption them.
@@ -741,13 +742,13 @@ POST /v1/ingest/abort              # stop the named job (or this scope's running
 ```
 
 Read the warnings, not just the status code: `items[].warnings` and `warningFiles` carry the
-per-file problems on a committed file (a truncated PDF, a slide with no text, a skipped embedded
-image), while `errors[]` and `failedFiles` carry the files that produced nothing. An
-unrecognised binary — a plain `.zip` uploaded raw, a legacy `.doc` — fails with the stable
-`unsupported_format` code (`415` when it answers the request directly). A scanned PDF with no
-OCR fails **that file** cleanly as `evidence.empty` (`"<name> produced no readable text"`)
-instead of storing empty placeholder evidence, and the rest of the job continues. The local
-parser is the one that warns first: `cortex ingest-dir --local-parse` (or `parseDocument`)
+per-file problems on a committed file (a slide with no text, CID-encoded/garbled PDF text, or
+skipped invalid JSONL lines), while `errors[]` and `failedFiles` carry the files that produced
+nothing. An unrecognised binary — a plain `.zip` uploaded raw, a legacy `.doc` — fails with the
+stable `unsupported_format` code (`415` when it answers the request directly). A scanned PDF
+with no OCR fails **that file** cleanly as `evidence.empty` (`"<name> produced no readable
+text"`) instead of storing empty placeholder evidence, and the rest of the job continues. The
+local parser is the one that warns first: `cortex ingest-dir --local-parse` (or `parseDocument`)
 reports `PDF appears to be scanned; set doclingUrl or DOCLING_SERVICE_URL for OCR`.
 
 ### Vision backfill for embedded diagrams and screenshots

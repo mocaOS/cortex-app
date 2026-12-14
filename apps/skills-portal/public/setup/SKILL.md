@@ -693,10 +693,11 @@ is a real `CORTEX_VISION_MODEL` (plus `CORTEX_VISION_BASE_URL` / `CORTEX_VISION_
 `fallback` is a vision-capable builder role reused verbatim (`CORTEX_INGEST_MODEL`), `off`
 means no captions yet. The block is **optional**: a daemon with no vision role omits it, and
 absent is the same answer as `active: false`. It never guesses: `reason`
-(`vision_unconfigured`, `vision_unavailable`, `vision_probe_failed`) is reported whenever
-`active` is `false`, including a model that proved it rejects image input. A dry run does not
-probe, so it never flips this light; a real run does, once. `CORTEX_EMBEDDING_MULTIMODAL` is a
-different switch — it embeds images, it does not caption them.
+(`vision_unconfigured`, `vision_unavailable`, `vision_probe_failed`) is reported when the block
+is present and `active` is `false`, including a model that proved it rejects image input. A dry
+run does not probe, so it never flips this light; a real run does, once.
+`CORTEX_EMBEDDING_MULTIMODAL` is a different switch — it embeds images, it does not caption
+them.
 
 A shipped Tier A instance reads like this — Rerank green on the CPU reranker, the other
 lights honest greys:
