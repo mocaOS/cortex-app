@@ -297,6 +297,41 @@ export function resolveVisionConfig(
 }
 
 // ---------------------------------------------------------------------------
+// Operator-facing hints (the one place the env vocabulary is spelled out)
+// ---------------------------------------------------------------------------
+
+/**
+ * The env pair an operator must set, in resolution order.
+ *
+ * Lives here, next to {@link resolveVisionConfig}, so the CLI never restates
+ * (or drifts from) the contract.
+ */
+export const VISION_CONFIG_ENV_HINT =
+  "CORTEX_VISION_MODEL (+ CORTEX_VISION_BASE_URL, CORTEX_VISION_API_KEY), " +
+  "or the builder role's CORTEX_INGEST_MODEL (+ CORTEX_INGEST_BASE_URL)";
+
+/** Actionable line for a stack where no vision role could be resolved. */
+export function visionUnconfiguredMessage(): string {
+  return `vision is not configured: set ${VISION_CONFIG_ENV_HINT} so vision can run.`;
+}
+
+/**
+ * Why the resolved role is not usable, and the variable that fixes it.
+ *
+ * `probe_failed` is a transport problem, so it names the endpoint variables;
+ * `vision_unavailable` is a model-capability problem, so it names the model.
+ */
+export function visionCapabilityHint(
+  config: VisionRoleConfig,
+  reason: VisionUnavailableReason,
+): string {
+  return reason === "vision_unavailable"
+    ? `model ${config.model} rejected image input; point CORTEX_VISION_MODEL at a vision-capable model`
+    : `the capability probe could not reach ${config.endpointLabel}; ` +
+        "check CORTEX_VISION_BASE_URL / CORTEX_VISION_API_KEY";
+}
+
+// ---------------------------------------------------------------------------
 // Provider metadata
 // ---------------------------------------------------------------------------
 
