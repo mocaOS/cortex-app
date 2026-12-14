@@ -97,6 +97,7 @@ export type {
   ScopeDocumentSummary,
   ScopeDocumentsOptions,
   ScopeDocumentsResult,
+  ScopeDocumentsCoverage,
   ScopeFacet,
   ScopeKind,
   ScopeOntology,
@@ -136,6 +137,9 @@ export {
 
 export type { DatabaseHandle } from "@mocaos/cortex-core";
 export type { Embedder } from "@mocaos/cortex-core";
+/** Scope-wide image coverage (`coverage.vision`) — the same shape core emits. */
+export type { VisionCoverageSummary } from "@mocaos/cortex-core";
+import type { VisionCoverageSummary } from "@mocaos/cortex-core";
 
 import type {
   ApprovalResult,
@@ -422,6 +426,31 @@ export interface HealthCapabilities {
   docling?: {
     configured: boolean;
   };
+  /**
+   * Present on a daemon that knows its vision (image captioning) role: the
+   * resolved mode (`dedicated` / `fallback` / `off`), the model it would call,
+   * and — once a real call or probe decided — the verdict. O(1) and syscall-free
+   * on the daemon side, so it never slows a liveness probe.
+   */
+  vision?: VisionCapability;
+}
+
+/** How a daemon's vision role is wired. */
+export type VisionMode = "dedicated" | "fallback" | "off";
+
+/** Why vision is not active; `null` when it is. */
+export type VisionUnavailableReason =
+  | "vision_unconfigured"
+  | "vision_unavailable"
+  | "vision_probe_failed";
+
+/** Health-safe vision capability view (never a URL, key or key path). */
+export interface VisionCapability {
+  active: boolean;
+  mode: VisionMode;
+  model: string | null;
+  concurrency: number;
+  reason: VisionUnavailableReason | null;
 }
 
 /** Liveness/identity payload returned by both clients. */
@@ -633,6 +662,114 @@ export interface IngestWaitOptions {
   onProgress?: (job: IngestJob) => void;
   /** Aborting rejects with `CortexError("aborted")`. */
   signal?: AbortSignal;
+}
+
+// ---------------------------------------------------------------------------
+// Vision (`/v1/vision*`): image captioning over registered document images
+// ---------------------------------------------------------------------------
+
+/** Body for `startVision()`: one scope (optionally one document) of images. */
+export interface VisionJobOptions {
+  /** Target scope; falls back to the client's write scope. */
+  scopeId?: string;
+  /** Restrict the run to one parent document URI (exact match). */
+  sourceUri?: string;
+  /**
+   * Plan only: counts pending images and cache hits with **0 provider calls and
+   * 0 writes**, and resolves with the plan instead of starting a job.
+   */
+  dryRun?: boolean;
+  /** Parallel caption calls, clamped to 1…32 by the daemon. */
+  concurrency?: number;
+  /** Upper bound on images selected for this run. */
+  maxImages?: number;
+  /** Attach the image bytes as `evidence.media` (default `true`). */
+  storeMedia?: boolean;
+}
+
+/** `POST /v1/vision` — a dry-run plan (`200`) or a started job (`202`). */
+export interface VisionStartResponse {
+  success: boolean;
+  scopeId: string;
+  model?: string;
+  /** Present when a job was started (or one was already running). */
+  jobId?: string;
+  /** `"running"` for a started job; `"dryRun"`-only answers omit it. */
+  status?: string;
+  dryRun?: boolean;
+  alreadyRunning?: boolean;
+  /** Plan counters (dry run) — also present on the first status poll. */
+  imagesTotal?: number;
+  imagesCaptioned?: number;
+  imagesSkippedLowSignal?: number;
+  imagesFailed?: number;
+  cacheHits?: number;
+  modelCalls?: number;
+  inputTokens?: number;
+  outputTokens?: number;
+  elapsedMs?: number;
+  storeMedia?: boolean;
+  concurrency?: number;
+  [key: string]: unknown;
+}
+
+/** One per-image failure inside a vision run (bounded by the worker). */
+export interface VisionJobError {
+  imageId: string;
+  message: string;
+  code?: string;
+}
+
+/** Options for `visionStatus()`: one named job, or one scope's newest job. */
+export interface VisionStatusOptions {
+  jobId?: string;
+  scopeId?: string;
+}
+
+/** `GET /v1/vision/status` — live job progress, scope coverage and capability. */
+export interface VisionStatusResponse {
+  success: boolean;
+  jobId: string | null;
+  scopeId: string;
+  /** `idle` when this scope has never run a vision job. */
+  status: string;
+  model?: string | null;
+  lastStatus?: string;
+  sourceUri?: string;
+  processed?: number;
+  imagesTotal: number;
+  imagesCaptioned: number;
+  imagesSkippedLowSignal: number;
+  imagesFailed: number;
+  cacheHits: number;
+  modelCalls: number;
+  inputTokens: number;
+  outputTokens: number;
+  elapsedMs: number;
+  errors: VisionJobError[];
+  startedAt?: number;
+  finishedAt?: number;
+  error?: string;
+  /** Scope-wide image coverage: the honest answer to "is vision complete?". */
+  visionCoverage?: VisionCoverageSummary;
+  /** The daemon's vision verdict (`dedicated` / `fallback` / `off`). */
+  capability?: VisionCapability;
+}
+
+/** Options for `abortVision()`. */
+export interface AbortVisionOptions {
+  jobId?: string;
+  scopeId?: string;
+}
+
+/** `POST /v1/vision/abort` — the in-flight vision job was terminated. */
+export interface AbortVisionResponse {
+  success: boolean;
+  jobId?: string;
+  scopeId?: string;
+  aborted: boolean;
+  /** Lifecycle state after the abort (`cancelled`), or `idle` when nothing ran. */
+  status?: string;
 }
 
 /** Evidence input with an optional scope that falls back to the client default. */
@@ -1693,6 +1830,15 @@ export interface CortexClientInterface {
   abortIngest?(options?: AbortIngestOptions): Promise<AbortIngestResponse>;
   /** Bounded polling helper that resolves on a terminal ingest status. */
   waitForIngestJob?(jobId: string, options?: IngestWaitOptions): Promise<IngestJob>;
+
+  // ---- vision backfill (optional on the shared surface) ----
+
+  /** `POST /v1/vision` — plan (dry run) or start the image captioning backfill. */
+  startVision?(options?: VisionJobOptions): Promise<VisionStartResponse>;
+  /** `GET /v1/vision/status` — live progress, scope coverage and capability. */
+  visionStatus?(options?: VisionStatusOptions): Promise<VisionStatusResponse>;
+  /** `POST /v1/vision/abort` — stop an in-flight vision job (idempotent when idle). */
+  abortVision?(options?: AbortVisionOptions): Promise<AbortVisionResponse>;
 
   // ---- knowledge pages & skill compiler (optional on the shared surface) ----
 

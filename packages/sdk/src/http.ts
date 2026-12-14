@@ -57,6 +57,8 @@ import {
   type AbortIngestOptions,
   type AbortIngestResponse,
   type AbortJobResponse,
+  type AbortVisionOptions,
+  type AbortVisionResponse,
   type ArchiveBySourceInput,
   type ArchiveEvidenceOptions,
   type AssertInput,
@@ -134,6 +136,12 @@ import {
   type UpdateConnectorSourceInput,
   type UpdateGitSourceInput,
   type UpdateWebhookInput,
+  type VisionJobOptions,
+  type VisionCapability,
+  type VisionJobError,
+  type VisionStartResponse,
+  type VisionStatusOptions,
+  type VisionStatusResponse,
   type WatchInput,
   type WebhookRecord,
   type WorkOrderInput,
@@ -772,6 +780,136 @@ function ingestAcceptedFrom(
   return accepted;
 }
 
+/** One vision capability block, never inventing a verdict the daemon omitted. */
+function visionCapabilityFrom(value: unknown): VisionCapability | undefined {
+  const obj = asObject(value);
+  if (obj === undefined) return undefined;
+  const mode = firstString(obj.mode);
+  if (mode !== "dedicated" && mode !== "fallback" && mode !== "off") return undefined;
+  const reason = firstString(obj.reason);
+  return {
+    active: obj.active === true,
+    mode,
+    model: typeof obj.model === "string" ? obj.model : null,
+    concurrency: numberField(obj.concurrency) ?? 0,
+    reason:
+      reason === "vision_unconfigured" ||
+      reason === "vision_unavailable" ||
+      reason === "vision_probe_failed"
+        ? reason
+        : null,
+  };
+}
+
+/** The `200` plan / `202` start of `POST /v1/vision`. */
+function visionStartFrom(payload: unknown, scopeId: string): VisionStartResponse {
+  const obj = asObject(payload);
+  if (obj === undefined) {
+    throw new CortexError("invalid_response", "POST /v1/vision returned no object");
+  }
+  const response: VisionStartResponse = {
+    success: obj.success !== false,
+    scopeId: firstString(obj.scopeId, obj.scope) ?? scopeId,
+  };
+  const model = firstString(obj.model);
+  if (model !== undefined) response.model = model;
+  const jobId = firstString(obj.jobId, obj.job_id);
+  if (jobId !== undefined) response.jobId = jobId;
+  const status = firstString(obj.status);
+  if (status !== undefined) response.status = status;
+  if (typeof obj.dryRun === "boolean") response.dryRun = obj.dryRun;
+  if (typeof obj.alreadyRunning === "boolean") response.alreadyRunning = obj.alreadyRunning;
+  for (const key of [
+    "imagesTotal",
+    "imagesCaptioned",
+    "imagesSkippedLowSignal",
+    "imagesFailed",
+    "cacheHits",
+    "modelCalls",
+    "inputTokens",
+    "outputTokens",
+    "elapsedMs",
+    "concurrency",
+  ] as const) {
+    const value = numberField(obj[key]);
+    if (value !== undefined) response[key] = value;
+  }
+  if (typeof obj.storeMedia === "boolean") response.storeMedia = obj.storeMedia;
+  return response;
+}
+
+/** `GET /v1/vision/status` — job progress plus the scope's vision coverage. */
+function visionStatusFrom(payload: unknown): VisionStatusResponse {
+  const obj = asObject(unwrapOne<unknown>(payload, ["vision", "job", "result"]));
+  if (obj === undefined) {
+    throw new CortexError("invalid_response", "GET /v1/vision/status returned no object");
+  }
+  const errors: VisionJobError[] = [];
+  if (Array.isArray(obj.errors)) {
+    for (const entry of obj.errors) {
+      if (typeof entry === "string") {
+        errors.push({ imageId: "", message: entry });
+        continue;
+      }
+      const record = asObject(entry);
+      if (record === undefined) continue;
+      const message = firstString(record.message);
+      if (message === undefined) continue;
+      const code = firstString(record.code);
+      errors.push({
+        imageId: firstString(record.imageId, record.image_id) ?? "",
+        message,
+        ...(code !== undefined ? { code } : {}),
+      });
+    }
+  }
+  const status: VisionStatusResponse = {
+    success: obj.success !== false,
+    jobId: firstString(obj.jobId, obj.job_id) ?? null,
+    scopeId: firstString(obj.scopeId, obj.scope) ?? "",
+    status: firstString(obj.status) ?? "idle",
+    imagesTotal: numberField(obj.imagesTotal) ?? 0,
+    imagesCaptioned: numberField(obj.imagesCaptioned) ?? 0,
+    imagesSkippedLowSignal: numberField(obj.imagesSkippedLowSignal) ?? 0,
+    imagesFailed: numberField(obj.imagesFailed) ?? 0,
+    cacheHits: numberField(obj.cacheHits) ?? 0,
+    modelCalls: numberField(obj.modelCalls) ?? 0,
+    inputTokens: numberField(obj.inputTokens) ?? 0,
+    outputTokens: numberField(obj.outputTokens) ?? 0,
+    elapsedMs: numberField(obj.elapsedMs) ?? 0,
+    errors,
+  };
+  if (typeof obj.model === "string") status.model = obj.model;
+  else if (obj.model === null) status.model = null;
+  const lastStatus = firstString(obj.lastStatus);
+  if (lastStatus !== undefined) status.lastStatus = lastStatus;
+  const sourceUri = firstString(obj.sourceUri);
+  if (sourceUri !== undefined) status.sourceUri = sourceUri;
+  const processed = numberField(obj.processed);
+  if (processed !== undefined) status.processed = processed;
+  const startedAt = numberField(obj.startedAt);
+  if (startedAt !== undefined) status.startedAt = startedAt;
+  const finishedAt = numberField(obj.finishedAt);
+  if (finishedAt !== undefined) status.finishedAt = finishedAt;
+  const error = firstString(obj.error);
+  if (error !== undefined) status.error = error;
+  const coverage = asObject(obj.visionCoverage ?? obj.coverage);
+  if (coverage !== undefined) {
+    status.visionCoverage = {
+      documentsWithImages: numberField(coverage.documentsWithImages) ?? 0,
+      imagesTotal: numberField(coverage.imagesTotal) ?? 0,
+      imagesCaptioned: numberField(coverage.imagesCaptioned) ?? 0,
+      imagesSkippedLowSignal: numberField(coverage.imagesSkippedLowSignal) ?? 0,
+      imagesFailed: numberField(coverage.imagesFailed) ?? 0,
+      imagesPending: numberField(coverage.imagesPending) ?? 0,
+      visionComplete: coverage.visionComplete === true,
+    };
+  }
+  const capability = visionCapabilityFrom(obj.capability);
+  if (capability !== undefined) status.capability = capability;
+  return status;
+}
+
 /**
  * Sleep that honours an `AbortSignal`, so `waitForIngestJob()` never holds a
  * caller past an abort and never leaves an abandoned timer behind.
@@ -1378,6 +1516,85 @@ export class CortexHttpClient implements CortexClientInterface {
       }
       await abortableDelay(Math.min(pollIntervalMs, remainingMs), signal, label);
     }
+  }
+
+  // ---- vision backfill (image captioning over the vision store) ----
+
+  /**
+   * `POST /v1/vision` — caption the images already registered by ingest.
+   *
+   * `dryRun: true` is a **plan**: it counts pending images and cache hits with
+   * zero provider calls and zero writes, and resolves with the plan. A real run
+   * answers `202` with a `jobId`; follow it with `visionStatus()` (or
+   * `POST /v1/vision/abort` to stop it). A daemon whose role is missing answers
+   * `503 vision_unconfigured`, and one whose model rejects images answers
+   * `503 vision_unavailable` — both surface as `CortexHttpError`.
+   */
+  async startVision(options: VisionJobOptions = {}): Promise<VisionStartResponse> {
+    const scopeId = this.writeScope(options.scopeId, "startVision");
+    const payload = await this.request<unknown>(
+      "POST",
+      "/v1/vision",
+      withoutUndefined({
+        scopeId,
+        sourceUri: options.sourceUri,
+        dryRun: options.dryRun,
+        concurrency: options.concurrency,
+        maxImages: options.maxImages,
+        storeMedia: options.storeMedia,
+      }),
+    );
+    return visionStartFrom(payload, scopeId);
+  }
+
+  /**
+   * `GET /v1/vision/status?jobId=` (or `?scope=`) — live caption progress plus
+   * the scope's `visionCoverage` (`imagesPending`, `visionComplete`) and the
+   * daemon's `capability` verdict in one answer.
+   */
+  async visionStatus(options: VisionStatusOptions = {}): Promise<VisionStatusResponse> {
+    const jobId = cleanId(options.jobId);
+    const params: Record<string, string | undefined> = {
+      jobId: jobId.length > 0 ? jobId : undefined,
+      scope:
+        options.scopeId !== undefined || jobId.length === 0
+          ? this.writeScope(options.scopeId, "visionStatus")
+          : undefined,
+    };
+    const payload = await this.request<unknown>(
+      "GET",
+      `/v1/vision/status${queryString(params)}`,
+    );
+    return visionStatusFrom(payload);
+  }
+
+  /**
+   * `POST /v1/vision/abort` — stop the named run, or whatever this scope is
+   * captioning. Idempotent: `aborted: false` means nothing was in flight.
+   */
+  async abortVision(options: AbortVisionOptions = {}): Promise<AbortVisionResponse> {
+    const jobId = cleanId(options.jobId);
+    const scopeId =
+      options.scopeId !== undefined || jobId.length === 0
+        ? this.writeScope(options.scopeId, "abortVision")
+        : undefined;
+    const body = withoutUndefined({
+      jobId: jobId.length > 0 ? jobId : undefined,
+      scopeId,
+    });
+    const payload = await this.request<unknown>("POST", "/v1/vision/abort", body);
+    const obj = asObject(payload) ?? {};
+    const response: AbortVisionResponse = {
+      success: obj.success !== false,
+      aborted: obj.aborted === true,
+    };
+    const resolvedJobId = firstString(obj.jobId, obj.job_id) ?? (jobId.length > 0 ? jobId : undefined);
+    if (resolvedJobId !== undefined) response.jobId = resolvedJobId;
+    const resolvedScope = firstString(obj.scopeId, obj.scope) ?? scopeId;
+    if (resolvedScope !== undefined) response.scopeId = resolvedScope;
+    const status = firstString(obj.status);
+    if (status !== undefined) response.status = status;
+    return response;
   }
 
   // ---- archive / unarchive ----

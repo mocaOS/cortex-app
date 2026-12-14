@@ -494,6 +494,12 @@ const VISION_UNSUPPORTED_PHRASES = [
   "text-only model",
   "text only model",
   "no image support",
+  // OpenAI answers a text-only model with a sentence that carries no
+  // `not supported` token, only a restriction: "This model only supports text;
+  // image input is only supported by certain models".
+  "only supported by certain models",
+  // OpenRouter routes by modality and answers 404 with this catalogue fact.
+  "no endpoints found that support image",
 ] as const;
 
 function containsAny(haystack: string, needles: readonly string[]): boolean {
