@@ -201,7 +201,7 @@ nginx equivalent:
 server {
   listen 443 ssl;
   server_name cortex.example.com;
-  client_max_body_size 32m;
+  client_max_body_size 260m;
 
   location / {
     proxy_pass http://127.0.0.1:8787;
@@ -216,8 +216,12 @@ Notes that avoid support tickets:
 
 - Do not buffer `POST /mcp` responses; streaming and long-running tools behave
   better with `proxy_buffering off`.
-- Raise the body limit for media-bearing `/v1/record` calls; the transport
-  ceiling is 32 MiB.
+- Raise the body limit for media-bearing `/v1/record` calls and for
+  `POST /v1/ingest/batch`: the batch route accepts multipart uploads up to
+  250 MiB total and single raw files up to 90 MB, so `client_max_body_size 260m`
+  leaves headroom for multipart framing above the 250 MiB payload ceiling. A
+  limit below the payload fails at the proxy with a `413` before Cortex ever
+  sees the request.
 - Preserve `X-API-Key` and `X-Curator-Token`; do not rewrite them into a shared
   header.
 - Keep the `/ui` path reachable if humans are expected to use the Curator
@@ -243,6 +247,23 @@ Ed25519 signature, and retracts through `forget` (connectors, by exact source UR
 or `forgetBySourcePrefix` (forges, by repository prefix). Disabling one
 leaves the engine, the schema and the existing signed evidence intact — the
 footprint shrinks back without a migration.
+
+PDF text extraction is the one parsing cost worth naming, because the deploy
+shape decides it. The bundled `deploy/coolify/Dockerfile.cortex` image installs
+`poppler-utils`, so `pdftotext` handles text-native and CID-encoded PDFs in
+about 10 MB of image and no extra process. Scanned or image-only PDFs need OCR
+and layout, which the standalone image deliberately does not carry (Docling plus
+its weights is hundreds of megabytes to multiple gigabytes). Three options cover
+that class:
+
+- deploy with `docker-compose.coolify.yml`, which runs the `docling-serve-cpu`
+  sidecar on the compose network and points `DOCLING_SERVICE_URL` at it;
+- point `DOCLING_SERVICE_URL` at an external Docling service you already operate;
+- parse off-box with `cortex ingest-dir <dir|zip> --daemon <url> --local-parse
+  --ocr` on a machine that has its own OCR stack, and send the daemon text.
+
+Without any of the three, a scanned PDF ingests with a parser warning naming the
+missing endpoint rather than silently producing empty evidence.
 
 ## Replication between replicas
 
