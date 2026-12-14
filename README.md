@@ -85,6 +85,11 @@ Cortex runs zero models and opens zero sockets.
 > 20 acceptance tests with positive controls, poison containment, rebuild equality,
 > offline audit verification. Re-run it yourself in one command.
 
+<div align="center">
+<img src="apps/docs/public/threads/tweet4.jpg" alt="Cortex v2 provenance and cascading forget() flow from signed evidence through beliefs to derived summaries, vectors, and synced replicas" width="100%">
+<sub><b>Signed provenance &amp; cascading erasure.</b> Every belief traces to Ed25519-signed evidence with bi-temporal dates; a correction or <code>forget()</code> cascades deterministically through summaries, vectors, and synced replicas with a value-keyed tombstone.</sub>
+</div>
+
 ## 5. Documents → Graph → Query → Apps
 
 ```
@@ -125,6 +130,11 @@ host to adopt, because your coding agent is the app host.
 | **Skills** | [`cortexskills.org`](https://cortexskills.org) — installable skills that teach an agent to wire, query and build on Cortex (`npx skills add https://cortexskills.org/cortex`). |
 
 <sub><b>Connectors:</b> Paperless-ngx · Notion · Slack · Linear · S3/R2 · WebDAV · Nextcloud · Dropbox · Google Drive · OneDrive · SharePoint · YouTube · Web crawl.</sub>
+
+<div align="center">
+<img src="apps/docs/public/threads/tweet8.jpg" alt="Cortex v2 Tier A sealed local SQLite core running offline at 42.9 ms p50 across 8 MCP tools, REST, CLI, and TS/Python SDKs for Claude Code, OpenCode, Hermes, Pi, and OpenClaw" width="100%">
+<sub><b>One sealed local core, every agent harness.</b> Keyless Tier A runs offline at 42.9 ms p50 with zero outbound sockets over 8 MCP tools, REST, CLI, and TypeScript/Python SDKs.</sub>
+</div>
 
 ## 7. The flywheel
 
@@ -214,6 +224,35 @@ effectively zero graph overhead on single-hop queries) for a `58.2%` escalation 
 Tier A running at **`42.9` ms p50 / `299.8` ms p95**. Method and per-suite breakdowns:
 [`tier-comparison.md`](evals/tier-ladder/results/tier-comparison.md),
 [`14-MODULAR-TIERS-AND-PARALLEL-ENRICHMENT.md`](docs/v2/14-MODULAR-TIERS-AND-PARALLEL-ENRICHMENT.md).
+
+<div align="center">
+<img src="apps/docs/public/threads/tweet6.jpg" alt="Strictly monotonic Cortex v2 standard 7-suite ladder from Tier A 72.71 to Tier D 93.39 with 41/41 offline conformance checks plus 41/41 positive controls, 0 forbidden hits, and 0 provider errors" width="100%">
+<sub><b>Standard 7-suite ladder &amp; offline verification.</b> Monotonic progression from Tier A (72.71) to Tier D (93.39 5-core) with 41/41 conformance checks + 41/41 positive controls, 0 forbidden hits, and 0 provider errors.</sub>
+</div>
+
+### Cortex v1 → v2
+
+Measured against frozen Cortex v1 (`ced8620`) on the exact same embedding, rerank, and graph models — full tables, split hashes, and caveats live in [`evals/v1-comparison/README.md`](evals/v1-comparison/README.md) and [v1 vs v2](https://docs.cortex.eco/v1-vs-v2).
+
+<div align="center">
+<img src="apps/docs/public/threads/tweet3.jpg" alt="Architecture shift from Cortex v1 to v2: 5 containers (~9 GB) to 1 process (<60 MB), 26.9 min to 1.96 min enrichment (13.8x), 55.0% to 95.0% institutional pass rate, and 41/41 offline conformance" width="100%">
+<sub><b>Architecture shift.</b> From a 5-container Neo4j stack (~9 GB) to one embedded SQLite process (&lt;60 MB) with 13.8× faster enrichment.</sub>
+</div>
+
+<div align="center">
+<img src="apps/docs/public/threads/tweet2.jpg" alt="Six-suite quick retrieval composite on identical models: v1 context 53.15, v2 Tier A 75.56, v1 search 79.81, v2 Tier B 80.59, v2 Tier C 86.19, v2 Tier D 89.43" width="100%">
+<sub><b>Six-suite quick composite on identical models.</b> Tier D scores 89.43 vs v1's 79.81 search arm (+9.62) and 53.15 product path (+36.28).</sub>
+</div>
+
+<div align="center">
+<img src="apps/docs/public/threads/tweet7.jpg" alt="60-query standard BEIR SciFact closure on 477 identical documents and identical models: v1 search 82.80 vs v2 Tier C 86.34 and Tier D 92.15 (+9.35, 98.3% Recall@10)" width="100%">
+<sub><b>BEIR SciFact standard closure (60 queries / 477 docs).</b> Tier D reaches 92.15 nDCG@10 vs frozen v1's 82.80 (+9.35, 98.3% Recall@10).</sub>
+</div>
+
+<div align="center">
+<img src="apps/docs/public/threads/tweet5.jpg" alt="60-query bilingual institutional pass rate: naive 48.3%, v1 search 55.0%, v2 Tier 0 keyless 83.3%, v2 full stack 95.0%, with contradictions 0/10 to 10/10, quarantine 0/10 to 10/10, and abstentions 0/5 to 5/5" width="100%">
+<sub><b>60-query bilingual institutional benchmark (EN + DE).</b> Pass rate moves from 55.0% on v1 to 95.0% on v2 (83.3% keyless), with contradictions, poison quarantine, and abstention all moving from zero to full marks.</sub>
+</div>
 
 ## Verify it yourself
 
