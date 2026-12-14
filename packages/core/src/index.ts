@@ -27,6 +27,7 @@ export * from "./cpu-reranker.ts";
 export * from "./onnx-embedder.ts";
 export * from "./reembed.ts";
 export * from "./enrichment-store.ts";
+export * from "./vision-store.ts";
 export * from "./ppr.ts";
 export * from "./gateway.ts";
 export * from "./auto-graph.ts";

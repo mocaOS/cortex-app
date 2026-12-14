@@ -201,7 +201,7 @@ nginx equivalent:
 server {
   listen 443 ssl;
   server_name cortex.example.com;
-  client_max_body_size 32m;
+  client_max_body_size 260m;
 
   location / {
     proxy_pass http://127.0.0.1:8787;
@@ -216,8 +216,12 @@ Notes that avoid support tickets:
 
 - Do not buffer `POST /mcp` responses; streaming and long-running tools behave
   better with `proxy_buffering off`.
-- Raise the body limit for media-bearing `/v1/record` calls; the transport
-  ceiling is 32 MiB.
+- Raise the body limit for media-bearing `/v1/record` calls and for
+  `POST /v1/ingest/batch`: the batch route accepts multipart uploads up to
+  250 MiB total and single raw files up to 90 MB, so `client_max_body_size 260m`
+  leaves headroom for multipart framing above the 250 MiB payload ceiling. A
+  limit below the payload fails at the proxy with a `413` before Cortex ever
+  sees the request.
 - Preserve `X-API-Key` and `X-Curator-Token`; do not rewrite them into a shared
   header.
 - Keep the `/ui` path reachable if humans are expected to use the Curator
@@ -233,6 +237,7 @@ top row of this table is enabled by installing it.
 | --- | --- | --- |
 | Baseline (Tier A) | one Bun/Node process, one embedded SQLite file, built-in CPU rerank and hash embedder | — |
 | Tier B / C / D model roles | one configured endpoint per role: rerank hop, dense embeddings, or parallel LLM enrichment | zero: the role stays OFF, the process opens no socket |
+| Vision role (optional, fourth light) | one caption call per new image, bounded by `CORTEX_VISION_CONCURRENCY` (default 4) | zero: no role, no socket, no call |
 | Git connections | one shallow clone under `<dataDir>/repos/<id>` and a `git_connections` row | zero: no clone, no scheduler entry |
 | Any of thirteen built-in connectors (Paperless-ngx, web crawl, WebDAV, Nextcloud, Dropbox, Google Drive, OneDrive, SharePoint, YouTube, Notion, Slack, S3/MinIO/R2, Linear) | one `connector_sources` row and that plugin's own fetch loop | zero bytes of RAM, zero startup ms — all thirteen ship built in and none is loaded until a source references it |
 | Background enrichment / re-embed jobs | one in-flight job you start, stop or retry | zero: no job, no scheduler entry, no billing |
@@ -243,6 +248,33 @@ Ed25519 signature, and retracts through `forget` (connectors, by exact source UR
 or `forgetBySourcePrefix` (forges, by repository prefix). Disabling one
 leaves the engine, the schema and the existing signed evidence intact — the
 footprint shrinks back without a migration.
+
+PDF text extraction is the one parsing cost worth naming, because the deploy
+shape decides it. The bundled `deploy/coolify/Dockerfile.cortex` image installs
+`poppler-utils`, so `pdftotext` handles text-native and CID-encoded PDFs in
+about 10 MB of image and no extra process. Scanned or image-only PDFs need OCR
+and layout, which the standalone image deliberately does not carry (Docling plus
+its weights is hundreds of megabytes to multiple gigabytes). Three options cover
+that class:
+
+- deploy with `docker-compose.coolify.yml`, which runs the `docling-serve-cpu`
+  sidecar on the compose network and points `DOCLING_SERVICE_URL` at it;
+- point `DOCLING_SERVICE_URL` at an external Docling service you already operate;
+- parse off-box with `cortex ingest-dir <dir|zip> --daemon <url> --local-parse
+  --ocr` on a machine that has its own OCR stack, and send the daemon text.
+
+Without any of the three, a scanned PDF produces no Markdown at all, so it fails
+cleanly as unreadable — `evidence.empty` (`<name> produced no readable text`)
+rather than a committed chunk of empty placeholder text, which is what a
+"successful" import of a scan used to look like. The PDF parser's own warning
+names the missing endpoint (`set doclingUrl or DOCLING_SERVICE_URL for OCR`), so
+the operator sees the fix, not just the failure.
+
+`docker-compose.coolify.yml` passes every model role through as an optional
+environment value, including the fourth: `CORTEX_VISION_MODEL`,
+`CORTEX_VISION_BASE_URL`, `CORTEX_VISION_API_KEY` and `CORTEX_VISION_CONCURRENCY`
+default to empty, so the container boots with vision off and no vision request
+is attempted until you set a model.
 
 ## Replication between replicas
 

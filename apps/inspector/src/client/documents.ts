@@ -15,6 +15,7 @@
 
 export const CLIENT_DOCUMENTS = `
   var docFiles = [];
+  var docSkippedFiles = [];
   var docOffset = 0;
   var docLimit = 30;
   var docTotal = 0;
@@ -24,6 +25,21 @@ export const CLIENT_DOCUMENTS = `
   var DOC_MAX_FILES = 2000;
   var DOC_BATCH_FILES = 100;
   var DOC_BATCH_BYTES = 6 * 1024 * 1024;
+  // Documented /health.ingest defaults, used verbatim on a daemon that does not
+  // report caps yet: 90 MB per document, 10 MiB per image, 250 MiB per batch.
+  var DOC_DEFAULT_MAX_FILE_BYTES = 90000000;
+  var DOC_DEFAULT_MAX_IMAGE_BYTES = 10 * 1024 * 1024;
+  var DOC_DEFAULT_MAX_BATCH_BYTES = 250 * 1024 * 1024;
+  var docUploadRunning = false;
+  var docUploadAborted = false;
+  var docActiveJobId = '';
+  // Set while an upload loop owns the report; Stop calls it to finish the UI
+  // without waiting for a status answer that may never arrive.
+  var docFinishUpload = null;
+  var docVisionVisible = false;
+  var docVisionRunning = false;
+  var docVisionPollTimer = 0;
+  var docVisionJobId = '';
 
   function docSafeName(name) {
     var value = String(name === undefined || name === null ? '' : name);
@@ -51,6 +67,61 @@ export const CLIENT_DOCUMENTS = `
     return out;
   }
 
+  /**
+   * Upload limits exactly as the daemon reports them under '/health.ingest',
+   * with the documented defaults when a daemon predates the field. Only the
+   * cached /health payload is read, so picking files costs no network call.
+   */
+  function docIngestCaps() {
+    var health = state && state.health ? state.health : null;
+    var ingest = health && health.ingest && typeof health.ingest === 'object' ? health.ingest : null;
+    return {
+      maxFileBytes: docCapBytes(ingest && ingest.maxFileBytes, DOC_DEFAULT_MAX_FILE_BYTES),
+      maxImageBytes: docCapBytes(ingest && ingest.maxImageBytes, DOC_DEFAULT_MAX_IMAGE_BYTES),
+      maxBatchBytes: docCapBytes(ingest && ingest.maxBatchBytes, DOC_DEFAULT_MAX_BATCH_BYTES),
+      maxFiles: docCapBytes(ingest && ingest.maxFiles, DOC_MAX_FILES)
+    };
+  }
+
+  function docCapBytes(value, fallback) {
+    var numeric = Number(value);
+    if (!isFinite(numeric) || numeric <= 0) return fallback;
+    return Math.floor(numeric);
+  }
+
+  /** Rasters have their own, deliberately tighter cap than documents. */
+  function docIsImageName(name) {
+    return /\\.(?:png|jpe?g|webp|gif)$/i.test(String(name || ''));
+  }
+
+  function docFileCap(name, caps) {
+    var limits = caps || docIngestCaps();
+    return docIsImageName(name) ? limits.maxImageBytes : limits.maxFileBytes;
+  }
+
+  /** One line naming what was skipped and why, newest choices first. */
+  function docSkippedLabel() {
+    var names = docSkippedFiles.slice(0, 2).map(function (entry) {
+      return entry.name + ' (' + docBytesLabel(entry.size) + ' > ' + docBytesLabel(entry.cap) + ')';
+    });
+    var extra = docSkippedFiles.length - names.length;
+    return names.join(', ') + (extra > 0 ? ' +' + extra + ' MORE' : '');
+  }
+
+  /** Short, honest wall-clock duration for an ETA: 42s · 3m 05s · 1h 12m. */
+  function docDurationLabel(ms) {
+    var value = Number(ms);
+    if (!isFinite(value) || value < 0) return '—';
+    var seconds = Math.round(value / 1000);
+    if (seconds < 60) return seconds + 's';
+    var minutes = Math.floor(seconds / 60);
+    var rest = seconds % 60;
+    if (minutes < 60) return minutes + 'm ' + (rest < 10 ? '0' : '') + rest + 's';
+    var hours = Math.floor(minutes / 60);
+    var mins = minutes % 60;
+    return hours + 'h ' + (mins < 10 ? '0' : '') + mins + 'm';
+  }
+
   function docConfirm(title, lines, okLabel) {
     return new Promise(function (resolve) {
       if (typeof confirmAction !== 'function') { resolve(true); return; }
@@ -68,22 +139,46 @@ export const CLIENT_DOCUMENTS = `
     if (!summary) return;
     var bytes = 0;
     docFiles.forEach(function (entry) { bytes += entry.file.size || 0; });
-    summary.textContent = docFiles.length
+    var text = docFiles.length
       ? docFiles.length + ' FILE' + (docFiles.length === 1 ? '' : 'S') + ' · ' + docBytesLabel(bytes) + ' SELECTED'
       : 'NO FILES SELECTED';
+    // An oversized pick is named here, never dropped silently: the operator
+    // sees the exact file and both caps before pressing Upload.
+    if (docSkippedFiles.length > 0) {
+      text += ' · ' + docSkippedFiles.length + ' SKIPPED OVER LIMIT · ' + docSkippedLabel();
+    }
+    summary.textContent = text;
     var start = $('doc-upload-start');
     if (start) start.disabled = docFiles.length === 0 || !docCanWrite();
   }
 
+  /**
+   * Accept a picked or dropped list against the daemon's own caps: a file over
+   * the image or document limit is skipped client-side with a clear warning
+   * instead of being uploaded only to fail the whole batch server-side.
+   */
   function docAddFiles(list) {
+    var caps = docIngestCaps();
+    var skipped = 0;
+    var overCount = 0;
     Array.prototype.slice.call(list || []).forEach(function (file) {
       if (!file || typeof file.name !== 'string') return;
-      if (docFiles.length >= DOC_MAX_FILES) return;
+      if (docFiles.length >= caps.maxFiles) { overCount += 1; return; }
       var path = docSafeName(file.webkitRelativePath || file.name);
+      var size = Number(file.size) || 0;
+      var cap = docFileCap(path, caps);
+      if (size > cap) {
+        skipped += 1;
+        docSkippedFiles.push({ name: path, size: size, cap: cap });
+        return;
+      }
       docFiles.push({ file: file, path: path });
     });
-    if (docFiles.length >= DOC_MAX_FILES) {
-      notify('info', 'MAX 2,000 FILES PER SELECTION — EXTRA FILES IGNORED');
+    if (overCount > 0 || docFiles.length >= caps.maxFiles) {
+      notify('info', 'MAX ' + docCountLabel(caps.maxFiles) + ' FILES PER SELECTION — EXTRA FILES IGNORED');
+    }
+    if (skipped > 0) {
+      notify('error', skipped + ' FILE' + (skipped === 1 ? '' : 'S') + ' SKIPPED OVER LIMIT · ' + docSkippedLabel());
     }
     docSelectedLabel();
   }
@@ -152,6 +247,12 @@ export const CLIENT_DOCUMENTS = `
     if (text) text.textContent = label || value + '%';
   }
 
+  /**
+   * One honest progress line per poll: counts first, then the file the worker
+   * is parsing, bytes done / bytes total, a wall-clock ETA and the number of
+   * files that finished with warnings. 'currentFile' reaches the DOM through
+   * textContent (sanitized), never as markup.
+   */
   function docRenderJob(job) {
     if (!job) return;
     var processed = Number(job.processedFiles) || 0;
@@ -160,34 +261,49 @@ export const CLIENT_DOCUMENTS = `
     var terminal = status === 'completed' || status === 'failed';
     var percent = total > 0 ? Math.floor((processed / total) * 100) : (terminal ? 100 : 0);
     if (status === 'completed') percent = 100;
-    docSetProgress(percent, status.toUpperCase() + ' · ' + docCountLabel(processed) + '/' + docCountLabel(total) + ' FILES · ' + docCountLabel(job.evidenceCount || 0) + ' EVIDENCE · ' + docCountLabel(job.failedFiles || 0) + ' FAILED');
+    var label = status.toUpperCase() + ' · ' + docCountLabel(processed) + '/' + docCountLabel(total) + ' FILES · ' + docCountLabel(job.evidenceCount || 0) + ' EVIDENCE · ' + docCountLabel(job.failedFiles || 0) + ' FAILED';
+    var currentFile = docSafeName(job.currentFile || '');
+    if (currentFile && status !== 'completed' && status !== 'failed') label += ' · ' + currentFile;
+    var processedBytes = Number(job.processedBytes) || 0;
+    var bytes = Number(job.bytes) || 0;
+    if (processedBytes > 0 && bytes > 0) label += ' · ' + docBytesLabel(processedBytes) + ' / ' + docBytesLabel(bytes);
+    var etaMs = Number(job.etaMs) || 0;
+    if (etaMs > 0) label += ' · ETA ' + docDurationLabel(etaMs);
+    var warningFiles = Number(job.warningFiles) || 0;
+    if (warningFiles > 0) label += ' · ' + docCountLabel(warningFiles) + ' WARNING' + (warningFiles === 1 ? '' : 'S');
+    var duplicateFiles = Number(job.duplicateFiles) || 0;
+    if (duplicateFiles > 0) label += ' · ' + docCountLabel(duplicateFiles) + ' DUPLICATE';
+    docSetProgress(percent, label);
   }
 
   function docPollJob(jobId) {
     return new Promise(function (resolve, reject) {
-      if (docPollTimer) window.clearInterval(docPollTimer);
+      docClearJobPollTimer();
       var attempts = 0;
       var check = function () {
         attempts += 1;
         request('/v1/ingest/status?jobId=' + enc(jobId)).then(function (job) {
           docRenderJob(job);
           var status = String((job && job.status) || '');
-          if (status === 'completed' || status === 'failed') {
-            if (docPollTimer) window.clearInterval(docPollTimer);
-            docPollTimer = 0;
+          // A cancelled/aborted job is terminal too — otherwise a Stop would
+          // leave the poll loop running against a job that will never finish.
+          var terminal = status === 'completed' || status === 'failed' ||
+            status === 'cancelled' || status === 'canceled' || status === 'aborted' || status === 'interrupted';
+          if (terminal) {
+            docClearJobPollTimer();
             if (status === 'completed') resolve(job);
-            else {
+            else if (status === 'failed') {
               var errors = job && Array.isArray(job.errors) ? job.errors : [];
               reject(new Error(errors.length && errors[0].message ? errors[0].message : 'ingest job failed'));
+            } else {
+              reject(new Error('ingest job ' + status));
             }
           } else if (attempts > 2400) {
-            if (docPollTimer) window.clearInterval(docPollTimer);
-            docPollTimer = 0;
+            docClearJobPollTimer();
             reject(new Error('ingest job timed out'));
           }
         }).catch(function (error) {
-          if (docPollTimer) window.clearInterval(docPollTimer);
-          docPollTimer = 0;
+          docClearJobPollTimer();
           reject(error);
         });
       };
@@ -204,6 +320,9 @@ export const CLIENT_DOCUMENTS = `
     form.append('scopeId', scopeId);
     var chunkBox = $('doc-chunk');
     if (chunkBox && chunkBox.checked) form.append('chunk', 'true');
+    // Opt-in only: dedupeByContent is a server-side decision the operator makes.
+    var dedupeBox = $('doc-dedupe-content');
+    if (dedupeBox && dedupeBox.checked) form.append('dedupeByContent', 'true');
     return fetch(apiBase() + '/v1/ingest/batch', { method: 'POST', body: form })
       .then(function (response) {
         return response.text().then(function (text) {
@@ -215,7 +334,9 @@ export const CLIENT_DOCUMENTS = `
             throw new Error(data && (data.error || data.message) ? (data.error || data.message) : 'HTTP ' + response.status);
           }
           if (!data || !data.jobId) throw new Error('daemon did not return a jobId');
-          return docPollJob(String(data.jobId));
+          // Named so the Stop control can address exactly this job.
+          docActiveJobId = String(data.jobId);
+          return docPollJob(docActiveJobId);
         });
       });
   }
@@ -229,18 +350,73 @@ export const CLIENT_DOCUMENTS = `
     if (typeof refreshGraphStatsSummary === 'function') refreshGraphStatsSummary();
   }
 
-  function docStartUpload() {
-    if (!docFiles.length) return;
-    if (docFiles.length > DOC_MAX_FILES) {
-      notify('error', 'MAX 2,000 FILES PER UPLOAD · SELECT A SMALLER BATCH');
+  /** One owner for the ingest poll interval: every terminal path uses it. */
+  function docClearJobPollTimer() {
+    if (docPollTimer) window.clearInterval(docPollTimer);
+    docPollTimer = 0;
+  }
+
+  function docSetUploadStop(visible) {
+    var stop = $('doc-upload-stop');
+    if (!stop) return;
+    var show = Boolean(visible) && docCanWrite();
+    stop.hidden = !show;
+    if (show) stop.removeAttribute('hidden');
+    else stop.setAttribute('hidden', 'hidden');
+    stop.disabled = !show;
+  }
+
+  /**
+   * Operator Stop: no further batch is submitted, and the daemon is asked to
+   * abort the job that is in flight. The already-committed batches stay.
+   */
+  function docStopUpload() {
+    if (!docUploadRunning) {
+      notify('info', 'NOTHING TO STOP — NO UPLOAD IS RUNNING');
       return;
     }
+    docUploadAborted = true;
+    docUploadRunning = false;
+    docSetUploadStop(false);
+    var jobId = docActiveJobId;
+    var track = $('doc-progress');
+    var percent = track ? Number(track.getAttribute('aria-valuenow')) || 0 : 0;
+    docSetProgress(percent, 'STOPPING · NO FURTHER BATCHES WILL BE SUBMITTED');
+    var body = { scopeId: writeTargetScope('upload-target-scope') };
+    if (jobId) body.jobId = jobId;
+    settle('/v1/ingest/abort', { method: 'POST', body: body }).then(function (result) {
+      // The stopped job is over for this surface either way: drop the poll
+      // interval and paint the final report instead of waiting for a status
+      // answer that may never come.
+      docClearJobPollTimer();
+      if (typeof docFinishUpload === 'function') docFinishUpload();
+      if (!result.ok) {
+        notify('error', 'UPLOAD STOP FAILED · ' + (result.error && result.error.message ? result.error.message : 'daemon did not answer'));
+        return;
+      }
+      var data = result.data || {};
+      if (data.aborted === false) {
+        notify('info', 'NOTHING IN FLIGHT ON THE DAEMON · FURTHER BATCHES STOPPED');
+        return;
+      }
+      notify('ok', 'UPLOAD ABORTED · FURTHER BATCHES STOPPED');
+    });
+  }
+
+  function docStartUpload() {
+    if (!docFiles.length) return;
+    var caps = docIngestCaps();
+    if (docFiles.length > caps.maxFiles) {
+      notify('error', 'MAX ' + docCountLabel(caps.maxFiles) + ' FILES PER UPLOAD · SELECT A SMALLER BATCH');
+      return;
+    }
+    var batchBytes = Math.max(1024, Math.min(DOC_BATCH_BYTES, caps.maxBatchBytes));
     var batches = [];
     var current = [];
     var currentBytes = 0;
     docFiles.forEach(function (entry) {
       var size = entry.file.size || 0;
-      if (current.length >= DOC_BATCH_FILES || (current.length > 0 && currentBytes + size > DOC_BATCH_BYTES)) {
+      if (current.length >= DOC_BATCH_FILES || (current.length > 0 && currentBytes + size > batchBytes)) {
         batches.push(current);
         current = [];
         currentBytes = 0;
@@ -253,6 +429,34 @@ export const CLIENT_DOCUMENTS = `
     var start = $('doc-upload-start');
     var resultHost = $('doc-upload-result');
     if (start) start.disabled = true;
+    docUploadRunning = true;
+    docUploadAborted = false;
+    docActiveJobId = '';
+    docFinishUpload = null;
+    docSetUploadStop(true);
+    var failureRows = [];
+    var warningRows = [];
+    var uploadFinished = false;
+    var collectItems = function (job) {
+      var items = job && Array.isArray(job.items) ? job.items : [];
+      items.forEach(function (item) {
+        if (!item) return;
+        var name = docSafeName(item.filename || item.sourceUri || 'unknown');
+        if (Array.isArray(item.warnings) && item.warnings.length) {
+          warningRows.push({
+            filename: name,
+            warnings: item.warnings.slice(0, 4).map(function (warning) { return docSafeName(warning); })
+          });
+        }
+      });
+      var errors = job && Array.isArray(job.errors) ? job.errors : [];
+      errors.slice(0, 10).forEach(function (entry) {
+        failureRows.push({
+          filename: docSafeName(entry && entry.filename ? entry.filename : 'unknown'),
+          message: entry && entry.message ? String(entry.message) : 'unknown error'
+        });
+      });
+    };
     if (resultHost) {
       clear(resultHost);
       resultHost.appendChild(loading('UPLOADING ' + docCountLabel(docFiles.length) + ' FILES IN ' + batches.length + ' BATCHES'));
@@ -261,20 +465,68 @@ export const CLIENT_DOCUMENTS = `
     var evidence = 0;
     var failed = 0;
     var index = 0;
-    function nextBatch() {
-      if (index >= batches.length) {
-        if (start) start.disabled = false;
-        notify(failed ? 'info' : 'ok', 'UPLOAD COMPLETE · ' + docCountLabel(evidence) + ' EVIDENCE · ' + docCountLabel(failed) + ' FAILED');
-        if (resultHost) {
-          clear(resultHost);
-          resultHost.appendChild(kv([
-            ['FILES', docCountLabel(docFiles.length)],
-            ['BATCHES', batches.length],
-            ['EVIDENCE', docCountLabel(evidence)],
-            ['FAILED', docCountLabel(failed)]
-          ]));
+    var finish = function () {
+      // Stop can finish the report while a status answer is still in flight:
+      // the second arrival must not repaint (or re-notify) anything.
+      if (uploadFinished) return;
+      uploadFinished = true;
+      docFinishUpload = null;
+      docClearJobPollTimer();
+      var aborted = docUploadAborted;
+      docUploadRunning = false;
+      docActiveJobId = '';
+      docSetUploadStop(false);
+      if (start) start.disabled = docFiles.length === 0 || !docCanWrite();
+      notify(aborted ? 'info' : (failed || failureRows.length ? 'info' : 'ok'),
+        (aborted ? 'UPLOAD STOPPED · ' : 'UPLOAD COMPLETE · ') + docCountLabel(evidence) + ' EVIDENCE · ' + docCountLabel(failed) + ' FAILED');
+      if (resultHost) {
+        clear(resultHost);
+        var rows = [
+          ['FILES', docCountLabel(docFiles.length)],
+          ['BATCHES', batches.length + (failureRows.length ? ' · ' + failureRows.length + ' FAILED' : '')],
+          ['EVIDENCE', docCountLabel(evidence)],
+          ['FAILED', docCountLabel(failed)]
+        ];
+        if (docSkippedFiles.length > 0) rows.push(['SKIPPED', docCountLabel(docSkippedFiles.length) + ' OVER LIMIT']);
+        if (aborted) rows.push(['STOPPED', 'by operator — committed batches kept']);
+        resultHost.appendChild(kv(rows));
+        // Scanned PDFs and other partial parses warn per file: they are shown
+        // here so nothing is silently dropped after the job settles.
+        if (warningRows.length) {
+          resultHost.appendChild(el('h3', 'section-label', 'WARNINGS · ' + warningRows.length + ' FILE' + (warningRows.length === 1 ? '' : 'S')));
+          var warnList = el('div', 'claim-card__citations');
+          warningRows.slice(0, 10).forEach(function (entry) {
+            var item = el('div', 'ingest-error');
+            item.appendChild(mono(entry.filename));
+            entry.warnings.forEach(function (text) {
+              item.appendChild(el('p', 'small muted', text));
+            });
+            warnList.appendChild(item);
+          });
+          resultHost.appendChild(warnList);
         }
-        docAfterIngest();
+        if (failureRows.length) {
+          resultHost.appendChild(el('h3', 'section-label', 'FAILED FILES · ' + failureRows.length));
+          var failList = el('div', 'claim-card__citations');
+          failureRows.slice(0, 10).forEach(function (entry) {
+            var item = el('div', 'ingest-error');
+            item.appendChild(mono(entry.filename));
+            item.appendChild(el('p', 'small muted', entry.message));
+            failList.appendChild(item);
+          });
+          resultHost.appendChild(failList);
+        }
+      }
+      docAfterIngest();
+      if (aborted) {
+        var trackNode = $('doc-progress');
+        var finalPercent = trackNode ? Number(trackNode.getAttribute('aria-valuenow')) || 0 : 0;
+        docSetProgress(finalPercent, 'STOPPED · COMMITTED BATCHES KEPT');
+      }
+    };
+    var nextBatch = function () {
+      if (docUploadAborted || index >= batches.length) {
+        finish();
         return;
       }
       var batch = batches[index];
@@ -283,18 +535,26 @@ export const CLIENT_DOCUMENTS = `
       docSubmitBatch(batch, scopeId).then(function (job) {
         evidence += job.evidenceCount || 0;
         failed += job.failedFiles || 0;
+        collectItems(job);
         nextBatch();
-      }).catch(function (error) {
-        failed += batch.length;
-        if (start) start.disabled = false;
-        notify('error', 'BATCH ' + index + ' FAILED · ' + (error && error.message ? error.message : 'unknown'));
-        if (resultHost) {
-          clear(resultHost);
-          resultHost.appendChild(errorPanel('UPLOAD REJECTED', error));
+      }, function (error) {
+        var message = error && error.message ? String(error.message) : 'unknown error';
+        if (docUploadAborted) {
+          // A user-stopped batch is not a failed batch: keep the FAILED count
+          // and the failure list honest, and end the queue here.
+          notify('info', 'BATCH ' + index + '/' + batches.length + ' STOPPED · ' + message);
+          nextBatch();
+          return;
         }
-        docAfterIngest();
+        failed += batch.length;
+        failureRows.push({ filename: 'BATCH ' + index + '/' + batches.length + ' · ' + batch.length + ' FILES', message: message });
+        // One rejected batch never aborts the remaining ones: only an explicit
+        // Stop (or a finished queue) ends the loop.
+        notify('error', 'BATCH ' + index + '/' + batches.length + ' FAILED · ' + message + ' · CONTINUING');
+        nextBatch();
       });
-    }
+    };
+    docFinishUpload = finish;
     nextBatch();
   }
 
@@ -308,6 +568,8 @@ export const CLIENT_DOCUMENTS = `
     var body = { path: path, scopeId: writeTargetScope('upload-target-scope') };
     var chunkBox = $('doc-chunk');
     if (chunkBox && chunkBox.checked) body.chunk = true;
+    var dedupeBox = $('doc-dedupe-content');
+    if (dedupeBox && dedupeBox.checked) body.dedupeByContent = true;
     var start = $('doc-dir-start');
     if (start) start.disabled = true;
     docSetProgress(0, 'SUBMITTING DIRECTORY IMPORT');
@@ -1381,6 +1643,19 @@ export const CLIENT_DOCUMENTS = `
     if (reembed) applyWriteGate(reembed, docReembedVisible);
     var start = $('doc-upload-start');
     if (start) start.disabled = docFiles.length === 0 || !docCanWrite();
+    var visionStart = $('doc-vision-start');
+    if (visionStart) {
+      visionStart.textContent = docVisionRunning ? 'Captioning images…' : 'Caption images';
+      applyWriteGate(visionStart, docVisionVisible, !docVisionActive() || docVisionRunning);
+    }
+    var visionStop = $('doc-vision-stop');
+    if (visionStop) {
+      var showVisionStop = docVisionRunning && docCanWrite();
+      visionStop.hidden = !showVisionStop;
+      if (showVisionStop) visionStop.removeAttribute('hidden');
+      else visionStop.setAttribute('hidden', 'hidden');
+      visionStop.disabled = !showVisionStop;
+    }
   }
 
   // ---- Tier D coverage, per-document status and gap enrichment -----------
@@ -1541,6 +1816,9 @@ export const CLIENT_DOCUMENTS = `
     var hint = $('docs-coverage-hint');
     var llmOn = docLlmActive();
     docCoverage = coverage && typeof coverage === 'object' ? coverage : null;
+    // Image coverage is a sibling statement, never folded into the text Tier D
+    // number: 'graphComplete' and 'visionComplete' must stay distinguishable.
+    docRenderVisionCoverage(error ? null : docCoverage);
     if (error) {
       banner.setAttribute('data-state', 'unknown');
       if (title) title.textContent = 'Tier D coverage unavailable — ' +
@@ -1618,6 +1896,270 @@ export const CLIENT_DOCUMENTS = `
     }
     docGapsVisible = true;
     docApplyActionGates();
+  }
+
+  // ---- Vision (image captioning) coverage and actions ---------------------
+
+  /** The fourth capability light's payload, or an honest off-shape. */
+  function docVisionCap() {
+    var caps = state && state.capabilities ? state.capabilities : null;
+    var vision = caps && caps.vision && typeof caps.vision === 'object' ? caps.vision : null;
+    if (!vision) return { active: false, mode: 'off', model: '', concurrency: 0, reason: 'vision_unconfigured' };
+    return vision;
+  }
+
+  function docVisionActive() {
+    return Boolean(docVisionCap().active);
+  }
+
+  /** 'vision_unconfigured' / 'vision_unavailable', or '' while vision is on. */
+  function docVisionReason() {
+    var vision = docVisionCap();
+    if (vision.active) return '';
+    return String(vision.reason || 'vision_unconfigured');
+  }
+
+  /** Normalize 'coverage.vision'; absent fields never invent a number. */
+  function docVisionNumbers(vision) {
+    var source = vision || {};
+    var total = Math.max(0, docTierCount(source.imagesTotal));
+    var captioned = Math.max(0, docTierCount(source.imagesCaptioned));
+    var skipped = Math.max(0, docTierCount(
+      source.imagesSkippedLowSignal !== undefined ? source.imagesSkippedLowSignal : source.imagesSkipped
+    ));
+    // A per-document row carries no imagesPending: derive it from the terminal
+    // counters instead of pretending every image still waits.
+    var pending = source.imagesPending !== undefined
+      ? Math.max(0, docTierCount(source.imagesPending))
+      : Math.max(0, total - captioned - skipped);
+    return {
+      documents: Math.max(0, docTierCount(source.documentsWithImages)),
+      total: total,
+      captioned: captioned,
+      skipped: skipped,
+      failed: Math.max(0, docTierCount(source.imagesFailed)),
+      pending: pending,
+      complete: source.visionComplete === true
+    };
+  }
+
+  /**
+   * Paint (or hide) the image-caption strip. It renders only when the daemon
+   * reports at least one image in this scope, and its percentage is image
+   * coverage — never a second copy of the text Tier D number.
+   */
+  function docRenderVisionCoverage(coverage) {
+    var host = $('docs-vision-coverage');
+    var title = $('docs-vision-coverage-title');
+    var hint = $('docs-vision-coverage-hint');
+    var percentNode = $('docs-vision-coverage-percent');
+    var action = $('doc-vision-start');
+    var vision = coverage && coverage.vision && typeof coverage.vision === 'object' ? coverage.vision : null;
+    var n = docVisionNumbers(vision);
+    if (!vision || n.total <= 0) {
+      docVisionVisible = false;
+      if (host) {
+        host.hidden = true;
+        host.setAttribute('hidden', 'hidden');
+        host.setAttribute('data-state', 'unknown');
+      }
+      if (title) title.textContent = 'Image captions';
+      if (hint) hint.textContent = '';
+      if (percentNode) { percentNode.textContent = '—'; percentNode.setAttribute('data-state', 'unknown'); }
+      if (action) action.textContent = 'Caption images';
+      docApplyActionGates();
+      return;
+    }
+    docVisionVisible = true;
+    if (host) {
+      host.hidden = false;
+      host.removeAttribute('hidden');
+      host.setAttribute('data-state', n.pending > 0 ? 'gaps' : 'complete');
+    }
+    var done = n.captioned + n.skipped;
+    var percent = Math.max(0, Math.min(100, Math.round((done / n.total) * 100)));
+    if (title) {
+      title.textContent = 'Images: ' + docCountLabel(n.captioned) + '/' + docCountLabel(n.total) + ' captioned · ' +
+        (n.complete ? 'vision complete' : docCountLabel(n.pending) + ' pending');
+    }
+    if (percentNode) {
+      percentNode.textContent = percent + '%';
+      percentNode.setAttribute('data-state', n.pending > 0 ? 'gaps' : 'complete');
+    }
+    if (hint) {
+      var textComplete = coverage.graphComplete === true;
+      hint.textContent = docCountLabel(n.documents) + ' document' + (n.documents === 1 ? '' : 's') + ' with images' +
+        (n.skipped > 0 ? ' · ' + docCountLabel(n.skipped) + ' low-signal skipped' : '') +
+        (n.failed > 0 ? ' · ' + docCountLabel(n.failed) + ' failed' : '') +
+        ' · image coverage is separate from text Tier D (' + (textComplete ? 'text complete' : 'text gaps') + ')';
+    }
+    if (action) {
+      action.textContent = docVisionRunning ? 'Captioning images…' : 'Caption images';
+      action.title = docVisionActive()
+        ? (n.complete
+            ? 'Recaption every pending or previously failed image in this scope.'
+            : 'Caption the ' + docCountLabel(n.pending || n.total) + ' image' + ((n.pending || n.total) === 1 ? '' : 's') + ' still waiting in this scope.')
+        : 'Vision is off (' + docVisionReason() + ') — configure a vision-capable model to caption images.';
+    }
+    docApplyActionGates();
+  }
+
+  /** One live line for a running caption backfill: done/total, cache, errors. */
+  function docVisionJobLabel(data) {
+    var source = data && data.progress && typeof data.progress === 'object' ? data.progress : (data || {});
+    var captioned = docTierCount(source.imagesCaptioned !== undefined ? source.imagesCaptioned : source.captioned);
+    var total = docTierCount(source.imagesTotal !== undefined ? source.imagesTotal : source.total);
+    var pending = docTierCount(source.imagesPending !== undefined ? source.imagesPending : source.pending);
+    var failed = docTierCount(source.imagesFailed !== undefined ? source.imagesFailed : source.failed);
+    var cacheHits = docTierCount(source.cacheHits !== undefined ? source.cacheHits : source.cache_hits);
+    var label = 'Captioning images · ' + docCountLabel(captioned) + '/' + docCountLabel(total);
+    if (cacheHits > 0) label += ' · ' + docCountLabel(cacheHits) + ' cache hits';
+    if (pending > 0) label += ' · ' + docCountLabel(pending) + ' pending';
+    if (failed > 0) label += ' · ' + docCountLabel(failed) + ' failed';
+    return label;
+  }
+
+  function docVisionJobFinished(data) {
+    var status = String((data && (data.status || data.state)) || '').toLowerCase();
+    return status === 'completed' || status === 'complete' || status === 'done' || status === 'success' ||
+      status === 'failed' || status === 'error' || status === 'cancelled' || status === 'canceled' ||
+      status === 'aborted' || status === 'vision_unavailable';
+  }
+
+  function docStopVisionPolling() {
+    if (docVisionPollTimer) window.clearInterval(docVisionPollTimer);
+    docVisionPollTimer = 0;
+  }
+
+  /** Live progress: imagesCaptioned / imagesTotal, cache hits, Stop. */
+  function docPollVision(scopeId) {
+    docStopVisionPolling();
+    var attempts = 0;
+    // The daemon reads 'scope' (or 'scope_id') — never 'scopeId' — on status.
+    var path = '/v1/vision/status?scope=' + enc(scopeId) + (docVisionJobId ? '&jobId=' + enc(docVisionJobId) : '');
+    var tick = function () {
+      attempts += 1;
+      settle(path).then(function (result) {
+        if (!result.ok) {
+          docStopVisionPolling();
+          docVisionRunning = false;
+          docApplyActionGates();
+          notify('error', 'VISION STATUS FAILED · ' + (result.error && result.error.message ? result.error.message : 'daemon did not answer'));
+          if (typeof loadDocsCoverage === 'function') loadDocsCoverage();
+          return;
+        }
+        var data = result.data || {};
+        var hint = $('docs-vision-coverage-hint');
+        if (hint) hint.textContent = docVisionJobLabel(data);
+        var host = $('docs-vision-coverage');
+        if (host) {
+          host.hidden = false;
+          host.removeAttribute('hidden');
+          host.setAttribute('data-state', 'running');
+        }
+        var title = $('docs-vision-coverage-title');
+        if (title) title.textContent = 'Images: captions in progress';
+        var percentNode = $('docs-vision-coverage-percent');
+        if (percentNode) {
+          var source = data && data.progress && typeof data.progress === 'object' ? data.progress : data;
+          var captioned = docTierCount(source.imagesCaptioned !== undefined ? source.imagesCaptioned : source.captioned);
+          var total = docTierCount(source.imagesTotal !== undefined ? source.imagesTotal : source.total);
+          percentNode.textContent = total > 0 ? Math.round((captioned / total) * 100) + '%' : 'LIVE';
+          percentNode.setAttribute('data-state', 'running');
+        }
+        if (docVisionJobFinished(data)) {
+          docStopVisionPolling();
+          docVisionRunning = false;
+          docVisionJobId = '';
+          docApplyActionGates();
+          var status = String((data.status || data.state) || '').toLowerCase();
+          if (status === 'failed' || status === 'error') notify('error', 'IMAGE CAPTIONING FAILED');
+          else if (status === 'aborted' || status === 'cancelled' || status === 'canceled') notify('info', 'IMAGE CAPTIONING STOPPED · captioned images kept');
+          else if (status === 'vision_unavailable' || data.visionUnavailable === true) notify('info', 'VISION UNAVAILABLE · ' + docVisionReason());
+          else notify('ok', 'IMAGE CAPTIONING COMPLETE · coverage refreshed');
+          if (typeof loadDocsCoverage === 'function') loadDocsCoverage();
+          if (typeof loadDocuments === 'function') loadDocuments(docOffset);
+          return;
+        }
+        if (attempts > 2400) {
+          docStopVisionPolling();
+          docVisionRunning = false;
+          docApplyActionGates();
+          notify('error', 'VISION STATUS TIMED OUT · re-open Documents to re-read coverage');
+        }
+      });
+    };
+    tick();
+    docVisionPollTimer = window.setInterval(tick, 1000);
+  }
+
+  /**
+   * Start POST /v1/vision for one scope (and optionally one document), then
+   * follow GET /v1/vision/status until the daemon reports a terminal state.
+   */
+  function docStartVisionJob(options) {
+    options = options || {};
+    if (!docVisionActive()) {
+      notify('info', 'VISION IS OFF · ' + docVisionReason().toUpperCase());
+      return Promise.resolve({ ok: false, reason: 'vision-off' });
+    }
+    var scopeId = writeScopeValue(options.scopeId);
+    var sourceUri = options.sourceUri ? String(options.sourceUri) : '';
+    var body = { scopeId: scopeId };
+    if (sourceUri) body.sourceUri = sourceUri;
+    docVisionRunning = true;
+    docApplyActionGates();
+    notify('info', 'STARTING IMAGE CAPTIONING' + (sourceUri ? ' · ' + docSafeName(sourceUri) : ''));
+    return settle('/v1/vision', { body: body }).then(function (result) {
+      if (!result.ok) {
+        docVisionRunning = false;
+        docApplyActionGates();
+        notify('error', 'IMAGE CAPTIONING FAILED TO START · ' + (result.error && result.error.message ? result.error.message : 'daemon did not answer'));
+        return { ok: false, reason: 'start-failed' };
+      }
+      var data = result.data || {};
+      docVisionJobId = String(data.jobId || data.id || data.job_id || '');
+      var hint = $('docs-vision-coverage-hint');
+      if (hint) hint.textContent = docVisionJobLabel(data);
+      docPollVision(scopeId);
+      return { ok: true, jobId: docVisionJobId };
+    });
+  }
+
+  function docStartVision() {
+    return docStartVisionJob({});
+  }
+
+  function docVisionCaptionDocument(doc) {
+    var sourceUri = doc && doc.sourceUri ? String(doc.sourceUri) : '';
+    if (!sourceUri) return Promise.resolve({ ok: false, reason: 'no-source' });
+    return docStartVisionJob({ scopeId: docWriteScope(doc), sourceUri: sourceUri });
+  }
+
+  /** Operator Stop for the caption backfill: polling stops, daemon is asked. */
+  function docStopVision() {
+    if (!docVisionRunning) {
+      notify('info', 'NOTHING TO STOP — NO IMAGE CAPTIONING JOB IS RUNNING');
+      return;
+    }
+    var jobId = docVisionJobId;
+    docVisionRunning = false;
+    docVisionJobId = '';
+    docStopVisionPolling();
+    docApplyActionGates();
+    var body = { scopeId: writeScopeValue() };
+    if (jobId) body.jobId = jobId;
+    settle('/v1/vision/abort', { method: 'POST', body: body }).then(function (result) {
+      if (!result.ok) {
+        notify('error', 'VISION STOP FAILED · ' + (result.error && result.error.message ? result.error.message : 'daemon did not answer'));
+        return;
+      }
+      var data = result.data || {};
+      notify(data.aborted === false ? 'info' : 'ok',
+        data.aborted === false ? 'IMAGE CAPTIONING ALREADY FINISHED' : 'IMAGE CAPTIONING STOPPED · captioned images kept');
+      if (typeof loadDocsCoverage === 'function') loadDocsCoverage();
+      if (typeof loadDocuments === 'function') loadDocuments(docOffset);
+    });
   }
 
   /**
@@ -1711,6 +2253,24 @@ export const CLIENT_DOCUMENTS = `
   function docDocumentName(doc) {
     var name = doc.filename || doc.title || doc.sourceUri || '';
     return docSafeName(name);
+  }
+
+  /**
+   * Compact per-row image coverage ('3/8 img'). Rendered only for a document
+   * that actually registered images, so text-only rows stay uncluttered and a
+   * daemon without the vision layer never shows a fabricated badge.
+   */
+  function docVisionBadge(doc) {
+    var vision = doc && doc.vision && typeof doc.vision === 'object' ? doc.vision : null;
+    if (!vision) return null;
+    var n = docVisionNumbers(vision);
+    if (n.total <= 0) return null;
+    var badge = el('span', 'badge badge--vision', docCountLabel(n.captioned) + '/' + docCountLabel(n.total) + ' img');
+    badge.setAttribute('data-vision', n.captioned >= n.total ? 'complete' : 'pending');
+    badge.title = docCountLabel(n.captioned) + ' of ' + docCountLabel(n.total) + ' images captioned' +
+      (n.failed > 0 ? ' · ' + docCountLabel(n.failed) + ' failed' : '') +
+      (n.skipped > 0 ? ' · ' + docCountLabel(n.skipped) + ' low-signal skipped' : '');
+    return badge;
   }
 
   function docDeleteDocument(doc) {
@@ -1844,6 +2404,8 @@ export const CLIENT_DOCUMENTS = `
         nameCell.appendChild(el('div', 'doc-name', docDocumentName(doc)));
         var uri = doc.sourceUri ? String(doc.sourceUri) : '';
         if (uri) nameCell.appendChild(mono(shortId(uri), 'small muted'));
+        var visionBadge = docVisionBadge(doc);
+        if (visionBadge) nameCell.appendChild(visionBadge);
         row.appendChild(nameCell);
         if (allScopes) {
           var scopeCell = el('td');
@@ -1867,6 +2429,18 @@ export const CLIENT_DOCUMENTS = `
           var enrichBtn = gateWriteControl(button('Enrich', 'btn--sm', function () { docStartDocEnrichment(doc); }));
           enrichBtn.title = 'Run Tier D LLM extraction for this document only.';
           actionCell.appendChild(enrichBtn);
+        }
+        if (doc && doc.vision && docTierCount(doc.vision.imagesTotal) > 0 && doc.sourceUri) {
+          var rowVision = docVisionNumbers(doc.vision);
+          var captionBtn = gateWriteControl(button('Caption', 'btn--sm', function () { docVisionCaptionDocument(doc); }));
+          var captionActive = docVisionActive();
+          // Never undo gateWriteControl(): a read-only key keeps it disabled.
+          captionBtn.disabled = captionBtn.disabled || !captionActive;
+          captionBtn.title = captionActive
+            ? 'Caption the ' + docCountLabel(rowVision.pending) + ' uncaptioned image' +
+              (rowVision.pending === 1 ? '' : 's') + ' of this document.'
+            : 'Vision is off (' + docVisionReason() + ') — configure a vision-capable model to caption images.';
+          actionCell.appendChild(captionBtn);
         }
         actionCell.appendChild(gateWriteControl(button('Archive', 'btn--sm', function () { docArchiveDocument(doc); })));
         actionCell.appendChild(gateWriteControl(button('Delete', 'btn--danger btn--sm', function () { docDeleteDocument(doc); })));
@@ -2020,7 +2594,16 @@ export const CLIENT_DOCUMENTS = `
     if (input) {
       input.addEventListener('change', function () {
         docFiles = [];
+        docSkippedFiles = [];
         docAddFiles(input.files);
+      });
+    }
+    var folderInput = $('doc-folder-input');
+    if (folderInput) {
+      folderInput.addEventListener('change', function () {
+        docFiles = [];
+        docSkippedFiles = [];
+        docAddFiles(folderInput.files);
       });
     }
     if (drop) {
@@ -2042,6 +2625,12 @@ export const CLIENT_DOCUMENTS = `
       drop.addEventListener('drop', function (event) { docCollectDrop(event); });
     }
     if (start) start.addEventListener('click', function () { docStartUpload(); });
+    var uploadStop = $('doc-upload-stop');
+    if (uploadStop) uploadStop.addEventListener('click', function () { docStopUpload(); });
+    var visionStart = $('doc-vision-start');
+    if (visionStart) visionStart.addEventListener('click', function () { docStartVision(); });
+    var visionStop = $('doc-vision-stop');
+    if (visionStop) visionStop.addEventListener('click', function () { docStopVision(); });
     if (dirStart) dirStart.addEventListener('click', function () { docStartDirectory(); });
     if (ghVendor) ghVendor.addEventListener('change', function () {
       docSyncGitVendorUi();

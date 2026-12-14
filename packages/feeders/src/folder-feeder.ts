@@ -4,9 +4,9 @@
  * with incremental delta sync.
  *
  * Markdown, plain text and source files are chunked verbatim; institutional
- * formats (`.html`, `.csv`, `.docx`, `.pptx`, `.epub`, `.pdf`, `.json`,
- * `.yaml`, …) are normalized through `@mocaos/cortex-parsers` first. State
- * lives in a small JSON file: per file we keep the content hash plus the
+ * formats (`.html`, `.csv`, `.docx`, `.pptx`, `.xlsx`, `.xml`, `.epub`, `.pdf`,
+ * `.json`, `.yaml`, …) are normalized through `@mocaos/cortex-parsers` first.
+ * State lives in a small JSON file: per file we keep the content hash plus the
  * `chunkId -> evidenceId` map. Unchanged files are skipped before any chunking
  * or embedding; edited files only emit evidence for new chunks and only forget
  * chunks that disappeared; deleted files forget every chunk they owned.
@@ -24,7 +24,7 @@ import {
 import { dirname, join, relative, resolve, sep } from "node:path";
 
 import { sha256Hex, type CortexEngine, type IntegrityLevel, type PrincipalKeypair } from "@mocaos/cortex-core";
-import { parseDocument } from "@mocaos/cortex-parsers";
+import { parseDocument, SUPPORTED_TEXT_AND_DOCUMENT_EXTENSIONS } from "@mocaos/cortex-parsers";
 
 import { DEFAULT_MAX_CHARS } from "./chunker.ts";
 import { createPathFilter } from "./glob.ts";
@@ -35,51 +35,42 @@ import {
   type IngestSource,
 } from "./ingest.ts";
 
-/** File extensions ingested by default. */
-export const DEFAULT_INCLUDE_GLOBS: readonly string[] = [
-  "**/*.md",
-  "**/*.mdx",
-  "**/*.txt",
-  "**/*.rst",
-  "**/*.ts",
-  "**/*.tsx",
-  "**/*.js",
-  "**/*.py",
-  "**/*.rs",
-  "**/*.go",
-  "**/*.json",
-  "**/*.yaml",
-  "**/*.html",
-  "**/*.htm",
-  "**/*.csv",
-  "**/*.tsv",
-  "**/*.docx",
-  "**/*.pptx",
-  "**/*.epub",
-  "**/*.pdf",
+/**
+ * Extensions ingested verbatim (never routed through `parseDocument()`):
+ * Markdown, plain text, reStructuredText and source code.
+ */
+export const VERBATIM_TEXT_EXTENSIONS: readonly string[] = [
+  "md",
+  "markdown",
+  "mdx",
+  "txt",
+  "text",
+  "log",
+  "rst",
+  "ts",
+  "tsx",
+  "js",
+  "py",
+  "rs",
+  "go",
 ];
 
 /**
  * Extensions that are read as bytes and normalized through
  * `parseDocument()` before chunking (institutional documents).
- * Everything else (Markdown, plain text, source code) is ingested verbatim.
+ *
+ * Derived from `@mocaos/cortex-parsers`' single authoritative extension list
+ * minus {@link VERBATIM_TEXT_EXTENSIONS}, so a newly supported format (`.xlsx`,
+ * `.xml`, …) is picked up here without a second hand-maintained list.
  */
-export const PARSED_DOCUMENT_EXTENSIONS: readonly string[] = [
-  "html",
-  "htm",
-  "xhtml",
-  "csv",
-  "tsv",
-  "tab",
-  "docx",
-  "pptx",
-  "epub",
-  "pdf",
-  "json",
-  "jsonl",
-  "ndjson",
-  "yaml",
-  "yml",
+export const PARSED_DOCUMENT_EXTENSIONS: readonly string[] = SUPPORTED_TEXT_AND_DOCUMENT_EXTENSIONS.filter(
+  (extension) => !VERBATIM_TEXT_EXTENSIONS.includes(extension),
+);
+
+/** File extensions ingested by default (verbatim text plus parsed documents). */
+export const DEFAULT_INCLUDE_GLOBS: readonly string[] = [
+  ...VERBATIM_TEXT_EXTENSIONS.map((extension) => `**/*.${extension}`),
+  ...PARSED_DOCUMENT_EXTENSIONS.map((extension) => `**/*.${extension}`),
 ];
 
 function extensionOf(path: string): string {

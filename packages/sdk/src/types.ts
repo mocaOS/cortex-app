@@ -97,6 +97,7 @@ export type {
   ScopeDocumentSummary,
   ScopeDocumentsOptions,
   ScopeDocumentsResult,
+  ScopeDocumentsCoverage,
   ScopeFacet,
   ScopeKind,
   ScopeOntology,
@@ -136,6 +137,9 @@ export {
 
 export type { DatabaseHandle } from "@mocaos/cortex-core";
 export type { Embedder } from "@mocaos/cortex-core";
+/** Scope-wide image coverage (`coverage.vision`) — the same shape core emits. */
+export type { VisionCoverageSummary } from "@mocaos/cortex-core";
+import type { VisionCoverageSummary } from "@mocaos/cortex-core";
 
 import type {
   ApprovalResult,
@@ -418,6 +422,35 @@ export interface HealthCapabilities {
     concurrency: number;
     autoEnrich: boolean;
   };
+  /** Present on a daemon that can route documents through a Docling parser. */
+  docling?: {
+    configured: boolean;
+  };
+  /**
+   * Present on a daemon that knows its vision (image captioning) role: the
+   * resolved mode (`dedicated` / `fallback` / `off`), the model it would call,
+   * and — once a real call or probe decided — the verdict. O(1) and syscall-free
+   * on the daemon side, so it never slows a liveness probe.
+   */
+  vision?: VisionCapability;
+}
+
+/** How a daemon's vision role is wired. */
+export type VisionMode = "dedicated" | "fallback" | "off";
+
+/** Why vision is not active; `null` when it is. */
+export type VisionUnavailableReason =
+  | "vision_unconfigured"
+  | "vision_unavailable"
+  | "vision_probe_failed";
+
+/** Health-safe vision capability view (never a URL, key or key path). */
+export interface VisionCapability {
+  active: boolean;
+  mode: VisionMode;
+  model: string | null;
+  concurrency: number;
+  reason: VisionUnavailableReason | null;
 }
 
 /** Liveness/identity payload returned by both clients. */
@@ -429,7 +462,314 @@ export interface CortexHealth {
   scopeId?: string;
   /** Present on daemons that expose the 3-light capability contract. */
   capabilities?: HealthCapabilities;
+  /**
+   * Bulk-ingest caps, so a caller can reject an oversized batch before it
+   * uploads a single byte. Absent on a daemon that predates `/v1/ingest/*`.
+   */
+  ingest?: {
+    /** Per-file document cap in bytes. */
+    maxFileBytes: number;
+    /** Per-image cap in bytes (deliberately tighter than documents). */
+    maxImageBytes: number;
+    /** Whole-batch payload cap in bytes. */
+    maxBatchBytes: number;
+    /** Files accepted per job. */
+    maxFiles: number;
+  };
   [key: string]: unknown;
+}
+
+// ---------------------------------------------------------------------------
+// Bulk ingest (`/v1/ingest/*`): uploads, server-side directories and jobs
+// ---------------------------------------------------------------------------
+
+/** Lifecycle state of one bulk ingest job. */
+export type IngestJobStatus = "queued" | "running" | "completed" | "failed" | "cancelled";
+
+/** One file-level failure inside an ingest job (the daemon keeps the first 50). */
+export interface IngestJobError {
+  filename: string;
+  message: string;
+  code?: string;
+}
+
+/**
+ * Per-file receipt for one accepted upload or directory entry.
+ *
+ * `evidenceIds` are the records the gateway actually wrote (a chunked document
+ * has several), while `hasMedia`/`mediaType` make a raster upload visible in a
+ * batch response without leaking the stripped bytes into the job status.
+ */
+export interface IngestItemReceipt {
+  filename: string;
+  /** Canonical source uri the record was written under (e.g. `upload://a.png`). */
+  sourceUri?: string;
+  evidenceIds: string[];
+  evidenceCount: number;
+  hasMedia: boolean;
+  mediaType?: string;
+  mediaSha256?: string;
+  width?: number;
+  height?: number;
+  caption?: string;
+  strippedSegments?: string[];
+  warnings?: string[];
+  /** Set when the same content was already present under another source uri. */
+  duplicateOf?: string;
+}
+
+/**
+ * One bulk ingest job, live or read back from the durable job ledger.
+ *
+ * Counters are the daemon's own; `accepted` is the number of files the
+ * acceptance step took, `processedFiles` how many the worker finished, and
+ * `items` one receipt per accepted file (bounded memory: first 2,000 files).
+ */
+export interface IngestJob {
+  id: string;
+  /** The daemon's ledger spelling of `id`, when it reports both. */
+  jobId?: string;
+  kind: "upload" | "directory";
+  status: IngestJobStatus;
+  scopeId: string;
+  totalFiles: number;
+  accepted?: number;
+  processedFiles: number;
+  evidenceCount: number;
+  failedFiles: number;
+  duplicateFiles: number;
+  blockedFiles: number;
+  warningFiles?: number;
+  skippedFiles?: number;
+  bytes: number;
+  processedBytes?: number;
+  /** File the worker is currently parsing. */
+  currentFile?: string;
+  elapsedMs?: number;
+  /** Remaining wall-clock estimate, when the daemon can compute one. */
+  etaMs?: number;
+  createdAt: number;
+  startedAt?: number;
+  finishedAt?: number;
+  sourcePath?: string;
+  errors: IngestJobError[];
+  items?: IngestItemReceipt[];
+  /** Auto-KG entities newly promoted into the visible graph by this job. */
+  graphEntities?: number;
+  /** Auto-KG co-occurrence relations newly promoted by this job. */
+  graphRelations?: number;
+  /** Wall-clock time of the post-ingest graph promotion. */
+  graphBuildElapsedMs?: number;
+  /** Set when graph promotion failed; the evidence itself is still committed. */
+  graphBuildError?: string;
+  /** True when the answer came from the durable ledger after a restart. */
+  durable?: boolean;
+}
+
+/**
+ * One file handed to `ingestBatch()`.
+ *
+ * Either `text`, `contentBase64` or `content` carries the payload; the binary
+ * form is base64-encoded in JSON mode and sent as a Blob part in multipart
+ * mode. `name` keeps its extension, because that is what the daemon parses.
+ */
+export interface IngestBatchFileInput {
+  name: string;
+  /** Plain-text payload (JSON mode). */
+  text?: string;
+  /** Raw bytes; JSON mode base64-encodes them, multipart sends a Blob part. */
+  content?: Uint8Array | ArrayBuffer | Blob;
+  /** Pre-encoded payload (JSON mode); a `data:` URI prefix is tolerated. */
+  contentBase64?: string;
+  /** Declared MIME type, preserved on the multipart part. */
+  mimeType?: string;
+}
+
+/** Options for `ingestBatch()`. */
+export interface IngestBatchOptions {
+  scopeId?: string;
+  chunk?: boolean;
+  dedupeByContent?: boolean;
+  /**
+   * Force the wire format. Omitted means JSON when every file already carries
+   * `text`/`contentBase64`, and multipart as soon as one file carries bytes.
+   */
+  mode?: "multipart" | "json";
+}
+
+/** `202` answer of `POST /v1/ingest/batch` (and, plus `path`, of `/v1/ingest/dir`). */
+export interface IngestBatchAccepted {
+  success: boolean;
+  jobId: string;
+  accepted: number;
+  bytes: number;
+  status: IngestJobStatus;
+  /** True when at least one accepted file carries a raster payload. */
+  hasMedia?: boolean;
+  /** Acceptance-time receipts, one per file, already naming each image. */
+  items?: IngestItemReceipt[];
+}
+
+/** Body for `ingestDir()`: one allowlisted server-side directory. */
+export interface IngestDirInput {
+  path: string;
+  scopeId?: string;
+  chunk?: boolean;
+  dedupeByContent?: boolean;
+}
+
+/** Options for `ingestStatus()`: a named job, or the newest job of one scope. */
+export interface IngestStatusOptions {
+  jobId?: string;
+  scopeId?: string;
+}
+
+/** Options for `ingestJobs()`. */
+export interface IngestJobsOptions {
+  /** Newest-first page size; the daemon caps it at its 100-job history. */
+  limit?: number;
+}
+
+/** `GET /v1/ingest/jobs` — this daemon's recent ingest jobs, newest first. */
+export interface IngestJobsResponse {
+  success: boolean;
+  jobs: IngestJob[];
+}
+
+/** Options for `abortIngest()`. */
+export interface AbortIngestOptions {
+  jobId?: string;
+  scopeId?: string;
+}
+
+/** `POST /v1/ingest/abort` — the in-flight ingest job was terminated. */
+export interface AbortIngestResponse {
+  success: boolean;
+  /** The job that was terminated, when the daemon names it. */
+  jobId?: string;
+  aborted: boolean;
+  /** Lifecycle state after the abort; absent when nothing was in flight. */
+  status?: IngestJobStatus;
+}
+
+/** Options for `waitForIngestJob()`. */
+export interface IngestWaitOptions {
+  /** Delay between status polls in milliseconds. Defaults to `250`. */
+  pollIntervalMs?: number;
+  /** Hard ceiling for the whole wait in milliseconds. Defaults to five minutes. */
+  timeoutMs?: number;
+  /** Called with every polled snapshot, including the terminal one. */
+  onProgress?: (job: IngestJob) => void;
+  /** Aborting rejects with `CortexError("aborted")`. */
+  signal?: AbortSignal;
+}
+
+// ---------------------------------------------------------------------------
+// Vision (`/v1/vision*`): image captioning over registered document images
+// ---------------------------------------------------------------------------
+
+/** Body for `startVision()`: one scope (optionally one document) of images. */
+export interface VisionJobOptions {
+  /** Target scope; falls back to the client's write scope. */
+  scopeId?: string;
+  /** Restrict the run to one parent document URI (exact match). */
+  sourceUri?: string;
+  /**
+   * Plan only: counts pending images and cache hits with **0 provider calls and
+   * 0 writes**, and resolves with the plan instead of starting a job.
+   */
+  dryRun?: boolean;
+  /** Parallel caption calls, clamped to 1…32 by the daemon. */
+  concurrency?: number;
+  /** Upper bound on images selected for this run. */
+  maxImages?: number;
+  /** Attach the image bytes as `evidence.media` (default `true`). */
+  storeMedia?: boolean;
+}
+
+/** `POST /v1/vision` — a dry-run plan (`200`) or a started job (`202`). */
+export interface VisionStartResponse {
+  success: boolean;
+  scopeId: string;
+  model?: string;
+  /** Present when a job was started (or one was already running). */
+  jobId?: string;
+  /** `"running"` for a started job; `"dryRun"`-only answers omit it. */
+  status?: string;
+  dryRun?: boolean;
+  alreadyRunning?: boolean;
+  /** Plan counters (dry run) — also present on the first status poll. */
+  imagesTotal?: number;
+  imagesCaptioned?: number;
+  imagesSkippedLowSignal?: number;
+  imagesFailed?: number;
+  cacheHits?: number;
+  modelCalls?: number;
+  inputTokens?: number;
+  outputTokens?: number;
+  elapsedMs?: number;
+  storeMedia?: boolean;
+  concurrency?: number;
+  [key: string]: unknown;
+}
+
+/** One per-image failure inside a vision run (bounded by the worker). */
+export interface VisionJobError {
+  imageId: string;
+  message: string;
+  code?: string;
+}
+
+/** Options for `visionStatus()`: one named job, or one scope's newest job. */
+export interface VisionStatusOptions {
+  jobId?: string;
+  scopeId?: string;
+}
+
+/** `GET /v1/vision/status` — live job progress, scope coverage and capability. */
+export interface VisionStatusResponse {
+  success: boolean;
+  jobId: string | null;
+  scopeId: string;
+  /** `idle` when this scope has never run a vision job. */
+  status: string;
+  model?: string | null;
+  lastStatus?: string;
+  sourceUri?: string;
+  processed?: number;
+  imagesTotal: number;
+  imagesCaptioned: number;
+  imagesSkippedLowSignal: number;
+  imagesFailed: number;
+  cacheHits: number;
+  modelCalls: number;
+  inputTokens: number;
+  outputTokens: number;
+  elapsedMs: number;
+  errors: VisionJobError[];
+  startedAt?: number;
+  finishedAt?: number;
+  error?: string;
+  /** Scope-wide image coverage: the honest answer to "is vision complete?". */
+  visionCoverage?: VisionCoverageSummary;
+  /** The daemon's vision verdict (`dedicated` / `fallback` / `off`). */
+  capability?: VisionCapability;
+}
+
+/** Options for `abortVision()`. */
+export interface AbortVisionOptions {
+  jobId?: string;
+  scopeId?: string;
+}
+
+/** `POST /v1/vision/abort` — the in-flight vision job was terminated. */
+export interface AbortVisionResponse {
+  success: boolean;
+  jobId?: string;
+  scopeId?: string;
+  aborted: boolean;
+  /** Lifecycle state after the abort (`cancelled`), or `idle` when nothing ran. */
+  status?: string;
 }
 
 /** Evidence input with an optional scope that falls back to the client default. */
@@ -1472,6 +1812,33 @@ export interface CortexClientInterface {
    * third-party mock keeps compiling.
    */
   updateScope?(scopeId: string, patch: UpdateScopeInput, signer?: PrincipalKeypair): Promise<ScopeRecord>;
+
+  // ---- bulk ingest (optional on the shared surface) ----
+
+  /** `POST /v1/ingest/batch` — upload a batch of documents/images as one job. */
+  ingestBatch?(
+    files: readonly IngestBatchFileInput[],
+    options?: IngestBatchOptions,
+  ): Promise<IngestBatchAccepted>;
+  /** `POST /v1/ingest/dir` — ingest one allowlisted server-side directory. */
+  ingestDir?(input: IngestDirInput): Promise<IngestBatchAccepted & { path?: string }>;
+  /** `GET /v1/ingest/status` — the named job, or the newest job of one scope. */
+  ingestStatus?(options?: IngestStatusOptions): Promise<IngestJob>;
+  /** `GET /v1/ingest/jobs` — this daemon's recent ingest jobs, newest first. */
+  ingestJobs?(options?: IngestJobsOptions): Promise<IngestJobsResponse>;
+  /** `POST /v1/ingest/abort` — stop an in-flight ingest job (idempotent when idle). */
+  abortIngest?(options?: AbortIngestOptions): Promise<AbortIngestResponse>;
+  /** Bounded polling helper that resolves on a terminal ingest status. */
+  waitForIngestJob?(jobId: string, options?: IngestWaitOptions): Promise<IngestJob>;
+
+  // ---- vision backfill (optional on the shared surface) ----
+
+  /** `POST /v1/vision` — plan (dry run) or start the image captioning backfill. */
+  startVision?(options?: VisionJobOptions): Promise<VisionStartResponse>;
+  /** `GET /v1/vision/status` — live progress, scope coverage and capability. */
+  visionStatus?(options?: VisionStatusOptions): Promise<VisionStatusResponse>;
+  /** `POST /v1/vision/abort` — stop an in-flight vision job (idempotent when idle). */
+  abortVision?(options?: AbortVisionOptions): Promise<AbortVisionResponse>;
 
   // ---- knowledge pages & skill compiler (optional on the shared surface) ----
 

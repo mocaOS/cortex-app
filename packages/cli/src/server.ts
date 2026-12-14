@@ -130,13 +130,17 @@ import {
 } from "@mocaos/cortex-connectors";
 import {
   createDefaultLoaderRegistry,
+  DEFAULT_MAX_BYTES,
   detectCodeLanguage,
   extractCodeGraph,
+  extractEmbeddedImages,
   inferImageMimeType,
   normalizeImageMimeType,
   parseDocument,
   parseImageMedia,
+  PayloadTooLargeError,
   sniffMimeType,
+  UnsupportedFormatError,
   type SupportedImageMimeType,
 } from "@mocaos/cortex-parsers";
 
@@ -150,9 +154,14 @@ import {
 import {
   GraphEnrichmentWorker,
   OpenAICompatibleCompilerClient,
+  OpenAICompatibleVisionClient,
   planEnrichment,
+  VisionBackfillWorker,
+  VISION_MAX_CONCURRENCY,
   type CompilerLlmClient,
   type GraphEnrichmentProgress,
+  type VisionBackfillReport,
+  type VisionLlmClient,
 } from "@mocaos/cortex-worker";
 
 import {
@@ -195,6 +204,13 @@ import {
   MCP_PROTOCOL_VERSION,
 } from "./version.ts";
 import type { BuilderLlmConfig, StackCapabilities } from "./model-config.ts";
+import {
+  resolveVisionConfig,
+  VisionCapabilityRegistry,
+  type VisionCapabilityStatus,
+  type VisionConfigOption,
+  type VisionRoleConfig,
+} from "./vision-config.ts";
 
 type JsonObject = Record<string, unknown>;
 
@@ -310,6 +326,30 @@ export interface CortexHttpOptions {
    * Hermetic tests use it to prove the 1-hour TTL without waiting an hour.
    */
   now?: () => number;
+  /**
+   * Per-file document ceiling for `POST /v1/ingest/*`, in bytes. Defaults to
+   * `DEFAULT_MAX_BYTES` (90 MB) — the parsers' own single authoritative input
+   * ceiling — and is bounded below at 1 KiB so a caller can never silently
+   * disable ingest. Zero new env vars: `cortex serve` leaves it unset.
+   */
+  maxIngestFileBytes?: number;
+  /**
+   * Explicit vision role override (the dedicated-model env role's equivalent).
+   * When absent the role falls back to the already-configured builder LLM, and
+   * with neither the daemon stays text-only and reports `vision.mode: "off"`.
+   */
+  vision?: VisionConfigOption;
+  /**
+   * Injected caption client (hermetic tests / custom runtimes). A production
+   * daemon leaves it unset so `OpenAICompatibleVisionClient` is built from the
+   * resolved role — the only socket the worker ever opens.
+   */
+  visionClient?: VisionLlmClient;
+  /**
+   * Replace the global `fetch` used by the vision capability probe. Hermetic
+   * tests point it at a scripted endpoint instead of a real provider.
+   */
+  visionFetchImpl?: typeof fetch;
 }
 
 export interface CortexHttpContext {
@@ -4515,6 +4555,37 @@ function envFlag(name: string): boolean {
 }
 
 /**
+ * Additive role blocks reported next to the three lights.
+ *
+ * Both are O(1) and syscall-free: `docling.configured` reads one environment
+ * string, and the vision verdict is the registry's cached one (never a probe).
+ */
+interface RoleCapabilities {
+  vision?: VisionCapabilityStatus;
+  docling?: { configured: boolean };
+}
+
+function roleCapabilities(ctx: CortexHttpContext, always: boolean): RoleCapabilities {
+  const out: RoleCapabilities = {};
+  const vision = visionCapability(ctx);
+  // A configured role, a latched "the provider refused images" and an
+  // undecided probe are all worth reporting; an explicit 3-light summary from
+  // `cortex serve` is otherwise left untouched so a caller that persisted its
+  // own summary keeps reading byte-identical.
+  if (
+    always ||
+    vision.active ||
+    vision.reason === "vision_unavailable" ||
+    vision.reason === "vision_probe_failed"
+  ) {
+    out.vision = vision;
+  }
+  const docling = { configured: Boolean(process.env.DOCLING_SERVICE_URL?.trim()) };
+  if (always || docling.configured) out.docling = docling;
+  return out;
+}
+
+/**
  * 3-light capability view for one daemon instance.
  *
  * A caller that already built the stack (`cortex serve`) passes the exact
@@ -4522,7 +4593,9 @@ function envFlag(name: string): boolean {
  * `createCortexHttpServer(engine, signer)` directly) gets an honest view
  * derived from the live engine plus any injected LLM client/config.
  */
-export function deriveCapabilities(ctx: CortexHttpContext): StackCapabilities {
+export function deriveCapabilities(
+  ctx: CortexHttpContext,
+): StackCapabilities & RoleCapabilities {
   /**
    * Opt-in lazy Tier D is reported next to the three lights but never changes
    * them. A caller that passed an explicit summary gets the lazy view added
@@ -4535,10 +4608,12 @@ export function deriveCapabilities(ctx: CortexHttpContext): StackCapabilities {
   };
   if (ctx.options?.capabilities) {
     const provided = ctx.options.capabilities;
+    const additive = roleCapabilities(ctx, false);
+    const withRoles = Object.keys(additive).length > 0 ? { ...provided, ...additive } : provided;
     if (provided.lazyEnrich !== undefined || lazyView.enabled) {
-      return { ...provided, lazyEnrich: { ...lazyView } };
+      return { ...withRoles, lazyEnrich: { ...lazyView } };
     }
-    return provided;
+    return withRoles;
   }
 
   const embedderId = ctx.engine.embedder.id;
@@ -4607,6 +4682,8 @@ export function deriveCapabilities(ctx: CortexHttpContext): StackCapabilities {
     // Additive capability: the 3 lights above are untouched, this only says
     // whether opt-in lazy Tier D is on and how deep its queue is.
     lazyEnrich: { ...lazyView },
+    // Additive, zero-syscall role blocks (vision mode/verdict, Docling config).
+    ...roleCapabilities(ctx, true),
   };
 }
 
@@ -5238,6 +5315,15 @@ export function healthBody(ctx: CortexHttpContext, auth?: RequestAuth): JsonObje
       recognitionFilter: engine.recognitionFilter?.id ?? null,
     },
     capabilities: deriveCapabilities(ctx),
+    // Bulk-ingest caps, from in-memory constants and options only: a client can
+    // refuse an oversized batch before uploading a byte, and `/health` still
+    // runs zero SQL and zero syscalls.
+    ingest: {
+      maxFileBytes: ingestMaxFileBytes(ctx),
+      maxImageBytes: INGEST_MAX_IMAGE_BYTES,
+      maxBatchBytes: INGEST_MAX_TOTAL_BYTES,
+      maxFiles: INGEST_MAX_UPLOAD_FILES,
+    },
     // Wave 28 heavy-mode telemetry: the router only escalates when the ingest
     // role is configured, so `enabled` mirrors the daemon's Tier D state.
     router: {
@@ -7887,7 +7973,18 @@ export function listDeletionReceipts(ctx: CortexHttpContext, scopeId: string): D
 
 /** Files above this many Markdown characters are always chunked. */
 const INGEST_CHUNK_THRESHOLD = 2_000;
-const INGEST_MAX_FILE_BYTES = 20_000_000;
+/**
+ * Per-file document ceiling, in bytes.
+ *
+ * One authoritative number, imported from `@mocaos/cortex-parsers`: a 149-page
+ * scanned PDF or an institution-sized workbook is the target corpus, so the
+ * historical 20 MB ingest cap silently dropped exactly the documents an
+ * operator most wants indexed. `CortexHttpOptions.maxIngestFileBytes` lowers it
+ * for a constrained deployment (never below {@link INGEST_MIN_FILE_BYTES}).
+ */
+const INGEST_MAX_FILE_BYTES = DEFAULT_MAX_BYTES;
+/** A configured per-file cap below this would make ingest unusable. */
+const INGEST_MIN_FILE_BYTES = 1024;
 /**
  * Images are bounded tighter than documents: a 10 MiB raster is already a
  * multi-megapixel payload and every byte is carried inside the signed record.
@@ -7902,11 +7999,22 @@ const INGEST_MAX_REQUEST_BYTES = INGEST_MAX_TOTAL_BYTES + 8 * 1024 * 1024;
 const INGEST_DEFAULT_DIRS = ["/data", "/data/imports"];
 const INGEST_JOB_HISTORY = 100;
 
-export type IngestJobStatus = "queued" | "running" | "completed" | "failed";
+/** The per-file cap this context enforces (never below {@link INGEST_MIN_FILE_BYTES}). */
+function ingestMaxFileBytes(ctx: CortexHttpContext): number {
+  const configured = ctx.options?.maxIngestFileBytes;
+  if (typeof configured !== "number" || !Number.isFinite(configured)) {
+    return INGEST_MAX_FILE_BYTES;
+  }
+  return Math.max(INGEST_MIN_FILE_BYTES, Math.trunc(configured));
+}
+
+export type IngestJobStatus = "queued" | "running" | "completed" | "failed" | "cancelled";
 
 export interface IngestJobError {
   filename: string;
   message: string;
+  /** Stable machine code (`unsupported_format`, `payload_too_large`, …). */
+  code?: string;
 }
 
 /**
@@ -7929,6 +8037,18 @@ export interface IngestItemReceipt {
   height?: number;
   caption?: string;
   strippedSegments?: string[];
+  /**
+   * Non-fatal extraction problems the parser reported for this exact file
+   * (truncation, a degraded PDF rescue, a skipped embedded image, …). Present
+   * only when the parser actually warned, so a clean import stays byte-identical.
+   */
+  warnings?: string[];
+  /**
+   * Set when `dedupeByContent` recognised this file's body as an exact duplicate
+   * of an already-active document: the source uri it duplicated. No chunks were
+   * written for this file.
+   */
+  duplicateOf?: string;
 }
 
 export interface IngestJob {
@@ -7943,10 +8063,22 @@ export interface IngestJob {
   failedFiles: number;
   duplicateFiles: number;
   blockedFiles: number;
+  /** Files whose parser emitted at least one warning (never a failure). */
+  warningFiles: number;
+  /** Files dropped before parsing (over the per-file cap) — never `0 failed`. */
+  skippedFiles: number;
   bytes: number;
   createdAt: number;
   startedAt?: number;
   finishedAt?: number;
+  /** Wall-clock duration of the run, set when it reaches a terminal status. */
+  elapsedMs?: number;
+  /** Remaining wall-clock estimate derived from the observed byte rate. */
+  etaMs?: number;
+  /** File the worker is parsing right now (cleared when the job settles). */
+  currentFile?: string;
+  /** Bytes accepted for parsing so far: the honest progress denominator. */
+  processedBytes: number;
   sourcePath?: string;
   errors: IngestJobError[];
   /** One receipt per accepted file (bounded memory; first 2,000 files). */
@@ -7981,11 +8113,19 @@ interface IngestJobSpec {
   sourceUri: (name: string) => string;
   totalFiles: number;
   bytes: number;
+  /** Files the acceptance step actually queued (excludes oversized skips). */
+  accepted?: number;
   files?: IngestUploadFile[];
   entries?: IngestDirEntry[];
+  /** Server-side entries dropped before parsing because of the per-file cap. */
+  oversized?: IngestDirEntry[];
   sourcePath?: string;
   /** Acceptance-time receipts, so the 202 body already names each image. */
   receipts?: IngestItemReceipt[];
+  /** Opt-in whole-document duplicate detection (`dedupeByContent: true`). */
+  dedupeByContent?: boolean;
+  /** Per-file ceiling this job enforces (resolved from the options at accept). */
+  maxFileBytes: number;
 }
 
 /**
@@ -8032,9 +8172,11 @@ function rememberIngestJob(job: IngestJob): void {
 function recordIngestError(job: IngestJob, filename: string, error: unknown): void {
   job.failedFiles += 1;
   if (job.errors.length >= 50) return;
+  const code = errorCode(error);
   job.errors.push({
     filename,
     message: error instanceof Error ? error.message : String(error),
+    ...(code !== "internal_error" ? { code } : {}),
   });
 }
 
@@ -8139,6 +8281,7 @@ function assertImageUploadMagic(name: string, bytes: Uint8Array, declared?: stri
 interface ParsedIngestUpload {
   scopeId?: string;
   chunk: boolean;
+  dedupeByContent: boolean;
   files: IngestUploadFile[];
 }
 
@@ -8146,6 +8289,7 @@ async function parseIngestUpload(
   request: Request,
   ctx: CortexHttpContext,
 ): Promise<ParsedIngestUpload> {
+  const maxFileBytes = ingestMaxFileBytes(ctx);
   const contentType = (request.headers.get("content-type") ?? "").toLowerCase();
   if (contentType.startsWith("multipart/form-data")) {
     const form = await request.formData();
@@ -8163,10 +8307,10 @@ async function parseIngestUpload(
           `${uploadName} is ${file.size} bytes; images are capped at ${INGEST_MAX_IMAGE_BYTES} bytes`,
         );
       }
-      if (file.size > INGEST_MAX_FILE_BYTES) {
+      if (file.size > maxFileBytes) {
         throw new CortexError(
           "payload_too_large",
-          `${uploadName} exceeds the ${INGEST_MAX_FILE_BYTES} byte per-file cap`,
+          `${uploadName} exceeds the ${maxFileBytes} byte per-file cap`,
         );
       }
       const bytes = new Uint8Array(await file.arrayBuffer());
@@ -8181,7 +8325,9 @@ async function parseIngestUpload(
     const scopeId = stringValue(form.get("scopeId")) ?? stringValue(form.get("scope"));
     const chunk =
       pickBoolean({ chunk: form.get("chunk") }, ["chunk"]) ?? false;
-    return { scopeId, chunk, files };
+    const dedupeByContent =
+      pickBoolean({ dedupeByContent: form.get("dedupeByContent") }, ["dedupeByContent"]) ?? false;
+    return { scopeId, chunk, dedupeByContent, files };
   }
 
   const payload = await readJsonBody(request, INGEST_MAX_REQUEST_BYTES);
@@ -8221,10 +8367,10 @@ async function parseIngestUpload(
       contentBase64 !== undefined
         ? decodeBase64(contentBase64)
         : new TextEncoder().encode(text ?? "");
-    if (bytes.byteLength > INGEST_MAX_FILE_BYTES) {
+    if (bytes.byteLength > maxFileBytes) {
       throw new CortexError(
         "payload_too_large",
-        `${name} exceeds the ${INGEST_MAX_FILE_BYTES} byte per-file cap`,
+        `${name} exceeds the ${maxFileBytes} byte per-file cap`,
       );
     }
     assertImageUploadSize(name, bytes, declaredMimeType);
@@ -8238,6 +8384,7 @@ async function parseIngestUpload(
   return {
     scopeId: pickString(payload, ["scopeId", "scope"]),
     chunk: pickBoolean(payload, ["chunk"]) ?? false,
+    dedupeByContent: pickBoolean(payload, ["dedupeByContent", "dedupe_by_content"]) ?? false,
     files,
   };
 }
@@ -8245,6 +8392,12 @@ async function parseIngestUpload(
 interface PreparedIngestEvidence {
   input: EvidenceInput;
   receipt: IngestItemReceipt;
+  /**
+   * Normalized whole-body hash of the parsed document (`dedupeByContent`), so
+   * the job can recognise `foo (1).md` as `foo.md`. Absent for images and for
+   * documents whose body normalizes to nothing.
+   */
+  normalizedBodySha256?: string;
 }
 
 /**
@@ -8329,7 +8482,72 @@ function preparedImageInput(
   };
 }
 
-/** Parse one document, chunk when requested, and return signed-evidence inputs. */
+/** Options carried into one file's parse (cancellation + the per-file ceiling). */
+interface IngestParseOptions {
+  signal?: AbortSignal;
+  maxFileBytes: number;
+}
+
+/**
+ * True when a thrown value means "an operator/transport cancellation", never
+ * "this file went wrong".
+ *
+ * The runtime's own `AbortError` (what `parseDocument` raises on an aborted
+ * signal) and the worker's typed `llm.aborted` are cancellations. A generic
+ * `TimeoutError` is emphatically **not**: a five-minute Docling timeout is one
+ * file's failure, and treating it as a job-wide operator stop would silently
+ * cancel the remaining import.
+ */
+function isAbortLikeError(error: unknown, signalAborted: boolean): boolean {
+  if (signalAborted) return true;
+  if (error === null || typeof error !== "object") return false;
+  const name = (error as { name?: unknown }).name;
+  if (name === "AbortError") return true;
+  const code = (error as { code?: unknown }).code;
+  return code === "llm.aborted";
+}
+
+/**
+ * Map a parser failure onto the daemon's stable code vocabulary.
+ *
+ * `PayloadTooLargeError` → `payload_too_large` (HTTP 413) and
+ * `UnsupportedFormatError` → `unsupported_format` (HTTP 415) so a caller never
+ * sees an `internal_error` for a file the parser refused *correctly*.
+ */
+function parserError(error: unknown, name: string): unknown {
+  if (error instanceof PayloadTooLargeError) {
+    return new CortexError("payload_too_large", error.message, {
+      filename: name,
+      maxBytes: error.maxBytes,
+      actualBytes: error.actualBytes,
+    });
+  }
+  if (error instanceof UnsupportedFormatError) {
+    return new CortexError("unsupported_format", error.message, {
+      filename: name,
+      ...(error.reason !== undefined ? { reason: error.reason } : {}),
+    });
+  }
+  return error;
+}
+
+/** The `dedupeByContent` identity of one parsed body: whitespace/case inert. */
+function normalizedBodySha256(markdown: string): string | undefined {
+  const normalized = markdown.toLowerCase().replace(/\s+/g, " ").trim();
+  if (normalized.length === 0) return undefined;
+  return sha256Hex(normalized);
+}
+
+/**
+ * Parse one document, chunk when requested, and return signed-evidence inputs.
+ *
+ * Parser warnings travel with the evidence (`metadata.warnings`), the receipt
+ * (`warnings`) and the job (`warningFiles`), so a truncated PDF or a skipped
+ * embedded image is visible instead of silent. The whole-body hash is stamped
+ * on the **first** chunk only: one row per document, so `dedupeByContent` can
+ * recognise the same body arriving under another filename in a later batch
+ * without touching `WriteGateway`'s `evidenceId` derivation (OB-07/OB-08).
+ */
 async function evidenceInputsForFile(
   name: string,
   bytes: Uint8Array,
@@ -8337,6 +8555,7 @@ async function evidenceInputsForFile(
   sourceUri: string,
   chunk: boolean,
   mimeType?: string,
+  options: IngestParseOptions = { maxFileBytes: INGEST_MAX_FILE_BYTES },
 ): Promise<PreparedIngestEvidence[]> {
   const imageMime = uploadImageMimeType(name, mimeType);
   if (imageMime !== undefined) {
@@ -8346,20 +8565,31 @@ async function evidenceInputsForFile(
   // Tracked code files route through the deterministic Code-as-Graph loader so
   // an upload carries symbols, imports and call edges as structured metadata.
   const codeLanguage = detectCodeLanguage(name);
-  const parsed =
-    codeLanguage === "unknown"
-      ? await parseDocument(bytes, name, {
-          maxBytes: INGEST_MAX_FILE_BYTES,
-          ...(doclingUrl ? { doclingUrl } : {}),
-        })
-      : await createDefaultLoaderRegistry().parse({
-          input: bytes,
-          filename: name,
-          options: { maxBytes: INGEST_MAX_FILE_BYTES },
-        });
+  let parsed;
+  try {
+    parsed =
+      codeLanguage === "unknown"
+        ? await parseDocument(bytes, name, {
+            maxBytes: options.maxFileBytes,
+            ...(options.signal !== undefined ? { signal: options.signal } : {}),
+            ...(doclingUrl ? { doclingUrl } : {}),
+          })
+        : await createDefaultLoaderRegistry().parse({
+            input: bytes,
+            filename: name,
+            options: {
+              maxBytes: options.maxFileBytes,
+              ...(options.signal !== undefined ? { signal: options.signal } : {}),
+            },
+          });
+  } catch (error) {
+    throw parserError(error, name);
+  }
   if (parsed.markdown.trim().length === 0) {
     throw new CortexError("evidence.empty", `${name} produced no readable text`);
   }
+  const warnings = Array.isArray(parsed.warnings) ? parsed.warnings.filter((entry) => typeof entry === "string" && entry.length > 0) : [];
+  const bodySha256 = normalizedBodySha256(parsed.markdown);
   const metadata: Record<string, unknown> = {
     filename: name,
     byteLength: parsed.byteLength,
@@ -8367,6 +8597,7 @@ async function evidenceInputsForFile(
     title: parsed.title,
     sha256: parsed.sha256,
     ...(codeLanguage !== "unknown" ? parsed.metadata : {}),
+    ...(warnings.length > 0 ? { warnings } : {}),
   };
   if (codeLanguage !== "unknown") {
     // Structured symbol/import/call metadata so graph promotion and symbol
@@ -8387,13 +8618,23 @@ async function evidenceInputsForFile(
     evidenceIds: [],
     evidenceCount: 0,
     hasMedia: false,
+    ...(warnings.length > 0 ? { warnings } : {}),
   });
   const chunked = chunk || parsed.markdown.length > INGEST_CHUNK_THRESHOLD;
+  const withBodyHash = (first: boolean): Record<string, unknown> =>
+    first && bodySha256 !== undefined ? { normalizedBodySha256: bodySha256 } : {};
   if (!chunked) {
     return [
       {
-        input: { scopeId, content: parsed.markdown, sourceClass: "bulk_upload", sourceUri, metadata },
+        input: {
+          scopeId,
+          content: parsed.markdown,
+          sourceClass: "bulk_upload",
+          sourceUri,
+          metadata: { ...metadata, ...withBodyHash(true) },
+        },
         receipt: receipt(),
+        ...(bodySha256 !== undefined ? { normalizedBodySha256: bodySha256 } : {}),
       },
     ];
   }
@@ -8406,13 +8647,20 @@ async function evidenceInputsForFile(
   if (chunks.length === 0) {
     return [
       {
-        input: { scopeId, content: parsed.markdown, sourceClass: "bulk_upload", sourceUri, metadata },
+        input: {
+          scopeId,
+          content: parsed.markdown,
+          sourceClass: "bulk_upload",
+          sourceUri,
+          metadata: { ...metadata, ...withBodyHash(true) },
+        },
         receipt: receipt(),
+        ...(bodySha256 !== undefined ? { normalizedBodySha256: bodySha256 } : {}),
       },
     ];
   }
   const itemReceipt = receipt();
-  return chunks.map((piece) => ({
+  return chunks.map((piece, index) => ({
     input: {
       scopeId,
       content: piece.context,
@@ -8420,6 +8668,7 @@ async function evidenceInputsForFile(
       sourceUri,
       metadata: {
         ...metadata,
+        ...withBodyHash(index === 0),
         chunkId: piece.id,
         headingPath: piece.headingPath,
         heading: piece.headingPath[piece.headingPath.length - 1] ?? "",
@@ -8429,7 +8678,244 @@ async function evidenceInputsForFile(
       },
     },
     receipt: itemReceipt,
+    // Only the first chunk carries the document identity for the job's own
+    // dedupe pass: the receipt is shared by every chunk of one file.
+    ...(index === 0 && bodySha256 !== undefined ? { normalizedBodySha256: bodySha256 } : {}),
   }));
+}
+
+/**
+ * One `AbortController` per running ingest job.
+ *
+ * The controller is handed to `parseDocument({ signal })` and to
+ * `extractEmbeddedImages({ signal })`, so `POST /v1/ingest/abort` tears an
+ * in-flight Docling request / `pdftotext` child down instead of waiting for a
+ * five-minute conversion to finish. Entries are removed in the job's `finally`.
+ */
+const INGEST_ABORT_CONTROLLERS = new Map<string, AbortController>();
+
+/** Formats whose bytes may carry registrable raster images. */
+const INGEST_MEDIA_EXTENSIONS: ReadonlySet<string> = new Set([
+  "docx",
+  "pptx",
+  "xlsx",
+  "epub",
+  "pdf",
+  "png",
+  "jpg",
+  "jpeg",
+  "webp",
+  "gif",
+]);
+
+function ingestExtensionOf(name: string): string {
+  const base = name.split("/").pop() ?? name;
+  const dot = base.lastIndexOf(".");
+  return dot <= 0 ? "" : base.slice(dot + 1).toLowerCase();
+}
+
+/**
+ * Hand the event loop one turn.
+ *
+ * `setImmediate` where the runtime has it (Bun and Node both do), a `setTimeout`
+ * elsewhere: one cheap macrotask, not a delay.
+ */
+function yieldToEventLoop(): Promise<void> {
+  return new Promise<void>((resolve) => {
+    const immediate = (globalThis as { setImmediate?: (callback: () => void) => unknown })
+      .setImmediate;
+    if (typeof immediate === "function") immediate(() => resolve());
+    else setTimeout(() => resolve(), 0);
+  });
+}
+
+/** True when this file's bytes can yield images (container or standalone raster). */
+function isMediaCapableFile(name: string): boolean {
+  return INGEST_MEDIA_EXTENSIONS.has(ingestExtensionOf(name));
+}
+
+/**
+ * The live ingest job of one scope, if any.
+ *
+ * `queued` counts: a job accepted a millisecond ago must be abortable before
+ * its first `await` resumes.
+ */
+function activeIngestJob(scopeId: string): IngestJob | undefined {
+  for (const job of INGEST_JOBS.values()) {
+    if (job.scopeId !== scopeId) continue;
+    if (job.status === "running" || job.status === "queued") return job;
+  }
+  return undefined;
+}
+
+/**
+ * The source uri of an already-active document whose body hash matches.
+ *
+ * `dedupeByContent` is opt-in, so this one scope-scoped scan only runs when the
+ * caller asked for it. The stamp lives on the first chunk's metadata
+ * (`normalizedBodySha256`), which keeps `WriteGateway`'s `evidenceId`
+ * derivation untouched (OB-07/OB-08 preserved).
+ */
+function findActiveDocumentByBodyHash(
+  ctx: CortexHttpContext,
+  scopeId: string,
+  bodySha256: string,
+): string | undefined {
+  try {
+    const row = ctx.engine.db
+      .prepare(
+        `SELECT source_uri FROM evidence
+          WHERE scope_id = ? AND status = 'active'
+            AND source_uri IS NOT NULL
+            AND instr(metadata_json, ?) > 0
+          LIMIT 1`,
+      )
+      .get<{ source_uri: string | null }>(scopeId, `"normalizedBodySha256":"${bodySha256}"`);
+    const sourceUri = row?.source_uri;
+    return typeof sourceUri === "string" && sourceUri.length > 0 ? sourceUri : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/** Cancel one live ingest job. Returns the job when it really had work to stop. */
+function cancelIngestJob(job: IngestJob, ctx: CortexHttpContext): IngestJob | undefined {
+  if (job.status !== "running" && job.status !== "queued") return undefined;
+  INGEST_ABORT_CONTROLLERS.get(job.id)?.abort();
+  job.status = "cancelled";
+  job.currentFile = undefined;
+  job.finishedAt = job.finishedAt ?? Date.now();
+  // The operator's stop is durable immediately: a restart reads `aborted`, and
+  // `/health` stops counting the job as busy.
+  daemonMirrorUpdate(ctx, job.id, {
+    status: "aborted",
+    lastStatus: "aborted",
+    progress: ingestJobProgress(job),
+    heartbeatAt: job.finishedAt,
+    finishedAt: job.finishedAt,
+  });
+  daemonUntrackActiveJob(ctx, job.id);
+  return job;
+}
+
+/**
+ * `POST /v1/ingest/abort` — stop the named job, or whatever this scope is
+ * running. Idempotent on a settled job (`aborted: false` + its status).
+ */
+function abortIngestJobFromPayload(
+  url: URL,
+  payload: JsonObject,
+  ctx: CortexHttpContext,
+  auth: RequestAuth | undefined,
+): JsonObject {
+  const jobId =
+    pickString(payload, ["jobId", "job_id"]) ??
+    url.searchParams.get("jobId") ??
+    url.searchParams.get("job_id") ??
+    undefined;
+  if (jobId) {
+    const job = INGEST_JOBS.get(jobId);
+    if (job === undefined) {
+      const durable = durableJobOfKind(ctx, "ingest", jobId, auth);
+      if (durable) {
+        assertAuthAllowsScope(auth, durable.scopeId);
+        return {
+          success: true,
+          jobId,
+          aborted: false,
+          status: durable.status,
+          durable: true,
+          message: "job already settled in the durable ledger",
+        };
+      }
+      throw new CortexError("ingest.job_not_found", `unknown ingest job ${jobId}`);
+    }
+    assertAuthAllowsScope(auth, job.scopeId);
+    const cancelled = cancelIngestJob(job, ctx);
+    return {
+      success: true,
+      jobId: job.id,
+      aborted: cancelled !== undefined,
+      status: job.status,
+    };
+  }
+  const rawScope = pickString(payload, ["scope", "scopeId", "scope_id"]) ?? undefined;
+  if (!rawScope) {
+    throw new CortexError(
+      "invalid_request",
+      "scopeId or jobId is required to abort an ingest job",
+    );
+  }
+  const scopeId = resolveScopeId(ctx.engine, rawScope, ctx.options?.defaultScopeId);
+  // Scope isolation even when nothing is running, so a scoped key can never
+  // probe another scope's job registry through this route.
+  assertAuthAllowsScope(auth, scopeId);
+  const active = activeIngestJob(scopeId);
+  if (active === undefined) {
+    return { success: true, aborted: false, scopeId, message: "nothing in flight" };
+  }
+  const cancelled = cancelIngestJob(active, ctx);
+  return {
+    success: true,
+    jobId: active.id,
+    scopeId,
+    aborted: cancelled !== undefined,
+    status: active.status,
+  };
+}
+
+/** One parsed file whose bytes may still yield capturable images. */
+interface PendingIngestMedia {
+  name: string;
+  bytes: Uint8Array;
+  sourceUri: string;
+  receipt: IngestItemReceipt;
+}
+
+/**
+ * Register every embedded image of one committed file in the vision store.
+ *
+ * **Fail-safe by construction**: this runs after the file's text is already
+ * committed, so any failure (a corrupt container, an oversized raster, a
+ * missing table) is swallowed — image provenance can never fail a text ingest.
+ */
+async function registerIngestMedia(
+  ctx: CortexHttpContext,
+  job: IngestJob,
+  item: PendingIngestMedia,
+  signal: AbortSignal,
+  registered: Set<string>,
+): Promise<void> {
+  const parentEvidenceId = item.receipt.evidenceIds[0];
+  if (parentEvidenceId === undefined) return;
+  try {
+    const extracted = await extractEmbeddedImages(item.bytes, item.name, {
+      signal,
+      minSide: 64,
+      minBytes: 4_096,
+      maxImageBytes: INGEST_MAX_IMAGE_BYTES,
+    });
+    for (const image of extracted.images) {
+      const key = `${job.scopeId}\u0000${item.sourceUri}\u0000${image.sha256}\u0000${image.pageNumber ?? ""}`;
+      if (registered.has(key)) continue;
+      registered.add(key);
+      ctx.engine.visionStore.registerImage({
+        scopeId: job.scopeId,
+        parentEvidenceId,
+        parentSourceUri: item.sourceUri,
+        imageSha256: image.sha256,
+        mimeType: image.mimeType,
+        byteLength: image.byteLength,
+        ...(image.width !== undefined ? { width: image.width } : {}),
+        ...(image.height !== undefined ? { height: image.height } : {}),
+        ...(image.pageNumber !== undefined ? { pageNumber: image.pageNumber } : {}),
+        mediaName: image.mediaName,
+        dataBase64: Buffer.from(image.cleanBytes).toString("base64"),
+      });
+    }
+  } catch {
+    /* image extraction must never fail text ingest */
+  }
 }
 
 async function runIngestJob(
@@ -8439,6 +8925,11 @@ async function runIngestJob(
 ): Promise<void> {
   job.status = "running";
   job.startedAt = Date.now();
+  // Registered before the first `await`, so `POST /v1/ingest/abort` can reach a
+  // job the moment its `202` is on the wire.
+  const controller = new AbortController();
+  INGEST_ABORT_CONTROLLERS.set(job.id, controller);
+  const signal = controller.signal;
   daemonMirrorUpdate(ctx, job.id, {
     status: "running",
     startedAt: job.startedAt,
@@ -8446,7 +8937,28 @@ async function runIngestJob(
   });
   daemonHeartbeatJob(ctx, job.id, job.kind);
   const pending: PreparedIngestEvidence[] = [];
+  const mediaQueue: PendingIngestMedia[] = [];
+  const registeredImages = new Set<string>();
+  const seenBodyHashes = new Map<string, string>();
+  let cancelled = false;
+  let filesSinceProgress = 0;
   try {
+    // Files the acceptance step had to drop (over the per-file cap) are
+    // *failures*, never silence: an operator who imported 40 files must never
+    // read "0 failed" while 3 of them were quietly skipped.
+    for (const dropped of spec.oversized ?? []) {
+      job.skippedFiles += 1;
+      job.processedFiles += 1;
+      recordIngestError(
+        job,
+        dropped.name,
+        new CortexError(
+          "payload_too_large",
+          `${dropped.name} exceeds the ${spec.maxFileBytes} byte per-file cap`,
+          { maxBytes: spec.maxFileBytes, actualBytes: dropped.byteLength },
+        ),
+      );
+    }
     const flush = async (): Promise<void> => {
       while (pending.length > 0) {
         const slice = pending.splice(0, INGEST_BATCH_SIZE);
@@ -8488,6 +9000,23 @@ async function runIngestJob(
       });
       daemonHeartbeatJob(ctx, job.id, job.kind);
     };
+    /**
+     * Attach the images of every already-committed file in the queue.
+     *
+     * Fail-safe with its own `try/catch`: image provenance is derived, so a
+     * corrupt container or a thrown store write can never fail a text ingest —
+     * and it never hides a failure of the `flush()` that precedes it.
+     */
+    const drainMedia = async (): Promise<void> => {
+      try {
+        const queued = mediaQueue.splice(0);
+        for (const item of queued) {
+          await registerIngestMedia(ctx, job, item, signal, registeredImages);
+        }
+      } catch {
+        /* image registration must never fail text ingest */
+      }
+    };
     const consume = async (
       name: string,
       bytes: Uint8Array,
@@ -8502,6 +9031,7 @@ async function runIngestJob(
         sourceUri,
         spec.chunk,
         mimeType,
+        { signal, maxFileBytes: spec.maxFileBytes },
       );
       // Exact positional mapping (upload/directory order == job.items order),
       // so two files with the same name never share one receipt object.
@@ -8529,71 +9059,173 @@ async function runIngestJob(
         if (fresh.strippedSegments !== undefined) {
           receipt.strippedSegments = fresh.strippedSegments;
         }
+        if (fresh.warnings !== undefined) receipt.warnings = fresh.warnings;
+      }
+      // Opt-in whole-document dedupe: the same body under another name in this
+      // job, or an already-active document in this scope, wins.
+      if (spec.dedupeByContent === true) {
+        const bodySha256 = inputs[0]?.normalizedBodySha256;
+        if (bodySha256 !== undefined) {
+          const existing =
+            seenBodyHashes.get(bodySha256) ??
+            findActiveDocumentByBodyHash(ctx, job.scopeId, bodySha256);
+          if (existing !== undefined && existing !== sourceUri) {
+            receipt.duplicateOf = existing;
+            job.duplicateFiles += 1;
+            return;
+          }
+          seenBodyHashes.set(bodySha256, sourceUri);
+        }
       }
       for (const entry of inputs) entry.receipt = receipt;
       pending.push(...inputs);
+      if (isMediaCapableFile(name)) {
+        mediaQueue.push({ name, bytes, sourceUri, receipt });
+      }
+    };
+
+    const processFile = async (
+      name: string,
+      bytes: Uint8Array,
+      index: number,
+      mimeType?: string,
+    ): Promise<void> => {
+      job.currentFile = name;
+      // One event-loop turn per file.
+      //
+      // `parseDocument` on Markdown, the batch write and the receipt binding all
+      // resolve without a real I/O await, so a batch would otherwise drain
+      // entirely inside the request's microtask queue: the `202 Accepted` would
+      // only reach the socket after the last file, a status poll would never see
+      // `currentFile`, and `POST /v1/ingest/abort` could not land between files.
+      await yieldToEventLoop();
+      try {
+        await consume(name, bytes, index, mimeType);
+        job.processedFiles += 1;
+        if (job.items[index]?.warnings !== undefined) job.warningFiles += 1;
+      } catch (error) {
+        job.processedFiles += 1;
+        if (isAbortLikeError(error, signal.aborted)) {
+          cancelled = true;
+        } else {
+          recordIngestError(job, name, error);
+        }
+      } finally {
+        job.currentFile = undefined;
+        job.processedBytes += bytes.byteLength;
+        filesSinceProgress += 1;
+        // Live movement during a slow Docling conversion: a poll every file is
+        // wasteful, a poll every 20 files is honest enough to show progress.
+        if (filesSinceProgress >= 20) {
+          filesSinceProgress = 0;
+          daemonMirrorUpdate(ctx, job.id, {
+            progress: ingestJobProgress(job),
+            heartbeatAt: Date.now(),
+          });
+          daemonHeartbeatJob(ctx, job.id, job.kind);
+        }
+      }
+      // Outside the per-file `try/catch` on purpose.
+      //
+      // A media-capable file is flushed on its own so its *first committed*
+      // evidence id is known before its images are registered, and so a 90 MB
+      // document's bytes are not held behind 400 queued chunks. A
+      // `recordEvidenceBatch` failure here must reach the job's outer `catch`
+      // and fail the job loudly: `flush()` already spliced those chunks out of
+      // `pending`, so blaming one file would report a clean import over lost
+      // evidence. `drainMedia()` stays fail-safe internally.
+      if (mediaQueue.length > 0) {
+        await flush();
+        await drainMedia();
+      }
     };
 
     if (spec.files) {
       for (let index = 0; index < spec.files.length; index += 1) {
-        const file = spec.files[index] as IngestUploadFile;
-        try {
-          await consume(file.name, file.bytes, index, file.mimeType);
-          job.processedFiles += 1;
-        } catch (error) {
-          recordIngestError(job, file.name, error);
-          job.processedFiles += 1;
+        if (signal.aborted) {
+          cancelled = true;
+          break;
         }
+        const file = spec.files[index] as IngestUploadFile;
+        await processFile(file.name, file.bytes, index, file.mimeType);
+        if (cancelled) break;
         if (pending.length >= INGEST_BATCH_SIZE * 4) await flush();
       }
     }
-    if (spec.entries) {
+    if (!cancelled && spec.entries) {
       for (let index = 0; index < spec.entries.length; index += 1) {
-        const entry = spec.entries[index] as IngestDirEntry;
-        try {
-          const bytes = new Uint8Array(readFileSync(entry.path));
-          await consume(entry.name, bytes, index);
-          job.processedFiles += 1;
-        } catch (error) {
-          recordIngestError(job, entry.name, error);
-          job.processedFiles += 1;
+        if (signal.aborted) {
+          cancelled = true;
+          break;
         }
+        const entry = spec.entries[index] as IngestDirEntry;
+        let bytes: Uint8Array;
+        try {
+          bytes = new Uint8Array(readFileSync(entry.path));
+        } catch (error) {
+          job.processedFiles += 1;
+          recordIngestError(job, entry.name, error);
+          continue;
+        }
+        await processFile(entry.name, bytes, index);
+        if (cancelled) break;
         if (pending.length >= INGEST_BATCH_SIZE * 4) await flush();
       }
     }
     await flush();
-    // Ingest ends at the visible graph, not at raw evidence: promote the head of
-    // the freshly written Auto-KG layer so `/ui` and `/v1/graph` show entities
-    // and relations without a separate manual step. Idempotent and bounded; a
-    // promotion failure must not fail the evidence commit.
-    try {
-      const graph = ctx.engine.promoteAutoGraph(job.scopeId, { preserveHead: true });
-      job.graphEntities = graph.entities;
-      job.graphRelations = graph.relations;
-      job.graphBuildElapsedMs = graph.elapsedMs;
-    } catch (error) {
-      job.graphBuildError = error instanceof Error ? error.message : String(error);
+    await drainMedia();
+    if (cancelled || signal.aborted) {
+      // A clean stop: everything already parsed is committed, nothing new is
+      // started, and the job says `cancelled` instead of pretending `failed`.
+      cancelled = true;
+      job.status = "cancelled";
+    } else {
+      // Ingest ends at the visible graph, not at raw evidence: promote the head
+      // of the freshly written Auto-KG layer so `/ui` and `/v1/graph` show
+      // entities and relations without a separate manual step. Idempotent and
+      // bounded; a promotion failure must not fail the evidence commit.
+      try {
+        const graph = ctx.engine.promoteAutoGraph(job.scopeId, { preserveHead: true });
+        job.graphEntities = graph.entities;
+        job.graphRelations = graph.relations;
+        job.graphBuildElapsedMs = graph.elapsedMs;
+      } catch (error) {
+        job.graphBuildError = error instanceof Error ? error.message : String(error);
+      }
+      maybeAutoEnrich(ctx, job.scopeId);
+      job.status = "completed";
     }
-    maybeAutoEnrich(ctx, job.scopeId);
-    job.status = "completed";
   } catch (error) {
-    job.status = "failed";
-    recordIngestError(job, spec.sourcePath ?? "ingest", error);
+    if (isAbortLikeError(error, signal.aborted)) {
+      cancelled = true;
+      job.status = "cancelled";
+    } else {
+      job.status = "failed";
+      recordIngestError(job, spec.sourcePath ?? "ingest", error);
+    }
   } finally {
     job.finishedAt = Date.now();
+    job.currentFile = undefined;
     job.processedFiles = Math.max(job.processedFiles, 0);
+    job.elapsedMs =
+      job.startedAt !== undefined ? Math.max(0, job.finishedAt - job.startedAt) : undefined;
+    // A settled job has parsed every byte it was given: no estimate remains.
+    job.etaMs = ingestEtaMs(job, job.elapsedMs);
     // Terminal ledger state: success carries the final progress/result, a
-    // failure carries the error, and both stop counting as `jobs.busy`.
+    // cancellation is the ledger's `aborted`, a failure its error, and all
+    // three stop counting as `jobs.busy`.
+    const terminal: DaemonJobTerminalStatus =
+      job.status === "completed" ? "completed" : job.status === "cancelled" ? "aborted" : "failed";
     daemonMirrorUpdate(ctx, job.id, {
-      status: job.status === "completed" ? "completed" : "failed",
-      ...(job.status === "failed"
-        ? { lastStatus: "failed" as const }
-        : { lastStatus: "completed" as const }),
+      status: terminal,
+      lastStatus: terminal,
       progress: ingestJobProgress(job),
       result: {
         evidenceCount: job.evidenceCount,
         duplicateFiles: job.duplicateFiles,
         blockedFiles: job.blockedFiles,
+        warningFiles: job.warningFiles,
+        skippedFiles: job.skippedFiles,
         ...(job.graphEntities !== undefined ? { graphEntities: job.graphEntities } : {}),
         ...(job.graphRelations !== undefined ? { graphRelations: job.graphRelations } : {}),
       },
@@ -8602,10 +9234,16 @@ async function runIngestJob(
       ...(job.errors.length > 0 ? { error: job.errors[0]?.message ?? "ingest failed" } : {}),
     });
     daemonUntrackActiveJob(ctx, job.id);
+    INGEST_ABORT_CONTROLLERS.delete(job.id);
   }
 }
 
 function ingestJobProgress(job: IngestJob): JsonObject {
+  const elapsedMs =
+    job.elapsedMs ??
+    (job.startedAt !== undefined
+      ? Math.max(0, (job.finishedAt ?? Date.now()) - job.startedAt)
+      : undefined);
   return {
     processedFiles: job.processedFiles,
     totalFiles: job.totalFiles,
@@ -8613,7 +9251,35 @@ function ingestJobProgress(job: IngestJob): JsonObject {
     failedFiles: job.failedFiles,
     duplicateFiles: job.duplicateFiles,
     blockedFiles: job.blockedFiles,
+    warningFiles: job.warningFiles,
+    skippedFiles: job.skippedFiles,
+    processedBytes: job.processedBytes,
+    bytes: job.bytes,
+    ...(job.currentFile !== undefined ? { currentFile: job.currentFile } : {}),
+    ...(elapsedMs !== undefined ? { elapsedMs } : {}),
+    ...(ingestEtaMs(job, elapsedMs) !== undefined ? { etaMs: ingestEtaMs(job, elapsedMs) } : {}),
   };
+}
+
+/**
+ * Remaining wall-clock estimate, from the bytes actually parsed so far.
+ *
+ * `undefined` until at least one byte has been processed (a ratio over zero is
+ * a lie), once the job has parsed every byte it was given (there is nothing
+ * left to estimate), and for every terminal status — a settled job that failed
+ * after a `readFileSync` error must never show a leftover non-zero `etaMs`.
+ */
+function ingestEtaMs(job: IngestJob, elapsedMs: number | undefined): number | undefined {
+  if (isTerminalIngestJobStatus(job.status)) return undefined;
+  if (elapsedMs === undefined || job.processedBytes <= 0 || job.bytes <= job.processedBytes) {
+    return undefined;
+  }
+  return Math.round((elapsedMs / job.processedBytes) * (job.bytes - job.processedBytes));
+}
+
+/** A job with nothing left to drive: no estimate may survive it. */
+function isTerminalIngestJobStatus(status: IngestJobStatus): boolean {
+  return status === "completed" || status === "failed" || status === "cancelled";
 }
 
 function startIngestJob(ctx: CortexHttpContext, spec: IngestJobSpec): IngestJob {
@@ -8623,14 +9289,17 @@ function startIngestJob(ctx: CortexHttpContext, spec: IngestJobSpec): IngestJob 
     status: "queued",
     scopeId: spec.scopeId,
     totalFiles: spec.totalFiles,
-    accepted: spec.totalFiles,
+    accepted: spec.accepted ?? spec.totalFiles,
     processedFiles: 0,
     evidenceCount: 0,
     failedFiles: 0,
     duplicateFiles: 0,
     blockedFiles: 0,
+    warningFiles: 0,
+    skippedFiles: 0,
     bytes: spec.bytes,
     createdAt: Date.now(),
+    processedBytes: 0,
     ...(spec.sourcePath ? { sourcePath: spec.sourcePath } : {}),
     errors: [],
     items: spec.receipts ? [...spec.receipts] : [],
@@ -8649,6 +9318,9 @@ function startIngestJob(ctx: CortexHttpContext, spec: IngestJobSpec): IngestJob 
       totalFiles: job.totalFiles,
       bytes: job.bytes,
       ...(job.sourcePath ? { sourcePath: job.sourcePath } : {}),
+      ...(spec.dedupeByContent === true ? { dedupeByContent: true } : {}),
+      maxFileBytes: spec.maxFileBytes,
+      ...((spec.oversized?.length ?? 0) > 0 ? { skippedOversized: spec.oversized?.length } : {}),
     },
     progress: ingestJobProgress(job),
     createdAt: job.createdAt,
@@ -8665,13 +9337,42 @@ function startIngestJob(ctx: CortexHttpContext, spec: IngestJobSpec): IngestJob 
   return job;
 }
 
+/**
+ * The job as a status answer, including the two derived progress numbers.
+ *
+ * `elapsedMs` is wall-clock and `etaMs` extrapolates the observed byte rate, so
+ * a browser can render a real moving bar during a five-minute Docling pass
+ * instead of an indeterminate spinner.
+ */
 function ingestJobBody(job: IngestJob): JsonObject {
-  return { success: true, ...job };
+  const elapsedMs =
+    job.elapsedMs ??
+    (job.startedAt !== undefined
+      ? Math.max(0, (job.finishedAt ?? Date.now()) - job.startedAt)
+      : undefined);
+  const etaMs = ingestEtaMs(job, elapsedMs);
+  return {
+    success: true,
+    ...job,
+    ...(elapsedMs !== undefined ? { elapsedMs } : {}),
+    ...(etaMs !== undefined ? { etaMs } : {}),
+  };
 }
 
-/** Recursively list regular files under an already-validated directory. */
-function walkIngestDirectory(root: string, maxFiles: number): IngestDirEntry[] {
+/**
+ * Recursively list regular files under an already-validated directory.
+ *
+ * Files above the per-file cap are **returned**, not silently dropped: the
+ * caller records each one as a `failedFiles` + `skippedFiles` entry with an
+ * honest message, so an operator never reads `0 failed` after a lossy import.
+ */
+function walkIngestDirectory(
+  root: string,
+  maxFiles: number,
+  maxFileBytes: number,
+): { entries: IngestDirEntry[]; oversized: IngestDirEntry[] } {
   const entries: IngestDirEntry[] = [];
+  const oversized: IngestDirEntry[] = [];
   const queue: Array<{ dir: string; prefix: string }> = [{ dir: root, prefix: "" }];
   while (queue.length > 0) {
     const current = queue.shift() as { dir: string; prefix: string };
@@ -8692,11 +9393,21 @@ function walkIngestDirectory(root: string, maxFiles: number): IngestDirEntry[] {
       } catch {
         continue;
       }
-      if (size > INGEST_MAX_FILE_BYTES) {
+      if (size > maxFileBytes) {
+        oversized.push({ name, path: full, byteLength: size });
+        // Enforced *before* the `continue`: a directory of 20,000 oversized
+        // files must not walk the whole tree (and hold every entry) just because
+        // none of them became a queued entry.
+        if (entries.length + oversized.length > maxFiles) {
+          throw new CortexError(
+            "payload_too_large",
+            `directory ingest accepts at most ${maxFiles} files`,
+          );
+        }
         continue;
       }
       entries.push({ name, path: full, byteLength: size });
-      if (entries.length > maxFiles) {
+      if (entries.length + oversized.length > maxFiles) {
         throw new CortexError(
           "payload_too_large",
           `directory ingest accepts at most ${maxFiles} files`,
@@ -8704,7 +9415,7 @@ function walkIngestDirectory(root: string, maxFiles: number): IngestDirEntry[] {
       }
     }
   }
-  return entries;
+  return { entries, oversized };
 }
 
 async function handleIngestBatch(
@@ -8726,6 +9437,8 @@ async function handleIngestBatch(
     files: upload.files,
     sourceUri,
     receipts,
+    ...(upload.dedupeByContent ? { dedupeByContent: true } : {}),
+    maxFileBytes: ingestMaxFileBytes(ctx),
   });
   return jsonResponse(
     {
@@ -8768,21 +9481,42 @@ async function handleIngestDir(
   if (!stats.isDirectory()) {
     throw new CortexError("ingest.path_not_allowed", `${rawPath} is not a directory`);
   }
-  const entries = walkIngestDirectory(candidate, INGEST_MAX_DIR_FILES);
+  const maxFileBytes = ingestMaxFileBytes(ctx);
+  const { entries, oversized } = walkIngestDirectory(
+    candidate,
+    INGEST_MAX_DIR_FILES,
+    maxFileBytes,
+  );
+  // A directory whose every file is oversized is still a valid import: it
+  // accepts, and the job reports each dropped file as a failure. Only a truly
+  // empty directory is a caller error.
+  if (entries.length === 0 && oversized.length === 0) {
+    throw new CortexError("invalid_request", "no files supplied for ingest");
+  }
   const totalBytes = entries.reduce((sum, entry) => sum + entry.byteLength, 0);
-  assertIngestLimits(entries.length, totalBytes, INGEST_MAX_DIR_FILES);
+  // An all-oversized directory has no queued bytes to bound: the walk already
+  // enforced the file-count cap and every entry is reported as a failure.
+  if (entries.length > 0) {
+    assertIngestLimits(entries.length, totalBytes, INGEST_MAX_DIR_FILES);
+  }
   const scopeId = resolveIngestScope(pickString(payload, ["scopeId", "scope"]), ctx);
   const dirSourceUri = (name: string): string => `file://${join(candidate, name)}`;
   const job = startIngestJob(ctx, {
     kind: "directory",
     scopeId,
     chunk: pickBoolean(payload, ["chunk"]) ?? false,
-    totalFiles: entries.length,
+    totalFiles: entries.length + oversized.length,
+    accepted: entries.length,
     bytes: totalBytes,
     entries,
+    ...(oversized.length > 0 ? { oversized } : {}),
     sourcePath: candidate,
     sourceUri: dirSourceUri,
     receipts: seedIngestReceipts(entries, dirSourceUri),
+    ...(pickBoolean(payload, ["dedupeByContent", "dedupe_by_content"]) === true
+      ? { dedupeByContent: true }
+      : {}),
+    maxFileBytes,
   });
   return jsonResponse(
     {
@@ -8792,6 +9526,13 @@ async function handleIngestDir(
       bytes: job.bytes,
       status: job.status,
       path: candidate,
+      ...(oversized.length > 0
+        ? {
+            skipped: oversized.length,
+            skippedFiles: oversized.map((entry) => entry.name),
+            maxFileBytes,
+          }
+        : {}),
     },
     202,
   );
@@ -8829,6 +9570,10 @@ function durableIngestJobBody(record: DaemonJobRecord): JsonObject {
     failedFiles: count("failedFiles"),
     duplicateFiles: count("duplicateFiles"),
     blockedFiles: count("blockedFiles"),
+    warningFiles: count("warningFiles"),
+    skippedFiles: count("skippedFiles"),
+    processedBytes: count("processedBytes"),
+    bytes: count("bytes"),
     createdAt: record.createdAt,
     ...(record.startedAt !== undefined ? { startedAt: record.startedAt } : {}),
     ...(record.heartbeatAt !== undefined ? { heartbeatAt: record.heartbeatAt } : {}),
@@ -9870,6 +10615,471 @@ function abortReembed(
     status: cancelled ? "aborted" : job.status,
     aborted: cancelled !== undefined,
     ...(cancelled ? { job: reembedJobView(cancelled) } : { job: reembedJobView(job) }),
+  };
+}
+
+// ---------------------------------------------------------------------------
+// /v1/vision — image captioning backfill over the vision provenance store
+// ---------------------------------------------------------------------------
+
+/**
+ * The vision role resolved once per engine.
+ *
+ * `resolveVisionConfig` is pure and cheap, but it can *throw* (a dedicated
+ * dedicated vision model with no base URL is an operator error). That error is
+ * captured here so `GET /health` stays honest and O(1) (`mode: "off"`,
+ * `reason: "vision_unconfigured"`) while `POST /v1/vision` surfaces the exact
+ * sentence on a `503`.
+ */
+interface VisionRuntime {
+  registry: VisionCapabilityRegistry;
+  config?: VisionRoleConfig;
+  configError?: string;
+}
+
+const VISION_RUNTIMES = new WeakMap<CortexEngine, VisionRuntime>();
+const VISION_JOBS = new Map<string, VisionJob>();
+
+/** The fields one vision backfill exposes, live and after it settles. */
+export interface VisionJob {
+  id: string;
+  scopeId: string;
+  model: string;
+  status: BackgroundJobStatus;
+  concurrency: number;
+  storeMedia: boolean;
+  sourceUri?: string;
+  maxImages?: number;
+  processed: number;
+  imagesTotal: number;
+  imagesCaptioned: number;
+  imagesSkippedLowSignal: number;
+  imagesFailed: number;
+  cacheHits: number;
+  modelCalls: number;
+  inputTokens: number;
+  outputTokens: number;
+  elapsedMs: number;
+  errors: Array<{ imageId: string; message: string; code?: string }>;
+  /** Aborts the in-flight run; never serialized into a response body. */
+  controller: AbortController;
+  startedAt: number;
+  finishedAt?: number;
+  /** True once an operator asked this run to stop (status may still settle). */
+  abortRequested?: boolean;
+  lastStatus?: BackgroundJobLastStatus;
+  error?: string;
+}
+
+function visionRuntime(ctx: CortexHttpContext): VisionRuntime {
+  const cached = VISION_RUNTIMES.get(ctx.engine);
+  if (cached) return cached;
+  const registry = new VisionCapabilityRegistry();
+  const runtime: VisionRuntime = { registry };
+  try {
+    const config = resolveVisionConfig(
+      process.env,
+      ctx.options?.builderLlm,
+      ctx.options?.vision ?? {},
+    );
+    if (config) runtime.config = config;
+  } catch (error) {
+    runtime.configError = error instanceof Error ? error.message : String(error);
+  }
+  VISION_RUNTIMES.set(ctx.engine, runtime);
+  return runtime;
+}
+
+/** Health-safe vision capability view: `getCachedStatus` is zero-syscall. */
+function visionCapability(ctx: CortexHttpContext): VisionCapabilityStatus {
+  const runtime = visionRuntime(ctx);
+  return runtime.registry.getCachedStatus(runtime.config);
+}
+
+function visionClientFor(ctx: CortexHttpContext, config: VisionRoleConfig): VisionLlmClient {
+  if (ctx.options?.visionClient) return ctx.options.visionClient;
+  return new OpenAICompatibleVisionClient({
+    baseUrl: config.baseUrl,
+    model: config.model,
+    ...(config.apiKey ? { apiKey: config.apiKey } : {}),
+    endpointLabel: config.endpointLabel,
+    ...(ctx.options?.visionFetchImpl ? { fetch: ctx.options.visionFetchImpl } : {}),
+  });
+}
+
+function resolveVisionRole(ctx: CortexHttpContext): VisionRoleConfig {
+  const runtime = visionRuntime(ctx);
+  if (runtime.config) return runtime.config;
+  throw new CortexError(
+    "vision_unconfigured",
+    runtime.configError ??
+      "no vision role is configured; set a dedicated vision model or configure the builder LLM (fallback)",
+  );
+}
+
+function activeVisionJob(scopeId: string): VisionJob | undefined {
+  for (const job of VISION_JOBS.values()) {
+    if (job.scopeId === scopeId && job.status === "running") return job;
+  }
+  return undefined;
+}
+
+/** Copy the worker's final report onto the live job row. */
+function applyVisionReport(job: VisionJob, report: VisionBackfillReport): void {
+  job.imagesTotal = report.imagesTotal;
+  job.imagesCaptioned = report.imagesCaptioned;
+  job.imagesSkippedLowSignal = report.imagesSkippedLowSignal;
+  job.imagesFailed = report.imagesFailed;
+  job.cacheHits = report.cacheHits;
+  job.modelCalls = report.modelCalls;
+  job.inputTokens = report.inputTokens;
+  job.outputTokens = report.outputTokens;
+  job.elapsedMs = report.elapsedMs;
+  job.processed = Math.max(
+    job.processed,
+    report.imagesCaptioned + report.imagesSkippedLowSignal + report.imagesFailed,
+  );
+  job.errors = report.errors;
+}
+
+function visionJobView(job: VisionJob): JsonObject {
+  return {
+    jobId: job.id,
+    scopeId: job.scopeId,
+    status: job.status,
+    ...(job.lastStatus ? { lastStatus: job.lastStatus } : {}),
+    model: job.model,
+    concurrency: job.concurrency,
+    ...(job.sourceUri !== undefined ? { sourceUri: job.sourceUri } : {}),
+    imagesTotal: job.imagesTotal,
+    imagesCaptioned: job.imagesCaptioned,
+    imagesSkippedLowSignal: job.imagesSkippedLowSignal,
+    imagesFailed: job.imagesFailed,
+    processed: job.processed,
+    cacheHits: job.cacheHits,
+    modelCalls: job.modelCalls,
+    inputTokens: job.inputTokens,
+    outputTokens: job.outputTokens,
+    elapsedMs: job.elapsedMs,
+    errors: job.errors,
+    startedAt: job.startedAt,
+    ...(job.finishedAt !== undefined ? { finishedAt: job.finishedAt } : {}),
+    ...(job.error ? { error: job.error } : {}),
+    ...(job.abortRequested ? { abortRequested: true } : {}),
+  };
+}
+
+/** Cancel one running vision job. Returns the job when it had work to stop. */
+function cancelVisionJob(job: VisionJob, ctx: CortexHttpContext): VisionJob | undefined {
+  if (job.status !== "running") return undefined;
+  job.abortRequested = true;
+  job.controller.abort();
+  job.status = "cancelled";
+  job.lastStatus = "aborted";
+  job.finishedAt = Date.now();
+  daemonMirrorUpdate(ctx, job.id, {
+    status: "aborted",
+    lastStatus: "aborted",
+    progress: visionJobView(job),
+    finishedAt: job.finishedAt,
+  });
+  daemonUntrackActiveJob(ctx, job.id);
+  return job;
+}
+
+interface VisionStarted {
+  status: number;
+  body: JsonObject;
+}
+
+/**
+ * `POST /v1/vision` — plan (`dryRun`) or run the image captioning backfill.
+ *
+ * A dry run is fully synchronous and free: it counts pending images and cache
+ * hits with **0 provider calls and 0 writes**. A real run first proves the role
+ * can actually take an image (`probeCapability`, once), answers `503
+ * vision_unavailable` when it cannot, and otherwise starts a background job a
+ * poll on `GET /v1/vision/status` can follow and `POST /v1/vision/abort` can
+ * stop.
+ */
+async function startVision(
+  payload: JsonObject,
+  ctx: CortexHttpContext,
+  auth?: RequestAuth,
+): Promise<VisionStarted> {
+  rejectPluralScopeOnWrite(payload);
+  const scopeId = resolveScopeId(
+    ctx.engine,
+    firstDefined(payload, ["scope", "scopeId", "scope_id"]),
+    ctx.options?.defaultScopeId,
+  );
+  assertAuthAllowsScope(auth, scopeId);
+  const config = resolveVisionRole(ctx);
+  const runtime = visionRuntime(ctx);
+  const sourceUri = pickString(payload, ["sourceUri", "source_uri"]);
+  const dryRun = pickBoolean(payload, ["dryRun", "dry_run"]) === true;
+  const storeMedia = pickBoolean(payload, ["storeMedia", "store_media"]) !== false;
+  const concurrency = clampInteger(
+    pickNumber(payload, ["concurrency"]),
+    config.concurrency,
+    1,
+    VISION_MAX_CONCURRENCY,
+  );
+  const requestedMaxImages = pickNumber(payload, ["maxImages", "max_images"]);
+  const maxImages =
+    requestedMaxImages !== undefined && Number.isFinite(requestedMaxImages)
+      ? Math.max(0, Math.trunc(requestedMaxImages))
+      : undefined;
+  const client = visionClientFor(ctx, config);
+  const worker = new VisionBackfillWorker({
+    store: ctx.engine.visionStore,
+    engine: ctx.engine,
+    client,
+    signer: ctx.signer,
+  });
+
+  if (dryRun) {
+    const report = await worker.run({
+      scopeId,
+      ...(sourceUri !== undefined ? { sourceUri } : {}),
+      dryRun: true,
+      concurrency,
+      ...(maxImages !== undefined ? { maxImages } : {}),
+    });
+    // A dry run that already knows vision is missing still flips `/health`
+    // only through a real call, so the verdict is never guessed here.
+    return {
+      status: 200,
+      body: {
+        success: true,
+        ...report,
+        dryRun: true,
+        scopeId,
+      },
+    };
+  }
+
+  const cachedStatus = runtime.registry.getCachedStatus(config);
+  if (cachedStatus.reason === "vision_unavailable") {
+    throw new CortexError(
+      "vision_unavailable",
+      `vision model ${config.model} does not accept image input`,
+      { model: config.model, endpoint: config.endpointLabel },
+    );
+  }
+  if (runtime.registry.cachedVerdict(config) === undefined) {
+    const probed = await runtime.registry.probeCapability(config, {
+      ...(ctx.options?.visionFetchImpl ? { fetchImpl: ctx.options.visionFetchImpl } : {}),
+    });
+    if (probed.reason === "vision_unavailable") {
+      throw new CortexError(
+        "vision_unavailable",
+        `vision model ${config.model} does not accept image input`,
+        { model: config.model, endpoint: config.endpointLabel },
+      );
+    }
+  }
+
+  const running = activeVisionJob(scopeId);
+  if (running) {
+    return {
+      status: 202,
+      body: {
+        success: true,
+        jobId: running.id,
+        scopeId,
+        model: running.model,
+        status: running.status,
+        alreadyRunning: true,
+      },
+    };
+  }
+
+  const job: VisionJob = {
+    id: newBackgroundJobId("vision"),
+    scopeId,
+    model: client.model,
+    status: "running",
+    concurrency,
+    storeMedia,
+    ...(sourceUri !== undefined ? { sourceUri } : {}),
+    ...(maxImages !== undefined ? { maxImages } : {}),
+    processed: 0,
+    imagesTotal: 0,
+    imagesCaptioned: 0,
+    imagesSkippedLowSignal: 0,
+    imagesFailed: 0,
+    cacheHits: 0,
+    modelCalls: 0,
+    inputTokens: 0,
+    outputTokens: 0,
+    elapsedMs: 0,
+    errors: [],
+    controller: new AbortController(),
+    startedAt: Date.now(),
+  };
+  rememberBackgroundJob(VISION_JOBS, job);
+  // Durable twin: the ledger spells this run `enrich`/`vision` (the four job
+  // kinds are frozen), so a restart can still name the work it lost.
+  daemonMirrorCreate(ctx, {
+    id: job.id,
+    kind: "enrich",
+    scopeId,
+    status: "running",
+    phase: "vision",
+    request: {
+      vision: true,
+      model: client.model,
+      concurrency,
+      storeMedia,
+      ...(sourceUri !== undefined ? { sourceUri } : {}),
+      ...(maxImages !== undefined ? { maxImages } : {}),
+    },
+    startedAt: job.startedAt,
+    heartbeatAt: job.startedAt,
+  });
+  daemonTrackActiveJob(ctx, {
+    id: job.id,
+    kind: "enrich",
+    scopeId,
+    phase: "vision",
+    startedAt: job.startedAt,
+    heartbeatAt: job.startedAt,
+  });
+
+  // Defer one macrotask so the `202` reaches the socket before the worker's
+  // first SQLite scan runs inside the request.
+  setTimeout(() => {
+    if (job.controller.signal.aborted) return;
+    void worker
+      .run({
+        scopeId,
+        ...(sourceUri !== undefined ? { sourceUri } : {}),
+        concurrency,
+        storeMedia,
+        ...(maxImages !== undefined ? { maxImages } : {}),
+        signal: job.controller.signal,
+        onProgress: (progress) => {
+          job.processed = progress.processed;
+          job.imagesTotal = progress.total;
+          job.cacheHits = progress.cacheHits;
+          job.modelCalls = progress.modelCalls;
+          job.elapsedMs = Math.max(0, Date.now() - job.startedAt);
+          daemonMirrorUpdate(ctx, job.id, {
+            progress: visionJobView(job),
+            heartbeatAt: Date.now(),
+          });
+          daemonHeartbeatJob(ctx, job.id, "vision");
+        },
+      })
+      .then((report) => {
+        applyVisionReport(job, report);
+        // The provider's own verdict latches `/health`; a caption proves the
+        // opposite. Both are one-way facts about this endpoint+model pair.
+        if (report.visionUnavailable) runtime.registry.markUnavailable(config);
+        else if (report.imagesCaptioned > 0) runtime.registry.markCapable(config);
+        if (!job.abortRequested) {
+          job.status = report.aborted ? "cancelled" : "completed";
+          job.lastStatus = report.aborted ? "aborted" : "completed";
+        }
+      })
+      .catch((error: unknown) => {
+        if (!job.abortRequested) {
+          job.status = "failed";
+          job.lastStatus = "failed";
+          job.error = error instanceof Error ? error.message : String(error);
+        }
+      })
+      .finally(() => {
+        job.finishedAt = job.finishedAt ?? Date.now();
+        job.elapsedMs = Math.max(0, job.finishedAt - job.startedAt);
+        daemonMirrorUpdate(ctx, job.id, {
+          status: ledgerStatus(job.status === "running" ? "completed" : job.status),
+          ...(job.lastStatus !== undefined ? { lastStatus: ledgerLastStatus(job.lastStatus) } : {}),
+          progress: visionJobView(job),
+          heartbeatAt: job.finishedAt,
+          finishedAt: job.finishedAt,
+          ...(job.error ? { error: job.error } : {}),
+        });
+        daemonUntrackActiveJob(ctx, job.id);
+      });
+  }, 0);
+
+  return {
+    status: 202,
+    body: {
+      success: true,
+      jobId: job.id,
+      status: "running",
+      scopeId,
+      model: client.model,
+      concurrency,
+      storeMedia,
+      ...(sourceUri !== undefined ? { sourceUri } : {}),
+      ...(maxImages !== undefined ? { maxImages } : {}),
+      startedAt: job.startedAt,
+    },
+  };
+}
+
+/**
+ * `GET /v1/vision/status` — live job progress plus the scope's vision coverage
+ * and the current capability verdict.
+ *
+ * The coverage block is what makes the answer actionable: `imagesPending` and
+ * `visionComplete` say whether another run would do anything at all.
+ */
+function visionStatusBody(url: URL, ctx: CortexHttpContext, auth?: RequestAuth): JsonObject {
+  const requestedJobId = url.searchParams.get("jobId") ?? url.searchParams.get("job_id");
+  const requestedScope = url.searchParams.get("scope") ?? url.searchParams.get("scope_id");
+  let job: VisionJob | undefined;
+  if (requestedJobId) {
+    job = VISION_JOBS.get(requestedJobId);
+    if (!job) throw new CortexError("vision.job_not_found", `unknown vision job ${requestedJobId}`);
+  } else {
+    const scopeId = resolveScopeId(ctx.engine, requestedScope, ctx.options?.defaultScopeId);
+    assertAuthAllowsScope(auth, scopeId);
+    job = [...VISION_JOBS.values()]
+      .filter((entry) => entry.scopeId === scopeId)
+      .sort((left, right) => right.startedAt - left.startedAt)[0];
+  }
+  const scopeId = job?.scopeId ?? resolveScopeId(ctx.engine, requestedScope, ctx.options?.defaultScopeId);
+  assertAuthAllowsScope(auth, scopeId);
+  const capability = visionCapability(ctx);
+  const coverage = ctx.engine.visionStore.getScopeVisionCoverage(scopeId);
+  return {
+    success: true,
+    scopeId,
+    ...(job ? visionJobView(job) : { jobId: null, status: "idle", model: capability.model, errors: [] }),
+    visionCoverage: coverage,
+    capability,
+  };
+}
+
+/** `POST /v1/vision/abort` — stop the named run, or this scope's running one. */
+function abortVisionFromPayload(
+  url: URL,
+  payload: JsonObject,
+  ctx: CortexHttpContext,
+  auth: RequestAuth | undefined,
+): JsonObject {
+  const job = backgroundJobFromRequest(
+    url,
+    payload,
+    VISION_JOBS,
+    ctx,
+    "vision",
+    activeVisionJob,
+    auth,
+  );
+  if (!job) return { success: true, status: "idle", aborted: false };
+  const cancelled = cancelVisionJob(job, ctx);
+  return {
+    success: true,
+    jobId: job.id,
+    scopeId: job.scopeId,
+    aborted: cancelled !== undefined,
+    status: job.status,
   };
 }
 
@@ -11304,12 +12514,16 @@ async function dispatch(
         "POST /v1/ingest/dir",
         "GET /v1/ingest/status",
         "GET /v1/ingest/jobs",
+        "POST /v1/ingest/abort",
         "POST /v1/enrich",
         "GET /v1/enrich/status",
         "POST /v1/enrich/abort",
         "POST /v1/reembed",
         "GET /v1/reembed/status",
         "POST /v1/reembed/abort",
+        "POST /v1/vision",
+        "GET /v1/vision/status",
+        "POST /v1/vision/abort",
         "GET /v1/audit/deletion-certificate/:tombstoneId",
         "POST /v1/audit/deletion-certificate/verify",
         "GET /v1/conflicts",
@@ -12272,6 +13486,13 @@ async function dispatch(
     return jsonResponse(ingestJobsBody(url, ctx, requestAuth));
   }
 
+  if (path === "/v1/ingest/abort") {
+    if (method !== "POST") return methodNotAllowed(path, method);
+    return jsonResponse(
+      abortIngestJobFromPayload(url, await readJsonBody(request, limit), ctx, requestAuth),
+    );
+  }
+
   if (path === "/v1/enrich") {
     if (method !== "POST") return methodNotAllowed(path, method);
     const started = startEnrichment(await readJsonBody(request, limit), ctx, requestAuth);
@@ -12302,6 +13523,27 @@ async function dispatch(
   if (path === "/v1/reembed/abort") {
     if (method !== "POST") return methodNotAllowed(path, method);
     return jsonResponse(abortReembed(url, await readJsonBody(request, limit), ctx, requestAuth));
+  }
+
+  // -------------------------------------------------------------------------
+  // vision: image captioning backfill (`/v1/vision*`)
+  // -------------------------------------------------------------------------
+  if (path === "/v1/vision") {
+    if (method !== "POST") return methodNotAllowed(path, method);
+    const started = await startVision(await readJsonBody(request, limit), ctx, requestAuth);
+    return jsonResponse(started.body, started.status);
+  }
+
+  if (path === "/v1/vision/status") {
+    if (method !== "GET" && method !== "HEAD") return methodNotAllowed(path, method);
+    return jsonResponse(visionStatusBody(url, ctx, requestAuth));
+  }
+
+  if (path === "/v1/vision/abort") {
+    if (method !== "POST") return methodNotAllowed(path, method);
+    return jsonResponse(
+      abortVisionFromPayload(url, await readJsonBody(request, limit), ctx, requestAuth),
+    );
   }
 
   // -------------------------------------------------------------------------

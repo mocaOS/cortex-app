@@ -141,6 +141,15 @@ export function requiredRoleForHttp(method: string, path: string): ApiKeyRole {
     return "ingest";
   }
 
+  // Stopping an in-flight ingest is the same `ingest`-grade unlock as starting
+  // it (idempotent, so re-aborting is always safe); polling only reads.
+  if (route === "/v1/ingest/abort") return "ingest";
+
+  // Vision backfill writes derived evidence, so starting/aborting a run is
+  // `ingest`. A dry run is the same route (0 writes) and keeps one role.
+  if (route === "/v1/vision" || route === "/v1/vision/abort") return "ingest";
+  if (route === "/v1/vision/status") return "read";
+
   // Background LLM enrichment starts ingest-grade work; status polling only reads.
   if (route === "/v1/enrich" || route === "/v1/reembed") {
     return verb === "GET" || verb === "HEAD" ? "read" : "ingest";

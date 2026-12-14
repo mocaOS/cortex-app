@@ -7,10 +7,25 @@
  * stdin) relies on.
  */
 
-import { randomBytes } from "node:crypto";
-import { readFileSync, readdirSync, statSync, type Dirent } from "node:fs";
-import { homedir } from "node:os";
-import { basename, join, relative, resolve, sep } from "node:path";
+import { spawnSync } from "node:child_process";
+import { inflateRawSync } from "node:zlib";
+import { createHash, randomBytes } from "node:crypto";
+import {
+  closeSync,
+  mkdirSync,
+  mkdtempSync,
+  openSync,
+  readdirSync,
+  readFileSync,
+  readSync,
+  renameSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+  type Dirent,
+} from "node:fs";
+import { homedir, tmpdir } from "node:os";
+import { basename, dirname, join, relative, resolve, sep } from "node:path";
 
 import {
   ALL_SCOPES_WILDCARD,
@@ -33,7 +48,13 @@ import {
   type V1ImportOptions,
 } from "@mocaos/cortex-core";
 import { FolderFeeder, GitFeeder, chunkMarkdown } from "@mocaos/cortex-feeders";
-import { parseDocument } from "@mocaos/cortex-parsers";
+import {
+  DEFAULT_MAX_BYTES,
+  SUPPORTED_DOCUMENT_EXTENSIONS,
+  SUPPORTED_IMAGE_EXTENSIONS,
+  normalizeArchivePath,
+  parseDocument,
+} from "@mocaos/cortex-parsers";
 import {
   FilesystemSyncTransport,
   HttpPeerSyncTransport,
@@ -44,7 +65,9 @@ import {
 } from "@mocaos/cortex-sync";
 import {
   OpenAICompatibleCompilerClient,
+  OpenAICompatibleVisionClient,
   SwarmCompilerWorker,
+  VisionBackfillWorker,
 } from "@mocaos/cortex-worker";
 
 import { UsageError, toErrorEnvelope } from "./errors.ts";
@@ -58,13 +81,26 @@ import {
   type CortexIdentity,
 } from "./identity.ts";
 import { assertSafeBind, bindAuthEnforced } from "./bind-guard.ts";
-import { proxyDaemonJson, resolveRunningDaemon, type DaemonTarget } from "./daemon-client.ts";
+import {
+  DAEMON_URL_ENV,
+  proxyDaemonJson,
+  resolveRemoteDaemonUrl,
+  resolveRunningDaemon,
+  type DaemonTarget,
+} from "./daemon-client.ts";
 import { clearDaemonLock, writeDaemonLock, type DaemonLock } from "./daemon-lock.ts";
 import {
   createModelsFromEnv,
   loadModelStackFromEnv,
   type ModelStack,
 } from "./model-config.ts";
+import {
+  VisionCapabilityRegistry,
+  resolveVisionConfig,
+  visionCapabilityHint,
+  visionUnconfiguredMessage,
+  type VisionConfigOption,
+} from "./vision-config.ts";
 import {
   archiveBySourceFromPayload,
   archiveFromPayload,
@@ -172,6 +208,11 @@ const BOOLEAN_FLAGS = new Set([
   "allow-default-embedder",
   "local",
   "insecure-bind",
+  "dedupe-content",
+  "local-parse",
+  "ocr",
+  "raw-zip",
+  "no-wait",
 ]);
 
 const SHORT_FLAGS: Record<string, string> = {
@@ -703,8 +744,9 @@ Commands:
   worker                      Drain governed work orders with CORTEX_BUILDER_*
   ingest-git <repoPath>       Feed a git repository into signed evidence
   ingest-file <filePath>      Parse HTML/CSV/DOCX/PPTX/EPUB/PDF/JSON/YAML into evidence
-  ingest-dir <dirPath>        Recursively import a document tree as evidence
+  ingest-dir <dir|zip>        Recursively import a document tree or a .zip corpus as evidence
   watch-dir <dirPath>         Feed a directory once (--once) or continuously
+  vision [status|abort]       Caption document images into governed evidence (backfill)
   export-md <outDir>          Export the scope as an OKF v0.2 Markdown vault
   import-v1 <zipOrDir>        Import a Cortex v1 library losslessly
   import-cogx <dir>           Import a COGX archive losslessly (checksummed)
@@ -789,6 +831,27 @@ Worker / feeder options:
   --concurrency <n> --max-tokens <n> --max-orders <n>
   --work-orders               Enqueue extract_graph work orders while feeding
   --once                      Run one folder sync instead of watching
+
+Ingest-dir options:
+  --chunk                     Chunk every document structurally
+  --dedupe-content            Skip a document whose normalized text an earlier
+                              file already carried (foo.docx vs "foo (1).docx")
+  --checkpoint <path>         Resume file: completed files are skipped on a rerun
+  --raw-zip                   Ingest a Cortex v1 export ZIP entry-by-entry
+  --daemon <url>              Upload to that daemon (or ${DAEMON_URL_ENV}); never opens SQLite
+  --api-key <key>             Daemon key (or CORTEX_API_KEY)
+  --local-parse               Parse locally and upload clean Markdown instead of raw files
+  --ocr                       With --local-parse: OCR scanned PDFs (pdftoppm + tesseract)
+  --batch-files <n>           Files per daemon batch (default 20)
+  --batch-bytes <n>           Bytes per daemon batch (default 10000000)
+
+Vision options:
+  --scope <id> --source <uri> Restrict the caption backfill to one scope / document
+  --dry-run                   Plan only: no probe, no model call, no write
+  --concurrency <n> --max-images <n> --model <m>
+  --daemon <url>              Run the backfill on that daemon (or ${DAEMON_URL_ENV})
+  --api-key <key> --job <id>  Daemon key and job selector for status/abort
+  --no-wait                   Return the accepted job without polling it
 
 Import options:
   --dry-run --include-collections --allow-default-embedder
@@ -2995,26 +3058,13 @@ function byteLengthLabel(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(1)} MiB`;
 }
 
-/** Document extensions `cortex ingest-dir` imports recursively. */
+/** Document extensions `cortex ingest-dir` imports, derived from the parser router. */
 const INGEST_DIR_EXTENSIONS: ReadonlySet<string> = new Set([
-  "md",
-  "mdx",
-  "txt",
+  ...SUPPORTED_DOCUMENT_EXTENSIONS,
   "rst",
-  "html",
-  "htm",
-  "csv",
-  "tsv",
-  "docx",
-  "pptx",
-  "epub",
-  "pdf",
-  "json",
-  "yaml",
-  "yml",
 ]);
 
-/** Directories skipped while walking an import tree. */
+/** Directories skipped while walking an import tree (and inside an archive). */
 const INGEST_DIR_SKIP_DIRS: ReadonlySet<string> = new Set([
   ".git",
   ".cortex",
@@ -3025,6 +3075,36 @@ const INGEST_DIR_SKIP_DIRS: ReadonlySet<string> = new Set([
 
 /** `recordEvidenceBatch()` group size used by `ingest-dir`. */
 const INGEST_DIR_BATCH_SIZE = 100;
+
+/** Default files per daemon ingest batch. */
+const INGEST_DIR_REMOTE_BATCH_FILES = 20;
+
+/** Default bytes per daemon ingest batch (a single bigger file rides alone). */
+const INGEST_DIR_REMOTE_BATCH_BYTES = 10_000_000;
+
+/** Ceiling used when a daemon advertises no `ingest.maxFileBytes`. */
+const INGEST_DIR_REMOTE_MAX_FILE_BYTES = DEFAULT_MAX_BYTES;
+
+/** Ceiling for one remote batch to reach a terminal state. */
+const INGEST_DIR_REMOTE_POLL_TIMEOUT_MS = 5 * 60_000;
+
+/** Poll cadence while a daemon ingest/vision job runs. */
+const REMOTE_POLL_INTERVAL_MS = 100;
+
+/** Lowercased extension without the dot; `""` when the name has none. */
+function extensionOf(name: string): string {
+  const dot = name.lastIndexOf(".");
+  return dot < 0 ? "" : name.slice(dot + 1).toLowerCase();
+}
+
+/** UTF-8 encoder for locally parsed Markdown parts. */
+const utf8Encoder = new TextEncoder();
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolvePromise) => {
+    setTimeout(resolvePromise, Math.max(0, ms));
+  });
+}
 
 /**
  * Recursively collect importable files under `root`, sorted for a
@@ -3047,9 +3127,9 @@ export function collectIngestDirFiles(root: string): string[] {
         continue;
       }
       if (!entry.isFile()) continue;
-      const dot = entry.name.lastIndexOf(".");
-      if (dot < 0) continue;
-      if (!INGEST_DIR_EXTENSIONS.has(entry.name.slice(dot + 1).toLowerCase())) continue;
+      const extension = extensionOf(entry.name);
+      if (extension.length === 0) continue;
+      if (!INGEST_DIR_EXTENSIONS.has(extension)) continue;
       files.push(full);
     }
   };
@@ -3063,18 +3143,1105 @@ interface IngestDirFailure {
   error: string;
 }
 
+/** One central-directory record; the entry data is still on disk. */
+interface StreamingZipEntry {
+  name: string;
+  /** 0 = stored, 8 = deflate. */
+  method: number;
+  compressedSize: number;
+  uncompressedSize: number;
+  localHeaderOffset: number;
+}
+
+interface StreamingZipDirectory {
+  entries: StreamingZipEntry[];
+  warnings: string[];
+}
+
+/** One importable file, from a directory walk or from an archive entry. */
+interface IngestSourceFile {
+  /** Normalized path inside the tree/archive (forward slashes). */
+  relativePath: string;
+  /** Path reported in failures and duplicate reports. */
+  displayPath: string;
+  filename: string;
+  /** Absolute path on disk, for a directory walk. */
+  filePath?: string;
+  /** Archive the entry lives in, for a `.zip` corpus. */
+  archivePath?: string;
+  /** Central-directory record to inflate on demand. */
+  zipEntry?: StreamingZipEntry;
+  byteLength: number;
+}
+
+interface IngestSource {
+  /** The directory walked, or the archive file itself. */
+  dirPath: string;
+  zipPath?: string;
+  files: IngestSourceFile[];
+  warnings: string[];
+}
+
+// ---------------------------------------------------------------------------
+// streaming ZIP reader
+//
+// A real v1 export (`documents-216-files.zip`) is hundreds of megabytes, so the
+// whole archive must never be read into RAM: this reader walks the EOCD, the
+// (ZIP64) central directory and then inflates exactly one entry at a time, with
+// a hard `DEFAULT_MAX_BYTES` ceiling per entry. Metadata-only listing means
+// v1-export detection costs one central directory read, never a full inflate.
+// ---------------------------------------------------------------------------
+
+const ZIP_SIG_EOCD = 0x06054b50;
+const ZIP_SIG_EOCD64 = 0x06064b50;
+const ZIP_SIG_EOCD64_LOCATOR = 0x07064b50;
+const ZIP_SIG_CENTRAL = 0x02014b50;
+const ZIP_SIG_LOCAL = 0x04034b50;
+const ZIP64_EXTRA_ID = 0x0001;
+const ZIP64_SENTINEL_32 = 0xffffffff;
+const ZIP_SENTINEL_16 = 0xffff;
+const ZIP_EOCD_BYTES = 22;
+const ZIP_CENTRAL_HEADER_BYTES = 46;
+const ZIP_LOCAL_HEADER_BYTES = 30;
+const ZIP64_LOCATOR_BYTES = 20;
+const ZIP64_EOCD_BYTES = 56;
+/** Hostile central directories stay bounded; real ones are tiny metadata. */
+const ZIP_MAX_DIRECTORY_BYTES = 64 * 1024 * 1024;
+/** One entry may never inflate past the parser router's own ceiling. */
+const ZIP_MAX_OUTPUT_BYTES = DEFAULT_MAX_BYTES;
+
+/** Read exactly `length` bytes at `position` (short at EOF, never throws). */
+function readAt(fd: number, position: number, length: number): Buffer {
+  if (length <= 0) return Buffer.alloc(0);
+  const buffer = Buffer.alloc(length);
+  const read = readSync(fd, buffer, 0, length, position);
+  return read === length ? buffer : buffer.subarray(0, Math.max(0, read));
+}
+
+function zipU16(bytes: Uint8Array, offset: number): number | undefined {
+  if (offset < 0 || offset + 2 > bytes.length) return undefined;
+  return (bytes[offset] as number) | ((bytes[offset + 1] as number) << 8);
+}
+
+function zipU32(bytes: Uint8Array, offset: number): number | undefined {
+  if (offset < 0 || offset + 4 > bytes.length) return undefined;
+  return (
+    ((bytes[offset] as number) |
+      ((bytes[offset + 1] as number) << 8) |
+      ((bytes[offset + 2] as number) << 16) |
+      ((bytes[offset + 3] as number) << 24)) >>>
+    0
+  );
+}
+
+function zipU64(bytes: Uint8Array, offset: number): number | undefined {
+  const low = zipU32(bytes, offset);
+  const high = zipU32(bytes, offset + 4);
+  if (low === undefined || high === undefined) return undefined;
+  return high * 0x1_0000_0000 + low;
+}
+
+function isZipMagic(bytes: Uint8Array): boolean {
+  if (bytes.length < 4) return false;
+  return (
+    bytes[0] === 0x50 &&
+    bytes[1] === 0x4b &&
+    ((bytes[2] === 0x03 && bytes[3] === 0x04) ||
+      (bytes[2] === 0x05 && bytes[3] === 0x06) ||
+      (bytes[2] === 0x07 && bytes[3] === 0x08))
+  );
+}
+
+/** True when `path` is a regular file whose bytes are (or claim to be) a ZIP. */
+function looksLikeZipArchive(path: string): boolean {
+  try {
+    if (!statSync(path).isFile()) return false;
+  } catch {
+    return false;
+  }
+  if (extensionOf(path) === "zip") return true;
+  // A DOCX/PPTX/XLSX/EPUB is a ZIP too, but it is one *document*, not a corpus.
+  if (["docx", "pptx", "xlsx", "epub"].includes(extensionOf(path))) return false;
+  let fd: number | undefined;
+  try {
+    fd = openSync(path, "r");
+    const head = readAt(fd, 0, 4);
+    return isZipMagic(head);
+  } catch {
+    return false;
+  } finally {
+    if (fd !== undefined) closeSync(fd);
+  }
+}
+
+/** Offset of the end-of-central-directory record, scanned from the tail. */
+function findZipEocd(fd: number, fileSize: number): number | undefined {
+  const tailLength = Math.min(fileSize, ZIP_EOCD_BYTES + 0xffff);
+  if (tailLength < ZIP_EOCD_BYTES) return undefined;
+  const tailStart = fileSize - tailLength;
+  const tail = readAt(fd, tailStart, tailLength);
+  for (let index = tail.length - ZIP_EOCD_BYTES; index >= 0; index -= 1) {
+    if (zipU32(tail, index) === ZIP_SIG_EOCD) return tailStart + index;
+  }
+  return undefined;
+}
+
+interface ZipDirectoryLocation {
+  entryCount: number;
+  directoryOffset: number;
+  directorySize: number;
+}
+
+/** Locate the central directory, following ZIP64 when the classic fields saturate. */
+function locateZipDirectory(fd: number, fileSize: number): ZipDirectoryLocation | undefined {
+  const eocdOffset = findZipEocd(fd, fileSize);
+  if (eocdOffset === undefined) return undefined;
+  const eocd = readAt(fd, eocdOffset, ZIP_EOCD_BYTES);
+  let entryCount = zipU16(eocd, 10) ?? 0;
+  let directorySize = zipU32(eocd, 12) ?? 0;
+  let directoryOffset = zipU32(eocd, 16) ?? 0;
+
+  if (
+    entryCount === ZIP_SENTINEL_16 ||
+    directorySize === ZIP64_SENTINEL_32 ||
+    directoryOffset === ZIP64_SENTINEL_32
+  ) {
+    const locatorOffset = eocdOffset - ZIP64_LOCATOR_BYTES;
+    if (locatorOffset >= 0) {
+      const locator = readAt(fd, locatorOffset, ZIP64_LOCATOR_BYTES);
+      if (zipU32(locator, 0) === ZIP_SIG_EOCD64_LOCATOR) {
+        const recordOffset = zipU64(locator, 8);
+        if (recordOffset !== undefined && recordOffset + ZIP64_EOCD_BYTES <= fileSize) {
+          const record = readAt(fd, recordOffset, ZIP64_EOCD_BYTES);
+          if (zipU32(record, 0) === ZIP_SIG_EOCD64) {
+            entryCount = zipU64(record, 32) ?? entryCount;
+            directorySize = zipU64(record, 40) ?? directorySize;
+            directoryOffset = zipU64(record, 48) ?? directoryOffset;
+          }
+        }
+      }
+    }
+  }
+
+  if (directoryOffset < 0 || directoryOffset >= fileSize) return undefined;
+  const boundedSize = Math.min(directorySize, fileSize - directoryOffset, ZIP_MAX_DIRECTORY_BYTES);
+  return { entryCount, directoryOffset, directorySize: boundedSize };
+}
+
 /**
- * `cortex ingest-dir <dirPath>` — recursively import a whole document tree
- * (markdown vault, shared drive, `scp`-ed `docs/` folder) as signed Evidence.
+ * List every file entry of an archive from its central directory.
  *
- * Every supported file is normalized through `parseDocument()`, optionally
- * structurally chunked, and written through `recordEvidenceBatch()` in groups
- * of 100 so a large import is one embedding pass per group instead of one per
- * file. One unreadable file never aborts the run: it is reported in `failed`.
+ * Nothing is inflated here: a 915 MB corpus costs one metadata read. Unsafe
+ * names go through `normalizeArchivePath()` (zip-slip refusal, Windows drive
+ * letters rejected) and are skipped with a warning instead of silently renamed.
+ */
+function readStreamingZipDirectory(path: string): StreamingZipDirectory {
+  const warnings: string[] = [];
+  const entries: StreamingZipEntry[] = [];
+  const fileSize = statSync(path).size;
+  const fd = openSync(path, "r");
+  try {
+    const location = locateZipDirectory(fd, fileSize);
+    if (location === undefined) {
+      return { entries, warnings: ["ZIP end-of-central-directory record not found"] };
+    }
+    const directory = readAt(fd, location.directoryOffset, location.directorySize);
+    let cursor = 0;
+    let parsedRecords = 0;
+    while (cursor + ZIP_CENTRAL_HEADER_BYTES <= directory.length) {
+      if (parsedRecords >= location.entryCount) break;
+      if (zipU32(directory, cursor) !== ZIP_SIG_CENTRAL) break;
+      const method = zipU16(directory, cursor + 10) ?? 0;
+      let compressedSize = zipU32(directory, cursor + 20) ?? 0;
+      let uncompressedSize = zipU32(directory, cursor + 24) ?? 0;
+      let localHeaderOffset = zipU32(directory, cursor + 42) ?? 0;
+      const nameLength = zipU16(directory, cursor + 28) ?? 0;
+      const extraLength = zipU16(directory, cursor + 30) ?? 0;
+      const commentLength = zipU16(directory, cursor + 32) ?? 0;
+      const nameStart = cursor + ZIP_CENTRAL_HEADER_BYTES;
+      const nameEnd = nameStart + nameLength;
+      const extraStart = nameEnd;
+      const extraEnd = extraStart + extraLength;
+      const next = extraEnd + commentLength;
+      if (nameEnd > directory.length || next <= cursor) break;
+      const rawName = directory.subarray(nameStart, nameEnd).toString("utf8");
+      const extra = directory.subarray(extraStart, Math.min(extraEnd, directory.length));
+
+      // A ZIP64 extra field supersedes the saturated 32-bit fields it repeats.
+      if (
+        uncompressedSize === ZIP64_SENTINEL_32 ||
+        compressedSize === ZIP64_SENTINEL_32 ||
+        localHeaderOffset === ZIP64_SENTINEL_32
+      ) {
+        let extraCursor = 0;
+        while (extraCursor + 4 <= extra.length) {
+          const headerId = zipU16(extra, extraCursor) ?? 0;
+          const dataSize = zipU16(extra, extraCursor + 2) ?? 0;
+          const dataStart = extraCursor + 4;
+          const dataEnd = dataStart + dataSize;
+          if (dataEnd > extra.length) break;
+          if (headerId === ZIP64_EXTRA_ID) {
+            let field = dataStart;
+            if (uncompressedSize === ZIP64_SENTINEL_32 && field + 8 <= dataEnd) {
+              uncompressedSize = zipU64(extra, field) ?? uncompressedSize;
+              field += 8;
+            }
+            if (compressedSize === ZIP64_SENTINEL_32 && field + 8 <= dataEnd) {
+              compressedSize = zipU64(extra, field) ?? compressedSize;
+              field += 8;
+            }
+            if (localHeaderOffset === ZIP64_SENTINEL_32 && field + 8 <= dataEnd) {
+              localHeaderOffset = zipU64(extra, field) ?? localHeaderOffset;
+            }
+            break;
+          }
+          extraCursor = dataEnd;
+        }
+      }
+
+      cursor = next;
+      parsedRecords += 1;
+      if (rawName.endsWith("/") || rawName.endsWith("\\")) continue;
+      const name = normalizeArchivePath(rawName);
+      if (name === null || name.length === 0) {
+        warnings.push(`skipped unsafe archive path ${rawName}`);
+        continue;
+      }
+      if (localHeaderOffset < 0 || localHeaderOffset >= fileSize) {
+        warnings.push(`skipped ${name}: central directory points past the archive`);
+        continue;
+      }
+      entries.push({ name, method, compressedSize, uncompressedSize, localHeaderOffset });
+    }
+    if (parsedRecords < location.entryCount) {
+      warnings.push(
+        `ZIP central directory ended after ${parsedRecords} of ${location.entryCount} record(s)`,
+      );
+    }
+    return { entries, warnings };
+  } finally {
+    closeSync(fd);
+  }
+}
+
+/** Inflate exactly one entry, with a hard output ceiling and a clean error. */
+function readStreamingZipEntry(path: string, entry: StreamingZipEntry): Uint8Array {
+  const fileSize = statSync(path).size;
+  const fd = openSync(path, "r");
+  try {
+    const local = readAt(fd, entry.localHeaderOffset, ZIP_LOCAL_HEADER_BYTES);
+    if (local.length < ZIP_LOCAL_HEADER_BYTES || zipU32(local, 0) !== ZIP_SIG_LOCAL) {
+      throw new Error(`${entry.name}: ZIP local header is unreadable`);
+    }
+    const nameLength = zipU16(local, 26) ?? 0;
+    const extraLength = zipU16(local, 28) ?? 0;
+    const dataStart =
+      entry.localHeaderOffset + ZIP_LOCAL_HEADER_BYTES + nameLength + extraLength;
+    if (dataStart + entry.compressedSize > fileSize) {
+      throw new Error(`${entry.name}: ZIP entry data runs past the end of the archive`);
+    }
+    if (entry.uncompressedSize > ZIP_MAX_OUTPUT_BYTES) {
+      throw new Error(
+        `${entry.name}: ${entry.uncompressedSize} bytes is above the ${ZIP_MAX_OUTPUT_BYTES}-byte entry ceiling`,
+      );
+    }
+    const compressed = readAt(fd, dataStart, entry.compressedSize);
+    if (entry.method === 0) return new Uint8Array(compressed);
+    if (entry.method === 8) {
+      const limit = Math.max(
+        1,
+        Math.min(
+          entry.uncompressedSize > 0 ? entry.uncompressedSize : ZIP_MAX_OUTPUT_BYTES,
+          ZIP_MAX_OUTPUT_BYTES,
+        ),
+      );
+      try {
+        // `maxOutputLength` turns a lying header into a clean error instead of
+        // an out-of-memory inflate.
+        return new Uint8Array(inflateRawSync(compressed, { maxOutputLength: limit }));
+      } catch (error) {
+        throw new Error(
+          `${entry.name}: could not inflate (${error instanceof Error ? error.message : String(error)})`,
+        );
+      }
+    }
+    throw new Error(`${entry.name}: unsupported ZIP compression method ${entry.method}`);
+  } finally {
+    closeSync(fd);
+  }
+}
+
+/** Directory segments that disqualify an archive entry (`__MACOSX`, `.git`, …). */
+function zipEntrySkipped(name: string): boolean {
+  const segments = name.split("/").filter((segment) => segment.length > 0);
+  if (segments.length === 0) return true;
+  const base = segments[segments.length - 1] as string;
+  if (base.startsWith(".")) return true;
+  for (const segment of segments.slice(0, -1)) {
+    if (segment.startsWith(".")) return true;
+    if (INGEST_DIR_SKIP_DIRS.has(segment)) return true;
+    if (segment === "__MACOSX") return true;
+  }
+  if (!INGEST_DIR_EXTENSIONS.has(extensionOf(base))) return true;
+  return false;
+}
+
+/**
+ * A Cortex v1 `download-zip` export bundles `manifest.json` next to
+ * `documents.ndjson` / `chunks.ndjson`. Treating those NDJSON rows as plain
+ * documents would lose entities, relations and beliefs, so the CLI refuses
+ * unless the operator explicitly asks for raw entries (`--raw-zip`).
+ */
+function detectV1ExportDirectory(entryNames: readonly string[]): string | undefined {
+  const byDirectory = new Map<string, Set<string>>();
+  for (const name of entryNames) {
+    const slash = name.lastIndexOf("/");
+    const directory = slash < 0 ? "" : name.slice(0, slash);
+    const base = (slash < 0 ? name : name.slice(slash + 1)).toLowerCase();
+    const bucket = byDirectory.get(directory) ?? new Set<string>();
+    bucket.add(base);
+    byDirectory.set(directory, bucket);
+  }
+  for (const [directory, names] of byDirectory) {
+    if (!names.has("manifest.json")) continue;
+    if (names.has("documents.ndjson") || names.has("chunks.ndjson")) return directory;
+  }
+  return undefined;
+}
+
+/**
+ * Resolve `<dirOrZip>` into a bounded, deterministic list of importable files.
+ *
+ * A directory is walked recursively (same rules as before). A `.zip` file is
+ * listed from its central directory only — ZIP64 aware, zip-slip safe, with a
+ * `DEFAULT_MAX_BYTES` ceiling per entry — and each entry is inflated lazily, so
+ * a multi-hundred-megabyte corpus never lands in RAM as one buffer.
+ */
+function resolveIngestSource(dirArg: string, options: { rawZip?: boolean } = {}): IngestSource {
+  const dirPath = resolve(dirArg);
+  let stat: ReturnType<typeof statSync> | undefined;
+  try {
+    stat = statSync(dirPath);
+  } catch {
+    stat = undefined;
+  }
+  if (stat === undefined) {
+    throw new UsageError(`ingest-dir cannot read ${dirPath} (pass a directory or a .zip archive)`);
+  }
+  if (stat.isDirectory()) {
+    const files = collectIngestDirFiles(dirPath).map<IngestSourceFile>((filePath) => ({
+      relativePath: relative(dirPath, filePath).split(sep).join("/"),
+      displayPath: filePath,
+      filename: basename(filePath),
+      filePath,
+      byteLength: (() => {
+        try {
+          return statSync(filePath).size;
+        } catch {
+          return 0;
+        }
+      })(),
+    }));
+    return { dirPath, files, warnings: [] };
+  }
+  if (!stat.isFile() || !looksLikeZipArchive(dirPath)) {
+    throw new UsageError(
+      `ingest-dir cannot read directory ${dirPath} (pass a directory or a .zip archive)`,
+    );
+  }
+
+  const directory = readStreamingZipDirectory(dirPath);
+  const warnings = [...directory.warnings];
+  const v1Directory = detectV1ExportDirectory(directory.entries.map((entry) => entry.name));
+  if (v1Directory !== undefined && options.rawZip !== true) {
+    throw new UsageError(
+      `${basename(dirPath)} looks like a Cortex v1 library export (contains manifest.json + NDJSON). ` +
+        `Use 'cortex import-v1 ${dirPath}' to preserve entities, relations and beliefs — ` +
+        "or pass --raw-zip to ingest archive entries as raw files.",
+    );
+  }
+
+  const files: IngestSourceFile[] = [];
+  const sorted = [...directory.entries].sort((left, right) =>
+    left.name < right.name ? -1 : left.name > right.name ? 1 : 0,
+  );
+  for (const entry of sorted) {
+    if (zipEntrySkipped(entry.name)) continue;
+    if (entry.uncompressedSize > ZIP_MAX_OUTPUT_BYTES) {
+      warnings.push(
+        `skipped ${entry.name}: ${entry.uncompressedSize} bytes is above the ` +
+          `${ZIP_MAX_OUTPUT_BYTES}-byte entry ceiling`,
+      );
+      continue;
+    }
+    files.push({
+      relativePath: entry.name,
+      displayPath: `${dirPath}#${entry.name}`,
+      filename: basename(entry.name),
+      archivePath: dirPath,
+      zipEntry: entry,
+      byteLength: entry.uncompressedSize,
+    });
+  }
+  if (files.length === 0) {
+    throw new UsageError(
+      `ingest-dir found no supported files inside ${dirPath} ` +
+        `(supported: ${[...INGEST_DIR_EXTENSIONS].sort().join(", ")})`,
+    );
+  }
+  return { dirPath, zipPath: dirPath, files, warnings };
+}
+
+/** Read one source file: a directory file, or a single inflated entry. */
+function readIngestSourceBytes(file: IngestSourceFile): Uint8Array {
+  if (file.zipEntry !== undefined && file.archivePath !== undefined) {
+    return readStreamingZipEntry(file.archivePath, file.zipEntry);
+  }
+  if (file.filePath === undefined) return new Uint8Array(0);
+  return readFileSync(file.filePath);
+}
+
+function sha256HexOf(value: string | Uint8Array): string {
+  return createHash("sha256").update(value).digest("hex");
+}
+
+/** Whole-document dedupe key: case- and whitespace-insensitive Markdown. */
+function normalizeDedupeText(text: string): string {
+  return text.toLowerCase().replace(/\s+/gu, " ").trim();
+}
+
+/** Parse/ZIP warnings shown in the human summary (the JSON keeps them all). */
+const MAX_WARNINGS_IN_TEXT = 5;
+
+function collectParseWarnings(
+  target: string[],
+  relativePath: string,
+  warnings: readonly string[],
+): void {
+  for (const warning of warnings) target.push(`${relativePath}: ${warning}`);
+}
+
+/**
+ * Human-readable warning tail.
+ *
+ * ZIP-structure and per-file parse warnings are surfaced here as well as in
+ * `--json`, so an operator piping the CLI to a terminal still sees that an
+ * entry was skipped or that a document was truncated.
+ */
+function formatWarningsText(warnings: readonly string[]): string {
+  if (warnings.length === 0) return "";
+  const shown = warnings.slice(0, MAX_WARNINGS_IN_TEXT);
+  const rest = warnings.length - shown.length;
+  return `\nwarnings: ${shown.join("; ")}${rest > 0 ? ` (+${rest} more)` : ""}`;
+}
+
+/** One completed file, as persisted by `--checkpoint`. */
+interface IngestCheckpointEntry {
+  sha256: string;
+  evidenceCount: number;
+  finishedAt: number;
+  /** Normalized-body hash, so `--dedupe-content` still works across runs. */
+  contentHash?: string;
+  /** Relative path of the file whose body this one duplicated. */
+  duplicateOf?: string;
+}
+
+/** `--checkpoint` payload. Version 1; forward-compatible extra per-file fields. */
+interface IngestCheckpoint {
+  version: 1;
+  scopeId: string;
+  completed: Record<string, IngestCheckpointEntry>;
+}
+
+function emptyIngestCheckpoint(scopeId: string): IngestCheckpoint {
+  return { version: 1, scopeId, completed: {} };
+}
+
+function asJsonObject(value: unknown): JsonObject | undefined {
+  return value !== null && typeof value === "object" && !Array.isArray(value)
+    ? (value as JsonObject)
+    : undefined;
+}
+
+/**
+ * Read a resume checkpoint, failing closed.
+ *
+ * A missing file is a fresh checkpoint. An existing file that is unreadable,
+ * not JSON, not version 1, or written for a *different* scope is an operator
+ * error: silently treating it as empty would overwrite another scope's resume
+ * state (and then claim its files were never imported).
+ */
+function readIngestCheckpoint(path: string, scopeId: string): IngestCheckpoint {
+  let raw: string;
+  try {
+    raw = readFileSync(path, "utf8");
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+      return emptyIngestCheckpoint(scopeId);
+    }
+    throw new UsageError(
+      `--checkpoint ${path} could not be read: ${error instanceof Error ? error.message : String(error)}`,
+    );
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw) as unknown;
+  } catch {
+    throw new UsageError(
+      `--checkpoint ${path} is not valid JSON; remove it or pass another --checkpoint path`,
+    );
+  }
+  const record = asJsonObject(parsed);
+  if (record === undefined || record["version"] !== 1) {
+    throw new UsageError(
+      `--checkpoint ${path} is not a version 1 Cortex ingest checkpoint; ` +
+        "remove it or pass another --checkpoint path",
+    );
+  }
+  const checkpointScope = textFrom(record["scopeId"]);
+  if (checkpointScope !== undefined && checkpointScope !== scopeId) {
+    throw new UsageError(
+      `--checkpoint ${path} belongs to scope ${checkpointScope}; ` +
+        `refusing to overwrite it for ${scopeId} (remove it or pass another --checkpoint path)`,
+    );
+  }
+  const completed: Record<string, IngestCheckpointEntry> = {};
+  const completedRaw = asJsonObject(record["completed"]);
+  if (completedRaw !== undefined) {
+    for (const [key, value] of Object.entries(completedRaw)) {
+      const entry = asJsonObject(value);
+      const sha256 = textFrom(entry?.["sha256"]);
+      if (entry === undefined || sha256 === undefined) continue;
+      const evidenceCount =
+        typeof entry["evidenceCount"] === "number" && Number.isFinite(entry["evidenceCount"])
+          ? Math.max(0, Math.trunc(entry["evidenceCount"]))
+          : 0;
+      const finishedAt =
+        typeof entry["finishedAt"] === "number" && Number.isFinite(entry["finishedAt"])
+          ? entry["finishedAt"]
+          : 0;
+      const contentHash = textFrom(entry["contentHash"]);
+      const duplicateOf = textFrom(entry["duplicateOf"]);
+      completed[key] = {
+        sha256,
+        evidenceCount,
+        finishedAt,
+        ...(contentHash !== undefined ? { contentHash } : {}),
+        ...(duplicateOf !== undefined ? { duplicateOf } : {}),
+      };
+    }
+  }
+  return { version: 1, scopeId, completed };
+}
+
+/** Atomic checkpoint write (`.tmp` + rename), so Ctrl-C leaves a valid file. */
+function writeIngestCheckpoint(path: string, checkpoint: IngestCheckpoint): void {
+  const directory = dirname(path);
+  if (directory.length > 0) mkdirSync(directory, { recursive: true });
+  const temporary = `${path}.tmp`;
+  writeFileSync(temporary, `${JSON.stringify(checkpoint, null, 2)}\n`, "utf8");
+  renameSync(temporary, path);
+}
+
+/** A file whose evidence inputs are queued but not yet committed. */
+interface PendingIngestFile {
+  relativePath: string;
+  sha256: string;
+  items: number;
+  remaining: number;
+  contentHash?: string;
+}
+
+// ---------------------------------------------------------------------------
+// remote transport (`--daemon` / the daemon URL env var): no local SQLite
+// ---------------------------------------------------------------------------
+
+/** One daemon target plus the credential to present to it. */
+interface RemoteDaemonTarget {
+  /** Normalized base URL, no trailing slash. */
+  url: string;
+  apiKey?: string;
+}
+
+/**
+ * The daemon this invocation should talk to, or `undefined` for local mode.
+ *
+ * `--local` always wins; otherwise `--daemon` (then the shared daemon URL knob)
+ * selects it. URL parsing/validation is `daemon-client.ts`'s single dialect —
+ * this function only adds the credential.
+ */
+function resolveRemoteDaemonTarget(
+  args: ParsedInvocation,
+  env: Record<string, string | undefined>,
+): RemoteDaemonTarget | undefined {
+  if (bool(args, "local")) return undefined;
+  const url = resolveRemoteDaemonUrl(flag(args, "daemon"), env);
+  if (url === undefined) return undefined;
+  const apiKey = flag(args, "api-key", "apiKey") ?? env.CORTEX_API_KEY;
+  return {
+    url,
+    ...(apiKey !== undefined && apiKey.length > 0 ? { apiKey } : {}),
+  };
+}
+
+/** One JSON request against the daemon, with the API key and a bounded budget. */
+async function daemonRequest(
+  target: RemoteDaemonTarget,
+  method: string,
+  path: string,
+  init: { json?: unknown; form?: FormData; timeoutMs?: number; fetchImpl?: typeof fetch } = {},
+): Promise<JsonObject> {
+  const fetchImpl = init.fetchImpl ?? globalThis.fetch;
+  const timeoutMs = Math.max(500, init.timeoutMs ?? 30_000);
+  const headers: Record<string, string> = { accept: "application/json" };
+  if (init.json !== undefined) headers["content-type"] = "application/json";
+  if (target.apiKey !== undefined) headers["x-api-key"] = target.apiKey;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    let response: Response;
+    try {
+      response = await fetchImpl(`${target.url}${path}`, {
+        method,
+        headers,
+        ...(init.form !== undefined
+          ? { body: init.form }
+          : init.json !== undefined
+            ? { body: JSON.stringify(init.json) }
+            : {}),
+        signal: controller.signal,
+      });
+    } catch (error) {
+      const reason = controller.signal.aborted
+        ? `timed out after ${timeoutMs}ms`
+        : error instanceof Error
+          ? error.message
+          : String(error);
+      throw new CortexError("daemon.unreachable", `cannot reach daemon ${target.url}: ${reason}`);
+    }
+    const bodyText = await response.text();
+    let payload: JsonObject = {};
+    if (bodyText.trim().length > 0) {
+      try {
+        const parsed = JSON.parse(bodyText) as unknown;
+        payload = asJsonObject(parsed) ?? { value: parsed };
+      } catch {
+        if (response.ok) {
+          throw new CortexError(
+            "daemon.invalid_response",
+            `${method} ${path} on ${target.url} returned non-JSON`,
+          );
+        }
+      }
+    }
+    if (!response.ok) {
+      const message =
+        textFrom(payload["error"]) || textFrom(payload["message"]) || `HTTP ${response.status}`;
+      throw new CortexError(
+        "daemon.request_failed",
+        `${method} ${path} on ${target.url} failed (HTTP ${response.status}): ${message}`,
+      );
+    }
+    return payload;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/** What the CLI needs from `GET /health` before it uploads anything. */
+interface IngestDaemonHealth {
+  maxFileBytes: number;
+  doclingConfigured: boolean;
+  defaultScopeId?: string;
+}
+
+async function probeIngestDaemonHealth(
+  target: RemoteDaemonTarget,
+  fetchImpl?: typeof fetch,
+): Promise<IngestDaemonHealth> {
+  const payload = await daemonRequest(target, "GET", "/health", {
+    timeoutMs: 10_000,
+    ...(fetchImpl !== undefined ? { fetchImpl } : {}),
+  });
+  const ingest = asJsonObject(payload["ingest"]);
+  const capabilities = asJsonObject(payload["capabilities"]);
+  const docling = asJsonObject(capabilities?.["docling"]);
+  const advertised = ingest?.["maxFileBytes"];
+  const maxFileBytes =
+    typeof advertised === "number" && Number.isFinite(advertised) && advertised > 0
+      ? Math.trunc(advertised)
+      : INGEST_DIR_REMOTE_MAX_FILE_BYTES;
+  const configured = docling?.["configured"];
+  return {
+    maxFileBytes,
+    doclingConfigured: configured === true,
+    ...(textFrom(payload["scope"]) !== undefined
+      ? { defaultScopeId: textFrom(payload["scope"]) as string }
+      : {}),
+  };
+}
+
+/** Concrete write scope for the daemon: explicit flag, env, daemon default. */
+function remoteWriteScopeId(
+  args: ParsedInvocation,
+  env: Record<string, string | undefined>,
+  daemonDefault?: string,
+): string {
+  const explicit = flag(args, "scope")?.trim();
+  const fromEnv = env.CORTEX_SCOPE?.trim();
+  const chosen =
+    explicit !== undefined && explicit.length > 0
+      ? explicit
+      : fromEnv !== undefined && fromEnv.length > 0
+        ? fromEnv
+        : daemonDefault !== undefined && daemonDefault.length > 0
+          ? daemonDefault
+          : DEFAULT_PRIVATE_SCOPE_ID;
+  return chosen.includes(":") ? chosen : `scope:${chosen}`;
+}
+
+/**
+ * Write scope for a vision job: explicit `--scope` → env scope → the daemon's
+ * own default from `GET /health` — the same inheritance `ingest-dir --daemon`
+ * already uses, so `cortex vision --daemon <url>` targets what that daemon
+ * serves instead of a local `scope:private` guess.
+ */
+async function remoteVisionScopeId(
+  args: ParsedInvocation,
+  env: Record<string, string | undefined>,
+  target: RemoteDaemonTarget,
+  fetchImpl?: typeof fetch,
+): Promise<string> {
+  const explicit = flag(args, "scope")?.trim();
+  const fromEnv = env.CORTEX_SCOPE?.trim();
+  const chosen =
+    explicit !== undefined && explicit.length > 0
+      ? explicit
+      : fromEnv !== undefined && fromEnv.length > 0
+        ? fromEnv
+        : undefined;
+  if (chosen !== undefined) return chosen.includes(":") ? chosen : `scope:${chosen}`;
+  try {
+    const payload = await daemonRequest(target, "GET", "/health", {
+      timeoutMs: 5_000,
+      ...(fetchImpl !== undefined ? { fetchImpl } : {}),
+    });
+    const daemonScope = textFrom(payload["scope"]);
+    if (daemonScope !== undefined) return daemonScope;
+  } catch {
+    /* an older daemon without /health keeps the local default scope */
+  }
+  return DEFAULT_PRIVATE_SCOPE_ID;
+}
+
+function isTerminalJobStatus(status: string): boolean {
+  const normalized = status.trim().toLowerCase();
+  return (
+    normalized === "completed" ||
+    normalized === "complete" ||
+    normalized === "done" ||
+    normalized === "failed" ||
+    normalized === "error" ||
+    normalized === "cancelled" ||
+    normalized === "canceled" ||
+    normalized === "aborted" ||
+    normalized === "interrupted"
+  );
+}
+
+/** One ingest job as the daemon reports it, flattened for the CLI envelope. */
+interface IngestJobSnapshot {
+  jobId?: string;
+  status: string;
+  totalFiles: number;
+  processedFiles: number;
+  evidenceCount: number;
+  failedFiles: number;
+  duplicateFiles: number;
+  blockedFiles: number;
+  bytes: number;
+  errors: IngestDirFailure[];
+  evidenceIds: string[];
+  items: Array<{ filename: string; evidenceIds: string[] }>;
+}
+
+function ingestJobSnapshotFrom(payload: JsonObject, fallbackJobId?: string): IngestJobSnapshot {
+  const job =
+    asJsonObject(payload["job"]) ?? asJsonObject(payload["ingest"]) ?? asJsonObject(payload["result"]) ?? payload;
+  const progress = asJsonObject(job["progress"]) ?? {};
+  const count = (key: string): number => {
+    const value = job[key] ?? progress[key];
+    return typeof value === "number" && Number.isFinite(value) ? Math.max(0, Math.trunc(value)) : 0;
+  };
+  const errors: IngestDirFailure[] = [];
+  if (Array.isArray(job["errors"])) {
+    for (const entry of job["errors"]) {
+      const record = asJsonObject(entry);
+      if (record === undefined) continue;
+      const message = textFrom(record["message"]) ?? textFrom(record["error"]) ?? "";
+      if (message.length === 0) continue;
+      errors.push({
+        path: textFrom(record["filename"]) ?? textFrom(record["name"]) ?? "",
+        error: message,
+      });
+    }
+  }
+  const singleError = textFrom(job["error"]) ?? textFrom(job["lastError"]);
+  if (errors.length === 0 && singleError !== undefined) {
+    errors.push({ path: "", error: singleError });
+  }
+  const items: Array<{ filename: string; evidenceIds: string[] }> = [];
+  const evidenceIds: string[] = [];
+  if (Array.isArray(job["items"])) {
+    for (const entry of job["items"]) {
+      const record = asJsonObject(entry);
+      if (record === undefined) continue;
+      const filename = textFrom(record["filename"]) ?? textFrom(record["name"]) ?? "";
+      const ids = Array.isArray(record["evidenceIds"])
+        ? (record["evidenceIds"] as unknown[]).filter((id): id is string => typeof id === "string")
+        : [];
+      items.push({ filename, evidenceIds: ids });
+      evidenceIds.push(...ids);
+    }
+  }
+  return {
+    ...(textFrom(job["jobId"]) !== undefined
+      ? { jobId: textFrom(job["jobId"]) as string }
+      : textFrom(job["id"]) !== undefined
+        ? { jobId: textFrom(job["id"]) as string }
+        : fallbackJobId !== undefined
+          ? { jobId: fallbackJobId }
+          : {}),
+    status: textFrom(job["status"]) ?? "queued",
+    totalFiles: count("totalFiles"),
+    processedFiles: count("processedFiles"),
+    evidenceCount: count("evidenceCount"),
+    failedFiles: count("failedFiles"),
+    duplicateFiles: count("duplicateFiles"),
+    blockedFiles: count("blockedFiles"),
+    bytes: count("bytes"),
+    errors,
+    evidenceIds,
+    items,
+  };
+}
+
+/** Poll one daemon job until it is terminal, bounded in time. */
+async function pollRemoteJob(
+  target: RemoteDaemonTarget,
+  path: string,
+  jobId: string,
+  fetchImpl?: typeof fetch,
+  timeoutMs = INGEST_DIR_REMOTE_POLL_TIMEOUT_MS,
+): Promise<JsonObject> {
+  const deadline = Date.now() + timeoutMs;
+  const separator = path.includes("?") ? "&" : "?";
+  for (;;) {
+    const payload = await daemonRequest(
+      target,
+      "GET",
+      `${path}${separator}jobId=${encodeURIComponent(jobId)}`,
+      { timeoutMs: 30_000, ...(fetchImpl !== undefined ? { fetchImpl } : {}) },
+    );
+    const status = ingestJobSnapshotFrom(payload).status;
+    if (isTerminalJobStatus(status)) return payload;
+    if (Date.now() >= deadline) {
+      throw new CortexError(
+        "daemon.job_timeout",
+        `job ${jobId} did not finish within ${timeoutMs}ms (last status: ${status})`,
+      );
+    }
+    await sleep(REMOTE_POLL_INTERVAL_MS);
+  }
+}
+
+/** Declared MIME type for one raw upload; the daemon parses by extension. */
+const REMOTE_UPLOAD_MIME_TYPES: Record<string, string> = {
+  md: "text/markdown",
+  markdown: "text/markdown",
+  mdx: "text/markdown",
+  txt: "text/plain",
+  text: "text/plain",
+  log: "text/plain",
+  rst: "text/plain",
+  html: "text/html",
+  htm: "text/html",
+  xhtml: "application/xhtml+xml",
+  xml: "application/xml",
+  csv: "text/csv",
+  tsv: "text/tab-separated-values",
+  json: "application/json",
+  jsonl: "application/x-ndjson",
+  ndjson: "application/x-ndjson",
+  yaml: "application/yaml",
+  yml: "application/yaml",
+  pdf: "application/pdf",
+  docx: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+  pptx: "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+  xlsx: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+  epub: "application/epub+zip",
+  png: "image/png",
+  jpg: "image/jpeg",
+  jpeg: "image/jpeg",
+  webp: "image/webp",
+  gif: "image/gif",
+};
+
+function mimeTypeForFilename(name: string): string {
+  return REMOTE_UPLOAD_MIME_TYPES[extensionOf(name)] ?? "application/octet-stream";
+}
+
+/** One file queued for upload (raw bytes, or locally parsed Markdown). */
+interface RemoteIngestItem {
+  source: IngestSourceFile;
+  sha256: string;
+  /** Name sent to the daemon: the file name, or `<rel>.md` for local parse. */
+  name: string;
+  bytes?: Uint8Array;
+  text?: string;
+  /** What the batch planner counts: bytes, or UTF-8 length of the Markdown. */
+  size: number;
+  contentHash?: string;
+}
+
+interface RemoteIngestBatch {
+  items: RemoteIngestItem[];
+  bytes: number;
+}
+
+/** Injected (or real) local OCR for `--local-parse --ocr`. */
+interface IngestOcrRunner {
+  available(): boolean;
+  run(pdfBytes: Uint8Array): string | Promise<string>;
+}
+
+/**
+ * Text a text-layer extraction only pretends to have: empty, or dominated by
+ * replacement characters / control bytes (a scanned PDF decoded as garbage).
+ */
+function looksGarbledText(value: string): boolean {
+  const trimmed = value.trim();
+  if (trimmed.length === 0) return true;
+  let suspicious = 0;
+  for (const char of trimmed) {
+    const code = char.codePointAt(0) ?? 0;
+    if (char === "\uFFFD" || code === 0x7f) suspicious += 1;
+    else if (code < 0x20 && code !== 0x09 && code !== 0x0a && code !== 0x0d) suspicious += 1;
+  }
+  return suspicious / trimmed.length > 0.3;
+}
+
+function binaryOnPath(name: string): boolean {
+  const pathValue = process.env.PATH ?? "";
+  for (const directory of pathValue.split(":")) {
+    if (directory.length === 0) continue;
+    try {
+      statSync(join(directory, name));
+      return true;
+    } catch {
+      /* keep looking */
+    }
+  }
+  return false;
+}
+
+/** Upper bound on rendered pages one OCR pass will read. */
+const INGEST_OCR_MAX_PAGES = 500;
+
+/** Whole-pass budget: a 500-page scan must still terminate. */
+const INGEST_OCR_PASS_TIMEOUT_MS = 15 * 60_000;
+
+/**
+ * Default OCR: render page images with `pdftoppm -png -r 200`, then let
+ * `tesseract` read **every** page (`-l deu+eng`), emitting one `## Page N`
+ * section per page so a 149-page scanned PDF becomes citable Markdown instead
+ * of a single page of text. Both binaries are optional; a missing one is a
+ * warning, never a failed import.
+ */
+const defaultIngestOcrRunner: IngestOcrRunner = {
+  available: () => binaryOnPath("pdftoppm") && binaryOnPath("tesseract"),
+  run: (pdfBytes: Uint8Array): string => {
+    const workDirectory = mkdtempSync(join(tmpdir(), "cortex-ocr-"));
+    const deadline = Date.now() + INGEST_OCR_PASS_TIMEOUT_MS;
+    try {
+      const pdfPath = join(workDirectory, "input.pdf");
+      writeFileSync(pdfPath, pdfBytes);
+      const prefix = join(workDirectory, "page");
+      // `-l` bounds the render itself; the loop below re-checks the cap.
+      const rendered = spawnSync(
+        "pdftoppm",
+        ["-png", "-r", "200", "-l", String(INGEST_OCR_MAX_PAGES), pdfPath, prefix],
+        {
+          encoding: "utf8",
+          timeout: 300_000,
+          maxBuffer: 8 * 1024 * 1024,
+          // Spawn with the CLI's current environment so a PATH set by the
+          // caller (a wrapper, a test) is the PATH the renderer sees.
+          env: { ...process.env },
+        },
+      );
+      if (rendered.status !== 0) return "";
+      const pages = readdirSync(workDirectory)
+        .map((name) => ({ name, match: /^page-(\d+)\.png$/iu.exec(name) }))
+        .filter((entry): entry is { name: string; match: RegExpExecArray } => entry.match !== null)
+        .map((entry) => ({ name: entry.name, page: Number(entry.match[1]) }))
+        .sort((left, right) => left.page - right.page)
+        .slice(0, INGEST_OCR_MAX_PAGES);
+      const sections: string[] = [];
+      for (const page of pages) {
+        if (Date.now() >= deadline) break;
+        const recognized = spawnSync(
+          "tesseract",
+          [join(workDirectory, page.name), "stdout", "-l", "deu+eng"],
+          {
+            encoding: "utf8",
+            timeout: 120_000,
+            maxBuffer: 32 * 1024 * 1024,
+            env: { ...process.env },
+          },
+        );
+        if (recognized.status !== 0) continue;
+        const text = typeof recognized.stdout === "string" ? recognized.stdout.trim() : "";
+        if (text.length === 0) continue;
+        sections.push(`## Page ${page.page}\n\n${text}`);
+      }
+      return sections.join("\n\n");
+    } catch {
+      return "";
+    } finally {
+      rmSync(workDirectory, { recursive: true, force: true });
+    }
+  },
+};
+
+/** Injectable seams (`fetch`, OCR) so tests stay hermetic. */
+export interface IngestDirOptions {
+  fetchImpl?: typeof fetch;
+  ocr?: IngestOcrRunner;
+}
+
+/**
+ * `cortex ingest-dir <dirOrZip>` — recursively import a whole document tree
+ * (markdown vault, shared drive, `scp`-ed `docs/` folder) — or a `.zip` corpus —
+ * as signed Evidence.
+ *
+ * Local mode: every supported file is normalized through `parseDocument()`,
+ * optionally structurally chunked, and written through `recordEvidenceBatch()`
+ * in groups of 100, flushed as the run proceeds (a 10 GiB tree never buffers
+ * every chunk). One unreadable file never aborts the run: it is reported in
+ * `failed`.
+ *
+ * Remote mode (`--daemon <url>` / the daemon URL env): nothing local is opened; files
+ * ride to the daemon in bounded multipart (or locally parsed Markdown) batches
+ * and each job is polled to a terminal state.
+ *
+ * `--checkpoint <path>` makes the run resumable, and `--dedupe-content` skips a
+ * document whose normalized text an earlier file already carried.
  */
 export async function commandIngestDir(
   args: ParsedInvocation,
   ctx: CliContext,
+  options: IngestDirOptions = {},
 ): Promise<CommandOutcome> {
   assertSingleScopeWrite(args, ctx.env);
   const dirArg =
@@ -3084,49 +4251,179 @@ export async function commandIngestDir(
   if (!dirArg) {
     throw new UsageError("ingest-dir requires <dirPath> (or CORTEX_INGEST_DIR)");
   }
-  const dirPath = resolve(dirArg);
-  let isDirectory = false;
-  try {
-    isDirectory = statSync(dirPath).isDirectory();
-  } catch {
-    isDirectory = false;
+  const remote = resolveRemoteDaemonTarget(args, ctx.env);
+  if (remote !== undefined) {
+    return ingestDirRemote(args, ctx.env, remote, dirArg, options);
   }
-  if (!isDirectory) throw new UsageError(`ingest-dir cannot read directory ${dirPath}`);
 
   const started = Date.now();
-  const files = collectIngestDirFiles(dirPath);
+  const source = resolveIngestSource(dirArg, { rawZip: bool(args, "raw-zip") });
+  const dirPath = source.dirPath;
   const forceChunk = bool(args, "chunk");
   const wantWorkOrders = bool(args, "work-orders");
-  const inputs: EvidenceInput[] = [];
+  const dedupeContent = bool(args, "dedupe-content");
+  const checkpointFlag = flag(args, "checkpoint");
+  const checkpointPath = checkpointFlag !== undefined ? resolve(checkpointFlag) : undefined;
+  const checkpoint =
+    checkpointPath !== undefined
+      ? readIngestCheckpoint(checkpointPath, ctx.scopeId)
+      : emptyIngestCheckpoint(ctx.scopeId);
+
+  // Every body hash a previous run recorded, so `--dedupe-content` spans runs.
+  const contentHashes = new Map<string, string>();
+  for (const [relativePath, entry] of Object.entries(checkpoint.completed)) {
+    if (entry.contentHash !== undefined) contentHashes.set(entry.contentHash, relativePath);
+  }
+
+  const buffer: EvidenceInput[] = [];
+  const pendingFiles: PendingIngestFile[] = [];
+  const evidenceIds: string[] = [];
   const failures: IngestDirFailure[] = [];
+  const dedupedFiles: Array<{ path: string; duplicateOf: string }> = [];
+  const warnings = [...source.warnings];
+  const parseWarnings: string[] = [];
   let filesParsed = 0;
   let chunksCreated = 0;
+  let duplicates = 0;
+  let contentDuplicates = 0;
+  let blocked = 0;
+  let workOrdersCreated = 0;
+  let skippedCheckpoint = 0;
 
-  for (const filePath of files) {
+  const persistCheckpoint = (): void => {
+    if (checkpointPath === undefined) return;
     try {
-      const bytes = readFileSync(filePath);
-      const filename = basename(filePath);
-      const parsed = await parseDocument(bytes, filename, {
+      writeIngestCheckpoint(checkpointPath, checkpoint);
+    } catch (error) {
+      warnings.push(
+        `checkpoint ${checkpointPath} could not be written: ${
+          error instanceof Error ? error.message : String(error)
+        }`,
+      );
+    }
+  };
+
+  /** Commit the buffered inputs in `INGEST_DIR_BATCH_SIZE` groups. */
+  const commitBuffer = async (): Promise<void> => {
+    while (buffer.length > 0) {
+      const batchInputs = buffer.splice(0, INGEST_DIR_BATCH_SIZE);
+      const batch = await ctx.engine.recordEvidenceBatch(batchInputs, ctx.identity);
+      for (const record of batch.records) {
+        evidenceIds.push(record.id);
+        if (!wantWorkOrders) continue;
+        ctx.engine.createWorkOrder(
+          {
+            scopeId: ctx.scopeId,
+            kind: "extract_graph",
+            operation: {
+              evidenceId: record.id,
+              sourceUri: record.sourceUri ?? "",
+              title: textFrom(record.metadata?.["title"]),
+              format: textFrom(record.metadata?.["format"]),
+            },
+          },
+          ctx.identity,
+        );
+        workOrdersCreated += 1;
+      }
+      duplicates += batch.duplicates.length;
+      blocked += batch.blocked.length;
+      // Attribute the committed inputs back to the files that produced them.
+      let unassigned = batchInputs.length;
+      while (unassigned > 0 && pendingFiles.length > 0) {
+        const head = pendingFiles[0] as PendingIngestFile;
+        const take = Math.min(unassigned, head.remaining);
+        head.remaining -= take;
+        unassigned -= take;
+        if (head.remaining > 0) continue;
+        pendingFiles.shift();
+        checkpoint.completed[head.relativePath] = {
+          sha256: head.sha256,
+          evidenceCount: head.items,
+          finishedAt: Date.now(),
+          ...(head.contentHash !== undefined ? { contentHash: head.contentHash } : {}),
+        };
+      }
+      persistCheckpoint();
+    }
+  };
+
+  for (const file of source.files) {
+    let bytes: Uint8Array;
+    try {
+      bytes = readIngestSourceBytes(file);
+    } catch (error) {
+      failures.push({
+        path: file.displayPath,
+        error: error instanceof Error ? error.message : String(error),
+      });
+      continue;
+    }
+    const sha256 = sha256HexOf(bytes);
+    const completed = checkpoint.completed[file.relativePath];
+    if (completed !== undefined && completed.sha256 === sha256) {
+      skippedCheckpoint += 1;
+      continue;
+    }
+    try {
+      const parsed = await parseDocument(bytes, file.filename, {
         ...(ctx.env.DOCLING_SERVICE_URL ? { doclingUrl: ctx.env.DOCLING_SERVICE_URL } : {}),
       });
+      collectParseWarnings(parseWarnings, file.relativePath, parsed.warnings);
       if (parsed.markdown.trim().length === 0) {
-        failures.push({ path: filePath, error: "produced no readable text" });
+        failures.push({ path: file.displayPath, error: "produced no readable text" });
         continue;
       }
       filesParsed += 1;
-      const sourceUri = `file://${filePath}`;
-      const relativePath = relative(dirPath, filePath).split(sep).join("/");
+      const contentHash = dedupeContent ? sha256HexOf(normalizeDedupeText(parsed.markdown)) : undefined;
+      if (contentHash !== undefined) {
+        const previous = contentHashes.get(contentHash);
+        if (previous !== undefined) {
+          contentDuplicates += 1;
+          dedupedFiles.push({ path: file.displayPath, duplicateOf: previous });
+          // Nothing left to upload: the file is complete for resume purposes.
+          checkpoint.completed[file.relativePath] = {
+            sha256,
+            evidenceCount: 0,
+            finishedAt: Date.now(),
+            contentHash,
+            duplicateOf: previous,
+          };
+          persistCheckpoint();
+          continue;
+        }
+        contentHashes.set(contentHash, file.relativePath);
+      }
+      const sourceUri =
+        file.filePath !== undefined
+          ? `file://${file.filePath}`
+          : `file://${source.zipPath ?? dirPath}!/${file.relativePath}`;
+      const mediaMetadata: Record<string, unknown> = {};
+      for (const key of [
+        "hasMedia",
+        "mimeType",
+        "mediaSha256",
+        "width",
+        "height",
+        "strippedSegments",
+        "cleanByteLength",
+      ]) {
+        if (parsed.metadata[key] !== undefined) mediaMetadata[key] = parsed.metadata[key];
+      }
       const baseMetadata: Record<string, unknown> = {
         kind: "document",
         title: parsed.title,
         format: parsed.format,
-        filename,
-        relativePath,
+        filename: file.filename,
+        relativePath: file.relativePath,
         byteLength: parsed.byteLength,
         sha256: parsed.sha256,
         warnings: parsed.warnings,
+        ...mediaMetadata,
+        ...(source.zipPath !== undefined ? { archivePath: source.zipPath, archiveEntry: file.relativePath } : {}),
       };
       const chunked = forceChunk || parsed.markdown.length > INGEST_FILE_CHUNK_THRESHOLD;
+      const inputs: EvidenceInput[] = [];
       if (!chunked) {
         inputs.push({
           scopeId: ctx.scopeId,
@@ -3135,96 +4432,486 @@ export async function commandIngestDir(
           sourceClass: "local_document",
           metadata: baseMetadata,
         });
+      } else {
+        const chunks = chunkMarkdown(sourceUri, parsed.markdown, {
+          maxChars: INGEST_FILE_CHUNK_THRESHOLD,
+        });
+        for (const chunk of chunks) {
+          chunksCreated += 1;
+          inputs.push({
+            scopeId: ctx.scopeId,
+            content: chunk.context,
+            sourceUri,
+            sourceClass: "local_document",
+            metadata: {
+              ...baseMetadata,
+              chunkId: chunk.id,
+              headingPath: chunk.headingPath,
+              heading: chunk.headingPath[chunk.headingPath.length - 1] ?? "",
+              startLine: chunk.startLine,
+              endLine: chunk.endLine,
+              contentHash: chunk.contentHash,
+            },
+          });
+        }
+      }
+      if (inputs.length === 0) {
+        failures.push({ path: file.displayPath, error: "produced no readable text" });
         continue;
       }
-      const chunks = chunkMarkdown(sourceUri, parsed.markdown, {
-        maxChars: INGEST_FILE_CHUNK_THRESHOLD,
+      buffer.push(...inputs);
+      pendingFiles.push({
+        relativePath: file.relativePath,
+        sha256,
+        items: inputs.length,
+        remaining: inputs.length,
+        ...(contentHash !== undefined ? { contentHash } : {}),
       });
-      for (const chunk of chunks) {
-        chunksCreated += 1;
-        inputs.push({
-          scopeId: ctx.scopeId,
-          content: chunk.context,
-          sourceUri,
-          sourceClass: "local_document",
-          metadata: {
-            ...baseMetadata,
-            chunkId: chunk.id,
-            headingPath: chunk.headingPath,
-            heading: chunk.headingPath[chunk.headingPath.length - 1] ?? "",
-            startLine: chunk.startLine,
-            endLine: chunk.endLine,
-            contentHash: chunk.contentHash,
-          },
-        });
-      }
+      if (buffer.length >= INGEST_DIR_BATCH_SIZE) await commitBuffer();
     } catch (error) {
       failures.push({
-        path: filePath,
+        path: file.displayPath,
         error: error instanceof Error ? error.message : String(error),
       });
     }
   }
+  await commitBuffer();
 
-  const evidenceIds: string[] = [];
-  let duplicates = 0;
-  let blocked = 0;
-  let workOrdersCreated = 0;
-  for (let offset = 0; offset < inputs.length; offset += INGEST_DIR_BATCH_SIZE) {
-    const batch = await ctx.engine.recordEvidenceBatch(
-      inputs.slice(offset, offset + INGEST_DIR_BATCH_SIZE),
-      ctx.identity,
-    );
-    for (const record of batch.records) {
-      evidenceIds.push(record.id);
-      if (!wantWorkOrders) continue;
-      ctx.engine.createWorkOrder(
-        {
-          scopeId: ctx.scopeId,
-          kind: "extract_graph",
-          operation: {
-            evidenceId: record.id,
-            sourceUri: record.sourceUri ?? "",
-            title: textFrom(record.metadata?.["title"]),
-            format: textFrom(record.metadata?.["format"]),
-          },
-        },
-        ctx.identity,
-      );
-      workOrdersCreated += 1;
-    }
-    duplicates += batch.duplicates.length;
-    blocked += batch.blocked.length;
-  }
   const elapsedMs = Date.now() - started;
-
   const notes: string[] = [];
   if (chunksCreated > 0) notes.push(`${chunksCreated} chunk(s)`);
   if (duplicates > 0) notes.push(`${duplicates} deduplicated`);
+  if (contentDuplicates > 0) notes.push(`${contentDuplicates} duplicate content skipped`);
   if (blocked > 0) notes.push(`${blocked} tombstone-blocked`);
   if (workOrdersCreated > 0) notes.push(`${workOrdersCreated} work orders`);
+  if (skippedCheckpoint > 0) notes.push(`${skippedCheckpoint} already in the checkpoint`);
 
   return {
     data: {
       command: "ingest-dir",
       scopeId: ctx.scopeId,
       dirPath,
-      files: files.length,
+      files: source.files.length,
       evidence: evidenceIds.length,
       failed: failures.length,
       failures,
-      duplicates,
+      duplicates: duplicates + contentDuplicates,
       blocked,
       workOrdersCreated,
       elapsedMs,
       evidenceIds,
+      // Additive fields (the pre-existing envelope above is unchanged).
+      mode: "local",
+      ...(source.zipPath !== undefined ? { zipPath: source.zipPath } : {}),
+      skippedCheckpoint,
+      contentDuplicates,
+      dedupedFiles,
+      checkpoint: checkpointPath ?? null,
+      warnings,
+      parseWarnings,
     },
     text:
       `Ingested ${dirPath} into ${ctx.scopeId}: ${evidenceIds.length} evidence from ` +
-      `${filesParsed}/${files.length} file(s), ${failures.length} failed, ${elapsedMs}ms` +
-      (notes.length > 0 ? ` (${notes.join(", ")})` : ""),
+      `${filesParsed}/${source.files.length} file(s), ${failures.length} failed, ${elapsedMs}ms` +
+      (notes.length > 0 ? ` (${notes.join(", ")})` : "") +
+      formatWarningsText([...warnings, ...parseWarnings]),
     ...(failures.length > 0 && evidenceIds.length === 0 ? { exitCode: 1 } : {}),
   };
+}
+
+/**
+ * `cortex ingest-dir` against `--daemon <url>` / the daemon URL env var.
+ *
+ * Probes `GET /health` for `ingest.maxFileBytes` and the Docling capability,
+ * then uploads bounded batches: raw multipart parts (original filename + MIME)
+ * by default, or locally parsed Markdown with `--local-parse` (and optional
+ * `--ocr` for scanned PDFs). Each job is polled to a terminal state and the
+ * checkpoint is written after every completed batch.
+ */
+async function ingestDirRemote(
+  args: ParsedInvocation,
+  env: Record<string, string | undefined>,
+  target: RemoteDaemonTarget,
+  dirArg: string,
+  options: IngestDirOptions = {},
+): Promise<CommandOutcome> {
+  const started = Date.now();
+  const source = resolveIngestSource(dirArg, { rawZip: bool(args, "raw-zip") });
+  const localParse = bool(args, "local-parse");
+  const wantOcr = bool(args, "ocr");
+  const dedupeContent = bool(args, "dedupe-content");
+  const forceChunk = bool(args, "chunk");
+  const health = await probeIngestDaemonHealth(target, options.fetchImpl);
+  const scopeId = remoteWriteScopeId(args, env, health.defaultScopeId);
+  const checkpointFlag = flag(args, "checkpoint");
+  const checkpointPath = checkpointFlag !== undefined ? resolve(checkpointFlag) : undefined;
+  const checkpoint =
+    checkpointPath !== undefined
+      ? readIngestCheckpoint(checkpointPath, scopeId)
+      : emptyIngestCheckpoint(scopeId);
+  const contentHashes = new Map<string, string>();
+  for (const [relativePath, entry] of Object.entries(checkpoint.completed)) {
+    if (entry.contentHash !== undefined) contentHashes.set(entry.contentHash, relativePath);
+  }
+
+  const maxFiles = Math.max(1, integerFlag(args, "batch-files") ?? INGEST_DIR_REMOTE_BATCH_FILES);
+  const maxBytes = Math.max(1, integerFlag(args, "batch-bytes") ?? INGEST_DIR_REMOTE_BATCH_BYTES);
+  const ocrRunner = options.ocr ?? defaultIngestOcrRunner;
+  const ocrAvailable = wantOcr && (localParse ? ocrRunner.available() : false);
+
+  const failures: IngestDirFailure[] = [];
+  const dedupedFiles: Array<{ path: string; duplicateOf: string }> = [];
+  const warnings = [...source.warnings];
+  const parseWarnings: string[] = [];
+  const evidenceIds: string[] = [];
+  const jobIds: string[] = [];
+  // One bounded batch in memory at a time (never the whole corpus).
+  const pendingBatch: RemoteIngestItem[] = [];
+  let pendingBytes = 0;
+  let filesParsed = 0;
+  let skippedCheckpoint = 0;
+  let contentDuplicates = 0;
+  let batches = 0;
+  let duplicates = 0;
+  let blocked = 0;
+  let evidenceCount = 0;
+  let ocrWarned = false;
+
+  if (wantOcr && !ocrAvailable && localParse) {
+    warnings.push(
+      "OCR requested but pdftoppm/tesseract are not both on PATH; scanned PDFs will be uploaded as parsed text",
+    );
+  }
+  if (wantOcr && !localParse) {
+    warnings.push("--ocr only applies with --local-parse; raw files are parsed by the daemon");
+  }
+
+  const persistCheckpoint = (): void => {
+    if (checkpointPath === undefined) return;
+    try {
+      writeIngestCheckpoint(checkpointPath, checkpoint);
+    } catch (error) {
+      warnings.push(
+        `checkpoint ${checkpointPath} could not be written: ${
+          error instanceof Error ? error.message : String(error)
+        }`,
+      );
+    }
+  };
+
+  const markCompleted = (
+    item: RemoteIngestItem,
+    evidenceForFile: number,
+    duplicateOf?: string,
+  ): void => {
+    checkpoint.completed[item.source.relativePath] = {
+      sha256: item.sha256,
+      evidenceCount: evidenceForFile,
+      finishedAt: Date.now(),
+      ...(item.contentHash !== undefined ? { contentHash: item.contentHash } : {}),
+      ...(duplicateOf !== undefined ? { duplicateOf } : {}),
+    };
+  };
+
+  const uploadBatch = async (batch: RemoteIngestBatch): Promise<void> => {
+    let payload: JsonObject;
+    // Every item parsed locally → one JSON batch of clean Markdown. One raw
+    // raster in the batch (an image `--local-parse` must not flatten) falls
+    // back to multipart, where text items ride as `.md` parts.
+    const allText = batch.items.every((item) => item.text !== undefined);
+    if (localParse && allText) {
+      payload = await daemonRequest(target, "POST", "/v1/ingest/batch", {
+        json: {
+          files: batch.items.map((item) => ({ name: item.name, text: item.text ?? "" })),
+          scopeId,
+          chunk: true,
+          ...(dedupeContent ? { dedupeByContent: true } : {}),
+        },
+        timeoutMs: 120_000,
+        ...(options.fetchImpl !== undefined ? { fetchImpl: options.fetchImpl } : {}),
+      });
+    } else {
+      const form = new FormData();
+      for (const item of batch.items) {
+        const blob =
+          item.text !== undefined
+            ? new Blob([utf8Encoder.encode(item.text)], { type: "text/markdown" })
+            : new Blob([item.bytes ?? new Uint8Array(0)], { type: mimeTypeForFilename(item.name) });
+        form.append("files", blob, item.name);
+      }
+      form.append("scopeId", scopeId);
+      form.append("chunk", forceChunk || localParse ? "true" : "false");
+      if (dedupeContent) form.append("dedupeByContent", "true");
+      payload = await daemonRequest(target, "POST", "/v1/ingest/batch", {
+        form,
+        timeoutMs: 120_000,
+        ...(options.fetchImpl !== undefined ? { fetchImpl: options.fetchImpl } : {}),
+      });
+    }
+    batches += 1;
+    const accepted = ingestJobSnapshotFrom(payload);
+    const jobId = accepted.jobId;
+    if (jobId !== undefined && jobId.length > 0) jobIds.push(jobId);
+    const job =
+      jobId !== undefined && jobId.length > 0
+        ? ingestJobSnapshotFrom(
+            await pollRemoteJob(target, "/v1/ingest/status", jobId, options.fetchImpl),
+            jobId,
+          )
+        : accepted;
+    duplicates += job.duplicateFiles;
+    blocked += job.blockedFiles;
+    evidenceCount += job.evidenceCount;
+    evidenceIds.push(...job.evidenceIds);
+    const failedNames = new Set(
+      job.errors.map((error) => error.path).filter((path) => path.length > 0),
+    );
+    for (const error of job.errors) {
+      if (error.path.length === 0) continue;
+      failures.push({ path: error.path, error: error.error });
+    }
+    if (job.status.toLowerCase() === "failed" && job.errors.length === 0) {
+      failures.push({
+        path: batch.items.map((item) => item.name).join(", "),
+        error: `daemon reported job ${jobId ?? "(unnamed)"} failed`,
+      });
+    }
+    for (const item of batch.items) {
+      if (failedNames.has(item.name)) continue;
+      const receipt = job.items.find((entry) => entry.filename === item.name);
+      markCompleted(item, receipt?.evidenceIds.length ?? 0);
+    }
+    persistCheckpoint();
+  };
+
+  /** Upload whatever is buffered (a no-op when the batch is empty). */
+  const flushPending = async (): Promise<void> => {
+    if (pendingBatch.length === 0) return;
+    const batch: RemoteIngestBatch = { items: [...pendingBatch], bytes: pendingBytes };
+    pendingBatch.length = 0;
+    pendingBytes = 0;
+    await uploadBatch(batch);
+  };
+
+  /**
+   * Add one file to the in-flight batch, uploading as soon as it is full.
+   *
+   * This is what keeps RAM bounded on a 10 GiB corpus: file N+1's bytes are
+   * never even read before the batch holding file N has been uploaded and
+   * checkpointed. A file larger than `--batch-bytes` (but within the daemon's
+   * `maxFileBytes`) rides alone.
+   */
+  const enqueue = async (item: RemoteIngestItem): Promise<void> => {
+    if (item.size > health.maxFileBytes) {
+      failures.push({
+        path: item.source.displayPath,
+        error: `file is ${item.size} bytes, above the daemon limit of ${health.maxFileBytes} bytes`,
+      });
+      return;
+    }
+    if (item.size > maxBytes) {
+      await flushPending();
+      await uploadBatch({ items: [item], bytes: item.size });
+      return;
+    }
+    if (pendingBatch.length >= maxFiles || pendingBytes + item.size > maxBytes) {
+      await flushPending();
+    }
+    pendingBatch.push(item);
+    pendingBytes += item.size;
+  };
+
+  for (const file of source.files) {
+    let bytes: Uint8Array;
+    try {
+      bytes = readIngestSourceBytes(file);
+    } catch (error) {
+      failures.push({
+        path: file.displayPath,
+        error: error instanceof Error ? error.message : String(error),
+      });
+      continue;
+    }
+    const sha256 = sha256HexOf(bytes);
+    const completed = checkpoint.completed[file.relativePath];
+    if (completed !== undefined && completed.sha256 === sha256) {
+      skippedCheckpoint += 1;
+      continue;
+    }
+    if (!localParse) {
+      if (file.byteLength > health.maxFileBytes) {
+        failures.push({
+          path: file.displayPath,
+          error: `file is ${file.byteLength} bytes, above the daemon limit of ${health.maxFileBytes} bytes`,
+        });
+        continue;
+      }
+      await enqueue({
+        source: file,
+        sha256,
+        name: file.relativePath,
+        bytes,
+        size: bytes.byteLength,
+      });
+      continue;
+    }
+    if (SUPPORTED_IMAGE_EXTENSIONS.includes(extensionOf(file.filename))) {
+      // An image is media, not prose: `--local-parse` uploads the raster so
+      // the daemon registers it for the vision backfill.
+      if (file.byteLength > health.maxFileBytes) {
+        failures.push({
+          path: file.displayPath,
+          error: `file is ${file.byteLength} bytes, above the daemon limit of ${health.maxFileBytes} bytes`,
+        });
+        continue;
+      }
+      await enqueue({
+        source: file,
+        sha256,
+        name: file.relativePath,
+        bytes,
+        size: bytes.byteLength,
+      });
+      continue;
+    }
+    try {
+      const parsed = await parseDocument(bytes, file.filename, {
+        ...(env.DOCLING_SERVICE_URL ? { doclingUrl: env.DOCLING_SERVICE_URL } : {}),
+      });
+      collectParseWarnings(parseWarnings, file.relativePath, parsed.warnings);
+      let markdown = parsed.markdown;
+      if (
+        wantOcr &&
+        extensionOf(file.filename) === "pdf" &&
+        (markdown.trim().length === 0 || looksGarbledText(markdown))
+      ) {
+        if (!ocrAvailable) {
+          if (!ocrWarned) {
+            warnings.push("no OCR text produced: pdftoppm/tesseract unavailable");
+            ocrWarned = true;
+          }
+        } else {
+          const ocrText = (await ocrRunner.run(bytes)).trim();
+          if (ocrText.length > 0) markdown = `# ${parsed.title}\n\n${ocrText}`;
+        }
+      }
+      if (markdown.trim().length === 0) {
+        failures.push({ path: file.displayPath, error: "produced no readable text" });
+        continue;
+      }
+      filesParsed += 1;
+      const contentHash = dedupeContent ? sha256HexOf(normalizeDedupeText(markdown)) : undefined;
+      let duplicateOf: string | undefined;
+      if (contentHash !== undefined) {
+        const previous = contentHashes.get(contentHash);
+        if (previous !== undefined) {
+          duplicateOf = previous;
+          contentDuplicates += 1;
+          dedupedFiles.push({ path: file.displayPath, duplicateOf: previous });
+          markCompleted(
+            {
+              source: file,
+              sha256,
+              name: file.relativePath,
+              text: markdown,
+              size: Buffer.byteLength(markdown),
+              contentHash,
+            },
+            0,
+            previous,
+          );
+          persistCheckpoint();
+          continue;
+        }
+        contentHashes.set(contentHash, file.relativePath);
+      }
+      const uploadName = `${file.relativePath.replace(/\.[^./]+$/u, "")}.md`;
+      const text = markdown;
+      await enqueue({
+        source: file,
+        sha256,
+        name: uploadName,
+        text,
+        size: Buffer.byteLength(text),
+        ...(contentHash !== undefined ? { contentHash } : {}),
+      });
+    } catch (error) {
+      failures.push({
+        path: file.displayPath,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
+  }
+
+  await flushPending();
+
+  const elapsedMs = Date.now() - started;
+  const notes: string[] = [];
+  if (batches > 0) notes.push(`${batches} batch(es)`);
+  if (contentDuplicates > 0) notes.push(`${contentDuplicates} duplicate content skipped`);
+  if (duplicates > 0) notes.push(`${duplicates} deduplicated`);
+  if (blocked > 0) notes.push(`${blocked} tombstone-blocked`);
+  if (skippedCheckpoint > 0) notes.push(`${skippedCheckpoint} already in the checkpoint`);
+  if (health.doclingConfigured) notes.push("Docling available");
+
+  return {
+    data: {
+      command: "ingest-dir",
+      scopeId,
+      dirPath: source.dirPath,
+      files: source.files.length,
+      evidence: evidenceCount,
+      failed: failures.length,
+      failures,
+      duplicates: duplicates,
+      blocked,
+      workOrdersCreated: 0,
+      elapsedMs,
+      evidenceIds,
+      mode: "daemon",
+      daemonUrl: target.url,
+      parsing: localParse ? "local" : "daemon",
+      parsedLocally: localParse ? filesParsed : 0,
+      ocr: ocrAvailable,
+      batches,
+      jobIds,
+      ...(source.zipPath !== undefined ? { zipPath: source.zipPath } : {}),
+      skippedCheckpoint,
+      contentDuplicates,
+      dedupedFiles,
+      checkpoint: checkpointPath ?? null,
+      warnings,
+      parseWarnings,
+    },
+    text:
+      `Uploaded ${source.files.length} file(s) from ${source.dirPath} to ${target.url} ` +
+      `(${scopeId}): ${evidenceCount} evidence in ${batches} batch(es), ` +
+      `${failures.length} failed, ${elapsedMs}ms` +
+      (notes.length > 0 ? ` (${notes.join(", ")})` : "") +
+      formatWarningsText([...warnings, ...parseWarnings]),
+    ...(failures.length > 0 && evidenceCount === 0 ? { exitCode: 1 } : {}),
+  };
+}
+
+/**
+ * Dispatcher entry for the daemon path: resolve `<dirOrZip>` and upload
+ * without ever opening SQLite (no second-writer risk, no local engine).
+ */
+async function commandIngestDirOverDaemon(
+  args: ParsedInvocation,
+  env: Record<string, string | undefined>,
+  target: RemoteDaemonTarget,
+  options: IngestDirOptions = {},
+): Promise<CommandOutcome> {
+  assertSingleScopeWrite(args, env);
+  const dirArg =
+    args.positionals[0] ??
+    flag(args, "path", "dir-path") ??
+    env.CORTEX_INGEST_DIR;
+  if (!dirArg) {
+    throw new UsageError("ingest-dir requires <dirPath> (or CORTEX_INGEST_DIR)");
+  }
+  return ingestDirRemote(args, env, target, dirArg, options);
 }
 
 /** `cortex ingest-git <repoPath>` — incremental, retraction-aware git feeder. */
@@ -3384,6 +5071,342 @@ function commandHarnessInstall(
     },
     text: text.length > 0 ? text : "no harnesses detected on this machine",
   };
+}
+
+// ---------------------------------------------------------------------------
+// `cortex vision` — governed image captioning, locally or over the daemon
+// ---------------------------------------------------------------------------
+
+type VisionSubcommand = "run" | "status" | "abort";
+
+function visionSubcommandFrom(args: ParsedInvocation): VisionSubcommand {
+  const raw = (args.positionals[0] ?? "").trim().toLowerCase();
+  if (raw === "" || raw === "run") return "run";
+  if (raw === "status") return "status";
+  if (raw === "abort") return "abort";
+  throw new UsageError(`vision: unknown subcommand "${raw}" (try status or abort)`);
+}
+
+/** Injectable seams (`fetch`, probe budget) so tests stay hermetic. */
+export interface VisionCommandOptions {
+  fetchImpl?: typeof fetch;
+  probeTimeoutMs?: number;
+}
+
+
+
+function visionOptionFrom(args: ParsedInvocation): VisionConfigOption {
+  const option: VisionConfigOption = {};
+  const model = flag(args, "model");
+  if (model !== undefined && model.trim().length > 0) option.model = model.trim();
+  const concurrency = integerFlag(args, "concurrency");
+  if (concurrency !== undefined) option.concurrency = concurrency;
+  const baseUrl = flag(args, "base-url", "vision-base-url");
+  if (baseUrl !== undefined && baseUrl.trim().length > 0) option.baseUrl = baseUrl.trim();
+  const apiKey = flag(args, "vision-api-key");
+  if (apiKey !== undefined && apiKey.trim().length > 0) option.apiKey = apiKey.trim();
+  return option;
+}
+
+/** Human summary shared by the local and daemon paths. */
+function visionSummaryText(label: string, report: JsonObject): string {
+  const read = (key: string): number => {
+    const value = report[key];
+    return typeof value === "number" && Number.isFinite(value) ? Math.trunc(value) : 0;
+  };
+  const model = textFrom(report["model"]) ?? "vision";
+  const dryRun = report["dryRun"] === true;
+  return [
+    `${label}: ${dryRun ? "plan" : "caption backfill"} with ${model}`,
+    `  images: ${read("imagesCaptioned")} captioned, ${read("imagesSkippedLowSignal")} low-signal, ` +
+      `${read("imagesFailed")} failed, ${read("imagesUnprocessed")} unprocessed ` +
+      `(${read("imagesTotal")} selected)`,
+    `  ${read("modelCalls")} model call(s), ${read("cacheHits")} cache hit(s), ` +
+      `${read("inputTokens")}/${read("outputTokens")} tokens, ${read("elapsedMs")}ms`,
+  ].join("\n");
+}
+
+function visionCapabilityText(scopeId: string, capability: JsonObject): string {
+  const active = capability["active"] === true;
+  const model = textFrom(capability["model"]) ?? "(none)";
+  const reason = textFrom(capability["reason"]);
+  const headline = active
+    ? `Vision active for ${scopeId}: ${model} (${textFrom(capability["mode"]) ?? "configured"}, concurrency ${String(capability["concurrency"] ?? 0)})`
+    : `Vision unavailable for ${scopeId}: ${reason ?? "not configured"} (model ${model})`;
+  return headline;
+}
+
+/** Local status: coverage from the store plus the resolved capability. */
+function visionLocalStatus(
+  ctx: CliContext,
+  config: ReturnType<typeof resolveVisionConfig>,
+): CommandOutcome {
+  const coverage = ctx.engine.visionStore.getScopeVisionCoverage(ctx.scopeId);
+  const capability = new VisionCapabilityRegistry().getCachedStatus(config);
+  const data: JsonObject = {
+    command: "vision-status",
+    scopeId: ctx.scopeId,
+    mode: "local",
+    coverage,
+    vision: capability,
+    job: null,
+  };
+  const lines = [
+    visionCapabilityText(ctx.scopeId, { ...capability } as JsonObject),
+    `  images: ${coverage.imagesCaptioned} captioned, ${coverage.imagesSkippedLowSignal} low-signal, ` +
+      `${coverage.imagesFailed} failed, ${coverage.imagesPending} pending ` +
+      `(${coverage.imagesTotal} in ${coverage.documentsWithImages} document(s))`,
+  ];
+  return { data, text: lines.join("\n") };
+}
+
+/**
+ * `cortex vision [status|abort]` — caption the images a document import
+ * registered, so recall can cite a diagram instead of losing it.
+ *
+ * Remote (`--daemon <url>` / the daemon URL env var): the daemon runs the backfill and
+ * the CLI polls its job. Local: the same `VisionBackfillWorker` runs against
+ * this store, gated on a real capability probe so a text-only model fails once
+ * with an actionable message instead of per image.
+ */
+export async function commandVision(
+  args: ParsedInvocation,
+  ctx: CliContext,
+  options: VisionCommandOptions = {},
+): Promise<CommandOutcome> {
+  assertSingleScopeWrite(args, ctx.env);
+  const sub = visionSubcommandFrom(args);
+  const remote = resolveRemoteDaemonTarget(args, ctx.env);
+  if (remote !== undefined) return visionRemote(args, ctx.env, remote, sub, options);
+
+  const config = resolveVisionConfig(ctx.env, ctx.models.builderLlm, visionOptionFrom(args));
+  if (sub === "status") return visionLocalStatus(ctx, config);
+  if (sub === "abort") {
+    throw new UsageError(
+      "vision abort needs a daemon job: pass --daemon <url> (a local run has no job to abort)",
+    );
+  }
+
+  if (config === undefined) {
+    return {
+      data: {
+        command: "vision",
+        scopeId: ctx.scopeId,
+        mode: "local",
+        status: "unconfigured",
+        reason: "vision_unconfigured",
+        message: visionUnconfiguredMessage(),
+        vision: { active: false, mode: "off", model: null, concurrency: 0, reason: "vision_unconfigured" },
+      },
+      text: visionUnconfiguredMessage(),
+      exitCode: 1,
+    };
+  }
+
+  const registry = new VisionCapabilityRegistry();
+  const dryRun = bool(args, "dry-run");
+  const capability = dryRun
+    ? registry.getCachedStatus(config)
+    : await registry.probeCapability(config, {
+        ...(options.fetchImpl !== undefined ? { fetchImpl: options.fetchImpl } : {}),
+        ...(options.probeTimeoutMs !== undefined ? { timeoutMs: options.probeTimeoutMs } : {}),
+      });
+  if (!capability.active) {
+    const reason = capability.reason ?? "vision_unavailable";
+    const hint = visionCapabilityHint(config, reason);
+    const message = `Vision unavailable for ${ctx.scopeId} (${reason}): ${hint}`;
+    return {
+      data: {
+        command: "vision",
+        scopeId: ctx.scopeId,
+        mode: "local",
+        status: "unavailable",
+        reason,
+        message,
+        vision: capability,
+      },
+      text: message,
+      exitCode: 1,
+    };
+  }
+
+  const client = new OpenAICompatibleVisionClient({
+    baseUrl: config.baseUrl,
+    model: config.model,
+    ...(config.apiKey !== undefined ? { apiKey: config.apiKey } : {}),
+    endpointLabel: config.endpointLabel,
+    ...(options.fetchImpl !== undefined ? { fetch: options.fetchImpl } : {}),
+  });
+  const worker = new VisionBackfillWorker({
+    store: ctx.engine.visionStore,
+    engine: ctx.engine,
+    client,
+    signer: ctx.identity,
+  });
+  const sourceUri = flag(args, "source", "source-uri");
+  const maxImages = integerFlag(args, "max-images");
+  const report = await worker.run({
+    scopeId: ctx.scopeId,
+    dryRun,
+    concurrency: config.concurrency,
+    ...(sourceUri !== undefined && sourceUri.trim().length > 0 ? { sourceUri: sourceUri.trim() } : {}),
+    ...(maxImages !== undefined ? { maxImages } : {}),
+  });
+  const reportData: JsonObject = { ...report };
+  const data: JsonObject = {
+    command: "vision",
+    scopeId: ctx.scopeId,
+    mode: "local",
+    status: report.visionUnavailable ? "unavailable" : report.aborted ? "aborted" : "completed",
+    vision: capability,
+    ...reportData,
+  };
+  const text = visionSummaryText(`Vision for ${ctx.scopeId}`, reportData);
+  if (report.visionUnavailable) {
+    return {
+      data,
+      text: `${text}\nThe model rejected image input; ${visionCapabilityHint(config, "vision_unavailable")}.`,
+      exitCode: 1,
+    };
+  }
+  return { data, text };
+}
+
+/** `cortex vision [status|abort]` against `--daemon <url>` / the daemon URL env. */
+async function visionRemote(
+  args: ParsedInvocation,
+  env: Record<string, string | undefined>,
+  target: RemoteDaemonTarget,
+  sub: VisionSubcommand,
+  options: VisionCommandOptions = {},
+): Promise<CommandOutcome> {
+  const scopeId = await remoteVisionScopeId(args, env, target, options.fetchImpl);
+  const jobId = flag(args, "job", "job-id")?.trim();
+  const requestOptions = {
+    timeoutMs: 60_000,
+    ...(options.fetchImpl !== undefined ? { fetchImpl: options.fetchImpl } : {}),
+  };
+
+  if (sub === "status") {
+    const query = new URLSearchParams();
+    if (jobId !== undefined && jobId.length > 0) query.set("jobId", jobId);
+    else query.set("scope", scopeId);
+    const payload = await daemonRequest(target, "GET", `/v1/vision/status?${query.toString()}`, requestOptions);
+    const report = asJsonObject(payload["report"]);
+    const data: JsonObject = {
+      command: "vision-status",
+      scopeId,
+      mode: "daemon",
+      daemonUrl: target.url,
+      ...payload,
+    };
+    return {
+      data,
+      text: report !== undefined ? visionSummaryText("Vision status", report) : visionStatusText(payload),
+    };
+  }
+
+  if (sub === "abort") {
+    const payload = await daemonRequest(target, "POST", "/v1/vision/abort", {
+      json: {
+        scopeId,
+        ...(jobId !== undefined && jobId.length > 0 ? { jobId } : {}),
+      },
+      ...requestOptions,
+    });
+    const aborted = payload["aborted"] !== false && payload["success"] !== false;
+    const data: JsonObject = {
+      command: "vision-abort",
+      scopeId,
+      mode: "daemon",
+      daemonUrl: target.url,
+      aborted,
+      ...payload,
+    };
+    return {
+      data,
+      text: aborted
+        ? `Aborted the vision job${jobId !== undefined ? ` ${jobId}` : ` in ${scopeId}`}.`
+        : `Nothing was in flight${jobId !== undefined ? ` for ${jobId}` : ` in ${scopeId}`}.`,
+    };
+  }
+
+  const dryRun = bool(args, "dry-run");
+  const sourceUri = flag(args, "source", "source-uri");
+  const concurrency = integerFlag(args, "concurrency");
+  const maxImages = integerFlag(args, "max-images");
+  const model = flag(args, "model");
+  let payload = await daemonRequest(target, "POST", "/v1/vision", {
+    json: {
+      scopeId,
+      ...(sourceUri !== undefined && sourceUri.trim().length > 0 ? { sourceUri: sourceUri.trim() } : {}),
+      ...(dryRun ? { dryRun: true } : {}),
+      ...(concurrency !== undefined ? { concurrency } : {}),
+      ...(maxImages !== undefined ? { maxImages } : {}),
+      ...(model !== undefined && model.trim().length > 0 ? { model: model.trim() } : {}),
+    },
+    ...requestOptions,
+  });
+  const acceptedJobId = textFrom(payload["jobId"]) ?? textFrom(payload["id"]);
+  const noWait = bool(args, "no-wait");
+  let status = textFrom(payload["status"]) ?? "queued";
+  if (!dryRun && !noWait && acceptedJobId !== undefined && !isTerminalJobStatus(status)) {
+    payload = await pollRemoteJob(
+      target,
+      "/v1/vision/status",
+      acceptedJobId,
+      options.fetchImpl,
+      INGEST_DIR_REMOTE_POLL_TIMEOUT_MS,
+    );
+    status = textFrom(payload["status"]) ?? status;
+  }
+  const report = asJsonObject(payload["report"]);
+  const plan = asJsonObject(payload["plan"]);
+  const data: JsonObject = {
+    // The report first: the invocation's own `scopeId`/`status` win over the
+    // daemon's echo so the envelope always names what *this* command targeted.
+    ...(report !== undefined ? report : {}),
+    command: "vision",
+    scopeId,
+    mode: "daemon",
+    daemonUrl: target.url,
+    dryRun,
+    status,
+    ...(acceptedJobId !== undefined && acceptedJobId.length > 0 ? { jobId: acceptedJobId } : {}),
+    ...(plan !== undefined ? { plan } : {}),
+    ...(report !== undefined ? { report } : {}),
+  };
+  const text = plan !== undefined
+    ? `Vision plan for ${scopeId}: ${String(plan["imagesTotal"] ?? 0)} image(s), ` +
+      `${String(plan["modelCalls"] ?? 0)} model call(s), ${String(plan["cacheHits"] ?? 0)} cached`
+    : report !== undefined
+      ? visionSummaryText(`Vision for ${scopeId}`, report)
+      : `Vision job${acceptedJobId !== undefined ? ` ${acceptedJobId}` : ""} for ${scopeId}: ${status}${noWait ? " (not polled)" : ""}`;
+  return {
+    data,
+    text,
+    ...(status.toLowerCase() === "failed" ? { exitCode: 1 } : {}),
+  };
+}
+
+function visionStatusText(payload: JsonObject): string {
+  const job = asJsonObject(payload["job"]) ?? payload;
+  const status = textFrom(job["status"]) ?? "unknown";
+  const scope = textFrom(job["scopeId"]) ?? "";
+  const jobId = textFrom(job["jobId"]) ?? textFrom(job["id"]);
+  return `Vision job${jobId !== undefined ? ` ${jobId}` : ""}${scope.length > 0 ? ` in ${scope}` : ""}: ${status}`;
+}
+
+/** Dispatcher entry for the daemon path: never opens SQLite. */
+async function commandVisionOverDaemon(
+  args: ParsedInvocation,
+  env: Record<string, string | undefined>,
+  options: VisionCommandOptions = {},
+): Promise<CommandOutcome> {
+  const target = resolveRemoteDaemonTarget(args, env);
+  if (target === undefined) throw new UsageError("vision: no daemon selected");
+  assertSingleScopeWrite(args, env);
+  return visionRemote(args, env, target, visionSubcommandFrom(args), options);
 }
 
 // ---------------------------------------------------------------------------
@@ -4042,8 +6065,24 @@ export async function runCli(argv: string[], io: CliRunIO = {}): Promise<CliRunR
         return output(await commandIngestGit(args, ctx));
       }
       case "ingest-dir": {
+        /**
+         * `--daemon <url>` / the daemon URL env uploads straight to the daemon: no
+         * SQLite handle is opened here, exactly like the record/recall proxies.
+         */
+        const remoteTarget = resolveRemoteDaemonTarget(args, env);
+        if (remoteTarget !== undefined) {
+          return output(await commandIngestDirOverDaemon(args, env, remoteTarget));
+        }
         ctx = openCliContext(contextOptions);
         return output(await commandIngestDir(args, ctx));
+      }
+      case "vision": {
+        const remoteTarget = resolveRemoteDaemonTarget(args, env);
+        if (remoteTarget !== undefined) {
+          return output(await commandVisionOverDaemon(args, env));
+        }
+        ctx = openCliContext(contextOptions);
+        return output(await commandVision(args, ctx));
       }
       case "watch-dir": {
         ctx = openCliContext(contextOptions);

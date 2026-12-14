@@ -1,6 +1,6 @@
 ---
 title: Errors
-description: The stable tool error codes, the REST/CLI envelope, how engine codes map to tool codes and how status codes are chosen.
+description: The stable tool error codes, the REST/CLI envelope, how engine codes map to tool codes, and how status codes are chosen — including 413 ingest caps, 415 unsupported_format and the 503 vision_unconfigured / vision_unavailable capability answers.
 ---
 
 Cortex has one failure vocabulary across MCP, REST and the CLI. Every error
@@ -96,11 +96,18 @@ One function maps codes to status so the CLI and the daemon cannot disagree.
 | `404` | `not_found`, `*.not_found`, `quote_not_found` |
 | `405` | `method_not_allowed` |
 | `409` | `tombstone_blocked`, `work_order.already_claimed`, `work_order.not_lease_owner`, `supersede.*`, `sync.invalid_signature` |
-| `413` | `payload_too_large` |
+| `413` | `payload_too_large` — a body above a transport limit, or an ingest file above its cap (90 MB per document, 10 MiB per image, 250 MiB per batch) |
+| `415` | `unsupported_format` — a file whose bytes are an unsupported binary (a plain `.zip`, a legacy binary `.doc`/`.xls`, a renamed non-raster). On a batch or directory ingest the same code is reported per file in the job's `errors`; `422` would blame the payload for a media type the parsers never accepted |
 | `422` | Every remaining domain error |
 | `500` | `internal_error` |
 | `429` | Reserved for per-scope rate limiting |
 | `501` | Reserved for an unconfigured role |
+| `503` | An optional capability is unconfigured or refused — `llm_ingestion_not_configured` from `POST /v1/enrich`, `vision_unconfigured` (no vision role resolved) or `vision_unavailable` (the provider rejected image input) from `POST /v1/vision`. Configure or enable the role; retrying the same request never helps |
+
+`vision_probe_failed` is not an HTTP error: it is the `reason` reported by
+`GET /health` (`capabilities.vision.reason`) when the one-time capability probe
+could not reach the endpoint, so a transport problem is visible without failing a
+request.
 
 `nothing_known` is not an error. An unsupported question returns HTTP `200` with
 `status: "nothing_known"`, because abstention is a correct answer.
@@ -123,6 +130,12 @@ One function maps codes to status so the CLI and the daemon cannot disagree.
   embedder or recall with the matching `embedderId`.
 - `tombstone_blocked` is intentional: the value was forgotten and must not
   reappear.
+- `unsupported_format` is a file, not a request: convert the `.zip`/legacy
+  `.doc`/`.xls` (or the renamed binary) to a first-class format — XLSX, XML, PDF,
+  DOCX — and re-send that one file. The rest of the batch already landed.
+- `vision_unconfigured` / `vision_unavailable` are configuration: set a
+  vision-capable model (or point `CORTEX_VISION_MODEL` at one) and retry; the
+  image bytes did nothing wrong.
 - `internal_error` is the only code safe to retry blindly.
 
 See [REST API](/guides/rest-api) for the route table and the

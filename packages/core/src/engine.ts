@@ -57,6 +57,7 @@ import {
   queryGraphCoreAcrossScopes,
 } from "./multi-scope-queries.ts";
 import { EnrichmentStore, type CommunitySummaryRecord } from "./enrichment-store.ts";
+import { VisionStore } from "./vision-store.ts";
 import {
   reembedScopeVectors,
   type ReembedOptions,
@@ -3255,6 +3256,13 @@ export class CortexEngine {
   readonly vectorIndex: InMemoryVectorIndex;
   /** Additive enriched-graph store: descriptions, aliases, provenance, summaries. */
   readonly enrichmentStore: EnrichmentStore;
+  /**
+   * Additive vision provenance store: embedded-image provenance, the clean
+   * backfill raster blobs and the caption cache. Purely additive
+   * (`CREATE TABLE IF NOT EXISTS`, lazily on first write) and read-safe on a
+   * database that predates the layer.
+   */
+  readonly visionStore: VisionStore;
   readonly decisionModel?: DecisionModel;
   readonly reranker?: Reranker;
   readonly recognitionFilter?: RecognitionFilter;
@@ -3506,6 +3514,9 @@ export class CortexEngine {
     this.writeGateway.initSchema();
     // Runs `ensureEnrichmentSchema()` and adds the additive enrichment tables.
     this.enrichmentStore = new EnrichmentStore(this.db, { now: this.nowFn });
+    // Side-effect free: the additive vision tables are created by the first
+    // vision *write*, never by constructing an engine or reading `/health`.
+    this.visionStore = new VisionStore(this.db, { now: this.nowFn });
     this.ensureDefaultScope();
     this.hydrateVectorIndex();
   }
@@ -6821,6 +6832,204 @@ export class CortexEngine {
     return map;
   }
 
+  /**
+   * Records an **evidence → evidence** derivation edge: `child` was derived
+   * from `parent` (an image caption chunk from the document chunk it renders, an
+   * OCR stub from its page render, a page render from the source file, …).
+   *
+   * The edge is ordinary `derivations` data (`parent_type = 'evidence'`), so the
+   * `forget()` / `forgetEvidenceBatch()` / `supersedeEvidence()` cascade sees it
+   * without any new table. `strict` (the default) marks a *dependency* — the
+   * child cannot stand without the parent; `weak` marks corroboration only.
+   *
+   * Counterfactual survival (`OB-08`): the child is only retracted once **every**
+   * one of its evidence parents is retracted (zero remaining live evidence
+   * parents). Any parent that is still alive — `strict` or `weak` — keeps the
+   * child alive, so forgetting one document never takes a derived row another
+   * live document still supports.
+   *
+   * The graph stays a DAG: both rows must already exist in `scopeId`, a
+   * self-reference is refused, and an edge that would close a cycle (the
+   * prospective parent already derives from the child) throws `derivation.cycle`.
+   */
+  linkEvidenceDerivation(
+    scopeId: string,
+    childEvidenceId: string,
+    parentEvidenceId: string,
+    strength: "strict" | "weak" = "strict",
+  ): void {
+    const scope = this.requireScope(scopeId);
+    const childId = String(childEvidenceId ?? "").trim();
+    const parentId = String(parentEvidenceId ?? "").trim();
+    if (childId.length === 0) {
+      throw new CortexError("derivation.no_child", "childEvidenceId is required");
+    }
+    if (parentId.length === 0) {
+      throw new CortexError("derivation.no_parent", "parentEvidenceId is required");
+    }
+    if (childId === parentId) {
+      throw new CortexError(
+        "derivation.self_reference",
+        "an evidence row cannot derive from itself",
+      );
+    }
+    const child = this.getEvidenceRow(childId);
+    if (!child) {
+      throw new CortexError("derivation.child_not_found", `evidence ${childId} not found`);
+    }
+    const parent = this.getEvidenceRow(parentId);
+    if (!parent) {
+      throw new CortexError("derivation.parent_not_found", `evidence ${parentId} not found`);
+    }
+    if (child.scope_id !== scope.id || parent.scope_id !== scope.id) {
+      throw new CortexError("derivation.scope_mismatch", "evidence belongs to another scope");
+    }
+    // DAG guard (docs/v2/02 §7): `child → parent` (child derives from parent)
+    // closes a cycle exactly when the child is already an ancestor of the
+    // prospective parent, i.e. `parent → … → child` already exists.
+    if (this.evidenceAncestorIds(scope.id, parent.id).has(child.id)) {
+      throw new CortexError(
+        "derivation.cycle",
+        `evidence ${childId} is already an ancestor of ${parentId}`,
+      );
+    }
+    this.noteScopeWrite(scope.id);
+    this.writeGateway.insertDerivation({
+      childId: child.id,
+      parentType: "evidence",
+      parentId: parent.id,
+      edgeStrength: strength === "weak" ? "weak" : "strict",
+      scopeId: scope.id,
+      createdAt: this.nowFn(),
+      attachedAfterSign: false,
+    });
+  }
+
+  /**
+   * Every evidence id reachable *upwards* from `evidenceId` through
+   * `derivations` evidence edges — its transitive parents (ancestors).
+   *
+   * One `idx_derivations_child` seek per node, so the walk is bounded by the
+   * derivation depth of one derived chain (a handful of hops in practice). Used
+   * by the DAG guard in {@link linkEvidenceDerivation}: an edge `child → parent`
+   * is a cycle exactly when `child` already appears in `ancestors(parent)`.
+   */
+  private evidenceAncestorIds(scopeId: string, evidenceId: string): Set<string> {
+    const found = new Set<string>();
+    const seen = new Set<string>([evidenceId]);
+    const queue = [evidenceId];
+    while (queue.length > 0) {
+      const current = queue.shift() as string;
+      const edges = this.writeGateway.all<DerivationRow>(
+        `SELECT child_id, parent_type, parent_id, edge_strength, scope_id, created_at
+           FROM derivations
+          WHERE scope_id = ? AND parent_type = 'evidence' AND child_id = ?`,
+        [scopeId, current],
+      );
+      for (const edge of edges) {
+        if (seen.has(edge.parent_id)) continue;
+        seen.add(edge.parent_id);
+        found.add(edge.parent_id);
+        queue.push(edge.parent_id);
+      }
+    }
+    return found;
+  }
+
+  /**
+   * `OB-08` counterfactual **evidence** cascade.
+   *
+   * `childrenByParent()` expands beliefs only; a derived *evidence* row (the
+   * caption chunk an image became, a page render, an OCR stub) is an evidence
+   * row too, and it must follow the chunk it was derived from. This method
+   * computes the exact set of derived evidence rows a retraction must take with
+   * it, and the caller retracts them in its own atomic transaction (tombstone,
+   * crypto-shred, FTS/vector/auto-entity delete, belief cascade) exactly like a
+   * requested target.
+   *
+   * Rule, one fixpoint pass:
+   *
+   *  - candidates are the evidence rows reachable from `seeds` through
+   *    `derivations` evidence edges (transitively, both edge strengths);
+   *  - a candidate survives while **any** evidence parent is still alive — a
+   *    `weak` corroboration parent and a second, independent `strict` parent are
+   *    both real support;
+   *  - a candidate whose every evidence parent is retracted is retracted: it
+   *    lost a `strict` dependency, or it is a derived row with zero remaining
+   *    live evidence parents (nothing supports it any more).
+   *
+   * Because the retracted set is a fixpoint, a chain `P → C1 → C2` retracts
+   * `C2` as well, and a diamond (`P → C`, `Q → C` with `Q` alive) keeps `C`.
+   */
+  private evidenceDerivationClosure(
+    scopeId: string,
+    seeds: readonly string[],
+  ): EvidenceRow[] {
+    if (seeds.length === 0) return [];
+    const edges = this.writeGateway.all<DerivationRow>(
+      `SELECT child_id, parent_type, parent_id, edge_strength, scope_id, created_at
+         FROM derivations WHERE scope_id = ? AND parent_type = 'evidence'`,
+      [scopeId],
+    );
+    if (edges.length === 0) return [];
+
+    const edgesByParent = new Map<string, DerivationRow[]>();
+    const edgesByChild = new Map<string, DerivationRow[]>();
+    for (const edge of edges) {
+      const byParent = edgesByParent.get(edge.parent_id);
+      if (byParent) byParent.push(edge);
+      else edgesByParent.set(edge.parent_id, [edge]);
+      const byChild = edgesByChild.get(edge.child_id);
+      if (byChild) byChild.push(edge);
+      else edgesByChild.set(edge.child_id, [edge]);
+    }
+
+    // 1. Transitive reachability over evidence edges (both strengths).
+    const candidates: string[] = [];
+    const reached = new Set<string>(seeds);
+    const frontier = [...seeds];
+    while (frontier.length > 0) {
+      const parentId = frontier.shift() as string;
+      for (const edge of edgesByParent.get(parentId) ?? []) {
+        if (reached.has(edge.child_id)) continue;
+        const childRow = this.getEvidenceRow(edge.child_id);
+        if (!childRow || childRow.scope_id !== scopeId) continue;
+        reached.add(edge.child_id);
+        candidates.push(edge.child_id);
+        frontier.push(edge.child_id);
+      }
+    }
+    if (candidates.length === 0) return [];
+
+    // 2. Counterfactual fixpoint: retract what lost every live evidence parent.
+    const retracted = new Set<string>(seeds);
+    let changed = true;
+    while (changed) {
+      changed = false;
+      for (const childId of candidates) {
+        if (retracted.has(childId)) continue;
+        const parents = edgesByChild.get(childId) ?? [];
+        if (parents.length === 0) continue;
+        const liveParent = parents.some((edge) => {
+          if (retracted.has(edge.parent_id)) return false;
+          const row = this.getEvidenceRow(edge.parent_id);
+          return Boolean(row && isEvidenceStatusAlive(row.status));
+        });
+        if (liveParent) continue;
+        retracted.add(childId);
+        changed = true;
+      }
+    }
+
+    const rows: EvidenceRow[] = [];
+    for (const childId of candidates) {
+      if (!retracted.has(childId)) continue;
+      const row = this.getEvidenceRow(childId);
+      if (row && row.scope_id === scopeId && isEvidenceStatusAlive(row.status)) rows.push(row);
+    }
+    return rows.sort((a, b) => a.seq - b.seq);
+  }
+
   private ancestorEvidenceIds(beliefId: string): string[] {
     const found = new Set<string>();
     const seen = new Set<string>();
@@ -7141,11 +7350,14 @@ export class CortexEngine {
 
     const auditHash = this.writeGateway.transaction(() => {
       const tombstoneIds: string[] = [];
-      const tombstone = (valueText: string): void => {
+      // `targetId` is the row the tombstone is *about*: the requested target for
+      // the request's own tombstone, the derived evidence id for a cascaded
+      // child, so a later deletion certificate for that child finds its own row.
+      const tombstone = (valueText: string, targetId?: string): void => {
         const record = this.writeGateway.insertTombstone(signer, {
           scopeId: scope.id,
           valueText,
-          targetId: targetEvidence?.id ?? targetBelief?.id,
+          targetId: targetId ?? targetEvidence?.id ?? targetBelief?.id,
           reason: input.reason,
           createdAt: now,
         });
@@ -7188,10 +7400,35 @@ export class CortexEngine {
         result.retractedBeliefIds.push(targetBelief.id);
       }
 
+      // OB-08: the *evidence → evidence* cascade. A derived evidence row (the
+      // caption chunk an image became, a page render, an OCR stub) is retracted
+      // here, in the SAME transaction, exactly like a requested target:
+      // tombstoned, crypto-shredded when the request or the row asks for it,
+      // dropped from FTS/vectors/auto links and appended to
+      // `retractedEvidenceIds` so the belief cascade and the provenance scrub
+      // below cover it too.
+      for (const derived of this.evidenceDerivationClosure(scope.id, result.retractedEvidenceIds)) {
+        const decoded = this.evidenceFromRow(derived);
+        if (decoded.content) tombstone(decoded.content, derived.id);
+        const shredDerived = input.cryptoShred ?? derived.crypto_shred === 1;
+        if (shredDerived) {
+          this.writeGateway.wipeEvidencePayload(derived.id);
+          result.cryptoShredded = true;
+        }
+        this.writeGateway.setEvidenceRetracted(derived.id, now);
+        this.writeGateway.deleteEvidenceFts(derived.id);
+        this.writeGateway.deleteVector(derived.id);
+        this.writeGateway.deleteAutoEntityLinksForOwner(derived.id);
+        result.retractedEvidenceIds.push(derived.id);
+      }
+
       const children = this.childrenByParent(scope.id);
       const descendants: string[] = [];
       const seen = new Set<string>();
-      const queue = [targetEvidence?.id ?? targetBelief?.id].filter((id): id is string => Boolean(id));
+      // Seed the belief cascade with every retracted evidence row (the target
+      // plus everything the evidence cascade took) and the target belief.
+      const queue: string[] = [...result.retractedEvidenceIds];
+      if (targetBelief) queue.push(targetBelief.id);
       while (queue.length > 0) {
         const current = queue.shift() as string;
         for (const childId of children.get(current) ?? []) {
@@ -7348,7 +7585,6 @@ export class CortexEngine {
     this.invalidateScopeDictionary(scope.id);
     const now = this.nowFn();
     const tombstoneIdsByEvidence = new Map<string, string[]>();
-    const targetByEvidence = new Map(targets.map((row) => [row.id, row]));
 
     const auditHash = this.writeGateway.transaction(() => {
       // One expansion for the whole batch — the old per-row loop paid a full
@@ -7381,11 +7617,48 @@ export class CortexEngine {
         result.retractedEvidenceIds.push(target.id);
       }
 
+      // OB-08: one evidence→evidence closure for the whole batch, retracted in
+      // this same transaction (tombstone + shred + FTS/vector/auto links) and
+      // carried into the belief cascade and the provenance scrub below.
+      const shredByEvidence = new Map<string, boolean>(
+        targets.map((row) => [
+          row.id,
+          input.cryptoShred ?? row.crypto_shred === 1,
+        ]),
+      );
+      for (const derived of this.evidenceDerivationClosure(scope.id, result.retractedEvidenceIds)) {
+        const decoded = this.evidenceFromRow(derived);
+        const derivedTombstones: string[] = [];
+        if (decoded.content) {
+          const record = this.writeGateway.insertTombstone(signer, {
+            scopeId: scope.id,
+            valueText: decoded.content,
+            targetId: derived.id,
+            reason: input.reason,
+            createdAt: now,
+          });
+          derivedTombstones.push(record.id);
+        }
+        tombstoneIdsByEvidence.set(derived.id, derivedTombstones);
+        result.tombstoneIds.push(...derivedTombstones);
+        const shredDerived = input.cryptoShred ?? derived.crypto_shred === 1;
+        shredByEvidence.set(derived.id, shredDerived);
+        if (shredDerived) {
+          this.writeGateway.wipeEvidencePayload(derived.id);
+          result.cryptoShredded = true;
+        }
+        this.writeGateway.setEvidenceRetracted(derived.id, now);
+        this.writeGateway.deleteEvidenceFts(derived.id);
+        this.writeGateway.deleteVector(derived.id);
+        this.writeGateway.deleteAutoEntityLinksForOwner(derived.id);
+        result.retractedEvidenceIds.push(derived.id);
+      }
+
       // Union of descendants reachable from any retracted evidence, expanded
       // once through the shared parent→children map.
       const descendants: string[] = [];
       const seen = new Set<string>();
-      const queue = targets.map((row) => row.id);
+      const queue = [...result.retractedEvidenceIds];
       while (queue.length > 0) {
         const current = queue.shift() as string;
         for (const childId of children.get(current) ?? []) {
@@ -7487,8 +7760,7 @@ export class CortexEngine {
             retractedEvidence: 1,
             retractedBeliefs: result.retractedBeliefIds.length,
             tombstones: (tombstoneIdsByEvidence.get(evidenceId) ?? []).length,
-            cryptoShredded:
-              input.cryptoShred ?? targetByEvidence.get(evidenceId)?.crypto_shred === 1,
+            cryptoShredded: shredByEvidence.get(evidenceId) ?? false,
             batch: true,
           },
         });
@@ -7520,10 +7792,12 @@ export class CortexEngine {
    * exact text can never be recorded again (`OB-09` immutable rejection
    * ledger). Replacing a chunk because its file changed is NOT a ban — a later
    * `v1 → v2 → v1` git revert must be able to re-record the same text. This
-   * method therefore performs the same retrieval/provenance retraction and the
-   * same dependent-belief cascade as `forget()`, but writes **no** tombstone.
-   * Deletions (file removed, explicit `forget`) keep going through `forget()`
-   * and stay permanently tombstoned.
+   * method therefore performs the same retrieval/provenance retraction, the same
+   * evidence→evidence cascade (`evidenceDerivationClosure()`, so derived image
+   * captions / page renders of the old revision do not linger active without a
+   * parent) and the same dependent-belief cascade as `forget()`, but writes
+   * **no** tombstone and keeps the ciphertext. Deletions (file removed, explicit
+   * `forget`) keep going through `forget()` and stay permanently tombstoned.
    *
    * The whole retraction is one `writeGateway.transaction` ending in a signed,
    * hash-chained `evidence.supersede` audit entry.
@@ -7577,13 +7851,28 @@ export class CortexEngine {
         this.writeGateway.deleteAutoEntityLinksForOwner(targetEvidence.id);
       }
 
+      // OB-08: the replaced chunk takes the evidence rows derived *only* from it
+      // with it — the image caption chunk the old revision produced, its page
+      // render, an OCR stub — instead of leaving them active with a retracted
+      // parent and no provenance. Same rule as `forget()`: a derived row that
+      // still has another live evidence parent survives. No tombstone here
+      // either (an edit is not a ban) and no payload wipe (supersession keeps the
+      // ciphertext so a `v1 → v2 → v1` revert can re-record the same text).
+      const derivedEvidence = this.evidenceDerivationClosure(scope.id, [targetEvidence.id]);
+      for (const derived of derivedEvidence) {
+        this.writeGateway.setEvidenceRetracted(derived.id, now);
+        this.writeGateway.deleteEvidenceFts(derived.id);
+        this.writeGateway.deleteVector(derived.id);
+        this.writeGateway.deleteAutoEntityLinksForOwner(derived.id);
+      }
+
       // Same dependent-belief cascade as `forget()`: rebuilds/retracts every
       // derived belief that lost its support, keeping independently supported
       // descendants alive.
       const children = this.childrenByParent(scope.id);
       const descendants: string[] = [];
       const seen = new Set<string>();
-      const queue = [targetEvidence.id];
+      const queue = [targetEvidence.id, ...derivedEvidence.map((row) => row.id)];
       while (queue.length > 0) {
         const current = queue.shift() as string;
         for (const childId of children.get(current) ?? []) {
@@ -7652,9 +7941,13 @@ export class CortexEngine {
         }
       }
 
-      // Provenance conservation, identical to `forget()`: the superseded id is
-      // scrubbed from every enriched claim set in the same transaction.
-      this.enrichmentStore.scrubEvidenceProvenance(scope.id, [targetEvidence.id]);
+      // Provenance conservation, identical to `forget()`: the superseded id (and
+      // every derived evidence row it took with it) is scrubbed from every
+      // enriched claim set — and from the vision layer — in the same transaction.
+      this.enrichmentStore.scrubEvidenceProvenance(scope.id, [
+        targetEvidence.id,
+        ...derivedEvidence.map((row) => row.id),
+      ]);
 
       const body = {
         scopeId: scope.id,
@@ -7674,6 +7967,10 @@ export class CortexEngine {
         metadata: {
           retractedBeliefs: result.retractedBeliefIds.length,
           rebuildWorkOrders: result.rebuildWorkOrderIds.length,
+          // Derived evidence rows (image captions, page renders, OCR stubs) that
+          // were retracted with the replaced chunk, never listed as full ids so
+          // the audit row stays a content-free receipt.
+          derivedEvidenceRetracted: derivedEvidence.length,
           // Explicit: supersession never adds to the immutable tombstone ledger.
           tombstones: 0,
         },

@@ -795,8 +795,11 @@ function classifyPage(contentType: string, pathname: string, bytes: Uint8Array):
     mime === "application/epub+zip" ||
     mime === "text/csv" ||
     mime === "text/tab-separated-values" ||
+    mime === "application/xml" ||
+    mime === "text/xml" ||
     mime === "application/vnd.openxmlformats-officedocument.wordprocessingml.document" ||
-    mime === "application/vnd.openxmlformats-officedocument.presentationml.presentation"
+    mime === "application/vnd.openxmlformats-officedocument.presentationml.presentation" ||
+    mime === "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
   ) {
     return "document";
   }
@@ -812,7 +815,7 @@ function classifyPage(contentType: string, pathname: string, bytes: Uint8Array):
   ) {
     if (mime === "application/octet-stream") {
       const ext = extensionOf(pathname);
-      if (["pdf", "docx", "pptx", "epub", "csv", "tsv"].includes(ext)) return "document";
+      if (["pdf", "docx", "pptx", "xlsx", "epub", "csv", "tsv", "xml"].includes(ext)) return "document";
     }
     return "unsupported";
   }
@@ -835,9 +838,11 @@ function classifyPage(contentType: string, pathname: string, bytes: Uint8Array):
     case "pdf":
     case "docx":
     case "pptx":
+    case "xlsx":
     case "epub":
     case "csv":
     case "tsv":
+    case "xml":
       return "document";
     default:
       break;

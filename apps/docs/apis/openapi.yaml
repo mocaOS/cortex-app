@@ -91,7 +91,9 @@ tags:
   - name: Keys
     description: Scoped least-privilege API keys (`cortex_ro_`, `cortex_in_`, `cortex_rw_`, `cortex_ad_`). The secret is shown once; only a SHA-256 hash is stored.
   - name: Ingest
-    description: Fire-and-forget batch uploads and allowlisted directory ingest; poll one job or the recent history.
+    description: Fire-and-forget batch uploads (90 MB per document, 10 MiB per image) and allowlisted directory ingest; poll one job, read the recent history or abort a run.
+  - name: Vision
+    description: Optional fourth capability role — caption the images a document registered and write one caption as evidence per image. A dry run is free, a live run answers `202`, status polling is `read`, starting or aborting is `ingest`.
   - name: Enrichment
     description: Background LLM graph/belief/community enrichment (`/v1/enrich`) and vector backfill (`/v1/reembed`). Both answer `202` with a job id, both can be cancelled (`/v1/enrich/abort`, `/v1/reembed/abort`); status polling is a `read` role, starting or cancelling a job is `ingest`.
   - name: MCP
@@ -126,6 +128,17 @@ paths:
         `subjectMentions`, `claimFacets`, `abstentions`; a missing table reads
         as `0` rather than failing the probe) and `uptimeMs`. Counters are
         numbers of rows, never content, so nothing leaves the daemon here.
+
+        `ingest` reports the effective bulk-ingest caps from in-memory constants
+        and options only (`maxFileBytes`, `maxImageBytes`, `maxBatchBytes`,
+        `maxFiles`), so a client can refuse an oversized batch before uploading
+        a byte. `capabilities.docling.configured` says whether a Docling layout
+        endpoint is set, and `capabilities.vision` is the optional fourth role
+        (`active`, `mode` `dedicated` | `fallback` | `off`, `model`,
+        `concurrency` and `reason`) — reported when the role resolved, when the
+        provider already contradicted one, or on a daemon that derives its own
+        capability view, so a three-light summary stays unchanged while vision is
+        simply off.
 
         **Pure read-only probe.** `/health` authenticates with usage recording
         disabled, so a health probe never executes `UPDATE api_keys` and never
@@ -178,6 +191,19 @@ paths:
                     model: null
                     concurrency: 2
                     autoEnrich: false
+                  docling:
+                    configured: false
+                  vision:
+                    active: false
+                    mode: off
+                    model: null
+                    concurrency: 4
+                    reason: vision_unconfigured
+                ingest:
+                  maxFileBytes: 90000000
+                  maxImageBytes: 10485760
+                  maxBatchBytes: 262144000
+                  maxFiles: 2000
                 router:
                   enabled: false
                   defaultTau: 0.55
@@ -262,10 +288,16 @@ paths:
                   - POST /v1/ingest/dir
                   - GET /v1/ingest/status
                   - GET /v1/ingest/jobs
+                  - POST /v1/ingest/abort
                   - POST /v1/enrich
                   - GET /v1/enrich/status
+                  - POST /v1/enrich/abort
                   - POST /v1/reembed
                   - GET /v1/reembed/status
+                  - POST /v1/reembed/abort
+                  - POST /v1/vision
+                  - GET /v1/vision/status
+                  - POST /v1/vision/abort
                   - POST /v1/verify
                   - POST /mcp
         "500":
@@ -2368,6 +2400,16 @@ paths:
         `coverage` block is always scope-wide: it is never narrowed by `q`,
         `sourceType`, `enrichment`, `limit` or `offset`.
 
+        The same rows carry vision coverage beside the text counters: a
+        document that registered images gains `vision`
+        (`imagesTotal`, `imagesCaptioned`, `imagesSkippedLowSignal`,
+        `imagesFailed`), and the scope `coverage` block gains
+        `vision` (`documentsWithImages`, `imagesTotal`, `imagesCaptioned`,
+        `imagesSkippedLowSignal`, `imagesFailed`, `imagesPending`,
+        `visionComplete`). `coverage.graphComplete` / `enrichmentStatus` are
+        text statements; `coverage.vision.visionComplete` is the independent
+        image statement, and neither implies the other.
+
         Read one scope, a subset (`scopes=a,b` / `scopeIds` / `scope_ids`) or
         every authorized scope (omit `scope` / `scopes`, or pass `"*"`). Each
         returned document carries its own `scopeId`, the response reports
@@ -3575,7 +3617,31 @@ paths:
         Accepts `multipart/form-data` with one or more `files` fields, or JSON
         `{ files: [{ name, text | contentBase64, mimeType? }] }`. Returns `202`
         with a `jobId`; parsing, chunking and promotion run in the background.
-        Per-file cap 20 MB, batch cap 2,000 files and 250 MB total.
+
+        **Caps.** `90 MB` (`90,000,000` bytes) per document, `10 MiB` per image,
+        `250 MiB` in total and `2,000` files per batch. `GET /health`
+        (`ingest.maxFileBytes`, `.maxImageBytes`, `.maxBatchBytes`, `.maxFiles`)
+        reports the same numbers so a client can refuse an oversized batch before
+        uploading a byte. Prefer **multipart** for large raw files: base64 inside
+        JSON expands by 4/3, so a 90 MB document costs ~120 MB of request body in
+        JSON mode and trips the transport limit before the parser sees it.
+
+        **Formats.** Markdown, text, HTML, CSV, JSON/YAML, DOCX, PPTX, XLSX,
+        EPUB, XML and PDF parse first-class; images become `EvidenceMedia`.
+        XLSX is read as a table-aware Markdown projection (every sheet, no
+        silent sheet loss) and XML is flattened into readable element text, so a
+        workbook or a SOAP/RSS dump is searchable instead of refused. A
+        recognised file that is actually an unrecognised binary — a plain
+        `.zip`, a legacy binary `.doc`/`.xls`, a renamed non-raster — fails
+        per file with `code: "unsupported_format"` in the job's `errors` (the
+        code maps to HTTP `415`, because the media type is what is unsupported),
+        never a silently empty record, and the rest of the batch still lands.
+
+        **Deduplication.** Optional `dedupeByContent: true` (multipart form field
+        or JSON field) hashes the parsed body (whitespace- and case-inert) and
+        skips a file whose normalised text an earlier active document already
+        carries, reporting it as `duplicateOf: <sourceUri>` in its receipt. Off
+        by default, so an ordinary batch is never silently deduplicated.
 
         **Images.** `.png`, `.jpg`, `.jpeg`, `.webp` and `.gif` (or an
         `image/*` content type on one of those rasters) are recorded as
@@ -3606,6 +3672,10 @@ paths:
                   type: string
                 chunk:
                   type: boolean
+                dedupeByContent:
+                  type: boolean
+                  default: false
+                  description: Skip a file whose normalised parsed body an earlier active document already carries; the receipt names `duplicateOf`.
           application/json:
             schema:
               $ref: "#/components/schemas/IngestBatchRequest"
@@ -3635,7 +3705,7 @@ paths:
         "403":
           $ref: "#/components/responses/Forbidden"
         "413":
-          description: A per-file or batch cap was exceeded.
+          description: A per-file or batch cap was exceeded before parsing started.
           content:
             application/json:
               schema:
@@ -3654,7 +3724,20 @@ paths:
         Ingests a directory that lives under an allowlisted root: `/data`,
         `/data/imports` or a root named in `CORTEX_INGEST_DIR`. Paths are
         canonicalized and must not escape a root. Directories are capped at
-        10,000 files; `chunk` is opt-in.
+        10,000 files; `chunk` and `dedupeByContent` are opt-in.
+
+        The per-file ceiling is **90 MB** (`90,000,000` bytes). A file above it
+        is **never silently dropped**: the `202` body reports it in `skipped`
+        (count), `skippedFiles` (names) and `maxFileBytes`, and the job counts it
+        in both `skippedFiles` and `failedFiles` with a `payload_too_large` entry
+        in `errors`, so an operator never reads `0 failed` after a lossy import.
+        A directory whose every file is oversized is still a valid import; only a
+        truly empty directory is `400 invalid_request`.
+
+        `dedupeByContent: true` skips a file whose normalised parsed body an
+        earlier active document already carries — the normal case when a v1
+        `documents-N-files.zip` was extracted twice and produced
+        `foo.docx` plus `foo (1).docx`.
       operationId: ingestDir
       requestBody:
         required: true
@@ -3665,6 +3748,7 @@ paths:
             example:
               path: /data/imports/handbook
               chunk: true
+              dedupeByContent: true
       responses:
         "202":
           description: The directory job was accepted.
@@ -3679,6 +3763,9 @@ paths:
                 bytes: 1048576
                 status: queued
                 path: /data/imports/handbook
+                skipped: 1
+                skippedFiles: [scans/atlas-149-pages.pdf]
+                maxFileBytes: 90000000
         "400":
           description: Missing `path`, or a path outside the allowlist.
           content:
@@ -3768,6 +3855,73 @@ paths:
           $ref: "#/components/responses/Unauthorized"
         "403":
           $ref: "#/components/responses/Forbidden"
+        "500":
+          $ref: "#/components/responses/Error"
+  /v1/ingest/abort:
+    post:
+      tags: [Ingest]
+      summary: Stop an in-flight ingest job
+      description: |
+        Cancels the ingest job named by `jobId`, or the running job of one
+        `scopeId` / `scope`. Cancellation happens between files at the socket:
+        the job's `AbortSignal` is tripped, the file currently being parsed is
+        abandoned, and the job settles `status: "cancelled"`. Whatever was
+        already committed stays committed — an aborted import is not a rollback,
+        and re-running the same directory with `dedupeByContent` picks up exactly
+        the rest.
+
+        Idempotent by contract: with nothing in flight the answer is
+        `aborted: false` with the settled status (or `status: "idle"`), never an
+        error, so an operator's stop button is always safe to press. A job that
+        only exists in the durable ledger (the previous boot's run) answers
+        `aborted: false`, `durable: true` and its settled status.
+
+        Minimum role is `ingest` (`cortex_in_`).
+      operationId: abortIngest
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/IngestAbortRequest"
+            example:
+              jobId: ing_01H8ZQA6G7H8J9K0
+      responses:
+        "200":
+          description: The abort result — what was stopped, or that nothing was in flight.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/IngestAbortResult"
+              example:
+                success: true
+                jobId: ing_01H8ZQA6G7H8J9K0
+                aborted: true
+                status: cancelled
+        "400":
+          description: Neither `jobId` nor a single `scope` was supplied (`invalid_request`).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorEnvelope"
+              example:
+                success: false
+                error: jobId or scope is required
+                code: invalid_request
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          description: Unknown job id (`ingest.job_not_found`).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorEnvelope"
+              example:
+                success: false
+                error: unknown ingest job ing_missing
+                code: ingest.job_not_found
         "500":
           $ref: "#/components/responses/Error"
   /v1/enrich:
@@ -4192,6 +4346,255 @@ paths:
                 success: false
                 error: unknown reembed job reembed_missing
                 code: not_found
+        "500":
+          $ref: "#/components/responses/Error"
+  # ---------------------------------------------------------------------------
+  # Vision (image captioning): the optional fourth capability role.
+  # ---------------------------------------------------------------------------
+
+  /v1/vision:
+    post:
+      tags: [Vision]
+      summary: Caption registered images (plan or run)
+      description: |
+        Captions the images a document import already registered — embedded
+        media from DOCX / PPTX / XLSX / PDF and standalone image uploads — and
+        writes one caption as evidence per image, so recall can cite a diagram
+        instead of losing it. Embedded images are extracted automatically at
+        ingest; this route is the backfill for a corpus that landed before the
+        vision role was configured, and for retrying failures.
+
+        **Dry run.** `dryRun: true` is fully synchronous and free: it answers
+        `200` with the plan (`imagesTotal`, `imagesCaptioned`,
+        `imagesSkippedLowSignal`, `imagesFailed`, `cacheHits`, `modelCalls`,
+        `inputTokens`, `outputTokens`, `elapsedMs`) and makes **0 provider calls
+        and 0 writes**, so an operator can price the pass first.
+
+        **Live run.** Otherwise it probes the role once (a transport failure is
+        latched as `vision_probe_failed` but does not block the run), then answers
+        `202` with
+        `jobId`, `status: "running"`, the resolved `model`, `concurrency`,
+        `storeMedia`, the `scopeId` and `startedAt`. The work runs in the
+        background: poll `GET /v1/vision/status` and stop it with
+        `POST /v1/vision/abort`. A second start for a scope that already has a
+        running job re-attaches and answers `alreadyRunning: true` instead of
+        opening a parallel run.
+
+        **Idempotent by cache.** A caption is keyed by
+        `(image_sha256, model_id, prompt_hash)`, so re-running a scope pays only
+        for images the current model has not captioned yet; a cache hit is
+        reported as `cacheHits` and never re-billed.
+
+        **Optional role.** Without a resolvable vision role the answer is
+        `503 vision_unconfigured`; when the provider refuses image input the
+        answer is `503 vision_unavailable` (latched in
+        `capabilities.vision.reason`). Minimum role is `ingest` (`cortex_in_`).
+      operationId: startVision
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/VisionStartRequest"
+            example:
+              scopeId: scope:private
+              sourceUri: upload://atlas.pdf
+              maxImages: 50
+              concurrency: 4
+      responses:
+        "200":
+          description: Dry-run plan — 0 provider calls, 0 writes.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/VisionPlan"
+              example:
+                success: true
+                dryRun: true
+                scopeId: scope:private
+                imagesTotal: 128
+                imagesCaptioned: 96
+                imagesSkippedLowSignal: 12
+                imagesFailed: 0
+                cacheHits: 96
+                modelCalls: 20
+                inputTokens: 0
+                outputTokens: 0
+                elapsedMs: 0
+        "202":
+          description: The backfill job was accepted (or one was already running for this scope).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/VisionStarted"
+              example:
+                success: true
+                jobId: vision_01H8ZR2M4N6P8Q0R
+                status: running
+                scopeId: scope:private
+                model: Qwen/Qwen3-VL-8B-Instruct
+                concurrency: 4
+                storeMedia: true
+                startedAt: 1789257600000
+        "400":
+          $ref: "#/components/responses/Error"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "503":
+          description: |
+            The optional vision role is unavailable — `vision_unconfigured`
+            (no role resolved) or `vision_unavailable` (the provider rejected
+            image input). The fix is configuration, never a different request.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorEnvelope"
+              examples:
+                unconfigured:
+                  value:
+                    success: false
+                    error: no vision role is configured; set a dedicated vision model or configure the builder LLM (fallback)
+                    code: vision_unconfigured
+                unavailable:
+                  value:
+                    success: false
+                    error: vision model text-only-model rejected image input
+                    code: vision_unavailable
+        "500":
+          $ref: "#/components/responses/Error"
+  /v1/vision/status:
+    get:
+      tags: [Vision]
+      summary: Read one vision job plus the scope's image coverage
+      description: |
+        Live progress for one run, the scope's image coverage and the current
+        capability verdict. `?jobId=` names a job; `?scope=` reads the newest job
+        of that scope. The coverage block (`visionCoverage`) is what makes the
+        answer actionable: `imagesPending` and `visionComplete` say whether
+        another run would do anything at all. A scope with no job answers
+        `status: "idle"` rather than an error. Minimum role is `read`
+        (`cortex_ro_`).
+      operationId: getVisionStatus
+      parameters:
+        - name: jobId
+          in: query
+          required: false
+          description: Job id returned by `POST /v1/vision` (`job_id` accepted).
+          schema:
+            type: string
+          example: vision_01H8ZR2M4N6P8Q0R
+        - name: scope
+          in: query
+          required: false
+          description: Scope id or alias; reads the newest vision job of that scope when `jobId` is omitted (`scope_id` accepted).
+          schema:
+            type: string
+          example: scope:private
+      responses:
+        "200":
+          description: Job progress, scope image coverage and the capability verdict.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/VisionStatus"
+              example:
+                success: true
+                scopeId: scope:private
+                jobId: vision_01H8ZR2M4N6P8Q0R
+                status: running
+                model: Qwen/Qwen3-VL-8B-Instruct
+                concurrency: 4
+                imagesTotal: 128
+                imagesCaptioned: 96
+                imagesSkippedLowSignal: 12
+                imagesFailed: 0
+                processed: 108
+                cacheHits: 96
+                modelCalls: 12
+                inputTokens: 18420
+                outputTokens: 2210
+                elapsedMs: 41000
+                errors: []
+                startedAt: 1789257600000
+                visionCoverage:
+                  documentsWithImages: 14
+                  imagesTotal: 128
+                  imagesCaptioned: 96
+                  imagesSkippedLowSignal: 12
+                  imagesFailed: 0
+                  imagesPending: 20
+                  visionComplete: false
+                capability:
+                  active: true
+                  mode: dedicated
+                  model: Qwen/Qwen3-VL-8B-Instruct
+                  concurrency: 4
+                  reason: null
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          description: Unknown job id (`vision.job_not_found`).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorEnvelope"
+              example:
+                success: false
+                error: unknown vision job vision_missing
+                code: vision.job_not_found
+        "500":
+          $ref: "#/components/responses/Error"
+  /v1/vision/abort:
+    post:
+      tags: [Vision]
+      summary: Stop an in-flight vision job
+      description: |
+        Cancels the named run, or the running run of one `scopeId` / `scope`.
+        Whatever committed stays committed, and the job settles
+        `status: "cancelled"` with `lastStatus: "aborted"`, so a later start
+        resumes from the caption cache. With nothing in flight the answer is
+        `aborted: false`, `status: "idle"` — never an error. Minimum role is
+        `ingest` (`cortex_in_`).
+      operationId: abortVision
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/VisionAbortRequest"
+            example:
+              scopeId: scope:private
+      responses:
+        "200":
+          description: The abort result — what was stopped, or that nothing was in flight.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/VisionAbortResult"
+              example:
+                success: true
+                jobId: vision_01H8ZR2M4N6P8Q0R
+                scopeId: scope:private
+                aborted: true
+                status: cancelled
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          description: Unknown job id (`vision.job_not_found`).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorEnvelope"
+              example:
+                success: false
+                error: unknown vision job vision_missing
+                code: vision.job_not_found
         "500":
           $ref: "#/components/responses/Error"
   # ---------------------------------------------------------------------------
@@ -9054,7 +9457,7 @@ components:
       additionalProperties: false
     Health:
       type: object
-      required: [status, version, engine, driver, scopes, evidenceCount, beliefCount, tombstoneCount, principalId, scope, apiKeyRequired, curatorTokenRequired, models, capabilities, operational, jobs, storePath, uptimeMs]
+      required: [status, version, engine, driver, scopes, evidenceCount, beliefCount, tombstoneCount, principalId, scope, apiKeyRequired, curatorTokenRequired, models, capabilities, ingest, operational, jobs, storePath, uptimeMs]
       properties:
         status:
           type: string
@@ -9106,6 +9509,37 @@ components:
           additionalProperties: false
         capabilities:
           $ref: "#/components/schemas/StackCapabilities"
+        ingest:
+          type: object
+          description: |
+            Effective bulk-ingest caps, read from in-memory constants and
+            `CortexHttpOptions` only — the probe runs no SQL and no syscall to
+            answer them. A client can compare a planned batch against these
+            before uploading a byte: `maxFileBytes` is the per-file document
+            ceiling (90,000,000 by default, lowerable with
+            `CortexHttpOptions.maxIngestFileBytes` and never below 1,024),
+            `maxImageBytes` the tighter raster ceiling (10 MiB),
+            `maxBatchBytes` the whole-batch ceiling (250 MiB) and `maxFiles` the
+            file-count ceiling (2,000).
+          required: [maxFileBytes, maxImageBytes, maxBatchBytes, maxFiles]
+          properties:
+            maxFileBytes:
+              type: integer
+              minimum: 1024
+              description: Per-file document ceiling in bytes. Default `90000000`.
+            maxImageBytes:
+              type: integer
+              minimum: 1
+              description: Per-image ceiling in bytes (`10485760`).
+            maxBatchBytes:
+              type: integer
+              minimum: 1
+              description: Total batch ceiling in bytes (`262144000`).
+            maxFiles:
+              type: integer
+              minimum: 1
+              description: Maximum files in one batch upload (`2000`).
+          additionalProperties: false
         router:
           type: object
           description: |
@@ -9145,7 +9579,7 @@ components:
         jobs:
           type: object
           description: |
-            The durable daemon job ledger's O(1) view (Wave D4b). `busy` is true
+            The durable daemon job ledger's O(1) view. `busy` is true
             while this daemon is actively committing an `ingest`, `enrich`,
             `reembed` or `forget` job, which is also when `health` suppresses
             store recounts and serves the memoized count snapshot. `running`
@@ -9189,7 +9623,7 @@ components:
           type: [string, "null"]
           description: |
             Absolute path of the SQLite file this daemon opened (`null` for a
-            `:memory:` store). Additive in Wave D4b so an operator — and the CLI
+            `:memory:` store). Additive so an operator — and the CLI
             proxy — can cross-check `cortex serve --db` against the daemon that
             is actually answering.
         operational:
@@ -9822,6 +10256,35 @@ components:
         enrichmentModel:
           type: string
           description: Model id that produced the stored enrichment; omitted when no chunk of this document is enriched.
+        vision:
+          $ref: "#/components/schemas/VisionDocumentCounts"
+      additionalProperties: false
+    VisionDocumentCounts:
+      type: object
+      description: |
+        Per-document vision coverage: the images this document registered and
+        what happened to each. Present on `ScopeDocumentSummary.vision` only when
+        the document registered at least one image and the additive
+        `vision_images` table exists; independent of the text Tier D counters
+        above, because captions are a separate statement from graph enrichment.
+      required: [imagesTotal, imagesCaptioned, imagesSkippedLowSignal, imagesFailed]
+      properties:
+        imagesTotal:
+          type: integer
+          minimum: 0
+          description: Images registered for this document (embedded media plus standalone uploads).
+        imagesCaptioned:
+          type: integer
+          minimum: 0
+          description: Images with a stored caption, either freshly written or served from the `(image_sha256, model_id, prompt_hash)` cache.
+        imagesSkippedLowSignal:
+          type: integer
+          minimum: 0
+          description: Images whose caption came back low-signal — low model confidence, no visible text and a description under 20 characters — and are terminally stamped instead of being stored as evidence.
+        imagesFailed:
+          type: integer
+          minimum: 0
+          description: Images whose caption call failed terminally. A retry pass can pick them up.
       additionalProperties: false
     ScopeDocumentsCoverage:
       type: object
@@ -9886,7 +10349,57 @@ components:
             previously Tier D-enriched scope still reports `true` after the
             ingest model is switched off — enrichment is *stored*, not
             re-derived — while a fresh Tier A–C scope with no enrichment reports
-            `false`. A job returning `202` never implies it.
+            `false`. A job returning `202` never implies it. `vision` below is a
+            separate statement about images.
+        vision:
+          $ref: "#/components/schemas/VisionCoverage"
+      additionalProperties: false
+    VisionCoverage:
+      type: object
+      description: |
+        Scope-wide vision coverage, emitted as `coverage.vision` on
+        `GET /v1/documents` when the additive `vision_images` table exists (a
+        database that predates the vision layer reports no field at all rather
+        than a misleading zero block).
+
+        `visionComplete` is the independent image statement
+        (`imagesTotal > 0 && imagesCaptioned + imagesSkippedLowSignal >=
+        imagesTotal`); `graphComplete` stays a *text* Tier D statement. A scope
+        can be text-complete and vision-incomplete, or the reverse, and neither
+        implies the other.
+      required: [documentsWithImages, imagesTotal, imagesCaptioned, imagesSkippedLowSignal, imagesFailed, imagesPending, visionComplete]
+      properties:
+        documentsWithImages:
+          type: integer
+          minimum: 0
+          description: Distinct parent documents that registered at least one image.
+        imagesTotal:
+          type: integer
+          minimum: 0
+          description: Images registered across those documents — the denominator for `visionComplete`.
+        imagesCaptioned:
+          type: integer
+          minimum: 0
+          description: Images with a stored caption (fresh call or cache hit).
+        imagesSkippedLowSignal:
+          type: integer
+          minimum: 0
+          description: Images terminally skipped as low-signal (no stored caption, no evidence row). A skip is reported, never counted as captioned.
+        imagesFailed:
+          type: integer
+          minimum: 0
+          description: Images whose caption call failed terminally.
+        imagesPending:
+          type: integer
+          minimum: 0
+          description: Images still awaiting a first attempt — what another `POST /v1/vision` would pick up.
+        visionComplete:
+          type: boolean
+          description: |
+            True when the scope registered at least one image and every image is
+            terminal (`imagesCaptioned + imagesSkippedLowSignal >=
+            imagesTotal`). `false` for a scope with no images, so a fresh scope
+            never claims completion.
       additionalProperties: false
     DocumentsResult:
       type: object
@@ -10587,9 +11100,20 @@ components:
       properties:
         scopeId:
           type: string
+          description: Target scope id or alias (`scope` is accepted too).
         chunk:
           type: boolean
           default: false
+        dedupeByContent:
+          type: boolean
+          default: false
+          description: |
+            Opt-in whole-document duplicate detection (`dedupe_by_content`
+            accepted). Each parsed body is normalised (lower-cased, whitespace
+            collapsed) and SHA-256 hashed; a file whose hash matches an earlier
+            active document is skipped, no chunks are written, and its receipt
+            carries `duplicateOf` with the source uri it matched. Off by
+            default.
         files:
           type: array
           items:
@@ -10617,9 +11141,14 @@ components:
           description: Directory under an allowlisted root.
         scopeId:
           type: string
+          description: Target scope id or alias (`scope` is accepted too).
         chunk:
           type: boolean
           default: false
+        dedupeByContent:
+          type: boolean
+          default: false
+          description: Skip a file whose normalised parsed body an earlier active document already carries (`dedupe_by_content` accepted).
       additionalProperties: false
     IngestAccepted:
       type: object
@@ -10632,14 +11161,31 @@ components:
           type: string
         accepted:
           type: integer
+          description: Files queued for parsing (excludes per-file skips).
         bytes:
           type: integer
         status:
           type: string
-          enum: [queued, running, completed, failed]
+          enum: [queued, running, completed, failed, cancelled]
         path:
           type: string
           description: Canonical directory path (directory ingest only).
+        skipped:
+          type: integer
+          minimum: 0
+          description: |
+            Directory ingest only, and only when at least one file was over the
+            per-file cap — the number reported in `skippedFiles`. Those files are
+            never silently dropped; the job also counts them in `failedFiles`
+            with an `errors` entry.
+        skippedFiles:
+          type: array
+          description: Names of the oversized directory entries (directory ingest only). Each one also appears in the job's `errors`.
+          items:
+            type: string
+        maxFileBytes:
+          type: integer
+          description: Per-file ceiling this job enforces (directory ingest only, emitted with `skipped`).
         hasMedia:
           type: boolean
           description: True when at least one uploaded file was recognised as a raster image.
@@ -10648,6 +11194,47 @@ components:
           description: Acceptance-time receipt per uploaded file; image facts are filled once parsed.
           items:
             $ref: "#/components/schemas/IngestItemReceipt"
+      additionalProperties: false
+    IngestAbortRequest:
+      type: object
+      description: |
+        Body for `POST /v1/ingest/abort`. Every field is optional, but at least
+        one of `jobId` / `scopeId` is required: a named job is cancelled, or the
+        running job of one scope.
+      properties:
+        jobId:
+          type: string
+          description: The job to cancel (`job_id` accepted; `?jobId=` query works too).
+        scopeId:
+          type: string
+          description: Single scope whose running ingest job should be cancelled (`scope` / `scope_id` accepted).
+      additionalProperties: false
+    IngestAbortResult:
+      type: object
+      required: [success, aborted]
+      properties:
+        success:
+          type: boolean
+          const: true
+        jobId:
+          type: string
+          description: The job the answer is about; omitted when nothing was in flight.
+        scopeId:
+          type: string
+          description: Scope of the cancelled job, when one was named.
+        aborted:
+          type: boolean
+          description: True only when this call actually stopped a running job.
+        status:
+          type: string
+          enum: [queued, running, completed, failed, cancelled, interrupted]
+          description: Lifecycle state after the call; omitted when nothing was in flight.
+        durable:
+          type: boolean
+          description: True when the answer came from the durable ledger because the in-memory job was gone (a previous boot's run).
+        message:
+          type: string
+          description: Present when nothing was in flight (`nothing in flight`) or on the durable path (`job already settled in the durable ledger`).
       additionalProperties: false
     IngestItemReceipt:
       type: object
@@ -10687,37 +11274,87 @@ components:
           description: Metadata containers removed before hashing (`APP1(EXIF/XMP)`, `eXIf`, `EXIF`, `CommentExtension`, …).
           items:
             type: string
+        warnings:
+          type: array
+          description: |
+            Non-fatal extraction problems for this exact file — a truncated
+            PDF rescue, a skipped embedded image, a skipped unsafe archive path.
+            Present only when the parser actually warned, so a clean import's
+            receipt stays byte-identical. A file with warnings still lands, and
+            the job counts it in `warningFiles` (never `failedFiles`).
+          items:
+            type: string
+        duplicateOf:
+          type: string
+          description: |
+            Set when `dedupeByContent` recognised this file's normalised body as
+            an exact duplicate of an already-active document: the source uri it
+            duplicated. No chunks were written for this file, and the job counts
+            it in `duplicateFiles`.
       additionalProperties: false
     IngestJob:
       type: object
-      required: [id, kind, status, scopeId, totalFiles, accepted, processedFiles, evidenceCount, failedFiles, duplicateFiles, blockedFiles, bytes, createdAt, errors]
+      required: [id, kind, status, scopeId, totalFiles, processedFiles, evidenceCount, failedFiles, duplicateFiles, blockedFiles, warningFiles, skippedFiles, bytes, processedBytes, createdAt]
       properties:
         id:
           type: string
+        jobId:
+          type: string
+          description: The durable ledger's spelling of `id`; present on a status answer that came from the ledger after a restart.
         kind:
           type: string
           enum: [upload, directory]
         status:
           type: string
-          enum: [queued, running, completed, failed]
+          enum: [queued, running, completed, failed, cancelled]
+          description: Lifecycle of this job. `cancelled` is the honest terminal state after `POST /v1/ingest/abort` — an aborted import is not a failure and not a rollback.
         scopeId:
           type: string
         totalFiles:
           type: integer
+          description: Files the acceptance step saw, including oversized directory entries it had to skip.
         accepted:
           type: integer
+          description: Files actually queued for parsing. Omitted on an answer read from the durable ledger, which keeps counts rather than the acceptance split.
         processedFiles:
           type: integer
         evidenceCount:
           type: integer
         failedFiles:
           type: integer
+          description: Files that failed to parse or commit — including every oversized directory entry, so a lossy import never reads `0 failed`.
         duplicateFiles:
           type: integer
+          description: Files skipped by `dedupeByContent` because an earlier active document already carried their normalised body.
         blockedFiles:
           type: integer
+          description: Files refused by a value tombstone (`tombstone_blocked`).
+        warningFiles:
+          type: integer
+          minimum: 0
+          description: Files that landed but whose parser emitted at least one warning (truncation, degraded PDF rescue, skipped embedded image). Always emitted; never counted as failed.
+        skippedFiles:
+          type: integer
+          minimum: 0
+          description: Files dropped before parsing because they were over the per-file cap. Always emitted, so `skippedFiles > 0` with `failedFiles > 0` explains a lossy directory import.
         bytes:
           type: integer
+          description: Bytes accepted for parsing (excludes skipped oversized entries).
+        processedBytes:
+          type: integer
+          minimum: 0
+          description: Bytes processed so far — the honest progress denominator behind `etaMs`.
+        currentFile:
+          type: string
+          description: File the worker is parsing right now; cleared when the job settles or between files.
+        elapsedMs:
+          type: integer
+          minimum: 0
+          description: Wall-clock duration once the job has started (live estimate while running).
+        etaMs:
+          type: integer
+          minimum: 0
+          description: Remaining wall-clock estimate extrapolated from the observed byte rate; omitted until enough progress exists.
         createdAt:
           type: integer
         startedAt:
@@ -10728,6 +11365,7 @@ components:
           type: string
         errors:
           type: array
+          description: The first 50 file-level failures; a `code` is carried when it is stable (`unsupported_format`, `payload_too_large`, `evidence.empty`, …). An answer read from the durable ledger carries `error` and `progress` instead.
           items:
             type: object
             required: [filename, message]
@@ -10736,10 +11374,16 @@ components:
                 type: string
               message:
                 type: string
+              code:
+                type: string
+                description: Stable machine code when one exists (`unsupported_format`, `payload_too_large`, `evidence.empty`, `tombstone_blocked`, …).
             additionalProperties: false
+        error:
+          type: string
+          description: One-line job-level failure, present on a durable-ledger answer when the run failed.
         items:
           type: array
-          description: One receipt per accepted file, including image facts and written evidence ids.
+          description: One receipt per accepted file, including image facts, written evidence ids, parser warnings and `duplicateOf`.
           items:
             $ref: "#/components/schemas/IngestItemReceipt"
         graphEntities:
@@ -10750,6 +11394,19 @@ components:
           type: integer
         graphBuildError:
           type: string
+        durable:
+          type: boolean
+          description: True when the answer came from the durable job ledger (the previous boot's run) instead of the in-memory map.
+        lastStatus:
+          type: string
+          description: Ledger's finer state when it differs from `status` (for example `aborted`).
+        heartbeatAt:
+          type: integer
+          description: Last heartbeat written to the durable ledger.
+        progress:
+          type: object
+          description: The durable ledger's progress snapshot, echoed verbatim on the durable path.
+          additionalProperties: true
       additionalProperties: false
     IngestJobResult:
       allOf:
@@ -10772,6 +11429,348 @@ components:
           items:
             $ref: "#/components/schemas/IngestJob"
       additionalProperties: false
+    VisionStartRequest:
+      type: object
+      description: |
+        Body for `POST /v1/vision`. Every field is optional. The snake_case
+        aliases (`scope_id`, `source_uri`, `dry_run`, `max_images`,
+        `store_media`) are accepted too.
+      properties:
+        scopeId:
+          type: string
+          description: Target scope id or alias (`scope` / `scope_id` accepted); defaults to the daemon's default scope.
+        sourceUri:
+          type: string
+          description: Restrict the run to one parent document URI (exact match) — the per-document backfill.
+        dryRun:
+          type: boolean
+          default: false
+          description: Plan only — counts pending images and cache hits with 0 provider calls and 0 writes, and answers `200` instead of `202`.
+        concurrency:
+          type: integer
+          minimum: 1
+          maximum: 64
+          description: Parallel caption calls; defaults to the resolved role's `CORTEX_VISION_CONCURRENCY` (4) and is clamped 1–64.
+        maxImages:
+          type: integer
+          minimum: 0
+          description: Upper bound on images selected for this run, so a first pass can be priced.
+        storeMedia:
+          type: boolean
+          default: true
+          description: Attach the image bytes as `evidence.media`; `false` stores the caption only.
+      additionalProperties: false
+    VisionPlan:
+      type: object
+      description: |
+        The `200` dry-run answer of `POST /v1/vision`: what the pass would do,
+        with 0 provider calls and 0 writes. `cacheHits` are images the current
+        model already captioned; `modelCalls` is the billable remainder.
+      required: [success, dryRun, scopeId, imagesTotal, imagesCaptioned, imagesSkippedLowSignal, imagesFailed, cacheHits, modelCalls]
+      properties:
+        success:
+          type: boolean
+          const: true
+        dryRun:
+          type: boolean
+          const: true
+        scopeId:
+          type: string
+        sourceUri:
+          type: string
+          description: Echo of the targeted document, when one was named.
+        model:
+          type: string
+          description: Vision model the pass would use.
+        imagesTotal:
+          type: integer
+          minimum: 0
+        imagesCaptioned:
+          type: integer
+          minimum: 0
+        imagesSkippedLowSignal:
+          type: integer
+          minimum: 0
+        imagesFailed:
+          type: integer
+          minimum: 0
+        imagesUnprocessed:
+          type: integer
+          minimum: 0
+          description: Pending images the plan did not select (over `maxImages`, or after a stop).
+        cacheHits:
+          type: integer
+          minimum: 0
+        modelCalls:
+          type: integer
+          minimum: 0
+        inputTokens:
+          type: integer
+          minimum: 0
+        outputTokens:
+          type: integer
+          minimum: 0
+        elapsedMs:
+          type: integer
+          minimum: 0
+        aborted:
+          type: boolean
+          description: True when the run stopped on an abort.
+        visionUnavailable:
+          type: boolean
+          description: True when the provider rejected image input during the run.
+        errors:
+          type: array
+          items:
+            $ref: "#/components/schemas/VisionJobError"
+      additionalProperties: false
+    VisionStarted:
+      type: object
+      description: The `202` answer of `POST /v1/vision` — a started job, or one that was already running for this scope.
+      required: [success, jobId, status, scopeId]
+      properties:
+        success:
+          type: boolean
+          const: true
+        jobId:
+          type: string
+        status:
+          type: string
+          enum: [running]
+        scopeId:
+          type: string
+        model:
+          type: string
+          description: Vision model id in use (never an endpoint or a key).
+        concurrency:
+          type: integer
+          minimum: 1
+          maximum: 64
+        storeMedia:
+          type: boolean
+        sourceUri:
+          type: string
+        maxImages:
+          type: integer
+        startedAt:
+          type: integer
+        alreadyRunning:
+          type: boolean
+          description: True when a second start re-attached to the scope's running job instead of opening a parallel one.
+      additionalProperties: false
+    VisionJobError:
+      type: object
+      description: One per-image failure inside a vision run (bounded by the worker).
+      required: [imageId, message]
+      properties:
+        imageId:
+          type: string
+        message:
+          type: string
+        code:
+          type: string
+          description: Stable machine code when one exists (`vision_unavailable`, `payload_too_large`, …).
+      additionalProperties: false
+    VisionJobView:
+      type: object
+      description: |
+        Live progress of one vision job. Counters are the worker's own, and
+        `processed` always equals the images it has finished (captioned +
+        skipped + failed) so a progress bar cannot claim more than the work done.
+      required: [jobId, scopeId, status, imagesTotal, imagesCaptioned, imagesSkippedLowSignal, imagesFailed, processed, cacheHits, modelCalls, inputTokens, outputTokens, elapsedMs, errors, startedAt]
+      properties:
+        jobId:
+          type: string
+        scopeId:
+          type: string
+        status:
+          type: string
+          enum: [running, completed, failed, cancelled, idle]
+        lastStatus:
+          type: string
+          description: The ledger's finer state (`aborted` while `status` stays `cancelled`).
+        model:
+          type: string
+        concurrency:
+          type: integer
+          minimum: 1
+          maximum: 64
+        sourceUri:
+          type: string
+        imagesTotal:
+          type: integer
+          minimum: 0
+        imagesCaptioned:
+          type: integer
+          minimum: 0
+        imagesSkippedLowSignal:
+          type: integer
+          minimum: 0
+        imagesFailed:
+          type: integer
+          minimum: 0
+        processed:
+          type: integer
+          minimum: 0
+        cacheHits:
+          type: integer
+          minimum: 0
+        modelCalls:
+          type: integer
+          minimum: 0
+        inputTokens:
+          type: integer
+          minimum: 0
+        outputTokens:
+          type: integer
+          minimum: 0
+        elapsedMs:
+          type: integer
+          minimum: 0
+        errors:
+          type: array
+          items:
+            $ref: "#/components/schemas/VisionJobError"
+        startedAt:
+          type: integer
+        finishedAt:
+          type: integer
+        error:
+          type: string
+        abortRequested:
+          type: boolean
+          description: True once `POST /v1/vision/abort` tripped the job's signal; the run then settles `cancelled`.
+      additionalProperties: false
+    VisionStatus:
+      type: object
+      description: |
+        `GET /v1/vision/status` — one job's progress, plus the scope's image
+        coverage and the current capability verdict. `visionCoverage` is what
+        makes the answer actionable: `imagesPending` and `visionComplete` say
+        whether another run would do anything at all.
+      required: [success, scopeId, status, visionCoverage, capability]
+      properties:
+        success:
+          type: boolean
+          const: true
+        scopeId:
+          type: string
+        jobId:
+          type: [string, "null"]
+          description: The job read, or `null` when the scope has never run one.
+        status:
+          type: string
+          enum: [running, completed, failed, cancelled, idle]
+          description: "`idle` when this scope has no vision job yet."
+        lastStatus:
+          type: string
+        model:
+          type: [string, "null"]
+        concurrency:
+          type: integer
+          minimum: 1
+          maximum: 64
+        sourceUri:
+          type: string
+        processed:
+          type: integer
+          minimum: 0
+        imagesTotal:
+          type: integer
+          minimum: 0
+        imagesCaptioned:
+          type: integer
+          minimum: 0
+        imagesSkippedLowSignal:
+          type: integer
+          minimum: 0
+        imagesFailed:
+          type: integer
+          minimum: 0
+        cacheHits:
+          type: integer
+          minimum: 0
+        modelCalls:
+          type: integer
+          minimum: 0
+        inputTokens:
+          type: integer
+          minimum: 0
+        outputTokens:
+          type: integer
+          minimum: 0
+        elapsedMs:
+          type: integer
+          minimum: 0
+        errors:
+          type: array
+          items:
+            $ref: "#/components/schemas/VisionJobError"
+        startedAt:
+          type: integer
+        finishedAt:
+          type: integer
+        error:
+          type: string
+        abortRequested:
+          type: boolean
+        visionCoverage:
+          $ref: "#/components/schemas/VisionCoverage"
+        capability:
+          $ref: "#/components/schemas/VisionCapability"
+      additionalProperties: false
+    VisionCapability:
+      type: object
+      description: |
+        The vision role's verdict, as reported by `GET /health`
+        (`capabilities.vision`) and echoed by `GET /v1/vision/status`. A mode, a
+        model id and a reason — never an endpoint or a key.
+      required: [active, mode, model, concurrency, reason]
+      properties:
+        active:
+          type: boolean
+        mode:
+          type: string
+          enum: [dedicated, fallback, off]
+        model:
+          type: [string, "null"]
+        concurrency:
+          type: integer
+          minimum: 1
+          maximum: 64
+        reason:
+          type: string
+          enum: [vision_unconfigured, vision_unavailable, vision_probe_failed, null]
+      additionalProperties: false
+    VisionAbortRequest:
+      type: object
+      description: Body for `POST /v1/vision/abort`. A named job is cancelled, or the running job of one scope.
+      properties:
+        jobId:
+          type: string
+          description: The job to cancel (`job_id` accepted; `?jobId=` query works too).
+        scopeId:
+          type: string
+          description: Single scope whose running vision job should be cancelled (`scope` / `scope_id` accepted).
+      additionalProperties: false
+    VisionAbortResult:
+      type: object
+      required: [success, aborted, status]
+      properties:
+        success:
+          type: boolean
+          const: true
+        jobId:
+          type: string
+        scopeId:
+          type: string
+        aborted:
+          type: boolean
+          description: True only when this call actually stopped a running job.
+        status:
+          type: string
+          enum: [running, completed, failed, cancelled, idle]
+          description: Lifecycle state after the call (`idle` when nothing was in flight).
     StackCapabilities:
       type: object
       description: |
@@ -10780,7 +11779,9 @@ components:
         is `active: true` only when its role is actually configured — the
         built-in deterministic hash embedder is deliberately not a green
         embeddings light. Model values are model-space ids (`cpu`,
-        `rerank:cpu-local`, a wire model name), never endpoints or keys.
+        `rerank:cpu-local`, a wire model name), never endpoints or keys. Three
+        additive keys sit beside the lights without changing them: `lazyEnrich`,
+        the optional fourth `vision` role and `docling`.
       required: [tier, tierLabel, reranker, embeddings, llmIngestion]
       properties:
         tier:
@@ -10865,6 +11866,59 @@ components:
               minimum: 0
               description: Documents currently waiting in the bounded lazy queue.
           additionalProperties: false
+        vision:
+          type: object
+          description: |
+            The optional fourth capability light: image captioning
+            (`POST /v1/vision`). Reported next to the three core lights and
+            never folded into `tier` / `tierLabel` — a stack can be fully
+            text-capable and have no vision role, or the reverse.
+
+            Additive, on the same rule as `lazyEnrich`: present when a vision
+            role resolved, when the provider has already contradicted one
+            (`vision_unavailable` / `vision_probe_failed`), or on a daemon that
+            derives its own capability view. A `cortex serve` process that was
+            handed an explicit three-light summary omits the block while vision
+            is simply off, so an untouched 3-light payload stays byte-identical.
+          required: [active, mode, model, concurrency, reason]
+          properties:
+            active:
+              type: boolean
+              description: True only when a vision role resolved and the provider accepts image input (or has not contradicted it yet).
+            mode:
+              type: string
+              enum: [dedicated, fallback, off]
+              description: "`dedicated` when `CORTEX_VISION_MODEL` resolved, `fallback` when the builder/ingest role is reused, `off` when neither is configured."
+            model:
+              type: [string, "null"]
+              description: Vision model id, or `null` when the light is off. Never an endpoint or a key.
+            concurrency:
+              type: integer
+              minimum: 1
+              maximum: 64
+              description: Effective `CORTEX_VISION_CONCURRENCY` (default `4`), also the default `concurrency` of `POST /v1/vision`.
+            reason:
+              type: string
+              enum: [vision_unconfigured, vision_unavailable, vision_probe_failed, null]
+              description: |
+                Why vision is not active; `null` when it is. `vision_unconfigured`
+                — no role resolved, `vision_unavailable` — the provider rejected
+                image input (latched after the one-time probe),
+                `vision_probe_failed` — the probe could not reach the endpoint.
+          additionalProperties: false
+        docling:
+          type: object
+          description: |
+            Whether a Docling layout/OCR endpoint is configured for PDFs
+            (`DOCLING_SERVICE_URL`). Additive and independent of the four lights;
+            reported when configured, or on a daemon that derives its own
+            capability view.
+          required: [configured]
+          properties:
+            configured:
+              type: boolean
+              description: True when `DOCLING_SERVICE_URL` is set and non-empty.
+          additionalProperties: false
       additionalProperties: false
     EnrichRequest:
       type: object
@@ -10942,7 +11996,7 @@ components:
           minimum: 1000
           maximum: 40000
           description: |
-            Same-document prompt budget in characters (Wave D2). Defaults to
+            Same-document prompt budget in characters. Defaults to
             `14,000`; raising it lets short chunks of one document pack into one
             call, and a windowed long document stays its own call unless
             `packWindowedDocs` is set.
@@ -10951,7 +12005,7 @@ components:
           minimum: 500
           maximum: 40000
           description: |
-            Cross-document pack budget (Wave D2). Defaults to `7,500` while
+            Cross-document pack budget. Defaults to `7,500` while
             `maxBatchChars` is at/below its default and scales with a raised
             `maxBatchChars`.
         longDocumentTriggerChars:

@@ -1,6 +1,6 @@
 ---
 title: Configuration
-description: Every CORTEX_* environment variable Cortex reads — identity, access, ingest, shared provider, embedder, reranker, LLM graph enrichment, decision model, builder and retrieval knobs — plus the strict environment budget and the query-adaptive options that live on typed objects instead of variables.
+description: Every CORTEX_* environment variable Cortex reads — identity, access, CLI daemon target, ingest (90 MB per-file cap), shared provider, embedder, reranker, LLM graph enrichment, builder, the optional vision role, decision model and retrieval knobs — plus the strict environment budget and the query-adaptive options that live on typed objects instead of variables.
 ---
 
 Cortex is configured by environment and flags, never by a config file or a
@@ -28,6 +28,17 @@ an operator can see the intended surface without guessing.
 The data directory is created with mode `0700`; `identity.json` and
 `curator.json` are written with mode `0600`. An existing identity is never
 silently replaced — a corrupt file is an error to restore, not regenerate.
+
+## CLI daemon target
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `CORTEX_URL` | unset | Daemon base URL for CLI verbs that accept `--daemon <url>` (`ingest-dir`, `vision`, `health`, the proxy path). An explicit flag always wins; unset means the command runs locally or auto-proxies through `<dataDir>/daemon.json` |
+
+The value is normalized once: only `http://` and `https://` are proxied, a bare
+`host:port` gains `http://`, and any other scheme is refused before a single
+request, so a typo can never become a request to something that is not this
+daemon.
 
 ## Access credentials
 
@@ -60,9 +71,23 @@ Server-side directory ingest only reads paths inside an allowlisted root. The
 built-in roots `/data` and `/data/imports` are always allowed; `CORTEX_INGEST_DIR`
 adds more (for example `/srv/knowledge:/mnt/imports`). Paths are canonicalized
 and must not escape a root; anything else is refused with
-`ingest.path_not_allowed`. A directory walk stops above 10,000 files, and files
-above 20 MB or a batch above 250 MB in total are skipped or refused rather than
-truncated.
+`ingest.path_not_allowed`.
+
+The per-file ceiling is **90 MB (90,000,000 bytes)** — the parsers' single
+authoritative input cap, so a 149-page scanned PDF or an institution-sized
+workbook is indexed instead of silently dropped. Images stay tighter at
+**10 MiB** each, a batch is capped at **250 MiB** total and **2,000 files**, and a
+directory walk stops above **10,000 files**. A file above the per-file ceiling is
+never truncated: a directory import reports each one in `skippedFiles` and in
+`errors` (so the job never reads `0 failed` after a lossy import), while a batch
+upload refuses the over-cap file with `413 payload_too_large` before a byte is
+parsed.
+
+There is no environment variable for this cap. `CortexHttpOptions.maxIngestFileBytes`
+overrides it programmatically (never below 1,024 bytes) for an embedded
+deployment that wants a tighter bound, and `GET /health` reports the effective
+numbers under `ingest` (`maxFileBytes`, `maxImageBytes`, `maxBatchBytes`,
+`maxFiles`) so a client can refuse an oversized batch before uploading it.
 
 ## Shared provider
 
@@ -199,6 +224,48 @@ are set. `cortex worker` requires a resolvable base URL and model and uses the
 API key when set. Without them it is a Tier 0 no-op, not a crash. The endpoint
 origin, not a URL with query parameters, is stamped onto every derived belief.
 
+## Vision (image captioning)
+
+Vision is the fourth, optional role: it captions the images a document already
+extracted — DOCX/PPTX/XLSX/EPUB/PDF embedded media and standalone image uploads — and
+writes one caption as evidence per image, so recall can cite a diagram instead of
+losing it. It is reported as the fourth capability light
+(`capabilities.vision`) and never changes the three core lights or
+`capabilities.tier`.
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `CORTEX_VISION_MODEL` | unset | Dedicated vision-capable chat model for `POST /v1/vision`. When unset the role falls back to `CORTEX_INGEST_MODEL` (the builder role) **if that model accepts images** |
+| `CORTEX_VISION_BASE_URL` | `CORTEX_LLM_BASE_URL` | Optional per-role endpoint for the dedicated model; required alongside `CORTEX_VISION_MODEL` unless the shared pair is set |
+| `CORTEX_VISION_API_KEY` | `CORTEX_LLM_API_KEY` | Optional per-role bearer token; never sent as an empty bearer |
+| `CORTEX_VISION_CONCURRENCY` | `4` | Parallel caption calls, bounded `1`–64; also the default `concurrency` of `POST /v1/vision` |
+
+Resolution is the same strict ladder as every other role: explicit
+`CortexHttpOptions.vision` / `--model` → `CORTEX_VISION_MODEL` (mode
+`dedicated`) → the builder role (mode `fallback`) → OFF (mode `off`, honest
+reason `vision_unconfigured`). A dedicated model with no resolvable base URL is
+an operator error naming both accepted variables, never a silent fallback.
+
+`/health` reports the verdict under `capabilities.vision`:
+`{ active, mode ("dedicated" | "fallback" | "off"), model, concurrency, reason }`,
+where `reason` is `vision_unconfigured`, `vision_unavailable` (the provider
+refused image input, latched after the one-time probe) or `vision_probe_failed`
+(the probe could not reach the endpoint). The block is additive on the same rule
+as `capabilities.lazyEnrich`: it appears once a role resolved, once the provider
+has contradicted one, or on a daemon that derives its own capability view — a
+stock `cortex serve` handed an explicit three-light summary keeps that summary
+byte-identical while vision is simply off. `capabilities.docling.configured`
+reports the separate PDF layout role (`DOCLING_SERVICE_URL`).
+
+`CORTEX_EMBEDDING_MULTIMODAL` stays a different thing: it sends media payloads
+to a vision-language **embedder** so the dense arm can retrieve an image's
+vector. Vision captions are image-derived text evidence, and a stack can have
+either, both or neither.
+
+Programmatic deployments use `CortexHttpOptions.vision`
+(`{ model?, baseUrl?, apiKey?, concurrency? }`), which overrides the environment
+per process and adds zero variables.
+
 ## Decision model
 
 | Variable | Default | Meaning |
@@ -271,6 +338,12 @@ escalation possible, and with the role unset the router never escalates — the
 response is the fast Tier C result, not a failure. There is no `CORTEX_ROUTER`, no
 `CORTEX_HEAVY_MODE` and no per-suite knob; a τ change is a configuration value and
 a specification revision, never a new variable.
+
+The optional fourth role is budgeted the same way: the image path adds exactly
+four names — `CORTEX_VISION_MODEL`, `CORTEX_VISION_BASE_URL`,
+`CORTEX_VISION_API_KEY`, `CORTEX_VISION_CONCURRENCY` — and nothing else. The
+three core lights and the query-adaptive release keep their existing budget, and
+a stack that never captions an image reads none of the four.
 
 `/health` surfaces the release additively — every field below is new and nothing
 existing changed shape: `router` (`{ enabled, defaultTau }`, where `enabled`
