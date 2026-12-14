@@ -15,8 +15,12 @@
  * Containers are read with the zero-dependency ZIP reader in `office.ts`
  * (central directory only, size ceilings enforced during inflation) and have
  * their metadata stripped by `image.ts` — no native modules, no image
- * re-encoding. PDFs are rasterised by poppler's `pdfimages` when it is on
- * `PATH`, with a pure-JS `/DCTDecode` JPEG scanner as the offline fallback.
+ * re-encoding. Inflation is bounded twice: per entry (`maxImageBytes`, 10 MiB)
+ * and per document (`maxTotalMediaBytes`, 128 MiB), so a zip bomb that expands
+ * to gigabytes stops at the budget instead of the heap. PDFs are rasterised by
+ * poppler's `pdfimages` when it is on `PATH`, with a pure-JS `/DCTDecode` JPEG
+ * scanner — a linear marker walk, never a `FF D9` byte hunt — as the offline
+ * fallback.
  */
 
 import { spawn } from "node:child_process";
@@ -61,6 +65,12 @@ export interface ExtractImagesOptions {
   maxImageBytes?: number;
   /** Maximum unique images returned per document (default 200). */
   maxImages?: number;
+  /**
+   * Maximum total *uncompressed* media bytes inflated from a container
+   * (default and hard ceiling: 128 MiB). A caller may lower it, never lift it —
+   * it is what keeps a 2 MB zip bomb from inflating gigabytes.
+   */
+  maxTotalMediaBytes?: number;
   /** Allow spawning `pdfimages` from poppler-utils when on PATH (default true). */
   allowPdfImagesBinary?: boolean;
   /** Injectable runner for hermetic PDF tests. */
@@ -85,6 +95,15 @@ const DEFAULT_MAX_IMAGES = 200;
 const PDFIMAGES_TIMEOUT_MS = 30_000;
 /** Bytes of PDF scanned for a stream dictionary before each `stream` keyword. */
 const PDF_DICT_WINDOW_BYTES = 4_096;
+/** Hard cap on `stream` headers examined by the pure-JS fallback (linear work). */
+const MAX_PDF_STREAM_SCANS = 10_000;
+/**
+ * Hard ceiling on total *uncompressed* media inflated from one container
+ * (mirrors `office.ts` `DEFAULT_MAX_TOTAL_BYTES`). `maxImages * maxImageBytes`
+ * alone would allow a 2 GiB zip bomb to be inflated before the per-image
+ * ceiling applies.
+ */
+const DEFAULT_MAX_TOTAL_MEDIA_BYTES = 128 * 1024 * 1024;
 
 const RASTER_EXTENSIONS = new Set(["png", "jpg", "jpeg", "webp", "gif"]);
 
@@ -125,6 +144,7 @@ interface PipelineSettings {
   minBytes: number;
   maxImageBytes: number;
   maxImages: number;
+  maxTotalMediaBytes: number;
 }
 
 interface ImageCandidate {
@@ -287,8 +307,18 @@ class ImageIngestor {
       return;
     }
 
-    // 5. Tiny icons and decorative rules carry no evidence.
+    // 5. Tiny icons and decorative rules carry no evidence. An image whose
+    //    dimensions cannot be read (truncated SOF, corrupt IHDR) can never
+    //    prove it clears the minimum side, so it is refused rather than
+    //    allowed to slip past the guard.
     const minSide = this.settings.minSide;
+    if (minSide > 0 && (parsed.width === undefined || parsed.height === undefined)) {
+      this.skippedUnsupported += 1;
+      this.warnings.push(
+        `Skipped embedded image ${mediaName} with unreadable dimensions (cannot enforce the ${minSide}px minimum)`,
+      );
+      return;
+    }
     if (
       minSide > 0 &&
       ((parsed.width !== undefined && parsed.width < minSide) ||
@@ -370,7 +400,7 @@ function extractFromArchive(
 ): void {
   const archive = readZipArchive(bytes, {
     maxEntryBytes: settings.maxImageBytes,
-    maxTotalBytes: Math.max(1, settings.maxImages) * settings.maxImageBytes,
+    maxTotalBytes: settings.maxTotalMediaBytes,
     includeEntry: (name) => underMediaRoot(name, kind) && isRasterName(name),
   });
   for (const warning of archive.warnings) ingestor.warnings.push(warning);
@@ -502,12 +532,101 @@ async function runPdfimagesBinary(
 }
 
 /**
- * Pure-JS fallback: walk the PDF bytes for `/Subtype /Image` + `/DCTDecode`
- * streams and copy the embedded JPEG (`FF D8 FF` … `FF D9`) verbatim.
+ * Walk a JPEG's marker segments and return its exact end offset.
  *
- * The scan is byte-oriented (no whole-file string), the stream dictionary check
- * is bounded to the preceding 4 KiB, and every candidate is capped at
- * `maxImageBytes`, so a multi-hundred-megabyte PDF costs no giant strings.
+ * Scanning for the first `FF D9` after SOI is wrong: an APP1 EXIF segment that
+ * carries a thumbnail contains a *complete* `FF D8 … FF D9` JPEG inside its
+ * payload, and an entropy-coded scan legitimately contains `FF 00` byte
+ * stuffing and `FF D0…D7` restart markers. Only a linear segment walk — skip
+ * every variable-length segment by its stated length, then walk the
+ * byte-stuffed entropy data between scans — finds the real end, so EXIF (and
+ * the GPS coordinates inside it) can never survive into "clean" bytes.
+ *
+ * `end` is exclusive and points just past EOI; `scannedTo` is where the walk
+ * gave up on failure, which lets the PDF scanner resume without re-walking.
+ */
+interface JpegWalkResult {
+  end: number;
+  scannedTo: number;
+}
+
+/** Skip `FF 00` stuffing and `FF D0…D7` restart markers; stop at a real marker. */
+function skipEntropyCodedData(view: Buffer, start: number, limit: number): number {
+  let index = start;
+  while (index + 1 < limit) {
+    if (view[index] !== 0xff) {
+      index += 1;
+      continue;
+    }
+    const next = view[index + 1] as number;
+    if (next === 0x00 || (next >= 0xd0 && next <= 0xd7)) {
+      index += 2;
+      continue;
+    }
+    if (next === 0xff) {
+      // Fill byte before the marker proper.
+      index += 1;
+      continue;
+    }
+    return index;
+  }
+  return -1;
+}
+
+function walkJpeg(view: Buffer, soi: number, limit: number): JpegWalkResult {
+  if (view[soi] !== 0xff || view[soi + 1] !== 0xd8) return { end: -1, scannedTo: soi };
+  let offset = soi + 2;
+  while (offset + 1 < limit) {
+    if (view[offset] !== 0xff) return { end: -1, scannedTo: offset };
+    // Skip fill bytes so `FF FF FF E1` still reads as APP1.
+    let markerIndex = offset + 1;
+    while (markerIndex < limit && view[markerIndex] === 0xff) markerIndex += 1;
+    if (markerIndex >= limit) return { end: -1, scannedTo: limit };
+    const marker = view[markerIndex] as number;
+
+    if (marker === 0xd9) return { end: markerIndex + 1, scannedTo: markerIndex + 1 };
+    // TEM (0x01) and RSTn (0xD0…D7) are standalone: no length field.
+    if (marker === 0x01 || (marker >= 0xd0 && marker <= 0xd7)) {
+      offset = markerIndex + 1;
+      continue;
+    }
+    if (marker === 0xd8) {
+      // A nested SOI is corrupt, but tolerating it keeps the walk monotonic.
+      offset = markerIndex + 1;
+      continue;
+    }
+    if (markerIndex + 2 >= limit) return { end: -1, scannedTo: limit };
+    const segmentLength =
+      ((view[markerIndex + 1] as number) << 8) | (view[markerIndex + 2] as number);
+    if (segmentLength < 2) return { end: -1, scannedTo: markerIndex + 1 };
+    // markerIndex points at the marker byte; the length counts itself + payload.
+    const segmentEnd = markerIndex + 1 + segmentLength;
+    if (segmentEnd > limit) return { end: -1, scannedTo: limit };
+
+    if (marker === 0xda) {
+      // SOS: skip the header, then the byte-stuffed entropy data until the next
+      // real marker — which may be EOI or another SOS (progressive JPEG).
+      const nextMarker = skipEntropyCodedData(view, segmentEnd, limit);
+      if (nextMarker < 0) return { end: -1, scannedTo: limit };
+      offset = nextMarker;
+      continue;
+    }
+    // APPn/SOFn/DQT/DHT/COM/…: jump the whole segment, so any `FF D9` inside an
+    // APP1 EXIF thumbnail payload is skipped untouched.
+    offset = segmentEnd;
+  }
+  return { end: -1, scannedTo: limit };
+}
+
+/**
+ * Pure-JS fallback: walk the PDF bytes for `/Subtype /Image` + `/DCTDecode`
+ * streams and copy the embedded JPEG verbatim, using the marker walker above
+ * to find its real end.
+ *
+ * Linear in the file size: the dictionary window moves monotonically forward
+ * (each byte is inspected at most once), a failed JPEG walk resumes `searchFrom`
+ * where the walk stopped, and the number of `stream` headers examined is capped
+ * — so `stream\n` filler or endless `/DCTDecode`+SOI runs cannot go quadratic.
  */
 function scanPdfEmbeddedJpegs(
   bytes: Uint8Array,
@@ -517,25 +636,30 @@ function scanPdfEmbeddedJpegs(
   if (settings.maxImages <= 0 || bytes.byteLength < 16) return candidates;
   const view = toBufferView(bytes);
   const streamKeyword = Buffer.from("stream", "latin1");
-  const gifEndKeyword = Buffer.from("end", "latin1");
+  const endKeyword = Buffer.from("end", "latin1");
+  const endstreamKeyword = Buffer.from("endstream", "latin1");
   let searchFrom = 0;
+  let dictCursor = 0;
+  let scans = 0;
 
-  while (candidates.length < settings.maxImages) {
+  while (candidates.length < settings.maxImages && scans < MAX_PDF_STREAM_SCANS) {
     const position = view.indexOf(streamKeyword, searchFrom);
     if (position < 0) break;
     searchFrom = position + streamKeyword.byteLength;
     // `endstream` ends a stream, it does not start one.
     if (
-      position >= gifEndKeyword.byteLength &&
-      view
-        .subarray(position - gifEndKeyword.byteLength, position)
-        .equals(gifEndKeyword)
+      position >= endKeyword.byteLength &&
+      view.subarray(position - endKeyword.byteLength, position).equals(endKeyword)
     ) {
       continue;
     }
+    scans += 1;
 
-    const dictStart = Math.max(0, position - PDF_DICT_WINDOW_BYTES);
+    // Only the bytes since the previous header are new: the window can never
+    // overlap the previous one, so total dictionary work stays linear.
+    const dictStart = Math.max(dictCursor, position - PDF_DICT_WINDOW_BYTES);
     const dictionary = view.subarray(dictStart, position).toString("latin1");
+    dictCursor = position;
     if (!/\/DCTDecode\b/u.test(dictionary)) continue;
     if (!/\/Subtype\s*\/Image\b/u.test(dictionary)) continue;
 
@@ -545,21 +669,27 @@ function scanPdfEmbeddedJpegs(
     // JPEG SOI — the stream data must actually be a JPEG.
     if (view[start] !== 0xff || view[start + 1] !== 0xd8 || view[start + 2] !== 0xff) continue;
 
-    const limit = Math.min(view.byteLength - 1, start + settings.maxImageBytes);
-    let end = -1;
-    for (let index = start + 2; index < limit; index += 1) {
-      if (view[index] === 0xff && view[index + 1] === 0xd9) {
-        end = index + 2;
-        break;
-      }
+    // The walk is bounded by the per-image ceiling and the file length.
+    const walk = walkJpeg(view, start, Math.min(view.byteLength, start + settings.maxImageBytes));
+    if (walk.end < 0) {
+      // No EOI: resume past the failed JPEG *and* its endstream, or — when the
+      // stream is unterminated — past everything the walk already consumed, so
+      // no byte is ever walked twice.
+      const endstream = view.indexOf(endstreamKeyword, start);
+      const resume =
+        endstream >= 0 ? endstream + endstreamKeyword.byteLength : walk.scannedTo;
+      if (resume <= searchFrom) break;
+      searchFrom = resume;
+      dictCursor = Math.max(dictCursor, resume);
+      continue;
     }
-    if (end < 0) continue;
 
     candidates.push({
-      bytes: bytes.slice(start, end),
+      bytes: bytes.slice(start, walk.end),
       mediaName: `pdf-embedded-img-${candidates.length + 1}.jpg`,
     });
-    searchFrom = end;
+    searchFrom = walk.end;
+    dictCursor = Math.max(dictCursor, walk.end);
   }
   return candidates;
 }
@@ -691,11 +821,25 @@ export async function extractEmbeddedImages(
   filename: string,
   options: ExtractImagesOptions = {},
 ): Promise<ExtractImagesResult> {
+  const maxImages = Math.max(0, options.maxImages ?? DEFAULT_MAX_IMAGES);
+  const maxImageBytes = options.maxImageBytes ?? DEFAULT_MAX_IMAGE_BYTES;
+  // `maxImages * maxImageBytes` is not a memory bound (200 × 10 MiB = 2 GiB), so
+  // the total inflation budget is capped at 128 MiB. A caller may lower it.
+  const perDocumentCap = Math.min(
+    Math.max(1, maxImages) * maxImageBytes,
+    DEFAULT_MAX_TOTAL_MEDIA_BYTES,
+  );
+  const requestedTotal = options.maxTotalMediaBytes;
+  const maxTotalMediaBytes =
+    requestedTotal === undefined || !Number.isFinite(requestedTotal) || requestedTotal <= 0
+      ? perDocumentCap
+      : Math.min(Math.floor(requestedTotal), DEFAULT_MAX_TOTAL_MEDIA_BYTES);
   const settings: PipelineSettings = {
     minSide: options.minSide ?? DEFAULT_MIN_SIDE,
     minBytes: options.minBytes ?? DEFAULT_MIN_BYTES,
-    maxImageBytes: options.maxImageBytes ?? DEFAULT_MAX_IMAGE_BYTES,
-    maxImages: Math.max(0, options.maxImages ?? DEFAULT_MAX_IMAGES),
+    maxImageBytes,
+    maxImages,
+    maxTotalMediaBytes,
   };
   if (options.signal?.aborted === true) {
     return emptyResult(["Image extraction aborted before start"]);

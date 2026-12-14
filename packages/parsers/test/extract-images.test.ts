@@ -10,13 +10,14 @@
 
 import { createHash } from "node:crypto";
 import { describe, expect, test } from "bun:test";
-import { deflateSync } from "node:zlib";
+import { deflateRawSync, deflateSync } from "node:zlib";
 
 import {
   extractEmbeddedImages,
   type ExtractedImage,
   type PdfImagesRunner,
 } from "../src/extract-images.ts";
+import { stripImageMetadata } from "../src/image.ts";
 
 const sha = (bytes: Uint8Array): string => createHash("sha256").update(bytes).digest("hex");
 const text = (value: string): Uint8Array => new TextEncoder().encode(value);
@@ -143,11 +144,16 @@ function jpegSegment(marker: number, payload: Uint8Array): Uint8Array {
  * A structurally valid JPEG: SOI, APP0 JFIF, optional APP1 EXIF, SOF0 carrying
  * the real dimensions, SOS + entropy-coded scan and EOI. The scan payload is
  * large so the file clears the default `minBytes` floor.
+ *
+ * With `thumbnail`, the APP1 payload carries a *complete* nested JPEG
+ * (`FF D8 … FF D9`) plus GPS tags — exactly the shape that makes a naive
+ * "first `FF D9` after SOI" scan truncate the file inside APP1 and leak EXIF.
  */
 function buildJpeg(options: {
   width: number;
   height: number;
   exif?: boolean;
+  thumbnail?: boolean;
   scanBytes?: number;
   seed?: number;
 }): Uint8Array {
@@ -168,12 +174,21 @@ function buildJpeg(options: {
   );
   const parts: Uint8Array[] = [Uint8Array.from([0xff, 0xd8]), app0];
   if (options.exif === true) {
+    const thumbnail =
+      options.thumbnail === true
+        ? concat(
+            Uint8Array.from([0xff, 0xd8]),
+            jpegSegment(0xe0, concat(text("JFIF\0"), [1, 1, 0, 0, 1, 0, 1, 0, 0])),
+            Uint8Array.from([0xff, 0xd9]),
+          )
+        : new Uint8Array(0);
     parts.push(
       jpegSegment(
         0xe1,
         concat(
           text("Exif\0\0"),
           text("GPSLatitude=52.5163;GPSLongitude=13.3777"),
+          thumbnail,
           text("CameraOwner=Secret Person"),
         ),
       ),
@@ -193,6 +208,8 @@ function buildJpeg(options: {
 interface ZipEntry {
   name: string;
   data: Uint8Array;
+  /** Deflate the entry (method 8) so a zip bomb stays small on disk. */
+  compress?: boolean;
 }
 
 function buildZip(entries: ZipEntry[]): Uint8Array {
@@ -202,20 +219,22 @@ function buildZip(entries: ZipEntry[]): Uint8Array {
   for (const entry of entries) {
     const nameBytes = text(entry.name);
     const crc = crc32(entry.data);
+    const stored = entry.compress === true ? new Uint8Array(deflateRawSync(entry.data)) : entry.data;
+    const method = entry.compress === true ? 8 : 0;
     const localHeader = concat(
       Uint8Array.from(u32le(0x04034b50)),
       Uint8Array.from(u16le(20)),
       Uint8Array.from(u16le(0)),
-      Uint8Array.from(u16le(0)),
+      Uint8Array.from(u16le(method)),
       Uint8Array.from(u16le(0)),
       Uint8Array.from(u16le(0)),
       Uint8Array.from(u32le(crc)),
-      Uint8Array.from(u32le(entry.data.byteLength)),
+      Uint8Array.from(u32le(stored.byteLength)),
       Uint8Array.from(u32le(entry.data.byteLength)),
       Uint8Array.from(u16le(nameBytes.byteLength)),
       Uint8Array.from(u16le(0)),
       nameBytes,
-      entry.data,
+      stored,
     );
     local.push(localHeader);
     central.push(
@@ -224,11 +243,11 @@ function buildZip(entries: ZipEntry[]): Uint8Array {
         Uint8Array.from(u16le(20)),
         Uint8Array.from(u16le(20)),
         Uint8Array.from(u16le(0)),
-        Uint8Array.from(u16le(0)),
+        Uint8Array.from(u16le(method)),
         Uint8Array.from(u16le(0)),
         Uint8Array.from(u16le(0)),
         Uint8Array.from(u32le(crc)),
-        Uint8Array.from(u32le(entry.data.byteLength)),
+        Uint8Array.from(u32le(stored.byteLength)),
         Uint8Array.from(u32le(entry.data.byteLength)),
         Uint8Array.from(u16le(nameBytes.byteLength)),
         Uint8Array.from(u16le(0)),
@@ -532,6 +551,93 @@ describe("extractEmbeddedImages — PDF /DCTDecode fallback", () => {
     expect(textOnly.images).toHaveLength(0);
     expect(textOnly.skippedUnsupported).toBe(0);
   });
+
+  test("walks APP1 past an embedded EXIF thumbnail: full JPEG, no GPS leak, dimensions kept", async () => {
+    // The APP1 EXIF segment contains a complete `FF D8 … FF D9` thumbnail, so a
+    // "first FF D9 after SOI" scan truncates inside APP1 — leaking GPS and
+    // destroying SOF0.
+    const embedded = buildJpeg({ width: 96, height: 96, exif: true, thumbnail: true, seed: 13 });
+    const raw = Buffer.from(embedded);
+    expect(raw.includes(Buffer.from("GPSLatitude"))).toBe(true);
+    const thumbnailEnd = raw.indexOf(Buffer.from([0xff, 0xd9]));
+    expect(thumbnailEnd).toBeGreaterThan(0);
+    // The thumbnail EOI is a decoy: the real EOI is the last two bytes.
+    expect(thumbnailEnd).toBeLessThan(embedded.byteLength - 2);
+
+    const result = await extractEmbeddedImages(buildPdf([embedded]), "exif-thumb.pdf", {
+      allowPdfImagesBinary: false,
+    });
+
+    expect(result.images).toHaveLength(1);
+    expect(result.skippedUnsupported).toBe(0);
+    const extracted = image(result, 0);
+    expect(extracted.mimeType).toBe("image/jpeg");
+    // SOF0 survives the walk, so the minimum-side guard stays enforceable.
+    expect(extracted.width).toBe(96);
+    expect(extracted.height).toBe(96);
+    expect(extracted.strippedSegments).toContain("APP1(EXIF/XMP)");
+    // 100% of the EXIF — GPS *and* the thumbnail's own payload — is gone.
+    const cleaned = Buffer.from(extracted.cleanBytes);
+    expect(cleaned.includes(Buffer.from("GPSLatitude"))).toBe(false);
+    expect(cleaned.includes(Buffer.from("Secret Person"))).toBe(false);
+    expect(cleaned.includes(Buffer.from("Exif\0\0"))).toBe(false);
+    // …and the extraction is the *whole* JPEG, not a truncated prefix.
+    const expected = stripImageMetadata(embedded, "image/jpeg");
+    expect(cleaned.equals(Buffer.from(expected.cleanBytes))).toBe(true);
+    expect(extracted.sha256).toBe(expected.sha256);
+    expect(extracted.strippedSegments).toEqual(expected.strippedSegments);
+    expect(cleaned.subarray(0, 2)).toEqual(Buffer.from([0xff, 0xd8]));
+    expect(cleaned.subarray(-2)).toEqual(Buffer.from([0xff, 0xd9]));
+    // The entropy-coded tail (last scan bytes before EOI) survived.
+    expect(cleaned.includes(raw.subarray(raw.length - 8, raw.length - 2))).toBe(true);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 4b. PDF fallback must stay linear (no quadratic re-scans)
+// ---------------------------------------------------------------------------
+
+describe("extractEmbeddedImages — PDF fallback is linear", () => {
+  test("1 MiB of stream header filler finishes in well under 200 ms", async () => {
+    const filler = "stream\n".repeat(Math.ceil((1024 * 1024) / 7));
+    const pdf = concat(text("%PDF-1.4\n"), text(filler), text("%%EOF\n"));
+    const started = performance.now();
+    const result = await extractEmbeddedImages(pdf, "filler.pdf", {
+      allowPdfImagesBinary: false,
+    });
+    const elapsed = performance.now() - started;
+    expect(result.images).toHaveLength(0);
+    expect(elapsed).toBeLessThan(200);
+  });
+
+  test("repeated /DCTDecode + SOI without EOI finishes in well under 200 ms", async () => {
+    const unit = concat(
+      text(
+        "4 0 obj\n<< /Type /XObject /Subtype /Image /Filter /DCTDecode >>\nstream\n",
+      ),
+      Uint8Array.from([0xff, 0xd8, 0xff]),
+      new Uint8Array(64),
+      text("\nendstream\nendobj\n"),
+    );
+    const pieces: Uint8Array[] = [text("%PDF-1.4\n")];
+    let size = 9;
+    while (size < 256 * 1024) {
+      pieces.push(unit);
+      size += unit.byteLength;
+    }
+    pieces.push(text("%%EOF\n"));
+    const pdf = concat(...pieces);
+    // No EOI anywhere: every candidate must fail forward, never re-scan.
+    expect(Buffer.from(pdf).includes(Buffer.from([0xff, 0xd9]))).toBe(false);
+
+    const started = performance.now();
+    const result = await extractEmbeddedImages(pdf, "no-eoi.pdf", {
+      allowPdfImagesBinary: false,
+    });
+    const elapsed = performance.now() - started;
+    expect(result.images).toHaveLength(0);
+    expect(elapsed).toBeLessThan(200);
+  });
 });
 
 // ---------------------------------------------------------------------------
@@ -621,5 +727,40 @@ describe("extractEmbeddedImages — standalone uploads and limits", () => {
     expect(ceiling.images).toHaveLength(0);
     expect(ceiling.skippedUnsupported).toBe(1);
     expect(ceiling.warnings.some((warning) => /oversized/u.test(warning))).toBe(true);
+  });
+
+  test("refuses an image whose dimensions cannot be read (no minSide bypass)", async () => {
+    // A SOI + junk JPEG parses as a raster but has no SOF0, so it cannot prove
+    // it clears 64 px: unknown dimensions must never pass the side guard.
+    const headless = concat(
+      Uint8Array.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10]),
+      text("JFIF\0"),
+      new Uint8Array(4_500),
+      Uint8Array.from([0xff, 0xd9]),
+    );
+    const result = await extractEmbeddedImages(headless, "corrupt.jpg", { minBytes: 0 });
+    expect(result.images).toHaveLength(0);
+    expect(result.skippedUnsupported).toBe(1);
+    expect(result.warnings.some((warning) => /unreadable dimensions/u.test(warning))).toBe(true);
+  });
+
+  test("caps total media inflation at 128 MiB for a zip-bomb DOCX", async () => {
+    // 18 deflated 8 MiB entries: ~150 KiB on disk, 144 MiB uncompressed. The
+    // old `maxImages * maxImageBytes` budget (2 GiB) inflated all of it.
+    const eightMiB = new Uint8Array(8 * 1024 * 1024);
+    const bomb = buildZip(
+      Array.from({ length: 18 }, (_, index) => ({
+        name: `word/media/bomb${index}.png`,
+        data: eightMiB,
+        compress: true,
+      })),
+    );
+    expect(bomb.byteLength).toBeLessThan(400 * 1024);
+
+    const result = await extractEmbeddedImages(bomb, "bomb.docx");
+    expect(result.images).toHaveLength(0);
+    expect(
+      result.warnings.filter((warning) => /Stopped reading ZIP/u.test(warning)),
+    ).toHaveLength(1);
   });
 });
