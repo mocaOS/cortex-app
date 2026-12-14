@@ -3756,12 +3756,6 @@ interface PendingIngestFile {
 // remote transport (`--daemon` / the daemon URL env var): no local SQLite
 // ---------------------------------------------------------------------------
 
-interface RemoteDaemonTarget {
-  /** Normalized base URL, no trailing slash. */
-  url: string;
-  apiKey?: string;
-}
-
 /** One daemon target plus the credential to present to it. */
 interface RemoteDaemonTarget {
   /** Normalized base URL, no trailing slash. */

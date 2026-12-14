@@ -11211,7 +11211,7 @@ components:
       additionalProperties: false
     IngestAbortResult:
       type: object
-      required: [success, aborted, status]
+      required: [success, aborted]
       properties:
         success:
           type: boolean
@@ -11227,14 +11227,14 @@ components:
           description: True only when this call actually stopped a running job.
         status:
           type: string
-          enum: [queued, running, completed, failed, cancelled, idle]
-          description: Lifecycle state after the call (`idle` when nothing was in flight).
+          enum: [queued, running, completed, failed, cancelled, interrupted]
+          description: Lifecycle state after the call; omitted when nothing was in flight.
         durable:
           type: boolean
           description: True when the answer came from the durable ledger because the in-memory job was gone (a previous boot's run).
         message:
           type: string
-          description: Present on the durable path — `job already settled in the durable ledger`.
+          description: Present when nothing was in flight (`nothing in flight`) or on the durable path (`job already settled in the durable ledger`).
       additionalProperties: false
     IngestItemReceipt:
       type: object
