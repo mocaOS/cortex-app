@@ -237,10 +237,11 @@ usable.
    `capabilities.embeddings` (`mode: hash | remote | onnx`), `capabilities.llmIngestion`
    (`active`, `model`, `concurrency`, `autoEnrich`), plus the evidence-engineering telemetry
    counters (router state, `gainEdges`, `evidenceLinks`, `subjectMentions`, `claimFacets`,
-   `abstentions`). Two additive blocks sit beside them: `capabilities.vision` — the optional
-   fourth light, `{ active, mode: "dedicated" | "fallback" | "off", model, reason }` — and
-   `capabilities.docling.configured` for server-side OCR. No new `CORTEX_*` variable is
-   required for this step, and none is required for Tier A to work.
+   `abstentions`). Two additive blocks may sit beside them: `capabilities.vision` — the optional
+   fourth light, `{ active, mode: "dedicated" | "fallback" | "off", model, concurrency, reason }`
+   — and `capabilities.docling.configured` for server-side OCR. Both are optional: a fresh
+   Tier A daemon omits them, and absent reads as "no Docling", "vision off". No new `CORTEX_*`
+   variable is required for this step, and none is required for Tier A to work.
 4. **Upload now, on Tier A.** `/ui → Documents` (or `cortex ingest-file` / `cortex watch-dir`)
    works on the shipped zero-key engine immediately — CPU rerank, zero sockets, nothing to
    download. Do not hold the first document behind a model probe.
@@ -338,7 +339,8 @@ the user for something the machine can answer.
 - `GET <baseUrl>/health` — is a daemon already serving, which `capabilities.tier` is active
   (`basic` | `improved` | `embeddings` | `full`), the state of the three tier lights, and the
   optional fourth **Vision** light (`capabilities.vision`: `dedicated` | `fallback` | `off`,
-  with its `reason`) plus `capabilities.docling.configured` for server-side OCR.
+  with its `reason`) plus `capabilities.docling.configured` for server-side OCR. Both blocks
+  are omitted when unconfigured, so an absent `vision` / `docling` reads as "off".
 - `cortex_sources({ action: "catalog" })` or `GET /v1/connectors` — every installed connector
   plugin with its live `configSchema`.
 - `cortex install all --dry-run` — which harnesses exist on this machine, the files it would
@@ -686,13 +688,15 @@ Receipts: `evals/v1-comparison/`, page: **`/v1-vs-v2`**. Never mix a `standard` 
 - **LLM Graph** ← `capabilities.llmIngestion.active` (with the configured concurrency, e.g. `16x`)
 
 Beside them sits the optional fourth light, **Vision** ← `capabilities.vision`:
-`{ active, mode: "dedicated" | "fallback" | "off", model, reason }`. `dedicated` is a real
-`CORTEX_VISION_MODEL` (plus `CORTEX_VISION_BASE_URL` / `CORTEX_VISION_API_KEY`), `fallback`
-is a vision-capable builder role reused verbatim (`CORTEX_INGEST_MODEL`), `off` means no
-captions yet. It never guesses: `reason` (`vision_unconfigured`, `vision_unavailable`,
-`vision_probe_failed`) is reported whenever `active` is `false`, including a model that
-proved it rejects image input. `CORTEX_EMBEDDING_MULTIMODAL` is a different switch — it
-embeds images, it does not caption them.
+`{ active, mode: "dedicated" | "fallback" | "off", model, concurrency, reason }`. `dedicated`
+is a real `CORTEX_VISION_MODEL` (plus `CORTEX_VISION_BASE_URL` / `CORTEX_VISION_API_KEY`),
+`fallback` is a vision-capable builder role reused verbatim (`CORTEX_INGEST_MODEL`), `off`
+means no captions yet. The block is **optional**: a daemon with no vision role omits it, and
+absent is the same answer as `active: false`. It never guesses: `reason`
+(`vision_unconfigured`, `vision_unavailable`, `vision_probe_failed`) is reported whenever
+`active` is `false`, including a model that proved it rejects image input. A dry run does not
+probe, so it never flips this light; a real run does, once. `CORTEX_EMBEDDING_MULTIMODAL` is a
+different switch — it embeds images, it does not caption them.
 
 A shipped Tier A instance reads like this — Rerank green on the CPU reranker, the other
 lights honest greys:
@@ -702,10 +706,12 @@ lights honest greys:
     "tier": "basic", "tierLabel": "Basic (CPU)",
     "reranker": { "active": true, "mode": "cpu", "model": "cpu" },
     "embeddings": { "active": false, "mode": "hash", "model": null, "concurrency": 4 },
-    "llmIngestion": { "active": false, "model": null, "concurrency": 2, "autoEnrich": false },
-    "vision": { "active": false, "mode": "off", "model": null, "concurrency": 0, "reason": "vision_unconfigured" },
-    "docling": { "configured": false } } }
+    "llmIngestion": { "active": false, "model": null, "concurrency": 2, "autoEnrich": false } } }
 ```
+
+`vision` and `docling` are absent above on purpose: they are additive blocks, emitted only once
+Docling is configured or vision is active/latched, so `configured: false` and `active: false`
+are the same reading as omission.
 
 A fully configured instance reads `"tier": "full", "tierLabel": "Full Stack"` with
 `embeddings.mode: "remote"` (or `"onnx"`), an `llmIngestion.model`, and a `dedicated` or
@@ -715,8 +721,8 @@ the CPU reranker takes over rather than showing a false green. `/health` reports
 labels and model ids only — never URLs or keys — and recall/graph `stats.models` carries the
 per-role detail. The `capabilities` object is the single source of truth: `reranker`,
 `embeddings` and `llmIngestion` are the three tier lights, `vision` is the optional fourth
-the inspector normalises, and `docling.configured` is a plain block rather than a light —
-`true` only when `DOCLING_SERVICE_URL` is set for server-side OCR.
+the inspector normalises (absent = off), and `docling.configured` is a plain block rather than
+a light — `true` only when `DOCLING_SERVICE_URL` is set for server-side OCR, absent when unset.
 
 ### Evidence-engineering telemetry on `/health`
 

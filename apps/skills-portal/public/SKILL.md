@@ -243,11 +243,13 @@ cortex_sources({ "action": "catalog" })
 - `GET /health` answers: is a daemon already serving, what `capabilities.tier` is active
   (`basic` | `improved` | `embeddings` | `full`), and the three tier lights —
   `capabilities.reranker` (`mode`), `capabilities.embeddings`, `capabilities.llmIngestion` —
-  plus the additive `capabilities.docling.configured` block and the optional fourth
-  **Vision** light: `capabilities.vision` reports
-  `{ active, mode: "dedicated" | "fallback" | "off", model, reason }` — `CORTEX_VISION_MODEL`,
-  or a vision-capable `CORTEX_INGEST_MODEL` as fallback. Tier A already works: CPU rerank,
-  zero keys, zero sockets. Do not stop to configure a model before the first upload.
+  plus the additive `capabilities.docling` block and the optional fourth **Vision** light:
+  `capabilities.vision` reports
+  `{ active, mode: "dedicated" | "fallback" | "off", model, concurrency, reason }` —
+  `CORTEX_VISION_MODEL`, or a vision-capable `CORTEX_INGEST_MODEL` as fallback. Both blocks
+  are optional and omitted when unconfigured, so absent reads as "no Docling" / "vision off".
+  Tier A already works: CPU rerank, zero keys, zero sockets. Do not stop to configure a model
+  before the first upload.
 - `cortex_sources({ action: "catalog" })` (or `GET /v1/connectors`) returns every installed
   connector plugin with its `id`, `label`, `description` and live `configSchema` — the
   fields you may ask about, and which of them are `required`. There is no reason to guess a
