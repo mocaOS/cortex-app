@@ -1,0 +1,886 @@
+/**
+ * Vision provenance store — a *purely additive* SQLite layer for embedded
+ * images, their caption cache and their deletion cascade.
+ *
+ * A multimodal document (PDF page render, embedded figure, slide, screenshot)
+ * arrives as a set of images that belong to one parent evidence chunk. The
+ * vision pipeline needs three durable facts about them, and none of them may
+ * ever change the core schema or a signed row:
+ *
+ *  1. **Provenance.** Which image came from which evidence chunk of which
+ *     source document, what its content hash is, and whether the image is
+ *     `pending`, `captioned` (with the derived evidence row the caption became),
+ *     `skipped_low_signal` or `failed`. `vision_images` holds exactly that,
+ *     one row per `(scope, parent document, content hash, page)`, with a
+ *     deterministic `vi_…` id so a re-ingest is idempotent.
+ *  2. **Backfill material.** `vision_blobs` keeps the *clean, EXIF-stripped*
+ *     raster bytes of a `pending` image so a later `POST /v1/vision` pass can
+ *     caption it without re-fetching the original document. The blob is keyed
+ *     by `(scope_id, image_sha256)` — content-addressed, so two documents that
+ *     embed the same figure share one blob — and it is scrubbed as soon as no
+ *     remaining `vision_images` row in that scope references the hash.
+ *  3. **Caption cache.** `vision_captions` is keyed by
+ *     `(scope, image_sha256, model_id, prompt_hash)`: the same bytes under the
+ *     same model and prompt are a pure function, so a re-run costs zero model
+ *     calls while a different prompt (or model) re-captions honestly.
+ *
+ * Everything is `CREATE TABLE IF NOT EXISTS`, created lazily on the first
+ * *write*. A read path (`/health`, `GET /v1/documents`) on a database that
+ * predates this layer must never create a table, never throw and never report a
+ * non-zero counter: every reader probes `sqlite_master` once per handle and
+ * answers zeros when the tables are absent. The core schema version is
+ * unchanged, so a downgraded binary simply ignores the tables.
+ */
+
+import { sha256Hex } from "./crypto.ts";
+import { bindParams, type DatabaseHandle } from "./sqlite.ts";
+
+/** Lifecycle of one registered image. */
+export type VisionImageStatus = "pending" | "captioned" | "skipped_low_signal" | "failed";
+
+export interface VisionImageInput {
+  scopeId: string;
+  /** Evidence row this image was extracted from (the parent chunk). */
+  parentEvidenceId: string;
+  /** Document the parent chunk belongs to (`evidence.source_uri` or its fallback key). */
+  parentSourceUri: string;
+  /** SHA-256 of the *clean raster bytes* (never of the container file). */
+  imageSha256: string;
+  mimeType: string;
+  byteLength: number;
+  width?: number;
+  height?: number;
+  pageNumber?: number;
+  mediaName?: string;
+  /** Explicit status; an existing row keeps its status when omitted. */
+  status?: VisionImageStatus;
+  /** Evidence row the caption was written to, when already captioned. */
+  derivedEvidenceId?: string;
+  error?: string;
+  /** Optional encrypted-blob reference when the bytes live in a key-value store. */
+  mediaKeyId?: string;
+  /**
+   * Clean, EXIF-stripped raster bytes as base64. Stored in `vision_blobs` so a
+   * `pending` image can be captioned later without re-reading the document.
+   */
+  dataBase64?: string;
+  now?: number;
+}
+
+export interface VisionImageRecord {
+  id: string;
+  scopeId: string;
+  parentEvidenceId: string;
+  parentSourceUri: string;
+  imageSha256: string;
+  mimeType: string;
+  width?: number;
+  height?: number;
+  pageNumber?: number;
+  mediaName?: string;
+  byteLength: number;
+  status: VisionImageStatus;
+  derivedEvidenceId?: string;
+  error?: string;
+  mediaKeyId?: string;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface VisionBlobRecord {
+  mimeType: string;
+  dataBase64: string;
+  byteLength: number;
+}
+
+export interface VisionCaptionInput {
+  scopeId: string;
+  imageSha256: string;
+  modelId: string;
+  promptHash: string;
+  /** Serialized caption payload (text + structured fields), stored verbatim. */
+  captionJson: string;
+  inputTokens?: number;
+  outputTokens?: number;
+  now?: number;
+}
+
+export interface VisionCaptionRecord extends VisionCaptionInput {
+  inputTokens: number;
+  outputTokens: number;
+  createdAt: number;
+}
+
+/**
+ * Scope-wide vision coverage.
+ *
+ * `visionComplete` is deliberately *separate* from the text `graphComplete`:
+ * an image is terminal when it is captioned **or** terminally low-signal, and a
+ * scope with zero registered images is never "complete" (there is nothing to be
+ * complete about).
+ */
+export interface VisionCoverageSummary {
+  /** Distinct parent documents (`parent_source_uri`) that registered images. */
+  documentsWithImages: number;
+  imagesTotal: number;
+  imagesCaptioned: number;
+  imagesSkippedLowSignal: number;
+  imagesFailed: number;
+  imagesPending: number;
+  visionComplete: boolean;
+}
+
+/** Per-document vision counters attached to one `GET /v1/documents` row. */
+export interface VisionDocumentCounts {
+  imagesTotal: number;
+  imagesCaptioned: number;
+  imagesSkippedLowSignal: number;
+  imagesFailed: number;
+}
+
+export interface ListPendingVisionImagesOptions {
+  /** Restrict to one source document (`parent_source_uri`). */
+  sourceUri?: string;
+  limit?: number;
+  /** Also return `failed` rows so a retry pass can pick them up. */
+  includeFailed?: boolean;
+}
+
+const DEFAULT_PENDING_LIMIT = 100;
+const MAX_PENDING_LIMIT = 2_000;
+/** Bound on one `IN (…)` list; batch forgets can carry thousands of ids. */
+const SCRUB_CHUNK = 200;
+
+/**
+ * The additive DDL, executed as one script on the first *write*.
+ *
+ * No `ALTER TABLE`, no column on an existing table and no schema-version bump:
+ * the whole layer is new tables, so a pre-vision binary reads the database
+ * exactly as before.
+ */
+const VISION_SCHEMA_SQL = `
+CREATE TABLE IF NOT EXISTS vision_images (
+  id TEXT PRIMARY KEY,
+  scope_id TEXT NOT NULL,
+  parent_evidence_id TEXT NOT NULL,
+  parent_source_uri TEXT NOT NULL,
+  image_sha256 TEXT NOT NULL,
+  mime_type TEXT NOT NULL,
+  width INTEGER,
+  height INTEGER,
+  page_number INTEGER,
+  media_name TEXT,
+  byte_length INTEGER NOT NULL,
+  status TEXT NOT NULL DEFAULT 'pending',
+  derived_evidence_id TEXT,
+  error TEXT,
+  media_key_id TEXT,
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_vision_images_scope_status
+  ON vision_images (scope_id, status);
+CREATE INDEX IF NOT EXISTS idx_vision_images_scope_doc
+  ON vision_images (scope_id, parent_source_uri);
+CREATE INDEX IF NOT EXISTS idx_vision_images_scope_parent
+  ON vision_images (scope_id, parent_evidence_id);
+CREATE INDEX IF NOT EXISTS idx_vision_images_scope_derived
+  ON vision_images (scope_id, derived_evidence_id);
+CREATE INDEX IF NOT EXISTS idx_vision_images_scope_sha
+  ON vision_images (scope_id, image_sha256);
+CREATE TABLE IF NOT EXISTS vision_blobs (
+  scope_id TEXT NOT NULL,
+  image_sha256 TEXT NOT NULL,
+  mime_type TEXT NOT NULL,
+  data_b64 TEXT NOT NULL,
+  byte_length INTEGER NOT NULL,
+  created_at INTEGER NOT NULL,
+  PRIMARY KEY (scope_id, image_sha256)
+);
+CREATE TABLE IF NOT EXISTS vision_captions (
+  scope_id TEXT NOT NULL,
+  image_sha256 TEXT NOT NULL,
+  model_id TEXT NOT NULL,
+  prompt_hash TEXT NOT NULL,
+  caption_json TEXT NOT NULL,
+  input_tokens INTEGER NOT NULL DEFAULT 0,
+  output_tokens INTEGER NOT NULL DEFAULT 0,
+  created_at INTEGER NOT NULL,
+  PRIMARY KEY (scope_id, image_sha256, model_id, prompt_hash)
+);
+`;
+
+/**
+ * Per-handle schema state: `true` once the additive tables are known to exist,
+ * `false` once a probe proved they do not.
+ *
+ * A read path must answer zeros on a legacy database *without* creating a
+ * table, and it must not pay a `sqlite_master` probe per call either — so the
+ * probe result is memoized per connection. `ensureVisionSchema()` flips the
+ * entry to `true` for every `VisionStore` over the same handle, which is what
+ * makes `registerImage()` followed by `getScopeVisionCoverage()` visible in one
+ * process.
+ */
+const VISION_SCHEMA_STATE = new WeakMap<DatabaseHandle, boolean>();
+
+interface VisionImageRow {
+  id: string;
+  scope_id: string;
+  parent_evidence_id: string;
+  parent_source_uri: string;
+  image_sha256: string;
+  mime_type: string;
+  width: number | null;
+  height: number | null;
+  page_number: number | null;
+  media_name: string | null;
+  byte_length: number;
+  status: string;
+  derived_evidence_id: string | null;
+  error: string | null;
+  media_key_id: string | null;
+  created_at: number;
+  updated_at: number;
+}
+
+interface VisionCaptionRow {
+  scope_id: string;
+  image_sha256: string;
+  model_id: string;
+  prompt_hash: string;
+  caption_json: string;
+  input_tokens: number;
+  output_tokens: number;
+  created_at: number;
+}
+
+interface VisionBlobRow {
+  mime_type: string;
+  data_b64: string;
+  byte_length: number;
+}
+
+/** True when this handle carries the three additive vision tables. */
+function visionTablesPresent(db: DatabaseHandle): boolean {
+  const cached = VISION_SCHEMA_STATE.get(db);
+  if (cached !== undefined) return cached;
+  let present = false;
+  try {
+    const row = db
+      .prepare(
+        `SELECT COUNT(*) AS n FROM sqlite_master
+          WHERE type = 'table'
+            AND name IN ('vision_images', 'vision_blobs', 'vision_captions')`,
+      )
+      .get<{ n: number }>();
+    present = Number(row?.n ?? 0) === 3;
+  } catch {
+    present = false;
+  }
+  VISION_SCHEMA_STATE.set(db, present);
+  return present;
+}
+
+/**
+ * Creates the additive vision tables when they are missing. Idempotent, never
+ * touches an existing row and never changes a core table or the schema version.
+ */
+export function ensureVisionSchema(db: DatabaseHandle): void {
+  if (visionTablesPresent(db)) return;
+  try {
+    db.exec(VISION_SCHEMA_SQL);
+    VISION_SCHEMA_STATE.set(db, true);
+  } catch (err) {
+    // A read-only handle cannot create the tables; leave the state `false` so
+    // every reader keeps answering zeros instead of throwing.
+    VISION_SCHEMA_STATE.set(db, false);
+    throw err;
+  }
+}
+
+/**
+ * Deterministic image id: `vi_` + the first 24 hex chars of
+ * `sha256(scopeId:parentSourceUri:imageSha256:pageNumber)`.
+ *
+ * The page number (default `0`) is part of the preimage because the same
+ * rendered page can legitimately carry two distinct images; the parent URI is
+ * part of it so two documents embedding the same bytes get their own provenance
+ * rows while sharing one blob.
+ */
+export function visionImageIdFor(
+  scopeId: string,
+  parentSourceUri: string,
+  imageSha256: string,
+  pageNumber?: number | null,
+): string {
+  const page = typeof pageNumber === "number" && Number.isFinite(pageNumber) ? pageNumber : 0;
+  return `vi_${sha256Hex(`${scopeId}:${parentSourceUri}:${imageSha256}:${page}`).slice(0, 24)}`;
+}
+
+function clampLimit(value: number | undefined, fallback: number, max: number): number {
+  if (typeof value !== "number" || !Number.isFinite(value) || value <= 0) return fallback;
+  return Math.max(1, Math.min(max, Math.floor(value)));
+}
+
+function optionalInt(value: number | undefined | null): number | null {
+  if (typeof value !== "number" || !Number.isFinite(value)) return null;
+  return Math.trunc(value);
+}
+
+function placeholders(count: number): string {
+  return new Array(count).fill("?").join(", ");
+}
+
+function chunked<T>(items: readonly T[], size: number): T[][] {
+  const chunks: T[][] = [];
+  for (let start = 0; start < items.length; start += size) {
+    chunks.push(items.slice(start, start + size));
+  }
+  return chunks;
+}
+
+function mapImageRow(row: VisionImageRow): VisionImageRecord {
+  const status: VisionImageStatus =
+    row.status === "captioned" ||
+    row.status === "skipped_low_signal" ||
+    row.status === "failed"
+      ? row.status
+      : "pending";
+  return {
+    id: row.id,
+    scopeId: row.scope_id,
+    parentEvidenceId: row.parent_evidence_id,
+    parentSourceUri: row.parent_source_uri,
+    imageSha256: row.image_sha256,
+    mimeType: row.mime_type,
+    ...(row.width !== null ? { width: row.width } : {}),
+    ...(row.height !== null ? { height: row.height } : {}),
+    ...(row.page_number !== null ? { pageNumber: row.page_number } : {}),
+    ...(row.media_name !== null ? { mediaName: row.media_name } : {}),
+    byteLength: Math.max(0, Number(row.byte_length ?? 0)),
+    status,
+    ...(row.derived_evidence_id !== null ? { derivedEvidenceId: row.derived_evidence_id } : {}),
+    ...(row.error !== null ? { error: row.error } : {}),
+    ...(row.media_key_id !== null ? { mediaKeyId: row.media_key_id } : {}),
+    createdAt: Number(row.created_at ?? 0),
+    updatedAt: Number(row.updated_at ?? 0),
+  };
+}
+
+/** All-zero coverage, used on legacy databases where the tables are absent. */
+export function emptyVisionCoverage(): VisionCoverageSummary {
+  return {
+    documentsWithImages: 0,
+    imagesTotal: 0,
+    imagesCaptioned: 0,
+    imagesSkippedLowSignal: 0,
+    imagesFailed: 0,
+    imagesPending: 0,
+    visionComplete: false,
+  };
+}
+
+/**
+ * Scope-wide vision coverage from one grouped index scan, or zeros when this
+ * handle predates the layer. Never creates a table.
+ */
+export function readVisionCoverage(db: DatabaseHandle, scopeId: string): VisionCoverageSummary {
+  if (!visionTablesPresent(db)) return emptyVisionCoverage();
+  let row:
+    | {
+        documents: number | null;
+        total: number | null;
+        captioned: number | null;
+        skipped: number | null;
+        failed: number | null;
+        pending: number | null;
+      }
+    | undefined;
+  try {
+    row = db
+      .prepare(
+        `SELECT COUNT(DISTINCT parent_source_uri) AS documents,
+                COUNT(*) AS total,
+                COALESCE(SUM(CASE WHEN status = 'captioned' THEN 1 ELSE 0 END), 0) AS captioned,
+                COALESCE(SUM(CASE WHEN status = 'skipped_low_signal' THEN 1 ELSE 0 END), 0) AS skipped,
+                COALESCE(SUM(CASE WHEN status = 'failed' THEN 1 ELSE 0 END), 0) AS failed,
+                COALESCE(SUM(CASE WHEN status = 'pending' THEN 1 ELSE 0 END), 0) AS pending
+           FROM vision_images
+          WHERE scope_id = ?`,
+      )
+      .get<{
+        documents: number | null;
+        total: number | null;
+        captioned: number | null;
+        skipped: number | null;
+        failed: number | null;
+        pending: number | null;
+      }>(scopeId);
+  } catch {
+    return emptyVisionCoverage();
+  }
+  if (!row) return emptyVisionCoverage();
+  const imagesTotal = Math.max(0, Number(row.total ?? 0));
+  const imagesCaptioned = Math.max(0, Number(row.captioned ?? 0));
+  const imagesSkippedLowSignal = Math.max(0, Number(row.skipped ?? 0));
+  return {
+    documentsWithImages: Math.max(0, Number(row.documents ?? 0)),
+    imagesTotal,
+    imagesCaptioned,
+    imagesSkippedLowSignal,
+    imagesFailed: Math.max(0, Number(row.failed ?? 0)),
+    imagesPending: Math.max(0, Number(row.pending ?? 0)),
+    visionComplete:
+      imagesTotal > 0 && imagesCaptioned + imagesSkippedLowSignal >= imagesTotal,
+  };
+}
+
+/**
+ * Per-document vision counters for exactly the requested `sourceUris` (the
+ * current page of `GET /v1/documents`). Documents without registered images are
+ * absent from the map, so the caller can attach `vision` only where it is
+ * truthful. Never creates a table.
+ */
+export function readVisionDocumentCounts(
+  db: DatabaseHandle,
+  scopeId: string,
+  sourceUris: readonly string[],
+): Map<string, VisionDocumentCounts> {
+  const counts = new Map<string, VisionDocumentCounts>();
+  const wanted = [...new Set(sourceUris.filter((uri) => typeof uri === "string" && uri.length > 0))];
+  if (wanted.length === 0 || !visionTablesPresent(db)) return counts;
+  for (const chunk of chunked(wanted, SCRUB_CHUNK)) {
+    let rows: Array<{
+      parent_source_uri: string;
+      total: number | null;
+      captioned: number | null;
+      skipped: number | null;
+      failed: number | null;
+    }> = [];
+    try {
+      rows = db
+        .prepare(
+          `SELECT parent_source_uri,
+                  COUNT(*) AS total,
+                  COALESCE(SUM(CASE WHEN status = 'captioned' THEN 1 ELSE 0 END), 0) AS captioned,
+                  COALESCE(SUM(CASE WHEN status = 'skipped_low_signal' THEN 1 ELSE 0 END), 0)
+                    AS skipped,
+                  COALESCE(SUM(CASE WHEN status = 'failed' THEN 1 ELSE 0 END), 0) AS failed
+             FROM vision_images
+            WHERE scope_id = ? AND parent_source_uri IN (${placeholders(chunk.length)})
+            GROUP BY parent_source_uri`,
+        )
+        .all<{
+          parent_source_uri: string;
+          total: number | null;
+          captioned: number | null;
+          skipped: number | null;
+          failed: number | null;
+        }>(scopeId, ...chunk);
+    } catch {
+      return counts;
+    }
+    for (const row of rows) {
+      const imagesTotal = Math.max(0, Number(row.total ?? 0));
+      if (imagesTotal === 0) continue;
+      counts.set(row.parent_source_uri, {
+        imagesTotal,
+        imagesCaptioned: Math.max(0, Number(row.captioned ?? 0)),
+        imagesSkippedLowSignal: Math.max(0, Number(row.skipped ?? 0)),
+        imagesFailed: Math.max(0, Number(row.failed ?? 0)),
+      });
+    }
+  }
+  return counts;
+}
+
+/**
+ * Read/write vision provenance over one database handle.
+ *
+ * Constructing the store is side-effect free (no DDL); the additive tables are
+ * created by the first write. Reads on a legacy database answer empty/zero.
+ */
+export class VisionStore {
+  readonly db: DatabaseHandle;
+  private readonly nowFn: () => number;
+
+  constructor(db: DatabaseHandle, options: { now?: () => number } = {}) {
+    this.db = db;
+    this.nowFn = options.now ?? (() => Date.now());
+  }
+
+  // ---- low-level helpers ----
+
+  private all<T>(sql: string, params: unknown[] = []): T[] {
+    return this.db.prepare(sql).all<T>(...bindParams(params));
+  }
+
+  private get<T>(sql: string, params: unknown[] = []): T | undefined {
+    return this.db.prepare(sql).get<T>(...bindParams(params));
+  }
+
+  private run(sql: string, params: unknown[] = []): void {
+    this.db.prepare(sql).run(...bindParams(params));
+  }
+
+  private runChanges(sql: string, params: unknown[] = []): number {
+    return this.db.prepare(sql).run(...bindParams(params)).changes;
+  }
+
+  private now(explicit?: number): number {
+    return typeof explicit === "number" && Number.isFinite(explicit) ? explicit : this.nowFn();
+  }
+
+  /** True when this handle carries the additive tables (probe memoized). */
+  hasSchema(): boolean {
+    return visionTablesPresent(this.db);
+  }
+
+  /** Creates the additive tables if missing. Idempotent. */
+  ensureSchema(): void {
+    ensureVisionSchema(this.db);
+  }
+
+  // ---- registration ----
+
+  /**
+   * Idempotent upsert of one image's provenance.
+   *
+   * Re-registering the same `(scope, document, content hash, page)` updates the
+   * size/mime metadata in place, never resets a `captioned` row to `pending`
+   * (unless the caller passes an explicit `status`), and stores the clean raster
+   * bytes in `vision_blobs` when they are supplied.
+   */
+  registerImage(input: VisionImageInput): VisionImageRecord {
+    const scopeId = String(input.scopeId ?? "");
+    const parentEvidenceId = String(input.parentEvidenceId ?? "");
+    const parentSourceUri = String(input.parentSourceUri ?? "");
+    const imageSha256 = String(input.imageSha256 ?? "");
+    const mimeType = String(input.mimeType ?? "");
+    if (scopeId.length === 0) throw new TypeError("registerImage: scopeId is required");
+    if (parentEvidenceId.length === 0) {
+      throw new TypeError("registerImage: parentEvidenceId is required");
+    }
+    if (parentSourceUri.length === 0) {
+      throw new TypeError("registerImage: parentSourceUri is required");
+    }
+    if (imageSha256.length === 0) throw new TypeError("registerImage: imageSha256 is required");
+    if (mimeType.length === 0) throw new TypeError("registerImage: mimeType is required");
+    const byteLength = Math.max(0, Math.trunc(Number(input.byteLength ?? 0)));
+    const now = this.now(input.now);
+    const pageNumber = optionalInt(input.pageNumber);
+    const id = visionImageIdFor(scopeId, parentSourceUri, imageSha256, pageNumber);
+
+    ensureVisionSchema(this.db);
+    this.db.transaction(() => {
+      const existing = this.get<VisionImageRow>("SELECT * FROM vision_images WHERE id = ?", [id]);
+      const status: VisionImageStatus =
+        input.status ?? ((existing?.status as VisionImageStatus | undefined) ?? "pending");
+      const derivedEvidenceId =
+        input.derivedEvidenceId !== undefined
+          ? input.derivedEvidenceId
+          : (existing?.derived_evidence_id ?? null);
+      const error = input.error !== undefined ? input.error : (existing?.error ?? null);
+      this.run(
+        `INSERT INTO vision_images
+           (id, scope_id, parent_evidence_id, parent_source_uri, image_sha256, mime_type,
+            width, height, page_number, media_name, byte_length, status, derived_evidence_id,
+            error, media_key_id, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(id) DO UPDATE SET
+           parent_evidence_id = excluded.parent_evidence_id,
+           parent_source_uri = excluded.parent_source_uri,
+           image_sha256 = excluded.image_sha256,
+           mime_type = excluded.mime_type,
+           width = COALESCE(excluded.width, vision_images.width),
+           height = COALESCE(excluded.height, vision_images.height),
+           page_number = COALESCE(excluded.page_number, vision_images.page_number),
+           media_name = COALESCE(excluded.media_name, vision_images.media_name),
+           byte_length = excluded.byte_length,
+           status = excluded.status,
+           derived_evidence_id = excluded.derived_evidence_id,
+           error = excluded.error,
+           media_key_id = COALESCE(excluded.media_key_id, vision_images.media_key_id),
+           updated_at = excluded.updated_at`,
+        [
+          id,
+          scopeId,
+          parentEvidenceId,
+          parentSourceUri,
+          imageSha256,
+          mimeType,
+          optionalInt(input.width),
+          optionalInt(input.height),
+          pageNumber,
+          input.mediaName ?? null,
+          byteLength,
+          status,
+          derivedEvidenceId,
+          error,
+          input.mediaKeyId ?? null,
+          existing?.created_at ?? now,
+          now,
+        ],
+      );
+      if (typeof input.dataBase64 === "string" && input.dataBase64.length > 0) {
+        this.run(
+          `INSERT INTO vision_blobs (scope_id, image_sha256, mime_type, data_b64, byte_length, created_at)
+           VALUES (?, ?, ?, ?, ?, ?)
+           ON CONFLICT(scope_id, image_sha256) DO UPDATE SET
+             mime_type = excluded.mime_type,
+             data_b64 = excluded.data_b64,
+             byte_length = excluded.byte_length`,
+          [scopeId, imageSha256, mimeType, input.dataBase64, byteLength, now],
+        );
+      }
+    });
+    const row = this.get<VisionImageRow>("SELECT * FROM vision_images WHERE id = ?", [id]);
+    if (!row) throw new Error("registerImage: row disappeared after write");
+    return mapImageRow(row);
+  }
+
+  getImage(id: string): VisionImageRecord | undefined {
+    if (!visionTablesPresent(this.db)) return undefined;
+    const row = this.get<VisionImageRow>("SELECT * FROM vision_images WHERE id = ?", [id]);
+    return row ? mapImageRow(row) : undefined;
+  }
+
+  // ---- pending queue ----
+
+  /**
+   * Images still waiting for a caption pass, oldest first.
+   *
+   * `sourceUri` narrows the queue to one document (the backfill worker takes a
+   * document at a time); `includeFailed` adds previously failed rows so an
+   * operator-triggered retry can re-attempt them without a separate reader.
+   */
+  listPendingImages(
+    scopeId: string,
+    options: ListPendingVisionImagesOptions = {},
+  ): VisionImageRecord[] {
+    if (!visionTablesPresent(this.db)) return [];
+    const limit = clampLimit(options.limit, DEFAULT_PENDING_LIMIT, MAX_PENDING_LIMIT);
+    const statuses = options.includeFailed
+      ? ["pending", "failed"]
+      : ["pending"];
+    const conditions = ["scope_id = ?", `status IN (${placeholders(statuses.length)})`];
+    const params: unknown[] = [scopeId, ...statuses];
+    const sourceUri = typeof options.sourceUri === "string" ? options.sourceUri.trim() : "";
+    if (sourceUri.length > 0) {
+      conditions.push("parent_source_uri = ?");
+      params.push(sourceUri);
+    }
+    const rows = this.all<VisionImageRow>(
+      `SELECT * FROM vision_images
+        WHERE ${conditions.join(" AND ")}
+        ORDER BY created_at ASC, id ASC
+        LIMIT ?`,
+      [...params, limit],
+    );
+    return rows.map(mapImageRow);
+  }
+
+  // ---- blobs ----
+
+  /** The clean raster bytes stored for later backfill, when present. */
+  getImageBlob(scopeId: string, imageSha256: string): VisionBlobRecord | undefined {
+    if (!visionTablesPresent(this.db)) return undefined;
+    const row = this.get<VisionBlobRow>(
+      `SELECT mime_type, data_b64, byte_length FROM vision_blobs
+        WHERE scope_id = ? AND image_sha256 = ?`,
+      [scopeId, imageSha256],
+    );
+    if (!row) return undefined;
+    return {
+      mimeType: row.mime_type,
+      dataBase64: row.data_b64,
+      byteLength: Math.max(0, Number(row.byte_length ?? 0)),
+    };
+  }
+
+  // ---- caption cache ----
+
+  /** Cached caption for exactly `(image_sha256, model_id, prompt_hash)`. */
+  getCachedCaption(
+    scopeId: string,
+    imageSha256: string,
+    modelId: string,
+    promptHash: string,
+  ): VisionCaptionRecord | undefined {
+    if (!visionTablesPresent(this.db)) return undefined;
+    const row = this.get<VisionCaptionRow>(
+      `SELECT * FROM vision_captions
+        WHERE scope_id = ? AND image_sha256 = ? AND model_id = ? AND prompt_hash = ?`,
+      [scopeId, imageSha256, modelId, promptHash],
+    );
+    if (!row) return undefined;
+    return {
+      scopeId: row.scope_id,
+      imageSha256: row.image_sha256,
+      modelId: row.model_id,
+      promptHash: row.prompt_hash,
+      captionJson: row.caption_json,
+      inputTokens: Math.max(0, Number(row.input_tokens ?? 0)),
+      outputTokens: Math.max(0, Number(row.output_tokens ?? 0)),
+      createdAt: Number(row.created_at ?? 0),
+    };
+  }
+
+  /** Stores one caption, replacing the row for the same `(scope, sha, model, prompt)`. */
+  putCachedCaption(entry: VisionCaptionInput): VisionCaptionRecord {
+    const scopeId = String(entry.scopeId ?? "");
+    const imageSha256 = String(entry.imageSha256 ?? "");
+    const modelId = String(entry.modelId ?? "");
+    const promptHash = String(entry.promptHash ?? "");
+    if (scopeId.length === 0) throw new TypeError("putCachedCaption: scopeId is required");
+    if (imageSha256.length === 0) {
+      throw new TypeError("putCachedCaption: imageSha256 is required");
+    }
+    if (modelId.length === 0) throw new TypeError("putCachedCaption: modelId is required");
+    if (promptHash.length === 0) throw new TypeError("putCachedCaption: promptHash is required");
+    const now = this.now(entry.now);
+    const inputTokens = Math.max(0, Math.trunc(Number(entry.inputTokens ?? 0)));
+    const outputTokens = Math.max(0, Math.trunc(Number(entry.outputTokens ?? 0)));
+    ensureVisionSchema(this.db);
+    this.run(
+      `INSERT INTO vision_captions
+         (scope_id, image_sha256, model_id, prompt_hash, caption_json, input_tokens,
+          output_tokens, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT(scope_id, image_sha256, model_id, prompt_hash) DO UPDATE SET
+         caption_json = excluded.caption_json,
+         input_tokens = excluded.input_tokens,
+         output_tokens = excluded.output_tokens,
+         created_at = excluded.created_at`,
+      [
+        scopeId,
+        imageSha256,
+        modelId,
+        promptHash,
+        String(entry.captionJson ?? ""),
+        inputTokens,
+        outputTokens,
+        now,
+      ],
+    );
+    return {
+      ...entry,
+      inputTokens,
+      outputTokens,
+      createdAt: now,
+    };
+  }
+
+  // ---- status transitions ----
+
+  private setStatus(id: string, status: VisionImageStatus, patch: {
+    derivedEvidenceId?: string | null;
+    error?: string | null;
+    now?: number;
+  } = {}): void {
+    ensureVisionSchema(this.db);
+    this.run(
+      `UPDATE vision_images
+          SET status = ?,
+              derived_evidence_id = ?,
+              error = ?,
+              updated_at = ?
+        WHERE id = ?`,
+      [
+        status,
+        patch.derivedEvidenceId ?? null,
+        patch.error ?? null,
+        this.now(patch.now),
+        String(id),
+      ],
+    );
+  }
+
+  /** Marks one image `captioned` and records the evidence row the caption became. */
+  markCaptioned(id: string, derivedEvidenceId: string, now?: number): void {
+    this.setStatus(id, "captioned", { derivedEvidenceId, error: null, now });
+  }
+
+  /** Marks one image terminally low-signal (no model call is worth making). */
+  markSkippedLowSignal(id: string, reason?: string, now?: number): void {
+    this.setStatus(id, "skipped_low_signal", { derivedEvidenceId: null, error: reason ?? null, now });
+  }
+
+  /** Marks one image `failed` with the error that stopped the caption pass. */
+  markFailed(id: string, error: string, now?: number): void {
+    this.setStatus(id, "failed", { derivedEvidenceId: null, error, now });
+  }
+
+  // ---- coverage ----
+
+  getScopeVisionCoverage(scopeId: string): VisionCoverageSummary {
+    return readVisionCoverage(this.db, scopeId);
+  }
+
+  getDocumentVisionCounts(
+    scopeId: string,
+    sourceUris: string[],
+  ): Map<string, VisionDocumentCounts> {
+    return readVisionDocumentCounts(this.db, scopeId, sourceUris);
+  }
+
+  // ---- deletion cascade ----
+
+  /**
+   * Scrubs the vision layer for retracted evidence ids, inside the caller's
+   * transaction.
+   *
+   * A `vision_images` row disappears when its parent evidence chunk
+   * (`parent_evidence_id`) or the evidence row its caption became
+   * (`derived_evidence_id`) is retracted. A `vision_blobs` row is
+   * content-addressed and scope-shared, so it only disappears when **no**
+   * remaining `vision_images` row in that scope still references the hash — this
+   * is the counterfactual survival rule of `OB-08` at the blob level: forgetting
+   * one document never destroys a figure another live document still needs.
+   *
+   * Returns the number of `vision_images` rows removed. A legacy database
+   * without the tables returns `0` and is never created.
+   */
+  scrubEvidence(scopeId: string, retractedEvidenceIds: string[]): number {
+    if (!visionTablesPresent(this.db)) return 0;
+    const ids = [
+      ...new Set(
+        (Array.isArray(retractedEvidenceIds) ? retractedEvidenceIds : [])
+          .map((id) => String(id ?? ""))
+          .filter((id) => id.length > 0),
+      ),
+    ];
+    if (ids.length === 0) return 0;
+    let removed = 0;
+    this.db.transaction(() => {
+      const shas = new Set<string>();
+      for (const chunk of chunked(ids, SCRUB_CHUNK)) {
+        const list = placeholders(chunk.length);
+        const rows = this.all<{ image_sha256: string }>(
+          `SELECT image_sha256 FROM vision_images
+            WHERE scope_id = ?
+              AND (parent_evidence_id IN (${list}) OR derived_evidence_id IN (${list}))`,
+          [scopeId, ...chunk, ...chunk],
+        );
+        for (const row of rows) shas.add(row.image_sha256);
+        removed += this.runChanges(
+          `DELETE FROM vision_images
+            WHERE scope_id = ?
+              AND (parent_evidence_id IN (${list}) OR derived_evidence_id IN (${list}))`,
+          [scopeId, ...chunk, ...chunk],
+        );
+      }
+      for (const sha of shas) {
+        this.runChanges(
+          `DELETE FROM vision_blobs
+            WHERE scope_id = ? AND image_sha256 = ?
+              AND NOT EXISTS (
+                SELECT 1 FROM vision_images WHERE scope_id = ? AND image_sha256 = ?
+              )`,
+          [scopeId, sha, scopeId, sha],
+        );
+      }
+    });
+    return removed;
+  }
+}
