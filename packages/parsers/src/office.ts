@@ -1,9 +1,12 @@
 /**
- * Office Open XML (DOCX / PPTX) and EPUB extraction.
+ * Office Open XML (DOCX / PPTX) and EPUB extraction, plus the shared
+ * zero-dependency ZIP reader used by `xlsx.ts`.
  *
  * A pure-Node ZIP reader built on `node:zlib`: no native modules, no external
  * binaries. Every archive is checked against size ceilings, and entry paths are
- * normalized so `../` cannot escape the archive.
+ * normalized so `../` cannot escape the archive. The central directory is read
+ * from the end of the file (ZIP64 included), so an archive's entry names can be
+ * listed without inflating a single byte.
  */
 
 import { inflateRawSync } from "node:zlib";
@@ -13,6 +16,11 @@ import { decodeHtmlEntities, htmlToMarkdown } from "./html.ts";
 export interface ZipLimits {
   maxEntryBytes?: number;
   maxTotalBytes?: number;
+  /**
+   * Optional entry filter. Returning `false` skips the entry without inflating
+   * it, without counting its bytes toward `maxTotalBytes` and without a warning.
+   */
+  includeEntry?: (normalizedName: string) => boolean;
 }
 
 export interface ZipArchive {
@@ -33,6 +41,12 @@ const DEFAULT_MAX_TOTAL_BYTES = 128 * 1024 * 1024;
 const SIG_EOCD = 0x06054b50;
 const SIG_CENTRAL = 0x02014b50;
 const SIG_LOCAL = 0x04034b50;
+const SIG_ZIP64_EOCD = 0x06064b50;
+const SIG_ZIP64_LOCATOR = 0x07064b50;
+const ZIP64_EXTRA_ID = 0x0001;
+const ZIP64_SENTINEL = 0xffffffff;
+const ZIP64_EOCD_BYTES = 56;
+const ZIP64_LOCATOR_BYTES = 20;
 
 function readU16(bytes: Uint8Array, offset: number): number {
   if (offset + 2 > bytes.length) return -1;
@@ -48,6 +62,15 @@ function readU32(bytes: Uint8Array, offset: number): number {
       ((bytes[offset + 3] as number) << 24)) >>>
     0
   );
+}
+
+function readU64(bytes: Uint8Array, offset: number): number {
+  const low = readU32(bytes, offset);
+  const high = readU32(bytes, offset + 4);
+  if (low < 0 || high < 0) return -1;
+  const value = BigInt(low) + (BigInt(high) << 32n);
+  if (value > BigInt(Number.MAX_SAFE_INTEGER)) return -1;
+  return Number(value);
 }
 
 function decodeUtf8(bytes: Uint8Array): string {
@@ -80,6 +103,153 @@ function findEndOfCentralDirectory(bytes: Uint8Array): number {
   return -1;
 }
 
+interface ZipDirectoryLocation {
+  entryCount: number;
+  centralOffset: number;
+  /** True when the entry count had to be recovered by walking the directory. */
+  counted: boolean;
+}
+
+/** Count central-directory records when the EOCD entry count is saturated. */
+function countCentralEntries(bytes: Uint8Array, centralOffset: number): number {
+  let count = 0;
+  let cursor = centralOffset;
+  while (readU32(bytes, cursor) === SIG_CENTRAL) {
+    const nameLength = readU16(bytes, cursor + 28);
+    const extraLength = readU16(bytes, cursor + 30);
+    const commentLength = readU16(bytes, cursor + 32);
+    if (nameLength < 0 || extraLength < 0 || commentLength < 0) break;
+    const next = cursor + 46 + nameLength + extraLength + commentLength;
+    if (next <= cursor || next > bytes.length) break;
+    cursor = next;
+    count += 1;
+  }
+  return count;
+}
+
+/** Read the ZIP64 EOCD locator/record that precedes a saturated classic EOCD. */
+function readZip64DirectoryLocation(bytes: Uint8Array, eocd: number): ZipDirectoryLocation | null {
+  const locatorOffset = eocd - ZIP64_LOCATOR_BYTES;
+  if (locatorOffset < 0 || readU32(bytes, locatorOffset) !== SIG_ZIP64_LOCATOR) return null;
+  const recordOffset = readU64(bytes, locatorOffset + 8);
+  if (recordOffset < 0 || recordOffset + ZIP64_EOCD_BYTES > bytes.length) return null;
+  if (readU32(bytes, recordOffset) !== SIG_ZIP64_EOCD) return null;
+  const entryCount = readU64(bytes, recordOffset + 32);
+  const centralOffset = readU64(bytes, recordOffset + 48);
+  if (entryCount < 0 || centralOffset < 0 || centralOffset >= bytes.length) return null;
+  return { entryCount, centralOffset, counted: false };
+}
+
+/** Locate the central directory, following ZIP64 when the classic fields saturate. */
+function locateCentralDirectory(bytes: Uint8Array, eocd: number): ZipDirectoryLocation | null {
+  let entryCount = readU16(bytes, eocd + 10);
+  let centralOffset = readU32(bytes, eocd + 16);
+  if (entryCount < 0 || centralOffset < 0) return null;
+
+  let counted = false;
+  if (entryCount === 0xffff || centralOffset === ZIP64_SENTINEL) {
+    const zip64 = readZip64DirectoryLocation(bytes, eocd);
+    if (zip64 !== null) {
+      entryCount = zip64.entryCount;
+      centralOffset = zip64.centralOffset;
+    }
+  }
+  if (centralOffset < 0 || centralOffset >= bytes.length) return null;
+  if (entryCount === 0xffff) {
+    entryCount = countCentralEntries(bytes, centralOffset);
+    counted = true;
+  }
+  // Every central record is at least 46 bytes, so a larger count is a lie.
+  const maxEntries = Math.floor(bytes.length / 46) + 1;
+  if (entryCount > maxEntries) entryCount = maxEntries;
+  return { entryCount, centralOffset, counted };
+}
+
+interface Zip64Sizes {
+  uncompressedSize: number;
+  compressedSize: number;
+  localOffset: number;
+}
+
+/**
+ * Apply a ZIP64 extra field (`0x0001`) to the 32-bit fields it supersedes.
+ * Values appear in a fixed order and only for the fields that are saturated.
+ */
+function applyZip64ExtraField(
+  bytes: Uint8Array,
+  extraStart: number,
+  extraLength: number,
+  fields: Zip64Sizes,
+): Zip64Sizes {
+  const end = Math.min(extraStart + extraLength, bytes.length);
+  let cursor = extraStart;
+  while (cursor + 4 <= end) {
+    const headerId = readU16(bytes, cursor);
+    const dataSize = readU16(bytes, cursor + 2);
+    if (dataSize < 0) break;
+    const dataStart = cursor + 4;
+    const dataEnd = dataStart + dataSize;
+    if (dataEnd > end) break;
+    if (headerId === ZIP64_EXTRA_ID) {
+      let fieldCursor = dataStart;
+      if (fields.uncompressedSize === ZIP64_SENTINEL && fieldCursor + 8 <= dataEnd) {
+        fields.uncompressedSize = readU64(bytes, fieldCursor);
+        fieldCursor += 8;
+      }
+      if (fields.compressedSize === ZIP64_SENTINEL && fieldCursor + 8 <= dataEnd) {
+        fields.compressedSize = readU64(bytes, fieldCursor);
+        fieldCursor += 8;
+      }
+      if (fields.localOffset === ZIP64_SENTINEL && fieldCursor + 8 <= dataEnd) {
+        fields.localOffset = readU64(bytes, fieldCursor);
+      }
+      break;
+    }
+    cursor = dataEnd;
+  }
+  return fields;
+}
+
+function isSizeCeilingError(error: unknown): boolean {
+  if (!(error instanceof Error)) return false;
+  const code = (error as NodeJS.ErrnoException).code;
+  return error instanceof RangeError || code === "ERR_BUFFER_TOO_LARGE";
+}
+
+/**
+ * List the file entry names in a ZIP central directory without inflating
+ * anything. Handles the classic EOCD, the ZIP64 EOCD locator/record and the
+ * ZIP64 extra field, so multi-gigabyte Office files can be classified from
+ * `word/document.xml` / `xl/workbook.xml` style names in constant memory.
+ */
+export function listZipEntryNames(bytes: Uint8Array): string[] {
+  const names: string[] = [];
+  if (bytes.length < 22) return names;
+  const eocd = findEndOfCentralDirectory(bytes);
+  if (eocd < 0) return names;
+  const location = locateCentralDirectory(bytes, eocd);
+  if (location === null) return names;
+
+  let cursor = location.centralOffset;
+  for (let index = 0; index < location.entryCount; index += 1) {
+    if (readU32(bytes, cursor) !== SIG_CENTRAL) break;
+    const nameLength = readU16(bytes, cursor + 28);
+    const extraLength = readU16(bytes, cursor + 30);
+    const commentLength = readU16(bytes, cursor + 32);
+    if (nameLength < 0 || extraLength < 0 || commentLength < 0) break;
+    const nameStart = cursor + 46;
+    if (nameStart + nameLength > bytes.length) break;
+    const rawName = decodeUtf8(bytes.subarray(nameStart, nameStart + nameLength));
+    const next = nameStart + nameLength + extraLength + commentLength;
+    if (next <= cursor) break;
+    cursor = next;
+    if (rawName.endsWith("/") || rawName.endsWith("\\")) continue;
+    const name = normalizeArchivePath(rawName);
+    if (name !== null && name.length > 0) names.push(name);
+  }
+  return names;
+}
+
 /**
  * Read a ZIP archive into memory with ZIP-bomb and path-traversal guards.
  * Unsupported or oversized entries are skipped with a warning.
@@ -97,10 +267,13 @@ export function readZipArchive(bytes: Uint8Array, limits: ZipLimits = {}): ZipAr
   if (eocd < 0) {
     return { entries, warnings: ["ZIP end-of-central-directory record not found"] };
   }
-  const entryCount = readU16(bytes, eocd + 10);
-  const centralOffset = readU32(bytes, eocd + 16);
-  if (entryCount < 0 || centralOffset < 0 || centralOffset >= bytes.length) {
+  const location = locateCentralDirectory(bytes, eocd);
+  if (location === null) {
     return { entries, warnings: ["ZIP central directory offset is invalid"] };
+  }
+  const { entryCount, centralOffset } = location;
+  if (location.counted && entryCount === 0) {
+    return { entries, warnings: ["ZIP central directory entry 0 is malformed"] };
   }
 
   let totalUncompressed = 0;
@@ -112,27 +285,28 @@ export function readZipArchive(bytes: Uint8Array, limits: ZipLimits = {}): ZipAr
     }
     const flags = readU16(bytes, cursor + 8);
     const method = readU16(bytes, cursor + 10);
-    const compressedSize = readU32(bytes, cursor + 20);
-    const uncompressedSize = readU32(bytes, cursor + 24);
     const nameLength = readU16(bytes, cursor + 28);
     const extraLength = readU16(bytes, cursor + 30);
     const commentLength = readU16(bytes, cursor + 32);
-    const localOffset = readU32(bytes, cursor + 42);
-    if (
-      method < 0 ||
-      compressedSize < 0 ||
-      uncompressedSize < 0 ||
-      nameLength < 0 ||
-      extraLength < 0 ||
-      commentLength < 0 ||
-      localOffset < 0
-    ) {
+    if (method < 0 || nameLength < 0 || extraLength < 0 || commentLength < 0) {
       warnings.push(`ZIP central directory entry ${index} has invalid lengths`);
       break;
     }
     const nameStart = cursor + 46;
     if (nameStart + nameLength > bytes.length) {
       warnings.push(`ZIP entry ${index} name runs past the archive`);
+      break;
+    }
+    const sizes = applyZip64ExtraField(bytes, nameStart + nameLength, extraLength, {
+      uncompressedSize: readU32(bytes, cursor + 24),
+      compressedSize: readU32(bytes, cursor + 20),
+      localOffset: readU32(bytes, cursor + 42),
+    });
+    const compressedSize = sizes.compressedSize;
+    const uncompressedSize = sizes.uncompressedSize;
+    const localOffset = sizes.localOffset;
+    if (compressedSize < 0 || uncompressedSize < 0 || localOffset < 0) {
+      warnings.push(`ZIP central directory entry ${index} has invalid lengths`);
       break;
     }
     const rawName = decodeUtf8(bytes.subarray(nameStart, nameStart + nameLength));
@@ -144,6 +318,7 @@ export function readZipArchive(bytes: Uint8Array, limits: ZipLimits = {}): ZipAr
       continue;
     }
     if (name.endsWith("/")) continue;
+    if (limits.includeEntry !== undefined && !limits.includeEntry(name)) continue;
     // Bit 0 of the flags means the file is encrypted.
     if ((flags & 0x1) !== 0) {
       warnings.push(`Skipped encrypted ZIP entry: ${name}`);
@@ -180,9 +355,15 @@ export function readZipArchive(bytes: Uint8Array, limits: ZipLimits = {}): ZipAr
       content = compressed.slice();
     } else if (method === 8) {
       try {
-        content = new Uint8Array(inflateRawSync(compressed));
-      } catch {
-        warnings.push(`Failed to inflate ZIP entry ${name}`);
+        // The ceiling is enforced during inflation, so a forged central
+        // directory size cannot allocate gigabytes before the post-check.
+        content = new Uint8Array(inflateRawSync(compressed, { maxOutputLength: maxEntryBytes }));
+      } catch (error) {
+        if (isSizeCeilingError(error)) {
+          warnings.push(`ZIP entry ${name} exceeded the size ceiling after inflation`);
+        } else {
+          warnings.push(`Failed to inflate ZIP entry ${name}`);
+        }
         continue;
       }
     } else {
@@ -192,6 +373,10 @@ export function readZipArchive(bytes: Uint8Array, limits: ZipLimits = {}): ZipAr
     if (content.byteLength > maxEntryBytes) {
       warnings.push(`ZIP entry ${name} exceeded the size ceiling after inflation`);
       continue;
+    }
+    if (totalUncompressed + content.byteLength > maxTotalBytes) {
+      warnings.push(`Stopped reading ZIP after ${totalUncompressed} uncompressed bytes`);
+      break;
     }
     totalUncompressed += content.byteLength;
     entries.set(name, content);
@@ -267,9 +452,33 @@ function docxTable(tableXml: string): string {
   return lines.join("\n");
 }
 
+const DOCX_INCLUDED_ENTRIES = new Set([
+  "word/document.xml",
+  "docProps/core.xml",
+  "word/footnotes.xml",
+  "word/endnotes.xml",
+]);
+
+/** DOCX parts whose text matters; `word/media/*` images and videos are skipped. */
+function isDocxIncludedEntry(name: string): boolean {
+  return DOCX_INCLUDED_ENTRIES.has(name) || /^word\/(?:header|footer)[^/]*\.xml$/.test(name);
+}
+
+/** PPTX parts whose text matters; `ppt/media/*` and slide layouts are skipped. */
+function isPptxIncludedEntry(name: string): boolean {
+  return (
+    name === "docProps/core.xml" ||
+    /^ppt\/slides\/slide\d+\.xml$/.test(name) ||
+    /^ppt\/notesSlides\/notesSlide\d+\.xml$/.test(name)
+  );
+}
+
 /** Extract DOCX body content (headings, paragraphs, lists, tables) as Markdown. */
 export function docxToMarkdown(bytes: Uint8Array, limits: ZipLimits = {}): OfficeResult {
-  const archive = readZipArchive(bytes, limits);
+  const archive = readZipArchive(bytes, {
+    ...limits,
+    includeEntry: (name) => isDocxIncludedEntry(name) && (limits.includeEntry?.(name) ?? true),
+  });
   const warnings = [...archive.warnings];
   const documentXml = archive.entries.get("word/document.xml");
   if (documentXml === undefined) {
@@ -371,7 +580,10 @@ function pptxSlideTexts(slideXml: string): PptxParagraph[] {
 
 /** Extract a PPTX deck, one Markdown section per slide, in slide order. */
 export function pptxToMarkdown(bytes: Uint8Array, limits: ZipLimits = {}): OfficeResult {
-  const archive = readZipArchive(bytes, limits);
+  const archive = readZipArchive(bytes, {
+    ...limits,
+    includeEntry: (name) => isPptxIncludedEntry(name) && (limits.includeEntry?.(name) ?? true),
+  });
   const warnings = [...archive.warnings];
   const slides: Array<{ number: number; name: string }> = [];
   for (const name of archive.entries.keys()) {
