@@ -31,6 +31,15 @@ export interface InspectorOptions {
   version?: string;
 }
 
+/**
+ * Extensions the upload pickers accept: parsed document formats (Markdown,
+ * Office, EPUB, structured text, XLSX/XML) plus the raster types the daemon
+ * can strip and caption. One list feeds the file picker, the folder picker and
+ * the hidden legacy ingest input so the three never drift apart.
+ */
+const UPLOAD_ACCEPT =
+  ".md,.markdown,.mdx,.txt,.log,.html,.htm,.xhtml,.csv,.tsv,.tab,.pdf,.docx,.pptx,.xlsx,.xlsm,.xml,.epub,.json,.jsonl,.ndjson,.yaml,.yml,.png,.jpg,.jpeg,.webp,.gif";
+
 const HTML_ESCAPES: Record<string, string> = {
   "&": "&amp;",
   "<": "&lt;",
@@ -219,6 +228,11 @@ export function renderInspectorHtml(options: InspectorOptions = {}): string {
         <span class="light__label">LLM Graph</span>
         <span class="light__tag" id="light-llm-mode" hidden></span>
       </span>
+      <span class="light" id="cap-vision" data-active="false" data-mode="off" title="Vision · off (vision_unconfigured)">
+        <span class="light__dot" aria-hidden="true"></span>
+        <span class="light__label">Vision</span>
+        <span class="light__tag light__tag--vision" id="cap-vision-mode" hidden></span>
+      </span>
     </button>
   </div>
 </header>
@@ -312,9 +326,13 @@ export function renderInspectorHtml(options: InspectorOptions = {}): string {
             <div class="panel__body">
               <div class="dropzone" id="doc-drop" role="button" tabindex="0" aria-label="Drop files or folders here, or press Enter to choose files">
                 <p class="dropzone__title">Drop files or folders here</p>
-                <p class="small muted">Markdown · PDF · DOCX · PPTX · HTML · CSV · TXT · PNG · JPEG · WebP · GIF</p>
-                <label class="btn" for="doc-file-input">Choose files</label>
-                <input id="doc-file-input" class="visually-hidden" type="file" multiple webkitdirectory accept=".md,.markdown,.mdx,.txt,.log,.html,.htm,.xhtml,.csv,.tsv,.tab,.pdf,.docx,.pptx,.epub,.json,.jsonl,.ndjson,.yaml,.yml,.png,.jpg,.jpeg,.webp,.gif" aria-label="Choose files or a folder to upload" />
+                <p class="small muted">Markdown · PDF · DOCX · PPTX · XLSX · XML · HTML · CSV · TXT · PNG · JPEG · WebP · GIF</p>
+                <div class="actions">
+                  <label class="btn" for="doc-file-input">Choose files</label>
+                  <input id="doc-file-input" class="visually-hidden" type="file" multiple accept="${UPLOAD_ACCEPT}" aria-label="Choose individual files to upload" />
+                  <label class="btn btn--ghost" for="doc-folder-input">Choose folder</label>
+                  <input id="doc-folder-input" class="visually-hidden" type="file" multiple webkitdirectory accept="${UPLOAD_ACCEPT}" aria-label="Choose a folder to upload" />
+                </div>
               </div>
               <p class="dropzone__summary" id="doc-selection" role="status" aria-live="polite">No files selected</p>
               <label class="field">
@@ -328,8 +346,14 @@ export function renderInspectorHtml(options: InspectorOptions = {}): string {
                 <span class="switch__track" aria-hidden="true"></span>
                 <span class="switch__label">Split long files into chunks</span>
               </label>
+              <label class="switch">
+                <input id="doc-dedupe-content" type="checkbox" />
+                <span class="switch__track" aria-hidden="true"></span>
+                <span class="switch__label">Skip duplicate text across files</span>
+              </label>
               <div class="toolbar">
                 <button class="btn btn--accent" type="button" id="doc-upload-start" data-requires-write="self" disabled>Upload</button>
+                <button class="btn btn--sm btn--danger" type="button" id="doc-upload-stop" data-requires-write="self" hidden>Stop</button>
               </div>
               <div class="progress" id="doc-progress" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" aria-label="Upload progress">
                 <span class="progress__bar" id="doc-progress-bar"></span>
@@ -503,6 +527,19 @@ export function renderInspectorHtml(options: InspectorOptions = {}): string {
             <button class="btn btn--accent btn--small" type="button" id="docs-close-gaps-btn" data-requires-write="self" hidden>Enrich gaps</button>
             <button class="btn btn--small" type="button" id="docs-reembed-btn" data-requires-write="self" hidden>Backfill embeddings</button>
             <button class="btn btn--sm btn--danger" type="button" id="docs-job-stop-btn" hidden>Stop</button>
+          </div>
+        </div>
+        <div class="coverage-banner coverage-banner--vision" id="docs-vision-coverage" data-state="unknown" aria-live="polite" hidden>
+          <div class="coverage-banner__head">
+            <div class="coverage-banner__status">
+              <p class="coverage-banner__title" id="docs-vision-coverage-title">Image captions</p>
+              <p class="coverage-banner__meta small muted" id="docs-vision-coverage-hint"></p>
+            </div>
+            <span class="coverage-banner__percent" id="docs-vision-coverage-percent" data-state="unknown">—</span>
+          </div>
+          <div class="coverage-banner__actions">
+            <button class="btn btn--small" type="button" id="doc-vision-start" data-requires-write="self" hidden>Caption images</button>
+            <button class="btn btn--sm btn--danger" type="button" id="doc-vision-stop" hidden>Stop</button>
           </div>
         </div>
         <div class="toolbar">
@@ -1094,7 +1131,7 @@ export function renderInspectorHtml(options: InspectorOptions = {}): string {
   <div id="sync-bundle"></div>
   <button id="confirm-accept" type="button"></button>
   <div id="ingest-drop"></div>
-  <input id="ingest-file-input" type="file" multiple webkitdirectory accept=".md,.markdown,.mdx,.txt,.log,.html,.htm,.xhtml,.csv,.tsv,.tab,.pdf,.docx,.pptx,.epub,.json,.jsonl,.ndjson,.yaml,.yml,.png,.jpg,.jpeg,.webp,.gif" tabindex="-1" aria-hidden="true" />
+  <input id="ingest-file-input" type="file" multiple webkitdirectory accept="${UPLOAD_ACCEPT}" tabindex="-1" aria-hidden="true" />
   <span id="ingest-selection"></span>
   <input id="ingest-chunk" type="checkbox" tabindex="-1" aria-hidden="true" />
   <button id="ingest-start" type="button"></button>

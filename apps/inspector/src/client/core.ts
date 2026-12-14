@@ -1350,6 +1350,27 @@ export const CLIENT_CORE = `
     if (!llmActive) concurrency = 0;
     var enrich = llmCaps && llmCaps.enrich ? llmCaps.enrich : null;
 
+    // Fourth light: multimodal captioning. Additive on purpose — a daemon that
+    // predates the vision layer reports no 'capabilities.vision' at all, which
+    // reads as off (vision_unconfigured), never as a guessed "active".
+    var visionCaps = caps && caps.vision && typeof caps.vision === 'object' ? caps.vision : null;
+    var visionActive = visionCaps
+      ? (visionCaps.active !== undefined ? stackOn(visionCaps.active) : stackOn(visionCaps.on))
+      : false;
+    var visionMode = 'off';
+    var visionModel = stackText(visionCaps && visionCaps.model);
+    var visionReason = '';
+    var visionConcurrency = 0;
+    if (visionActive) {
+      var visionDeclared = visionCaps && visionCaps.mode ? String(visionCaps.mode).toLowerCase() : '';
+      visionMode = visionDeclared === 'fallback' ? 'fallback' : 'dedicated';
+      visionConcurrency = visionCaps && visionCaps.concurrency !== undefined
+        ? Math.max(1, Math.round(stackNumber(visionCaps.concurrency, 0)))
+        : 0;
+    } else {
+      visionReason = stackText(visionCaps && visionCaps.reason) || 'vision_unconfigured';
+    }
+
     return {
       tier: caps && caps.tier ? String(caps.tier).toUpperCase() : '',
       rerank: { active: rerankActive, mode: rerankMode, model: rerankModel },
@@ -1358,7 +1379,14 @@ export const CLIENT_CORE = `
         model: embedderModel || stackText(embedCaps && embedCaps.model),
         backfillRunning: Boolean(backfill && stackOn(backfill.running))
       },
-      llm: { active: llmActive, model: stackText(llmCaps && llmCaps.model) || ingestModel, concurrency: concurrency, enrich: enrich }
+      llm: { active: llmActive, model: stackText(llmCaps && llmCaps.model) || ingestModel, concurrency: concurrency, enrich: enrich },
+      vision: {
+        active: visionActive,
+        mode: visionMode,
+        model: visionModel,
+        concurrency: visionConcurrency,
+        reason: visionActive ? '' : visionReason
+      }
     };
   }
 
@@ -1407,6 +1435,22 @@ export const CLIENT_CORE = `
   function stackConcurrencyTag(value) {
     var numeric = Math.max(0, Math.round(stackNumber(value, 0)));
     return numeric > 0 ? numeric + 'x' : '';
+  }
+
+  /**
+   * Compact caption for the Vision light: 'dedicated (model)', 'fallback
+   * (model)' or 'off (vision_unavailable)'. The reason is the daemon's own
+   * word, so an operator can tell "not configured" from "configured but down".
+   */
+  function stackVisionTag(vision) {
+    var source = vision || {};
+    if (!source.active) {
+      var reason = stackText(source.reason) || 'vision_unconfigured';
+      return 'off (' + reason + ')';
+    }
+    var mode = source.mode === 'fallback' ? 'fallback' : 'dedicated';
+    var model = stackText(source.model);
+    return mode + (model ? ' (' + model + ')' : '');
   }
 
   function stackSetTag(id, text) {
@@ -1458,6 +1502,21 @@ export const CLIENT_CORE = `
     var llmActive = Boolean(caps.llm && caps.llm.active);
     if (llmLight) llmLight.setAttribute('data-active', llmActive ? 'true' : 'false');
     stackSetTag('light-llm-mode', llmActive ? stackConcurrencyTag(caps.llm.concurrency) : '');
+
+    // The fourth light never guesses: 'active:false' + the daemon's reason word
+    // is the whole truth, and a missing capability object reads as
+    // vision_unconfigured.
+    var vision = caps.vision || { active: false, mode: 'off', model: '', reason: 'vision_unconfigured' };
+    var visionActive = Boolean(vision.active);
+    var visionTag = stackVisionTag(vision);
+    stackSetTag('cap-vision-mode', visionTag);
+    var visionLight = $('cap-vision');
+    if (visionLight) {
+      visionLight.setAttribute('data-active', visionActive ? 'true' : 'false');
+      visionLight.setAttribute('data-mode', visionActive ? (vision.mode === 'fallback' ? 'fallback' : 'dedicated') : 'off');
+      visionLight.setAttribute('title', 'Vision · ' + visionTag);
+      visionLight.setAttribute('aria-label', 'Vision · ' + visionTag);
+    }
 
     var title = $('stack-tier-title');
     if (title) title.textContent = stackTierTitle(caps);
