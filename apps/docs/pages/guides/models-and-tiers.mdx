@@ -1,6 +1,6 @@
 ---
 title: Models and tiers
-description: The 4-tier modular ladder (A to D), the three-light stack indicator, five-variable provider configuration, the measured clean uncached 7-suite benchmark with its tradeoffs, the query-adaptive confidence router and its calibration, and the model-role contracts behind each tier.
+description: The 4-tier modular ladder (A to D), the three-light stack indicator plus the optional fourth Vision light, five-variable provider configuration, the measured clean uncached 7-suite benchmark with its tradeoffs, the query-adaptive confidence router and its calibration, Text vs Vision vs Full Tier D, and the model-role contracts behind each tier.
 ---
 
 Cortex is one engine with four configurations of trust, not four products. The
@@ -32,6 +32,7 @@ lights can never disagree with the engine:
 | `Rerank (CPU/GPU)` | `capabilities.reranker.active` and `.mode` | `cpu`, `gpu` or `off` |
 | `Embeddings` | `capabilities.embeddings.active` and `.mode` | `hash` (built-in), `onnx` (local CPU) or `remote` |
 | `LLM Graph (Nx)` | `capabilities.llmIngestion.active` and `.concurrency` | the configured count, e.g. `32x` |
+| `Vision` (optional) | `capabilities.vision.active` and `.mode` | `dedicated`, `fallback` or `off` |
 
 `capabilities.tier` names the same conclusion as data (`basic`, `improved`,
 `embeddings`, `full`) and `capabilities.tierLabel` renders it. A light is never
@@ -40,6 +41,20 @@ process actually built, so an absent role is `⚪`, not a false green. The `(Nx)
 is the concurrency actually configured — `CORTEX_INGEST_CONCURRENCY=32` prints
 `32x`, `2` prints `2x` — because the light must not claim throughput the box does
 not have.
+
+The **Vision** light is the fourth, optional one and never changes the three
+above or `capabilities.tier`: a stack can be Full Tier D on text and have no
+vision role at all. It reports `active: true` only when a role resolved and the
+provider has not contradicted it (an unprobed role is reported active because the
+operator configured it; the first real call or probe is the proof); `mode` is
+`dedicated` (`CORTEX_VISION_MODEL`), `fallback` (the builder/ingest model is
+reused) or `off`, and `reason` explains an `off` light honestly
+(`vision_unconfigured`, `vision_unavailable`, `vision_probe_failed`) instead of
+leaving an unexplained grey dot. Because it is
+additive, a `cortex serve` process handed an explicit three-light summary omits
+`capabilities.vision` while vision is simply off — the identical rule
+`capabilities.lazyEnrich` follows, so a stack that never captions an image keeps
+its old `/health` bytes.
 
 ## Tier A — Basic: CPU rerank, zero keys
 
@@ -297,6 +312,29 @@ below it forever by stubs, a previously Tier D-enriched scope still reports
 stored, not re-derived), and a fresh Tier A–C scope with no enrichment reports
 `false`. A `202` never implies completion.
 
+### Text Tier D, Vision Tier D and Full Tier D
+
+Two independent completion statements exist, because text and images are two
+different kinds of evidence, and conflating them is how a dashboard lies:
+
+| Statement | Read from | True when |
+| --- | --- | --- |
+| **Text Tier D** | `GET /v1/documents` → `coverage.graphComplete` | every active chunk of the scope is terminal for text (`enrichedChunks + skippedLowSignalChunks >= totalChunks`, with `totalChunks > 0`) |
+| **Vision Tier D** | `GET /v1/documents` → `coverage.vision.visionComplete` | the scope registered at least one image and every image is terminal: captioned, or honestly skipped as low-signal (`imagesCaptioned + imagesSkippedLowSignal >= imagesTotal`, with `imagesTotal > 0`) |
+| **Full Tier D** | both of the above | text is complete **and** image coverage is complete |
+
+`coverage.vision` is emitted only when the additive `vision_images` table exists,
+so a database that predates the vision layer reports no block rather than a
+misleading zero. A scope can be Text Tier D with `visionComplete: false` (the
+common case before a backfill), Vision Tier D with text gaps (rare, for an
+image-heavy corpus ingested with text already extracted), or neither. Only Full
+Tier D lets you say "nothing in this corpus is still unread" without an
+asterisk — and a scope with **no** images is never `visionComplete: true`, because
+"no images" is not the same claim as "every image read".
+
+Closing a gap is one call each: `POST /v1/enrich` (scope-wide, or a targeted
+`sourceUri` run) for text, `POST /v1/vision` for images.
+
 ## Configuration: two shared variables, one name per role
 
 Set the provider once and name the roles you want. No URL is repeated and no key
@@ -325,16 +363,24 @@ CORTEX_INGEST_MODEL=jcartu/WARMIND-1017-DUO-FLARE-gb202 \
 CORTEX_INGEST_CONCURRENCY=32 \
 CORTEX_EMBED_CONCURRENCY=8 \
 CORTEX_AUTO_ENRICH=on \
+CORTEX_VISION_MODEL=Qwen/Qwen3-VL-8B-Instruct \
+CORTEX_VISION_CONCURRENCY=4 \
 cortex serve
 ```
 
 Resolution is strict and total: a role-specific `CORTEX_<ROLE>_BASE_URL` /
 `CORTEX_<ROLE>_API_KEY` wins when set (`EMBEDDING`, `RERANK`, `INGEST`,
-`DECISION`), the shared pair applies next, and otherwise the role is **OFF**.
-Absent means absent — an unset endpoint never falls back to a vendor URL and an
-unset key is never sent as an empty bearer — and a model set with no resolvable
-endpoint is a startup error naming the role. Keys are read from the environment
-only; `/health` reports model-space ids and origins, never a key.
+`DECISION`, `VISION`), the shared pair applies next, and otherwise the role is
+**OFF**. Absent means absent — an unset endpoint never falls back to a vendor URL
+and an unset key is never sent as an empty bearer — and a model set with no
+resolvable endpoint is a startup error naming the role. Keys are read from the
+environment only; `/health` reports model-space ids and origins, never a key.
+
+The fourth role has one extra step and no exception to the rule: `VISION` uses
+`CORTEX_VISION_*` when set, and when no dedicated model is named it **falls back
+to the builder role** (`CORTEX_INGEST_MODEL`) if that model accepts images. With
+neither, vision is `off` — an honest grey light (`vision_unconfigured` on a
+derived capability view), not a startup failure, because captioning is optional.
 
 Dimension arithmetic is optional on purpose. `CORTEX_EMBEDDING_DIM` unset means
 the width of the first successful `/embeddings` response is learned and stamped

@@ -237,6 +237,7 @@ top row of this table is enabled by installing it.
 | --- | --- | --- |
 | Baseline (Tier A) | one Bun/Node process, one embedded SQLite file, built-in CPU rerank and hash embedder | — |
 | Tier B / C / D model roles | one configured endpoint per role: rerank hop, dense embeddings, or parallel LLM enrichment | zero: the role stays OFF, the process opens no socket |
+| Vision role (optional, fourth light) | one caption call per new image, bounded by `CORTEX_VISION_CONCURRENCY` (default 4) | zero: no role, no socket, no call |
 | Git connections | one shallow clone under `<dataDir>/repos/<id>` and a `git_connections` row | zero: no clone, no scheduler entry |
 | Any of thirteen built-in connectors (Paperless-ngx, web crawl, WebDAV, Nextcloud, Dropbox, Google Drive, OneDrive, SharePoint, YouTube, Notion, Slack, S3/MinIO/R2, Linear) | one `connector_sources` row and that plugin's own fetch loop | zero bytes of RAM, zero startup ms — all thirteen ship built in and none is loaded until a source references it |
 | Background enrichment / re-embed jobs | one in-flight job you start, stop or retry | zero: no job, no scheduler entry, no billing |
@@ -262,8 +263,18 @@ that class:
 - parse off-box with `cortex ingest-dir <dir|zip> --daemon <url> --local-parse
   --ocr` on a machine that has its own OCR stack, and send the daemon text.
 
-Without any of the three, a scanned PDF ingests with a parser warning naming the
-missing endpoint rather than silently producing empty evidence.
+Without any of the three, a scanned PDF produces no Markdown at all, so it fails
+cleanly as unreadable — `evidence.empty` (`<name> produced no readable text`)
+rather than a committed chunk of empty placeholder text, which is what a
+"successful" import of a scan used to look like. The PDF parser's own warning
+names the missing endpoint (`set doclingUrl or DOCLING_SERVICE_URL for OCR`), so
+the operator sees the fix, not just the failure.
+
+`docker-compose.coolify.yml` passes every model role through as an optional
+environment value, including the fourth: `CORTEX_VISION_MODEL`,
+`CORTEX_VISION_BASE_URL`, `CORTEX_VISION_API_KEY` and `CORTEX_VISION_CONCURRENCY`
+default to empty, so the container boots with vision off and no vision request
+is attempted until you set a model.
 
 ## Replication between replicas
 

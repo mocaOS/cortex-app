@@ -1,6 +1,6 @@
 ---
 title: Migrating from v1
-description: Import a Cortex v1 library losslessly — streaming batched checkpointed import-v1, stopping the daemon for a single writer, --env-file and the fail-closed embedder guard, record mapping, collections-to-scopes mapping and multi-scope recall, guards, the operator runbook and what v1 never exported.
+description: Import a Cortex v1 library losslessly from any of the three v1 inputs — a library export ZIP via streaming batched checkpointed import-v1, a still-running v1 HTTP API, or a raw documents-N-files.zip via resumable deduplicating ingest-dir plus a vision backfill — with the single-writer rule, --env-file and the fail-closed embedder guard, record mapping, collections-to-scopes mapping and multi-scope recall.
 ---
 
 Cortex keeps the mental model of v1 — collections, documents, chunks,
@@ -13,6 +13,49 @@ idempotent.
 Import is the *content* half of the move. The *capability* half — what you gain
 by leaving a Neo4j + FastAPI + Next.js stack for one process, and the one suite
 v1 still wins — is measured on [v1 vs v2](/v1-vs-v2).
+
+## Three ways to bring a v1 library across
+
+There are exactly three inputs a v1 install can hand you, and each has one
+command that is honest about what it preserves. Pick by what you still have, not
+by what sounds most modern.
+
+| What you have | What it carries | How it lands | What it keeps |
+| --- | --- | --- | --- |
+| **v1 Library Export ZIP** — `cortex-export-YYYY-MM-DD.zip` with `manifest.json` + NDJSON sections | documents, chunks, entities, relations, communities, retirement history, embedding metadata | `cortex import-v1 <zip> --scope <id>` (offline, single writer) | **lossless** graph and provenance: every imported record names the v1 export it came from, and re-running the archive is idempotent |
+| **Live v1 HTTP API** — the v1 instance is still running | already-extracted text per document (`full_content`, or ordered chunks) | `GET /api/documents/{id}/content` → `POST /v1/ingest/batch` with `chunk: true` | clean text, re-chunked and re-embedded by v2; entities and relations are re-derived at Tier D, not copied |
+| **v1 Raw Documents ZIP** — `documents-N-files.zip`, downloaded from v1's Documents view | the original files, often with `foo (1).docx` duplicates and 20–90 MB scans | `cortex ingest-dir documents.zip --daemon <url> --checkpoint import.ckpt.json --dedupe-content [--local-parse --ocr]`, then `cortex vision --daemon <url>` | the bytes themselves, parsed by v2's own parsers (XLSX/XML/PDF/DOCX first-class); captions close embedded-image coverage afterwards |
+
+```bash
+# 1. offline library export (stop the daemon first: one writer per SQLite file)
+systemctl --user stop cortex.service
+cortex import-v1 /backups/cortex-export-2026-02-14.zip --scope team:docs \
+  --env-file ~/.config/cortex/cortex.env
+systemctl --user start cortex.service
+
+# 2. live v1 API: pull extracted text and re-ingest it in smooth batches
+#    (see "Live API migration" below for the paging loop)
+
+# 3. v1 raw documents export: resumable, deduplicated, and then caption images
+cortex ingest-dir documents-3-files.zip --daemon http://127.0.0.1:8787 \
+  --checkpoint import.ckpt.json --dedupe-content
+cortex vision --daemon http://127.0.0.1:8787
+```
+
+The three shapes compose. A library export gives the graph, a raw-documents ZIP
+back-fills the files v1 never exported cleanly, and a live API fills the gap
+while v1 is still serving. Run them into the same scope and `--dedupe-content`
+keeps the second pass from re-writing text the first one already landed.
+
+### Which one to choose
+
+- **Everything still present, v1 reachable:** library export first (lossless
+  graph), then the raw ZIP for files the export skipped, then `cortex vision`.
+- **Only the running instance:** live API migration. It is the slowest per
+  document but needs no filesystem access, and v1's extraction saves you OCR.
+- **Only the downloaded documents ZIP:** `ingest-dir`. Expect duplicates
+  (`--dedupe-content` handles them), large scans (`--local-parse --ocr` if the
+  new host has no Docling), and images that need `cortex vision` afterwards.
 
 ## Staying on v1 (`legacy` branches)
 
@@ -98,8 +141,9 @@ migration can resume without re-downloading.
 ### 3. Batch-ingest with structural chunking
 
 Send documents to `POST /v1/ingest/batch` with `chunk: true` in smooth batches
-(up to ~20 files or ≤ 2.5 MB per request) and poll
-`GET /v1/ingest/status?jobId=<id>` until `status === "completed"`:
+(20 files or 10 MB per request keeps progress visible and a retry cheap; the
+route itself accepts up to 90 MB per document, 2,000 files and 250 MiB per batch)
+and poll `GET /v1/ingest/status?jobId=<id>` until `status === "completed"`:
 
 ```bash
 curl -sS -X POST "$NEW_URL/v1/ingest/batch" \
@@ -181,6 +225,53 @@ curl -sS -X POST "$NEW_URL/v1/keys" \
 ```
 
 ---
+
+## v1 Raw Documents ZIP (`ingest-dir`)
+
+Many v1 operators have no library export and no reachable API — only the
+`documents-N-files.zip` they downloaded from v1's **Documents** view. That
+archive is a plain ZIP of the original files, and it is the messiest of the three
+inputs:
+
+- **duplicates** — the same document downloaded twice becomes `foo.docx` and
+  `foo (1).docx`, with different names and identical text;
+- **size** — scans and workbooks sit in the 20–90 MB range v1's own 20 MB ceiling
+  used to reject, and v2's cap now accepts;
+- **images** — diagrams inside DOCX/PPTX/XLSX/EPUB/PDF arrive as embedded media that
+  text extraction never captured.
+
+One command handles all three, and it is resumable:
+
+```bash
+cortex ingest-dir documents-3-files.zip \
+  --daemon http://127.0.0.1:8787 \
+  --checkpoint import.ckpt.json \
+  --dedupe-content
+
+# then close embedded-image coverage (the fourth capability role)
+cortex vision --daemon http://127.0.0.1:8787
+```
+
+| Flag | Behaviour |
+| --- | --- |
+| `--daemon <url>` | Upload to that daemon (or `CORTEX_URL`); the CLI never opens SQLite. With no daemon it parses locally and writes directly |
+| `--checkpoint <path>` | Resume file. Completed files and their normalised-body hashes are recorded per file, so a rerun after a kill skips finished work and `--dedupe-content` still recognises a duplicate introduced in an earlier run. It fails closed: an unreadable, non-JSON or wrong-version checkpoint is an error naming the file, never a silent restart, and a checkpoint written for another scope is refused |
+| `--dedupe-content` | Skip a document whose normalised text (lower-cased, whitespace collapsed) an earlier file already carried; the report names the file it duplicated. `foo (1).docx` costs nothing |
+| `--local-parse` | Parse locally (XLSX, XML, PDF, DOCX, PPTX, HTML, CSV, JSON/YAML, EPUB) and upload clean Markdown instead of raw bytes — useful when the daemon has no Docling and the host running the CLI does |
+| `--ocr` | With `--local-parse`: OCR scanned PDFs through `pdftoppm` + `tesseract`. Without those binaries the run says so in `warnings` rather than pretending the scan was read |
+| `--batch-files <n>` / `--batch-bytes <n>` | Files (default 20) and bytes (default 10,000,000) per daemon batch. Smaller batches keep `/v1/ingest/status` progress honest and a retry cheap |
+| `--chunk` | Chunk every document structurally (long documents chunk automatically anyway) |
+| `--raw-zip` | Only for a **library** export ZIP: ingest its NDJSON entries as raw files. A `documents-N-files.zip` needs no flag, and a library export without `import-v1` is refused with a message naming `cortex import-v1` |
+
+Sizes and limits: 90 MB per document, 10 MiB per image, 250 MiB per batch and
+2,000 files per batch; an oversized directory entry on the server side is
+reported in `failedFiles`, `skippedFiles` and `errors` instead of being silently
+dropped. `--local-parse` uploads text, so the batch budget applies to the Markdown
+you send, not the original scans.
+
+Finish with the evidence check the other two paths use: `cortex recall` on a
+phrase you know is in a scanned document, `GET /v1/documents` for
+`coverage.vision.visionComplete`, and `cortex verify`.
 
 ## Offline archive import (`cortex import-v1`)
 
