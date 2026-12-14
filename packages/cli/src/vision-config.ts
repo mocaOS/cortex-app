@@ -94,17 +94,35 @@ export interface VisionFallbackBuilder {
 export interface VisionProbeOptions {
   /** Injected fetch; defaults to the global one. */
   fetchImpl?: typeof fetch;
-  /** Per-request budget for both probe steps. Default `10_000 ms`. */
+  /**
+   * Per-request budget for both probe steps, covering the body read too.
+   * Default `10_000 ms`.
+   */
   timeoutMs?: number;
-  /** Caller cancellation; aborts both probe steps. */
+  /** Caller cancellation; aborts both probe steps and never poisons the cache. */
   signal?: AbortSignal;
   /** Ignore a cached verdict and probe again. */
   force?: boolean;
+  /**
+   * How long a cached `probe_failed` verdict is trusted before the next
+   * `probeCapability` call retries on its own. Overrides the registry default.
+   */
+  probeFailedTtlMs?: number;
+}
+
+/** Registry-wide cache policy (tests shrink the retry window). */
+export interface VisionCapabilityRegistryOptions {
+  /**
+   * Retry window for `probe_failed` verdicts. Default `30_000 ms`: a startup
+   * blip or a provider 5xx must never disable vision forever.
+   */
+  probeFailedTtlMs?: number;
 }
 
 const DEFAULT_VISION_CONCURRENCY = 4;
 const MAX_CONCURRENCY = 64;
 const DEFAULT_PROBE_TIMEOUT_MS = 10_000;
+const DEFAULT_PROBE_FAILED_TTL_MS = 30_000;
 
 /**
  * 1×1 PNG used as the chat-probe image.
@@ -123,6 +141,12 @@ export const VISION_PROBE_IMAGE_DATA_URI = `data:image/png;base64,${VISION_PROBE
 const VISION_PROBE_PROMPT = "Reply with the single word OK.";
 
 type CachedVisionVerdict = "capable" | "unavailable" | "probe_failed";
+
+interface CachedVisionEntry {
+  verdict: CachedVisionVerdict;
+  /** Epoch ms of the verdict; only `probe_failed` ages out (retry TTL). */
+  at: number;
+}
 
 // ---------------------------------------------------------------------------
 // Small parsing helpers (mirrors `model-config.ts` on purpose: one env dialect)
@@ -152,13 +176,34 @@ function pick(...values: Array<string | undefined>): string | undefined {
   return undefined;
 }
 
-/** Origin identity only: no path, query, userinfo or key can leak through. */
+/**
+ * Origin identity only: no path, query, userinfo or key can leak through.
+ *
+ * Three cases matter and all three are handled:
+ *   - a real URL → `new URL(...).origin` (credentials are dropped by `origin`);
+ *   - a scheme-less `host:port` → `new URL` parses it with the bogus protocol
+ *     `localhost:` and an origin of the string `"null"`, so retry with an
+ *     implicit `http://`;
+ *   - anything unparseable (spaces, stray schemes) → strip every `user:pass@`
+ *     pair, so a broken base URL can never leak a credential into `/health`.
+ */
 function originOf(baseUrl: string): string {
+  const candidate = text(baseUrl) ?? "";
   try {
-    return new URL(baseUrl).origin;
+    const url = new URL(candidate);
+    if (url.origin !== "null" && (url.protocol === "http:" || url.protocol === "https:")) {
+      return url.origin;
+    }
   } catch {
-    return baseUrl.replace(/\/+$/u, "");
+    /* not a URL as written */
   }
+  try {
+    const withScheme = new URL(`http://${candidate.replace(/^\/+/u, "")}`);
+    if (withScheme.origin !== "null" && withScheme.hostname) return withScheme.origin;
+  } catch {
+    /* still not a URL */
+  }
+  return candidate.replace(/[^/@\s]+@/gu, "").replace(/\/+$/u, "");
 }
 
 /** Cache/transport form of a base URL: trailing slashes removed. */
@@ -348,12 +393,92 @@ function findModelEntry(payload: unknown, model: string): Record<string, unknown
 }
 
 /**
+ * Endpoint failures that say nothing about modalities: a credential, billing or
+ * back-pressure error can mention "image" (e.g. `invalid image api key`) without
+ * implying anything about image *input* support.
+ */
+const AUTH_OR_BILLING_TERMS = [
+  "api key",
+  "api_key",
+  "unauthorized",
+  "forbidden",
+  "quota",
+  "rate limit",
+  "rate_limit",
+  "authentication",
+  "billing",
+  "insufficient",
+] as const;
+
+/**
+ * A rejected *format* or an *audio* complaint is not a statement about vision
+ * capability: the model may take images and merely dislike webp/gif, and an
+ * audio-only model is a different question.
+ */
+const NON_VISION_MODALITY_TERMS = [
+  "unsupported image format",
+  "unsupported_image_format",
+  "image/webp",
+  "image/gif",
+  "modality: audio",
+  "modality:audio",
+  "audio input",
+  "audio_only",
+  "audio-only",
+  "audio modality",
+] as const;
+
+/** Words that name the capability under test. */
+const VISION_MODALITY_TOKENS = ["image", "vision", "multimodal", "multi-modal"] as const;
+
+/** Words that explicitly state "this input is not accepted". */
+const UNSUPPORTED_TOKENS = [
+  "does not support",
+  "doesn't support",
+  "do not support",
+  "don't support",
+  "not supported",
+  "not support",
+  "unsupported",
+  "does not accept",
+  "doesn't accept",
+  "do not accept",
+  "not accept",
+  "not capable",
+  "cannot accept",
+  "can't accept",
+  "text-only",
+  "text only",
+] as const;
+
+/** Whole phrases that state the capability is absent without a modality token. */
+const VISION_UNSUPPORTED_PHRASES = [
+  "not a vision model",
+  "vision is not supported",
+  "vision not supported",
+  "text-only model",
+  "text only model",
+  "no image support",
+] as const;
+
+function containsAny(haystack: string, needles: readonly string[]): boolean {
+  return needles.some((needle) => haystack.includes(needle));
+}
+
+/**
  * True when an HTTP error body explicitly blames image/vision input.
  *
  * Providers disagree on wording but agree on status: `400`, `404` and `422` are
- * the "this model cannot take that content part" family. Matching requires
- * *both* a modality word and an unsupported word, so an unrelated 400 (bad
- * parameter, bad key) never masquerades as a vision verdict.
+ * the "this model cannot take that content part" family. Precision matters more
+ * than recall here, because a false positive latches `vision_unavailable` and
+ * silently disables a working model, so:
+ *
+ *   1. an auth/billing/rate-limit body is never a vision verdict;
+ *   2. a format-only (`unsupported image format`, `image/webp`) or audio-only
+ *      (`modality: audio`) complaint is never a vision verdict;
+ *   3. otherwise the same sentence must name a vision modality *and* an
+ *      unsupported token (or an explicit whole phrase such as
+ *      `not a vision model` / `text-only model`).
  *
  * Used by the probe *and* by runtime callers: the first such error latches
  * `vision_unavailable` through {@link VisionCapabilityRegistry.markUnavailable}.
@@ -361,51 +486,80 @@ function findModelEntry(payload: unknown, model: string): Record<string, unknown
 export function isVisionUnsupportedError(status: number, bodyText: string): boolean {
   if (status !== 400 && status !== 404 && status !== 422) return false;
   const lower = bodyText.toLowerCase();
-  const mentionsModality =
-    lower.includes("image") ||
-    lower.includes("vision") ||
-    lower.includes("multimodal") ||
-    lower.includes("multi-modal") ||
-    lower.includes("modality");
-  if (!mentionsModality) return false;
-  return (
-    lower.includes("not support") ||
-    lower.includes("does not support") ||
-    lower.includes("doesn't support") ||
-    lower.includes("unsupported") ||
-    lower.includes("not supported") ||
-    lower.includes("not capable") ||
-    lower.includes("cannot") ||
-    lower.includes("can not") ||
-    lower.includes("invalid content") ||
-    lower.includes("unknown content") ||
-    lower.includes("invalid_image") ||
-    lower.includes("invalid image") ||
-    lower.includes("no image")
-  );
+  if (containsAny(lower, AUTH_OR_BILLING_TERMS)) return false;
+  if (containsAny(lower, NON_VISION_MODALITY_TERMS)) return false;
+  if (containsAny(lower, VISION_UNSUPPORTED_PHRASES)) return true;
+
+  // Sentence-scoped: "image is fine; audio unsupported" must not match.
+  for (const sentence of lower.split(/[.!?;\n]+/u)) {
+    if (!containsAny(sentence, VISION_MODALITY_TOKENS)) continue;
+    if (containsAny(sentence, UNSUPPORTED_TOKENS)) return true;
+  }
+  return false;
 }
 
 // ---------------------------------------------------------------------------
-// Bounded fetch
+// Bounded request (headers *and* body)
 // ---------------------------------------------------------------------------
 
-async function fetchBounded(
+function abortError(): Error {
+  const error = new Error("vision probe aborted");
+  error.name = "AbortError";
+  return error;
+}
+
+/**
+ * One request whose budget covers the **whole exchange**, body included.
+ *
+ * The bug this prevents: headers can arrive in milliseconds while the body
+ * stalls for minutes (a proxy holding the stream, a half-dead GPU box). Clearing
+ * the timer when `fetch()` resolves would leave `await response.text()` plugged
+ * into that stall forever, so the controller, the timer and the caller's signal
+ * stay armed until `consume` has finished. On abort the body is cancelled and
+ * the pending read is raced out, so a runtime whose body ignores the signal
+ * still settles.
+ */
+async function withBoundedResponse<T>(
   fetchImpl: typeof fetch,
   url: string,
   init: Omit<RequestInit, "signal">,
   timeoutMs: number,
-  external?: AbortSignal,
-): Promise<Response> {
+  external: AbortSignal | undefined,
+  consume: (response: Response) => Promise<T>,
+): Promise<T> {
   const controller = new AbortController();
-  const onAbort = () => controller.abort();
+  const forwardAbort = () => controller.abort();
   const timer = setTimeout(() => controller.abort(), Math.max(1, timeoutMs));
   if (external?.aborted) controller.abort();
-  external?.addEventListener("abort", onAbort, { once: true });
+  external?.addEventListener("abort", forwardAbort, { once: true });
+
+  let response: Response | undefined;
+  const aborted = new Promise<never>((_resolve, reject) => {
+    const fail = () => {
+      try {
+        const cancellation = response?.body?.cancel();
+        void cancellation?.catch(() => undefined);
+      } catch {
+        /* body already locked, errored or closed */
+      }
+      reject(abortError());
+    };
+    if (controller.signal.aborted) {
+      fail();
+      return;
+    }
+    controller.signal.addEventListener("abort", fail, { once: true });
+  });
+
   try {
-    return await fetchImpl(url, { ...init, signal: controller.signal });
+    response = await Promise.race([
+      fetchImpl(url, { ...init, signal: controller.signal }),
+      aborted,
+    ]);
+    return await Promise.race([consume(response), aborted]);
   } finally {
     clearTimeout(timer);
-    external?.removeEventListener("abort", onAbort);
+    external?.removeEventListener("abort", forwardAbort);
   }
 }
 
@@ -424,6 +578,40 @@ function headersFor(
 // Capability registry
 // ---------------------------------------------------------------------------
 
+function unconfiguredVisionStatus(): VisionCapabilityStatus {
+  return {
+    active: false,
+    mode: "off",
+    model: null,
+    concurrency: 0,
+    reason: "vision_unconfigured",
+  };
+}
+
+/** Pure mapping: a configured role plus an optional verdict → health status. */
+function deriveVisionStatus(
+  config: VisionRoleConfig,
+  verdict: CachedVisionVerdict | undefined,
+): VisionCapabilityStatus {
+  if (verdict === "unavailable" || verdict === "probe_failed") {
+    return {
+      active: false,
+      mode: "off",
+      model: config.model,
+      concurrency: config.concurrency,
+      reason: verdict === "unavailable" ? "vision_unavailable" : "vision_probe_failed",
+    };
+  }
+  // `capable`, or not yet probed: the configured role is what we report.
+  return {
+    active: true,
+    mode: config.mode,
+    model: config.model,
+    concurrency: config.concurrency,
+    reason: null,
+  };
+}
+
 /**
  * Verdict cache for one or more vision endpoints.
  *
@@ -436,13 +624,21 @@ function headersFor(
  *   - {@link markUnavailable} / {@link markCapable} let the runtime latch the
  *     truth from a real vision call, so a text-only model fails once instead of
  *     on every document.
+ *   - `probe_failed` is the *only* verdict with a retry window
+ *     (`probeFailedTtlMs`, default 30 s): a transient startup blip must never
+ *     disable vision permanently. A caller abort never caches anything.
  *
  * An unprobed role is reported `active: true` (the operator configured it; the
  * first real call is the proof), while a probe that *proved* no vision flips it
  * to `active: false, mode: "off", reason: "vision_unavailable"` immediately.
  */
 export class VisionCapabilityRegistry {
-  private readonly verdicts = new Map<string, CachedVisionVerdict>();
+  private readonly verdicts = new Map<string, CachedVisionEntry>();
+  private readonly probeFailedTtlMs: number;
+
+  constructor(options: VisionCapabilityRegistryOptions = {}) {
+    this.probeFailedTtlMs = options.probeFailedTtlMs ?? DEFAULT_PROBE_FAILED_TTL_MS;
+  }
 
   /** Cache identity: one verdict per endpoint+model pair. */
   cacheKey(config: VisionRoleConfig): string {
@@ -451,7 +647,7 @@ export class VisionCapabilityRegistry {
 
   /** Cached verdict, if any. Synchronous, no I/O. */
   cachedVerdict(config: VisionRoleConfig): CachedVisionVerdict | undefined {
-    return this.verdicts.get(this.cacheKey(config));
+    return this.verdicts.get(this.cacheKey(config))?.verdict;
   }
 
   /**
@@ -459,44 +655,23 @@ export class VisionCapabilityRegistry {
    * every `GET /health`.
    */
   getCachedStatus(config?: VisionRoleConfig): VisionCapabilityStatus {
-    if (!config) {
-      return {
-        active: false,
-        mode: "off",
-        model: null,
-        concurrency: 0,
-        reason: "vision_unconfigured",
-      };
-    }
-    const verdict = this.verdicts.get(this.cacheKey(config));
-    if (verdict === "unavailable" || verdict === "probe_failed") {
-      return {
-        active: false,
-        mode: "off",
-        model: config.model,
-        concurrency: config.concurrency,
-        reason: verdict === "unavailable" ? "vision_unavailable" : "vision_probe_failed",
-      };
-    }
-    // `capable`, or not yet probed: the configured role is what we report.
-    return {
-      active: true,
-      mode: config.mode,
-      model: config.model,
-      concurrency: config.concurrency,
-      reason: null,
-    };
+    if (!config) return unconfiguredVisionStatus();
+    return deriveVisionStatus(config, this.verdicts.get(this.cacheKey(config))?.verdict);
   }
 
   /** Latch `vision_unavailable` (e.g. the first call rejected an image part). */
   markUnavailable(config?: VisionRoleConfig): VisionCapabilityStatus {
-    if (config) this.verdicts.set(this.cacheKey(config), "unavailable");
+    if (config) {
+      this.verdicts.set(this.cacheKey(config), { verdict: "unavailable", at: Date.now() });
+    }
     return this.getCachedStatus(config);
   }
 
   /** Latch `capable` (e.g. a real vision call succeeded). */
   markCapable(config?: VisionRoleConfig): VisionCapabilityStatus {
-    if (config) this.verdicts.set(this.cacheKey(config), "capable");
+    if (config) {
+      this.verdicts.set(this.cacheKey(config), { verdict: "capable", at: Date.now() });
+    }
     return this.getCachedStatus(config);
   }
 
@@ -510,15 +685,20 @@ export class VisionCapabilityRegistry {
    * the absence of it; anything else (network, 5xx, timeout, auth) is cached as
    * `probe_failed` so `/health` stays honest instead of guessing.
    *
-   * Cached verdicts are returned as-is unless `force: true`.
+   * Cached verdicts are returned as-is unless `force: true`. A `probe_failed`
+   * verdict older than `probeFailedTtlMs` re-probes automatically, and a probe
+   * cut short by the caller's `signal` is never cached.
    */
   async probeCapability(
     config: VisionRoleConfig,
     options: VisionProbeOptions = {},
   ): Promise<VisionCapabilityStatus> {
-    const key = this.cacheKey(config);
-    if (options.force !== true && this.verdicts.has(key)) {
-      return this.getCachedStatus(config);
+    const ttl = options.probeFailedTtlMs ?? this.probeFailedTtlMs;
+    const cached = this.verdicts.get(this.cacheKey(config));
+    if (options.force !== true && cached) {
+      const staleProbeFailure =
+        cached.verdict === "probe_failed" && Date.now() - cached.at >= ttl;
+      if (!staleProbeFailure) return deriveVisionStatus(config, cached.verdict);
     }
 
     const fetchImpl: typeof fetch = options.fetchImpl ?? globalThis.fetch;
@@ -532,7 +712,7 @@ export class VisionCapabilityRegistry {
       timeoutMs,
       options.signal,
     );
-    if (catalogueVerdict) return this.commit(config, catalogueVerdict);
+    if (catalogueVerdict) return this.commit(config, catalogueVerdict, options);
 
     const chatVerdict = await this.probeChatCompletion(
       base,
@@ -541,12 +721,22 @@ export class VisionCapabilityRegistry {
       timeoutMs,
       options.signal,
     );
-    return this.commit(config, chatVerdict);
+    return this.commit(config, chatVerdict, options);
   }
 
-  private commit(config: VisionRoleConfig, verdict: CachedVisionVerdict): VisionCapabilityStatus {
-    this.verdicts.set(this.cacheKey(config), verdict);
-    return this.getCachedStatus(config);
+  /**
+   * Cache the verdict — except when the *caller* aborted: a cancellation is not
+   * a fact about the endpoint, so the next call must be free to probe again.
+   */
+  private commit(
+    config: VisionRoleConfig,
+    verdict: CachedVisionVerdict,
+    options: VisionProbeOptions,
+  ): VisionCapabilityStatus {
+    if (options.signal?.aborted !== true) {
+      this.verdicts.set(this.cacheKey(config), { verdict, at: Date.now() });
+    }
+    return deriveVisionStatus(config, verdict);
   }
 
   /** Step 1: catalogue metadata, `undefined` when it cannot decide. */
@@ -557,28 +747,26 @@ export class VisionCapabilityRegistry {
     timeoutMs: number,
     signal?: AbortSignal,
   ): Promise<"capable" | "unavailable" | undefined> {
-    let response: Response;
-    try {
-      response = await fetchBounded(
-        fetchImpl,
-        `${base}/models`,
-        { method: "GET", headers: headersFor(config) },
-        timeoutMs,
-        signal,
-      );
-    } catch {
-      return undefined;
-    }
-    if (!response.ok) {
-      await response.text().catch(() => "");
-      return undefined;
-    }
-    let payload: unknown;
-    try {
-      payload = (await response.json()) as unknown;
-    } catch {
-      return undefined;
-    }
+    const payload = await withBoundedResponse<unknown>(
+      fetchImpl,
+      `${base}/models`,
+      { method: "GET", headers: headersFor(config) },
+      timeoutMs,
+      signal,
+      async (response) => {
+        if (!response.ok) {
+          await response.text().catch(() => "");
+          return undefined;
+        }
+        try {
+          return (await response.json()) as unknown;
+        } catch {
+          return undefined;
+        }
+      },
+    ).catch(() => undefined);
+
+    if (payload === undefined) return undefined;
     const entry = findModelEntry(payload, config.model);
     if (!entry) return undefined;
     const flag = explicitVisionFlag(entry);
@@ -615,36 +803,32 @@ export class VisionCapabilityRegistry {
         : { chat_template_kwargs: { enable_thinking: false } }),
     };
 
-    let response: Response;
-    try {
-      response = await fetchBounded(
-        fetchImpl,
-        `${base}/chat/completions`,
-        {
-          method: "POST",
-          headers: headersFor(config, { "content-type": "application/json" }),
-          body: JSON.stringify(payload),
-        },
-        timeoutMs,
-        signal,
-      );
-    } catch {
-      return "probe_failed";
-    }
-
-    if (response.ok) {
-      // The content does not matter; acceptance of the image part does.
-      await response.text().catch(() => "");
-      return "capable";
-    }
-    let bodyText = "";
-    try {
-      bodyText = await response.text();
-    } catch {
-      bodyText = "";
-    }
-    return isVisionUnsupportedError(response.status, bodyText)
-      ? "unavailable"
-      : "probe_failed";
+    return await withBoundedResponse<"capable" | "unavailable" | "probe_failed">(
+      fetchImpl,
+      `${base}/chat/completions`,
+      {
+        method: "POST",
+        headers: headersFor(config, { "content-type": "application/json" }),
+        body: JSON.stringify(payload),
+      },
+      timeoutMs,
+      signal,
+      async (response) => {
+        if (response.ok) {
+          // The content does not matter; acceptance of the image part does.
+          await response.text().catch(() => "");
+          return "capable";
+        }
+        let bodyText = "";
+        try {
+          bodyText = await response.text();
+        } catch {
+          bodyText = "";
+        }
+        return isVisionUnsupportedError(response.status, bodyText)
+          ? "unavailable"
+          : "probe_failed";
+      },
+    ).catch(() => "probe_failed" as const);
   }
 }

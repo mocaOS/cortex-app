@@ -557,7 +557,53 @@ describe("probeCapability: 1×1 PNG probe", () => {
     expect(status.reason).toBe("vision_probe_failed");
   });
 
-  test("an already-aborted caller signal reports probe_failed", async () => {
+  test("a stalled body cannot outlive the timeout (headers alone prove nothing)", async () => {
+    let calls = 0;
+    const stalling = (async () => {
+      calls += 1;
+      // Headers resolve immediately; the body never enqueues and never closes.
+      return new Response(new ReadableStream<Uint8Array>({ start() {} }));
+    }) as unknown as typeof fetch;
+
+    const started = Date.now();
+    const status = await new VisionCapabilityRegistry().probeCapability(
+      dedicatedConfig(),
+      { fetchImpl: stalling, timeoutMs: 50 },
+    );
+    const elapsed = Date.now() - started;
+
+    expect(status.reason).toBe("vision_probe_failed");
+    expect(calls).toBe(2); // catalogue + chat both stalled and timed out
+    expect(elapsed).toBeLessThan(300);
+  });
+
+  test("a caller abort mid-body settles fast and never poisons the cache", async () => {
+    const controller = new AbortController();
+    const stalling = (async () =>
+      new Response(new ReadableStream<Uint8Array>({ start() {} }))) as unknown as typeof fetch;
+    const registry = new VisionCapabilityRegistry();
+    const config = dedicatedConfig();
+
+    const pending = registry.probeCapability(config, {
+      fetchImpl: stalling,
+      timeoutMs: 5_000,
+      signal: controller.signal,
+    });
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    controller.abort();
+    const started = Date.now();
+    const status = await pending;
+
+    expect(Date.now() - started).toBeLessThan(300);
+    expect(status.reason).toBe("vision_probe_failed");
+    // The abort is not a fact about the endpoint: nothing may be cached.
+    expect(registry.cachedVerdict(config)).toBeUndefined();
+    expect(registry.getCachedStatus(config).active).toBe(true);
+  });
+
+  test("an already-aborted caller signal does not poison the cache either", async () => {
+    const config = dedicatedConfig();
+    const registry = new VisionCapabilityRegistry();
     const controller = new AbortController();
     controller.abort();
     const abortAware = (async (_input: any, init?: any) => {
@@ -567,11 +613,24 @@ describe("probeCapability: 1×1 PNG probe", () => {
       return jsonResponse({});
     }) as unknown as typeof fetch;
 
-    const status = await new VisionCapabilityRegistry().probeCapability(
-      dedicatedConfig(),
-      { fetchImpl: abortAware, signal: controller.signal },
+    const aborted = await registry.probeCapability(config, {
+      fetchImpl: abortAware,
+      signal: controller.signal,
+    });
+    expect(aborted.reason).toBe("vision_probe_failed");
+    expect(registry.cachedVerdict(config)).toBeUndefined();
+
+    // A later, non-aborted probe still runs and succeeds: the role was never
+    // disabled by the cancellation.
+    const healthy = makeFetch((call) =>
+      call.url.endsWith("/models")
+        ? jsonResponse(unstatedCatalogue("vision-dedicated"))
+        : jsonResponse({ choices: [{ message: { content: "OK" } }] }),
     );
-    expect(status.reason).toBe("vision_probe_failed");
+    const recovered = await registry.probeCapability(config, { fetchImpl: healthy.fetchImpl });
+    expect(recovered.active).toBe(true);
+    expect(recovered.reason).toBeNull();
+    expect(healthy.calls).toHaveLength(2);
   });
 
   test("the verdict is cached per (baseUrl, model): second call is 0 requests", async () => {
@@ -637,25 +696,32 @@ describe("probeCapability: 1×1 PNG probe", () => {
 
 describe("getCachedStatus: health-safe and runtime-latched", () => {
   test("is synchronous and performs zero I/O", () => {
+    const original = globalThis.fetch;
     let fetched = 0;
-    const counting = (async () => {
+    globalThis.fetch = (async () => {
       fetched += 1;
       return jsonResponse({});
     }) as unknown as typeof fetch;
-    const registry = new VisionCapabilityRegistry();
-    const config = dedicatedConfig();
 
-    const status = registry.getCachedStatus(config);
-    expect(status instanceof Promise).toBe(false);
-    expect((status as unknown as { then?: unknown }).then).toBeUndefined();
-    expect(status.active).toBe(true);
+    try {
+      const registry = new VisionCapabilityRegistry();
+      const config = dedicatedConfig();
 
-    registry.markUnavailable(config);
-    for (let index = 0; index < 100; index += 1) {
-      expect(registry.getCachedStatus(config).reason).toBe("vision_unavailable");
+      const status = registry.getCachedStatus(config);
+      expect(status instanceof Promise).toBe(false);
+      expect((status as unknown as { then?: unknown }).then).toBeUndefined();
+      expect(status.active).toBe(true);
+
+      registry.markUnavailable(config);
+      for (let index = 0; index < 100; index += 1) {
+        expect(registry.getCachedStatus(config).reason).toBe("vision_unavailable");
+      }
+      expect(registry.cachedVerdict(config)).toBe("unavailable");
+    } finally {
+      globalThis.fetch = original;
     }
-    // `getCachedStatus` never touches the injected (or global) fetch.
-    expect(counting).toBeDefined();
+
+    // `getCachedStatus` never reached the stubbed global fetch.
     expect(fetched).toBe(0);
   });
 
@@ -727,6 +793,63 @@ describe("getCachedStatus: health-safe and runtime-latched", () => {
     expect(await registry.probeCapability(dedicatedConfig(), { fetchImpl })).toEqual(probed);
     expect(calls).toHaveLength(callCount);
   });
+
+  test("a startup blip is retried after the probe_failed TTL", async () => {
+    let healthy = false;
+    const { calls, fetchImpl } = makeFetch((call) =>
+      call.url.endsWith("/models")
+        ? jsonResponse(unstatedCatalogue("vision-dedicated"))
+        : healthy
+          ? jsonResponse({ choices: [{ message: { content: "OK" } }] })
+          : errorResponse("upstream exploded", 500),
+    );
+    // Registry-level override: the retry window is a policy, not a magic number.
+    const registry = new VisionCapabilityRegistry({ probeFailedTtlMs: 0 });
+    const config = dedicatedConfig();
+
+    const first = await registry.probeCapability(config, { fetchImpl });
+    expect(first.reason).toBe("vision_probe_failed");
+    expect(calls).toHaveLength(2);
+
+    // Past the TTL the next call re-probes on its own and recovers.
+    healthy = true;
+    const recovered = await registry.probeCapability(config, { fetchImpl });
+    expect(recovered.active).toBe(true);
+    expect(recovered.reason).toBeNull();
+    expect(calls).toHaveLength(4);
+  });
+
+  test("the retry TTL can also be set per probe call", async () => {
+    let healthy = false;
+    const { calls, fetchImpl } = makeFetch((call) =>
+      call.url.endsWith("/models")
+        ? jsonResponse(unstatedCatalogue("vision-dedicated"))
+        : healthy
+          ? jsonResponse({ choices: [{ message: { content: "OK" } }] })
+          : errorResponse("upstream exploded", 500),
+    );
+    const registry = new VisionCapabilityRegistry(); // default 30 s window
+    const config = dedicatedConfig();
+
+    expect((await registry.probeCapability(config, { fetchImpl })).reason).toBe(
+      "vision_probe_failed",
+    );
+    expect(calls).toHaveLength(2);
+
+    // Default policy: still cached and reported as probe_failed.
+    expect((await registry.probeCapability(config, { fetchImpl })).reason).toBe(
+      "vision_probe_failed",
+    );
+    expect(calls).toHaveLength(2);
+
+    healthy = true;
+    const recovered = await registry.probeCapability(config, {
+      fetchImpl,
+      probeFailedTtlMs: 0,
+    });
+    expect(recovered.active).toBe(true);
+    expect(calls).toHaveLength(4);
+  });
 });
 
 // ---------------------------------------------------------------------------
@@ -746,6 +869,33 @@ describe("secret hygiene", () => {
     expect(config?.endpointLabel).not.toContain("pass");
     expect(config?.endpointLabel).not.toContain("leaky");
     expect(config?.endpointLabel).not.toContain("/v1");
+  });
+
+  test("a scheme-less host:port yields an http origin, never 'null'", () => {
+    const config = resolveVisionConfig({
+      CORTEX_VISION_MODEL: "vision-a",
+      CORTEX_VISION_BASE_URL: "localhost:8080",
+    });
+    expect(config?.endpointLabel).toBe("http://localhost:8080");
+    expect(config?.endpointLabel).not.toBe("null");
+
+    const withPath = resolveVisionConfig({
+      CORTEX_VISION_MODEL: "vision-a",
+      CORTEX_VISION_BASE_URL: "localhost:8080/v1",
+    });
+    expect(withPath?.endpointLabel).toBe("http://localhost:8080");
+  });
+
+  test("an unparseable base URL never leaks userinfo", () => {
+    const config = resolveVisionConfig({
+      CORTEX_VISION_MODEL: "vision-a",
+      CORTEX_VISION_BASE_URL: "ht tp://user:pass@host/v1",
+    });
+
+    expect(config?.endpointLabel).not.toContain("null");
+    expect(config?.endpointLabel).not.toContain("pass");
+    expect(config?.endpointLabel).not.toContain("user");
+    expect(config?.endpointLabel).toContain("host");
   });
 
   test("VisionCapabilityStatus never carries a URL, key or key path", async () => {
@@ -796,18 +946,44 @@ describe("secret hygiene", () => {
 // ---------------------------------------------------------------------------
 
 describe("isVisionUnsupportedError", () => {
-  test("matches the image/vision-unsupported family", () => {
+  test("matches explicit vision-capability phrases", () => {
     expect(isVisionUnsupportedError(400, "This model does not support image input")).toBe(true);
     expect(isVisionUnsupportedError(422, "multimodal input unsupported")).toBe(true);
     expect(isVisionUnsupportedError(404, "vision modality not supported by model")).toBe(true);
+    expect(isVisionUnsupportedError(400, "model does not accept images")).toBe(true);
+    expect(isVisionUnsupportedError(400, "This is a text-only model")).toBe(true);
+    expect(isVisionUnsupportedError(400, "not a vision model")).toBe(true);
+    expect(isVisionUnsupportedError(400, "'image_url' is not supported")).toBe(true);
     expect(
-      isVisionUnsupportedError(400, '{"error":{"type":"invalid_image","message":"bad image"}}'),
+      isVisionUnsupportedError(400, '{"error":"unsupported image_url content part"}'),
     ).toBe(true);
+  });
+
+  test("auth, billing and rate-limit bodies are never a vision verdict", () => {
+    expect(isVisionUnsupportedError(400, "invalid image api key")).toBe(false);
+    expect(isVisionUnsupportedError(400, "Unauthorized")).toBe(false);
+    expect(isVisionUnsupportedError(400, "Forbidden: image input rejected")).toBe(false);
+    expect(isVisionUnsupportedError(400, "quota exceeded for image requests")).toBe(false);
+    expect(
+      isVisionUnsupportedError(400, "rate limit reached; image input not supported"),
+    ).toBe(false);
+    expect(isVisionUnsupportedError(401, "does not support image input")).toBe(false);
+    expect(isVisionUnsupportedError(403, "does not support image input")).toBe(false);
+    expect(isVisionUnsupportedError(429, "does not support image input")).toBe(false);
+  });
+
+  test("format-only and audio-only complaints are not vision verdicts", () => {
+    expect(isVisionUnsupportedError(400, "Unsupported modality: audio")).toBe(false);
+    expect(isVisionUnsupportedError(400, "unsupported image format: image/webp")).toBe(false);
+    expect(isVisionUnsupportedError(400, "audio input is not supported")).toBe(false);
   });
 
   test("never mistakes unrelated failures for a vision verdict", () => {
     expect(isVisionUnsupportedError(404, "model not found")).toBe(false);
     expect(isVisionUnsupportedError(400, "invalid api key")).toBe(false);
+    expect(
+      isVisionUnsupportedError(400, '{"error":{"type":"invalid_image","message":"bad image"}}'),
+    ).toBe(false);
     expect(isVisionUnsupportedError(500, "does not support image input")).toBe(false);
     expect(isVisionUnsupportedError(200, "does not support image input")).toBe(false);
   });
