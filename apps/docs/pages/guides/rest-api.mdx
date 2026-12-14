@@ -771,13 +771,13 @@ refuse an oversized batch before uploading a byte. `CortexHttpOptions.maxIngestF
 lowers the per-file ceiling programmatically (never below 1,024 bytes).
 
 - `POST /v1/ingest/batch` takes `multipart/form-data` with one or more `files`
-  fields (optional `scopeId`, `chunk`, `dedupeByContent`) or JSON
-  `{ files: [{ name, text | contentBase64, mimeType? }], scopeId?, chunk?, dedupeByContent? }`.
+  fields (optional `scopeId`, `chunk`, `dedupeByContent`, `reconcile`, `ocr`) or JSON
+  `{ files: [{ name, text | contentBase64, mimeType? }], scopeId?, chunk?, dedupeByContent?, reconcile?, ocr? }`.
   **Multipart is the form to use for large raw files**: base64 inside JSON
   expands by 4/3, so a 90 MB document costs ~120 MB of request body and trips the
   transport limit before the parser sees it. A file over the cap is
   `413 payload_too_large` and the batch is refused before parsing.
-- `POST /v1/ingest/dir` takes `{ path, scopeId?, chunk?, dedupeByContent? }` and
+- `POST /v1/ingest/dir` takes `{ path, scopeId?, chunk?, dedupeByContent?, reconcile?, ocr? }` and
   only reads inside an allowlisted root — `/data`, `/data/imports` and any root
   in `CORTEX_INGEST_DIR`. Escaping the allowlist is `ingest.path_not_allowed`.
   An oversized file is **never silently dropped**: the `202` body reports
@@ -803,27 +803,70 @@ searchable instead of refused. A recognised file whose bytes are an unrecognised
 binary — a plain `.zip`, a legacy binary `.doc`/`.xls`, a renamed non-raster —
 fails per file with `code: "unsupported_format"` in the job's `errors` (mapped to
 HTTP `415`, because the media type is what is unsupported), never a silently
-empty record. A scanned PDF without
-Docling or OCR produces no text and fails as `evidence.empty` rather than
-committing an empty placeholder chunk.
+empty record.
+
+**PDFs: Poppler-first, quality-gated, fail-closed.** Text is extracted in four
+layers — `DOCLING_SERVICE_URL`/`doclingUrl` (highest fidelity, and the
+server-side OCR a scan needs), then `pdftotext -layout` from poppler-utils (which runs
+*before* any pure-JS stream inflation, so a CID-font PDF yields clean text
+instead of glyph noise), then the pure-JS `FlateDecode` + `ToUnicode` CMap
+reader for hosts without poppler, then optional bounded OCR (`ocr: true`,
+`pdftoppm -png -r 200` + `tesseract -l deu+eng`, page- and deadline-bounded).
+Every layer's output is judged by one multi-signal quality oracle — letter and
+clean-word ratios, CID glyph noise, short-line fragmentation, character
+entropy, with a numeric-table exemption — so German, Polish, Nordic and CJK
+prose and numeric invoice/spec tables stay readable while `a\n\na\n\nÞÞ\n\na7ÞÞ`
+is refused. A PDF with nothing readable fails **that file** with
+`code: "pdf.no_extractable_text"` (`422`) instead of committing an empty
+placeholder; an installed `pdftotext` that crashed, timed out or exited non-zero
+fails it with `code: "pdf.pdftotext_failed"` (`502`), because the tool — not the
+document — failed. The rest of the batch continues either way.
 
 **`dedupeByContent`.** Opt-in (off by default, multipart form field or JSON
 field). Each parsed body is normalised (lower-cased, whitespace collapsed) and
 SHA-256 hashed; a file whose normalised text an earlier active document already
-carries is skipped, no chunks are written, and its receipt reports
+carries is skipped, no text chunks are written, and its receipt reports
 `duplicateOf: <sourceUri>`. That is the `foo.docx` / `foo (1).docx` case in a v1
-raw-documents export.
+raw-documents export. The skip is **text-only**: the duplicate's embedded images
+are still extracted and registered under the existing parent evidence — the
+receipt's `mediaAttached` and the job's `mediaAttached` count them — so a
+re-import never loses its diagrams.
+
+**Idempotent re-ingest (`reconcile`).** `reconcile` accepts
+`"auto"` (default), `"attach_media"`, `"supersede"` or `"none"`. Before anything
+is written, `auto` resolves the incoming file against the scope's active
+evidence: an already-active `sourceUri` whose content is unchanged attaches
+media only (`updatedFiles`, receipt `updated: true`), the same `sourceUri` with
+changed content supersedes the previous revision (`replacedSourceUri` names the
+old uri when it moved), and a raw original that matches an **interim converted
+Markdown** sibling (`report.pdf` ⇄ `report.pdf.md`) keeps that document —
+preserving its existing Tier D enrichment — while attaching the raw images; a
+stale or incomplete conversion is superseded instead. Candidates must clear a
+similarity floor (token Jaccard ≥ `0.45`, or ≥ `0.20` when the existing document
+declares the incoming filename), an ambiguous tie refuses to merge, and only
+converted-Markdown siblings are ever candidates, so `budget.docx` never absorbs
+`budget.xlsx`. `attach_media` never supersedes, `supersede` always replaces the
+matched document, and `none` disables reconciliation entirely (then
+`dedupeByContent` behaves as before).
+
+**`ocr`.** `ocr: true` runs the daemon's bounded local OCR pass
+(`pdftoppm` + `tesseract`, shared run deadline) on accepted files that yield no
+text. Without poppler/tesseract the run reports it per file in `warnings[]`
+instead of pretending the scan was read.
 
 **Observability.** `GET /v1/ingest/status?jobId=` returns the job with
 `status` (`queued` | `running` | `completed` | `failed` | `cancelled`),
 `totalFiles`, `accepted`, `processedFiles`, `processedBytes`, `currentFile`,
 `elapsedMs`, `etaMs`, `evidenceCount`, `failedFiles`, `duplicateFiles`,
-`blockedFiles`, `warningFiles`, `skippedFiles` and up to 50 bounded `errors`
-(each with a stable `code` when one exists). `GET /v1/ingest/jobs?limit=` returns
+`updatedFiles`, `mediaAttached`, `blockedFiles`, `warningFiles`, `skippedFiles`
+and up to 50 bounded `errors` (each with a stable `code` when one exists —
+`unsupported_format`, `pdf.no_extractable_text`, `pdf.pdftotext_failed`, …).
+`GET /v1/ingest/jobs?limit=` returns
 the most recent jobs, newest first, topped up from the durable ledger so a
 restart never erases the history. Every receipt in `items` can carry parser
 `warnings[]` (a truncated PDF, a degraded rescue, a skipped embedded image —
-counted in `warningFiles`, never in `failedFiles`) and `duplicateOf`.
+counted in `warningFiles`, never in `failedFiles`), `duplicateOf`, `updated`,
+`replacedSourceUri` and `mediaAttached`.
 
 ## Vision backfill (`/v1/vision*`)
 

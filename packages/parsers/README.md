@@ -29,7 +29,7 @@ performs HTTP.
 | PPTX | `.pptx` | one section per slide in numeric slide order |
 | XLSX | `.xlsx` | one section per sheet, sparse cell references decoded to exact columns, shared strings, Excel 1900/1904 dates as ISO strings, chunked tables with repeated headers; `maxXlsxCells` budget |
 | EPUB | `.epub` | OPF spine reading order |
-| PDF | `.pdf` | `FlateDecode` content streams, `Tj`/`TJ` text operators |
+| PDF | `.pdf` | Poppler-first (`pdftotext -layout`), Docling, pure-JS `FlateDecode` + `ToUnicode` CMap fallback, optional bounded OCR; every layer quality-gated |
 | JSON / JSONL | `.json`, `.jsonl`, `.ndjson` | structured, searchable sections |
 | YAML / OpenAPI | `.yaml`, `.yml` | block maps/sequences, `\|`/`>` scalars |
 | Images | `.png`, `.jpg`, `.jpeg`, `.webp`, `.gif` | raster metadata stripped before hashing |
@@ -55,7 +55,8 @@ await parseDocument(bytes, filename, {
   maxXmlNodes: 50_000,                  // XML element ceiling
   doclingUrl: "http://localhost:5001",  // or DOCLING_SERVICE_URL
   doclingTimeoutMs: 300_000,            // 5 minutes
-  allowLocalPdfToText: true,            // optional pdftotext rescue
+  allowLocalPdfToText: true,            // poppler-first `pdftotext -layout`
+  allowLocalOcr: false,                 // opt-in `pdftoppm` + `tesseract`
   signal: abortController.signal,
 });
 ```
@@ -125,37 +126,103 @@ multi-byte sequence cut at the sample boundary never turns valid Japanese,
 Thai, emoji or dense German prose into a false binary verdict. Valid UTF-8
 prose stays text.
 
+A PDF that yields no readable text is **not** a thrown error: it comes back with
+an empty `markdown` and `metadata.errorCode` (`pdf.no_extractable_text` /
+`pdf.pdftotext_failed`, see below), so a bulk ingest can fail that one file
+without aborting the batch.
+
 `options.signal` (an `AbortSignal`) cancels an in-flight parse and rejects with
 an **`AbortError`** (`error.name === "AbortError"`), never a generic `Error`: a
 Docling upload is aborted and a running `pdftotext` child is killed. An aborted
 `parseDocument()` therefore stops an ingest job immediately instead of silently
 degrading to the pure-JS extractor.
 
-## Scanned PDFs and Docling
+## PDF extraction: Poppler-first, quality-gated, fail-closed
 
-PDF text is extracted in three steps:
+Hand-written content-stream readers are the *last* resort for real-world
+CID/Identity-H fonts, so PDF text is extracted in four steps and every layer is
+judged by the same multi-signal oracle:
 
 1. **Docling first** — when `doclingUrl` or `DOCLING_SERVICE_URL` is set, the
    original bytes are POSTed as `multipart/form-data` *before* any inflation or
    latin1 conversion (field `files` for official `docling-serve`
-   `POST /v1/convert/file`, `file` for custom sidecars). A successful Docling
-   result for a large PDF short-circuits local extraction entirely.
-2. **Pure-JS `ToUnicode` CMaps** — CID-encoded fonts (Office, LaTeX, German
-   umlauts) are decoded through the PDF's own CMap tables, bounded to 65 536
-   entries / iterations per document.
-3. **Optional local `pdftotext`** (poppler-utils) — only consulted when the
-   pure-JS result is thin or garbled and nothing better is configured. Disable
-   it with `allowLocalPdfToText: false`. Missing poppler is silent.
+   `POST /v1/convert/file`, `file` for custom sidecars). This is the highest
+   fidelity path, and the server-side OCR a scan needs when it is configured. A
+   Docling result that the oracle would call garbled is discarded instead of
+   indexed.
+2. **`pdftotext -layout` (poppler-first)** — poppler-utils is consulted *before*
+   any pure-JS stream inflation, because it is both faster and more faithful on
+   real CID fonts: a 1 MB CID-font PDF yields ~52 KB of clean text instead of
+   hundreds of chunks of `a\n\na\n\nÞÞ\n\na7ÞÞ` noise. Missing poppler
+   (`ENOENT`) is silent; `allowLocalPdfToText: false` disables the step.
+3. **Pure-JS `FlateDecode` + `ToUnicode` CMap fallback** — for environments
+   without poppler: content streams are inflated (bounded to 32 MiB per stream /
+   128 MiB per document) and CID-encoded fonts (Office, LaTeX, German umlauts)
+   are decoded through the PDF's own `ToUnicode` tables, bounded to 65,536
+   entries and 65,536 `bfchar`/`bfrange` iterations per document.
+4. **Optional bounded local OCR** — `allowLocalOcr: true` (default `false`)
+   renders at most 200 pages with `pdftoppm -png -r 200` and reads each with
+   `tesseract -l deu+eng`. The whole run shares one deadline, so a long scan can
+   never exceed it; missing binaries return `null` instead of an error.
+
+### `assessPdfTextQuality()` — the multi-signal oracle
+
+One ratio is not enough: `a\n\na\n\nÞÞ\n\na7ÞÞ` is 85 % `\p{L}` letters (`a` and
+`Þ` are both letters), so a letter-ratio test alone calls live CID garbage
+"clean". `assessPdfTextQuality(text)` therefore returns
+`{ readable, garbled, reasons, letterRatio, wordCharRatio, shortLineRatio,
+suspiciousGlyphRatio, entropyBits }` and fires a signal only when it really
+holds:
+
+| Signal (`reasons[]`) | What it catches |
+| --- | --- |
+| `low_letter_ratio` | glyph soup that is not prose (suppressed for numeric tables) |
+| `suspicious_glyphs` | `ÞþÐð`, soft hyphens, replacement characters, C0 controls, Latin-1 symbol noise above 8 % |
+| `mixed_glyph_tokens` | ASCII letters/digits tangled with a hard CID glyph (`a7ÞÞ`, `a*ÞÞ`) |
+| `fragmented_short_lines` | one- or two-character lines repeated down the page |
+| `low_word_ratio` | enough letters but almost no clean words |
+| `low_char_entropy` | a handful of glyphs repeated across 100+ characters |
+| `short_cid_garbage` | the exact short rattles (`a a ÞÞ a7ÞÞ`) with no real word |
+
+It is deliberately conservative in the other direction: German
+(`Bürodrehstühle`, `äöüßÄÖÜ`), Polish (`krzeseł`, `ąćęłńóśźż`), Nordic
+(`Ændringerne`, `Þórður`, `Guðrún`), CJK prose (`文章です。`) and numeric
+invoice/spec tables (`Artikel Menge … 1001 12 19,90`) all stay readable, because
+`Æ æ Ø ø` are never suspicious and a letters+digits table is not punctuation
+soup. `looksGarbledPdfText()` is the thin boolean wrapper every caller shares.
+
+### Fail-closed empty output
+
+A PDF with nothing readable returns an empty `markdown` — never a
+`_No extractable text._` placeholder — plus machine-readable metadata:
+
+```ts
+{
+  markdown: "",
+  metadata: {
+    noExtractableText: true,
+    errorCode: "pdf.no_extractable_text", // or "pdf.pdftotext_failed"
+    scanned: true,
+    garbled: true,
+    qualityReasons: ["suspicious_glyphs", "mixed_glyph_tokens"],
+  },
+}
+```
+
+| `metadata.errorCode` | Meaning | Ingest maps it to |
+| --- | --- | --- |
+| `pdf.no_extractable_text` | no layer produced readable text (a scan, or a text layer that is pure CID noise) | `422` per file — `pdf.no_extractable_text` in the job's `errors` |
+| `pdf.pdftotext_failed` | poppler is installed but *failed* on this file (crash, non-zero exit, timeout) | `502` per file — `pdf.pdftotext_failed`: the tool, not the document, failed |
 
 Timeouts and non-2xx Docling responses surface as `warnings`; a missing OCR
-service never turns a text PDF into an error. A scanned PDF without extractable
-text returns an empty `markdown` (the ingest layer rejects empty documents)
-rather than a fake placeholder.
+service never turns a text PDF into an error. Glyph gibberish is never indexed.
 
 ## Guarantees
 
 - Pure TypeScript + Node `node:zlib` / `node:crypto`: no native modules or
-  external binaries. Docling and `pdftotext` are strictly optional.
+  external binaries. Docling, `pdftotext`, `pdftoppm` and `tesseract` are
+  strictly optional; when they are absent the parsers still work and only the
+  fidelity of scanned PDFs changes.
 - ZIP entries are normalized, so `../` path traversal cannot escape the
   archive; oversized entries and archives are skipped with warnings.
 - Every result carries a SHA-256 of the original bytes and the original

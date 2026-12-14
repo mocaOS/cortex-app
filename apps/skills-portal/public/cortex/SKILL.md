@@ -704,8 +704,10 @@ curl -s <baseUrl>/health | jq '{tier: .capabilities.tier, ingest, docling: .capa
 - Both role blocks are **optional**: a fresh Tier A daemon omits them instead of spending a
   field on "off", so treat the absence as the honest negative.
 - **`capabilities.docling`** — `configured: true` means scanned and image-only PDFs are OCR'd
-  server-side. **Absent or `configured: false`** means no Docling on that server: parse locally
-  with `--local-parse --ocr`, or ask the operator for `DOCLING_SERVICE_URL`.
+  server-side. **Absent or `configured: false`** means no Docling on that server: text PDFs still
+  parse (Poppler-first), so only scans need `ocr: true` (server-side, when poppler and tesseract
+  are installed) or `--local-parse --ocr`; otherwise ask the operator for
+  `DOCLING_SERVICE_URL`.
 - **`capabilities.vision`** — the optional fourth light beside the three tier lights:
   `{ active, mode: "dedicated" | "fallback" | "off", model, concurrency, reason }`. `dedicated`
   is `CORTEX_VISION_MODEL` (plus `CORTEX_VISION_BASE_URL` / `CORTEX_VISION_API_KEY`),
@@ -721,23 +723,53 @@ curl -s <baseUrl>/health | jq '{tier: .capabilities.tier, ingest, docling: .capa
 | Artifact | Run | What survives |
 |---|---|---|
 | Cortex **v1 library export ZIP** (`manifest.json` + `documents.ndjson` / `chunks.ndjson`) | `cortex import-v1 <export.zip>` | the graph, entities, relations and beliefs — ingesting the entries raw loses them, so `ingest-dir` refuses that ZIP and points here |
-| raw **documents ZIP** (`documents-N-files.zip`) or a document folder | `cortex ingest-dir <dir\|zip> --daemon <url> --checkpoint import.ckpt.json --dedupe-content` | signed evidence per document, streamed from ZIP entries in bounded batches |
+| raw **documents ZIP** (`documents-N-files.zip`) or a document folder | `cortex ingest-dir <dir\|zip> --daemon <url> --checkpoint import.ckpt.json --chunk` — the **primary production path**; no `--local-parse` needed for text PDFs | signed evidence per document, streamed from ZIP entries in bounded batches; the server does the extraction |
 | already-extracted Markdown, or one binary per call | `POST /v1/ingest/batch` | the same write path over HTTP |
 
 `ingest-dir` routes `.pdf`, `.docx`, `.pptx`, `.xlsx`, `.xml`, `.md`, `.html`, `.csv`, `.json`,
 `.yaml`, `.rst`, plain text and images (`.png`, `.jpg`, `.jpeg`, `.webp`, `.gif`). `--checkpoint`
-makes a rerun skip completed files, `--dedupe-content` skips a body an earlier file already
-carried (`foo.docx` vs `foo (1).docx`), and `--local-parse --ocr` parses on the client and
-uploads clean Markdown when the server has no Docling.
+makes a rerun skip completed files. Raw import is the default and the honest one: the daemon
+extracts the uploaded bytes itself, so `--local-parse --ocr` is only the escape hatch for a
+server with no extraction tooling.
+
+**The server's PDF pipeline is Poppler-first and fail-closed.** Per file it tries Docling
+(`DOCLING_SERVICE_URL`, the highest-fidelity path and the server-side OCR for scans) → `pdftotext -layout` (poppler-utils,
+*before* any pure-JS stream inflation) → the pure-JS `FlateDecode` + `ToUnicode` CMap reader
+(hosts without poppler) → optional bounded OCR (`ocr: true`). Every layer's output is judged by
+one multi-signal quality oracle (letter and clean-word ratios, CID glyph noise, short-line
+fragmentation, character entropy, numeric-table tolerance), so German/Polish/Nordic/CJK prose
+and numeric tables stay readable while `a\n\na\n\nÞÞ\n\na7ÞÞ` glyph noise never is. A file with
+nothing readable fails **that file** with `pdf.no_extractable_text` (`422`) and an installed
+`pdftotext` that crashed, timed out or exited non-zero fails it with `pdf.pdftotext_failed`
+(`502`) — glyph gibberish is never indexed, and the rest of the job continues.
+
+**`dedupeByContent: true` skips duplicate text, never duplicate images.** Each parsed body is
+normalised and hashed; a file whose body an earlier active document already carries is skipped
+(`duplicateOf`) and writes no twin chunk — but its embedded images are still extracted and
+registered under that existing parent evidence (`mediaAttached`), so a re-import does not lose
+its diagrams.
+
+**Re-ingest is idempotent.** `reconcile` accepts `"auto"` (default), `"attach_media"`,
+`"supersede"` or `"none"`, on `ingest-dir` (`--reconcile <auto|attach_media|supersede|none>`) and
+on both HTTP routes. Before anything is written, `auto` resolves the incoming file against the
+scope's active evidence: the same URI with unchanged content attaches media only
+(`updatedFiles`), the same URI with changed content supersedes the previous revision
+(`replacedSourceUri`), and a raw original that matches an **interim converted Markdown**
+sibling (`report.pdf` ⇄ `report.pdf.md`) keeps that document — its Tier D enrichment survives —
+while attaching the raw images; a stale conversion is superseded instead. `attach_media` never
+supersedes, `supersede` always replaces the matched document, `none` disables reconciliation.
+Sibling matching is conservative: it needs a name match plus token similarity ≥ 0.45 (≥ 0.20
+when the document declares the incoming filename), refuses an ambiguous tie, and only ever
+considers converted-Markdown siblings, so `budget.docx` never absorbs `budget.xlsx`.
 
 **HTTP batch.** Prefer `multipart/form-data` for large raw binaries up to `ingest.maxFileBytes`
 (90 MB), staying under `ingest.maxBatchBytes` and `ingest.maxFiles`. For text you already
 extracted, JSON is cheaper:
-`{ "files": [{ "name": "notes.md", "text": "..." }], "chunk": true, "dedupeByContent": true }`.
+`{ "files": [{ "name": "notes.md", "text": "..." }], "chunk": true, "dedupeByContent": true, "reconcile": "auto" }`.
 Then follow the job instead of assuming it finished:
 
 ```bash
-GET  /v1/ingest/status?jobId=...   # currentFile, processedBytes, etaMs, warningFiles, items[].warnings
+GET  /v1/ingest/status?jobId=...   # currentFile, processedBytes, etaMs, warningFiles, updatedFiles, mediaAttached, items[].warnings
 POST /v1/ingest/abort              # stop the named job (or this scope's running one)
 ```
 
@@ -745,11 +777,14 @@ Read the warnings, not just the status code: `items[].warnings` and `warningFile
 per-file problems on a committed file (a slide with no text, CID-encoded/garbled PDF text, or
 skipped invalid JSONL lines), while `errors[]` and `failedFiles` carry the files that produced
 nothing. An unrecognised binary — a plain `.zip` uploaded raw, a legacy `.doc` — fails with the
-stable `unsupported_format` code (`415` when it answers the request directly). A scanned PDF
-with no OCR fails **that file** cleanly as `evidence.empty` (`"<name> produced no readable
-text"`) instead of storing empty placeholder evidence, and the rest of the job continues. The
-local parser is the one that warns first: `cortex ingest-dir --local-parse` (or `parseDocument`)
-reports `PDF appears to be scanned; set doclingUrl or DOCLING_SERVICE_URL for OCR`.
+stable `unsupported_format` code (`415` when it answers the request directly). A PDF that yields
+no readable text fails **that file** cleanly with `pdf.no_extractable_text` (`422`), and a
+`pdftotext` that broke on the file fails it with `pdf.pdftotext_failed` (`502`), instead of
+storing empty placeholder evidence; the rest of the job continues. The local parser warns first
+when you do parse on the client: `cortex ingest-dir --local-parse` (or `parseDocument`) reports
+`PDF appears to be scanned; set doclingUrl or DOCLING_SERVICE_URL for OCR`.
+Reconciled files are visible in `updatedFiles` / `items[].updated`, and images attached under an
+existing document in `mediaAttached`.
 
 ### Vision backfill for embedded diagrams and screenshots
 
