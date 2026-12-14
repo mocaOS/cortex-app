@@ -1,0 +1,1539 @@
+/**
+ * Wave V1c — multimodal (vision) captioning + resumable backfill.
+ *
+ * A document's meaning often lives in its images: an architecture diagram, a
+ * screenshot of a workflow, a chart, a table render. Text-only extraction can
+ * never cite them, so recall silently loses exactly the evidence a reader
+ * needs. This module turns a local verified raster image into *governed*
+ * evidence:
+ *
+ *  1. **Strict caption contract** (`VisionCaptionPayload`). The model returns
+ *     one JSON object: a title, the verbatim `visible_text`, a semantic
+ *     `description`, grounded `entities`/`relations` and a `confidence`.
+ *     `VISION_PROMPT_HASH` (SHA-256 of the system prompt) is a stable cache-key
+ *     component: changing the prompt re-opens every image instead of silently
+ *     reusing captions the new prompt would never produce.
+ *  2. **SSRF-safe multimodal transport** (`OpenAICompatibleVisionClient`). The
+ *     only URL the client ever builds is `data:<raster>;base64,<bytes>` from
+ *     local verified raster MIME types (`image/png`, `image/jpeg`,
+ *     `image/webp`, `image/gif`). An `image/svg+xml`, an `http://` reference or
+ *     a caller-supplied `data:` URI is rejected *before* a socket is opened, so
+ *     a poisoned image row can never make the worker fetch an attacker URL.
+ *     Request shape, polite HTTP 429 backoff, abort semantics and JSON
+ *     extraction are the same conventions `llm.ts` already established
+ *     (`isVeniceEndpointUrl`, `resolveRateLimitWaitMs`,
+ *     `MAX_RATE_LIMIT_RETRIES`, `CompilerLlmError`, fenced-JSON tolerance).
+ *  3. **Citable Markdown** (`formatVisionEvidenceMarkdown`). The derived
+ *     evidence is plain Markdown — `# title`, `> Source:`, `## Description`,
+ *     `## Visible Text` verbatim, plus a structured entities/relations
+ *     summary — so FTS5, dense embeddings, Auto-KG and verbatim quote-verified
+ *     `assertBelief()` all work on image evidence exactly as on text evidence.
+ *  4. **Resumable, idempotent backfill** (`VisionBackfillWorker`). Pending
+ *     images are captioned under a bounded concurrency pool; a
+ *     `(image_sha256, model_id, prompt_hash)` cache means a byte-identical
+ *     image is never paid for twice, one poisoned image never drops its
+ *     neighbours, `vision.unsupported` stops the run cleanly, and every
+ *     derived record is linked `strict` to its parent document evidence so
+ *     forgetting the parent atomically retracts and crypto-shreds the image
+ *     evidence.
+ *
+ * The worker touches the graph only through the two ports declared here
+ * (`VisionStorePort`, `VisionEnginePort`). Both are structural supersets of the
+ * Wave-2 `VisionStore` rows and `CortexEngine` methods, so wiring is an
+ * identity assignment rather than an adapter.
+ */
+
+import {
+  sha256Hex,
+  type BeliefInput,
+  type EvidenceInput,
+  type PrincipalKeypair,
+} from "@mocaos/cortex-core";
+
+import {
+  CompilerLlmError,
+  MAX_RATE_LIMIT_RETRIES,
+  estimateTokenCount,
+  extractJsonFromText,
+  isVeniceEndpointUrl,
+  resolveRateLimitWaitMs,
+  stripThinkingBlocks,
+  type CompilerFetch,
+  type CompilerLlmUsage,
+} from "./llm.ts";
+
+/* ------------------------------------------------------------------ contract */
+
+/**
+ * Bumping the caption contract re-opens every cached caption: the version is
+ * exported so a store can persist it next to `prompt_hash` and migrators can
+ * tell "old prompt" from "different model".
+ */
+export const VISION_CAPTION_PROMPT_VERSION = "cortex/vision-caption@1";
+
+/** Raster types the transport is allowed to inline as a `data:` URL. */
+export const VISION_RASTER_MIME_TYPES = [
+  "image/png",
+  "image/jpeg",
+  "image/webp",
+  "image/gif",
+] as const;
+
+export type VisionRasterMimeType = (typeof VISION_RASTER_MIME_TYPES)[number];
+
+/** One entity the image grounds. */
+export interface VisionCaptionEntity {
+  name: string;
+  type: string;
+}
+
+/** One relation between two entities the image grounds. */
+export interface VisionCaptionRelation {
+  from: string;
+  type: string;
+  to: string;
+}
+
+/** The only shape the caption model is allowed to answer with. */
+export interface VisionCaptionPayload {
+  title: string;
+  visible_text: string;
+  description: string;
+  entities: VisionCaptionEntity[];
+  relations: VisionCaptionRelation[];
+  confidence: number;
+}
+
+/**
+ * The caption system prompt. Byte-stable: `VISION_PROMPT_HASH` is its SHA-256,
+ * so any edit — even whitespace — opens a new cache generation.
+ */
+export const VISION_CAPTION_SYSTEM_PROMPT = [
+  "You caption images extracted from documents. Your caption becomes verbatim-citable",
+  "evidence in a governed knowledge graph, so every word must be defensible.",
+  "",
+  "Answer with ONE JSON object and nothing else:",
+  '{ "title": string, "visible_text": string, "description": string, ' +
+    '"entities": [{ "name": string, "type": string }], ' +
+    '"relations": [{ "from": string, "type": string, "to": string }], "confidence": number }',
+  "",
+  "Rules:",
+  "1. visible_text: transcribe ONLY text that is clearly legible, verbatim, line by line.",
+  "   Never invent, correct, translate, expand or complete a label, number, code or name.",
+  "2. description: describe the semantic content — the workflow, architecture, data series,",
+  "   chart axes, table columns, legend meaning or UI state the image conveys, and what it",
+  "   says about the parent document. Never describe decorative pixels, colours or layout.",
+  "3. entities: the concrete entities the image grounds (systems, products, actors, metrics,",
+  "   identifiers). `type` is a short lower-case category such as system, actor, metric.",
+  "4. relations: only relations whose `from` and `to` are entities listed above and whose",
+  "   evidence is visible. `type` is a short lower-case verb phrase such as calls, reads_from.",
+  "5. confidence: a number between 0 and 1 for how much of the image you could actually read",
+  "   and ground. Be conservative; never guess.",
+  '6. Decorative, blank, logo-only, spacer, divider or unreadable noise: return ' +
+    '{"title":"","visible_text":"","description":"","entities":[],"relations":[],"confidence":0}',
+  "7. No markdown fences, no commentary, no explanation outside the JSON object.",
+].join("\n");
+
+/** SHA-256 of {@link VISION_CAPTION_SYSTEM_PROMPT}: the prompt half of the cache key. */
+export const VISION_PROMPT_HASH = sha256Hex(VISION_CAPTION_SYSTEM_PROMPT);
+
+/** Letting a decorative image into the graph is worse than skipping a caption. */
+export const VISION_DEFAULT_LOW_SIGNAL_CONFIDENCE_THRESHOLD = 0.15;
+
+/** Default per-image endpoint timeout. */
+export const VISION_DEFAULT_TIMEOUT_MS = 60_000;
+
+/** Default parallel caption calls per run. */
+export const VISION_DEFAULT_CONCURRENCY = 4;
+
+/** A run never fans out wider than this, whatever the caller passes. */
+export const VISION_MAX_CONCURRENCY = 32;
+
+/**
+ * `sourceClass` for derived image evidence. `EvidenceInput.sourceClass` is a
+ * plain `string` in `packages/core/src/types.ts` (there is no `SourceClass`
+ * union — `SOURCE_CLASSES` in `packages/mcp` is an advisory Zod enum), so this
+ * is a semantic choice: an agent wrote the caption, the parent document keeps
+ * its own class and the strict derivation link is what carries provenance.
+ */
+export const VISION_EVIDENCE_SOURCE_CLASS = "agent_artifact";
+
+/** Query-independent default output budget for one caption. */
+export const VISION_DEFAULT_MAX_TOKENS = 1_024;
+
+/** Relations asserted as grounded beliefs per image (a hub cannot flood a run). */
+export const MAX_VISION_RELATION_BELIEFS = 8;
+
+/** Entities/relations kept per caption; the model cannot bloat evidence. */
+const MAX_VISION_ENTITIES = 64;
+const MAX_VISION_RELATIONS = 64;
+
+/* ---------------------------------------------------------------- image input */
+
+/** One local, verified raster image about to be inlined. */
+export interface VisionImageInput {
+  /** Base64 bytes with NO `data:` prefix and no external URL. */
+  dataBase64: string;
+  /** Must be one of {@link VISION_RASTER_MIME_TYPES}; SVG is rejected. */
+  mimeType: string;
+  /** Content address of the bytes, when the store already verified it. */
+  imageSha256?: string;
+}
+
+/** Deterministic, non-secret context used to build the caption user prompt. */
+export interface VisionCaptionPromptMeta {
+  parentSourceUri?: string;
+  pageNumber?: number;
+  mediaName?: string;
+}
+
+/** Per-call options; every field is optional and trailing. */
+export interface VisionCaptionRequestOptions {
+  signal?: AbortSignal;
+  maxTokens?: number;
+  meta?: VisionCaptionPromptMeta;
+  /** Override for one call; the cache key always uses {@link VisionLlmClient.promptHash}. */
+  systemPrompt?: string;
+}
+
+export interface VisionCaptionCompletion {
+  payload: VisionCaptionPayload;
+  usage: CompilerLlmUsage;
+}
+
+/**
+ * The only vision capability the backfill worker needs: caption one local
+ * raster image and report token usage honestly.
+ */
+export interface VisionLlmClient {
+  readonly model: string;
+  /** Stable, non-secret endpoint identity recorded on derived beliefs. */
+  readonly endpointLabel?: string;
+  /** SHA-256 of the exact system prompt; the prompt component of the cache key. */
+  readonly promptHash?: string;
+  captionImage(
+    image: VisionImageInput,
+    options?: VisionCaptionRequestOptions,
+  ): Promise<VisionCaptionCompletion>;
+}
+
+/* ------------------------------------------------------------- SSRF guard */
+
+/** Lower-cases a MIME type and drops parameters; `undefined` when not raster. */
+export function normalizeVisionMimeType(mimeType: string): VisionRasterMimeType | undefined {
+  if (typeof mimeType !== "string") return undefined;
+  const base = (mimeType.split(";")[0] ?? "").trim().toLowerCase();
+  return (VISION_RASTER_MIME_TYPES as readonly string[]).includes(base)
+    ? (base as VisionRasterMimeType)
+    : undefined;
+}
+
+/** True when `mimeType` is an allowed local raster type. */
+export function isAllowedVisionRasterMime(mimeType: string): boolean {
+  return normalizeVisionMimeType(mimeType) !== undefined;
+}
+
+/**
+ * Base64 body of the inlined image: whitespace removed, no `data:` prefix, no
+ * URL scheme. Returns `undefined` when the value is not local base64.
+ */
+export function normalizeVisionBase64(dataBase64: string): string | undefined {
+  if (typeof dataBase64 !== "string") return undefined;
+  const trimmed = dataBase64.trim();
+  if (trimmed.length === 0) return undefined;
+  // An external reference (`http://`, `https://`, `file://`, …) or a
+  // caller-built `data:` URI must never reach the request.
+  if (/^data:/i.test(trimmed) || /^[a-z][a-z0-9+.-]*:/i.test(trimmed)) return undefined;
+  const compact = trimmed.replace(/\s+/g, "");
+  if (!/^[A-Za-z0-9+/]+={0,2}$/.test(compact)) return undefined;
+  if (compact.length % 4 === 1) return undefined;
+  return compact;
+}
+
+/**
+ * SSRF guard: throws `CompilerLlmError("vision.invalid_image")` unless the
+ * image is a local base64 raster. Runs before any request is built, so a bad
+ * row costs zero sockets.
+ */
+export function assertLocalVisionImage(image: VisionImageInput): VisionRasterMimeType {
+  if (!image || typeof image !== "object") {
+    throw new CompilerLlmError("vision.invalid_image", "an image input is required");
+  }
+  const mimeType = normalizeVisionMimeType(image.mimeType);
+  if (mimeType === undefined) {
+    throw new CompilerLlmError(
+      "vision.invalid_image",
+      `mime type "${String(image.mimeType)}" is not a local raster image type`,
+      { allowedMimeTypes: [...VISION_RASTER_MIME_TYPES] },
+    );
+  }
+  const dataBase64 = normalizeVisionBase64(image.dataBase64);
+  if (dataBase64 === undefined) {
+    throw new CompilerLlmError(
+      "vision.invalid_image",
+      "image bytes must be local base64, never an external URL or data: URI",
+      { reference: String(image.dataBase64 ?? "").slice(0, 96) },
+    );
+  }
+  return mimeType;
+}
+
+/** The ONE URL shape the client may send: `data:<raster>;base64,<local bytes>`. */
+export function buildVisionImageDataUrl(image: VisionImageInput): string {
+  const mimeType = assertLocalVisionImage(image);
+  const dataBase64 = normalizeVisionBase64(image.dataBase64) ?? "";
+  return `data:${mimeType};base64,${dataBase64}`;
+}
+
+/* -------------------------------------------------------------- prompt build */
+
+/** Deterministic caption user prompt; only non-secret document context. */
+export function buildVisionCaptionUserPrompt(meta: VisionCaptionPromptMeta = {}): string {
+  const lines = ["Caption the attached image for verbatim-citable document evidence."];
+  const ready = typeof meta.mediaName === "string" ? meta.mediaName.trim() : "";
+  if (ready.length > 0) lines.push(`Media name: ${ready}`);
+  const source = typeof meta.parentSourceUri === "string" ? meta.parentSourceUri.trim() : "";
+  if (source.length > 0) lines.push(`Parent document: ${source}`);
+  if (typeof meta.pageNumber === "number" && Number.isFinite(meta.pageNumber)) {
+    lines.push(`Page: ${Math.trunc(meta.pageNumber)}`);
+  }
+  lines.push("Return ONLY the JSON object described in the system prompt.");
+  return lines.join("\n");
+}
+
+/* --------------------------------------------------------------- payload parse */
+
+function asRecord(value: unknown): Record<string, unknown> | undefined {
+  return value && typeof value === "object" && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : undefined;
+}
+
+/** Collapses newlines/whitespace and bounds one inline Markdown fragment. */
+function cleanInline(value: unknown, maxLength: number): string {
+  if (typeof value !== "string") return "";
+  return value.replace(/\s+/gu, " ").trim().slice(0, maxLength);
+}
+
+/** Keeps verbatim line structure, trailing whitespace and control noise removed. */
+function cleanVerbatim(value: unknown, maxLength: number): string {
+  if (typeof value !== "string") return "";
+  return value
+    .replace(/\r\n?/gu, "\n")
+    .split("\n")
+    .map((line) => line.replace(/[ \t]+$/u, ""))
+    .join("\n")
+    .trim()
+    .slice(0, maxLength);
+}
+
+function normalizeVisionEntities(value: unknown): VisionCaptionEntity[] {
+  if (!Array.isArray(value)) return [];
+  const entities: VisionCaptionEntity[] = [];
+  const seen = new Set<string>();
+  for (const entry of value) {
+    const record = asRecord(entry);
+    if (!record) continue;
+    const name = cleanInline(record.name, 200);
+    if (name.length === 0) continue;
+    const key = name.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    entities.push({ name, type: cleanInline(record.type, 64) });
+    if (entities.length >= MAX_VISION_ENTITIES) break;
+  }
+  return entities;
+}
+
+function normalizeVisionRelations(value: unknown): VisionCaptionRelation[] {
+  if (!Array.isArray(value)) return [];
+  const relations: VisionCaptionRelation[] = [];
+  const seen = new Set<string>();
+  for (const entry of value) {
+    const record = asRecord(entry);
+    if (!record) continue;
+    const from = cleanInline(record.from, 200);
+    const to = cleanInline(record.to, 200);
+    const type = cleanInline(record.type, 96);
+    if (from.length === 0 || type.length === 0 || to.length === 0) continue;
+    const key = `${from.toLowerCase()}\u0000${type.toLowerCase()}\u0000${to.toLowerCase()}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    relations.push({ from, type, to });
+    if (relations.length >= MAX_VISION_RELATIONS) break;
+  }
+  return relations;
+}
+
+function clampConfidence(value: unknown): number {
+  if (typeof value !== "number" || !Number.isFinite(value)) return 0;
+  return Math.min(1, Math.max(0, value));
+}
+
+/**
+ * Validates and normalizes one model answer onto {@link VisionCaptionPayload}.
+ *
+ * Tolerant by design: a missing array is empty, a junk members is dropped, a
+ * `confidence` of `3.7` is clamped to `1`. A non-object answer is a transport
+ * failure, not a valid "empty" caption.
+ */
+export function parseVisionCaptionPayload(value: unknown): VisionCaptionPayload {
+  const record = asRecord(value);
+  if (!record) {
+    throw new CompilerLlmError(
+      "vision.invalid_payload",
+      "caption response was not a JSON object",
+      { preview: JSON.stringify(value)?.slice(0, 240) ?? "" },
+    );
+  }
+  return {
+    title: cleanInline(record.title, 200),
+    visible_text: cleanVerbatim(record.visible_text, 8_000),
+    description: cleanVerbatim(record.description, 4_000),
+    entities: normalizeVisionEntities(record.entities),
+    relations: normalizeVisionRelations(record.relations),
+    confidence: clampConfidence(record.confidence),
+  };
+}
+
+/**
+ * True when a caption carries no usable signal: unreadable, decorative or
+ * blank. Requires all three gates so a low-confidence but legible image still
+ * becomes evidence.
+ */
+export function isLowSignalVisionPayload(
+  payload: VisionCaptionPayload,
+  lowSignalConfidenceThreshold = VISION_DEFAULT_LOW_SIGNAL_CONFIDENCE_THRESHOLD,
+): boolean {
+  const threshold =
+    typeof lowSignalConfidenceThreshold === "number" &&
+    Number.isFinite(lowSignalConfidenceThreshold)
+      ? Math.min(1, Math.max(0, lowSignalConfidenceThreshold))
+      : VISION_DEFAULT_LOW_SIGNAL_CONFIDENCE_THRESHOLD;
+  return (
+    payload.confidence < threshold &&
+    payload.visible_text.trim().length === 0 &&
+    payload.description.trim().length < 20
+  );
+}
+
+/* --------------------------------------------------------------- transport */
+
+export interface OpenAICompatibleVisionClientOptions {
+  /** Base URL, e.g. `http://localhost:11434/v1` or `https://api.venice.ai/api/v1`. */
+  baseUrl: string;
+  model: string;
+  /** Bearer token. Omit for local endpoints that need no auth. */
+  apiKey?: string;
+  /** Override the endpoint identity recorded on derived beliefs (never secrets). */
+  endpointLabel?: string;
+  /** Per-image timeout. Default {@link VISION_DEFAULT_TIMEOUT_MS}. */
+  timeoutMs?: number;
+  temperature?: number;
+  /** Injectable fetch for tests and custom dispatchers. */
+  fetch?: CompilerFetch;
+  headers?: Record<string, string>;
+  /**
+   * Ask a hybrid-reasoning model to skip its thinking phase. Venice answers
+   * HTTP 400 to `chat_template_kwargs` and gets `reasoning_effort: "none"`
+   * instead (see {@link isVeniceEndpointUrl}); one fallback retry remembers a
+   * rejection. Default `true`.
+   */
+  disableThinking?: boolean;
+  /** Upper bound for one polite HTTP 429 wait. Default 15_000 ms. */
+  maxRateLimitWaitMs?: number;
+  /** Default `max_tokens` for one caption. Default {@link VISION_DEFAULT_MAX_TOKENS}. */
+  maxTokens?: number;
+  /** Override the caption system prompt (the cache key re-hashes it). */
+  systemPrompt?: string;
+}
+
+/** Abort-aware sleep: `false` the moment `signal` aborts, timer always cleared. */
+function waitForRetry(ms: number, signal?: AbortSignal): Promise<boolean> {
+  if (signal?.aborted) return Promise.resolve(false);
+  if (ms <= 0) return Promise.resolve(true);
+  return new Promise<boolean>((resolve) => {
+    const finish = (elapsed: boolean): void => {
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", onAbort);
+      resolve(elapsed);
+    };
+    const onAbort = (): void => finish(false);
+    const timer = setTimeout(() => finish(true), ms);
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
+/** True when a 400/422 body names the optional thinking parameter. */
+function rejectsThinkingParameter(status: number, body: string, venice: boolean): boolean {
+  if (status !== 400 && status !== 422) return false;
+  const lower = body.toLowerCase();
+  return venice
+    ? lower.includes("reasoning_effort") || lower.includes("reasoning effort")
+    : lower.includes("chat_template_kwargs") || lower.includes("enable_thinking");
+}
+
+/**
+ * True when a 400/422 body says the model cannot take an image at all, e.g.
+ * `"this model does not support image input"`, `"vision is not supported"`,
+ * `"unknown modality: image"`. A caller stops the run instead of marking every
+ * remaining image failed against a text-only endpoint.
+ */
+export function isVisionUnsupportedProviderError(status: number, body: string): boolean {
+  if (status !== 400 && status !== 422) return false;
+  const lower = body.toLowerCase();
+  const modality = /image|vision|multimodal|multi-modal|image_url/.test(lower);
+  if (!modality) return false;
+  return (
+    /unsupported|not supported|does not support|doesn't support|no support/.test(lower) ||
+    /unknown modality|invalid content|only text/.test(lower)
+  );
+}
+
+function asFiniteNumber(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isFinite(value) ? value : undefined;
+}
+
+function normalizeVisionUsage(
+  payload: unknown,
+  promptText: string,
+  completionText: string,
+): CompilerLlmUsage {
+  const record = asRecord(asRecord(payload)?.usage);
+  const input =
+    asFiniteNumber(record?.prompt_tokens) ??
+    asFiniteNumber(record?.input_tokens) ??
+    estimateTokenCount(promptText);
+  const output =
+    asFiniteNumber(record?.completion_tokens) ??
+    asFiniteNumber(record?.output_tokens) ??
+    estimateTokenCount(completionText);
+  const details = asRecord(record?.prompt_tokens_details);
+  const cachedRaw =
+    asFiniteNumber(details?.cached_tokens) ?? asFiniteNumber(record?.cache_read_input_tokens);
+  const roundedInput = Math.max(0, Math.round(input));
+  const cached =
+    cachedRaw === undefined
+      ? undefined
+      : Math.min(roundedInput, Math.max(0, Math.round(cachedRaw)));
+  return {
+    inputTokens: roundedInput,
+    outputTokens: Math.max(0, Math.round(output)),
+    ...(cached !== undefined ? { cachedInputTokens: cached } : {}),
+  };
+}
+
+function extractVisionMessageContent(payload: unknown): string {
+  const choices = asRecord(payload)?.choices;
+  if (!Array.isArray(choices) || choices.length === 0) {
+    throw new CompilerLlmError("llm.missing_content", "response did not contain any choices");
+  }
+  const first = asRecord(choices[0]);
+  const content = asRecord(first?.message)?.content;
+  if (typeof content === "string") return content;
+  if (Array.isArray(content)) {
+    const joined = content
+      .map((part) => {
+        if (typeof part === "string") return part;
+        const text = asRecord(part)?.text;
+        return typeof text === "string" ? text : "";
+      })
+      .join("");
+    if (joined.length > 0) return joined;
+  }
+  throw new CompilerLlmError("llm.missing_content", "response message did not contain content");
+}
+
+/**
+ * OpenAI-compatible multimodal `/chat/completions` client.
+ *
+ * Contract:
+ *   - one `image_url` part whose URL is a local `data:` raster (SSRF guard)
+ *   - `temperature: 0`, `response_format: { type: "json_object" }`
+ *   - Venice gets `venice_parameters.include_venice_system_prompt: false` and
+ *     `reasoning_effort: "none"`; every other endpoint gets
+ *     `chat_template_kwargs: { enable_thinking: false }` — each with exactly one
+ *     remembered fallback retry
+ *   - per-image timeout linked to the caller's `AbortSignal`; a caller abort
+ *     is `CompilerLlmError("llm.aborted")` immediately, never a slow-endpoint
+ *     `llm.timeout`
+ *   - polite HTTP 429 backoff for at most {@link MAX_RATE_LIMIT_RETRIES} retries
+ *   - `vision.unsupported` when the provider rejects images outright
+ */
+export class OpenAICompatibleVisionClient implements VisionLlmClient {
+  readonly model: string;
+  readonly endpointLabel: string;
+  readonly systemPrompt: string;
+  readonly promptHash: string;
+  private readonly url: string;
+  private readonly apiKey?: string;
+  private readonly timeoutMs: number;
+  private readonly temperature: number;
+  private readonly fetchImpl: CompilerFetch;
+  private readonly extraHeaders: Record<string, string>;
+  private readonly disableThinking: boolean;
+  private readonly maxRateLimitWaitMs: number;
+  private readonly maxTokens: number;
+  private readonly veniceEndpoint: boolean;
+  /** `null` until the endpoint answered once; `false` after it rejected the flag. */
+  private thinkingFlagAccepted: boolean | null = null;
+
+  constructor(options: OpenAICompatibleVisionClientOptions) {
+    if (!options || typeof options.baseUrl !== "string" || options.baseUrl.trim().length === 0) {
+      throw new CompilerLlmError("llm.invalid_base_url", "baseUrl is required");
+    }
+    if (typeof options.model !== "string" || options.model.trim().length === 0) {
+      throw new CompilerLlmError("llm.invalid_model", "model is required");
+    }
+
+    let parsed: URL;
+    try {
+      parsed = new URL(options.baseUrl);
+    } catch {
+      throw new CompilerLlmError("llm.invalid_base_url", "baseUrl must be an absolute URL", {
+        baseUrl: options.baseUrl,
+      });
+    }
+
+    const trimmed = options.baseUrl.replace(/\/+$/, "");
+    this.url = trimmed.endsWith("/chat/completions") ? trimmed : `${trimmed}/chat/completions`;
+    this.model = options.model;
+    const path = parsed.pathname.replace(/\/+$/, "");
+    this.endpointLabel = options.endpointLabel ?? `${parsed.host}${path}`;
+    this.systemPrompt = options.systemPrompt ?? VISION_CAPTION_SYSTEM_PROMPT;
+    this.promptHash = sha256Hex(this.systemPrompt);
+    this.apiKey = options.apiKey;
+    this.timeoutMs = Math.max(1_000, options.timeoutMs ?? VISION_DEFAULT_TIMEOUT_MS);
+    this.temperature = options.temperature ?? 0;
+    this.fetchImpl = options.fetch ?? globalThis.fetch;
+    this.extraHeaders = options.headers ?? {};
+    this.disableThinking = options.disableThinking !== false;
+    this.maxRateLimitWaitMs =
+      typeof options.maxRateLimitWaitMs === "number" &&
+      Number.isFinite(options.maxRateLimitWaitMs) &&
+      options.maxRateLimitWaitMs >= 0
+        ? options.maxRateLimitWaitMs
+        : 15_000;
+    this.maxTokens =
+      typeof options.maxTokens === "number" && Number.isFinite(options.maxTokens)
+        ? Math.max(1, Math.floor(options.maxTokens))
+        : VISION_DEFAULT_MAX_TOKENS;
+    this.veniceEndpoint = isVeniceEndpointUrl(this.url);
+
+    if (typeof this.fetchImpl !== "function") {
+      throw new CompilerLlmError(
+        "llm.fetch_unavailable",
+        "no fetch implementation is available; pass options.fetch",
+      );
+    }
+  }
+
+  async captionImage(
+    image: VisionImageInput,
+    options: VisionCaptionRequestOptions = {},
+  ): Promise<VisionCaptionCompletion> {
+    // SSRF guard first: a bad row never opens a socket and never reaches the body.
+    const imageUrl = buildVisionImageDataUrl({ ...image });
+    const signal = options.signal;
+    const systemPrompt = options.systemPrompt ?? this.systemPrompt;
+    const userPrompt = buildVisionCaptionUserPrompt(options.meta ?? {});
+    const maxTokens = Math.max(1, Math.floor(options.maxTokens ?? this.maxTokens));
+
+    const headers: Record<string, string> = {
+      "content-type": "application/json",
+      accept: "application/json",
+      ...this.extraHeaders,
+    };
+    if (this.apiKey && this.apiKey.length > 0) headers.authorization = `Bearer ${this.apiKey}`;
+
+    const abortedError = (): CompilerLlmError =>
+      new CompilerLlmError("llm.aborted", "vision request aborted", {
+        endpoint: this.endpointLabel,
+        model: this.model,
+      });
+    if (signal?.aborted) throw abortedError();
+
+    let includeThinkingFlag = this.disableThinking && this.thinkingFlagAccepted !== false;
+    let thinkingFallbackUsed = false;
+    let rateLimitRetries = 0;
+
+    for (;;) {
+      if (signal?.aborted) throw abortedError();
+      const controller = new AbortController();
+      let timedOut = false;
+      const timer = setTimeout(() => {
+        timedOut = true;
+        controller.abort();
+      }, this.timeoutMs);
+      const onCallerAbort = (): void => controller.abort();
+      signal?.addEventListener("abort", onCallerAbort, { once: true });
+      let text: string;
+      let status: number;
+      let rateLimitHeaders: Headers | undefined;
+      try {
+        const response = await this.fetchImpl(this.url, {
+          method: "POST",
+          headers,
+          signal: controller.signal,
+          body: JSON.stringify({
+            model: this.model,
+            temperature: this.temperature,
+            max_tokens: maxTokens,
+            response_format: { type: "json_object" },
+            ...(this.veniceEndpoint
+              ? {
+                  venice_parameters: { include_venice_system_prompt: false },
+                  ...(includeThinkingFlag ? { reasoning_effort: "none" } : {}),
+                }
+              : includeThinkingFlag
+                ? { chat_template_kwargs: { enable_thinking: false } }
+                : {}),
+            messages: [
+              { role: "system", content: systemPrompt },
+              {
+                role: "user",
+                content: [
+                  { type: "text", text: userPrompt },
+                  { type: "image_url", image_url: { url: imageUrl } },
+                ],
+              },
+            ],
+          }),
+        });
+        status = response.status;
+        rateLimitHeaders = response.headers;
+        text = await response.text();
+      } catch (error) {
+        // Caller cancellation wins over the local timeout.
+        if (signal?.aborted) throw abortedError();
+        if (error instanceof Error && error.name === "AbortError") {
+          throw new CompilerLlmError(
+            "llm.timeout",
+            timedOut
+              ? `vision endpoint timed out after ${this.timeoutMs}ms`
+              : "vision request aborted",
+            { endpoint: this.endpointLabel, model: this.model },
+          );
+        }
+        throw new CompilerLlmError(
+          "llm.transport_error",
+          error instanceof Error ? error.message : String(error),
+          { endpoint: this.endpointLabel, model: this.model },
+        );
+      } finally {
+        clearTimeout(timer);
+        signal?.removeEventListener("abort", onCallerAbort);
+      }
+
+      if (status === 429 && rateLimitRetries < MAX_RATE_LIMIT_RETRIES) {
+        const waitMs = resolveRateLimitWaitMs(rateLimitHeaders, rateLimitRetries, {
+          maxRateLimitWaitMs: this.maxRateLimitWaitMs,
+        });
+        rateLimitRetries += 1;
+        const elapsed = await waitForRetry(waitMs, signal);
+        if (!elapsed || signal?.aborted) throw abortedError();
+        continue;
+      }
+
+      if (status < 200 || status >= 300) {
+        if (includeThinkingFlag && !thinkingFallbackUsed) {
+          if (rejectsThinkingParameter(status, text, this.veniceEndpoint)) {
+            this.thinkingFlagAccepted = false;
+            includeThinkingFlag = false;
+            thinkingFallbackUsed = true;
+            continue;
+          }
+        }
+        /**
+         * A provider that cannot see images at all stops the whole backfill:
+         * the worker reports `vision_unavailable` instead of cooking every
+         * remaining image into a `failed` row.
+         */
+        if (isVisionUnsupportedProviderError(status, text)) {
+          throw new CompilerLlmError(
+            "vision.unsupported",
+            `vision endpoint rejected image input with HTTP ${status}`,
+            { status, body: text.slice(0, 500), endpoint: this.endpointLabel, model: this.model },
+          );
+        }
+        throw new CompilerLlmError(
+          "llm.http_error",
+          `vision endpoint answered HTTP ${status}`,
+          { status, body: text.slice(0, 500) },
+        );
+      }
+      if (includeThinkingFlag) this.thinkingFlagAccepted = true;
+
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(text) as unknown;
+      } catch {
+        throw new CompilerLlmError("llm.invalid_response", "endpoint response was not JSON", {
+          preview: text.slice(0, 240),
+        });
+      }
+
+      const content = stripThinkingBlocks(extractVisionMessageContent(parsed));
+      const json = extractJsonFromText(content);
+      const payload = parseVisionCaptionPayload(json);
+      const usage = normalizeVisionUsage(parsed, `${systemPrompt}\n${userPrompt}`, content);
+      return { payload, usage };
+    }
+  }
+}
+
+/* ------------------------------------------------------------- markdown evidence */
+
+/** Provenance every derived image evidence record carries. */
+export interface VisionEvidenceMeta {
+  parentSourceUri: string;
+  parentEvidenceId?: string;
+  pageNumber?: number;
+  imageSha256?: string;
+  mediaName?: string;
+  modelId?: string;
+  promptHash?: string;
+}
+
+/** One relation rendered exactly as the evidence prints it (so quotes match). */
+export function formatVisionRelationLine(
+  relation: VisionCaptionRelation,
+  separator = " → ",
+): string {
+  return `${relation.from}${separator}${relation.type}${separator}${relation.to}`;
+}
+
+function fallbackVisionTitle(meta: VisionEvidenceMeta): string {
+  const name = typeof meta.mediaName === "string" ? meta.mediaName.trim() : "";
+  if (name.length > 0) return `Image: ${name}`;
+  return `Image from ${meta.parentSourceUri}`;
+}
+
+/**
+ * Renders one caption as citable Markdown evidence.
+ *
+ * Shape (stable, so quotes and embeddings stay comparable across runs):
+ *
+ *   # <title>
+ *   > Source: <parentSourceUri> [ (page N)]
+ *   > Image: <name> · sha256:<16>
+ *   > Captioned by: <model>
+ *
+ *   ## Description
+ *   <semantic description>
+ *
+ *   ## Visible Text
+ *   <verbatim transcription, or "_No clearly visible text._">
+ *
+ *   ## Entities
+ *   - <name> (<type>)
+ *
+ *   ## Relations
+ *   - <from> → <type> → <to>
+ *
+ * Every relation line is also the exact quote the worker verifies against this
+ * text, so a captured relation is verbatim-groundable by `assertBelief()`.
+ */
+export function formatVisionEvidenceMarkdown(
+  payload: VisionCaptionPayload,
+  meta: VisionEvidenceMeta,
+): string {
+  const title = payload.title.trim().length > 0 ? payload.title.trim() : fallbackVisionTitle(meta);
+  const lines: string[] = [`# ${title}`, ""];
+
+  const page =
+    typeof meta.pageNumber === "number" && Number.isFinite(meta.pageNumber)
+      ? ` (page ${Math.trunc(meta.pageNumber)})`
+      : "";
+  lines.push(`> Source: ${meta.parentSourceUri}${page}`);
+  const imageBits: string[] = [];
+  const mediaName = typeof meta.mediaName === "string" ? meta.mediaName.trim() : "";
+  if (mediaName.length > 0) imageBits.push(mediaName);
+  if (typeof meta.imageSha256 === "string" && meta.imageSha256.length > 0) {
+    imageBits.push(`sha256:${meta.imageSha256.slice(0, 16)}`);
+  }
+  if (imageBits.length > 0) lines.push(`> Image: ${imageBits.join(" · ")}`);
+  if (typeof meta.modelId === "string" && meta.modelId.length > 0) {
+    lines.push(`> Captioned by: ${meta.modelId}`);
+  }
+
+  lines.push("", "## Description", "");
+  lines.push(
+    payload.description.trim().length > 0
+      ? payload.description.trim()
+      : "_No semantic description available._",
+  );
+
+  lines.push("", "## Visible Text", "");
+  lines.push(
+    payload.visible_text.trim().length > 0
+      ? payload.visible_text.trim()
+      : "_No clearly visible text._",
+  );
+
+  if (payload.entities.length > 0) {
+    lines.push("", "## Entities", "");
+    for (const entity of payload.entities) {
+      lines.push(entity.type.length > 0 ? `- ${entity.name} (${entity.type})` : `- ${entity.name}`);
+    }
+  }
+
+  if (payload.relations.length > 0) {
+    lines.push("", "## Relations", "");
+    for (const relation of payload.relations) {
+      lines.push(`- ${formatVisionRelationLine(relation)}`);
+    }
+  }
+
+  return `${lines.join("\n")}\n`;
+}
+
+/* --------------------------------------------------------------- worker ports */
+
+/** Cache key components, in the order the store should index them. */
+export interface VisionCaptionCacheEntry {
+  scopeId: string;
+  imageSha256: string;
+  modelId: string;
+  promptHash: string;
+  payload: VisionCaptionPayload;
+}
+
+/** True when `entry` was produced by exactly this model + prompt. */
+export function isVisionCaptionCacheEntryFor(
+  entry: VisionCaptionCacheEntry | null | undefined,
+  scopeId: string,
+  imageSha256: string,
+  modelId: string,
+  promptHash: string,
+): entry is VisionCaptionCacheEntry {
+  return (
+    entry !== null &&
+    entry !== undefined &&
+    entry.scopeId === scopeId &&
+    entry.imageSha256 === imageSha256 &&
+    entry.modelId === modelId &&
+    entry.promptHash === promptHash
+  );
+}
+
+export type VisionImageStatus = "pending" | "captioned" | "skipped_low_signal" | "failed";
+
+/** One pending image row, already scoped to its parent governed evidence. */
+export interface VisionPendingImage {
+  /** Row id in `vision_images`. */
+  id: string;
+  scopeId: string;
+  /** Parent document evidence id; the strict derivation link points here. */
+  parentEvidenceId: string;
+  /** Parent document URI (`doc.md`, `report.pdf#page-3`, …). */
+  parentSourceUri: string;
+  /** Content address of the image bytes. */
+  imageSha256: string;
+  /** Raster MIME type as verified by the store. */
+  mimeType: string;
+  mediaName?: string;
+  pageNumber?: number;
+}
+
+export interface VisionPendingImagesQuery {
+  scopeId: string;
+  /** Optional exact parent-document URI filter. */
+  sourceUri?: string;
+  limit?: number;
+}
+
+/** Local bytes of one pending image. */
+export interface VisionImageBlob {
+  mimeType: string;
+  /** Base64 bytes, no `data:` prefix. */
+  dataBase64: string;
+  /** Content address the store computed when it stored the blob. */
+  sha256?: string;
+}
+
+/**
+ * Everything the backfill needs from the store: pending rows, local blobs, the
+ * `(image_sha256, model_id, prompt_hash)` caption cache and the status writes.
+ * Methods may be synchronous or async.
+ */
+export interface VisionStorePort {
+  listPendingImages(
+    query: VisionPendingImagesQuery,
+  ): Promise<VisionPendingImage[]> | VisionPendingImage[];
+  getImageBlob(
+    image: VisionPendingImage,
+  ): Promise<VisionImageBlob | null | undefined> | VisionImageBlob | null | undefined;
+  getCachedCaption(
+    scopeId: string,
+    imageSha256: string,
+    modelId: string,
+    promptHash: string,
+  ):
+    | Promise<VisionCaptionCacheEntry | null | undefined>
+    | VisionCaptionCacheEntry
+    | null
+    | undefined;
+  putCachedCaption(entry: VisionCaptionCacheEntry): Promise<void> | void;
+  markCaptioned(imageId: string, evidenceId: string): Promise<void> | void;
+  markSkippedLowSignal(imageId: string, reason: string): Promise<void> | void;
+  markFailed(imageId: string, message: string): Promise<void> | void;
+}
+
+/** How a derived evidence record is bound to its parent. */
+export type VisionDerivationMode = "strict" | "loose";
+
+/**
+ * The governed write surface. A `CortexEngine` satisfies every member:
+ * `recordEvidence(input, signer)` / `assertBelief(input, signer)` are the
+ * engine's own signatures, and `linkEvidenceDerivation` is the Wave-2
+ * `strict`-cascade primitive (forgetting the parent retracts and
+ * crypto-shreds the derived image evidence).
+ */
+export interface VisionEnginePort {
+  recordEvidence(input: EvidenceInput, signer?: PrincipalKeypair): Promise<{ id: string }>;
+  linkEvidenceDerivation(
+    scopeId: string,
+    derivedEvidenceId: string,
+    parentEvidenceId: string,
+    mode: VisionDerivationMode,
+  ): Promise<unknown> | unknown;
+  assertBelief(input: BeliefInput, signer?: PrincipalKeypair): Promise<{ id: string }>;
+}
+
+/* --------------------------------------------------------------- worker */
+
+export interface VisionBackfillWorkerConfig {
+  store: VisionStorePort;
+  engine: VisionEnginePort;
+  client: VisionLlmClient;
+  /** Principal recorded on derived evidence and beliefs. */
+  signer?: PrincipalKeypair;
+}
+
+export interface VisionBackfillOptions {
+  scopeId: string;
+  /** Restrict the run to one parent document URI (exact match). */
+  sourceUri?: string;
+  /** Plan only: counts pending images and cache hits, 0 model calls, 0 writes. */
+  dryRun?: boolean;
+  /** Bounded `1..32`, default {@link VISION_DEFAULT_CONCURRENCY}. */
+  concurrency?: number;
+  /** Upper bound on images selected for this run. */
+  maxImages?: number;
+  /** Attach the image bytes as `evidence.media`. Default `true`. */
+  storeMedia?: boolean;
+  /** Below this confidence an empty caption is "low signal". Default `0.15`. */
+  lowSignalConfidenceThreshold?: number;
+  signal?: AbortSignal;
+  onProgress?: (progress: VisionBackfillProgress) => void;
+}
+
+export interface VisionBackfillProgress {
+  scopeId: string;
+  processed: number;
+  total: number;
+  imageId: string;
+  status: "captioned" | "skipped_low_signal" | "failed";
+  fromCache: boolean;
+  modelCalls: number;
+  cacheHits: number;
+}
+
+export interface VisionBackfillError {
+  imageId: string;
+  message: string;
+  code?: string;
+}
+
+export interface VisionBackfillReport {
+  scopeId: string;
+  model: string;
+  dryRun: boolean;
+  imagesTotal: number;
+  imagesCaptioned: number;
+  imagesSkippedLowSignal: number;
+  imagesFailed: number;
+  cacheHits: number;
+  modelCalls: number;
+  inputTokens: number;
+  outputTokens: number;
+  aborted: boolean;
+  visionUnavailable: boolean;
+  elapsedMs: number;
+  /** Pending images not reached because the run aborted or vision was missing. */
+  imagesUnprocessed: number;
+  errors: VisionBackfillError[];
+}
+
+type VisionImageOutcome =
+  | { kind: "captioned"; evidenceId: string }
+  | { kind: "skipped_low_signal" }
+  | { kind: "failed"; message: string }
+  | { kind: "aborted" }
+  | { kind: "vision_unavailable" };
+
+function errorMessage(error: unknown): string {
+  if (error instanceof Error) return error.message;
+  return String(error);
+}
+
+function errorCode(error: unknown): string | undefined {
+  if (
+    error &&
+    typeof error === "object" &&
+    typeof (error as { code?: unknown }).code === "string"
+  ) {
+    return (error as { code: string }).code;
+  }
+  return undefined;
+}
+
+function resolveConcurrency(value: number | undefined): number {
+  if (typeof value !== "number" || !Number.isFinite(value)) return VISION_DEFAULT_CONCURRENCY;
+  return Math.min(VISION_MAX_CONCURRENCY, Math.max(1, Math.floor(value)));
+}
+
+function resolveThreshold(value: number | undefined): number {
+  if (typeof value !== "number" || !Number.isFinite(value)) {
+    return VISION_DEFAULT_LOW_SIGNAL_CONFIDENCE_THRESHOLD;
+  }
+  return Math.min(1, Math.max(0, value));
+}
+
+/**
+ * Resumable, idempotent image backfill over one scope.
+ *
+ * Guarantees:
+ *  - **No double billing.** A byte-identical image under the same model and
+ *    prompt is served from the caption cache, even across documents.
+ *  - **One poisoned image never drops its neighbours.** Any non-fatal error is
+ *    `markFailed`ed and the pool continues.
+ *  - **Clean stops.** `AbortSignal` and `vision.unsupported` stop new work
+ *    immediately and report it; they never mark pending images failed.
+ *  - **Cascading provenance.** Every derived record is linked
+ *    `strict` to `parentEvidenceId` and written with `cryptoShred: true`.
+ */
+export class VisionBackfillWorker {
+  private readonly store: VisionStorePort;
+  private readonly engine: VisionEnginePort;
+  private readonly client: VisionLlmClient;
+  private readonly signer?: PrincipalKeypair;
+
+  constructor(config: VisionBackfillWorkerConfig) {
+    this.store = config.store;
+    this.engine = config.engine;
+    this.client = config.client;
+    this.signer = config.signer;
+  }
+
+  async run(options: VisionBackfillOptions): Promise<VisionBackfillReport> {
+    const startedAt = Date.now();
+    const scopeId = typeof options?.scopeId === "string" ? options.scopeId.trim() : "";
+    if (scopeId.length === 0) {
+      throw new CompilerLlmError("vision.invalid_options", "scopeId is required");
+    }
+
+    const report: VisionBackfillReport = {
+      scopeId,
+      model: this.client.model,
+      dryRun: options.dryRun === true,
+      imagesTotal: 0,
+      imagesCaptioned: 0,
+      imagesSkippedLowSignal: 0,
+      imagesFailed: 0,
+      cacheHits: 0,
+      modelCalls: 0,
+      inputTokens: 0,
+      outputTokens: 0,
+      aborted: false,
+      visionUnavailable: false,
+      elapsedMs: 0,
+      imagesUnprocessed: 0,
+      errors: [],
+    };
+
+    const promptHash = this.client.promptHash ?? VISION_PROMPT_HASH;
+    const maxImages =
+      typeof options.maxImages === "number" && Number.isFinite(options.maxImages)
+        ? Math.max(0, Math.floor(options.maxImages))
+        : undefined;
+    const sourceUri =
+      typeof options.sourceUri === "string" && options.sourceUri.trim().length > 0
+        ? options.sourceUri.trim()
+        : undefined;
+
+    let images: VisionPendingImage[] = await this.store.listPendingImages({
+      scopeId,
+      ...(sourceUri !== undefined ? { sourceUri } : {}),
+      ...(maxImages !== undefined ? { limit: maxImages } : {}),
+    });
+    if (!Array.isArray(images)) images = [];
+    // The store owns the filter, but a port implementation that returns extra
+    // rows must never caption an image the caller excluded.
+    images = images.filter(
+      (image) =>
+        image !== null &&
+        image !== undefined &&
+        (sourceUri === undefined || image.parentSourceUri === sourceUri),
+    );
+    if (maxImages !== undefined) images = images.slice(0, maxImages);
+    report.imagesTotal = images.length;
+
+    /* ------------------------------------------------------------- dry run */
+    if (report.dryRun) {
+      for (const image of images) {
+        const cached = await this.store.getCachedCaption(
+          scopeId,
+          image.imageSha256,
+          this.client.model,
+          promptHash,
+        );
+        if (
+          isVisionCaptionCacheEntryFor(
+            cached,
+            scopeId,
+            image.imageSha256,
+            this.client.model,
+            promptHash,
+          )
+        ) {
+          report.cacheHits += 1;
+        }
+      }
+      report.modelCalls = report.imagesTotal - report.cacheHits;
+      report.elapsedMs = Date.now() - startedAt;
+      return report;
+    }
+
+    /* ------------------------------------------------------------- live run */
+    const concurrency = resolveConcurrency(options.concurrency);
+    const threshold = resolveThreshold(options.lowSignalConfidenceThreshold);
+    const signal = options.signal;
+    const stopped = { aborted: false, visionUnavailable: false };
+    let processed = 0;
+    let cursor = 0;
+
+    const pool = Array.from(
+      { length: Math.min(concurrency, Math.max(images.length, 0)) },
+      async (): Promise<void> => {
+        for (;;) {
+          if (stopped.aborted || stopped.visionUnavailable) return;
+          if (signal?.aborted) {
+            stopped.aborted = true;
+            return;
+          }
+          const index = cursor;
+          cursor += 1;
+          if (index >= images.length) return;
+          const image = images[index];
+          if (image === undefined) return;
+
+          const outcome = await this.captionOne(image, {
+            scopeId,
+            promptHash,
+            threshold,
+            storeMedia: options.storeMedia !== false,
+            signal,
+            progress: (status, fromCache) => {
+              processed += 1;
+              if (options.onProgress === undefined) return;
+              options.onProgress({
+                scopeId,
+                processed,
+                total: images.length,
+                imageId: image.id,
+                status,
+                fromCache,
+                modelCalls: report.modelCalls,
+                cacheHits: report.cacheHits,
+              });
+            },
+            report,
+          });
+
+          if (outcome.kind === "aborted") {
+            stopped.aborted = true;
+            return;
+          }
+          if (outcome.kind === "vision_unavailable") {
+            stopped.visionUnavailable = true;
+            return;
+          }
+        }
+      },
+    );
+    await Promise.all(pool);
+
+    report.aborted = stopped.aborted;
+    report.visionUnavailable = stopped.visionUnavailable;
+    report.imagesUnprocessed = Math.max(
+      0,
+      report.imagesTotal -
+        report.imagesCaptioned -
+        report.imagesSkippedLowSignal -
+        report.imagesFailed,
+    );
+    report.elapsedMs = Date.now() - startedAt;
+    return report;
+  }
+
+  /**
+   * Captions (or serves from cache) one image and records its derived
+   * evidence. Never throws: every outcome is a value the pool can act on.
+   */
+  private async captionOne(
+    image: VisionPendingImage,
+    context: {
+      scopeId: string;
+      promptHash: string;
+      threshold: number;
+      storeMedia: boolean;
+      signal?: AbortSignal;
+      progress: (status: "captioned" | "skipped_low_signal" | "failed", fromCache: boolean) => void;
+      report: VisionBackfillReport;
+    },
+  ): Promise<VisionImageOutcome> {
+    const { report } = context;
+    if (context.signal?.aborted) return { kind: "aborted" };
+
+    let cached: VisionCaptionCacheEntry | null | undefined;
+    try {
+      cached = await this.store.getCachedCaption(
+        context.scopeId,
+        image.imageSha256,
+        this.client.model,
+        context.promptHash,
+      );
+    } catch {
+      // A cache read failure costs one re-caption, never a dropped image.
+      cached = undefined;
+    }
+    const isCacheHit = isVisionCaptionCacheEntryFor(
+      cached,
+      context.scopeId,
+      image.imageSha256,
+      this.client.model,
+      context.promptHash,
+    );
+
+    let payload: VisionCaptionPayload;
+    let blob: VisionImageBlob | null | undefined;
+    try {
+      blob = await this.store.getImageBlob(image);
+      if (blob !== null && blob !== undefined) {
+        if (typeof blob.sha256 === "string" && blob.sha256.length > 0) {
+          // A blob whose address does not match the pending row is corrupt:
+          // captioning it would attach the wrong bytes to the wrong document.
+          if (blob.sha256 !== image.imageSha256) {
+            throw new Error(
+              `image blob sha256 ${blob.sha256.slice(0, 16)} does not match row ` +
+                image.imageSha256.slice(0, 16),
+            );
+          }
+        }
+      }
+
+      if (isCacheHit && cached !== null && cached !== undefined) {
+        report.cacheHits += 1;
+        payload = cached.payload;
+      } else {
+        if (blob === null || blob === undefined) {
+          throw new Error("image bytes are not available in the local store");
+        }
+        if (context.signal?.aborted) return { kind: "aborted" };
+        // Counted before the request so a provider that answers 500 still shows
+        // up as a spent call in the report.
+        report.modelCalls += 1;
+        const completion = await this.client.captionImage(
+          {
+            dataBase64: blob.dataBase64,
+            mimeType: image.mimeType.length > 0 ? image.mimeType : blob.mimeType,
+            imageSha256: image.imageSha256,
+          },
+          {
+            ...(context.signal !== undefined ? { signal: context.signal } : {}),
+            meta: {
+              parentSourceUri: image.parentSourceUri,
+              ...(image.mediaName !== undefined ? { mediaName: image.mediaName } : {}),
+              ...(image.pageNumber !== undefined ? { pageNumber: image.pageNumber } : {}),
+            },
+          },
+        );
+        report.inputTokens += Math.max(0, Math.round(completion.usage.inputTokens));
+        report.outputTokens += Math.max(0, Math.round(completion.usage.outputTokens));
+        payload = completion.payload;
+        await this.store.putCachedCaption({
+          scopeId: context.scopeId,
+          imageSha256: image.imageSha256,
+          modelId: this.client.model,
+          promptHash: context.promptHash,
+          payload,
+        });
+      }
+    } catch (error) {
+      return this.handleCaptionError(image, error, context);
+    }
+
+    if (isLowSignalVisionPayload(payload, context.threshold)) {
+      try {
+        await this.store.markSkippedLowSignal(image.id, "low_signal");
+      } catch (error) {
+        // A status write that fails never aborts the batch.
+        report.errors.push({ imageId: image.id, message: errorMessage(error).slice(0, 500) });
+      }
+      report.imagesSkippedLowSignal += 1;
+      context.progress("skipped_low_signal", isCacheHit);
+      return { kind: "skipped_low_signal" };
+    }
+
+    const markdown = formatVisionEvidenceMarkdown(payload, {
+      parentSourceUri: image.parentSourceUri,
+      parentEvidenceId: image.parentEvidenceId,
+      ...(image.pageNumber !== undefined ? { pageNumber: image.pageNumber } : {}),
+      imageSha256: image.imageSha256,
+      ...(image.mediaName !== undefined ? { mediaName: image.mediaName } : {}),
+      modelId: this.client.model,
+      promptHash: context.promptHash,
+    });
+
+    const media =
+      context.storeMedia && blob !== null && blob !== undefined
+        ? {
+            mimeType: image.mimeType.length > 0 ? image.mimeType : blob.mimeType,
+            dataBase64: blob.dataBase64,
+            caption: payload.title.length > 0 ? payload.title : payload.description.slice(0, 160),
+            sha256: image.imageSha256,
+          }
+        : undefined;
+
+    try {
+      const derived = await this.engine.recordEvidence(
+        {
+          scopeId: context.scopeId,
+          content: markdown,
+          sourceUri: `vision://${image.parentSourceUri}#${image.imageSha256.slice(0, 16)}`,
+          sourceClass: VISION_EVIDENCE_SOURCE_CLASS,
+          cryptoShred: true,
+          metadata: {
+            parentSourceUri: image.parentSourceUri,
+            parentEvidenceId: image.parentEvidenceId,
+            ...(image.pageNumber !== undefined ? { pageNumber: image.pageNumber } : {}),
+            imageSha256: image.imageSha256,
+            ...(image.mediaName !== undefined ? { mediaName: image.mediaName } : {}),
+            modelId: this.client.model,
+            promptHash: context.promptHash,
+            hasMedia: media !== undefined,
+            visionConfidence: payload.confidence,
+            visionTitle: payload.title,
+          },
+          ...(media !== undefined ? { media } : {}),
+        },
+        this.signer,
+      );
+
+      // Strict derivation: forgetting the parent document atomically retracts
+      // and crypto-shreds this derived image evidence.
+      await this.engine.linkEvidenceDerivation(
+        context.scopeId,
+        derived.id,
+        image.parentEvidenceId,
+        "strict",
+      );
+
+      await this.assertRelationBeliefs(payload, derived.id, markdown, image, context.scopeId);
+      await this.store.markCaptioned(image.id, derived.id);
+      report.imagesCaptioned += 1;
+      context.progress("captioned", isCacheHit);
+      return { kind: "captioned", evidenceId: derived.id };
+    } catch (error) {
+      return this.handleCaptionError(image, error, context);
+    }
+  }
+
+  /**
+   * Maps one image-scoped failure onto an outcome. Abort and
+   * `vision.unsupported` stop the run without blaming the image; anything else
+   * is `markFailed`ed and the batch continues.
+   */
+  private async handleCaptionError(
+    image: VisionPendingImage,
+    error: unknown,
+    context: {
+      signal?: AbortSignal;
+      report: VisionBackfillReport;
+      progress: (status: "captioned" | "skipped_low_signal" | "failed", fromCache: boolean) => void;
+    },
+  ): Promise<VisionImageOutcome> {
+    const code = errorCode(error);
+    if (context.signal?.aborted || code === "llm.aborted") {
+      context.report.aborted = true;
+      return { kind: "aborted" };
+    }
+    if (code === "vision.unsupported") {
+      context.report.visionUnavailable = true;
+      return { kind: "vision_unavailable" };
+    }
+
+    const message = errorMessage(error).slice(0, 500);
+    try {
+      await this.store.markFailed(image.id, message);
+    } catch {
+      // A store that cannot record the failure must not abort the batch.
+    }
+    context.report.imagesFailed += 1;
+    context.report.errors.push({ imageId: image.id, message, ...(code ? { code } : {}) });
+    context.progress("failed", false);
+    return { kind: "failed", message };
+  }
+
+  /**
+   * Asserts one grounded `relation` belief per extracted relation whose exact
+   * rendered line appears in the derived evidence. A rejected belief (a bad
+   * quote, a scope policy, a tombstone) never fails the image.
+   */
+  private async assertRelationBeliefs(
+    payload: VisionCaptionPayload,
+    derivedEvidenceId: string,
+    markdown: string,
+    image: VisionPendingImage,
+    scopeId: string,
+  ): Promise<void> {
+    const relations = payload.relations.slice(0, MAX_VISION_RELATION_BELIEFS);
+    for (const relation of relations) {
+      const quote = formatVisionRelationLine(relation);
+      if (!markdown.includes(quote)) continue;
+      const triple = [
+        relation.from.toLowerCase(),
+        relation.type.toLowerCase(),
+        relation.to.toLowerCase(),
+      ].join("\u0000");
+      const claimKey = `vision.relation.${sha256Hex(triple).slice(0, 16)}`;
+      try {
+        await this.engine.assertBelief(
+          {
+            scopeId,
+            kind: "relation",
+            claimKey,
+            content: quote,
+            derivedFrom: [derivedEvidenceId],
+            quotes: [quote],
+            builderModel: this.client.model,
+            ...(typeof this.client.endpointLabel === "string" &&
+            this.client.endpointLabel.length > 0
+              ? { builderEndpoint: this.client.endpointLabel }
+              : {}),
+            metadata: {
+              parentSourceUri: image.parentSourceUri,
+              imageSha256: image.imageSha256,
+              visionConfidence: payload.confidence,
+            },
+          },
+          this.signer,
+        );
+      } catch {
+        // A rejected belief is never an image failure.
+      }
+    }
+  }
+}
