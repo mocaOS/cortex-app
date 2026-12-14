@@ -22,6 +22,7 @@ import {
   type HttpFetch,
   type IngestBatchAccepted,
   type IngestJob,
+  type IngestReconcileMode,
 } from "../src/index.ts";
 
 const SCOPE = "scope:team";
@@ -349,6 +350,62 @@ describe("CortexHttpClient.ingestBatch", () => {
     expect(error).toBeInstanceOf(CortexHttpError);
     expect((error as CortexHttpError).code).toBe("invalid_response");
   });
+
+  test("JSON mode forwards reconcile and ocr", async () => {
+    const { fetchImpl, calls } = recordingFetch(() => ({ status: 202, payload: ACCEPTED }));
+    const client = newClient(fetchImpl);
+    const reconcile: IngestReconcileMode = "attach_media";
+
+    await client.ingestBatch([{ name: "notes.md", text: "hello" }], {
+      scopeId: SCOPE,
+      reconcile,
+      ocr: true,
+    });
+
+    const body = (calls[0] as RecordedCall).json as Record<string, unknown>;
+    expect(body.reconcile).toBe("attach_media");
+    expect(body.ocr).toBe(true);
+    // The pre-existing knobs are untouched by the additive fields.
+    expect(body.scopeId).toBe(SCOPE);
+    expect(body.files).toHaveLength(1);
+  });
+
+  test("multipart mode forwards reconcile and ocr as form parts", async () => {
+    const { fetchImpl, calls } = recordingFetch(() => ({ status: 202, payload: ACCEPTED }));
+    const client = newClient(fetchImpl);
+
+    await client.ingestBatch(
+      [{ name: "scan.png", content: new Uint8Array([4, 5]), mimeType: "image/png" }],
+      { scopeId: SCOPE, mode: "multipart", reconcile: "supersede", ocr: false },
+    );
+
+    const call = calls[0] as RecordedCall;
+    expect(call.json).toBeUndefined();
+    const form = call.form as FormData;
+    expect(form).toBeInstanceOf(FormData);
+    expect(form.get("reconcile")).toBe("supersede");
+    // An explicit `false` must reach the daemon, unlike an unset flag.
+    expect(form.get("ocr")).toBe("false");
+    expect((form.get("files") as File).name).toBe("scan.png");
+  });
+
+  test("omits reconcile and ocr when they are unset in both wire modes", async () => {
+    const { fetchImpl, calls } = recordingFetch(() => ({ status: 202, payload: ACCEPTED }));
+    const client = newClient(fetchImpl);
+
+    await client.ingestBatch([{ name: "notes.md", text: "hello" }], { scopeId: SCOPE });
+    const jsonBody = (calls[0] as RecordedCall).json as Record<string, unknown>;
+    expect("reconcile" in jsonBody).toBe(false);
+    expect("ocr" in jsonBody).toBe(false);
+
+    await client.ingestBatch([{ name: "raw.bin", content: new Uint8Array([6]) }], {
+      scopeId: SCOPE,
+      mode: "multipart",
+    });
+    const form = (calls[1] as RecordedCall).form as FormData;
+    expect(form.get("reconcile")).toBeNull();
+    expect(form.get("ocr")).toBeNull();
+  });
 });
 
 describe("CortexHttpClient ingest job surface", () => {
@@ -379,6 +436,51 @@ describe("CortexHttpClient ingest job surface", () => {
     expect(accepted.jobId).toBe("job_dir_1");
     expect(accepted.accepted).toBe(3);
     expect(accepted.path).toBe("/data/imports/q3");
+  });
+
+  test("ingestDir forwards reconcile and ocr in the JSON body", async () => {
+    const { fetchImpl, calls } = recordingFetch(() => ({
+      status: 202,
+      payload: {
+        success: true,
+        jobId: "job_dir_2",
+        accepted: 1,
+        bytes: 120,
+        status: "queued",
+        path: "/data/imports/q4",
+      },
+    }));
+    const client = newClient(fetchImpl);
+
+    const accepted = await client.ingestDir({
+      path: "/data/imports/q4",
+      scopeId: SCOPE,
+      reconcile: "auto",
+      ocr: true,
+    });
+
+    expect((calls[0] as RecordedCall).json).toEqual({
+      path: "/data/imports/q4",
+      scopeId: SCOPE,
+      reconcile: "auto",
+      ocr: true,
+    });
+    expect(accepted.jobId).toBe("job_dir_2");
+    expect(accepted.path).toBe("/data/imports/q4");
+  });
+
+  test("ingestDir omits reconcile and ocr when they are unset", async () => {
+    const { fetchImpl, calls } = recordingFetch(() => ({
+      status: 202,
+      payload: { success: true, jobId: "job_dir_3", accepted: 0, bytes: 0, status: "queued" },
+    }));
+    const client = newClient(fetchImpl);
+
+    await client.ingestDir({ path: "/data/imports/q5" });
+
+    const body = (calls[0] as RecordedCall).json as Record<string, unknown>;
+    expect("reconcile" in body).toBe(false);
+    expect("ocr" in body).toBe(false);
   });
 
   test("ingestStatus reads one job by jobId without a scope parameter", async () => {
@@ -488,6 +590,142 @@ describe("CortexHttpClient ingest job surface", () => {
     expect(job.status).toBe("failed");
     expect(job.failedFiles).toBe(2);
     expect(job.errors).toEqual([{ filename: "", message: "readFileSync failed: EIO" }]);
+  });
+
+  test("ingestStatus keeps reconciliation receipts and typed PDF errors on a live job", async () => {
+    const { fetchImpl } = recordingFetch(() => ({
+      payload: {
+        ...JOB_COMPLETED,
+        updatedFiles: 2,
+        mediaAttached: 3,
+        errors: [
+          {
+            filename: "scanned.pdf",
+            message: "no extractable text after OCR",
+            code: "pdf.no_extractable_text",
+          },
+          {
+            filename: "broken.pdf",
+            message: "pdftotext exited with status 1",
+            code: "pdf.pdftotext_failed",
+          },
+        ],
+        items: [
+          {
+            filename: "notes.md",
+            sourceUri: "upload://notes.md",
+            evidenceIds: ["ev_10"],
+            evidenceCount: 1,
+            hasMedia: false,
+            updated: true,
+            replacedSourceUri: "upload://notes-v1.md",
+          },
+          {
+            filename: "diagram.png",
+            sourceUri: "upload://diagram.png",
+            evidenceIds: ["ev_11"],
+            evidenceCount: 1,
+            hasMedia: true,
+            mediaType: "image/png",
+            mediaAttached: 2,
+          },
+        ],
+      },
+    }));
+    const client = newClient(fetchImpl);
+
+    const job = await client.ingestStatus({ jobId: "job_upload_1" });
+
+    expect(job.updatedFiles).toBe(2);
+    expect(job.mediaAttached).toBe(3);
+    expect(job.items?.[0]?.updated).toBe(true);
+    expect(job.items?.[0]?.replacedSourceUri).toBe("upload://notes-v1.md");
+    expect(job.items?.[0]?.mediaAttached).toBeUndefined();
+    expect(job.items?.[1]?.mediaAttached).toBe(2);
+    expect(job.items?.[1]?.updated).toBeUndefined();
+    expect(job.errors.map((error) => error.code)).toEqual([
+      "pdf.no_extractable_text",
+      "pdf.pdftotext_failed",
+    ]);
+    expect(job.errors.map((error) => error.filename)).toEqual(["scanned.pdf", "broken.pdf"]);
+  });
+
+  test("ingestStatus keeps progress-nested reconciliation counters on a durable job", async () => {
+    const { fetchImpl } = recordingFetch(() => ({
+      payload: {
+        success: true,
+        id: "job_dir_2",
+        jobId: "job_dir_2",
+        kind: "directory",
+        status: "completed",
+        scopeId: SCOPE,
+        totalFiles: 2,
+        processedFiles: 2,
+        evidenceCount: 2,
+        failedFiles: 2,
+        duplicateFiles: 0,
+        blockedFiles: 0,
+        createdAt: 40,
+        startedAt: 41,
+        finishedAt: 60,
+        durable: true,
+        // The durable ledger nests its live counters (and their receipts).
+        progress: {
+          totalFiles: 2,
+          processedFiles: 2,
+          evidenceCount: 2,
+          updatedFiles: 1,
+          mediaAttached: 1,
+          items: [
+            {
+              filename: "notes.md",
+              sourceUri: "upload://notes.md",
+              evidenceIds: ["ev_20"],
+              evidenceCount: 1,
+              hasMedia: false,
+              updated: true,
+              replacedSourceUri: "upload://notes-v0.md",
+            },
+            {
+              filename: "diagram.png",
+              sourceUri: "upload://diagram.png",
+              evidenceIds: ["ev_21"],
+              evidenceCount: 1,
+              hasMedia: true,
+              mediaAttached: 1,
+            },
+          ],
+        },
+        errors: [
+          {
+            filename: "scanned.pdf",
+            message: "no text layer and OCR found nothing",
+            code: "pdf.no_extractable_text",
+          },
+          {
+            filename: "legacy.pdf",
+            message: "pdftotext is unavailable",
+            code: "pdf.pdftotext_failed",
+          },
+        ],
+      },
+    }));
+    const client = newClient(fetchImpl);
+
+    const job: IngestJob = await client.ingestStatus({ scopeId: SCOPE });
+
+    expect(job.durable).toBe(true);
+    expect(job.status).toBe("completed");
+    expect(job.updatedFiles).toBe(1);
+    expect(job.mediaAttached).toBe(1);
+    expect(job.items).toHaveLength(2);
+    expect(job.items?.[0]?.updated).toBe(true);
+    expect(job.items?.[0]?.replacedSourceUri).toBe("upload://notes-v0.md");
+    expect(job.items?.[1]?.mediaAttached).toBe(1);
+    expect(job.errors.map((error) => error.code)).toEqual([
+      "pdf.no_extractable_text",
+      "pdf.pdftotext_failed",
+    ]);
   });
 
   test("ingestStatus never targets the wildcard scope", async () => {
