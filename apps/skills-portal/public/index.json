@@ -75,8 +75,8 @@
       "files": [
         {
           "path": "/cortex/SKILL.md",
-          "sha256": "33fc7a8c1c56fa43735f3afbf95f5b9d48e071e58705211fdabff5b37a64d781",
-          "bytes": 61578
+          "sha256": "0e6d6fe9d8226732c04f56d762268dbfbed7a5e79197986e429fa0fd938b1dd7",
+          "bytes": 65344
         }
       ]
     },
@@ -289,6 +289,6 @@
     "active": 16,
     "archived": 0,
     "files": 17,
-    "bytes": 369123
+    "bytes": 372889
   }
 }

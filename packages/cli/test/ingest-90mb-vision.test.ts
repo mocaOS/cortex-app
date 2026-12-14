@@ -558,7 +558,11 @@ describe("unknown binary and scanned-document refusals", () => {
     expect(job.status).toBe("completed");
     expect(job.failedFiles).toBe(1);
     expect(job.evidenceCount).toBe(0);
-    expect(String((job.errors as Json[])[0]?.message)).toContain("no readable text");
+    // The parser types the failure instead of a bare `evidence.empty`, so an
+    // operator (and the CLI's `failures[]`) can tell a scanned page from a crash.
+    const failure = (job.errors as Json[])[0];
+    expect(failure?.code).toBe("pdf.no_extractable_text");
+    expect(String(failure?.message)).toContain("scan.pdf");
 
     const recalled = await call(runtime.url, "POST", "/v1/recall", {
       scope: DEFAULT_PRIVATE_SCOPE_ID,

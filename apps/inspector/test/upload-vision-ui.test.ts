@@ -619,6 +619,94 @@ describe("live ingest observability", () => {
       restore();
     }
   });
+
+  test("reconciliation counters and typed PDF error codes render as text", async () => {
+    const dom = {
+      "doc-selection": fakeNode(),
+      "doc-progress": fakeNode(),
+      "doc-progress-bar": fakeNode(),
+      "doc-progress-label": fakeNode(),
+      "doc-upload-start": fakeNode({ disabled: true }),
+      "doc-upload-stop": fakeNode({ hidden: true }),
+      "doc-upload-result": fakeNode(),
+      toast: fakeNode(),
+    };
+    const restore = installFakeDom(dom);
+    const stubbed = stubFetch((call) => {
+      if (call.url === "/v1/ingest/batch") return jsonResponse({ jobId: "job_reconcile" });
+      if (call.url.startsWith("/v1/ingest/status?")) {
+        return jsonResponse({
+          status: "completed",
+          processedFiles: 2,
+          totalFiles: 2,
+          evidenceCount: 1,
+          failedFiles: 1,
+          // Idempotent re-ingest: one file reconciled, three images attached
+          // under the already-active parent document.
+          updatedFiles: 2,
+          mediaAttached: 3,
+          items: [
+            {
+              filename: "atlas.pdf",
+              sourceUri: "upload://atlas.pdf",
+              evidenceIds: ["ev_new"],
+              evidenceCount: 1,
+              hasMedia: true,
+              updated: true,
+              mediaAttached: 3,
+            },
+          ],
+          errors: [
+            {
+              filename: "scan.pdf",
+              message: "no readable text layer after pdftotext",
+              code: "pdf.no_extractable_text",
+            },
+          ],
+        });
+      }
+      return jsonResponse({});
+    });
+    try {
+      const api = evalDocs<{
+        docAddFiles(list: unknown[]): void;
+        docStartUpload(): void;
+        docRenderJob(job: unknown): void;
+      }>(["docAddFiles", "docStartUpload", "docRenderJob"]);
+      api.docAddFiles([fileOf("atlas.pdf", 64), fileOf("scan.pdf", 64)]);
+      api.docStartUpload();
+      await tick();
+      await tick();
+
+      // The live progress line names the reconciliation counters too.
+      api.docRenderJob({
+        status: "running",
+        processedFiles: 2,
+        totalFiles: 5,
+        updatedFiles: 2,
+        mediaAttached: 3,
+      });
+      const label = dom["doc-progress-label"]?.textContent ?? "";
+      expect(label).toContain("2 UPDATED");
+      expect(label).toContain("3 IMAGES REGISTERED");
+      expect(label).not.toContain("undefined");
+
+      // The completion summary surfaces them as their own rows…
+      const text = textOf(dom["doc-upload-result"]);
+      expect(text).toContain("UPDATED");
+      expect(text).toContain("2 RECONCILED");
+      expect(text).toContain("IMAGES REGISTERED");
+      // …and the typed code is rendered next to the human message.
+      expect(text).toContain("[pdf.no_extractable_text]");
+      expect(text).toContain("no readable text layer after pdftotext");
+      // textContent only: no markup assignment anywhere in the client bundle.
+      expect(CLIENT_DOCUMENTS).not.toContain(".innerHTML");
+      expect(text).not.toContain("<b>");
+    } finally {
+      stubbed.restore();
+      restore();
+    }
+  });
 });
 
 // ---------------------------------------------------------------------------

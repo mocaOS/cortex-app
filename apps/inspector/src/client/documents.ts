@@ -273,6 +273,12 @@ export const CLIENT_DOCUMENTS = `
     if (warningFiles > 0) label += ' · ' + docCountLabel(warningFiles) + ' WARNING' + (warningFiles === 1 ? '' : 'S');
     var duplicateFiles = Number(job.duplicateFiles) || 0;
     if (duplicateFiles > 0) label += ' · ' + docCountLabel(duplicateFiles) + ' DUPLICATE';
+    // Idempotent re-ingest: files reconciled onto an existing document and
+    // images registered under it are progress, not noise — name them.
+    var updatedFiles = Number(job.updatedFiles) || 0;
+    if (updatedFiles > 0) label += ' · ' + docCountLabel(updatedFiles) + ' UPDATED';
+    var attachedImages = Number(job.mediaAttached) || 0;
+    if (attachedImages > 0) label += ' · ' + docCountLabel(attachedImages) + ' IMAGES REGISTERED';
     docSetProgress(percent, label);
   }
 
@@ -437,11 +443,23 @@ export const CLIENT_DOCUMENTS = `
     var failureRows = [];
     var warningRows = [];
     var uploadFinished = false;
+    var updatedFromJob = 0;
+    var updatedFromItems = 0;
+    var mediaFromJob = 0;
+    var mediaFromItems = 0;
     var collectItems = function (job) {
+      updatedFromJob += Number(job && job.updatedFiles) || 0;
+      mediaFromJob += Number(job && job.mediaAttached) || 0;
       var items = job && Array.isArray(job.items) ? job.items : [];
       items.forEach(function (item) {
         if (!item) return;
         var name = docSafeName(item.filename || item.sourceUri || 'unknown');
+        // A receipt proves a reconciled file even on a daemon that predates
+        // the job-level counter, and mediaAttached is per file with no
+        // job-level equivalent on older ledgers.
+        if (item.updated === true) updatedFromItems += 1;
+        var attached = Number(item.mediaAttached) || 0;
+        if (attached > 0) mediaFromItems += attached;
         if (Array.isArray(item.warnings) && item.warnings.length) {
           warningRows.push({
             filename: name,
@@ -453,7 +471,10 @@ export const CLIENT_DOCUMENTS = `
       errors.slice(0, 10).forEach(function (entry) {
         failureRows.push({
           filename: docSafeName(entry && entry.filename ? entry.filename : 'unknown'),
-          message: entry && entry.message ? String(entry.message) : 'unknown error'
+          message: entry && entry.message ? docSafeName(String(entry.message)) : 'unknown error',
+          // Typed codes are the contract ([pdf.no_extractable_text],
+          // [pdf.pdftotext_failed], [unsupported_format]); the message is prose.
+          code: entry && entry.code ? docSafeName(String(entry.code)) : ''
         });
       });
     };
@@ -477,6 +498,10 @@ export const CLIENT_DOCUMENTS = `
       docActiveJobId = '';
       docSetUploadStop(false);
       if (start) start.disabled = docFiles.length === 0 || !docCanWrite();
+      // Job counters and receipt facts describe the same reconciliation; the
+      // larger of the two is the honest count, never their sum.
+      var updatedTotal = Math.max(updatedFromJob, updatedFromItems);
+      var mediaTotal = Math.max(mediaFromJob, mediaFromItems);
       notify(aborted ? 'info' : (failed || failureRows.length ? 'info' : 'ok'),
         (aborted ? 'UPLOAD STOPPED · ' : 'UPLOAD COMPLETE · ') + docCountLabel(evidence) + ' EVIDENCE · ' + docCountLabel(failed) + ' FAILED');
       if (resultHost) {
@@ -487,6 +512,8 @@ export const CLIENT_DOCUMENTS = `
           ['EVIDENCE', docCountLabel(evidence)],
           ['FAILED', docCountLabel(failed)]
         ];
+        if (updatedTotal > 0) rows.push(['UPDATED', docCountLabel(updatedTotal) + ' RECONCILED']);
+        if (mediaTotal > 0) rows.push(['IMAGES REGISTERED', docCountLabel(mediaTotal)]);
         if (docSkippedFiles.length > 0) rows.push(['SKIPPED', docCountLabel(docSkippedFiles.length) + ' OVER LIMIT']);
         if (aborted) rows.push(['STOPPED', 'by operator — committed batches kept']);
         resultHost.appendChild(kv(rows));
@@ -511,7 +538,10 @@ export const CLIENT_DOCUMENTS = `
           failureRows.slice(0, 10).forEach(function (entry) {
             var item = el('div', 'ingest-error');
             item.appendChild(mono(entry.filename));
-            item.appendChild(el('p', 'small muted', entry.message));
+            // The typed code leads the message so the exact contract
+            // ([pdf.no_extractable_text], [pdf.pdftotext_failed],
+            // [unsupported_format]) is visible next to the prose.
+            item.appendChild(el('p', 'small muted', entry.code ? '[' + entry.code + '] ' + entry.message : entry.message));
             failList.appendChild(item);
           });
           resultHost.appendChild(failList);

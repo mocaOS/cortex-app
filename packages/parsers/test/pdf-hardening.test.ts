@@ -1,9 +1,15 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { chmod, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { deflateSync } from "node:zlib";
 
 import {
+  assessPdfTextQuality,
+  defaultPdfOcrRunner,
   defaultPdfToTextRunner,
   extractTextFromContentStream,
+  looksGarbledPdfText,
   parseToUnicodeCMap,
   pdfToMarkdown,
   type PdfToTextRunner,
@@ -59,6 +65,78 @@ const PDF_TEXT =
 const GARBLED_TEXT = "&#.$-+&.$#-+%'&!.$%&.$#+!&#.$-+&.$#-+%'&!.$%&.$#+!";
 
 const SCANNED_STREAM = "BT /F1 12 Tf ET";
+
+/**
+ * Structurally valid single-page PDF with a real xref table and a Helvetica
+ * font, so a real `pdftotext` could parse it. Used to prove that a configured
+ * Docling result wins *before* the local extractor is ever consulted.
+ */
+function validHelveticaPdf(line: string): Uint8Array {
+  const content = `BT /F1 11 Tf 40 800 Td (${line}) Tj ET`;
+  const objects = [
+    "<< /Type /Catalog /Pages 2 0 R >>",
+    "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+    "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Resources << /Font << /F1 5 0 R >> >> /Contents 4 0 R >>",
+    `<< /Length ${Buffer.byteLength(content, "latin1")} >>\nstream\n${content}\nendstream`,
+    "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+  ];
+  let out = "%PDF-1.7\n";
+  const offsets: number[] = [];
+  for (const [index, body] of objects.entries()) {
+    offsets.push(Buffer.byteLength(out, "latin1"));
+    out += `${index + 1} 0 obj\n${body}\nendobj\n`;
+  }
+  const xrefStart = Buffer.byteLength(out, "latin1");
+  out += `xref\n0 ${objects.length + 1}\n0000000000 65535 f \n`;
+  for (const offset of offsets) out += `${String(offset).padStart(10, "0")} 00000 n \n`;
+  out += `trailer\n<< /Size ${objects.length + 1} /Root 1 0 R >>\nstartxref\n${xrefStart}\n%%EOF\n`;
+  return new Uint8Array(Buffer.from(out, "latin1"));
+}
+
+// ---------------------------------------------------------------------------
+// The live production failure (Defect 2.1): an Identity-H CID-font PDF whose
+// glyph codes land in Latin-1. `a` and `Þ` are BOTH `\p{L}`, so the historical
+// letter-ratio heuristic saw ~80 % letters and called 488 chunks of
+// `a\n\na\n\nÞÞ\n\na7ÞÞ` "clean" — and `pdftotext` was never invoked.
+// ---------------------------------------------------------------------------
+
+const CID_NOISE_LINES = ["a", "a", "ÞÞ", "a7ÞÞ", "a*ÞÞ", "a\u00ADí"];
+
+/** Uncompressed content stream reproducing the poisoned text layer. */
+function cidNoiseStream(repeats = 12): string {
+  const parts = ["BT /F1 12 Tf 72 720 Td"];
+  for (let index = 0; index < repeats; index += 1) {
+    for (const line of CID_NOISE_LINES) parts.push(`(${line}) Tj 0 -14 Td`);
+  }
+  parts.push("ET");
+  return parts.join(" ");
+}
+
+/** What `pdftotext -layout` produces for the same 16-page German/Polish PDF. */
+const CLEAN_SPEC_TEXT = [
+  "DIN EN 1335-1 Bürodrehstühle — Anforderungen an Sicherheit und Maße.",
+  "Polska Norma PN-EN 1335-1: wymagania bezpieczeństwa i trwałości krzeseł biurowych.",
+  "Die Größe der Äpfel: äöüß € aus Öl und Übung. ISO-27001 Audit am 2026-12-14,",
+  "12.5% Reserve, 120 × 80 cm Stellfläche, ±2 mm Toleranz.",
+].join("\n");
+
+/** The exact short snippet from the bug report (compact length 12). */
+const SHORT_CID_SNIPPET = "a\n\na\n\nÞÞ\n\na7ÞÞ\n\na*ÞÞ";
+
+/** The same snippet as a PDF text layer. */
+const SHORT_CID_STREAM =
+  "BT /F1 12 Tf 40 800 Td (a) Tj 0 -14 Td (a) Tj 0 -14 Td (ÞÞ) Tj 0 -14 Td (a7ÞÞ) Tj 0 -14 Td (a*ÞÞ) Tj ET";
+
+/** Clean numeric invoice table as `pdftotext -layout` emits it. */
+const INVOICE_TABLE = [
+  "Artikel Menge Einzelpreis Gesamt",
+  "1001 12 19,90 238,80",
+  "1002 4 249,00 996,00",
+  "1003 7 12,50 87,50",
+  "1004 2 1.234,00 2.468,00",
+  "1005 1 99,95 99,95",
+  "Summe 1.234,80 EUR",
+].join("\n");
 
 /** > 2 MiB PDF with a text page, a filler stream and a trailer. */
 function largePdfFixture(): Uint8Array {
@@ -434,12 +512,15 @@ describe("pdftotext fallback", () => {
     expect(parsed.markdown).toContain("Der Umsatz steigt um 12 Prozent im Quartal.");
   });
 
-  test("gracefully falls back when pdftotext is absent or fails", async () => {
+  test("fails closed instead of indexing pure-JS gibberish when pdftotext yields nothing", async () => {
     const bytes = singlePagePdf(`BT /F1 12 Tf 72 720 Td (${GARBLED_TEXT}) Tj ET`);
     const parsed = await pdfToMarkdown(bytes, "garbled.pdf", { pdfToTextRunner: async () => null });
 
     expect(parsed.metadata.pdftotext).toBeUndefined();
-    expect(parsed.markdown).toContain(GARBLED_TEXT.slice(0, 12));
+    expect(parsed.markdown).toBe("");
+    expect(parsed.markdown).not.toContain(GARBLED_TEXT.slice(0, 12));
+    expect(parsed.metadata.noExtractableText).toBe(true);
+    expect(parsed.metadata.garbled).toBe(true);
     expect(parsed.warnings.some((warning) => warning.includes("garbled"))).toBe(true);
   });
 
@@ -467,18 +548,21 @@ describe("pdftotext fallback", () => {
     expect(result).toBeNull();
   });
 
-  test("is not consulted for healthy pure-JS text", async () => {
+  test("uses healthy pure-JS text when pdftotext yields nothing", async () => {
     let calls = 0;
     const parsed = await pdfToMarkdown(singlePagePdf(PDF_TEXT), "report.pdf", {
       pdfToTextRunner: async () => {
         calls += 1;
-        return "Ein anderer Text, der nicht verwendet werden darf.";
+        return null;
       },
     });
 
-    expect(calls).toBe(0);
+    // Poppler is asked first, but an empty answer never overrides clean text.
+    expect(calls).toBe(1);
     expect(parsed.markdown).toContain("Cortex Quartalsbericht");
+    expect(parsed.markdown).toContain("Umsatz steigt um 12 Prozent.");
     expect(parsed.metadata.pdftotext).toBeUndefined();
+    expect(parsed.metadata.streams).toBe(1);
   });
 });
 
@@ -557,5 +641,535 @@ describe("stream inflation safety", () => {
 
     expect(parsed.warnings.some((warning) => warning.includes("Failed to inflate"))).toBe(true);
     expect(parsed.markdown).toBe("");
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Poppler-first extraction order (AT1 / R2)
+// ---------------------------------------------------------------------------
+
+describe("poppler-first extraction order", () => {
+  test("AT1: pdftotext runs before pure JS and the clean CID-font text wins", async () => {
+    const order: string[] = [];
+    const bytes = singlePagePdf(cidNoiseStream());
+
+    const parsed = await pdfToMarkdown(bytes, "dguv-norm.pdf", {
+      pdfToTextRunner: async () => {
+        order.push("pdftotext");
+        return CLEAN_SPEC_TEXT;
+      },
+    });
+
+    expect(order).toEqual(["pdftotext"]);
+    expect(parsed.metadata.pdftotext).toBe(true);
+    expect(parsed.metadata.docling).toBe(false);
+    expect(parsed.metadata.scanned).toBe(false);
+    // `streams: 0` proves no content stream was inflated: poppler really ran first.
+    expect(parsed.metadata.streams).toBe(0);
+    expect(parsed.markdown).toContain("DIN EN 1335-1 Bürodrehstühle");
+    expect(parsed.markdown).toContain("Polska Norma PN-EN 1335-1");
+    expect(parsed.markdown).toContain("wymagania bezpieczeństwa i trwałości krzeseł biurowych");
+    expect(parsed.markdown).toContain("äöüß €");
+    expect(parsed.markdown).not.toContain("Þ");
+    expect(parsed.title).toContain("DIN EN 1335-1");
+    expect(parsed.warnings.some((warning) => warning.includes("garbled"))).toBe(false);
+  });
+
+  test("the same fixture really is the production garbage in pure JS (letters > 80 %)", () => {
+    const rawText = extractTextFromContentStream(cidNoiseStream());
+    const quality = assessPdfTextQuality(rawText);
+
+    // The old heuristic only measured `letters / compact.length` — which is high.
+    expect(quality.letterRatio).toBeGreaterThanOrEqual(0.8);
+    // …but the oracle names the real failure classes.
+    expect(quality.garbled).toBe(true);
+    expect(quality.readable).toBe(false);
+    expect(quality.reasons).toContain("suspicious_glyphs");
+    expect(quality.reasons).toContain("low_word_ratio");
+    expect(looksGarbledPdfText(rawText)).toBe(true);
+  });
+
+  test("rejects garbled pdftotext output instead of indexing a corrupt text layer", async () => {
+    const parsed = await pdfToMarkdown(singlePagePdf(`BT /F1 12 Tf 72 720 Td (${GARBLED_TEXT}) Tj ET`), "corrupt.pdf", {
+      pdfToTextRunner: async () => GARBLED_TEXT,
+    });
+
+    expect(parsed.metadata.pdftotext).toBeUndefined();
+    expect(parsed.markdown).toBe("");
+    expect(parsed.warnings.some((warning) => warning.includes("pdftotext output"))).toBe(true);
+  });
+
+  test("keeps a clean but short pdftotext result instead of dropping the document", async () => {
+    const parsed = await pdfToMarkdown(singlePagePdf(SCANNED_STREAM), "kurz.pdf", {
+      pdfToTextRunner: async () => "Kurz.",
+    });
+
+    expect(parsed.markdown).toContain("Kurz.");
+    expect(parsed.metadata.pdftotext).toBe(true);
+    expect(parsed.metadata.noExtractableText).toBeUndefined();
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Fail closed on garbled PDFs (AT2 / R1 / R6)
+// ---------------------------------------------------------------------------
+
+describe("fail closed on CID gibberish", () => {
+  test("AT2: poppler absent → empty Markdown, no indexed gibberish", async () => {
+    const bytes = singlePagePdf(cidNoiseStream());
+
+    const parsed = await pdfToMarkdown(bytes, "dguv-norm.pdf", { pdfToTextRunner: async () => null });
+
+    expect(parsed.markdown).toBe("");
+    expect(parsed.markdown).not.toContain("Þ");
+    expect(parsed.markdown).not.toContain("_No extractable text._");
+    expect(parsed.metadata.noExtractableText).toBe(true);
+    expect(parsed.metadata.garbled).toBe(true);
+    expect(parsed.metadata.docling).toBe(false);
+    expect(parsed.metadata.errorCode).toBe("pdf.no_extractable_text");
+    expect(parsed.metadata.qualityReasons).toContain("suspicious_glyphs");
+    expect(parsed.metadata.pages).toBe(1);
+    expect(parsed.warnings.some((warning) => warning.includes("garbled"))).toBe(true);
+  });
+
+  test("surfaces pdf.pdftotext_failed when the extractor crashes on an unreadable PDF", async () => {
+    const parsed = await pdfToMarkdown(singlePagePdf(SCANNED_STREAM), "scan.pdf", {
+      pdfToTextRunner: async () => {
+        throw new Error("pdftotext exited with code 3");
+      },
+    });
+
+    expect(parsed.markdown).toBe("");
+    expect(parsed.metadata.noExtractableText).toBe(true);
+    expect(parsed.metadata.errorCode).toBe("pdf.pdftotext_failed");
+  });
+
+  test("a missing pdftotext binary is not reported as an extractor failure", async () => {
+    const parsed = await pdfToMarkdown(singlePagePdf(SCANNED_STREAM), "scan.pdf", {
+      pdfToTextRunner: async () => null,
+    });
+
+    expect(parsed.metadata.errorCode).toBe("pdf.no_extractable_text");
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Multi-signal quality oracle (positive and negative controls)
+// ---------------------------------------------------------------------------
+
+describe("PDF text quality oracle", () => {
+  const GARBLED_SAMPLES: Array<{ label: string; text: string; reason: string }> = [
+    {
+      label: "live production CID repeated-glyph noise",
+      text: "a\n\na\n\nÞÞ\n\na7ÞÞ\n\na*ÞÞ\n\na\u00ADí".repeat(4),
+      reason: "suspicious_glyphs",
+    },
+    {
+      label: "soft-hyphen CID runs twice",
+      text: "a\u00ADíą ".repeat(12),
+      reason: "suspicious_glyphs",
+    },
+    {
+      label: "collapsed repeated-glyph loop",
+      text: "a".repeat(120),
+      reason: "low_char_entropy",
+    },
+    {
+      label: "punctuation soup without letters",
+      text: GARBLED_TEXT,
+      reason: "low_letter_ratio",
+    },
+    {
+      label: "fragmented single-character lines",
+      text: "a\nb\nc\nd\ne\nf\ng\nh\ni\nj\n".repeat(4),
+      reason: "fragmented_short_lines",
+    },
+    {
+      label: "glyph-index pairs without real words",
+      text: "a1 b2 c3 d4 e5 f6 g7 h8 i9 j0 ".repeat(4),
+      reason: "low_word_ratio",
+    },
+  ];
+
+  for (const sample of GARBLED_SAMPLES) {
+    test(`flags ${sample.label} as garbled`, () => {
+      const quality = assessPdfTextQuality(sample.text);
+
+      expect(quality.garbled).toBe(true);
+      expect(quality.readable).toBe(false);
+      expect(quality.reasons).toContain(sample.reason);
+      expect(looksGarbledPdfText(sample.text)).toBe(true);
+      expect(quality.entropyBits).toBeGreaterThanOrEqual(0);
+      expect(quality.suspiciousGlyphRatio).toBeGreaterThanOrEqual(0);
+    });
+  }
+
+  const CLEAN_SAMPLES: Array<{ label: string; text: string }> = [
+    {
+      label: "German prose with umlauts and ß",
+      text: "Die Größe der Äpfel: äöüß € aus Öl und Übung. Die Bürodrehstühle nach DIN EN 1335-1 erfüllen alle Anforderungen an Sicherheit und Haltbarkeit.",
+    },
+    {
+      label: "Polish prose with full diacritics",
+      text: "Polska Norma PN-EN 1335-1: wymagania bezpieczeństwa i trwałości krzeseł biurowych. Łódź, ćma, źródło, śnieg, żółć, ąćęłńóśźż ĄĆĘŁŃÓŚŹŻ.",
+    },
+    {
+      label: "English technical spec with dates, percentages and tolerances",
+      text: "ISO-27001 audit 2026-12-14: RTO 4 min, 12.5% reserve, 120 × 80 cm, ±2 mm tolerance, RAM 32 GB.",
+    },
+    {
+      label: "CJK prose",
+      text: "漢字の文章です。東京は日本の首都であり、人口は約1400万人です。日本語のテキストを正しく解析できることを確認します。",
+    },
+    {
+      label: "Cyrillic prose",
+      text: "Москва является столицей Российской Федерации, население составляет более двенадцати миллионов человек.",
+    },
+    {
+      label: "German legal prose with § references",
+      text: "§ 433 BGB: Der Verkäufer hat dem Käufer die Sache frei von Sach- und Rechtsmängeln zu verschaffen. § 434 BGB regelt den Sachmangel.",
+    },
+    {
+      label: "Danish prose with Æ/Ø",
+      text: "Ændringerne i økonomien er store. Sørensen Økonomi A/S har ansat Søren Østergaard og Rasmus Ørsted.",
+    },
+    {
+      label: "Norwegian prose with Æ/Ø",
+      text: "Ærlig talt er økonomien i Østlandet sterk, og Sørensen Økonomi AS vokser hvert eneste år.",
+    },
+    {
+      label: "Icelandic prose with Þ/ð",
+      text: "Þetta er íslenskur texti um veður og vind. Þjóðin býr við norðurslóðir og talar íslensku. Þórður og Guðrún fóru til Reykjavíkur í gær.",
+    },
+    {
+      label: "clean German/Polish spec extracted by pdftotext",
+      text: CLEAN_SPEC_TEXT,
+    },
+  ];
+
+  for (const sample of CLEAN_SAMPLES) {
+    test(`accepts ${sample.label}`, () => {
+      const quality = assessPdfTextQuality(sample.text);
+
+      expect(quality.reasons).toEqual([]);
+      expect(quality.garbled).toBe(false);
+      expect(quality.readable).toBe(true);
+      expect(looksGarbledPdfText(sample.text)).toBe(false);
+      expect(quality.letterRatio).toBeGreaterThan(0.35);
+    });
+  }
+
+  test("never judges a short text garbled and reports honest metrics", () => {
+    const quality = assessPdfTextQuality("Lokaler Text");
+
+    expect(quality.garbled).toBe(false);
+    expect(quality.readable).toBe(true);
+    expect(quality.reasons).toEqual([]);
+    expect(assessPdfTextQuality("").readable).toBe(false);
+    expect(assessPdfTextQuality("").garbled).toBe(false);
+  });
+
+  test("accepts a single × / ± in a long technical text", () => {
+    const text =
+      "Abmessungen und Toleranzen: 120 × 80 cm Stellfläche, ±2 mm Maßtoleranz, " +
+      "Gewicht 24 kg, Farbe Anthrazit, Lieferzeit 4 Wochen ab Bestellung.";
+
+    expect(assessPdfTextQuality(text).garbled).toBe(false);
+    expect(assessPdfTextQuality(text).suspiciousGlyphRatio).toBeLessThan(0.08);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Scanned PDFs and optional bounded local OCR (AT6)
+// ---------------------------------------------------------------------------
+
+describe("scanned PDFs and optional bounded local OCR", () => {
+  test("without Docling and without OCR it fails closed with a stable code", async () => {
+    const parsed = await pdfToMarkdown(singlePagePdf(SCANNED_STREAM), "scan.pdf", {
+      pdfToTextRunner: async () => null,
+    });
+
+    expect(parsed.markdown).toBe("");
+    expect(parsed.metadata.noExtractableText).toBe(true);
+    expect(parsed.metadata.errorCode).toBe("pdf.no_extractable_text");
+    expect(parsed.metadata.ocr).toBeUndefined();
+    expect(parsed.metadata.scanned).toBe(true);
+  });
+
+  test("runs the injected OCR runner only when allowLocalOcr is true", async () => {
+    let calls = 0;
+    const pdfOcrRunner = async () => {
+      calls += 1;
+      return "Gescannter Bericht über den Umsatz im dritten Quartal 2026.";
+    };
+
+    const skipped = await pdfToMarkdown(singlePagePdf(SCANNED_STREAM), "scan.pdf", {
+      pdfToTextRunner: async () => null,
+      pdfOcrRunner,
+    });
+    expect(calls).toBe(0);
+    expect(skipped.markdown).toBe("");
+
+    const parsed = await pdfToMarkdown(singlePagePdf(SCANNED_STREAM), "scan.pdf", {
+      pdfToTextRunner: async () => null,
+      allowLocalOcr: true,
+      pdfOcrRunner,
+    });
+
+    expect(calls).toBe(1);
+    expect(parsed.metadata.ocr).toBe(true);
+    expect(parsed.metadata.scanned).toBe(true);
+    expect(parsed.metadata.docling).toBe(false);
+    expect(parsed.metadata.noExtractableText).toBeUndefined();
+    expect(parsed.markdown).toContain("## Page 1");
+    expect(parsed.markdown).toContain("dritten Quartal 2026");
+  });
+
+  test("also OCRs a PDF whose text layer is garbled, not just an empty one", async () => {
+    const parsed = await pdfToMarkdown(singlePagePdf(cidNoiseStream()), "dguv-norm.pdf", {
+      pdfToTextRunner: async () => null,
+      allowLocalOcr: true,
+      pdfOcrRunner: async () => "## Page 1\n\nDIN EN 1335-1 Bürodrehstühle, geprüft am 2026-12-14.",
+    });
+
+    expect(parsed.metadata.ocr).toBe(true);
+    expect(parsed.markdown).toContain("## Page 1");
+    expect(parsed.markdown).toContain("Bürodrehstühle");
+    expect(parsed.markdown).not.toContain("Þ");
+  });
+
+  test("discards garbled OCR output and still fails closed", async () => {
+    const parsed = await pdfToMarkdown(singlePagePdf(SCANNED_STREAM), "scan.pdf", {
+      pdfToTextRunner: async () => null,
+      allowLocalOcr: true,
+      pdfOcrRunner: async () => "ÞÞ a a7ÞÞ a*ÞÞ ÞÞ a a7ÞÞ a*ÞÞ ÞÞ a a7ÞÞ a*ÞÞ ÞÞ a a7ÞÞ a*ÞÞ",
+    });
+
+    expect(parsed.markdown).toBe("");
+    expect(parsed.metadata.ocr).toBeUndefined();
+    expect(parsed.metadata.noExtractableText).toBe(true);
+    expect(parsed.warnings.some((warning) => warning.includes("garbled"))).toBe(true);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Missing binaries must never crash the runner (GitHub Actions has no poppler)
+// ---------------------------------------------------------------------------
+
+describe("binary absence (CI runners without poppler-utils)", () => {
+  test("pre-aborted signals and missing binaries return null without unhandled errors", async () => {
+    const originalPath = process.env.PATH;
+    const controller = new AbortController();
+    controller.abort();
+    try {
+      // Simulate a runner where `pdftotext`/`pdftoppm`/`tesseract` are absent.
+      process.env.PATH = "/nonexistent-cortex-bin";
+
+      await expect(
+        defaultPdfToTextRunner(singlePagePdf(PDF_TEXT), { signal: controller.signal }),
+      ).resolves.toBeNull();
+      await expect(
+        defaultPdfOcrRunner(singlePagePdf(PDF_TEXT), { signal: controller.signal }),
+      ).resolves.toBeNull();
+      await expect(defaultPdfToTextRunner(singlePagePdf(PDF_TEXT), { timeoutMs: 5_000 })).resolves.toBeNull();
+
+      // A missing binary is absence, not an extractor failure.
+      const parsed = await pdfToMarkdown(singlePagePdf(SCANNED_STREAM), "scan.pdf", {});
+      expect(parsed.markdown).toBe("");
+      expect(parsed.metadata.errorCode).toBe("pdf.no_extractable_text");
+
+      // Give a late `ENOENT` `error` event the chance to surface as unhandled.
+      await new Promise((resolve) => setTimeout(resolve, 100));
+    } finally {
+      if (originalPath === undefined) delete process.env.PATH;
+      else process.env.PATH = originalPath;
+    }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Numeric invoice / spec tables are not garbled
+// ---------------------------------------------------------------------------
+
+describe("numeric invoice and spec tables", () => {
+  test("accepts a clean invoice table with letterRatio below 0.35", () => {
+    const quality = assessPdfTextQuality(INVOICE_TABLE);
+
+    expect(quality.letterRatio).toBeLessThan(0.35);
+    expect(quality.reasons).toEqual([]);
+    expect(quality.garbled).toBe(false);
+    expect(quality.readable).toBe(true);
+    expect(looksGarbledPdfText(INVOICE_TABLE)).toBe(false);
+  });
+
+  test("passes an invoice table straight through pdftotext", async () => {
+    const parsed = await pdfToMarkdown(singlePagePdf(SCANNED_STREAM), "rechnung.pdf", {
+      pdfToTextRunner: async () => INVOICE_TABLE,
+    });
+
+    expect(parsed.metadata.pdftotext).toBe(true);
+    expect(parsed.metadata.noExtractableText).toBeUndefined();
+    expect(parsed.markdown).toContain("Artikel Menge Einzelpreis");
+    expect(parsed.markdown).toContain("19,90");
+    expect(parsed.warnings.some((warning) => warning.includes("garbled"))).toBe(false);
+  });
+
+  test("still rejects punctuation soup with no letters or digits", () => {
+    const quality = assessPdfTextQuality(GARBLED_TEXT);
+
+    expect(quality.garbled).toBe(true);
+    expect(quality.reasons).toContain("low_letter_ratio");
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Short CID snippets (the exact bug-report rattle, under 40 characters)
+// ---------------------------------------------------------------------------
+
+describe("short CID snippets", () => {
+  test("flags the exact production snippet below the 40-character floor", () => {
+    const quality = assessPdfTextQuality(SHORT_CID_SNIPPET);
+
+    expect(SHORT_CID_SNIPPET.replace(/\s+/g, "").length).toBeLessThan(40);
+    expect(quality.garbled).toBe(true);
+    expect(quality.readable).toBe(false);
+    expect(quality.reasons).toContain("short_cid_garbage");
+    expect(looksGarbledPdfText(SHORT_CID_SNIPPET)).toBe(true);
+  });
+
+  test("keeps short clean phrases readable", () => {
+    for (const text of ["Lokaler Text", "Øl og æbler", "RTO: 4 min", "Inhalt: 12 Seiten"]) {
+      expect(assessPdfTextQuality(text).garbled).toBe(false);
+    }
+  });
+
+  test("a PDF whose whole text layer is that snippet fails closed", async () => {
+    const parsed = await pdfToMarkdown(singlePagePdf(SHORT_CID_STREAM), "snippet.pdf", {
+      pdfToTextRunner: async () => null,
+    });
+
+    expect(parsed.markdown).toBe("");
+    expect(parsed.markdown).not.toContain("Þ");
+    expect(parsed.metadata.garbled).toBe(true);
+    expect(parsed.metadata.noExtractableText).toBe(true);
+    expect(parsed.metadata.errorCode).toBe("pdf.no_extractable_text");
+    expect(parsed.metadata.qualityReasons).toContain("short_cid_garbage");
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Docling always precedes the local extractors, small PDFs included
+// ---------------------------------------------------------------------------
+
+describe("Docling precedence over local extractors", () => {
+  test("Docling wins on a small PDF and pdftotext is never spawned", async () => {
+    globalThis.fetch = (async () =>
+      new Response(JSON.stringify({ document: { md_content: "# Aus Docling\n\nNur aus Docling." } }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      })) as unknown as typeof fetch;
+
+    let calls = 0;
+    const bytes = validHelveticaPdf("Lokaler Text aus poppler");
+    const parsed = await pdfToMarkdown(bytes, "report.pdf", {
+      doclingUrl: "http://docling:5001",
+      doclingTimeoutMs: 5_000,
+      pdfToTextRunner: async () => {
+        calls += 1;
+        return "Lokaler Text aus poppler, lang genug fuer einen sauberen Treffer.";
+      },
+    });
+
+    expect(calls).toBe(0);
+    expect(parsed.metadata.docling).toBe(true);
+    expect(parsed.metadata.pdftotext).toBeUndefined();
+    expect(parsed.metadata.noExtractableText).toBeUndefined();
+    expect(parsed.markdown).toContain("Nur aus Docling.");
+    expect(parsed.markdown).not.toContain("aus poppler");
+  });
+
+  test("rejects garbled Docling Markdown and falls through to the local extractor", async () => {
+    const doclingGarbage = "a\n\na\n\nÞÞ\n\na7ÞÞ\n\na*ÞÞ\n\na\u00ADí".repeat(4);
+    globalThis.fetch = (async () =>
+      new Response(JSON.stringify({ document: { md_content: doclingGarbage } }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      })) as unknown as typeof fetch;
+
+    const parsed = await pdfToMarkdown(validHelveticaPdf("Lokaler Text aus poppler"), "report.pdf", {
+      doclingUrl: "http://docling:5001",
+      doclingTimeoutMs: 5_000,
+      pdfToTextRunner: async () => "Gescannter Bericht: Umsatz steigt um 12 Prozent im Quartal.",
+    });
+
+    expect(parsed.metadata.docling).toBe(false);
+    expect(parsed.metadata.pdftotext).toBe(true);
+    expect(parsed.markdown).not.toContain("Þ");
+    expect(parsed.markdown).toContain("Umsatz steigt um 12 Prozent");
+    expect(parsed.warnings.some((warning) => warning.includes("Docling returned garbled"))).toBe(true);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Local OCR honours ONE total per-run budget
+// ---------------------------------------------------------------------------
+
+describe("local OCR total budget", () => {
+  test("one deadline spans render plus every page, never per-call timeouts", async () => {
+    const binDir = await mkdtemp(join(tmpdir(), "cortex-fake-ocr-"));
+    const originalPath = process.env.PATH;
+    try {
+      // Fake `pdftoppm`: instantly writes 8 page renders.
+      const render = [
+        "#!/bin/sh",
+        'for arg in "$@"; do prefix="$arg"; done',
+        "i=1",
+        'while [ $i -le 8 ]; do printf "png" > "$prefix-$i.png"; i=$((i+1)); done',
+        "exit 0",
+      ].join("\n");
+      // Fake `tesseract`: slower than the whole budget.
+      const ocr = ["#!/bin/sh", "sleep 0.5", 'echo "Seite eins"', "exit 0"].join("\n");
+      await writeFile(join(binDir, "pdftoppm"), render);
+      await writeFile(join(binDir, "tesseract"), ocr);
+      await chmod(join(binDir, "pdftoppm"), 0o755);
+      await chmod(join(binDir, "tesseract"), 0o755);
+
+      process.env.PATH = `${binDir}:/usr/bin:/bin`;
+      const started = Date.now();
+      const text = await defaultPdfOcrRunner(singlePagePdf(SCANNED_STREAM), { timeoutMs: 300 });
+      const elapsed = Date.now() - started;
+
+      // Per-call budgets would take 8 × 300 ms; one deadline stays near 300 ms.
+      expect(elapsed).toBeLessThan(1500);
+      expect(text).toBeNull();
+    } finally {
+      if (originalPath === undefined) delete process.env.PATH;
+      else process.env.PATH = originalPath;
+      await rm(binDir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("thin pdftotext candidates", () => {
+  test("never rescues glyph noise without a real word", async () => {
+    // Real poppler on an Identity-H font without a ToUnicode CMap emits this
+    // kind of 8-character approximation; it must not become Markdown.
+    const parsed = await pdfToMarkdown(singlePagePdf(SHORT_CID_STREAM), "snippet.pdf", {
+      pdfToTextRunner: async () => "a\na*\na›\na12",
+    });
+
+    expect(parsed.markdown).toBe("");
+    expect(parsed.metadata.pdftotext).toBeUndefined();
+    expect(parsed.metadata.noExtractableText).toBe(true);
+    expect(parsed.metadata.errorCode).toBe("pdf.no_extractable_text");
+  });
+
+  test("still keeps a short candidate that holds a real word", async () => {
+    const parsed = await pdfToMarkdown(singlePagePdf(SCANNED_STREAM), "kurz.pdf", {
+      pdfToTextRunner: async () => "Kurz.",
+    });
+
+    expect(parsed.markdown).toContain("Kurz.");
+    expect(parsed.metadata.pdftotext).toBe(true);
   });
 });
