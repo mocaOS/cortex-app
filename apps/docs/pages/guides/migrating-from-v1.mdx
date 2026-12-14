@@ -261,21 +261,26 @@ one multi-signal quality oracle). A scan the server cannot read fails that one
 file with `pdf.no_extractable_text`, and an installed `pdftotext` that failed on
 the file fails it with `pdf.pdftotext_failed` — glyph gibberish is never indexed.
 `--ocr` (without `--local-parse`) asks the server for its bounded OCR pass when
-you want scans read during the import; `--local-parse [--ocr]` remains the escape
-hatch for a daemon with no extraction tooling at all.
+you want scans read during the import. If `pdftoppm`/`tesseract` are not
+installed on the daemon, OCR skips silently (`ENOENT`), so a scan still fails
+closed as a per-file `pdf.no_extractable_text` (`422`) and nothing is faked;
+`--local-parse [--ocr]` remains the escape hatch for a daemon with no extraction
+tooling at all.
 
 **Re-running is safe.** `reconcile` defaults to `"auto"`, so a second import of
 the same ZIP — or of a file whose URI is already active — is reconciled against
 what is already stored instead of becoming a second document:
 
 - an unchanged file under the same `sourceUri` attaches its embedded images to
-  the existing document (`updatedFiles`, `mediaAttached`) and writes no twin
-  chunk;
-- a changed file under the same `sourceUri` supersedes the previous revision;
+  the existing document (`duplicateFiles` + `mediaAttached`) and writes no twin
+  chunk; it is not counted as `updatedFiles`;
+- a changed file under the same `sourceUri` supersedes the previous revision
+  (`updatedFiles`, receipt `updated: true`);
 - a raw original that matches an **interim converted Markdown** document you
   ingested earlier (`report.pdf` ⇄ `report.pdf.md`) keeps that document — its
   existing Tier D enrichment survives — while the raw images are attached under
-  it. Pass `--reconcile supersede` to replace the interim Markdown cleanly
+  it (`updatedFiles`, `mediaAttached`). Pass `--reconcile supersede` to replace
+  the interim Markdown cleanly
   instead, `--reconcile attach_media` to never supersede, or
   `--reconcile none` to disable reconciliation (then `--dedupe-content` is the
   only duplicate guard).
@@ -284,10 +289,10 @@ what is already stored instead of becoming a second document:
 | --- | --- |
 | `--daemon <url>` | Upload to that daemon (or `CORTEX_URL`); the CLI never opens SQLite. With no daemon it parses locally and writes directly |
 | `--checkpoint <path>` | Resume file. Completed files and their normalised-body hashes are recorded per file, so a rerun after a kill skips finished work and the reconciliation of a re-import still recognises the same body. It fails closed: an unreadable, non-JSON or wrong-version checkpoint is an error naming the file, never a silent restart, and a checkpoint written for another scope is refused |
-| `--reconcile <auto\|attach_media\|supersede\|none>` | Idempotent re-ingest policy, default `auto` (see above). The report's `updatedFiles` counts reconciled files and `mediaAttached` counts images registered under existing documents |
+| `--reconcile <auto\|attach_media\|supersede\|none>` | Idempotent re-ingest policy, default `auto` (see above). The report's `updatedFiles` counts documents updated in place (same-uri supersede, `markdown_sibling` attach/supersede), and `mediaAttached` counts embedded images registered in the vision store — on fresh documents and on deduped/reconciled ones |
 | `--dedupe-content` | Skip a document whose normalised text (lower-cased, whitespace collapsed) an earlier file already carried; the report names the file it duplicated. `foo (1).docx` costs nothing — and its embedded images are still attached to the existing document |
 | `--local-parse` | Parse locally (XLSX, XML, PDF, DOCX, PPTX, HTML, CSV, JSON/YAML, EPUB) and upload clean Markdown instead of raw bytes — an escape hatch for a daemon with no extraction tooling, not a requirement |
-| `--ocr` | With `--local-parse`: OCR scanned PDFs locally through `pdftoppm` + `tesseract`. Without it: ask the server for its bounded OCR pass. Missing binaries are reported in `warnings` rather than pretending the scan was read |
+| `--ocr` | With `--local-parse`: OCR scanned PDFs locally through `pdftoppm` + `tesseract`; missing binaries are reported in `warnings` rather than pretending the scan was read. Without it: ask the server for its bounded OCR pass; if the server lacks `pdftoppm`/`tesseract`, OCR skips silently (`ENOENT`) and the scan still fails closed as a per-file `pdf.no_extractable_text` (`422`) in `failures[]` |
 | `--batch-files <n>` / `--batch-bytes <n>` | Files (default 20) and bytes (default 10,000,000) per daemon batch. Smaller batches keep `/v1/ingest/status` progress honest and a retry cheap |
 | `--chunk` | Chunk every document structurally (long documents chunk automatically anyway) |
 | `--raw-zip` | Only for a **library** export ZIP: ingest its NDJSON entries as raw files. A `documents-N-files.zip` needs no flag, and a library export without `import-v1` is refused with a message naming `cortex import-v1` |

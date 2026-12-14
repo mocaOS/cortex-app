@@ -826,33 +826,46 @@ document — failed. The rest of the batch continues either way.
 field). Each parsed body is normalised (lower-cased, whitespace collapsed) and
 SHA-256 hashed; a file whose normalised text an earlier active document already
 carries is skipped, no text chunks are written, and its receipt reports
-`duplicateOf: <sourceUri>`. That is the `foo.docx` / `foo (1).docx` case in a v1
-raw-documents export. The skip is **text-only**: the duplicate's embedded images
-are still extracted and registered under the existing parent evidence — the
+`duplicateOf: <sourceUri>` while the job counts it in `duplicateFiles`. That is
+the `foo.docx` / `foo (1).docx` case in a v1 raw-documents export. The skip is
+**text-only**: the duplicate's embedded images are still extracted and
+registered in the vision store under the existing parent evidence — the
 receipt's `mediaAttached` and the job's `mediaAttached` count them — so a
-re-import never loses its diagrams.
+re-import never loses its diagrams. A body-hash duplicate does **not** increment
+`updatedFiles`.
 
 **Idempotent re-ingest (`reconcile`).** `reconcile` accepts
 `"auto"` (default), `"attach_media"`, `"supersede"` or `"none"`. Before anything
 is written, `auto` resolves the incoming file against the scope's active
-evidence: an already-active `sourceUri` whose content is unchanged attaches
-media only (`updatedFiles`, receipt `updated: true`), the same `sourceUri` with
-changed content supersedes the previous revision (`replacedSourceUri` names the
-old uri when it moved), and a raw original that matches an **interim converted
-Markdown** sibling (`report.pdf` ⇄ `report.pdf.md`) keeps that document —
-preserving its existing Tier D enrichment — while attaching the raw images; a
-stale or incomplete conversion is superseded instead. Candidates must clear a
-similarity floor (token Jaccard ≥ `0.45`, or ≥ `0.20` when the existing document
-declares the incoming filename), an ambiguous tie refuses to merge, and only
-converted-Markdown siblings are ever candidates, so `budget.docx` never absorbs
-`budget.xlsx`. `attach_media` never supersedes, `supersede` always replaces the
-matched document, and `none` disables reconciliation entirely (then
-`dedupeByContent` behaves as before).
+evidence:
+
+- an already-active `sourceUri` whose content is unchanged attaches media only —
+  `duplicateFiles` + `mediaAttached`, no new chunks, and no `updatedFiles`
+  increment (the receipt carries `duplicateOf`);
+- the same `sourceUri` with changed content supersedes the previous revision —
+  `updatedFiles`, receipt `updated: true`, and `replacedSourceUri` naming the old
+  uri when it moved;
+- a raw original that matches an **interim converted Markdown** sibling
+  (`report.pdf` ⇄ `report.pdf.md`) keeps that document — preserving its existing
+  Tier D enrichment — while attaching the raw images (`updatedFiles`,
+  `updated: true`, `mediaAttached`); a stale or incomplete conversion is
+  superseded instead.
+
+So `updatedFiles` counts documents updated in place, never a pure body-hash
+duplicate. Candidates must clear a similarity floor (token Jaccard ≥ `0.45`, or
+≥ `0.20` when the existing document declares the incoming filename), an
+ambiguous tie refuses to merge, and only converted-Markdown siblings are ever
+candidates, so `budget.docx` never absorbs `budget.xlsx`. `attach_media` never
+supersedes, `supersede` always replaces the matched document, and `none`
+disables reconciliation entirely (then `dedupeByContent` behaves as before).
 
 **`ocr`.** `ocr: true` runs the daemon's bounded local OCR pass
 (`pdftoppm` + `tesseract`, shared run deadline) on accepted files that yield no
-text. Without poppler/tesseract the run reports it per file in `warnings[]`
-instead of pretending the scan was read.
+text. When those binaries are not installed on the server, OCR silently skips
+(`ENOENT`) and the scanned file still fails closed as a per-file `422`
+`pdf.no_extractable_text` in `job.errors[]` — no placeholder text is indexed and
+the daemon never crashes. Install poppler and tesseract (or configure Docling)
+to read scans.
 
 **Observability.** `GET /v1/ingest/status?jobId=` returns the job with
 `status` (`queued` | `running` | `completed` | `failed` | `cancelled`),
@@ -861,6 +874,11 @@ instead of pretending the scan was read.
 `updatedFiles`, `mediaAttached`, `blockedFiles`, `warningFiles`, `skippedFiles`
 and up to 50 bounded `errors` (each with a stable `code` when one exists —
 `unsupported_format`, `pdf.no_extractable_text`, `pdf.pdftotext_failed`, …).
+`updatedFiles` and `mediaAttached` are always emitted (`0` when none): the first
+counts documents updated in place (a same-uri supersede or a `markdown_sibling`
+attach/supersede), the second counts embedded images registered in the vision
+store — on fresh container documents as well as on deduped or reconciled files
+whose images attach to the existing parent evidence.
 `GET /v1/ingest/jobs?limit=` returns
 the most recent jobs, newest first, topped up from the durable ledger so a
 restart never erases the history. Every receipt in `items` can carry parser

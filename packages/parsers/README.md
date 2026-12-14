@@ -29,7 +29,7 @@ performs HTTP.
 | PPTX | `.pptx` | one section per slide in numeric slide order |
 | XLSX | `.xlsx` | one section per sheet, sparse cell references decoded to exact columns, shared strings, Excel 1900/1904 dates as ISO strings, chunked tables with repeated headers; `maxXlsxCells` budget |
 | EPUB | `.epub` | OPF spine reading order |
-| PDF | `.pdf` | Poppler-first (`pdftotext -layout`), Docling, pure-JS `FlateDecode` + `ToUnicode` CMap fallback, optional bounded OCR; every layer quality-gated |
+| PDF | `.pdf` | exact order: `Docling → pdftotext -layout → pure-JS (FlateDecode + ToUnicode CMap) → opt-in OCR`; every layer quality-gated and fail-closed |
 | JSON / JSONL | `.json`, `.jsonl`, `.ndjson` | structured, searchable sections |
 | YAML / OpenAPI | `.yaml`, `.yml` | block maps/sequences, `\|`/`>` scalars |
 | Images | `.png`, `.jpg`, `.jpeg`, `.webp`, `.gif` | raster metadata stripped before hashing |

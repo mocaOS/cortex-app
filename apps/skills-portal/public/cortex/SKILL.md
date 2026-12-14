@@ -741,23 +741,31 @@ fragmentation, character entropy, numeric-table tolerance), so German/Polish/Nor
 and numeric tables stay readable while `a\n\na\n\nÞÞ\n\na7ÞÞ` glyph noise never is. A file with
 nothing readable fails **that file** with `pdf.no_extractable_text` (`422`) and an installed
 `pdftotext` that crashed, timed out or exited non-zero fails it with `pdf.pdftotext_failed`
-(`502`) — glyph gibberish is never indexed, and the rest of the job continues.
+(`502`) — glyph gibberish is never indexed, and the rest of the job continues. If `ocr: true` is
+asked but `pdftoppm`/`tesseract` are not installed on the server, OCR skips silently (`ENOENT`) and
+a scan still fails closed as `pdf.no_extractable_text`; nothing is faked.
 
 **`dedupeByContent: true` skips duplicate text, never duplicate images.** Each parsed body is
 normalised and hashed; a file whose body an earlier active document already carries is skipped
-(`duplicateOf`) and writes no twin chunk — but its embedded images are still extracted and
-registered under that existing parent evidence (`mediaAttached`), so a re-import does not lose
-its diagrams.
+(`duplicateOf`, counted in `duplicateFiles`) and writes no twin chunk — but its embedded images
+are still extracted and registered in the vision store under that existing parent evidence
+(`mediaAttached`), so a re-import does not lose its diagrams. A body-hash duplicate never
+increments `updatedFiles`.
 
 **Re-ingest is idempotent.** `reconcile` accepts `"auto"` (default), `"attach_media"`,
 `"supersede"` or `"none"`, on `ingest-dir` (`--reconcile <auto|attach_media|supersede|none>`) and
 on both HTTP routes. Before anything is written, `auto` resolves the incoming file against the
-scope's active evidence: the same URI with unchanged content attaches media only
-(`updatedFiles`), the same URI with changed content supersedes the previous revision
-(`replacedSourceUri`), and a raw original that matches an **interim converted Markdown**
-sibling (`report.pdf` ⇄ `report.pdf.md`) keeps that document — its Tier D enrichment survives —
-while attaching the raw images; a stale conversion is superseded instead. `attach_media` never
-supersedes, `supersede` always replaces the matched document, `none` disables reconciliation.
+scope's active evidence: the same URI with unchanged content attaches media only (`duplicateFiles`
+and `mediaAttached`, no new chunks, no `updatedFiles`); the same URI with changed content supersedes
+the previous revision (`updatedFiles`, `updated: true`, `replacedSourceUri` when the uri moved);
+and a raw original that matches an **interim converted Markdown** sibling (`report.pdf` ⇄
+`report.pdf.md`) keeps that document — its Tier D enrichment survives — while attaching the raw
+images (`updatedFiles`, `updated: true`, `mediaAttached`); a stale conversion is superseded
+instead. `attach_media` never supersedes, `supersede` always replaces the matched document, `none`
+disables reconciliation. `updatedFiles` counts documents updated in place only — a same-URI
+supersede or a `markdown_sibling` attach/supersede — never a pure body-hash duplicate under a
+different filename (`foo (1).docx` → `foo.docx` is `duplicateOf` + `duplicateFiles`, plus
+`mediaAttached` when its images attach).
 Sibling matching is conservative: it needs a name match plus token similarity ≥ 0.45 (≥ 0.20
 when the document declares the incoming filename), refuses an ambiguous tie, and only ever
 considers converted-Markdown siblings, so `budget.docx` never absorbs `budget.xlsx`.
@@ -783,8 +791,9 @@ no readable text fails **that file** cleanly with `pdf.no_extractable_text` (`42
 storing empty placeholder evidence; the rest of the job continues. The local parser warns first
 when you do parse on the client: `cortex ingest-dir --local-parse` (or `parseDocument`) reports
 `PDF appears to be scanned; set doclingUrl or DOCLING_SERVICE_URL for OCR`.
-Reconciled files are visible in `updatedFiles` / `items[].updated`, and images attached under an
-existing document in `mediaAttached`.
+Reconciled files are visible in `updatedFiles` / `items[].updated`, and embedded images registered
+in the vision store — `0` when none, on fresh documents as well as on deduped/reconciled ones —
+in `mediaAttached`.
 
 ### Vision backfill for embedded diagrams and screenshots
 

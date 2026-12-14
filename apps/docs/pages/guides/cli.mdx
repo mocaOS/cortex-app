@@ -397,7 +397,7 @@ it with `pdf.pdftotext_failed` — never glyph gibberish in the index.
 | `--dedupe-content` | Skip a document whose normalised text (lower-cased, whitespace collapsed) an earlier file already carried — the `foo.docx` / `foo (1).docx` case. The report names the file it duplicated. Text only: embedded images are still registered under the existing document |
 | `--reconcile <auto\|attach_media\|supersede\|none>` | Idempotent re-ingest policy, default `auto`. `auto` attaches media to an unchanged document, supersedes a changed one under the same URI, and reconciles a raw original with its interim converted Markdown sibling (keeping that document's Tier D enrichment); `attach_media` never supersedes, `supersede` replaces the matched document, `none` disables reconciliation. The summary reports `updatedFiles` and `mediaAttached` |
 | `--local-parse` | Parse locally (Markdown, text, HTML, CSV, JSON/YAML, DOCX, PPTX, XLSX, EPUB, XML, PDF) and upload clean Markdown instead of raw files. Optional: the daemon parses raw bytes itself |
-| `--ocr` | Without `--local-parse`: ask the server for its bounded OCR pass, which also works on a raw daemon import. With `--local-parse`: OCR scanned PDFs locally through `pdftoppm` + `tesseract`. Missing binaries are reported in `warnings`, never faked |
+| `--ocr` | Without `--local-parse`: ask the server for its bounded OCR pass, which also works on a raw daemon import. With `--local-parse`: OCR scanned PDFs locally through `pdftoppm` + `tesseract`. Missing binaries never fake a read: locally they appear in `warnings`/`parseWarnings`, and server-side OCR skips silently (`ENOENT`), so the scanned file fails closed as a per-file `pdf.no_extractable_text` (`422`) in `failures[]` |
 | `--batch-files <n>` / `--batch-bytes <n>` | Files (default 20) and bytes (default 10,000,000) per daemon batch |
 | `--chunk` | Chunk every document structurally; long documents chunk automatically anyway |
 | `--raw-zip` | Ingest a **v1 library** export ZIP entry-by-entry as raw files. A plain `documents-N-files.zip` needs no flag, and a library export without `--raw-zip` is refused with a message naming `cortex import-v1` |
@@ -405,12 +405,22 @@ it with `pdf.pdftotext_failed` — never glyph gibberish in the index.
 
 Limits are the daemon's: **90 MB** per document, 10 MiB per image, 250 MiB and
 2,000 files per batch. Server-side directory ingest reports an oversized file in
-`failedFiles`, `skippedFiles` and `errors` — never a silent drop. The JSON
-summary carries per-file `warnings`, `duplicateOf`, `updated`, `mediaAttached`,
-the job's `updatedFiles` / `mediaAttached` reconciliation counters, the completed
-and skipped counts, and the checkpoint path actually written. A PDF that yields
-no readable text appears in `errors` with `pdf.no_extractable_text` (or
-`pdf.pdftotext_failed` when poppler itself failed on the file), and the run
+`failedFiles`, `skippedFiles` and `errors` — never a silent drop.
+
+The `--json` summary reports the job-level counters — `updatedFiles` (documents
+updated in place: a same-uri supersede or a raw original reconciled into its
+interim Markdown sibling) and `mediaAttached` (embedded images registered in the
+vision store, on fresh documents and on deduped/reconciled ones) — both summed
+across every daemon batch, plus `duplicates`, `contentDuplicates` and
+`dedupedFiles` as `{ path, duplicateOf }` pairs. Typed failures arrive in
+`failures[]` as `{ path, error, code }`, with `code` carrying
+`pdf.no_extractable_text`, `pdf.pdftotext_failed`, `unsupported_format`,
+`payload_too_large` and the other stable codes. Per-file `updated` /
+`mediaAttached` live in the daemon's `items` receipts on
+`GET /v1/ingest/status`, not in the CLI envelope. The summary also carries the
+completed and skipped counts and the checkpoint path actually written. A PDF that
+yields no readable text appears in `failures[]` with `pdf.no_extractable_text`
+(or `pdf.pdftotext_failed` when poppler itself failed on the file), and the run
 continues with the remaining files.
 
 ### `vision [status|abort]`
