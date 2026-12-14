@@ -62,6 +62,35 @@ bun run test:py          # evals, execution graphs, hermes (stdlib unittest)
 
 A gate that cannot run is recorded as not run with its reason — never as passed.
 
+## Process hygiene
+
+A gate, eval or benchmark must not outlive the session that started it. An
+abandoned run keeps burning a core, holds ports and a deleted worktree open, and
+silently skews every later timing-sensitive suite.
+
+- Bound every long invocation (`timeout 900 bun run test:ts`,
+  `timeout 1800 bun run evals/tier-ladder/src/run.ts …`) and reap the whole
+  process group on expiry. Never background a suite and walk away from it.
+- A suite that runs longer than its bounded budget is a failure to investigate —
+  not a job to leave spinning. Infinite loops surface as `TIME ≈ ELAPSED` on one
+  core in `ps`.
+- Daemons, MCP servers and dev servers started for a probe, e2e run or benchmark
+  are torn down in the same session, together with their wrapper shells, `tail`
+  pipes and the `--dir` / `--home` sandbox they created.
+- Never delete a directory a process is still running in. A process whose
+  `/proc/<pid>/cwd` resolves to `… (deleted)` is an orphan and must be killed.
+- Before handing back, confirm the machine is clean: `ps -eo
+  pid,etimes,pcpu,args | grep -i '[b]un'` and `ss -ltnp`. Anything deliberately
+  left running (a container, a dev server) is named in the hand-off rather than
+  left to be discovered.
+- Shared-host doctrine: heavy commands serialize under
+  `flock ~/.local/state/agent-orchestration/heavy.lock` (≈7.8 GiB RAM), so a
+  stray spinner directly steals budget from the next agent.
+
+Recorded incident (2026-12-14): five `bun test` runs from a removed worktree
+spun at 99.9 % CPU for four days (~5 cores, ~350 k CPU-seconds each) because a
+hanging suite had no timeout and the shell was abandoned.
+
 ## Benchmark-backed skill parity
 
 Whenever the 4-tier benchmark ladder (`evals/tier-ladder/results/tier-comparison.{md,json}`) changes, the Cortex skill (`apps/skills-portal/public/cortex/SKILL.md`, rebuilt with `node apps/skills-portal/scripts/build-manifest.mjs`) MUST carry the latest verified 4-tier scores, latency/cost tradeoffs, and the progressive onboarding workflow (auto-detect and configure the best available endpoints for instant uploads, then guide benchmark-backed tier upgrades on request) so agent harnesses such as Hermes can give grounded configuration advice.
