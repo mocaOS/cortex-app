@@ -453,6 +453,41 @@ describe("CortexHttpClient ingest job surface", () => {
     expect(job.currentFile).toBe("docs/q3.md");
     expect(job.durable).toBe(true);
     expect(job.finishedAt).toBe(130);
+    // The ledger's single top-level `error` is not lost when `errors` is absent.
+    expect(job.errors).toEqual([
+      { filename: "", message: "one file produced no readable text" },
+    ]);
+  });
+
+  test("durable failed job keeps its top-level error in errors", async () => {
+    const { fetchImpl } = recordingFetch(() => ({
+      payload: {
+        success: true,
+        id: "job_dir_9",
+        jobId: "job_dir_9",
+        kind: "directory",
+        status: "failed",
+        scopeId: SCOPE,
+        totalFiles: 2,
+        processedFiles: 2,
+        evidenceCount: 0,
+        failedFiles: 2,
+        duplicateFiles: 0,
+        blockedFiles: 0,
+        createdAt: 10,
+        startedAt: 12,
+        finishedAt: 20,
+        error: "readFileSync failed: EIO",
+        durable: true,
+      },
+    }));
+    const client = newClient(fetchImpl);
+
+    const job = await client.ingestStatus({ jobId: "job_dir_9" });
+
+    expect(job.status).toBe("failed");
+    expect(job.failedFiles).toBe(2);
+    expect(job.errors).toEqual([{ filename: "", message: "readFileSync failed: EIO" }]);
   });
 
   test("ingestStatus never targets the wildcard scope", async () => {
@@ -666,6 +701,46 @@ describe("CortexHttpClient.waitForIngestJob", () => {
     expect(calls).toHaveLength(1);
   });
 
+  test("clamps each sleep to the remaining budget instead of overshooting it", async () => {
+    const { fetchImpl, calls } = recordingFetch(() => ({ payload: JOB_RUNNING }));
+    const client = newClient(fetchImpl);
+    const startedAt = Date.now();
+
+    // A 2 s cadence against an 80 ms budget must not wait 2 s (or 160 ms) to
+    // notice the budget is gone: the single sleep is clamped to ~80 ms.
+    const error = await caught(
+      client.waitForIngestJob("job_upload_1", { pollIntervalMs: 2_000, timeoutMs: 80 }),
+    );
+
+    const elapsed = Date.now() - startedAt;
+    expect(error).toBeInstanceOf(CortexError);
+    expect((error as CortexError).code).toBe("timeout");
+    expect(elapsed).toBeGreaterThanOrEqual(50);
+    expect(elapsed).toBeLessThan(1_000);
+    expect(calls).toHaveLength(2);
+  });
+
+  test("falls back to the default cadence and budget when both numbers are NaN", async () => {
+    const snapshots = [JOB_RUNNING, JOB_COMPLETED];
+    const { fetchImpl, calls } = recordingFetch((_call, index) => ({
+      payload: snapshots[index] ?? JOB_COMPLETED,
+    }));
+    const client = newClient(fetchImpl);
+    const startedAt = Date.now();
+
+    const job = await client.waitForIngestJob("job_upload_1", {
+      pollIntervalMs: Number.NaN,
+      timeoutMs: Number.NaN,
+    });
+
+    const elapsed = Date.now() - startedAt;
+    expect(job.status).toBe("completed");
+    expect(calls).toHaveLength(2);
+    // The default 250 ms cadence applied, so `NaN` neither spun the loop nor
+    // defeated the timeout.
+    expect(elapsed).toBeGreaterThanOrEqual(150);
+  });
+
   test("returns a job that is already terminal without sleeping", async () => {
     const { fetchImpl, calls } = recordingFetch(() => ({ payload: JOB_COMPLETED }));
     const client = newClient(fetchImpl);
@@ -734,5 +809,69 @@ describe("CortexHttpClient ingest error envelopes", () => {
     expect((error as CortexHttpError).status).toBe(403);
     expect((error as CortexHttpError).detail).toContain("ingest.path_not_allowed");
     expect(calls).toHaveLength(1);
+  });
+
+  test("never retries a 413 even when retries are configured", async () => {
+    const { fetchImpl, calls } = recordingFetch(() => ({
+      status: 413,
+      payload: {
+        success: false,
+        code: "payload_too_large",
+        error: "ingest total exceeds 262144000 bytes (received 300000000)",
+      },
+    }));
+    const client = new CortexHttpClient({
+      baseUrl: "http://cortex.test",
+      apiKey: "test-key",
+      fetch: fetchImpl,
+      maxRetries: 3,
+      retryBaseDelayMs: 1,
+    });
+
+    const error = await caught(client.ingestBatch([{ name: "huge.bin", text: "x" }]));
+
+    expect(error).toBeInstanceOf(CortexHttpError);
+    expect((error as CortexHttpError).status).toBe(413);
+    expect((error as CortexHttpError).retryable).toBe(false);
+    expect((error as CortexHttpError).detail).toContain("payload_too_large");
+    expect(calls).toHaveLength(1);
+  });
+
+  test("retries a multipart batch after a 503 and re-sends the same parts", async () => {
+    const { fetchImpl, calls } = recordingFetch((_call, index) =>
+      index === 0
+        ? { status: 503, payload: { error: "unavailable" } }
+        : { status: 202, payload: ACCEPTED },
+    );
+    const client = new CortexHttpClient({
+      baseUrl: "http://cortex.test",
+      apiKey: "test-key",
+      fetch: fetchImpl,
+      maxRetries: 1,
+      retryBaseDelayMs: 1,
+    });
+
+    const accepted = await client.ingestBatch(
+      [{ name: "diagram.png", content: new Uint8Array([7, 8]), mimeType: "image/png" }],
+      { scopeId: SCOPE, mode: "multipart" },
+    );
+
+    expect(calls).toHaveLength(2);
+    for (const call of calls) {
+      expect(call.method).toBe("POST");
+      expect(call.url.pathname).toBe("/v1/ingest/batch");
+      // The boundary stays fetch-owned on the retry too.
+      expect(call.headers["content-type"]).toBeUndefined();
+      const form = call.form as FormData;
+      expect(form).toBeInstanceOf(FormData);
+      const part = form.get("files") as File;
+      expect(part.name).toBe("diagram.png");
+      expect(part.type).toBe("image/png");
+      expect(part.size).toBe(2);
+      expect(form.get("scopeId")).toBe(SCOPE);
+      expect(form.get("chunk")).toBe("false");
+    }
+    expect(accepted.jobId).toBe("job_upload_1");
+    expect(accepted.status).toBe("queued");
   });
 });

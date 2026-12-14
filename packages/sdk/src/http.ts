@@ -691,6 +691,13 @@ function ingestJobFrom(
     numberField(obj[key]) ?? numberField(progress[key]);
   const id = firstString(obj.id, obj.jobId, obj.job_id);
   if (id === undefined) throw ingestPayloadError(method, path);
+  // The durable twin reports a terminal failure as a single top-level `error`
+  // instead of an `errors` array, so a failed ledger job never reads as clean.
+  const errors = ingestErrors(obj.errors);
+  if (errors.length === 0) {
+    const rawError = firstString(obj.error, obj.lastError);
+    if (rawError !== undefined) errors.push({ filename: "", message: rawError });
+  }
   const job: IngestJob = {
     id,
     kind: obj.kind === "directory" || obj.phase === "directory" ? "directory" : "upload",
@@ -704,7 +711,7 @@ function ingestJobFrom(
     blockedFiles: count("blockedFiles") ?? 0,
     bytes: count("bytes") ?? 0,
     createdAt: numberField(obj.createdAt) ?? 0,
-    errors: ingestErrors(obj.errors),
+    errors,
   };
   const jobId = firstString(obj.jobId, obj.job_id);
   if (jobId !== undefined) job.jobId = jobId;
@@ -783,6 +790,17 @@ function abortableDelay(ms: number, signal: AbortSignal | undefined, label: stri
     }, ms);
     signal.addEventListener("abort", onAbort, { once: true });
   });
+}
+
+/**
+ * One optional millisecond budget, or the fallback.
+ *
+ * `NaN`/`Infinity` and negative values are caller mistakes, not budgets: they
+ * fall back to the default so `NaN` can never defeat a timeout comparison and a
+ * negative delay can never spin the poll loop.
+ */
+function boundedMs(value: number | undefined, fallback: number): number {
+  return value !== undefined && Number.isFinite(value) ? Math.max(0, value) : fallback;
 }
 
 /**
@@ -1330,6 +1348,10 @@ export class CortexHttpClient implements CortexClientInterface {
    * one, rejects with `CortexError("aborted")` when `signal` aborts, and rejects
    * with `CortexError("timeout")` once `timeoutMs` elapses — a wait that cannot
    * hang.
+   *
+   * Non-finite or negative budgets fall back to the defaults, and every sleep
+   * is clamped to the remaining budget, so a large `pollIntervalMs` can never
+   * overshoot `timeoutMs` by a full poll interval.
    */
   async waitForIngestJob(jobId: string, options: IngestWaitOptions = {}): Promise<IngestJob> {
     const id = cleanId(jobId);
@@ -1337,8 +1359,8 @@ export class CortexHttpClient implements CortexClientInterface {
       throw new CortexError("invalid_request", "waitForIngestJob requires a jobId");
     }
     const label = `waitForIngestJob(${id})`;
-    const pollIntervalMs = Math.max(0, options.pollIntervalMs ?? DEFAULT_INGEST_POLL_INTERVAL_MS);
-    const timeoutMs = Math.max(0, options.timeoutMs ?? DEFAULT_INGEST_WAIT_TIMEOUT_MS);
+    const pollIntervalMs = boundedMs(options.pollIntervalMs, DEFAULT_INGEST_POLL_INTERVAL_MS);
+    const timeoutMs = boundedMs(options.timeoutMs, DEFAULT_INGEST_WAIT_TIMEOUT_MS);
     const startedAt = Date.now();
     const signal = options.signal;
     if (signal?.aborted) throw new CortexError("aborted", `${label} was aborted`);
@@ -1347,13 +1369,14 @@ export class CortexHttpClient implements CortexClientInterface {
       options.onProgress?.(job);
       if (isTerminalIngestStatus(job.status)) return job;
       if (signal?.aborted) throw new CortexError("aborted", `${label} was aborted`);
-      if (Date.now() - startedAt >= timeoutMs) {
+      const remainingMs = timeoutMs - (Date.now() - startedAt);
+      if (remainingMs <= 0) {
         throw new CortexError("timeout", `${label} timed out after ${timeoutMs}ms`, {
           jobId: id,
           status: job.status,
         });
       }
-      await abortableDelay(pollIntervalMs, signal, label);
+      await abortableDelay(Math.min(pollIntervalMs, remainingMs), signal, label);
     }
   }
 
