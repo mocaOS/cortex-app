@@ -1064,6 +1064,10 @@ describe("wave D3 env budget", () => {
       "CORTEX_REQUIRE_API_KEY",
       "CORTEX_SCOPE",
       "CORTEX_SHOWCASE_DIR",
+      // Shipped since Wave 31: `installer.ts` writes CORTEX_URL into every
+      // harness config, and `daemon-client.ts` now reads it as the daemon
+      // selector instead of restating the name in `commands.ts`.
+      "CORTEX_URL",
       "CORTEX_VERSION",
     ]);
     for (const file of ["bind-guard.ts", "daemon-client.ts", "daemon-lock.ts"]) {

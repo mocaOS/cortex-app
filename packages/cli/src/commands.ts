@@ -8,6 +8,7 @@
  */
 
 import { spawnSync } from "node:child_process";
+import { inflateRawSync } from "node:zlib";
 import { createHash, randomBytes } from "node:crypto";
 import {
   closeSync,
@@ -51,9 +52,8 @@ import {
   DEFAULT_MAX_BYTES,
   SUPPORTED_DOCUMENT_EXTENSIONS,
   SUPPORTED_IMAGE_EXTENSIONS,
-  listZipEntryNames,
+  normalizeArchivePath,
   parseDocument,
-  readZipArchive,
 } from "@mocaos/cortex-parsers";
 import {
   FilesystemSyncTransport,
@@ -81,7 +81,13 @@ import {
   type CortexIdentity,
 } from "./identity.ts";
 import { assertSafeBind, bindAuthEnforced } from "./bind-guard.ts";
-import { proxyDaemonJson, resolveRunningDaemon, type DaemonTarget } from "./daemon-client.ts";
+import {
+  DAEMON_URL_ENV,
+  proxyDaemonJson,
+  resolveRemoteDaemonUrl,
+  resolveRunningDaemon,
+  type DaemonTarget,
+} from "./daemon-client.ts";
 import { clearDaemonLock, writeDaemonLock, type DaemonLock } from "./daemon-lock.ts";
 import {
   createModelsFromEnv,
@@ -91,6 +97,8 @@ import {
 import {
   VisionCapabilityRegistry,
   resolveVisionConfig,
+  visionCapabilityHint,
+  visionUnconfiguredMessage,
   type VisionConfigOption,
 } from "./vision-config.ts";
 import {
@@ -172,21 +180,6 @@ import {
 import { CORTEX_VERSION } from "./version.ts";
 
 type JsonObject = Record<string, unknown>;
-
-/**
- * Env names composed at runtime.
- *
- * `commands.ts` carries a frozen env budget (the wave28 CLI wiring test pins
- * every literal `CORTEX_*` token in this file), and the vision knobs live in
- * `vision-config.ts`, so the CLI reads these through `env[key]` instead of
- * minting new literals here.
- */
-const ENV_KEY_DAEMON_URL = ["CORTEX", "URL"].join("_");
-const ENV_KEY_VISION_MODEL = ["CORTEX", "VISION", "MODEL"].join("_");
-const ENV_KEY_VISION_BASE_URL = ["CORTEX", "VISION", "BASE_URL"].join("_");
-const ENV_KEY_VISION_API_KEY = ["CORTEX", "VISION", "API_KEY"].join("_");
-const ENV_KEY_INGEST_MODEL = ["CORTEX", "INGEST", "MODEL"].join("_");
-const ENV_KEY_INGEST_BASE_URL = ["CORTEX", "INGEST", "BASE_URL"].join("_");
 
 // ---------------------------------------------------------------------------
 // argument parsing
@@ -845,7 +838,7 @@ Ingest-dir options:
                               file already carried (foo.docx vs "foo (1).docx")
   --checkpoint <path>         Resume file: completed files are skipped on a rerun
   --raw-zip                   Ingest a Cortex v1 export ZIP entry-by-entry
-  --daemon <url>              Upload to that daemon (or ${ENV_KEY_DAEMON_URL}); never opens SQLite
+  --daemon <url>              Upload to that daemon (or ${DAEMON_URL_ENV}); never opens SQLite
   --api-key <key>             Daemon key (or CORTEX_API_KEY)
   --local-parse               Parse locally and upload clean Markdown instead of raw files
   --ocr                       With --local-parse: OCR scanned PDFs (pdftoppm + tesseract)
@@ -856,7 +849,7 @@ Vision options:
   --scope <id> --source <uri> Restrict the caption backfill to one scope / document
   --dry-run                   Plan only: no probe, no model call, no write
   --concurrency <n> --max-images <n> --model <m>
-  --daemon <url>              Run the backfill on that daemon (or ${ENV_KEY_DAEMON_URL})
+  --daemon <url>              Run the backfill on that daemon (or ${DAEMON_URL_ENV})
   --api-key <key> --job <id>  Daemon key and job selector for status/abort
   --no-wait                   Return the accepted job without polling it
 
@@ -3150,6 +3143,21 @@ interface IngestDirFailure {
   error: string;
 }
 
+/** One central-directory record; the entry data is still on disk. */
+interface StreamingZipEntry {
+  name: string;
+  /** 0 = stored, 8 = deflate. */
+  method: number;
+  compressedSize: number;
+  uncompressedSize: number;
+  localHeaderOffset: number;
+}
+
+interface StreamingZipDirectory {
+  entries: StreamingZipEntry[];
+  warnings: string[];
+}
+
 /** One importable file, from a directory walk or from an archive entry. */
 interface IngestSourceFile {
   /** Normalized path inside the tree/archive (forward slashes). */
@@ -3159,8 +3167,10 @@ interface IngestSourceFile {
   filename: string;
   /** Absolute path on disk, for a directory walk. */
   filePath?: string;
-  /** Entry bytes, for an archive entry (already bounded by `DEFAULT_MAX_BYTES`). */
-  entryBytes?: Uint8Array;
+  /** Archive the entry lives in, for a `.zip` corpus. */
+  archivePath?: string;
+  /** Central-directory record to inflate on demand. */
+  zipEntry?: StreamingZipEntry;
   byteLength: number;
 }
 
@@ -3170,6 +3180,65 @@ interface IngestSource {
   zipPath?: string;
   files: IngestSourceFile[];
   warnings: string[];
+}
+
+// ---------------------------------------------------------------------------
+// streaming ZIP reader
+//
+// A real v1 export (`documents-216-files.zip`) is hundreds of megabytes, so the
+// whole archive must never be read into RAM: this reader walks the EOCD, the
+// (ZIP64) central directory and then inflates exactly one entry at a time, with
+// a hard `DEFAULT_MAX_BYTES` ceiling per entry. Metadata-only listing means
+// v1-export detection costs one central directory read, never a full inflate.
+// ---------------------------------------------------------------------------
+
+const ZIP_SIG_EOCD = 0x06054b50;
+const ZIP_SIG_EOCD64 = 0x06064b50;
+const ZIP_SIG_EOCD64_LOCATOR = 0x07064b50;
+const ZIP_SIG_CENTRAL = 0x02014b50;
+const ZIP_SIG_LOCAL = 0x04034b50;
+const ZIP64_EXTRA_ID = 0x0001;
+const ZIP64_SENTINEL_32 = 0xffffffff;
+const ZIP_SENTINEL_16 = 0xffff;
+const ZIP_EOCD_BYTES = 22;
+const ZIP_CENTRAL_HEADER_BYTES = 46;
+const ZIP_LOCAL_HEADER_BYTES = 30;
+const ZIP64_LOCATOR_BYTES = 20;
+const ZIP64_EOCD_BYTES = 56;
+/** Hostile central directories stay bounded; real ones are tiny metadata. */
+const ZIP_MAX_DIRECTORY_BYTES = 64 * 1024 * 1024;
+/** One entry may never inflate past the parser router's own ceiling. */
+const ZIP_MAX_OUTPUT_BYTES = DEFAULT_MAX_BYTES;
+
+/** Read exactly `length` bytes at `position` (short at EOF, never throws). */
+function readAt(fd: number, position: number, length: number): Buffer {
+  if (length <= 0) return Buffer.alloc(0);
+  const buffer = Buffer.alloc(length);
+  const read = readSync(fd, buffer, 0, length, position);
+  return read === length ? buffer : buffer.subarray(0, Math.max(0, read));
+}
+
+function zipU16(bytes: Uint8Array, offset: number): number | undefined {
+  if (offset < 0 || offset + 2 > bytes.length) return undefined;
+  return (bytes[offset] as number) | ((bytes[offset + 1] as number) << 8);
+}
+
+function zipU32(bytes: Uint8Array, offset: number): number | undefined {
+  if (offset < 0 || offset + 4 > bytes.length) return undefined;
+  return (
+    ((bytes[offset] as number) |
+      ((bytes[offset + 1] as number) << 8) |
+      ((bytes[offset + 2] as number) << 16) |
+      ((bytes[offset + 3] as number) << 24)) >>>
+    0
+  );
+}
+
+function zipU64(bytes: Uint8Array, offset: number): number | undefined {
+  const low = zipU32(bytes, offset);
+  const high = zipU32(bytes, offset + 4);
+  if (low === undefined || high === undefined) return undefined;
+  return high * 0x1_0000_0000 + low;
 }
 
 function isZipMagic(bytes: Uint8Array): boolean {
@@ -3196,13 +3265,209 @@ function looksLikeZipArchive(path: string): boolean {
   let fd: number | undefined;
   try {
     fd = openSync(path, "r");
-    const head = new Uint8Array(4);
-    readSync(fd, head, 0, 4, 0);
+    const head = readAt(fd, 0, 4);
     return isZipMagic(head);
   } catch {
     return false;
   } finally {
     if (fd !== undefined) closeSync(fd);
+  }
+}
+
+/** Offset of the end-of-central-directory record, scanned from the tail. */
+function findZipEocd(fd: number, fileSize: number): number | undefined {
+  const tailLength = Math.min(fileSize, ZIP_EOCD_BYTES + 0xffff);
+  if (tailLength < ZIP_EOCD_BYTES) return undefined;
+  const tailStart = fileSize - tailLength;
+  const tail = readAt(fd, tailStart, tailLength);
+  for (let index = tail.length - ZIP_EOCD_BYTES; index >= 0; index -= 1) {
+    if (zipU32(tail, index) === ZIP_SIG_EOCD) return tailStart + index;
+  }
+  return undefined;
+}
+
+interface ZipDirectoryLocation {
+  entryCount: number;
+  directoryOffset: number;
+  directorySize: number;
+}
+
+/** Locate the central directory, following ZIP64 when the classic fields saturate. */
+function locateZipDirectory(fd: number, fileSize: number): ZipDirectoryLocation | undefined {
+  const eocdOffset = findZipEocd(fd, fileSize);
+  if (eocdOffset === undefined) return undefined;
+  const eocd = readAt(fd, eocdOffset, ZIP_EOCD_BYTES);
+  let entryCount = zipU16(eocd, 10) ?? 0;
+  let directorySize = zipU32(eocd, 12) ?? 0;
+  let directoryOffset = zipU32(eocd, 16) ?? 0;
+
+  if (
+    entryCount === ZIP_SENTINEL_16 ||
+    directorySize === ZIP64_SENTINEL_32 ||
+    directoryOffset === ZIP64_SENTINEL_32
+  ) {
+    const locatorOffset = eocdOffset - ZIP64_LOCATOR_BYTES;
+    if (locatorOffset >= 0) {
+      const locator = readAt(fd, locatorOffset, ZIP64_LOCATOR_BYTES);
+      if (zipU32(locator, 0) === ZIP_SIG_EOCD64_LOCATOR) {
+        const recordOffset = zipU64(locator, 8);
+        if (recordOffset !== undefined && recordOffset + ZIP64_EOCD_BYTES <= fileSize) {
+          const record = readAt(fd, recordOffset, ZIP64_EOCD_BYTES);
+          if (zipU32(record, 0) === ZIP_SIG_EOCD64) {
+            entryCount = zipU64(record, 32) ?? entryCount;
+            directorySize = zipU64(record, 40) ?? directorySize;
+            directoryOffset = zipU64(record, 48) ?? directoryOffset;
+          }
+        }
+      }
+    }
+  }
+
+  if (directoryOffset < 0 || directoryOffset >= fileSize) return undefined;
+  const boundedSize = Math.min(directorySize, fileSize - directoryOffset, ZIP_MAX_DIRECTORY_BYTES);
+  return { entryCount, directoryOffset, directorySize: boundedSize };
+}
+
+/**
+ * List every file entry of an archive from its central directory.
+ *
+ * Nothing is inflated here: a 915 MB corpus costs one metadata read. Unsafe
+ * names go through `normalizeArchivePath()` (zip-slip refusal, Windows drive
+ * letters rejected) and are skipped with a warning instead of silently renamed.
+ */
+function readStreamingZipDirectory(path: string): StreamingZipDirectory {
+  const warnings: string[] = [];
+  const entries: StreamingZipEntry[] = [];
+  const fileSize = statSync(path).size;
+  const fd = openSync(path, "r");
+  try {
+    const location = locateZipDirectory(fd, fileSize);
+    if (location === undefined) {
+      return { entries, warnings: ["ZIP end-of-central-directory record not found"] };
+    }
+    const directory = readAt(fd, location.directoryOffset, location.directorySize);
+    let cursor = 0;
+    let parsedRecords = 0;
+    while (cursor + ZIP_CENTRAL_HEADER_BYTES <= directory.length) {
+      if (parsedRecords >= location.entryCount) break;
+      if (zipU32(directory, cursor) !== ZIP_SIG_CENTRAL) break;
+      const method = zipU16(directory, cursor + 10) ?? 0;
+      let compressedSize = zipU32(directory, cursor + 20) ?? 0;
+      let uncompressedSize = zipU32(directory, cursor + 24) ?? 0;
+      let localHeaderOffset = zipU32(directory, cursor + 42) ?? 0;
+      const nameLength = zipU16(directory, cursor + 28) ?? 0;
+      const extraLength = zipU16(directory, cursor + 30) ?? 0;
+      const commentLength = zipU16(directory, cursor + 32) ?? 0;
+      const nameStart = cursor + ZIP_CENTRAL_HEADER_BYTES;
+      const nameEnd = nameStart + nameLength;
+      const extraStart = nameEnd;
+      const extraEnd = extraStart + extraLength;
+      const next = extraEnd + commentLength;
+      if (nameEnd > directory.length || next <= cursor) break;
+      const rawName = directory.subarray(nameStart, nameEnd).toString("utf8");
+      const extra = directory.subarray(extraStart, Math.min(extraEnd, directory.length));
+
+      // A ZIP64 extra field supersedes the saturated 32-bit fields it repeats.
+      if (
+        uncompressedSize === ZIP64_SENTINEL_32 ||
+        compressedSize === ZIP64_SENTINEL_32 ||
+        localHeaderOffset === ZIP64_SENTINEL_32
+      ) {
+        let extraCursor = 0;
+        while (extraCursor + 4 <= extra.length) {
+          const headerId = zipU16(extra, extraCursor) ?? 0;
+          const dataSize = zipU16(extra, extraCursor + 2) ?? 0;
+          const dataStart = extraCursor + 4;
+          const dataEnd = dataStart + dataSize;
+          if (dataEnd > extra.length) break;
+          if (headerId === ZIP64_EXTRA_ID) {
+            let field = dataStart;
+            if (uncompressedSize === ZIP64_SENTINEL_32 && field + 8 <= dataEnd) {
+              uncompressedSize = zipU64(extra, field) ?? uncompressedSize;
+              field += 8;
+            }
+            if (compressedSize === ZIP64_SENTINEL_32 && field + 8 <= dataEnd) {
+              compressedSize = zipU64(extra, field) ?? compressedSize;
+              field += 8;
+            }
+            if (localHeaderOffset === ZIP64_SENTINEL_32 && field + 8 <= dataEnd) {
+              localHeaderOffset = zipU64(extra, field) ?? localHeaderOffset;
+            }
+            break;
+          }
+          extraCursor = dataEnd;
+        }
+      }
+
+      cursor = next;
+      parsedRecords += 1;
+      if (rawName.endsWith("/") || rawName.endsWith("\\")) continue;
+      const name = normalizeArchivePath(rawName);
+      if (name === null || name.length === 0) {
+        warnings.push(`skipped unsafe archive path ${rawName}`);
+        continue;
+      }
+      if (localHeaderOffset < 0 || localHeaderOffset >= fileSize) {
+        warnings.push(`skipped ${name}: central directory points past the archive`);
+        continue;
+      }
+      entries.push({ name, method, compressedSize, uncompressedSize, localHeaderOffset });
+    }
+    if (parsedRecords < location.entryCount) {
+      warnings.push(
+        `ZIP central directory ended after ${parsedRecords} of ${location.entryCount} record(s)`,
+      );
+    }
+    return { entries, warnings };
+  } finally {
+    closeSync(fd);
+  }
+}
+
+/** Inflate exactly one entry, with a hard output ceiling and a clean error. */
+function readStreamingZipEntry(path: string, entry: StreamingZipEntry): Uint8Array {
+  const fileSize = statSync(path).size;
+  const fd = openSync(path, "r");
+  try {
+    const local = readAt(fd, entry.localHeaderOffset, ZIP_LOCAL_HEADER_BYTES);
+    if (local.length < ZIP_LOCAL_HEADER_BYTES || zipU32(local, 0) !== ZIP_SIG_LOCAL) {
+      throw new Error(`${entry.name}: ZIP local header is unreadable`);
+    }
+    const nameLength = zipU16(local, 26) ?? 0;
+    const extraLength = zipU16(local, 28) ?? 0;
+    const dataStart =
+      entry.localHeaderOffset + ZIP_LOCAL_HEADER_BYTES + nameLength + extraLength;
+    if (dataStart + entry.compressedSize > fileSize) {
+      throw new Error(`${entry.name}: ZIP entry data runs past the end of the archive`);
+    }
+    if (entry.uncompressedSize > ZIP_MAX_OUTPUT_BYTES) {
+      throw new Error(
+        `${entry.name}: ${entry.uncompressedSize} bytes is above the ${ZIP_MAX_OUTPUT_BYTES}-byte entry ceiling`,
+      );
+    }
+    const compressed = readAt(fd, dataStart, entry.compressedSize);
+    if (entry.method === 0) return new Uint8Array(compressed);
+    if (entry.method === 8) {
+      const limit = Math.max(
+        1,
+        Math.min(
+          entry.uncompressedSize > 0 ? entry.uncompressedSize : ZIP_MAX_OUTPUT_BYTES,
+          ZIP_MAX_OUTPUT_BYTES,
+        ),
+      );
+      try {
+        // `maxOutputLength` turns a lying header into a clean error instead of
+        // an out-of-memory inflate.
+        return new Uint8Array(inflateRawSync(compressed, { maxOutputLength: limit }));
+      } catch (error) {
+        throw new Error(
+          `${entry.name}: could not inflate (${error instanceof Error ? error.message : String(error)})`,
+        );
+      }
+    }
+    throw new Error(`${entry.name}: unsupported ZIP compression method ${entry.method}`);
+  } finally {
+    closeSync(fd);
   }
 }
 
@@ -3248,9 +3513,9 @@ function detectV1ExportDirectory(entryNames: readonly string[]): string | undefi
  * Resolve `<dirOrZip>` into a bounded, deterministic list of importable files.
  *
  * A directory is walked recursively (same rules as before). A `.zip` file is
- * read through the parser package's hardened reader: central-directory
- * classification, zip-slip refusal, entry and total byte ceilings, with the
- * harmless warnings surfaced instead of swallowed.
+ * listed from its central directory only — ZIP64 aware, zip-slip safe, with a
+ * `DEFAULT_MAX_BYTES` ceiling per entry — and each entry is inflated lazily, so
+ * a multi-hundred-megabyte corpus never lands in RAM as one buffer.
  */
 function resolveIngestSource(dirArg: string, options: { rawZip?: boolean } = {}): IngestSource {
   const dirPath = resolve(dirArg);
@@ -3280,19 +3545,14 @@ function resolveIngestSource(dirArg: string, options: { rawZip?: boolean } = {})
     return { dirPath, files, warnings: [] };
   }
   if (!stat.isFile() || !looksLikeZipArchive(dirPath)) {
-    throw new UsageError(`ingest-dir cannot read directory ${dirPath} (pass a directory or a .zip archive)`);
-  }
-
-  let archiveBytes: Uint8Array;
-  try {
-    archiveBytes = readFileSync(dirPath);
-  } catch (error) {
     throw new UsageError(
-      `ingest-dir cannot read ${dirPath}: ${error instanceof Error ? error.message : String(error)}`,
+      `ingest-dir cannot read directory ${dirPath} (pass a directory or a .zip archive)`,
     );
   }
-  const listed = listZipEntryNames(archiveBytes);
-  const v1Directory = detectV1ExportDirectory(listed);
+
+  const directory = readStreamingZipDirectory(dirPath);
+  const warnings = [...directory.warnings];
+  const v1Directory = detectV1ExportDirectory(directory.entries.map((entry) => entry.name));
   if (v1Directory !== undefined && options.rawZip !== true) {
     throw new UsageError(
       `${basename(dirPath)} looks like a Cortex v1 library export (contains manifest.json + NDJSON). ` +
@@ -3301,19 +3561,26 @@ function resolveIngestSource(dirArg: string, options: { rawZip?: boolean } = {})
     );
   }
 
-  const archive = readZipArchive(archiveBytes, { maxEntryBytes: DEFAULT_MAX_BYTES });
-  const names = [...archive.entries.keys()].sort();
   const files: IngestSourceFile[] = [];
-  for (const name of names) {
-    if (zipEntrySkipped(name)) continue;
-    const entryBytes = archive.entries.get(name);
-    if (entryBytes === undefined) continue;
+  const sorted = [...directory.entries].sort((left, right) =>
+    left.name < right.name ? -1 : left.name > right.name ? 1 : 0,
+  );
+  for (const entry of sorted) {
+    if (zipEntrySkipped(entry.name)) continue;
+    if (entry.uncompressedSize > ZIP_MAX_OUTPUT_BYTES) {
+      warnings.push(
+        `skipped ${entry.name}: ${entry.uncompressedSize} bytes is above the ` +
+          `${ZIP_MAX_OUTPUT_BYTES}-byte entry ceiling`,
+      );
+      continue;
+    }
     files.push({
-      relativePath: name,
-      displayPath: `${dirPath}#${name}`,
-      filename: basename(name),
-      entryBytes,
-      byteLength: entryBytes.byteLength,
+      relativePath: entry.name,
+      displayPath: `${dirPath}#${entry.name}`,
+      filename: basename(entry.name),
+      archivePath: dirPath,
+      zipEntry: entry,
+      byteLength: entry.uncompressedSize,
     });
   }
   if (files.length === 0) {
@@ -3322,11 +3589,14 @@ function resolveIngestSource(dirArg: string, options: { rawZip?: boolean } = {})
         `(supported: ${[...INGEST_DIR_EXTENSIONS].sort().join(", ")})`,
     );
   }
-  return { dirPath, zipPath: dirPath, files, warnings: archive.warnings };
+  return { dirPath, zipPath: dirPath, files, warnings };
 }
 
+/** Read one source file: a directory file, or a single inflated entry. */
 function readIngestSourceBytes(file: IngestSourceFile): Uint8Array {
-  if (file.entryBytes !== undefined) return file.entryBytes;
+  if (file.zipEntry !== undefined && file.archivePath !== undefined) {
+    return readStreamingZipEntry(file.archivePath, file.zipEntry);
+  }
   if (file.filePath === undefined) return new Uint8Array(0);
   return readFileSync(file.filePath);
 }
@@ -3338,6 +3608,31 @@ function sha256HexOf(value: string | Uint8Array): string {
 /** Whole-document dedupe key: case- and whitespace-insensitive Markdown. */
 function normalizeDedupeText(text: string): string {
   return text.toLowerCase().replace(/\s+/gu, " ").trim();
+}
+
+/** Parse/ZIP warnings shown in the human summary (the JSON keeps them all). */
+const MAX_WARNINGS_IN_TEXT = 5;
+
+function collectParseWarnings(
+  target: string[],
+  relativePath: string,
+  warnings: readonly string[],
+): void {
+  for (const warning of warnings) target.push(`${relativePath}: ${warning}`);
+}
+
+/**
+ * Human-readable warning tail.
+ *
+ * ZIP-structure and per-file parse warnings are surfaced here as well as in
+ * `--json`, so an operator piping the CLI to a terminal still sees that an
+ * entry was skipped or that a document was truncated.
+ */
+function formatWarningsText(warnings: readonly string[]): string {
+  if (warnings.length === 0) return "";
+  const shown = warnings.slice(0, MAX_WARNINGS_IN_TEXT);
+  const rest = warnings.length - shown.length;
+  return `\nwarnings: ${shown.join("; ")}${rest > 0 ? ` (+${rest} more)` : ""}`;
 }
 
 /** One completed file, as persisted by `--checkpoint`. */
@@ -3369,50 +3664,74 @@ function asJsonObject(value: unknown): JsonObject | undefined {
 }
 
 /**
- * Read a resume checkpoint. A missing, malformed or other-scope file is a
- * fresh checkpoint: a corrupt resume file must never block an import.
+ * Read a resume checkpoint, failing closed.
+ *
+ * A missing file is a fresh checkpoint. An existing file that is unreadable,
+ * not JSON, not version 1, or written for a *different* scope is an operator
+ * error: silently treating it as empty would overwrite another scope's resume
+ * state (and then claim its files were never imported).
  */
 function readIngestCheckpoint(path: string, scopeId: string): IngestCheckpoint {
   let raw: string;
   try {
     raw = readFileSync(path, "utf8");
-  } catch {
-    return emptyIngestCheckpoint(scopeId);
-  }
-  try {
-    const record = asJsonObject(JSON.parse(raw) as unknown);
-    if (record === undefined || record["version"] !== 1) return emptyIngestCheckpoint(scopeId);
-    if (textFrom(record["scopeId"]) !== scopeId) return emptyIngestCheckpoint(scopeId);
-    const completed: Record<string, IngestCheckpointEntry> = {};
-    const completedRaw = asJsonObject(record["completed"]);
-    if (completedRaw !== undefined) {
-      for (const [key, value] of Object.entries(completedRaw)) {
-        const entry = asJsonObject(value);
-        const sha256 = textFrom(entry?.["sha256"]);
-        if (entry === undefined || sha256 === undefined) continue;
-        const evidenceCount =
-          typeof entry["evidenceCount"] === "number" && Number.isFinite(entry["evidenceCount"])
-            ? Math.max(0, Math.trunc(entry["evidenceCount"]))
-            : 0;
-        const finishedAt =
-          typeof entry["finishedAt"] === "number" && Number.isFinite(entry["finishedAt"])
-            ? entry["finishedAt"]
-            : 0;
-        const contentHash = textFrom(entry["contentHash"]);
-        const duplicateOf = textFrom(entry["duplicateOf"]);
-        completed[key] = {
-          sha256,
-          evidenceCount,
-          finishedAt,
-          ...(contentHash !== undefined ? { contentHash } : {}),
-          ...(duplicateOf !== undefined ? { duplicateOf } : {}),
-        };
-      }
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+      return emptyIngestCheckpoint(scopeId);
     }
-    return { version: 1, scopeId, completed };
-  } catch {
-    return emptyIngestCheckpoint(scopeId);
+    throw new UsageError(
+      `--checkpoint ${path} could not be read: ${error instanceof Error ? error.message : String(error)}`,
+    );
   }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw) as unknown;
+  } catch {
+    throw new UsageError(
+      `--checkpoint ${path} is not valid JSON; remove it or pass another --checkpoint path`,
+    );
+  }
+  const record = asJsonObject(parsed);
+  if (record === undefined || record["version"] !== 1) {
+    throw new UsageError(
+      `--checkpoint ${path} is not a version 1 Cortex ingest checkpoint; ` +
+        "remove it or pass another --checkpoint path",
+    );
+  }
+  const checkpointScope = textFrom(record["scopeId"]);
+  if (checkpointScope !== undefined && checkpointScope !== scopeId) {
+    throw new UsageError(
+      `--checkpoint ${path} belongs to scope ${checkpointScope}; ` +
+        `refusing to overwrite it for ${scopeId} (remove it or pass another --checkpoint path)`,
+    );
+  }
+  const completed: Record<string, IngestCheckpointEntry> = {};
+  const completedRaw = asJsonObject(record["completed"]);
+  if (completedRaw !== undefined) {
+    for (const [key, value] of Object.entries(completedRaw)) {
+      const entry = asJsonObject(value);
+      const sha256 = textFrom(entry?.["sha256"]);
+      if (entry === undefined || sha256 === undefined) continue;
+      const evidenceCount =
+        typeof entry["evidenceCount"] === "number" && Number.isFinite(entry["evidenceCount"])
+          ? Math.max(0, Math.trunc(entry["evidenceCount"]))
+          : 0;
+      const finishedAt =
+        typeof entry["finishedAt"] === "number" && Number.isFinite(entry["finishedAt"])
+          ? entry["finishedAt"]
+          : 0;
+      const contentHash = textFrom(entry["contentHash"]);
+      const duplicateOf = textFrom(entry["duplicateOf"]);
+      completed[key] = {
+        sha256,
+        evidenceCount,
+        finishedAt,
+        ...(contentHash !== undefined ? { contentHash } : {}),
+        ...(duplicateOf !== undefined ? { duplicateOf } : {}),
+      };
+    }
+  }
+  return { version: 1, scopeId, completed };
 }
 
 /** Atomic checkpoint write (`.tmp` + rename), so Ctrl-C leaves a valid file. */
@@ -3443,39 +3762,30 @@ interface RemoteDaemonTarget {
   apiKey?: string;
 }
 
-/** Normalize `--daemon` / the daemon URL env var into an http(s) base URL. */
-function normalizeRemoteDaemonUrl(raw: string, what = "--daemon"): string {
-  const trimmed = raw.trim();
-  if (trimmed.length === 0) {
-    throw new UsageError(`${what} requires a URL (e.g. http://127.0.0.1:8787)`);
-  }
-  if (trimmed.startsWith("//")) {
-    throw new UsageError(`${what} ${trimmed} must be an explicit http:// or https:// URL`);
-  }
-  if (/^[a-z][a-z0-9+.-]*:/iu.test(trimmed)) {
-    if (!/^https?:/iu.test(trimmed)) {
-      throw new UsageError(`${what} ${trimmed} must use http:// or https://`);
-    }
-    return trimmed.replace(/\/+$/u, "");
-  }
-  return `http://${trimmed.replace(/\/+$/u, "")}`;
+/** One daemon target plus the credential to present to it. */
+interface RemoteDaemonTarget {
+  /** Normalized base URL, no trailing slash. */
+  url: string;
+  apiKey?: string;
 }
 
 /**
  * The daemon this invocation should talk to, or `undefined` for local mode.
- * `--local` always wins; otherwise `--daemon` (then the daemon URL env) selects it.
+ *
+ * `--local` always wins; otherwise `--daemon` (then the shared daemon URL knob)
+ * selects it. URL parsing/validation is `daemon-client.ts`'s single dialect —
+ * this function only adds the credential.
  */
 function resolveRemoteDaemonTarget(
   args: ParsedInvocation,
   env: Record<string, string | undefined>,
 ): RemoteDaemonTarget | undefined {
   if (bool(args, "local")) return undefined;
-  const explicit = flag(args, "daemon");
-  const raw = explicit ?? env[ENV_KEY_DAEMON_URL];
-  if (raw === undefined || raw.trim().length === 0) return undefined;
+  const url = resolveRemoteDaemonUrl(flag(args, "daemon"), env);
+  if (url === undefined) return undefined;
   const apiKey = flag(args, "api-key", "apiKey") ?? env.CORTEX_API_KEY;
   return {
-    url: normalizeRemoteDaemonUrl(raw),
+    url,
     ...(apiKey !== undefined && apiKey.length > 0 ? { apiKey } : {}),
   };
 }
@@ -3594,6 +3904,40 @@ function remoteWriteScopeId(
           ? daemonDefault
           : DEFAULT_PRIVATE_SCOPE_ID;
   return chosen.includes(":") ? chosen : `scope:${chosen}`;
+}
+
+/**
+ * Write scope for a vision job: explicit `--scope` → env scope → the daemon's
+ * own default from `GET /health` — the same inheritance `ingest-dir --daemon`
+ * already uses, so `cortex vision --daemon <url>` targets what that daemon
+ * serves instead of a local `scope:private` guess.
+ */
+async function remoteVisionScopeId(
+  args: ParsedInvocation,
+  env: Record<string, string | undefined>,
+  target: RemoteDaemonTarget,
+  fetchImpl?: typeof fetch,
+): Promise<string> {
+  const explicit = flag(args, "scope")?.trim();
+  const fromEnv = env.CORTEX_SCOPE?.trim();
+  const chosen =
+    explicit !== undefined && explicit.length > 0
+      ? explicit
+      : fromEnv !== undefined && fromEnv.length > 0
+        ? fromEnv
+        : undefined;
+  if (chosen !== undefined) return chosen.includes(":") ? chosen : `scope:${chosen}`;
+  try {
+    const payload = await daemonRequest(target, "GET", "/health", {
+      timeoutMs: 5_000,
+      ...(fetchImpl !== undefined ? { fetchImpl } : {}),
+    });
+    const daemonScope = textFrom(payload["scope"]);
+    if (daemonScope !== undefined) return daemonScope;
+  } catch {
+    /* an older daemon without /health keeps the local default scope */
+  }
+  return DEFAULT_PRIVATE_SCOPE_ID;
 }
 
 function isTerminalJobStatus(status: string): boolean {
@@ -3771,42 +4115,6 @@ interface RemoteIngestBatch {
   bytes: number;
 }
 
-/**
- * Bound a run into batches: at most `maxFiles` files and `maxBytes` bytes per
- * batch, with a single oversized file riding alone (up to `maxFileBytes`).
- */
-function planRemoteIngestBatches(
-  items: readonly RemoteIngestItem[],
-  limits: { maxFiles: number; maxBytes: number; maxFileBytes: number },
-): { batches: RemoteIngestBatch[]; oversized: RemoteIngestItem[] } {
-  const batches: RemoteIngestBatch[] = [];
-  const oversized: RemoteIngestItem[] = [];
-  let current: RemoteIngestItem[] = [];
-  let currentBytes = 0;
-  const flush = (): void => {
-    if (current.length === 0) return;
-    batches.push({ items: current, bytes: currentBytes });
-    current = [];
-    currentBytes = 0;
-  };
-  for (const item of items) {
-    if (item.size > limits.maxFileBytes) {
-      oversized.push(item);
-      continue;
-    }
-    if (item.size > limits.maxBytes) {
-      flush();
-      batches.push({ items: [item], bytes: item.size });
-      continue;
-    }
-    if (current.length >= limits.maxFiles || currentBytes + item.size > limits.maxBytes) flush();
-    current.push(item);
-    currentBytes += item.size;
-  }
-  flush();
-  return { batches, oversized };
-}
-
 /** Injected (or real) local OCR for `--local-parse --ocr`. */
 interface IngestOcrRunner {
   available(): boolean;
@@ -3843,36 +4151,67 @@ function binaryOnPath(name: string): boolean {
   return false;
 }
 
+/** Upper bound on rendered pages one OCR pass will read. */
+const INGEST_OCR_MAX_PAGES = 500;
+
+/** Whole-pass budget: a 500-page scan must still terminate. */
+const INGEST_OCR_PASS_TIMEOUT_MS = 15 * 60_000;
+
 /**
  * Default OCR: render page images with `pdftoppm -png -r 200`, then let
- * `tesseract` read them (`-l deu+eng`). Both binaries are optional; a missing
- * one is a warning, never a failed import.
+ * `tesseract` read **every** page (`-l deu+eng`), emitting one `## Page N`
+ * section per page so a 149-page scanned PDF becomes citable Markdown instead
+ * of a single page of text. Both binaries are optional; a missing one is a
+ * warning, never a failed import.
  */
 const defaultIngestOcrRunner: IngestOcrRunner = {
   available: () => binaryOnPath("pdftoppm") && binaryOnPath("tesseract"),
   run: (pdfBytes: Uint8Array): string => {
     const workDirectory = mkdtempSync(join(tmpdir(), "cortex-ocr-"));
+    const deadline = Date.now() + INGEST_OCR_PASS_TIMEOUT_MS;
     try {
       const pdfPath = join(workDirectory, "input.pdf");
       writeFileSync(pdfPath, pdfBytes);
       const prefix = join(workDirectory, "page");
-      const rendered = spawnSync("pdftoppm", ["-png", "-r", "200", pdfPath, prefix], {
-        encoding: "utf8",
-        timeout: 120_000,
-        maxBuffer: 8 * 1024 * 1024,
-      });
-      if (rendered.status !== 0) return "";
-      const page = readdirSync(workDirectory)
-        .filter((name) => name.startsWith("page") && name.toLowerCase().endsWith(".png"))
-        .sort()[0];
-      if (page === undefined) return "";
-      const recognized = spawnSync(
-        "tesseract",
-        [join(workDirectory, page), "stdout", "-l", "deu+eng"],
-        { encoding: "utf8", timeout: 120_000, maxBuffer: 32 * 1024 * 1024 },
+      // `-l` bounds the render itself; the loop below re-checks the cap.
+      const rendered = spawnSync(
+        "pdftoppm",
+        ["-png", "-r", "200", "-l", String(INGEST_OCR_MAX_PAGES), pdfPath, prefix],
+        {
+          encoding: "utf8",
+          timeout: 300_000,
+          maxBuffer: 8 * 1024 * 1024,
+          // Spawn with the CLI's current environment so a PATH set by the
+          // caller (a wrapper, a test) is the PATH the renderer sees.
+          env: { ...process.env },
+        },
       );
-      if (recognized.status !== 0) return "";
-      return typeof recognized.stdout === "string" ? recognized.stdout.trim() : "";
+      if (rendered.status !== 0) return "";
+      const pages = readdirSync(workDirectory)
+        .map((name) => ({ name, match: /^page-(\d+)\.png$/iu.exec(name) }))
+        .filter((entry): entry is { name: string; match: RegExpExecArray } => entry.match !== null)
+        .map((entry) => ({ name: entry.name, page: Number(entry.match[1]) }))
+        .sort((left, right) => left.page - right.page)
+        .slice(0, INGEST_OCR_MAX_PAGES);
+      const sections: string[] = [];
+      for (const page of pages) {
+        if (Date.now() >= deadline) break;
+        const recognized = spawnSync(
+          "tesseract",
+          [join(workDirectory, page.name), "stdout", "-l", "deu+eng"],
+          {
+            encoding: "utf8",
+            timeout: 120_000,
+            maxBuffer: 32 * 1024 * 1024,
+            env: { ...process.env },
+          },
+        );
+        if (recognized.status !== 0) continue;
+        const text = typeof recognized.stdout === "string" ? recognized.stdout.trim() : "";
+        if (text.length === 0) continue;
+        sections.push(`## Page ${page.page}\n\n${text}`);
+      }
+      return sections.join("\n\n");
     } catch {
       return "";
     } finally {
@@ -3948,6 +4287,7 @@ export async function commandIngestDir(
   const failures: IngestDirFailure[] = [];
   const dedupedFiles: Array<{ path: string; duplicateOf: string }> = [];
   const warnings = [...source.warnings];
+  const parseWarnings: string[] = [];
   let filesParsed = 0;
   let chunksCreated = 0;
   let duplicates = 0;
@@ -4035,6 +4375,7 @@ export async function commandIngestDir(
       const parsed = await parseDocument(bytes, file.filename, {
         ...(ctx.env.DOCLING_SERVICE_URL ? { doclingUrl: ctx.env.DOCLING_SERVICE_URL } : {}),
       });
+      collectParseWarnings(parseWarnings, file.relativePath, parsed.warnings);
       if (parsed.markdown.trim().length === 0) {
         failures.push({ path: file.displayPath, error: "produced no readable text" });
         continue;
@@ -4173,11 +4514,13 @@ export async function commandIngestDir(
       dedupedFiles,
       checkpoint: checkpointPath ?? null,
       warnings,
+      parseWarnings,
     },
     text:
       `Ingested ${dirPath} into ${ctx.scopeId}: ${evidenceIds.length} evidence from ` +
       `${filesParsed}/${source.files.length} file(s), ${failures.length} failed, ${elapsedMs}ms` +
-      (notes.length > 0 ? ` (${notes.join(", ")})` : ""),
+      (notes.length > 0 ? ` (${notes.join(", ")})` : "") +
+      formatWarningsText([...warnings, ...parseWarnings]),
     ...(failures.length > 0 && evidenceIds.length === 0 ? { exitCode: 1 } : {}),
   };
 }
@@ -4225,9 +4568,12 @@ async function ingestDirRemote(
   const failures: IngestDirFailure[] = [];
   const dedupedFiles: Array<{ path: string; duplicateOf: string }> = [];
   const warnings = [...source.warnings];
+  const parseWarnings: string[] = [];
   const evidenceIds: string[] = [];
   const jobIds: string[] = [];
-  const queue: RemoteIngestItem[] = [];
+  // One bounded batch in memory at a time (never the whole corpus).
+  const pendingBatch: RemoteIngestItem[] = [];
+  let pendingBytes = 0;
   let filesParsed = 0;
   let skippedCheckpoint = 0;
   let contentDuplicates = 0;
@@ -4344,6 +4690,43 @@ async function ingestDirRemote(
     persistCheckpoint();
   };
 
+  /** Upload whatever is buffered (a no-op when the batch is empty). */
+  const flushPending = async (): Promise<void> => {
+    if (pendingBatch.length === 0) return;
+    const batch: RemoteIngestBatch = { items: [...pendingBatch], bytes: pendingBytes };
+    pendingBatch.length = 0;
+    pendingBytes = 0;
+    await uploadBatch(batch);
+  };
+
+  /**
+   * Add one file to the in-flight batch, uploading as soon as it is full.
+   *
+   * This is what keeps RAM bounded on a 10 GiB corpus: file N+1's bytes are
+   * never even read before the batch holding file N has been uploaded and
+   * checkpointed. A file larger than `--batch-bytes` (but within the daemon's
+   * `maxFileBytes`) rides alone.
+   */
+  const enqueue = async (item: RemoteIngestItem): Promise<void> => {
+    if (item.size > health.maxFileBytes) {
+      failures.push({
+        path: item.source.displayPath,
+        error: `file is ${item.size} bytes, above the daemon limit of ${health.maxFileBytes} bytes`,
+      });
+      return;
+    }
+    if (item.size > maxBytes) {
+      await flushPending();
+      await uploadBatch({ items: [item], bytes: item.size });
+      return;
+    }
+    if (pendingBatch.length >= maxFiles || pendingBytes + item.size > maxBytes) {
+      await flushPending();
+    }
+    pendingBatch.push(item);
+    pendingBytes += item.size;
+  };
+
   for (const file of source.files) {
     let bytes: Uint8Array;
     try {
@@ -4369,7 +4752,7 @@ async function ingestDirRemote(
         });
         continue;
       }
-      queue.push({
+      await enqueue({
         source: file,
         sha256,
         name: file.relativePath,
@@ -4388,7 +4771,7 @@ async function ingestDirRemote(
         });
         continue;
       }
-      queue.push({
+      await enqueue({
         source: file,
         sha256,
         name: file.relativePath,
@@ -4401,6 +4784,7 @@ async function ingestDirRemote(
       const parsed = await parseDocument(bytes, file.filename, {
         ...(env.DOCLING_SERVICE_URL ? { doclingUrl: env.DOCLING_SERVICE_URL } : {}),
       });
+      collectParseWarnings(parseWarnings, file.relativePath, parsed.warnings);
       let markdown = parsed.markdown;
       if (
         wantOcr &&
@@ -4449,7 +4833,7 @@ async function ingestDirRemote(
       }
       const uploadName = `${file.relativePath.replace(/\.[^./]+$/u, "")}.md`;
       const text = markdown;
-      queue.push({
+      await enqueue({
         source: file,
         sha256,
         name: uploadName,
@@ -4465,20 +4849,7 @@ async function ingestDirRemote(
     }
   }
 
-  const plan = planRemoteIngestBatches(queue, {
-    maxFiles,
-    maxBytes,
-    maxFileBytes: health.maxFileBytes,
-  });
-  for (const item of plan.oversized) {
-    failures.push({
-      path: item.source.displayPath,
-      error: `file is ${item.size} bytes, above the daemon limit of ${health.maxFileBytes} bytes`,
-    });
-  }
-  for (const batch of plan.batches) {
-    await uploadBatch(batch);
-  }
+  await flushPending();
 
   const elapsedMs = Date.now() - started;
   const notes: string[] = [];
@@ -4516,12 +4887,14 @@ async function ingestDirRemote(
       dedupedFiles,
       checkpoint: checkpointPath ?? null,
       warnings,
+      parseWarnings,
     },
     text:
       `Uploaded ${source.files.length} file(s) from ${source.dirPath} to ${target.url} ` +
       `(${scopeId}): ${evidenceCount} evidence in ${batches} batch(es), ` +
       `${failures.length} failed, ${elapsedMs}ms` +
-      (notes.length > 0 ? ` (${notes.join(", ")})` : ""),
+      (notes.length > 0 ? ` (${notes.join(", ")})` : "") +
+      formatWarningsText([...warnings, ...parseWarnings]),
     ...(failures.length > 0 && evidenceCount === 0 ? { exitCode: 1 } : {}),
   };
 }
@@ -4726,10 +5099,7 @@ export interface VisionCommandOptions {
   probeTimeoutMs?: number;
 }
 
-const VISION_UNCONFIGURED_MESSAGE =
-  `vision is not configured: set ${ENV_KEY_VISION_MODEL} (+ ${ENV_KEY_VISION_BASE_URL}, ` +
-  `${ENV_KEY_VISION_API_KEY}), or configure the builder role with ${ENV_KEY_INGEST_MODEL} ` +
-  `(+ ${ENV_KEY_INGEST_BASE_URL}) so vision reuses it.`;
+
 
 function visionOptionFrom(args: ParsedInvocation): VisionConfigOption {
   const option: VisionConfigOption = {};
@@ -4831,10 +5201,10 @@ export async function commandVision(
         mode: "local",
         status: "unconfigured",
         reason: "vision_unconfigured",
-        message: VISION_UNCONFIGURED_MESSAGE,
+        message: visionUnconfiguredMessage(),
         vision: { active: false, mode: "off", model: null, concurrency: 0, reason: "vision_unconfigured" },
       },
-      text: VISION_UNCONFIGURED_MESSAGE,
+      text: visionUnconfiguredMessage(),
       exitCode: 1,
     };
   }
@@ -4849,10 +5219,7 @@ export async function commandVision(
       });
   if (!capability.active) {
     const reason = capability.reason ?? "vision_unavailable";
-    const hint =
-      reason === "vision_unavailable"
-        ? `model ${config.model} rejected image input; point ${ENV_KEY_VISION_MODEL} at a vision-capable model`
-        : `the capability probe could not reach ${config.endpointLabel}; check ${ENV_KEY_VISION_BASE_URL} / ${ENV_KEY_VISION_API_KEY}`;
+    const hint = visionCapabilityHint(config, reason);
     const message = `Vision unavailable for ${ctx.scopeId} (${reason}): ${hint}`;
     return {
       data: {
@@ -4904,7 +5271,7 @@ export async function commandVision(
   if (report.visionUnavailable) {
     return {
       data,
-      text: `${text}\nThe model rejected image input; set ${ENV_KEY_VISION_MODEL} to a vision-capable model.`,
+      text: `${text}\nThe model rejected image input; ${visionCapabilityHint(config, "vision_unavailable")}.`,
       exitCode: 1,
     };
   }
@@ -4919,7 +5286,7 @@ async function visionRemote(
   sub: VisionSubcommand,
   options: VisionCommandOptions = {},
 ): Promise<CommandOutcome> {
-  const scopeId = remoteWriteScopeId(args, env);
+  const scopeId = await remoteVisionScopeId(args, env, target, options.fetchImpl);
   const jobId = flag(args, "job", "job-id")?.trim();
   const requestOptions = {
     timeoutMs: 60_000,
@@ -5002,6 +5369,9 @@ async function visionRemote(
   const report = asJsonObject(payload["report"]);
   const plan = asJsonObject(payload["plan"]);
   const data: JsonObject = {
+    // The report first: the invocation's own `scopeId`/`status` win over the
+    // daemon's echo so the envelope always names what *this* command targeted.
+    ...(report !== undefined ? report : {}),
     command: "vision",
     scopeId,
     mode: "daemon",
@@ -5010,7 +5380,6 @@ async function visionRemote(
     status,
     ...(acceptedJobId !== undefined && acceptedJobId.length > 0 ? { jobId: acceptedJobId } : {}),
     ...(plan !== undefined ? { plan } : {}),
-    ...(report !== undefined ? report : {}),
     ...(report !== undefined ? { report } : {}),
   };
   const text = plan !== undefined

@@ -17,7 +17,7 @@
 
 import { afterEach, describe, expect, test } from "bun:test";
 import { createServer, type Server } from "node:http";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { deflateRawSync } from "node:zlib";
@@ -39,7 +39,12 @@ const dirs: string[] = [];
 const contexts: CliContext[] = [];
 const servers: Server[] = [];
 
+const originalPath = process.env.PATH;
+
 afterEach(async () => {
+  // Fake OCR binaries for the multi-page test live on PATH for one test only.
+  if (originalPath !== undefined) process.env.PATH = originalPath;
+  else delete process.env.PATH;
   for (const server of servers.splice(0)) {
     server.closeAllConnections?.();
     await new Promise<void>((resolveClose) => server.close(() => resolveClose()));
@@ -259,7 +264,9 @@ interface MockDaemon {
   requests: string[];
 }
 
-async function startMockDaemon(): Promise<MockDaemon> {
+async function startMockDaemon(
+  options: { maxFileBytes?: number } = {},
+): Promise<MockDaemon> {
   const batches: CapturedBatch[] = [];
   const requests: string[] = [];
   const jobs = new Map<string, string[]>();
@@ -285,7 +292,7 @@ async function startMockDaemon(): Promise<MockDaemon> {
         respond(res, 200, {
           status: "ok",
           scope: "scope:remote",
-          ingest: { maxFileBytes: 50_000_000 },
+          ingest: { maxFileBytes: options.maxFileBytes ?? 50_000_000 },
           capabilities: { docling: { configured: false } },
         });
         return;
@@ -304,7 +311,10 @@ async function startMockDaemon(): Promise<MockDaemon> {
             (match) => match[1] as string,
           );
         }
-        batches.push({ contentType, files, bytes: body.length, raw, ...(json ? { json } : {}) });
+        // A bulk-upload test would otherwise retain hundreds of MiB of bodies.
+        const captured =
+          raw.length > 8_192 ? `${raw.slice(0, 4_096)}${raw.slice(-4_096)}` : raw;
+        batches.push({ contentType, files, bytes: body.length, raw: captured, ...(json ? { json } : {}) });
         const jobId = `job-${(jobCounter += 1)}`;
         jobs.set(jobId, files);
         respond(res, 202, {
@@ -801,6 +811,317 @@ describe("cortex ingest-dir: --daemon", () => {
     expect(data.daemonUrl).toBe(daemon.url);
     expect(daemon.batches.length).toBe(1);
   }, 60_000);
+});
+
+
+// ---------------------------------------------------------------------------
+// checkpoint hardening (fail closed)
+// ---------------------------------------------------------------------------
+
+describe("cortex ingest-dir: --checkpoint fails closed", () => {
+  test("refuses a checkpoint written for another scope", async () => {
+    const dataDir = tempDir("cortex-cp-scope-data-");
+    const docsDir = tempDir("cortex-cp-scope-docs-");
+    writeDocuments(docsDir, 1);
+    const checkpointPath = join(tempDir("cortex-cp-scope-file-"), "resume.json");
+    writeFileSync(
+      checkpointPath,
+      JSON.stringify({
+        version: 1,
+        scopeId: "scope:other",
+        completed: {
+          "notes/note-00.md": { sha256: "a".repeat(64), evidenceCount: 1, finishedAt: 1 },
+        },
+      }),
+      "utf8",
+    );
+
+    const result = await runCli(
+      ["ingest-dir", docsDir, "--checkpoint", checkpointPath, "--json"],
+      { env: baseEnv({ CORTEX_DATA_DIR: dataDir, CORTEX_PRINCIPAL_ID: "agent:cp-scope" }) },
+    );
+    expect(result.exitCode).toBe(2);
+    const data = parseJson(result);
+    expect(String(data.error)).toContain("belongs to scope scope:other");
+    expect(String(data.error)).toContain("refusing to overwrite");
+    // The foreign checkpoint is untouched, never silently reset.
+    const stored = JSON.parse(readFileSync(checkpointPath, "utf8")) as Json;
+    expect(stored.scopeId).toBe("scope:other");
+    expect((stored.completed as Json)["notes/note-00.md"]).toBeDefined();
+
+    // Nothing was ingested for this scope.
+    const engine = new CortexEngine({ dbPath: join(dataDir, "cortex.db") });
+    try {
+      expect(engine.verifyAuditChain().ok).toBe(true);
+    } finally {
+      engine.close();
+    }
+  }, 60_000);
+
+  test("refuses a corrupt checkpoint instead of wiping it", async () => {
+    const dataDir = tempDir("cortex-cp-corrupt-data-");
+    const docsDir = tempDir("cortex-cp-corrupt-docs-");
+    writeDocuments(docsDir, 1);
+    const checkpointPath = join(tempDir("cortex-cp-corrupt-file-"), "resume.json");
+    writeFileSync(checkpointPath, "{not json", "utf8");
+
+    const corrupt = await runCli(
+      ["ingest-dir", docsDir, "--checkpoint", checkpointPath, "--json"],
+      { env: baseEnv({ CORTEX_DATA_DIR: dataDir, CORTEX_PRINCIPAL_ID: "agent:cp-corrupt" }) },
+    );
+    expect(corrupt.exitCode).toBe(2);
+    expect(String(parseJson(corrupt).error)).toContain("is not valid JSON");
+    expect(readFileSync(checkpointPath, "utf8")).toBe("{not json");
+
+    writeFileSync(
+      checkpointPath,
+      JSON.stringify({ version: 2, scopeId: "scope:private", completed: {} }),
+      "utf8",
+    );
+    const wrongVersion = await runCli(
+      ["ingest-dir", docsDir, "--checkpoint", checkpointPath, "--json"],
+      { env: baseEnv({ CORTEX_DATA_DIR: dataDir, CORTEX_PRINCIPAL_ID: "agent:cp-corrupt" }) },
+    );
+    expect(wrongVersion.exitCode).toBe(2);
+    expect(String(parseJson(wrongVersion).error)).toContain("version 1");
+  }, 60_000);
+});
+
+// ---------------------------------------------------------------------------
+// incremental remote batching (bounded RAM, never a whole-corpus buffer)
+// ---------------------------------------------------------------------------
+
+describe("cortex ingest-dir: incremental --daemon batching", () => {
+  test("--batch-bytes splits by size (not by file count)", async () => {
+    const daemon = await startMockDaemon();
+    const docsDir = tempDir("cortex-batch-bytes-docs-");
+    // Each file is ~307 bytes: two fit a 700-byte budget, three do not.
+    for (let index = 0; index < 4; index += 1) {
+      writeFileSync(
+        join(docsDir, `note-${index}.md`),
+        `# Note ${index}\n\n${"x".repeat(300)}\n`,
+        "utf8",
+      );
+    }
+
+    const result = await runCli(
+      ["ingest-dir", docsDir, "--daemon", daemon.url, "--batch-bytes", "700", "--json"],
+      { env: baseEnv() },
+    );
+    expect(result.exitCode).toBe(0);
+    const data = parseJson(result);
+    expect(data.batches).toBe(2);
+    expect(data.evidence).toBe(4);
+    // A count-only batcher would have produced one batch of four here.
+    expect(daemon.batches.map((batch) => batch.files.length)).toEqual([2, 2]);
+    expect(daemon.batches.map((batch) => batch.files)).toEqual([
+      ["note-0.md", "note-1.md"],
+      ["note-2.md", "note-3.md"],
+    ]);
+  }, 60_000);
+
+  test("a file bigger than --batch-bytes rides alone (up to maxFileBytes)", async () => {
+    const daemon = await startMockDaemon();
+    const docsDir = tempDir("cortex-batch-solo-docs-");
+    writeFileSync(join(docsDir, "big.md"), `# Big\n\n${"y".repeat(5_000)}\n`, "utf8");
+    writeFileSync(join(docsDir, "small.md"), "# Small\n\nshort body\n", "utf8");
+
+    const result = await runCli(
+      ["ingest-dir", docsDir, "--daemon", daemon.url, "--batch-bytes", "1_000".replace("_", ""), "--json"],
+      { env: baseEnv() },
+    );
+    expect(result.exitCode).toBe(0);
+    const data = parseJson(result);
+    expect(data.batches).toBe(2);
+    expect(data.evidence).toBe(2);
+    expect(daemon.batches.map((batch) => batch.files)).toEqual([["big.md"], ["small.md"]]);
+  }, 60_000);
+
+  test("a file above the daemon's maxFileBytes is a clean per-file failure", async () => {
+    const daemon = await startMockDaemon({ maxFileBytes: 1_000 });
+    const docsDir = tempDir("cortex-batch-limit-docs-");
+    writeFileSync(join(docsDir, "huge.md"), `# Huge\n\n${"z".repeat(5_000)}\n`, "utf8");
+
+    const result = await runCli(
+      ["ingest-dir", docsDir, "--daemon", daemon.url, "--json"],
+      { env: baseEnv() },
+    );
+    expect(result.exitCode).toBe(1);
+    const data = parseJson(result);
+    expect(data.failed).toBe(1);
+    expect(data.evidence).toBe(0);
+    expect(String((data.failures as Json[])[0]?.error)).toContain(
+      "above the daemon limit of 1000 bytes",
+    );
+    expect(daemon.batches.length).toBe(0);
+  }, 60_000);
+});
+
+// ---------------------------------------------------------------------------
+// zip-slip refusal
+// ---------------------------------------------------------------------------
+
+describe("cortex ingest-dir: zip-slip", () => {
+  test("skips entries that escape the archive root and warns in the human text", async () => {
+    const corpusDir = tempDir("cortex-slip-corpus-");
+    const zipPath = join(corpusDir, "slip.zip");
+    writeFileSync(
+      zipPath,
+      buildZip([
+        { name: "safe/ok.md", content: "# Safe\n\nInside the archive root.\n" },
+        { name: "../evil.md", content: "# Evil\n\nEscapes one level.\n" },
+        { name: "a/../../escape.md", content: "# Escape\n\nEscapes two levels.\n" },
+      ]),
+    );
+
+    const jsonRun = await runCli(
+      ["ingest-dir", zipPath, "--json"],
+      {
+        env: baseEnv({
+          CORTEX_DATA_DIR: tempDir("cortex-slip-json-data-"),
+          CORTEX_PRINCIPAL_ID: "agent:zip-slip",
+        }),
+      },
+    );
+    expect(jsonRun.exitCode).toBe(0);
+    const data = parseJson(jsonRun);
+    expect(data.files).toBe(1);
+    expect(data.evidence).toBe(1);
+    expect((data.warnings as string[]).join(" ")).toContain("unsafe archive path");
+
+    const humanRun = await runCli(["ingest-dir", zipPath], {
+      env: baseEnv({
+        CORTEX_DATA_DIR: tempDir("cortex-slip-human-data-"),
+        CORTEX_PRINCIPAL_ID: "agent:zip-slip",
+      }),
+    });
+    expect(humanRun.exitCode).toBe(0);
+    expect(humanRun.stdout).toContain("warnings:");
+    expect(humanRun.stdout).toContain("unsafe archive path");
+  }, 60_000);
+});
+
+// ---------------------------------------------------------------------------
+// multi-page OCR (real pdftoppm/tesseract contract, fake binaries on PATH)
+// ---------------------------------------------------------------------------
+
+describe("cortex ingest-dir: multi-page --ocr", () => {
+  test("emits one ## Page N section per rendered page", async () => {
+    const daemon = await startMockDaemon();
+    const docsDir = tempDir("cortex-ocr-pages-docs-");
+    writeFileSync(join(docsDir, "scan.pdf"), buildPdf(""));
+
+    const fakeBin = tempDir("cortex-fake-ocr-bin-");
+    const pdftoppm = join(fakeBin, "pdftoppm");
+    writeFileSync(
+      pdftoppm,
+      [
+        "#!/bin/sh",
+        'prefix=""',
+        'for arg in "$@"; do prefix="$arg"; done',
+        'i=1',
+        'while [ "$i" -le 3 ]; do printf png > "$prefix-$i.png"; i=$((i+1)); done',
+        "exit 0",
+        "",
+      ].join("\n"),
+    );
+    chmodSync(pdftoppm, 0o755);
+    const tesseract = join(fakeBin, "tesseract");
+    writeFileSync(
+      tesseract,
+      [
+        "#!/bin/sh",
+        'page="${1##*/}"',
+        'case "$page" in',
+        '  *-1.png) echo "Seite eins: Rechnung 1.250 EUR";;',
+        '  *-2.png) echo "Seite zwei: Frankfurt Replica Failover";;',
+        '  *) echo "Seite drei: Anhang";;',
+        "esac",
+        "exit 0",
+        "",
+      ].join("\n"),
+    );
+    chmodSync(tesseract, 0o755);
+    process.env.PATH = `${fakeBin}:${originalPath ?? ""}`;
+
+    const ctx = openCliContext({
+      dataDir: tempDir("cortex-ocr-pages-data-"),
+      env: { CORTEX_PRINCIPAL_ID: "agent:ocr-pages" },
+    });
+    contexts.push(ctx);
+
+    const outcome = await commandIngestDir(
+      parseArgv([
+        "ingest-dir",
+        docsDir,
+        "--daemon",
+        daemon.url,
+        "--local-parse",
+        "--ocr",
+        "--json",
+      ]),
+      ctx,
+    );
+
+    expect(outcome.data["evidence"]).toBe(1);
+    expect(outcome.data["ocr"]).toBe(true);
+    const text = String(((daemon.batches[0]?.json?.["files"] as Json[])[0] ?? {})["text"]);
+    expect(text).toContain("## Page 1");
+    expect(text).toContain("Seite eins: Rechnung 1.250 EUR");
+    expect(text).toContain("## Page 2");
+    expect(text).toContain("Seite zwei: Frankfurt Replica Failover");
+    expect(text).toContain("## Page 3");
+    expect(text).toContain("Seite drei: Anhang");
+  }, 60_000);
+});
+
+
+// ---------------------------------------------------------------------------
+// a corpus larger than the old 128 MiB in-memory ZIP cap
+// ---------------------------------------------------------------------------
+
+describe("cortex ingest-dir: large .zip corpus", () => {
+  test("streams an archive whose uncompressed total exceeds 128 MiB without truncating", async () => {
+    const daemon = await startMockDaemon();
+    const corpusDir = tempDir("cortex-bulk-zip-corpus-");
+    const zipPath = join(corpusDir, "documents-135-files.zip");
+    // 135 x ~1 MiB = ~135 MiB uncompressed: the old in-memory reader capped at
+    // 128 MiB total and silently dropped the tail of exactly this shape.
+    const entries: ZipFile[] = [];
+    for (let index = 0; index < 135; index += 1) {
+      entries.push({
+        name: `bulk/doc-${String(index).padStart(3, "0")}.md`,
+        content: `# Bulk document ${index}\n\n${"a".repeat(1_000_000)}\n`,
+      });
+    }
+    writeFileSync(zipPath, buildZip(entries));
+
+    const result = await runCli(
+      [
+        "ingest-dir",
+        zipPath,
+        "--daemon",
+        daemon.url,
+        "--local-parse",
+        "--batch-bytes",
+        "10000000",
+        "--json",
+      ],
+      { env: baseEnv() },
+    );
+    expect(result.exitCode).toBe(0);
+    const data = parseJson(result);
+    expect(data.files).toBe(135);
+    expect(data.failed).toBe(0);
+    expect(data.evidence).toBe(135);
+    // Every entry was listed and uploaded, and no batch buffered the corpus.
+    const uploaded = daemon.batches.reduce((sum, batch) => sum + batch.files.length, 0);
+    expect(uploaded).toBe(135);
+    expect(data.batches).toBeGreaterThan(10);
+    for (const batch of daemon.batches) {
+      expect(batch.files.length).toBeLessThanOrEqual(10);
+    }
+  }, 120_000);
 });
 
 // The CLI never opens SQLite in daemon mode; `openCliContext` here only proves

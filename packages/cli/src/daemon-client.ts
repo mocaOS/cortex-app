@@ -99,6 +99,30 @@ function nonEmpty(value: unknown): string | undefined {
 }
 
 /**
+ * The daemon URL environment variable `resolveRemoteDaemonUrl()` reads.
+ *
+ * Declared here (not restated in `commands.ts`) so the CLI help, the resolver
+ * and the tests all name exactly one knob.
+ */
+export const DAEMON_URL_ENV = "CORTEX_URL";
+
+/**
+ * Resolve the daemon a command should talk to over HTTP.
+ *
+ * Precedence: explicit `--daemon <url>` → `CORTEX_URL`. `undefined` means "no
+ * remote target" and the caller stays local. The URL goes through
+ * {@link normalizeDaemonUrl} (one dialect, one validation, no second copy).
+ */
+export function resolveRemoteDaemonUrl(
+  flagUrl: string | undefined,
+  env: Record<string, string | undefined> = process.env,
+): string | undefined {
+  const raw = nonEmpty(flagUrl) ?? nonEmpty(env[DAEMON_URL_ENV]);
+  if (raw === undefined) return undefined;
+  return normalizeDaemonUrl(raw);
+}
+
+/**
  * Normalize `--daemon` input into a base URL.
  *
  * Only `http://` and `https://` are proxied: any other scheme (`unix:`,

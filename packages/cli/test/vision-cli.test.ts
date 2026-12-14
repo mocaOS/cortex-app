@@ -249,6 +249,10 @@ async function startMockVisionDaemon(): Promise<MockVisionDaemon> {
       const body = Buffer.concat(chunks).toString("utf8");
       const url = new URL(req.url ?? "/", "http://127.0.0.1");
       mock.requests.push(`${req.method} ${url.pathname}`);
+      if (req.method === "GET" && url.pathname === "/health") {
+        respond(res, 200, { status: "ok", scope: "scope:daemon-default" });
+        return;
+      }
       if (req.method === "POST" && url.pathname === "/v1/vision") {
         const parsed = (body.length > 0 ? JSON.parse(body) : {}) as Json;
         mock.runBodies.push(parsed);
@@ -532,7 +536,32 @@ describe("cortex vision (--daemon)", () => {
     expect(data.mode).toBe("daemon");
     expect(data.jobId).toBe("vjob-status");
     expect(data.status).toBe("completed");
-    expect(String(daemon.requests[0])).toContain("GET /v1/vision/status");
+    expect(daemon.requests).toContain("GET /v1/vision/status");
+  }, 60_000);
+
+  test("inherits the daemon's default scope when --scope is omitted", async () => {
+    const daemon = await startMockVisionDaemon();
+    const result = await runCli(["vision", "--daemon", daemon.url, "--json"], {
+      env: baseEnv(),
+    });
+    expect(result.exitCode).toBe(0);
+    const data = parseJson(result);
+    // Same rule as `ingest-dir --daemon`: the daemon's `/health.scope` wins
+    // over a local `scope:private` guess.
+    expect(data.scopeId).toBe("scope:daemon-default");
+    expect((daemon.runBodies[0] as Json)["scopeId"]).toBe("scope:daemon-default");
+    expect(daemon.requests[0]).toBe("GET /health");
+  }, 60_000);
+
+  test("an explicit --scope skips the health probe", async () => {
+    const daemon = await startMockVisionDaemon();
+    const result = await runCli(
+      ["vision", "--daemon", daemon.url, "--scope", "scope:private", "--json"],
+      { env: baseEnv() },
+    );
+    expect(result.exitCode).toBe(0);
+    expect(parseJson(result).scopeId).toBe("scope:private");
+    expect(daemon.requests).not.toContain("GET /health");
   }, 60_000);
 
   test("abort stops the named daemon job", async () => {
