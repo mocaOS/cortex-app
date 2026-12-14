@@ -3,16 +3,23 @@ import { deflateRawSync } from "node:zlib";
 
 import {
   csvToMarkdown,
+  DEFAULT_MAX_BYTES,
   decodeHtmlEntities,
   docxToMarkdown,
   epubToMarkdown,
   extractTextFromContentStream,
   htmlToMarkdown,
   inspectArchive,
+  looksLikeBinary,
   parseDelimited,
   parseDocument,
   parseYaml,
+  PayloadTooLargeError,
   pptxToMarkdown,
+  SUPPORTED_DOCUMENT_EXTENSIONS,
+  SUPPORTED_IMAGE_EXTENSIONS,
+  SUPPORTED_TEXT_AND_DOCUMENT_EXTENSIONS,
+  UnsupportedFormatError,
   yamlToMarkdown,
 } from "../src/index.ts";
 
@@ -164,6 +171,48 @@ function epubFixture(): Uint8Array {
     { name: "OEBPS/chapter1.xhtml", content: chapterOne },
     { name: "OEBPS/chapter2.xhtml", content: chapterTwo },
   ]);
+}
+
+const XLSX_HEADER = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>`;
+
+/**
+ * Minimal but real XLSX: workbook + relationship map + one worksheet. The
+ * central directory carries `xl/workbook.xml`, which is what the router uses to
+ * recognise a spreadsheet without any filename hint.
+ */
+function xlsxFixture(): Uint8Array {
+  const coreXml = `<cp:coreProperties xmlns:cp="http://schemas.openxmlformats.org/package/2006/metadata/core-properties" xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>Budget 2026</dc:title></cp:coreProperties>`;
+  const workbook = `${XLSX_HEADER}<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="Budget" sheetId="1" r:id="rId1"/></sheets></workbook>`;
+  const rels = `${XLSX_HEADER}<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/></Relationships>`;
+  const worksheet = `${XLSX_HEADER}<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>
+    <row r="1"><c r="A1" t="inlineStr"><is><t>Monat</t></is></c><c r="B1" t="inlineStr"><is><t>Umsatz</t></is></c></row>
+    <row r="2"><c r="A2" t="inlineStr"><is><t>Januar</t></is></c><c r="B2"><v>1200</v></c></row>
+    <row r="3"><c r="A3" t="inlineStr"><is><t>Februar</t></is></c><c r="B3"><v>950</v></c></row>
+  </sheetData></worksheet>`;
+  return buildZip([
+    { name: "docProps/core.xml", content: coreXml },
+    { name: "xl/workbook.xml", content: workbook },
+    { name: "xl/_rels/workbook.xml.rels", content: rels },
+    { name: "xl/worksheets/sheet1.xml", content: worksheet },
+  ]);
+}
+
+/** Attribute-heavy ERP form export: the facts live in the attributes. */
+const FORM_CONFIG_XML = `<?xml version="1.0" encoding="UTF-8"?>
+<FormConfig name="InvoiceForm" version="2.1">
+  <Section key="header" label="Kopfbereich">
+    <Field id="F01" name="InvoiceDate" type="date" required="true" label="Rechnungsdatum" />
+    <Field id="F02" name="CustomerName" type="string" maxLength="80" />
+  </Section>
+</FormConfig>`;
+
+async function captureError(promise: Promise<unknown>): Promise<unknown> {
+  try {
+    await promise;
+  } catch (error) {
+    return error;
+  }
+  return undefined;
 }
 
 function pdfFixture(stream: string, flate = false): Uint8Array {
@@ -484,5 +533,160 @@ describe("router", () => {
   test("decode helper keeps binary and text fixtures interchangeable", () => {
     expect(decode("abc")).toBe("abc");
     expect(decode(encoder.encode("äöü"))).toBe("äöü");
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Router — XLSX, XML, binary refusal and clean binary oversize rejection
+// ---------------------------------------------------------------------------
+
+describe("router — xlsx and xml routing", () => {
+  test("parses an XLSX workbook into per-sheet GFM tables", async () => {
+    const parsed = await parseDocument(xlsxFixture(), "budget.xlsx");
+    expect(parsed.format).toBe("xlsx");
+    expect(parsed.title).toBe("Budget 2026");
+    expect(parsed.markdown).toContain("## Budget");
+    expect(parsed.markdown).toContain("| Monat | Umsatz |");
+    expect(parsed.markdown).toContain("| Januar | 1200 |");
+    expect(parsed.metadata.sheets).toBe(1);
+  });
+
+  test("detects a spreadsheet from the ZIP central directory without an extension", async () => {
+    const parsed = await parseDocument(xlsxFixture(), "upload.bin");
+    expect(parsed.format).toBe("xlsx");
+    expect(parsed.markdown).toContain("| Februar | 950 |");
+  });
+
+  test("routes .xml to the XML parser and keeps attributes verbatim", async () => {
+    const parsed = await parseDocument(FORM_CONFIG_XML, "form-config.xml");
+    expect(parsed.format).toBe("xml");
+    expect(parsed.title).toBe("FormConfig: InvoiceForm");
+    // The HTML parser would strip every tag and attribute; XML keeps them.
+    expect(parsed.markdown).toContain("**Field**");
+    expect(parsed.markdown).toContain('id="F01"');
+    expect(parsed.markdown).toContain('required="true"');
+    expect(parsed.markdown).toContain('maxLength="80"');
+    expect(parsed.metadata.rootTag).toBe("FormConfig");
+    expect(parsed.metadata.attributes).toBeGreaterThan(5);
+  });
+
+  test("routes extensionless XML with a prolog to the XML parser", async () => {
+    const parsed = await parseDocument(FORM_CONFIG_XML, "config");
+    expect(parsed.format).toBe("xml");
+    expect(parsed.markdown).toContain('label="Rechnungsdatum"');
+  });
+
+  test("still routes HTML without an extension to the HTML parser", async () => {
+    const html = "<!doctype html><html><head><title>Handbuch</title></head><body><h1>Handbuch</h1><p>Text</p></body></html>";
+    expect((await parseDocument(html, "handbook")).format).toBe("html");
+    expect((await parseDocument("<html><body><p>hi</p></body></html>", "page")).format).toBe("html");
+  });
+});
+
+describe("router — binary refusal", () => {
+  test("refuses a plain ZIP archive instead of decoding it as text", async () => {
+    const archive = buildZip([{ name: "a.txt", content: "hi" }]);
+    const error = await captureError(parseDocument(archive, "archive.zip"));
+    expect(error).toBeInstanceOf(UnsupportedFormatError);
+    expect((error as UnsupportedFormatError).code).toBe("unsupported_format");
+    expect((error as UnsupportedFormatError).filename).toBe("archive.zip");
+    expect((error as Error).message).toContain("archive.zip");
+    expect((error as Error).message).toContain("ZIP");
+  });
+
+  test("refuses a legacy binary .doc (OLE2) instead of returning garbage", async () => {
+    const ole2 = new Uint8Array(2048);
+    ole2.set([0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1], 0);
+    const error = await captureError(parseDocument(ole2, "legacy-report.doc"));
+    expect(error).toBeInstanceOf(UnsupportedFormatError);
+    expect((error as Error).message).toContain("legacy-report.doc");
+    expect((error as UnsupportedFormatError).reason).toContain("Office");
+  });
+
+  test("refuses NUL-heavy binary data instead of returning garbage text", async () => {
+    const binary = new Uint8Array(4096);
+    for (let index = 0; index < binary.length; index += 4) binary[index] = 0x07;
+    const error = await captureError(parseDocument(binary, "payload.bin"));
+    expect(error).toBeInstanceOf(UnsupportedFormatError);
+    expect((error as UnsupportedFormatError).code).toBe("unsupported_format");
+  });
+
+  test("keeps valid UTF-8 text (umlauts, CJK, emoji) as text", async () => {
+    expect(looksLikeBinary(encoder.encode("Größe: 90 MB — äöü ß 漢字 🚀"))).toBe(false);
+    const parsed = await parseDocument("Größe 90 MB — 漢字", "note.txt");
+    expect(parsed.format).toBe("text");
+    expect(parsed.markdown).toContain("Größe 90 MB — 漢字");
+  });
+
+  test("classifies known binary signatures without any parser hint", () => {
+    expect(looksLikeBinary(new Uint8Array([0x1f, 0x8b, 0x08, 0x00]))).toBe(true);
+    expect(looksLikeBinary(new Uint8Array([0x37, 0x7a, 0xbc, 0xaf, 0x27, 0x1c]))).toBe(true);
+    expect(looksLikeBinary(new Uint8Array([0x00, 0x61, 0x73, 0x6d, 0x01, 0x00]))).toBe(true);
+    expect(looksLikeBinary(buildZip([{ name: "a.txt", content: "hi" }]))).toBe(true);
+    expect(looksLikeBinary(docxFixture())).toBe(true);
+    expect(looksLikeBinary(new Uint8Array(0))).toBe(false);
+  });
+});
+
+describe("router — clean oversize handling", () => {
+  test("refuses an oversized DOCX instead of corrupting the archive", async () => {
+    const docx = docxFixture();
+    const error = await captureError(parseDocument(docx, "report.docx", { maxBytes: 100 }));
+    expect(error).toBeInstanceOf(PayloadTooLargeError);
+    const tooLarge = error as PayloadTooLargeError;
+    expect(tooLarge.code).toBe("payload_too_large");
+    expect(tooLarge.maxBytes).toBe(100);
+    expect(tooLarge.actualBytes).toBe(docx.byteLength);
+    expect(tooLarge.format).toBe("docx");
+    expect((error as Error).message).toContain("report.docx");
+  });
+
+  test("refuses an oversized PDF instead of slicing off its xref trailer", async () => {
+    const pdf = pdfFixture(PDF_TEXT);
+    const error = await captureError(parseDocument(pdf, "report.pdf", { maxBytes: 100 }));
+    expect(error).toBeInstanceOf(PayloadTooLargeError);
+    expect((error as PayloadTooLargeError).format).toBe("pdf");
+  });
+
+  test("keeps truncate-with-warning for text formats", async () => {
+    const parsed = await parseDocument("x".repeat(100), "big.txt", { maxBytes: 10 });
+    expect(parsed.warnings.some((warning) => warning.includes("truncated"))).toBe(true);
+    expect(parsed.byteLength).toBe(100);
+  });
+
+  test("exports one authoritative default ceiling of 90 MB", () => {
+    expect(DEFAULT_MAX_BYTES).toBe(90_000_000);
+  });
+});
+
+describe("router — cancellation", () => {
+  test("rejects with an AbortError when the caller aborts", async () => {
+    const controller = new AbortController();
+    controller.abort();
+    const error = await captureError(parseDocument(docxFixture(), "report.docx", { signal: controller.signal }));
+    expect((error as Error).name).toBe("AbortError");
+    expect(error).not.toBeInstanceOf(UnsupportedFormatError);
+    expect(error).not.toBeInstanceOf(PayloadTooLargeError);
+  });
+});
+
+describe("router — authoritative extension lists", () => {
+  test("SUPPORTED_DOCUMENT_EXTENSIONS covers every routed format", () => {
+    for (const extension of ["xlsx", "xml", "docx", "pptx", "epub", "pdf", "csv", "html", "png"]) {
+      expect(SUPPORTED_DOCUMENT_EXTENSIONS).toContain(extension);
+    }
+    expect(SUPPORTED_DOCUMENT_EXTENSIONS).toEqual([...SUPPORTED_DOCUMENT_EXTENSIONS].sort());
+  });
+
+  test("SUPPORTED_TEXT_AND_DOCUMENT_EXTENSIONS excludes rasters only", () => {
+    expect(SUPPORTED_IMAGE_EXTENSIONS).toEqual(["gif", "jpeg", "jpg", "png", "webp"]);
+    expect(SUPPORTED_TEXT_AND_DOCUMENT_EXTENSIONS).toContain("xlsx");
+    expect(SUPPORTED_TEXT_AND_DOCUMENT_EXTENSIONS).toContain("xml");
+    for (const image of SUPPORTED_IMAGE_EXTENSIONS) {
+      expect(SUPPORTED_TEXT_AND_DOCUMENT_EXTENSIONS).not.toContain(image);
+    }
+    expect(SUPPORTED_TEXT_AND_DOCUMENT_EXTENSIONS.length).toBe(
+      SUPPORTED_DOCUMENT_EXTENSIONS.length - SUPPORTED_IMAGE_EXTENSIONS.length,
+    );
   });
 });

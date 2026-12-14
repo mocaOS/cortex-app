@@ -34,7 +34,7 @@
  */
 
 import { CortexError, sha256Hex } from "@mocaos/cortex-core";
-import { parseDocument } from "@mocaos/cortex-parsers";
+import { parseDocument, SUPPORTED_TEXT_AND_DOCUMENT_EXTENSIONS } from "@mocaos/cortex-parsers";
 
 import { assertNoConfigSecrets, scrubConnectorSecrets } from "./store.ts";
 import type {
@@ -73,30 +73,11 @@ export const DEFAULT_DROPBOX_MAX_FILE_BYTES = 25 * 1024 * 1024;
 /**
  * Formats `parseDocument()` understands. Used when `extensions` is empty so a
  * folder full of images, videos and archives does not flood the graph with
- * binary noise; configuring `extensions` overrides it.
+ * binary noise. Derived from the parser's single authoritative extension list,
+ * so `.xlsx` / `.xml` can never drift out of the connector; configuring
+ * `extensions` overrides it.
  */
-export const DEFAULT_DROPBOX_EXTENSIONS: readonly string[] = [
-  "md",
-  "markdown",
-  "mdx",
-  "txt",
-  "text",
-  "log",
-  "html",
-  "htm",
-  "xhtml",
-  "csv",
-  "tsv",
-  "docx",
-  "pptx",
-  "epub",
-  "pdf",
-  "json",
-  "jsonl",
-  "ndjson",
-  "yaml",
-  "yml",
-];
+export const DEFAULT_DROPBOX_EXTENSIONS: readonly string[] = [...SUPPORTED_TEXT_AND_DOCUMENT_EXTENSIONS];
 
 const DEFAULT_TIMEOUT_MS = 30_000;
 

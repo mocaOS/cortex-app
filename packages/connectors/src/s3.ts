@@ -35,7 +35,7 @@
 import { createHash, createHmac } from "node:crypto";
 
 import { CortexError, sha256Hex } from "@mocaos/cortex-core";
-import { parseDocument } from "@mocaos/cortex-parsers";
+import { parseDocument, SUPPORTED_TEXT_AND_DOCUMENT_EXTENSIONS } from "@mocaos/cortex-parsers";
 
 import { assertNoConfigSecrets, scrubConnectorSecrets } from "./store.ts";
 import type {
@@ -91,30 +91,12 @@ export const S3_MAX_KEYS_PER_PAGE = 1000;
 /**
  * Document formats ingested when no `extensions` filter is configured.
  *
- * Everything else (images, archives, video) is ignored so a bucket full of
- * assets does not flood the graph with binary noise; configuring `extensions`
- * overrides the list.
+ * Derived from `@mocaos/cortex-parsers`' `SUPPORTED_TEXT_AND_DOCUMENT_EXTENSIONS`
+ * so a bucket is never silently missing a format the parser supports (`.xlsx`,
+ * `.xml`, …). Rasters are excluded so a bucket full of assets does not flood
+ * the graph with binary noise; configuring `extensions` overrides the list.
  */
-export const DEFAULT_S3_EXTENSIONS: readonly string[] = [
-  "md",
-  "markdown",
-  "mdx",
-  "txt",
-  "text",
-  "log",
-  "html",
-  "htm",
-  "csv",
-  "tsv",
-  "docx",
-  "pptx",
-  "epub",
-  "pdf",
-  "json",
-  "jsonl",
-  "yaml",
-  "yml",
-];
+export const DEFAULT_S3_EXTENSIONS: readonly string[] = [...SUPPORTED_TEXT_AND_DOCUMENT_EXTENSIONS];
 
 const DEFAULT_TIMEOUT_MS = 30_000;
 
