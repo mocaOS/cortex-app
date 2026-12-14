@@ -61,6 +61,12 @@ const LARGE_PDF_BYTES = 2 * 1024 * 1024;
 const MAX_INFLATED_STREAM_BYTES = 32 * 1024 * 1024;
 /** Hard ceiling for all inflated content streams of one PDF. */
 const MAX_TOTAL_INFLATED_STREAM_BYTES = 128 * 1024 * 1024;
+/** Hard ceiling for glyph→text entries recorded from CMaps of one PDF. */
+const MAX_CMAP_ENTRIES = 65_536;
+/** Hard ceiling for `bfchar`/`bfrange` iterations across all CMaps of one PDF. */
+const MAX_CMAP_ITERATIONS = 65_536;
+/** Hard ceiling for `pdftotext` stdout kept in memory. */
+const MAX_PDFTOTEXT_STDOUT_BYTES = 16 * 1024 * 1024;
 
 const SCANNED_HINT = "PDF appears to be scanned; set doclingUrl or DOCLING_SERVICE_URL for OCR";
 const INFLATION_BUDGET_HINT = `PDF content streams exceed the ${MAX_TOTAL_INFLATED_STREAM_BYTES / (1024 * 1024)} MiB extraction budget; remaining streams skipped`;
@@ -368,23 +374,21 @@ function decodeCMapBytes(bytes: number[]): string {
   return text;
 }
 
-/** Offset a CMap destination for the `<start> <end> <dstStart>` range form. */
-function offsetCMapTarget(hex: string, delta: number): string {
-  const bytes = hexToBytes(hex);
+/** Add `delta` to a big-endian byte sequence in place (range destinations). */
+function incrementCMapBytes(bytes: number[], delta: number): void {
   let carry = delta;
   for (let index = bytes.length - 1; index >= 0 && carry > 0; index -= 1) {
     const sum = (bytes[index] as number) + carry;
     bytes[index] = sum & 0xff;
     carry = sum >>> 8;
   }
-  return decodeCMapBytes(bytes);
 }
 
 /** Tokenize a `bfchar`/`bfrange` body into hex strings and bracketed arrays. */
-function tokenizeCMapSection(body: string): Array<string | string[]> {
+function tokenizeCMapSection(body: string, limit: number): Array<string | string[]> {
   const tokens: Array<string | string[]> = [];
   let index = 0;
-  while (index < body.length) {
+  while (index < body.length && tokens.length < limit) {
     const char = body[index];
     if (char === "<") {
       const end = body.indexOf(">", index + 1);
@@ -407,6 +411,112 @@ function tokenizeCMapSection(body: string): Array<string | string[]> {
   return tokens;
 }
 
+/** Work budget shared by every CMap of one PDF, so merging cannot blow up. */
+interface CMapBudget {
+  /** Glyph codes recorded so far. */
+  entries: number;
+  /** `bfchar` pairs / `bfrange` offsets processed so far. */
+  iterations: number;
+}
+
+function createCMapBudget(): CMapBudget {
+  return { entries: 0, iterations: 0 };
+}
+
+function cmapBudgetExhausted(budget: CMapBudget): boolean {
+  return budget.entries >= MAX_CMAP_ENTRIES || budget.iterations >= MAX_CMAP_ITERATIONS;
+}
+
+function recordCMapEntry(map: Map<number, string>, budget: CMapBudget, code: number, text: string): void {
+  if (text.length === 0) return;
+  if (!map.has(code)) budget.entries += 1;
+  map.set(code, text);
+}
+
+function applyCMapBfChar(
+  tokens: Array<string | string[]>,
+  map: Map<number, string>,
+  budget: CMapBudget,
+): void {
+  for (let index = 0; index + 1 < tokens.length; index += 2) {
+    if (cmapBudgetExhausted(budget)) return;
+    const source = tokens[index];
+    const target = tokens[index + 1];
+    if (typeof source !== "string" || typeof target !== "string") continue;
+    const code = Number.parseInt(source, 16);
+    if (!Number.isFinite(code)) continue;
+    budget.iterations += 1;
+    recordCMapEntry(map, budget, code, decodeCMapBytes(hexToBytes(target)));
+  }
+}
+
+function applyCMapBfRange(
+  tokens: Array<string | string[]>,
+  map: Map<number, string>,
+  budget: CMapBudget,
+): void {
+  for (let index = 0; index + 2 < tokens.length; index += 3) {
+    if (cmapBudgetExhausted(budget)) return;
+    const start = tokens[index];
+    const end = tokens[index + 1];
+    const target = tokens[index + 2];
+    if (typeof start !== "string" || typeof end !== "string" || target === undefined) break;
+    const startCode = Number.parseInt(start, 16);
+    const endCode = Number.parseInt(end, 16);
+    if (!Number.isFinite(startCode) || !Number.isFinite(endCode) || endCode < startCode) continue;
+    const span = Math.min(endCode - startCode, 0xffff);
+    if (Array.isArray(target)) {
+      for (let offset = 0; offset <= span; offset += 1) {
+        if (cmapBudgetExhausted(budget)) return;
+        const item = target[offset];
+        if (typeof item !== "string") break;
+        budget.iterations += 1;
+        recordCMapEntry(map, budget, startCode + offset, decodeCMapBytes(hexToBytes(item)));
+      }
+      continue;
+    }
+    const current = hexToBytes(target);
+    for (let offset = 0; offset <= span; offset += 1) {
+      if (cmapBudgetExhausted(budget)) return;
+      budget.iterations += 1;
+      recordCMapEntry(map, budget, startCode + offset, decodeCMapBytes(current));
+      incrementCMapBytes(current, 1);
+    }
+  }
+}
+
+/**
+ * Merge one CMap stream into `map` under a shared hard budget.
+ *
+ * The scanner is strictly linear — `indexOf` always resumes after the previous
+ * block — so a CMap with a missing `endbfchar`/`endbfrange` stops immediately
+ * instead of rescanning the tail once per block (no quadratic blowup). Both the
+ * entry count and the iteration count are capped globally, so hostile CMaps
+ * finish in milliseconds instead of seconds.
+ */
+function parseCMapInto(stream: string, map: Map<number, string>, budget: CMapBudget): void {
+  const sections = [
+    { begin: "beginbfchar", end: "endbfchar", range: false },
+    { begin: "beginbfrange", end: "endbfrange", range: true },
+  ] as const;
+  for (const section of sections) {
+    let cursor = 0;
+    while (!cmapBudgetExhausted(budget)) {
+      const start = stream.indexOf(section.begin, cursor);
+      if (start < 0) break;
+      const bodyStart = start + section.begin.length;
+      const end = stream.indexOf(section.end, bodyStart);
+      if (end < 0) break;
+      const remaining = MAX_CMAP_ITERATIONS - budget.iterations;
+      const tokens = tokenizeCMapSection(stream.slice(bodyStart, end), Math.max(3, remaining * 3 + 3));
+      if (section.range) applyCMapBfRange(tokens, map, budget);
+      else applyCMapBfChar(tokens, map, budget);
+      cursor = end + section.end.length;
+    }
+    if (cmapBudgetExhausted(budget)) break;
+  }
+}
+
 /**
  * Parse a PDF `ToUnicode` CMap into a glyph-code → Unicode string table.
  *
@@ -414,51 +524,13 @@ function tokenizeCMapSection(body: string): Array<string | string[]> {
  * `beginbfrange`/`endbfrange` forms (`<start> <end> <dstStart>` and
  * `<start> <end> [<dst1> <dst2> …]`), 1- and 2-byte source codes, and
  * UTF-16BE destinations (including German umlauts and `€`).
+ *
+ * Bounded per parse: at most `MAX_CMAP_ENTRIES` entries and
+ * `MAX_CMAP_ITERATIONS` iterations, so a hostile CMap cannot stall ingestion.
  */
 export function parseToUnicodeCMap(stream: string): Map<number, string> {
   const map = new Map<number, string>();
-  if (stream.length === 0) return map;
-
-  for (const block of stream.matchAll(/beginbfchar([\s\S]*?)endbfchar/g)) {
-    const tokens = tokenizeCMapSection(block[1] ?? "");
-    for (let index = 0; index + 1 < tokens.length; index += 2) {
-      const source = tokens[index];
-      const target = tokens[index + 1];
-      if (typeof source !== "string" || typeof target !== "string") continue;
-      const code = Number.parseInt(source, 16);
-      if (!Number.isFinite(code)) continue;
-      const text = decodeCMapBytes(hexToBytes(target));
-      if (text.length > 0) map.set(code, text);
-    }
-  }
-
-  for (const block of stream.matchAll(/beginbfrange([\s\S]*?)endbfrange/g)) {
-    const tokens = tokenizeCMapSection(block[1] ?? "");
-    for (let index = 0; index + 2 < tokens.length; index += 3) {
-      const start = tokens[index];
-      const end = tokens[index + 1];
-      const target = tokens[index + 2];
-      if (typeof start !== "string" || typeof end !== "string" || target === undefined) break;
-      const startCode = Number.parseInt(start, 16);
-      const endCode = Number.parseInt(end, 16);
-      if (!Number.isFinite(startCode) || !Number.isFinite(endCode) || endCode < startCode) continue;
-      const span = Math.min(endCode - startCode, 0xffff);
-      if (Array.isArray(target)) {
-        for (let offset = 0; offset <= span; offset += 1) {
-          const item = target[offset];
-          if (typeof item !== "string") break;
-          const text = decodeCMapBytes(hexToBytes(item));
-          if (text.length > 0) map.set(startCode + offset, text);
-        }
-      } else {
-        for (let offset = 0; offset <= span; offset += 1) {
-          const text = offsetCMapTarget(target, offset);
-          if (text.length > 0) map.set(startCode + offset, text);
-        }
-      }
-    }
-  }
-
+  if (stream.length > 0) parseCMapInto(stream, map, createCMapBudget());
   return map;
 }
 
@@ -483,15 +555,15 @@ function extractContentStreams(bytes: Uint8Array): PdfStreamsResult {
   const raw = Buffer.from(bytes).toString("latin1");
   const streams: string[] = [];
   const unicodeMap = new Map<number, string>();
+  // One budget for every CMap of this PDF: merging cannot blow up either.
+  const cmapBudget = createCMapBudget();
   let inflatedBytes = 0;
   let budgetExhausted = false;
 
   const pushStream = (text: string): void => {
     // ToUnicode CMaps are lookup data, not visible text.
     if (isType0CMapStream(text)) {
-      for (const [code, mapped] of parseToUnicodeCMap(text)) {
-        if (!unicodeMap.has(code)) unicodeMap.set(code, mapped);
-      }
+      if (!cmapBudgetExhausted(cmapBudget)) parseCMapInto(text, unicodeMap, cmapBudget);
       return;
     }
     streams.push(text);
@@ -766,6 +838,7 @@ export const defaultPdfToTextRunner: PdfToTextRunner = (bytes, options) =>
     let settled = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
     const chunks: Buffer[] = [];
+    let stdoutBytes = 0;
     let child: ReturnType<typeof spawn> | undefined;
 
     function finish(value: string | null): void {
@@ -798,7 +871,20 @@ export const defaultPdfToTextRunner: PdfToTextRunner = (bytes, options) =>
     }, timeoutMs);
     signal?.addEventListener("abort", onAbort, { once: true });
     child.stdout?.on("data", (chunk: Buffer) => {
-      chunks.push(Buffer.from(chunk));
+      if (settled) return;
+      const remaining = MAX_PDFTOTEXT_STDOUT_BYTES - stdoutBytes;
+      if (chunk.length <= remaining) {
+        chunks.push(chunk);
+        stdoutBytes += chunk.length;
+        return;
+      }
+      // Stop accumulating (and stop the child) instead of buffering forever.
+      if (remaining > 0) {
+        chunks.push(chunk.subarray(0, remaining));
+        stdoutBytes += remaining;
+      }
+      child?.kill("SIGTERM");
+      finish(Buffer.concat(chunks).toString("utf8"));
     });
     child.on("error", () => finish(null));
     child.on("close", (code: number | null) => {
@@ -807,7 +893,8 @@ export const defaultPdfToTextRunner: PdfToTextRunner = (bytes, options) =>
     child.stdin?.on("error", () => {
       /* EPIPE after a kill: nothing to report. */
     });
-    child.stdin?.end(Buffer.from(bytes));
+    // Zero-copy view over the caller's bytes: no full duplicate of a 90 MB PDF.
+    child.stdin?.end(Buffer.from(bytes.buffer as ArrayBuffer, bytes.byteOffset, bytes.byteLength));
   });
 
 async function runPdfToText(bytes: Uint8Array, options: PdfParseOptions): Promise<string | null> {

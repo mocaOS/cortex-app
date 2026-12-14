@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { deflateSync } from "node:zlib";
 
 import {
+  defaultPdfToTextRunner,
   extractTextFromContentStream,
   parseToUnicodeCMap,
   pdfToMarkdown,
@@ -276,6 +277,32 @@ describe("docling-first short-circuit", () => {
     expect(calls).toBe(1);
   });
 
+  test("emits a timeout warning instead of throwing when Docling is too slow", async () => {
+    globalThis.fetch = ((_url: string | URL | Request, init?: RequestInit) =>
+      new Promise<Response>((_resolve, reject) => {
+        const signal = init?.signal;
+        const fail = () => {
+          const error = new Error("The operation was aborted");
+          error.name = "AbortError";
+          reject(error);
+        };
+        if (signal?.aborted === true) {
+          fail();
+          return;
+        }
+        signal?.addEventListener("abort", fail, { once: true });
+      })) as unknown as typeof fetch;
+
+    const parsed = await pdfToMarkdown(singlePagePdf(PDF_TEXT), "report.pdf", {
+      doclingUrl: "http://docling:5001",
+      doclingTimeoutMs: 10,
+    });
+
+    expect(parsed.warnings.some((warning) => warning.includes("timed out after 10ms"))).toBe(true);
+    expect(parsed.metadata.docling).toBe(false);
+    expect(parsed.markdown).toContain("Cortex Quartalsbericht");
+  });
+
   test("rejects immediately when the caller signal is already aborted", async () => {
     let calls = 0;
     globalThis.fetch = (async () => {
@@ -431,6 +458,15 @@ describe("pdftotext fallback", () => {
     expect(parsed.warnings.some((warning) => warning.includes("garbled"))).toBe(true);
   });
 
+  test("defaultPdfToTextRunner returns null for a pre-aborted signal", async () => {
+    const controller = new AbortController();
+    controller.abort();
+
+    const result = await defaultPdfToTextRunner(singlePagePdf(PDF_TEXT), { signal: controller.signal });
+
+    expect(result).toBeNull();
+  });
+
   test("is not consulted for healthy pure-JS text", async () => {
     let calls = 0;
     const parsed = await pdfToMarkdown(singlePagePdf(PDF_TEXT), "report.pdf", {
@@ -465,6 +501,46 @@ describe("honest empty output", () => {
     expect(
       parsed.warnings.some((warning) => warning.includes("DOCLING_SERVICE_URL")),
     ).toBe(true);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// CMap DoS bounds
+// ---------------------------------------------------------------------------
+
+describe("CMap DoS bounds", () => {
+  test("caps 400 hostile bfrange blocks well under 250ms", () => {
+    const hostile = `begincmap\n${"beginbfrange<0000><ffff><0000>endbfrange".repeat(400)}\nendcmap`;
+
+    const started = performance.now();
+    const map = parseToUnicodeCMap(hostile);
+    const elapsed = performance.now() - started;
+
+    expect(elapsed).toBeLessThan(250);
+    expect(map.size).toBeGreaterThan(0);
+    expect(map.size).toBeLessThanOrEqual(65_536);
+  });
+
+  test("scans 10,000 unterminated beginbfchar blocks linearly", () => {
+    const hostile = `begincmap\n${"beginbfchar<0001><0041>".repeat(10_000)}`;
+
+    const started = performance.now();
+    const map = parseToUnicodeCMap(hostile);
+    const elapsed = performance.now() - started;
+
+    expect(elapsed).toBeLessThan(250);
+    expect(map.size).toBe(0);
+  });
+
+  test("shares one CMap budget across every CMap stream of a PDF", async () => {
+    const hostile = `begincmap\n${"beginbfrange<0000><ffff><0000>endbfrange".repeat(400)}\nendcmap`;
+
+    const started = performance.now();
+    const parsed = await pdfToMarkdown(cidPdf("A", hostile), "hostile.pdf", { allowLocalPdfToText: false });
+    const elapsed = performance.now() - started;
+
+    expect(elapsed).toBeLessThan(250);
+    expect(parsed.metadata.docling).toBe(false);
   });
 });
 
