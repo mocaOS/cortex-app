@@ -24,7 +24,7 @@
  */
 
 export interface XmlParseOptions {
-  /** Maximum element nesting depth before parsing stops (default 64). */
+  /** Maximum element nesting depth before parsing stops (default 64, clamped to 4096). */
   maxDepth?: number;
   /** Maximum number of parsed elements before parsing stops (default 50_000). */
   maxNodes?: number;
@@ -62,7 +62,15 @@ type XmlNode = XmlTextNode | XmlElementNode;
 
 const DEFAULT_MAX_DEPTH = 64;
 const DEFAULT_MAX_NODES = 50_000;
+/** Hard ceiling for `maxDepth`: the renderer recurses per level. */
+const MAX_DEPTH_CEILING = 4_096;
 const MAX_WARNINGS = 20;
+
+/** Clamp a caller-supplied numeric option into `[1, ceiling]`. */
+function clampOption(value: number | undefined, fallback: number, ceiling: number): number {
+  if (value === undefined || !Number.isFinite(value)) return fallback;
+  return Math.min(ceiling, Math.max(1, Math.floor(value)));
+}
 
 /**
  * Element names that mark a document as HTML rather than XML. Matched against
@@ -71,6 +79,7 @@ const MAX_WARNINGS = 20;
 const HTML_ROOT_TAGS = new Set([
   "a",
   "abbr",
+  "acronym",
   "address",
   "area",
   "article",
@@ -80,21 +89,25 @@ const HTML_ROOT_TAGS = new Set([
   "base",
   "bdi",
   "bdo",
+  "big",
   "blockquote",
   "body",
   "br",
   "button",
   "canvas",
   "caption",
+  "center",
   "cite",
   "code",
   "col",
   "colgroup",
+  "datalist",
   "dd",
   "del",
   "details",
   "dfn",
   "dialog",
+  "dir",
   "div",
   "dl",
   "dt",
@@ -103,8 +116,11 @@ const HTML_ROOT_TAGS = new Set([
   "fieldset",
   "figcaption",
   "figure",
+  "font",
   "footer",
   "form",
+  "frame",
+  "frameset",
   "h1",
   "h2",
   "h3",
@@ -128,6 +144,7 @@ const HTML_ROOT_TAGS = new Set([
   "link",
   "main",
   "mark",
+  "marquee",
   "menu",
   "meta",
   "meter",
@@ -150,11 +167,13 @@ const HTML_ROOT_TAGS = new Set([
   "s",
   "samp",
   "script",
+  "search",
   "section",
   "select",
   "slot",
   "small",
   "span",
+  "strike",
   "strong",
   "style",
   "sub",
@@ -168,7 +187,9 @@ const HTML_ROOT_TAGS = new Set([
   "tfoot",
   "th",
   "thead",
+  "title",
   "tr",
+  "tt",
   "u",
   "ul",
   "var",
@@ -192,7 +213,7 @@ const XML_ENTITIES: Record<string, string> = {
  */
 export function decodeXmlEntities(input: string): string {
   return input.replace(/&(#x[0-9a-fA-F]+|#[0-9]+|[a-zA-Z][\w.-]*);/g, (match, body: string) => {
-    if (body.startsWith("#x") || body.startsWith("#X")) {
+    if (body.startsWith("#x")) {
       const code = Number.parseInt(body.slice(2), 16);
       return Number.isFinite(code) && code > 0 && code <= 0x10ffff ? String.fromCodePoint(code) : match;
     }
@@ -280,7 +301,9 @@ export function looksLikeXml(head: string): boolean {
       continue;
     }
     if (text[index] !== "<") return false;
-    const match = /^<\s*([A-Za-z_][\w.:-]*)/.exec(text.slice(index));
+    // A truncated head such as "<spa" must not be classified as XML: the root
+    // tag name has to be terminated by whitespace, "/" or ">".
+    const match = /^<\s*([A-Za-z_][\w.:-]*)(?=[\s/>])/.exec(text.slice(index));
     if (match === null) return false;
     const root = localName(match[1] as string).toLowerCase();
     return !HTML_ROOT_TAGS.has(root);
@@ -464,11 +487,15 @@ function parseXmlTree(
 
     if (source.startsWith("<!--", index)) {
       const end = source.indexOf("-->", index + 4);
+      if (end < 0) warn("Unterminated comment (<!-- without -->) was dropped");
       index = end < 0 ? source.length : end + 3;
       continue;
     }
     if (source.startsWith("<![CDATA[", index)) {
       const end = source.indexOf("]]>", index + 9);
+      if (end < 0) {
+        warn("Unterminated CDATA section (<![CDATA[ without ]]>) was kept to the end of the document");
+      }
       pushText(source.slice(index + 9, end < 0 ? source.length : end), true);
       index = end < 0 ? source.length : end + 3;
       continue;
@@ -535,9 +562,9 @@ function parseXmlTree(
     }
     if (!scan.selfClosing) {
       // `stack.length` is the depth this element would occupy.
-      if (stack.length > Math.max(1, limits.maxDepth)) {
+      if (stack.length > limits.maxDepth) {
         truncated = true;
-        warn(`Stopped at nesting depth ${Math.max(1, limits.maxDepth)} (maxDepth)`);
+        warn(`Stopped at nesting depth ${limits.maxDepth} (maxDepth)`);
         break;
       }
       stack.push(node);
@@ -677,8 +704,8 @@ export function xmlToMarkdown(
 
   const source = (xml.charCodeAt(0) === 0xfeff ? xml.slice(1) : xml).replace(/\r\n?/g, "\n");
   const limits: ParseLimits = {
-    maxDepth: Math.max(1, Math.floor(options.maxDepth ?? DEFAULT_MAX_DEPTH)),
-    maxNodes: Math.max(1, Math.floor(options.maxNodes ?? DEFAULT_MAX_NODES)),
+    maxDepth: clampOption(options.maxDepth, DEFAULT_MAX_DEPTH, MAX_DEPTH_CEILING),
+    maxNodes: clampOption(options.maxNodes, DEFAULT_MAX_NODES, Number.MAX_SAFE_INTEGER),
   };
   const body = stripDoctypes(source, warn);
   const { document, stats } = parseXmlTree(body, limits, warn);

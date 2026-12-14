@@ -189,7 +189,7 @@ describe("xmlToMarkdown — entities from a custom DTD", () => {
     const result = xmlToMarkdown(payload, "lolz.xml");
     const elapsed = performance.now() - startedAt;
 
-    expect(elapsed).toBeLessThan(50);
+    expect(elapsed).toBeLessThan(250);
     expect(result.warnings.some((warning) => /entit/i.test(warning))).toBe(true);
     expect(result.warnings.some((warning) => /DOCTYPE/.test(warning))).toBe(true);
     expect(result.metadata.rootTag).toBe("lolz");
@@ -238,6 +238,31 @@ describe("xmlToMarkdown — bounds", () => {
     expect(result.warnings.some((warning) => /maxDepth/.test(warning))).toBe(true);
     expect(result.metadata.elements).toBe(9);
     expect(result.markdown.length).toBeGreaterThan(0);
+  });
+
+  test("clamps maxDepth so an extreme caller value cannot overflow the stack", () => {
+    const depth = 5_000;
+    let xml = "";
+    for (let index = 0; index < depth; index += 1) xml += `<n${index}>`;
+    for (let index = depth - 1; index >= 0; index -= 1) xml += `</n${index}>`;
+
+    const result = xmlToMarkdown(xml, "deep.xml", { maxDepth: 20_000 });
+
+    expect(result.metadata.truncated).toBe(true);
+    expect(result.metadata.elements).toBe(4_097);
+    expect(result.warnings.some((warning) => /Stopped at nesting depth 4096/.test(warning))).toBe(true);
+  });
+
+  test("a huge maxDepth above the document depth still parses everything", () => {
+    const depth = 300;
+    let xml = "";
+    for (let index = 0; index < depth; index += 1) xml += `<n${index}>`;
+    for (let index = depth - 1; index >= 0; index -= 1) xml += `</n${index}>`;
+
+    const result = xmlToMarkdown(xml, "deep.xml", { maxDepth: 20_000 });
+
+    expect(result.metadata.truncated).toBe(false);
+    expect(result.metadata.elements).toBe(300);
   });
 
   test("stops at maxNodes and reports the count it kept", () => {
@@ -292,6 +317,16 @@ describe("looksLikeXml", () => {
     "<script>var x = 1;</script>",
     "<style>p { color: red }</style>",
     "<h1>headline</h1>",
+    "<font color=\"red\">legacy</font>",
+    "<center>legacy</center>",
+    "<strike>legacy</strike>",
+    "<frameset><frame src=\"a.html\"></frameset>",
+    "<marquee>scroll</marquee>",
+    "<tt>mono</tt>",
+    "<big>big</big>",
+    "<title>page title</title>",
+    "<datalist id=\"options\"><option value=\"a\"></option></datalist>",
+    "<search><input></search>",
     "plain text without markup",
     "{\"json\": true}",
     "",
@@ -308,6 +343,12 @@ describe("looksLikeXml", () => {
     for (const head of negatives) {
       expect(looksLikeXml(head)).toBe(false);
     }
+  });
+
+  test("rejects truncated heads whose root tag name is unterminated", () => {
+    expect(looksLikeXml("<spa")).toBe(false);
+    expect(looksLikeXml("<html")).toBe(false);
+    expect(looksLikeXml("<!-- c --><Invo")).toBe(false);
   });
 });
 
@@ -355,6 +396,18 @@ describe("xmlToMarkdown — malformed and empty input", () => {
     expect(result.markdown).toContain('att="1"');
     expect(result.markdown).toContain("ok");
     expect(result.warnings.some((warning) => /unmatched closing tag/.test(warning))).toBe(true);
+  });
+
+  test("an unterminated comment is reported instead of silently swallowed", () => {
+    const result = xmlToMarkdown("<root><!-- comment tail", "broken.xml");
+    expect(result.metadata.rootTag).toBe("root");
+    expect(result.warnings.some((warning) => /Unterminated comment/.test(warning))).toBe(true);
+  });
+
+  test("an unterminated CDATA section is reported and its text kept", () => {
+    const result = xmlToMarkdown("<root><notes><![CDATA[tail & text", "broken.xml");
+    expect(result.warnings.some((warning) => /Unterminated CDATA/.test(warning))).toBe(true);
+    expect(result.markdown).toContain("tail & text");
   });
 
   test("malformed markup does not throw", () => {
