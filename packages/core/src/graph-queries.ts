@@ -17,6 +17,12 @@ import { isNoiseAutoEntity } from "./auto-graph.ts";
 import { normalizeValueText, sha256Hex } from "./crypto.ts";
 import type { WriteGateway } from "./gateway.ts";
 import { bindParams, type DatabaseHandle } from "./sqlite.ts";
+import {
+  readVisionCoverage,
+  readVisionDocumentCounts,
+  type VisionCoverageSummary,
+  type VisionDocumentCounts,
+} from "./vision-store.ts";
 
 export interface GraphCoreNode {
   id: string;
@@ -199,6 +205,12 @@ export interface ScopeDocumentSummary {
   /** Model that produced the latest enrichment of this document. */
   enrichmentModel?: string;
   /**
+   * Vision coverage of this document's embedded images, present only when the
+   * document registered at least one image and the additive `vision_images`
+   * table exists. Independent of the text Tier D counters above.
+   */
+  vision?: VisionDocumentCounts;
+  /**
    * Owning scope of this document. Stamped by the multi-scope projection
    * (`listScopeDocumentsAcrossScopes`); omitted on single-scope results.
    */
@@ -230,6 +242,17 @@ export interface ScopeDocumentsCoverage {
   skippedLowSignalChunks: number;
   unenrichedChunks: number; // Math.max(0, totalChunks - enrichedChunks - skippedLowSignalChunks)
   graphComplete: boolean; // totalChunks > 0 && (enrichedChunks + skippedLowSignalChunks) >= totalChunks
+  /**
+   * Vision coverage of the same scope, present only when the additive
+   * `vision_images` table exists (a database that predates the vision layer
+   * reports no field at all rather than a misleading zero block).
+   *
+   * `graphComplete` above stays a *text* Tier D statement; `visionComplete`
+   * inside this block is the independent image statement
+   * (`imagesTotal > 0 && captioned + skippedLowSignal >= imagesTotal`). A scope
+   * can be text-complete and vision-incomplete, or the reverse.
+   */
+  vision?: VisionCoverageSummary;
 }
 
 export interface ScopeDocumentsResult {
@@ -707,6 +730,7 @@ function scopeStats(db: DatabaseHandle, scopeId: string): GraphCoreStats {
     tableExists(db, "vectors"),
     hasEnrichmentState,
     hasEnrichmentState && tableHasColumn(db, "enrichment_state", "status"),
+    tableExists(db, "vision_images"),
   );
   return {
     documents: coverage.totalDocuments,
@@ -1563,6 +1587,7 @@ function coverageWatermark(
   hasVectors: boolean,
   hasEnrichmentState: boolean,
   hasEnrichmentStatus: boolean,
+  hasVision: boolean,
 ): string | null {
   const row = queryOne<{
     max_seq: number | null;
@@ -1570,6 +1595,7 @@ function coverageWatermark(
     enrichment: string | null;
     skipped: number | null;
     dense: number | null;
+    vision: string | null;
   }>(
     db,
     `SELECT
@@ -1592,6 +1618,16 @@ function coverageWatermark(
            ? `(SELECT COUNT(*) FROM vectors WHERE scope_id = ?
                  AND ${denseEmbedderPredicate("")}) AS dense`
            : "0 AS dense"
+       },
+       ${
+         hasVision
+           ? `(SELECT COUNT(*) || ':' || COALESCE(MAX(updated_at), 0)
+                || ':' || COALESCE(SUM(CASE WHEN status = 'captioned' THEN 1 ELSE 0 END), 0)
+                || ':' || COALESCE(SUM(CASE WHEN status = 'skipped_low_signal' THEN 1 ELSE 0 END), 0)
+                || ':' || COALESCE(SUM(CASE WHEN status = 'failed' THEN 1 ELSE 0 END), 0)
+                || ':' || COALESCE(SUM(CASE WHEN status = 'pending' THEN 1 ELSE 0 END), 0)
+                FROM vision_images WHERE scope_id = ?) AS vision`
+           : "NULL AS vision"
        }`,
     [
       scopeId,
@@ -1599,6 +1635,7 @@ function coverageWatermark(
       ...(hasEnrichmentState ? [scopeId] : []),
       ...(hasEnrichmentState && hasEnrichmentStatus ? [scopeId] : []),
       ...(hasVectors ? [scopeId] : []),
+      ...(hasVision ? [scopeId] : []),
     ],
   );
   if (!row) return null;
@@ -1612,9 +1649,15 @@ function coverageWatermark(
     // an index-only seek on `idx_enrichment_state_status`.
     Number(row.skipped ?? 0),
     Number(row.dense ?? 0),
+    // Registering or captioning an image moves this fingerprint: the row count
+    // changes on registration, `updated_at` on any transition, and the per-status
+    // counters catch a `pending` -> `captioned` / `failed` flip even under a
+    // frozen test clock where two transitions share one timestamp.
+    row.vision ?? "-",
     hasVectors ? 1 : 0,
     hasEnrichmentState ? 1 : 0,
     hasEnrichmentStatus ? 1 : 0,
+    hasVision ? 1 : 0,
   ].join(":");
 }
 
@@ -1624,10 +1667,18 @@ function scopeDocumentsCoverage(
   hasVectors: boolean,
   hasEnrichmentState: boolean,
   hasEnrichmentStatus: boolean,
+  hasVision: boolean,
 ): ScopeDocumentsCoverage {
   let watermark: string | null = null;
   try {
-    watermark = coverageWatermark(db, scopeId, hasVectors, hasEnrichmentState, hasEnrichmentStatus);
+    watermark = coverageWatermark(
+      db,
+      scopeId,
+      hasVectors,
+      hasEnrichmentState,
+      hasEnrichmentStatus,
+      hasVision,
+    );
   } catch {
     // A handle that cannot answer the fingerprint always recomputes.
     watermark = null;
@@ -1636,8 +1687,9 @@ function scopeDocumentsCoverage(
   if (memo && watermark !== null) {
     const cached = memo.get(scopeId);
     // The value is copied out, so a caller mutating its result can never
-    // corrupt the memo (and two callers never share one object).
-    if (cached && cached.watermark === watermark) return { ...cached.value };
+    // corrupt the memo (and two callers never share one object). The nested
+    // `vision` block is copied too, for the same reason.
+    if (cached && cached.watermark === watermark) return copyCoverage(cached.value);
   }
   const value = computeScopeDocumentsCoverage(
     db,
@@ -1645,12 +1697,20 @@ function scopeDocumentsCoverage(
     hasVectors,
     hasEnrichmentState,
     hasEnrichmentStatus,
+    hasVision,
   );
   if (memo && watermark !== null) {
     if (memo.size >= COVERAGE_MEMO_MAX_SCOPES && !memo.has(scopeId)) memo.clear();
     memo.set(scopeId, { watermark, value });
   }
-  return { ...value };
+  return copyCoverage(value);
+}
+
+/** Shallow copy plus a copy of the nested `vision` block. */
+function copyCoverage(coverage: ScopeDocumentsCoverage): ScopeDocumentsCoverage {
+  const copy: ScopeDocumentsCoverage = { ...coverage };
+  if (coverage.vision) copy.vision = { ...coverage.vision };
+  return copy;
 }
 
 function computeScopeDocumentsCoverage(
@@ -1659,6 +1719,7 @@ function computeScopeDocumentsCoverage(
   hasVectors: boolean,
   hasEnrichmentState: boolean,
   hasEnrichmentStatus: boolean,
+  hasVision: boolean,
 ): ScopeDocumentsCoverage {
   let row: ScopeCoverageRow | undefined;
   try {
@@ -1707,7 +1768,7 @@ function computeScopeDocumentsCoverage(
   const enrichedChunks = Number(row.enriched_chunks ?? 0);
   const skippedLowSignalChunks = Number(row.skipped_low_signal_chunks ?? 0);
   const terminalChunks = enrichedChunks + skippedLowSignalChunks;
-  return {
+  const coverage: ScopeDocumentsCoverage = {
     totalDocuments,
     tierDDocuments: Number(row.tier_d_documents ?? 0),
     partialDocuments: Number(row.partial_documents ?? 0),
@@ -1720,8 +1781,12 @@ function computeScopeDocumentsCoverage(
     enrichedChunks,
     skippedLowSignalChunks,
     unenrichedChunks: Math.max(0, totalChunks - terminalChunks),
+    // Text Tier D completeness only — `vision.visionComplete` below is the
+    // independent image statement.
     graphComplete: totalChunks > 0 && terminalChunks >= totalChunks,
   };
+  if (hasVision) coverage.vision = readVisionCoverage(db, scopeId);
+  return coverage;
 }
 
 /**
@@ -1761,6 +1826,10 @@ export function listScopeDocuments(
   const hasVectors = tableExists(db, "vectors");
   const hasEnrichmentState = tableExists(db, "enrichment_state");
   const hasEnrichmentStatus = hasEnrichmentState && tableHasColumn(db, "enrichment_state", "status");
+  // Purely additive read: on a database that predates the vision layer the
+  // tables are absent, no document gains a `vision` field and no coverage key
+  // is invented — and nothing here creates a table.
+  const hasVision = tableExists(db, "vision_images");
 
   const filters: string[] = [];
   const filterParams: unknown[] = [];
@@ -1857,6 +1926,24 @@ export function listScopeDocuments(
     };
   });
 
+  // Vision counters for exactly this page of documents, only where the
+  // document actually registered images (and only when the additive table
+  // exists). A document with no images keeps no `vision` field at all, so a
+  // reader can never mistake "no images" for "zero captioned".
+  if (hasVision && documents.length > 0) {
+    const visionCounts = readVisionDocumentCounts(
+      db,
+      scopeId,
+      documents.map((document) => document.sourceUri),
+    );
+    if (visionCounts.size > 0) {
+      for (const document of documents) {
+        const counts = visionCounts.get(document.sourceUri);
+        if (counts && counts.imagesTotal > 0) document.vision = counts;
+      }
+    }
+  }
+
   return {
     scopeId,
     total,
@@ -1869,6 +1956,7 @@ export function listScopeDocuments(
       hasVectors,
       hasEnrichmentState,
       hasEnrichmentStatus,
+      hasVision,
     ),
   };
 }

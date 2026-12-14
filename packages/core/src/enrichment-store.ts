@@ -35,11 +35,18 @@
  *
  * Everything here is additive and idempotent: `ensureEnrichmentSchema()` runs on
  * existing databases and only adds columns/tables that are missing.
+ *
+ * The vision layer (`vision-store.ts`) is additive in exactly the same way, and
+ * `scrubEvidenceProvenance()` is where its deletion rule lives: a retracted
+ * evidence row takes the `vision_images` rows it registered (as the parent
+ * chunk or as the evidence its caption became) and drops a `vision_blobs` row
+ * only once no remaining image row of the scope references that content hash.
  */
 
 import { normalizeValueText, sha256Hex } from "./crypto.ts";
 import { ensureCoreOpsIndexes, WriteGateway } from "./gateway.ts";
 import { bindParams, type DatabaseHandle } from "./sqlite.ts";
+import { VisionStore } from "./vision-store.ts";
 import { isRetrievalStopword } from "./stopwords.ts";
 
 const ENTITY_DESCRIPTION_LIMIT = 600;
@@ -1404,12 +1411,21 @@ export class EnrichmentStore {
    */
   private readonly writeGateway: WriteGateway;
   private readonly nowFn: () => number;
+  /**
+   * Additive vision provenance (`vision_images` / `vision_blobs` /
+   * `vision_captions`). The forget scrub must remove the images of a retracted
+   * evidence row inside the *same* transaction, so the store is a sibling over
+   * the same handle rather than an engine-level field. Constructing it is
+   * side-effect free: the tables are created by the first vision write.
+   */
+  private readonly visionStore: VisionStore;
 
   constructor(db: DatabaseHandle, options: { now?: () => number } = {}) {
     ensureEnrichmentSchema(db);
     this.db = db;
     this.nowFn = options.now ?? (() => Date.now());
     this.writeGateway = new WriteGateway({ db, now: this.nowFn });
+    this.visionStore = new VisionStore(db, { now: this.nowFn });
   }
 
   // ---- low-level helpers ----
@@ -2036,6 +2052,16 @@ export class EnrichmentStore {
         this.run("DELETE FROM traversal_traces WHERE scope_id = ? AND id = ?", [scopeId, row.id]);
         result.traversalTracesRemoved = (result.traversalTracesRemoved ?? 0) + 1;
       }
+
+      // Vision provenance (additive `vision_images` / `vision_blobs`): a
+      // retracted evidence row takes every image it registered with it — as the
+      // parent chunk it was extracted from *and* as the evidence row its caption
+      // became — while a content-addressed blob only disappears once no
+      // remaining image row of this scope still references its hash. That is the
+      // `OB-08` counterfactual at the blob level: forgetting one document never
+      // destroys a figure another live document still needs. Runs inside this
+      // transaction; on a database without the tables it is a no-op returning 0.
+      this.visionStore.scrubEvidence(scopeId, [...retracted]);
 
       const entityRows = this.all<EntityDbRow>(
         "SELECT * FROM entities WHERE scope_id = ? AND source_evidence_ids_json IS NOT NULL",
