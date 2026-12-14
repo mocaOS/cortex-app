@@ -23,7 +23,7 @@
 
 import { describe, expect, test } from "bun:test";
 
-import { sha256Hex } from "@mocaos/cortex-core";
+import { sha256Hex, type PrincipalKeypair } from "@mocaos/cortex-core";
 
 import {
   CompilerLlmError,
@@ -39,17 +39,18 @@ import {
   formatVisionRelationLine,
   isAllowedVisionRasterMime,
   isVisionUnsupportedProviderError,
+  parseCachedVisionCaptionJson,
   parseVisionCaptionPayload,
+  type VisionCaptionCacheRecord,
+  type VisionCaptionCacheWrite,
+  type VisionCaptionCompletion,
   type VisionCaptionPayload,
   type VisionCaptionRequestOptions,
-  type VisionCaptionCompletion,
-  type VisionCaptionCacheEntry,
   type VisionEnginePort,
   type VisionImageBlob,
   type VisionImageInput,
   type VisionLlmClient,
   type VisionPendingImage,
-  type VisionPendingImagesQuery,
   type VisionStorePort,
 } from "../src/vision.ts";
 
@@ -377,10 +378,46 @@ describe("OpenAICompatibleVisionClient", () => {
     });
     expect(await rejectionCode(client.captionImage(png()))).toBe("vision.unsupported");
     expect(bodies).toHaveLength(1);
+  });
+
+  test("isVisionUnsupportedProviderError only matches model/modality-level statements", () => {
+    // A model that genuinely cannot see.
+    expect(isVisionUnsupportedProviderError(400, "This model does not support image input")).toBe(
+      true,
+    );
+    expect(isVisionUnsupportedProviderError(400, "does not support vision")).toBe(true);
+    expect(isVisionUnsupportedProviderError(400, "this is not a vision model")).toBe(true);
     expect(isVisionUnsupportedProviderError(400, "vision is not supported")).toBe(true);
     expect(isVisionUnsupportedProviderError(422, "unknown modality: image")).toBe(true);
-    expect(isVisionUnsupportedProviderError(400, "bad chat_template_kwargs")).toBe(false);
-    expect(isVisionUnsupportedProviderError(500, "image is not supported")).toBe(false);
+    expect(isVisionUnsupportedProviderError(400, "text-only model")).toBe(true);
+    expect(isVisionUnsupportedProviderError(400, "model does not accept images")).toBe(true);
+    expect(isVisionUnsupportedProviderError(400, "image input is not supported")).toBe(true);
+    expect(isVisionUnsupportedProviderError(422, "multimodal input not supported")).toBe(true);
+
+    // A format-only rejection is a bad image, not a text-only endpoint.
+    expect(isVisionUnsupportedProviderError(400, "unsupported image format: image/bmp")).toBe(false);
+    expect(isVisionUnsupportedProviderError(400, "unsupported image format: image/webp")).toBe(false);
+    expect(isVisionUnsupportedProviderError(400, "unsupported image format: image/gif")).toBe(false);
+    expect(isVisionUnsupportedProviderError(400, "unsupported image format: image/svg+xml")).toBe(
+      false,
+    );
+    // "image/png is not supported" is a format complaint, not a blind model.
+    expect(isVisionUnsupportedProviderError(400, "image/png is not supported")).toBe(false);
+
+    // Request-shape rejections are our bug, not the model's modality.
+    expect(isVisionUnsupportedProviderError(400, "invalid content for image_url: expected object")).toBe(
+      false,
+    );
+    expect(isVisionUnsupportedProviderError(422, "missing required field: schema")).toBe(false);
+
+    // Auth, quota and throttling are not vision statements either.
+    expect(isVisionUnsupportedProviderError(400, "invalid api key for image input")).toBe(false);
+    expect(isVisionUnsupportedProviderError(400, "unauthorized: vision quota exhausted")).toBe(false);
+    expect(isVisionUnsupportedProviderError(422, "rate limit reached for image requests")).toBe(false);
+
+    // Shape guards.
+    expect(isVisionUnsupportedProviderError(500, "does not support image input")).toBe(false);
+    expect(isVisionUnsupportedProviderError(400, "")).toBe(false);
   });
 
   test("parses fenced JSON, clamps confidence and normalizes junk arrays", async () => {
@@ -424,6 +461,17 @@ describe("OpenAICompatibleVisionClient", () => {
     expect(parseVisionCaptionPayload({ confidence: -4 }).confidence).toBe(0);
   });
 
+  test("cached caption JSON parsing is total: corrupt rows are misses", () => {
+    const valid = JSON.stringify(payload());
+    expect(parseCachedVisionCaptionJson(valid)?.title).toBe("Checkout flow");
+    expect(parseCachedVisionCaptionJson("{truncated")).toBeUndefined();
+    expect(parseCachedVisionCaptionJson("")).toBeUndefined();
+    expect(parseCachedVisionCaptionJson("[]")).toBeUndefined();
+    expect(parseCachedVisionCaptionJson(null)).toBeUndefined();
+    expect(parseCachedVisionCaptionJson(42)).toBeUndefined();
+    expect(parseCachedVisionCaptionJson('{"confidence": 9}')?.confidence).toBe(1);
+  });
+
   test("the prompt contract is pinned by a deterministic SHA-256", () => {
     expect(VISION_PROMPT_HASH).toBe(sha256Hex(VISION_CAPTION_SYSTEM_PROMPT));
     expect(VISION_PROMPT_HASH).toMatch(/^[0-9a-f]{64}$/);
@@ -434,6 +482,14 @@ describe("OpenAICompatibleVisionClient", () => {
 });
 
 /* -------------------------------------------------------------- fake ports */
+
+const SIGNER: PrincipalKeypair = {
+  principalId: "agent:vision-test",
+  kind: "agent",
+  publicKeyPem: "-----BEGIN PUBLIC KEY-----vision-test",
+  privateKeyPem: "-----BEGIN PRIVATE KEY-----vision-test",
+  keyId: "key-vision-test",
+};
 
 function pendingImage(
   overrides: Partial<VisionPendingImage> & { id: string; imageSha256: string },
@@ -447,39 +503,67 @@ function pendingImage(
   };
 }
 
+interface CachedCaptionFixture {
+  scopeId: string;
+  imageSha256: string;
+  modelId: string;
+  promptHash: string;
+  /** Raw `vision_captions.caption_json` column value. */
+  captionJson: string;
+}
+
 interface FakeStoreOptions {
   pending: VisionPendingImage[];
   blobs?: Map<string, VisionImageBlob | Error>;
-  cache?: VisionCaptionCacheEntry[];
+  cache?: CachedCaptionFixture[];
 }
 
+/**
+ * Exact V1b `VisionStore` surface: `listPendingImages(scopeId, options)`,
+ * `getImageBlob(scopeId, sha)`, JSON-text cache rows, status writes with an
+ * optional `now`.
+ */
 class FakeStore implements VisionStorePort {
   pending: VisionPendingImage[];
   blobs: Map<string, VisionImageBlob | Error>;
-  cache = new Map<string, VisionCaptionCacheEntry>();
+  cache = new Map<string, VisionCaptionCacheRecord>();
+  putEntries: VisionCaptionCacheWrite[] = [];
   writes = 0;
   blobReads = 0;
   cacheReads = 0;
+  /** Blob reads that must throw (cache-hit media isolation proof). */
+  failBlobReads = new Set<string>();
+  /** When true, every cache write throws (paid-caption isolation proof). */
+  failCacheWrites = false;
   statuses: Array<{ imageId: string; status: string; detail?: string }> = [];
 
   constructor(options: FakeStoreOptions) {
     this.pending = [...options.pending];
     this.blobs = options.blobs ?? new Map();
-    for (const entry of options.cache ?? []) this.cache.set(cacheKeyOf(entry), entry);
+    for (const entry of options.cache ?? []) {
+      this.cache.set(cacheKeyOf(entry), {
+        captionJson: entry.captionJson,
+      });
+    }
   }
 
-  listPendingImages(query: VisionPendingImagesQuery): VisionPendingImage[] {
+  listPendingImages(
+    scopeId: string,
+    options: { sourceUri?: string; limit?: number; includeFailed?: boolean } = {},
+  ): VisionPendingImage[] {
     const rows = this.pending.filter(
       (image) =>
-        image.scopeId === query.scopeId &&
-        (query.sourceUri === undefined || image.parentSourceUri === query.sourceUri),
+        image.scopeId === scopeId &&
+        (options.sourceUri === undefined || image.parentSourceUri === options.sourceUri),
     );
-    return query.limit === undefined ? rows : rows.slice(0, query.limit);
+    return options.limit === undefined ? rows : rows.slice(0, options.limit);
   }
 
-  getImageBlob(image: VisionPendingImage): VisionImageBlob | undefined {
+  getImageBlob(scopeId: string, imageSha256: string): VisionImageBlob | undefined {
     this.blobReads += 1;
-    const entry = this.blobs.get(image.imageSha256);
+    expect(scopeId).toBe(SCOPE);
+    if (this.failBlobReads.has(imageSha256)) throw new Error("blob store offline");
+    const entry = this.blobs.get(imageSha256);
     if (entry instanceof Error) throw entry;
     return entry;
   }
@@ -489,32 +573,43 @@ class FakeStore implements VisionStorePort {
     imageSha256: string,
     modelId: string,
     promptHash: string,
-  ): VisionCaptionCacheEntry | undefined {
+  ): VisionCaptionCacheRecord | undefined {
     this.cacheReads += 1;
-    return this.cache.get(`${scopeId}\u0000${imageSha256}\u0000${modelId}\u0000${promptHash}`);
+    return this.cache.get(
+      `${scopeId}\u0000${imageSha256}\u0000${modelId}\u0000${promptHash}`,
+    );
   }
 
-  putCachedCaption(entry: VisionCaptionCacheEntry): void {
+  putCachedCaption(entry: VisionCaptionCacheWrite): void {
     this.writes += 1;
-    this.cache.set(cacheKeyOf(entry), entry);
+    if (this.failCacheWrites) throw new Error("caption cache is read-only");
+    this.putEntries.push(entry);
+    this.cache.set(
+      `${entry.scopeId}\u0000${entry.imageSha256}\u0000${entry.modelId}\u0000${entry.promptHash}`,
+      {
+        captionJson: entry.captionJson,
+        ...(entry.inputTokens !== undefined ? { inputTokens: entry.inputTokens } : {}),
+        ...(entry.outputTokens !== undefined ? { outputTokens: entry.outputTokens } : {}),
+      },
+    );
   }
 
-  markCaptioned(imageId: string, evidenceId: string): void {
+  markCaptioned(id: string, derivedEvidenceId: string): void {
     this.writes += 1;
-    this.statuses.push({ imageId, status: "captioned", detail: evidenceId });
-    this.pending = this.pending.filter((image) => image.id !== imageId);
+    this.statuses.push({ imageId: id, status: "captioned", detail: derivedEvidenceId });
+    this.pending = this.pending.filter((image) => image.id !== id);
   }
 
-  markSkippedLowSignal(imageId: string, reason: string): void {
+  markSkippedLowSignal(id: string, reason?: string): void {
     this.writes += 1;
-    this.statuses.push({ imageId, status: "skipped_low_signal", detail: reason });
-    this.pending = this.pending.filter((image) => image.id !== imageId);
+    this.statuses.push({ imageId: id, status: "skipped_low_signal", detail: reason });
+    this.pending = this.pending.filter((image) => image.id !== id);
   }
 
-  markFailed(imageId: string, message: string): void {
+  markFailed(id: string, error: string): void {
     this.writes += 1;
-    this.statuses.push({ imageId, status: "failed", detail: message });
-    this.pending = this.pending.filter((image) => image.id !== imageId);
+    this.statuses.push({ imageId: id, status: "failed", detail: error });
+    this.pending = this.pending.filter((image) => image.id !== id);
   }
 
   statusOf(imageId: string): string | undefined {
@@ -522,7 +617,12 @@ class FakeStore implements VisionStorePort {
   }
 }
 
-function cacheKeyOf(entry: VisionCaptionCacheEntry): string {
+function cacheKeyOf(entry: {
+  scopeId: string;
+  imageSha256: string;
+  modelId: string;
+  promptHash: string;
+}): string {
   return `${entry.scopeId}\u0000${entry.imageSha256}\u0000${entry.modelId}\u0000${entry.promptHash}`;
 }
 
@@ -531,42 +631,56 @@ interface RecordedEvidence {
   input: Parameters<VisionEnginePort["recordEvidence"]>[0];
 }
 
+/**
+ * Exact `CortexEngine`-shaped fake: evidence/belief inputs are the core
+ * `EvidenceInput` / `BeliefInput`, and derivation edges are
+ * `(scopeId, childEvidenceId, parentEvidenceId, strength?)`.
+ */
 class FakeEngine implements VisionEnginePort {
   evidence: RecordedEvidence[] = [];
   derivations: Array<{
     scopeId: string;
-    derivedEvidenceId: string;
+    childEvidenceId: string;
     parentEvidenceId: string;
-    mode: string;
+    strength?: string;
   }> = [];
   beliefs: Array<Parameters<VisionEnginePort["assertBelief"]>[0]> = [];
+  evidenceSigners: Array<PrincipalKeypair | undefined> = [];
+  beliefSigners: Array<PrincipalKeypair | undefined> = [];
   private seq = 0;
 
   recordEvidence(
     input: Parameters<VisionEnginePort["recordEvidence"]>[0],
-    _signer?: Parameters<VisionEnginePort["recordEvidence"]>[1],
+    signer?: Parameters<VisionEnginePort["recordEvidence"]>[1],
   ): Promise<{ id: string }> {
     this.seq += 1;
     const id = `ev_vision_${this.seq}`;
     this.evidence.push({ id, input });
+    this.evidenceSigners.push(signer);
     return Promise.resolve({ id });
   }
 
   linkEvidenceDerivation(
     scopeId: string,
-    derivedEvidenceId: string,
+    childEvidenceId: string,
     parentEvidenceId: string,
-    mode: "strict" | "loose",
+    strength?: "strict" | "weak",
   ): Promise<void> {
-    this.derivations.push({ scopeId, derivedEvidenceId, parentEvidenceId, mode });
+    this.derivations.push({
+      scopeId,
+      childEvidenceId,
+      parentEvidenceId,
+      ...(strength !== undefined ? { strength } : {}),
+    });
     return Promise.resolve();
   }
 
   assertBelief(
     input: Parameters<VisionEnginePort["assertBelief"]>[0],
-    _signer?: Parameters<VisionEnginePort["assertBelief"]>[1],
+    signer?: Parameters<VisionEnginePort["assertBelief"]>[1],
   ): Promise<{ id: string }> {
     this.beliefs.push(input);
+    this.beliefSigners.push(signer);
     this.seq += 1;
     return Promise.resolve({ id: `bl_${this.seq}` });
   }
@@ -605,12 +719,24 @@ class FakeVisionClient implements VisionLlmClient {
 }
 
 function blobFor(imageSha256: string, dataBase64 = PNG_B64): VisionImageBlob {
-  return { mimeType: "image/png", dataBase64, sha256: imageSha256 };
+  return { mimeType: "image/png", dataBase64, byteLength: dataBase64.length };
 }
 
 /* ------------------------------------------------------------------- worker */
 
 describe("VisionBackfillWorker", () => {
+  test("requires a signer principal (CortexEngine would throw on undefined)", () => {
+    expect(
+      () =>
+        new VisionBackfillWorker({
+          store: new FakeStore({ pending: [] }),
+          engine: new FakeEngine(),
+          client: new FakeVisionClient(),
+          signer: undefined as unknown as PrincipalKeypair,
+        }),
+    ).toThrow(/signer principal is required/);
+  });
+
   test("dryRun plans pending images and cache hits with zero calls and zero writes", async () => {
     const images = [
       pendingImage({ id: "img-1", imageSha256: SHA_A }),
@@ -625,13 +751,21 @@ describe("VisionBackfillWorker", () => {
           imageSha256: SHA_C,
           modelId: "fake-vision-1",
           promptHash: VISION_PROMPT_HASH,
-          payload: payload({ title: "cached" }),
+          captionJson: JSON.stringify(payload({ title: "cached" })),
+        },
+        {
+          // Corrupt JSON is a miss, never a crashed plan.
+          scopeId: SCOPE,
+          imageSha256: SHA_B,
+          modelId: "fake-vision-1",
+          promptHash: VISION_PROMPT_HASH,
+          captionJson: "{not json",
         },
       ],
     });
     const engine = new FakeEngine();
     const client = new FakeVisionClient();
-    const worker = new VisionBackfillWorker({ store, engine, client });
+    const worker = new VisionBackfillWorker({ store, engine, client, signer: SIGNER });
 
     const report = await worker.run({ scopeId: SCOPE, dryRun: true });
 
@@ -663,7 +797,7 @@ describe("VisionBackfillWorker", () => {
     });
     const engine = new FakeEngine();
     const client = new FakeVisionClient();
-    const worker = new VisionBackfillWorker({ store, engine, client });
+    const worker = new VisionBackfillWorker({ store, engine, client, signer: SIGNER });
 
     const progress: string[] = [];
     const report = await worker.run({
@@ -686,6 +820,18 @@ describe("VisionBackfillWorker", () => {
     expect(store.statusOf("img-2")).toBe("captioned");
     expect(store.cache.size).toBe(2);
     expect(progress.sort()).toEqual(["1/2:captioned", "2/2:captioned"]);
+
+    // The paid captions are cached as JSON text plus their exact token spend.
+    const writes = store.putEntries;
+    expect(writes).toHaveLength(2);
+    for (const write of writes) {
+      expect(write.scopeId).toBe(SCOPE);
+      expect(write.modelId).toBe("fake-vision-1");
+      expect(write.promptHash).toBe(VISION_PROMPT_HASH);
+      expect(write.inputTokens).toBe(100);
+      expect(write.outputTokens).toBe(20);
+      expect(JSON.parse(write.captionJson)).toMatchObject({ title: "Checkout flow" });
+    }
 
     expect(engine.evidence).toHaveLength(2);
     for (const [index, image] of [first, second].entries()) {
@@ -724,12 +870,12 @@ describe("VisionBackfillWorker", () => {
       expect(metadata.visionTitle).toBe("Checkout flow");
 
       // Strict cascade: forgetting the parent document retracts the image evidence.
-      const link = engine.derivations.find((entry) => entry.derivedEvidenceId === record.id);
+      const link = engine.derivations.find((entry) => entry.childEvidenceId === record.id);
       expect(link).toEqual({
         scopeId: SCOPE,
-        derivedEvidenceId: record.id,
+        childEvidenceId: record.id,
         parentEvidenceId: image.parentEvidenceId,
-        mode: "strict",
+        strength: "strict",
       });
 
       // Grounded beliefs cite the derived evidence with a verbatim quote.
@@ -745,6 +891,10 @@ describe("VisionBackfillWorker", () => {
         expect(belief.builderEndpoint).toBe("fake.vision.test/v1");
       }
     }
+
+    // The worker always hands the real signer to the governed write surface.
+    expect(engine.evidenceSigners).toEqual([SIGNER, SIGNER]);
+    expect(engine.beliefSigners.every((signer) => signer === SIGNER)).toBe(true);
   });
 
   test("the same image_sha256 in a second document is a cache hit that still links its own evidence", async () => {
@@ -766,7 +916,7 @@ describe("VisionBackfillWorker", () => {
     });
     const engine = new FakeEngine();
     const client = new FakeVisionClient();
-    const worker = new VisionBackfillWorker({ store, engine, client });
+    const worker = new VisionBackfillWorker({ store, engine, client, signer: SIGNER });
 
     // Serial pool: the first document pays for the caption, the second is free.
     const first = await worker.run({ scopeId: SCOPE, concurrency: 1 });
@@ -803,10 +953,205 @@ describe("VisionBackfillWorker", () => {
     expect(latest?.input.metadata?.parentSourceUri).toBe("doc-c.md");
     expect(engine.derivations.at(-1)).toEqual({
       scopeId: SCOPE,
-      derivedEvidenceId: latest?.id ?? "",
+      childEvidenceId: latest?.id ?? "",
       parentEvidenceId: "ev_doc_c",
-      mode: "strict",
+      strength: "strict",
     });
+  });
+
+  test("concurrent rows sharing one image_sha256 coalesce onto ONE provider call", async () => {
+    const rows = [
+      pendingImage({
+        id: "img-1",
+        imageSha256: SHA_SHARED,
+        parentSourceUri: "doc-1.md",
+        parentEvidenceId: "ev_doc_1",
+      }),
+      pendingImage({
+        id: "img-2",
+        imageSha256: SHA_SHARED,
+        parentSourceUri: "doc-2.md",
+        parentEvidenceId: "ev_doc_2",
+      }),
+      pendingImage({
+        id: "img-3",
+        imageSha256: SHA_SHARED,
+        parentSourceUri: "doc-3.md",
+        parentEvidenceId: "ev_doc_3",
+      }),
+    ];
+    const store = new FakeStore({
+      pending: rows,
+      blobs: new Map([[SHA_SHARED, blobFor(SHA_SHARED)]]),
+    });
+    const engine = new FakeEngine();
+    const client = new FakeVisionClient();
+    const worker = new VisionBackfillWorker({ store, engine, client, signer: SIGNER });
+
+    // Wide pool: without in-flight coalescing this would bill three calls
+    // (the cache is only written after the first call returns).
+    const report = await worker.run({ scopeId: SCOPE, concurrency: 4 });
+    expect(report.imagesCaptioned).toBe(3);
+    expect(report.modelCalls).toBe(1);
+    expect(report.cacheHits).toBe(2);
+    expect(report.inputTokens).toBe(100);
+    expect(report.outputTokens).toBe(20);
+    expect(client.calls).toHaveLength(1);
+    expect(store.putEntries).toHaveLength(1);
+
+    // Every row still gets its own derived evidence and its own strict link.
+    expect(engine.evidence).toHaveLength(3);
+    expect(engine.derivations).toHaveLength(3);
+    expect(engine.derivations.map((entry) => entry.parentEvidenceId).sort()).toEqual([
+      "ev_doc_1",
+      "ev_doc_2",
+      "ev_doc_3",
+    ]);
+    for (const derivation of engine.derivations) {
+      expect(derivation.strength).toBe("strict");
+      expect(engine.evidence.some((entry) => entry.id === derivation.childEvidenceId)).toBe(true);
+    }
+    expect(store.statuses.every((entry) => entry.status === "captioned")).toBe(true);
+  });
+
+  test("corrupt cached captionJson is a miss, never a crash", async () => {
+    const image = pendingImage({ id: "img-corrupt", imageSha256: SHA_A });
+    const store = new FakeStore({
+      pending: [image],
+      blobs: new Map([[SHA_A, blobFor(SHA_A)]]),
+      cache: [
+        {
+          scopeId: SCOPE,
+          imageSha256: SHA_A,
+          modelId: "fake-vision-1",
+          promptHash: VISION_PROMPT_HASH,
+          captionJson: '{"title": "trunc',
+        },
+      ],
+    });
+    const engine = new FakeEngine();
+    const client = new FakeVisionClient();
+    const report = await new VisionBackfillWorker({
+      store,
+      engine,
+      client,
+      signer: SIGNER,
+    }).run({ scopeId: SCOPE });
+
+    expect(report.imagesCaptioned).toBe(1);
+    expect(report.cacheHits).toBe(0);
+    expect(report.modelCalls).toBe(1);
+    expect(client.calls).toHaveLength(1);
+    expect(store.statusOf("img-corrupt")).toBe("captioned");
+
+    // A parseable but non-object cache value is a miss too.
+    const listStore = new FakeStore({
+      pending: [pendingImage({ id: "img-list", imageSha256: SHA_B })],
+      blobs: new Map([[SHA_B, blobFor(SHA_B)]]),
+      cache: [
+        {
+          scopeId: SCOPE,
+          imageSha256: SHA_B,
+          modelId: "fake-vision-1",
+          promptHash: VISION_PROMPT_HASH,
+          captionJson: "[]",
+        },
+      ],
+    });
+    const listClient = new FakeVisionClient();
+    const listReport = await new VisionBackfillWorker({
+      store: listStore,
+      engine: new FakeEngine(),
+      client: listClient,
+      signer: SIGNER,
+    }).run({ scopeId: SCOPE });
+    expect(listReport.modelCalls).toBe(1);
+    expect(listClient.calls).toHaveLength(1);
+  });
+
+  test("a cache hit can never attach a non-raster (svg) image to evidence.media", async () => {
+    const svgRow = pendingImage({
+      id: "img-svg",
+      imageSha256: SHA_A,
+      mimeType: "image/svg+xml",
+    });
+    const store = new FakeStore({
+      pending: [svgRow],
+      // The store row agrees: both ends say svg, only a cache hit reaches here.
+      blobs: new Map([[SHA_A, { mimeType: "image/svg+xml", dataBase64: PNG_B64, byteLength: 4 }]]),
+      cache: [
+        {
+          scopeId: SCOPE,
+          imageSha256: SHA_A,
+          modelId: "fake-vision-1",
+          promptHash: VISION_PROMPT_HASH,
+          captionJson: JSON.stringify(payload()),
+        },
+      ],
+    });
+    const engine = new FakeEngine();
+    const client = new FakeVisionClient();
+    const report = await new VisionBackfillWorker({ store, engine, client, signer: SIGNER }).run({
+      scopeId: SCOPE,
+    });
+
+    expect(report.cacheHits).toBe(1);
+    expect(report.modelCalls).toBe(0);
+    expect(report.imagesCaptioned).toBe(1);
+    expect(client.calls).toHaveLength(0);
+    expect(engine.evidence).toHaveLength(1);
+    expect(engine.evidence[0]?.input.media).toBeUndefined();
+    expect(engine.evidence[0]?.input.metadata?.hasMedia).toBe(false);
+  });
+
+  test("a cache-hit blob read failure still records the paid caption", async () => {
+    const image = pendingImage({ id: "img-cached", imageSha256: SHA_A });
+    const store = new FakeStore({
+      pending: [image],
+      blobs: new Map([[SHA_A, blobFor(SHA_A)]]),
+      cache: [
+        {
+          scopeId: SCOPE,
+          imageSha256: SHA_A,
+          modelId: "fake-vision-1",
+          promptHash: VISION_PROMPT_HASH,
+          captionJson: JSON.stringify(payload()),
+        },
+      ],
+    });
+    store.failBlobReads.add(SHA_A);
+    const engine = new FakeEngine();
+    const client = new FakeVisionClient();
+    const report = await new VisionBackfillWorker({ store, engine, client, signer: SIGNER }).run({
+      scopeId: SCOPE,
+    });
+
+    expect(report.cacheHits).toBe(1);
+    expect(report.imagesCaptioned).toBe(1);
+    expect(report.imagesFailed).toBe(0);
+    expect(client.calls).toHaveLength(0);
+    expect(engine.evidence[0]?.input.media).toBeUndefined();
+  });
+
+  test("a throwing caption cache write never discards an already-paid caption", async () => {
+    const image = pendingImage({ id: "img-1", imageSha256: SHA_A });
+    const store = new FakeStore({
+      pending: [image],
+      blobs: new Map([[SHA_A, blobFor(SHA_A)]]),
+    });
+    store.failCacheWrites = true;
+    const engine = new FakeEngine();
+    const client = new FakeVisionClient();
+    const report = await new VisionBackfillWorker({ store, engine, client, signer: SIGNER }).run({
+      scopeId: SCOPE,
+    });
+
+    expect(report.modelCalls).toBe(1);
+    expect(report.imagesCaptioned).toBe(1);
+    expect(report.imagesFailed).toBe(0);
+    expect(report.errors).toEqual([]);
+    expect(store.statusOf("img-1")).toBe("captioned");
+    expect(engine.evidence).toHaveLength(1);
   });
 
   test("a decorative spacer is skipped as low signal; a legible low-confidence image is kept", async () => {
@@ -838,7 +1183,7 @@ describe("VisionBackfillWorker", () => {
         confidence: 0.05,
       },
     });
-    const worker = new VisionBackfillWorker({ store, engine, client });
+    const worker = new VisionBackfillWorker({ store, engine, client, signer: SIGNER });
 
     const report = await worker.run({ scopeId: SCOPE, concurrency: 1 });
     expect(report.imagesSkippedLowSignal).toBe(1);
@@ -868,7 +1213,7 @@ describe("VisionBackfillWorker", () => {
     const engine = new FakeEngine();
     const corrupt = new Error("provider exploded on this image");
     const client = new FakeVisionClient({ [SHA_B]: corrupt }, payload());
-    const worker = new VisionBackfillWorker({ store, engine, client });
+    const worker = new VisionBackfillWorker({ store, engine, client, signer: SIGNER });
 
     const report = await worker.run({ scopeId: SCOPE, concurrency: 1 });
     expect(report.imagesCaptioned).toBe(2);
@@ -883,21 +1228,25 @@ describe("VisionBackfillWorker", () => {
     expect(store.statusOf("img-ok-2")).toBe("captioned");
     expect(engine.evidence).toHaveLength(2);
 
-    // A blob whose address disagrees with its row is poison too: never captioned.
-    const mismatched = pendingImage({ id: "img-mismatch", imageSha256: SHA_A });
-    const mismatchStore = new FakeStore({
-      pending: [mismatched],
-      blobs: new Map([[SHA_A, { mimeType: "image/png", dataBase64: PNG_B64, sha256: SHA_B }]]),
+    // A row whose bytes are missing is poison too: failed, siblings untouched.
+    const missing = pendingImage({ id: "img-missing", imageSha256: SHA_A });
+    const sibling = pendingImage({ id: "img-sibling", imageSha256: SHA_C });
+    const missingStore = new FakeStore({
+      pending: [missing, sibling],
+      blobs: new Map([[SHA_C, blobFor(SHA_C)]]),
     });
-    const mismatchClient = new FakeVisionClient();
-    const mismatchReport = await new VisionBackfillWorker({
-      store: mismatchStore,
+    const missingClient = new FakeVisionClient();
+    const missingReport = await new VisionBackfillWorker({
+      store: missingStore,
       engine: new FakeEngine(),
-      client: mismatchClient,
-    }).run({ scopeId: SCOPE });
-    expect(mismatchReport.imagesFailed).toBe(1);
-    expect(mismatchStore.statusOf("img-mismatch")).toBe("failed");
-    expect(mismatchClient.calls).toHaveLength(0);
+      client: missingClient,
+      signer: SIGNER,
+    }).run({ scopeId: SCOPE, concurrency: 1 });
+    expect(missingReport.imagesFailed).toBe(1);
+    expect(missingReport.imagesCaptioned).toBe(1);
+    expect(missingStore.statusOf("img-missing")).toBe("failed");
+    expect(missingStore.statusOf("img-sibling")).toBe("captioned");
+    expect(missingClient.calls).toHaveLength(1);
   });
 
   test("stops cleanly on AbortSignal without blaming pending images", async () => {
@@ -920,10 +1269,12 @@ describe("VisionBackfillWorker", () => {
     // Already aborted: zero work, zero writes.
     const pre = new AbortController();
     pre.abort();
-    const preReport = await new VisionBackfillWorker({ store, engine, client }).run({
-      scopeId: SCOPE,
-      signal: pre.signal,
-    });
+    const preReport = await new VisionBackfillWorker({
+      store,
+      engine,
+      client,
+      signer: SIGNER,
+    }).run({ scopeId: SCOPE, signal: pre.signal });
     expect(preReport.aborted).toBe(true);
     expect(preReport.modelCalls).toBe(0);
     expect(preReport.imagesUnprocessed).toBe(3);
@@ -933,7 +1284,12 @@ describe("VisionBackfillWorker", () => {
     // Aborted between images: the finished image stays captioned, the rest are
     // neither failed nor captured.
     const mid = new AbortController();
-    const midReport = await new VisionBackfillWorker({ store, engine, client }).run({
+    const midReport = await new VisionBackfillWorker({
+      store,
+      engine,
+      client,
+      signer: SIGNER,
+    }).run({
       scopeId: SCOPE,
       concurrency: 1,
       signal: mid.signal,
@@ -966,10 +1322,12 @@ describe("VisionBackfillWorker", () => {
       {},
       new CompilerLlmError("vision.unsupported", "model cannot see images"),
     );
-    const report = await new VisionBackfillWorker({ store, engine, client }).run({
-      scopeId: SCOPE,
-      concurrency: 1,
-    });
+    const report = await new VisionBackfillWorker({
+      store,
+      engine,
+      client,
+      signer: SIGNER,
+    }).run({ scopeId: SCOPE, concurrency: 1 });
 
     expect(report.visionUnavailable).toBe(true);
     expect(report.aborted).toBe(false);
@@ -999,6 +1357,7 @@ describe("VisionBackfillWorker", () => {
       store,
       engine: new FakeEngine(),
       client: new FakeVisionClient(),
+      signer: SIGNER,
     }).run({ scopeId: SCOPE, sourceUri: "doc-a.md", maxImages: 1 });
 
     expect(report.imagesTotal).toBe(1);

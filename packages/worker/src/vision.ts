@@ -38,8 +38,9 @@
  *     evidence.
  *
  * The worker touches the graph only through the two ports declared here
- * (`VisionStorePort`, `VisionEnginePort`). Both are structural supersets of the
- * Wave-2 `VisionStore` rows and `CortexEngine` methods, so wiring is an
+ * (`VisionStorePort`, `VisionEnginePort`). Both mirror V1b's `VisionStore`
+ * methods and `CortexEngine`'s `recordEvidence`/`linkEvidenceDerivation`
+ * (`EdgeStrength`)/`assertBelief` signatures member-for-member, so wiring is an
  * identity assignment rather than an adapter.
  */
 
@@ -474,20 +475,65 @@ function rejectsThinkingParameter(status: number, body: string, venice: boolean)
 }
 
 /**
- * True when a 400/422 body says the model cannot take an image at all, e.g.
- * `"this model does not support image input"`, `"vision is not supported"`,
- * `"unknown modality: image"`. A caller stops the run instead of marking every
- * remaining image failed against a text-only endpoint.
+ * Format, request-shape, auth, quota and throttling noise that must never be
+ * mistaken for "this model cannot see images".
+ *
+ * A 400 `"unsupported image format: image/bmp"` is a *bad image*, not a
+ * text-only model: stopping the whole backfill for it would strand every
+ * remaining image. Same for `"invalid content for image_url: expected object"`,
+ * an API-key complaint or a quota error.
+ */
+const VISION_UNSUPPORTED_NOISE = new RegExp(
+  [
+    "unsupported (?:image )?format",
+    "image\\/[a-z0-9.+-]+",
+    "invalid content",
+    "expected object",
+    "missing required field",
+    "schema",
+    "api[ _-]?key",
+    "unauthorized",
+    "forbidden",
+    "quota",
+    "rate limit",
+    "too many requests",
+    "billing",
+    "credits",
+  ].join("|"),
+);
+
+/**
+ * Model/modality-level statements only: the endpoint is alive, authorized and
+ * understood the request, but its model cannot consume an image at all.
+ */
+const VISION_UNSUPPORTED_PATTERNS: readonly RegExp[] = [
+  /does not support (?:image|images|vision|multimodal|multi-modal)/,
+  /doesn't support (?:image|images|vision|multimodal|multi-modal)/,
+  /(?:does not|doesn't) (?:accept|take) (?:image|images|vision)/,
+  /not a vision model/,
+  /vision (?:is )?not supported/,
+  /(?:image|vision|multimodal|multi-modal)(?: input| support)? (?:is )?not supported/,
+  /(?:no|without) (?:image|vision) support/,
+  /unknown modality: ?image/,
+  /text[ -]only model/,
+];
+
+/**
+ * True when a 400/422 body says the *model* cannot take an image at all, so
+ * the caller stops the run and reports `vision_unavailable` instead of marking
+ * every remaining image failed.
+ *
+ * Deliberately precise: a format-specific rejection (`image/bmp`,
+ * `unsupported image format`), a request-shape rejection (`expected object`,
+ * `invalid content`, `schema`), or an auth/quota/throttling body is *not* a
+ * vision-unsupported provider and keeps the ordinary per-image failure path.
  */
 export function isVisionUnsupportedProviderError(status: number, body: string): boolean {
   if (status !== 400 && status !== 422) return false;
+  if (typeof body !== "string" || body.length === 0) return false;
   const lower = body.toLowerCase();
-  const modality = /image|vision|multimodal|multi-modal|image_url/.test(lower);
-  if (!modality) return false;
-  return (
-    /unsupported|not supported|does not support|doesn't support|no support/.test(lower) ||
-    /unknown modality|invalid content|only text/.test(lower)
-  );
+  if (VISION_UNSUPPORTED_NOISE.test(lower)) return false;
+  return VISION_UNSUPPORTED_PATTERNS.some((pattern) => pattern.test(lower));
 }
 
 function asFiniteNumber(value: unknown): number | undefined {
@@ -890,31 +936,45 @@ export function formatVisionEvidenceMarkdown(
 
 /* --------------------------------------------------------------- worker ports */
 
-/** Cache key components, in the order the store should index them. */
-export interface VisionCaptionCacheEntry {
+/**
+ * One `vision_captions` row, exactly as V1b's `VisionStore.getCachedCaption`
+ * returns it: the caption is stored as JSON text, plus the token spend that
+ * produced it.
+ */
+export interface VisionCaptionCacheRecord {
+  captionJson: string;
+  inputTokens?: number;
+  outputTokens?: number;
+}
+
+/** One `vision_captions` write, exactly as V1b's `VisionStore` accepts it. */
+export interface VisionCaptionCacheWrite {
   scopeId: string;
   imageSha256: string;
   modelId: string;
   promptHash: string;
-  payload: VisionCaptionPayload;
+  captionJson: string;
+  inputTokens?: number;
+  outputTokens?: number;
+  now?: number;
 }
 
-/** True when `entry` was produced by exactly this model + prompt. */
-export function isVisionCaptionCacheEntryFor(
-  entry: VisionCaptionCacheEntry | null | undefined,
-  scopeId: string,
-  imageSha256: string,
-  modelId: string,
-  promptHash: string,
-): entry is VisionCaptionCacheEntry {
-  return (
-    entry !== null &&
-    entry !== undefined &&
-    entry.scopeId === scopeId &&
-    entry.imageSha256 === imageSha256 &&
-    entry.modelId === modelId &&
-    entry.promptHash === promptHash
-  );
+/**
+ * Parses one cached `captionJson` column onto {@link VisionCaptionPayload}.
+ *
+ * A corrupt, empty, non-string or non-object value is `undefined` — a cache
+ * miss. A broken cache row must cost one re-caption, never a crashed run, so
+ * this never throws.
+ */
+export function parseCachedVisionCaptionJson(
+  captionJson: unknown,
+): VisionCaptionPayload | undefined {
+  if (typeof captionJson !== "string" || captionJson.trim().length === 0) return undefined;
+  try {
+    return parseVisionCaptionPayload(JSON.parse(captionJson) as unknown);
+  } catch {
+    return undefined;
+  }
 }
 
 export type VisionImageStatus = "pending" | "captioned" | "skipped_low_signal" | "failed";
@@ -936,68 +996,78 @@ export interface VisionPendingImage {
   pageNumber?: number;
 }
 
-export interface VisionPendingImagesQuery {
-  scopeId: string;
-  /** Optional exact parent-document URI filter. */
-  sourceUri?: string;
-  limit?: number;
-}
-
-/** Local bytes of one pending image. */
+/** Local bytes of one pending image, as the store hands them back. */
 export interface VisionImageBlob {
   mimeType: string;
   /** Base64 bytes, no `data:` prefix. */
   dataBase64: string;
-  /** Content address the store computed when it stored the blob. */
-  sha256?: string;
+  byteLength: number;
 }
 
 /**
  * Everything the backfill needs from the store: pending rows, local blobs, the
- * `(image_sha256, model_id, prompt_hash)` caption cache and the status writes.
- * Methods may be synchronous or async.
+ * `(scope, image_sha256, model_id, prompt_hash)` caption cache and the status
+ * writes. Every member is the exact V1b `VisionStore` signature (a deeper
+ * implementation may return a promise; the worker always awaits).
  */
 export interface VisionStorePort {
   listPendingImages(
-    query: VisionPendingImagesQuery,
-  ): Promise<VisionPendingImage[]> | VisionPendingImage[];
+    scopeId: string,
+    options?: { sourceUri?: string; limit?: number; includeFailed?: boolean },
+  ): VisionPendingImage[] | Promise<VisionPendingImage[]>;
   getImageBlob(
-    image: VisionPendingImage,
-  ): Promise<VisionImageBlob | null | undefined> | VisionImageBlob | null | undefined;
+    scopeId: string,
+    imageSha256: string,
+  ):
+    | { mimeType: string; dataBase64: string; byteLength: number }
+    | undefined
+    | Promise<{ mimeType: string; dataBase64: string; byteLength: number } | undefined>;
   getCachedCaption(
     scopeId: string,
     imageSha256: string,
     modelId: string,
     promptHash: string,
   ):
-    | Promise<VisionCaptionCacheEntry | null | undefined>
-    | VisionCaptionCacheEntry
-    | null
-    | undefined;
-  putCachedCaption(entry: VisionCaptionCacheEntry): Promise<void> | void;
-  markCaptioned(imageId: string, evidenceId: string): Promise<void> | void;
-  markSkippedLowSignal(imageId: string, reason: string): Promise<void> | void;
-  markFailed(imageId: string, message: string): Promise<void> | void;
+    | { captionJson: string; inputTokens?: number; outputTokens?: number }
+    | undefined
+    | Promise<{ captionJson: string; inputTokens?: number; outputTokens?: number } | undefined>;
+  putCachedCaption(entry: {
+    scopeId: string;
+    imageSha256: string;
+    modelId: string;
+    promptHash: string;
+    captionJson: string;
+    inputTokens?: number;
+    outputTokens?: number;
+    now?: number;
+  }): unknown;
+  markCaptioned(id: string, derivedEvidenceId: string, now?: number): void | Promise<void>;
+  markSkippedLowSignal(id: string, reason?: string, now?: number): void | Promise<void>;
+  markFailed(id: string, error: string, now?: number): void | Promise<void>;
 }
 
-/** How a derived evidence record is bound to its parent. */
-export type VisionDerivationMode = "strict" | "loose";
+/**
+ * Evidence derivation strength, matching core's `EdgeStrength`: `"strict"`
+ * cascades into the child (forget the parent and the derived image evidence is
+ * retracted and crypto-shredded), `"weak"` only breaks the edge.
+ */
+export type VisionDerivationMode = "strict" | "weak";
 
 /**
  * The governed write surface. A `CortexEngine` satisfies every member:
  * `recordEvidence(input, signer)` / `assertBelief(input, signer)` are the
- * engine's own signatures, and `linkEvidenceDerivation` is the Wave-2
- * `strict`-cascade primitive (forgetting the parent retracts and
- * crypto-shreds the derived image evidence).
+ * engine's own signatures, and `linkEvidenceDerivation` is the `EdgeStrength`
+ * cascade primitive (forgetting the parent retracts and crypto-shreds the
+ * derived image evidence under `"strict"`).
  */
 export interface VisionEnginePort {
   recordEvidence(input: EvidenceInput, signer?: PrincipalKeypair): Promise<{ id: string }>;
   linkEvidenceDerivation(
     scopeId: string,
-    derivedEvidenceId: string,
+    childEvidenceId: string,
     parentEvidenceId: string,
-    mode: VisionDerivationMode,
-  ): Promise<unknown> | unknown;
+    strength?: VisionDerivationMode,
+  ): void | Promise<void>;
   assertBelief(input: BeliefInput, signer?: PrincipalKeypair): Promise<{ id: string }>;
 }
 
@@ -1007,8 +1077,13 @@ export interface VisionBackfillWorkerConfig {
   store: VisionStorePort;
   engine: VisionEnginePort;
   client: VisionLlmClient;
-  /** Principal recorded on derived evidence and beliefs. */
-  signer?: PrincipalKeypair;
+  /**
+   * Principal recorded on every derived evidence record and belief. Required:
+   * `CortexEngine.recordEvidence()` calls `requirePrincipal(signer)` and would
+   * throw a `TypeError` on an omitted signer, so the worker refuses to start
+   * without one.
+   */
+  signer: PrincipalKeypair;
 }
 
 export interface VisionBackfillOptions {
@@ -1035,6 +1110,7 @@ export interface VisionBackfillProgress {
   total: number;
   imageId: string;
   status: "captioned" | "skipped_low_signal" | "failed";
+  /** True when no provider call was made for this image (cache or coalesced). */
   fromCache: boolean;
   modelCalls: number;
   cacheHits: number;
@@ -1073,6 +1149,23 @@ type VisionImageOutcome =
   | { kind: "aborted" }
   | { kind: "vision_unavailable" };
 
+/** Everything one image needs from the run it belongs to. */
+interface VisionImageContext {
+  scopeId: string;
+  promptHash: string;
+  threshold: number;
+  storeMedia: boolean;
+  signal?: AbortSignal;
+  progress: (status: "captioned" | "skipped_low_signal" | "failed", fromCache: boolean) => void;
+  report: VisionBackfillReport;
+  /**
+   * Per-run in-flight coalescing: two rows that share the same
+   * `image_sha256` at `concurrency >= 2` await ONE provider promise instead of
+   * paying twice.
+   */
+  inFlight: Map<string, Promise<VisionCaptionCompletion>>;
+}
+
 function errorMessage(error: unknown): string {
   if (error instanceof Error) return error.message;
   return String(error);
@@ -1106,21 +1199,30 @@ function resolveThreshold(value: number | undefined): number {
  *
  * Guarantees:
  *  - **No double billing.** A byte-identical image under the same model and
- *    prompt is served from the caption cache, even across documents.
- *  - **One poisoned image never drops its neighbours.** Any non-fatal error is
- *    `markFailed`ed and the pool continues.
+ *    prompt is served from the caption cache; two rows of the *same* run that
+ *    share an `image_sha256` coalesce onto one in-flight provider call.
+ *  - **One poisoned image never drops its neighbours.** The whole per-image
+ *    body is isolated: a bad payload, an unsupported MIME type, a throwing
+ *    store write or a rejected evidence record is `markFailed`ed (or skipped)
+ *    and the pool continues.
  *  - **Clean stops.** `AbortSignal` and `vision.unsupported` stop new work
  *    immediately and report it; they never mark pending images failed.
- *  - **Cascading provenance.** Every derived record is linked
- *    `strict` to `parentEvidenceId` and written with `cryptoShred: true`.
+ *  - **Cascading provenance.** Every derived record is linked `"strict"` to
+ *    `parentEvidenceId` and written with `cryptoShred: true`.
  */
 export class VisionBackfillWorker {
   private readonly store: VisionStorePort;
   private readonly engine: VisionEnginePort;
   private readonly client: VisionLlmClient;
-  private readonly signer?: PrincipalKeypair;
+  private readonly signer: PrincipalKeypair;
 
   constructor(config: VisionBackfillWorkerConfig) {
+    if (!config || config.signer === null || config.signer === undefined) {
+      throw new CompilerLlmError(
+        "vision.invalid_options",
+        "a signer principal is required so derived evidence and beliefs are attributable",
+      );
+    }
     this.store = config.store;
     this.engine = config.engine;
     this.client = config.client;
@@ -1163,8 +1265,7 @@ export class VisionBackfillWorker {
         ? options.sourceUri.trim()
         : undefined;
 
-    let images: VisionPendingImage[] = await this.store.listPendingImages({
-      scopeId,
+    let images: VisionPendingImage[] = await this.store.listPendingImages(scopeId, {
       ...(sourceUri !== undefined ? { sourceUri } : {}),
       ...(maxImages !== undefined ? { limit: maxImages } : {}),
     });
@@ -1183,25 +1284,11 @@ export class VisionBackfillWorker {
     /* ------------------------------------------------------------- dry run */
     if (report.dryRun) {
       for (const image of images) {
-        const cached = await this.store.getCachedCaption(
-          scopeId,
-          image.imageSha256,
-          this.client.model,
-          promptHash,
-        );
-        if (
-          isVisionCaptionCacheEntryFor(
-            cached,
-            scopeId,
-            image.imageSha256,
-            this.client.model,
-            promptHash,
-          )
-        ) {
-          report.cacheHits += 1;
-        }
+        // A cache read/parse failure is a miss, never a crashed plan.
+        const cached = await this.readCachedCaption(image, { scopeId, promptHash });
+        if (cached !== undefined) report.cacheHits += 1;
       }
-      report.modelCalls = report.imagesTotal - report.cacheHits;
+      report.modelCalls = Math.max(0, report.imagesTotal - report.cacheHits);
       report.elapsedMs = Date.now() - startedAt;
       return report;
     }
@@ -1211,6 +1298,7 @@ export class VisionBackfillWorker {
     const threshold = resolveThreshold(options.lowSignalConfidenceThreshold);
     const signal = options.signal;
     const stopped = { aborted: false, visionUnavailable: false };
+    const inFlight = new Map<string, Promise<VisionCaptionCompletion>>();
     let processed = 0;
     let cursor = 0;
 
@@ -1234,22 +1322,27 @@ export class VisionBackfillWorker {
             promptHash,
             threshold,
             storeMedia: options.storeMedia !== false,
-            signal,
+            ...(signal !== undefined ? { signal } : {}),
             progress: (status, fromCache) => {
               processed += 1;
               if (options.onProgress === undefined) return;
-              options.onProgress({
-                scopeId,
-                processed,
-                total: images.length,
-                imageId: image.id,
-                status,
-                fromCache,
-                modelCalls: report.modelCalls,
-                cacheHits: report.cacheHits,
-              });
+              try {
+                options.onProgress({
+                  scopeId,
+                  processed,
+                  total: images.length,
+                  imageId: image.id,
+                  status,
+                  fromCache,
+                  modelCalls: report.modelCalls,
+                  cacheHits: report.cacheHits,
+                });
+              } catch {
+                // An observer that throws never breaks a paid run.
+              }
             },
             report,
+            inFlight,
           });
 
           if (outcome.kind === "aborted") {
@@ -1279,135 +1372,115 @@ export class VisionBackfillWorker {
   }
 
   /**
+   * Reads and validates one cached caption.
+   *
+   * Returns `undefined` on: no row, a throwing store, unparseable JSON, or a
+   * JSON value that is not a caption payload. A corrupt cache costs one
+   * re-caption; it never throws.
+   */
+  private async readCachedCaption(
+    image: VisionPendingImage,
+    context: { scopeId: string; promptHash: string },
+  ): Promise<VisionCaptionPayload | undefined> {
+    let record: VisionCaptionCacheRecord | undefined;
+    try {
+      record =
+        (await this.store.getCachedCaption(
+          context.scopeId,
+          image.imageSha256,
+          this.client.model,
+          context.promptHash,
+        )) ?? undefined;
+    } catch {
+      return undefined;
+    }
+    if (record === undefined) return undefined;
+    return parseCachedVisionCaptionJson(record.captionJson);
+  }
+
+  /**
    * Captions (or serves from cache) one image and records its derived
-   * evidence. Never throws: every outcome is a value the pool can act on.
+   * evidence. Never throws: the ENTIRE body — payload handling, low-signal
+   * classification, Markdown rendering, media construction, `recordEvidence`,
+   * `linkEvidenceDerivation`, belief assertions and `markCaptioned` — is
+   * isolated, so no bad image can reject `Promise.all(pool)`.
    */
   private async captionOne(
     image: VisionPendingImage,
-    context: {
-      scopeId: string;
-      promptHash: string;
-      threshold: number;
-      storeMedia: boolean;
-      signal?: AbortSignal;
-      progress: (status: "captioned" | "skipped_low_signal" | "failed", fromCache: boolean) => void;
-      report: VisionBackfillReport;
-    },
+    context: VisionImageContext,
   ): Promise<VisionImageOutcome> {
     const { report } = context;
-    if (context.signal?.aborted) return { kind: "aborted" };
-
-    let cached: VisionCaptionCacheEntry | null | undefined;
     try {
-      cached = await this.store.getCachedCaption(
-        context.scopeId,
-        image.imageSha256,
-        this.client.model,
-        context.promptHash,
-      );
-    } catch {
-      // A cache read failure costs one re-caption, never a dropped image.
-      cached = undefined;
-    }
-    const isCacheHit = isVisionCaptionCacheEntryFor(
-      cached,
-      context.scopeId,
-      image.imageSha256,
-      this.client.model,
-      context.promptHash,
-    );
+      if (context.signal?.aborted) return { kind: "aborted" };
 
-    let payload: VisionCaptionPayload;
-    let blob: VisionImageBlob | null | undefined;
-    try {
-      blob = await this.store.getImageBlob(image);
-      if (blob !== null && blob !== undefined) {
-        if (typeof blob.sha256 === "string" && blob.sha256.length > 0) {
-          // A blob whose address does not match the pending row is corrupt:
-          // captioning it would attach the wrong bytes to the wrong document.
-          if (blob.sha256 !== image.imageSha256) {
-            throw new Error(
-              `image blob sha256 ${blob.sha256.slice(0, 16)} does not match row ` +
-                image.imageSha256.slice(0, 16),
-            );
-          }
-        }
-      }
+      let blob: VisionImageBlob | undefined;
+      let payload: VisionCaptionPayload;
+      let fromCache: boolean;
 
-      if (isCacheHit && cached !== null && cached !== undefined) {
+      const cachedPayload = await this.readCachedCaption(image, context);
+      if (cachedPayload !== undefined) {
         report.cacheHits += 1;
-        payload = cached.payload;
+        payload = cachedPayload;
+        fromCache = true;
+        // Media is best-effort on an already-paid caption: a blob read failure
+        // costs the image bytes, never the evidence.
+        try {
+          blob = (await this.store.getImageBlob(context.scopeId, image.imageSha256)) ?? undefined;
+        } catch {
+          blob = undefined;
+        }
       } else {
-        if (blob === null || blob === undefined) {
+        blob = (await this.store.getImageBlob(context.scopeId, image.imageSha256)) ?? undefined;
+        if (blob === undefined) {
           throw new Error("image bytes are not available in the local store");
         }
         if (context.signal?.aborted) return { kind: "aborted" };
-        // Counted before the request so a provider that answers 500 still shows
-        // up as a spent call in the report.
-        report.modelCalls += 1;
-        const completion = await this.client.captionImage(
-          {
-            dataBase64: blob.dataBase64,
-            mimeType: image.mimeType.length > 0 ? image.mimeType : blob.mimeType,
-            imageSha256: image.imageSha256,
-          },
-          {
-            ...(context.signal !== undefined ? { signal: context.signal } : {}),
-            meta: {
-              parentSourceUri: image.parentSourceUri,
-              ...(image.mediaName !== undefined ? { mediaName: image.mediaName } : {}),
-              ...(image.pageNumber !== undefined ? { pageNumber: image.pageNumber } : {}),
-            },
-          },
-        );
-        report.inputTokens += Math.max(0, Math.round(completion.usage.inputTokens));
-        report.outputTokens += Math.max(0, Math.round(completion.usage.outputTokens));
-        payload = completion.payload;
-        await this.store.putCachedCaption({
-          scopeId: context.scopeId,
-          imageSha256: image.imageSha256,
-          modelId: this.client.model,
-          promptHash: context.promptHash,
-          payload,
-        });
+        // Coalesced rows count as cache hits: exactly one provider call is paid.
+        const captioned = await this.captionWithDeduplication(image, blob, context);
+        payload = captioned.payload;
+        fromCache = captioned.deduped;
       }
-    } catch (error) {
-      return this.handleCaptionError(image, error, context);
-    }
 
-    if (isLowSignalVisionPayload(payload, context.threshold)) {
-      try {
-        await this.store.markSkippedLowSignal(image.id, "low_signal");
-      } catch (error) {
-        // A status write that fails never aborts the batch.
-        report.errors.push({ imageId: image.id, message: errorMessage(error).slice(0, 500) });
+      if (isLowSignalVisionPayload(payload, context.threshold)) {
+        try {
+          await this.store.markSkippedLowSignal(image.id, "low_signal");
+        } catch (error) {
+          // A status write that fails never aborts the batch.
+          report.errors.push({ imageId: image.id, message: errorMessage(error).slice(0, 500) });
+        }
+        report.imagesSkippedLowSignal += 1;
+        context.progress("skipped_low_signal", fromCache);
+        return { kind: "skipped_low_signal" };
       }
-      report.imagesSkippedLowSignal += 1;
-      context.progress("skipped_low_signal", isCacheHit);
-      return { kind: "skipped_low_signal" };
-    }
 
-    const markdown = formatVisionEvidenceMarkdown(payload, {
-      parentSourceUri: image.parentSourceUri,
-      parentEvidenceId: image.parentEvidenceId,
-      ...(image.pageNumber !== undefined ? { pageNumber: image.pageNumber } : {}),
-      imageSha256: image.imageSha256,
-      ...(image.mediaName !== undefined ? { mediaName: image.mediaName } : {}),
-      modelId: this.client.model,
-      promptHash: context.promptHash,
-    });
+      const markdown = formatVisionEvidenceMarkdown(payload, {
+        parentSourceUri: image.parentSourceUri,
+        parentEvidenceId: image.parentEvidenceId,
+        ...(image.pageNumber !== undefined ? { pageNumber: image.pageNumber } : {}),
+        imageSha256: image.imageSha256,
+        ...(image.mediaName !== undefined ? { mediaName: image.mediaName } : {}),
+        modelId: this.client.model,
+        promptHash: context.promptHash,
+      });
 
-    const media =
-      context.storeMedia && blob !== null && blob !== undefined
-        ? {
-            mimeType: image.mimeType.length > 0 ? image.mimeType : blob.mimeType,
-            dataBase64: blob.dataBase64,
-            caption: payload.title.length > 0 ? payload.title : payload.description.slice(0, 160),
-            sha256: image.imageSha256,
-          }
-        : undefined;
+      /**
+       * A cache hit has no transport guard in front of it, so the media MIME
+       * type is re-validated here: `image/svg+xml` (or any non-raster row)
+       * can never enter `evidence.media`, paid now or served from the cache.
+       */
+      const mediaMimeType =
+        normalizeVisionMimeType(image.mimeType) ??
+        (blob !== undefined ? normalizeVisionMimeType(blob.mimeType) : undefined);
+      const media =
+        context.storeMedia && blob !== undefined && mediaMimeType !== undefined
+          ? {
+              mimeType: mediaMimeType,
+              dataBase64: blob.dataBase64,
+              caption: payload.title.length > 0 ? payload.title : payload.description.slice(0, 160),
+              sha256: image.imageSha256,
+            }
+          : undefined;
 
-    try {
       const derived = await this.engine.recordEvidence(
         {
           scopeId: context.scopeId,
@@ -1444,10 +1517,80 @@ export class VisionBackfillWorker {
       await this.assertRelationBeliefs(payload, derived.id, markdown, image, context.scopeId);
       await this.store.markCaptioned(image.id, derived.id);
       report.imagesCaptioned += 1;
-      context.progress("captioned", isCacheHit);
+      context.progress("captioned", fromCache);
       return { kind: "captioned", evidenceId: derived.id };
     } catch (error) {
       return this.handleCaptionError(image, error, context);
+    }
+  }
+
+  /**
+   * One provider call per distinct `image_sha256` per run.
+   *
+   * The first row installs the promise in `inFlight` and pays; a later row in
+   * the same run that shares the bytes awaits that promise, counts as a cache
+   * hit and records its own derived evidence for its own parent. Token usage
+   * is counted once, by the caller that paid.
+   */
+  private async captionWithDeduplication(
+    image: VisionPendingImage,
+    blob: VisionImageBlob,
+    context: VisionImageContext,
+  ): Promise<{ payload: VisionCaptionPayload; deduped: boolean }> {
+    const key = image.imageSha256;
+    const existing = context.inFlight.get(key);
+    if (existing !== undefined) {
+      context.report.cacheHits += 1;
+      const completion = await existing;
+      return { payload: completion.payload, deduped: true };
+    }
+
+    const mimeType =
+      normalizeVisionMimeType(image.mimeType) ??
+      normalizeVisionMimeType(blob.mimeType) ??
+      image.mimeType;
+
+    // Counted before the request so a provider that answers 500 still shows up
+    // as a spent call in the report.
+    context.report.modelCalls += 1;
+    const pending = this.client.captionImage(
+      { dataBase64: blob.dataBase64, mimeType, imageSha256: key },
+      {
+        ...(context.signal !== undefined ? { signal: context.signal } : {}),
+        meta: {
+          parentSourceUri: image.parentSourceUri,
+          ...(image.mediaName !== undefined ? { mediaName: image.mediaName } : {}),
+          ...(image.pageNumber !== undefined ? { pageNumber: image.pageNumber } : {}),
+        },
+      },
+    );
+    context.inFlight.set(key, pending);
+    try {
+      const completion = await pending;
+      const inputTokens = Math.max(0, Math.round(completion.usage.inputTokens));
+      const outputTokens = Math.max(0, Math.round(completion.usage.outputTokens));
+      context.report.inputTokens += inputTokens;
+      context.report.outputTokens += outputTokens;
+      /**
+       * A paid caption is never thrown away because the cache write failed:
+       * the evidence still records and the next run simply re-captions.
+       */
+      try {
+        await this.store.putCachedCaption({
+          scopeId: context.scopeId,
+          imageSha256: key,
+          modelId: this.client.model,
+          promptHash: context.promptHash,
+          captionJson: JSON.stringify(completion.payload),
+          inputTokens,
+          outputTokens,
+        });
+      } catch {
+        // Cache write failure is a cost, not an image failure.
+      }
+      return { payload: completion.payload, deduped: false };
+    } finally {
+      context.inFlight.delete(key);
     }
   }
 
@@ -1483,7 +1626,11 @@ export class VisionBackfillWorker {
     }
     context.report.imagesFailed += 1;
     context.report.errors.push({ imageId: image.id, message, ...(code ? { code } : {}) });
-    context.progress("failed", false);
+    try {
+      context.progress("failed", false);
+    } catch {
+      // An observer that throws never breaks a paid run.
+    }
     return { kind: "failed", message };
   }
 
