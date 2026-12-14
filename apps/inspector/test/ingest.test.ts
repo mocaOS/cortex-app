@@ -243,7 +243,11 @@ describe("documents client runtime", () => {
   test("auto-batches up to 2,000 files through the shared ingest job model", () => {
     expect(INSPECTOR_CLIENT_JS).toContain("DOC_MAX_FILES = 2000");
     expect(INSPECTOR_CLIENT_JS).toContain("DOC_BATCH_FILES = 100");
-    expect(INSPECTOR_CLIENT_JS).toContain("MAX 2,000 FILES");
+    // The two cap messages interpolate the daemon's own /health.ingest cap
+    // (which defaults to 2,000), so the literal copy names the limit by value.
+    expect(INSPECTOR_CLIENT_JS).toContain("' FILES PER SELECTION — EXTRA FILES IGNORED'");
+    expect(INSPECTOR_CLIENT_JS).toContain("' FILES PER UPLOAD · SELECT A SMALLER BATCH'");
+    expect(INSPECTOR_CLIENT_JS).toContain("docCountLabel(caps.maxFiles)");
     expect(INSPECTOR_CLIENT_JS).toContain("batch");
     for (const route of [
       "/v1/ingest/batch",

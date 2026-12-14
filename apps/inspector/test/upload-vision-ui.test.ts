@@ -149,6 +149,7 @@ function evalDocs<T>(names: string[]): T {
     "__skippedFiles",
     "__uploadRunning",
     "__visionVisible",
+    "__pollTimer",
   ]
     .map((name) => `${name}: ${name}`)
     .join(", ");
@@ -165,6 +166,7 @@ const DOC_STATE_ACCESSORS = `
   function __skippedFiles() { return docSkippedFiles.slice(0); }
   function __uploadRunning() { return docUploadRunning; }
   function __visionVisible() { return docVisionVisible; }
+  function __pollTimer() { return docPollTimer; }
 `;
 
 function fileOf(name: string, size: number, relativePath?: string): File {
@@ -428,6 +430,7 @@ describe("multi-batch upload", () => {
         docStartUpload(): void;
         docStopUpload(): void;
         __uploadRunning(): boolean;
+        __pollTimer(): number;
       }>(["state", "docAddFiles", "docStartUpload", "docStopUpload"]);
       api.state.health = {
         ingest: { maxFileBytes: 90_000_000, maxImageBytes: 10 * 1024 * 1024, maxBatchBytes: 1_000, maxFiles: 2_000 },
@@ -437,6 +440,7 @@ describe("multi-batch upload", () => {
       api.docStartUpload();
       await tick();
       expect(api.__uploadRunning()).toBe(true);
+      expect(api.__pollTimer()).not.toBe(0);
       expect(dom["doc-upload-stop"]?.hidden).toBe(false);
 
       const batch = stubbed.calls.find((call) => call.url === "/v1/ingest/batch");
@@ -455,6 +459,39 @@ describe("multi-batch upload", () => {
       expect(JSON.parse(String(abort?.init.body))).toEqual({ scopeId: "scope:private", jobId: "job_1" });
       expect(dom["doc-upload-stop"]?.hidden).toBe(true);
       expect(api.__uploadRunning()).toBe(false);
+      // The poll interval is released the moment the abort answers…
+      expect(api.__pollTimer()).toBe(0);
+      // …and a user-stopped batch is never reported as a failed one.
+      const result = textOf(dom["doc-upload-result"]);
+      expect(result).toContain("STOPPED");
+      expect(result).toContain("by operator — committed batches kept");
+      expect(result).not.toContain("FAILED FILES");
+      expect(result).not.toContain("BATCH 1/2 · 1 FILES");
+      expect(result).toContain("FAILED 0");
+      expect(dom["toast"]?.textContent).toContain("FURTHER BATCHES STOPPED");
+    } finally {
+      stubbed.restore();
+      restore();
+    }
+  });
+
+  test("the upload guard names the daemon's own maxFiles cap", async () => {
+    const dom = uploadDom();
+    const restore = installFakeDom(dom);
+    const stubbed = stubFetch(() => jsonResponse({}));
+    try {
+      const api = evalDocs<{
+        state: { health: unknown };
+        docAddFiles(list: unknown[]): void;
+        docStartUpload(): void;
+      }>(["state", "docAddFiles", "docStartUpload"]);
+      // Selected while the cap was generous, then the daemon's real cap wins.
+      api.docAddFiles([fileOf("a.md", 8), fileOf("b.md", 8)]);
+      api.state.health = { ingest: { maxFileBytes: 90_000_000, maxImageBytes: 10 * 1024 * 1024, maxBatchBytes: 250_000_000, maxFiles: 1 } };
+      api.docStartUpload();
+      await tick();
+      expect(dom["toast"]?.textContent).toBe("MAX 1 FILES PER UPLOAD · SELECT A SMALLER BATCH");
+      expect(stubbed.calls).toHaveLength(0);
     } finally {
       stubbed.restore();
       restore();
@@ -867,7 +904,7 @@ describe("image coverage and caption actions", () => {
       expect(start).toBeDefined();
       expect(JSON.parse(String(start?.init.body))).toEqual({ scopeId: "scope:private" });
       const status = stubbed.calls.find((call) => call.url.startsWith("/v1/vision/status?"));
-      expect(status?.url).toBe("/v1/vision/status?scopeId=scope%3Aprivate&jobId=vis_1");
+      expect(status?.url).toBe("/v1/vision/status?scope=scope%3Aprivate&jobId=vis_1");
       expect(dom["docs-vision-coverage-hint"]?.textContent).toContain("5/8");
       expect(dom["docs-vision-coverage-hint"]?.textContent).toContain("2 cache hits");
       expect(dom["doc-vision-stop"]?.hidden).toBe(false);
@@ -881,6 +918,78 @@ describe("image coverage and caption actions", () => {
       expect(JSON.parse(String(abort?.init.body))).toEqual({ scopeId: "scope:private", jobId: "vis_1" });
       expect(dom["doc-vision-stop"]?.hidden).toBe(true);
     } finally {
+      stubbed.restore();
+      restore();
+    }
+  });
+
+  test("a read-only key keeps the per-document Caption action disabled", async () => {
+    const tableHost = fakeNode();
+    const apiKey = fakeNode({ tagName: "input", value: "cortex_ro_demo" });
+    const created: FakeElement[] = [];
+    const restore = installFakeDom({
+      "docs-table-host": tableHost,
+      "api-key-input": apiKey,
+      toast: fakeNode(),
+    });
+    const savedCreate = (globalThis as unknown as { document: { createElement: (tag: string) => FakeElement } })
+      .document.createElement;
+    (globalThis as unknown as { document: { createElement: (tag: string) => FakeElement } }).document.createElement = (
+      tag: string,
+    ) => {
+      const node = new FakeElement(tag);
+      created.push(node);
+      return node;
+    };
+    const stubbed = stubFetch(() =>
+      jsonResponse({
+        success: true,
+        total: 1,
+        documents: [
+          {
+            sourceUri: "upload://scan.pdf",
+            filename: "scan.pdf",
+            chunkCount: 1,
+            enrichedChunks: 1,
+            enrichmentStatus: "tier_d",
+            vision: { imagesTotal: 4, imagesCaptioned: 1, imagesSkippedLowSignal: 0, imagesFailed: 0 },
+          },
+        ],
+        coverage: { totalDocuments: 1, tierDDocuments: 1, unenrichedDocuments: 0, totalChunks: 1, enrichedChunks: 1 },
+      }),
+    );
+    try {
+      const api = evalDocs<{
+        state: { capabilities: unknown; health: unknown };
+        applyWriteCapability(): boolean;
+        loadDocuments(offset?: number): Promise<unknown>;
+      }>(["state", "applyWriteCapability", "loadDocuments"]);
+      api.state.health = { apiKeyRequired: false };
+      api.state.capabilities = { vision: { active: true, mode: "dedicated", model: "qwen2-vl-7b", reason: "" } };
+      expect(api.applyWriteCapability()).toBe(false);
+
+      await api.loadDocuments(0);
+      const captionButtons = () =>
+        created.filter((node) => node.tagName === "button" && node.textContent === "Caption");
+      const readOnlyCaption = captionButtons().at(-1);
+      expect(readOnlyCaption).toBeDefined();
+      // gateWriteControl() hid + disabled it; the vision gate must not undo that.
+      expect(readOnlyCaption?.disabled).toBe(true);
+      expect(readOnlyCaption?.hidden).toBe(true);
+      expect(readOnlyCaption?.getAttribute("data-requires-write")).toBe("true");
+
+      // A writable key gets the same action enabled: the guard is not over-broad.
+      apiKey.value = "cortex_rw_demo";
+      expect(api.applyWriteCapability()).toBe(true);
+      await api.loadDocuments(0);
+      const writableCaption = captionButtons().at(-1);
+      expect(writableCaption).toBeDefined();
+      expect(writableCaption?.disabled).toBe(false);
+      expect(writableCaption?.hidden).toBe(false);
+    } finally {
+      (
+        globalThis as unknown as { document: { createElement: (tag: string) => FakeElement } }
+      ).document.createElement = savedCreate;
       stubbed.restore();
       restore();
     }

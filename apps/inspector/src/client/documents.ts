@@ -33,6 +33,9 @@ export const CLIENT_DOCUMENTS = `
   var docUploadRunning = false;
   var docUploadAborted = false;
   var docActiveJobId = '';
+  // Set while an upload loop owns the report; Stop calls it to finish the UI
+  // without waiting for a status answer that may never arrive.
+  var docFinishUpload = null;
   var docVisionVisible = false;
   var docVisionRunning = false;
   var docVisionPollTimer = 0;
@@ -275,7 +278,7 @@ export const CLIENT_DOCUMENTS = `
 
   function docPollJob(jobId) {
     return new Promise(function (resolve, reject) {
-      if (docPollTimer) window.clearInterval(docPollTimer);
+      docClearJobPollTimer();
       var attempts = 0;
       var check = function () {
         attempts += 1;
@@ -287,8 +290,7 @@ export const CLIENT_DOCUMENTS = `
           var terminal = status === 'completed' || status === 'failed' ||
             status === 'cancelled' || status === 'canceled' || status === 'aborted' || status === 'interrupted';
           if (terminal) {
-            if (docPollTimer) window.clearInterval(docPollTimer);
-            docPollTimer = 0;
+            docClearJobPollTimer();
             if (status === 'completed') resolve(job);
             else if (status === 'failed') {
               var errors = job && Array.isArray(job.errors) ? job.errors : [];
@@ -297,13 +299,11 @@ export const CLIENT_DOCUMENTS = `
               reject(new Error('ingest job ' + status));
             }
           } else if (attempts > 2400) {
-            if (docPollTimer) window.clearInterval(docPollTimer);
-            docPollTimer = 0;
+            docClearJobPollTimer();
             reject(new Error('ingest job timed out'));
           }
         }).catch(function (error) {
-          if (docPollTimer) window.clearInterval(docPollTimer);
-          docPollTimer = 0;
+          docClearJobPollTimer();
           reject(error);
         });
       };
@@ -350,6 +350,12 @@ export const CLIENT_DOCUMENTS = `
     if (typeof refreshGraphStatsSummary === 'function') refreshGraphStatsSummary();
   }
 
+  /** One owner for the ingest poll interval: every terminal path uses it. */
+  function docClearJobPollTimer() {
+    if (docPollTimer) window.clearInterval(docPollTimer);
+    docPollTimer = 0;
+  }
+
   function docSetUploadStop(visible) {
     var stop = $('doc-upload-stop');
     if (!stop) return;
@@ -379,6 +385,11 @@ export const CLIENT_DOCUMENTS = `
     var body = { scopeId: writeTargetScope('upload-target-scope') };
     if (jobId) body.jobId = jobId;
     settle('/v1/ingest/abort', { method: 'POST', body: body }).then(function (result) {
+      // The stopped job is over for this surface either way: drop the poll
+      // interval and paint the final report instead of waiting for a status
+      // answer that may never come.
+      docClearJobPollTimer();
+      if (typeof docFinishUpload === 'function') docFinishUpload();
       if (!result.ok) {
         notify('error', 'UPLOAD STOP FAILED · ' + (result.error && result.error.message ? result.error.message : 'daemon did not answer'));
         return;
@@ -396,10 +407,9 @@ export const CLIENT_DOCUMENTS = `
     if (!docFiles.length) return;
     var caps = docIngestCaps();
     if (docFiles.length > caps.maxFiles) {
-      notify('error', 'MAX 2,000 FILES PER UPLOAD · SELECT A SMALLER BATCH');
+      notify('error', 'MAX ' + docCountLabel(caps.maxFiles) + ' FILES PER UPLOAD · SELECT A SMALLER BATCH');
       return;
     }
-    // Batch under the daemon's own payload cap as well as the client budget.
     var batchBytes = Math.max(1024, Math.min(DOC_BATCH_BYTES, caps.maxBatchBytes));
     var batches = [];
     var current = [];
@@ -422,9 +432,11 @@ export const CLIENT_DOCUMENTS = `
     docUploadRunning = true;
     docUploadAborted = false;
     docActiveJobId = '';
+    docFinishUpload = null;
     docSetUploadStop(true);
     var failureRows = [];
     var warningRows = [];
+    var uploadFinished = false;
     var collectItems = function (job) {
       var items = job && Array.isArray(job.items) ? job.items : [];
       items.forEach(function (item) {
@@ -454,6 +466,12 @@ export const CLIENT_DOCUMENTS = `
     var failed = 0;
     var index = 0;
     var finish = function () {
+      // Stop can finish the report while a status answer is still in flight:
+      // the second arrival must not repaint (or re-notify) anything.
+      if (uploadFinished) return;
+      uploadFinished = true;
+      docFinishUpload = null;
+      docClearJobPollTimer();
       var aborted = docUploadAborted;
       docUploadRunning = false;
       docActiveJobId = '';
@@ -521,14 +539,22 @@ export const CLIENT_DOCUMENTS = `
         nextBatch();
       }, function (error) {
         var message = error && error.message ? String(error.message) : 'unknown error';
+        if (docUploadAborted) {
+          // A user-stopped batch is not a failed batch: keep the FAILED count
+          // and the failure list honest, and end the queue here.
+          notify('info', 'BATCH ' + index + '/' + batches.length + ' STOPPED · ' + message);
+          nextBatch();
+          return;
+        }
         failed += batch.length;
         failureRows.push({ filename: 'BATCH ' + index + '/' + batches.length + ' · ' + batch.length + ' FILES', message: message });
         // One rejected batch never aborts the remaining ones: only an explicit
         // Stop (or a finished queue) ends the loop.
-        notify('error', 'BATCH ' + index + '/' + batches.length + ' FAILED · ' + message + (docUploadAborted ? ' · STOPPED' : ' · CONTINUING'));
+        notify('error', 'BATCH ' + index + '/' + batches.length + ' FAILED · ' + message + ' · CONTINUING');
         nextBatch();
       });
     };
+    docFinishUpload = finish;
     nextBatch();
   }
 
@@ -2009,7 +2035,8 @@ export const CLIENT_DOCUMENTS = `
   function docPollVision(scopeId) {
     docStopVisionPolling();
     var attempts = 0;
-    var path = '/v1/vision/status?scopeId=' + enc(scopeId) + (docVisionJobId ? '&jobId=' + enc(docVisionJobId) : '');
+    // The daemon reads 'scope' (or 'scope_id') — never 'scopeId' — on status.
+    var path = '/v1/vision/status?scope=' + enc(scopeId) + (docVisionJobId ? '&jobId=' + enc(docVisionJobId) : '');
     var tick = function () {
       attempts += 1;
       settle(path).then(function (result) {
@@ -2407,7 +2434,8 @@ export const CLIENT_DOCUMENTS = `
           var rowVision = docVisionNumbers(doc.vision);
           var captionBtn = gateWriteControl(button('Caption', 'btn--sm', function () { docVisionCaptionDocument(doc); }));
           var captionActive = docVisionActive();
-          captionBtn.disabled = !captionActive;
+          // Never undo gateWriteControl(): a read-only key keeps it disabled.
+          captionBtn.disabled = captionBtn.disabled || !captionActive;
           captionBtn.title = captionActive
             ? 'Caption the ' + docCountLabel(rowVision.pending) + ' uncaptioned image' +
               (rowVision.pending === 1 ? '' : 's') + ' of this document.'
