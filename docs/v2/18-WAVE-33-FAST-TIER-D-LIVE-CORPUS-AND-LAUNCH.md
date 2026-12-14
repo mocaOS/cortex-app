@@ -211,9 +211,9 @@ top-K set (dedupe proof) and the *same* response's recall scores are byte-identi
 ### 2.1 **33D** — Inspector `/ui` Governance & Timeline upgrade (`apps/inspector`)
 
 Everything below is **already implemented on REST, `/mcp`, CLI and SDK**. 33D adds no endpoint, no
-schema and no dependency: `apps/inspector` stays zero-build HTML/CSS/JS on a monochrome shell with one
-orange accent (doc 13), and every mutating control MUST be hidden or disabled when the operator's key
-lacks the write capability.
+schema and no dependency: `apps/inspector` stays zero-build HTML/CSS/JS on a monochrome shell with
+the unified `#E88E38` / `#FAC56D` brand palette (doc 13), and every mutating control MUST be hidden
+or disabled when the operator's key lacks the write capability.
 
 1. **Conflicts panel** in the Curator Workbench / Advanced area: `GET /v1/conflicts?scope=` renders
    each open contradiction as a side-by-side pair of verified quotes with source, principal, standing

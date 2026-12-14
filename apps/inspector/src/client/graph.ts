@@ -13,15 +13,15 @@
 export const CLIENT_GRAPH = `
   var GRAPH_BG = '#0c0c0d';
   var GRAPH_EDGE = 'rgba(161, 161, 170, 0.22)';
-  var GRAPH_EDGE_ACTIVE = 'rgba(249, 115, 22, 0.85)';
+  var GRAPH_EDGE_ACTIVE = 'rgba(232, 142, 56, 0.85)';
   var GRAPH_NODE_FILL = '#27272a';
   var GRAPH_NODE_STROKE = '#52525b';
   var GRAPH_NEIGHBOR_FILL = '#3f3f46';
   var GRAPH_NEIGHBOR_STROKE = '#a1a1aa';
-  var GRAPH_ACTIVE_FILL = '#f97316';
-  var GRAPH_ACTIVE_STROKE = '#fdba74';
+  var GRAPH_ACTIVE_FILL = '#e88e38';
+  var GRAPH_ACTIVE_STROKE = '#fac56d';
   var GRAPH_LABEL = '#a1a1aa';
-  var GRAPH_LABEL_ACTIVE = '#fdba74';
+  var GRAPH_LABEL_ACTIVE = '#fac56d';
   var GRAPH_HUB_LIMIT = 15;
   var GRAPH_MAX_NEIGHBOR_ROWS = 12;
   var GRAPH_MAX_DOC_CARDS = 6;
@@ -499,7 +499,7 @@ export const CLIENT_GRAPH = `
     if (active) {
       ctx.beginPath();
       ctx.arc(node.x, node.y, radius + 5 / scale, 0, Math.PI * 2);
-      ctx.strokeStyle = 'rgba(253, 186, 116, 0.5)';
+      ctx.strokeStyle = 'rgba(250, 197, 109, 0.5)';
       ctx.lineWidth = 1.5 / scale;
       ctx.stroke();
     }

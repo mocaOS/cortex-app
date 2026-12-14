@@ -6,7 +6,8 @@
   --bg: #0a0a0a;
   --fg: #fafafa;
   --dim: #737373;
-  --accent: #ff9500;
+  --accent: #e88e38;
+  --accent-secondary: #fac56d;
   --border: #262626;
   --border-hover: #404040;
   --card: #0f0f0f;
@@ -45,9 +46,11 @@ h3 {
 a {
   color: var(--accent);
   text-decoration: none;
+  transition: color 0.15s;
 }
 
 a:hover {
+  color: var(--accent-secondary);
   text-decoration: underline;
 }
 
@@ -82,7 +85,7 @@ a:hover {
   font-size: 0.7rem;
   letter-spacing: 0.2em;
   text-transform: uppercase;
-  color: var(--dim);
+  color: var(--accent-secondary);
 }
 
 /* The hero owns the first viewport: logo, headline, one sentence, one button. */
@@ -136,8 +139,8 @@ a:hover {
 }
 
 .hero-cta:hover {
-  background: #ffa726;
-  border-color: #ffa726;
+  background: var(--accent-secondary);
+  border-color: var(--accent-secondary);
 }
 
 .hero-cta:active {
@@ -325,7 +328,8 @@ a:hover {
 }
 
 .ghost-button:hover {
-  background: var(--accent);
+  background: var(--accent-secondary);
+  border-color: var(--accent-secondary);
   color: var(--bg);
 }
 
@@ -414,8 +418,8 @@ a:hover {
   font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
   font-size: 0.62rem;
   letter-spacing: 0.1em;
-  color: var(--accent);
-  border: 1px solid var(--border);
+  color: var(--accent-secondary);
+  border: 1px solid rgba(232, 142, 56, 0.35);
   padding: 0.05rem 0.35rem;
 }
 
@@ -508,7 +512,7 @@ a:hover {
 
 .markdown-body code {
   font-family: inherit;
-  color: var(--accent);
+  color: var(--accent-secondary);
 }
 
 .markdown-body pre code {

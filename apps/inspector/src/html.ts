@@ -9,6 +9,7 @@
 import { randomBytes } from "node:crypto";
 
 import { INSPECTOR_CLIENT_JS } from "./client/index.ts";
+import { CORTEX_FAVICON_DATA_URI } from "./favicon.ts";
 import { CORTEX_BANNER_WHITE_DATA_URI } from "./logo.ts";
 import { INSPECTOR_CSS } from "./styles.ts";
 
@@ -150,6 +151,7 @@ export function renderInspectorHtml(options: InspectorOptions = {}): string {
 <meta name="color-scheme" content="dark" />
 <meta name="description" content="Cortex Inspector — upload documents, connect Git repositories (GitHub, GitLab, Gitea) and plugins, explore the connected knowledge graph, mint scoped API keys and audit the signed evidence chain." />
 <title>${title}</title>
+<link rel="icon" type="image/svg+xml" href="${CORTEX_FAVICON_DATA_URI}" />
 <link rel="preconnect" href="https://fonts.googleapis.com" />
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
 <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&amp;family=JetBrains+Mono:wght@400;500;600&amp;display=swap" rel="stylesheet" />

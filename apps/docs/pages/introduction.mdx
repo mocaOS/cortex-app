@@ -126,6 +126,8 @@ bun test demos/cortex-chat/test
 
 It is ~one server file plus static assets — no build step, no app host, no framework lock-in. Point it at your scope, or copy the recall rendering and provenance panel into the app you already have. `/mcp` on the same port is the real MCP server, so the graph the chat reads is the graph your agent reads.
 
+<img src="/assets/cortex-chat-citations.png" alt="Grounded Cortex Chat answer with clickable inline citations, standing and provenance trace" />
+
 ### `cortex showcase` — Graph Explorer and Curator Workbench
 
 Seed a coherent institutional swarm (nodes, bilingual runbooks, a contested claim, a curator queue, watches, intents and handoffs) and open the built-in inspector:
@@ -137,6 +139,10 @@ npx @mocaos/cortex showcase
 ```
 
 `GET /ui` is one self-contained HTML document with a strict CSP: a graph and lineage view, live counters, the pending and contested approval queue, and an offline Ed25519 audit badge. It is also where the governance surfaces live: open contradictions resolved side by side, a bi-temporal entity timeline inside `#graph-inspector`, signed deletion certificates downloaded and verified offline, webhooks and a dry-run-first TTL prune, all gated by the presented key's capability so a read-only key sees no mutating control. Promotions in an `org` scope go through a curator token bound to the belief's payload hash — the agent API key is rejected there by construction. The UI is not a destination: delete `apps/inspector` and the engine, MCP and SDK keep working.
+
+<img src="/assets/cortex-graph-ui.png" alt="Cortex Inspector interactive knowledge graph with bi-temporal entity timeline" />
+
+<img src="/assets/cortex-documents-sources.png" alt="Cortex Inspector documents library with upload, Git forge sync, connectors and Tier D coverage" />
 
 ### Optional packages around the engine
 

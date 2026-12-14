@@ -9,7 +9,7 @@
 import { randomBytes } from "node:crypto";
 
 import { CLIENT_JS } from "./client.ts";
-import { CORTEX_BANNER_WHITE_DATA_URI } from "./logo.ts";
+import { CORTEX_BANNER_WHITE_DATA_URI, CORTEX_FAVICON_DATA_URI } from "./logo.ts";
 import { PRESETS, SUGGESTED_QUESTIONS } from "./presets.ts";
 import { CHAT_CSS } from "./styles.ts";
 
@@ -139,6 +139,7 @@ export function renderChatHtml(options: RenderChatOptions = {}): string {
 <meta name="color-scheme" content="dark light" />
 <meta name="description" content="Ask the institution. Every answer carries provenance: standing, contested alternatives, verbatim evidence and a why() derivation tree you can forget with one click." />
 <title>${CHAT_TITLE}</title>
+<link rel="icon" type="image/svg+xml" href="${CORTEX_FAVICON_DATA_URI}" />
 <link rel="preconnect" href="https://fonts.googleapis.com" />
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
 <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&amp;family=JetBrains+Mono:wght@400;500;600;700&amp;display=swap" rel="stylesheet" />

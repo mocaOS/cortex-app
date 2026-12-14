@@ -6,7 +6,7 @@
  * `Authorization: Bearer` credential). It is deliberately NOT the workspace:
  * no navigation, no views, no client runtime — only the banner, one password
  * field and the submit button, over the same monochrome shell (`#0a0a0a` ink,
- * one `#ff9500` accent, sharp edges).
+ * `#e88e38` primary / `#fac56d` secondary brand accents, sharp edges).
  *
  * One nonce-guarded inline script upgrades the plain form into a JSON `fetch`
  * POST so a wrong key shows inline instead of re-rendering the page; without
@@ -20,6 +20,7 @@ import {
   inspectorContentSecurityPolicy,
   normalizeApiBase,
 } from "./html.ts";
+import { CORTEX_FAVICON_DATA_URI } from "./favicon.ts";
 import { CORTEX_BANNER_WHITE_DATA_URI } from "./logo.ts";
 
 export const SIGN_IN_TITLE = "Cortex Inspector — Sign in";
@@ -45,7 +46,8 @@ export const SIGN_IN_CSS = `
   --line-strong: #3a3a3a;
   --text: #f5f5f5;
   --text-dim: #a3a3a3;
-  --accent: #ff9500;
+  --accent: #e88e38;
+  --accent-secondary: #fac56d;
   --danger: #ff5c5c;
   --sans: ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
   --mono: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace;
@@ -138,7 +140,7 @@ body {
   font-weight: 600;
   cursor: pointer;
 }
-.signin__button:hover:not(:disabled) { background: #ffab33; border-color: #ffab33; }
+.signin__button:hover:not(:disabled) { background: var(--accent-secondary); border-color: var(--accent-secondary); }
 .signin__button:disabled { opacity: 0.55; cursor: progress; }
 .signin__foot {
   margin: 0;
@@ -253,6 +255,7 @@ export function renderSignInHtml(options: SignInOptions = {}): string {
 <meta name="robots" content="noindex, nofollow" />
 <meta name="description" content="Sign in to the Cortex Inspector." />
 <title>${title}</title>
+<link rel="icon" type="image/svg+xml" href="${CORTEX_FAVICON_DATA_URI}" />
 <style nonce="${escapeHtml(nonce)}">${SIGN_IN_CSS}</style>
 </head>
 <body>

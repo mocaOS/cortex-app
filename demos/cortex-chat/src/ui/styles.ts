@@ -1,12 +1,15 @@
 /**
  * Cortex Chat design language — lifted from the audited shell.
  *
- * OKLCh only, one chromatic accent, a monochrome elevation ramp that is never
- * invented, mono-caps eyebrows at 10.5px, and `--ui-scale: 1.125` on the body.
- * Dark is primary; light is a documented fallback on `html[data-theme=light]`.
+ * Monochrome OKLCh elevation ramp + Cortex brand pair (primary #E88E38,
+ * secondary #FAC56D), mono-caps eyebrows at 10.5px, and `--ui-scale: 1.125`
+ * on the body. Dark is primary; light is a documented fallback on
+ * `html[data-theme=light]`.
  */
 
-export const CHAT_CSS = String.raw`
+import { CORTEX_MARK_MASK_DATA_URI } from "./logo.ts";
+
+export const CHAT_CSS = `
 :root {
   color-scheme: dark;
   /* Monochrome elevation ladder — dark. Never invent greys. */
@@ -27,12 +30,13 @@ export const CHAT_CSS = String.raw`
   --secondary: oklch(0.2686 0 0);
   --primary-fg-muted: oklch(0.5555 0 0);
 
-  /* The single chromatic accent. Runtime-overridable via html style. */
-  --accent: oklch(0.79 0.18 70.67);
+  /* Brand accent pair — primary #E88E38, secondary #FAC56D. Runtime-overridable via html style. */
+  --accent: #e88e38;
+  --accent-secondary: #fac56d;
   --accent-fg: oklch(0.1448 0 0);
   --destructive: oklch(0.64 0.20 24);
   --success: oklch(0.74 0.15 152);
-  --warning: oklch(0.82 0.14 84);
+  --warning: #fac56d;
   --info: oklch(0.73 0.11 238);
   --ring: color-mix(in oklch, var(--accent) 55%, transparent);
 
@@ -51,7 +55,7 @@ export const CHAT_CSS = String.raw`
   --glass-composer: oklch(0.15 0 0 / .75);
   --font-sans: "Inter", "Inter Variable", ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
   --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-  --mark-mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cpath fill='black' d='M12 2 3 7v10l9 5 9-5V7l-9-5Zm0 3.2 5.8 3.2v6.4L12 18l-5.8-3.2V8.4L12 5.2Z'/%3E%3Ccircle cx='12' cy='12' r='2.4' fill='black'/%3E%3C/svg%3E");
+  --mark-mask: url("${CORTEX_MARK_MASK_DATA_URI}");
 }
 
 html[data-theme="light"] {
@@ -72,11 +76,12 @@ html[data-theme="light"] {
   --primary-fg: oklch(0.9851 0 0);
   --secondary: oklch(0.9350 0 0);
   --primary-fg-muted: oklch(0.6400 0 0);
-  --accent: oklch(0.72 0.17 70.67);
+  --accent: #e88e38;
+  --accent-secondary: #fac56d;
   --accent-fg: oklch(0.1448 0 0);
   --destructive: oklch(0.55 0.20 24);
   --success: oklch(0.55 0.14 152);
-  --warning: oklch(0.62 0.13 84);
+  --warning: #c87424;
   --info: oklch(0.55 0.11 238);
   --glass: oklch(1 0 0 / .62);
   --glass-rail: oklch(0.9851 0 0 / .72);
@@ -104,7 +109,8 @@ body {
 ::selection { background: var(--accent); color: var(--accent-fg); }
 button, input, textarea, select { font: inherit; color: inherit; }
 button { cursor: pointer; }
-a { color: var(--accent); text-decoration: underline dotted; text-underline-offset: 3px; }
+a { color: var(--accent); text-decoration: underline dotted; text-underline-offset: 3px; transition: color var(--dur-micro) var(--ease); }
+a:hover { color: var(--accent-secondary); }
 :focus-visible { outline: 2px solid var(--ring); outline-offset: 2px; }
 ::-webkit-scrollbar { width: 8px; height: 8px; }
 ::-webkit-scrollbar-thumb { background: var(--muted); border-radius: 8px; }
@@ -173,7 +179,7 @@ a { color: var(--accent); text-decoration: underline dotted; text-underline-offs
   background: var(--accent);
   -webkit-mask: var(--mark-mask) center / contain no-repeat;
   mask: var(--mark-mask) center / contain no-repeat;
-  --mark-mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cpath fill='black' d='M12 2 3 7v10l9 5 9-5V7l-9-5Zm0 3.2 5.8 3.2v6.4L12 18l-5.8-3.2V8.4L12 5.2Z'/%3E%3Ccircle cx='12' cy='12' r='2.4' fill='black'/%3E%3C/svg%3E");
+  --mark-mask: url("${CORTEX_MARK_MASK_DATA_URI}");
 }
 .brand__title { font-size: 14px; font-weight: 700; letter-spacing: -0.01em; white-space: nowrap; }
 .brand__sub { display: none; }
@@ -221,6 +227,7 @@ a { color: var(--accent); text-decoration: underline dotted; text-underline-offs
 .btn--full { width: 100%; }
 .btn--primary { background: var(--primary); color: var(--primary-fg); border-color: transparent; }
 .btn--accent { background: var(--accent); color: var(--accent-fg); border-color: transparent; }
+.btn--accent:hover:not(:disabled) { background: var(--accent-secondary); border-color: transparent; }
 .btn--danger { background: color-mix(in oklch, var(--destructive) 18%, var(--card)); color: var(--destructive); border-color: color-mix(in oklch, var(--destructive) 45%, var(--border)); }
 .btn:disabled { opacity: .35; cursor: not-allowed; }
 .btn--small { min-height: 26px; padding: 0 8px; font-size: 11.5px; }
@@ -351,7 +358,7 @@ a { color: var(--accent); text-decoration: underline dotted; text-underline-offs
 }
 .thinking__step[data-failed="true"] { color: var(--destructive); }
 .thinking__step[data-failed="true"]::before { content: "!"; }
-.thinking__step code { font-family: var(--font-mono); font-size: 11px; color: var(--accent); }
+.thinking__step code { font-family: var(--font-mono); font-size: 11px; color: var(--accent-secondary); }
 
 /* ---------- live dot / pre-token ---------- */
 .live {
@@ -404,7 +411,7 @@ a { color: var(--accent); text-decoration: underline dotted; text-underline-offs
   text-decoration: none; cursor: pointer;
   transition: transform var(--dur-micro) var(--ease), filter var(--dur-micro) var(--ease);
 }
-.cite:hover { transform: scale(1.15); filter: brightness(1.05); }
+.cite:hover { background: var(--accent-secondary); transform: scale(1.15); }
 
 /* ---------- sources strip ---------- */
 .sources { border-top: 1px solid var(--border); margin-top: 11px; padding-top: 9px; display: grid; gap: 7px; }
@@ -485,6 +492,7 @@ a { color: var(--accent); text-decoration: underline dotted; text-underline-offs
   transition: background var(--dur-micro) var(--ease), box-shadow var(--dur-micro) var(--ease), transform var(--dur-micro) var(--ease);
 }
 .send:not(:disabled) { background: var(--accent); color: var(--accent-fg); box-shadow: 0 0 20px color-mix(in oklch, var(--accent) 35%, transparent); }
+.send:not(:disabled):hover { background: var(--accent-secondary); }
 .send:not(:disabled):active { transform: scale(.96); }
 .send:disabled { cursor: default; }
 .stop {
@@ -690,7 +698,7 @@ button.why-row:hover { background: var(--muted); border-color: var(--border); co
   justify-self: start; display: inline-flex; align-items: center; gap: 6px;
   height: 24px; padding: 0 5px 0 9px; border-radius: 999px;
   border: 1px solid color-mix(in oklch, var(--accent) 45%, var(--border));
-  background: color-mix(in oklch, var(--accent) 10%, var(--card)); color: var(--accent);
+  background: color-mix(in oklch, var(--accent) 10%, var(--card)); color: var(--accent-secondary);
   font-family: var(--font-mono); font-size: 10px; letter-spacing: .04em;
 }
 .composer__pin[hidden] { display: none !important; }
@@ -705,7 +713,7 @@ button.why-row:hover { background: var(--muted); border-color: var(--border); co
 .asof-badge {
   margin-left: auto; display: inline-flex; align-items: center; height: 17px; padding: 0 7px;
   border-radius: 999px; border: 1px solid color-mix(in oklch, var(--accent) 45%, var(--border));
-  color: var(--accent); font-family: var(--font-mono); font-size: 9.5px;
+  color: var(--accent-secondary); font-family: var(--font-mono); font-size: 9.5px;
   letter-spacing: .06em; text-transform: uppercase; font-weight: 600;
 }
 

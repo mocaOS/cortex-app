@@ -15,7 +15,7 @@ Cortex v2 already proved the engine: SQLite/FTS5 + HippoRAG-2 PPR + Ed25519 prov
 
 ## 2. Design Principles (Non-Negotiable)
 
-- **Monochrome OKLCh + single orange accent.** Backgrounds, surfaces, borders, text, and muted indicators stay strictly neutral grayscale (chroma `0`), matching Cortex's calm aesthetic. One accent (`#f97316` / OKLCh orange) highlights the primary action and active state. Red is reserved strictly for destructive actions and hard errors.
+- **Monochrome OKLCh + Cortex brand palette (`#E88E38` / `#FAC56D`).** Backgrounds, surfaces, borders, text, and muted indicators stay strictly neutral grayscale (chroma `0`), matching Cortex's calm aesthetic. Primary `#E88E38` highlights primary actions and active state, paired with secondary `#FAC56D` for hover highlights, active graph strokes/labels, and secondary emphasis. Red is reserved strictly for destructive actions and hard errors.
 - **Official Cortex branding.** Display the official Cortex banner (`cortex_banner_white.png`, bundled locally as a `data:image/png;base64` asset under `img-src 'self' data:` — zero external CDN dependency) in the top-left header of `/ui` and `demos/cortex-chat`.
 - **Progressive disclosure.** Show only what operators need at each step:
   - **Step 1 — Documents** (the only correct first move): Upload files/folders, browse/search/delete ingested documents, and connect/sync GitHub repositories. It is reachable from the graph-first landing view through a prominent empty-state call to action, never hidden behind a menu.

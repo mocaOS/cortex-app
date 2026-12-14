@@ -157,11 +157,11 @@ export interface CommunityInput {
 
 /** Deterministic cluster palette shared with the canvas rendering. */
 export const CLUSTER_PALETTE: readonly string[] = [
+  "#e88e38",
+  "#fac56d",
   "#38bdf8",
-  "#f97316",
   "#a78bfa",
   "#22c55e",
-  "#fbbf24",
   "#f472b6",
   "#2dd4bf",
   "#facc15",

@@ -22,8 +22,10 @@ produce native-feeling dashboards, inspectors, and agent consoles.
    wide tracking on labels. Inter Tight for text, JetBrains Mono for data, ids, badges,
    and numbers.
 3. **Restrained dark-first palette.** Near-black `#0A0A0A` background, off-white
-   `#FAFAFA` text, one accent `#FF9500` reserved for interactive state and
-   belief-critical emphasis.
+   `#FAFAFA` text, unified Cortex brand pair: primary `#E88E38` (`oklch(0.7267 0.1461 60.20)`)
+   for primary interactive state, active nav, citation badges, and belief-critical emphasis,
+   paired with secondary `#FAC56D` (`oklch(0.8532 0.1219 78.63)`) for hover highlights,
+   active graph strokes/labels, secondary badges, and metric accents.
 4. **Deliberate negative space.** Generous padding, large section gaps, asymmetric grids
    (7/5) over perfect symmetry, left-aligned by default.
 5. **Depth without shadows.** Thin low-opacity borders, layered type, absolute-positioned
@@ -64,20 +66,22 @@ produce native-feeling dashboards, inspectors, and agent consoles.
   --muted-foreground: #737373;
   --border: #262626;
   --border-hover: #404040;
-  --accent: #ff9500;
+  --accent: #e88e38;            /* primary brand color — oklch(0.7267 0.1461 60.20) */
+  --accent-secondary: #fac56d;  /* secondary brand color — oklch(0.8532 0.1219 78.63) */
+  --accent-hover: #fac56d;
   --accent-foreground: #0a0a0a;
 
   /* semantic, for epistemic state only */
   --standing-proposed: #a3a3a3;
   --standing-corroborated: #7dd3fc;
-  --standing-accepted: #ff9500;
-  --standing-contested: #f472b6;
+  --standing-accepted: #e88e38;
+  --standing-contested: #fac56d;
   --standing-superseded: #525252;
   --standing-retracted: #ef4444;
 
   --source-trusted: #22c55e;
   --source-verified: #7dd3fc;
-  --source-agent: #fbbf24;
+  --source-agent: #fac56d;
   --source-untrusted: #ef4444;
 
   --radius: 0;
@@ -86,8 +90,12 @@ produce native-feeling dashboards, inspectors, and agent consoles.
 }
 ```
 
+Use primary `#E88E38` (`--accent`) for primary CTAs, active tabs/nav, citation badges,
+accepted standing, focus outlines, and the brand mark. Use secondary `#FAC56D`
+(`--accent-secondary`) for CTA/link hover states, active graph node strokes and labels,
+secondary metadata badges, live progress shimmer highlights, and display metric emphasis.
 Semantic colours are never decorative. Use them only for standing and source class.
-Do not use the accent for "success"; it means "interactive" and "accepted".
+Do not use the primary accent for "success"; it means "interactive" and "accepted".
 
 ## Components
 
@@ -100,7 +108,7 @@ Six states, six treatments. Never colour-only — pair with the word.
 | `proposed` | 1px dashed border, muted text |
 | `corroborated` | 1px solid blue-grey border, normal text |
 | `accepted` | filled accent, dark text |
-| `contested` | split fill (accent/magenta 50/50), label `CONTESTED` |
+| `contested` | split fill (primary `#E88E38` / secondary `#FAC56D` 50/50), label `CONTESTED` |
 | `superseded` | muted, label with replacement link |
 | `retracted` | muted, strikethrough text, evidence still viewable |
 

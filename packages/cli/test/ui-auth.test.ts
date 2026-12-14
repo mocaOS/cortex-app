@@ -208,9 +208,10 @@ describe("locked /ui renders the Sign-In gate", () => {
       expect(ui.text).not.toContain("INSPECTOR_CLIENT_JS");
       expect(ui.text).not.toContain("function pingHealth()");
 
-      // Dark monochrome shell with the single orange accent and sharp edges.
+      // Dark monochrome shell with Cortex brand accents (#e88e38 / #fac56d) and sharp edges.
       expect(ui.text).toContain("#0a0a0a");
-      expect(ui.text).toContain("#ff9500");
+      expect(ui.text).toContain("#e88e38");
+      expect(ui.text).toContain("#fac56d");
       expect(ui.text).toContain("border-radius: 0");
       expect(ui.text).toContain("data:image/png;base64,");
 

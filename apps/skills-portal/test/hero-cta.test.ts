@@ -277,4 +277,10 @@ describe("landing page markup", () => {
     expect(pageSource).not.toMatch(/wave\s*\d/i);
     expect(clientSource).not.toMatch(/wave\s*\d/i);
   });
+
+  test("uses the unified Cortex brand colors (#e88e38 primary, #fac56d secondary)", () => {
+    expect(cssSource).toContain("--accent: #e88e38;");
+    expect(cssSource).toContain("--accent-secondary: #fac56d;");
+    expect(cssSource).not.toMatch(/#ff9500|#ffa726/i);
+  });
 });

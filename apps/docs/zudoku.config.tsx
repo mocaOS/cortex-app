@@ -66,16 +66,22 @@ const config: ZudokuConfig = {
   },
   theme: {
     light: {
-      primary: "#ff9500",
-      accent: "#fff7ed",
+      primary: "#e88e38",
+      primaryForeground: "#0a0a0a",
+      accent: "#fdf6ea",
+      accentForeground: "#0a0a0a",
+      ring: "#e88e38",
       radius: "0.5rem",
     },
     dark: {
-      primary: "#ff9500",
+      primary: "#e88e38",
+      primaryForeground: "#0a0a0a",
       background: "#0a0a0a",
       card: "#0f0f0f",
       border: "#262626",
-      accent: "#2e1b0c",
+      accent: "#291c0d",
+      accentForeground: "#fac56d",
+      ring: "#e88e38",
       radius: "0.5rem",
     },
     fonts: {
@@ -89,6 +95,21 @@ const config: ZudokuConfig = {
     // at 375px without the icon box touching the search border. From `md` up the
     // hint is back, so the reserved padding stays.
     customCss: `
+:root {
+  --cortex-primary: #e88e38;
+  --cortex-secondary: #fac56d;
+}
+.dark .prose a:hover,
+.dark main a:hover {
+  color: var(--cortex-secondary);
+}
+.dark .prose :not(pre) > code {
+  color: var(--cortex-secondary);
+}
+.dark ::selection {
+  background: var(--cortex-primary);
+  color: #0a0a0a;
+}
 @media (max-width: 767px) {
   header button[class*="pr-14"] {
     padding-right: 0.75rem;

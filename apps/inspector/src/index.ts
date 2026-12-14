@@ -27,6 +27,7 @@ export {
 } from "./html.ts";
 export type { InspectorCspOptions, InspectorOptions } from "./html.ts";
 export { INSPECTOR_CLIENT_JS } from "./client/index.ts";
+export { CORTEX_FAVICON_DATA_URI, CORTEX_MARK_MASK_DATA_URI } from "./favicon.ts";
 export {
   SIGN_IN_CSS,
   SIGN_IN_JS,

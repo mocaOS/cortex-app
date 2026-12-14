@@ -182,9 +182,10 @@ Every answer also has a **Copy MCP call** button that emits the equivalent
   assert beliefs with `engine.assertBelief()` and real verbatim `quotes`. Standing is computed,
   never declared: a team scope accepts at 3 distinct principals or 2 evidence roots, and
   contesting a claim marks the whole claim group `contested`.
-- **Change the look:** `src/ui/styles.ts` is plain CSS. The token set is the product — one
-  accent (`--accent`), the monochrome elevation ramp, `--ui-scale: 1.125`, and the 10.5px
-  mono-caps eyebrow. Dark is primary; `html[data-theme="light"]` is the fallback.
+- **Change the look:** `src/ui/styles.ts` is plain CSS. The token set is the product — primary
+  accent (`--accent: #E88E38`), secondary highlight (`--accent-secondary: #FAC56D`), the monochrome
+  elevation ramp, `--ui-scale: 1.125`, and the 10.5px mono-caps eyebrow. Dark is primary;
+  `html[data-theme="light"]` is the fallback.
 - **Change the model path:** `src/pi-bridge.ts` is two functions. `askLocal` is real Cortex
   recall plus an extractive composer; `askLive` is the Pi SDK host. Both yield the same frames,
   so the UI does not care which one runs.

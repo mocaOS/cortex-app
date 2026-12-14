@@ -5262,4 +5262,12 @@ describe("governance surfaces markup, CSP and capability gate", () => {
       restore();
     }
   });
+
+  test("inspector and sign-in shell use unified Cortex brand colors (#e88e38 / #fac56d) and favicon", () => {
+    const html = renderInspectorHtml();
+    expect(html).toContain("--accent: #e88e38;");
+    expect(html).toContain("--accent-secondary: #fac56d;");
+    expect(html).toContain('rel="icon" type="image/svg+xml"');
+    expect(html).not.toMatch(/#f97316|#fb923c|#fdba74|#ff9500/i);
+  });
 });

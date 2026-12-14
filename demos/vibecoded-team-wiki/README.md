@@ -127,7 +127,8 @@ record, in an afternoon. No registry, no sandbox, no capability manifest.
 ## Design tokens
 
 If you put a UI on this tracker, use the Cortex palette from the skill: `#0a0a0a`
-background, `#fafafa` foreground, `#ff9500` as the single accent, sharp corners,
-thin borders, no shadows. Citation chips and standing badges are mandatory:
+background, `#fafafa` foreground, `#E88E38` as the primary accent, `#FAC56D` as the
+secondary highlight, sharp corners, thin borders, no shadows. Citation chips and standing
+badges are mandatory:
 `proposed` dashed, `accepted` filled, `contested` split, `superseded` struck
 through. A confident paragraph with no citation is the anti-pattern.

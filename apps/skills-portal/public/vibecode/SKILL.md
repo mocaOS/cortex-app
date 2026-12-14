@@ -172,7 +172,8 @@ Use the Cortex palette and type scale so your app looks like the ecosystem (full
   --muted: #1a1a1a;
   --muted-foreground: #737373;
   --border: #262626;
-  --accent: #ff9500;
+  --accent: #e88e38;
+  --accent-secondary: #fac56d;
   --accent-foreground: #0a0a0a;
   --radius: 0;
   --font-display: "Inter Tight", system-ui, sans-serif;
@@ -180,8 +181,9 @@ Use the Cortex palette and type scale so your app looks like the ecosystem (full
 }
 ```
 
-Sharp corners, thin borders, no shadows, one accent colour reserved for interactive and
-belief-critical states.
+Sharp corners, thin borders, no shadows, primary `#E88E38` reserved for interactive and
+belief-critical states, paired with secondary `#FAC56D` for hover highlights and secondary
+emphasis.
 
 ## A 30-minute vertical slice
 
