@@ -233,12 +233,14 @@ usable.
 1. **`npx @mocaos/cortex init`** — idempotent; no key, no socket.
 2. **`cortex serve`** — daemon on `http://127.0.0.1:8787`.
 3. **Probe `GET /health`.** Read `capabilities.tier`, `capabilities.tierLabel`, and the
-   three lights: `capabilities.reranker` (`mode: cpu | gpu | off`),
+   three tier lights: `capabilities.reranker` (`mode: cpu | gpu | off`),
    `capabilities.embeddings` (`mode: hash | remote | onnx`), `capabilities.llmIngestion`
    (`active`, `model`, `concurrency`, `autoEnrich`), plus the evidence-engineering telemetry
    counters (router state, `gainEdges`, `evidenceLinks`, `subjectMentions`, `claimFacets`,
-   `abstentions`). No new `CORTEX_*` variable is required for this step, and none is
-   required for Tier A to work.
+   `abstentions`). Two additive blocks sit beside them: `capabilities.vision` — the optional
+   fourth light, `{ active, mode: "dedicated" | "fallback" | "off", model, reason }` — and
+   `capabilities.docling.configured` for server-side OCR. No new `CORTEX_*` variable is
+   required for this step, and none is required for Tier A to work.
 4. **Upload now, on Tier A.** `/ui → Documents` (or `cortex ingest-file` / `cortex watch-dir`)
    works on the shipped zero-key engine immediately — CPU rerank, zero sockets, nothing to
    download. Do not hold the first document behind a model probe.
@@ -334,7 +336,9 @@ the user for something the machine can answer.
 **Step 1 — auto-detect.**
 
 - `GET <baseUrl>/health` — is a daemon already serving, which `capabilities.tier` is active
-  (`basic` | `improved` | `embeddings` | `full`), and the state of the three lights.
+  (`basic` | `improved` | `embeddings` | `full`), the state of the three tier lights, and the
+  optional fourth **Vision** light (`capabilities.vision`: `dedicated` | `fallback` | `off`,
+  with its `reason`) plus `capabilities.docling.configured` for server-side OCR.
 - `cortex_sources({ action: "catalog" })` or `GET /v1/connectors` — every installed connector
   plugin with its live `configSchema`.
 - `cortex install all --dry-run` — which harnesses exist on this machine, the files it would
@@ -612,9 +616,10 @@ Rules:
 Upload first, upgrade second — in two steps:
 
 1. **Probe.** `GET /health` on a running instance (`capabilities.tier`, `.reranker`,
-   `.embeddings`, `.llmIngestion`), then `GET {base}/v1/models` on every OpenAI-compatible
-   endpoint the machine can reach — a local vLLM/LiteLLM, a provider gateway — to find a
-   reranker, an embedding model or a fast JSON chat model that is already available.
+   `.embeddings`, `.llmIngestion`, plus `.vision` and `.docling`), then `GET {base}/v1/models`
+   on every OpenAI-compatible endpoint the machine can reach — a local vLLM/LiteLLM, a
+   provider gateway — to find a reranker, an embedding model or a fast JSON chat model that is
+   already available.
 2. **Upload immediately on Tier A, then auto-configure the highest tier safely reachable.** The
    shipped engine takes documents now — zero keys, zero sockets, CPU rerank, nothing to
    download. While that ingest runs, set the shared pair plus the roles that probe clean,
@@ -672,33 +677,46 @@ benchmark goes **48.3% naive / 55.0% v1 → 95.0% full**.
 Receipts: `evals/v1-comparison/`, page: **`/v1-vs-v2`**. Never mix a `standard` v2 row into the
 `quick` v1 baseline.
 
-### The three lights in `/ui`
+### The lights in `/ui`, and the optional Vision light
 
-`/ui` shows exactly three capability lights, read from `GET /health` → `capabilities`:
+`/ui` shows the three tier lights, read from `GET /health` → `capabilities`:
 
 - **Rerank** ← `capabilities.reranker.active` (`mode: cpu | gpu | off`)
 - **Embeddings** ← `capabilities.embeddings.active`
 - **LLM Graph** ← `capabilities.llmIngestion.active` (with the configured concurrency, e.g. `16x`)
 
-A shipped Tier A instance reads like this — Rerank green on the CPU reranker, the other two
-honest greys:
+Beside them sits the optional fourth light, **Vision** ← `capabilities.vision`:
+`{ active, mode: "dedicated" | "fallback" | "off", model, reason }`. `dedicated` is a real
+`CORTEX_VISION_MODEL` (plus `CORTEX_VISION_BASE_URL` / `CORTEX_VISION_API_KEY`), `fallback`
+is a vision-capable builder role reused verbatim (`CORTEX_INGEST_MODEL`), `off` means no
+captions yet. It never guesses: `reason` (`vision_unconfigured`, `vision_unavailable`,
+`vision_probe_failed`) is reported whenever `active` is `false`, including a model that
+proved it rejects image input. `CORTEX_EMBEDDING_MULTIMODAL` is a different switch — it
+embeds images, it does not caption them.
+
+A shipped Tier A instance reads like this — Rerank green on the CPU reranker, the other
+lights honest greys:
 
 ```json
 { "capabilities": {
     "tier": "basic", "tierLabel": "Basic (CPU)",
     "reranker": { "active": true, "mode": "cpu", "model": "cpu" },
     "embeddings": { "active": false, "mode": "hash", "model": null, "concurrency": 4 },
-    "llmIngestion": { "active": false, "model": null, "concurrency": 2, "autoEnrich": false } } }
+    "llmIngestion": { "active": false, "model": null, "concurrency": 2, "autoEnrich": false },
+    "vision": { "active": false, "mode": "off", "model": null, "concurrency": 0, "reason": "vision_unconfigured" },
+    "docling": { "configured": false } } }
 ```
 
 A fully configured instance reads `"tier": "full", "tierLabel": "Full Stack"` with
-`embeddings.mode: "remote"` (or `"onnx"`) and an `llmIngestion.model`. A light reflects a
-successful probe or a completed artifact, never the existence of a route or a model name
-being set: an unreachable endpoint reads degraded and the CPU reranker takes over rather
-than showing a false green. `/health` reports tier, host labels and model ids only — never
-URLs or keys — and recall/graph `stats.models` carries the per-role detail. The
-`capabilities` object is the single source of truth: `reranker`, `embeddings` and
-`llmIngestion` are the three lights the inspector normalises.
+`embeddings.mode: "remote"` (or `"onnx"`), an `llmIngestion.model`, and a `dedicated` or
+`fallback` vision role. A light reflects a successful probe or a completed artifact, never
+the existence of a route or a model name being set: an unreachable endpoint reads degraded and
+the CPU reranker takes over rather than showing a false green. `/health` reports tier, host
+labels and model ids only — never URLs or keys — and recall/graph `stats.models` carries the
+per-role detail. The `capabilities` object is the single source of truth: `reranker`,
+`embeddings` and `llmIngestion` are the three tier lights, `vision` is the optional fourth
+the inspector normalises, and `docling.configured` is a plain block rather than a light —
+`true` only when `DOCLING_SERVICE_URL` is set for server-side OCR.
 
 ### Evidence-engineering telemetry on `/health`
 

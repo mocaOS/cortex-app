@@ -187,7 +187,8 @@ synthesis separation suites, not external vendor claims.
 **Progressive onboarding — "set up Cortex the best way you can".** Never block the first
 upload on a model:
 
-1. **Probe** `GET /health` for `capabilities.tier` and the three lights, then `GET
+1. **Probe** `GET /health` for `capabilities.tier` and the three tier lights (plus the
+   optional fourth, `capabilities.vision`), then `GET
    {base}/v1/models` on every OpenAI-compatible endpoint the machine can reach (`{base}` is
    the provider endpoint origin from `CORTEX_LLM_BASE_URL`, e.g. `http://localhost:4000/v1`).
 2. **Upload immediately on Tier A** (`/ui → Documents`, `cortex ingest-file`,
@@ -240,10 +241,13 @@ cortex_sources({ "action": "catalog" })
 ```
 
 - `GET /health` answers: is a daemon already serving, what `capabilities.tier` is active
-  (`basic` | `improved` | `embeddings` | `full`), and the three lights —
-  `capabilities.reranker` (`mode`), `capabilities.embeddings`, `capabilities.llmIngestion`.
-  Tier A already works: CPU rerank, zero keys, zero sockets. Do not stop to configure a
-  model before the first upload.
+  (`basic` | `improved` | `embeddings` | `full`), and the three tier lights —
+  `capabilities.reranker` (`mode`), `capabilities.embeddings`, `capabilities.llmIngestion` —
+  plus the additive `capabilities.docling.configured` block and the optional fourth
+  **Vision** light: `capabilities.vision` reports
+  `{ active, mode: "dedicated" | "fallback" | "off", model, reason }` — `CORTEX_VISION_MODEL`,
+  or a vision-capable `CORTEX_INGEST_MODEL` as fallback. Tier A already works: CPU rerank,
+  zero keys, zero sockets. Do not stop to configure a model before the first upload.
 - `cortex_sources({ action: "catalog" })` (or `GET /v1/connectors`) returns every installed
   connector plugin with its `id`, `label`, `description` and live `configSchema` — the
   fields you may ask about, and which of them are `required`. There is no reason to guess a
@@ -339,7 +343,9 @@ value-keyed deletion cascades.
    `POST /v1/ingest/batch` (Markdown, PDF, DOCX, PPTX, EPUB, HTML, CSV, JSON, YAML, plus
    zero-LLM Code-as-Graph), an allowlisted server directory through `POST /v1/ingest/dir`,
    the CLI (`cortex ingest-file` / `ingest-dir` / `watch-dir` / `ingest-git`), and the opt-in
-   `autoSeedRepo: true` cold-repo seed in the Pi and OpenCode adapters.
+   `autoSeedRepo: true` cold-repo seed in the Pi and OpenCode adapters. Bulk corpora, legacy
+   ZIPs and vision backfill: read `/health`'s `ingest` ceilings, `capabilities.docling` and
+   `capabilities.vision` first — `/cortex/SKILL.md#bulk-document-zip--vision-ingestion`.
 4. **Memory imports and migrations.** `cortex import-cogx <dir>` (COGX 0.2),
    `cortex import-mem0 <file>` (Mem0 JSON export), `cortex import-v1` (Cortex v1),
    `cortex import-letta <dir>` (Letta MemFS `MEMORY.md` plus `system/`, `persona/`, `human/`),
@@ -370,7 +376,7 @@ and `/mcp/SKILL.md` (MCP tools and per-client configs).
 
 | Skill | Fetch | Use it for |
 |---|---|---|
-| `cortex` | `/cortex/SKILL.md` | Daily surface: recall, record, assert, forget, standing, citations, abstention |
+| `cortex` | `/cortex/SKILL.md` | Daily surface: recall, record, assert, forget, standing, citations, abstention, bulk/ZIP ingest, vision backfill |
 | `setup` | `/setup/SKILL.md` | Zero-Docker install, the connectable-sources catalogue, local embeddings, optional hub mode |
 | `mcp` | `/mcp/SKILL.md` | MCP 2026-07-28, stdio + HTTP, all five harness configs, the git/connector source tools, the 8-tool table |
 | `auth` | `/auth/SKILL.md` | Ed25519 principals, scoped keys, curator approvals, crypto-shredding |
