@@ -330,6 +330,95 @@ describe("resolveReconcilePlan: exact uri re-ingest", () => {
     });
     expect(none.action).toBe("insert");
   });
+
+  test("every plan target names the match kind and its similarity", async () => {
+    const { engine, human, scopeId } = setup();
+    const sourceUri = "upload://reports/quarterly.pdf";
+    const ids = await seedDocument(engine, human, scopeId, sourceUri, [
+      { content: "Das erste Quartal zeigt stabile Buchungen." },
+    ]);
+
+    const unchanged = resolveReconcilePlan(engine, scopeId, {
+      mode: "auto",
+      sourceUri,
+      filename: "quarterly.pdf",
+      markdown: "Das erste Quartal zeigt stabile Buchungen.",
+      newEvidenceIds: [...ids],
+    });
+    expect(unchanged.action).toBe("unchanged_attach_media");
+    expect(unchanged.target?.matchKind).toBe("exact_uri");
+    expect(unchanged.target?.similarity).toBe(1);
+    expect(unchanged.target?.evidenceIds).toEqual(ids);
+
+    const changed = resolveReconcilePlan(engine, scopeId, {
+      mode: "auto",
+      sourceUri,
+      filename: "quarterly.pdf",
+      markdown: "Das dritte Quartal zeigt neue Buchungen.",
+      newEvidenceIds: ["ev_changed"],
+    });
+    expect(changed.action).toBe("supersede");
+    expect(changed.target?.matchKind).toBe("exact_uri");
+    expect(changed.target?.similarity).toBe(0);
+    expect(changed.target?.evidenceIds).toEqual(ids);
+  });
+
+  test("recognises an identical body hash before the new chunk ids exist", async () => {
+    const { engine, human, scopeId } = setup();
+    const sourceUri = "upload://prewrite/standards.pdf";
+    const hash = bodyHashOf(STANDARDS_RAW);
+    const ids = await seedDocument(engine, human, scopeId, sourceUri, [
+      { content: STANDARDS_RAW },
+    ], { bodyHashInFirstChunk: hash });
+
+    // No `newEvidenceIds` at all: the stored stamp is the only identity.
+    const preWrite = resolveReconcilePlan(engine, scopeId, {
+      mode: "auto",
+      sourceUri,
+      filename: "standards.pdf",
+      markdown: STANDARDS_RAW,
+      normalizedBodySha256: hash,
+    });
+    expect(preWrite.action).toBe("unchanged_attach_media");
+    expect(preWrite.target?.matchKind).toBe("exact_uri");
+    expect(preWrite.target?.similarity).toBe(1);
+    expect(preWrite.target?.evidenceIds).toEqual(ids);
+
+    // `mode: "none"` still recognises the identical body instead of inserting.
+    const noneDedupe = resolveReconcilePlan(engine, scopeId, {
+      mode: "none",
+      dedupeByContent: true,
+      sourceUri,
+      filename: "standards.pdf",
+      markdown: STANDARDS_RAW,
+      normalizedBodySha256: hash,
+    });
+    expect(noneDedupe.action).toBe("unchanged_attach_media");
+    expect(noneDedupe.target?.evidenceIds).toEqual(ids);
+
+    // A genuinely changed body never becomes "unchanged", and `none` never
+    // supersedes it either.
+    const changedHash = bodyHashOf("Ein anderer Stand der Produktstandards.");
+    const changed = resolveReconcilePlan(engine, scopeId, {
+      mode: "auto",
+      sourceUri,
+      filename: "standards.pdf",
+      markdown: "Ein anderer Stand der Produktstandards.",
+      normalizedBodySha256: changedHash,
+    });
+    expect(changed.action).toBe("supersede");
+    expect(changed.target?.similarity).toBe(0);
+
+    const noneChanged = resolveReconcilePlan(engine, scopeId, {
+      mode: "none",
+      dedupeByContent: true,
+      sourceUri,
+      filename: "standards.pdf",
+      markdown: "Ein anderer Stand der Produktstandards.",
+      normalizedBodySha256: changedHash,
+    });
+    expect(noneChanged.action).toBe("insert");
+  });
 });
 
 describe("resolveReconcilePlan: content dedupe", () => {
@@ -627,6 +716,172 @@ describe("resolveReconcilePlan: interim Markdown reconciliation", () => {
       newEvidenceIds: ["ev_doc"],
     });
     expect(plan.action).toBe("insert");
+  });
+
+  test("never merges across raw extensions (budget.xlsx vs budget.docx.md)", async () => {
+    const { engine, human, scopeId } = setup();
+    const docxConversion = [
+      "> Source: budget.docx",
+      "",
+      "Die Budgettabelle listet Platzkategorien, Kontingente und Servicegebühren für jede Spielstätte.",
+      "Jede Zeile trägt einen Kontingentdeckel für den Vorverkauf und einen Preis pro Kategorie.",
+    ].join("\n");
+    const incoming = [
+      "Die Budgettabelle listet Platzkategorien, Kontingente und Servicegebühren für jede Spielstätte.",
+      "Jede Zeile trägt einen Kontingentdeckel für den Vorverkauf und einen Preis pro Kategorie.",
+      "Zusätzlich eine Spalte für Rabatte.",
+    ].join("\n");
+    // The text is a near-perfect match: only the extension rule keeps the two
+    // spreadsheets apart.
+    expect(tokenJaccardSimilarity(docxConversion, incoming)).toBeGreaterThanOrEqual(0.7);
+
+    await seedDocument(
+      engine,
+      human,
+      scopeId,
+      "upload://docs/budget.docx.md",
+      [{ content: docxConversion }],
+      { cryptoShred: true },
+    );
+    expect(
+      findConvertedMarkdownTarget(engine, scopeId, "upload://docs/budget.xlsx", "budget.xlsx", incoming),
+    ).toBeUndefined();
+    const plan = resolveReconcilePlan(engine, scopeId, {
+      mode: "auto",
+      sourceUri: "upload://docs/budget.xlsx",
+      filename: "budget.xlsx",
+      markdown: incoming,
+      newEvidenceIds: ["ev_xlsx"],
+    });
+    expect(plan.action).toBe("insert");
+  });
+
+  test("matches NFC and NFD spellings of the same filename", async () => {
+    const { engine, human } = setup();
+    const nfcScope = newScope(engine, human, "Reconcile NFC");
+    const nfdScope = newScope(engine, human, "Reconcile NFD");
+    const body = "Die Äpfel werden im Herbst geerntet und zu Most gepresst.";
+    const nfdName = "A\u0308pfel.pdf";
+    const nfcName = "Äpfel.pdf";
+
+    // macOS exports NFD; this module compares NFC everywhere.
+    expect(canonicalStemInfo(nfdName).stem).toBe("Äpfel");
+    expect(canonicalStemInfo(nfdName).stem).toBe(canonicalStemInfo(nfcName).stem);
+
+    const nfcIds = await seedDocument(engine, human, nfcScope, "upload://Äpfel.md", [
+      { content: body },
+    ]);
+    const fromNfd = resolveReconcilePlan(engine, nfcScope, {
+      mode: "auto",
+      sourceUri: `upload://${nfdName}`,
+      filename: nfdName,
+      markdown: body,
+      newEvidenceIds: ["ev_apfel"],
+    });
+    expect(fromNfd.action).toBe("attach_media");
+    expect(fromNfd.target?.sourceUri).toBe("upload://Äpfel.md");
+    expect(fromNfd.target?.evidenceIds).toEqual(nfcIds);
+
+    const nfdIds = await seedDocument(engine, human, nfdScope, "upload://A\u0308pfel.md", [
+      { content: body },
+    ]);
+    const fromNfc = resolveReconcilePlan(engine, nfdScope, {
+      mode: "auto",
+      sourceUri: `upload://${nfcName}`,
+      filename: nfcName,
+      markdown: body,
+      newEvidenceIds: ["ev_apfel"],
+    });
+    expect(fromNfc.action).toBe("attach_media");
+    expect(fromNfc.target?.sourceUri).toBe("upload://A\u0308pfel.md");
+    expect(fromNfc.target?.evidenceIds).toEqual(nfdIds);
+  });
+
+  test("matches a mixed-case raw name against a lowercase conversion", async () => {
+    const { engine, human, scopeId } = setup();
+    const ids = await seedDocument(engine, human, scopeId, "upload://notes/report.md", [
+      { content: REPORT_BODY },
+    ]);
+    const plan = resolveReconcilePlan(engine, scopeId, {
+      mode: "auto",
+      sourceUri: "upload://notes/Report.PDF",
+      filename: "Report.PDF",
+      markdown: REPORT_BODY,
+      newEvidenceIds: ["ev_upper"],
+    });
+    expect(plan.action).toBe("attach_media");
+    expect(plan.target?.sourceUri).toBe("upload://notes/report.md");
+    expect(plan.target?.evidenceIds).toEqual(ids);
+  });
+
+  test("ignores archived conversions (status must be active)", async () => {
+    const { engine, human, scopeId } = setup();
+    const ids = await seedDocument(engine, human, scopeId, "upload://notes/report.md", [
+      { content: REPORT_BODY },
+    ], { bodyHashInFirstChunk: bodyHashOf(REPORT_BODY) });
+    engine.archiveEvidence({ evidenceId: ids[0] as string, reason: "reconcile test" }, human);
+
+    expect(findActiveDocumentBySourceUri(engine, scopeId, "upload://notes/report.md")).toBeUndefined();
+    expect(
+      findActiveDocumentByBodyHash(engine, scopeId, bodyHashOf(REPORT_BODY)),
+    ).toBeUndefined();
+    expect(
+      findConvertedMarkdownTarget(engine, scopeId, "upload://notes/report.pdf", "report.pdf", REPORT_BODY),
+    ).toBeUndefined();
+    const plan = resolveReconcilePlan(engine, scopeId, {
+      mode: "auto",
+      sourceUri: "upload://notes/report.pdf",
+      filename: "report.pdf",
+      markdown: REPORT_BODY,
+      newEvidenceIds: ["ev_report_pdf"],
+    });
+    expect(plan.action).toBe("insert");
+  });
+
+  test("finds a conversion at position 2,051 of a large scope", async () => {
+    const { engine, human, scopeId } = setup();
+    const filler: Array<{ content: string; sourceUri: string }> = [];
+    for (let index = 0; index < 2_050; index += 1) {
+      const id = String(index).padStart(4, "0");
+      filler.push({
+        content: `Notiz ${id} beschreibt Kontingente und Platzkategorien im Spielplan.`,
+        sourceUri: `upload://zzz/bulk-${id}.md`,
+      });
+    }
+    // Sorted by source_uri, the target lands last: a blind LIMIT over the
+    // scope would cut it, the stem filter finds it.
+    const ids = await seedDocument(engine, human, scopeId, "upload://zzz/target.pdf.md", [
+      { content: REPORT_BODY },
+    ]);
+    await engine.recordEvidenceBatch(
+      filler.map((entry) => ({
+        scopeId,
+        content: entry.content,
+        sourceUri: entry.sourceUri,
+        sourceClass: "bulk_upload",
+      })),
+      human,
+    );
+
+    const listCount = engine.db
+      .prepare(
+        `SELECT COUNT(DISTINCT source_uri) AS n FROM evidence
+          WHERE scope_id = ? AND status = 'active' AND source_uri IS NOT NULL
+            AND lower(source_uri) LIKE '%.md'`,
+      )
+      .get<{ n: number }>(scopeId)?.n;
+    expect(listCount).toBe(2_051);
+
+    const plan = resolveReconcilePlan(engine, scopeId, {
+      mode: "auto",
+      sourceUri: "upload://zzz/target.pdf",
+      filename: "target.pdf",
+      markdown: REPORT_BODY,
+      newEvidenceIds: ["ev_target_pdf"],
+    });
+    expect(plan.action).toBe("attach_media");
+    expect(plan.target?.sourceUri).toBe("upload://zzz/target.pdf.md");
+    expect(plan.target?.evidenceIds).toEqual(ids);
   });
 
   test("never matches a Markdown document of another scope", async () => {

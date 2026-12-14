@@ -60,10 +60,11 @@ export type ReconcileAction =
   | "attach_media"
   | "supersede";
 
-/** The plan one incoming file resolves to; `target` is absent for `insert`. */
+/** The plan one incoming file resolves to; `target` is absent only for `insert`. */
 export interface ReconcilePlan {
   action: ReconcileAction;
-  target?: ActiveDocumentRef;
+  /** The active document the action refers to, with the reason it matched. */
+  target?: ReconcileTarget;
 }
 
 export interface ReconcilePlanOptions {
@@ -101,8 +102,14 @@ const MAX_RECONCILE_TEXT_CHARS = 64 * 1024;
 /** Name-matched Markdown candidates verified per incoming file. */
 const MAX_MARKDOWN_CANDIDATES = 8;
 
-/** Active Markdown sources listed per reconciliation (name scan only). */
-const MAX_LISTED_MARKDOWN_SOURCES = 2_000;
+/**
+ * Name-filtered Markdown sources one reconciliation may read back.
+ *
+ * The cap is a cost bound only, never a positional cut: the SQL `LIKE` needles
+ * already restrict the scan to names that can be siblings, so a document at
+ * position 2,051 of a large scope is inside the first rows, not beyond them.
+ */
+const MAX_LISTED_MARKDOWN_SOURCES = 5_000;
 
 /** Similarity a candidate must reach when the document declares its source. */
 const DECLARED_SOURCE_MIN_SIMILARITY = 0.2;
@@ -205,10 +212,13 @@ function stripCopySuffix(stem: string): string {
  * base: "report.pdf.md", ext: "md", stem: "report.pdf", innerBase:
  * "report.pdf", innerStem: "report", innerExt: "pdf", cleanStem: "report.pdf",
  * strippedCopyStem: "report.pdf" }`, which is exactly what the sibling tiers
- * need to see the PDF behind the conversion.
+ * need to see the PDF behind the conversion. The input is NFC-normalized so a
+ * macOS NFD name and an NFC name decompose identically.
  */
 export function canonicalStemInfo(filenameOrUri: string): CanonicalStemInfo {
-  const raw = typeof filenameOrUri === "string" ? filenameOrUri.trim() : "";
+  // macOS exports NFD (`A\u0308pfel`) while most other sources are NFC
+  // (`Äpfel`); one spelling keeps every comparison below meaningful.
+  const raw = (typeof filenameOrUri === "string" ? filenameOrUri : "").normalize("NFC").trim();
   // Query strings and fragments never identify the document.
   let rest = raw.replace(/[?#].*$/u, "");
   let scheme = "";
@@ -395,8 +405,47 @@ export function findActiveDocumentBySourceUri(
   return { sourceUri, evidenceId, evidenceIds };
 }
 
-/** Active `.md` / `.markdown` / `.mdx` source URIs of exactly one scope. */
-function listActiveMarkdownSources(engine: CortexEngine, scopeId: string): string[] {
+/** Escape SQL `LIKE` metacharacters so a filename is matched literally. */
+function escapeLikePattern(value: string): string {
+  return value.replace(/[%_\\]/gu, "\\$&");
+}
+
+/**
+ * Active `.md` / `.markdown` / `.mdx` source URIs of one scope whose *name*
+ * can be a sibling of the incoming document.
+ *
+ * The name filter lives in SQL, not in a blind `LIMIT` over the scope: the
+ * `LIKE` needles cover `<stem>.md`, `<stem>.<ext>.md` under any directory and
+ * the v1 `<8hex>--<stem>.md` form, so a sibling at position 2,051 of a large
+ * scope is still found. Every spelling the pair of names can take is included
+ * (lowercased for ASCII case folding, original case because SQLite's
+ * `lower()` is ASCII-only, and NFC *and* NFD because macOS exports NFD while
+ * `canonicalStemInfo()` normalizes to NFC). The trailing `LIMIT` is a cost
+ * bound on a one-character stem, not a positional cut: rows only reach it
+ * after the name filter already selected them.
+ */
+function listActiveMarkdownSources(
+  engine: CortexEngine,
+  scopeId: string,
+  incoming: CanonicalStemInfo,
+): string[] {
+  const patterns: string[] = [];
+  const seen = new Set<string>();
+  for (const stem of [incoming.stem, incoming.strippedCopyStem]) {
+    const trimmed = stem.trim();
+    if (trimmed.length === 0) continue;
+    for (const spelling of [trimmed, trimmed.toLowerCase()]) {
+      for (const form of [spelling.normalize("NFC"), spelling.normalize("NFD")]) {
+        for (const prefix of ["/", "--"]) {
+          const pattern = `%${prefix}${escapeLikePattern(form)}%`;
+          if (seen.has(pattern)) continue;
+          seen.add(pattern);
+          patterns.push(pattern);
+        }
+      }
+    }
+  }
+  if (patterns.length === 0) return [];
   try {
     const rows = engine.db
       .prepare(
@@ -405,10 +454,11 @@ function listActiveMarkdownSources(engine: CortexEngine, scopeId: string): strin
             AND (lower(source_uri) LIKE '%.md'
               OR lower(source_uri) LIKE '%.markdown'
               OR lower(source_uri) LIKE '%.mdx')
+            AND (${patterns.map(() => `lower(source_uri) LIKE ? ESCAPE '\\'`).join(" OR ")})
           ORDER BY source_uri ASC
           LIMIT ?`,
       )
-      .all<{ source_uri: string | null }>(scopeId, MAX_LISTED_MARKDOWN_SOURCES);
+      .all<{ source_uri: string | null }>(scopeId, ...patterns, MAX_LISTED_MARKDOWN_SOURCES);
     return rows
       .map((row) => row.source_uri)
       .filter((uri): uri is string => isNonEmptyString(uri));
@@ -540,11 +590,17 @@ function classifySiblingTier(
   const candidateCleanStem = candidate.cleanStem.toLowerCase();
   const candidateInnerStem = stripLegacyIdPrefix(candidate.innerStem).toLowerCase();
   const candidateInnerBaseClean = stripLegacyIdPrefix(candidate.innerBase).toLowerCase();
+  // The inner stem only names the same document when the conversion kept the
+  // incoming extension (`report.pdf.md` for `report.pdf`): `budget.docx.md`
+  // must never absorb `budget.xlsx`, however close the text is.
+  const incomingExt = incomingName.ext.toLowerCase();
+  const innerExtCompatible =
+    candidate.innerExt.length === 0 || candidate.innerExt === incomingExt;
   if (
     candidateInnerBase === incomingBase ||
     candidateInnerBaseClean === incomingBase ||
     candidateCleanStem === incomingStem ||
-    candidateInnerStem === incomingStem
+    (candidateInnerStem === incomingStem && innerExtCompatible)
   ) {
     return 2;
   }
@@ -597,7 +653,7 @@ export function findConvertedMarkdownTarget(
   const markdown = typeof incomingMarkdown === "string" ? incomingMarkdown : "";
 
   const shortlist: Array<{ sourceUri: string; tier: SiblingTier }> = [];
-  for (const candidateUri of listActiveMarkdownSources(engine, scopeId)) {
+  for (const candidateUri of listActiveMarkdownSources(engine, scopeId, incomingName)) {
     const candidate = canonicalStemInfo(candidateUri);
     const tier = classifySiblingTier(incomingPath, incomingName, candidate);
     if (tier === undefined) continue;
@@ -659,20 +715,52 @@ function sameEvidenceIdSet(existing: readonly string[], incoming: readonly strin
 }
 
 /**
+ * Does the already-active document carry this exact normalized body hash?
+ *
+ * The pre-write check R2a needs: the caller can ask before the new chunk ids
+ * exist, so an identical body under the same `sourceUri` is recognised from the
+ * stored `metadata.normalizedBodySha256` stamp instead of being superseded (or
+ * duplicated) just because the id set was not known yet.
+ */
+function storedBodyHashMatches(
+  engine: CortexEngine,
+  existing: ActiveDocumentRef,
+  bodyHash: string | undefined,
+): boolean {
+  if (bodyHash === undefined) return false;
+  for (const id of existing.evidenceIds.slice(0, 4)) {
+    let record: EvidenceRecord | undefined;
+    try {
+      record = engine.getEvidence(id);
+    } catch {
+      return false;
+    }
+    const stored = record?.metadata?.normalizedBodySha256;
+    if (typeof stored === "string" && stored.length > 0) return stored === bodyHash;
+  }
+  return false;
+}
+
+/**
  * Decide what to do with one incoming file, before any evidence is written.
  *
  * Order (each step is scope-isolated and read-only):
  *
  *  1. `mode: "none"` without `dedupeByContent` → `insert`.
- *  2. Exact `sourceUri` already active → the same chunk set means
- *     `unchanged_attach_media` (media is still registered onto the canonical
- *     parent), a different one means `supersede` with *every* stale id.
+ *  2. Exact `sourceUri` already active → the same chunk set *or* the same
+ *     normalized body hash means `unchanged_attach_media` (media is still
+ *     registered onto the canonical parent), a different one means `supersede`
+ *     with *every* stale id. With `mode: "none"` the identical-body case is
+ *     still recognised, but a changed file is never superseded.
  *  3. `dedupeByContent` hit (in-job map or metadata body hash) under another
  *     URI → `attach_media`: the text is skipped, the media is not.
  *  4. An interim-Markdown sibling (`findConvertedMarkdownTarget`): `auto`
  *     keeps a high-similarity conversion (`attach_media`, preserving the
  *     existing Tier D enrichment) and supersedes a stale/incomplete one.
  *  5. Otherwise → `insert`.
+ *
+ * Every non-`insert` plan carries a `target` with `matchKind` and
+ * `similarity`, so the caller branches on one shape.
  */
 export function resolveReconcilePlan(
   engine: CortexEngine,
@@ -685,26 +773,44 @@ export function resolveReconcilePlan(
   const markdown = typeof options.markdown === "string" ? options.markdown : "";
   const dedupeByContent = options.dedupeByContent === true;
   const newEvidenceIds = [...(options.newEvidenceIds ?? [])];
+  const bodyHash = isNonEmptyString(options.normalizedBodySha256)
+    ? options.normalizedBodySha256
+    : undefined;
 
   if (mode === "none" && !dedupeByContent) return { action: "insert" };
 
-  if (mode !== "none" && sourceUri.length > 0) {
+  if (sourceUri.length > 0) {
     const existing = findActiveDocumentBySourceUri(engine, scopeId, sourceUri);
     if (existing !== undefined) {
-      if (sameEvidenceIdSet(existing.evidenceIds, newEvidenceIds)) {
-        return { action: "unchanged_attach_media", target: existing };
+      const unchanged =
+        sameEvidenceIdSet(existing.evidenceIds, newEvidenceIds) ||
+        storedBodyHashMatches(engine, existing, bodyHash);
+      if (mode !== "none") {
+        return {
+          action: unchanged ? "unchanged_attach_media" : "supersede",
+          target: {
+            ...existing,
+            matchKind: "exact_uri",
+            similarity: unchanged ? 1 : 0,
+          },
+        };
       }
-      return { action: "supersede", target: existing };
+      // `none` never supersedes, but `dedupeByContent` still recognises an
+      // identical body under the same URI instead of inserting a twin.
+      if (unchanged) {
+        return {
+          action: "unchanged_attach_media",
+          target: { ...existing, matchKind: "exact_uri", similarity: 1 },
+        };
+      }
     }
   }
 
   if (dedupeByContent) {
-    const bodyHash = isNonEmptyString(options.normalizedBodySha256)
-      ? options.normalizedBodySha256
-      : undefined;
     let duplicate: ActiveDocumentRef | undefined;
+    const seenSourceUri =
+      bodyHash !== undefined ? options.seenBodyHashes?.get(bodyHash) : undefined;
     if (bodyHash !== undefined) {
-      const seenSourceUri = options.seenBodyHashes?.get(bodyHash);
       if (isNonEmptyString(seenSourceUri) && seenSourceUri !== sourceUri) {
         duplicate = findActiveDocumentBySourceUri(engine, scopeId, seenSourceUri);
       }
