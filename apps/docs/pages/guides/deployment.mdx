@@ -264,11 +264,15 @@ that class:
   --ocr` on a machine that has its own OCR stack, and send the daemon text.
 
 Without any of the three, a scanned PDF produces no Markdown at all, so it fails
-cleanly as unreadable — `evidence.empty` (`<name> produced no readable text`)
-rather than a committed chunk of empty placeholder text, which is what a
-"successful" import of a scan used to look like. The PDF parser's own warning
-names the missing endpoint (`set doclingUrl or DOCLING_SERVICE_URL for OCR`), so
-the operator sees the fix, not just the failure.
+cleanly as unreadable — a per-file `pdf.no_extractable_text` (`422`) in the
+ingest job's `errors[]` rather than a committed chunk of empty placeholder text,
+which is what a "successful" import of a scan used to look like. Asking for
+server-side OCR (`ocr: true`) does not change that when `pdftoppm`/`tesseract`
+are absent from the image: OCR skips silently (`ENOENT`) and the file still fails
+closed, so nothing is faked and the daemon never crashes. The PDF parser's own
+warning names the missing endpoint
+(`set doclingUrl or DOCLING_SERVICE_URL for OCR`), so the operator sees the fix,
+not just the failure.
 
 `docker-compose.coolify.yml` passes every model role through as an optional
 environment value, including the fourth: `CORTEX_VISION_MODEL`,

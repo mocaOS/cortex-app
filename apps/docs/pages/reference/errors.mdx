@@ -1,6 +1,6 @@
 ---
 title: Errors
-description: The stable tool error codes, the REST/CLI envelope, how engine codes map to tool codes, and how status codes are chosen — including 413 ingest caps, 415 unsupported_format and the 503 vision_unconfigured / vision_unavailable capability answers.
+description: The stable tool error codes, the REST/CLI envelope, how engine codes map to tool codes, and how status codes are chosen — including 413 ingest caps, 415 unsupported_format, 422 pdf.no_extractable_text, 502 pdf.pdftotext_failed and the 503 vision_unconfigured / vision_unavailable capability answers.
 ---
 
 Cortex has one failure vocabulary across MCP, REST and the CLI. Every error
@@ -98,8 +98,9 @@ One function maps codes to status so the CLI and the daemon cannot disagree.
 | `409` | `tombstone_blocked`, `work_order.already_claimed`, `work_order.not_lease_owner`, `supersede.*`, `sync.invalid_signature` |
 | `413` | `payload_too_large` — a body above a transport limit, or an ingest file above its cap (90 MB per document, 10 MiB per image, 250 MiB per batch) |
 | `415` | `unsupported_format` — a file whose bytes are an unsupported binary (a plain `.zip`, a legacy binary `.doc`/`.xls`, a renamed non-raster). On a batch or directory ingest the same code is reported per file in the job's `errors`; `422` would blame the payload for a media type the parsers never accepted |
-| `422` | Every remaining domain error |
+| `422` | Every remaining domain error — including `pdf.no_extractable_text`: an ingest PDF produced no readable text after Docling, `pdftotext -layout`, the pure-JS reader and OCR (a requested OCR pass whose `pdftoppm`/`tesseract` binaries are missing skips silently and still yields this code). Text that is only CID glyph noise counts as nothing readable, so gibberish is never indexed. Reported per file in the job's `errors`; the rest of the batch still lands |
 | `500` | `internal_error` |
+| `502` | `pdf.pdftotext_failed` — poppler is installed but failed on that ingest file (crash, non-zero exit, timeout), so the extractor is at fault rather than the document. Reported per file in the job's `errors`; fix or remove poppler on the daemon, or configure Docling, and re-send that file. A missing `pdftotext` binary is not this code: it simply falls back to the pure-JS reader |
 | `429` | Reserved for per-scope rate limiting |
 | `501` | Reserved for an unconfigured role |
 | `503` | An optional capability is unconfigured or refused — `llm_ingestion_not_configured` from `POST /v1/enrich`, `vision_unconfigured` (no vision role resolved) or `vision_unavailable` (the provider rejected image input) from `POST /v1/vision`. Configure or enable the role; retrying the same request never helps |
@@ -133,6 +134,11 @@ request.
 - `unsupported_format` is a file, not a request: convert the `.zip`/legacy
   `.doc`/`.xls` (or the renamed binary) to a first-class format — XLSX, XML, PDF,
   DOCX — and re-send that one file. The rest of the batch already landed.
+- `pdf.no_extractable_text` is a scan: configure Docling
+  (`DOCLING_SERVICE_URL`, so the server OCRs) or send `ocr: true` /
+  `--ocr` with poppler and tesseract installed. `pdf.pdftotext_failed` is the
+  tool: fix or remove poppler on the daemon (or configure Docling) and re-send
+  that file. Neither code blames the rest of the batch, which already landed.
 - `vision_unconfigured` / `vision_unavailable` are configuration: set a
   vision-capable model (or point `CORTEX_VISION_MODEL` at one) and retry; the
   image bytes did nothing wrong.

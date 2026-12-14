@@ -3640,8 +3640,51 @@ paths:
         **Deduplication.** Optional `dedupeByContent: true` (multipart form field
         or JSON field) hashes the parsed body (whitespace- and case-inert) and
         skips a file whose normalised text an earlier active document already
-        carries, reporting it as `duplicateOf: <sourceUri>` in its receipt. Off
-        by default, so an ordinary batch is never silently deduplicated.
+        carries, reporting it as `duplicateOf: <sourceUri>` in its receipt and
+        counting it in the job's `duplicateFiles`. Off by default, so an ordinary
+        batch is never silently deduplicated. The skip is text-only: the file's
+        embedded images are still extracted and registered in the vision store
+        under the already-active parent document, counted in the receipt's
+        `mediaAttached` and the job's `mediaAttached`. A body-hash duplicate does
+        **not** increment `updatedFiles`.
+
+        **Idempotent re-ingest (`reconcile`).** `auto` (the default) reconciles
+        an incoming file against the scope's active evidence before anything is
+        written:
+
+        - the same `sourceUri` with unchanged content attaches media only —
+          `duplicateFiles` + `mediaAttached`, no new chunks, no `updatedFiles`;
+        - the same `sourceUri` with changed content supersedes the previous
+          revision: `updatedFiles` and the receipt's `updated: true`, with
+          `replacedSourceUri` when the uri moved;
+        - a raw original that matches an interim converted Markdown sibling
+          (`report.pdf` ⇄ `report.pdf.md`) keeps that document — preserving its
+          Tier D enrichment — while attaching the raw images (`updated: true`,
+          `updatedFiles`, `mediaAttached`; the text itself counts in
+          `duplicateFiles`, because it was already there); a stale conversion is
+          superseded instead.
+
+        `attach_media` never supersedes, `supersede` always replaces the matched
+        document, and `none` disables reconciliation (plain `dedupeByContent`
+        behaviour). `updatedFiles` and `mediaAttached` are always emitted on the
+        job, `0` when none.
+
+        **PDF extraction is Poppler-first and fail-closed.** The daemon tries
+        `Docling` (`DOCLING_SERVICE_URL`) → `pdftotext -layout` (poppler-utils,
+        before any pure-JS stream inflation) → the pure-JS `FlateDecode` +
+        `ToUnicode` CMap reader → optional bounded OCR (`ocr: true`,
+        `pdftoppm` + `tesseract`). Every layer is judged by a multi-signal
+        text-quality oracle (letter/word ratios, CID glyph noise, short-line
+        fragmentation, character entropy, numeric-table tolerance), so
+        multilingual German/Polish/Nordic/CJK prose and numeric tables stay
+        readable while glyph gibberish is never indexed. A PDF with nothing
+        readable fails **that file** with `code: "pdf.no_extractable_text"`
+        (`422`); an installed `pdftotext` that crashed, timed out or exited
+        non-zero fails it with `code: "pdf.pdftotext_failed"` (`502`). When
+        `ocr: true` is requested but `pdftoppm`/`tesseract` are not installed on
+        the server, OCR silently skips (`ENOENT`) and a scanned PDF still fails
+        closed as `pdf.no_extractable_text` — no placeholder text is indexed and
+        the daemon never crashes. The rest of the batch still lands.
 
         **Images.** `.png`, `.jpg`, `.jpeg`, `.webp` and `.gif` (or an
         `image/*` content type on one of those rasters) are recorded as
@@ -3675,13 +3718,35 @@ paths:
                 dedupeByContent:
                   type: boolean
                   default: false
-                  description: Skip a file whose normalised parsed body an earlier active document already carries; the receipt names `duplicateOf`.
+                  description: Skip a file whose normalised parsed body an earlier active document already carries; the receipt names `duplicateOf`, and its embedded images are still registered under that parent (`mediaAttached`).
+                reconcile:
+                  type: string
+                  enum: [auto, attach_media, supersede, none]
+                  default: auto
+                  description: |
+                    Idempotent re-ingest policy (`attach-media` accepted).
+                    `auto` attaches media to an unchanged document, supersedes a
+                    changed one under the same `sourceUri` and reconciles a raw
+                    original with its interim converted Markdown sibling;
+                    `attach_media` never supersedes, `supersede` always replaces
+                    the matched document, `none` disables reconciliation.
+                ocr:
+                  type: boolean
+                  default: false
+                  description: |
+                    Run the daemon's bounded OCR pass (`pdftoppm` + `tesseract`)
+                    on accepted files that yield no text. When those binaries
+                    are missing on the server, OCR silently skips (`ENOENT`) and
+                    a scanned PDF still fails closed as a per-file
+                    `pdf.no_extractable_text` (`422`) in `errors[]` — never
+                    placeholder text, never a crashed daemon.
           application/json:
             schema:
               $ref: "#/components/schemas/IngestBatchRequest"
             example:
               scopeId: scope:private
               chunk: true
+              reconcile: auto
               files:
                 - name: handbook.md
                   text: "# Team handbook\n…"
@@ -3737,7 +3802,28 @@ paths:
         `dedupeByContent: true` skips a file whose normalised parsed body an
         earlier active document already carries — the normal case when a v1
         `documents-N-files.zip` was extracted twice and produced
-        `foo.docx` plus `foo (1).docx`.
+        `foo.docx` plus `foo (1).docx`. The skip is text-only: embedded images
+        are still extracted and registered under the already-active parent
+        document (`mediaAttached`).
+
+        `reconcile` (default `auto`) makes a re-run idempotent: a file whose
+        `sourceUri` is already active attaches media when its content is
+        unchanged (`duplicateFiles` + `mediaAttached`, not `updatedFiles`) and
+        supersedes the previous revision when it changed (`updatedFiles`,
+        `updated: true`); a raw original that matches an interim converted
+        Markdown sibling keeps that document — preserving its Tier D enrichment
+        — while attaching the raw images (`updatedFiles`, `mediaAttached`), and
+        `supersede` replaces the interim Markdown cleanly. `attach_media` never
+        supersedes, `none` disables reconciliation. `ocr: true` runs the
+        daemon's bounded local OCR pass on files that yield no text; when
+        `pdftoppm`/`tesseract` are missing it skips silently (`ENOENT`) and the
+        scanned file still fails closed as `pdf.no_extractable_text`.
+
+        PDFs are extracted Poppler-first (`Docling → pdftotext → pure-JS →
+        optional OCR`) behind a multi-signal quality oracle and fail closed per
+        file with `code: "pdf.no_extractable_text"` (`422`) or
+        `code: "pdf.pdftotext_failed"` (`502`) — a scan is never indexed as
+        glyph gibberish, and the rest of the directory still lands.
       operationId: ingestDir
       requestBody:
         required: true
@@ -3749,6 +3835,7 @@ paths:
               path: /data/imports/handbook
               chunk: true
               dedupeByContent: true
+              reconcile: auto
       responses:
         "202":
           description: The directory job was accepted.
@@ -11112,8 +11199,26 @@ components:
             accepted). Each parsed body is normalised (lower-cased, whitespace
             collapsed) and SHA-256 hashed; a file whose hash matches an earlier
             active document is skipped, no chunks are written, and its receipt
-            carries `duplicateOf` with the source uri it matched. Off by
-            default.
+            carries `duplicateOf` with the source uri it matched, while its
+            embedded images are still registered under that parent
+            (`mediaAttached`). Off by default.
+        reconcile:
+          type: string
+          enum: [auto, attach_media, supersede, none]
+          default: auto
+          description: |
+            Idempotent re-ingest policy (`attach-media` is accepted as a
+            spelling of `attach_media`). `auto` attaches media to an unchanged
+            document, supersedes a changed one under the same `sourceUri`, and
+            reconciles a raw original with its interim converted Markdown
+            sibling (attachment preserves that document's Tier D enrichment, a
+            stale conversion is superseded). `attach_media` never supersedes,
+            `supersede` always replaces the matched document, `none` disables
+            reconciliation.
+        ocr:
+          type: boolean
+          default: false
+          description: Run the daemon's bounded OCR pass (`pdftoppm` 200 dpi + `tesseract` `deu+eng`, page- and deadline-bounded) on accepted files that yield no text. When those binaries are missing on the server, OCR silently skips (`ENOENT`) and a scanned PDF still fails closed as a per-file `pdf.no_extractable_text` (`422`) in `errors[]`; nothing is faked.
         files:
           type: array
           items:
@@ -11148,7 +11253,16 @@ components:
         dedupeByContent:
           type: boolean
           default: false
-          description: Skip a file whose normalised parsed body an earlier active document already carries (`dedupe_by_content` accepted).
+          description: Skip a file whose normalised parsed body an earlier active document already carries (`dedupe_by_content` accepted); its embedded images are still registered under that parent (`mediaAttached`).
+        reconcile:
+          type: string
+          enum: [auto, attach_media, supersede, none]
+          default: auto
+          description: Idempotent re-ingest policy (`attach-media` accepted). `auto` reconciles against the same `sourceUri` and against interim converted Markdown siblings without creating duplicates; `attach_media` never supersedes, `supersede` replaces the matched document, `none` disables reconciliation.
+        ocr:
+          type: boolean
+          default: false
+          description: Run the daemon's bounded OCR pass (`pdftoppm` + `tesseract`) on files that yield no text. Missing binaries skip silently (`ENOENT`), and the scanned file still fails closed as a per-file `pdf.no_extractable_text` (`422`).
       additionalProperties: false
     IngestAccepted:
       type: object
@@ -11290,7 +11404,27 @@ components:
             Set when `dedupeByContent` recognised this file's normalised body as
             an exact duplicate of an already-active document: the source uri it
             duplicated. No chunks were written for this file, and the job counts
-            it in `duplicateFiles`.
+            it in `duplicateFiles`. Its embedded images are still extracted and
+            registered under that parent (`mediaAttached`).
+        updated:
+          type: boolean
+          description: |
+            True when this file updated an existing document in place instead of
+            creating a second one: a same-uri supersede (its new revision
+            replaced the previous chunks) or a raw original reconciled into its
+            interim converted Markdown sibling (`markdown_sibling` attach or
+            supersede). Counted in the job's `updatedFiles`. A pure
+            `dedupeByContent` body-hash skip under a different filename
+            (`foo (1).docx` → `foo.docx`) sets `duplicateOf` and the job's
+            `duplicateFiles` instead — plus `mediaAttached` when its images are
+            attached — and does not increment `updatedFiles`.
+        replacedSourceUri:
+          type: string
+          description: The source uri the superseded revision lived under, when reconciliation replaced a document whose uri differed (an interim converted Markdown sibling, a copy-suffixed name).
+        mediaAttached:
+          type: integer
+          minimum: 0
+          description: Embedded raster images this file registered in the vision store — on a fresh container document its own images, on a deduped or reconciled file the images attached to the existing parent evidence.
       additionalProperties: false
     IngestJob:
       type: object
@@ -11326,6 +11460,23 @@ components:
         duplicateFiles:
           type: integer
           description: Files skipped by `dedupeByContent` because an earlier active document already carried their normalised body.
+        updatedFiles:
+          type: integer
+          minimum: 0
+          description: |
+            Always emitted (`0` when none). Files that updated an existing
+            document in place instead of creating a new one: a same-uri
+            supersede, or a raw original reconciled into its interim converted
+            Markdown sibling (`markdown_sibling` attach or supersede). A pure
+            body-hash duplicate is counted in `duplicateFiles`, not here.
+        mediaAttached:
+          type: integer
+          minimum: 0
+          description: |
+            Always emitted (`0` when none). Embedded raster images this job
+            registered in the vision store — both on freshly inserted container
+            documents and on deduped or reconciled files, where the images are
+            attached to the existing parent evidence.
         blockedFiles:
           type: integer
           description: Files refused by a value tombstone (`tombstone_blocked`).
@@ -11365,7 +11516,15 @@ components:
           type: string
         errors:
           type: array
-          description: The first 50 file-level failures; a `code` is carried when it is stable (`unsupported_format`, `payload_too_large`, `evidence.empty`, …). An answer read from the durable ledger carries `error` and `progress` instead.
+          description: |
+            The first 50 file-level failures; a `code` is carried when it is
+            stable. Ingest-level codes keep their HTTP meaning even inside a
+            job: `unsupported_format` (`415`), `payload_too_large` (`413`),
+            `pdf.no_extractable_text` (`422`, nothing readable after Docling,
+            `pdftotext`, the pure-JS reader and OCR), `pdf.pdftotext_failed`
+            (`502`, poppler is installed but crashed, timed out or exited
+            non-zero on this file). An answer read from the durable ledger
+            carries `error` and `progress` instead.
           items:
             type: object
             required: [filename, message]
@@ -11376,14 +11535,18 @@ components:
                 type: string
               code:
                 type: string
-                description: Stable machine code when one exists (`unsupported_format`, `payload_too_large`, `evidence.empty`, `tombstone_blocked`, …).
+                description: |
+                  Stable machine code when one exists — `unsupported_format`,
+                  `payload_too_large`, `evidence.empty`,
+                  `pdf.no_extractable_text`, `pdf.pdftotext_failed`,
+                  `tombstone_blocked`, …
             additionalProperties: false
         error:
           type: string
           description: One-line job-level failure, present on a durable-ledger answer when the run failed.
         items:
           type: array
-          description: One receipt per accepted file, including image facts, written evidence ids, parser warnings and `duplicateOf`.
+          description: One receipt per accepted file, including image facts, written evidence ids, parser warnings, `duplicateOf` and reconciliation facts (`updated`, `replacedSourceUri`, `mediaAttached`).
           items:
             $ref: "#/components/schemas/IngestItemReceipt"
         graphEntities:

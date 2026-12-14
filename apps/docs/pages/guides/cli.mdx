@@ -56,7 +56,7 @@ how harnesses hand Cortex a structured payload.
 | `worker` | Drain governed work orders with `CORTEX_BUILDER_*` | `--concurrency`, `--max-tokens`, `--max-orders` |
 | `ingest-git <repoPath>` | Feed a git repository into signed evidence | `--work-orders` |
 | `ingest-file <filePath>` | Parse one HTML/CSV/DOCX/PPTX/EPUB/PDF/JSON/YAML file into evidence | `--chunk` |
-| `ingest-dir <dir\|zip>` | Recursively import a document tree — or a `.zip` archive, including a v1 `documents-N-files.zip` — as evidence: resumable, deduplicated, 90 MB per file | `--chunk`, `--dedupe-content`, `--checkpoint`, `--raw-zip`, `--local-parse`, `--ocr`, `--daemon`, `--api-key`, `--batch-files`, `--batch-bytes`, `--work-orders` |
+| `ingest-dir <dir\|zip>` | Recursively import a document tree — or a `.zip` archive, including a v1 `documents-N-files.zip` — as evidence: resumable, deduplicated, 90 MB per file | `--chunk`, `--dedupe-content`, `--reconcile`, `--checkpoint`, `--raw-zip`, `--local-parse`, `--ocr`, `--daemon`, `--api-key`, `--batch-files`, `--batch-bytes`, `--work-orders` |
 | `watch-dir <dirPath>` | Feed a directory once or continuously | `--once`, `--work-orders` |
 | `export-md <outDir>` | Export the scope as an OKF v0.2 Markdown vault | `--scope` |
 | `import-v1 <zipOrDir>` | Import a Cortex v1 library losslessly — streaming, batched, checkpointed and resumable | `--dry-run`, `--include-collections`, `--env-file <path>`, `--allow-default-embedder` |
@@ -373,18 +373,31 @@ cortex ingest-dir ./knowledge --chunk
 cortex ingest-dir documents-3-files.zip --daemon http://127.0.0.1:8787 \
   --checkpoint import.ckpt.json --dedupe-content
 
+# a re-import that must not duplicate the library it already has
+cortex ingest-dir documents/ --daemon "$CORTEX_URL" --reconcile auto --chunk
+
 # no Docling on the target: parse and OCR here, upload clean Markdown
 cortex ingest-dir scans/ --daemon "$CORTEX_URL" --local-parse --ocr
 ```
+
+Raw import is the **primary production path**: `cortex ingest-dir <zip|dir>
+--daemon <url> --checkpoint <file> --chunk` uploads the original bytes and the
+server extracts them (`Docling → pdftotext -layout → pure-JS → optional OCR`,
+every layer behind the same multi-signal quality oracle). No `--local-parse` is
+needed for text PDFs, and no `--ocr` either: the server already runs
+Poppler-first. A PDF that yields nothing readable fails that one file with
+`pdf.no_extractable_text`, and an installed `pdftotext` that failed on it fails
+it with `pdf.pdftotext_failed` — never glyph gibberish in the index.
 
 | Flag | Behaviour |
 | --- | --- |
 | `--daemon <url>` | Upload to that daemon (or `CORTEX_URL`); never opens SQLite. With no daemon the command parses locally and writes directly — stop `cortex serve` first, since one process writes the file |
 | `--api-key <key>` | Daemon key for the proxied path (or `CORTEX_API_KEY`) |
 | `--checkpoint <path>` | Resume file. Every completed file and its normalised-body hash is recorded, so a rerun after an interruption skips finished work and `--dedupe-content` still spans runs. Fails closed on an unreadable, non-JSON, wrong-version or other-scope checkpoint |
-| `--dedupe-content` | Skip a document whose normalised text (lower-cased, whitespace collapsed) an earlier file already carried — the `foo.docx` / `foo (1).docx` case. The report names the file it duplicated |
-| `--local-parse` | Parse locally (Markdown, text, HTML, CSV, JSON/YAML, DOCX, PPTX, XLSX, EPUB, XML, PDF) and upload clean Markdown instead of raw files |
-| `--ocr` | With `--local-parse`: OCR scanned PDFs through `pdftoppm` + `tesseract`. Missing binaries are reported in `warnings`, never faked |
+| `--dedupe-content` | Skip a document whose normalised text (lower-cased, whitespace collapsed) an earlier file already carried — the `foo.docx` / `foo (1).docx` case. The report names the file it duplicated. Text only: embedded images are still registered under the existing document |
+| `--reconcile <auto\|attach_media\|supersede\|none>` | Idempotent re-ingest policy, default `auto`. `auto` attaches media to an unchanged document, supersedes a changed one under the same URI, and reconciles a raw original with its interim converted Markdown sibling (keeping that document's Tier D enrichment); `attach_media` never supersedes, `supersede` replaces the matched document, `none` disables reconciliation. The summary reports `updatedFiles` and `mediaAttached` |
+| `--local-parse` | Parse locally (Markdown, text, HTML, CSV, JSON/YAML, DOCX, PPTX, XLSX, EPUB, XML, PDF) and upload clean Markdown instead of raw files. Optional: the daemon parses raw bytes itself |
+| `--ocr` | Without `--local-parse`: ask the server for its bounded OCR pass, which also works on a raw daemon import. With `--local-parse`: OCR scanned PDFs locally through `pdftoppm` + `tesseract`. Missing binaries never fake a read: locally they appear in `warnings`/`parseWarnings`, and server-side OCR skips silently (`ENOENT`), so the scanned file fails closed as a per-file `pdf.no_extractable_text` (`422`) in `failures[]` |
 | `--batch-files <n>` / `--batch-bytes <n>` | Files (default 20) and bytes (default 10,000,000) per daemon batch |
 | `--chunk` | Chunk every document structurally; long documents chunk automatically anyway |
 | `--raw-zip` | Ingest a **v1 library** export ZIP entry-by-entry as raw files. A plain `documents-N-files.zip` needs no flag, and a library export without `--raw-zip` is refused with a message naming `cortex import-v1` |
@@ -392,9 +405,23 @@ cortex ingest-dir scans/ --daemon "$CORTEX_URL" --local-parse --ocr
 
 Limits are the daemon's: **90 MB** per document, 10 MiB per image, 250 MiB and
 2,000 files per batch. Server-side directory ingest reports an oversized file in
-`failedFiles`, `skippedFiles` and `errors` — never a silent drop. The JSON
-summary carries per-file `warnings`, `duplicateOf`, the completed and skipped
-counts, and the checkpoint path actually written.
+`failedFiles`, `skippedFiles` and `errors` — never a silent drop.
+
+The `--json` summary reports the job-level counters — `updatedFiles` (documents
+updated in place: a same-uri supersede or a raw original reconciled into its
+interim Markdown sibling) and `mediaAttached` (embedded images registered in the
+vision store, on fresh documents and on deduped/reconciled ones) — both summed
+across every daemon batch, plus `duplicates`, `contentDuplicates` and
+`dedupedFiles` as `{ path, duplicateOf }` pairs. Typed failures arrive in
+`failures[]` as `{ path, error, code }`, with `code` carrying
+`pdf.no_extractable_text`, `pdf.pdftotext_failed`, `unsupported_format`,
+`payload_too_large` and the other stable codes. Per-file `updated` /
+`mediaAttached` live in the daemon's `items` receipts on
+`GET /v1/ingest/status`, not in the CLI envelope. The summary also carries the
+completed and skipped counts and the checkpoint path actually written. A PDF that
+yields no readable text appears in `failures[]` with `pdf.no_extractable_text`
+(or `pdf.pdftotext_failed` when poppler itself failed on the file), and the run
+continues with the remaining files.
 
 ### `vision [status|abort]`
 
