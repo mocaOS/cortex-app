@@ -4568,10 +4568,16 @@ interface RoleCapabilities {
 function roleCapabilities(ctx: CortexHttpContext, always: boolean): RoleCapabilities {
   const out: RoleCapabilities = {};
   const vision = visionCapability(ctx);
-  // A configured (or latched-unavailable) role is always worth reporting; an
-  // explicit 3-light summary from `cortex serve` is otherwise left untouched so
-  // a caller that persisted its own summary keeps reading byte-identical.
-  if (always || vision.active || vision.reason === "vision_unavailable") {
+  // A configured role, a latched "the provider refused images" and an
+  // undecided probe are all worth reporting; an explicit 3-light summary from
+  // `cortex serve` is otherwise left untouched so a caller that persisted its
+  // own summary keeps reading byte-identical.
+  if (
+    always ||
+    vision.active ||
+    vision.reason === "vision_unavailable" ||
+    vision.reason === "vision_probe_failed"
+  ) {
     out.vision = vision;
   }
   const docling = { configured: Boolean(process.env.DOCLING_SERVICE_URL?.trim()) };
@@ -8482,10 +8488,23 @@ interface IngestParseOptions {
   maxFileBytes: number;
 }
 
-function isAbortLikeError(error: unknown): boolean {
+/**
+ * True when a thrown value means "an operator/transport cancellation", never
+ * "this file went wrong".
+ *
+ * The runtime's own `AbortError` (what `parseDocument` raises on an aborted
+ * signal) and the worker's typed `llm.aborted` are cancellations. A generic
+ * `TimeoutError` is emphatically **not**: a five-minute Docling timeout is one
+ * file's failure, and treating it as a job-wide operator stop would silently
+ * cancel the remaining import.
+ */
+function isAbortLikeError(error: unknown, signalAborted: boolean): boolean {
+  if (signalAborted) return true;
   if (error === null || typeof error !== "object") return false;
   const name = (error as { name?: unknown }).name;
-  return name === "AbortError" || name === "TimeoutError";
+  if (name === "AbortError") return true;
+  const code = (error as { code?: unknown }).code;
+  return code === "llm.aborted";
 }
 
 /**
@@ -8981,11 +9000,21 @@ async function runIngestJob(
       });
       daemonHeartbeatJob(ctx, job.id, job.kind);
     };
-    /** Attach the images of every already-committed file in the queue. */
+    /**
+     * Attach the images of every already-committed file in the queue.
+     *
+     * Fail-safe with its own `try/catch`: image provenance is derived, so a
+     * corrupt container or a thrown store write can never fail a text ingest —
+     * and it never hides a failure of the `flush()` that precedes it.
+     */
     const drainMedia = async (): Promise<void> => {
-      const queued = mediaQueue.splice(0);
-      for (const item of queued) {
-        await registerIngestMedia(ctx, job, item, signal, registeredImages);
+      try {
+        const queued = mediaQueue.splice(0);
+        for (const item of queued) {
+          await registerIngestMedia(ctx, job, item, signal, registeredImages);
+        }
+      } catch {
+        /* image registration must never fail text ingest */
       }
     };
     const consume = async (
@@ -9074,16 +9103,9 @@ async function runIngestJob(
         await consume(name, bytes, index, mimeType);
         job.processedFiles += 1;
         if (job.items[index]?.warnings !== undefined) job.warningFiles += 1;
-        // A media-capable file is flushed on its own so its *first committed*
-        // evidence id is known before the images are registered, and so a 90 MB
-        // document's bytes are not held in memory behind 400 queued chunks.
-        if (mediaQueue.length > 0) {
-          await flush();
-          await drainMedia();
-        }
       } catch (error) {
         job.processedFiles += 1;
-        if (signal.aborted || isAbortLikeError(error)) {
+        if (isAbortLikeError(error, signal.aborted)) {
           cancelled = true;
         } else {
           recordIngestError(job, name, error);
@@ -9102,6 +9124,19 @@ async function runIngestJob(
           });
           daemonHeartbeatJob(ctx, job.id, job.kind);
         }
+      }
+      // Outside the per-file `try/catch` on purpose.
+      //
+      // A media-capable file is flushed on its own so its *first committed*
+      // evidence id is known before its images are registered, and so a 90 MB
+      // document's bytes are not held behind 400 queued chunks. A
+      // `recordEvidenceBatch` failure here must reach the job's outer `catch`
+      // and fail the job loudly: `flush()` already spliced those chunks out of
+      // `pending`, so blaming one file would report a clean import over lost
+      // evidence. `drainMedia()` stays fail-safe internally.
+      if (mediaQueue.length > 0) {
+        await flush();
+        await drainMedia();
       }
     };
 
@@ -9161,7 +9196,7 @@ async function runIngestJob(
       job.status = "completed";
     }
   } catch (error) {
-    if (signal.aborted || isAbortLikeError(error)) {
+    if (isAbortLikeError(error, signal.aborted)) {
       cancelled = true;
       job.status = "cancelled";
     } else {
@@ -9230,14 +9265,21 @@ function ingestJobProgress(job: IngestJob): JsonObject {
  * Remaining wall-clock estimate, from the bytes actually parsed so far.
  *
  * `undefined` until at least one byte has been processed (a ratio over zero is
- * a lie), and once the job has parsed every byte it was given (there is nothing
- * left to estimate).
+ * a lie), once the job has parsed every byte it was given (there is nothing
+ * left to estimate), and for every terminal status — a settled job that failed
+ * after a `readFileSync` error must never show a leftover non-zero `etaMs`.
  */
 function ingestEtaMs(job: IngestJob, elapsedMs: number | undefined): number | undefined {
+  if (isTerminalIngestJobStatus(job.status)) return undefined;
   if (elapsedMs === undefined || job.processedBytes <= 0 || job.bytes <= job.processedBytes) {
     return undefined;
   }
   return Math.round((elapsedMs / job.processedBytes) * (job.bytes - job.processedBytes));
+}
+
+/** A job with nothing left to drive: no estimate may survive it. */
+function isTerminalIngestJobStatus(status: IngestJobStatus): boolean {
+  return status === "completed" || status === "failed" || status === "cancelled";
 }
 
 function startIngestJob(ctx: CortexHttpContext, spec: IngestJobSpec): IngestJob {
@@ -9353,6 +9395,15 @@ function walkIngestDirectory(
       }
       if (size > maxFileBytes) {
         oversized.push({ name, path: full, byteLength: size });
+        // Enforced *before* the `continue`: a directory of 20,000 oversized
+        // files must not walk the whole tree (and hold every entry) just because
+        // none of them became a queued entry.
+        if (entries.length + oversized.length > maxFiles) {
+          throw new CortexError(
+            "payload_too_large",
+            `directory ingest accepts at most ${maxFiles} files`,
+          );
+        }
         continue;
       }
       entries.push({ name, path: full, byteLength: size });

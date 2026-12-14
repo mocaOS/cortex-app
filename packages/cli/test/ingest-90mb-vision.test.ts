@@ -703,6 +703,64 @@ describe("warnings and observability", () => {
     expect(allJob.evidenceCount).toBe(0);
   });
 
+  test("a batch-write failure fails the whole job loudly (never buries it in one file)", async () => {
+    const runtime = await startServer();
+    // Fail the commit of the *batch*, exactly where a swallowed error would
+    // blame a single file after its neighbours' chunks were spliced out.
+    (runtime.engine as unknown as { recordEvidenceBatch: unknown }).recordEvidenceBatch =
+      async () => {
+        throw new Error("batch write exploded");
+      };
+    const accepted = await uploadForm(runtime.url, [
+      { name: "one.md", bytes: text("# One\n\nOnedoc body."), type: "text/markdown" },
+      { name: "two.md", bytes: text("# Two\n\nTwodoc body."), type: "text/markdown" },
+    ]);
+    expect(accepted.status).toBe(202);
+    const job = await waitForJob(runtime.url, String(accepted.json.jobId));
+    expect(job.status).toBe("failed");
+    const errors = job.errors as Json[];
+    expect(String(errors[0]?.message)).toContain("batch write exploded");
+    // A settled job never carries a leftover estimate.
+    expect(job.etaMs).toBeUndefined();
+  });
+
+  test("a vision-store failure never fails the text ingest it decorates", async () => {
+    const runtime = await startServer();
+    (runtime.engine.visionStore as unknown as { registerImage: unknown }).registerImage = () => {
+      throw new Error("vision store down");
+    };
+    const { docx } = buildDocxWithImage("Vision store host");
+    const accepted = await uploadForm(runtime.url, [
+      {
+        name: "host.docx",
+        bytes: docx,
+        type: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+      },
+      { name: "plain.md", bytes: text("# Plain\n\nPlainbody survives."), type: "text/markdown" },
+    ]);
+    expect(accepted.status).toBe(202);
+    const job = await waitForJob(runtime.url, String(accepted.json.jobId));
+    expect(job.status).toBe("completed");
+    expect(job.failedFiles).toBe(0);
+    expect(job.evidenceCount).toBe(2);
+  });
+
+  test("the file-count bound applies to oversized entries too", async () => {
+    const root = tempDir("cortex-ingest-many-oversize-");
+    // 10,001 sparse files, every one over the cap: the walk must refuse on the
+    // count instead of walking (and holding) an unbounded tree.
+    for (let index = 0; index < 10_001; index += 1) {
+      const path = join(root, `big-${index}.md`);
+      writeFileSync(path, "");
+      truncateSync(path, 90_000_001);
+    }
+    const runtime = await startServer({ ingestDirs: [root] });
+    const rejected = await call(runtime.url, "POST", "/v1/ingest/dir", { path: root });
+    expect(rejected.status).toBe(413);
+    expect(rejected.json.code).toBe("payload_too_large");
+    expect(String(rejected.json.error)).toContain("at most 10000 files");
+  }, 180_000);
+
   test(
     "POST /v1/ingest/abort cancels a running job and reports cancelled",
     async () => {
@@ -1342,6 +1400,206 @@ describe("vision end-to-end", () => {
       const idleAbort = await client.abortVision({ scopeId: DEFAULT_PRIVATE_SCOPE_ID });
       expect(idleAbort.aborted).toBe(false);
       expect(idleAbort.status).toBe("idle");
+    },
+    180_000,
+  );
+});
+
+// ---------------------------------------------------------------------------
+// Scoped-key isolation (OB-17) for the new routes
+// ---------------------------------------------------------------------------
+
+interface KeyedCall {
+  status: number;
+  json: Json;
+}
+
+async function callWithKey(
+  base: string,
+  apiKey: string,
+  method: string,
+  path: string,
+  body?: unknown,
+): Promise<KeyedCall> {
+  const response = await fetch(`${base}${path}`, {
+    method,
+    headers: { "content-type": "application/json", "x-api-key": apiKey },
+    ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+  });
+  const payload = await response.text();
+  return { status: response.status, json: (payload ? JSON.parse(payload) : {}) as Json };
+}
+
+describe("scoped-key isolation (OB-17)", () => {
+  test(
+    "a key scoped to one scope cannot read, start or abort another scope's work, and a read key cannot start or abort",
+    async () => {
+      const ALPHA = "scope:alpha";
+      const BETA = "scope:beta";
+      const fake = fakeVisionClient("isolation-vision");
+      const runtime = await startServer({
+        builderLlm: {
+          baseUrl: "http://127.0.0.1:9/v1",
+          model: "isolation-vision",
+          endpointLabel: "http://127.0.0.1:9",
+        },
+        visionClient: fake.client,
+        visionFetchImpl: capableVisionFetch("isolation-vision"),
+      });
+
+      // Everything below happens in open mode: the two scopes and the beta
+      // jobs must exist BEFORE the first key locks the daemon.
+      const alpha = await call(runtime.url, "POST", "/v1/scopes", {
+        id: ALPHA,
+        name: "Alpha",
+        kind: "team",
+      });
+      expect(alpha.status).toBe(200);
+      const beta = await call(runtime.url, "POST", "/v1/scopes", {
+        id: BETA,
+        name: "Beta",
+        kind: "team",
+      });
+      expect(beta.status).toBe(200);
+
+      // A beta ingest job (it may already have settled; the abort route checks
+      // the job's scope before it looks at its status).
+      const betaIngest = await uploadForm(
+        runtime.url,
+        [{ name: "beta.md", bytes: text("# Beta\n\nBetadoc body."), type: "text/markdown" }],
+        { scopeId: BETA },
+      );
+      expect(betaIngest.status).toBe(202);
+      const betaIngestJobId = String(betaIngest.json.jobId);
+      expect((await waitForJob(runtime.url, betaIngestJobId)).status).toBe("completed");
+
+      // A beta vision job: one DOCX with an embedded image, then the backfill.
+      const { docx } = buildDocxWithImage("Betavision host document");
+      const betaDoc = await uploadForm(
+        runtime.url,
+        [
+          {
+            name: "beta-diagram.docx",
+            bytes: docx,
+            type: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+          },
+        ],
+        { scopeId: BETA },
+      );
+      expect(betaDoc.status).toBe(202);
+      expect((await waitForJob(runtime.url, String(betaDoc.json.jobId))).status).toBe("completed");
+      const betaVision = await call(runtime.url, "POST", "/v1/vision", { scopeId: BETA });
+      expect(betaVision.status).toBe(202);
+      const betaVisionJobId = String(betaVision.json.jobId);
+      expect((await waitForVisionJob(runtime.url, betaVisionJobId)).status).toBe("completed");
+
+      // Keys: an admin bootstrap (needed because the first key locks the
+      // daemon), an alpha writer and an alpha reader.
+      const admin = await call(runtime.url, "POST", "/v1/keys", {
+        name: "bootstrap-admin",
+        role: "admin",
+      });
+      expect(admin.status).toBe(201);
+      const adminKey = String(admin.json.key);
+      const writer = await callWithKey(runtime.url, adminKey, "POST", "/v1/keys", {
+        name: "alpha-writer",
+        role: "write",
+        scopes: [ALPHA],
+      });
+      expect(writer.status).toBe(201);
+      const alphaKey = String(writer.json.key);
+      const reader = await callWithKey(runtime.url, adminKey, "POST", "/v1/keys", {
+        name: "alpha-reader",
+        role: "read",
+        scopes: [ALPHA],
+      });
+      expect(reader.status).toBe(201);
+      const readerKey = String(reader.json.key);
+
+      // --- a key scoped to alpha never touches beta -------------------------
+      const crossStatus = await callWithKey(
+        runtime.url,
+        alphaKey,
+        "GET",
+        `/v1/vision/status?jobId=${encodeURIComponent(betaVisionJobId)}`,
+      );
+      expect(crossStatus.status).toBe(403);
+      expect(crossStatus.json.code).toBe("scope_forbidden");
+
+      const crossStart = await callWithKey(runtime.url, alphaKey, "POST", "/v1/vision", {
+        scopeId: BETA,
+      });
+      expect(crossStart.status).toBe(403);
+      expect(crossStart.json.code).toBe("scope_forbidden");
+
+      const crossVisionAbort = await callWithKey(
+        runtime.url,
+        alphaKey,
+        "POST",
+        "/v1/vision/abort",
+        { jobId: betaVisionJobId },
+      );
+      expect(crossVisionAbort.status).toBe(403);
+      expect(crossVisionAbort.json.code).toBe("scope_forbidden");
+
+      const crossIngestAbort = await callWithKey(
+        runtime.url,
+        alphaKey,
+        "POST",
+        "/v1/ingest/abort",
+        { jobId: betaIngestJobId },
+      );
+      expect(crossIngestAbort.status).toBe(403);
+      expect(crossIngestAbort.json.code).toBe("scope_forbidden");
+
+      // The beta jobs survived both rejected aborts untouched.
+      const betaStillThere = await callWithKey(
+        runtime.url,
+        adminKey,
+        "GET",
+        `/v1/vision/status?jobId=${encodeURIComponent(betaVisionJobId)}`,
+      );
+      expect(betaStillThere.status).toBe(200);
+      expect(betaStillThere.json.status).toBe("completed");
+      expect(betaStillThere.json.imagesCaptioned).toBe(1);
+
+      // --- a read key observes but never starts or aborts --------------------
+      const readStart = await callWithKey(runtime.url, readerKey, "POST", "/v1/vision", {
+        scopeId: ALPHA,
+      });
+      expect(readStart.status).toBe(403);
+      expect(readStart.json.code).toBe("insufficient_role");
+
+      const readVisionAbort = await callWithKey(
+        runtime.url,
+        readerKey,
+        "POST",
+        "/v1/vision/abort",
+        { scopeId: ALPHA },
+      );
+      expect(readVisionAbort.status).toBe(403);
+      expect(readVisionAbort.json.code).toBe("insufficient_role");
+
+      const readIngestAbort = await callWithKey(
+        runtime.url,
+        readerKey,
+        "POST",
+        "/v1/ingest/abort",
+        { scopeId: ALPHA },
+      );
+      expect(readIngestAbort.status).toBe(403);
+      expect(readIngestAbort.json.code).toBe("insufficient_role");
+
+      const readStatus = await callWithKey(
+        runtime.url,
+        readerKey,
+        "GET",
+        `/v1/vision/status?scope=${encodeURIComponent(ALPHA)}`,
+      );
+      expect(readStatus.status).toBe(200);
+      expect(readStatus.json.scopeId).toBe(ALPHA);
+      expect(readStatus.json.status).toBe("idle");
+      expect(readStatus.json.visionCoverage).toMatchObject({ imagesTotal: 0 });
     },
     180_000,
   );
