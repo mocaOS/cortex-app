@@ -494,8 +494,11 @@ a config file.
 
 **Step 1 — auto-detect.** `GET <baseUrl>/health` answers whether a daemon is already serving,
 the active `capabilities.tier` (`basic` | `improved` | `embeddings` | `full`) and the three
-lights — `capabilities.reranker.mode`, `capabilities.embeddings`,
-`capabilities.llmIngestion`. Then `cortex_sources({ action: "catalog" })` (or
+tier lights — `capabilities.reranker.mode`, `capabilities.embeddings`,
+`capabilities.llmIngestion` — plus the `ingest` ceilings and, when configured, the additive
+`capabilities.docling.configured` and `capabilities.vision` blocks (absent means no Docling /
+vision off). Then
+`cortex_sources({ action: "catalog" })` (or
 `GET /v1/connectors` when you only hold HTTP) returns every installed connector plugin with
 its live `configSchema`. Tier A is enough to work immediately: CPU rerank, zero keys, zero
 sockets, and nothing blocks the first upload.
@@ -678,6 +681,100 @@ the recall response is never blocked, jobs are deduped per `(scope, document)`, 
 
 Whenever you connect a source, report what you connected, into which scope, how it will stay
 fresh (`autoSyncMinutes` or a one-shot sync), and that deletion upstream retracts downstream.
+
+## Bulk document, ZIP & vision ingestion
+
+One note is a `cortex_record`; a corpus is a batch job with ceilings. Probe the daemon before
+the first byte, pick the path that matches the artifact, and read the per-item warnings instead
+of trusting a `200`.
+
+### Probe `/health` before you upload a large corpus
+
+```bash
+curl -s <baseUrl>/health | jq '{tier: .capabilities.tier, ingest, docling: .capabilities.docling, vision: .capabilities.vision}'
+```
+
+| Field | What it decides |
+|---|---|
+| `ingest.maxFileBytes` | per-document ceiling — `90_000_000` by default; the programmatic `CortexHttpOptions.maxIngestFileBytes` (no CLI flag, no `CORTEX_*` variable) can only lower it |
+| `ingest.maxImageBytes` | `10 MiB` per image, because every raster byte rides inside a signed record |
+| `ingest.maxBatchBytes` | `250 MiB` per `/v1/ingest/batch` job |
+| `ingest.maxFiles` | `2_000` files per job |
+
+- Both role blocks are **optional**: a fresh Tier A daemon omits them instead of spending a
+  field on "off", so treat the absence as the honest negative.
+- **`capabilities.docling`** — `configured: true` means scanned and image-only PDFs are OCR'd
+  server-side. **Absent or `configured: false`** means no Docling on that server: parse locally
+  with `--local-parse --ocr`, or ask the operator for `DOCLING_SERVICE_URL`.
+- **`capabilities.vision`** — the optional fourth light beside the three tier lights:
+  `{ active, mode: "dedicated" | "fallback" | "off", model, concurrency, reason }`. `dedicated`
+  is `CORTEX_VISION_MODEL` (plus `CORTEX_VISION_BASE_URL` / `CORTEX_VISION_API_KEY`),
+  `fallback` reuses a vision-capable builder role (`CORTEX_INGEST_MODEL`), `off` means no
+  captions yet. **Absent or `active: false`** means vision is off; when the block is present,
+  `reason` says why —
+  `vision_unconfigured` (no role at all), `vision_unavailable` (the model proved it rejects
+  image input) or `vision_probe_failed` (the probe could not decide). `CORTEX_EMBEDDING_MULTIMODAL`
+  is a different switch: it embeds images, it does not caption them.
+
+### Pick the right path for a legacy ZIP or a folder
+
+| Artifact | Run | What survives |
+|---|---|---|
+| Cortex **v1 library export ZIP** (`manifest.json` + `documents.ndjson` / `chunks.ndjson`) | `cortex import-v1 <export.zip>` | the graph, entities, relations and beliefs — ingesting the entries raw loses them, so `ingest-dir` refuses that ZIP and points here |
+| raw **documents ZIP** (`documents-N-files.zip`) or a document folder | `cortex ingest-dir <dir\|zip> --daemon <url> --checkpoint import.ckpt.json --dedupe-content` | signed evidence per document, streamed from ZIP entries in bounded batches |
+| already-extracted Markdown, or one binary per call | `POST /v1/ingest/batch` | the same write path over HTTP |
+
+`ingest-dir` routes `.pdf`, `.docx`, `.pptx`, `.xlsx`, `.xml`, `.md`, `.html`, `.csv`, `.json`,
+`.yaml`, `.rst`, plain text and images (`.png`, `.jpg`, `.jpeg`, `.webp`, `.gif`). `--checkpoint`
+makes a rerun skip completed files, `--dedupe-content` skips a body an earlier file already
+carried (`foo.docx` vs `foo (1).docx`), and `--local-parse --ocr` parses on the client and
+uploads clean Markdown when the server has no Docling.
+
+**HTTP batch.** Prefer `multipart/form-data` for large raw binaries up to `ingest.maxFileBytes`
+(90 MB), staying under `ingest.maxBatchBytes` and `ingest.maxFiles`. For text you already
+extracted, JSON is cheaper:
+`{ "files": [{ "name": "notes.md", "text": "..." }], "chunk": true, "dedupeByContent": true }`.
+Then follow the job instead of assuming it finished:
+
+```bash
+GET  /v1/ingest/status?jobId=...   # currentFile, processedBytes, etaMs, warningFiles, items[].warnings
+POST /v1/ingest/abort              # stop the named job (or this scope's running one)
+```
+
+Read the warnings, not just the status code: `items[].warnings` and `warningFiles` carry the
+per-file problems on a committed file (a slide with no text, CID-encoded/garbled PDF text, or
+skipped invalid JSONL lines), while `errors[]` and `failedFiles` carry the files that produced
+nothing. An unrecognised binary — a plain `.zip` uploaded raw, a legacy `.doc` — fails with the
+stable `unsupported_format` code (`415` when it answers the request directly). A scanned PDF
+with no OCR fails **that file** cleanly as `evidence.empty` (`"<name> produced no readable
+text"`) instead of storing empty placeholder evidence, and the rest of the job continues. The
+local parser is the one that warns first: `cortex ingest-dir --local-parse` (or `parseDocument`)
+reports `PDF appears to be scanned; set doclingUrl or DOCLING_SERVICE_URL for OCR`.
+
+### Vision backfill for embedded diagrams and screenshots
+
+Ingest already registers every embedded image; captioning is a second, separately tracked pass.
+
+1. **Check coverage.** `GET /v1/documents` returns a scope-level `coverage` block whose `vision`
+   entry carries `documentsWithImages`, `imagesTotal`, `imagesCaptioned`,
+   `imagesSkippedLowSignal`, `imagesFailed`, `imagesPending` and `visionComplete`.
+   `visionComplete` is tracked **separately** from the text `graphComplete`: a fully enriched
+   scope can still have every figure uncaptioned, and a scope with no registered images is
+   never "complete".
+2. **Plan before you pay.** `cortex vision --daemon <url> --dry-run` (or
+   `POST /v1/vision { "dryRun": true }`) returns the image/cache plan with zero provider calls
+   and zero writes. It does not probe the model, so a dry run never flips `/health`.
+3. **Run it.** `cortex vision --daemon <url>` captions the scope; `--scope` / `--source` narrow
+   it, `--concurrency` / `--max-images` / `--model` tune it. Over HTTP: `POST /v1/vision`,
+   `GET /v1/vision/status`, `POST /v1/vision/abort`. A **real** run probes the role once: a
+   model that rejects image input latches, and `/health` then reports `active: false`,
+   `mode: "off"`, `reason: "vision_unavailable"` instead of failing every image.
+
+Captions are cached idempotently by `(image_sha256, model_id, prompt_hash)` — the same bytes
+under the same model and prompt cost zero calls on a rerun, while a new model or prompt
+re-captions honestly. Each caption is written as signed derived evidence pointing at its parent
+document, and it is cascade-retracted and crypto-shredded with that parent: forget the document
+and the caption, its blob and its cache row go too.
 
 ## Tiers, verified benchmarks & progressive setup
 
