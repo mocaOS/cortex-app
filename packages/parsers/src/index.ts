@@ -38,6 +38,7 @@ export * from "./office.ts";
 export * from "./pdf.ts";
 export * from "./json-yaml.ts";
 export * from "./image.ts";
+export * from "./extract-images.ts";
 export * from "./xlsx.ts";
 export * from "./xml.ts";
 export * from "./code-graph.ts";
