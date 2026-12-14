@@ -54,6 +54,8 @@ import type {
 
 import {
   SDK_VERSION,
+  type AbortIngestOptions,
+  type AbortIngestResponse,
   type AbortJobResponse,
   type ArchiveBySourceInput,
   type ArchiveEvidenceOptions,
@@ -102,6 +104,18 @@ import {
   type GraphCoreInput,
   type GraphNeighborhoodInput,
   type HttpFetch,
+  type IngestBatchAccepted,
+  type IngestBatchFileInput,
+  type IngestBatchOptions,
+  type IngestDirInput,
+  type IngestItemReceipt,
+  type IngestJob,
+  type IngestJobError,
+  type IngestJobStatus,
+  type IngestJobsOptions,
+  type IngestJobsResponse,
+  type IngestStatusOptions,
+  type IngestWaitOptions,
   type ListApiKeysOptions,
   type ListDocumentsOptions,
   type LookupEntityOptions,
@@ -162,6 +176,10 @@ const DEFAULT_TIMEOUT_MS = 15_000;
 const DEFAULT_MAX_RETRIES = 2;
 const DEFAULT_RETRY_BASE_DELAY_MS = 100;
 const MAX_DETAIL_CHARS = 400;
+/** Default `waitForIngestJob()` poll cadence. */
+const DEFAULT_INGEST_POLL_INTERVAL_MS = 250;
+/** Default ceiling for one `waitForIngestJob()` call: a bounded wait, never a hang. */
+const DEFAULT_INGEST_WAIT_TIMEOUT_MS = 5 * 60_000;
 
 function delay(ms: number): Promise<void> {
   return new Promise((resolve) => {
@@ -455,6 +473,334 @@ function abortJobResponse(
   const message = firstString(obj.message, obj.error, nested?.error);
   if (message !== undefined) result.message = message;
   return result;
+}
+
+// ---------------------------------------------------------------------------
+// Bulk ingest (`/v1/ingest/*`) normalisation and payload helpers
+// ---------------------------------------------------------------------------
+
+/** Narrow a request body to a multipart payload (`FormData` is optional at runtime). */
+function isFormData(value: unknown): value is FormData {
+  return typeof FormData !== "undefined" && value instanceof FormData;
+}
+
+/** Narrow one file payload to a `Blob` without assuming the global is present. */
+function isBlob(value: unknown): value is Blob {
+  return typeof Blob !== "undefined" && value instanceof Blob;
+}
+
+/** One optional finite number from a daemon payload. */
+function numberField(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isFinite(value) ? value : undefined;
+}
+
+/** One optional string array from a daemon payload, dropping non-strings. */
+function stringListField(value: unknown): string[] | undefined {
+  return Array.isArray(value)
+    ? value.filter((entry): entry is string => typeof entry === "string")
+    : undefined;
+}
+
+/**
+ * The daemon's lifecycle spelling, normalised.
+ *
+ * The ingest routes emit `queued`/`running`/`completed`/`failed`; the abort and
+ * ledger paths add `aborted`/`interrupted`, which are terminal and therefore
+ * reported as `cancelled` so no caller polls a job that already stopped.
+ */
+function ingestStatusField(value: unknown): IngestJobStatus | undefined {
+  switch (value) {
+    case "queued":
+    case "pending":
+      return "queued";
+    case "running":
+    case "active":
+      return "running";
+    case "completed":
+    case "complete":
+    case "done":
+      return "completed";
+    case "failed":
+    case "error":
+      return "failed";
+    case "cancelled":
+    case "canceled":
+    case "aborted":
+    case "interrupted":
+      return "cancelled";
+    default:
+      return undefined;
+  }
+}
+
+/** Terminal states stop every client-side poll. */
+function isTerminalIngestStatus(status: IngestJobStatus): boolean {
+  return status === "completed" || status === "failed" || status === "cancelled";
+}
+
+/** A malformed ingest answer is reported honestly, never guessed at. */
+function ingestPayloadError(method: string, path: string): CortexHttpError {
+  return new CortexHttpError(`Cortex ${method} ${path} returned an unexpected ingest payload`, {
+    code: "invalid_response",
+    method,
+    path,
+  });
+}
+
+/** Base64 of raw bytes, without assuming a Node `Buffer` or a browser `btoa`. */
+function base64FromBytes(bytes: Uint8Array): string {
+  if (typeof Buffer !== "undefined") return Buffer.from(bytes).toString("base64");
+  let binary = "";
+  for (const byte of bytes) binary += String.fromCharCode(byte);
+  return btoa(binary);
+}
+
+/** Decode base64 (a `data:` URI prefix is tolerated) back to raw bytes. */
+function bytesFromBase64(value: string): Uint8Array {
+  const stripped = value.replace(/^data:[^,]*;base64,/u, "").replace(/\s+/gu, "");
+  if (typeof Buffer !== "undefined") return new Uint8Array(Buffer.from(stripped, "base64"));
+  const binary = atob(stripped);
+  const bytes = new Uint8Array(binary.length);
+  for (let index = 0; index < binary.length; index += 1) {
+    bytes[index] = binary.charCodeAt(index);
+  }
+  return bytes;
+}
+
+/** One file needs a name, because the daemon parses documents by extension. */
+function ingestFileName(file: IngestBatchFileInput): string {
+  const name = typeof file.name === "string" ? file.name.trim() : "";
+  if (name.length === 0) {
+    throw new CortexError("invalid_request", "each ingest file needs a name");
+  }
+  return name;
+}
+
+/** The raw bytes of one ingest file, whichever way the caller carried them. */
+async function ingestFileBytes(file: IngestBatchFileInput): Promise<Uint8Array> {
+  if (file.content !== undefined) {
+    if (isBlob(file.content)) return new Uint8Array(await file.content.arrayBuffer());
+    if (file.content instanceof Uint8Array) return file.content;
+    return new Uint8Array(file.content);
+  }
+  if (file.contentBase64 !== undefined) return bytesFromBase64(file.contentBase64);
+  return new TextEncoder().encode(file.text ?? "");
+}
+
+/** One file as a multipart part, preserving its filename and declared type. */
+async function ingestFileBlob(file: IngestBatchFileInput): Promise<Blob> {
+  const type = file.mimeType ?? "";
+  if (isBlob(file.content) && (file.mimeType === undefined || file.content.type === file.mimeType)) {
+    return file.content;
+  }
+  return new Blob([await ingestFileBytes(file)], type.length > 0 ? { type } : {});
+}
+
+/** One file as a JSON body entry: base64 when the caller carried bytes. */
+async function ingestJsonFile(file: IngestBatchFileInput): Promise<Record<string, unknown>> {
+  const contentBase64 =
+    file.contentBase64 ??
+    (file.content !== undefined ? base64FromBytes(await ingestFileBytes(file)) : undefined);
+  return withoutUndefined({
+    name: ingestFileName(file),
+    text: contentBase64 === undefined ? file.text : undefined,
+    contentBase64,
+    mimeType: file.mimeType,
+  });
+}
+
+/** One receipt, dropping entries that name no file. */
+function ingestReceipt(value: unknown): IngestItemReceipt | undefined {
+  const obj = asObject(value);
+  if (obj === undefined) return undefined;
+  const filename = firstString(obj.filename, obj.name);
+  if (filename === undefined) return undefined;
+  const evidenceIds = Array.isArray(obj.evidenceIds)
+    ? obj.evidenceIds.filter((id): id is string => typeof id === "string")
+    : [];
+  const mediaType = firstString(obj.mediaType);
+  const receipt: IngestItemReceipt = {
+    filename,
+    evidenceIds,
+    evidenceCount: numberField(obj.evidenceCount) ?? evidenceIds.length,
+    hasMedia: typeof obj.hasMedia === "boolean" ? obj.hasMedia : mediaType !== undefined,
+  };
+  const sourceUri = firstString(obj.sourceUri);
+  if (sourceUri !== undefined) receipt.sourceUri = sourceUri;
+  if (mediaType !== undefined) receipt.mediaType = mediaType;
+  const mediaSha256 = firstString(obj.mediaSha256);
+  if (mediaSha256 !== undefined) receipt.mediaSha256 = mediaSha256;
+  const width = numberField(obj.width);
+  if (width !== undefined) receipt.width = width;
+  const height = numberField(obj.height);
+  if (height !== undefined) receipt.height = height;
+  const caption = firstString(obj.caption);
+  if (caption !== undefined) receipt.caption = caption;
+  const strippedSegments = stringListField(obj.strippedSegments);
+  if (strippedSegments !== undefined) receipt.strippedSegments = strippedSegments;
+  const warnings = stringListField(obj.warnings);
+  if (warnings !== undefined) receipt.warnings = warnings;
+  const duplicateOf = firstString(obj.duplicateOf);
+  if (duplicateOf !== undefined) receipt.duplicateOf = duplicateOf;
+  return receipt;
+}
+
+function ingestReceipts(value: unknown): IngestItemReceipt[] | undefined {
+  if (!Array.isArray(value)) return undefined;
+  const receipts: IngestItemReceipt[] = [];
+  for (const entry of value) {
+    const receipt = ingestReceipt(entry);
+    if (receipt !== undefined) receipts.push(receipt);
+  }
+  return receipts;
+}
+
+function ingestErrors(value: unknown): IngestJobError[] {
+  if (!Array.isArray(value)) return [];
+  const errors: IngestJobError[] = [];
+  for (const entry of value) {
+    const obj = asObject(entry);
+    if (obj === undefined) continue;
+    const filename = firstString(obj.filename, obj.name);
+    const message = firstString(obj.message, obj.error);
+    if (filename === undefined || message === undefined) continue;
+    const error: IngestJobError = { filename, message };
+    const code = firstString(obj.code);
+    if (code !== undefined) error.code = code;
+    errors.push(error);
+  }
+  return errors;
+}
+
+/**
+ * Normalise one ingest job.
+ *
+ * A live `GET /v1/ingest/status` answer is flat; the durable ledger twin nests
+ * the counters under `progress` and adds `durable: true`. Both land on the same
+ * `IngestJob`, and a payload that names no job fails instead of inventing one.
+ */
+function ingestJobFrom(
+  payload: unknown,
+  method = "GET",
+  path = "/v1/ingest/status",
+): IngestJob {
+  const obj = asObject(unwrapOne<unknown>(payload, ["job", "ingest", "result"]));
+  if (obj === undefined) throw ingestPayloadError(method, path);
+  const progress = asObject(obj.progress) ?? {};
+  const count = (key: string): number | undefined =>
+    numberField(obj[key]) ?? numberField(progress[key]);
+  const id = firstString(obj.id, obj.jobId, obj.job_id);
+  if (id === undefined) throw ingestPayloadError(method, path);
+  // The durable twin reports a terminal failure as a single top-level `error`
+  // instead of an `errors` array, so a failed ledger job never reads as clean.
+  const errors = ingestErrors(obj.errors);
+  if (errors.length === 0) {
+    const rawError = firstString(obj.error, obj.lastError);
+    if (rawError !== undefined) errors.push({ filename: "", message: rawError });
+  }
+  const job: IngestJob = {
+    id,
+    kind: obj.kind === "directory" || obj.phase === "directory" ? "directory" : "upload",
+    status: ingestStatusField(obj.status) ?? "queued",
+    scopeId: firstString(obj.scopeId, obj.scope) ?? "",
+    totalFiles: count("totalFiles") ?? 0,
+    processedFiles: count("processedFiles") ?? 0,
+    evidenceCount: count("evidenceCount") ?? 0,
+    failedFiles: count("failedFiles") ?? 0,
+    duplicateFiles: count("duplicateFiles") ?? 0,
+    blockedFiles: count("blockedFiles") ?? 0,
+    bytes: count("bytes") ?? 0,
+    createdAt: numberField(obj.createdAt) ?? 0,
+    errors,
+  };
+  const jobId = firstString(obj.jobId, obj.job_id);
+  if (jobId !== undefined) job.jobId = jobId;
+  const accepted = count("accepted");
+  if (accepted !== undefined) job.accepted = accepted;
+  const warningFiles = count("warningFiles");
+  if (warningFiles !== undefined) job.warningFiles = warningFiles;
+  const skippedFiles = count("skippedFiles");
+  if (skippedFiles !== undefined) job.skippedFiles = skippedFiles;
+  const processedBytes = count("processedBytes");
+  if (processedBytes !== undefined) job.processedBytes = processedBytes;
+  const currentFile = firstString(obj.currentFile, progress.currentFile);
+  if (currentFile !== undefined) job.currentFile = currentFile;
+  const elapsedMs = count("elapsedMs");
+  if (elapsedMs !== undefined) job.elapsedMs = elapsedMs;
+  const etaMs = count("etaMs");
+  if (etaMs !== undefined) job.etaMs = etaMs;
+  const startedAt = numberField(obj.startedAt);
+  if (startedAt !== undefined) job.startedAt = startedAt;
+  const finishedAt = numberField(obj.finishedAt);
+  if (finishedAt !== undefined) job.finishedAt = finishedAt;
+  const sourcePath = firstString(obj.sourcePath);
+  if (sourcePath !== undefined) job.sourcePath = sourcePath;
+  const items = ingestReceipts(obj.items);
+  if (items !== undefined) job.items = items;
+  const graphEntities = numberField(obj.graphEntities);
+  if (graphEntities !== undefined) job.graphEntities = graphEntities;
+  const graphRelations = numberField(obj.graphRelations);
+  if (graphRelations !== undefined) job.graphRelations = graphRelations;
+  const graphBuildElapsedMs = numberField(obj.graphBuildElapsedMs);
+  if (graphBuildElapsedMs !== undefined) job.graphBuildElapsedMs = graphBuildElapsedMs;
+  const graphBuildError = firstString(obj.graphBuildError);
+  if (graphBuildError !== undefined) job.graphBuildError = graphBuildError;
+  if (typeof obj.durable === "boolean") job.durable = obj.durable;
+  return job;
+}
+
+/** The `202` acceptance of `POST /v1/ingest/batch` (and `/v1/ingest/dir`). */
+function ingestAcceptedFrom(
+  payload: unknown,
+  method: string,
+  path: string,
+): IngestBatchAccepted {
+  const obj = asObject(unwrapOne<unknown>(payload, ["batch", "ingest", "result"]));
+  if (obj === undefined) throw ingestPayloadError(method, path);
+  const jobId = firstString(obj.jobId, obj.job_id, obj.id);
+  if (jobId === undefined) throw ingestPayloadError(method, path);
+  const accepted: IngestBatchAccepted = {
+    success: obj.success !== false,
+    jobId,
+    accepted: numberField(obj.accepted) ?? numberField(obj.totalFiles) ?? 0,
+    bytes: numberField(obj.bytes) ?? 0,
+    status: ingestStatusField(obj.status) ?? "queued",
+  };
+  if (typeof obj.hasMedia === "boolean") accepted.hasMedia = obj.hasMedia;
+  const items = ingestReceipts(obj.items);
+  if (items !== undefined) accepted.items = items;
+  return accepted;
+}
+
+/**
+ * Sleep that honours an `AbortSignal`, so `waitForIngestJob()` never holds a
+ * caller past an abort and never leaves an abandoned timer behind.
+ */
+function abortableDelay(ms: number, signal: AbortSignal | undefined, label: string): Promise<void> {
+  if (signal === undefined) return delay(ms);
+  if (signal.aborted) return Promise.reject(new CortexError("aborted", `${label} was aborted`));
+  return new Promise<void>((resolve, reject) => {
+    const onAbort = (): void => {
+      clearTimeout(handle);
+      reject(new CortexError("aborted", `${label} was aborted`));
+    };
+    const handle = setTimeout(() => {
+      signal.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    signal.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
+/**
+ * One optional millisecond budget, or the fallback.
+ *
+ * `NaN`/`Infinity` and negative values are caller mistakes, not budgets: they
+ * fall back to the default so `NaN` can never defeat a timeout comparison and a
+ * negative delay can never spin the poll loop.
+ */
+function boundedMs(value: number | undefined, fallback: number): number {
+  return value !== undefined && Number.isFinite(value) ? Math.max(0, value) : fallback;
 }
 
 /**
@@ -843,6 +1189,195 @@ export class CortexHttpClient implements CortexClientInterface {
     });
     const payload = await this.request<unknown>("DELETE", "/v1/documents", body);
     return unwrapOne<ForgetBySourceResult>(payload, ["forget", "result"]);
+  }
+
+  // ---- bulk ingest (browser upload + server-side directory) ----
+
+  /**
+   * `POST /v1/ingest/batch` — hand the daemon a batch of documents/images as
+   * one asynchronous job.
+   *
+   * JSON is the default when every file already carries `text` or
+   * `contentBase64`; one binary `content` (or an explicit `mode: "multipart"`)
+   * selects multipart, where each file rides as a Blob part with the caller's
+   * filename and MIME type and `fetch` owns the boundary. Binary content in
+   * JSON mode is base64-encoded here, so neither mode loses a byte.
+   *
+   * The `202` body is returned as `IngestBatchAccepted`: acceptance is not
+   * completion, so poll `ingestStatus()` (or call `waitForIngestJob()`).
+   */
+  async ingestBatch(
+    files: readonly IngestBatchFileInput[],
+    options: IngestBatchOptions = {},
+  ): Promise<IngestBatchAccepted> {
+    if (!Array.isArray(files) || files.length === 0) {
+      throw new CortexError("invalid_request", "ingestBatch requires at least one file");
+    }
+    const scopeId = this.writeScope(options.scopeId, "ingestBatch");
+    const json =
+      options.mode === "multipart"
+        ? false
+        : options.mode === "json"
+          ? true
+          : files.every((file) => file.text !== undefined || file.contentBase64 !== undefined);
+    let payload: unknown;
+    if (json) {
+      const entries: Array<Record<string, unknown>> = [];
+      for (const file of files) entries.push(await ingestJsonFile(file));
+      payload = await this.request<unknown>(
+        "POST",
+        "/v1/ingest/batch",
+        withoutUndefined({
+          files: entries,
+          scopeId,
+          chunk: options.chunk,
+          dedupeByContent: options.dedupeByContent,
+        }),
+      );
+    } else {
+      const form = new FormData();
+      for (const file of files) {
+        const name = ingestFileName(file);
+        form.append("files", await ingestFileBlob(file), name);
+      }
+      form.append("scopeId", scopeId);
+      form.append("chunk", options.chunk === true ? "true" : "false");
+      if (options.dedupeByContent !== undefined) {
+        form.append("dedupeByContent", options.dedupeByContent ? "true" : "false");
+      }
+      payload = await this.request<unknown>("POST", "/v1/ingest/batch", form);
+    }
+    return ingestAcceptedFrom(payload, "POST", "/v1/ingest/batch");
+  }
+
+  /**
+   * `POST /v1/ingest/dir` — ingest one allowlisted server-side directory.
+   *
+   * The daemon walks the tree itself (newest-first, bounded by its own caps) and
+   * echoes the canonical `path` it actually read, so the acceptance names the
+   * directory the job targets rather than the caller's raw input.
+   */
+  async ingestDir(input: IngestDirInput): Promise<IngestBatchAccepted & { path?: string }> {
+    const path = typeof input.path === "string" ? input.path.trim() : "";
+    if (path.length === 0) {
+      throw new CortexError("invalid_request", "ingestDir requires a path");
+    }
+    const body = withoutUndefined({
+      path,
+      scopeId: this.writeScope(input.scopeId, "ingestDir"),
+      chunk: input.chunk,
+      dedupeByContent: input.dedupeByContent,
+    });
+    const payload = await this.request<unknown>("POST", "/v1/ingest/dir", body);
+    const accepted = ingestAcceptedFrom(payload, "POST", "/v1/ingest/dir");
+    const envelope = asObject(unwrapOne<unknown>(payload, ["batch", "ingest", "result"]));
+    const sourcePath = envelope !== undefined
+      ? firstString(envelope.path, envelope.sourcePath)
+      : undefined;
+    return sourcePath !== undefined ? { ...accepted, path: sourcePath } : accepted;
+  }
+
+  /**
+   * `GET /v1/ingest/status?jobId=` (or `?scope=`) — one job as the daemon sees
+   * it, live or from the durable ledger after a restart.
+   */
+  async ingestStatus(options: IngestStatusOptions = {}): Promise<IngestJob> {
+    const jobId = cleanId(options.jobId);
+    const params: Record<string, string | undefined> = {
+      jobId: jobId.length > 0 ? jobId : undefined,
+      scope:
+        options.scopeId !== undefined || jobId.length === 0
+          ? this.writeScope(options.scopeId, "ingestStatus")
+          : undefined,
+    };
+    const payload = await this.request<unknown>("GET", `/v1/ingest/status${queryString(params)}`);
+    return ingestJobFrom(payload, "GET", "/v1/ingest/status");
+  }
+
+  /** `GET /v1/ingest/jobs?limit=` — this daemon's recent jobs, newest first. */
+  async ingestJobs(options: IngestJobsOptions = {}): Promise<IngestJobsResponse> {
+    const params: Record<string, number | undefined> = {
+      limit:
+        options.limit !== undefined && Number.isFinite(options.limit) ? options.limit : undefined,
+    };
+    const payload = await this.request<unknown>("GET", `/v1/ingest/jobs${queryString(params)}`);
+    const jobs: IngestJob[] = [];
+    for (const entry of unwrapList<unknown>(payload, ["jobs", "items", "result"])) {
+      jobs.push(ingestJobFrom(entry, "GET", "/v1/ingest/jobs"));
+    }
+    const envelope = asObject(payload);
+    return { success: envelope === undefined || envelope.success !== false, jobs };
+  }
+
+  /**
+   * `POST /v1/ingest/abort` — stop the named job, or whatever ingest is running
+   * in the write scope. Idempotent on an idle daemon: `aborted: false` means
+   * nothing was in flight.
+   */
+  async abortIngest(options: AbortIngestOptions = {}): Promise<AbortIngestResponse> {
+    const jobId = cleanId(options.jobId);
+    const scopeId =
+      options.scopeId !== undefined || jobId.length === 0
+        ? this.writeScope(options.scopeId, "abortIngest")
+        : undefined;
+    const body = withoutUndefined({
+      jobId: jobId.length > 0 ? jobId : undefined,
+      scopeId,
+    });
+    const payload = await this.request<unknown>("POST", "/v1/ingest/abort", body);
+    const fields = abortJobResponse(payload, {
+      ...(jobId.length > 0 ? { jobId } : {}),
+      ...(scopeId !== undefined ? { scopeId } : {}),
+    });
+    const result: AbortIngestResponse = {
+      success: asObject(payload)?.success !== false,
+      aborted: fields.aborted,
+    };
+    if (fields.jobId !== undefined) result.jobId = fields.jobId;
+    const status = ingestStatusField(fields.status);
+    if (status !== undefined) result.status = status;
+    return result;
+  }
+
+  /**
+   * Poll one ingest job until it is terminal, bounded in both cadence and
+   * duration.
+   *
+   * Resolves on `"completed" | "failed" | "cancelled"` (never on `queued` or
+   * `running`), fires `onProgress` with every snapshot including the terminal
+   * one, rejects with `CortexError("aborted")` when `signal` aborts, and rejects
+   * with `CortexError("timeout")` once `timeoutMs` elapses — a wait that cannot
+   * hang.
+   *
+   * Non-finite or negative budgets fall back to the defaults, and every sleep
+   * is clamped to the remaining budget, so a large `pollIntervalMs` can never
+   * overshoot `timeoutMs` by a full poll interval.
+   */
+  async waitForIngestJob(jobId: string, options: IngestWaitOptions = {}): Promise<IngestJob> {
+    const id = cleanId(jobId);
+    if (id.length === 0) {
+      throw new CortexError("invalid_request", "waitForIngestJob requires a jobId");
+    }
+    const label = `waitForIngestJob(${id})`;
+    const pollIntervalMs = boundedMs(options.pollIntervalMs, DEFAULT_INGEST_POLL_INTERVAL_MS);
+    const timeoutMs = boundedMs(options.timeoutMs, DEFAULT_INGEST_WAIT_TIMEOUT_MS);
+    const startedAt = Date.now();
+    const signal = options.signal;
+    if (signal?.aborted) throw new CortexError("aborted", `${label} was aborted`);
+    for (;;) {
+      const job = await this.ingestStatus({ jobId: id });
+      options.onProgress?.(job);
+      if (isTerminalIngestStatus(job.status)) return job;
+      if (signal?.aborted) throw new CortexError("aborted", `${label} was aborted`);
+      const remainingMs = timeoutMs - (Date.now() - startedAt);
+      if (remainingMs <= 0) {
+        throw new CortexError("timeout", `${label} timed out after ${timeoutMs}ms`, {
+          jobId: id,
+          status: job.status,
+        });
+      }
+      await abortableDelay(Math.min(pollIntervalMs, remainingMs), signal, label);
+    }
   }
 
   // ---- archive / unarchive ----
@@ -1940,7 +2475,7 @@ export class CortexHttpClient implements CortexClientInterface {
   private async request<T>(
     method: string,
     path: string,
-    body?: Record<string, unknown>,
+    body?: Record<string, unknown> | FormData,
     extraHeaders?: Record<string, string>,
   ): Promise<T> {
     let lastError: CortexHttpError | undefined;
@@ -1971,7 +2506,7 @@ export class CortexHttpClient implements CortexClientInterface {
   private async attempt<T>(
     method: string,
     path: string,
-    body?: Record<string, unknown>,
+    body?: Record<string, unknown> | FormData,
     extraHeaders?: Record<string, string>,
   ): Promise<T> {
     const url = `${this.baseUrl}${path}`;
@@ -1992,12 +2527,17 @@ export class CortexHttpClient implements CortexClientInterface {
 
     let response: Response;
     try {
+      // A multipart body keeps `fetch` in charge of the Content-Type header, so
+      // the boundary matches the bytes it actually encoded.
+      const form = isFormData(body);
       const init: RequestInit = {
         method,
-        headers: this.headers(body !== undefined, extraHeaders),
+        headers: form
+          ? this.formHeaders(extraHeaders)
+          : this.headers(body !== undefined, extraHeaders),
         signal: controller.signal,
       };
-      if (body !== undefined) init.body = JSON.stringify(body);
+      if (body !== undefined) init.body = form ? body : JSON.stringify(body);
       response = await Promise.race([this.fetchImpl(url, init), timeout]);
     } catch (error) {
       if (error instanceof CortexHttpError) throw error;
@@ -2062,6 +2602,19 @@ export class CortexHttpClient implements CortexClientInterface {
     }
     for (const [key, value] of Object.entries(extraHeaders ?? {})) {
       headers[key] = value;
+    }
+    return headers;
+  }
+
+  /**
+   * Headers for a multipart request: everything `headers()` sends except
+   * `Content-Type`, which `fetch` must generate from the `FormData` body so the
+   * boundary it writes matches the bytes it encoded.
+   */
+  private formHeaders(extraHeaders?: Record<string, string>): Record<string, string> {
+    const headers = this.headers(false, extraHeaders);
+    for (const key of Object.keys(headers)) {
+      if (key.toLowerCase() === "content-type") delete headers[key];
     }
     return headers;
   }

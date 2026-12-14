@@ -418,6 +418,10 @@ export interface HealthCapabilities {
     concurrency: number;
     autoEnrich: boolean;
   };
+  /** Present on a daemon that can route documents through a Docling parser. */
+  docling?: {
+    configured: boolean;
+  };
 }
 
 /** Liveness/identity payload returned by both clients. */
@@ -429,7 +433,206 @@ export interface CortexHealth {
   scopeId?: string;
   /** Present on daemons that expose the 3-light capability contract. */
   capabilities?: HealthCapabilities;
+  /**
+   * Bulk-ingest caps, so a caller can reject an oversized batch before it
+   * uploads a single byte. Absent on a daemon that predates `/v1/ingest/*`.
+   */
+  ingest?: {
+    /** Per-file document cap in bytes. */
+    maxFileBytes: number;
+    /** Per-image cap in bytes (deliberately tighter than documents). */
+    maxImageBytes: number;
+    /** Whole-batch payload cap in bytes. */
+    maxBatchBytes: number;
+    /** Files accepted per job. */
+    maxFiles: number;
+  };
   [key: string]: unknown;
+}
+
+// ---------------------------------------------------------------------------
+// Bulk ingest (`/v1/ingest/*`): uploads, server-side directories and jobs
+// ---------------------------------------------------------------------------
+
+/** Lifecycle state of one bulk ingest job. */
+export type IngestJobStatus = "queued" | "running" | "completed" | "failed" | "cancelled";
+
+/** One file-level failure inside an ingest job (the daemon keeps the first 50). */
+export interface IngestJobError {
+  filename: string;
+  message: string;
+  code?: string;
+}
+
+/**
+ * Per-file receipt for one accepted upload or directory entry.
+ *
+ * `evidenceIds` are the records the gateway actually wrote (a chunked document
+ * has several), while `hasMedia`/`mediaType` make a raster upload visible in a
+ * batch response without leaking the stripped bytes into the job status.
+ */
+export interface IngestItemReceipt {
+  filename: string;
+  /** Canonical source uri the record was written under (e.g. `upload://a.png`). */
+  sourceUri?: string;
+  evidenceIds: string[];
+  evidenceCount: number;
+  hasMedia: boolean;
+  mediaType?: string;
+  mediaSha256?: string;
+  width?: number;
+  height?: number;
+  caption?: string;
+  strippedSegments?: string[];
+  warnings?: string[];
+  /** Set when the same content was already present under another source uri. */
+  duplicateOf?: string;
+}
+
+/**
+ * One bulk ingest job, live or read back from the durable job ledger.
+ *
+ * Counters are the daemon's own; `accepted` is the number of files the
+ * acceptance step took, `processedFiles` how many the worker finished, and
+ * `items` one receipt per accepted file (bounded memory: first 2,000 files).
+ */
+export interface IngestJob {
+  id: string;
+  /** The daemon's ledger spelling of `id`, when it reports both. */
+  jobId?: string;
+  kind: "upload" | "directory";
+  status: IngestJobStatus;
+  scopeId: string;
+  totalFiles: number;
+  accepted?: number;
+  processedFiles: number;
+  evidenceCount: number;
+  failedFiles: number;
+  duplicateFiles: number;
+  blockedFiles: number;
+  warningFiles?: number;
+  skippedFiles?: number;
+  bytes: number;
+  processedBytes?: number;
+  /** File the worker is currently parsing. */
+  currentFile?: string;
+  elapsedMs?: number;
+  /** Remaining wall-clock estimate, when the daemon can compute one. */
+  etaMs?: number;
+  createdAt: number;
+  startedAt?: number;
+  finishedAt?: number;
+  sourcePath?: string;
+  errors: IngestJobError[];
+  items?: IngestItemReceipt[];
+  /** Auto-KG entities newly promoted into the visible graph by this job. */
+  graphEntities?: number;
+  /** Auto-KG co-occurrence relations newly promoted by this job. */
+  graphRelations?: number;
+  /** Wall-clock time of the post-ingest graph promotion. */
+  graphBuildElapsedMs?: number;
+  /** Set when graph promotion failed; the evidence itself is still committed. */
+  graphBuildError?: string;
+  /** True when the answer came from the durable ledger after a restart. */
+  durable?: boolean;
+}
+
+/**
+ * One file handed to `ingestBatch()`.
+ *
+ * Either `text`, `contentBase64` or `content` carries the payload; the binary
+ * form is base64-encoded in JSON mode and sent as a Blob part in multipart
+ * mode. `name` keeps its extension, because that is what the daemon parses.
+ */
+export interface IngestBatchFileInput {
+  name: string;
+  /** Plain-text payload (JSON mode). */
+  text?: string;
+  /** Raw bytes; JSON mode base64-encodes them, multipart sends a Blob part. */
+  content?: Uint8Array | ArrayBuffer | Blob;
+  /** Pre-encoded payload (JSON mode); a `data:` URI prefix is tolerated. */
+  contentBase64?: string;
+  /** Declared MIME type, preserved on the multipart part. */
+  mimeType?: string;
+}
+
+/** Options for `ingestBatch()`. */
+export interface IngestBatchOptions {
+  scopeId?: string;
+  chunk?: boolean;
+  dedupeByContent?: boolean;
+  /**
+   * Force the wire format. Omitted means JSON when every file already carries
+   * `text`/`contentBase64`, and multipart as soon as one file carries bytes.
+   */
+  mode?: "multipart" | "json";
+}
+
+/** `202` answer of `POST /v1/ingest/batch` (and, plus `path`, of `/v1/ingest/dir`). */
+export interface IngestBatchAccepted {
+  success: boolean;
+  jobId: string;
+  accepted: number;
+  bytes: number;
+  status: IngestJobStatus;
+  /** True when at least one accepted file carries a raster payload. */
+  hasMedia?: boolean;
+  /** Acceptance-time receipts, one per file, already naming each image. */
+  items?: IngestItemReceipt[];
+}
+
+/** Body for `ingestDir()`: one allowlisted server-side directory. */
+export interface IngestDirInput {
+  path: string;
+  scopeId?: string;
+  chunk?: boolean;
+  dedupeByContent?: boolean;
+}
+
+/** Options for `ingestStatus()`: a named job, or the newest job of one scope. */
+export interface IngestStatusOptions {
+  jobId?: string;
+  scopeId?: string;
+}
+
+/** Options for `ingestJobs()`. */
+export interface IngestJobsOptions {
+  /** Newest-first page size; the daemon caps it at its 100-job history. */
+  limit?: number;
+}
+
+/** `GET /v1/ingest/jobs` — this daemon's recent ingest jobs, newest first. */
+export interface IngestJobsResponse {
+  success: boolean;
+  jobs: IngestJob[];
+}
+
+/** Options for `abortIngest()`. */
+export interface AbortIngestOptions {
+  jobId?: string;
+  scopeId?: string;
+}
+
+/** `POST /v1/ingest/abort` — the in-flight ingest job was terminated. */
+export interface AbortIngestResponse {
+  success: boolean;
+  /** The job that was terminated, when the daemon names it. */
+  jobId?: string;
+  aborted: boolean;
+  /** Lifecycle state after the abort; absent when nothing was in flight. */
+  status?: IngestJobStatus;
+}
+
+/** Options for `waitForIngestJob()`. */
+export interface IngestWaitOptions {
+  /** Delay between status polls in milliseconds. Defaults to `250`. */
+  pollIntervalMs?: number;
+  /** Hard ceiling for the whole wait in milliseconds. Defaults to five minutes. */
+  timeoutMs?: number;
+  /** Called with every polled snapshot, including the terminal one. */
+  onProgress?: (job: IngestJob) => void;
+  /** Aborting rejects with `CortexError("aborted")`. */
+  signal?: AbortSignal;
 }
 
 /** Evidence input with an optional scope that falls back to the client default. */
@@ -1472,6 +1675,24 @@ export interface CortexClientInterface {
    * third-party mock keeps compiling.
    */
   updateScope?(scopeId: string, patch: UpdateScopeInput, signer?: PrincipalKeypair): Promise<ScopeRecord>;
+
+  // ---- bulk ingest (optional on the shared surface) ----
+
+  /** `POST /v1/ingest/batch` — upload a batch of documents/images as one job. */
+  ingestBatch?(
+    files: readonly IngestBatchFileInput[],
+    options?: IngestBatchOptions,
+  ): Promise<IngestBatchAccepted>;
+  /** `POST /v1/ingest/dir` — ingest one allowlisted server-side directory. */
+  ingestDir?(input: IngestDirInput): Promise<IngestBatchAccepted & { path?: string }>;
+  /** `GET /v1/ingest/status` — the named job, or the newest job of one scope. */
+  ingestStatus?(options?: IngestStatusOptions): Promise<IngestJob>;
+  /** `GET /v1/ingest/jobs` — this daemon's recent ingest jobs, newest first. */
+  ingestJobs?(options?: IngestJobsOptions): Promise<IngestJobsResponse>;
+  /** `POST /v1/ingest/abort` — stop an in-flight ingest job (idempotent when idle). */
+  abortIngest?(options?: AbortIngestOptions): Promise<AbortIngestResponse>;
+  /** Bounded polling helper that resolves on a terminal ingest status. */
+  waitForIngestJob?(jobId: string, options?: IngestWaitOptions): Promise<IngestJob>;
 
   // ---- knowledge pages & skill compiler (optional on the shared surface) ----
 
