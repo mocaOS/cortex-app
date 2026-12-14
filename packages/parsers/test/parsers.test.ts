@@ -618,6 +618,15 @@ describe("router — binary refusal", () => {
     expect(parsed.markdown).toContain("Größe 90 MB — 漢字");
   });
 
+  test("refuses a binary blob misnamed .md instead of ingesting PK garbage", async () => {
+    const archive = buildZip([{ name: "a.txt", content: "hi" }]);
+    const error = await captureError(parseDocument(archive, "misnamed.md"));
+    expect(error).toBeInstanceOf(UnsupportedFormatError);
+    expect((error as UnsupportedFormatError).code).toBe("unsupported_format");
+    expect((error as Error).message).toContain("misnamed.md");
+    expect((error as Error).message).not.toContain("PK");
+  });
+
   test("classifies known binary signatures without any parser hint", () => {
     expect(looksLikeBinary(new Uint8Array([0x1f, 0x8b, 0x08, 0x00]))).toBe(true);
     expect(looksLikeBinary(new Uint8Array([0x37, 0x7a, 0xbc, 0xaf, 0x27, 0x1c]))).toBe(true);
@@ -656,6 +665,41 @@ describe("router — clean oversize handling", () => {
 
   test("exports one authoritative default ceiling of 90 MB", () => {
     expect(DEFAULT_MAX_BYTES).toBe(90_000_000);
+  });
+});
+
+describe("router — multi-byte UTF-8 across the 8 KiB sample boundary", () => {
+  // 8 KiB is not a multiple of 3, so the sample prefix ends *inside* a 2-, 3-
+  // or 4-byte sequence for most real corpora. A one-shot fatal decode used to
+  // misclassify these valid files as binary; streaming validation must not.
+  const fixtures: Array<{ label: string; text: string }> = [
+    { label: "Japanese", text: "漢字の文章です。".repeat(900) },
+    { label: "Thai", text: "ภาษาไทยทดสอบ".repeat(700) },
+    { label: "emoji at offset 1", text: "a" + "🚀".repeat(4000) },
+    { label: "dense German umlauts at offset 1", text: "x" + "äöü".repeat(4000) },
+  ];
+
+  for (const fixture of fixtures) {
+    test(`${fixture.label} text longer than 8 KiB stays text`, async () => {
+      const bytes = encoder.encode(fixture.text);
+      expect(bytes.byteLength).toBeGreaterThan(8 * 1024);
+      expect(looksLikeBinary(bytes)).toBe(false);
+      const parsed = await parseDocument(bytes, "notiz.txt");
+      expect(parsed.format).toBe("text");
+      expect(parsed.markdown).toBe(fixture.text);
+    });
+  }
+
+  test("every byte alignment of a 3-byte script stays text", async () => {
+    for (const prefix of ["", "a", "ab", "abc"]) {
+      const text = `${prefix}${"漢字の文章です。".repeat(900)}`;
+      const bytes = encoder.encode(text);
+      expect(bytes.byteLength).toBeGreaterThan(8 * 1024);
+      expect(looksLikeBinary(bytes)).toBe(false);
+      const parsed = await parseDocument(bytes, "notiz.txt");
+      expect(parsed.format).toBe("text");
+      expect(parsed.markdown).toBe(text);
+    }
   });
 });
 

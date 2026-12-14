@@ -160,9 +160,19 @@ function isControlByte(byte: number): boolean {
   return byte < 0x20 && byte !== 0x09 && byte !== 0x0a && byte !== 0x0d && byte !== 0x0c;
 }
 
+/**
+ * Validate the sample as UTF-8, tolerating a sequence cut at the sample edge.
+ *
+ * `BINARY_SAMPLE_BYTES` (8192) is not a multiple of 3, so `subarray(0, 8192)`
+ * regularly ends inside a 2-, 3- or 4-byte sequence. A strict one-shot decode
+ * would throw on that dangling continuation and misclassify a perfectly valid
+ * Japanese/Thai/emoji/dense-German file as binary. Streaming mode buffers a
+ * trailing incomplete sequence instead of failing, while still rejecting every
+ * genuinely invalid byte before it.
+ */
 function isUtf8Sample(sample: Uint8Array): boolean {
   try {
-    new TextDecoder("utf-8", { fatal: true }).decode(sample);
+    new TextDecoder("utf-8", { fatal: true }).decode(sample, { stream: true });
     return true;
   } catch {
     return false;
@@ -355,7 +365,9 @@ export async function parseDocument(
     format === "jsonl" ||
     format === "yaml" ||
     format === "xml";
-  if (format === "text" && looksLikeBinary(originalBytes)) {
+  // A raw ZIP / OLE2 / NUL-heavy blob misnamed `.txt` or `.md` must be refused
+  // instead of ingested as `PK\x03\x04…` garbage.
+  if ((format === "text" || format === "markdown") && looksLikeBinary(originalBytes)) {
     const reason = describeBinaryInput(originalBytes);
     throw new UnsupportedFormatError(
       `${filename} looks like ${reason}, not UTF-8 text; ` +

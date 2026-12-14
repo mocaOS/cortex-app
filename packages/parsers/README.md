@@ -60,8 +60,17 @@ await parseDocument(bytes, filename, {
 });
 ```
 
-`DEFAULT_MAX_BYTES` (90 MB) is the single authoritative ceiling — feeders,
-connectors, the CLI and the server read it instead of hard-coding their own.
+`DEFAULT_MAX_BYTES` (90 MB) is the default **document** ingest ceiling for
+`parseDocument()`, the CLI and the server ingest routes; feeders and connectors
+import it instead of hard-coding their own copies. It is deliberately not a
+blanket limit for every byte in the system:
+
+- raster image media keeps its own, tighter ceiling — the CLI ingest route
+  caps images at 10 MiB, and `parseImageMedia()` / `stripImageMetadata()` accept
+  their own `maxBytes`;
+- individual connectors may apply tighter per-connector caps (for example
+  `web-crawl`'s 8 MiB page ceiling or WebDAV's 10 MiB default file ceiling).
+
 The extension allow-lists are authoritative too:
 
 - `SUPPORTED_DOCUMENT_EXTENSIONS` — every routed extension (sorted).
@@ -110,8 +119,11 @@ string-matching messages.
 `UnsupportedFormatError` is thrown for plain `.zip` archives, legacy binary
 `.doc`/`.xls`/`.ppt` (OLE2), executables, gzip/bzip2/7-Zip/RAR archives, SQLite
 databases, WASM modules and any extensionless binary whose first 8 KiB contain
-NUL bytes or more than 30 % non-UTF-8 control bytes. Valid UTF-8 prose —
-German umlauts, CJK, emoji — stays text.
+NUL bytes or more than 30 % non-UTF-8 control bytes — including binary data
+misnamed `.txt` or `.md`. The 8 KiB sample validates as **streaming** UTF-8, so a
+multi-byte sequence cut at the sample boundary never turns valid Japanese,
+Thai, emoji or dense German prose into a false binary verdict. Valid UTF-8
+prose stays text.
 
 `options.signal` (an `AbortSignal`) cancels an in-flight parse and rejects with
 an **`AbortError`** (`error.name === "AbortError"`), never a generic `Error`: a
