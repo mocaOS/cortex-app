@@ -15,82 +15,106 @@ write, and reason over. Self-hosted, one SQLite file you own, no telemetry, eigh
 ![Conformance](https://img.shields.io/badge/conformance-41%2F41-brightgreen)
 ![License](https://img.shields.io/badge/License-Apache--2.0-D22128)
 
-[Docs](https://docs.cortex.eco) · [Quickstart](#quickstart) · [Tiers](#one-agent-its-own-stack-tier-a-to-d) · [Concepts](https://docs.cortex.eco/concepts/provenance-graph) · [API](https://docs.cortex.eco/api) · [Skills](https://cortexskills.org)
+[Docs](https://docs.cortex.eco) · [Quickstart](#quickstart) · [Tiers](#one-agent-its-own-stack-tier-a-to-d) · [Benchmarks](#the-benchmarks) · [Concepts](https://docs.cortex.eco/concepts/provenance-graph) · [API](https://docs.cortex.eco/api) · [Skills](https://cortexskills.org)
 
 </div>
 
 ---
 
-## 1. Intelligence is everywhere
+## Your agents know the internet. They do not know your institution.
 
-Frontier models are converging. Reasoning is becoming rented, cheap and interchangeable.
+Intelligence is now a commodity. Frontier models converge on the same weights, the same
+tool calls, the same context window. Everyone rents the same capabilities. The model is no
+longer the advantage. The real moat is what an organization has actually learned.
 
-Every team now has the same weights, the same tool calls, the same context window.
-The model stopped being the advantage.
+Most agents suffer from agent amnesia. They start every session at zero, re-reading the
+same files and re-deriving the same facts that a previous session already proved. Add more
+agents and the amnesia scales with them. They know the world, but they do not know your
+institution. MOCA lived this with its own archive, watching context vanish every time a
+session ended or a model swapped.
 
-## 2. Memory is the moat
+Losing that learned knowledge is the most expensive thing an AI-native team does. The
+difference between a useful agent and a dangerous one is not the size of the model, but what
+it remembers about your world. This is why Cortex exists.
 
-What an organization actually owns is what it has learned: the decisions, the
-corrections, the reasons behind them.
+## Point your agent at cortexskills.org. It installs its own memory.
 
-That memory has to survive a session ending, a model being swapped, and the
-person who knew why leaving the company. Losing it is the most expensive thing
-an AI-native organization does.
+Cortex is the memory layer for AI agents: a living, accountable knowledge graph that any
+agent, in any framework, can read, write, and reason over.
 
-Four properties make a memory worth keeping:
+Installing Cortex is delegation, not configuration. You do not set up the system yourself;
+your agent does. Point Hermes, Claude Code, OpenCode, OpenClaw, Pi, or any tool that reads
+skills at https://cortexskills.org. The agent reads the skill, installs Cortex, asks
+`/health` what the machine can do, and configures itself to the best tier it can actually
+reach.
 
-- **Continuity.** Knowledge persists across sessions, models and people, in a file
-  the organization controls.
-- **Reasoning.** Retrieval finds. Cortex reasons. Multi-hop paths through a typed
-  graph, validity dates on every edge, honest abstention when the graph is silent.
-- **Neutrality.** One graph. Every agent. Every framework. Nothing is locked to a
-  vendor, a harness or an app host.
-- **Compounding.** Every document, commit and conversation makes the next answer
-  better, not just longer.
+Then the agent stops starting every session at zero. It writes what it learns into memory,
+recalls it next session, and cites the evidence behind every answer instead of guessing.
+Its knowledge persists across model swaps and harness changes, in a file you own.
 
-## 3. Your organization knows more than its agents do
+An agent that remembers is an agent that improves. A forgetful assistant becomes a reliable
+partner the longer it works for you.
 
-Agents start every session at zero. The context that mattered yesterday is gone,
-the handoff drops it, and the tenth agent re-derives what the first one already
-proved. Add more agents and the amnesia scales with them.
+<div align="center">
+<img src="apps/docs/public/threads/tweet8.jpg" alt="Cortex v2 Tier A sealed local SQLite core running offline at 42.9 ms p50 across 8 MCP tools, REST, CLI, and TS/Python SDKs for Claude Code, OpenCode, Hermes, Pi, and OpenClaw" width="100%">
+<sub><b>One sealed local core, every agent harness.</b> Keyless Tier A runs offline at 42.9 ms p50 with zero outbound sockets over 8 MCP tools, REST, CLI, and TypeScript/Python SDKs.</sub>
+</div>
 
-Cortex fixes this at the layer the organization controls: agents write what they
-learn, the graph keeps it, the next agent inherits it.
+## Quickstart
 
-## 4. Memory over model
+Prefer to run it yourself? Two commands:
 
-A memory layer is only as valuable as the trust you can place in it. Cortex earns
-that in four places:
+```bash
+npx @mocaos/cortex init      # ./.cortex/cortex.db + a principal keypair
+npx @mocaos/cortex serve     # MCP + HTTP + /ui on http://127.0.0.1:8787
+```
 
-- **Every belief traces to signed, immutable evidence.** SHA-256 content hash plus
-  an Ed25519 signature over canonical JSON. `recorded_by` and `asserted_by` are
-  kept distinct, so an agent cannot launder origin.
-- **Standing is earned, not guessed.** Six states — `proposed`, `corroborated`,
-  `accepted`, `contested`, `superseded`, `retracted` — with per-scope policy.
-  Team scope needs two distinct principals or two distinct evidence roots; five
-  agents under one human count as one. Org promotion is off-agent, bound to the
-  belief's payload hash.
-- **Time is explicit.** Bi-temporal validity separates when a fact was true from
-  when it was recorded, so point-in-time reads and entity timelines answer
-  "what did we believe in March?" instead of quietly overwriting it.
-- **Correction cascades, erasure is cryptographic.** `forget()` withdraws first,
-  rebuilds from surviving support, then republishes; summaries that lose a premise
-  are withdrawn. Value-keyed tombstones stop look-alike re-ingestion, and AES-256-GCM
-  key destruction leaves the signed audit chain verifiable while the plaintext is gone.
+```bash
+npx @mocaos/cortex install all   # wire Pi · OpenCode · Claude Code · Hermes · OpenClaw
+pip install mocaos-cortex        # zero-dependency Python client
+```
 
-A model may propose. Only the write gateway promotes. With no endpoint configured,
-Cortex runs zero models and opens zero sockets.
+```bash
+bun run showcase    # seeded swarm + a curator token, no corpus to assemble
+bun run demo:chat   # forkable chat UI: citations, why(), cryptographic forget()
+```
 
-> The claims are tested, not asserted: 41/41 conformance, 13-step deletion,
-> 20 acceptance tests with positive controls, poison containment, rebuild equality,
-> offline audit verification. Re-run it yourself in one command.
+Wire any MCP client by hand:
+
+```json
+{ "mcpServers": { "cortex": { "url": "http://127.0.0.1:8787/mcp" } } }
+```
+
+Open `http://127.0.0.1:8787/ui` for the Graph Explorer and Curator Workbench — one
+self-contained HTML document, no build step, no second process. Requires
+[Bun](https://bun.sh) 1.4+ or Node 22+; Python 3.11+ only for the Python suites.
+
+## A memory is only as good as what it can prove.
+
+Trust in an agent is usually blind hope. You hope it did not invent the source, or quietly
+overwrite a correction. Cortex replaces the hope with a chain you can check. Every belief
+traces back to immutable evidence, signed so the origin cannot be laundered or lost. When
+two sources disagree, the contradiction stays visible instead of erasing the older fact.
+
+The same discipline governs how information leaves. Ask Cortex to forget a source and the
+deletion cascades: every derived summary, vector, and synced copy goes with it. A signed
+tombstone remains, a durable marker that stops the same data from being re-ingested, and
+the audit chain still verifies offline. When the graph is silent, Cortex answers
+`nothing_known` with a reason instead of guessing.
+
+Memory becomes a ledger of evidence rather than a pool of probabilities. Trust becomes a
+property you can verify, not a promise you accept.
+
+> The claims are tested, not asserted: 41/41 conformance checks plus 41/41 positive
+> controls, 13-step deletion, poison containment, rebuild equality, offline audit
+> verification. Re-run it yourself in one command.
 
 <div align="center">
 <img src="apps/docs/public/threads/tweet4.jpg" alt="Cortex v2 provenance and cascading forget() flow from signed evidence through beliefs to derived summaries, vectors, and synced replicas" width="100%">
 <sub><b>Signed provenance &amp; cascading erasure.</b> Every belief traces to Ed25519-signed evidence with bi-temporal dates; a correction or <code>forget()</code> cascades deterministically through summaries, vectors, and synced replicas with a value-keyed tombstone.</sub>
 </div>
 
-## 5. Documents → Graph → Query → Apps
+## What you get
 
 ```
   Documents, code, conversations        Cortex engine                 Your agents
@@ -101,8 +125,8 @@ Cortex runs zero models and opens zero sockets.
                                         Hybrid recall              Vercel AI SDK · Pydantic AI
 ```
 
-One engine, one write path, one retrieval path. Apps are yours: there is no app
-host to adopt, because your coding agent is the app host.
+One engine, one write path, one retrieval path. Apps are yours: there is no app host to
+adopt, because your coding agent is the app host.
 
 <div align="center">
 <img src="docs/assets/cortex-graph-ui.png" alt="Cortex interactive knowledge graph with bi-temporal entity timeline" width="100%">
@@ -119,83 +143,28 @@ host to adopt, because your coding agent is the app host.
 <sub><b>Grounded chat.</b> Every sentence carries a clickable citation; every citation opens the verbatim evidence at the quoted span.</sub>
 </div>
 
-## 6. Ecosystem
-
-| Layer | What ships |
-|---|---|
-| **Ingest** | 13 zero-dependency connectors, native **GitHub · GitLab · Gitea** sync, folder deltas, zero-dep parsers (PDF, DOCX/PPTX/EPUB, HTML, CSV, JSON/YAML) and COGX / Mem0 / Letta / OpenClaw / OKF importers. An unused plugin costs 0 bytes of RAM. |
-| **Interface** | MCP `2026-07-28` over streamable HTTP and stdio, eight tools, HTTP `/v1/*`, CLI, TypeScript SDK (`@mocaos/cortex-client`) and a zero-dependency Python SDK (`pip install mocaos-cortex`). |
-| **Harnesses** | Pi · OpenCode · Claude Code · Hermes · OpenClaw — one idempotent `cortex install`, or hand-wired `mcp.json`. |
-| **Frameworks** | LangGraph `BaseStore` · CrewAI memory · Pydantic AI toolsets · Vercel AI SDK tools · OpenAI Agents · LiteLLM callbacks. No framework import required in any bridge. |
-| **Skills** | [`cortexskills.org`](https://cortexskills.org) — installable skills that teach an agent to wire, query and build on Cortex (`npx skills add https://cortexskills.org/cortex`). |
-
-<sub><b>Connectors:</b> Paperless-ngx · Notion · Slack · Linear · S3/R2 · WebDAV · Nextcloud · Dropbox · Google Drive · OneDrive · SharePoint · YouTube · Web crawl.</sub>
-
-<div align="center">
-<img src="apps/docs/public/threads/tweet8.jpg" alt="Cortex v2 Tier A sealed local SQLite core running offline at 42.9 ms p50 across 8 MCP tools, REST, CLI, and TS/Python SDKs for Claude Code, OpenCode, Hermes, Pi, and OpenClaw" width="100%">
-<sub><b>One sealed local core, every agent harness.</b> Keyless Tier A runs offline at 42.9 ms p50 with zero outbound sockets over 8 MCP tools, REST, CLI, and TypeScript/Python SDKs.</sub>
-</div>
-
-## 7. The flywheel
-
-```
-  ingest → deeper graph → better recall → agents trust it more → more ingest
-```
-
-Memory compounds. Every document adds evidence; every belief adds structure;
-every correction removes a wrong answer from every future session. A single
-developer's assistant becomes a team's assistant becomes an institution's.
-
-## Quickstart
-
-```bash
-npx @mocaos/cortex init      # ./.cortex/cortex.db + a principal keypair
-npx @mocaos/cortex serve     # MCP + HTTP + /ui on http://127.0.0.1:8787
-```
-
-```bash
-pip install mocaos-cortex    # zero-dependency Python client
-npx @mocaos/cortex install all   # wire Pi · OpenCode · Claude Code · Hermes · OpenClaw
-```
-
-Wire any MCP client by hand:
-
-```json
-{ "mcpServers": { "cortex": { "url": "http://127.0.0.1:8787/mcp" } } }
-```
-
-Open `http://127.0.0.1:8787/ui` for the Graph Explorer and Curator Workbench — one
-self-contained HTML document, no build step, no second process. Requires
-[Bun](https://bun.sh) 1.4+ or Node 22+; Python 3.11+ only for the Python suites.
-
-```bash
-bun run showcase    # seeded swarm + a curator token, no corpus to assemble
-bun run demo:chat   # forkable chat UI: citations, why(), crypto-shred forget()
-```
-
 ## One agent, its own stack: Tier A to D
 
-An agent does not need a prompt to use Cortex well. Point it at the daemon and it
-configures itself:
+Start offline. Grow when you need to.
 
-1. `GET /health` reports which capabilities are live — rerank, embeddings, LLM
-   roles — and which keys are absent.
-2. The skill at `cortexskills.org/mcp/SKILL.md` teaches the eight tools, the
-   write discipline and the governance rules.
-3. The agent weaves the best stack it can actually reach, and says which tier it
-   landed on.
+Cortex scales without a migration. You begin with **Tier A**: completely offline, keyless,
+a deterministic embedder and signed evidence, useful in seconds with no external
+dependencies. Add a reranker for precision (**Tier B**). Add neural embeddings so search
+understands meaning, not just words (**Tier C**). Add a generative model that reads your
+documents and builds a typed knowledge graph — entities, relations, quote-verified beliefs,
+community summaries (**Tier D**).
 
-**Tier A** is firmware, not a demo: deterministic multilingual embedder, CPU
-reranker, five recall arms, signed evidence — zero keys, zero network, useful in
-ten seconds. Add one OpenAI-compatible endpoint and the same agent turns on
-**Tier B** (GPU rerank) and then **Tier C** (2048-d neural and multimodal
-embeddings, with `/v1/reembed` backfill). Point it at a generative model and it
-unlocks **Tier D**: parallel typed entity/relation extraction, quote-verified
-beliefs, semantic relations and community summaries, with per-document coverage
-badges in `/ui` so gaps are visible instead of assumed.
+The tiers are additive: same engine, same schema, same stored data at every step. Upgrading
+is an environment edit, never a re-index; turning a tier off costs nothing. An agent can
+detect what the machine can reach and pick its own tier, from a local utility on a laptop
+to an institutional knowledge graph on a server.
 
-Same engine, same schema, same stored data at every tier. Upgrading is an
-environment edit, never a re-index; leaving a tier off costs nothing.
+<div align="center">
+<img src="apps/docs/public/threads/tweet3.jpg" alt="Architecture shift from Cortex v1 to v2: 5 containers (~9 GB) to 1 process (<60 MB), 26.9 min to 1.96 min enrichment (13.8x), 55.0% to 95.0% institutional pass rate, and 41/41 offline conformance" width="100%">
+<sub><b>One SQLite file, four additive tiers.</b> From a 5-container Neo4j stack (~9 GB) to one embedded SQLite process (&lt;60 MB) with 13.8× faster enrichment.</sub>
+</div>
+
+### The benchmarks
 
 <!-- BENCHMARK_TABLE -->
 
@@ -230,14 +199,9 @@ Tier A running at **`42.9` ms p50 / `299.8` ms p95**. Method and per-suite break
 <sub><b>Standard 7-suite ladder &amp; offline verification.</b> Monotonic progression from Tier A (72.71) to Tier D (93.39 5-core) with 41/41 conformance checks + 41/41 positive controls, 0 forbidden hits, and 0 provider errors.</sub>
 </div>
 
-### Cortex v1 → v2
+#### Cortex v1 → v2
 
 Measured against frozen Cortex v1 (`ced8620`) on the exact same embedding, rerank, and graph models — full tables, split hashes, and caveats live in [`evals/v1-comparison/README.md`](evals/v1-comparison/README.md) and [v1 vs v2](https://docs.cortex.eco/v1-vs-v2).
-
-<div align="center">
-<img src="apps/docs/public/threads/tweet3.jpg" alt="Architecture shift from Cortex v1 to v2: 5 containers (~9 GB) to 1 process (<60 MB), 26.9 min to 1.96 min enrichment (13.8x), 55.0% to 95.0% institutional pass rate, and 41/41 offline conformance" width="100%">
-<sub><b>Architecture shift.</b> From a 5-container Neo4j stack (~9 GB) to one embedded SQLite process (&lt;60 MB) with 13.8× faster enrichment.</sub>
-</div>
 
 <div align="center">
 <img src="apps/docs/public/threads/tweet2.jpg" alt="Six-suite quick retrieval composite on identical models: v1 context 53.15, v2 Tier A 75.56, v1 search 79.81, v2 Tier B 80.59, v2 Tier C 86.19, v2 Tier D 89.43" width="100%">
@@ -253,6 +217,28 @@ Measured against frozen Cortex v1 (`ced8620`) on the exact same embedding, reran
 <img src="apps/docs/public/threads/tweet5.jpg" alt="60-query bilingual institutional pass rate: naive 48.3%, v1 search 55.0%, v2 Tier 0 keyless 83.3%, v2 full stack 95.0%, with contradictions 0/10 to 10/10, quarantine 0/10 to 10/10, and abstentions 0/5 to 5/5" width="100%">
 <sub><b>60-query bilingual institutional benchmark (EN + DE).</b> Pass rate moves from 55.0% on v1 to 95.0% on v2 (83.3% keyless), with contradictions, poison quarantine, and abstention all moving from zero to full marks.</sub>
 </div>
+
+## Ecosystem
+
+| Layer | What ships |
+|---|---|
+| **Ingest** | 13 zero-dependency connectors, native **GitHub · GitLab · Gitea** sync, folder deltas, zero-dep parsers (PDF, DOCX/PPTX/EPUB, HTML, CSV, JSON/YAML) and COGX / Mem0 / Letta / OpenClaw / OKF importers. An unused plugin costs 0 bytes of RAM. |
+| **Interface** | MCP `2026-07-28` over streamable HTTP and stdio, eight tools, HTTP `/v1/*`, CLI, TypeScript SDK (`@mocaos/cortex-client`) and a zero-dependency Python SDK (`pip install mocaos-cortex`). |
+| **Harnesses** | Pi · OpenCode · Claude Code · Hermes · OpenClaw — one idempotent `cortex install`, or hand-wired `mcp.json`. |
+| **Frameworks** | LangGraph `BaseStore` · CrewAI memory · Pydantic AI toolsets · Vercel AI SDK tools · OpenAI Agents · LiteLLM callbacks. No framework import required in any bridge. |
+| **Skills** | [`cortexskills.org`](https://cortexskills.org) — installable skills that teach an agent to wire, query and build on Cortex (`npx skills add https://cortexskills.org/cortex`). |
+
+<sub><b>Connectors:</b> Paperless-ngx · Notion · Slack · Linear · S3/R2 · WebDAV · Nextcloud · Dropbox · Google Drive · OneDrive · SharePoint · YouTube · Web crawl.</sub>
+
+## The flywheel
+
+```
+  ingest → deeper graph → better recall → agents trust it more → more ingest
+```
+
+Memory compounds. Every document adds evidence; every belief adds structure;
+every correction removes a wrong answer from every future session. A single
+developer's assistant becomes a team's assistant becomes an institution's.
 
 ## Verify it yourself
 
@@ -285,6 +271,15 @@ Every number here comes from a runner in the tree: `evals/benchmarks` (6-pillar,
 
 Upgrading from v1? See the [v1 → v2 guide](https://docs.cortex.eco/v1-vs-v2).
 
-Apache-2.0. See [LICENSE](LICENSE). Built and maintained by **MOCA**.
+## Built by MOCA
+
+MOCA is a digital art museum and technology lab. Years of caring for a collection taught us
+that the thing worth preserving is not just the objects, but the truth around them: the
+decisions, the corrections, and the reasons. Cortex is the memory infrastructure we built
+for our own archive. We have released it as Apache-2.0 and self-hosted so any person or team
+can maintain their own version of that truth. If your agents should know what your
+institution knows, give them somewhere to remember it.
+
+Apache-2.0. See [LICENSE](LICENSE). Built and maintained by **MOCA**, a digital art museum × technology lab. Follow [@museumofcrypto](https://x.com/museumofcrypto).
 
 **[Read the docs](https://docs.cortex.eco) · [Install a skill](https://cortexskills.org) · [Wire your harness](https://docs.cortex.eco/harness-wiring)**
