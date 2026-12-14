@@ -1,6 +1,6 @@
 ---
 title: REST API
-description: The implemented /v1 route surface — records, recall, graph, multi-forge Git sources, thirteen built-in connector plugins, knowledge pages, compiled skills, scope ontology, signed deletion certificates, conflict resolution, bi-temporal entity timelines, TTL pruning and signed watch webhooks — plus multi-scope reads, request and response envelopes and status-code mapping.
+description: The implemented /v1 route surface — records, recall, graph, multi-forge Git sources, thirteen built-in connector plugins, knowledge pages, compiled skills, scope ontology, signed deletion certificates, conflict resolution, bi-temporal entity timelines, TTL pruning and signed watch webhooks — plus 90 MB bulk ingest with dedupe and abort, the optional Vision image-captioning backfill, multi-scope reads, request and response envelopes and status-code mapping.
 ---
 
 Every MCP tool is also a plain HTTP route. The REST surface is the same engine
@@ -20,7 +20,7 @@ separate `X-Curator-Token` credential.
 | Method | Path | Purpose |
 | --- | --- | --- |
 | `GET` | `/` | Descriptor: name, version, engine, driver, route list |
-| `GET` | `/health` | Status, counts, principal, scopes, model ids, uptime, `capabilities` (the 3-light stack view: `tier`, reranker, embeddings and LLM-ingestion status) |
+| `GET` | `/health` | Status, counts, principal, scopes, model ids, uptime, `ingest` caps (90 MB per document, 10 MiB per image, 250 MiB per batch, 2,000 files), `capabilities` (the 3-light stack view plus the additive `vision` fourth light and `docling.configured`) |
 | `GET` | `/ui` | Inspector: Graph Explorer and Curator Workbench |
 | `GET` | `/mcp` | MCP transport descriptor and tool names |
 | `GET` | `/v1/curator/pending` | Beliefs awaiting off-agent approval |
@@ -91,6 +91,10 @@ separate `X-Curator-Token` credential.
 | `POST` | `/v1/ingest/dir` | Ingest an allowlisted server directory (`202`) |
 | `GET` | `/v1/ingest/status` | One ingest job by id |
 | `GET` | `/v1/ingest/jobs` | Recent ingest jobs |
+| `POST` | `/v1/ingest/abort` | Stop an in-flight ingest job (`{ jobId?, scopeId? }`) |
+| `POST` | `/v1/vision` | Caption registered images — dry-run plan (`200`) or background job (`202`) |
+| `GET` | `/v1/vision/status` | One vision job plus the scope's image coverage and capability verdict |
+| `POST` | `/v1/vision/abort` | Stop an in-flight vision job (`{ jobId?, scopeId? }`) |
 | `POST` | `/v1/enrich` | Start background LLM graph enrichment for a scope (`202`; `dryRun: true` returns the plan with `200`) |
 | `GET` | `/v1/enrich/status` | One enrichment job by id, or the latest for a scope |
 | `POST` | `/v1/reembed` | Start an asynchronous vector backfill for a scope (`202`) |
@@ -244,7 +248,8 @@ The response also carries `coverage`, a scope-wide block (`totalDocuments`,
 `tierDDocuments`, `partialDocuments`, `embeddedDocuments`, `basicDocuments`,
 `skippedLowSignalDocuments`, `unenrichedDocuments`, `totalChunks`,
 `embeddedChunks`, `enrichedChunks`, `skippedLowSignalChunks`, `unenrichedChunks`,
-`graphComplete`). It always describes the whole scope, never the requested page
+`graphComplete`, and — when the additive `vision_images` table exists —
+`vision`). It always describes the whole scope, never the requested page
 or filter. `graphComplete` is `true` only when the scope has at least one active,
 non-expired chunk and every such chunk is terminal at its current `content_hash`
 (`enrichedChunks + skippedLowSignalChunks >= totalChunks`) — a scope enriched
@@ -252,6 +257,15 @@ earlier stays `true` if the ingest model is later switched off, and a fresh Tier
 A–C scope reports `false`. A `skipped_low_signal` stub is terminal but never
 counted as enriched, so `graphComplete` reaches `100%` honestly while
 `enrichedEvidence` stays exactly the chunks a model actually read.
+
+`coverage.vision` (`documentsWithImages`, `imagesTotal`, `imagesCaptioned`,
+`imagesSkippedLowSignal`, `imagesFailed`, `imagesPending`, `visionComplete`) is
+the independent image statement, and a document that registered images carries
+its own `vision` block (`imagesTotal`, `imagesCaptioned`,
+`imagesSkippedLowSignal`, `imagesFailed`). `graphComplete` never implies
+`visionComplete` and neither does the reverse; `visionComplete` is `false` for a
+scope with no images, so a fresh scope never claims completion. Captioning is
+`POST /v1/vision` — see [Vision backfill](#vision-backfill-v1vision).
 
 The filter is a query rather than a client-side scan, and `enrichment` selects
 it (the parameter alias is `tier`): `all` (default), `tier_d` / `enriched`,
@@ -672,8 +686,8 @@ The role fixes the prefix and the permission floor:
 
 | Role | Prefix | Grants |
 | --- | --- | --- |
-| `read` | `cortex_ro_` | recall, graph, documents, evidence, timelines, deletion certificates, MCP read tools (`cortex_graph` `mode: "audit"` is `admin`) |
-| `ingest` | `cortex_in_` | read plus record, batch/dir ingest, Git and connector sync, enrichment and re-embed start/abort |
+| `read` | `cortex_ro_` | recall, graph, documents (with `coverage.vision`), evidence, timelines, deletion certificates, vision status, MCP read tools (`cortex_graph` `mode: "audit"` is `admin`) |
+| `ingest` | `cortex_in_` | read plus record, batch/dir ingest and its abort, Vision start/abort, Git and connector sync, enrichment and re-embed start/abort |
 | `write` | `cortex_rw_` | ingest plus assert, forget, work, watches, scopes, conflict resolution, TTL pruning |
 | `admin` | `cortex_ad_` | write plus key CRUD, approvals, Git and connector connection CRUD, verification, webhook management |
 
@@ -746,19 +760,134 @@ answer.
 ## Ingest
 
 Two fire-and-forget routes accept work and return `202` with a `jobId`; both
-promote the new Auto-KG layer when they finish.
+promote the new Auto-KG layer when they finish. A third route stops a run, and
+the job status is the honest progress view.
+
+**Caps.** `90 MB` (`90,000,000` bytes) per document, `10 MiB` per image, `250 MiB`
+in total and `2,000` files per batch; a directory walk stops above `10,000`
+files. `GET /health` reports the same numbers under `ingest`
+(`maxFileBytes`, `maxImageBytes`, `maxBatchBytes`, `maxFiles`), so a client can
+refuse an oversized batch before uploading a byte. `CortexHttpOptions.maxIngestFileBytes`
+lowers the per-file ceiling programmatically (never below 1,024 bytes).
 
 - `POST /v1/ingest/batch` takes `multipart/form-data` with one or more `files`
-  fields (optional `scopeId`, `chunk`) or JSON `{ files: [{ name, text | contentBase64 }], scopeId?, chunk? }`.
-  Files are capped at 20 MB each; a batch at 2,000 files and 250 MB total.
-- `POST /v1/ingest/dir` takes `{ path, scopeId?, chunk? }` and only reads inside
-  an allowlisted root — `/data`, `/data/imports` and any root in
-  `CORTEX_INGEST_DIR`. Escaping the allowlist is `ingest.path_not_allowed`.
+  fields (optional `scopeId`, `chunk`, `dedupeByContent`) or JSON
+  `{ files: [{ name, text | contentBase64, mimeType? }], scopeId?, chunk?, dedupeByContent? }`.
+  **Multipart is the form to use for large raw files**: base64 inside JSON
+  expands by 4/3, so a 90 MB document costs ~120 MB of request body and trips the
+  transport limit before the parser sees it. A file over the cap is
+  `413 payload_too_large` and the batch is refused before parsing.
+- `POST /v1/ingest/dir` takes `{ path, scopeId?, chunk?, dedupeByContent? }` and
+  only reads inside an allowlisted root — `/data`, `/data/imports` and any root
+  in `CORTEX_INGEST_DIR`. Escaping the allowlist is `ingest.path_not_allowed`.
+  An oversized file is **never silently dropped**: the `202` body reports
+  `skipped` (count), `skippedFiles` (names) and `maxFileBytes`, and the job
+  counts each one in `skippedFiles` *and* `failedFiles` with a
+  `payload_too_large` entry in `errors`. A directory whose every file is
+  oversized is still a valid import; only a truly empty directory is
+  `400 invalid_request`.
+- `POST /v1/ingest/abort` takes `{ jobId?, scopeId? }` (a `scope` alias works
+  too) and stops the named job or the running job of one scope. Cancellation
+  lands between files at the socket: the job's `AbortSignal` is tripped and the
+  job settles `status: "cancelled"`. Whatever was already committed stays
+  committed — an abort is not a rollback — and a re-run with `dedupeByContent`
+  picks up exactly the rest. With nothing in flight the answer is
+  `aborted: false` and the settled status (or `status: "idle"`), never an error.
+  Minimum role is `ingest`.
 
-`GET /v1/ingest/status?jobId=` returns one job (`status`, `totalFiles`,
-`processedFiles`, `evidenceCount`, `failedFiles`, `duplicateFiles`,
-`blockedFiles`, `errors`); `GET /v1/ingest/jobs?limit=` returns the most recent
-jobs.
+**First-class parsers.** Markdown, text, HTML, CSV, JSON/YAML, DOCX, PPTX,
+**XLSX**, EPUB, **XML** and PDF parse without an extra service. XLSX is read as a
+table-aware Markdown projection (every sheet, no silent sheet loss) and XML is
+flattened into readable element text, so a workbook or a SOAP/RSS dump is
+searchable instead of refused. A recognised file whose bytes are an unrecognised
+binary — a plain `.zip`, a legacy binary `.doc`/`.xls`, a renamed non-raster —
+fails per file with `code: "unsupported_format"` in the job's `errors` (mapped to
+HTTP `415`, because the media type is what is unsupported), never a silently
+empty record. A scanned PDF without
+Docling or OCR produces no text and fails as `evidence.empty` rather than
+committing an empty placeholder chunk.
+
+**`dedupeByContent`.** Opt-in (off by default, multipart form field or JSON
+field). Each parsed body is normalised (lower-cased, whitespace collapsed) and
+SHA-256 hashed; a file whose normalised text an earlier active document already
+carries is skipped, no chunks are written, and its receipt reports
+`duplicateOf: <sourceUri>`. That is the `foo.docx` / `foo (1).docx` case in a v1
+raw-documents export.
+
+**Observability.** `GET /v1/ingest/status?jobId=` returns the job with
+`status` (`queued` | `running` | `completed` | `failed` | `cancelled`),
+`totalFiles`, `accepted`, `processedFiles`, `processedBytes`, `currentFile`,
+`elapsedMs`, `etaMs`, `evidenceCount`, `failedFiles`, `duplicateFiles`,
+`blockedFiles`, `warningFiles`, `skippedFiles` and up to 50 bounded `errors`
+(each with a stable `code` when one exists). `GET /v1/ingest/jobs?limit=` returns
+the most recent jobs, newest first, topped up from the durable ledger so a
+restart never erases the history. Every receipt in `items` can carry parser
+`warnings[]` (a truncated PDF, a degraded rescue, a skipped embedded image —
+counted in `warningFiles`, never in `failedFiles`) and `duplicateOf`.
+
+## Vision backfill (`/v1/vision*`)
+
+Vision is the optional fourth capability role. Embedded images are extracted
+automatically at ingest — DOCX, PPTX, XLSX, EPUB and PDF embedded media plus
+standalone image uploads are registered against their parent document — and this
+route captions them, writing one caption as evidence per image so recall can cite
+a diagram instead of losing it. A corpus that landed before the role was
+configured is closed with one backfill; a new import needs none.
+
+| Call | Purpose |
+| --- | --- |
+| `POST /v1/vision` | `{ scopeId?, scope?, sourceUri?, dryRun?, concurrency?, maxImages?, storeMedia? }` — `200` dry-run plan, `202` live job |
+| `GET /v1/vision/status?jobId=` / `?scope=` | One job's progress, the scope's `visionCoverage`, and the `capability` verdict |
+| `POST /v1/vision/abort` | `{ jobId?, scopeId? }` — stop the run; `aborted: false`, `status: "idle"` when nothing was in flight |
+
+**Dry run is free.** `dryRun: true` is synchronous and makes **0 provider calls
+and 0 writes**: it answers the plan (`imagesTotal`, `imagesCaptioned`,
+`imagesSkippedLowSignal`, `imagesFailed`, `cacheHits`, `modelCalls`,
+`inputTokens`, `outputTokens`, `elapsedMs`), so a scope can be priced before a
+single token is spent.
+
+**Live run answers `202`.** The body carries `jobId`, `status: "running"`, the
+resolved `model`, `concurrency`, `storeMedia`, the `scopeId` and `startedAt`. A
+second start for a scope that already has a running job re-attaches with
+`alreadyRunning: true` instead of opening a parallel run. `sourceUri` narrows the
+pass to one document (the `/ui` coverage banner runs the scope-wide pass),
+`maxImages` bounds a first pass, and `storeMedia: false` keeps the caption without
+the bytes.
+
+**Idempotent by cache.** A caption is keyed by
+`(image_sha256, model_id, prompt_hash)`. Re-running a scope pays only for images
+the current model has not captioned yet: a cache hit is reported as `cacheHits`
+and never re-billed, and swapping the model re-captions without touching the
+stored images. A retry pass picks up `failed` images without re-captioning the
+successful ones.
+
+**Strict deletion cascade.** A caption is a child of its image and its document.
+Forgetting a document (or `DELETE /v1/documents`) retracts its evidence chunks
+through the ordinary cascade, which also deletes every `vision_images` row it
+registered — as the parent chunk it came from *and* as the evidence row its
+caption became. Caption plaintext does not outlive an erasure: the caption cache
+and the stored image bytes are content-addressed per scope and are removed in the
+same transaction as soon as no live document still references that
+`image_sha256`. A figure two documents share survives forgetting one of them,
+which is the counterfactual the counter is named for.
+
+**Coverage is separate from the graph.** `GET /v1/documents` reports
+`coverage.vision` (`documentsWithImages`, `imagesTotal`, `imagesCaptioned`,
+`imagesSkippedLowSignal`, `imagesFailed`, `imagesPending`, `visionComplete`) and a
+per-document `vision` block, beside the unchanged text counters. `graphComplete`
+stays a *text* Tier D statement; `coverage.vision.visionComplete` is the
+independent image statement (`imagesTotal > 0` and every image captioned or
+honestly skipped). A scope can be text-complete and vision-incomplete, or the
+reverse, and neither implies the other.
+
+**Roles and status.** Starting or aborting a run is the `ingest` role
+(`cortex_in_`); polling is `read` (`cortex_ro_`). Without a resolvable vision role
+the answer is `503 vision_unconfigured`; when the provider refuses image input it
+is `503 vision_unavailable` (latched in `capabilities.vision.reason` after the
+one-time probe). `capabilities.vision.mode` is `dedicated` when
+`CORTEX_VISION_MODEL` resolved, `fallback` when the builder role is reused, and
+`off` with an honest reason when neither is configured. See
+[configuration](/reference/configuration#vision-image-captioning).
 
 ## Enrichment and re-embedding
 
@@ -926,12 +1055,13 @@ codes so the CLI and the daemon cannot disagree.
 | `404` | Unknown route, `*.not_found`, unresolved quote or missing belief |
 | `405` | Wrong method for an existing route |
 | `409` | Tombstone blocked, claim conflict, expired lease, supersede guard, bad sync signature |
-| `413` | Body above the transport limit |
+| `413` | A body or file above a transport or ingest cap (`payload_too_large`): 90 MB per document, 10 MiB per image, 250 MiB per batch |
+| `415` | A file whose bytes are an unsupported binary (`unsupported_format`): a plain `.zip`, a legacy binary `.doc`/`.xls`, a renamed non-raster. On a batch or directory ingest the same code appears per file in the job's `errors`, so the rest of the import still lands |
 | `422` | Well-formed request that violates a domain rule |
 | `429` | Reserved for per-scope rate limiting |
 | `500` | `internal_error` |
 | `501` | Reserved for a role the deployment has not configured |
-| `503` | A capability the route needs is unconfigured — `llm_ingestion_not_configured` from `POST /v1/enrich` |
+| `503` | An optional capability the route needs is unconfigured — `llm_ingestion_not_configured` from `POST /v1/enrich`, `vision_unconfigured` (no vision role resolved) or `vision_unavailable` (the provider rejected image input) from `POST /v1/vision` |
 
 The full code vocabulary is in [errors](/reference/errors); field-by-field
 schemas are in the [API reference](/api).
@@ -945,8 +1075,11 @@ schemas are in the [API reference](/api).
 | `X-Curator-Token` | request | Human/curator credential for approval |
 | `content-type` | both | `application/json` |
 
-Request bodies are bounded (default 8 MiB; the MCP transport ceiling is 32 MiB
-for media-bearing calls). `OPTIONS` is answered with the CORS preflight headers.
+Request bodies are bounded: 8 MiB by default (`CortexHttpOptions.maxBodyBytes`
+raises it, and media-bearing MCP calls share that same limit — there is no
+separate 32 MiB transport ceiling) and 258 MiB (`250 MiB` payload plus 8 MiB
+multipart framing headroom) on the two ingest routes. `OPTIONS` is answered with
+the CORS preflight headers.
 
 ## Roadmap
 

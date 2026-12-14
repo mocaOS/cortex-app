@@ -39,6 +39,12 @@ services:
       - CORTEX_BUILDER_BASE_URL=${CORTEX_BUILDER_BASE_URL:-}
       - CORTEX_BUILDER_MODEL=${CORTEX_BUILDER_MODEL:-}
       - CORTEX_BUILDER_API_KEY=${CORTEX_BUILDER_API_KEY:-}
+      # Optional fourth capability role (image captions). Empty means vision is
+      # off and no vision call is attempted; set the model to turn the light on.
+      - CORTEX_VISION_MODEL=${CORTEX_VISION_MODEL:-}
+      - CORTEX_VISION_BASE_URL=${CORTEX_VISION_BASE_URL:-}
+      - CORTEX_VISION_API_KEY=${CORTEX_VISION_API_KEY:-}
+      - CORTEX_VISION_CONCURRENCY=${CORTEX_VISION_CONCURRENCY:-}
       - DOCLING_SERVICE_URL=${DOCLING_SERVICE_URL:-http://docling:5001/v1/convert/file}
     healthcheck:
       test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:8787/health || exit 1"]

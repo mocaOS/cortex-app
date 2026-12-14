@@ -1,6 +1,6 @@
 ---
 title: CLI reference
-description: Every cortex verb, its flags and exit codes — init, install, serve, service install|status|uninstall, record, multi-scope recall (--scope / --scopes / --all-scopes), assert, forget, governance, feeders, streaming resumable import-v1 with --env-file, COGX/Mem0/Letta/OpenClaw/OKF importers, signed deletion certificates, conflict resolution, TTL pruning, the skill compiler and sync.
+description: Every cortex verb, its flags and exit codes — init, install, serve, service install|status|uninstall, record, multi-scope recall (--scope / --scopes / --all-scopes), assert, forget, governance, feeders, resumable deduplicating ingest-dir (dir or ZIP, 90 MB per file), the vision image-captioning backfill, streaming resumable import-v1 with --env-file, COGX/Mem0/Letta/OpenClaw/OKF importers, signed deletion certificates, conflict resolution, TTL pruning, the skill compiler and sync.
 ---
 
 The `cortex` binary is the whole product in one executable: onboarding, the local
@@ -23,7 +23,7 @@ cortex --version
 | `--db <path>` | Explicit SQLite database path (default `<dataDir>/cortex.db`) |
 | `--scope <id>` | Scope id for writes (default `scope:private`); read verbs default to every authorized scope unless `--scope` / `--scopes` narrows them |
 | `--local` | Ignore a running daemon and open SQLite directly (needed when the daemon owns the store) |
-| `--daemon <url>` | Proxy this invocation to that daemon (`http://` or `https://`); an unreachable URL fails instead of silently writing locally |
+| `--daemon <url>` | Proxy this invocation to that daemon (`http://` or `https://`, or `CORTEX_URL`); an unreachable URL fails with `daemon.unreachable` instead of silently writing locally |
 | `--principal <id>` | Principal id used on first `init` |
 | `-h`, `--help` | Usage |
 | `-V`, `--version` | Version |
@@ -56,7 +56,7 @@ how harnesses hand Cortex a structured payload.
 | `worker` | Drain governed work orders with `CORTEX_BUILDER_*` | `--concurrency`, `--max-tokens`, `--max-orders` |
 | `ingest-git <repoPath>` | Feed a git repository into signed evidence | `--work-orders` |
 | `ingest-file <filePath>` | Parse one HTML/CSV/DOCX/PPTX/EPUB/PDF/JSON/YAML file into evidence | `--chunk` |
-| `ingest-dir <dirPath>` | Recursively import a document tree as evidence | `--chunk`, `--work-orders` |
+| `ingest-dir <dir\|zip>` | Recursively import a document tree — or a `.zip` archive, including a v1 `documents-N-files.zip` — as evidence: resumable, deduplicated, 90 MB per file | `--chunk`, `--dedupe-content`, `--checkpoint`, `--raw-zip`, `--local-parse`, `--ocr`, `--daemon`, `--api-key`, `--batch-files`, `--batch-bytes`, `--work-orders` |
 | `watch-dir <dirPath>` | Feed a directory once or continuously | `--once`, `--work-orders` |
 | `export-md <outDir>` | Export the scope as an OKF v0.2 Markdown vault | `--scope` |
 | `import-v1 <zipOrDir>` | Import a Cortex v1 library losslessly — streaming, batched, checkpointed and resumable | `--dry-run`, `--include-collections`, `--env-file <path>`, `--allow-default-embedder` |
@@ -69,6 +69,7 @@ how harnesses hand Cortex a structured payload.
 | `verify-cert <file>` | Verify a deletion certificate offline | `--expected-public-key <pemFile>`, `--json` |
 | `conflicts [list\|resolve]` | Inspect or resolve contradictions in a scope | `--scope`, `--claim-key`, `--action`, `--winner`, `--reason` |
 | `prune` | Expire TTL/pin-governed memory records | `--scope`, `--dry-run`, `--now`, `--task-ttl-ms`, `--hard-forget`, `--limit` |
+| `vision [status\|abort]` | Caption the images a document import registered, so recall can cite a diagram — dry run, live backfill, status or abort | `--scope`, `--source`, `--dry-run`, `--concurrency`, `--max-images`, `--model`, `--daemon`, `--api-key`, `--job`, `--no-wait` |
 | `compile-skill` | Compile a scope's beliefs into a traceable `SKILL.md` | `--name`, `--description`, `--scope`, `--out`, `--check`, `--category`, `--skill-version`, `--max-beliefs`, `--include-contested`, `--claim-key` |
 | `sync` | Live bidirectional HTTP sync with a peer daemon | `--peer`, `--direction`, `--since-seq`, `--api-key` |
 | `health` | One-shot daemon health check | `--json` |
@@ -361,6 +362,75 @@ cortex sync --peer http://127.0.0.1:8788 --direction both
 The feeders chunk structurally, diff by deterministic chunk id, and retract
 evidence for content that disappeared. See
 [git and folder feeding](/examples/git-and-folder-feeding).
+
+### `ingest-dir <dir|zip>`
+
+```bash
+# a directory tree, straight into the local store
+cortex ingest-dir ./knowledge --chunk
+
+# a v1 documents-N-files.zip into a running daemon, resumable and deduplicated
+cortex ingest-dir documents-3-files.zip --daemon http://127.0.0.1:8787 \
+  --checkpoint import.ckpt.json --dedupe-content
+
+# no Docling on the target: parse and OCR here, upload clean Markdown
+cortex ingest-dir scans/ --daemon "$CORTEX_URL" --local-parse --ocr
+```
+
+| Flag | Behaviour |
+| --- | --- |
+| `--daemon <url>` | Upload to that daemon (or `CORTEX_URL`); never opens SQLite. With no daemon the command parses locally and writes directly — stop `cortex serve` first, since one process writes the file |
+| `--api-key <key>` | Daemon key for the proxied path (or `CORTEX_API_KEY`) |
+| `--checkpoint <path>` | Resume file. Every completed file and its normalised-body hash is recorded, so a rerun after an interruption skips finished work and `--dedupe-content` still spans runs. Fails closed on an unreadable, non-JSON, wrong-version or other-scope checkpoint |
+| `--dedupe-content` | Skip a document whose normalised text (lower-cased, whitespace collapsed) an earlier file already carried — the `foo.docx` / `foo (1).docx` case. The report names the file it duplicated |
+| `--local-parse` | Parse locally (Markdown, text, HTML, CSV, JSON/YAML, DOCX, PPTX, XLSX, EPUB, XML, PDF) and upload clean Markdown instead of raw files |
+| `--ocr` | With `--local-parse`: OCR scanned PDFs through `pdftoppm` + `tesseract`. Missing binaries are reported in `warnings`, never faked |
+| `--batch-files <n>` / `--batch-bytes <n>` | Files (default 20) and bytes (default 10,000,000) per daemon batch |
+| `--chunk` | Chunk every document structurally; long documents chunk automatically anyway |
+| `--raw-zip` | Ingest a **v1 library** export ZIP entry-by-entry as raw files. A plain `documents-N-files.zip` needs no flag, and a library export without `--raw-zip` is refused with a message naming `cortex import-v1` |
+| `--work-orders` | Enqueue `extract_graph` work orders per written document |
+
+Limits are the daemon's: **90 MB** per document, 10 MiB per image, 250 MiB and
+2,000 files per batch. Server-side directory ingest reports an oversized file in
+`failedFiles`, `skippedFiles` and `errors` — never a silent drop. The JSON
+summary carries per-file `warnings`, `duplicateOf`, the completed and skipped
+counts, and the checkpoint path actually written.
+
+### `vision [status|abort]`
+
+```bash
+# price the pass first: no probe, no model call, no write
+cortex vision --dry-run
+
+# caption every pending image in the scope (local store)
+cortex vision
+
+# or run it on the daemon, then follow and if needed stop it
+cortex vision --daemon http://127.0.0.1:8787 --max-images 200
+cortex vision status --daemon http://127.0.0.1:8787
+cortex vision abort --daemon http://127.0.0.1:8787
+```
+
+| Flag | Behaviour |
+| --- | --- |
+| `--scope <id>` | Scope to caption (default `scope:private`, or `CORTEX_SCOPE`) |
+| `--source <uri>` | Restrict the run to one parent document URI |
+| `--dry-run` | Plan only: counts pending images and cache hits with **0 model calls and 0 writes** |
+| `--concurrency <n>` | Parallel caption calls, bounded 1–64 (default `CORTEX_VISION_CONCURRENCY`, 4) |
+| `--max-images <n>` | Upper bound on images selected for this run |
+| `--model <m>` | Override the vision model for this invocation (local runs; the daemon uses its own resolved role) |
+| `--daemon <url>` | Run the backfill on that daemon (or `CORTEX_URL`) and poll its job. Without it the same worker runs against this store — stop the daemon first |
+| `--api-key <key>` / `--job <id>` | Daemon key and the job selector for `status` / `abort` |
+| `--no-wait` | Return the accepted `jobId` without polling to completion |
+
+`vision` requires a resolvable vision role: a dedicated `CORTEX_VISION_MODEL`
+(mode `dedicated`) or the builder role (mode `fallback`). With neither, the
+command fails once with `vision_unconfigured` and names the variables to set; if
+the provider refuses image input it fails with `vision_unavailable` naming the
+model. Captions are cached by `(image_sha256, model_id, prompt_hash)`, so a rerun
+pays only for what the current model has not seen, and `vision status` reports
+`imagesPending` / `visionComplete` for the scope. See
+[Vision backfill](/guides/rest-api#vision-backfill-v1vision).
 
 ### v1 migration (`import-v1`)
 
