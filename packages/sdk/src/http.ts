@@ -650,6 +650,11 @@ function ingestReceipt(value: unknown): IngestItemReceipt | undefined {
   if (warnings !== undefined) receipt.warnings = warnings;
   const duplicateOf = firstString(obj.duplicateOf);
   if (duplicateOf !== undefined) receipt.duplicateOf = duplicateOf;
+  if (typeof obj.updated === "boolean") receipt.updated = obj.updated;
+  const replacedSourceUri = firstString(obj.replacedSourceUri);
+  if (replacedSourceUri !== undefined) receipt.replacedSourceUri = replacedSourceUri;
+  const mediaAttached = numberField(obj.mediaAttached);
+  if (mediaAttached !== undefined) receipt.mediaAttached = mediaAttached;
   return receipt;
 }
 
@@ -743,8 +748,12 @@ function ingestJobFrom(
   if (finishedAt !== undefined) job.finishedAt = finishedAt;
   const sourcePath = firstString(obj.sourcePath);
   if (sourcePath !== undefined) job.sourcePath = sourcePath;
-  const items = ingestReceipts(obj.items);
+  const items = ingestReceipts(obj.items) ?? ingestReceipts(progress.items);
   if (items !== undefined) job.items = items;
+  const updatedFiles = count("updatedFiles");
+  if (updatedFiles !== undefined) job.updatedFiles = updatedFiles;
+  const mediaAttached = count("mediaAttached");
+  if (mediaAttached !== undefined) job.mediaAttached = mediaAttached;
   const graphEntities = numberField(obj.graphEntities);
   if (graphEntities !== undefined) job.graphEntities = graphEntities;
   const graphRelations = numberField(obj.graphRelations);
@@ -1370,6 +1379,8 @@ export class CortexHttpClient implements CortexClientInterface {
           scopeId,
           chunk: options.chunk,
           dedupeByContent: options.dedupeByContent,
+          reconcile: options.reconcile,
+          ocr: options.ocr,
         }),
       );
     } else {
@@ -1383,6 +1394,8 @@ export class CortexHttpClient implements CortexClientInterface {
       if (options.dedupeByContent !== undefined) {
         form.append("dedupeByContent", options.dedupeByContent ? "true" : "false");
       }
+      if (options.reconcile !== undefined) form.append("reconcile", options.reconcile);
+      if (options.ocr !== undefined) form.append("ocr", String(options.ocr));
       payload = await this.request<unknown>("POST", "/v1/ingest/batch", form);
     }
     return ingestAcceptedFrom(payload, "POST", "/v1/ingest/batch");
@@ -1405,6 +1418,8 @@ export class CortexHttpClient implements CortexClientInterface {
       scopeId: this.writeScope(input.scopeId, "ingestDir"),
       chunk: input.chunk,
       dedupeByContent: input.dedupeByContent,
+      reconcile: input.reconcile,
+      ocr: input.ocr,
     });
     const payload = await this.request<unknown>("POST", "/v1/ingest/dir", body);
     const accepted = ingestAcceptedFrom(payload, "POST", "/v1/ingest/dir");

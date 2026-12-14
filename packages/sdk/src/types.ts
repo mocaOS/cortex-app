@@ -486,6 +486,17 @@ export interface CortexHealth {
 /** Lifecycle state of one bulk ingest job. */
 export type IngestJobStatus = "queued" | "running" | "completed" | "failed" | "cancelled";
 
+/**
+ * How the daemon reconciles a re-ingested file whose content already exists.
+ *
+ * - `auto` — the daemon's own policy (supersede when the source uri matches,
+ *   otherwise attach media to the existing document);
+ * - `attach_media` — never supersede, only attach new media to the existing row;
+ * - `supersede` — replace the previous document revision under the same uri;
+ * - `none` — plain `dedupeByContent` behaviour, no reconciliation at all.
+ */
+export type IngestReconcileMode = "auto" | "attach_media" | "supersede" | "none";
+
 /** One file-level failure inside an ingest job (the daemon keeps the first 50). */
 export interface IngestJobError {
   filename: string;
@@ -516,6 +527,12 @@ export interface IngestItemReceipt {
   warnings?: string[];
   /** Set when the same content was already present under another source uri. */
   duplicateOf?: string;
+  /** True when reconciliation replaced or extended an already-ingested file. */
+  updated?: boolean;
+  /** The source uri the superseded revision lived under, when it moved. */
+  replacedSourceUri?: string;
+  /** Number of media artifacts attached to an existing document by this file. */
+  mediaAttached?: number;
 }
 
 /**
@@ -539,6 +556,10 @@ export interface IngestJob {
   failedFiles: number;
   duplicateFiles: number;
   blockedFiles: number;
+  /** Files reconciled onto an existing document (superseded or media-attached). */
+  updatedFiles?: number;
+  /** Media artifacts attached to existing documents by this job. */
+  mediaAttached?: number;
   warningFiles?: number;
   skippedFiles?: number;
   bytes: number;
@@ -591,6 +612,13 @@ export interface IngestBatchOptions {
   chunk?: boolean;
   dedupeByContent?: boolean;
   /**
+   * Idempotent re-ingest policy for files whose content is already present.
+   * Omitted means the daemon's default (no reconciliation).
+   */
+  reconcile?: IngestReconcileMode;
+  /** Run the daemon's bounded text-extraction (OCR) pass on accepted files. */
+  ocr?: boolean;
+  /**
    * Force the wire format. Omitted means JSON when every file already carries
    * `text`/`contentBase64`, and multipart as soon as one file carries bytes.
    */
@@ -616,6 +644,10 @@ export interface IngestDirInput {
   scopeId?: string;
   chunk?: boolean;
   dedupeByContent?: boolean;
+  /** Idempotent re-ingest policy for files whose content is already present. */
+  reconcile?: IngestReconcileMode;
+  /** Run the daemon's bounded text-extraction (OCR) pass on accepted files. */
+  ocr?: boolean;
 }
 
 /** Options for `ingestStatus()`: a named job, or the newest job of one scope. */
