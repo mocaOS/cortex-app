@@ -265,7 +265,11 @@ interface MockDaemon {
 }
 
 async function startMockDaemon(
-  options: { maxFileBytes?: number } = {},
+  options: {
+    maxFileBytes?: number;
+    /** Failures the "completed" job reports (typed codes included). */
+    errors?: Array<{ filename: string; message: string; code?: string }>;
+  } = {},
 ): Promise<MockDaemon> {
   const batches: CapturedBatch[] = [];
   const requests: string[] = [];
@@ -348,15 +352,21 @@ async function startMockDaemon(
           scopeId: "scope:remote",
           totalFiles: files.length,
           processedFiles: files.length,
-          evidenceCount: files.length,
-          failedFiles: 0,
+          evidenceCount: files.length - (options.errors?.length ?? 0),
+          failedFiles: options.errors?.length ?? 0,
           duplicateFiles: 0,
+          updatedFiles: 1,
+          mediaAttached: 2,
           blockedFiles: 0,
           bytes: 0,
-          items: files.map((filename, index) => ({
-            filename,
-            evidenceIds: [`ev-${jobId}-${index}`],
-          })),
+          ...(options.errors !== undefined ? { errors: options.errors } : {}),
+          items: files
+            .filter((name) => !(options.errors ?? []).some((error) => error.filename === name))
+            .map((filename, index) => ({
+              filename,
+              evidenceIds: [`ev-${jobId}-${index}`],
+              ...(index === 0 ? { duplicateOf: "upload://canonical.md" } : {}),
+            })),
         });
         return;
       }
@@ -1072,6 +1082,90 @@ describe("cortex ingest-dir: multi-page --ocr", () => {
     expect(text).toContain("Seite zwei: Frankfurt Replica Failover");
     expect(text).toContain("## Page 3");
     expect(text).toContain("Seite drei: Anhang");
+  }, 60_000);
+});
+
+
+// ---------------------------------------------------------------------------
+// `--reconcile` / `--ocr` forwarding and the reconciliation summary
+// ---------------------------------------------------------------------------
+
+describe("cortex ingest-dir: --reconcile and server-side --ocr forwarding", () => {
+  test("raw multipart uploads carry reconcile and ocr, and the summary reports them", async () => {
+    const daemon = await startMockDaemon();
+    const docsDir = tempDir("cortex-reconcile-docs-");
+    writeFileSync(join(docsDir, "standards.md"), "# Standards\n\nFreigabe durch zwei Personen.\n");
+
+    const result = await runCli(
+      [
+        "ingest-dir",
+        docsDir,
+        "--daemon",
+        daemon.url,
+        "--reconcile",
+        "supersede",
+        "--ocr",
+        "--json",
+      ],
+      { env: baseEnv() },
+    );
+    expect(result.exitCode).toBe(0);
+    const data = parseJson(result);
+    // `--ocr` without `--local-parse` is forwarded to the daemon, never ignored.
+    expect(data.ocr).toBe(true);
+    expect(data.reconcile).toBe("supersede");
+    const raw = daemon.batches[0]?.raw ?? "";
+    expect(raw).toContain('name="reconcile"');
+    expect(raw).toContain("supersede");
+    expect(raw).toContain('name="ocr"');
+    // The daemon's reconciliation numbers reach the CLI envelope.
+    expect(data.updatedFiles).toBe(1);
+    expect(data.mediaAttached).toBe(2);
+  }, 60_000);
+
+  test("locally parsed JSON batches carry reconcile too", async () => {
+    const daemon = await startMockDaemon();
+    const docsDir = tempDir("cortex-reconcile-local-");
+    writeFileSync(join(docsDir, "runbook.md"), "# Runbook\n\nPromoted within four minutes.\n");
+
+    const result = await runCli(
+      [
+        "ingest-dir",
+        docsDir,
+        "--daemon",
+        daemon.url,
+        "--local-parse",
+        "--reconcile",
+        "attach_media",
+        "--json",
+      ],
+      { env: baseEnv() },
+    );
+    expect(result.exitCode).toBe(0);
+    expect(parseJson(result).reconcile).toBe("attach_media");
+    expect(daemon.batches[0]?.json?.["reconcile"]).toBe("attach_media");
+  }, 60_000);
+
+  test("a typed PDF failure code travels into failures[]", async () => {
+    const daemon = await startMockDaemon({
+      errors: [
+        {
+          filename: "scan.pdf",
+          message: "scan.pdf: PDF has little or no extractable text (possibly scanned)",
+          code: "pdf.no_extractable_text",
+        },
+      ],
+    });
+    const docsDir = tempDir("cortex-reconcile-failure-");
+    writeFileSync(join(docsDir, "scan.pdf"), buildPdf(""));
+
+    const result = await runCli(["ingest-dir", docsDir, "--daemon", daemon.url, "--json"], {
+      env: baseEnv(),
+    });
+    const data = parseJson(result);
+    const failure = (data.failures as Json[]).find((entry) => entry.path === "scan.pdf");
+    expect(failure?.code).toBe("pdf.no_extractable_text");
+    expect(String(failure?.error)).toContain("no extractable text");
   }, 60_000);
 });
 

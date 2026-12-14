@@ -52,6 +52,7 @@ import {
   DEFAULT_MAX_BYTES,
   SUPPORTED_DOCUMENT_EXTENSIONS,
   SUPPORTED_IMAGE_EXTENSIONS,
+  extractEmbeddedImages,
   normalizeArchivePath,
   parseDocument,
 } from "@mocaos/cortex-parsers";
@@ -71,6 +72,11 @@ import {
 } from "@mocaos/cortex-worker";
 
 import { UsageError, toErrorEnvelope } from "./errors.ts";
+import {
+  parseIngestReconcileMode,
+  resolveReconcilePlan,
+  type IngestReconcileMode,
+} from "./ingest-reconcile.ts";
 import {
   ensureDataDir,
   loadOrCreateCuratorKeypair,
@@ -837,11 +843,14 @@ Ingest-dir options:
   --dedupe-content            Skip a document whose normalized text an earlier
                               file already carried (foo.docx vs "foo (1).docx")
   --checkpoint <path>         Resume file: completed files are skipped on a rerun
+  --reconcile <mode>          auto|attach_media|supersede|none (default auto): how a
+                              re-ingested file reconciles with the document already there
   --raw-zip                   Ingest a Cortex v1 export ZIP entry-by-entry
   --daemon <url>              Upload to that daemon (or ${DAEMON_URL_ENV}); never opens SQLite
   --api-key <key>             Daemon key (or CORTEX_API_KEY)
   --local-parse               Parse locally and upload clean Markdown instead of raw files
-  --ocr                       With --local-parse: OCR scanned PDFs (pdftoppm + tesseract)
+  --ocr                       OCR scanned PDFs (pdftoppm + tesseract); without
+                              --local-parse the daemon runs its own bounded OCR
   --batch-files <n>           Files per daemon batch (default 20)
   --batch-bytes <n>           Bytes per daemon batch (default 10000000)
 
@@ -3141,6 +3150,8 @@ export function collectIngestDirFiles(root: string): string[] {
 interface IngestDirFailure {
   path: string;
   error: string;
+  /** Stable machine code (`pdf.no_extractable_text`, `payload_too_large`, …). */
+  code?: string;
 }
 
 /** One central-directory record; the entry data is still on disk. */
@@ -3750,6 +3761,10 @@ interface PendingIngestFile {
   items: number;
   remaining: number;
   contentHash?: string;
+  /** Canonical source uri this file's inputs were written under. */
+  sourceUri: string;
+  /** Evidence ids committed for this file (filled in by `commitBuffer`). */
+  ids: string[];
 }
 
 // ---------------------------------------------------------------------------
@@ -3958,11 +3973,15 @@ interface IngestJobSnapshot {
   evidenceCount: number;
   failedFiles: number;
   duplicateFiles: number;
+  /** Files the daemon reconciled into an existing document. */
+  updatedFiles: number;
+  /** Embedded images the daemon registered in the vision store. */
+  mediaAttached: number;
   blockedFiles: number;
   bytes: number;
   errors: IngestDirFailure[];
   evidenceIds: string[];
-  items: Array<{ filename: string; evidenceIds: string[] }>;
+  items: Array<{ filename: string; evidenceIds: string[]; duplicateOf?: string }>;
 }
 
 function ingestJobSnapshotFrom(payload: JsonObject, fallbackJobId?: string): IngestJobSnapshot {
@@ -3983,6 +4002,7 @@ function ingestJobSnapshotFrom(payload: JsonObject, fallbackJobId?: string): Ing
       errors.push({
         path: textFrom(record["filename"]) ?? textFrom(record["name"]) ?? "",
         error: message,
+        ...(textFrom(record["code"]) !== undefined ? { code: textFrom(record["code"]) as string } : {}),
       });
     }
   }
@@ -3990,7 +4010,7 @@ function ingestJobSnapshotFrom(payload: JsonObject, fallbackJobId?: string): Ing
   if (errors.length === 0 && singleError !== undefined) {
     errors.push({ path: "", error: singleError });
   }
-  const items: Array<{ filename: string; evidenceIds: string[] }> = [];
+  const items: Array<{ filename: string; evidenceIds: string[]; duplicateOf?: string }> = [];
   const evidenceIds: string[] = [];
   if (Array.isArray(job["items"])) {
     for (const entry of job["items"]) {
@@ -4000,7 +4020,13 @@ function ingestJobSnapshotFrom(payload: JsonObject, fallbackJobId?: string): Ing
       const ids = Array.isArray(record["evidenceIds"])
         ? (record["evidenceIds"] as unknown[]).filter((id): id is string => typeof id === "string")
         : [];
-      items.push({ filename, evidenceIds: ids });
+      items.push({
+        filename,
+        evidenceIds: ids,
+        ...(textFrom(record["duplicateOf"]) !== undefined
+          ? { duplicateOf: textFrom(record["duplicateOf"]) as string }
+          : {}),
+      });
       evidenceIds.push(...ids);
     }
   }
@@ -4018,6 +4044,8 @@ function ingestJobSnapshotFrom(payload: JsonObject, fallbackJobId?: string): Ing
     evidenceCount: count("evidenceCount"),
     failedFiles: count("failedFiles"),
     duplicateFiles: count("duplicateFiles"),
+    updatedFiles: count("updatedFiles"),
+    mediaAttached: count("mediaAttached"),
     blockedFiles: count("blockedFiles"),
     bytes: count("bytes"),
     errors,
@@ -4262,6 +4290,9 @@ export async function commandIngestDir(
   const forceChunk = bool(args, "chunk");
   const wantWorkOrders = bool(args, "work-orders");
   const dedupeContent = bool(args, "dedupe-content");
+  // Reconcile an incoming file against the scope's active documents instead of
+  // silently creating a second one (`auto` is the same default the daemon uses).
+  const reconcileMode: IngestReconcileMode = parseIngestReconcileMode(flag(args, "reconcile"));
   const checkpointFlag = flag(args, "checkpoint");
   const checkpointPath = checkpointFlag !== undefined ? resolve(checkpointFlag) : undefined;
   const checkpoint =
@@ -4286,9 +4317,13 @@ export async function commandIngestDir(
   let chunksCreated = 0;
   let duplicates = 0;
   let contentDuplicates = 0;
+  let updatedFiles = 0;
+  let mediaAttached = 0;
   let blocked = 0;
   let workOrdersCreated = 0;
   let skippedCheckpoint = 0;
+  /** In-run body hash → source uri, so a twin later in the run reconciles. */
+  const seenSourceUris = new Map<string, string>();
 
   const persistCheckpoint = (): void => {
     if (checkpointPath === undefined) return;
@@ -4328,6 +4363,16 @@ export async function commandIngestDir(
       }
       duplicates += batch.duplicates.length;
       blocked += batch.blocked.length;
+      // Bind each committed record to the file that produced it by its own
+      // source uri: the id set is what a reconciled (supersede) file and the
+      // embedded-image registration both need.
+      const bySourceUri = new Map(pendingFiles.map((entry) => [entry.sourceUri, entry]));
+      for (const record of [...batch.records, ...batch.duplicates]) {
+        const uri = record.sourceUri ?? "";
+        const owner = bySourceUri.get(uri);
+        if (owner === undefined) continue;
+        if (!owner.ids.includes(record.id)) owner.ids.push(record.id);
+      }
       // Attribute the committed inputs back to the files that produced them.
       let unassigned = batchInputs.length;
       while (unassigned > 0 && pendingFiles.length > 0) {
@@ -4346,6 +4391,65 @@ export async function commandIngestDir(
       }
       persistCheckpoint();
     }
+  };
+
+  /**
+   * Register one file's embedded images under its canonical parent evidence.
+   *
+   * The same L1.5 pipeline the daemon uses: a 16×16 bullet icon or a repeated
+   * logo is filtered/deduplicated before it reaches the store. Fail-safe —
+   * image provenance is derived, so it can never fail a text import.
+   */
+  const registerLocalMedia = async (
+    bytes: Uint8Array,
+    filename: string,
+    parentEvidenceId: string | undefined,
+    parentSourceUri: string,
+  ): Promise<number> => {
+    if (parentEvidenceId === undefined || parentEvidenceId.length === 0) return 0;
+    let count = 0;
+    try {
+      const extracted = await extractEmbeddedImages(bytes, filename, {
+        minSide: 64,
+        minBytes: 4_096,
+      });
+      const seen = new Set<string>();
+      for (const image of extracted.images) {
+        if (seen.has(image.sha256)) continue;
+        seen.add(image.sha256);
+        ctx.engine.visionStore.registerImage({
+          scopeId: ctx.scopeId,
+          parentEvidenceId,
+          parentSourceUri,
+          imageSha256: image.sha256,
+          mimeType: image.mimeType,
+          byteLength: image.byteLength,
+          ...(image.width !== undefined ? { width: image.width } : {}),
+          ...(image.height !== undefined ? { height: image.height } : {}),
+          ...(image.pageNumber !== undefined ? { pageNumber: image.pageNumber } : {}),
+          mediaName: image.mediaName,
+          dataBase64: Buffer.from(image.cleanBytes).toString("base64"),
+        });
+        count += 1;
+      }
+    } catch {
+      /* image extraction must never fail a text import */
+    }
+    mediaAttached += count;
+    return count;
+  };
+
+  /** True when this file's bytes can yield embedded rasters (L1.5 media). */
+  const isMediaCapableFile = (filename: string): boolean => {
+    const extension = extensionOf(filename);
+    return (
+      extension === "docx" ||
+      extension === "pptx" ||
+      extension === "xlsx" ||
+      extension === "epub" ||
+      extension === "pdf" ||
+      SUPPORTED_IMAGE_EXTENSIONS.includes(extension)
+    );
   };
 
   for (const file of source.files) {
@@ -4371,7 +4475,18 @@ export async function commandIngestDir(
       });
       collectParseWarnings(parseWarnings, file.relativePath, parsed.warnings);
       if (parsed.markdown.trim().length === 0) {
-        failures.push({ path: file.displayPath, error: "produced no readable text" });
+        // A PDF says *why* it produced no text; that code travels with the
+        // failure so a caller can tell a scanned page from a crashed extractor.
+        const errorCodeValue = parsed.metadata["errorCode"];
+        const typed =
+          errorCodeValue === "pdf.no_extractable_text" || errorCodeValue === "pdf.pdftotext_failed"
+            ? errorCodeValue
+            : undefined;
+        failures.push({
+          path: file.displayPath,
+          error: parsed.warnings[0] ?? "produced no readable text",
+          ...(typed !== undefined ? { code: typed } : {}),
+        });
         continue;
       }
       filesParsed += 1;
@@ -4398,6 +4513,47 @@ export async function commandIngestDir(
         file.filePath !== undefined
           ? `file://${file.filePath}`
           : `file://${source.zipPath ?? dirPath}!/${file.relativePath}`;
+      // Canonical reconciliation with what this scope already holds: a raw file
+      // that replaces its interim Markdown conversion, or a re-ingest of the same
+      // source uri, must not become a second document here either.
+      const bodyHash = sha256HexOf(normalizeDedupeText(parsed.markdown));
+      const plan = resolveReconcilePlan(ctx.engine, ctx.scopeId, {
+        mode: reconcileMode,
+        dedupeByContent: dedupeContent,
+        sourceUri,
+        filename: file.filename,
+        markdown: parsed.markdown,
+        normalizedBodySha256: bodyHash,
+        seenBodyHashes: seenSourceUris,
+      });
+      seenSourceUris.set(bodyHash, sourceUri);
+      if (
+        plan.target !== undefined &&
+        (plan.action === "unchanged_attach_media" || plan.action === "attach_media")
+      ) {
+        // The text is already there: keep it (and its enrichment), attach the
+        // images, and record the file as complete for `--checkpoint`.
+        duplicates += 1;
+        if (plan.target.matchKind === "markdown_sibling") updatedFiles += 1;
+        dedupedFiles.push({ path: file.displayPath, duplicateOf: plan.target.sourceUri });
+        if (isMediaCapableFile(file.filename)) {
+          await registerLocalMedia(
+            bytes,
+            file.filename,
+            plan.target.evidenceId,
+            plan.target.sourceUri,
+          );
+        }
+        checkpoint.completed[file.relativePath] = {
+          sha256,
+          evidenceCount: 0,
+          finishedAt: Date.now(),
+          contentHash: bodyHash,
+          duplicateOf: plan.target.sourceUri,
+        };
+        persistCheckpoint();
+        continue;
+      }
       const mediaMetadata: Record<string, unknown> = {};
       for (const key of [
         "hasMedia",
@@ -4460,18 +4616,54 @@ export async function commandIngestDir(
         continue;
       }
       buffer.push(...inputs);
-      pendingFiles.push({
+      const pendingFile: PendingIngestFile = {
         relativePath: file.relativePath,
         sha256,
         items: inputs.length,
         remaining: inputs.length,
+        sourceUri,
+        ids: [],
         ...(contentHash !== undefined ? { contentHash } : {}),
-      });
-      if (buffer.length >= INGEST_DIR_BATCH_SIZE) await commitBuffer();
+      };
+      pendingFiles.push(pendingFile);
+      // A media-capable file is committed on its own so its first evidence id is
+      // known before its images are registered, exactly like the daemon.
+      if (isMediaCapableFile(file.filename)) {
+        await commitBuffer();
+      } else if (buffer.length >= INGEST_DIR_BATCH_SIZE) {
+        await commitBuffer();
+      }
+      if (plan.action === "supersede" && plan.target !== undefined) {
+        // The fresh revision is committed: retire every stale chunk of the
+        // document it replaced (never an id this write produced).
+        const written = new Set(pendingFile.ids);
+        let retracted = 0;
+        for (const staleId of plan.target.evidenceIds) {
+          if (written.has(staleId)) continue;
+          try {
+            ctx.engine.supersedeEvidence(
+              {
+                scopeId: ctx.scopeId,
+                evidenceId: staleId,
+                reason: "raw re-ingest reconciliation",
+              },
+              ctx.identity,
+            );
+            retracted += 1;
+          } catch {
+            /* an already-gone chunk must not fail the file */
+          }
+        }
+        if (retracted > 0 || plan.target.sourceUri !== sourceUri) updatedFiles += 1;
+      }
+      if (isMediaCapableFile(file.filename)) {
+        await registerLocalMedia(bytes, file.filename, pendingFile.ids[0], sourceUri);
+      }
     } catch (error) {
       failures.push({
         path: file.displayPath,
         error: error instanceof Error ? error.message : String(error),
+        ...(error instanceof CortexError ? { code: error.code } : {}),
       });
     }
   }
@@ -4482,6 +4674,8 @@ export async function commandIngestDir(
   if (chunksCreated > 0) notes.push(`${chunksCreated} chunk(s)`);
   if (duplicates > 0) notes.push(`${duplicates} deduplicated`);
   if (contentDuplicates > 0) notes.push(`${contentDuplicates} duplicate content skipped`);
+  if (updatedFiles > 0) notes.push(`${updatedFiles} document(s) updated in place`);
+  if (mediaAttached > 0) notes.push(`${mediaAttached} image(s) attached`);
   if (blocked > 0) notes.push(`${blocked} tombstone-blocked`);
   if (workOrdersCreated > 0) notes.push(`${workOrdersCreated} work orders`);
   if (skippedCheckpoint > 0) notes.push(`${skippedCheckpoint} already in the checkpoint`);
@@ -4496,6 +4690,9 @@ export async function commandIngestDir(
       failed: failures.length,
       failures,
       duplicates: duplicates + contentDuplicates,
+      updatedFiles,
+      mediaAttached,
+      reconcile: reconcileMode,
       blocked,
       workOrdersCreated,
       elapsedMs,
@@ -4541,6 +4738,11 @@ async function ingestDirRemote(
   const wantOcr = bool(args, "ocr");
   const dedupeContent = bool(args, "dedupe-content");
   const forceChunk = bool(args, "chunk");
+  // The same reconciliation switch the local run uses, forwarded to the daemon.
+  const reconcileMode: IngestReconcileMode = parseIngestReconcileMode(flag(args, "reconcile"));
+  // `--ocr` without `--local-parse`: the daemon runs its own bounded OCR on the
+  // raw PDF, so the flag is forwarded instead of ignored.
+  const serverOcr = wantOcr && !localParse;
   const health = await probeIngestDaemonHealth(target, options.fetchImpl);
   const scopeId = remoteWriteScopeId(args, env, health.defaultScopeId);
   const checkpointFlag = flag(args, "checkpoint");
@@ -4573,6 +4775,8 @@ async function ingestDirRemote(
   let contentDuplicates = 0;
   let batches = 0;
   let duplicates = 0;
+  let updatedFiles = 0;
+  let mediaAttached = 0;
   let blocked = 0;
   let evidenceCount = 0;
   let ocrWarned = false;
@@ -4581,9 +4785,6 @@ async function ingestDirRemote(
     warnings.push(
       "OCR requested but pdftoppm/tesseract are not both on PATH; scanned PDFs will be uploaded as parsed text",
     );
-  }
-  if (wantOcr && !localParse) {
-    warnings.push("--ocr only applies with --local-parse; raw files are parsed by the daemon");
   }
 
   const persistCheckpoint = (): void => {
@@ -4626,6 +4827,9 @@ async function ingestDirRemote(
           scopeId,
           chunk: true,
           ...(dedupeContent ? { dedupeByContent: true } : {}),
+          ...(reconcileMode !== "auto" ? { reconcile: reconcileMode } : {}),
+          // `--ocr` without `--local-parse`: the daemon runs its own bounded OCR.
+          ...(serverOcr ? { ocr: true } : {}),
         },
         timeoutMs: 120_000,
         ...(options.fetchImpl !== undefined ? { fetchImpl: options.fetchImpl } : {}),
@@ -4642,6 +4846,8 @@ async function ingestDirRemote(
       form.append("scopeId", scopeId);
       form.append("chunk", forceChunk || localParse ? "true" : "false");
       if (dedupeContent) form.append("dedupeByContent", "true");
+      if (reconcileMode !== "auto") form.append("reconcile", reconcileMode);
+      if (serverOcr) form.append("ocr", "true");
       payload = await daemonRequest(target, "POST", "/v1/ingest/batch", {
         form,
         timeoutMs: 120_000,
@@ -4660,6 +4866,8 @@ async function ingestDirRemote(
           )
         : accepted;
     duplicates += job.duplicateFiles;
+    updatedFiles += job.updatedFiles;
+    mediaAttached += job.mediaAttached;
     blocked += job.blockedFiles;
     evidenceCount += job.evidenceCount;
     evidenceIds.push(...job.evidenceIds);
@@ -4668,7 +4876,11 @@ async function ingestDirRemote(
     );
     for (const error of job.errors) {
       if (error.path.length === 0) continue;
-      failures.push({ path: error.path, error: error.error });
+      failures.push({
+        path: error.path,
+        error: error.error,
+        ...(error.code !== undefined ? { code: error.code } : {}),
+      });
     }
     if (job.status.toLowerCase() === "failed" && job.errors.length === 0) {
       failures.push({
@@ -4679,7 +4891,11 @@ async function ingestDirRemote(
     for (const item of batch.items) {
       if (failedNames.has(item.name)) continue;
       const receipt = job.items.find((entry) => entry.filename === item.name);
-      markCompleted(item, receipt?.evidenceIds.length ?? 0);
+      markCompleted(
+        item,
+        receipt?.evidenceIds.length ?? 0,
+        receipt === undefined ? undefined : receipt.duplicateOf,
+      );
     }
     persistCheckpoint();
   };
@@ -4796,7 +5012,16 @@ async function ingestDirRemote(
         }
       }
       if (markdown.trim().length === 0) {
-        failures.push({ path: file.displayPath, error: "produced no readable text" });
+        const errorCodeValue = parsed.metadata["errorCode"];
+        const typed =
+          errorCodeValue === "pdf.no_extractable_text" || errorCodeValue === "pdf.pdftotext_failed"
+            ? errorCodeValue
+            : undefined;
+        failures.push({
+          path: file.displayPath,
+          error: parsed.warnings[0] ?? "produced no readable text",
+          ...(typed !== undefined ? { code: typed } : {}),
+        });
         continue;
       }
       filesParsed += 1;
@@ -4850,6 +5075,8 @@ async function ingestDirRemote(
   if (batches > 0) notes.push(`${batches} batch(es)`);
   if (contentDuplicates > 0) notes.push(`${contentDuplicates} duplicate content skipped`);
   if (duplicates > 0) notes.push(`${duplicates} deduplicated`);
+  if (updatedFiles > 0) notes.push(`${updatedFiles} document(s) updated in place`);
+  if (mediaAttached > 0) notes.push(`${mediaAttached} image(s) attached`);
   if (blocked > 0) notes.push(`${blocked} tombstone-blocked`);
   if (skippedCheckpoint > 0) notes.push(`${skippedCheckpoint} already in the checkpoint`);
   if (health.doclingConfigured) notes.push("Docling available");
@@ -4864,6 +5091,9 @@ async function ingestDirRemote(
       failed: failures.length,
       failures,
       duplicates: duplicates,
+      updatedFiles,
+      mediaAttached,
+      reconcile: reconcileMode,
       blocked,
       workOrdersCreated: 0,
       elapsedMs,
@@ -4872,7 +5102,7 @@ async function ingestDirRemote(
       daemonUrl: target.url,
       parsing: localParse ? "local" : "daemon",
       parsedLocally: localParse ? filesParsed : 0,
-      ocr: ocrAvailable,
+      ocr: ocrAvailable || serverOcr,
       batches,
       jobIds,
       ...(source.zipPath !== undefined ? { zipPath: source.zipPath } : {}),

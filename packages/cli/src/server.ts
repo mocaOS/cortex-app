@@ -171,6 +171,12 @@ import {
   type ErrorEnvelope,
 } from "./errors.ts";
 import {
+  parseIngestReconcileMode,
+  resolveReconcilePlan,
+  type IngestReconcileMode,
+  type ReconcilePlan,
+} from "./ingest-reconcile.ts";
+import {
   DaemonJobStore,
   type DaemonJobKind,
   type DaemonJobRecord,
@@ -333,6 +339,13 @@ export interface CortexHttpOptions {
    * disable ingest. Zero new env vars: `cortex serve` leaves it unset.
    */
   maxIngestFileBytes?: number;
+  /**
+   * Opt-in bounded local OCR for ingest (`pdftoppm` + `tesseract`). Default
+   * `false`: CPU OCR is slow, so a scanned PDF only reaches it when the caller
+   * asks for it (`POST /v1/ingest/{batch,dir}` field `ocr: true`) or a
+   * deployment turns it on here. Zero new env vars.
+   */
+  allowLocalOcr?: boolean;
   /**
    * Explicit vision role override (the dedicated-model env role's equivalent).
    * When absent the role falls back to the already-configured builder LLM, and
@@ -8049,6 +8062,17 @@ export interface IngestItemReceipt {
    * written for this file.
    */
   duplicateOf?: string;
+  /**
+   * True when this file *reconciled into* an existing canonical document: a raw
+   * file that matched its interim Markdown conversion, or a re-ingest that
+   * superseded the previous revision of the same document. No new document was
+   * created — the existing one was updated in place.
+   */
+  updated?: boolean;
+  /** Source uri this file replaced (`reconcile: "supersede"`), never its own. */
+  replacedSourceUri?: string;
+  /** Embedded raster images registered under this file's canonical parent. */
+  mediaAttached?: number;
 }
 
 export interface IngestJob {
@@ -8062,6 +8086,10 @@ export interface IngestJob {
   evidenceCount: number;
   failedFiles: number;
   duplicateFiles: number;
+  /** Files that reconciled into an existing document instead of creating one. */
+  updatedFiles: number;
+  /** Embedded images registered in the vision store by this job. */
+  mediaAttached: number;
   blockedFiles: number;
   /** Files whose parser emitted at least one warning (never a failure). */
   warningFiles: number;
@@ -8124,6 +8152,10 @@ interface IngestJobSpec {
   receipts?: IngestItemReceipt[];
   /** Opt-in whole-document duplicate detection (`dedupeByContent: true`). */
   dedupeByContent?: boolean;
+  /** How an incoming file reconciles against an already-active document. */
+  reconcile: IngestReconcileMode;
+  /** Opt-in bounded local OCR for scanned PDFs (`ocr: true`); default `false`. */
+  ocr?: boolean;
   /** Per-file ceiling this job enforces (resolved from the options at accept). */
   maxFileBytes: number;
 }
@@ -8282,6 +8314,9 @@ interface ParsedIngestUpload {
   scopeId?: string;
   chunk: boolean;
   dedupeByContent: boolean;
+  reconcile: IngestReconcileMode;
+  /** Opt-in local OCR for scanned PDFs (`ocr` field). Absent = deployment default. */
+  ocr?: boolean;
   files: IngestUploadFile[];
 }
 
@@ -8327,7 +8362,9 @@ async function parseIngestUpload(
       pickBoolean({ chunk: form.get("chunk") }, ["chunk"]) ?? false;
     const dedupeByContent =
       pickBoolean({ dedupeByContent: form.get("dedupeByContent") }, ["dedupeByContent"]) ?? false;
-    return { scopeId, chunk, dedupeByContent, files };
+    const reconcile = parseIngestReconcileMode(form.get("reconcile"));
+    const ocr = pickBoolean({ ocr: form.get("ocr") }, ["ocr"]);
+    return { scopeId, chunk, dedupeByContent, reconcile, ...(ocr !== undefined ? { ocr } : {}), files };
   }
 
   const payload = await readJsonBody(request, INGEST_MAX_REQUEST_BYTES);
@@ -8381,10 +8418,13 @@ async function parseIngestUpload(
       ...(declaredMimeType ? { mimeType: declaredMimeType } : {}),
     });
   }
+  const ocr = pickBoolean(payload, ["ocr"]);
   return {
     scopeId: pickString(payload, ["scopeId", "scope"]),
     chunk: pickBoolean(payload, ["chunk"]) ?? false,
     dedupeByContent: pickBoolean(payload, ["dedupeByContent", "dedupe_by_content"]) ?? false,
+    reconcile: parseIngestReconcileMode(pickString(payload, ["reconcile", "reconcileMode"])),
+    ...(ocr !== undefined ? { ocr } : {}),
     files,
   };
 }
@@ -8398,6 +8438,12 @@ interface PreparedIngestEvidence {
    * documents whose body normalizes to nothing.
    */
   normalizedBodySha256?: string;
+  /**
+   * The complete parsed Markdown of this file, carried on the **first** prepared
+   * entry only. Reconciliation compares it against an existing conversion, and
+   * a chunked document's joined chunks are not the same text.
+   */
+  documentMarkdown?: string;
 }
 
 /**
@@ -8486,6 +8532,8 @@ function preparedImageInput(
 interface IngestParseOptions {
   signal?: AbortSignal;
   maxFileBytes: number;
+  /** Opt-in bounded local OCR for scanned PDFs (`ocr: true` / daemon default). */
+  allowLocalOcr?: boolean;
 }
 
 /**
@@ -8573,6 +8621,7 @@ async function evidenceInputsForFile(
             maxBytes: options.maxFileBytes,
             ...(options.signal !== undefined ? { signal: options.signal } : {}),
             ...(doclingUrl ? { doclingUrl } : {}),
+            ...(options.allowLocalOcr === true ? { allowLocalOcr: true } : {}),
           })
         : await createDefaultLoaderRegistry().parse({
             input: bytes,
@@ -8586,6 +8635,23 @@ async function evidenceInputsForFile(
     throw parserError(error, name);
   }
   if (parsed.markdown.trim().length === 0) {
+    // A PDF that produced no text is not a generic empty document: the parser
+    // says *why* (`pdf.no_extractable_text` for a scanned/garbled page,
+    // `pdf.pdftotext_failed` for a crashed extractor) and the job reports that
+    // typed code instead of a `evidence.empty` the operator cannot act on.
+    const errorCodeValue = parsed.metadata?.["errorCode"];
+    if (errorCodeValue === "pdf.no_extractable_text" || errorCodeValue === "pdf.pdftotext_failed") {
+      throw new CortexError(
+        errorCodeValue,
+        `${name}: ${parsed.warnings[0] ?? "PDF produced no readable text"}`,
+        {
+          warnings: parsed.warnings,
+          ...(Array.isArray(parsed.metadata?.["qualityReasons"])
+            ? { qualityReasons: parsed.metadata["qualityReasons"] }
+            : {}),
+        },
+      );
+    }
     throw new CortexError("evidence.empty", `${name} produced no readable text`);
   }
   const warnings = Array.isArray(parsed.warnings) ? parsed.warnings.filter((entry) => typeof entry === "string" && entry.length > 0) : [];
@@ -8634,6 +8700,7 @@ async function evidenceInputsForFile(
           metadata: { ...metadata, ...withBodyHash(true) },
         },
         receipt: receipt(),
+        documentMarkdown: parsed.markdown,
         ...(bodySha256 !== undefined ? { normalizedBodySha256: bodySha256 } : {}),
       },
     ];
@@ -8655,6 +8722,7 @@ async function evidenceInputsForFile(
           metadata: { ...metadata, ...withBodyHash(true) },
         },
         receipt: receipt(),
+        documentMarkdown: parsed.markdown,
         ...(bodySha256 !== undefined ? { normalizedBodySha256: bodySha256 } : {}),
       },
     ];
@@ -8678,6 +8746,7 @@ async function evidenceInputsForFile(
       },
     },
     receipt: itemReceipt,
+    ...(index === 0 ? { documentMarkdown: parsed.markdown } : {}),
     // Only the first chunk carries the document identity for the job's own
     // dedupe pass: the receipt is shared by every chunk of one file.
     ...(index === 0 && bodySha256 !== undefined ? { normalizedBodySha256: bodySha256 } : {}),
@@ -8746,36 +8815,6 @@ function activeIngestJob(scopeId: string): IngestJob | undefined {
     if (job.status === "running" || job.status === "queued") return job;
   }
   return undefined;
-}
-
-/**
- * The source uri of an already-active document whose body hash matches.
- *
- * `dedupeByContent` is opt-in, so this one scope-scoped scan only runs when the
- * caller asked for it. The stamp lives on the first chunk's metadata
- * (`normalizedBodySha256`), which keeps `WriteGateway`'s `evidenceId`
- * derivation untouched (OB-07/OB-08 preserved).
- */
-function findActiveDocumentByBodyHash(
-  ctx: CortexHttpContext,
-  scopeId: string,
-  bodySha256: string,
-): string | undefined {
-  try {
-    const row = ctx.engine.db
-      .prepare(
-        `SELECT source_uri FROM evidence
-          WHERE scope_id = ? AND status = 'active'
-            AND source_uri IS NOT NULL
-            AND instr(metadata_json, ?) > 0
-          LIMIT 1`,
-      )
-      .get<{ source_uri: string | null }>(scopeId, `"normalizedBodySha256":"${bodySha256}"`);
-    const sourceUri = row?.source_uri;
-    return typeof sourceUri === "string" && sourceUri.length > 0 ? sourceUri : undefined;
-  } catch {
-    return undefined;
-  }
 }
 
 /** Cancel one live ingest job. Returns the job when it really had work to stop. */
@@ -8870,6 +8909,16 @@ interface PendingIngestMedia {
   bytes: Uint8Array;
   sourceUri: string;
   receipt: IngestItemReceipt;
+  /**
+   * Canonical parent evidence the images belong to when it is already known
+   * (a document this file reconciled into: `unchanged_attach_media`,
+   * `attach_media`).
+   */
+  parentEvidenceIdOverride?: string;
+  /** The still-uncommitted receipt of the earlier file in this same job. */
+  parentReceiptOverride?: IngestItemReceipt;
+  /** Canonical source uri of that parent (never this file's own upload uri). */
+  parentSourceUriOverride?: string;
 }
 
 /**
@@ -8878,6 +8927,11 @@ interface PendingIngestMedia {
  * **Fail-safe by construction**: this runs after the file's text is already
  * committed, so any failure (a corrupt container, an oversized raster, a
  * missing table) is swallowed — image provenance can never fail a text ingest.
+ *
+ * Returns the number of images registered for this file and adds it to both the
+ * file's receipt (`mediaAttached`) and the job (`mediaAttached`), so an operator
+ * can see that a duplicate upload still contributed its media to the canonical
+ * document.
  */
 async function registerIngestMedia(
   ctx: CortexHttpContext,
@@ -8885,9 +8939,14 @@ async function registerIngestMedia(
   item: PendingIngestMedia,
   signal: AbortSignal,
   registered: Set<string>,
-): Promise<void> {
-  const parentEvidenceId = item.receipt.evidenceIds[0];
-  if (parentEvidenceId === undefined) return;
+): Promise<number> {
+  const parentEvidenceId =
+    item.parentEvidenceIdOverride ??
+    item.parentReceiptOverride?.evidenceIds[0] ??
+    item.receipt.evidenceIds[0];
+  if (parentEvidenceId === undefined || parentEvidenceId.length === 0) return 0;
+  const parentSourceUri = item.parentSourceUriOverride ?? item.sourceUri;
+  let count = 0;
   try {
     const extracted = await extractEmbeddedImages(item.bytes, item.name, {
       signal,
@@ -8896,13 +8955,13 @@ async function registerIngestMedia(
       maxImageBytes: INGEST_MAX_IMAGE_BYTES,
     });
     for (const image of extracted.images) {
-      const key = `${job.scopeId}\u0000${item.sourceUri}\u0000${image.sha256}\u0000${image.pageNumber ?? ""}`;
+      const key = `${job.scopeId}\u0000${parentSourceUri}\u0000${image.sha256}\u0000${image.pageNumber ?? ""}`;
       if (registered.has(key)) continue;
       registered.add(key);
       ctx.engine.visionStore.registerImage({
         scopeId: job.scopeId,
         parentEvidenceId,
-        parentSourceUri: item.sourceUri,
+        parentSourceUri,
         imageSha256: image.sha256,
         mimeType: image.mimeType,
         byteLength: image.byteLength,
@@ -8912,10 +8971,16 @@ async function registerIngestMedia(
         mediaName: image.mediaName,
         dataBase64: Buffer.from(image.cleanBytes).toString("base64"),
       });
+      count += 1;
     }
   } catch {
     /* image extraction must never fail text ingest */
   }
+  if (count > 0) {
+    item.receipt.mediaAttached = (item.receipt.mediaAttached ?? 0) + count;
+    job.mediaAttached += count;
+  }
+  return count;
 }
 
 async function runIngestJob(
@@ -8939,7 +9004,18 @@ async function runIngestJob(
   const pending: PreparedIngestEvidence[] = [];
   const mediaQueue: PendingIngestMedia[] = [];
   const registeredImages = new Set<string>();
-  const seenBodyHashes = new Map<string, string>();
+  /**
+   * In-job body-hash index: `foo (1).docx` arriving right after `foo.docx` in
+   * the same batch must reconcile into it *before* either is committed, so the
+   * entry carries the source uri, the receipt (whose `evidenceIds` fill in on
+   * `flush()`) and — once known — the canonical evidence id.
+   */
+  const seenBodyHashes = new Map<
+    string,
+    { sourceUri: string; evidenceId?: string; receipt?: IngestItemReceipt }
+  >();
+  /** The URI-only view `resolveReconcilePlan()` takes (`seenBodyHashes`). */
+  const seenSourceUris = new Map<string, string>();
   let cancelled = false;
   let filesSinceProgress = 0;
   try {
@@ -9017,6 +9093,31 @@ async function runIngestJob(
         /* image registration must never fail text ingest */
       }
     };
+    /**
+     * Supersede every stale revision of a document that this file replaced.
+     *
+     * `supersedeEvidence()` retracts exactly one row plus its derived cascade in
+     * a signed, hash-chained transaction, so a multi-chunk conversion is retired
+     * chunk by chunk. Ids this write produced (`receipt.evidenceIds`) are never
+     * superseded: a body-identical re-ingest writes the *same* records back.
+     */
+    const supersedeStale = (targetIds: readonly string[], receipt: IngestItemReceipt): number => {
+      const written = new Set(receipt.evidenceIds);
+      let retracted = 0;
+      for (const staleId of targetIds) {
+        if (written.has(staleId)) continue;
+        try {
+          ctx.engine.supersedeEvidence(
+            { scopeId: job.scopeId, evidenceId: staleId, reason: "raw re-ingest reconciliation" },
+            ctx.signer,
+          );
+          retracted += 1;
+        } catch {
+          /* a stale chunk that is already gone must not fail the file */
+        }
+      }
+      return retracted;
+    };
     const consume = async (
       name: string,
       bytes: Uint8Array,
@@ -9031,7 +9132,11 @@ async function runIngestJob(
         sourceUri,
         spec.chunk,
         mimeType,
-        { signal, maxFileBytes: spec.maxFileBytes },
+        {
+          signal,
+          maxFileBytes: spec.maxFileBytes,
+          ...((spec.ocr ?? ctx.options?.allowLocalOcr ?? false) ? { allowLocalOcr: true } : {}),
+        },
       );
       // Exact positional mapping (upload/directory order == job.items order),
       // so two files with the same name never share one receipt object.
@@ -9061,24 +9166,140 @@ async function runIngestJob(
         }
         if (fresh.warnings !== undefined) receipt.warnings = fresh.warnings;
       }
-      // Opt-in whole-document dedupe: the same body under another name in this
-      // job, or an already-active document in this scope, wins.
-      if (spec.dedupeByContent === true) {
-        const bodySha256 = inputs[0]?.normalizedBodySha256;
-        if (bodySha256 !== undefined) {
-          const existing =
-            seenBodyHashes.get(bodySha256) ??
-            findActiveDocumentByBodyHash(ctx, job.scopeId, bodySha256);
-          if (existing !== undefined && existing !== sourceUri) {
-            receipt.duplicateOf = existing;
-            job.duplicateFiles += 1;
-            return;
-          }
-          seenBodyHashes.set(bodySha256, sourceUri);
-        }
+      const bodySha256 = inputs[0]?.normalizedBodySha256;
+      const parsedMarkdown =
+        inputs[0]?.documentMarkdown ?? inputs.map((entry) => entry.input.content).join("\n\n");
+      const seenEntry = bodySha256 !== undefined ? seenBodyHashes.get(bodySha256) : undefined;
+      // A standalone raster is media, not a document revision: two different
+      // photos uploaded as `photo.png` are two pieces of evidence (the second
+      // is not a "new revision" of the first), and a byte-identical re-upload is
+      // already idempotent through its content-addressed evidence id.
+      const standaloneRaster = uploadImageMimeType(name, mimeType) !== undefined;
+      // One read-only, scope-isolated decision before any evidence is written:
+      // does this file represent a document that is already there?
+      let plan: ReconcilePlan = standaloneRaster
+        ? { action: "insert" }
+        : resolveReconcilePlan(ctx.engine, job.scopeId, {
+            mode: spec.reconcile,
+            dedupeByContent: spec.dedupeByContent === true,
+            sourceUri,
+            filename: name,
+            markdown: parsedMarkdown,
+            ...(bodySha256 !== undefined ? { normalizedBodySha256: bodySha256 } : {}),
+            // A content-addressed style id (a raster upload) is known before the
+            // write, so an identical re-upload is recognised as *unchanged*.
+            ...(inputs[0]?.input.evidenceId !== undefined
+              ? { newEvidenceIds: [inputs[0].input.evidenceId] }
+              : {}),
+            seenBodyHashes: seenSourceUris,
+          });
+      /**
+       * The canonical parent this file's media belongs to when the target is not
+       * committed yet (an earlier file of *this* job that is still in `pending`).
+       */
+      let pendingParentReceipt: IngestItemReceipt | undefined;
+      if (
+        plan.action === "insert" &&
+        spec.dedupeByContent === true &&
+        bodySha256 !== undefined &&
+        seenEntry !== undefined &&
+        seenEntry.sourceUri !== sourceUri
+      ) {
+        // `resolveReconcilePlan()` only sees committed rows; the in-job twin is
+        // still in `pending`, so recognise it here and attach its media after
+        // the flush that commits it.
+        plan = {
+          action: "attach_media",
+          target: {
+            sourceUri: seenEntry.sourceUri,
+            evidenceId: seenEntry.evidenceId ?? "",
+            evidenceIds: [...(seenEntry.receipt?.evidenceIds ?? [])],
+            matchKind: "body_hash",
+            similarity: 1,
+          },
+        };
+        pendingParentReceipt = seenEntry.receipt;
       }
+      const target = plan.target;
+      const targetCommittedId = target !== undefined && target.evidenceId.length > 0;
+      const pushMedia = (parentSourceUri: string): void => {
+        if (!isMediaCapableFile(name)) return;
+        mediaQueue.push({
+          name,
+          bytes,
+          receipt,
+          sourceUri,
+          ...(targetCommittedId && target !== undefined
+            ? { parentEvidenceIdOverride: target.evidenceId }
+            : {}),
+          ...(pendingParentReceipt !== undefined
+            ? { parentReceiptOverride: pendingParentReceipt }
+            : {}),
+          parentSourceUriOverride: parentSourceUri,
+        });
+      };
+      if (plan.action === "unchanged_attach_media" && target !== undefined) {
+        // The same document, byte for byte: no duplicate text, but its images
+        // still belong to the canonical parent.
+        receipt.evidenceIds = [...target.evidenceIds];
+        receipt.evidenceCount = receipt.evidenceIds.length;
+        receipt.duplicateOf = target.sourceUri;
+        job.duplicateFiles += 1;
+        pushMedia(target.sourceUri);
+        return;
+      }
+      if (plan.action === "attach_media" && target !== undefined) {
+        // A duplicate body (`foo (1).docx`) or a raw file that reconciles into
+        // its interim Markdown conversion: the existing document keeps its
+        // enrichment, and this file's images are attached to it.
+        receipt.duplicateOf = target.sourceUri;
+        job.duplicateFiles += 1;
+        if (target.matchKind === "markdown_sibling") {
+          receipt.updated = true;
+          job.updatedFiles += 1;
+        }
+        pushMedia(target.sourceUri);
+        return;
+      }
+      if (plan.action === "supersede" && target !== undefined) {
+        // The document changed: write the fresh revision first (so the
+        // replacement ids exist), then retract every stale revision.
+        for (const entry of inputs) entry.receipt = receipt;
+        pending.push(...inputs);
+        await flush();
+        const retracted = supersedeStale(target.evidenceIds, receipt);
+        if (retracted > 0 || target.sourceUri !== sourceUri) {
+          receipt.updated = true;
+          job.updatedFiles += 1;
+        }
+        if (target.sourceUri !== sourceUri) receipt.replacedSourceUri = target.sourceUri;
+        if (bodySha256 !== undefined) {
+          seenBodyHashes.set(bodySha256, {
+            sourceUri,
+            ...(receipt.evidenceIds[0] !== undefined
+              ? { evidenceId: receipt.evidenceIds[0] }
+              : {}),
+            receipt,
+          });
+          seenSourceUris.set(bodySha256, sourceUri);
+        }
+        if (isMediaCapableFile(name)) {
+          // The images belong to the *new* revision: `target.evidenceId` was
+          // just superseded, so this item resolves the parent from its own
+          // committed receipt.
+          mediaQueue.push({ name, bytes, receipt, sourceUri });
+        }
+        return;
+      }
+      // Normal insert: new document, new chunks.
       for (const entry of inputs) entry.receipt = receipt;
       pending.push(...inputs);
+      if (bodySha256 !== undefined) {
+        // Registered *before* `flush()`: the next file of this batch sees the
+        // canonical uri and receipt even though neither is committed yet.
+        seenBodyHashes.set(bodySha256, { sourceUri, receipt });
+        seenSourceUris.set(bodySha256, sourceUri);
+      }
       if (isMediaCapableFile(name)) {
         mediaQueue.push({ name, bytes, sourceUri, receipt });
       }
@@ -9223,6 +9444,8 @@ async function runIngestJob(
       result: {
         evidenceCount: job.evidenceCount,
         duplicateFiles: job.duplicateFiles,
+        updatedFiles: job.updatedFiles,
+        mediaAttached: job.mediaAttached,
         blockedFiles: job.blockedFiles,
         warningFiles: job.warningFiles,
         skippedFiles: job.skippedFiles,
@@ -9250,6 +9473,8 @@ function ingestJobProgress(job: IngestJob): JsonObject {
     evidenceCount: job.evidenceCount,
     failedFiles: job.failedFiles,
     duplicateFiles: job.duplicateFiles,
+    updatedFiles: job.updatedFiles,
+    mediaAttached: job.mediaAttached,
     blockedFiles: job.blockedFiles,
     warningFiles: job.warningFiles,
     skippedFiles: job.skippedFiles,
@@ -9294,6 +9519,8 @@ function startIngestJob(ctx: CortexHttpContext, spec: IngestJobSpec): IngestJob 
     evidenceCount: 0,
     failedFiles: 0,
     duplicateFiles: 0,
+    updatedFiles: 0,
+    mediaAttached: 0,
     blockedFiles: 0,
     warningFiles: 0,
     skippedFiles: 0,
@@ -9319,6 +9546,8 @@ function startIngestJob(ctx: CortexHttpContext, spec: IngestJobSpec): IngestJob 
       bytes: job.bytes,
       ...(job.sourcePath ? { sourcePath: job.sourcePath } : {}),
       ...(spec.dedupeByContent === true ? { dedupeByContent: true } : {}),
+      ...(spec.reconcile !== "auto" ? { reconcile: spec.reconcile } : {}),
+      ...(spec.ocr === true ? { ocr: true } : {}),
       maxFileBytes: spec.maxFileBytes,
       ...((spec.oversized?.length ?? 0) > 0 ? { skippedOversized: spec.oversized?.length } : {}),
     },
@@ -9438,6 +9667,8 @@ async function handleIngestBatch(
     sourceUri,
     receipts,
     ...(upload.dedupeByContent ? { dedupeByContent: true } : {}),
+    reconcile: upload.reconcile,
+    ...(upload.ocr !== undefined ? { ocr: upload.ocr } : {}),
     maxFileBytes: ingestMaxFileBytes(ctx),
   });
   return jsonResponse(
@@ -9501,6 +9732,7 @@ async function handleIngestDir(
   }
   const scopeId = resolveIngestScope(pickString(payload, ["scopeId", "scope"]), ctx);
   const dirSourceUri = (name: string): string => `file://${join(candidate, name)}`;
+  const wantIngestOcr = pickBoolean(payload, ["ocr"]) === true;
   const job = startIngestJob(ctx, {
     kind: "directory",
     scopeId,
@@ -9516,6 +9748,8 @@ async function handleIngestDir(
     ...(pickBoolean(payload, ["dedupeByContent", "dedupe_by_content"]) === true
       ? { dedupeByContent: true }
       : {}),
+    reconcile: parseIngestReconcileMode(pickString(payload, ["reconcile", "reconcileMode"])),
+    ...(wantIngestOcr ? { ocr: true } : {}),
     maxFileBytes,
   });
   return jsonResponse(
@@ -9570,6 +9804,8 @@ function durableIngestJobBody(record: DaemonJobRecord): JsonObject {
     failedFiles: count("failedFiles"),
     duplicateFiles: count("duplicateFiles"),
     blockedFiles: count("blockedFiles"),
+    updatedFiles: count("updatedFiles"),
+    mediaAttached: count("mediaAttached"),
     warningFiles: count("warningFiles"),
     skippedFiles: count("skippedFiles"),
     processedBytes: count("processedBytes"),
