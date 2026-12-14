@@ -133,6 +133,14 @@ export function httpStatusForCode(code: string): number {
   // logout: the browser/session caller keeps the 403 and re-enters the token.
   if (code === "forge_auth_failed") return 403;
   if (code === "payload_too_large") return 413;
+  // The bytes were understood by nobody: a plain `.zip`, a legacy binary
+  // `.doc`/`.xls` or a renamed non-raster. `415` is the honest answer (the
+  // media type is unsupported), never a `422` that blames the payload.
+  if (code === "unsupported_format") return 415;
+  // Vision is an optional role: `503` says "configure/enable it", never "your
+  // request was wrong" (that would be `422`). `vision_unavailable` is the
+  // provider's own verdict, `vision_unconfigured` the operator's missing role.
+  if (code === "vision_unconfigured" || code === "vision_unavailable") return 503;
   if (code === "method_not_allowed") return 405;
   if (code === "not_found") return 404;
   if (code === "internal_error") return 500;
