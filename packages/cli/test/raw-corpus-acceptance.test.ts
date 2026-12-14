@@ -1034,6 +1034,51 @@ describe("AT3 — dedupe registers media on the canonical parent", () => {
     },
     180_000,
   );
+
+  test(
+    "one batch: labor.md followed by an identical labor.docx attaches the DOCX image to the .md",
+    async () => {
+      const runtime = await startServer();
+      const body = "Laborfreigabe: zwei Personen, zwei Regionen.";
+      const docx = buildDocx(body, [{ name: "word/media/image1.png", data: buildPng(96, 96) }]);
+      // The DOCX's own Markdown, so the two bodies are byte-identical after
+      // whitespace normalization and the in-job body-hash dedupe has to fire.
+      const docxMarkdown = (await parseDocument(docx, "labor.docx")).markdown;
+      const accepted = await uploadMultipart(
+        runtime.url,
+        [
+          { name: "labor.md", bytes: text(`${docxMarkdown}\n`), type: "text/markdown" },
+          { name: "labor.docx", bytes: docx, type: DOCX_MIME },
+        ],
+        { dedupeByContent: "true" },
+      );
+      expect(accepted.status).toBe(202);
+      const job = await waitForJob(runtime.url, String(accepted.json.jobId));
+      expect(job.status).toBe("completed");
+      expect(job.evidenceCount).toBe(1);
+      expect(job.duplicateFiles).toBe(1);
+      expect(job.mediaAttached).toBe(1);
+
+      const receipts = job.items as Json[];
+      const canonical = receipts.find((item) => item.filename === "labor.md");
+      const duplicate = receipts.find((item) => item.filename === "labor.docx");
+      expect(canonical?.evidenceIds).toHaveLength(1);
+      expect(duplicate?.duplicateOf).toBe("upload://labor.md");
+      expect(duplicate?.evidenceIds).toEqual([]);
+      expect(Number(duplicate?.mediaAttached ?? 0)).toBe(1);
+      expect((await documents(runtime.url)).total).toBe(1);
+
+      // The twin's parent is the still-uncommitted `.md` of this same batch: the
+      // media queue resolves it through `parentReceiptOverride` after the flush.
+      const pending = runtime.engine.visionStore.listPendingImages(DEFAULT_PRIVATE_SCOPE_ID);
+      expect(pending).toHaveLength(1);
+      expect(String(pending[0]?.parentSourceUri)).toBe("upload://labor.md");
+      expect(String(pending[0]?.parentEvidenceId)).toBe(
+        String((canonical?.evidenceIds as string[])[0]),
+      );
+    },
+    180_000,
+  );
 });
 
 // ---------------------------------------------------------------------------
@@ -1249,6 +1294,67 @@ describe("AT4 — local cortex ingest-dir reconciliation", () => {
       expect(recalledText).not.toContain("Prüfung inklusive");
     },
     180_000,
+  );
+
+  test(
+    "a failed local commit never retracts the revision it was replacing (0 data loss)",
+    async () => {
+      const ctx = openCliContext({
+        dataDir: tempDir("cortex-at4-lossless-data-"),
+        env: { CORTEX_PRINCIPAL_ID: "agent:at4-lossless" },
+      });
+      cliContexts.push(ctx);
+      const dir = tempDir("cortex-at4-lossless-");
+      const file = join(dir, "notes.md");
+      writeFileSync(file, "# Notizen\n\nAlte Fassung: Freigabe durch eine Person.\n", "utf8");
+      const seeded = await commandIngestDir(parseArgv(["ingest-dir", dir, "--json"]), ctx);
+      expect(Number(seeded.data["evidence"])).toBe(1);
+
+      const activeIds = (): string[] =>
+        ctx.engine.db
+          .prepare(
+            `SELECT id FROM evidence WHERE scope_id = ? AND status = 'active' ORDER BY seq ASC`,
+          )
+          .all<{ id: string }>(ctx.scopeId)
+          .map((row) => row.id);
+      const before = activeIds();
+      expect(before).toHaveLength(1);
+
+      // Same path, changed text → `supersede`. The deferred write is forced to
+      // fail, so the fresh revision never lands on disk.
+      writeFileSync(file, "# Notizen\n\nNeue Fassung: Freigabe durch zwei Personen.\n", "utf8");
+      const engine = ctx.engine as unknown as { recordEvidenceBatch: unknown };
+      const original = engine.recordEvidenceBatch;
+      let attempts = 0;
+      engine.recordEvidenceBatch = async () => {
+        attempts += 1;
+        throw new Error("batch write exploded");
+      };
+      let outcome;
+      try {
+        outcome = await commandIngestDir(parseArgv(["ingest-dir", dir, "--json"]), ctx);
+      } finally {
+        engine.recordEvidenceBatch = original;
+      }
+      expect(attempts).toBeGreaterThanOrEqual(1);
+      expect(Number(outcome.data["failed"])).toBe(1);
+      expect(String((outcome.data["failures"] as Json[])[0]?.error)).toContain(
+        "batch write exploded",
+      );
+
+      // Zero data loss: no stale id was retracted before the write that replaces
+      // it was durable, so the old revision is still the whole document.
+      expect(activeIds()).toEqual(before);
+      const recalled = await ctx.engine.recall({
+        scopeId: ctx.scopeId,
+        query: "Freigabe Person",
+        k: 5,
+      } as never);
+      const recalledText = (recalled.items ?? []).map((item) => item.content).join("\n");
+      expect(recalledText).toContain("Alte Fassung");
+      expect(ctx.engine.listDocuments(ctx.scopeId).documents).toHaveLength(1);
+    },
+    120_000,
   );
 });
 
@@ -1498,7 +1604,6 @@ describe("AT7 — mixed-format ZIP through cortex ingest-dir", () => {
     async () => {
       const runtime = await startServer();
       const root = tempDir("cortex-at7-flag-");
-      const docs = join(root, "docs");
       const zipPath = join(root, "flag.zip");
       writeFileSync(
         zipPath,
@@ -1506,7 +1611,6 @@ describe("AT7 — mixed-format ZIP through cortex ingest-dir", () => {
           { name: "docs/notes.md", data: text("# Notizen\n\nFreigabe durch zwei Personen.") },
         ]),
       );
-      expect(docs.length).toBeGreaterThan(0);
 
       const ok = await cli(
         ["ingest-dir", zipPath, "--daemon", runtime.url, "--reconcile", "attach_media", "--json"],

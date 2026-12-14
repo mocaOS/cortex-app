@@ -4626,9 +4626,13 @@ export async function commandIngestDir(
         ...(contentHash !== undefined ? { contentHash } : {}),
       };
       pendingFiles.push(pendingFile);
-      // A media-capable file is committed on its own so its first evidence id is
-      // known before its images are registered, exactly like the daemon.
-      if (isMediaCapableFile(file.filename)) {
+      // Commit this file on its own whenever the next step needs its ids on disk:
+      //  - a media-capable file registers its images under its own first id, and
+      //  - a supersede may only retract the stale revision *after* the fresh one
+      //    is durably committed. Retracting first would make one failed
+      //    `recordEvidenceBatch` delete the document instead of raising its
+      //    revision — exactly the ordering the daemon already guarantees.
+      if (isMediaCapableFile(file.filename) || plan.action === "supersede") {
         await commitBuffer();
       } else if (buffer.length >= INGEST_DIR_BATCH_SIZE) {
         await commitBuffer();
