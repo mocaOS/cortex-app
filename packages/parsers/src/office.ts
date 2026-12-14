@@ -68,7 +68,9 @@ function readU64(bytes: Uint8Array, offset: number): number {
   const low = readU32(bytes, offset);
   const high = readU32(bytes, offset + 4);
   if (low < 0 || high < 0) return -1;
-  return high * 0x1_0000_0000 + low;
+  const value = BigInt(low) + (BigInt(high) << 32n);
+  if (value > BigInt(Number.MAX_SAFE_INTEGER)) return -1;
+  return Number(value);
 }
 
 function decodeUtf8(bytes: Uint8Array): string {
@@ -104,6 +106,8 @@ function findEndOfCentralDirectory(bytes: Uint8Array): number {
 interface ZipDirectoryLocation {
   entryCount: number;
   centralOffset: number;
+  /** True when the entry count had to be recovered by walking the directory. */
+  counted: boolean;
 }
 
 /** Count central-directory records when the EOCD entry count is saturated. */
@@ -133,7 +137,7 @@ function readZip64DirectoryLocation(bytes: Uint8Array, eocd: number): ZipDirecto
   const entryCount = readU64(bytes, recordOffset + 32);
   const centralOffset = readU64(bytes, recordOffset + 48);
   if (entryCount < 0 || centralOffset < 0 || centralOffset >= bytes.length) return null;
-  return { entryCount, centralOffset };
+  return { entryCount, centralOffset, counted: false };
 }
 
 /** Locate the central directory, following ZIP64 when the classic fields saturate. */
@@ -142,6 +146,7 @@ function locateCentralDirectory(bytes: Uint8Array, eocd: number): ZipDirectoryLo
   let centralOffset = readU32(bytes, eocd + 16);
   if (entryCount < 0 || centralOffset < 0) return null;
 
+  let counted = false;
   if (entryCount === 0xffff || centralOffset === ZIP64_SENTINEL) {
     const zip64 = readZip64DirectoryLocation(bytes, eocd);
     if (zip64 !== null) {
@@ -150,8 +155,14 @@ function locateCentralDirectory(bytes: Uint8Array, eocd: number): ZipDirectoryLo
     }
   }
   if (centralOffset < 0 || centralOffset >= bytes.length) return null;
-  if (entryCount === 0xffff) entryCount = countCentralEntries(bytes, centralOffset);
-  return { entryCount, centralOffset };
+  if (entryCount === 0xffff) {
+    entryCount = countCentralEntries(bytes, centralOffset);
+    counted = true;
+  }
+  // Every central record is at least 46 bytes, so a larger count is a lie.
+  const maxEntries = Math.floor(bytes.length / 46) + 1;
+  if (entryCount > maxEntries) entryCount = maxEntries;
+  return { entryCount, centralOffset, counted };
 }
 
 interface Zip64Sizes {
@@ -261,6 +272,9 @@ export function readZipArchive(bytes: Uint8Array, limits: ZipLimits = {}): ZipAr
     return { entries, warnings: ["ZIP central directory offset is invalid"] };
   }
   const { entryCount, centralOffset } = location;
+  if (location.counted && entryCount === 0) {
+    return { entries, warnings: ["ZIP central directory entry 0 is malformed"] };
+  }
 
   let totalUncompressed = 0;
   let cursor = centralOffset;
@@ -461,7 +475,10 @@ function isPptxIncludedEntry(name: string): boolean {
 
 /** Extract DOCX body content (headings, paragraphs, lists, tables) as Markdown. */
 export function docxToMarkdown(bytes: Uint8Array, limits: ZipLimits = {}): OfficeResult {
-  const archive = readZipArchive(bytes, { ...limits, includeEntry: isDocxIncludedEntry });
+  const archive = readZipArchive(bytes, {
+    ...limits,
+    includeEntry: (name) => isDocxIncludedEntry(name) && (limits.includeEntry?.(name) ?? true),
+  });
   const warnings = [...archive.warnings];
   const documentXml = archive.entries.get("word/document.xml");
   if (documentXml === undefined) {
@@ -563,7 +580,10 @@ function pptxSlideTexts(slideXml: string): PptxParagraph[] {
 
 /** Extract a PPTX deck, one Markdown section per slide, in slide order. */
 export function pptxToMarkdown(bytes: Uint8Array, limits: ZipLimits = {}): OfficeResult {
-  const archive = readZipArchive(bytes, { ...limits, includeEntry: isPptxIncludedEntry });
+  const archive = readZipArchive(bytes, {
+    ...limits,
+    includeEntry: (name) => isPptxIncludedEntry(name) && (limits.includeEntry?.(name) ?? true),
+  });
   const warnings = [...archive.warnings];
   const slides: Array<{ number: number; name: string }> = [];
   for (const name of archive.entries.keys()) {

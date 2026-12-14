@@ -389,6 +389,32 @@ describe("office ZIP hardening", () => {
       true,
     );
   });
+
+  test("breaks when inflated bytes pass maxTotalBytes despite a lying declared size", () => {
+    const archive = buildZip([
+      { name: "first.txt", content: Buffer.alloc(5000, 0x41), declaredUncompressedSize: 10 },
+      { name: "later.txt", content: "later" },
+    ]);
+    const result = readZipArchive(archive, { maxEntryBytes: 10_000, maxTotalBytes: 1000 });
+    expect(result.entries.size).toBe(0);
+    expect(result.warnings).toContain("Stopped reading ZIP after 0 uncompressed bytes");
+  });
+
+  test("combines a caller entry filter with the built-in DOCX filter", () => {
+    const archive = buildZip([
+      { name: "word/media/big.bin", content: Buffer.alloc(48 * MB) },
+      { name: "word/document.xml", content: DOCX_DOCUMENT },
+      { name: "docProps/core.xml", content: DOCX_CORE },
+    ]);
+    // A caller filter cannot force media back in, and it still applies on top.
+    const mediaOnly = docxToMarkdown(archive, { includeEntry: (name) => name.startsWith("word/media/") });
+    expect(mediaOnly.markdown).toBe("");
+    expect(mediaOnly.warnings).toContain("word/document.xml missing");
+
+    const withoutCore = docxToMarkdown(archive, { includeEntry: (name) => name !== "docProps/core.xml" });
+    expect(withoutCore.markdown).toContain("# Riesenbericht");
+    expect(withoutCore.warnings).toEqual([]);
+  }, 60_000);
 });
 
 // ---------------------------------------------------------------------------
@@ -432,6 +458,19 @@ describe("listZipEntryNames", () => {
     expect(result.warnings).toEqual([]);
     expect(new TextDecoder().decode(result.entries.get("zip64.txt") as Uint8Array)).toBe("ZIP64 payload");
     expect(new TextDecoder().decode(result.entries.get("plain.txt") as Uint8Array)).toBe("plain payload");
+  });
+
+  test("warns when a saturated EOCD resolves to no central records", () => {
+    const archive = buildZip([{ name: "a.txt", content: "hello" }]);
+    const patched = Buffer.from(archive);
+    const eocd = patched.length - 22;
+    patched.writeUInt16LE(0xffff, eocd + 8);
+    patched.writeUInt16LE(0xffff, eocd + 10);
+    // Offset 0 holds the local header, so there is no central record there.
+    patched.writeUInt32LE(0, eocd + 16);
+    const result = readZipArchive(new Uint8Array(patched));
+    expect(result.entries.size).toBe(0);
+    expect(result.warnings).toEqual(["ZIP central directory entry 0 is malformed"]);
   });
 
   test("returns an empty list for a non-ZIP buffer", () => {
@@ -558,6 +597,81 @@ describe("xlsx", () => {
     expect(overflow.warnings.some((warning) => warning.includes("16384-column limit"))).toBe(true);
     expect(overflow.markdown).toContain("| Start |");
     expect(overflow.markdown).not.toContain("Weit");
+  });
+
+  test("parses hostile ReDoS-shaped inputs in linear time", () => {
+    const archive = buildZip(
+      xlsxFixtureFiles({
+        workbook: workbook([{ name: "Hostile", id: "rId1" }]),
+        rels: workbookRels([{ id: "rId1", target: "worksheets/sheet1.xml" }]),
+        // Unclosed `<si` followed by 160 kB of spaces.
+        sharedStrings: "<si" + " ".repeat(160_000),
+        // 20 000 row openings with no closing tag.
+        sheets: [{ path: "xl/worksheets/sheet1.xml", xml: worksheet(`<row r="1">`.repeat(20_000)) }],
+      }),
+    );
+    const started = performance.now();
+    const result = xlsxToMarkdown(archive);
+    const elapsed = performance.now() - started;
+    expect(elapsed).toBeLessThan(200);
+    expect(result.warnings.some((warning) => warning.includes(`Sheet "Hostile" is empty`))).toBe(true);
+  });
+
+  test("combines caller entry filters and accepts non sheetN.xml worksheets", () => {
+    const archive = buildZip(
+      xlsxFixtureFiles({
+        workbook: workbook([{ name: "Daten", id: "rId1" }]),
+        rels: workbookRels([{ id: "rId1", target: "worksheets/data.xml" }]),
+        sheets: [
+          {
+            path: "xl/worksheets/data.xml",
+            xml: worksheet(`<row r="1"><c r="A1" t="inlineStr"><is><t>Wert</t></is></c></row>`),
+          },
+        ],
+      }),
+    );
+    const parsed = xlsxToMarkdown(archive);
+    expect(parsed.markdown).toContain("| Wert |");
+    expect(parsed.warnings).toEqual([]);
+
+    const filtered = xlsxToMarkdown(archive, { includeEntry: (name) => name !== "xl/worksheets/data.xml" });
+    expect(filtered.markdown).toBe("");
+    expect(
+      filtered.warnings.some(
+        (warning) => warning.includes(`sheet "Daten" is missing`) || warning.includes("no worksheets"),
+      ),
+    ).toBe(true);
+  });
+
+  test("does not call a budget-truncated sheet empty", () => {
+    const archive = buildZip(
+      xlsxFixtureFiles({
+        workbook: workbook([
+          { name: "Eins", id: "rId1" },
+          { name: "Zwei", id: "rId2" },
+        ]),
+        rels: workbookRels([
+          { id: "rId1", target: "worksheets/sheet1.xml" },
+          { id: "rId2", target: "worksheets/sheet2.xml" },
+        ]),
+        sheets: [
+          {
+            path: "xl/worksheets/sheet1.xml",
+            xml: worksheet(
+              `<row r="1"><c r="A1" t="inlineStr"><is><t>A</t></is></c><c r="B1" t="inlineStr"><is><t>B</t></is></c></row>`,
+            ),
+          },
+          {
+            path: "xl/worksheets/sheet2.xml",
+            xml: worksheet(`<row r="1"><c r="A1" t="inlineStr"><is><t>C</t></is></c></row>`),
+          },
+        ],
+      }),
+    );
+    const result = xlsxToMarkdown(archive, { maxCells: 2 });
+    expect(result.warnings.some((warning) => warning.includes("Stopped reading cells after 2 cells"))).toBe(true);
+    expect(result.warnings.some((warning) => warning.includes(`Sheet "Zwei" is empty`))).toBe(false);
+    expect(result.markdown).toContain("_Empty sheet._");
   });
 
   test("falls back to sorted worksheet files when the workbook is missing", () => {

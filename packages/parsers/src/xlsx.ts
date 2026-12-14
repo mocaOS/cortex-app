@@ -38,7 +38,7 @@ function isXlsxEntry(name: string): boolean {
     name === "xl/sharedStrings.xml" ||
     name === "xl/styles.xml" ||
     name === "docProps/core.xml" ||
-    /^xl\/worksheets\/[^/]+\.xml$/.test(name)
+    (name.startsWith("xl/worksheets/") && name.endsWith(".xml"))
   );
 }
 
@@ -59,30 +59,141 @@ function readAttribute(attributes: string, name: string): string | undefined {
   return decodeHtmlEntities(match[1] ?? match[2] ?? "");
 }
 
+// ---------------------------------------------------------------------------
+// Linear tag scanner
+//
+// Every tag walk below advances a cursor with `indexOf`, so hostile input such
+// as `"<row r=\"1\">".repeat(20_000)` or an unclosed `<si` costs O(N) instead
+// of backtracking quadratically. No `([^>]*?)\s*` / `[\s\S]*?</...>` regexes.
+// ---------------------------------------------------------------------------
+
+function isWhitespaceCode(code: number): boolean {
+  return code === 0x20 || code === 0x09 || code === 0x0a || code === 0x0d;
+}
+
+/** Find `<tag` at or after `from`, honoring the tag-name boundary. */
+function findOpeningTag(xml: string, tag: string, from: number): number {
+  const needle = `<${tag}`;
+  let index = xml.indexOf(needle, from);
+  while (index >= 0) {
+    const code = xml.charCodeAt(index + needle.length);
+    if (Number.isNaN(code) || code === 0x3e || code === 0x2f || isWhitespaceCode(code)) return index;
+    index = xml.indexOf(needle, index + needle.length);
+  }
+  return -1;
+}
+
+interface ScannedElement {
+  /** Offset of the `<` that opens the element. */
+  start: number;
+  /** Attribute source between the tag name and the closing `>`/`/>`. */
+  attributes: string;
+  /** Offset just past the opening tag (start of the body). */
+  bodyStart: number;
+  /** Offset of the closing tag, or `bodyStart` when self-closing. */
+  bodyEnd: number;
+  /** Offset just past the element. */
+  end: number;
+  selfClosing: boolean;
+}
+
+/** Scan one element of `tag` at or after `from`; linear in the input size. */
+function scanElement(xml: string, tag: string, from: number): ScannedElement | undefined {
+  const start = findOpeningTag(xml, tag, from);
+  if (start < 0) return undefined;
+  const openEnd = xml.indexOf(">", start + tag.length + 1);
+  if (openEnd < 0) return undefined;
+  let cursor = openEnd - 1;
+  while (cursor > start && isWhitespaceCode(xml.charCodeAt(cursor))) cursor -= 1;
+  if (xml.charCodeAt(cursor) === 0x2f) {
+    return {
+      start,
+      attributes: xml.slice(start + tag.length + 1, cursor),
+      bodyStart: openEnd + 1,
+      bodyEnd: openEnd + 1,
+      end: openEnd + 1,
+      selfClosing: true,
+    };
+  }
+  const closeStart = xml.indexOf(`</${tag}`, openEnd + 1);
+  if (closeStart < 0) {
+    // Unclosed element: consume the remainder so the walk stays linear.
+    return {
+      start,
+      attributes: xml.slice(start + tag.length + 1, openEnd),
+      bodyStart: openEnd + 1,
+      bodyEnd: xml.length,
+      end: xml.length,
+      selfClosing: false,
+    };
+  }
+  const closeEnd = xml.indexOf(">", closeStart + tag.length + 2);
+  return {
+    start,
+    attributes: xml.slice(start + tag.length + 1, openEnd),
+    bodyStart: openEnd + 1,
+    bodyEnd: closeStart,
+    end: closeEnd < 0 ? xml.length : closeEnd + 1,
+    selfClosing: false,
+  };
+}
+
+/** Visit every element of `tag` in document order; `false` stops the walk. */
+function forEachElement(xml: string, tag: string, visit: (element: ScannedElement) => boolean | void): void {
+  let cursor = 0;
+  while (cursor < xml.length) {
+    const element = scanElement(xml, tag, cursor);
+    if (element === undefined) return;
+    if (visit(element) === false) return;
+    cursor = element.end > cursor ? element.end : cursor + 1;
+  }
+}
+
+/** Inner XML of the first `tag` element inside `body`, if any. */
+function readElementInner(body: string, tag: string): string | undefined {
+  const element = scanElement(body, tag, 0);
+  if (element === undefined || element.bodyEnd <= element.bodyStart) return undefined;
+  return body.slice(element.bodyStart, element.bodyEnd);
+}
+
+/** Drop East Asian phonetic hints (`<rPh>` / `<phoneticPr>`) linearly. */
+function stripPhoneticRuns(xml: string): string {
+  let source = xml;
+  for (const tag of ["rPh", "phoneticPr"]) {
+    let stripped = "";
+    let cursor = 0;
+    while (cursor < source.length) {
+      const element = scanElement(source, tag, cursor);
+      if (element === undefined) {
+        stripped += source.slice(cursor);
+        break;
+      }
+      stripped += source.slice(cursor, element.start);
+      cursor = element.end;
+    }
+    source = stripped;
+  }
+  return source;
+}
+
 /** Concatenate every `<t>` run, dropping East Asian phonetic hints. */
 function collectTextRuns(xml: string): string {
-  const withoutPhonetic = xml
-    .replace(/<rPh\b[^>]*>[\s\S]*?<\/rPh>/gi, "")
-    .replace(/<phoneticPr\b[^>]*\/?>/gi, "");
-  const re = /<t(?:\s[^>]*)?>([\s\S]*?)<\/t>/g;
+  const source = stripPhoneticRuns(xml);
   let out = "";
-  let match: RegExpExecArray | null = re.exec(withoutPhonetic);
-  while (match !== null) {
-    out += decodeHtmlEntities(match[1] as string);
-    match = re.exec(withoutPhonetic);
-  }
+  forEachElement(source, "t", (element) => {
+    if (element.bodyEnd > element.bodyStart) {
+      out += decodeHtmlEntities(source.slice(element.bodyStart, element.bodyEnd));
+    }
+  });
   return out;
 }
 
 /** Parse `xl/sharedStrings.xml`, including multi-run rich text. */
 function parseSharedStrings(xml: string): string[] {
   const strings: string[] = [];
-  const re = /<si\b([^>]*?)\s*(?:\/>|>([\s\S]*?)<\/si>)/g;
-  let match: RegExpExecArray | null = re.exec(xml);
-  while (match !== null) {
-    strings.push(collectTextRuns(match[2] ?? ""));
-    match = re.exec(xml);
-  }
+  forEachElement(xml, "si", (element) => {
+    strings.push(collectTextRuns(xml.slice(element.bodyStart, element.bodyEnd)));
+  });
   return strings;
 }
 
@@ -98,28 +209,22 @@ function looksLikeDateFormat(formatCode: string): boolean {
 /** Collect the `cellXfs` indexes that render as dates. */
 function parseDateStyles(xml: string): Set<number> {
   const customDateFormats = new Set<number>();
-  const formatRe = /<numFmt\b([^>]*?)\s*\/?>/g;
-  let formatMatch: RegExpExecArray | null = formatRe.exec(xml);
-  while (formatMatch !== null) {
-    const attributes = formatMatch[1] as string;
-    const id = Number.parseInt(readAttribute(attributes, "numFmtId") ?? "", 10);
-    const code = readAttribute(attributes, "formatCode") ?? "";
+  forEachElement(xml, "numFmt", (element) => {
+    const id = Number.parseInt(readAttribute(element.attributes, "numFmtId") ?? "", 10);
+    const code = readAttribute(element.attributes, "formatCode") ?? "";
     if (Number.isFinite(id) && id >= 0 && looksLikeDateFormat(code)) customDateFormats.add(id);
-    formatMatch = formatRe.exec(xml);
-  }
+  });
 
   const dates = new Set<number>();
-  const cellFormats = /<cellXfs\b[^>]*>([\s\S]*?)<\/cellXfs>/.exec(xml)?.[1];
+  const cellFormats = scanElement(xml, "cellXfs", 0);
   if (cellFormats === undefined) return dates;
-  const xfRe = /<xf\b([^>]*?)\s*\/?>/g;
+  const block = xml.slice(cellFormats.bodyStart, cellFormats.bodyEnd);
   let index = 0;
-  let xfMatch: RegExpExecArray | null = xfRe.exec(cellFormats);
-  while (xfMatch !== null) {
-    const id = Number.parseInt(readAttribute(xfMatch[1] as string, "numFmtId") ?? "0", 10);
+  forEachElement(block, "xf", (element) => {
+    const id = Number.parseInt(readAttribute(element.attributes, "numFmtId") ?? "0", 10);
     if (BUILTIN_DATE_FORMAT_IDS.has(id) || customDateFormats.has(id)) dates.add(index);
     index += 1;
-    xfMatch = xfRe.exec(cellFormats);
-  }
+  });
   return dates;
 }
 
@@ -179,9 +284,9 @@ interface CellContext {
 /** Render one `<c>` element's value as display text. */
 function cellValue(attributes: string, body: string, context: CellContext): string {
   const type = readAttribute(attributes, "t") ?? "n";
-  const rawValue = /<v(?:\s[^>]*)?>([\s\S]*?)<\/v>/.exec(body)?.[1];
+  const rawValue = readElementInner(body, "v");
   const value = rawValue === undefined ? "" : decodeHtmlEntities(rawValue);
-  const rawFormula = /<f(?:\s[^>]*)?>([\s\S]*?)<\/f>/.exec(body)?.[1];
+  const rawFormula = readElementInner(body, "f");
   const formula =
     rawFormula !== undefined && rawFormula.trim().length > 0 ? `=${decodeHtmlEntities(rawFormula).trim()}` : undefined;
   const fallback = (): string => {
@@ -198,7 +303,7 @@ function cellValue(attributes: string, body: string, context: CellContext): stri
       return formula ?? "";
     }
     case "inlineStr": {
-      const inline = /<is\b[^>]*>([\s\S]*?)<\/is>/.exec(body)?.[1];
+      const inline = readElementInner(body, "is");
       return collectTextRuns(inline ?? body);
     }
     case "str":
@@ -238,33 +343,25 @@ interface WorkbookSheet {
 /** Parse `<sheet name="..." r:id="..."/>` entries in workbook order. */
 function parseWorkbookSheets(xml: string): WorkbookSheet[] {
   const sheets: WorkbookSheet[] = [];
-  const re = /<sheet\b([^>]*?)\s*\/?>/g;
-  let match: RegExpExecArray | null = re.exec(xml);
-  while (match !== null) {
-    const attributes = match[1] as string;
+  forEachElement(xml, "sheet", (element) => {
     sheets.push({
-      name: readAttribute(attributes, "name") ?? "",
-      relationshipId: readAttribute(attributes, "r:id") ?? readAttribute(attributes, "id"),
+      name: readAttribute(element.attributes, "name") ?? "",
+      relationshipId: readAttribute(element.attributes, "r:id") ?? readAttribute(element.attributes, "id"),
     });
-    match = re.exec(xml);
-  }
+  });
   return sheets;
 }
 
 /** Map relationship ids to their raw targets from `workbook.xml.rels`. */
 function parseRelationships(xml: string): Map<string, string> {
   const relationships = new Map<string, string>();
-  const re = /<Relationship\b([^>]*?)\s*\/?>/g;
-  let match: RegExpExecArray | null = re.exec(xml);
-  while (match !== null) {
-    const attributes = match[1] as string;
-    const id = readAttribute(attributes, "Id") ?? readAttribute(attributes, "id");
-    const target = readAttribute(attributes, "Target") ?? readAttribute(attributes, "target");
+  forEachElement(xml, "Relationship", (element) => {
+    const id = readAttribute(element.attributes, "Id") ?? readAttribute(element.attributes, "id");
+    const target = readAttribute(element.attributes, "Target") ?? readAttribute(element.attributes, "target");
     if (id !== undefined && target !== undefined && id.length > 0 && target.length > 0) {
       relationships.set(id, target);
     }
-    match = re.exec(xml);
-  }
+  });
   return relationships;
 }
 
@@ -354,21 +451,14 @@ function parseWorksheet(xml: string, options: ParseOptions): ParsedWorksheet {
   };
   const rows: Array<{ values: Map<number, string> }> = [];
   let truncated: ParsedWorksheet["truncated"];
-  let nextRowNumber = 0;
-  const rowRe = /<row\b([^>]*?)\s*(?:\/>|>([\s\S]*?)<\/row>)/g;
-  let rowMatch: RegExpExecArray | null = rowRe.exec(xml);
-  while (rowMatch !== null) {
-    const declaredRow = Number.parseInt(readAttribute(rowMatch[1] as string, "r") ?? "", 10);
-    nextRowNumber = Number.isFinite(declaredRow) ? declaredRow : nextRowNumber + 1;
-    const rowBody = rowMatch[2] ?? "";
+  forEachElement(xml, "row", (rowElement) => {
+    const rowBody = xml.slice(rowElement.bodyStart, rowElement.bodyEnd);
     const values = new Map<number, string>();
     let sequentialColumn = 0;
     let stopped = false;
-    const cellRe = /<c\b([^>]*?)\s*(?:\/>|>([\s\S]*?)<\/c>)/g;
-    let cellMatch: RegExpExecArray | null = cellRe.exec(rowBody);
-    while (cellMatch !== null) {
-      const attributes = cellMatch[1] as string;
-      const body = cellMatch[2] ?? "";
+    forEachElement(rowBody, "c", (cellElement) => {
+      const attributes = cellElement.attributes;
+      const body = rowBody.slice(cellElement.bodyStart, cellElement.bodyEnd);
       const reference = readAttribute(attributes, "r");
       let column = sequentialColumn;
       if (reference !== undefined) {
@@ -376,8 +466,7 @@ function parseWorksheet(xml: string, options: ParseOptions): ParsedWorksheet {
         if (referenced === undefined) {
           // A reference beyond XFD: an absurdly wide sparse sheet.
           truncated = "columns";
-          cellMatch = cellRe.exec(rowBody);
-          continue;
+          return true;
         }
         column = referenced;
       }
@@ -387,27 +476,25 @@ function parseWorksheet(xml: string, options: ParseOptions): ParsedWorksheet {
         if (reference === undefined && sequentialColumn > MAX_COLUMNS) {
           // Every further cell would be out of range too.
           stopped = true;
-          break;
+          return false;
         }
-        cellMatch = cellRe.exec(rowBody);
-        continue;
+        return true;
       }
       if (options.budget.remaining <= 0) {
         truncated = "cells";
         stopped = true;
-        break;
+        return false;
       }
       const text = cellValue(attributes, body, context).trim();
       if (text.length > 0) {
         values.set(column, text);
         options.budget.remaining -= 1;
       }
-      cellMatch = cellRe.exec(rowBody);
-    }
+      return true;
+    });
     rows.push({ values });
-    if (stopped) break;
-    rowMatch = rowRe.exec(xml);
-  }
+    return !stopped;
+  });
 
   const firstContent = rows.findIndex((row) => row.values.size > 0);
   if (firstContent < 0) return { grid: [], truncated };
@@ -463,19 +550,21 @@ function headingSafe(name: string): string {
 }
 
 function collectCoreTitle(xml: string): string {
-  const match = /<dc:title\b[^>]*>([\s\S]*?)<\/dc:title>/.exec(xml);
-  if (match === null) return "";
-  return decodeHtmlEntities(match[1] as string).replace(/\s+/g, " ").trim();
+  const element = scanElement(xml, "dc:title", 0);
+  if (element === undefined) return "";
+  return decodeHtmlEntities(xml.slice(element.bodyStart, element.bodyEnd)).replace(/\s+/g, " ").trim();
 }
 
 /** Convert an XLSX workbook into one Markdown section per sheet. */
 export function xlsxToMarkdown(bytes: Uint8Array, options: XlsxOptions = {}): OfficeResult {
   const maxRowsPerTable = Math.max(1, options.maxRowsPerTable ?? DEFAULT_MAX_ROWS_PER_TABLE);
   const maxCells = Math.max(1, options.maxCells ?? DEFAULT_MAX_CELLS);
+  const requestedFilter = options.includeEntry;
   const archive = readZipArchive(bytes, {
     maxEntryBytes: options.maxEntryBytes,
     maxTotalBytes: options.maxTotalBytes,
-    includeEntry: isXlsxEntry,
+    includeEntry: (name) =>
+      isXlsxEntry(name) && (requestedFilter === undefined || requestedFilter(name)),
   });
   const warnings = [...archive.warnings];
 
@@ -516,7 +605,8 @@ export function xlsxToMarkdown(bytes: Uint8Array, options: XlsxOptions = {}): Of
     }
     const heading = headingSafe(sheet.name);
     if (parsed.grid.length === 0) {
-      warnings.push(`Sheet "${sheet.name}" is empty`);
+      // A sheet cut off by the cell budget is not genuinely empty.
+      if (parsed.truncated !== "cells") warnings.push(`Sheet "${sheet.name}" is empty`);
       sections.push(`## ${heading}\n\n_Empty sheet._`);
     } else {
       nonEmptySheets += 1;
