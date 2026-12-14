@@ -168,6 +168,13 @@ export interface ParseOptions {
   signal?: AbortSignal;
   /** Set to `false` to disable the optional local `pdftotext` fallback (default on). */
   allowLocalPdfToText?: boolean;
+  /**
+   * Set to `true` to enable the bounded local OCR fallback for scanned or
+   * unreadable PDFs (`pdftoppm` + `tesseract`, first page onward, bounded
+   * timeout, private temp dir). Default `false`: CPU OCR is slow, so callers
+   * opt in explicitly.
+   */
+  allowLocalOcr?: boolean;
   /** Maximum XML element nesting depth before parsing stops (default 64). */
   maxXmlDepth?: number;
   /** Maximum number of XML elements before parsing stops (default 50_000). */

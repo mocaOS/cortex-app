@@ -458,7 +458,12 @@ export async function parseDocument(
       return finalize("epub", { ...parsed, warnings: [...truncationWarnings, ...parsed.warnings] }, filename, originalBytes);
     }
     case "pdf": {
-      const parsed = await pdfToMarkdown(bytes, filename, options);
+      // `PdfParseOptions` extends `ParseOptions`, so the poppler (`pdftotext`)
+      // and opt-in local OCR flags ride along unchanged.
+      const parsed = await pdfToMarkdown(bytes, filename, {
+        ...options,
+        ...(options.allowLocalOcr === undefined ? {} : { allowLocalOcr: options.allowLocalOcr }),
+      });
       if (isSignalAborted(options.signal)) throw abortError();
       return finalize("pdf", { ...parsed, warnings: [...truncationWarnings, ...parsed.warnings] }, filename, originalBytes);
     }

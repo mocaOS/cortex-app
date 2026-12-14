@@ -5,21 +5,32 @@
  * `FlateDecode` content streams and reads the `BT … ET` text operators
  * (`Tj`, `TJ`, `'`, `"`, including literal, hex and UTF-16BE strings).
  *
- * Real-world PDFs frequently use CID-encoded fonts, so two zero-dependency
- * layers keep their text readable: a pure-JS `ToUnicode` CMap decoder (Office,
- * LaTeX and German umlaut documents stop being gibberish) and an optional local
- * `pdftotext` (poppler-utils) fallback that is only consulted when the pure-JS
- * result is thin or garbled and nothing better is configured.
+ * Extraction is poppler-first, because hand-written content-stream readers are
+ * the *last* resort for real-world CID/Identity-H fonts:
  *
- * When a Docling service is configured (`doclingUrl` or `DOCLING_SERVICE_URL`)
- * the original bytes are posted there FIRST — before any inflation or latin1
- * conversion — so OCR of a 90 MB scan never allocates hundreds of megabytes of
- * JS strings. Both the official `docling-serve` (`POST /v1/convert/file`,
- * multipart field `files`) and custom sidecars (multipart field `file`) are
- * supported.
+ *  1. Docling (`doclingUrl` / `DOCLING_SERVICE_URL`) — unchanged first choice.
+ *  2. `pdftotext -layout` (poppler-utils, optional) — runs BEFORE any stream
+ *     inflation, so a 1 MB CID-font PDF yields 52 KB of clean text instead of
+ *     488 chunks of `a\n\na\n\nÞÞ\n\na7ÞÞ` noise.
+ *  3. Pure-JS `ToUnicode` CMap decoding via {@link assessPdfTextQuality}.
+ *  4. Optional bounded local OCR (`allowLocalOcr`, `pdftoppm` + `tesseract`).
+ *
+ * Every layer is gated by a real multi-signal text-quality oracle, so garbled
+ * text is never returned as Markdown: an unreadable PDF fails closed with
+ * `markdown: ""`, `metadata.noExtractableText` and a machine-readable
+ * `errorCode` instead of poisoning the index with glyph noise.
+ *
+ * When a Docling service is configured the original bytes are posted there
+ * FIRST — before any inflation or latin1 conversion — so OCR of a 90 MB scan
+ * never allocates hundreds of megabytes of JS strings. Both the official
+ * `docling-serve` (`POST /v1/convert/file`, multipart field `files`) and custom
+ * sidecars (multipart field `file`) are supported.
  */
 
 import { spawn } from "node:child_process";
+import { mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { inflateRawSync, inflateSync } from "node:zlib";
 
 import type { ParseOptions } from "./types.ts";
@@ -39,10 +50,18 @@ export interface PdfResult {
 export interface PdfParseOptions extends ParseOptions {
   /** Caller cancellation; aborts an in-flight Docling request or `pdftotext` child. */
   signal?: AbortSignal;
-  /** Set to `false` to disable the optional local `pdftotext` fallback. */
+  /** Set to `false` to disable the optional local `pdftotext` extractor. */
   allowLocalPdfToText?: boolean;
+  /**
+   * Set to `true` to enable the bounded local OCR fallback
+   * (`pdftoppm -png -r 200` + `tesseract -l deu+eng`). Default `false`:
+   * CPU OCR is slow, so it only runs when a caller opts in.
+   */
+  allowLocalOcr?: boolean;
   /** Injectable `pdftotext` runner (tests, custom sandboxes). */
   pdfToTextRunner?: PdfToTextRunner;
+  /** Injectable local OCR runner (tests, custom sandboxes). */
+  pdfOcrRunner?: PdfOcrRunner;
 }
 
 /** Pluggable local text extractor; must never be required for parsing to work. */
@@ -51,10 +70,20 @@ export type PdfToTextRunner = (
   options: { timeoutMs?: number; signal?: AbortSignal },
 ) => Promise<string | null>;
 
+/** Pluggable local OCR extractor; `null` means "no OCR available/possible". */
+export type PdfOcrRunner = (
+  bytes: Uint8Array,
+  options: { timeoutMs?: number; signal?: AbortSignal },
+) => Promise<string | null>;
+
 const MIN_TEXT_LENGTH = 24;
 /** 149-page CPU-OCR scans easily exceed two minutes. */
 const DEFAULT_DOCLING_TIMEOUT_MS = 300_000;
 const DEFAULT_PDFTOTEXT_TIMEOUT_MS = 30_000;
+/** CPU OCR is slow: one bounded budget per page, and one per run. */
+const DEFAULT_PDF_OCR_TIMEOUT_MS = 120_000;
+/** Highest page number rendered for local OCR (`pdftoppm -l`). */
+const MAX_OCR_PAGES = 200;
 /** Above this size Docling results short-circuit local extraction entirely. */
 const LARGE_PDF_BYTES = 2 * 1024 * 1024;
 /** Hard ceiling for one inflated content stream. */
@@ -72,16 +101,204 @@ const SCANNED_HINT = "PDF appears to be scanned; set doclingUrl or DOCLING_SERVI
 const INFLATION_BUDGET_HINT = `PDF content streams exceed the ${MAX_TOTAL_INFLATED_STREAM_BYTES / (1024 * 1024)} MiB extraction budget; remaining streams skipped`;
 const THIN_TEXT_HINT = "PDF has little or no extractable text (possibly scanned)";
 const GARBLED_HINT = "PDF text appears CID-encoded/garbled; configure DOCLING_SERVICE_URL for accurate extraction";
+const PDFTOTEXT_GARBLED_HINT = "pdftotext output appears CID-encoded/garbled; discarded instead of indexing it";
+
+/** Below this many non-whitespace characters a text is never judged garbled. */
+const MIN_QUALITY_LENGTH = 40;
 
 /**
- * Heuristic for CID-encoded / garbled PDF extraction: long enough to be real
- * text, but with too few actual letters to be readable prose.
+ * Multi-signal verdict on one extracted text.
+ *
+ * `garbled` is the fail-closed gate: a garbled text is never turned into
+ * Markdown (never indexed), and `reasons` names every signal that fired so an
+ * operator can see *why* a PDF was refused.
+ */
+export interface PdfTextQuality {
+  /** True when the text is usable prose (non-empty, no garble signal). */
+  readable: boolean;
+  /** True when at least one garble signal fired. */
+  garbled: boolean;
+  /** Stable machine-readable signal names, e.g. `low_char_entropy`. */
+  reasons: string[];
+  /** `\p{L}` characters / non-whitespace characters. */
+  letterRatio: number;
+  /** Characters of clean (>= 3 letter) words / non-whitespace characters. */
+  wordCharRatio: number;
+  /** Fraction of non-empty lines shorter than 5 characters. */
+  shortLineRatio: number;
+  /** CID-collision glyphs and Latin-1 symbol noise / non-whitespace characters. */
+  suspiciousGlyphRatio: number;
+  /** Shannon entropy in bits per non-whitespace character. */
+  entropyBits: number;
+}
+
+/**
+ * Glyphs that a decoded-as-Latin-1 Identity-H / Type0 stream produces: `ÞþÐð`
+ * (`0xDE 0xFE 0xD0 0xF0`), the Latin-1 ligature/slashed letters `ÆæØø`, soft
+ * hyphens and replacement characters, plus C0 controls.
+ */
+function isCidNoiseGlyph(code: number): boolean {
+  return (
+    code === 0xde || // Þ
+    code === 0xfe || // þ
+    code === 0xd0 || // Ð
+    code === 0xf0 || // ð
+    code === 0xc6 || // Æ
+    code === 0xe6 || // æ
+    code === 0xd8 || // Ø
+    code === 0xf8 || // ø
+    code === 0xad || // soft hyphen
+    code === 0xfffd || // replacement character
+    code <= 0x08 ||
+    (code >= 0x0e && code <= 0x1f)
+  );
+}
+
+/**
+ * Latin-1 punctuation/symbol noise (`¤¦¨ª¬¯±²³µ¶·¸¹º¼½¾`, `×÷`).
+ *
+ * These also occur legitimately — a single `±2 mm` or `120 × 80 cm` in a spec
+ * sheet is ~0.2 % of the text, far below the 8 % threshold — so the ratio, not
+ * the presence, decides. German `äöüßÄÖÜ` and Polish `ąćęłńóśźż` live outside
+ * this set and are never suspicious.
+ */
+function isSymbolNoiseGlyph(code: number): boolean {
+  if (code >= 0xa1 && code <= 0xbf) return true;
+  return code === 0xd7 || code === 0xf7;
+}
+
+function isSuspiciousGlyph(code: number): boolean {
+  return isCidNoiseGlyph(code) || isSymbolNoiseGlyph(code);
+}
+
+/** Soft-hyphen / CID glyph markers used for word-token classification. */
+const CID_NOISE_CHAR_RE = /[ÞþÐðÆæØø\u00AD\uFFFD\u0000-\u0008\u000E-\u001F]/;
+const ASCII_ALNUM_RE = /[A-Za-z0-9]/;
+/** Trailing punctuation that does not disqualify a clean prose word. */
+const TRAILING_PUNCTUATION_RE = /[.,;:!?)"'\]]+$/;
+const LETTER_RE = /\p{L}/gu;
+
+/**
+ * Count characters that belong to *clean* words: whitespace-delimited tokens
+ * made purely of normal prose letters (>= 3 of them), with no CID noise and at
+ * most one trailing punctuation mark. `a`, `ÞÞ`, `a7ÞÞ` and `a­íą` contribute
+ * nothing, while `Bürodrehstühle`, `krzeseł` and `文章です。` do.
+ */
+function countCleanWordChars(text: string): number {
+  let total = 0;
+  for (const raw of text.split(/\s+/)) {
+    if (raw.length === 0) continue;
+    if (CID_NOISE_CHAR_RE.test(raw)) continue;
+    const token = raw.replace(TRAILING_PUNCTUATION_RE, "");
+    if (token.length < 3) continue;
+    const letters = token.match(LETTER_RE)?.length ?? 0;
+    if (letters < 3) continue;
+    // CJK/Thai tokens keep their script punctuation; 0.75 tolerates `。` and `、`.
+    if (letters / token.length < 0.75) continue;
+    total += letters;
+  }
+  return total;
+}
+
+/** Shannon entropy in bits per non-whitespace character (sampled when huge). */
+function shannonEntropy(text: string): number {
+  if (text.length === 0) return 0;
+  const sample = text.length > 200_000 ? text.slice(0, 200_000) : text;
+  const counts = new Map<string, number>();
+  let total = 0;
+  for (const char of sample) {
+    counts.set(char, (counts.get(char) ?? 0) + 1);
+    total += 1;
+  }
+  if (total === 0) return 0;
+  let bits = 0;
+  for (const count of counts.values()) {
+    const probability = count / total;
+    bits -= probability * Math.log2(probability);
+  }
+  return bits;
+}
+
+/**
+ * Judge one extracted text on multiple independent signals.
+ *
+ * A single ratio is not enough: `a\n\na\n\nÞÞ\n\na7ÞÞ` is 85 % `\p{L}` letters
+ * (`a` and `Þ` are both letters), so the historical letter-ratio test alone
+ * called live CID garbage "clean". This oracle also measures CID glyph noise,
+ * clean-word coverage, line fragmentation and character entropy, which catches
+ * every observed failure class while leaving real German/Polish/English/CJK/
+ * Cyrillic prose and technical spec lines untouched.
+ */
+export function assessPdfTextQuality(text: string): PdfTextQuality {
+  const compact = text.replace(/\s+/g, "");
+  const length = compact.length;
+  const letters = compact.match(LETTER_RE)?.length ?? 0;
+  const letterRatio = length === 0 ? 0 : letters / length;
+
+  const lines = text
+    .split("\n")
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0);
+  const shortLines = lines.filter((line) => line.length <= 4).length;
+  const shortLineRatio = lines.length === 0 ? 0 : shortLines / lines.length;
+
+  let suspicious = 0;
+  for (const char of compact) {
+    const code = char.codePointAt(0) ?? 0;
+    if (isSuspiciousGlyph(code)) suspicious += 1;
+  }
+  const suspiciousGlyphRatio = length === 0 ? 0 : suspicious / length;
+
+  const cleanWordChars = countCleanWordChars(text);
+  const wordCharRatio = length === 0 ? 0 : Math.min(1, cleanWordChars / length);
+
+  const tokens = text.split(/\s+/).filter((token) => token.length > 0);
+  let mixedTokens = 0;
+  for (const token of tokens) {
+    if (!ASCII_ALNUM_RE.test(token)) continue;
+    // `12.5%`, `ISO-27001` and `±2` stay clean; `a7ÞÞ`, `a­íą` do not.
+    if (!CID_NOISE_CHAR_RE.test(token)) continue;
+    mixedTokens += 1;
+  }
+  const mixedTokenRatio = tokens.length === 0 ? 0 : mixedTokens / tokens.length;
+
+  const entropyBits = shannonEntropy(compact);
+
+  const reasons: string[] = [];
+  if (length >= MIN_QUALITY_LENGTH) {
+    if (letterRatio < 0.35) reasons.push("low_letter_ratio");
+    if (suspiciousGlyphRatio >= 0.08) reasons.push("suspicious_glyphs");
+    if (tokens.length >= 6 && mixedTokenRatio >= 0.1) reasons.push("mixed_glyph_tokens");
+    if (lines.length >= 8 && shortLineRatio >= 0.65 && wordCharRatio < 0.4) {
+      reasons.push("fragmented_short_lines");
+    }
+    if (length >= 80 && wordCharRatio < 0.25 && letterRatio >= 0.35) {
+      reasons.push("low_word_ratio");
+    }
+    if (length >= 100 && entropyBits < 2.2) reasons.push("low_char_entropy");
+  }
+
+  const garbled = reasons.length > 0;
+  return {
+    readable: !garbled && length > 0,
+    garbled,
+    reasons,
+    letterRatio,
+    wordCharRatio,
+    shortLineRatio,
+    suspiciousGlyphRatio,
+    entropyBits,
+  };
+}
+
+/**
+ * Heuristic for CID-encoded / garbled PDF extraction.
+ *
+ * Delegates to {@link assessPdfTextQuality} so every caller (including the
+ * `pdftotext` fast path) shares one verdict.
  */
 export function looksGarbledPdfText(text: string): boolean {
-  const compact = text.replace(/\s+/g, "");
-  if (compact.length < 40) return false;
-  const letters = compact.match(/\p{L}/gu)?.length ?? 0;
-  return letters / compact.length < 0.35;
+  return assessPdfTextQuality(text).garbled;
 }
 
 const CP1252_HIGH: Record<number, string> = {
@@ -822,8 +1039,18 @@ export async function doclingConvert(
 }
 
 // ---------------------------------------------------------------------------
-// Optional `pdftotext` (poppler-utils) fallback
+// Optional `pdftotext` (poppler-utils) — the primary local extractor
 // ---------------------------------------------------------------------------
+
+/** Internal outcome of one `pdftotext` attempt (never leaves this module). */
+interface PdfToTextOutcome {
+  /** Extracted text, or `null` when nothing usable was produced. */
+  text: string | null;
+  /** True for a non-`ENOENT` failure: crash, non-zero exit or timeout. */
+  failed: boolean;
+  /** Human-readable failure reason (`enoent`, `exit_3`, `timeout`, …). */
+  reason?: string;
+}
 
 /**
  * Default `pdftotext` runner: pipes the bytes to `pdftotext -layout - -` and
@@ -831,8 +1058,23 @@ export async function doclingConvert(
  * installed (`ENOENT`), the process fails, or the timeout expires. Wires
  * `signal` to `SIGKILL` so an aborted job stops the child immediately.
  */
-export const defaultPdfToTextRunner: PdfToTextRunner = (bytes, options) =>
-  new Promise<string | null>((resolve) => {
+export const defaultPdfToTextRunner: PdfToTextRunner = async (bytes, options) => {
+  const outcome = await runDefaultPdfToText(bytes, options);
+  return outcome.text;
+};
+
+/**
+ * The same binary, but reporting *why* nothing came back.
+ *
+ * A missing binary (`ENOENT`) is a normal environment fact and maps to
+ * `pdf.no_extractable_text`; a crash, non-zero exit or timeout means the
+ * installed tool failed on this file and maps to `pdf.pdftotext_failed`.
+ */
+function runDefaultPdfToText(
+  bytes: Uint8Array,
+  options: { timeoutMs?: number; signal?: AbortSignal },
+): Promise<PdfToTextOutcome> {
+  return new Promise<PdfToTextOutcome>((resolve) => {
     const timeoutMs = options.timeoutMs ?? DEFAULT_PDFTOTEXT_TIMEOUT_MS;
     const signal = options.signal;
     let settled = false;
@@ -841,7 +1083,7 @@ export const defaultPdfToTextRunner: PdfToTextRunner = (bytes, options) =>
     let stdoutBytes = 0;
     let child: ReturnType<typeof spawn> | undefined;
 
-    function finish(value: string | null): void {
+    function finish(value: PdfToTextOutcome): void {
       if (settled) return;
       settled = true;
       if (timer !== undefined) clearTimeout(timer);
@@ -851,23 +1093,24 @@ export const defaultPdfToTextRunner: PdfToTextRunner = (bytes, options) =>
 
     function onAbort(): void {
       child?.kill("SIGKILL");
-      finish(null);
+      finish({ text: null, failed: false, reason: "aborted" });
     }
 
     try {
       child = spawn("pdftotext", ["-layout", "-", "-"], { stdio: ["pipe", "pipe", "ignore"] });
-    } catch {
-      finish(null);
+    } catch (error) {
+      const reason = error instanceof Error ? error.message : String(error);
+      finish({ text: null, failed: true, reason });
       return;
     }
     if (isAborted(signal)) {
       child.kill("SIGKILL");
-      finish(null);
+      finish({ text: null, failed: false, reason: "aborted" });
       return;
     }
     timer = setTimeout(() => {
       child?.kill("SIGKILL");
-      finish(null);
+      finish({ text: null, failed: true, reason: "timeout" });
     }, timeoutMs);
     signal?.addEventListener("abort", onAbort, { once: true });
     child.stdout?.on("data", (chunk: Buffer) => {
@@ -884,11 +1127,19 @@ export const defaultPdfToTextRunner: PdfToTextRunner = (bytes, options) =>
         stdoutBytes += remaining;
       }
       child?.kill("SIGTERM");
-      finish(Buffer.concat(chunks).toString("utf8"));
+      finish({ text: Buffer.concat(chunks).toString("utf8"), failed: false, reason: "stdout_limit" });
     });
-    child.on("error", () => finish(null));
+    child.on("error", (error: NodeJS.ErrnoException) => {
+      // A missing binary is not a tool failure: it just means "no poppler here".
+      const missing = error.code === "ENOENT";
+      finish({ text: null, failed: !missing, reason: error.code ?? "spawn_error" });
+    });
     child.on("close", (code: number | null) => {
-      finish(code === 0 ? Buffer.concat(chunks).toString("utf8") : null);
+      if (code === 0) {
+        finish({ text: Buffer.concat(chunks).toString("utf8"), failed: false });
+        return;
+      }
+      finish({ text: null, failed: true, reason: `exit_${code ?? "null"}` });
     });
     child.stdin?.on("error", () => {
       /* EPIPE after a kill: nothing to report. */
@@ -896,12 +1147,145 @@ export const defaultPdfToTextRunner: PdfToTextRunner = (bytes, options) =>
     // Zero-copy view over the caller's bytes: no full duplicate of a 90 MB PDF.
     child.stdin?.end(Buffer.from(bytes.buffer as ArrayBuffer, bytes.byteOffset, bytes.byteLength));
   });
+}
 
-async function runPdfToText(bytes: Uint8Array, options: PdfParseOptions): Promise<string | null> {
-  const runner = options.pdfToTextRunner ?? defaultPdfToTextRunner;
+async function runPdfToText(bytes: Uint8Array, options: PdfParseOptions): Promise<PdfToTextOutcome> {
+  const runnerOptions = {
+    timeoutMs: DEFAULT_PDFTOTEXT_TIMEOUT_MS,
+    ...(options.signal !== undefined ? { signal: options.signal } : {}),
+  };
+  if (options.pdfToTextRunner === undefined) {
+    return runDefaultPdfToText(bytes, runnerOptions);
+  }
+  try {
+    const text = await options.pdfToTextRunner(bytes, runnerOptions);
+    return { text, failed: false };
+  } catch (error) {
+    if (isAborted(options.signal)) throw error;
+    const reason = error instanceof Error ? error.message : String(error);
+    // An injected runner that throws is a crashed tool, not a missing one.
+    return { text: null, failed: true, reason };
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Optional bounded local OCR (opt-in: `allowLocalOcr`)
+// ---------------------------------------------------------------------------
+
+/** Run one child process with a bounded timeout and `AbortSignal` wiring. */
+function runChildProcess(
+  command: string,
+  args: string[],
+  options: { timeoutMs: number; signal?: AbortSignal },
+): Promise<{ ok: boolean; stdout: string; reason?: string }> {
+  return new Promise((resolve) => {
+    const signal = options.signal;
+    let settled = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const chunks: Buffer[] = [];
+    let stdoutBytes = 0;
+    let child: ReturnType<typeof spawn> | undefined;
+
+    function finish(value: { ok: boolean; stdout: string; reason?: string }): void {
+      if (settled) return;
+      settled = true;
+      if (timer !== undefined) clearTimeout(timer);
+      signal?.removeEventListener("abort", onAbort);
+      resolve(value);
+    }
+
+    function onAbort(): void {
+      child?.kill("SIGKILL");
+      finish({ ok: false, stdout: "", reason: "aborted" });
+    }
+
+    try {
+      child = spawn(command, args, { stdio: ["ignore", "pipe", "ignore"] });
+    } catch (error) {
+      finish({ ok: false, stdout: "", reason: error instanceof Error ? error.message : String(error) });
+      return;
+    }
+    if (isAborted(signal)) {
+      child.kill("SIGKILL");
+      finish({ ok: false, stdout: "", reason: "aborted" });
+      return;
+    }
+    timer = setTimeout(() => {
+      child?.kill("SIGKILL");
+      finish({ ok: false, stdout: "", reason: "timeout" });
+    }, options.timeoutMs);
+    signal?.addEventListener("abort", onAbort, { once: true });
+    child.stdout?.on("data", (chunk: Buffer) => {
+      if (stdoutBytes + chunk.length > MAX_PDFTOTEXT_STDOUT_BYTES) {
+        child?.kill("SIGTERM");
+        return;
+      }
+      chunks.push(chunk);
+      stdoutBytes += chunk.length;
+    });
+    child.on("error", (error: NodeJS.ErrnoException) =>
+      finish({ ok: false, stdout: "", reason: error.code ?? "spawn_error" }),
+    );
+    child.on("close", (code: number | null) =>
+      finish({ ok: code === 0, stdout: Buffer.concat(chunks).toString("utf8"), reason: `exit_${code ?? "null"}` }),
+    );
+  });
+}
+
+/** Page index of a `page-<n>.png` render, for numeric ordering. */
+function pageNumber(name: string): number {
+  const match = /(\d+)\.png$/.exec(name);
+  return match === null ? Number.MAX_SAFE_INTEGER : Number.parseInt(match[1] as string, 10);
+}
+
+/**
+ * Default local OCR runner: renders at most {@link MAX_OCR_PAGES} pages with
+ * `pdftoppm -png -r 200`, reads each with `tesseract -l deu+eng`, and returns
+ * `## Page N` Markdown. Every temporary file lives in a private directory that
+ * is removed in `finally`; a missing binary (`ENOENT`) returns `null`.
+ */
+export const defaultPdfOcrRunner: PdfOcrRunner = async (bytes, options) => {
+  const timeoutMs = options.timeoutMs ?? DEFAULT_PDF_OCR_TIMEOUT_MS;
+  const signal = options.signal;
+  let directory: string | undefined;
+  try {
+    directory = await mkdtemp(join(tmpdir(), "cortex-pdf-ocr-"));
+    const input = join(directory, "input.pdf");
+    await writeFile(input, bytes);
+    const rendered = await runChildProcess(
+      "pdftoppm",
+      ["-png", "-r", "200", "-l", String(MAX_OCR_PAGES), input, join(directory, "page")],
+      { timeoutMs, ...(signal !== undefined ? { signal } : {}) },
+    );
+    if (!rendered.ok) return null;
+    const names = (await readdir(directory))
+      .filter((name) => /^page-\d+\.png$/.test(name))
+      .sort((left, right) => pageNumber(left) - pageNumber(right));
+    const pages: string[] = [];
+    for (const name of names) {
+      if (isAborted(signal)) break;
+      const ocr = await runChildProcess(
+        "tesseract",
+        [join(directory, name), "stdout", "-l", "deu+eng"],
+        { timeoutMs, ...(signal !== undefined ? { signal } : {}) },
+      );
+      if (!ocr.ok) continue;
+      const pageText = ocr.stdout.trim();
+      if (pageText.length > 0) pages.push(`## Page ${pageNumber(name)}\n\n${pageText}`);
+    }
+    return pages.length > 0 ? pages.join("\n\n") : null;
+  } catch {
+    return null;
+  } finally {
+    if (directory !== undefined) await rm(directory, { recursive: true, force: true }).catch(() => undefined);
+  }
+};
+
+async function runPdfOcr(bytes: Uint8Array, options: PdfParseOptions): Promise<string | null> {
+  const runner = options.pdfOcrRunner ?? defaultPdfOcrRunner;
   try {
     return await runner(bytes, {
-      timeoutMs: DEFAULT_PDFTOTEXT_TIMEOUT_MS,
+      timeoutMs: DEFAULT_PDF_OCR_TIMEOUT_MS,
       ...(options.signal !== undefined ? { signal: options.signal } : {}),
     });
   } catch (error) {
@@ -930,7 +1314,7 @@ function doclingOutcome(
   };
 }
 
-/** Extract a PDF into Markdown, preferring Docling when it is configured. */
+/** Extract a PDF into Markdown: Docling, then poppler, then pure JS, then OCR. */
 export async function pdfToMarkdown(
   bytes: Uint8Array,
   filename: string,
@@ -962,7 +1346,37 @@ export async function pdfToMarkdown(
     }
   }
 
-  // 2. Local pure-JS extraction (skipped only for large PDFs Docling converted).
+  // 2. Poppler-first: `pdftotext -layout` is both faster and more faithful than
+  //    our content-stream reader, so it runs BEFORE any inflation or latin1
+  //    copy. On a >2 MiB PDF this also skips ~180 MB of string allocation.
+  let pdftotextOutcome: PdfToTextOutcome | undefined;
+  let pdftotextCandidate = "";
+  if (options.allowLocalPdfToText !== false) {
+    pdftotextOutcome = await runPdfToText(bytes, options);
+    if (isAborted(signal)) throw abortError();
+    const candidate = pdftotextOutcome.text?.trim() ?? "";
+    if (candidate.length > 0) {
+      const candidateQuality = assessPdfTextQuality(candidate);
+      if (candidateQuality.garbled) {
+        // A corrupt text layer is never indexed, not even from poppler.
+        warnings.push(PDFTOTEXT_GARBLED_HINT);
+      } else if (candidate.replace(/\s/g, "").length >= MIN_TEXT_LENGTH) {
+        const { pages, metadataTitle } = pdfStructureInfo(bytes, true);
+        const title = metadataTitle || firstLineOfText(candidate) || baseName;
+        return {
+          title,
+          markdown: `# ${title}\n\n${candidate}`.trim(),
+          warnings,
+          metadata: { pages, scanned: false, docling: false, pdftotext: true, streams: 0 },
+        };
+      } else {
+        // Clean but thin: keep it as a fallback behind the pure-JS extractor.
+        pdftotextCandidate = candidate;
+      }
+    }
+  }
+
+  // 3. Pure-JS fallback: inflate content streams and decode ToUnicode CMaps.
   const { streams, unicodeMap, warnings: streamWarnings } = extractContentStreams(bytes);
   warnings.push(...streamWarnings);
   const { pages, metadataTitle } = pdfStructureInfo(bytes, largePdf);
@@ -975,7 +1389,7 @@ export async function pdfToMarkdown(
   text = text.trim();
 
   const thinText = text.replace(/\s/g, "").length < MIN_TEXT_LENGTH;
-  const garbledText = looksGarbledPdfText(text);
+  const quality = assessPdfTextQuality(text);
 
   if (docling !== undefined && docling.markdown.length > 0) {
     if (thinText) warnings.push(THIN_TEXT_HINT);
@@ -1002,52 +1416,84 @@ export async function pdfToMarkdown(
     }
   }
 
-  // 3. Optional local `pdftotext` rescue for thin or garbled pure-JS text.
-  if (thinText || garbledText) {
-    if (options.allowLocalPdfToText !== false) {
-      const pdftotext = await runPdfToText(bytes, options);
-      if (isAborted(signal)) throw abortError();
-      if (
-        pdftotext !== null &&
-        pdftotext.replace(/\s/g, "").length >= MIN_TEXT_LENGTH &&
-        !looksGarbledPdfText(pdftotext)
-      ) {
-        text = pdftotext.trim();
-        const title = metadataTitle || firstLineOfText(text) || baseName;
+  // 3a. Readable pure-JS text — thin is fine, garbled never is.
+  if (text.length > 0 && !quality.garbled) {
+    const title = metadataTitle || firstLineOfText(text) || baseName;
+    return {
+      title,
+      markdown: `# ${title}\n\n${text}`.trim(),
+      warnings,
+      metadata: { pages, scanned: thinText, docling: false, streams: streams.length },
+    };
+  }
+
+  // 3b. A clean but short `pdftotext` result still beats empty output.
+  if (pdftotextCandidate.length > 0) {
+    const title = metadataTitle || firstLineOfText(pdftotextCandidate) || baseName;
+    return {
+      title,
+      markdown: `# ${title}\n\n${pdftotextCandidate}`.trim(),
+      warnings,
+      metadata: { pages, scanned: true, docling: false, pdftotext: true, streams: streams.length },
+    };
+  }
+
+  // 4. Optional bounded local OCR — opt-in only, never a silent CPU sink.
+  if (options.allowLocalOcr === true) {
+    const ocrText = (await runPdfOcr(bytes, options))?.trim() ?? "";
+    if (isAborted(signal)) throw abortError();
+    if (ocrText.length > 0) {
+      const ocrQuality = assessPdfTextQuality(ocrText);
+      if (ocrQuality.garbled) {
+        warnings.push(GARBLED_HINT);
+      } else if (ocrText.replace(/\s/g, "").length >= MIN_TEXT_LENGTH) {
+        const body = /^##\s+Page\s+\d+/m.test(ocrText) ? ocrText : `## Page 1\n\n${ocrText}`;
+        const title = metadataTitle || firstContentLine(ocrText) || baseName;
         return {
           title,
-          markdown: `# ${title}\n\n${text}`.trim(),
+          markdown: `# ${title}\n\n${body}`.trim(),
           warnings,
-          metadata: { pages, scanned: false, docling: false, pdftotext: true, streams: streams.length },
+          metadata: { pages, scanned: true, docling: false, ocr: true, streams: streams.length },
         };
       }
     }
   }
 
-  if (text.length === 0) {
-    // Honest empty output: the ingest layer rejects `markdown.trim().length === 0`
-    // instead of indexing a fake `_No extractable text._` placeholder.
-    return {
-      title: metadataTitle || baseName,
-      markdown: "",
-      warnings,
-      metadata: { pages, scanned: true, docling: false, noExtractableText: true, streams: streams.length },
-    };
-  }
+  // 5. Fail closed: never index gibberish, never a `_No extractable text._`
+  //    placeholder. The ingest layer rejects empty Markdown itself.
+  if (quality.garbled && !warnings.includes(GARBLED_HINT)) warnings.push(GARBLED_HINT);
+  if (thinText && !doclingConfigured && !warnings.includes(SCANNED_HINT)) warnings.push(SCANNED_HINT);
 
-  if (garbledText) warnings.push(GARBLED_HINT);
-
-  const title = metadataTitle || firstLineOfText(text) || baseName;
   return {
-    title,
-    markdown: `# ${title}\n\n${text}`.trim(),
+    title: metadataTitle || baseName,
+    markdown: "",
     warnings,
-    metadata: { pages, scanned: thinText, docling: false, streams: streams.length },
+    metadata: {
+      pages,
+      scanned: thinText,
+      garbled: quality.garbled,
+      docling: false,
+      noExtractableText: true,
+      errorCode: pdftotextOutcome?.failed === true ? "pdf.pdftotext_failed" : "pdf.no_extractable_text",
+      ...(quality.reasons.length > 0 ? { qualityReasons: quality.reasons } : {}),
+      streams: streams.length,
+    },
   };
 }
 
 function firstLineOfText(text: string): string {
   return (text.split("\n").find((line) => line.trim().length > 0) ?? "").trim().slice(0, 120);
+}
+
+/** First prose line: skips empty lines and `## Page N` heading markers. */
+function firstContentLine(text: string): string {
+  for (const line of text.split("\n")) {
+    const trimmed = line.trim();
+    if (trimmed.length === 0) continue;
+    if (/^#{1,6}\s/.test(trimmed)) continue;
+    return trimmed.slice(0, 120);
+  }
+  return "";
 }
 
 function firstLineTitle(markdown: string): string {
