@@ -15,6 +15,36 @@ migration, re-index or re-upload — and unsetting a variable steps back down wi
 artifact intact. The normative ladder is
 [`docs/v2/14-MODULAR-TIERS-AND-PARALLEL-ENRICHMENT.md`](../../docs/v2/14-MODULAR-TIERS-AND-PARALLEL-ENRICHMENT.md).
 
+## PDF extraction and Docling options
+
+PDFs split into two classes, and the deploy shape decides which one is covered:
+
+| Deploy shape | Bundles | Text and CID-encoded PDFs | Scanned / image-only PDFs |
+|---|---|---|---|
+| Standalone `deploy/coolify/Dockerfile.cortex` | `poppler-utils` (`pdftotext`, ~10 MB) | Extracted natively, no network | Warns that a Docling endpoint is missing |
+| `docker-compose.coolify.yml` | `poppler-utils` **and** the `docling-serve-cpu` sidecar | Extracted natively | OCR + layout through the sidecar |
+| Standalone image + `DOCLING_SERVICE_URL` | `poppler-utils`, remote Docling | Extracted natively | OCR + layout on that remote service |
+
+The standalone image deliberately keeps Docling out: the sidecar plus its layout/OCR weights is
+hundreds of megabytes to multiple gigabytes, which is the wrong trade for a daemon that mostly
+reads text. `pdftotext` costs about 10 MB and handles real-world and CID-encoded PDFs — the common
+case where a PDF has a text layer but a font encoding that a naive extractor mangles.
+
+For scanned or image-only PDFs on a standalone Dockerfile app, pick one:
+
+- **(a) Deploy with `docker-compose.coolify.yml`.** It starts `docling-serve-cpu` beside `cortex` and
+  wires `DOCLING_SERVICE_URL` to it; the sidecar section under Option A covers the model cache and
+  thread budget.
+- **(b) Point `DOCLING_SERVICE_URL` at an external Docling service** you already operate, for example
+  `DOCLING_SERVICE_URL=https://your-docling-host/v1/convert/file`. Nothing else changes; the daemon
+  sends only the document and reads back the conversion.
+- **(c) Parse off-box with local OCR.** Run `cortex ingest-dir <dir|zip> --daemon <url> --local-parse
+  --ocr` on a machine that has its own OCR stack, and let the daemon receive the extracted text. The
+  `--local-parse` flag keeps parsing on the ingest client and `--ocr` enables it for rasters.
+
+Text-native extraction keeps working in every shape, so a text PDF never needs Docling; only the
+scanned class does.
+
 ## Option A — `docker-compose.coolify.yml` with persistent volumes (recommended)
 
 The repository-root `docker-compose.coolify.yml` builds `deploy/coolify/Dockerfile.cortex` as the
