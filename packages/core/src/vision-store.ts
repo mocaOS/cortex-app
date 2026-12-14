@@ -22,7 +22,9 @@
  *  3. **Caption cache.** `vision_captions` is keyed by
  *     `(scope, image_sha256, model_id, prompt_hash)`: the same bytes under the
  *     same model and prompt are a pure function, so a re-run costs zero model
- *     calls while a different prompt (or model) re-captions honestly.
+ *     calls while a different prompt (or model) re-captions honestly. The cache
+ *     is content-addressed like the blob, so it is scrubbed together with it
+ *     once the last `vision_images` row referencing that hash is retracted.
  *
  * Everything is `CREATE TABLE IF NOT EXISTS`, created lazily on the first
  * *write*. A read path (`/health`, `GET /v1/documents`) on a database that
@@ -211,17 +213,18 @@ CREATE TABLE IF NOT EXISTS vision_captions (
 `;
 
 /**
- * Per-handle schema state: `true` once the additive tables are known to exist,
- * `false` once a probe proved they do not.
+ * Handles on which the additive vision tables are known to exist.
  *
- * A read path must answer zeros on a legacy database *without* creating a
- * table, and it must not pay a `sqlite_master` probe per call either — so the
- * probe result is memoized per connection. `ensureVisionSchema()` flips the
- * entry to `true` for every `VisionStore` over the same handle, which is what
- * makes `registerImage()` followed by `getScopeVisionCoverage()` visible in one
- * process.
+ * **Only the positive answer is memoized.** Caching a `false` forever would
+ * pin a stale "no vision layer" verdict onto a connection, so a second
+ * connection that creates the tables (a `CortexEngine` in another process, the
+ * CLI opening the database the worker just wrote, two engines over one file)
+ * would stay invisible to this handle until it closed. A miss therefore costs
+ * one `sqlite_master` probe per read — which is exactly what a reader must pay
+ * to be allowed to answer zeros without creating a table — and `ensureVisionSchema()`
+ * memoizes the positive result for every `VisionStore` over the same handle.
  */
-const VISION_SCHEMA_STATE = new WeakMap<DatabaseHandle, boolean>();
+const VISION_SCHEMA_READY = new WeakSet<DatabaseHandle>();
 
 interface VisionImageRow {
   id: string;
@@ -262,8 +265,7 @@ interface VisionBlobRow {
 
 /** True when this handle carries the three additive vision tables. */
 function visionTablesPresent(db: DatabaseHandle): boolean {
-  const cached = VISION_SCHEMA_STATE.get(db);
-  if (cached !== undefined) return cached;
+  if (VISION_SCHEMA_READY.has(db)) return true;
   let present = false;
   try {
     const row = db
@@ -277,7 +279,9 @@ function visionTablesPresent(db: DatabaseHandle): boolean {
   } catch {
     present = false;
   }
-  VISION_SCHEMA_STATE.set(db, present);
+  // Cache the positive answer only: a `false` is re-probed next time so tables
+  // created by another connection on the same database become visible here.
+  if (present) VISION_SCHEMA_READY.add(db);
   return present;
 }
 
@@ -287,15 +291,10 @@ function visionTablesPresent(db: DatabaseHandle): boolean {
  */
 export function ensureVisionSchema(db: DatabaseHandle): void {
   if (visionTablesPresent(db)) return;
-  try {
-    db.exec(VISION_SCHEMA_SQL);
-    VISION_SCHEMA_STATE.set(db, true);
-  } catch (err) {
-    // A read-only handle cannot create the tables; leave the state `false` so
-    // every reader keeps answering zeros instead of throwing.
-    VISION_SCHEMA_STATE.set(db, false);
-    throw err;
-  }
+  // A read-only handle cannot create the tables; it throws and nothing is
+  // memoized, so every reader keeps probing (and answering zeros) instead.
+  db.exec(VISION_SCHEMA_SQL);
+  VISION_SCHEMA_READY.add(db);
 }
 
 /**
@@ -832,11 +831,16 @@ export class VisionStore {
    *
    * A `vision_images` row disappears when its parent evidence chunk
    * (`parent_evidence_id`) or the evidence row its caption became
-   * (`derived_evidence_id`) is retracted. A `vision_blobs` row is
-   * content-addressed and scope-shared, so it only disappears when **no**
-   * remaining `vision_images` row in that scope still references the hash — this
-   * is the counterfactual survival rule of `OB-08` at the blob level: forgetting
-   * one document never destroys a figure another live document still needs.
+   * (`derived_evidence_id`) is retracted. Two derived tables are keyed by
+   * `(scope_id, image_sha256)` rather than by evidence id — `vision_blobs`
+   * (backfill raster bytes) and `vision_captions` (caption cache, whose
+   * `caption_json` carries real plaintext) — so both follow the same
+   * counterfactual rule: they only disappear when **no** remaining
+   * `vision_images` row in that scope still references the hash. That is OB-08
+   * at the content level — forgetting one document never destroys a figure or a
+   * caption another live document still needs — and OB-10 at the erasure level,
+   * because once the last referencing document is retracted the caption text is
+   * gone in the same atomic transaction.
    *
    * Returns the number of `vision_images` rows removed. A legacy database
    * without the tables returns `0` and is never created.
@@ -871,12 +875,24 @@ export class VisionStore {
         );
       }
       for (const sha of shas) {
+        // The blob and the caption cache are both content-addressed over the
+        // same scope (`PRIMARY KEY (scope_id, image_sha256, …)`), so they follow
+        // the identical rule: they survive while ANY remaining `vision_images`
+        // row in this scope still references the hash — forgetting document A
+        // keeps the cached caption for document B — and both are scrubbed in
+        // this same transaction once the last reference is gone (OB-10: zero
+        // caption plaintext may outlive an erasure request).
+        const orphaned = `NOT EXISTS (
+                SELECT 1 FROM vision_images WHERE scope_id = ? AND image_sha256 = ?
+              )`;
         this.runChanges(
           `DELETE FROM vision_blobs
-            WHERE scope_id = ? AND image_sha256 = ?
-              AND NOT EXISTS (
-                SELECT 1 FROM vision_images WHERE scope_id = ? AND image_sha256 = ?
-              )`,
+            WHERE scope_id = ? AND image_sha256 = ? AND ${orphaned}`,
+          [scopeId, sha, scopeId, sha],
+        );
+        this.runChanges(
+          `DELETE FROM vision_captions
+            WHERE scope_id = ? AND image_sha256 = ? AND ${orphaned}`,
           [scopeId, sha, scopeId, sha],
         );
       }

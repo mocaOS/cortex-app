@@ -17,28 +17,38 @@
  *     `forgetEvidenceBatch()`.** A derived evidence row follows the chunk it was
  *     derived from in the SAME transaction: tombstoned, crypto-shredded, dropped
  *     from FTS/vectors/auto links, scrubbed out of the vision layer together
- *     with any then-orphaned blob, and its beliefs retracted.
+ *     with any then-orphaned blob **and cached caption**, and its beliefs
+ *     retracted. `supersedeEvidence()` runs the same closure without the ban.
  *  4. **Counterfactual survival (`OB-08`).** Forgetting document A never takes
- *     document B's evidence, B's image row or a blob B still needs; a derived row
- *     with any live evidence parent survives.
+ *     document B's evidence, B's image row, the shared blob or the still-cached
+ *     caption B needs; a derived row with any live evidence parent survives.
  *  5. **Document coverage.** `GET /v1/documents` reports per-document vision
  *     counts and a scope `coverage.vision` whose `visionComplete` is independent
  *     of the text `graphComplete`, before and after captioning and after a
  *     forget.
  *  6. **No core `process.env` read.** The new store never touches the
  *     environment (the `arch.env_budget` invariant stays untouched).
+ *  7. **Content-level erasure (`OB-10`) and DAG hygiene.** Once the last
+ *     document referencing an image hash is erased, its caption plaintext and
+ *     raster bytes are gone in the same transaction; a `child → parent` edge
+ *     that would close a cycle is refused with `derivation.cycle`; and a
+ *     connection that probed the database before the vision tables existed sees
+ *     them as soon as another connection creates them.
  */
 
 import { afterAll, describe, expect, test } from "bun:test";
-import { readFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import {
   CortexEngine,
   DEFAULT_PRIVATE_SCOPE_ID,
   generateKeypair,
+  openDatabase,
   sha256Hex,
   visionImageIdFor,
+  VisionStore,
   type DatabaseHandle,
   type EvidenceRecord,
   type PrincipalKeypair,
@@ -344,6 +354,51 @@ describe("vision store", () => {
       visionComplete: true,
     });
   });
+
+  test("a second connection on the same database sees tables another connection created", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "cortex-vision-two-conn-"));
+    const dbPath = join(dir, "cortex.db");
+    const engine = new CortexEngine({ dbPath, now: () => NOW });
+    const earlyDb = openDatabase(dbPath);
+    const lateDb = openDatabase(dbPath);
+    try {
+      const human = generateKeypair("human:v1b-two-conn", "human");
+      engine.registerPrincipal(human);
+      const scope = engine.createScope({ id: "scope:v1b-two-conn", name: "two conn", kind: "team" }, human);
+      const doc = await recordDoc(engine, human, scope.id, DOC_A, "Two-connection document body.");
+
+      // A handle that probed *before* the tables existed must not pin a
+      // permanent "no vision layer" verdict on itself.
+      const earlyStore = new VisionStore(earlyDb, { now: () => NOW });
+      expect(earlyStore.hasSchema()).toBe(false);
+      expect(earlyStore.getScopeVisionCoverage(scope.id).imagesTotal).toBe(0);
+
+      engine.visionStore.registerImage({
+        scopeId: scope.id,
+        parentEvidenceId: doc.id,
+        parentSourceUri: DOC_A,
+        imageSha256: imageSha("two-conn"),
+        mimeType: "image/png",
+        byteLength: 16,
+        now: NOW,
+      });
+
+      // Same handle, after another connection created the tables: visible now.
+      expect(earlyStore.hasSchema()).toBe(true);
+      expect(earlyStore.getScopeVisionCoverage(scope.id).imagesTotal).toBe(1);
+      expect(earlyStore.listPendingImages(scope.id)).toHaveLength(1);
+
+      // A connection opened after the write sees them immediately as well.
+      const lateStore = new VisionStore(lateDb, { now: () => NOW });
+      expect(lateStore.hasSchema()).toBe(true);
+      expect(lateStore.getCachedCaption(scope.id, imageSha("two-conn"), "m", "p")).toBeUndefined();
+    } finally {
+      earlyDb.close();
+      lateDb.close();
+      engine.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });
 
 // ---------------------------------------------------------------------------
@@ -534,6 +589,60 @@ describe("strict evidence→evidence cascade", () => {
       .get<{ parent_type: string; edge_strength: string }>(child.id, parent.id);
     expect(edge).toEqual({ parent_type: "evidence", edge_strength: "strict" });
   });
+
+  test("linkEvidenceDerivation keeps the graph a DAG (derivation.cycle)", async () => {
+    const { engine, human, scopeId } = setup();
+    const a = await recordDoc(engine, human, scopeId, "upload://vision/dag-a.md", "Chunk A.");
+    const b = await recordDoc(engine, human, scopeId, "upload://vision/dag-b.md", "Chunk B.");
+    const c = await recordDoc(engine, human, scopeId, "upload://vision/dag-c.md", "Chunk C.");
+    const d = await recordDoc(engine, human, scopeId, "upload://vision/dag-d.md", "Chunk D.");
+
+    const code = (fn: () => void): string => {
+      try {
+        fn();
+      } catch (err) {
+        return (err as CortexError).code;
+      }
+      return "no_error";
+    };
+
+    // B is derived from A, C from B: A → B → C.
+    expect(code(() => engine.linkEvidenceDerivation(scopeId, b.id, a.id))).toBe("no_error");
+    expect(code(() => engine.linkEvidenceDerivation(scopeId, c.id, b.id))).toBe("no_error");
+
+    // The direct reverse edge would close a two-node cycle.
+    expect(code(() => engine.linkEvidenceDerivation(scopeId, a.id, b.id))).toBe("derivation.cycle");
+    // A transitive cycle is refused too: A is already an ancestor of C.
+    expect(code(() => engine.linkEvidenceDerivation(scopeId, a.id, c.id))).toBe(
+      "derivation.cycle",
+    );
+    expect(code(() => engine.linkEvidenceDerivation(scopeId, a.id, c.id, "weak"))).toBe(
+      "derivation.cycle",
+    );
+    // A fourth, unrelated chunk can still be derived from C.
+    expect(code(() => engine.linkEvidenceDerivation(scopeId, d.id, c.id))).toBe("no_error");
+
+    const evidenceEdges = engine.db
+      .prepare(
+        `SELECT child_id, parent_id FROM derivations
+          WHERE scope_id = ? AND parent_type = 'evidence'
+          ORDER BY child_id, parent_id`,
+      )
+      .all<{ child_id: string; parent_id: string }>(scopeId);
+    expect(evidenceEdges.map((row) => [row.child_id, row.parent_id])).toEqual(
+      [
+        [b.id, a.id],
+        [c.id, b.id],
+        [d.id, c.id],
+      ].sort((left, right) =>
+        String(left[0]).localeCompare(String(right[0])) ||
+        String(left[1]).localeCompare(String(right[1])),
+      ),
+    );
+    // A cycle would also break the closure walk, which must stay finite.
+    expect(engine.forget({ scopeId, evidenceId: a.id, reason: "rtbf", cryptoShred: true }, human)
+      .retractedEvidenceIds.length).toBe(4);
+  });
 });
 
 // ---------------------------------------------------------------------------
@@ -646,6 +755,215 @@ describe("counterfactual survival (OB-08)", () => {
     expect(count(engine.db, "SELECT COUNT(*) AS n FROM vision_images WHERE scope_id = ?", scopeId)).toBe(0);
     expect(count(engine.db, "SELECT COUNT(*) AS n FROM vision_blobs WHERE scope_id = ?", scopeId)).toBe(0);
     expect(engine.visionStore.getImageBlob(scopeId, sharedSha)).toBeUndefined();
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 3b — OB-10: caption plaintext is content-addressed and erased with the last
+//      document that referenced its image
+// ---------------------------------------------------------------------------
+
+describe("vision caption erasure (OB-10)", () => {
+  const CAPTION_PLAINTEXT =
+    "CAPTION-PLAINTEXT-4f2a: Renate Hütter signs the 2026 contract in Frankfurt";
+
+  test("a shared caption survives the first erasure and is scrubbed by the last one", async () => {
+    const { engine, human, scopeId } = setup();
+    const docA = await recordDoc(engine, human, scopeId, DOC_A, "Document A body with a shared figure.");
+    const docB = await recordDoc(engine, human, scopeId, DOC_B, "Document B body with the same figure.");
+    const sha = imageSha("shared-captioned-figure");
+    const promptHash = sha256Hex("caption-prompt@v1");
+    const modelId = "openai/gpt-vision";
+    const captionJson = JSON.stringify({ text: CAPTION_PLAINTEXT, tags: ["contract"] });
+
+    for (const doc of [docA, docB]) {
+      engine.visionStore.registerImage({
+        scopeId,
+        parentEvidenceId: doc.id,
+        parentSourceUri: doc.sourceUri ?? DOC_A,
+        imageSha256: sha,
+        mimeType: "image/png",
+        byteLength: 4096,
+        dataBase64: imageBase64("shared-captioned-figure"),
+        now: NOW,
+      });
+    }
+    engine.visionStore.putCachedCaption({
+      scopeId,
+      imageSha256: sha,
+      modelId,
+      promptHash,
+      captionJson,
+      inputTokens: 210,
+      outputTokens: 24,
+      now: NOW,
+    });
+
+    // ---- positive control: the caption plaintext really is on disk ----
+    expect(
+      count(engine.db, "SELECT COUNT(*) AS n FROM vision_captions WHERE scope_id = ?", scopeId),
+    ).toBe(1);
+    expect(
+      engine.db
+        .prepare("SELECT caption_json FROM vision_captions WHERE scope_id = ? AND image_sha256 = ?")
+        .get<{ caption_json: string }>(scopeId, sha)?.caption_json,
+    ).toContain(CAPTION_PLAINTEXT);
+
+    // ---- erasure of A: B still references the hash, so the cache survives ----
+    engine.forget(
+      { scopeId, evidenceId: docA.id, reason: "erasure of document A", cryptoShred: true },
+      human,
+    );
+    expect(engine.visionStore.getCachedCaption(scopeId, sha, modelId, promptHash)?.captionJson).toBe(
+      captionJson,
+    );
+    expect(count(engine.db, "SELECT COUNT(*) AS n FROM vision_images WHERE scope_id = ?", scopeId)).toBe(1);
+
+    // ---- erasure of B: last reference gone → caption AND blob scrubbed ----
+    engine.forget(
+      { scopeId, evidenceId: docB.id, reason: "erasure of document B", cryptoShred: true },
+      human,
+    );
+    expect(
+      count(engine.db, "SELECT COUNT(*) AS n FROM vision_captions WHERE scope_id = ?", scopeId),
+    ).toBe(0);
+    expect(
+      count(engine.db, "SELECT COUNT(*) AS n FROM vision_captions WHERE caption_json LIKE ?", `%${CAPTION_PLAINTEXT}%`),
+    ).toBe(0);
+    expect(engine.visionStore.getCachedCaption(scopeId, sha, modelId, promptHash)).toBeUndefined();
+    expect(count(engine.db, "SELECT COUNT(*) AS n FROM vision_blobs WHERE scope_id = ?", scopeId)).toBe(0);
+    expect(engine.visionStore.getImageBlob(scopeId, sha)).toBeUndefined();
+    // A caption cached under another prompt/model key for the same bytes goes too.
+    expect(
+      count(engine.db, "SELECT COUNT(*) AS n FROM vision_captions WHERE image_sha256 = ?", sha),
+    ).toBe(0);
+    expect(engine.verifyAuditChain().ok).toBe(true);
+  });
+
+  test("a caption for bytes no surviving image row references is scrubbed with its parent", async () => {
+    const { engine, human, scopeId } = setup();
+    const doc = await recordDoc(engine, human, scopeId, DOC_A, "Single-document vision page.");
+    const sha = imageSha("solo-figure");
+    engine.visionStore.registerImage({
+      scopeId,
+      parentEvidenceId: doc.id,
+      parentSourceUri: DOC_A,
+      imageSha256: sha,
+      mimeType: "image/png",
+      byteLength: 1024,
+      dataBase64: imageBase64("solo-figure"),
+      now: NOW,
+    });
+    // Two cache keys for the same bytes: both are content-addressed, both go.
+    for (const [modelId, promptHash] of [
+      ["openai/gpt-vision", sha256Hex("caption-prompt@v1")],
+      ["local/vision-mini", sha256Hex("caption-prompt@v2")],
+    ] as const) {
+      engine.visionStore.putCachedCaption({
+        scopeId,
+        imageSha256: sha,
+        modelId,
+        promptHash,
+        captionJson: JSON.stringify({ text: `${CAPTION_PLAINTEXT} (${modelId})` }),
+        now: NOW,
+      });
+    }
+    expect(
+      count(engine.db, "SELECT COUNT(*) AS n FROM vision_captions WHERE scope_id = ?", scopeId),
+    ).toBe(2);
+
+    engine.forget(
+      { scopeId, evidenceId: doc.id, reason: "single erasure", cryptoShred: true },
+      human,
+    );
+    expect(
+      count(engine.db, "SELECT COUNT(*) AS n FROM vision_captions WHERE scope_id = ?", scopeId),
+    ).toBe(0);
+    expect(
+      count(engine.db, "SELECT COUNT(*) AS n FROM vision_captions WHERE caption_json LIKE '%CAPTION-PLAINTEXT%'"),
+    ).toBe(0);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 3c — supersedeEvidence() runs the same evidence→evidence closure
+// ---------------------------------------------------------------------------
+
+describe("supersede evidence cascade", () => {
+  test("superseding a chunk retracts the derived evidence that lost its only parent", async () => {
+    const { engine, human, scopeId } = setup();
+    const parent = await recordDoc(
+      engine,
+      human,
+      scopeId,
+      "upload://vision/edited.md",
+      "Revision 1 body text of the edited document.",
+    );
+    const otherChunk = await recordDoc(
+      engine,
+      human,
+      scopeId,
+      "upload://vision/other.md",
+      "An unrelated chunk that also supports the shared caption.",
+    );
+    const orphan = await recordDoc(
+      engine,
+      human,
+      scopeId,
+      "upload://vision/edited.md#p1",
+      "Caption of the revision-1 figure, derived only from revision 1.",
+      "vision_caption",
+    );
+    const shared = await recordDoc(
+      engine,
+      human,
+      scopeId,
+      "upload://vision/shared-caption.md",
+      "Caption supported by the edited chunk and an unrelated chunk.",
+      "vision_caption",
+    );
+    engine.linkEvidenceDerivation(scopeId, orphan.id, parent.id, "strict");
+    engine.linkEvidenceDerivation(scopeId, shared.id, parent.id, "strict");
+    engine.linkEvidenceDerivation(scopeId, shared.id, otherChunk.id, "strict");
+
+    const image = engine.visionStore.registerImage({
+      scopeId,
+      parentEvidenceId: parent.id,
+      parentSourceUri: "upload://vision/edited.md",
+      imageSha256: imageSha("revision-1-page-1"),
+      mimeType: "image/png",
+      byteLength: 2048,
+      pageNumber: 1,
+      derivedEvidenceId: orphan.id,
+      dataBase64: imageBase64("revision-1-page-1"),
+      now: NOW,
+    });
+
+    const result = engine.supersedeEvidence(
+      { scopeId, evidenceId: parent.id, reason: "file edited upstream" },
+      human,
+    );
+
+    expect(result.supersededEvidenceId).toBe(parent.id);
+    expect(engine.getEvidence(parent.id)?.status).toBe("retracted");
+    // The orphaned derived row went with its only parent …
+    expect(engine.getEvidence(orphan.id)?.status).toBe("retracted");
+    expect(
+      count(engine.db, "SELECT COUNT(*) AS n FROM evidence_fts WHERE id = ?", orphan.id),
+    ).toBe(0);
+    expect(count(engine.db, "SELECT COUNT(*) AS n FROM vectors WHERE owner_id = ?", orphan.id)).toBe(0);
+    // … while the row with a second live evidence parent survives.
+    expect(engine.getEvidence(shared.id)?.status).toBe("active");
+    // An edit is not a ban: the derived row is not tombstoned either.
+    expect(
+      count(engine.db, "SELECT COUNT(*) AS n FROM tombstones WHERE target_id = ?", orphan.id),
+    ).toBe(0);
+    // The vision row of the replaced chunk AND of its derived caption authority
+    // is scrubbed with it, and so is the now-orphaned blob.
+    expect(engine.visionStore.getImage(image.id)).toBeUndefined();
+    expect(engine.visionStore.getScopeVisionCoverage(scopeId).imagesTotal).toBe(0);
+    expect(engine.visionStore.getImageBlob(scopeId, imageSha("revision-1-page-1"))).toBeUndefined();
+    expect(engine.verifyAuditChain().ok).toBe(true);
   });
 });
 
