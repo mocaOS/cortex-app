@@ -27,6 +27,14 @@ __pycache__/
 .env
 .env.local
 .env.*.local
+.env.bak*
+
+# Local bench workspace: run logs, secret-bearing env backups, model picks
+bench/logs/
+bench/qa_models.yaml
+
+# Local agent scratch (qa venv checkouts, installed skills)
+backend/.agents/
 
 # OS & editors
 .DS_Store
