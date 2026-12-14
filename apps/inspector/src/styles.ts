@@ -207,6 +207,8 @@ a:hover, a:focus-visible { color: var(--accent-secondary); text-decoration: unde
   font-family: var(--mono); font-size: 10px; letter-spacing: 0.02em;
   text-transform: uppercase; color: var(--muted);
 }
+/* The vision row carries a model id or an off-reason: keep it one short line. */
+.light__tag--vision { max-width: 18ch; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .stack-drawer {
   width: 100%; max-width: 1440px; margin: 0 auto;
   padding: 12px clamp(16px, 3vw, 32px) 0;
@@ -541,6 +543,10 @@ select.input {
 .badge--tier[data-tier="embedded"] { color: var(--ink-dim); border-color: var(--line-strong); background: var(--surface-2); }
 .badge--tier[data-tier="basic"] { color: var(--muted); border-style: dashed; background: transparent; }
 .badge--tier[data-tier="unknown"] { color: var(--muted); border-style: dashed; background: transparent; }
+/* Per-document image coverage: distinct from the tier pill on purpose. */
+.badge--vision { font-family: var(--mono); font-size: 10.5px; letter-spacing: 0.04em; border-style: dashed; color: var(--muted); }
+.badge--vision[data-vision="complete"] { color: var(--ink-dim); border-style: solid; border-color: var(--line-strong); }
+.badge--vision[data-vision="pending"] { color: var(--accent-secondary); border-color: rgba(232, 142, 56, 0.45); background: rgba(232, 142, 56, 0.08); }
 
 /* ---------- graph ---------- */
 .stats-strip {
