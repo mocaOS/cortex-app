@@ -7,6 +7,28 @@ All notable changes to Cortex are documented here, organized by date.
 
 ---
 
+## December 15, 2026
+
+### 90 MB document ingest, native XLSX/XML, Poppler-first PDFs & bundled OCR
+
+- **90 MB per-document ingest and hardened Office archives.** Raised the per-file document ceiling from 20 MB to **90 MB** (`DEFAULT_MAX_BYTES = 90_000_000`, programmatically configurable via `CortexHttpOptions.maxIngestFileBytes`; images stay 10 MiB, batch total 250 MiB). Office ZIP parsing now inflates only the XML entries it needs (skipping embedded `word/media/*` and `ppt/media/*`), supports ZIP64, and stops zip bombs with `maxOutputLength` guards.
+- **Zero-dependency XLSX and XML parsers.** Added linear-time **XLSX** parsing (rich/shared/inline strings, sparse cells, Excel 1900/1904 dates, formula cached values with `=formula` fallback, chunked tables) and **XML** parsing (hierarchy and attributes preserved, billion-laughs/XXE-safe), plus streaming-UTF-8-safe binary refusal (`415 unsupported_format`) and clean binary oversize rejection (`413 payload_too_large`).
+- **Poppler-first PDFs, quality oracle and bundled OCR.** Reordered PDF extraction to **Docling → `pdftotext -layout` (Poppler-first) → pure-JS (`FlateDecode` + `ToUnicode` CMap) → bounded 10-page-batched local OCR** (`pdftoppm` + `tesseract -l deu+eng`), paired with multi-signal `assessPdfTextQuality()` that catches CID repeated-glyph noise while preserving German, Polish, Nordic, CJK and numeric tables. Unreadable scans fail closed with `422 pdf.no_extractable_text` / `502 pdf.pdftotext_failed` instead of indexing gibberish. The standalone `deploy/coolify/Dockerfile.cortex` image now bundles both `poppler-utils` and `tesseract-ocr` (`deu` + `eng`) out of the box.
+
+### Streaming ZIP/remote corpus import, idempotent reconciliation & live job control
+
+- **Streaming ZIP/ZIP64 and resumable remote import.** `cortex ingest-dir <dir|zip>` now uses an fd-backed streaming ZIP/ZIP64 reader (no 128 MiB cap), detects a v1 library export (`manifest.json`) and routes it to `cortex import-v1`, batches incremental `--daemon` uploads, resumes fail-closed from `--checkpoint`, dedupes ZIP contents by default (`--no-dedupe-content` opts out), and accepts `--reconcile <auto|attach_media|supersede|none>`.
+- **Canonical reconciliation by default.** `reconcile: "auto"` commits fresh chunks before superseding stale same-URI revisions via `supersedeEvidence()`; copy-suffix duplicates (`foo (1).docx`, `foo - Kopie.pdf`) and raw-to-interim-Markdown siblings reconcile onto the existing document without duplicates. `dedupeByContent` skips and tombstone-blocked re-imports still extract and attach embedded images to the existing active canonical parent while keeping value-keyed tombstones strictly intact.
+- **Live job telemetry and control.** Ingest jobs expose `currentFile`, `processedBytes`, `elapsedMs`, `etaMs`, `warningFiles`, `skippedFiles`, `updatedFiles`, `mediaAttached`, per-item `warnings`/`duplicateOf`/`replacedSourceUri`, and `POST /v1/ingest/abort`; `/health` stays O(1) with `ingest` and `capabilities.docling`; queued follow-up `maybeAutoEnrich` reruns let multi-batch uploads reach `graphComplete: true`; and the TypeScript SDK plus `/ui` Inspector ship file/folder pickers, continue-on-batch-error, and Stop/warnings/ETA parity.
+
+### Configurable vision model & image-derived evidence
+
+- **Dedicated vision role with automatic fallback.** Added optional `CORTEX_VISION_MODEL` (plus `CORTEX_VISION_BASE_URL`, `CORTEX_VISION_API_KEY`, `CORTEX_VISION_CONCURRENCY` and `CortexHttpOptions.vision`), falling back automatically to any vision-capable `CORTEX_INGEST_MODEL`. Capability is verified through `/models` metadata or a bounded 1×1 PNG probe cached per `(baseUrl, model)` with a 30 s transient-failure TTL, and surfaced as the fourth **Vision** light on `/health` and `/ui`.
+- **Automatic embedded raster provenance.** DOCX, PPTX, XLSX, EPUB, PDF and standalone raster uploads now extract embedded images (EXIF stripped before SHA-256, SVG blocked, `< 64 px` icons filtered, 128 MiB ZIP cap) into additive SQLite tables (`vision_images`, `vision_blobs`, `vision_captions`) with `(image_sha256, model_id, prompt_hash)` idempotent caption caching and concurrent in-flight SHA coalescing.
+- **Vision backfill, resilient captions and strict cascade.** Added `POST /v1/vision` (dry-run and live full-drain backfill with `imagesRemaining`, balanced JSON salvage, a one-shot strict JSON retry and prose fallback), `GET /v1/vision/status`, `POST /v1/vision/abort`, `cortex vision [status|abort]`, and `coverage.vision` (`visionComplete` tracked independently of text `graphComplete`). `vision://` captions group under their parent document in `GET /v1/documents` (no document-count inflation), trigger automatic post-vision Tier D enrichment, and run an atomic evidence→evidence derivation cascade and crypto-shredding through `forget()` / `supersedeEvidence()` across derived captions, blobs, beliefs and deletion certificates.
+
+---
+
 ## December 12, 2026
 
 ### Source lifecycle, durable jobs & operator telemetry

@@ -24,7 +24,7 @@ by what sounds most modern.
 | --- | --- | --- | --- |
 | **v1 Library Export ZIP** — `cortex-export-YYYY-MM-DD.zip` with `manifest.json` + NDJSON sections | documents, chunks, entities, relations, communities, retirement history, embedding metadata | `cortex import-v1 <zip> --scope <id>` (offline, single writer) | **lossless** graph and provenance: every imported record names the v1 export it came from, and re-running the archive is idempotent |
 | **Live v1 HTTP API** — the v1 instance is still running | already-extracted text per document (`full_content`, or ordered chunks) | `GET /api/documents/{id}/content` → `POST /v1/ingest/batch` with `chunk: true` | clean text, re-chunked and re-embedded by v2; entities and relations are re-derived at Tier D, not copied |
-| **v1 Raw Documents ZIP** — `documents-N-files.zip`, downloaded from v1's Documents view | the original files, often with `foo (1).docx` duplicates and 20–90 MB scans | `cortex ingest-dir documents.zip --daemon <url> --checkpoint import.ckpt.json --chunk` — the primary native path, no `--local-parse` needed for text PDFs; `--reconcile auto` (the default) makes a re-run idempotent; then `cortex vision --daemon <url>` | the bytes themselves, parsed by v2's own parsers (XLSX/XML/PDF/DOCX first-class, Poppler-first PDF extraction); captions close embedded-image coverage afterwards |
+| **v1 Raw Documents ZIP** — `documents-N-files.zip`, downloaded from v1's Documents view | the original files, often with `foo (1).docx` / `foo - Kopie.pdf` duplicates and 20–90 MB scans | `cortex ingest-dir documents.zip --daemon <url> --checkpoint import.ckpt.json --chunk` — the primary native path, no `--local-parse` needed for text PDFs; `.zip` defaults to content dedupe and `--reconcile auto` makes a re-run idempotent; then `cortex vision --daemon <url>` | the bytes themselves, parsed by v2's own parsers (XLSX/XML/PDF/DOCX first-class, Poppler-first PDF extraction with bundled OCR); captions close embedded-image coverage afterwards |
 
 ```bash
 # 1. offline library export (stop the daemon first: one writer per SQLite file)
@@ -252,20 +252,27 @@ cortex ingest-dir documents-3-files.zip \
   --chunk
 
 # then close embedded-image coverage (the fourth capability role)
+# omit --max-images to drain all pending images across bounded pages
 cortex vision --daemon http://127.0.0.1:8787
 ```
 
 No `--local-parse` is needed for text PDFs: the daemon extracts every uploaded
-file itself (`Docling → pdftotext -layout → pure-JS → optional OCR`, all behind
+file itself (`Docling → pdftotext -layout → pure-JS → bounded OCR`, all behind
 one multi-signal quality oracle). A scan the server cannot read fails that one
 file with `pdf.no_extractable_text`, and an installed `pdftotext` that failed on
 the file fails it with `pdf.pdftotext_failed` — glyph gibberish is never indexed.
-`--ocr` (without `--local-parse`) asks the server for its bounded OCR pass when
-you want scans read during the import. If `pdftoppm`/`tesseract` are not
-installed on the daemon, OCR skips silently (`ENOENT`), so a scan still fails
-closed as a per-file `pdf.no_extractable_text` (`422`) and nothing is faked;
-`--local-parse [--ocr]` remains the escape hatch for a daemon with no extraction
-tooling at all.
+Server-side local OCR defaults to enabled whenever `DOCLING_SERVICE_URL` is
+unset (pass `ocr: false` to disable); the bundled standalone image ships both
+`poppler-utils` and `tesseract-ocr` (`deu` + `eng`) for bounded 10-page-batched
+OCR, so scanned PDFs are OCR'd natively when `pdftoppm`/`tesseract` are
+installed, and when those binaries are absent OCR skips silently (`ENOENT`) and
+the file fails closed with a per-file `pdf.no_extractable_text` (`422`). `--ocr`
+(without `--local-parse`) forces the server's bounded OCR pass; nothing is
+faked; `--local-parse [--ocr]` remains the escape hatch for a daemon with no
+extraction tooling at all. A `.zip` argument streams from
+an fd-backed ZIP/ZIP64 reader (no 128 MiB cap), auto-detects a v1 library
+export (`manifest.json`) and points it at `cortex import-v1`, and turns
+`dedupeByContent` on by default — `--no-dedupe-content` opts out.
 
 **Re-running is safe.** `reconcile` defaults to `"auto"`, so a second import of
 the same ZIP — or of a file whose URI is already active — is reconciled against
@@ -283,16 +290,53 @@ what is already stored instead of becoming a second document:
   the interim Markdown cleanly
   instead, `--reconcile attach_media` to never supersede, or
   `--reconcile none` to disable reconciliation (then `--dedupe-content` is the
-  only duplicate guard).
+  only duplicate guard);
+- a copy-suffix duplicate (`foo (1).docx`, `foo - Kopie.pdf`) or identical body
+  under another URI reconciles onto its already-active canonical document
+  (`duplicateFiles` + `mediaAttached`, no twin chunks);
+- a tombstone-blocked re-import (`tombstone_blocked`) keeps the value-keyed
+  tombstone strictly intact and writes no text, while its embedded images are still
+  attached to the existing active canonical parent (`blockedFiles` +
+  `mediaAttached`).
+
+### Clean-scope migration runbook
+
+If the target scope already carries tombstones or duplicates from an earlier
+attempt, ingest into a fresh scope instead of fighting them:
+
+```bash
+# 1. create a clean destination scope
+cortex scopes create "Team docs" --kind team --id scope:team-docs
+
+# 2. stream the v1 raw documents ZIP into that scope
+cortex ingest-dir documents-3-files.zip --daemon http://127.0.0.1:8787 \
+  --scope scope:team-docs --checkpoint import.ckpt.json --chunk
+
+# 3. caption embedded images, then verify text + vision coverage
+cortex vision --daemon http://127.0.0.1:8787 --scope scope:team-docs
+curl -s http://127.0.0.1:8787/v1/documents?scope=scope:team-docs | jq '.coverage'
+```
+
+A tombstone-blocked re-import in an old scope can still attach a file's embedded
+images to the existing active canonical parent, but it can never resurrect the
+erased text. With `CORTEX_AUTO_ENRICH=on`, multi-batch daemon uploads schedule
+queued follow-up enrichment reruns as batches land, driving the scope to
+`graphComplete: true`; `vision://` captions fold under their parent document and
+trigger post-vision Tier D enrichment automatically. `cortex vision` drains all
+pending images across bounded pages unless `--max-images` bounds it, reports
+`imagesRemaining`, and salvages malformed captions through balanced JSON, a
+one-shot strict JSON retry and a prose fallback (`formatRetries` /
+`salvagedFromProse`).
 
 | Flag | Behaviour |
 | --- | --- |
 | `--daemon <url>` | Upload to that daemon (or `CORTEX_URL`); the CLI never opens SQLite. With no daemon it parses locally and writes directly |
 | `--checkpoint <path>` | Resume file. Completed files and their normalised-body hashes are recorded per file, so a rerun after a kill skips finished work and the reconciliation of a re-import still recognises the same body. It fails closed: an unreadable, non-JSON or wrong-version checkpoint is an error naming the file, never a silent restart, and a checkpoint written for another scope is refused |
-| `--reconcile <auto\|attach_media\|supersede\|none>` | Idempotent re-ingest policy, default `auto` (see above). The report's `updatedFiles` counts documents updated in place (same-uri supersede, `markdown_sibling` attach/supersede), and `mediaAttached` counts embedded images registered in the vision store — on fresh documents and on deduped/reconciled ones |
-| `--dedupe-content` | Skip a document whose normalised text (lower-cased, whitespace collapsed) an earlier file already carried; the report names the file it duplicated. `foo (1).docx` costs nothing — and its embedded images are still attached to the existing document |
+| `--reconcile <auto\|attach_media\|supersede\|none>` | Idempotent re-ingest policy, default `auto` (see above), including copy-suffix (`(1)` / `- Kopie`) auto-reconciliation and tombstone-blocked retention with media attachment. The report's `updatedFiles` counts documents updated in place (same-uri supersede, `markdown_sibling` attach/supersede), `mediaAttached` counts embedded images registered in the vision store — on fresh documents and on deduped/reconciled ones — and `blockedFiles` counts tombstone-blocked re-imports |
+| `--dedupe-content` | Skip a document whose normalised text (lower-cased, whitespace collapsed) an earlier file already carried; default **on** for `.zip` arguments. The report names the file it duplicated. `foo (1).docx` costs nothing — and its embedded images are still attached to the existing document |
+| `--no-dedupe-content` | Opt out of the default `.zip` content dedupe |
 | `--local-parse` | Parse locally (XLSX, XML, PDF, DOCX, PPTX, HTML, CSV, JSON/YAML, EPUB) and upload clean Markdown instead of raw bytes — an escape hatch for a daemon with no extraction tooling, not a requirement |
-| `--ocr` | With `--local-parse`: OCR scanned PDFs locally through `pdftoppm` + `tesseract`; missing binaries are reported in `warnings` rather than pretending the scan was read. Without it: ask the server for its bounded OCR pass; if the server lacks `pdftoppm`/`tesseract`, OCR skips silently (`ENOENT`) and the scan still fails closed as a per-file `pdf.no_extractable_text` (`422`) in `failures[]` |
+| `--ocr` | With `--local-parse`: OCR scanned PDFs locally through `pdftoppm` + `tesseract`; missing binaries are reported in `warnings` rather than pretending the scan was read. Without it: force the server's bounded OCR pass (server-side local OCR defaults to enabled whenever `DOCLING_SERVICE_URL` is unset; pass `ocr: false` over HTTP to disable). When `pdftoppm`/`tesseract` are installed (bundled in `Dockerfile.cortex`), scans are OCR'd natively; when absent, OCR skips silently (`ENOENT`) and the file fails closed with a per-file `pdf.no_extractable_text` (`422`) in `failures[]` |
 | `--batch-files <n>` / `--batch-bytes <n>` | Files (default 20) and bytes (default 10,000,000) per daemon batch. Smaller batches keep `/v1/ingest/status` progress honest and a retry cheap |
 | `--chunk` | Chunk every document structurally (long documents chunk automatically anyway) |
 | `--raw-zip` | Only for a **library** export ZIP: ingest its NDJSON entries as raw files. A `documents-N-files.zip` needs no flag, and a library export without `import-v1` is refused with a message naming `cortex import-v1` |
