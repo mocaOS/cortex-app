@@ -830,9 +830,12 @@ function visionStartFrom(payload: unknown, scopeId: string): VisionStartResponse
   if (typeof obj.alreadyRunning === "boolean") response.alreadyRunning = obj.alreadyRunning;
   for (const key of [
     "imagesTotal",
+    "imagesRemaining",
     "imagesCaptioned",
     "imagesSkippedLowSignal",
     "imagesFailed",
+    "formatRetries",
+    "salvagedFromProse",
     "cacheHits",
     "modelCalls",
     "inputTokens",
@@ -896,6 +899,12 @@ function visionStatusFrom(payload: unknown): VisionStatusResponse {
   if (sourceUri !== undefined) status.sourceUri = sourceUri;
   const processed = numberField(obj.processed);
   if (processed !== undefined) status.processed = processed;
+  const imagesRemaining = numberField(obj.imagesRemaining);
+  if (imagesRemaining !== undefined) status.imagesRemaining = imagesRemaining;
+  const formatRetries = numberField(obj.formatRetries);
+  if (formatRetries !== undefined) status.formatRetries = formatRetries;
+  const salvagedFromProse = numberField(obj.salvagedFromProse);
+  if (salvagedFromProse !== undefined) status.salvagedFromProse = salvagedFromProse;
   const startedAt = numberField(obj.startedAt);
   if (startedAt !== undefined) status.startedAt = startedAt;
   const finishedAt = numberField(obj.finishedAt);

@@ -732,9 +732,15 @@ export interface VisionStartResponse {
   alreadyRunning?: boolean;
   /** Plan counters (dry run) — also present on the first status poll. */
   imagesTotal?: number;
+  /** Pending images still left after this plan/run. */
+  imagesRemaining?: number;
   imagesCaptioned?: number;
   imagesSkippedLowSignal?: number;
   imagesFailed?: number;
+  /** Bounded strict-JSON retries used so far. */
+  formatRetries?: number;
+  /** Captions salvaged from descriptive prose after JSON attempts failed. */
+  salvagedFromProse?: number;
   cacheHits?: number;
   modelCalls?: number;
   inputTokens?: number;
@@ -770,9 +776,15 @@ export interface VisionStatusResponse {
   sourceUri?: string;
   processed?: number;
   imagesTotal: number;
+  /** Pending images still left in the scope after this run. */
+  imagesRemaining?: number;
   imagesCaptioned: number;
   imagesSkippedLowSignal: number;
   imagesFailed: number;
+  /** Bounded strict-JSON retries used so far. */
+  formatRetries?: number;
+  /** Captions salvaged from descriptive prose after JSON attempts failed. */
+  salvagedFromProse?: number;
   cacheHits: number;
   modelCalls: number;
   inputTokens: number;
