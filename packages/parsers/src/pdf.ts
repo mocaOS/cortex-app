@@ -1364,8 +1364,10 @@ export const defaultPdfOcrRunner: PdfOcrRunner = async (bytes, options) => {
     const input = join(directory, "input.pdf");
     await writeFile(input, bytes);
     const pages: string[] = [];
-    // Fall back to English-only if the `deu` traineddata is not installed.
+    // Fall back to English-only if `deu` traineddata is not installed; latch
+    // the attempt so a failing `-l eng` is not retried twice on every page.
     let tesseractLanguage = "deu+eng";
+    let deuFallbackTried = false;
     for (let start = 1; start <= DEFAULT_OCR_MAX_PAGES; start += OCR_PAGE_BATCH_SIZE) {
       if (Date.now() >= deadline || isAborted(signal)) break;
       const end = Math.min(start + OCR_PAGE_BATCH_SIZE - 1, DEFAULT_OCR_MAX_PAGES);
@@ -1397,15 +1399,20 @@ export const defaultPdfOcrRunner: PdfOcrRunner = async (bytes, options) => {
               [pngPath, "stdout", "-l", tesseractLanguage],
               childOptions(),
             );
-            if (
-              !ocr.ok &&
-              tesseractLanguage !== "eng" &&
-              ocr.reason !== "aborted" &&
-              ocr.reason !== "timeout"
-            ) {
-              const fallback = await runChildProcess("tesseract", [pngPath, "stdout", "-l", "eng"], childOptions());
-              if (fallback.ok) {
+            if (!ocr.ok) {
+              // A missing tesseract binary is absence: fail closed immediately
+              // instead of spawning twice per page across the whole scan.
+              if (ocr.reason === "ENOENT") return null;
+              // Only a real tesseract exit status means the language failed.
+              if (!deuFallbackTried && (ocr.reason ?? "").startsWith("exit_")) {
+                deuFallbackTried = true;
                 tesseractLanguage = "eng";
+                const fallback = await runChildProcess(
+                  "tesseract",
+                  [pngPath, "stdout", "-l", "eng"],
+                  childOptions(),
+                );
+                if (!fallback.ok && fallback.reason === "ENOENT") return null;
                 ocr = fallback;
               }
             }
