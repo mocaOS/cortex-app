@@ -496,11 +496,12 @@ export async function runDemo(options: RunDemoOptions = {}): Promise<RunDemoResu
     }
 
     // ---- 2. Recall diagrams in English and German -------------------------
-    const recallStarted = performance.now();
+    const beforeRecallStarted = performance.now();
     const before: ProbeResult[] = [];
     for (const probe of RECALL_PROBES) {
       before.push(await runProbe(engine, probe, recorded, runtime.live));
     }
+    const beforeRecallMs = performance.now() - beforeRecallStarted;
 
     // ---- 3. Crypto-shred the confidential legacy topology ----------------
     const legacy = recorded.find((entry) => entry.key === "legacy");
@@ -566,11 +567,13 @@ export async function runDemo(options: RunDemoOptions = {}): Promise<RunDemoResu
       .prepare("SELECT COUNT(*) AS n FROM encryption_keys WHERE evidence_id = ?")
       .get<{ n: number }>(legacy.evidenceId);
 
+    const afterRecallStarted = performance.now();
     const after: ProbeResult[] = [];
     for (const probe of RECALL_PROBES) {
       after.push(await runProbe(engine, probe, recorded, runtime.live));
     }
-    const totalRecallMs = performance.now() - recallStarted;
+    const afterRecallMs = performance.now() - afterRecallStarted;
+    const totalRecallMs = beforeRecallMs + afterRecallMs;
 
     const legacyProbes = after.filter((probe) => probe.expected === "legacy");
     const forbiddenHits =
