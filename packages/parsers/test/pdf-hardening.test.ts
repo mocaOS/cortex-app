@@ -1,5 +1,7 @@
-import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { chmod, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { afterEach, beforeEach, describe, expect, mock, test } from "bun:test";
+import { spawn as nodeSpawn } from "node:child_process";
+import { EventEmitter } from "node:events";
+import { chmod, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { deflateSync } from "node:zlib";
@@ -1142,6 +1144,242 @@ describe("local OCR total budget", () => {
       // Per-call budgets would take 8 × 300 ms; one deadline stays near 300 ms.
       expect(elapsed).toBeLessThan(1500);
       expect(text).toBeNull();
+    } finally {
+      if (originalPath === undefined) delete process.env.PATH;
+      else process.env.PATH = originalPath;
+      await rm(binDir, { recursive: true, force: true });
+    }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Local OCR renders in bounded batches so tmpfs /tmp survives 149-page scans
+// ---------------------------------------------------------------------------
+
+describe("local OCR batched rendering (tmpfs-safe)", () => {
+  test("15-page scan renders in <=10-page batches, OCRs every page in order and deletes each PNG", async () => {
+    const binDir = await mkdtemp(join(tmpdir(), "cortex-fake-ocr-batch-"));
+    const logDir = await mkdtemp(join(tmpdir(), "cortex-fake-ocr-logs-"));
+    const originalPath = process.env.PATH;
+    const renderLog = join(logDir, "pdftoppm.log");
+    const peakLog = join(logDir, "peak.log");
+    const ocrLog = join(logDir, "tesseract.log");
+    try {
+      // Fake `pdftoppm`: honours -f/-l and emits pages f..min(l, 15).
+      const render = [
+        "#!/bin/sh",
+        "f=1",
+        "l=15",
+        "prefix=''",
+        "while [ $# -gt 0 ]; do",
+        '  case "$1" in',
+        '    -f) f="$2"; shift 2 ;;',
+        '    -l) l="$2"; shift 2 ;;',
+        '    *) prefix="$1"; shift ;;',
+        "  esac",
+        "done",
+        `echo "$f $l" >> "${renderLog}"`,
+        'end=$l',
+        'if [ "$end" -gt 15 ]; then end=15; fi',
+        "i=$f",
+        'while [ $i -le $end ]; do printf "png" > "$prefix-$i.png"; i=$((i+1)); done',
+        'count=$(ls "$prefix"-*.png 2>/dev/null | wc -l | tr -d " ")',
+        `echo "$count" >> "${peakLog}"`,
+        "exit 0",
+      ].join("\n");
+      // Fake `tesseract`: asserts the PNG exists, logs peak PNG count and lang.
+      const ocr = [
+        "#!/bin/sh",
+        'png="$1"',
+        'lang="$4"',
+        'dir=$(dirname "$png")',
+        'base=$(basename "$png")',
+        'if [ ! -s "$png" ]; then exit 2; fi',
+        'stem=${base%.png}',
+        'num=${stem##*-}',
+        'count=$(ls "$dir"/*.png 2>/dev/null | wc -l | tr -d " ")',
+        `echo "$count" >> "${peakLog}"`,
+        `echo "$base $lang" >> "${ocrLog}"`,
+        'echo "Gescannter Bericht auf Seite $num."',
+        "exit 0",
+      ].join("\n");
+      await writeFile(join(binDir, "pdftoppm"), render);
+      await writeFile(join(binDir, "tesseract"), ocr);
+      await chmod(join(binDir, "pdftoppm"), 0o755);
+      await chmod(join(binDir, "tesseract"), 0o755);
+
+      process.env.PATH = `${binDir}:/usr/bin:/bin`;
+      const before = new Set(
+        (await readdir(tmpdir())).filter((name) => name.startsWith("cortex-pdf-ocr-")),
+      );
+      const text = await defaultPdfOcrRunner(singlePagePdf(SCANNED_STREAM), { timeoutMs: 30_000 });
+      const leaked = (await readdir(tmpdir())).filter(
+        (name) => name.startsWith("cortex-pdf-ocr-") && !before.has(name),
+      );
+
+      expect(leaked).toEqual([]);
+      const batches = (await readFile(renderLog, "utf8"))
+        .trim()
+        .split("\n")
+        .map((line) => line.split(" ").map(Number));
+      expect(batches).toEqual([
+        [1, 10],
+        [11, 20],
+      ]);
+
+      expect(text).not.toBeNull();
+      const markdown = text as string;
+      for (let page = 1; page <= 15; page += 1) {
+        expect(markdown).toContain(`## Page ${page}\n\nGescannter Bericht auf Seite ${page}.`);
+      }
+      const positions = Array.from({ length: 15 }, (_, index) =>
+        markdown.indexOf(`## Page ${index + 1}\n\n`),
+      );
+      expect(positions.every((position) => position >= 0)).toBe(true);
+      expect(positions).toEqual([...positions].sort((left, right) => left - right));
+
+      const ocrCalls = (await readFile(ocrLog, "utf8")).trim().split("\n");
+      expect(ocrCalls.length).toBe(15);
+      expect(ocrCalls.every((line) => line.endsWith(" deu+eng"))).toBe(true);
+
+      // Peak PNGs in the temp directory never exceeded one batch of 10.
+      const peaks = (await readFile(peakLog, "utf8"))
+        .trim()
+        .split("\n")
+        .map(Number);
+      expect(Math.max(...peaks)).toBeLessThanOrEqual(10);
+    } finally {
+      if (originalPath === undefined) delete process.env.PATH;
+      else process.env.PATH = originalPath;
+      await rm(binDir, { recursive: true, force: true });
+      await rm(logDir, { recursive: true, force: true });
+    }
+  });
+
+  test("falls back from deu+eng to eng once on a real tesseract exit and latches it", async () => {
+    const binDir = await mkdtemp(join(tmpdir(), "cortex-fake-ocr-lang-"));
+    const logDir = await mkdtemp(join(tmpdir(), "cortex-fake-ocr-lang-logs-"));
+    const originalPath = process.env.PATH;
+    const ocrLog = join(logDir, "tesseract.log");
+    try {
+      // Fake `pdftoppm`: a 3-page document.
+      const render = [
+        "#!/bin/sh",
+        "f=1",
+        "l=10",
+        "prefix=''",
+        "while [ $# -gt 0 ]; do",
+        '  case "$1" in',
+        '    -f) f="$2"; shift 2 ;;',
+        '    -l) l="$2"; shift 2 ;;',
+        '    *) prefix="$1"; shift ;;',
+        "  esac",
+        "done",
+        'end=$l',
+        'if [ "$end" -gt 3 ]; then end=3; fi',
+        "i=$f",
+        'while [ $i -le $end ]; do printf "png" > "$prefix-$i.png"; i=$((i+1)); done',
+        "exit 0",
+      ].join("\n");
+      // Fake `tesseract`: `deu+eng` exits 1 (missing deu), `eng` succeeds.
+      const ocr = [
+        "#!/bin/sh",
+        'png="$1"',
+        'lang="$4"',
+        'base=$(basename "$png")',
+        "stem=${base%.png}",
+        "num=${stem##*-}",
+        `echo "$lang" >> "${ocrLog}"`,
+        'if [ "$lang" = "deu+eng" ]; then exit 1; fi',
+        'echo "Gescannter Bericht auf Seite $num."',
+        "exit 0",
+      ].join("\n");
+      await writeFile(join(binDir, "pdftoppm"), render);
+      await writeFile(join(binDir, "tesseract"), ocr);
+      await chmod(join(binDir, "pdftoppm"), 0o755);
+      await chmod(join(binDir, "tesseract"), 0o755);
+
+      process.env.PATH = `${binDir}:/usr/bin:/bin`;
+      const text = await defaultPdfOcrRunner(singlePagePdf(SCANNED_STREAM), { timeoutMs: 30_000 });
+
+      expect(text).not.toBeNull();
+      const markdown = text as string;
+      for (let page = 1; page <= 3; page += 1) {
+        expect(markdown).toContain(`## Page ${page}\n\nGescannter Bericht auf Seite ${page}.`);
+      }
+      // Page 1 tries `deu+eng` then falls back to `eng`; pages 2+ go straight
+      // to `eng` because the fallback is latched.
+      const languages = (await readFile(ocrLog, "utf8")).trim().split("\n");
+      expect(languages).toEqual(["deu+eng", "eng", "eng", "eng"]);
+    } finally {
+      if (originalPath === undefined) delete process.env.PATH;
+      else process.env.PATH = originalPath;
+      await rm(binDir, { recursive: true, force: true });
+      await rm(logDir, { recursive: true, force: true });
+    }
+  });
+
+  test("returns null after one tesseract attempt when tesseract is missing (ENOENT)", async () => {
+    const binDir = await mkdtemp(join(tmpdir(), "cortex-fake-ocr-enoent-"));
+    const originalPath = process.env.PATH;
+    const renderLog = join(binDir, "pdftoppm.log");
+    const realSpawn = nodeSpawn;
+    let tesseractSpawns = 0;
+    try {
+      // Fake `pdftoppm` only: there is NO `tesseract` on PATH.
+      const render = [
+        "#!/bin/sh",
+        `echo "render" >> "${renderLog}"`,
+        "f=1",
+        "l=10",
+        "prefix=''",
+        "while [ $# -gt 0 ]; do",
+        '  case "$1" in',
+        '    -f) f="$2"; shift 2 ;;',
+        '    -l) l="$2"; shift 2 ;;',
+        '    *) prefix="$1"; shift ;;',
+        "  esac",
+        "done",
+        'end=$l',
+        'if [ "$end" -gt 15 ]; then end=15; fi',
+        "i=$f",
+        'while [ $i -le $end ]; do printf "png" > "$prefix-$i.png"; i=$((i+1)); done',
+        "exit 0",
+      ].join("\n");
+      await writeFile(join(binDir, "pdftoppm"), render);
+      await chmod(join(binDir, "pdftoppm"), 0o755);
+
+      process.env.PATH = binDir;
+      mock.module("node:child_process", () => ({
+        spawn: (command: string, args: string[], options: unknown) => {
+          if (command === "tesseract") {
+            tesseractSpawns += 1;
+            const child = new EventEmitter() as EventEmitter & {
+              stdout: EventEmitter;
+              stdin: null;
+              kill: () => boolean;
+            };
+            child.stdout = new EventEmitter();
+            child.stdin = null;
+            child.kill = () => true;
+            queueMicrotask(() =>
+              child.emit("error", Object.assign(new Error("spawn tesseract ENOENT"), { code: "ENOENT" })),
+            );
+            return child;
+          }
+          return realSpawn(command, args, options as Parameters<typeof realSpawn>[2]);
+        },
+      }));
+      try {
+        const text = await defaultPdfOcrRunner(singlePagePdf(SCANNED_STREAM), { timeoutMs: 30_000 });
+
+        expect(text).toBeNull();
+        expect(tesseractSpawns).toBe(1);
+        // Returned before requesting a second render batch.
+        expect((await readFile(renderLog, "utf8")).trim().split("\n").length).toBe(1);
+      } finally {
+        mock.restore();
+      }
     } finally {
       if (originalPath === undefined) delete process.env.PATH;
       else process.env.PATH = originalPath;

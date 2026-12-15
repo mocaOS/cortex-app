@@ -80,10 +80,16 @@ const MIN_TEXT_LENGTH = 24;
 /** 149-page CPU-OCR scans easily exceed two minutes. */
 const DEFAULT_DOCLING_TIMEOUT_MS = 300_000;
 const DEFAULT_PDFTOTEXT_TIMEOUT_MS = 30_000;
-/** CPU OCR is slow: one bounded budget per page, and one per run. */
-const DEFAULT_PDF_OCR_TIMEOUT_MS = 120_000;
+/** CPU OCR is slow: one bounded budget for the whole run (149 scans > 5 min). */
+const DEFAULT_OCR_TIMEOUT_MS = 600_000;
 /** Highest page number rendered for local OCR (`pdftoppm -l`). */
-const MAX_OCR_PAGES = 200;
+const DEFAULT_OCR_MAX_PAGES = 200;
+/**
+ * Pages rendered per `pdftoppm` batch. Each batch's PNGs are deleted as soon
+ * as `tesseract` finishes them, so peak temp disk stays bounded (<= 10 pages)
+ * even for a 149-page scanned PDF on a tmpfs `/tmp`.
+ */
+const OCR_PAGE_BATCH_SIZE = 10;
 /** Above this size Docling results short-circuit local extraction entirely. */
 const LARGE_PDF_BYTES = 2 * 1024 * 1024;
 /** Hard ceiling for one inflated content stream. */
@@ -1331,10 +1337,14 @@ function pageNumber(name: string): number {
 }
 
 /**
- * Default local OCR runner: renders at most {@link MAX_OCR_PAGES} pages with
- * `pdftoppm -png -r 200`, reads each with `tesseract -l deu+eng`, and returns
- * `## Page N` Markdown. Every temporary file lives in a private directory that
- * is removed in `finally`; a missing binary (`ENOENT`) returns `null`.
+ * Default local OCR runner: renders at most {@link DEFAULT_OCR_MAX_PAGES}
+ * pages with `pdftoppm -png -r 200` in bounded batches of
+ * {@link OCR_PAGE_BATCH_SIZE}, reads each with `tesseract -l deu+eng` (falling
+ * back to `-l eng` when `deu` traineddata is not installed), and returns
+ * `## Page N` Markdown. Each PNG is deleted right after its `tesseract` call,
+ * so peak temp disk is bounded; every temporary file lives in a private
+ * directory that is removed in `finally`; a missing binary (`ENOENT`) returns
+ * `null`.
  *
  * `options.timeoutMs` is a budget for the WHOLE run: rendering plus every page
  * shares one deadline, so a long scan can never exceed it.
@@ -1342,33 +1352,84 @@ function pageNumber(name: string): number {
 export const defaultPdfOcrRunner: PdfOcrRunner = async (bytes, options) => {
   const signal = options.signal;
   if (isAborted(signal)) return null;
-  const deadline = Date.now() + (options.timeoutMs ?? DEFAULT_PDF_OCR_TIMEOUT_MS);
+  const deadline = Date.now() + (options.timeoutMs ?? DEFAULT_OCR_TIMEOUT_MS);
   const remainingMs = (): number => Math.max(1, deadline - Date.now());
+  const childOptions = (): { timeoutMs: number; signal?: AbortSignal } => ({
+    timeoutMs: remainingMs(),
+    ...(signal !== undefined ? { signal } : {}),
+  });
   let directory: string | undefined;
   try {
     directory = await mkdtemp(join(tmpdir(), "cortex-pdf-ocr-"));
     const input = join(directory, "input.pdf");
     await writeFile(input, bytes);
-    const rendered = await runChildProcess(
-      "pdftoppm",
-      ["-png", "-r", "200", "-l", String(MAX_OCR_PAGES), input, join(directory, "page")],
-      { timeoutMs: remainingMs(), ...(signal !== undefined ? { signal } : {}) },
-    );
-    if (!rendered.ok) return null;
-    const names = (await readdir(directory))
-      .filter((name) => /^page-\d+\.png$/.test(name))
-      .sort((left, right) => pageNumber(left) - pageNumber(right));
     const pages: string[] = [];
-    for (const name of names) {
+    // Fall back to English-only if `deu` traineddata is not installed; latch
+    // the attempt so a failing `-l eng` is not retried twice on every page.
+    let tesseractLanguage = "deu+eng";
+    let deuFallbackTried = false;
+    for (let start = 1; start <= DEFAULT_OCR_MAX_PAGES; start += OCR_PAGE_BATCH_SIZE) {
       if (Date.now() >= deadline || isAborted(signal)) break;
-      const ocr = await runChildProcess(
-        "tesseract",
-        [join(directory, name), "stdout", "-l", "deu+eng"],
-        { timeoutMs: remainingMs(), ...(signal !== undefined ? { signal } : {}) },
+      const end = Math.min(start + OCR_PAGE_BATCH_SIZE - 1, DEFAULT_OCR_MAX_PAGES);
+      const rendered = await runChildProcess(
+        "pdftoppm",
+        ["-png", "-r", "200", "-f", String(start), "-l", String(end), input, join(directory, "page")],
+        childOptions(),
       );
-      if (!ocr.ok) continue;
-      const pageText = ocr.stdout.trim();
-      if (pageText.length > 0) pages.push(`## Page ${pageNumber(name)}\n\n${pageText}`);
+      if (!rendered.ok) {
+        // A missing poppler binary is absence, not a partial OCR result.
+        if (rendered.reason === "ENOENT") return null;
+        break;
+      }
+      const names = (await readdir(directory))
+        .filter((name) => /^page-\d+\.png$/.test(name))
+        .filter((name) => {
+          const number = pageNumber(name);
+          return number >= start && number <= end;
+        })
+        .sort((left, right) => pageNumber(left) - pageNumber(right));
+      if (names.length === 0) break;
+      try {
+        for (const name of names) {
+          if (Date.now() >= deadline || isAborted(signal)) break;
+          const pngPath = join(directory, name);
+          try {
+            let ocr = await runChildProcess(
+              "tesseract",
+              [pngPath, "stdout", "-l", tesseractLanguage],
+              childOptions(),
+            );
+            if (!ocr.ok) {
+              // A missing tesseract binary is absence: fail closed immediately
+              // instead of spawning twice per page across the whole scan.
+              if (ocr.reason === "ENOENT") return null;
+              // Only a real tesseract exit status means the language failed.
+              if (!deuFallbackTried && (ocr.reason ?? "").startsWith("exit_")) {
+                deuFallbackTried = true;
+                tesseractLanguage = "eng";
+                const fallback = await runChildProcess(
+                  "tesseract",
+                  [pngPath, "stdout", "-l", "eng"],
+                  childOptions(),
+                );
+                if (!fallback.ok && fallback.reason === "ENOENT") return null;
+                ocr = fallback;
+              }
+            }
+            if (!ocr.ok) continue;
+            const pageText = ocr.stdout.trim();
+            if (pageText.length > 0) pages.push(`## Page ${pageNumber(name)}\n\n${pageText}`);
+          } finally {
+            // Delete each PNG immediately: peak temp usage stays <= one batch.
+            await rm(pngPath, { force: true }).catch(() => undefined);
+          }
+        }
+      } finally {
+        // Mop up any PNGs skipped by an abort/deadline mid-batch.
+        await Promise.all(names.map((name) => rm(join(directory as string, name), { force: true }).catch(() => undefined)));
+      }
+      // Fewer pages than requested means we reached EOF: no extra pdftoppm call.
+      if (names.length < end - start + 1) break;
     }
     return pages.length > 0 ? pages.join("\n\n") : null;
   } catch {
@@ -1382,7 +1443,7 @@ async function runPdfOcr(bytes: Uint8Array, options: PdfParseOptions): Promise<s
   const runner = options.pdfOcrRunner ?? defaultPdfOcrRunner;
   try {
     return await runner(bytes, {
-      timeoutMs: DEFAULT_PDF_OCR_TIMEOUT_MS,
+      timeoutMs: DEFAULT_OCR_TIMEOUT_MS,
       ...(options.signal !== undefined ? { signal: options.signal } : {}),
     });
   } catch (error) {
