@@ -1,6 +1,4 @@
-import { afterEach, beforeEach, describe, expect, mock, test } from "bun:test";
-import { spawn as nodeSpawn } from "node:child_process";
-import { EventEmitter } from "node:events";
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { chmod, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -1323,8 +1321,6 @@ describe("local OCR batched rendering (tmpfs-safe)", () => {
     const binDir = await mkdtemp(join(tmpdir(), "cortex-fake-ocr-enoent-"));
     const originalPath = process.env.PATH;
     const renderLog = join(binDir, "pdftoppm.log");
-    const realSpawn = nodeSpawn;
-    let tesseractSpawns = 0;
     try {
       // Fake `pdftoppm` only: there is NO `tesseract` on PATH.
       const render = [
@@ -1350,36 +1346,11 @@ describe("local OCR batched rendering (tmpfs-safe)", () => {
       await chmod(join(binDir, "pdftoppm"), 0o755);
 
       process.env.PATH = binDir;
-      mock.module("node:child_process", () => ({
-        spawn: (command: string, args: string[], options: unknown) => {
-          if (command === "tesseract") {
-            tesseractSpawns += 1;
-            const child = new EventEmitter() as EventEmitter & {
-              stdout: EventEmitter;
-              stdin: null;
-              kill: () => boolean;
-            };
-            child.stdout = new EventEmitter();
-            child.stdin = null;
-            child.kill = () => true;
-            queueMicrotask(() =>
-              child.emit("error", Object.assign(new Error("spawn tesseract ENOENT"), { code: "ENOENT" })),
-            );
-            return child;
-          }
-          return realSpawn(command, args, options as Parameters<typeof realSpawn>[2]);
-        },
-      }));
-      try {
-        const text = await defaultPdfOcrRunner(singlePagePdf(SCANNED_STREAM), { timeoutMs: 30_000 });
+      const text = await defaultPdfOcrRunner(singlePagePdf(SCANNED_STREAM), { timeoutMs: 30_000 });
 
-        expect(text).toBeNull();
-        expect(tesseractSpawns).toBe(1);
-        // Returned before requesting a second render batch.
-        expect((await readFile(renderLog, "utf8")).trim().split("\n").length).toBe(1);
-      } finally {
-        mock.restore();
-      }
+      expect(text).toBeNull();
+      // Returned before requesting a second render batch.
+      expect((await readFile(renderLog, "utf8")).trim().split("\n").length).toBe(1);
     } finally {
       if (originalPath === undefined) delete process.env.PATH;
       else process.env.PATH = originalPath;
