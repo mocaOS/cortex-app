@@ -843,7 +843,7 @@ describe("dedupeByContent", () => {
     const runtime = await startServer();
     const accepted = await uploadForm(runtime.url, [
       { name: "bar.md", bytes: text(sharedBody), type: "text/markdown" },
-      { name: "bar (1).md", bytes: text(sharedBody), type: "text/markdown" },
+      { name: "qux.md", bytes: text(sharedBody), type: "text/markdown" },
     ]);
     expect(accepted.status).toBe(202);
     const job = await waitForJob(runtime.url, String(accepted.json.jobId));
@@ -852,8 +852,8 @@ describe("dedupeByContent", () => {
     const receipts = job.items as Json[];
     expect(receipts.every((item) => item.duplicateOf === undefined)).toBe(true);
     expect(receipts.map((item) => item.sourceUri).sort()).toEqual([
-      "upload://bar (1).md",
       "upload://bar.md",
+      "upload://qux.md",
     ]);
   });
 

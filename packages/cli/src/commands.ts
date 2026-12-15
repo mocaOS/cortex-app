@@ -73,9 +73,11 @@ import {
 
 import { UsageError, toErrorEnvelope } from "./errors.ts";
 import {
+  findAnyCanonicalSiblingForMedia,
   parseIngestReconcileMode,
   resolveReconcilePlan,
   type IngestReconcileMode,
+  type ReconcilePlan,
 } from "./ingest-reconcile.ts";
 import {
   ensureDataDir,
@@ -215,6 +217,7 @@ const BOOLEAN_FLAGS = new Set([
   "local",
   "insecure-bind",
   "dedupe-content",
+  "no-dedupe-content",
   "local-parse",
   "ocr",
   "raw-zip",
@@ -842,6 +845,8 @@ Ingest-dir options:
   --chunk                     Chunk every document structurally
   --dedupe-content            Skip a document whose normalized text an earlier
                               file already carried (foo.docx vs "foo (1).docx")
+                              (default on for .zip archives)
+  --no-dedupe-content         Disable the .zip archive content-dedupe default
   --checkpoint <path>         Resume file: completed files are skipped on a rerun
   --reconcile <mode>          auto|attach_media|supersede|none (default auto): how a
                               re-ingested file reconciles with the document already there
@@ -3765,6 +3770,12 @@ interface PendingIngestFile {
   sourceUri: string;
   /** Evidence ids committed for this file (filled in by `commitBuffer`). */
   ids: string[];
+  /** Local-only details for tombstone-blocked reconciliation. */
+  filename?: string;
+  markdown?: string;
+  bodyHash?: string;
+  bytes?: Uint8Array;
+  reconcile?: ReconcilePlan;
 }
 
 // ---------------------------------------------------------------------------
@@ -4289,7 +4300,10 @@ export async function commandIngestDir(
   const dirPath = source.dirPath;
   const forceChunk = bool(args, "chunk");
   const wantWorkOrders = bool(args, "work-orders");
-  const dedupeContent = bool(args, "dedupe-content");
+  const dedupeContent =
+    bool(args, "no-dedupe-content")
+      ? false
+      : bool(args, "dedupe-content") || source.zipPath !== undefined;
   // Reconcile an incoming file against the scope's active documents instead of
   // silently creating a second one (`auto` is the same default the daemon uses).
   const reconcileMode: IngestReconcileMode = parseIngestReconcileMode(flag(args, "reconcile"));
@@ -4339,7 +4353,8 @@ export async function commandIngestDir(
   };
 
   /** Commit the buffered inputs in `INGEST_DIR_BATCH_SIZE` groups. */
-  const commitBuffer = async (): Promise<void> => {
+  const commitBuffer = async (): Promise<PendingIngestFile[]> => {
+    const completedFiles: PendingIngestFile[] = [];
     while (buffer.length > 0) {
       const batchInputs = buffer.splice(0, INGEST_DIR_BATCH_SIZE);
       const batch = await ctx.engine.recordEvidenceBatch(batchInputs, ctx.identity);
@@ -4382,6 +4397,7 @@ export async function commandIngestDir(
         unassigned -= take;
         if (head.remaining > 0) continue;
         pendingFiles.shift();
+        completedFiles.push(head);
         checkpoint.completed[head.relativePath] = {
           sha256: head.sha256,
           evidenceCount: head.items,
@@ -4391,6 +4407,57 @@ export async function commandIngestDir(
       }
       persistCheckpoint();
     }
+    return completedFiles;
+  };
+
+  /**
+   * Tombstone-aware recovery mirroring the daemon: a file whose every chunk
+   * was value-keyed tombstone-blocked committed 0 ids. Never supersede the
+   * active canonical document; keep it and attach the file's media to it (or
+   * surface an actionable fresh-scope warning when there is no sibling).
+   */
+  const resolveTombstoneBlocked = async (file: PendingIngestFile): Promise<boolean> => {
+    if (file.items === 0 || file.ids.length > 0) return false;
+    const filename = file.filename;
+    if (filename === undefined) return false;
+    const markdown = file.markdown ?? "";
+    if (file.reconcile?.action === "supersede" && file.reconcile.target !== undefined) {
+      const target = file.reconcile.target;
+      collectParseWarnings(parseWarnings, file.relativePath, [
+        "replacement text blocked by value-keyed tombstone; retained existing canonical document and attached embedded media",
+      ]);
+      if (isMediaCapableFile(filename) && file.bytes !== undefined) {
+        await registerLocalMedia(file.bytes, filename, target.evidenceId, target.sourceUri);
+      }
+      if (file.bodyHash !== undefined && seenSourceUris.get(file.bodyHash) === file.sourceUri) {
+        seenSourceUris.delete(file.bodyHash);
+      }
+      return true;
+    }
+    const sibling = findAnyCanonicalSiblingForMedia(
+      ctx.engine,
+      ctx.scopeId,
+      file.sourceUri,
+      filename,
+      markdown,
+    );
+    if (sibling !== undefined) {
+      collectParseWarnings(parseWarnings, file.relativePath, [
+        `content blocked by value-keyed tombstone; attached embedded media to active canonical document ${sibling.sourceUri}`,
+      ]);
+      dedupedFiles.push({ path: file.relativePath, duplicateOf: sibling.sourceUri });
+      if (isMediaCapableFile(filename) && file.bytes !== undefined) {
+        await registerLocalMedia(file.bytes, filename, sibling.evidenceId, sibling.sourceUri);
+      }
+    } else {
+      collectParseWarnings(parseWarnings, file.relativePath, [
+        "content blocked by value-keyed tombstone in this scope; create a fresh scope with 'cortex scopes create <id>' to re-ingest previously forgotten content",
+      ]);
+    }
+    if (file.bodyHash !== undefined && seenSourceUris.get(file.bodyHash) === file.sourceUri) {
+      seenSourceUris.delete(file.bodyHash);
+    }
+    return true;
   };
 
   /**
@@ -4623,6 +4690,11 @@ export async function commandIngestDir(
         remaining: inputs.length,
         sourceUri,
         ids: [],
+        filename: file.filename,
+        markdown: parsed.markdown,
+        bodyHash,
+        reconcile: plan,
+        ...(isMediaCapableFile(file.filename) ? { bytes } : {}),
         ...(contentHash !== undefined ? { contentHash } : {}),
       };
       pendingFiles.push(pendingFile);
@@ -4633,11 +4705,15 @@ export async function commandIngestDir(
       //    `recordEvidenceBatch` delete the document instead of raising its
       //    revision — exactly the ordering the daemon already guarantees.
       if (isMediaCapableFile(file.filename) || plan.action === "supersede") {
-        await commitBuffer();
+        for (const done of await commitBuffer()) await resolveTombstoneBlocked(done);
       } else if (buffer.length >= INGEST_DIR_BATCH_SIZE) {
-        await commitBuffer();
+        for (const done of await commitBuffer()) await resolveTombstoneBlocked(done);
       }
-      if (plan.action === "supersede" && plan.target !== undefined) {
+      if (
+        plan.action === "supersede" &&
+        plan.target !== undefined &&
+        pendingFile.ids.length > 0
+      ) {
         // The fresh revision is committed: retire every stale chunk of the
         // document it replaced (never an id this write produced).
         const written = new Set(pendingFile.ids);
@@ -4660,7 +4736,7 @@ export async function commandIngestDir(
         }
         if (retracted > 0 || plan.target.sourceUri !== sourceUri) updatedFiles += 1;
       }
-      if (isMediaCapableFile(file.filename)) {
+      if (isMediaCapableFile(file.filename) && pendingFile.ids[0] !== undefined) {
         await registerLocalMedia(bytes, file.filename, pendingFile.ids[0], sourceUri);
       }
     } catch (error) {
@@ -4671,7 +4747,7 @@ export async function commandIngestDir(
       });
     }
   }
-  await commitBuffer();
+  for (const done of await commitBuffer()) await resolveTombstoneBlocked(done);
 
   const elapsedMs = Date.now() - started;
   const notes: string[] = [];
@@ -4740,7 +4816,10 @@ async function ingestDirRemote(
   const source = resolveIngestSource(dirArg, { rawZip: bool(args, "raw-zip") });
   const localParse = bool(args, "local-parse");
   const wantOcr = bool(args, "ocr");
-  const dedupeContent = bool(args, "dedupe-content");
+  const dedupeContent =
+    bool(args, "no-dedupe-content")
+      ? false
+      : bool(args, "dedupe-content") || source.zipPath !== undefined;
   const forceChunk = bool(args, "chunk");
   // The same reconciliation switch the local run uses, forwarded to the daemon.
   const reconcileMode: IngestReconcileMode = parseIngestReconcileMode(flag(args, "reconcile"));
@@ -5353,8 +5432,8 @@ function visionSummaryText(label: string, report: JsonObject): string {
   return [
     `${label}: ${dryRun ? "plan" : "caption backfill"} with ${model}`,
     `  images: ${read("imagesCaptioned")} captioned, ${read("imagesSkippedLowSignal")} low-signal, ` +
-      `${read("imagesFailed")} failed, ${read("imagesUnprocessed")} unprocessed ` +
-      `(${read("imagesTotal")} selected)`,
+      `${read("imagesFailed")} failed, ${read("imagesUnprocessed")} unprocessed, ` +
+      `${read("imagesRemaining")} remaining (${read("imagesTotal")} selected)`,
     `  ${read("modelCalls")} model call(s), ${read("cacheHits")} cache hit(s), ` +
       `${read("inputTokens")}/${read("outputTokens")} tokens, ${read("elapsedMs")}ms`,
   ].join("\n");
@@ -5594,8 +5673,14 @@ async function visionRemote(
     );
     status = textFrom(payload["status"]) ?? status;
   }
-  const report = asJsonObject(payload["report"]);
-  const plan = asJsonObject(payload["plan"]);
+  const report =
+    asJsonObject(payload["report"]) ??
+    (payload["imagesCaptioned"] !== undefined || payload["imagesTotal"] !== undefined
+      ? payload
+      : undefined);
+  const plan =
+    asJsonObject(payload["plan"]) ??
+    (dryRun && payload["imagesTotal"] !== undefined ? payload : undefined);
   const data: JsonObject = {
     // The report first: the invocation's own `scopeId`/`status` win over the
     // daemon's echo so the envelope always names what *this* command targeted.
@@ -5612,7 +5697,8 @@ async function visionRemote(
   };
   const text = plan !== undefined
     ? `Vision plan for ${scopeId}: ${String(plan["imagesTotal"] ?? 0)} image(s), ` +
-      `${String(plan["modelCalls"] ?? 0)} model call(s), ${String(plan["cacheHits"] ?? 0)} cached`
+      `${String(plan["modelCalls"] ?? 0)} model call(s), ${String(plan["cacheHits"] ?? 0)} cached, ` +
+      `${String(plan["imagesRemaining"] ?? 0)} remaining`
     : report !== undefined
       ? visionSummaryText(`Vision for ${scopeId}`, report)
       : `Vision job${acceptedJobId !== undefined ? ` ${acceptedJobId}` : ""} for ${scopeId}: ${status}${noWait ? " (not polled)" : ""}`;

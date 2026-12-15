@@ -547,7 +547,7 @@ describe("cortex ingest-dir: --dedupe-content", () => {
     mkdirSync(join(docsDir, "a"), { recursive: true });
     mkdirSync(join(docsDir, "b"), { recursive: true });
     writeFileSync(join(docsDir, "a", "foo.md"), "# Q1 Runbook\n\nSame body.\n", "utf8");
-    writeFileSync(join(docsDir, "b", "foo (1).md"), "# Q1 Runbook\n\nSame body.\n", "utf8");
+    writeFileSync(join(docsDir, "b", "bar.md"), "# Q1 Runbook\n\nSame body.\n", "utf8");
 
     const result = await runCli(["ingest-dir", docsDir, "--json"], {
       env: baseEnv({ CORTEX_DATA_DIR: dataDir, CORTEX_PRINCIPAL_ID: "agent:no-dedupe" }),

@@ -171,6 +171,7 @@ import {
   type ErrorEnvelope,
 } from "./errors.ts";
 import {
+  findAnyCanonicalSiblingForMedia,
   parseIngestReconcileMode,
   resolveReconcilePlan,
   type IngestReconcileMode,
@@ -9016,6 +9017,31 @@ async function runIngestJob(
   >();
   /** The URI-only view `resolveReconcilePlan()` takes (`seenBodyHashes`). */
   const seenSourceUris = new Map<string, string>();
+  /** Tombstone-blocked chunks per receipt during `flush()`. */
+  const blockedByReceipt = new Map<IngestItemReceipt, number>();
+  /** Insert files whose post-flush tombstone status still has to be resolved. */
+  const insertTombstoneChecks = new Map<
+    IngestItemReceipt,
+    {
+      name: string;
+      sourceUri: string;
+      parsedMarkdown: string;
+      bodySha256?: string;
+      bytes: Uint8Array;
+    }
+  >();
+  const countedWarningReceipts = new Set<IngestItemReceipt>();
+  const markWarningFile = (receipt: IngestItemReceipt | undefined): void => {
+    if (receipt === undefined) return;
+    if (receipt.warnings === undefined || receipt.warnings.length === 0) return;
+    if (countedWarningReceipts.has(receipt)) return;
+    countedWarningReceipts.add(receipt);
+    job.warningFiles += 1;
+  };
+  const appendReceiptWarning = (receipt: IngestItemReceipt, message: string): void => {
+    receipt.warnings = [...(receipt.warnings ?? []), message];
+    markWarningFile(receipt);
+  };
   let cancelled = false;
   let filesSinceProgress = 0;
   try {
@@ -9045,6 +9071,11 @@ async function runIngestJob(
         job.evidenceCount += result.records.length;
         job.duplicateFiles += result.duplicates.length;
         job.blockedFiles += result.blocked.length;
+        const blockedContentHashes = new Map<string, number>();
+        for (const blocked of result.blocked) {
+          const hash = sha256Hex(blocked.content);
+          blockedContentHashes.set(hash, (blockedContentHashes.get(hash) ?? 0) + 1);
+        }
         // Bind each file's *actual* written/duplicate record id from the write
         // result. No source-URI tail scans, and duplicate filenames inside one
         // batch can never cross-wire their receipts.
@@ -9052,12 +9083,15 @@ async function runIngestJob(
         const byId = new Map(written.map((record) => [record.id, record]));
         for (const entry of slice) {
           const input = entry.input;
+          const inputHash = sha256Hex(input.content);
+          if (blockedContentHashes.has(inputHash)) {
+            blockedByReceipt.set(entry.receipt, (blockedByReceipt.get(entry.receipt) ?? 0) + 1);
+          }
           let record = input.evidenceId ? byId.get(input.evidenceId) : undefined;
           if (record === undefined) {
-            const contentHash = sha256Hex(input.content);
             record = written.find(
               (candidate) =>
-                candidate.contentHash === contentHash &&
+                candidate.contentHash === inputHash &&
                 (candidate.sourceUri ?? null) === (input.sourceUri ?? null),
             );
           }
@@ -9075,6 +9109,59 @@ async function runIngestJob(
         heartbeatAt: Date.now(),
       });
       daemonHeartbeatJob(ctx, job.id, job.kind);
+      // Tombstone-aware raw insert recovery: a file whose every chunk was
+      // value-keyed tombstone-blocked commits 0 evidence ids. Keep OB-09 intact
+      // and either attach its media to an active canonical sibling or surface an
+      // actionable warning instead of leaving a silent 0-evidence file.
+      for (const [receipt, check] of [...insertTombstoneChecks]) {
+        insertTombstoneChecks.delete(receipt);
+        if (receipt.evidenceIds.length > 0) continue;
+        if ((blockedByReceipt.get(receipt) ?? 0) === 0) continue;
+        const sibling = findAnyCanonicalSiblingForMedia(
+          ctx.engine,
+          job.scopeId,
+          check.sourceUri,
+          check.name,
+          check.parsedMarkdown,
+        );
+        if (sibling !== undefined) {
+          appendReceiptWarning(
+            receipt,
+            `content blocked by value-keyed tombstone; attached embedded media to active canonical document ${sibling.sourceUri}`,
+          );
+          receipt.duplicateOf = sibling.sourceUri;
+          const queued = mediaQueue.find((item) => item.receipt === receipt);
+          if (queued !== undefined) {
+            queued.parentEvidenceIdOverride = sibling.evidenceId;
+            queued.parentSourceUriOverride = sibling.sourceUri;
+          } else if (isMediaCapableFile(check.name)) {
+            mediaQueue.push({
+              name: check.name,
+              bytes: check.bytes,
+              receipt,
+              sourceUri: check.sourceUri,
+              parentEvidenceIdOverride: sibling.evidenceId,
+              parentSourceUriOverride: sibling.sourceUri,
+            });
+          }
+        } else {
+          appendReceiptWarning(
+            receipt,
+            "content blocked by value-keyed tombstone in this scope; create a fresh scope with 'cortex scopes create <id>' to re-ingest previously forgotten content",
+          );
+          const index = mediaQueue.findIndex((item) => item.receipt === receipt);
+          if (index >= 0) mediaQueue.splice(index, 1);
+        }
+        if (check.bodySha256 !== undefined) {
+          const seen = seenBodyHashes.get(check.bodySha256);
+          if (seen?.sourceUri === check.sourceUri && seen.receipt === receipt) {
+            seenBodyHashes.delete(check.bodySha256);
+          }
+          if (seenSourceUris.get(check.bodySha256) === check.sourceUri) {
+            seenSourceUris.delete(check.bodySha256);
+          }
+        }
+      }
     };
     /**
      * Attach the images of every already-committed file in the queue.
@@ -9135,7 +9222,11 @@ async function runIngestJob(
         {
           signal,
           maxFileBytes: spec.maxFileBytes,
-          ...((spec.ocr ?? ctx.options?.allowLocalOcr ?? false) ? { allowLocalOcr: true } : {}),
+          ...((spec.ocr ??
+            ctx.options?.allowLocalOcr ??
+            (process.env.DOCLING_SERVICE_URL ? false : true))
+            ? { allowLocalOcr: true }
+            : {}),
         },
       );
       // Exact positional mapping (upload/directory order == job.items order),
@@ -9258,6 +9349,23 @@ async function runIngestJob(
           receipt.updated = true;
           job.updatedFiles += 1;
         }
+        if (target.evidenceId.length === 0 && target.matchKind === "copy_suffix") {
+          // An in-job twin is still buffered in `pending`: attach through the
+          // canonical file's receipt once `flush()` commits it.
+          const seen =
+            bodySha256 !== undefined ? seenBodyHashes.get(bodySha256) : undefined;
+          let pending =
+            seen?.sourceUri === target.sourceUri ? seen.receipt : undefined;
+          if (pending === undefined) {
+            for (const entry of seenBodyHashes.values()) {
+              if (entry.sourceUri === target.sourceUri && entry.receipt !== undefined) {
+                pending = entry.receipt;
+                break;
+              }
+            }
+          }
+          if (pending !== undefined) pendingParentReceipt = pending;
+        }
         pushMedia(target.sourceUri);
         return;
       }
@@ -9267,6 +9375,28 @@ async function runIngestJob(
         for (const entry of inputs) entry.receipt = receipt;
         pending.push(...inputs);
         await flush();
+        if (receipt.evidenceIds.length === 0 && (blockedByReceipt.get(receipt) ?? 0) > 0) {
+          // OB-09: the replacement text hit value-keyed tombstones. Never
+          // supersede the active canonical document just because the new
+          // revision could not be committed; keep it and attach this file's
+          // embedded media to it instead.
+          receipt.duplicateOf = target.sourceUri;
+          appendReceiptWarning(
+            receipt,
+            "replacement text blocked by value-keyed tombstone; retained existing canonical document and attached embedded media",
+          );
+          if (isMediaCapableFile(name)) {
+            mediaQueue.push({
+              name,
+              bytes,
+              receipt,
+              sourceUri,
+              parentEvidenceIdOverride: target.evidenceId,
+              parentSourceUriOverride: target.sourceUri,
+            });
+          }
+          return;
+        }
         const retracted = supersedeStale(target.evidenceIds, receipt);
         if (retracted > 0 || target.sourceUri !== sourceUri) {
           receipt.updated = true;
@@ -9294,6 +9424,13 @@ async function runIngestJob(
       // Normal insert: new document, new chunks.
       for (const entry of inputs) entry.receipt = receipt;
       pending.push(...inputs);
+      insertTombstoneChecks.set(receipt, {
+        name,
+        sourceUri,
+        parsedMarkdown,
+        ...(bodySha256 !== undefined ? { bodySha256 } : {}),
+        bytes,
+      });
       if (bodySha256 !== undefined) {
         // Registered *before* `flush()`: the next file of this batch sees the
         // canonical uri and receipt even though neither is committed yet.
@@ -9323,7 +9460,7 @@ async function runIngestJob(
       try {
         await consume(name, bytes, index, mimeType);
         job.processedFiles += 1;
-        if (job.items[index]?.warnings !== undefined) job.warningFiles += 1;
+        markWarningFile(job.items[index]);
       } catch (error) {
         job.processedFiles += 1;
         if (isAbortLikeError(error, signal.aborted)) {
@@ -10023,6 +10160,13 @@ function activeEnrichJob(scopeId: string): EnrichJob | undefined {
   return undefined;
 }
 
+/**
+ * Scopes whose auto-enrich trigger arrived while an enrichment job was already
+ * running. Consumed once in the job's successful completion handler so trailing
+ * ingest/vision batches are never silently left unenriched.
+ */
+const AUTO_ENRICH_PENDING_RERUN = new WeakMap<CortexEngine, Set<string>>();
+
 function activeReembedJob(scopeId: string): ReembedJob | undefined {
   for (const job of REEMBED_JOBS.values()) {
     if (job.scopeId === scopeId && job.status === "running") return job;
@@ -10344,6 +10488,32 @@ function startEnrichment(
           ...(job.error ? { error: job.error } : {}),
         });
         daemonUntrackActiveJob(ctx, job.id);
+        // A trigger that arrived while this job was already running must not
+        // be dropped: on a clean completion, one follow-up pass picks up the
+        // trailing batch(es). Aborted/failed jobs never schedule a rerun.
+        if (job.status === "completed") {
+          const pending = AUTO_ENRICH_PENDING_RERUN.get(ctx.engine);
+          if (pending?.delete(scopeId) === true) {
+            let hasUnenriched = false;
+            try {
+              hasUnenriched =
+                ctx.engine.enrichmentStore.listUnenrichedEvidenceIds(scopeId, { limit: 1 }).length >
+                0;
+            } catch {
+              hasUnenriched = false;
+            }
+            if (hasUnenriched) {
+              const schedule = (
+                globalThis as { setImmediate?: (callback: () => void) => unknown }
+              ).setImmediate;
+              if (typeof schedule === "function") {
+                schedule(() => maybeAutoEnrich(ctx, scopeId));
+              } else {
+                queueMicrotask(() => maybeAutoEnrich(ctx, scopeId));
+              }
+            }
+          }
+        }
       });
   }, 0);
 
@@ -10888,9 +11058,12 @@ export interface VisionJob {
   maxImages?: number;
   processed: number;
   imagesTotal: number;
+  imagesRemaining: number;
   imagesCaptioned: number;
   imagesSkippedLowSignal: number;
   imagesFailed: number;
+  formatRetries: number;
+  salvagedFromProse: number;
   cacheHits: number;
   modelCalls: number;
   inputTokens: number;
@@ -10963,9 +11136,12 @@ function activeVisionJob(scopeId: string): VisionJob | undefined {
 /** Copy the worker's final report onto the live job row. */
 function applyVisionReport(job: VisionJob, report: VisionBackfillReport): void {
   job.imagesTotal = report.imagesTotal;
+  job.imagesRemaining = report.imagesRemaining;
   job.imagesCaptioned = report.imagesCaptioned;
   job.imagesSkippedLowSignal = report.imagesSkippedLowSignal;
   job.imagesFailed = report.imagesFailed;
+  job.formatRetries = report.formatRetries ?? 0;
+  job.salvagedFromProse = report.salvagedFromProse ?? 0;
   job.cacheHits = report.cacheHits;
   job.modelCalls = report.modelCalls;
   job.inputTokens = report.inputTokens;
@@ -10988,10 +11164,13 @@ function visionJobView(job: VisionJob): JsonObject {
     concurrency: job.concurrency,
     ...(job.sourceUri !== undefined ? { sourceUri: job.sourceUri } : {}),
     imagesTotal: job.imagesTotal,
+    imagesRemaining: job.imagesRemaining,
     imagesCaptioned: job.imagesCaptioned,
     imagesSkippedLowSignal: job.imagesSkippedLowSignal,
     imagesFailed: job.imagesFailed,
     processed: job.processed,
+    formatRetries: job.formatRetries,
+    salvagedFromProse: job.salvagedFromProse,
     cacheHits: job.cacheHits,
     modelCalls: job.modelCalls,
     inputTokens: job.inputTokens,
@@ -11131,6 +11310,13 @@ async function startVision(
     };
   }
 
+  const pendingBeforeRun = ctx.engine.visionStore.countPendingImages(
+    scopeId,
+    sourceUri !== undefined ? { sourceUri } : {},
+  );
+  const initialRemaining = Math.max(0, Math.floor(pendingBeforeRun));
+  const initialTotal =
+    maxImages !== undefined ? Math.min(initialRemaining, maxImages) : initialRemaining;
   const job: VisionJob = {
     id: newBackgroundJobId("vision"),
     scopeId,
@@ -11141,10 +11327,13 @@ async function startVision(
     ...(sourceUri !== undefined ? { sourceUri } : {}),
     ...(maxImages !== undefined ? { maxImages } : {}),
     processed: 0,
-    imagesTotal: 0,
+    imagesTotal: initialTotal,
+    imagesRemaining: initialRemaining,
     imagesCaptioned: 0,
     imagesSkippedLowSignal: 0,
     imagesFailed: 0,
+    formatRetries: 0,
+    salvagedFromProse: 0,
     cacheHits: 0,
     modelCalls: 0,
     inputTokens: 0,
@@ -11198,6 +11387,9 @@ async function startVision(
         onProgress: (progress) => {
           job.processed = progress.processed;
           job.imagesTotal = progress.total;
+          job.imagesRemaining = Math.max(0, progress.imagesRemaining);
+          job.formatRetries = progress.formatRetries ?? job.formatRetries;
+          job.salvagedFromProse = progress.salvagedFromProse ?? job.salvagedFromProse;
           job.cacheHits = progress.cacheHits;
           job.modelCalls = progress.modelCalls;
           job.elapsedMs = Math.max(0, Date.now() - job.startedAt);
@@ -11217,6 +11409,16 @@ async function startVision(
         if (!job.abortRequested) {
           job.status = report.aborted ? "cancelled" : "completed";
           job.lastStatus = report.aborted ? "aborted" : "completed";
+        }
+        if (job.status === "completed" && job.imagesCaptioned > 0) {
+          // Newly derived `vision://` caption evidence enters the visible graph
+          // and Tier D coverage automatically; failures never fail the job.
+          try {
+            ctx.engine.promoteAutoGraph(job.scopeId, { preserveHead: true });
+          } catch {
+            /* graph promotion must never fail the settled vision job */
+          }
+          maybeAutoEnrich(ctx, job.scopeId);
         }
       })
       .catch((error: unknown) => {
@@ -11286,7 +11488,18 @@ function visionStatusBody(url: URL, ctx: CortexHttpContext, auth?: RequestAuth):
   return {
     success: true,
     scopeId,
-    ...(job ? visionJobView(job) : { jobId: null, status: "idle", model: capability.model, errors: [] }),
+    ...(job
+      ? visionJobView(job)
+      : {
+          jobId: null,
+          status: "idle",
+          model: capability.model,
+          imagesTotal: 0,
+          imagesRemaining: 0,
+          formatRetries: 0,
+          salvagedFromProse: 0,
+          errors: [],
+        }),
     visionCoverage: coverage,
     capability,
   };
@@ -11542,7 +11755,15 @@ function maybeAutoEnrich(
     const capabilities = deriveCapabilities(ctx);
     if (capabilities.llmIngestion.autoEnrich !== true) return;
     if (!enrichmentLlm(ctx)) return;
-    if (activeEnrichJob(scopeId)) return;
+    if (activeEnrichJob(scopeId)) {
+      let pending = AUTO_ENRICH_PENDING_RERUN.get(ctx.engine);
+      if (pending === undefined) {
+        pending = new Set<string>();
+        AUTO_ENRICH_PENDING_RERUN.set(ctx.engine, pending);
+      }
+      pending.add(scopeId);
+      return;
+    }
     const targeted =
       sourceUris !== undefined &&
       sourceUris.length > 0 &&

@@ -36,7 +36,7 @@ import {
   generateKeypair,
 } from "@mocaos/cortex-core";
 import { parseDocument } from "@mocaos/cortex-parsers";
-import type { VisionLlmClient } from "@mocaos/cortex-worker";
+import type { CompilerLlmClient, VisionLlmClient } from "@mocaos/cortex-worker";
 
 import {
   commandIngestDir,
@@ -62,12 +62,15 @@ const dirs: string[] = [];
 const cliContexts: CliContext[] = [];
 const originalPath = process.env.PATH;
 const originalDoclingUrl = process.env.DOCLING_SERVICE_URL;
+const originalAutoEnrich = process.env.CORTEX_AUTO_ENRICH;
 
 afterEach(async () => {
   if (originalPath !== undefined) process.env.PATH = originalPath;
   else delete process.env.PATH;
   if (originalDoclingUrl !== undefined) process.env.DOCLING_SERVICE_URL = originalDoclingUrl;
   else delete process.env.DOCLING_SERVICE_URL;
+  if (originalAutoEnrich !== undefined) process.env.CORTEX_AUTO_ENRICH = originalAutoEnrich;
+  else delete process.env.CORTEX_AUTO_ENRICH;
   for (const server of servers.splice(0)) {
     server.server.closeAllConnections?.();
     await server.close().catch(() => undefined);
@@ -208,6 +211,68 @@ async function waitForVisionJob(base: string, jobId: string, timeoutMs = 60_000)
     await new Promise((resolve) => setTimeout(resolve, 15));
   }
   throw new Error(`vision job ${jobId} did not settle: ${JSON.stringify(last)}`);
+}
+
+async function waitForGraphComplete(base: string, timeoutMs = 30_000): Promise<Json> {
+  const deadline = Date.now() + timeoutMs;
+  let last: Json = {};
+  while (Date.now() < deadline) {
+    const listed = await documents(base);
+    last = listed;
+    const coverage = (listed.coverage as Json | undefined) ?? {};
+    if (coverage.graphComplete === true) return listed;
+    await new Promise((resolve) => setTimeout(resolve, 25));
+  }
+  throw new Error(`graphComplete did not converge: ${JSON.stringify(last)}`);
+}
+
+function mockCompilerLlm(
+  hooks: { onCall?: (userPrompt: string) => Promise<void> | void } = {},
+): { client: CompilerLlmClient; prompts: string[] } {
+  const prompts: string[] = [];
+  return {
+    prompts,
+    client: {
+      model: "acceptance-enrich-v1",
+      endpointLabel: "mock://acceptance-enrich",
+      async completeJson(_systemPrompt, userPrompt) {
+        prompts.push(userPrompt);
+        if (hooks.onCall !== undefined) await hooks.onCall(userPrompt);
+        return {
+          json: { entities: [], relations: [], claims: [], contexts: [] },
+          usage: { inputTokens: 12, outputTokens: 2 },
+        };
+      },
+    },
+  };
+}
+
+/** Fake poppler/tesseract pair: the contract the real OCR binaries honour. */
+function installFakeOcrBinaries(): void {
+  const fakeBin = tempDir("cortex-fake-ocr-bin-");
+  writeFileSync(
+    join(fakeBin, "pdftoppm"),
+    [
+      "#!/bin/sh",
+      'prefix=""',
+      'for arg in "$@"; do prefix="$arg"; done',
+      'printf png > "$prefix-1.png"',
+      "exit 0",
+      "",
+    ].join("\n"),
+    { mode: 0o755 },
+  );
+  writeFileSync(
+    join(fakeBin, "tesseract"),
+    [
+      "#!/bin/sh",
+      'echo "Seite eins: Prüfprotokoll Quarzstativ, Freigabe durch zwei Personen."',
+      "exit 0",
+      "",
+    ].join("\n"),
+    { mode: 0o755 },
+  );
+  process.env.PATH = `${fakeBin}:${process.env.PATH ?? ""}`;
 }
 
 interface UploadFile {
@@ -1474,7 +1539,7 @@ describe("AT6 — scanned PDF", () => {
   );
 
   test(
-    "`ocr: true` opts the request into bounded server OCR; the default stays off",
+    "`ocr: true` opts into bounded server OCR; explicit `ocr: false` keeps it off",
     async () => {
       const runtime = await startServer();
       // Fake poppler/tesseract: the same contract the real binaries honour
@@ -1507,10 +1572,12 @@ describe("AT6 — scanned PDF", () => {
       process.env.PATH = `${fakeBin}:${process.env.PATH ?? ""}`;
       delete process.env.DOCLING_SERVICE_URL;
 
-      // Default: no OCR, fail closed exactly as before.
-      const withoutOcr = await uploadMultipart(runtime.url, [
-        { name: "plain-scan.pdf", bytes: buildScannedPdfWithImage(), type: "application/pdf" },
-      ]);
+      // Explicitly disabled: no OCR, fail closed exactly as before.
+      const withoutOcr = await uploadMultipart(
+        runtime.url,
+        [{ name: "plain-scan.pdf", bytes: buildScannedPdfWithImage(), type: "application/pdf" }],
+        { ocr: "false" },
+      );
       expect(withoutOcr.status).toBe(202);
       const plainJob = await waitForJob(runtime.url, String(withoutOcr.json.jobId));
       expect(plainJob.failedFiles).toBe(1);
@@ -1627,5 +1694,526 @@ describe("AT7 — mixed-format ZIP through cortex ingest-dir", () => {
       expect(`${bad.stderr}${bad.stdout}`).toContain("sideways");
     },
     120_000,
+  );
+});
+
+// ---------------------------------------------------------------------------
+// B1 — tombstone-aware raw reconciliation (OB-09 stays sacred)
+// ---------------------------------------------------------------------------
+
+describe("B1 — tombstone-aware raw reconciliation", () => {
+  test(
+    "supersede: a tombstoned replacement keeps the active Markdown and attaches media",
+    async () => {
+      const runtime = await startServer();
+      const body = "Zephyrquartz Freigabe: vier Augen, zwei Regionen, Quarzstativ.";
+      const docx = buildDocx(body, [
+        { name: "word/media/image1.png", data: buildPng(96, 96) },
+      ]);
+      const first = await uploadMultipart(runtime.url, [
+        { name: "doc.docx", bytes: docx, type: DOCX_MIME },
+      ]);
+      expect(first.status).toBe(202);
+      const firstJob = await waitForJob(runtime.url, String(first.json.jobId));
+      expect(firstJob.status).toBe("completed");
+
+      const forgotten = await call(runtime.url, "DELETE", "/v1/documents", {
+        scopeId: DEFAULT_PRIVATE_SCOPE_ID,
+        sourceUri: "upload://doc.docx",
+        reason: "B1 tombstone fixture",
+      });
+      expect(forgotten.json.success).toBe(true);
+      const tombstoneCount = (): number =>
+        Number(
+          runtime.engine.db
+            .prepare("SELECT COUNT(*) AS n FROM tombstones WHERE scope_id = ?")
+            .get<{ n: number }>(DEFAULT_PRIVATE_SCOPE_ID)?.n ?? 0,
+        );
+      const tombstonesBefore = tombstoneCount();
+      expect(tombstonesBefore).toBeGreaterThan(0);
+
+      const interim = `> Collection: Interim\n> Source: doc.docx\n\n# Zwischenfassung\n\n${body}\n`;
+      const seeded = await uploadMultipart(runtime.url, [
+        { name: "doc.md", bytes: text(interim), type: "text/markdown" },
+      ]);
+      expect(seeded.status).toBe(202);
+      const seededJob = await waitForJob(runtime.url, String(seeded.json.jobId));
+      const markdownId = String(
+        ((seededJob.items as Json[])[0]?.evidenceIds as string[] | undefined)?.[0] ?? "",
+      );
+      expect(markdownId.length).toBeGreaterThan(0);
+
+      const raw = await uploadMultipart(
+        runtime.url,
+        [{ name: "doc.docx", bytes: docx, type: DOCX_MIME }],
+        { reconcile: "supersede" },
+      );
+      expect(raw.status).toBe(202);
+      const job = await waitForJob(runtime.url, String(raw.json.jobId));
+      expect(job.status).toBe("completed");
+      expect(job.blockedFiles).toBeGreaterThan(0);
+      expect(job.mediaAttached).toBe(1);
+      expect(tombstoneCount()).toBe(tombstonesBefore);
+      const receipt = (job.items as Json[])[0];
+      expect(receipt?.duplicateOf).toBe("upload://doc.md");
+      expect(
+        (receipt?.warnings as string[]).some((warning) =>
+          warning.includes("replacement text blocked by value-keyed tombstone"),
+        ),
+      ).toBe(true);
+      expect(Number(job.warningFiles)).toBeGreaterThanOrEqual(1);
+
+      const listed = await documents(runtime.url);
+      expect(listed.total).toBe(1);
+      expect(String((listed.documents as Json[])[0]?.sourceUri)).toBe("upload://doc.md");
+      const active = runtime.engine.db
+        .prepare("SELECT status FROM evidence WHERE id = ?")
+        .get<{ status: string }>(markdownId);
+      expect(active?.status).toBe("active");
+
+      const plan = await call(runtime.url, "POST", "/v1/vision", {
+        scopeId: DEFAULT_PRIVATE_SCOPE_ID,
+        dryRun: true,
+      });
+      expect(plan.status).toBe(200);
+      expect(Number(plan.json.imagesTotal)).toBe(1);
+      const pending = runtime.engine.visionStore.listPendingImages(DEFAULT_PRIVATE_SCOPE_ID);
+      expect(pending).toHaveLength(1);
+      expect(String(pending[0]?.parentSourceUri)).toBe("upload://doc.md");
+    },
+    180_000,
+  );
+
+  test(
+    "insert: a tombstone-blocked raw file attaches media to an active canonical sibling",
+    async () => {
+      const runtime = await startServer();
+      const body = "Zephyrquartz Zweitfassung: zwei Personen, zwei Regionen, Quarzstativ.";
+      const docx = buildDocx(body, [
+        { name: "word/media/image1.png", data: buildPng(96, 96) },
+      ]);
+      const first = await uploadMultipart(runtime.url, [
+        { name: "other.docx", bytes: docx, type: DOCX_MIME },
+      ]);
+      expect(first.status).toBe(202);
+      expect((await waitForJob(runtime.url, String(first.json.jobId))).status).toBe("completed");
+      const forgotten = await call(runtime.url, "DELETE", "/v1/documents", {
+        scopeId: DEFAULT_PRIVATE_SCOPE_ID,
+        sourceUri: "upload://other.docx",
+        reason: "B1 insert tombstone fixture",
+      });
+      expect(forgotten.json.success).toBe(true);
+
+      const interim = `> Source: other.docx\n\n# Tomaten im Garten\n\nVöllig anderer Text über Tomaten, Kompost und den Schuppen im Garten.\n`;
+      const seeded = await uploadMultipart(runtime.url, [
+        { name: "other.md", bytes: text(interim), type: "text/markdown" },
+      ]);
+      expect(seeded.status).toBe(202);
+      await waitForJob(runtime.url, String(seeded.json.jobId));
+
+      const raw = await uploadMultipart(runtime.url, [
+        { name: "other.docx", bytes: docx, type: DOCX_MIME },
+      ]);
+      expect(raw.status).toBe(202);
+      const job = await waitForJob(runtime.url, String(raw.json.jobId));
+      expect(job.status).toBe("completed");
+      expect(job.evidenceCount).toBe(0);
+      expect(job.blockedFiles).toBeGreaterThan(0);
+      expect(job.mediaAttached).toBe(1);
+      const receipt = (job.items as Json[])[0];
+      expect(receipt?.duplicateOf).toBe("upload://other.md");
+      expect(
+        (receipt?.warnings as string[]).some((warning) =>
+          warning.includes(
+            "content blocked by value-keyed tombstone; attached embedded media to active canonical document upload://other.md",
+          ),
+        ),
+      ).toBe(true);
+
+      const listed = await documents(runtime.url);
+      expect(listed.total).toBe(1);
+      expect(String((listed.documents as Json[])[0]?.sourceUri)).toBe("upload://other.md");
+      const configPlan = await call(runtime.url, "POST", "/v1/vision", {
+        scopeId: DEFAULT_PRIVATE_SCOPE_ID,
+        dryRun: true,
+      });
+      expect(Number(configPlan.json.imagesTotal)).toBe(1);
+    },
+    180_000,
+  );
+
+  test(
+    "insert: a tombstone-blocked raw file with no active sibling warns about a fresh scope",
+    async () => {
+      const runtime = await startServer();
+      const body = "Zephyrquartz Orphan: ein Dokument ohne aktiven Geschwistertext.";
+      const docx = buildDocx(body);
+      const first = await uploadMultipart(runtime.url, [
+        { name: "orphan.docx", bytes: docx, type: DOCX_MIME },
+      ]);
+      expect(first.status).toBe(202);
+      await waitForJob(runtime.url, String(first.json.jobId));
+      await call(runtime.url, "DELETE", "/v1/documents", {
+        scopeId: DEFAULT_PRIVATE_SCOPE_ID,
+        sourceUri: "upload://orphan.docx",
+        reason: "B1 orphan tombstone fixture",
+      });
+
+      const raw = await uploadMultipart(runtime.url, [
+        { name: "orphan.docx", bytes: docx, type: DOCX_MIME },
+      ]);
+      expect(raw.status).toBe(202);
+      const job = await waitForJob(runtime.url, String(raw.json.jobId));
+      expect(job.status).toBe("completed");
+      expect(job.evidenceCount).toBe(0);
+      expect(job.blockedFiles).toBeGreaterThan(0);
+      const receipt = (job.items as Json[])[0];
+      expect(
+        (receipt?.warnings as string[]).some((warning) =>
+          warning.includes(
+            "content blocked by value-keyed tombstone in this scope; create a fresh scope with 'cortex scopes create <id>'",
+          ),
+        ),
+      ).toBe(true);
+      expect((await documents(runtime.url)).total).toBe(0);
+    },
+    180_000,
+  );
+});
+
+// ---------------------------------------------------------------------------
+// B2 — auto-OCR defaults on server-side; explicit disable still works
+// ---------------------------------------------------------------------------
+
+describe("B2 — server-side OCR default", () => {
+  test(
+    "scanned PDFs OCR by default; ocr:false and allowLocalOcr:false disable it",
+    async () => {
+      const runtime = await startServer();
+      delete process.env.DOCLING_SERVICE_URL;
+      installFakeOcrBinaries();
+
+      const scanned = buildScannedPdfWithImage();
+      const byDefault = await uploadMultipart(runtime.url, [
+        { name: "auto-scan.pdf", bytes: scanned, type: "application/pdf" },
+      ]);
+      expect(byDefault.status).toBe(202);
+      const ocrJob = await waitForJob(runtime.url, String(byDefault.json.jobId));
+      expect(ocrJob.status).toBe("completed");
+      expect(ocrJob.failedFiles).toBe(0);
+      expect(ocrJob.evidenceCount).toBeGreaterThanOrEqual(1);
+      expect(await recallText(runtime.url, "Prüfprotokoll Quarzstativ")).toContain(
+        "Prüfprotokoll",
+      );
+
+      const disabled = await uploadMultipart(
+        runtime.url,
+        [{ name: "no-scan.pdf", bytes: scanned, type: "application/pdf" }],
+        { ocr: "false" },
+      );
+      expect(disabled.status).toBe(202);
+      const disabledJob = await waitForJob(runtime.url, String(disabled.json.jobId));
+      expect(disabledJob.status).toBe("completed");
+      expect(disabledJob.failedFiles).toBe(1);
+      expect((disabledJob.errors as Json[])[0]?.code).toBe("pdf.no_extractable_text");
+
+      const optionOff = await startServer({ allowLocalOcr: false });
+      const fromOption = await uploadMultipart(optionOff.url, [
+        { name: "option-off.pdf", bytes: scanned, type: "application/pdf" },
+      ]);
+      expect(fromOption.status).toBe(202);
+      const optionJob = await waitForJob(optionOff.url, String(fromOption.json.jobId));
+      expect(optionJob.failedFiles).toBe(1);
+      expect((optionJob.errors as Json[])[0]?.code).toBe("pdf.no_extractable_text");
+    },
+    180_000,
+  );
+});
+
+// ---------------------------------------------------------------------------
+// B3 — zero copy-suffix / ZIP duplicates through the real CLI
+// ---------------------------------------------------------------------------
+
+describe("B3 — ZIP content dedupe default and copy-suffix collapse", () => {
+  test(
+    "cortex ingest-dir <zip> --daemon --chunk collapses guide + copies to one document",
+    async () => {
+      const runtime = await startServer();
+      const root = tempDir("cortex-b3-zip-");
+      const zipPath = join(root, "documents.zip");
+      const body = "Zephyrquartz Handbuch: Freigabe durch zwei Personen, Quarzstativ.";
+      const docx = buildDocx(body, [
+        { name: "word/media/image1.png", data: buildPng(96, 96) },
+      ]);
+      writeFileSync(
+        zipPath,
+        buildZip([
+          { name: "documents/guide.docx", data: docx },
+          { name: "documents/guide (1).docx", data: docx },
+          { name: "documents/guide - Kopie.docx", data: docx },
+          { name: "documents/renamed-copy.docx", data: docx },
+        ]),
+      );
+
+      const result = await cli(
+        ["ingest-dir", zipPath, "--daemon", runtime.url, "--chunk", "--json"],
+        cliEnv(),
+      );
+      expect(result.exitCode).toBe(0);
+      const data = parseCliJson(result);
+      expect(Number(data.files)).toBe(4);
+      expect(Number(data.failed)).toBe(0);
+      expect(Number(data.evidence)).toBeGreaterThanOrEqual(1);
+      expect(Number(data.duplicates)).toBeGreaterThanOrEqual(3);
+      expect(Number(data.mediaAttached)).toBeGreaterThanOrEqual(1);
+
+      const listed = await documents(runtime.url);
+      expect(listed.total).toBe(1);
+      expect(String((listed.documents as Json[])[0]?.sourceUri)).toContain("guide");
+      const plan = await call(runtime.url, "POST", "/v1/vision", {
+        scopeId: DEFAULT_PRIVATE_SCOPE_ID,
+        dryRun: true,
+      });
+      expect(Number(plan.json.imagesTotal)).toBe(1);
+    },
+    180_000,
+  );
+
+  test("--no-dedupe-content disables the .zip content-dedupe default locally", async () => {
+    const root = tempDir("cortex-b3-flag-");
+    const zipPath = join(root, "twins.zip");
+    const body = "# Quarzstativ\n\nIdentical body text for the zip content-dedupe default.\n";
+    writeFileSync(
+      zipPath,
+      buildZip([
+        { name: "docs/alpha.md", data: text(body) },
+        { name: "docs/beta.md", data: text(body) },
+      ]),
+    );
+    const withDefault = await cli(
+      ["ingest-dir", zipPath, "--json"],
+      cliEnv({
+        CORTEX_DATA_DIR: tempDir("cortex-b3-flag-default-"),
+        CORTEX_PRINCIPAL_ID: "agent:b3-default",
+      }),
+    );
+    expect(withDefault.exitCode).toBe(0);
+    expect(Number(parseCliJson(withDefault).evidence)).toBe(1);
+
+    const withFlag = await cli(
+      ["ingest-dir", zipPath, "--no-dedupe-content", "--json"],
+      cliEnv({
+        CORTEX_DATA_DIR: tempDir("cortex-b3-flag-off-"),
+        CORTEX_PRINCIPAL_ID: "agent:b3-flag-off",
+      }),
+    );
+    expect(withFlag.exitCode).toBe(0);
+    expect(Number(parseCliJson(withFlag).evidence)).toBe(2);
+  }, 60_000);
+});
+
+// ---------------------------------------------------------------------------
+// B4 — a mid-run auto-enrich trigger schedules exactly one follow-up pass
+// ---------------------------------------------------------------------------
+
+describe("B4 — auto-enrich pending rerun", () => {
+  test(
+    "a trigger during a running enrichment job enriches trailing chunks on completion",
+    async () => {
+      let release!: () => void;
+      const gate = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      let firstStarted!: () => void;
+      const started = new Promise<void>((resolve) => {
+        firstStarted = resolve;
+      });
+      let blocked = false;
+      const llm = mockCompilerLlm({
+        async onCall() {
+          if (!blocked) {
+            blocked = true;
+            firstStarted();
+            await gate;
+          }
+        },
+      });
+      const runtime = await startServer({ compilerLlm: llm.client });
+      delete process.env.CORTEX_AUTO_ENRICH;
+
+      const seed = await uploadMultipart(runtime.url, [
+        {
+          name: "seed.md",
+          bytes: text("# Seed\n\nSeedmarker enrichment baseline prose about Frankfurt failover and replication across regions."),
+          type: "text/markdown",
+        },
+      ]);
+      expect(seed.status).toBe(202);
+      expect((await waitForJob(runtime.url, String(seed.json.jobId))).evidenceCount).toBeGreaterThan(0);
+
+      process.env.CORTEX_AUTO_ENRICH = "on";
+      const manual = await call(runtime.url, "POST", "/v1/enrich", {
+        scope: DEFAULT_PRIVATE_SCOPE_ID,
+        concurrency: 1,
+      });
+      expect(manual.status).toBe(202);
+      await started;
+
+      const late = await uploadMultipart(runtime.url, [
+        {
+          name: "late.md",
+          bytes: text(
+            "# Late\n\nLatetoken trailing batch prose about Quarzstativ, Frankfurt and two replicated regions.",
+          ),
+          type: "text/markdown",
+        },
+      ]);
+      expect(late.status).toBe(202);
+      const lateJob = await waitForJob(runtime.url, String(late.json.jobId));
+      expect(lateJob.status).toBe("completed");
+
+      release();
+      const listed = await waitForGraphComplete(runtime.url, 30_000);
+      expect((listed.coverage as Json).graphComplete).toBe(true);
+      expect(Number((listed.coverage as Json).unenrichedChunks)).toBe(0);
+      expect(llm.prompts.some((prompt) => prompt.includes("Latetoken"))).toBe(true);
+    },
+    180_000,
+  );
+});
+
+// ---------------------------------------------------------------------------
+// B5 — full vision draining and truthful imagesRemaining
+// ---------------------------------------------------------------------------
+
+describe("B5 — vision drain and imagesRemaining", () => {
+  async function seedPendingImages(runtime: Runtime, count: number): Promise<void> {
+    const parentUpload = await uploadMultipart(runtime.url, [
+      {
+        name: "album.md",
+        bytes: text("# Album\n\nImage provenance parent document for vision backfill."),
+        type: "text/markdown",
+      },
+    ]);
+    expect(parentUpload.status).toBe(202);
+    const parentJob = await waitForJob(runtime.url, String(parentUpload.json.jobId));
+    const parentId = String(((parentJob.items as Json[])[0]?.evidenceIds as string[])[0]);
+    const pngBase64 = Buffer.from(buildPng(96, 96)).toString("base64");
+    for (let index = 0; index < count; index += 1) {
+      const sha256 = index.toString(16).padStart(4, "0").repeat(16);
+      runtime.engine.visionStore.registerImage({
+        scopeId: DEFAULT_PRIVATE_SCOPE_ID,
+        parentEvidenceId: parentId,
+        parentSourceUri: "upload://album.md",
+        imageSha256: sha256,
+        mimeType: "image/png",
+        byteLength: 1024,
+        dataBase64: pngBase64,
+        mediaName: `img-${index + 1}.png`,
+      });
+    }
+    expect(
+      runtime.engine.visionStore.countPendingImages(DEFAULT_PRIVATE_SCOPE_ID),
+    ).toBe(count);
+  }
+
+  test(
+    "POST /v1/vision without maxImages drains all 120 pending images to 0 remaining",
+    async () => {
+      const runtime = await startServer();
+      await seedPendingImages(runtime, 120);
+      const started = await call(runtime.url, "POST", "/v1/vision", {
+        scopeId: DEFAULT_PRIVATE_SCOPE_ID,
+        concurrency: 8,
+      });
+      expect(started.status).toBe(202);
+      const settled = await waitForVisionJob(runtime.url, String(started.json.jobId), 120_000);
+      expect(settled.status).toBe("completed");
+      expect(settled.imagesCaptioned).toBe(120);
+      expect(settled.imagesRemaining).toBe(0);
+    },
+    180_000,
+  );
+
+  test(
+    "bounded maxImages 15 captions 15 and reports 105 remaining; a full rerun drains them",
+    async () => {
+      const runtime = await startServer();
+      await seedPendingImages(runtime, 120);
+      const bounded = await call(runtime.url, "POST", "/v1/vision", {
+        scopeId: DEFAULT_PRIVATE_SCOPE_ID,
+        concurrency: 8,
+        maxImages: 15,
+      });
+      expect(bounded.status).toBe(202);
+      const boundedJob = await waitForVisionJob(runtime.url, String(bounded.json.jobId), 60_000);
+      expect(boundedJob.status).toBe("completed");
+      expect(boundedJob.imagesCaptioned).toBe(15);
+      expect(boundedJob.imagesRemaining).toBe(105);
+
+      const full = await call(runtime.url, "POST", "/v1/vision", {
+        scopeId: DEFAULT_PRIVATE_SCOPE_ID,
+        concurrency: 8,
+      });
+      expect(full.status).toBe(202);
+      const fullJob = await waitForVisionJob(runtime.url, String(full.json.jobId), 120_000);
+      expect(fullJob.status).toBe("completed");
+      expect(fullJob.imagesCaptioned).toBe(105);
+      expect(fullJob.imagesRemaining).toBe(0);
+    },
+    180_000,
+  );
+});
+
+// ---------------------------------------------------------------------------
+// B6 — vision captions fold under the parent and auto-enrich automatically
+// ---------------------------------------------------------------------------
+
+describe("B6 — auto-enrich after vision backfill", () => {
+  test(
+    "captioning embedded images keeps totalDocuments 1 and enriches the caption chunks",
+    async () => {
+      process.env.CORTEX_AUTO_ENRICH = "on";
+      delete process.env.DOCLING_SERVICE_URL;
+      const llm = mockCompilerLlm();
+      const runtime = await startServer({ compilerLlm: llm.client });
+      const body = "Zephyrquartz Freigabe: vier Augen, zwei Regionen, Quarzstativ.";
+      const docx = buildDocx(body, [
+        { name: "word/media/image1.png", data: buildPng(96, 96) },
+      ]);
+      const uploaded = await uploadMultipart(runtime.url, [
+        { name: "vision-doc.docx", bytes: docx, type: DOCX_MIME },
+      ]);
+      expect(uploaded.status).toBe(202);
+      const ingestJob = await waitForJob(runtime.url, String(uploaded.json.jobId));
+      expect(ingestJob.status).toBe("completed");
+      expect(ingestJob.mediaAttached).toBe(1);
+      await waitForGraphComplete(runtime.url, 30_000);
+      const promptsBeforeVision = llm.prompts.length;
+
+      const vision = await call(runtime.url, "POST", "/v1/vision", {
+        scopeId: DEFAULT_PRIVATE_SCOPE_ID,
+        concurrency: 2,
+      });
+      expect(vision.status).toBe(202);
+      const visionJob = await waitForVisionJob(runtime.url, String(vision.json.jobId), 60_000);
+      expect(visionJob.status).toBe("completed");
+      expect(visionJob.imagesCaptioned).toBe(1);
+      expect(visionJob.imagesRemaining).toBe(0);
+
+      const listed = await waitForGraphComplete(runtime.url, 30_000);
+      expect(listed.total).toBe(1);
+      expect((listed.coverage as Json).graphComplete).toBe(true);
+      expect(Number((listed.coverage as Json).unenrichedChunks)).toBe(0);
+      expect(await recallText(runtime.url, "Captioniumbridge failover")).toContain(
+        "Captioniumbridge",
+      );
+      expect(
+        llm.prompts
+          .slice(promptsBeforeVision)
+          .some((prompt) => prompt.includes("Captioniumbridge")),
+      ).toBe(true);
+    },
+    180_000,
   );
 });
