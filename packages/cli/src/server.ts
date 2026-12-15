@@ -8155,7 +8155,7 @@ interface IngestJobSpec {
   dedupeByContent?: boolean;
   /** How an incoming file reconciles against an already-active document. */
   reconcile: IngestReconcileMode;
-  /** Opt-in bounded local OCR for scanned PDFs (`ocr: true`); default `false`. */
+  /** Explicit local-OCR choice for scanned PDFs; absent = deployment default. */
   ocr?: boolean;
   /** Per-file ceiling this job enforces (resolved from the options at accept). */
   maxFileBytes: number;
@@ -9684,7 +9684,7 @@ function startIngestJob(ctx: CortexHttpContext, spec: IngestJobSpec): IngestJob 
       ...(job.sourcePath ? { sourcePath: job.sourcePath } : {}),
       ...(spec.dedupeByContent === true ? { dedupeByContent: true } : {}),
       ...(spec.reconcile !== "auto" ? { reconcile: spec.reconcile } : {}),
-      ...(spec.ocr === true ? { ocr: true } : {}),
+      ...(spec.ocr !== undefined ? { ocr: spec.ocr } : {}),
       maxFileBytes: spec.maxFileBytes,
       ...((spec.oversized?.length ?? 0) > 0 ? { skippedOversized: spec.oversized?.length } : {}),
     },
@@ -9869,7 +9869,7 @@ async function handleIngestDir(
   }
   const scopeId = resolveIngestScope(pickString(payload, ["scopeId", "scope"]), ctx);
   const dirSourceUri = (name: string): string => `file://${join(candidate, name)}`;
-  const wantIngestOcr = pickBoolean(payload, ["ocr"]) === true;
+  const ocr = pickBoolean(payload, ["ocr"]);
   const job = startIngestJob(ctx, {
     kind: "directory",
     scopeId,
@@ -9886,7 +9886,7 @@ async function handleIngestDir(
       ? { dedupeByContent: true }
       : {}),
     reconcile: parseIngestReconcileMode(pickString(payload, ["reconcile", "reconcileMode"])),
-    ...(wantIngestOcr ? { ocr: true } : {}),
+    ...(ocr !== undefined ? { ocr } : {}),
     maxFileBytes,
   });
   return jsonResponse(
@@ -10513,6 +10513,10 @@ function startEnrichment(
               }
             }
           }
+        } else {
+          // Aborted/failed runs never carry a stale pending-rerun flag into a
+          // later unrelated enrichment run.
+          AUTO_ENRICH_PENDING_RERUN.get(ctx.engine)?.delete(scopeId);
         }
       });
   }, 0);

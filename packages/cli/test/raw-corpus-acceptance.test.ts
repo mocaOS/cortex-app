@@ -25,7 +25,7 @@
  */
 
 import { afterEach, describe, expect, test } from "bun:test";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { deflateRawSync, deflateSync } from "node:zlib";
@@ -1928,6 +1928,39 @@ describe("B2 — server-side OCR default", () => {
     },
     180_000,
   );
+
+  test(
+    "POST /v1/ingest/dir preserves explicit ocr:false (and defaults on without it)",
+    async () => {
+      delete process.env.DOCLING_SERVICE_URL;
+      installFakeOcrBinaries();
+      const root = tempDir("cortex-b2-dir-");
+      writeFileSync(join(root, "dir-scan.pdf"), buildScannedPdfWithImage());
+      const runtime = await startServer({ ingestDirs: [root] });
+
+      const disabled = await call(runtime.url, "POST", "/v1/ingest/dir", {
+        path: root,
+        ocr: false,
+      });
+      expect(disabled.status).toBe(202);
+      const disabledJob = await waitForJob(runtime.url, String(disabled.json.jobId));
+      expect(disabledJob.status).toBe("completed");
+      expect(disabledJob.failedFiles).toBe(1);
+      expect(disabledJob.evidenceCount).toBe(0);
+      expect((disabledJob.errors as Json[])[0]?.code).toBe("pdf.no_extractable_text");
+
+      const byDefault = await call(runtime.url, "POST", "/v1/ingest/dir", { path: root });
+      expect(byDefault.status).toBe(202);
+      const ocrJob = await waitForJob(runtime.url, String(byDefault.json.jobId));
+      expect(ocrJob.status).toBe("completed");
+      expect(ocrJob.failedFiles).toBe(0);
+      expect(ocrJob.evidenceCount).toBeGreaterThanOrEqual(1);
+      expect(await recallText(runtime.url, "Prüfprotokoll Quarzstativ")).toContain(
+        "Prüfprotokoll",
+      );
+    },
+    180_000,
+  );
 });
 
 // ---------------------------------------------------------------------------
@@ -2010,6 +2043,40 @@ describe("B3 — ZIP content dedupe default and copy-suffix collapse", () => {
     expect(withFlag.exitCode).toBe(0);
     expect(Number(parseCliJson(withFlag).evidence)).toBe(2);
   }, 60_000);
+
+  test(
+    "local commandIngestDir attaches media for an uncommitted in-job copy-suffix sibling",
+    async () => {
+      const ctx = openCliContext({
+        dataDir: tempDir("cortex-b3-local-data-"),
+        env: { CORTEX_PRINCIPAL_ID: "agent:b3-local-copy" },
+      });
+      cliContexts.push(ctx);
+      const dir = tempDir("cortex-b3-local-");
+      mkdirSync(join(dir, "docs"), { recursive: true });
+      const body = "Zephyrquartz Laborfreigabe: zwei Personen, zwei Regionen, Quarzstativ.";
+      const docx = buildDocx(body, [
+        { name: "word/media/image1.png", data: buildPng(96, 96) },
+      ]);
+      const parsed = await parseDocument(docx, "labor.docx");
+      // `docs/labor.md` sorts before `labor (1).docx`, so the canonical sibling
+      // is still buffered when the copy suffix arrives.
+      writeFileSync(join(dir, "docs", "labor.md"), `${parsed.markdown}\n`, "utf8");
+      writeFileSync(join(dir, "labor (1).docx"), docx);
+
+      const outcome = await commandIngestDir(parseArgv(["ingest-dir", dir, "--json"]), ctx);
+      expect(Number(outcome.data["failed"])).toBe(0);
+      expect(Number(outcome.data["evidence"])).toBe(1);
+      expect(Number(outcome.data["mediaAttached"])).toBe(1);
+      const listed = ctx.engine.listDocuments(ctx.scopeId);
+      expect(listed.documents.length).toBe(1);
+      expect(String(listed.documents[0]?.sourceUri)).toContain("docs/labor.md");
+      const pending = ctx.engine.visionStore.listPendingImages(ctx.scopeId);
+      expect(pending).toHaveLength(1);
+      expect(String(pending[0]?.parentSourceUri)).toContain("docs/labor.md");
+    },
+    120_000,
+  );
 });
 
 // ---------------------------------------------------------------------------

@@ -73,6 +73,7 @@ import {
 
 import { UsageError, toErrorEnvelope } from "./errors.ts";
 import {
+  findActiveDocumentBySourceUri,
   findAnyCanonicalSiblingForMedia,
   parseIngestReconcileMode,
   resolveReconcilePlan,
@@ -4603,11 +4604,20 @@ export async function commandIngestDir(
         duplicates += 1;
         if (plan.target.matchKind === "markdown_sibling") updatedFiles += 1;
         dedupedFiles.push({ path: file.displayPath, duplicateOf: plan.target.sourceUri });
+        let parentEvidenceId = plan.target.evidenceId;
+        if (parentEvidenceId.length === 0) {
+          // An earlier in-job sibling (e.g. `labor.md`) is still buffered: commit
+          // it first so its active evidence id exists before media attaches.
+          await commitBuffer();
+          parentEvidenceId =
+            findActiveDocumentBySourceUri(ctx.engine, ctx.scopeId, plan.target.sourceUri)
+              ?.evidenceId ?? "";
+        }
         if (isMediaCapableFile(file.filename)) {
           await registerLocalMedia(
             bytes,
             file.filename,
-            plan.target.evidenceId,
+            parentEvidenceId,
             plan.target.sourceUri,
           );
         }
