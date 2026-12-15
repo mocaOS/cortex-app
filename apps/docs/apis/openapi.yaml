@@ -91,7 +91,7 @@ tags:
   - name: Keys
     description: Scoped least-privilege API keys (`cortex_ro_`, `cortex_in_`, `cortex_rw_`, `cortex_ad_`). The secret is shown once; only a SHA-256 hash is stored.
   - name: Ingest
-    description: Fire-and-forget batch uploads (90 MB per document, 10 MiB per image) and allowlisted directory ingest; poll one job, read the recent history or abort a run.
+    description: Fire-and-forget batch uploads (100 MB per document, 10 MiB per image) and allowlisted directory ingest; poll one job, read the recent history or abort a run.
   - name: Vision
     description: Optional fourth capability role — caption the images a document registered and write one caption as evidence per image. A dry run is free, a live run answers `202`, status polling is `read`, starting or aborting is `ingest`.
   - name: Enrichment
@@ -200,7 +200,7 @@ paths:
                     concurrency: 4
                     reason: vision_unconfigured
                 ingest:
-                  maxFileBytes: 90000000
+                  maxFileBytes: 100000000
                   maxImageBytes: 10485760
                   maxBatchBytes: 262144000
                   maxFiles: 2000
@@ -3621,12 +3621,12 @@ paths:
         `{ files: [{ name, text | contentBase64, mimeType? }] }`. Returns `202`
         with a `jobId`; parsing, chunking and promotion run in the background.
 
-        **Caps.** `90 MB` (`90,000,000` bytes) per document, `10 MiB` per image,
+        **Caps.** `100 MB` (`100,000,000` bytes) per document, `10 MiB` per image,
         `250 MiB` in total and `2,000` files per batch. `GET /health`
         (`ingest.maxFileBytes`, `.maxImageBytes`, `.maxBatchBytes`, `.maxFiles`)
         reports the same numbers so a client can refuse an oversized batch before
         uploading a byte. Prefer **multipart** for large raw files: base64 inside
-        JSON expands by 4/3, so a 90 MB document costs ~120 MB of request body in
+        JSON expands by 4/3, so a 100 MB document costs ~133 MB of request body in
         JSON mode and trips the transport limit before the parser sees it.
 
         **Formats.** Markdown, text, HTML, CSV, JSON/YAML, DOCX, PPTX, XLSX,
@@ -3812,7 +3812,7 @@ paths:
         canonicalized and must not escape a root. Directories are capped at
         10,000 files; `chunk` and `dedupeByContent` are opt-in.
 
-        The per-file ceiling is **90 MB** (`90,000,000` bytes). A file above it
+        The per-file ceiling is **100 MB** (`100,000,000` bytes). A file above it
         is **never silently dropped**: the `202` body reports it in `skipped`
         (count), `skippedFiles` (names) and `maxFileBytes`, and the job counts it
         in both `skippedFiles` and `failedFiles` with a `payload_too_large` entry
@@ -3881,7 +3881,7 @@ paths:
                 path: /data/imports/handbook
                 skipped: 1
                 skippedFiles: [scans/atlas-149-pages.pdf]
-                maxFileBytes: 90000000
+                maxFileBytes: 100000000
         "400":
           description: Missing `path`, or a path outside the allowlist.
           content:
@@ -9650,7 +9650,7 @@ components:
             `CortexHttpOptions` only — the probe runs no SQL and no syscall to
             answer them. A client can compare a planned batch against these
             before uploading a byte: `maxFileBytes` is the per-file document
-            ceiling (90,000,000 by default, lowerable with
+            ceiling (100,000,000 by default, lowerable with
             `CortexHttpOptions.maxIngestFileBytes` and never below 1,024),
             `maxImageBytes` the tighter raster ceiling (10 MiB),
             `maxBatchBytes` the whole-batch ceiling (250 MiB) and `maxFiles` the
@@ -9660,7 +9660,7 @@ components:
             maxFileBytes:
               type: integer
               minimum: 1024
-              description: Per-file document ceiling in bytes. Default `90000000`.
+              description: Per-file document ceiling in bytes. Default `100000000`.
             maxImageBytes:
               type: integer
               minimum: 1

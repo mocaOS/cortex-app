@@ -24,7 +24,7 @@ by what sounds most modern.
 | --- | --- | --- | --- |
 | **v1 Library Export ZIP** — `cortex-export-YYYY-MM-DD.zip` with `manifest.json` + NDJSON sections | documents, chunks, entities, relations, communities, retirement history, embedding metadata | `cortex import-v1 <zip> --scope <id>` (offline, single writer) | **lossless** graph and provenance: every imported record names the v1 export it came from, and re-running the archive is idempotent |
 | **Live v1 HTTP API** — the v1 instance is still running | already-extracted text per document (`full_content`, or ordered chunks) | `GET /api/documents/{id}/content` → `POST /v1/ingest/batch` with `chunk: true` | clean text, re-chunked and re-embedded by v2; entities and relations are re-derived at Tier D, not copied |
-| **v1 Raw Documents ZIP** — `documents-N-files.zip`, downloaded from v1's Documents view | the original files, often with `foo (1).docx` / `foo - Kopie.pdf` duplicates and 20–90 MB scans | `cortex ingest-dir documents.zip --daemon <url> --checkpoint import.ckpt.json --chunk` — the primary native path, no `--local-parse` needed for text PDFs; `.zip` defaults to content dedupe and `--reconcile auto` makes a re-run idempotent; then `cortex vision --daemon <url>` | the bytes themselves, parsed by v2's own parsers (XLSX/XML/PDF/DOCX first-class, Poppler-first PDF extraction with bundled OCR); captions close embedded-image coverage afterwards |
+| **v1 Raw Documents ZIP** — `documents-N-files.zip`, downloaded from v1's Documents view | the original files, often with `foo (1).docx` / `foo - Kopie.pdf` duplicates and 20–100 MB scans | `cortex ingest-dir documents.zip --daemon <url> --checkpoint import.ckpt.json --chunk` — the primary native path, no `--local-parse` needed for text PDFs; `.zip` defaults to content dedupe and `--reconcile auto` makes a re-run idempotent; then `cortex vision --daemon <url>` | the bytes themselves, parsed by v2's own parsers (XLSX/XML/PDF/DOCX first-class, Poppler-first PDF extraction with bundled OCR); captions close embedded-image coverage afterwards |
 
 ```bash
 # 1. offline library export (stop the daemon first: one writer per SQLite file)
@@ -144,7 +144,7 @@ migration can resume without re-downloading.
 
 Send documents to `POST /v1/ingest/batch` with `chunk: true` in smooth batches
 (20 files or 10 MB per request keeps progress visible and a retry cheap; the
-route itself accepts up to 90 MB per document, 2,000 files and 250 MiB per batch)
+route itself accepts up to 100 MB per document, 2,000 files and 250 MiB per batch)
 and poll `GET /v1/ingest/status?jobId=<id>` until `status === "completed"`:
 
 ```bash
@@ -237,7 +237,7 @@ inputs:
 
 - **duplicates** — the same document downloaded twice becomes `foo.docx` and
   `foo (1).docx`, with different names and identical text;
-- **size** — scans and workbooks sit in the 20–90 MB range v1's own 20 MB ceiling
+- **size** — scans and workbooks sit in the 20–100 MB range v1's own 20 MB ceiling
   used to reject, and v2's cap now accepts;
 - **images** — diagrams inside DOCX/PPTX/XLSX/EPUB/PDF arrive as embedded media that
   text extraction never captured.
@@ -355,7 +355,7 @@ re-captioning completed ones.
 | `--chunk` | Chunk every document structurally (long documents chunk automatically anyway) |
 | `--raw-zip` | Only for a **library** export ZIP: ingest its NDJSON entries as raw files. A `documents-N-files.zip` needs no flag, and a library export without `import-v1` is refused with a message naming `cortex import-v1` |
 
-Sizes and limits: 90 MB per document, 10 MiB per image, 250 MiB per batch and
+Sizes and limits: 100 MB per document, 10 MiB per image, 250 MiB per batch and
 2,000 files per batch; an oversized directory entry on the server side is
 reported in `failedFiles`, `skippedFiles` and `errors` instead of being silently
 dropped. Raw import uploads the original bytes, so the batch budget applies to

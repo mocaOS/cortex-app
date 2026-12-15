@@ -96,7 +96,7 @@ One function maps codes to status so the CLI and the daemon cannot disagree.
 | `404` | `not_found`, `*.not_found`, `quote_not_found` |
 | `405` | `method_not_allowed` |
 | `409` | `tombstone_blocked`, `work_order.already_claimed`, `work_order.not_lease_owner`, `supersede.*`, `sync.invalid_signature` |
-| `413` | `payload_too_large` — a body above a transport limit, or an ingest file above its cap (90 MB per document, 10 MiB per image, 250 MiB per batch) |
+| `413` | `payload_too_large` — a body above a transport limit, or an ingest file above its cap (100 MB per document, 10 MiB per image, 250 MiB per batch) |
 | `415` | `unsupported_format` — a file whose bytes are an unsupported binary (a plain `.zip`, a legacy binary `.doc`/`.xls`, a renamed non-raster). On a batch or directory ingest the same code is reported per file in the job's `errors`; `422` would blame the payload for a media type the parsers never accepted |
 | `422` | Every remaining domain error — including `pdf.no_extractable_text`: an ingest PDF produced no readable text after Docling, `pdftotext -layout`, the pure-JS reader and OCR (a requested OCR pass whose `pdftoppm`/`tesseract` binaries are missing skips silently and still yields this code). Text that is only CID glyph noise counts as nothing readable, so gibberish is never indexed. Reported per file in the job's `errors`; the rest of the batch still lands |
 | `500` | `internal_error` |

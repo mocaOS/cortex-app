@@ -9,9 +9,9 @@ All notable changes to Cortex are documented here, organized by date.
 
 ## December 15, 2026
 
-### 90 MB document ingest, native XLSX/XML, Poppler-first PDFs & bundled OCR
+### 100 MB document ingest, native XLSX/XML, Poppler-first PDFs & bundled OCR
 
-- **90 MB per-document ingest and hardened Office archives.** Raised the per-file document ceiling from 20 MB to **90 MB** (`DEFAULT_MAX_BYTES = 90_000_000`, programmatically configurable via `CortexHttpOptions.maxIngestFileBytes`; images stay 10 MiB, batch total 250 MiB). Office ZIP parsing now inflates only the XML entries it needs (skipping embedded `word/media/*` and `ppt/media/*`), supports ZIP64, and stops zip bombs with `maxOutputLength` guards.
+- **100 MB per-document ingest and hardened Office archives.** Raised the per-file document ceiling from 20 MB to **100 MB** (`DEFAULT_MAX_BYTES = 100_000_000`, programmatically configurable via `CortexHttpOptions.maxIngestFileBytes`; images stay 10 MiB, batch total 250 MiB). Office ZIP parsing now inflates only the XML entries it needs (skipping embedded `word/media/*` and `ppt/media/*`), supports ZIP64, and stops zip bombs with `maxOutputLength` guards.
 - **Zero-dependency XLSX and XML parsers.** Added linear-time **XLSX** parsing (rich/shared/inline strings, sparse cells, Excel 1900/1904 dates, formula cached values with `=formula` fallback, chunked tables) and **XML** parsing (hierarchy and attributes preserved, billion-laughs/XXE-safe), plus streaming-UTF-8-safe binary refusal (`415 unsupported_format`) and clean binary oversize rejection (`413 payload_too_large`).
 - **Poppler-first PDFs, quality oracle and bundled OCR.** Reordered PDF extraction to **Docling → `pdftotext -layout` (Poppler-first) → pure-JS (`FlateDecode` + `ToUnicode` CMap) → bounded 10-page-batched local OCR** (`pdftoppm` + `tesseract -l deu+eng`), paired with multi-signal `assessPdfTextQuality()` that catches CID repeated-glyph noise while preserving German, Polish, Nordic, CJK and numeric tables. Unreadable scans fail closed with `422 pdf.no_extractable_text` / `502 pdf.pdftotext_failed` instead of indexing gibberish. The standalone `deploy/coolify/Dockerfile.cortex` image now bundles both `poppler-utils` and `tesseract-ocr` (`deu` + `eng`) out of the box.
 

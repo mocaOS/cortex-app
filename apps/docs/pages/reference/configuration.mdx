@@ -1,6 +1,6 @@
 ---
 title: Configuration
-description: Every CORTEX_* environment variable Cortex reads — identity, access, CLI daemon target, ingest (90 MB per-file cap), shared provider, embedder, reranker, LLM graph enrichment, builder, the optional vision role, decision model and retrieval knobs — plus the strict environment budget and the query-adaptive options that live on typed objects instead of variables.
+description: Every CORTEX_* environment variable Cortex reads — identity, access, CLI daemon target, ingest (100 MB per-file cap), shared provider, embedder, reranker, LLM graph enrichment, builder, the optional vision role, decision model and retrieval knobs — plus the strict environment budget and the query-adaptive options that live on typed objects instead of variables.
 ---
 
 Cortex is configured by environment and flags, never by a config file or a
@@ -73,7 +73,7 @@ adds more (for example `/srv/knowledge:/mnt/imports`). Paths are canonicalized
 and must not escape a root; anything else is refused with
 `ingest.path_not_allowed`.
 
-The per-file ceiling is **90 MB (90,000,000 bytes)** — the parsers' single
+The per-file ceiling is **100 MB (100,000,000 bytes)** — the parsers' single
 authoritative input cap, so a 149-page scanned PDF or an institution-sized
 workbook is indexed instead of silently dropped. Images stay tighter at
 **10 MiB** each, a batch is capped at **250 MiB** total and **2,000 files**, and a
