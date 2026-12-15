@@ -49,7 +49,7 @@ export interface ActiveDocumentRef {
 
 /** An active document that the incoming file was matched against. */
 export interface ReconcileTarget extends ActiveDocumentRef {
-  matchKind: "exact_uri" | "body_hash" | "markdown_sibling";
+  matchKind: "exact_uri" | "body_hash" | "markdown_sibling" | "copy_suffix";
   /** Token-level Jaccard similarity in [0, 1] (1.0 for exact body hash). */
   similarity: number;
 }
@@ -120,6 +120,16 @@ const SIBLING_MIN_SIMILARITY = 0.45;
 /** Similarity a copy-suffixed incoming file (`foo (1).pdf`) must reach. */
 const COPY_SUFFIX_MIN_SIMILARITY = 0.7;
 
+/**
+ * Similarity a copy-suffixed raw file (`foo (1).docx`) must reach against an
+ * already-active raw canonical document (`foo.docx`).
+ *
+ * Deliberately higher than the Markdown-conversion floor: a genuinely
+ * different document that merely happens to share a name (`report (1).docx`
+ * vs `report.docx`) must never be collapsed just because the names line up.
+ */
+const COPY_SUFFIX_RAW_MIN_SIMILARITY = 0.85;
+
 /** `auto` mode keeps an existing document at or above this similarity. */
 const AUTO_ATTACH_MIN_SIMILARITY = 0.7;
 
@@ -133,8 +143,9 @@ const URI_SCHEME = /^([a-z][a-z0-9+.-]*):\/\//iu;
 /** v1 migration / `download-zip` id prefix (`a1b2c3d4--report.md`). */
 const LEGACY_ID_PREFIX = /^(?:[0-9a-f]{8}--)+/iu;
 
-/** macOS/Windows copy suffix (`report (1).ext`, `report - Kopie.ext`). */
-const COPY_SUFFIX = /(?:\s*[([]\s*\d{1,3}\s*[)\]]|\s+-\s+kopie)$/iu;
+/** Browsers/v1 export copy suffix (`report (1).ext`, `report - Kopie (2).ext`). */
+const COPY_SUFFIX =
+  /(?:\s*[([]\s*\d+\s*[)\]]|\s*-\s*(?:Kopie|Copy)(?:\s*[([]\s*\d+\s*[)\]])?)$/iu;
 
 /** `> Collection:` / `> Source:` / `> Legacy-ID:` / `> Page:` quote headers. */
 const QUOTE_HEADER = /^>+\s*(?:Collection|Source|Legacy-ID|Page):.*$/iu;
@@ -411,6 +422,34 @@ function escapeLikePattern(value: string): string {
 }
 
 /**
+ * SQL `LIKE` needles for a stem across every spelling a stored URI can take.
+ *
+ * Lowercased for ASCII case folding, original case because SQLite's `lower()`
+ * is ASCII-only, and NFC *and* NFD because macOS exports NFD while
+ * `canonicalStemInfo()` normalizes to NFC. Both `/` (ordinary path segment)
+ * and `--` (v1 `<8hex>--` prefix) are covered.
+ */
+function stemLikePatterns(stems: readonly string[]): string[] {
+  const patterns: string[] = [];
+  const seen = new Set<string>();
+  for (const stem of stems) {
+    const trimmed = stem.trim();
+    if (trimmed.length === 0) continue;
+    for (const spelling of [trimmed, trimmed.toLowerCase()]) {
+      for (const form of [spelling.normalize("NFC"), spelling.normalize("NFD")]) {
+        for (const prefix of ["/", "--"]) {
+          const pattern = `%${prefix}${escapeLikePattern(form)}%`;
+          if (seen.has(pattern)) continue;
+          seen.add(pattern);
+          patterns.push(pattern);
+        }
+      }
+    }
+  }
+  return patterns;
+}
+
+/**
  * Active `.md` / `.markdown` / `.mdx` source URIs of one scope whose *name*
  * can be a sibling of the incoming document.
  *
@@ -429,22 +468,7 @@ function listActiveMarkdownSources(
   scopeId: string,
   incoming: CanonicalStemInfo,
 ): string[] {
-  const patterns: string[] = [];
-  const seen = new Set<string>();
-  for (const stem of [incoming.stem, incoming.strippedCopyStem]) {
-    const trimmed = stem.trim();
-    if (trimmed.length === 0) continue;
-    for (const spelling of [trimmed, trimmed.toLowerCase()]) {
-      for (const form of [spelling.normalize("NFC"), spelling.normalize("NFD")]) {
-        for (const prefix of ["/", "--"]) {
-          const pattern = `%${prefix}${escapeLikePattern(form)}%`;
-          if (seen.has(pattern)) continue;
-          seen.add(pattern);
-          patterns.push(pattern);
-        }
-      }
-    }
-  }
+  const patterns = stemLikePatterns([incoming.stem, incoming.strippedCopyStem]);
   if (patterns.length === 0) return [];
   try {
     const rows = engine.db
@@ -454,6 +478,41 @@ function listActiveMarkdownSources(
             AND (lower(source_uri) LIKE '%.md'
               OR lower(source_uri) LIKE '%.markdown'
               OR lower(source_uri) LIKE '%.mdx')
+            AND (${patterns.map(() => `lower(source_uri) LIKE ? ESCAPE '\\'`).join(" OR ")})
+          ORDER BY source_uri ASC
+          LIMIT ?`,
+      )
+      .all<{ source_uri: string | null }>(scopeId, ...patterns, MAX_LISTED_MARKDOWN_SOURCES);
+    return rows
+      .map((row) => row.source_uri)
+      .filter((uri): uri is string => isNonEmptyString(uri));
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * Active non-vision source URIs of one scope whose *name* can be a raw
+ * canonical sibling of the incoming file (`foo (1).docx` → `foo.docx`).
+ *
+ * Same name-filter-in-SQL discipline as {@link listActiveMarkdownSources}:
+ * the needles constrain the scan to the stem under `/` or a v1 `--` prefix,
+ * and `vision://` derived records are excluded so an image capture can never
+ * become a document target.
+ */
+function listActiveRawSources(
+  engine: CortexEngine,
+  scopeId: string,
+  incoming: CanonicalStemInfo,
+): string[] {
+  const patterns = stemLikePatterns([incoming.strippedCopyStem]);
+  if (patterns.length === 0) return [];
+  try {
+    const rows = engine.db
+      .prepare(
+        `SELECT DISTINCT source_uri FROM evidence
+          WHERE scope_id = ? AND status = 'active' AND source_uri IS NOT NULL
+            AND source_uri NOT LIKE 'vision://%'
             AND (${patterns.map(() => `lower(source_uri) LIKE ? ESCAPE '\\'`).join(" OR ")})
           ORDER BY source_uri ASC
           LIMIT ?`,
@@ -707,6 +766,228 @@ export function findConvertedMarkdownTarget(
   return undefined;
 }
 
+/** Optional in-job context for copy-suffix canonical lookup. */
+export interface CopySuffixLookupOptions {
+  /** Normalized whole-body hash of the incoming file, when available. */
+  normalizedBodySha256?: string;
+  /** Body hash → source URI of earlier files in the same job. */
+  seenBodyHashes?: ReadonlyMap<string, string>;
+}
+
+/**
+ * The already-active canonical document a copy-suffixed upload duplicates
+ * (`foo (1).docx` → active raw `foo.docx`, or an identical-body canonical
+ * document from the same job).
+ *
+ * Runs only when the incoming filename actually carries a copy suffix, so two
+ * ordinary differently named files (`a.md` / `b.md`) keep their distinct
+ * provenance roots. Two matching tiers:
+ *
+ *  1. Body hash (in-job map or stored `normalizedBodySha256`) under a
+ *     different active URI → similarity `1`.
+ *  2. Same copy-stripped stem + same extension active raw document
+ *     (`foo (1).docx` → `foo.docx`, `sub/foo (1).pdf` → `other/foo.pdf`),
+ *     verified against decrypted plaintext at {@link
+ *     COPY_SUFFIX_RAW_MIN_SIMILARITY} so a genuinely different file that
+ *     merely shares the name is never merged.
+ */
+export function findCopySuffixCanonicalTarget(
+  engine: CortexEngine,
+  scopeId: string,
+  incomingSourceUri: string,
+  incomingFilename: string,
+  incomingMarkdown: string,
+  options: CopySuffixLookupOptions = {},
+): ReconcileTarget | undefined {
+  if (!isNonEmptyString(scopeId)) return undefined;
+  const filename = typeof incomingFilename === "string" ? incomingFilename.trim() : "";
+  const sourceUri = typeof incomingSourceUri === "string" ? incomingSourceUri.trim() : "";
+  const incomingName = canonicalStemInfo(filename);
+  if (!incomingName.hasCopySuffix || incomingName.strippedCopyStem.length === 0) {
+    return undefined;
+  }
+
+  // Step A: identical body under another active URI is the same document even
+  // when this job has not committed it yet (`seenBodyHashes`).
+  const bodyHash = isNonEmptyString(options.normalizedBodySha256)
+    ? options.normalizedBodySha256
+    : undefined;
+  if (bodyHash !== undefined) {
+    const seenSourceUri = options.seenBodyHashes?.get(bodyHash);
+    let existing =
+      isNonEmptyString(seenSourceUri) && seenSourceUri !== sourceUri
+        ? findActiveDocumentBySourceUri(engine, scopeId, seenSourceUri)
+        : undefined;
+    if (existing === undefined) {
+      const byHash = findActiveDocumentByBodyHash(engine, scopeId, bodyHash);
+      if (byHash !== undefined && byHash.sourceUri !== sourceUri) existing = byHash;
+    }
+    if (existing !== undefined) {
+      return { ...existing, matchKind: "copy_suffix", similarity: 1 };
+    }
+  }
+
+  // Step B: same copy-stripped stem + extension active raw document.
+  const strippedStem = incomingName.strippedCopyStem.toLowerCase();
+  const candidates: Array<{ sourceUri: string; info: CanonicalStemInfo }> = [];
+  for (const candidateUri of listActiveRawSources(engine, scopeId, incomingName)) {
+    if (candidateUri === sourceUri) continue;
+    const info = canonicalStemInfo(candidateUri);
+    if (info.base.length === 0) continue;
+    if (info.ext !== incomingName.ext) continue;
+    if (info.strippedCopyStem.length === 0) continue;
+    if (info.strippedCopyStem.toLowerCase() !== strippedStem) continue;
+    candidates.push({ sourceUri: candidateUri, info });
+  }
+  // Prefer the canonical `foo.docx` over another copy `foo (2).docx`; break
+  // ties by URI so the result never depends on row order.
+  candidates.sort((left, right) => {
+    const leftCopy = left.info.hasCopySuffix ? 1 : 0;
+    const rightCopy = right.info.hasCopySuffix ? 1 : 0;
+    if (leftCopy !== rightCopy) return leftCopy - rightCopy;
+    return left.sourceUri < right.sourceUri ? -1 : left.sourceUri > right.sourceUri ? 1 : 0;
+  });
+
+  const markdown = typeof incomingMarkdown === "string" ? incomingMarkdown : "";
+  let best: ReconcileTarget | undefined;
+  for (const candidate of candidates.slice(0, MAX_MARKDOWN_CANDIDATES)) {
+    const ref = findActiveDocumentBySourceUri(engine, scopeId, candidate.sourceUri);
+    if (ref === undefined) continue;
+    const plaintext = loadCandidatePlaintext(engine, ref, incomingName);
+    const similarity = tokenJaccardSimilarity(plaintext.text, markdown);
+    if (similarity < COPY_SUFFIX_RAW_MIN_SIMILARITY) continue;
+    if (best === undefined || similarity > best.similarity) {
+      best = {
+        sourceUri: ref.sourceUri,
+        evidenceId: ref.evidenceId,
+        evidenceIds: ref.evidenceIds,
+        matchKind: "copy_suffix",
+        similarity,
+      };
+    }
+  }
+  return best;
+}
+
+/**
+ * Any active canonical sibling a tombstone-blocked raw upload can still
+ * attach its embedded media to.
+ *
+ * Called by the ingest layer after a `recordEvidenceBatch()` was completely
+ * tombstone-blocked (`blocked.length > 0 && records.length === 0`), where
+ * {@link resolveReconcilePlan} returned `insert` because the body did not
+ * clear a similarity gate. The media still belongs to the document the file
+ * represents, so this falls back from the verified matchers to a deterministic
+ * stem match:
+ *
+ *  1. verified interim-Markdown conversion ({@link findConvertedMarkdownTarget});
+ *  2. verified copy-suffix canonical document ({@link findCopySuffixCanonicalTarget});
+ *  3. active stem-matched `.md` document (tier 1 → 2 → 3, then URI);
+ *  4. active stem-matched raw document with the same extension (canonical
+ *     before copy-suffixed, then URI).
+ *
+ * Read-only, scope-isolated, and fail-safe: `undefined` when nothing matches.
+ */
+export function findAnyCanonicalSiblingForMedia(
+  engine: CortexEngine,
+  scopeId: string,
+  incomingSourceUri: string,
+  incomingFilename: string,
+  incomingMarkdown: string,
+): ReconcileTarget | undefined {
+  if (!isNonEmptyString(scopeId)) return undefined;
+  const filename = typeof incomingFilename === "string" ? incomingFilename.trim() : "";
+  const sourceUri = typeof incomingSourceUri === "string" ? incomingSourceUri.trim() : "";
+  const markdown = typeof incomingMarkdown === "string" ? incomingMarkdown : "";
+  const incomingName =
+    filename.length > 0 ? canonicalStemInfo(filename) : canonicalStemInfo(sourceUri);
+  const incomingPath = sourceUri.length > 0 ? canonicalStemInfo(sourceUri) : incomingName;
+  if (incomingName.base.length === 0) return undefined;
+
+  const verifiedMarkdown = findConvertedMarkdownTarget(
+    engine,
+    scopeId,
+    sourceUri,
+    filename,
+    markdown,
+  );
+  if (verifiedMarkdown !== undefined) return verifiedMarkdown;
+
+  const verifiedCopy = findCopySuffixCanonicalTarget(
+    engine,
+    scopeId,
+    sourceUri,
+    filename,
+    markdown,
+  );
+  if (verifiedCopy !== undefined) return verifiedCopy;
+
+  // Unverified stem match by tier for an active interim Markdown sibling.
+  const markdownCandidates: Array<{ sourceUri: string; tier: SiblingTier }> = [];
+  for (const candidateUri of listActiveMarkdownSources(engine, scopeId, incomingName)) {
+    if (candidateUri === sourceUri) continue;
+    const info = canonicalStemInfo(candidateUri);
+    const tier = classifySiblingTier(incomingPath, incomingName, info);
+    if (tier === undefined) continue;
+    markdownCandidates.push({ sourceUri: candidateUri, tier });
+  }
+  markdownCandidates.sort((left, right) =>
+    left.tier !== right.tier ? left.tier - right.tier : left.sourceUri < right.sourceUri ? -1 : 1,
+  );
+  for (const candidate of markdownCandidates) {
+    const ref = findActiveDocumentBySourceUri(engine, scopeId, candidate.sourceUri);
+    if (ref === undefined) continue;
+    const plaintext = loadCandidatePlaintext(engine, ref, incomingName);
+    const similarity = tokenJaccardSimilarity(plaintext.text, markdown);
+    return {
+      sourceUri: ref.sourceUri,
+      evidenceId: ref.evidenceId,
+      evidenceIds: ref.evidenceIds,
+      matchKind: "markdown_sibling",
+      similarity,
+    };
+  }
+
+  // Last resort: an active raw document with the same stem and extension.
+  const strippedStem = incomingName.strippedCopyStem.toLowerCase();
+  const rawCandidates: Array<{ sourceUri: string; info: CanonicalStemInfo }> = [];
+  for (const candidateUri of listActiveRawSources(engine, scopeId, incomingName)) {
+    if (candidateUri === sourceUri) continue;
+    const info = canonicalStemInfo(candidateUri);
+    if (info.base.length === 0 || info.ext !== incomingName.ext) continue;
+    if (info.strippedCopyStem.length === 0) continue;
+    if (info.strippedCopyStem.toLowerCase() !== strippedStem) continue;
+    rawCandidates.push({ sourceUri: candidateUri, info });
+  }
+  rawCandidates.sort((left, right) => {
+    const leftCopy = left.info.hasCopySuffix ? 1 : 0;
+    const rightCopy = right.info.hasCopySuffix ? 1 : 0;
+    if (leftCopy !== rightCopy) return leftCopy - rightCopy;
+    return left.sourceUri < right.sourceUri ? -1 : left.sourceUri > right.sourceUri ? 1 : 0;
+  });
+  for (const candidate of rawCandidates) {
+    const ref = findActiveDocumentBySourceUri(engine, scopeId, candidate.sourceUri);
+    if (ref === undefined) continue;
+    const plaintext = loadCandidatePlaintext(engine, ref, incomingName);
+    const similarity = tokenJaccardSimilarity(plaintext.text, markdown);
+    return {
+      sourceUri: ref.sourceUri,
+      evidenceId: ref.evidenceId,
+      evidenceIds: ref.evidenceIds,
+      matchKind: "copy_suffix",
+      similarity,
+    };
+  }
+  return undefined;
+}
+
+/**
+ * Alias used by the tombstone-blocked supersede/insert recovery path.
+ *
+ * See {@link findAnyCanonicalSiblingForMedia}.
+ */
+export const findTombstoneBlockedCanonicalTarget = findAnyCanonicalSiblingForMedia;
+
 /** Order-insensitive identity of two evidence id sets (never empty == empty). */
 function sameEvidenceIdSet(existing: readonly string[], incoming: readonly string[]): boolean {
   if (incoming.length === 0 || existing.length !== incoming.length) return false;
@@ -754,10 +1035,13 @@ function storedBodyHashMatches(
  *     still recognised, but a changed file is never superseded.
  *  3. `dedupeByContent` hit (in-job map or metadata body hash) under another
  *     URI → `attach_media`: the text is skipped, the media is not.
- *  4. An interim-Markdown sibling (`findConvertedMarkdownTarget`): `auto`
+ *  4. A copy-suffixed upload (`foo (1).docx`) matching an already-active
+ *     canonical document (`findCopySuffixCanonicalTarget`) → `attach_media`
+ *     (no duplicate text; embedded media still attaches to the canonical doc).
+ *  5. An interim-Markdown sibling (`findConvertedMarkdownTarget`): `auto`
  *     keeps a high-similarity conversion (`attach_media`, preserving the
  *     existing Tier D enrichment) and supersedes a stale/incomplete one.
- *  5. Otherwise → `insert`.
+ *  6. Otherwise → `insert`.
  *
  * Every non-`insert` plan carries a `target` with `matchKind` and
  * `similarity`, so the caller branches on one shape.
@@ -826,6 +1110,11 @@ export function resolveReconcilePlan(
   }
 
   if (mode !== "none") {
+    const copyTarget = findCopySuffixCanonicalTarget(engine, scopeId, sourceUri, filename, markdown, {
+      ...(bodyHash !== undefined ? { normalizedBodySha256: bodyHash } : {}),
+      ...(options.seenBodyHashes !== undefined ? { seenBodyHashes: options.seenBodyHashes } : {}),
+    });
+    if (copyTarget !== undefined) return { action: "attach_media", target: copyTarget };
     const sibling = findConvertedMarkdownTarget(engine, scopeId, sourceUri, filename, markdown);
     if (sibling !== undefined) {
       if (mode === "attach_media") return { action: "attach_media", target: sibling };
