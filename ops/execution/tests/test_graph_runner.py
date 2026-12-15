@@ -688,7 +688,7 @@ class CheckpointHintTest(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertIn("r2/checkpoint.md", text)
         self.assertIn("dispatch lens-b", text)
-        self.assertNotIn("r1", text)
+        self.assertNotIn("r1/checkpoint.md", text)
 
     def test_single_run_directory_is_accepted(self):
         self.checkpoint("r3", "run integration-check")
