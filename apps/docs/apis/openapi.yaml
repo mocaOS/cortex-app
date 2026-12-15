@@ -11678,7 +11678,7 @@ components:
         retryFailed:
           type: boolean
           default: false
-          description: Retry images previously marked `failed` alongside pending ones, without re-running already-captioned or skipped low-signal images. Also accepted as snake_case `retry_failed`, `includeFailed` or `include_failed`.
+          description: Retry images previously marked `failed` alongside pending ones, without re-running already-captioned or skipped low-signal images. Also accepted as `retry_failed`, `includeFailed`, or `include_failed`.
         concurrency:
           type: integer
           minimum: 1

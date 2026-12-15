@@ -301,10 +301,12 @@ what is already stored instead of becoming a second document:
 
 **Same-stem pairs with different content.** `reconcile: "auto"` intentionally
 collapses exact duplicates and copy-suffix duplicates (`foo (1).docx`,
-`foo - Kopie.pdf`), while **keeping same-stem files whose content materially
-differs** as distinct documents, so separate editions or revisions are never
-silently overwritten. Use `--reconcile supersede` only when you explicitly want
-to replace a matched URI.
+`foo - Kopie.pdf`), while **keeping same-stem files under different URIs whose
+content materially differs** (below the content-similarity gate) as distinct
+documents, so separate editions or revisions are never silently overwritten.
+`auto` still supersedes changed revisions under the exact same `sourceUri`, and
+`--reconcile supersede` forces replacement of matched same-stem
+interim-Markdown siblings instead of keeping their Tier D enrichment.
 
 ### Clean-scope migration runbook
 
@@ -374,8 +376,10 @@ and retrieval smoke checks), cut over in an operator-controlled order:
    the legacy `scope:private` is excluded from default wildcard recall.
 2. Keep the legacy scope read-only as a rollback safety net, or retire its
    sources cleanly via `POST /v1/archive/by-source` (reversible, preserves
-   audit/citation anchors) or `POST /v1/forget/by-source { async: true }`
-   (cryptographic erasure when you explicitly want the legacy data removed).
+   audit/citation anchors) or `POST /v1/forget/by-source { async: true,
+   cryptoShred: true }` (cryptographic erasure when you explicitly want the
+   legacy data removed; `cryptoShred` defaults to `false`, so
+   `cryptoShred: true` is required for cryptographic erasure).
 
 ## Offline archive import (`cortex import-v1`)
 

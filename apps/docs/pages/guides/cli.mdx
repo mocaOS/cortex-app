@@ -428,7 +428,7 @@ follow-up enrichment reruns as batches land, so the scope reaches
 | `--local-parse` | Parse locally (Markdown, text, HTML, CSV, JSON/YAML, DOCX, PPTX, XLSX, EPUB, XML, PDF) and upload clean Markdown instead of raw files. Optional: the daemon parses raw bytes itself |
 | `--ocr` | Without `--local-parse`: force the server's bounded 10-page-batched OCR pass (server-side local OCR defaults to enabled whenever `DOCLING_SERVICE_URL` is unset; pass `ocr: false` over HTTP to disable). With `--local-parse`: OCR scanned PDFs locally through `pdftoppm` + `tesseract`. Missing binaries never fake a read: locally they appear in `warnings`/`parseWarnings`, and server-side OCR skips silently (`ENOENT`), so the scanned file fails closed as a per-file `pdf.no_extractable_text` (`422`) in `failures[]` |
 | `--batch-files <n>` / `--batch-bytes <n>` | Files (default 20) and bytes (default 10,000,000) per daemon batch |
-| `--job-timeout-ms <ms>` | Liveness-aware remote job timeout (default `1800000` / 30 min): the idle window resets whenever daemon job progress advances, so long multi-hundred-page OCR jobs finish without timing out |
+| `--job-timeout-ms <ms>` | Liveness-aware remote job timeout (default `1800000` / 30 min): the idle window resets whenever daemon job progress advances, so long multi-hundred-page OCR jobs can run up to a 2-hour hard cap (`max(4× timeout, 2h)`) instead of timing out on the first idle window |
 | `--chunk` | Chunk every document structurally; long documents chunk automatically anyway |
 | `--raw-zip` | Ingest a **v1 library** export ZIP entry-by-entry as raw files. A plain `documents-N-files.zip` needs no flag, and a library export without `--raw-zip` is refused with a message naming `cortex import-v1` |
 | `--work-orders` | Enqueue `extract_graph` work orders per written document |
@@ -482,7 +482,7 @@ cortex vision --daemon http://127.0.0.1:8787 --retry-failed
 | `--model <m>` | Override the vision model for this invocation (local runs; the daemon uses its own resolved role) |
 | `--daemon <url>` | Run the backfill on that daemon (or `CORTEX_URL`) and poll its job. Without it the same worker runs against this store — stop the daemon first |
 | `--api-key <key>` / `--job <id>` | Daemon key and the job selector for `status` / `abort` |
-| `--job-timeout-ms <ms>` | Liveness-aware remote job timeout (default `1800000` / 30 min): the idle window resets whenever job progress advances, so large vision backfills finish without timing out |
+| `--job-timeout-ms <ms>` | Liveness-aware remote job timeout (default `1800000` / 30 min): the idle window resets whenever job progress advances, so large vision backfills can run up to a 2-hour hard cap (`max(4× timeout, 2h)`) instead of timing out on the first idle window |
 | `--no-wait` | Return the accepted `jobId` without polling to completion |
 
 `vision` requires a resolvable vision role: a dedicated `CORTEX_VISION_MODEL`
