@@ -806,12 +806,17 @@ HTTP `415`, because the media type is what is unsupported), never a silently
 empty record.
 
 **PDFs: Poppler-first, quality-gated, fail-closed.** Text is extracted in four
-layers — `DOCLING_SERVICE_URL`/`doclingUrl` (highest fidelity, and the
-server-side OCR a scan needs), then `pdftotext -layout` from poppler-utils (which runs
+layers — `DOCLING_SERVICE_URL`/`doclingUrl` (highest fidelity for layout, tables
+and heavy OCR), then `pdftotext -layout` from poppler-utils (which runs
 *before* any pure-JS stream inflation, so a CID-font PDF yields clean text
 instead of glyph noise), then the pure-JS `FlateDecode` + `ToUnicode` CMap
-reader for hosts without poppler, then optional bounded OCR (`ocr: true`,
-`pdftoppm -png -r 200` + `tesseract -l deu+eng`, page- and deadline-bounded).
+reader for hosts without poppler, then server-side local OCR by default
+whenever `DOCLING_SERVICE_URL` is unset (pass `ocr: false` to disable;
+`pdftoppm -png -r 200` + `tesseract -l deu+eng`, bounded 10-page batches,
+page- and deadline-bounded). When `pdftoppm`/`tesseract` are installed (bundled
+in `Dockerfile.cortex`), scanned PDFs are OCR'd natively; when those binaries
+are absent, OCR skips silently (`ENOENT`) and the file fails closed with `422`
+`pdf.no_extractable_text`.
 Every layer's output is judged by one multi-signal quality oracle — letter and
 clean-word ratios, CID glyph noise, short-line fragmentation, character
 entropy, with a numeric-table exemption — so German, Polish, Nordic and CJK
@@ -853,7 +858,7 @@ evidence:
 - a **copy-suffix duplicate** (`foo (1).docx`, `foo - Kopie.pdf`) — or the same
   normalised body under another URI — reconciles onto its already-active
   canonical document (`duplicateFiles` + `mediaAttached`, no twin chunks);
-- a **tombstone-blocked** re-import (`tombstone_blocked`) keeps the OB-09
+- a **tombstone-blocked** re-import (`tombstone_blocked`) keeps the value-keyed
   tombstone strictly intact and writes no text, while its embedded images are
   still extracted and attached to the existing active canonical parent
   (`blockedFiles` + `mediaAttached`).
@@ -875,16 +880,17 @@ docs" --kind team --id scope:team-docs`) and ingest the corpus into it; an old
 scope may carry tombstones and duplicates that a tombstone-blocked re-import can
 retain media for but never resurrect text into.
 
-**`ocr`.** Server auto-OCR is on by default when `tesseract` is installed and
-Docling is unset; `ocr: false` disables it for the job and `ocr: true` forces
-it. The bounded local pass runs `pdftoppm -png -r 200` + `tesseract -l
+**`ocr`.** Server-side local OCR defaults to enabled whenever
+`DOCLING_SERVICE_URL` is unset (pass `ocr: false` to disable; `ocr: true` forces
+it). The bounded local pass runs `pdftoppm -png -r 200` + `tesseract -l
 deu+eng` in 10-page batches behind a shared run deadline on accepted files that
 yield no text. The bundled `deploy/coolify/Dockerfile.cortex` image installs
-`poppler-utils` and `tesseract-ocr` (`deu` + `eng`) out of the box. When those
-binaries are not installed on the server, OCR silently skips (`ENOENT`) and the
-scanned file still fails closed as a per-file `422` `pdf.no_extractable_text` in
-`job.errors[]` — no placeholder text is indexed and the daemon never crashes.
-Install poppler and tesseract (or configure Docling) to read scans.
+`poppler-utils` and `tesseract-ocr` (`deu` + `eng`) out of the box: when
+`pdftoppm`/`tesseract` are installed, scanned PDFs are OCR'd natively; when
+those binaries are absent, OCR skips silently (`ENOENT`) and the file fails
+closed with `422` `pdf.no_extractable_text` in `job.errors[]` — no placeholder
+text is indexed and the daemon never crashes. Install poppler and tesseract (or
+configure Docling) to read scans.
 
 **Observability.** `GET /v1/ingest/status?jobId=` returns the job with
 `status` (`queued` | `running` | `completed` | `failed` | `cancelled`),
@@ -956,9 +962,10 @@ coalesce onto one caption call.
 Forgetting a document (or `DELETE /v1/documents`) retracts its evidence chunks
 through the ordinary cascade, which also deletes every `vision_images` row it
 registered — as the parent chunk it came from *and* as the evidence row its
-caption became; OB-08/OB-10 evidence→evidence `forget()` and
-`supersedeEvidence()` cascade atomically across derived captions, blobs, beliefs
-and deletion certificates. Caption plaintext does not outlive an erasure: the
+caption became; the same atomic evidence→evidence derivation cascade and
+crypto-shredding runs through `forget()` and `supersedeEvidence()` across
+derived captions, blobs, beliefs and deletion certificates. Caption plaintext
+does not outlive an erasure: the
 caption cache and the stored image bytes are content-addressed per scope and are
 removed in the same transaction as soon as no live document still references
 that `image_sha256`. A figure two documents share survives forgetting one of

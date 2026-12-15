@@ -705,10 +705,12 @@ curl -s <baseUrl>/health | jq '{tier: .capabilities.tier, ingest, docling: .capa
   field on "off", so treat the absence as the honest negative.
 - **`capabilities.docling`** — `configured: true` means scanned and image-only PDFs can use
   Docling server-side. **Absent or `configured: false`** means no Docling on that server: text
-  PDFs still parse (Poppler-first), and scans use server auto-OCR by default when `tesseract` is
-  installed (the bundled standalone image ships `poppler-utils` + `tesseract-ocr` `deu` + `eng`,
-  bounded 10-page batches); `ocr: false` disables auto-OCR, and `--local-parse --ocr` remains the
-  escape hatch. Otherwise ask the operator for `DOCLING_SERVICE_URL`.
+  PDFs still parse (Poppler-first), and server-side local OCR defaults to enabled whenever
+  `DOCLING_SERVICE_URL` is unset (pass `ocr: false` to disable; bounded 10-page batches). When
+  `pdftoppm`/`tesseract` are installed (bundled in `Dockerfile.cortex`), scans are OCR'd
+  natively; when those binaries are absent, OCR skips silently (`ENOENT`) and the file fails
+  closed with `422 pdf.no_extractable_text`. `--local-parse --ocr` remains the escape hatch.
+  Otherwise ask the operator for `DOCLING_SERVICE_URL`.
 - **`capabilities.vision`** — the optional fourth light beside the three tier lights:
   `{ active, mode: "dedicated" | "fallback" | "off", model, concurrency, reason }`. `dedicated`
   is `CORTEX_VISION_MODEL` (plus `CORTEX_VISION_BASE_URL` / `CORTEX_VISION_API_KEY`),
@@ -737,17 +739,19 @@ server with no extraction tooling.
 (`DOCLING_SERVICE_URL`, the highest-fidelity path for layout/tables/heavy OCR) → `pdftotext -layout` (poppler-utils,
 *before* any pure-JS stream inflation) → the pure-JS `FlateDecode` + `ToUnicode` CMap reader
 (hosts without poppler) → bounded 10-page-batched local OCR (`pdftoppm` + `tesseract -l deu+eng`,
-server auto-OCR by default when `tesseract` is installed and Docling is unset; `ocr: false`
-disables, `ocr: true` forces). Every layer's output is judged by
+server-side local OCR defaults to enabled whenever `DOCLING_SERVICE_URL` is unset; `ocr: false`
+disables, `ocr: true` forces). When `pdftoppm`/`tesseract` are installed (bundled in
+`Dockerfile.cortex`), scans are OCR'd natively; when those binaries are absent, OCR skips
+silently (`ENOENT`) and the file fails closed with `422 pdf.no_extractable_text`. Every layer's
+output is judged by
 one multi-signal quality oracle (letter and clean-word ratios, CID glyph noise, short-line
 fragmentation, character entropy, numeric-table tolerance), so German/Polish/Nordic/CJK prose
 and numeric tables stay readable while `a\n\na\n\nÞÞ\n\na7ÞÞ` glyph noise never is. A file with
 nothing readable fails **that file** with `pdf.no_extractable_text` (`422`) and an installed
 `pdftotext` that crashed, timed out or exited non-zero fails it with `pdf.pdftotext_failed`
-(`502`) — glyph gibberish is never indexed, and the rest of the job continues. If
-`pdftoppm`/`tesseract` are not installed on the server, OCR skips silently (`ENOENT`) and
-a scan still fails closed as `pdf.no_extractable_text`; nothing is faked. The bundled standalone
-`Dockerfile.cortex` image ships both `poppler-utils` and `tesseract-ocr` (`deu` + `eng`).
+(`502`) — glyph gibberish is never indexed, and the rest of the job continues. Nothing is faked.
+The bundled standalone `Dockerfile.cortex` image ships both `poppler-utils` and `tesseract-ocr`
+(`deu` + `eng`).
 
 **`dedupeByContent: true` skips duplicate text, never duplicate images.** Each parsed body is
 normalised and hashed; a file whose body an earlier active document already carries is skipped
@@ -836,9 +840,9 @@ under the same model and prompt cost zero calls on a rerun, while a new model or
 re-captions honestly, and concurrent in-flight requests for the same image SHA coalesce onto
 one call. Each caption is written as signed derived evidence pointing at its parent document,
 is grouped under that parent in `GET /v1/documents` (so `vision://` rows never inflate the
-document count), and is cascade-retracted and crypto-shredded with that parent through
-OB-08/OB-10 evidence→evidence `forget()` / `supersedeEvidence()`: forget the document and the
-caption, its blob and its cache row go too. With `CORTEX_AUTO_ENRICH` on, a completed vision
+document count), and is cascade-retracted and crypto-shredded with that parent through the
+atomic evidence→evidence derivation cascade (`forget()` / `supersedeEvidence()`): forget the
+document and the caption, its blob and its cache row go too. With `CORTEX_AUTO_ENRICH` on, a completed vision
 pass automatically enqueues post-vision Tier D enrichment.
 
 ## Tiers, verified benchmarks & progressive setup

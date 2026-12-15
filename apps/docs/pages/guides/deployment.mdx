@@ -256,9 +256,12 @@ both `poppler-utils` (`pdftotext`, `pdfimages`, `pdftoppm`) and `tesseract-ocr`
 scanned PDFs out of the box. Extraction is Poppler-first (`Docling → pdftotext
 -layout → pure-JS → bounded local OCR`), and the OCR pass runs `pdftoppm -png
 -r 200` + `tesseract -l deu+eng` in bounded 10-page batches behind a shared
-deadline. Server-side OCR defaults to on when `tesseract` is installed and
-Docling is unset; `ocr: false` disables it for a job. Docling remains the
-optional high-fidelity path for layout, tables and heavy OCR:
+deadline. Server-side local OCR defaults to enabled whenever
+`DOCLING_SERVICE_URL` is unset (pass `ocr: false` to disable a job); when
+`pdftoppm`/`tesseract` are installed (bundled in `Dockerfile.cortex`), scanned
+PDFs are OCR'd natively, and when those binaries are absent OCR skips silently
+(`ENOENT`) and the file fails closed with `422 pdf.no_extractable_text`. Docling
+remains the optional high-fidelity path for layout, tables and heavy OCR:
 
 - deploy with `docker-compose.coolify.yml`, which runs the `docling-serve-cpu`
   sidecar on the compose network and points `DOCLING_SERVICE_URL` at it;

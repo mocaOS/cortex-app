@@ -261,14 +261,15 @@ file itself (`Docling → pdftotext -layout → pure-JS → bounded OCR`, all be
 one multi-signal quality oracle). A scan the server cannot read fails that one
 file with `pdf.no_extractable_text`, and an installed `pdftotext` that failed on
 the file fails it with `pdf.pdftotext_failed` — glyph gibberish is never indexed.
-Server auto-OCR runs by default when `tesseract` is installed and Docling is
-unset; the bundled standalone image ships both `poppler-utils` and
-`tesseract-ocr` (`deu` + `eng`) for bounded 10-page-batched OCR. `--ocr`
-(without `--local-parse`) forces the server's bounded OCR pass; if
-`pdftoppm`/`tesseract` are not installed on the daemon, OCR skips silently
-(`ENOENT`), so a scan still fails closed as a per-file `pdf.no_extractable_text`
-(`422`) and nothing is faked; `--local-parse [--ocr]` remains the escape hatch
-for a daemon with no extraction tooling at all. A `.zip` argument streams from
+Server-side local OCR defaults to enabled whenever `DOCLING_SERVICE_URL` is
+unset (pass `ocr: false` to disable); the bundled standalone image ships both
+`poppler-utils` and `tesseract-ocr` (`deu` + `eng`) for bounded 10-page-batched
+OCR, so scanned PDFs are OCR'd natively when `pdftoppm`/`tesseract` are
+installed, and when those binaries are absent OCR skips silently (`ENOENT`) and
+the file fails closed with a per-file `pdf.no_extractable_text` (`422`). `--ocr`
+(without `--local-parse`) forces the server's bounded OCR pass; nothing is
+faked; `--local-parse [--ocr]` remains the escape hatch for a daemon with no
+extraction tooling at all. A `.zip` argument streams from
 an fd-backed ZIP/ZIP64 reader (no 128 MiB cap), auto-detects a v1 library
 export (`manifest.json`) and points it at `cortex import-v1`, and turns
 `dedupeByContent` on by default — `--no-dedupe-content` opts out.
@@ -293,8 +294,8 @@ what is already stored instead of becoming a second document:
 - a copy-suffix duplicate (`foo (1).docx`, `foo - Kopie.pdf`) or identical body
   under another URI reconciles onto its already-active canonical document
   (`duplicateFiles` + `mediaAttached`, no twin chunks);
-- a tombstone-blocked re-import (`tombstone_blocked`) keeps the OB-09 tombstone
-  strictly intact and writes no text, while its embedded images are still
+- a tombstone-blocked re-import (`tombstone_blocked`) keeps the value-keyed
+  tombstone strictly intact and writes no text, while its embedded images are still
   attached to the existing active canonical parent (`blockedFiles` +
   `mediaAttached`).
 
@@ -335,7 +336,7 @@ one-shot strict JSON retry and a prose fallback (`formatRetries` /
 | `--dedupe-content` | Skip a document whose normalised text (lower-cased, whitespace collapsed) an earlier file already carried; default **on** for `.zip` arguments. The report names the file it duplicated. `foo (1).docx` costs nothing — and its embedded images are still attached to the existing document |
 | `--no-dedupe-content` | Opt out of the default `.zip` content dedupe |
 | `--local-parse` | Parse locally (XLSX, XML, PDF, DOCX, PPTX, HTML, CSV, JSON/YAML, EPUB) and upload clean Markdown instead of raw bytes — an escape hatch for a daemon with no extraction tooling, not a requirement |
-| `--ocr` | With `--local-parse`: OCR scanned PDFs locally through `pdftoppm` + `tesseract`; missing binaries are reported in `warnings` rather than pretending the scan was read. Without it: force the server's bounded OCR pass (server auto-OCR is on by default when `tesseract` is installed and Docling is unset); if the server lacks `pdftoppm`/`tesseract`, OCR skips silently (`ENOENT`) and the scan still fails closed as a per-file `pdf.no_extractable_text` (`422`) in `failures[]` |
+| `--ocr` | With `--local-parse`: OCR scanned PDFs locally through `pdftoppm` + `tesseract`; missing binaries are reported in `warnings` rather than pretending the scan was read. Without it: force the server's bounded OCR pass (server-side local OCR defaults to enabled whenever `DOCLING_SERVICE_URL` is unset; pass `ocr: false` over HTTP to disable). When `pdftoppm`/`tesseract` are installed (bundled in `Dockerfile.cortex`), scans are OCR'd natively; when absent, OCR skips silently (`ENOENT`) and the file fails closed with a per-file `pdf.no_extractable_text` (`422`) in `failures[]` |
 | `--batch-files <n>` / `--batch-bytes <n>` | Files (default 20) and bytes (default 10,000,000) per daemon batch. Smaller batches keep `/v1/ingest/status` progress honest and a retry cheap |
 | `--chunk` | Chunk every document structurally (long documents chunk automatically anyway) |
 | `--raw-zip` | Only for a **library** export ZIP: ingest its NDJSON entries as raw files. A `documents-N-files.zip` needs no flag, and a library export without `import-v1` is refused with a message naming `cortex import-v1` |

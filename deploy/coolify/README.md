@@ -30,8 +30,11 @@ hundreds of megabytes to multiple gigabytes, which is the wrong trade for a daem
 reads text. It now bundles **both** `poppler-utils` and `tesseract-ocr` (`eng` + `deu`) so a
 standalone Dockerfile app reads scans without a sidecar: `pdftotext -layout` handles text-native
 and CID-encoded PDFs, `pdfimages` feeds embedded-image extraction, and `pdftoppm` +
-`tesseract -l deu+eng` power the bounded 10-page-batched local OCR pass. Server-side OCR defaults
-on when `tesseract` is installed and Docling is unset; pass `ocr: false` to disable it for a job.
+`tesseract -l deu+eng` power the bounded 10-page-batched local OCR pass. Server-side local OCR
+defaults to enabled whenever `DOCLING_SERVICE_URL` is unset (pass `ocr: false` to disable); when
+`pdftoppm`/`tesseract` are installed (bundled here), scanned PDFs are OCR'd natively, and when
+those binaries are absent OCR skips silently (`ENOENT`) and the file fails closed with `422
+pdf.no_extractable_text`.
 
 Docling remains the optional high-fidelity path for layout, tables and heavy OCR. For scanned or
 image-only PDFs, pick what fits the deployment:
