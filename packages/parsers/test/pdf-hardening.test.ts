@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { chmod, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { deflateSync } from "node:zlib";
@@ -1146,6 +1146,111 @@ describe("local OCR total budget", () => {
       if (originalPath === undefined) delete process.env.PATH;
       else process.env.PATH = originalPath;
       await rm(binDir, { recursive: true, force: true });
+    }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Local OCR renders in bounded batches so tmpfs /tmp survives 149-page scans
+// ---------------------------------------------------------------------------
+
+describe("local OCR batched rendering (tmpfs-safe)", () => {
+  test("15-page scan renders in <=10-page batches, OCRs every page in order and deletes each PNG", async () => {
+    const binDir = await mkdtemp(join(tmpdir(), "cortex-fake-ocr-batch-"));
+    const logDir = await mkdtemp(join(tmpdir(), "cortex-fake-ocr-logs-"));
+    const originalPath = process.env.PATH;
+    const renderLog = join(logDir, "pdftoppm.log");
+    const peakLog = join(logDir, "peak.log");
+    const ocrLog = join(logDir, "tesseract.log");
+    try {
+      // Fake `pdftoppm`: honours -f/-l and emits pages f..min(l, 15).
+      const render = [
+        "#!/bin/sh",
+        "f=1",
+        "l=15",
+        "prefix=''",
+        "while [ $# -gt 0 ]; do",
+        '  case "$1" in',
+        '    -f) f="$2"; shift 2 ;;',
+        '    -l) l="$2"; shift 2 ;;',
+        '    *) prefix="$1"; shift ;;',
+        "  esac",
+        "done",
+        `echo "$f $l" >> "${renderLog}"`,
+        'end=$l',
+        'if [ "$end" -gt 15 ]; then end=15; fi',
+        "i=$f",
+        'while [ $i -le $end ]; do printf "png" > "$prefix-$i.png"; i=$((i+1)); done',
+        'count=$(ls "$prefix"-*.png 2>/dev/null | wc -l | tr -d " ")',
+        `echo "$count" >> "${peakLog}"`,
+        "exit 0",
+      ].join("\n");
+      // Fake `tesseract`: asserts the PNG exists, logs peak PNG count and lang.
+      const ocr = [
+        "#!/bin/sh",
+        'png="$1"',
+        'lang="$4"',
+        'dir=$(dirname "$png")',
+        'base=$(basename "$png")',
+        'if [ ! -s "$png" ]; then exit 2; fi',
+        'stem=${base%.png}',
+        'num=${stem##*-}',
+        'count=$(ls "$dir"/*.png 2>/dev/null | wc -l | tr -d " ")',
+        `echo "$count" >> "${peakLog}"`,
+        `echo "$base $lang" >> "${ocrLog}"`,
+        'echo "Gescannter Bericht auf Seite $num."',
+        "exit 0",
+      ].join("\n");
+      await writeFile(join(binDir, "pdftoppm"), render);
+      await writeFile(join(binDir, "tesseract"), ocr);
+      await chmod(join(binDir, "pdftoppm"), 0o755);
+      await chmod(join(binDir, "tesseract"), 0o755);
+
+      process.env.PATH = `${binDir}:/usr/bin:/bin`;
+      const before = new Set(
+        (await readdir(tmpdir())).filter((name) => name.startsWith("cortex-pdf-ocr-")),
+      );
+      const text = await defaultPdfOcrRunner(singlePagePdf(SCANNED_STREAM), { timeoutMs: 30_000 });
+      const leaked = (await readdir(tmpdir())).filter(
+        (name) => name.startsWith("cortex-pdf-ocr-") && !before.has(name),
+      );
+
+      expect(leaked).toEqual([]);
+      const batches = (await readFile(renderLog, "utf8"))
+        .trim()
+        .split("\n")
+        .map((line) => line.split(" ").map(Number));
+      expect(batches.length).toBe(2);
+      expect(batches[0]).toEqual([1, 10]);
+      expect(batches[1]?.[0]).toBe(11);
+      expect([15, 20]).toContain(batches[1]?.[1] as number);
+
+      expect(text).not.toBeNull();
+      const markdown = text as string;
+      for (let page = 1; page <= 15; page += 1) {
+        expect(markdown).toContain(`## Page ${page}\n\nGescannter Bericht auf Seite ${page}.`);
+      }
+      const positions = Array.from({ length: 15 }, (_, index) =>
+        markdown.indexOf(`## Page ${index + 1}\n\n`),
+      );
+      expect(positions.every((position) => position >= 0)).toBe(true);
+      expect(positions).toEqual([...positions].sort((left, right) => left - right));
+
+      const ocrCalls = (await readFile(ocrLog, "utf8")).trim().split("\n");
+      expect(ocrCalls.length).toBe(15);
+      expect(ocrCalls.every((line) => line.endsWith(" deu+eng"))).toBe(true);
+
+      // Peak PNGs in the temp directory never exceeded one batch of 10.
+      const peaks = (await readFile(peakLog, "utf8"))
+        .trim()
+        .split("\n")
+        .map(Number);
+      expect(Math.max(...peaks)).toBeLessThanOrEqual(10);
+    } finally {
+      if (originalPath === undefined) delete process.env.PATH;
+      else process.env.PATH = originalPath;
+      await rm(binDir, { recursive: true, force: true });
+      await rm(logDir, { recursive: true, force: true });
     }
   });
 });
