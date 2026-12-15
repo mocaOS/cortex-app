@@ -41,6 +41,8 @@ import {
   isVisionUnsupportedProviderError,
   parseCachedVisionCaptionJson,
   parseVisionCaptionPayload,
+  salvageVisionCaptionFromProse,
+  VISION_STRICT_JSON_RETRY_REMINDER,
   type VisionCaptionCacheRecord,
   type VisionCaptionCacheWrite,
   type VisionCaptionCompletion,
@@ -479,6 +481,128 @@ describe("OpenAICompatibleVisionClient", () => {
     expect(VISION_CAPTION_SYSTEM_PROMPT).toContain("Never invent");
     expect(VISION_CAPTION_SYSTEM_PROMPT).toContain('"confidence":0');
   });
+
+  test("extracts prose-wrapped, trailing-comma and 1-element-array JSON on attempt 1", async () => {
+    const cases: Array<{ content: string; title: string }> = [
+      {
+        content: `Sure! Here is the JSON:\n${JSON.stringify(payload({ title: "Prose wrapped" }))}\nHope that helps.`,
+        title: "Prose wrapped",
+      },
+      {
+        content: `{"title":"Comma","visible_text":"","description":"Valid desc with {braces} in string","entities":[],"relations":[],"confidence":0.6,}`,
+        title: "Comma",
+      },
+      {
+        content: `[${JSON.stringify(payload({ title: "Array wrapped" }))}]`,
+        title: "Array wrapped",
+      },
+    ];
+    for (const entry of cases) {
+      const scripted = scriptedFetch(() => jsonResponse(entry.content));
+      const client = new OpenAICompatibleVisionClient({
+        baseUrl: "https://vision.example.com/v1",
+        model: "generic-vision",
+        fetch: scripted.fetchImpl,
+        maxRateLimitWaitMs: 50,
+      });
+      const result = await client.captionImage(png());
+      expect(scripted.bodies).toHaveLength(1);
+      expect(result.payload.title).toBe(entry.title);
+      expect(result.formatRetries).toBeUndefined();
+      expect(result.salvagedFromProse).toBeUndefined();
+    }
+  });
+
+  test("one-shot strict JSON retry sums token usage from both calls", async () => {
+    const scripted = scriptedFetch((attempt) =>
+      attempt === 0
+        ? jsonResponse("Not JSON yet")
+        : jsonResponse(payload({ title: "Retried caption" })),
+    );
+    const client = new OpenAICompatibleVisionClient({
+      baseUrl: "https://vision.example.com/v1",
+      model: "generic-vision",
+      fetch: scripted.fetchImpl,
+      maxRateLimitWaitMs: 50,
+    });
+    const result = await client.captionImage(png(), {
+      meta: { parentSourceUri: "doc.md" },
+    });
+    expect(scripted.bodies).toHaveLength(2);
+    const retryBody = scripted.bodies[1] as Record<string, unknown>;
+    expect(retryBody.response_format).toEqual({ type: "json_object" });
+    expect(userPartsOf(retryBody)[0]?.text).toContain(VISION_STRICT_JSON_RETRY_REMINDER);
+    expect(result.payload.title).toBe("Retried caption");
+    expect(result.formatRetries).toBe(1);
+    expect(result.salvagedFromProse).toBeUndefined();
+    expect(result.usage).toEqual({ inputTokens: 240, outputTokens: 80 });
+  });
+
+  test("strict retry falls back once without response_format on HTTP 400", async () => {
+    const scripted = scriptedFetch((attempt) => {
+      if (attempt === 0) return jsonResponse("Not JSON yet");
+      if (attempt === 1) {
+        return errorResponse(400, "response_format is not supported by this model");
+      }
+      return jsonResponse(payload({ title: "No format fallback" }));
+    });
+    const client = new OpenAICompatibleVisionClient({
+      baseUrl: "https://vision.example.com/v1",
+      model: "generic-vision",
+      fetch: scripted.fetchImpl,
+      maxRateLimitWaitMs: 50,
+    });
+    const result = await client.captionImage(png());
+    expect(scripted.bodies).toHaveLength(3);
+    expect((scripted.bodies[1] as Record<string, unknown>).response_format).toEqual({
+      type: "json_object",
+    });
+    expect((scripted.bodies[2] as Record<string, unknown>).response_format).toBeUndefined();
+    expect(result.payload.title).toBe("No format fallback");
+    expect(result.formatRetries).toBe(1);
+    expect(result.usage).toEqual({ inputTokens: 240, outputTokens: 80 });
+  });
+
+  test("prose salvage succeeds after retry while empty and refusal answers throw", async () => {
+    const prose =
+      "A German-language process diagram showing the six-step ERP supplier migration workflow.";
+    const proseScript = scriptedFetch(() => jsonResponse(prose));
+    const proseClient = new OpenAICompatibleVisionClient({
+      baseUrl: "https://vision.example.com/v1",
+      model: "generic-vision",
+      fetch: proseScript.fetchImpl,
+      maxRateLimitWaitMs: 50,
+    });
+    const salvaged = await proseClient.captionImage(png());
+    expect(proseScript.bodies).toHaveLength(2);
+    expect(salvaged.salvagedFromProse).toBe(true);
+    expect(salvaged.formatRetries).toBe(1);
+    expect(salvaged.payload.confidence).toBe(0.5);
+    expect(salvaged.payload.description).toBe(prose);
+    expect(salvaged.payload.visible_text).toBe("");
+    expect(salvaged.payload.entities).toEqual([]);
+    expect(salvaged.payload.relations).toEqual([]);
+    expect(salvaged.payload.title.length).toBeGreaterThan(0);
+    expect(salvaged.usage).toEqual({ inputTokens: 240, outputTokens: 80 });
+
+    expect(salvageVisionCaptionFromProse("")).toBeUndefined();
+    expect(salvageVisionCaptionFromProse("too short")).toBeUndefined();
+    expect(salvageVisionCaptionFromProse("Sorry, I cannot process images")).toBeUndefined();
+    expect(salvageVisionCaptionFromProse("Sorry, I can't process this image")).toBeUndefined();
+    expect(salvageVisionCaptionFromProse('{"title":"A","description":')).toBeUndefined();
+
+    for (const content of ["", "Sorry, I cannot process images"]) {
+      const scripted = scriptedFetch(() => jsonResponse(content));
+      const client = new OpenAICompatibleVisionClient({
+        baseUrl: "https://vision.example.com/v1",
+        model: "generic-vision",
+        fetch: scripted.fetchImpl,
+        maxRateLimitWaitMs: 50,
+      });
+      expect(await rejectionCode(client.captionImage(png()))).toBe("vision.invalid_payload");
+      expect(scripted.bodies).toHaveLength(2);
+    }
+  });
 });
 
 /* -------------------------------------------------------------- fake ports */
@@ -549,14 +673,32 @@ class FakeStore implements VisionStorePort {
 
   listPendingImages(
     scopeId: string,
-    options: { sourceUri?: string; limit?: number; includeFailed?: boolean } = {},
+    options: {
+      sourceUri?: string;
+      limit?: number;
+      includeFailed?: boolean;
+      offset?: number;
+      afterId?: string;
+    } = {},
   ): VisionPendingImage[] {
     const rows = this.pending.filter(
       (image) =>
         image.scopeId === scopeId &&
         (options.sourceUri === undefined || image.parentSourceUri === options.sourceUri),
     );
-    return options.limit === undefined ? rows : rows.slice(0, options.limit);
+    let start = 0;
+    if (typeof options.afterId === "string" && options.afterId.length > 0) {
+      const anchorIndex = rows.findIndex((image) => image.id === options.afterId);
+      if (anchorIndex >= 0) start = anchorIndex + 1;
+    } else if (typeof options.offset === "number" && Number.isFinite(options.offset)) {
+      start = Math.max(0, Math.floor(options.offset));
+    }
+    // Mirrors the real store's default page size and max page cap.
+    const limit =
+      typeof options.limit === "number" && Number.isFinite(options.limit)
+        ? Math.max(1, Math.min(5_000, Math.floor(options.limit)))
+        : 100;
+    return rows.slice(start, start + limit);
   }
 
   getImageBlob(scopeId: string, imageSha256: string): VisionImageBlob | undefined {
@@ -1364,6 +1506,154 @@ describe("VisionBackfillWorker", () => {
     expect(report.imagesCaptioned).toBe(1);
     expect(store.statusOf("img-a1")).toBe("captioned");
     expect(store.statusOf("img-b1") ?? "pending").toBe("pending");
+  });
+
+  function bulkFixture(count: number): { store: FakeStore; images: VisionPendingImage[] } {
+    const images = Array.from({ length: count }, (_, index) =>
+      pendingImage({
+        id: `img-bulk-${index}`,
+        imageSha256: sha256Hex(`bulk-image-${index}`),
+      }),
+    );
+    const blobs = new Map(
+      images.map((image) => [image.imageSha256, blobFor(image.imageSha256)]),
+    );
+    return { store: new FakeStore({ pending: images, blobs }), images };
+  }
+
+  test("drains all 155 pending images past the store's default 100 page size", async () => {
+    const { store } = bulkFixture(155);
+    const client = new FakeVisionClient();
+    const report = await new VisionBackfillWorker({
+      store,
+      engine: new FakeEngine(),
+      client,
+      signer: SIGNER,
+    }).run({ scopeId: SCOPE, concurrency: 8 });
+
+    expect(report.imagesTotal).toBe(155);
+    expect(report.imagesCaptioned).toBe(155);
+    expect(report.imagesFailed).toBe(0);
+    expect(report.imagesRemaining).toBe(0);
+    expect(report.imagesUnprocessed).toBe(0);
+    expect(client.calls).toHaveLength(155);
+    expect(store.pending).toHaveLength(0);
+  });
+
+  test("bounded maxImages run captions exactly 25 of 155 and reports 130 remaining", async () => {
+    const { store } = bulkFixture(155);
+    const client = new FakeVisionClient();
+    const report = await new VisionBackfillWorker({
+      store,
+      engine: new FakeEngine(),
+      client,
+      signer: SIGNER,
+    }).run({ scopeId: SCOPE, maxImages: 25, concurrency: 4 });
+
+    expect(report.imagesTotal).toBe(25);
+    expect(report.imagesCaptioned).toBe(25);
+    expect(report.imagesRemaining).toBe(130);
+    expect(client.calls).toHaveLength(25);
+    expect(store.pending).toHaveLength(130);
+  });
+
+  test("dryRun plans all 155 when unbounded and exact remaining when maxImages is set", async () => {
+    const full = bulkFixture(155);
+    const fullClient = new FakeVisionClient();
+    const fullReport = await new VisionBackfillWorker({
+      store: full.store,
+      engine: new FakeEngine(),
+      client: fullClient,
+      signer: SIGNER,
+    }).run({ scopeId: SCOPE, dryRun: true });
+
+    expect(fullReport.imagesTotal).toBe(155);
+    expect(fullReport.modelCalls).toBe(155);
+    expect(fullReport.cacheHits).toBe(0);
+    expect(fullReport.imagesRemaining).toBe(0);
+    expect(fullClient.calls).toHaveLength(0);
+    expect(full.store.writes).toBe(0);
+    expect(full.store.pending).toHaveLength(155);
+
+    const bounded = bulkFixture(155);
+    const boundedClient = new FakeVisionClient();
+    const boundedReport = await new VisionBackfillWorker({
+      store: bounded.store,
+      engine: new FakeEngine(),
+      client: boundedClient,
+      signer: SIGNER,
+    }).run({ scopeId: SCOPE, dryRun: true, maxImages: 25 });
+
+    expect(boundedReport.imagesTotal).toBe(25);
+    expect(boundedReport.modelCalls).toBe(25);
+    expect(boundedReport.imagesRemaining).toBe(130);
+    expect(boundedClient.calls).toHaveLength(0);
+    expect(bounded.store.writes).toBe(0);
+    expect(bounded.store.pending).toHaveLength(155);
+  });
+
+  test("counts strict-JSON retries in modelCalls and sums token usage across both calls", async () => {
+    const image = pendingImage({ id: "img-retry", imageSha256: SHA_A });
+    const store = new FakeStore({
+      pending: [image],
+      blobs: new Map([[SHA_A, blobFor(SHA_A)]]),
+    });
+    const scripted = scriptedFetch((attempt) =>
+      attempt === 0
+        ? jsonResponse("Not JSON yet")
+        : jsonResponse(payload({ title: "Retried caption" })),
+    );
+    const client = new OpenAICompatibleVisionClient({
+      baseUrl: "https://vision.example.com/v1",
+      model: "fake-vision-1",
+      fetch: scripted.fetchImpl,
+      maxRateLimitWaitMs: 50,
+    });
+    const report = await new VisionBackfillWorker({
+      store,
+      engine: new FakeEngine(),
+      client,
+      signer: SIGNER,
+    }).run({ scopeId: SCOPE });
+
+    expect(scripted.bodies).toHaveLength(2);
+    expect(report.imagesCaptioned).toBe(1);
+    expect(report.modelCalls).toBe(2);
+    expect(report.formatRetries).toBe(1);
+    expect(report.inputTokens).toBe(240);
+    expect(report.outputTokens).toBe(80);
+  });
+
+  test("counts prose-salvaged captions transparently in the report", async () => {
+    const image = pendingImage({ id: "img-prose", imageSha256: SHA_A });
+    const store = new FakeStore({
+      pending: [image],
+      blobs: new Map([[SHA_A, blobFor(SHA_A)]]),
+    });
+    const engine = new FakeEngine();
+    const prose =
+      "A German-language process diagram showing the six-step ERP supplier migration workflow.";
+    const scripted = scriptedFetch(() => jsonResponse(prose));
+    const client = new OpenAICompatibleVisionClient({
+      baseUrl: "https://vision.example.com/v1",
+      model: "fake-vision-1",
+      fetch: scripted.fetchImpl,
+      maxRateLimitWaitMs: 50,
+    });
+    const report = await new VisionBackfillWorker({
+      store,
+      engine,
+      client,
+      signer: SIGNER,
+    }).run({ scopeId: SCOPE });
+
+    expect(scripted.bodies).toHaveLength(2);
+    expect(report.imagesCaptioned).toBe(1);
+    expect(report.salvagedFromProse).toBe(1);
+    expect(report.formatRetries).toBe(1);
+    expect(report.modelCalls).toBe(2);
+    expect(engine.evidence[0]?.input.content).toContain("six-step ERP supplier migration workflow");
+    expect(engine.evidence[0]?.input.metadata?.visionConfidence).toBe(0.5);
   });
 });
 

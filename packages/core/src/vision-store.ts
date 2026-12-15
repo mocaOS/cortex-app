@@ -146,10 +146,21 @@ export interface ListPendingVisionImagesOptions {
   limit?: number;
   /** Also return `failed` rows so a retry pass can pick them up. */
   includeFailed?: boolean;
+  /** Skip this many rows in the deterministic `(created_at, id)` order. */
+  offset?: number;
+  /**
+   * Return only rows strictly after this row in the deterministic
+   * `(created_at, id)` order. Stable cursor for a full drain while rows are
+   * marked terminal and leave the pending queue.
+   */
+  afterId?: string;
 }
 
+/** Alias matching callers that refer to the pending-list options by its name. */
+export type ListPendingImagesOptions = ListPendingVisionImagesOptions;
+
 const DEFAULT_PENDING_LIMIT = 100;
-const MAX_PENDING_LIMIT = 2_000;
+const MAX_PENDING_LIMIT = 5_000;
 /** Bound on one `IN (…)` list; batch forgets can carry thousands of ids. */
 const SCRUB_CHUNK = 200;
 
@@ -669,14 +680,61 @@ export class VisionStore {
       conditions.push("parent_source_uri = ?");
       params.push(sourceUri);
     }
+    const afterId = typeof options.afterId === "string" ? options.afterId.trim() : "";
+    if (afterId.length > 0) {
+      const anchor = this.get<{ created_at: number }>(
+        "SELECT created_at FROM vision_images WHERE id = ? AND scope_id = ?",
+        [afterId, scopeId],
+      );
+      if (anchor) {
+        conditions.push("(created_at > ? OR (created_at = ? AND id > ?))");
+        params.push(anchor.created_at, anchor.created_at, afterId);
+      }
+    }
+    const rawOffset =
+      typeof options.offset === "number" && Number.isFinite(options.offset)
+        ? Math.floor(options.offset)
+        : 0;
+    const offset = Math.max(0, rawOffset);
     const rows = this.all<VisionImageRow>(
       `SELECT * FROM vision_images
         WHERE ${conditions.join(" AND ")}
         ORDER BY created_at ASC, id ASC
-        LIMIT ?`,
-      [...params, limit],
+        LIMIT ? OFFSET ?`,
+      [...params, limit, offset],
     );
     return rows.map(mapImageRow);
+  }
+
+  /**
+   * Fast count of pending images in a scope without materializing any rows.
+   *
+   * Mirrors {@link listPendingImages}'s filters so a worker can report the
+   * true scope-wide total (`122 / 2,865`) and exact `imagesRemaining` after a
+   * bounded run. Never creates a table; a legacy handle answers `0`.
+   */
+  countPendingImages(
+    scopeId: string,
+    options: { sourceUri?: string; includeFailed?: boolean } = {},
+  ): number {
+    if (!visionTablesPresent(this.db)) return 0;
+    const statuses = options.includeFailed ? ["pending", "failed"] : ["pending"];
+    const conditions = ["scope_id = ?", `status IN (${placeholders(statuses.length)})`];
+    const params: unknown[] = [scopeId, ...statuses];
+    const sourceUri = typeof options.sourceUri === "string" ? options.sourceUri.trim() : "";
+    if (sourceUri.length > 0) {
+      conditions.push("parent_source_uri = ?");
+      params.push(sourceUri);
+    }
+    try {
+      const row = this.get<{ n: number | null }>(
+        `SELECT COUNT(*) AS n FROM vision_images WHERE ${conditions.join(" AND ")}`,
+        params,
+      );
+      return Math.max(0, Number(row?.n ?? 0));
+    } catch {
+      return 0;
+    }
   }
 
   // ---- blobs ----
