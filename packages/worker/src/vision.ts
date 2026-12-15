@@ -55,7 +55,6 @@ import {
   CompilerLlmError,
   MAX_RATE_LIMIT_RETRIES,
   estimateTokenCount,
-  extractJsonFromText,
   isVeniceEndpointUrl,
   resolveRateLimitWaitMs,
   stripThinkingBlocks,
@@ -188,6 +187,9 @@ export interface VisionCaptionPromptMeta {
   mediaName?: string;
 }
 
+/** Alias used by the prose-salvage helper. */
+export type VisionCaptionMeta = VisionCaptionPromptMeta;
+
 /** Per-call options; every field is optional and trailing. */
 export interface VisionCaptionRequestOptions {
   signal?: AbortSignal;
@@ -200,6 +202,10 @@ export interface VisionCaptionRequestOptions {
 export interface VisionCaptionCompletion {
   payload: VisionCaptionPayload;
   usage: CompilerLlmUsage;
+  /** True when descriptive prose was salvaged after JSON attempts failed. */
+  salvagedFromProse?: boolean;
+  /** Number of bounded strict-JSON retries used for this caption. */
+  formatRetries?: number;
 }
 
 /**
@@ -397,6 +403,247 @@ export function parseVisionCaptionPayload(value: unknown): VisionCaptionPayload 
   };
 }
 
+/** Removes Markdown code fences, keeping their inner text. */
+function stripMarkdownCodeFences(text: string): string {
+  let out = text;
+  const fenced = /```(?:json|JSON)?\s*([\s\S]*?)```/g;
+  let match: RegExpExecArray | null;
+  let replaced = false;
+  while ((match = fenced.exec(text)) !== null) {
+    if (typeof match[1] === "string") {
+      out = out.replace(match[0], match[1]);
+      replaced = true;
+      break;
+    }
+  }
+  if (!replaced && /^```/.test(out.trim())) {
+    out = out.trim().replace(/^```(?:json|JSON)?\s*/u, "").replace(/```$/u, "");
+  }
+  return out.trim();
+}
+
+function tryParseJsonText(text: string): { ok: true; value: unknown } | { ok: false } {
+  try {
+    return { ok: true, value: JSON.parse(text) as unknown };
+  } catch {
+    return { ok: false };
+  }
+}
+
+/** Removes trailing commas before `}` / `]` outside JSON strings. */
+function stripTrailingCommasJson(text: string): string {
+  let out = "";
+  let inString = false;
+  let escaped = false;
+  for (let index = 0; index < text.length; index += 1) {
+    const char = text[index] as string;
+    if (inString) {
+      out += char;
+      if (escaped) {
+        escaped = false;
+      } else if (char === "\\") {
+        escaped = true;
+      } else if (char === '"') {
+        inString = false;
+      }
+      continue;
+    }
+    if (char === '"') {
+      inString = true;
+      out += char;
+      continue;
+    }
+    if (char === ",") {
+      let next = index + 1;
+      while (next < text.length && /\s/u.test(text[next] as string)) next += 1;
+      const following = text[next];
+      if (following === "}" || following === "]") continue;
+    }
+    out += char;
+  }
+  return out;
+}
+
+/**
+ * Scans for balanced `{...}` / `[...]` spans while respecting JSON string
+ * literals and `\"` escapes. Never trips on a `}` embedded in a string and
+ * never naively slices from the first `{` to the last `}`.
+ */
+function extractBalancedJsonCandidates(text: string): string[] {
+  const candidates: string[] = [];
+  for (let start = 0; start < text.length; start += 1) {
+    const first = text[start];
+    if (first !== "{" && first !== "[") continue;
+    const stack: string[] = [];
+    let inString = false;
+    let escaped = false;
+    for (let index = start; index < text.length; index += 1) {
+      const char = text[index] as string;
+      if (inString) {
+        if (escaped) {
+          escaped = false;
+        } else if (char === "\\") {
+          escaped = true;
+        } else if (char === '"') {
+          inString = false;
+        }
+        continue;
+      }
+      if (char === '"') {
+        inString = true;
+        continue;
+      }
+      if (char === "{" || char === "[") {
+        stack.push(char === "{" ? "}" : "]");
+        continue;
+      }
+      if (char === "}" || char === "]") {
+        const expected = stack[stack.length - 1];
+        if (expected !== char) {
+          stack.length = 0;
+          break;
+        }
+        stack.pop();
+        if (stack.length === 0) {
+          candidates.push(text.slice(start, index + 1));
+          break;
+        }
+      }
+    }
+  }
+  return candidates;
+}
+
+/** Unwraps a 1-element array wrapping one plain object. */
+function unwrapSingleObjectArray(value: unknown): unknown {
+  if (Array.isArray(value) && value.length === 1) {
+    const first = value[0];
+    if (first !== null && typeof first === "object" && !Array.isArray(first)) return first;
+  }
+  return value;
+}
+
+/**
+ * Robust JSON extraction for vision caption answers.
+ *
+ * Strips `<think>` blocks and markdown fences, tries a direct parse, then
+ * balanced `{...}` / `[...]` scan (string- and escape-aware) with trailing
+ * commas fixed. A 1-element array `[{...}]` is unwrapped to its object.
+ * Throws `CompilerLlmError("vision.invalid_payload")` when nothing parses.
+ */
+export function extractJsonFromText(raw: string): unknown {
+  if (typeof raw !== "string" || raw.trim().length === 0) {
+    throw new CompilerLlmError("vision.invalid_payload", "caption response was empty", {
+      preview: "",
+    });
+  }
+  const base = stripThinkingBlocks(raw).trim();
+  const strippedFences = stripMarkdownCodeFences(base);
+  const seen = new Set<string>();
+  const directCandidates: string[] = [];
+  const addDirect = (value: string): void => {
+    const trimmed = value.trim();
+    if (trimmed.length > 0 && !seen.has(trimmed)) {
+      seen.add(trimmed);
+      directCandidates.push(trimmed);
+    }
+  };
+  addDirect(base);
+  addDirect(strippedFences);
+  const fencePattern = /```(?:json|JSON)?\s*([\s\S]*?)```/g;
+  let fenceMatch: RegExpExecArray | null;
+  while ((fenceMatch = fencePattern.exec(base)) !== null) {
+    if (typeof fenceMatch[1] === "string") addDirect(fenceMatch[1]);
+  }
+  for (const candidate of directCandidates) {
+    const parsed = tryParseJsonText(candidate);
+    if (parsed.ok) return unwrapSingleObjectArray(parsed.value);
+    const fixed = tryParseJsonText(stripTrailingCommasJson(candidate));
+    if (fixed.ok) return unwrapSingleObjectArray(fixed.value);
+  }
+
+  const balanced: string[] = [];
+  const seenBalanced = new Set<string>();
+  for (const source of [base, strippedFences]) {
+    for (const candidate of extractBalancedJsonCandidates(source)) {
+      if (!seenBalanced.has(candidate)) {
+        seenBalanced.add(candidate);
+        balanced.push(candidate);
+      }
+    }
+  }
+  balanced.sort((left, right) => right.length - left.length);
+  for (const candidate of balanced) {
+    const parsed = tryParseJsonText(candidate);
+    if (parsed.ok) return unwrapSingleObjectArray(parsed.value);
+    const fixed = tryParseJsonText(stripTrailingCommasJson(candidate));
+    if (fixed.ok) return unwrapSingleObjectArray(fixed.value);
+  }
+
+  throw new CompilerLlmError("vision.invalid_payload", "caption response was not a JSON object", {
+    preview: base.slice(0, 240),
+  });
+}
+
+const VISION_PROSE_REFUSAL_PATTERNS: readonly RegExp[] = [
+  /\b(?:sorry|apologies)\b[^.!?\n]{0,80}\b(?:can(?:'t|not|\s+not)|unable|not\s+able)\b/i,
+  /\b(?:i|we)\s+(?:can(?:'t|not|\s+not)|am\s+unable|are\s+unable|am\s+not\s+able|are\s+not\s+able)\b[^.!?\n]{0,80}\b(?:image|images|picture|photo|view|see|process|access|read)\b/i,
+  /\b(?:unable|not\s+able)\s+to\s+(?:view|see|process|access|read)\s+(?:the\s+|this\s+)?(?:image|images|picture|photo)\b/i,
+  /\bno\s+(?:image|picture|photo)\s+(?:was\s+|is\s+)?(?:provided|attached|found|included)\b/i,
+  /\bas an ai\b/i,
+  /\b(?:error|failed)\s*:\s*/i,
+];
+
+function looksLikeJsonFragment(text: string): boolean {
+  const trimmed = text.trim();
+  if (trimmed.length === 0) return true;
+  if (/^[[\]{}]/u.test(trimmed)) return true;
+  if (/^"[^"\n]{1,64}"\s*:/u.test(trimmed)) return true;
+  return false;
+}
+
+function deriveSalvageTitle(text: string, meta?: VisionCaptionMeta): string {
+  const firstLine =
+    text
+      .split(/\r?\n/u)
+      .map((line) => line.trim())
+      .find((line) => line.length > 0) ?? text;
+  const cleaned = firstLine.replace(/^#+\s*/u, "").replace(/^[-*]\s+/u, "").trim();
+  const firstSentence = cleaned.split(/(?<=[.!?])\s+/u)[0]?.trim() ?? cleaned;
+  const title = cleanInline(firstSentence.replace(/[.!?]+$/u, ""), 200);
+  if (title.length > 0) return title;
+  const mediaName = typeof meta?.mediaName === "string" ? meta.mediaName.trim() : "";
+  if (mediaName.length > 0) return `Image: ${mediaName}`;
+  const source = typeof meta?.parentSourceUri === "string" ? meta.parentSourceUri.trim() : "";
+  if (source.length > 0) return `Image from ${source}`;
+  return "Captioned image";
+}
+
+/**
+ * Salvages readable descriptive prose when a model refuses to answer with
+ * JSON even after the strict retry. Returns `undefined` for empty text, short
+ * stubs, refusals/error messages or JSON syntax fragments so the caller still
+ * throws `vision.invalid_payload` for genuinely unusable answers.
+ */
+export function salvageVisionCaptionFromProse(
+  content: string,
+  meta?: VisionCaptionMeta,
+): VisionCaptionPayload | undefined {
+  if (typeof content !== "string") return undefined;
+  const stripped = stripMarkdownCodeFences(stripThinkingBlocks(content)).trim();
+  if (stripped.length < 30) return undefined;
+  if (looksLikeJsonFragment(stripped)) return undefined;
+  if (VISION_PROSE_REFUSAL_PATTERNS.some((pattern) => pattern.test(stripped))) return undefined;
+  return {
+    title: deriveSalvageTitle(stripped, meta),
+    visible_text: "",
+    description: stripped.slice(0, 4_000),
+    entities: [],
+    relations: [],
+    confidence: 0.5,
+  };
+}
+
 /**
  * True when a caption carries no usable signal: unreadable, decorative or
  * blank. Requires all three gates so a low-confidence but legible image still
@@ -447,7 +694,16 @@ export interface OpenAICompatibleVisionClientOptions {
   maxTokens?: number;
   /** Override the caption system prompt (the cache key re-hashes it). */
   systemPrompt?: string;
+  /**
+   * Bounded strict-JSON retries when an HTTP 200 answer is not parseable as a
+   * caption object. Default `1`; `0` disables the retry.
+   */
+  maxFormatRetries?: number;
 }
+
+/** Strict reminder appended to the user prompt on the one-shot JSON retry. */
+export const VISION_STRICT_JSON_RETRY_REMINDER =
+  "Your previous response was not a valid JSON object. Return ONLY a single valid JSON object with keys title, visible_text, description, entities, relations, confidence — no markdown fences, no commentary.";
 
 /** Abort-aware sleep: `false` the moment `signal` aborts, timer always cleared. */
 function waitForRetry(ms: number, signal?: AbortSignal): Promise<boolean> {
@@ -472,6 +728,18 @@ function rejectsThinkingParameter(status: number, body: string, venice: boolean)
   return venice
     ? lower.includes("reasoning_effort") || lower.includes("reasoning effort")
     : lower.includes("chat_template_kwargs") || lower.includes("enable_thinking");
+}
+
+/** True when a 400/422 body rejects the `response_format: json_object` field. */
+function rejectsResponseFormatParameter(status: number, body: string): boolean {
+  if (status !== 400 && status !== 422) return false;
+  const lower = body.toLowerCase();
+  return (
+    lower.includes("response_format") ||
+    lower.includes("response format") ||
+    lower.includes("response-format") ||
+    lower.includes("json_object")
+  );
 }
 
 /**
@@ -620,9 +888,12 @@ export class OpenAICompatibleVisionClient implements VisionLlmClient {
   private readonly disableThinking: boolean;
   private readonly maxRateLimitWaitMs: number;
   private readonly maxTokens: number;
+  private readonly maxFormatRetries: number;
   private readonly veniceEndpoint: boolean;
   /** `null` until the endpoint answered once; `false` after it rejected the flag. */
   private thinkingFlagAccepted: boolean | null = null;
+  /** `null` until the endpoint answered once; `false` after it rejected `response_format`. */
+  private responseFormatAccepted: boolean | null = null;
 
   constructor(options: OpenAICompatibleVisionClientOptions) {
     if (!options || typeof options.baseUrl !== "string" || options.baseUrl.trim().length === 0) {
@@ -664,6 +935,10 @@ export class OpenAICompatibleVisionClient implements VisionLlmClient {
       typeof options.maxTokens === "number" && Number.isFinite(options.maxTokens)
         ? Math.max(1, Math.floor(options.maxTokens))
         : VISION_DEFAULT_MAX_TOKENS;
+    this.maxFormatRetries =
+      typeof options.maxFormatRetries === "number" && Number.isFinite(options.maxFormatRetries)
+        ? Math.min(5, Math.max(0, Math.floor(options.maxFormatRetries)))
+        : 1;
     this.veniceEndpoint = isVeniceEndpointUrl(this.url);
 
     if (typeof this.fetchImpl !== "function") {
@@ -682,7 +957,7 @@ export class OpenAICompatibleVisionClient implements VisionLlmClient {
     const imageUrl = buildVisionImageDataUrl({ ...image });
     const signal = options.signal;
     const systemPrompt = options.systemPrompt ?? this.systemPrompt;
-    const userPrompt = buildVisionCaptionUserPrompt(options.meta ?? {});
+    const baseUserPrompt = buildVisionCaptionUserPrompt(options.meta ?? {});
     const maxTokens = Math.max(1, Math.floor(options.maxTokens ?? this.maxTokens));
 
     const headers: Record<string, string> = {
@@ -699,132 +974,209 @@ export class OpenAICompatibleVisionClient implements VisionLlmClient {
       });
     if (signal?.aborted) throw abortedError();
 
-    let includeThinkingFlag = this.disableThinking && this.thinkingFlagAccepted !== false;
-    let thinkingFallbackUsed = false;
-    let rateLimitRetries = 0;
+    let totalInputTokens = 0;
+    let totalOutputTokens = 0;
+    let totalCachedTokens: number | undefined;
+    const addUsage = (usage: CompilerLlmUsage): void => {
+      totalInputTokens += Math.max(0, Math.round(usage.inputTokens));
+      totalOutputTokens += Math.max(0, Math.round(usage.outputTokens));
+      if (typeof usage.cachedInputTokens === "number" && Number.isFinite(usage.cachedInputTokens)) {
+        totalCachedTokens =
+          (totalCachedTokens ?? 0) + Math.max(0, Math.round(usage.cachedInputTokens));
+      }
+    };
+    const aggregatedUsage = (): CompilerLlmUsage => ({
+      inputTokens: totalInputTokens,
+      outputTokens: totalOutputTokens,
+      ...(totalCachedTokens !== undefined ? { cachedInputTokens: totalCachedTokens } : {}),
+    });
 
-    for (;;) {
+    let formatRetries = 0;
+    let lastContent = "";
+    let lastInvalidError: CompilerLlmError | undefined;
+
+    for (let attempt = 0; attempt <= this.maxFormatRetries; attempt += 1) {
+      if (attempt > 0) formatRetries += 1;
       if (signal?.aborted) throw abortedError();
-      const controller = new AbortController();
-      let timedOut = false;
-      const timer = setTimeout(() => {
-        timedOut = true;
-        controller.abort();
-      }, this.timeoutMs);
-      const onCallerAbort = (): void => controller.abort();
-      signal?.addEventListener("abort", onCallerAbort, { once: true });
-      let text: string;
-      let status: number;
-      let rateLimitHeaders: Headers | undefined;
-      try {
-        const response = await this.fetchImpl(this.url, {
-          method: "POST",
-          headers,
-          signal: controller.signal,
-          body: JSON.stringify({
-            model: this.model,
-            temperature: this.temperature,
-            max_tokens: maxTokens,
-            response_format: { type: "json_object" },
-            ...(this.veniceEndpoint
-              ? {
-                  venice_parameters: { include_venice_system_prompt: false },
-                  ...(includeThinkingFlag ? { reasoning_effort: "none" } : {}),
-                }
-              : includeThinkingFlag
-                ? { chat_template_kwargs: { enable_thinking: false } }
-                : {}),
-            messages: [
-              { role: "system", content: systemPrompt },
-              {
-                role: "user",
-                content: [
-                  { type: "text", text: userPrompt },
-                  { type: "image_url", image_url: { url: imageUrl } },
-                ],
-              },
-            ],
-          }),
-        });
-        status = response.status;
-        rateLimitHeaders = response.headers;
-        text = await response.text();
-      } catch (error) {
-        // Caller cancellation wins over the local timeout.
+      const userPrompt =
+        attempt > 0
+          ? `${baseUserPrompt}\n${VISION_STRICT_JSON_RETRY_REMINDER}`
+          : baseUserPrompt;
+
+      let includeThinkingFlag = this.disableThinking && this.thinkingFlagAccepted !== false;
+      let includeResponseFormat = this.responseFormatAccepted !== false;
+      let thinkingFallbackUsed = false;
+      let responseFormatFallbackUsed = false;
+      let rateLimitRetries = 0;
+      let content = "";
+
+      for (;;) {
         if (signal?.aborted) throw abortedError();
-        if (error instanceof Error && error.name === "AbortError") {
+        const controller = new AbortController();
+        let timedOut = false;
+        const timer = setTimeout(() => {
+          timedOut = true;
+          controller.abort();
+        }, this.timeoutMs);
+        const onCallerAbort = (): void => controller.abort();
+        signal?.addEventListener("abort", onCallerAbort, { once: true });
+        let text: string;
+        let status: number;
+        let rateLimitHeaders: Headers | undefined;
+        try {
+          const response = await this.fetchImpl(this.url, {
+            method: "POST",
+            headers,
+            signal: controller.signal,
+            body: JSON.stringify({
+              model: this.model,
+              temperature: this.temperature,
+              max_tokens: maxTokens,
+              ...(includeResponseFormat ? { response_format: { type: "json_object" } } : {}),
+              ...(this.veniceEndpoint
+                ? {
+                    venice_parameters: { include_venice_system_prompt: false },
+                    ...(includeThinkingFlag ? { reasoning_effort: "none" } : {}),
+                  }
+                : includeThinkingFlag
+                  ? { chat_template_kwargs: { enable_thinking: false } }
+                  : {}),
+              messages: [
+                { role: "system", content: systemPrompt },
+                {
+                  role: "user",
+                  content: [
+                    { type: "text", text: userPrompt },
+                    { type: "image_url", image_url: { url: imageUrl } },
+                  ],
+                },
+              ],
+            }),
+          });
+          status = response.status;
+          rateLimitHeaders = response.headers;
+          text = await response.text();
+        } catch (error) {
+          // Caller cancellation wins over the local timeout.
+          if (signal?.aborted) throw abortedError();
+          if (error instanceof Error && error.name === "AbortError") {
+            throw new CompilerLlmError(
+              "llm.timeout",
+              timedOut
+                ? `vision endpoint timed out after ${this.timeoutMs}ms`
+                : "vision request aborted",
+              { endpoint: this.endpointLabel, model: this.model },
+            );
+          }
           throw new CompilerLlmError(
-            "llm.timeout",
-            timedOut
-              ? `vision endpoint timed out after ${this.timeoutMs}ms`
-              : "vision request aborted",
+            "llm.transport_error",
+            error instanceof Error ? error.message : String(error),
             { endpoint: this.endpointLabel, model: this.model },
           );
+        } finally {
+          clearTimeout(timer);
+          signal?.removeEventListener("abort", onCallerAbort);
         }
-        throw new CompilerLlmError(
-          "llm.transport_error",
-          error instanceof Error ? error.message : String(error),
-          { endpoint: this.endpointLabel, model: this.model },
-        );
-      } finally {
-        clearTimeout(timer);
-        signal?.removeEventListener("abort", onCallerAbort);
-      }
 
-      if (status === 429 && rateLimitRetries < MAX_RATE_LIMIT_RETRIES) {
-        const waitMs = resolveRateLimitWaitMs(rateLimitHeaders, rateLimitRetries, {
-          maxRateLimitWaitMs: this.maxRateLimitWaitMs,
-        });
-        rateLimitRetries += 1;
-        const elapsed = await waitForRetry(waitMs, signal);
-        if (!elapsed || signal?.aborted) throw abortedError();
-        continue;
-      }
+        if (status === 429 && rateLimitRetries < MAX_RATE_LIMIT_RETRIES) {
+          const waitMs = resolveRateLimitWaitMs(rateLimitHeaders, rateLimitRetries, {
+            maxRateLimitWaitMs: this.maxRateLimitWaitMs,
+          });
+          rateLimitRetries += 1;
+          const elapsed = await waitForRetry(waitMs, signal);
+          if (!elapsed || signal?.aborted) throw abortedError();
+          continue;
+        }
 
-      if (status < 200 || status >= 300) {
-        if (includeThinkingFlag && !thinkingFallbackUsed) {
-          if (rejectsThinkingParameter(status, text, this.veniceEndpoint)) {
+        if (status < 200 || status >= 300) {
+          if (
+            includeThinkingFlag &&
+            !thinkingFallbackUsed &&
+            rejectsThinkingParameter(status, text, this.veniceEndpoint)
+          ) {
             this.thinkingFlagAccepted = false;
             includeThinkingFlag = false;
             thinkingFallbackUsed = true;
             continue;
           }
-        }
-        /**
-         * A provider that cannot see images at all stops the whole backfill:
-         * the worker reports `vision_unavailable` instead of cooking every
-         * remaining image into a `failed` row.
-         */
-        if (isVisionUnsupportedProviderError(status, text)) {
+          if (
+            includeResponseFormat &&
+            !responseFormatFallbackUsed &&
+            rejectsResponseFormatParameter(status, text)
+          ) {
+            this.responseFormatAccepted = false;
+            includeResponseFormat = false;
+            responseFormatFallbackUsed = true;
+            continue;
+          }
+          /**
+           * A provider that cannot see images at all stops the whole backfill:
+           * the worker reports `vision_unavailable` instead of cooking every
+           * remaining image into a `failed` row.
+           */
+          if (isVisionUnsupportedProviderError(status, text)) {
+            throw new CompilerLlmError(
+              "vision.unsupported",
+              `vision endpoint rejected image input with HTTP ${status}`,
+              { status, body: text.slice(0, 500), endpoint: this.endpointLabel, model: this.model },
+            );
+          }
           throw new CompilerLlmError(
-            "vision.unsupported",
-            `vision endpoint rejected image input with HTTP ${status}`,
-            { status, body: text.slice(0, 500), endpoint: this.endpointLabel, model: this.model },
+            "llm.http_error",
+            `vision endpoint answered HTTP ${status}`,
+            { status, body: text.slice(0, 500) },
           );
         }
-        throw new CompilerLlmError(
-          "llm.http_error",
-          `vision endpoint answered HTTP ${status}`,
-          { status, body: text.slice(0, 500) },
-        );
-      }
-      if (includeThinkingFlag) this.thinkingFlagAccepted = true;
+        if (includeThinkingFlag) this.thinkingFlagAccepted = true;
+        if (includeResponseFormat) this.responseFormatAccepted = true;
 
-      let parsed: unknown;
+        let parsed: unknown;
+        try {
+          parsed = JSON.parse(text) as unknown;
+        } catch {
+          throw new CompilerLlmError("llm.invalid_response", "endpoint response was not JSON", {
+            preview: text.slice(0, 240),
+          });
+        }
+
+        content = stripThinkingBlocks(extractVisionMessageContent(parsed));
+        const usage = normalizeVisionUsage(parsed, `${systemPrompt}\n${userPrompt}`, content);
+        addUsage(usage);
+        break;
+      }
+
+      lastContent = content;
       try {
-        parsed = JSON.parse(text) as unknown;
-      } catch {
-        throw new CompilerLlmError("llm.invalid_response", "endpoint response was not JSON", {
-          preview: text.slice(0, 240),
-        });
+        const json = extractJsonFromText(content);
+        const payload = parseVisionCaptionPayload(json);
+        return {
+          payload,
+          usage: aggregatedUsage(),
+          ...(formatRetries > 0 ? { formatRetries } : {}),
+        };
+      } catch (error) {
+        if (error instanceof CompilerLlmError && error.code === "vision.invalid_payload") {
+          lastInvalidError = error;
+          if (attempt < this.maxFormatRetries) continue;
+        } else {
+          throw error;
+        }
       }
-
-      const content = stripThinkingBlocks(extractVisionMessageContent(parsed));
-      const json = extractJsonFromText(content);
-      const payload = parseVisionCaptionPayload(json);
-      const usage = normalizeVisionUsage(parsed, `${systemPrompt}\n${userPrompt}`, content);
-      return { payload, usage };
     }
+
+    const salvaged = salvageVisionCaptionFromProse(lastContent, options.meta);
+    if (salvaged !== undefined) {
+      return {
+        payload: salvaged,
+        usage: aggregatedUsage(),
+        salvagedFromProse: true,
+        ...(formatRetries > 0 ? { formatRetries } : {}),
+      };
+    }
+    if (lastInvalidError !== undefined) throw lastInvalidError;
+    throw new CompilerLlmError("vision.invalid_payload", "caption response was not a JSON object", {
+      preview: lastContent.slice(0, 240),
+    });
   }
 }
 
@@ -1013,8 +1365,23 @@ export interface VisionImageBlob {
 export interface VisionStorePort {
   listPendingImages(
     scopeId: string,
-    options?: { sourceUri?: string; limit?: number; includeFailed?: boolean },
+    options?: {
+      sourceUri?: string;
+      limit?: number;
+      includeFailed?: boolean;
+      offset?: number;
+      afterId?: string;
+    },
   ): VisionPendingImage[] | Promise<VisionPendingImage[]>;
+  /**
+   * Fast `SELECT COUNT(*)` of pending images (no row materialization). Optional
+   * so existing mocks stay backwards-compatible; when present the worker uses
+   * it for exact scope-wide totals and `imagesRemaining`.
+   */
+  countPendingImages?(
+    scopeId: string,
+    options?: { sourceUri?: string; includeFailed?: boolean },
+  ): number | Promise<number>;
   getImageBlob(
     scopeId: string,
     imageSha256: string,
@@ -1114,6 +1481,12 @@ export interface VisionBackfillProgress {
   fromCache: boolean;
   modelCalls: number;
   cacheHits: number;
+  /** Pending images still remaining after this event (best available count). */
+  imagesRemaining: number;
+  /** Captions salvaged from descriptive prose after JSON attempts failed. */
+  salvagedFromProse?: number;
+  /** Bounded strict-JSON retries used so far. */
+  formatRetries?: number;
 }
 
 export interface VisionBackfillError {
@@ -1139,6 +1512,12 @@ export interface VisionBackfillReport {
   elapsedMs: number;
   /** Pending images not reached because the run aborted or vision was missing. */
   imagesUnprocessed: number;
+  /** Pending images still left in the scope after this run. */
+  imagesRemaining: number;
+  /** Captions salvaged from descriptive prose after JSON attempts failed. */
+  salvagedFromProse?: number;
+  /** Bounded strict-JSON retries used across this run. */
+  formatRetries?: number;
   errors: VisionBackfillError[];
 }
 
@@ -1252,9 +1631,13 @@ export class VisionBackfillWorker {
       visionUnavailable: false,
       elapsedMs: 0,
       imagesUnprocessed: 0,
+      imagesRemaining: 0,
+      salvagedFromProse: 0,
+      formatRetries: 0,
       errors: [],
     };
 
+    const PAGE_SIZE = 200;
     const promptHash = this.client.promptHash ?? VISION_PROMPT_HASH;
     const maxImages =
       typeof options.maxImages === "number" && Number.isFinite(options.maxImages)
@@ -1265,30 +1648,123 @@ export class VisionBackfillWorker {
         ? options.sourceUri.trim()
         : undefined;
 
-    let images: VisionPendingImage[] = await this.store.listPendingImages(scopeId, {
-      ...(sourceUri !== undefined ? { sourceUri } : {}),
-      ...(maxImages !== undefined ? { limit: maxImages } : {}),
-    });
-    if (!Array.isArray(images)) images = [];
-    // The store owns the filter, but a port implementation that returns extra
-    // rows must never caption an image the caller excluded.
-    images = images.filter(
-      (image) =>
-        image !== null &&
-        image !== undefined &&
-        (sourceUri === undefined || image.parentSourceUri === sourceUri),
-    );
-    if (maxImages !== undefined) images = images.slice(0, maxImages);
-    report.imagesTotal = images.length;
+    /** Filters the store's answer both by shape and by the caller's scope filter. */
+    const normalizeRows = (raw: unknown): VisionPendingImage[] => {
+      if (!Array.isArray(raw)) return [];
+      return raw.filter(
+        (image): image is VisionPendingImage =>
+          image !== null &&
+          typeof image === "object" &&
+          typeof (image as VisionPendingImage).id === "string" &&
+          (sourceUri === undefined ||
+            (image as VisionPendingImage).parentSourceUri === sourceUri),
+      );
+    };
+
+    const listPage = async (
+      limit: number,
+      page: { offset?: number; afterId?: string } = {},
+    ): Promise<VisionPendingImage[]> => {
+      try {
+        const raw = await this.store.listPendingImages(scopeId, {
+          ...(sourceUri !== undefined ? { sourceUri } : {}),
+          limit,
+          ...(page.offset !== undefined ? { offset: page.offset } : {}),
+          ...(page.afterId !== undefined ? { afterId: page.afterId } : {}),
+        });
+        return normalizeRows(raw);
+      } catch {
+        return [];
+      }
+    };
+
+    const readTotalPending = async (): Promise<number | undefined> => {
+      if (typeof this.store.countPendingImages !== "function") return undefined;
+      try {
+        const count = await this.store.countPendingImages(
+          scopeId,
+          sourceUri !== undefined ? { sourceUri } : {},
+        );
+        if (typeof count === "number" && Number.isFinite(count)) {
+          return Math.max(0, Math.floor(count));
+        }
+      } catch {
+        // An unavailable counter falls back to paging.
+      }
+      return undefined;
+    };
+
+    const collectPending = async (stopAt?: number): Promise<VisionPendingImage[]> => {
+      const seen = new Set<string>();
+      const collected: VisionPendingImage[] = [];
+      let offset = 0;
+      for (;;) {
+        if (stopAt !== undefined && collected.length >= stopAt) break;
+        const pageLimit =
+          stopAt !== undefined
+            ? Math.min(PAGE_SIZE, Math.max(1, stopAt - collected.length))
+            : PAGE_SIZE;
+        const page = await listPage(pageLimit, { offset });
+        if (page.length === 0) break;
+        let added = 0;
+        for (const image of page) {
+          if (seen.has(image.id)) continue;
+          seen.add(image.id);
+          collected.push(image);
+          added += 1;
+          if (stopAt !== undefined && collected.length >= stopAt) break;
+        }
+        if (added === 0) break;
+        offset += page.length;
+      }
+      return collected;
+    };
+
+    const scanPendingFallback = async (): Promise<number> => {
+      const seen = new Set<string>();
+      let offset = 0;
+      for (;;) {
+        const page = await listPage(PAGE_SIZE, { offset });
+        if (page.length === 0) break;
+        let added = 0;
+        for (const image of page) {
+          if (seen.has(image.id)) continue;
+          seen.add(image.id);
+          added += 1;
+        }
+        if (added === 0) break;
+        offset += page.length;
+      }
+      return seen.size;
+    };
+
+    let totalPending = await readTotalPending();
 
     /* ------------------------------------------------------------- dry run */
     if (report.dryRun) {
-      for (const image of images) {
+      let collected: VisionPendingImage[];
+      if (totalPending !== undefined && maxImages !== undefined) {
+        // Count is exact; only the planned rows need a cache probe.
+        collected = await collectPending(Math.min(totalPending, maxImages));
+      } else {
+        // No count or an unbounded plan: page through every pending row so
+        // the plan is scope-wide instead of silently stopping at a page cap.
+        collected = await collectPending(undefined);
+        if (totalPending === undefined) totalPending = collected.length;
+      }
+      const planned =
+        maxImages !== undefined ? collected.slice(0, maxImages) : collected;
+      report.imagesTotal = planned.length;
+      for (const image of planned) {
         // A cache read/parse failure is a miss, never a crashed plan.
         const cached = await this.readCachedCaption(image, { scopeId, promptHash });
         if (cached !== undefined) report.cacheHits += 1;
       }
       report.modelCalls = Math.max(0, report.imagesTotal - report.cacheHits);
+      report.imagesRemaining = Math.max(
+        0,
+        (totalPending ?? collected.length) - planned.length,
+      );
       report.elapsedMs = Date.now() - startedAt;
       return report;
     }
@@ -1299,74 +1775,172 @@ export class VisionBackfillWorker {
     const signal = options.signal;
     const stopped = { aborted: false, visionUnavailable: false };
     const inFlight = new Map<string, Promise<VisionCaptionCompletion>>();
+    const attemptedIds = new Set<string>();
     let processed = 0;
-    let cursor = 0;
+    let cursorId: string | undefined;
+    let firstFetch = true;
+    let progressTotal =
+      totalPending !== undefined
+        ? maxImages !== undefined
+          ? Math.min(totalPending, maxImages)
+          : totalPending
+        : 0;
 
-    const pool = Array.from(
-      { length: Math.min(concurrency, Math.max(images.length, 0)) },
-      async (): Promise<void> => {
-        for (;;) {
-          if (stopped.aborted || stopped.visionUnavailable) return;
-          if (signal?.aborted) {
-            stopped.aborted = true;
-            return;
-          }
-          const index = cursor;
-          cursor += 1;
-          if (index >= images.length) return;
-          const image = images[index];
-          if (image === undefined) return;
+    const poolPage = async (pageImages: VisionPendingImage[]): Promise<void> => {
+      let cursor = 0;
+      const pool = Array.from(
+        { length: Math.min(concurrency, Math.max(pageImages.length, 0)) },
+        async (): Promise<void> => {
+          for (;;) {
+            if (stopped.aborted || stopped.visionUnavailable) return;
+            if (signal?.aborted) {
+              stopped.aborted = true;
+              return;
+            }
+            const index = cursor;
+            cursor += 1;
+            if (index >= pageImages.length) return;
+            const image = pageImages[index];
+            if (image === undefined) return;
 
-          const outcome = await this.captionOne(image, {
-            scopeId,
-            promptHash,
-            threshold,
-            storeMedia: options.storeMedia !== false,
-            ...(signal !== undefined ? { signal } : {}),
-            progress: (status, fromCache) => {
-              processed += 1;
-              if (options.onProgress === undefined) return;
-              try {
-                options.onProgress({
-                  scopeId,
-                  processed,
-                  total: images.length,
-                  imageId: image.id,
-                  status,
-                  fromCache,
-                  modelCalls: report.modelCalls,
-                  cacheHits: report.cacheHits,
-                });
-              } catch {
-                // An observer that throws never breaks a paid run.
-              }
-            },
-            report,
-            inFlight,
-          });
+            const outcome = await this.captionOne(image, {
+              scopeId,
+              promptHash,
+              threshold,
+              storeMedia: options.storeMedia !== false,
+              ...(signal !== undefined ? { signal } : {}),
+              progress: (status, fromCache) => {
+                processed += 1;
+                if (options.onProgress === undefined) return;
+                const terminal =
+                  report.imagesCaptioned +
+                  report.imagesSkippedLowSignal +
+                  report.imagesFailed;
+                const scopeTotal = totalPending ?? progressTotal;
+                try {
+                  options.onProgress({
+                    scopeId,
+                    processed,
+                    total: progressTotal,
+                    imageId: image.id,
+                    status,
+                    fromCache,
+                    modelCalls: report.modelCalls,
+                    cacheHits: report.cacheHits,
+                    imagesRemaining: Math.max(0, scopeTotal - terminal),
+                    salvagedFromProse: report.salvagedFromProse ?? 0,
+                    formatRetries: report.formatRetries ?? 0,
+                  });
+                } catch {
+                  // An observer that throws never breaks a paid run.
+                }
+              },
+              report,
+              inFlight,
+            });
 
-          if (outcome.kind === "aborted") {
-            stopped.aborted = true;
-            return;
+            if (outcome.kind === "aborted") {
+              stopped.aborted = true;
+              return;
+            }
+            if (outcome.kind === "vision_unavailable") {
+              stopped.visionUnavailable = true;
+              return;
+            }
           }
-          if (outcome.kind === "vision_unavailable") {
-            stopped.visionUnavailable = true;
-            return;
-          }
+        },
+      );
+      await Promise.all(pool);
+    };
+
+    for (;;) {
+      if (!firstFetch) {
+        if (stopped.aborted || stopped.visionUnavailable) break;
+        if (signal?.aborted) {
+          stopped.aborted = true;
+          break;
         }
-      },
-    );
-    await Promise.all(pool);
+      }
+      const allowance =
+        maxImages !== undefined ? maxImages - attemptedIds.size : undefined;
+      if (allowance !== undefined && allowance <= 0) break;
+      const pageLimit =
+        allowance !== undefined ? Math.min(PAGE_SIZE, allowance) : PAGE_SIZE;
+      let page =
+        cursorId === undefined
+          ? await listPage(pageLimit, { offset: 0 })
+          : await listPage(pageLimit, { afterId: cursorId });
+      if (page.length === 0 && cursorId !== undefined) {
+        // A port that drops processed rows (or ignores `afterId`) can lose the
+        // cursor anchor; fall back to the queue head, guarded by attemptedIds.
+        page = await listPage(pageLimit, { offset: 0 });
+      }
+      firstFetch = false;
+      if (page.length === 0) break;
+      const lastId = page[page.length - 1]?.id;
+      if (typeof lastId === "string") cursorId = lastId;
+      const fresh = page.filter(
+        (image) => typeof image.id === "string" && !attemptedIds.has(image.id),
+      );
+      if (fresh.length === 0) break;
+      const allowedFresh =
+        allowance !== undefined ? fresh.slice(0, Math.max(0, allowance)) : fresh;
+      if (allowedFresh.length === 0) break;
+      for (const image of allowedFresh) attemptedIds.add(image.id);
+      if (totalPending === undefined) {
+        progressTotal =
+          maxImages !== undefined
+            ? Math.min(maxImages, attemptedIds.size)
+            : attemptedIds.size;
+      }
+      if (signal?.aborted) {
+        stopped.aborted = true;
+        break;
+      }
+      await poolPage(allowedFresh);
+      if (maxImages !== undefined && attemptedIds.size >= maxImages) break;
+    }
 
+    report.imagesTotal =
+      totalPending !== undefined
+        ? maxImages !== undefined
+          ? Math.min(totalPending, maxImages)
+          : totalPending
+        : maxImages !== undefined
+          ? Math.min(maxImages, attemptedIds.size)
+          : attemptedIds.size;
     report.aborted = stopped.aborted;
     report.visionUnavailable = stopped.visionUnavailable;
-    report.imagesUnprocessed = Math.max(
-      0,
-      report.imagesTotal -
-        report.imagesCaptioned -
-        report.imagesSkippedLowSignal -
-        report.imagesFailed,
-    );
+    const terminal =
+      report.imagesCaptioned +
+      report.imagesSkippedLowSignal +
+      report.imagesFailed;
+    report.imagesUnprocessed = Math.max(0, report.imagesTotal - terminal);
+
+    if (typeof this.store.countPendingImages === "function") {
+      try {
+        const remaining = await this.store.countPendingImages(
+          scopeId,
+          sourceUri !== undefined ? { sourceUri } : {},
+        );
+        if (typeof remaining === "number" && Number.isFinite(remaining)) {
+          report.imagesRemaining = Math.max(0, Math.floor(remaining));
+        } else if (totalPending !== undefined) {
+          report.imagesRemaining = Math.max(0, totalPending - terminal);
+        } else {
+          report.imagesRemaining = await scanPendingFallback();
+        }
+      } catch {
+        report.imagesRemaining =
+          totalPending !== undefined
+            ? Math.max(0, totalPending - terminal)
+            : await scanPendingFallback();
+      }
+    } else if (totalPending !== undefined) {
+      report.imagesRemaining = Math.max(0, totalPending - terminal);
+    } else {
+      report.imagesRemaining = await scanPendingFallback();
+    }
     report.elapsedMs = Date.now() - startedAt;
     return report;
   }
@@ -1571,6 +2145,20 @@ export class VisionBackfillWorker {
       const outputTokens = Math.max(0, Math.round(completion.usage.outputTokens));
       context.report.inputTokens += inputTokens;
       context.report.outputTokens += outputTokens;
+      const formatRetries =
+        typeof completion.formatRetries === "number" && Number.isFinite(completion.formatRetries)
+          ? Math.max(0, Math.floor(completion.formatRetries))
+          : 0;
+      if (formatRetries > 0) {
+        // The retry made a real provider call too: keep billing honest.
+        context.report.modelCalls += formatRetries;
+        context.report.formatRetries =
+          (context.report.formatRetries ?? 0) + formatRetries;
+      }
+      if (completion.salvagedFromProse === true) {
+        context.report.salvagedFromProse =
+          (context.report.salvagedFromProse ?? 0) + 1;
+      }
       /**
        * A paid caption is never thrown away because the cache write failed:
        * the evidence still records and the next run simply re-captions.
