@@ -117,6 +117,13 @@ const DECLARED_SOURCE_MIN_SIMILARITY = 0.2;
 /** Similarity a same-stem/same-path candidate must reach on its own. */
 const SIBLING_MIN_SIMILARITY = 0.45;
 
+/**
+ * Similarity a stem-matched fallback sibling must reach before it becomes the
+ * media parent of a tombstone-blocked upload (unless the sibling explicitly
+ * declares the incoming source/filename, or is the exact same source URI).
+ */
+const MEDIA_FALLBACK_MIN_SIMILARITY = 0.25;
+
 /** Similarity a copy-suffixed incoming file (`foo (1).pdf`) must reach. */
 const COPY_SUFFIX_MIN_SIMILARITY = 0.7;
 
@@ -143,9 +150,15 @@ const URI_SCHEME = /^([a-z][a-z0-9+.-]*):\/\//iu;
 /** v1 migration / `download-zip` id prefix (`a1b2c3d4--report.md`). */
 const LEGACY_ID_PREFIX = /^(?:[0-9a-f]{8}--)+/iu;
 
-/** Browsers/v1 export copy suffix (`report (1).ext`, `report - Kopie (2).ext`). */
+/**
+ * Browsers/v1 export copy suffix (`report (1).ext`, `report - Kopie (2).ext`).
+ *
+ * Only parenthesized 1–3 digit copy indexes and `- Kopie` / `- Copy` count:
+ * bracketed years (`Spec [2026].pdf`) and four-digit parenthesized years
+ * (`Report (2026).pdf`) are part of the document name, never a copy suffix.
+ */
 const COPY_SUFFIX =
-  /(?:\s*[([]\s*\d+\s*[)\]]|\s*-\s*(?:Kopie|Copy)(?:\s*[([]\s*\d+\s*[)\]])?)$/iu;
+  /(?:\s*\(\d{1,3}\)|\s*-\s*(?:Kopie|Copy)(?:\s*\(\d{1,3}\))?)$/iu;
 
 /** `> Collection:` / `> Source:` / `> Legacy-ID:` / `> Page:` quote headers. */
 const QUOTE_HEADER = /^>+\s*(?:Collection|Source|Legacy-ID|Page):.*$/iu;
@@ -554,10 +567,39 @@ function declaredNameMatchesIncoming(declared: string, incoming: CanonicalStemIn
   );
 }
 
+/**
+ * Stricter variant used by the tombstone-blocked media fallback.
+ *
+ * Requires the declared source/filename to name the incoming file's *full
+ * basename* (ignoring a copy suffix on the incoming name), not merely its
+ * stem: a `README.md` does not explicitly declare `README.pdf`, while
+ * `> Source: broken.pdf` or `originalFilename: "broken.pdf"` does. Without
+ * this, two unrelated same-stem documents at similarity `0` would still share
+ * a media parent.
+ */
+function declaredNameExplicitlyMatchesIncoming(
+  declared: string,
+  incoming: CanonicalStemInfo,
+): boolean {
+  const info = canonicalStemInfo(declared);
+  if (info.base.length === 0) return false;
+  const targets = new Set<string>();
+  if (incoming.base.length > 0) targets.add(incoming.base.toLowerCase());
+  if (incoming.hasCopySuffix && incoming.strippedCopyStem.length > 0) {
+    const ext = incoming.ext.length > 0 ? `.${incoming.ext}` : "";
+    targets.add(`${incoming.strippedCopyStem}${ext}`.toLowerCase());
+  }
+  if (targets.has(info.base.toLowerCase())) return true;
+  // An interim name (`broken.pdf.md`) carries the source basename inside.
+  return info.innerBase.length > 0 && targets.has(info.innerBase.toLowerCase());
+}
+
 interface CandidatePlaintext {
   text: string;
   /** The document names the incoming file (metadata or `> Source:` header). */
   declaredSourceMatch: boolean;
+  /** The declared source/filename names the incoming full basename. */
+  explicitNameMatch: boolean;
 }
 
 /**
@@ -575,6 +617,7 @@ function loadCandidatePlaintext(
 ): CandidatePlaintext {
   let text = "";
   let declaredSourceMatch = false;
+  let explicitNameMatch = false;
   for (const id of target.evidenceIds.slice(0, MAX_RECONCILE_CHUNKS)) {
     let record: EvidenceRecord | undefined;
     try {
@@ -584,23 +627,30 @@ function loadCandidatePlaintext(
     }
     if (record === undefined) continue;
     const content = typeof record.content === "string" ? record.content : "";
-    if (!declaredSourceMatch) {
+    if (!declaredSourceMatch || !explicitNameMatch) {
       const metadata = record.metadata ?? {};
       for (const key of ["originalFilename", "filename"]) {
         const value = metadata[key];
-        if (typeof value === "string" && declaredNameMatchesIncoming(value, incoming)) {
+        if (typeof value !== "string") continue;
+        if (!declaredSourceMatch && declaredNameMatchesIncoming(value, incoming)) {
           declaredSourceMatch = true;
-          break;
+        }
+        if (!explicitNameMatch && declaredNameExplicitlyMatchesIncoming(value, incoming)) {
+          explicitNameMatch = true;
         }
       }
     }
-    if (!declaredSourceMatch && content.length > 0) {
+    if ((!declaredSourceMatch || !explicitNameMatch) && content.length > 0) {
       for (const match of content.matchAll(SOURCE_DECLARATION)) {
         const declared = (match[1] ?? "").trim();
-        if (declared.length > 0 && declaredNameMatchesIncoming(declared, incoming)) {
+        if (declared.length === 0) continue;
+        if (!declaredSourceMatch && declaredNameMatchesIncoming(declared, incoming)) {
           declaredSourceMatch = true;
-          break;
         }
+        if (!explicitNameMatch && declaredNameExplicitlyMatchesIncoming(declared, incoming)) {
+          explicitNameMatch = true;
+        }
+        if (declaredSourceMatch && explicitNameMatch) break;
       }
     }
     if (content.length > 0 && text.length < MAX_RECONCILE_TEXT_CHARS) {
@@ -611,6 +661,7 @@ function loadCandidatePlaintext(
   return {
     text: text.slice(0, MAX_RECONCILE_TEXT_CHARS),
     declaredSourceMatch,
+    explicitNameMatch,
   };
 }
 
@@ -807,23 +858,33 @@ export function findCopySuffixCanonicalTarget(
     return undefined;
   }
 
-  // Step A: identical body under another active URI is the same document even
-  // when this job has not committed it yet (`seenBodyHashes`).
+  // Step A: identical body under another URI is the same document, whether it
+  // is already committed or still buffered in the same ingest batch
+  // (`seenBodyHashes`).
   const bodyHash = isNonEmptyString(options.normalizedBodySha256)
     ? options.normalizedBodySha256
     : undefined;
   if (bodyHash !== undefined) {
     const seenSourceUri = options.seenBodyHashes?.get(bodyHash);
-    let existing =
-      isNonEmptyString(seenSourceUri) && seenSourceUri !== sourceUri
-        ? findActiveDocumentBySourceUri(engine, scopeId, seenSourceUri)
-        : undefined;
-    if (existing === undefined) {
-      const byHash = findActiveDocumentByBodyHash(engine, scopeId, bodyHash);
-      if (byHash !== undefined && byHash.sourceUri !== sourceUri) existing = byHash;
+    if (isNonEmptyString(seenSourceUri) && seenSourceUri !== sourceUri) {
+      const seen = findActiveDocumentBySourceUri(engine, scopeId, seenSourceUri);
+      if (seen !== undefined) {
+        return { ...seen, matchKind: "copy_suffix", similarity: 1 };
+      }
+      // Still buffered in the same batch: not in SQLite yet. Return a
+      // placeholder ref so the ingest layer attaches media via the pending
+      // receipt once `flush()` commits the canonical document.
+      return {
+        sourceUri: seenSourceUri,
+        evidenceId: "",
+        evidenceIds: [],
+        matchKind: "copy_suffix",
+        similarity: 1,
+      };
     }
-    if (existing !== undefined) {
-      return { ...existing, matchKind: "copy_suffix", similarity: 1 };
+    const byHash = findActiveDocumentByBodyHash(engine, scopeId, bodyHash);
+    if (byHash !== undefined && byHash.sourceUri !== sourceUri) {
+      return { ...byHash, matchKind: "copy_suffix", similarity: 1 };
     }
   }
 
@@ -923,9 +984,10 @@ export function findAnyCanonicalSiblingForMedia(
   if (verifiedCopy !== undefined) return verifiedCopy;
 
   // Unverified stem match by tier for an active interim Markdown sibling.
+  // The fallback is only safe with an explicit source/filename match, an
+  // exact URI match, or a real content overlap — never by stem alone.
   const markdownCandidates: Array<{ sourceUri: string; tier: SiblingTier }> = [];
   for (const candidateUri of listActiveMarkdownSources(engine, scopeId, incomingName)) {
-    if (candidateUri === sourceUri) continue;
     const info = canonicalStemInfo(candidateUri);
     const tier = classifySiblingTier(incomingPath, incomingName, info);
     if (tier === undefined) continue;
@@ -939,6 +1001,11 @@ export function findAnyCanonicalSiblingForMedia(
     if (ref === undefined) continue;
     const plaintext = loadCandidatePlaintext(engine, ref, incomingName);
     const similarity = tokenJaccardSimilarity(plaintext.text, markdown);
+    const accepted =
+      candidate.sourceUri === sourceUri ||
+      plaintext.explicitNameMatch ||
+      similarity >= MEDIA_FALLBACK_MIN_SIMILARITY;
+    if (!accepted) continue;
     return {
       sourceUri: ref.sourceUri,
       evidenceId: ref.evidenceId,
@@ -952,7 +1019,6 @@ export function findAnyCanonicalSiblingForMedia(
   const strippedStem = incomingName.strippedCopyStem.toLowerCase();
   const rawCandidates: Array<{ sourceUri: string; info: CanonicalStemInfo }> = [];
   for (const candidateUri of listActiveRawSources(engine, scopeId, incomingName)) {
-    if (candidateUri === sourceUri) continue;
     const info = canonicalStemInfo(candidateUri);
     if (info.base.length === 0 || info.ext !== incomingName.ext) continue;
     if (info.strippedCopyStem.length === 0) continue;
@@ -970,6 +1036,11 @@ export function findAnyCanonicalSiblingForMedia(
     if (ref === undefined) continue;
     const plaintext = loadCandidatePlaintext(engine, ref, incomingName);
     const similarity = tokenJaccardSimilarity(plaintext.text, markdown);
+    const accepted =
+      candidate.sourceUri === sourceUri ||
+      plaintext.explicitNameMatch ||
+      similarity >= MEDIA_FALLBACK_MIN_SIMILARITY;
+    if (!accepted) continue;
     return {
       sourceUri: ref.sourceUri,
       evidenceId: ref.evidenceId,

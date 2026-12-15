@@ -1137,12 +1137,75 @@ describe("resolveReconcilePlan: copy-suffix canonical matching", () => {
     });
     expect(plan.action).toBe("insert");
   });
+
+  test("reconciles an uncommitted in-job seen body hash for `foo (1).docx`", async () => {
+    const { engine, scopeId } = setup();
+    const hash = bodyHashOf(REPORT_BODY);
+    // `upload://foo.docx` is still buffered in the same batch (not in SQLite).
+    const plan = resolveReconcilePlan(engine, scopeId, {
+      mode: "auto",
+      dedupeByContent: false,
+      sourceUri: "upload://download-zip/foo (1).docx",
+      filename: "foo (1).docx",
+      markdown: REPORT_BODY,
+      normalizedBodySha256: hash,
+      seenBodyHashes: new Map([[hash, "upload://download-zip/foo.docx"]]),
+      newEvidenceIds: ["ev_copy_pending"],
+    });
+    expect(plan.action).toBe("attach_media");
+    expect(plan.target?.matchKind).toBe("copy_suffix");
+    expect(plan.target?.sourceUri).toBe("upload://download-zip/foo.docx");
+    expect(plan.target?.evidenceId).toBe("");
+    expect(plan.target?.evidenceIds).toEqual([]);
+  });
+
+  test("bracketed years and 4-digit parenthesized years are not copy suffixes", async () => {
+    const { engine, human, scopeId } = setup();
+    const spec = canonicalStemInfo("upload://Spec [2026].pdf");
+    expect(spec.hasCopySuffix).toBe(false);
+    expect(spec.strippedCopyStem).toBe("Spec [2026]");
+    const report = canonicalStemInfo("upload://Report (2026).pdf");
+    expect(report.hasCopySuffix).toBe(false);
+    expect(report.strippedCopyStem).toBe("Report (2026)");
+    // Sanity: real 1–3 digit copy indexes still match.
+    expect(canonicalStemInfo("upload://foo (1).docx").hasCopySuffix).toBe(true);
+    expect(canonicalStemInfo("upload://foo (12).docx").hasCopySuffix).toBe(true);
+
+    await seedDocument(engine, human, scopeId, "upload://Spec.pdf", [
+      { content: REPORT_BODY },
+    ]);
+    await seedDocument(engine, human, scopeId, "upload://Report.pdf", [
+      { content: REPORT_BODY },
+    ]);
+    const specPlan = resolveReconcilePlan(engine, scopeId, {
+      mode: "auto",
+      dedupeByContent: false,
+      sourceUri: "upload://Spec [2026].pdf",
+      filename: "Spec [2026].pdf",
+      markdown: REPORT_BODY,
+      newEvidenceIds: ["ev_spec_year"],
+    });
+    expect(specPlan.action).toBe("insert");
+    const reportPlan = resolveReconcilePlan(engine, scopeId, {
+      mode: "auto",
+      dedupeByContent: false,
+      sourceUri: "upload://Report (2026).pdf",
+      filename: "Report (2026).pdf",
+      markdown: REPORT_BODY,
+      newEvidenceIds: ["ev_report_year"],
+    });
+    expect(reportPlan.action).toBe("insert");
+  });
 });
 
 describe("findAnyCanonicalSiblingForMedia", () => {
-  test("finds an active interim Markdown sibling by stem when a raw upload is tombstone-blocked", async () => {
+  test("finds an active interim Markdown sibling when a raw upload is tombstone-blocked", async () => {
     const { engine, human, scopeId } = setup();
-    const interimBody = "Interne Notiz über Platzkategorien und Kontingente im Spielplan.";
+    const interimBody = [
+      "> Source: broken.pdf",
+      "",
+      "Interne Notiz über Platzkategorien und Kontingente im Spielplan.",
+    ].join("\n");
     const rawBody = "Ein völlig anderer Text über Tomaten im Garten und Kompost hinter dem Schuppen.";
     const markdownIds = await seedDocument(
       engine,
@@ -1208,5 +1271,56 @@ describe("findAnyCanonicalSiblingForMedia", () => {
       rawBody,
     );
     expect(aliasSibling?.sourceUri).toBe("upload://Standards/broken.md");
+  });
+
+  test("never attaches a tombstone-blocked same-stem upload to unrelated content", async () => {
+    const { engine, human, scopeId } = setup();
+    const garden = [
+      "Tomaten brauchen Sonne und regelmäßiges Gießen. Der Kompost liegt hinter dem Schuppen.",
+      "Rosen schneidet man im Frühjahr, Kräuter erst nach der Blüte.",
+    ].join("\n");
+    const erp = [
+      "The tax code table maps each product category to a VAT rate.",
+      "Export invoices carry a customs tariff number and an origin country code.",
+    ].join("\n");
+    await seedDocument(engine, human, scopeId, "upload://README.md", [{ content: garden }]);
+    expect(tokenJaccardSimilarity(garden, erp)).toBe(0);
+    expect(
+      findAnyCanonicalSiblingForMedia(engine, scopeId, "upload://README.pdf", "README.pdf", erp),
+    ).toBeUndefined();
+
+    // Related same-stem interim Markdown: similarity clears the 0.25 fallback
+    // floor (but stays below the 0.45 verified sibling floor), so the fallback
+    // gate itself accepts it.
+    const storedStandards = [
+      "Die Produktstandards beschreiben Erlebnisse im Marktplatz und legen Prüfregeln für Spielstätten fest.",
+    ].join("\n");
+    const relatedStandards = [
+      storedStandards,
+      "Tomaten Sonne Kompost Schuppen Rosen Frühjahr Kräuter Blüte Steuer Zoll Rechnung Export",
+      "Produkt Kategorie Zinssatz Rabatt",
+    ].join(" ");
+    const similarity = tokenJaccardSimilarity(storedStandards, relatedStandards);
+    expect(similarity).toBeGreaterThanOrEqual(0.25);
+    expect(similarity).toBeLessThan(0.45);
+    const standardsIds = await seedDocument(
+      engine,
+      human,
+      scopeId,
+      "upload://standards.md",
+      [{ content: storedStandards, metadata: { filename: "scan-output.md" } }],
+    );
+    const target = findAnyCanonicalSiblingForMedia(
+      engine,
+      scopeId,
+      "upload://standards.pdf",
+      "standards.pdf",
+      relatedStandards,
+    );
+    expect(target?.sourceUri).toBe("upload://standards.md");
+    expect(target?.evidenceId).toBe(standardsIds[0] as string);
+    expect(target?.evidenceIds).toEqual(standardsIds);
+    expect(target?.matchKind).toBe("markdown_sibling");
+    expect(target?.similarity).toBe(similarity);
   });
 });
