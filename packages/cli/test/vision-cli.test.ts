@@ -422,6 +422,44 @@ describe("cortex vision (local)", () => {
     expect(provider.captionCalls).toBe(1);
   }, 90_000);
 
+  test("--retry-failed retries a previously failed image (and is skipped without the flag)", async () => {
+    const provider = await startMockVisionProvider();
+    const seeded = await seedVisionStore(1);
+    const failer = openCliContext({
+      dataDir: seeded.dataDir,
+      env: { CORTEX_PRINCIPAL_ID: "agent:vision-cli" },
+    });
+    try {
+      failer.engine.visionStore.markFailed(
+        seeded.images[0]?.id as string,
+        "provider 500: temporary outage",
+      );
+    } finally {
+      failer.close();
+    }
+
+    // Without --retry-failed the failed row is not selected: 0 model calls.
+    const skipped = await runCli(["vision", "--json"], {
+      env: visionEnv(seeded.dataDir, provider.url),
+    });
+    expect(skipped.exitCode).toBe(0);
+    expect(parseJson(skipped).imagesTotal).toBe(0);
+    expect(provider.captionCalls).toBe(0);
+
+    // With --retry-failed the failed row is retried and captioned.
+    const retried = await runCli(
+      ["vision", "--retry-failed", "--job-timeout-ms", "500", "--json"],
+      { env: visionEnv(seeded.dataDir, provider.url) },
+    );
+    expect(retried.exitCode).toBe(0);
+    const data = parseJson(retried);
+    expect(data.status).toBe("completed");
+    expect(data.imagesTotal).toBe(1);
+    expect(data.imagesCaptioned).toBe(1);
+    expect(data.imagesFailed).toBe(0);
+    expect(provider.captionCalls).toBe(1);
+  }, 90_000);
+
   test("exits non-zero with an actionable message when vision is unconfigured", async () => {
     const seeded = await seedVisionStore(1);
     const result = await runCli(["vision", "--json"], {
@@ -575,6 +613,52 @@ describe("cortex vision (--daemon)", () => {
     expect(data.command).toBe("vision-abort");
     expect(data.aborted).toBe(true);
     expect((daemon.abortBodies[0] as Json)["jobId"]).toBe("vjob-1");
+  }, 60_000);
+
+  test("--retry-failed forwards retryFailed and accepts --job-timeout-ms", async () => {
+    const daemon = await startMockVisionDaemon();
+    const result = await runCli(
+      [
+        "vision",
+        "--daemon",
+        daemon.url,
+        "--scope",
+        "scope:private",
+        "--retry-failed",
+        "--job-timeout-ms",
+        "500",
+        "--json",
+      ],
+      { env: baseEnv() },
+    );
+    expect(result.exitCode).toBe(0);
+    const data = parseJson(result);
+    expect(data.command).toBe("vision");
+    expect(data.mode).toBe("daemon");
+    expect(data.status).toBe("completed");
+    const body = daemon.runBodies[0] as Json;
+    expect(body["retryFailed"]).toBe(true);
+    expect(body["scopeId"]).toBe("scope:private");
+
+    // Omitting the flag does not send the field at all.
+    const plainDaemon = await startMockVisionDaemon();
+    const plain = await runCli(
+      ["vision", "--daemon", plainDaemon.url, "--scope", "scope:private", "--json"],
+      { env: baseEnv() },
+    );
+    expect(plain.exitCode).toBe(0);
+    expect("retryFailed" in (plainDaemon.runBodies[0] as Json)).toBe(false);
+  }, 60_000);
+
+  test("--job-timeout-ms 0 is rejected as a usage error", async () => {
+    const daemon = await startMockVisionDaemon();
+    const result = await runCli(
+      ["vision", "--daemon", daemon.url, "--scope", "scope:private", "--job-timeout-ms", "0", "--json"],
+      { env: baseEnv() },
+    );
+    expect(result.exitCode).toBe(2);
+    const data = parseJson(result);
+    expect(data.code).toBe("invalid_request");
   }, 60_000);
 
   test("CORTEX_URL selects the daemon without any --daemon flag", async () => {

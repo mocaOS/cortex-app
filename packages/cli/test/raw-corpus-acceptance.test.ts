@@ -136,6 +136,43 @@ function fakeVisionClient(): FakeVision {
   };
 }
 
+/**
+ * A caption client that fails the first `failures` calls (simulating a
+ * transient provider outage), then succeeds with a truncated-JSON salvage
+ * marker so the job telemetry is observable.
+ */
+function flakyVisionClient(failures: number): FakeVision {
+  let calls = 0;
+  let remainingFailures = failures;
+  return {
+    calls: () => calls,
+    client: {
+      model: "acceptance-vision",
+      endpointLabel: "mock://vision",
+      async captionImage() {
+        calls += 1;
+        if (remainingFailures > 0) {
+          remainingFailures -= 1;
+          throw new Error("provider 500: temporary vision outage");
+        }
+        return {
+          payload: {
+            title: "Zephyrquartz rack diagram",
+            visible_text: "Captioniumbridge row 4",
+            description:
+              "The diagram shows the Captioniumbridge failover path through two regions.",
+            entities: [{ name: "Captioniumbridge", type: "system" }],
+            relations: [{ from: "Captioniumbridge", type: "replicates_to", to: "Zephyrquartz" }],
+            confidence: 0.92,
+          },
+          usage: { inputTokens: 120, outputTokens: 48 },
+          salvagedFromTruncatedJson: true,
+        } as const;
+      },
+    },
+  };
+}
+
 /** A probe endpoint that states the model really takes images. */
 function capableVisionFetch(model: string): typeof fetch {
   return (async (input: string | URL | Request) => {
@@ -2282,5 +2319,165 @@ describe("B6 — auto-enrich after vision backfill", () => {
       ).toBe(true);
     },
     180_000,
+  );
+});
+
+// ---------------------------------------------------------------------------
+// F1 — retryFailed, truncated-JSON telemetry and dry-run planning
+// ---------------------------------------------------------------------------
+
+async function seedVisionImages(
+  runtime: Runtime,
+  names: string[],
+  shaPrefixes: string[],
+): Promise<{ parentId: string; pngBase64: string }> {
+  const pngBase64 = Buffer.from(buildPng(96, 96)).toString("base64");
+  const parentUpload = await uploadMultipart(runtime.url, [
+    {
+      name: names[0] ?? "album.md",
+      bytes: text("# Album\n\nImage provenance parent document for vision retry proof."),
+      type: "text/markdown",
+    },
+  ]);
+  expect(parentUpload.status).toBe(202);
+  const parentJob = await waitForJob(runtime.url, String(parentUpload.json.jobId));
+  const parentId = String(((parentJob.items as Json[])[0]?.evidenceIds as string[])[0]);
+  const parentSourceUri = `upload://${names[0] ?? "album.md"}`;
+  for (let index = 0; index < shaPrefixes.length; index += 1) {
+    runtime.engine.visionStore.registerImage({
+      scopeId: DEFAULT_PRIVATE_SCOPE_ID,
+      parentEvidenceId: parentId,
+      parentSourceUri,
+      imageSha256: (shaPrefixes[index] as string).repeat(64),
+      mimeType: "image/png",
+      byteLength: 1024,
+      dataBase64: pngBase64,
+      mediaName: `img-${index + 1}.png`,
+    });
+  }
+  return { parentId, pngBase64 };
+}
+
+describe("F1 — vision retryFailed and truncated-JSON telemetry", () => {
+  test(
+    "retryFailed retries only the failed image, dryRun plans it, and salvage telemetry is exposed",
+    async () => {
+      const flaky = flakyVisionClient(1);
+      const runtime = await startServer({ visionClient: flaky.client });
+      await seedVisionImages(runtime, ["retry-parent.md"], ["a", "b"]);
+
+      // First run: one image succeeds, one fails on the provider 500.
+      const started = await call(runtime.url, "POST", "/v1/vision", {
+        scopeId: DEFAULT_PRIVATE_SCOPE_ID,
+        concurrency: 1,
+      });
+      expect(started.status).toBe(202);
+      const first = await waitForVisionJob(runtime.url, String(started.json.jobId));
+      expect(first.status).toBe("completed");
+      expect(first.imagesTotal).toBe(2);
+      expect(first.imagesCaptioned).toBe(1);
+      expect(first.imagesFailed).toBe(1);
+      expect(first.imagesRemaining).toBe(0);
+      expect(first.modelCalls).toBe(2);
+      expect(first.salvagedFromTruncatedJson).toBe(1);
+      expect(flaky.calls()).toBe(2);
+
+      const coverage = await call(
+        runtime.url,
+        "GET",
+        `/v1/vision/status?scope=${encodeURIComponent(DEFAULT_PRIVATE_SCOPE_ID)}`,
+      );
+      expect((coverage.json.visionCoverage as Json).imagesFailed).toBe(1);
+      expect((coverage.json.visionCoverage as Json).imagesPending).toBe(0);
+      expect((coverage.json.visionCoverage as Json).visionComplete).toBe(false);
+      expect(coverage.json.salvagedFromTruncatedJson).toBe(1);
+
+      // A dry run with retryFailed plans exactly the failed image.
+      const dryRetry = await call(runtime.url, "POST", "/v1/vision", {
+        scopeId: DEFAULT_PRIVATE_SCOPE_ID,
+        dryRun: true,
+        retryFailed: true,
+      });
+      expect(dryRetry.status).toBe(200);
+      expect(Number(dryRetry.json.imagesTotal)).toBe(1);
+      expect(Number(dryRetry.json.modelCalls)).toBe(1);
+
+      // Live retry: only the failed image is re-captioned (2 + 1 total calls).
+      const retried = await call(runtime.url, "POST", "/v1/vision", {
+        scopeId: DEFAULT_PRIVATE_SCOPE_ID,
+        concurrency: 1,
+        retryFailed: true,
+      });
+      expect(retried.status).toBe(202);
+      expect(retried.json.retryFailed).toBe(true);
+      const second = await waitForVisionJob(runtime.url, String(retried.json.jobId));
+      expect(second.status).toBe("completed");
+      expect(second.imagesTotal).toBe(1);
+      expect(second.imagesCaptioned).toBe(1);
+      expect(second.imagesFailed).toBe(0);
+      expect(second.imagesRemaining).toBe(0);
+      expect(second.modelCalls).toBe(1);
+      expect(second.retryFailed).toBe(true);
+      expect(flaky.calls()).toBe(3);
+
+      const after = await call(
+        runtime.url,
+        "GET",
+        `/v1/vision/status?scope=${encodeURIComponent(DEFAULT_PRIVATE_SCOPE_ID)}`,
+      );
+      expect((after.json.visionCoverage as Json).imagesFailed).toBe(0);
+      expect((after.json.visionCoverage as Json).imagesPending).toBe(0);
+      expect((after.json.visionCoverage as Json).visionComplete).toBe(true);
+    },
+    120_000,
+  );
+});
+
+// ---------------------------------------------------------------------------
+// F2 — graph stats folds `vision://` captions under the parent document
+// ---------------------------------------------------------------------------
+
+describe("F2 — canonical document count in graph stats", () => {
+  test(
+    "GET /v1/graph?mode=stats reports the same document count as GET /v1/documents after captions",
+    async () => {
+      const runtime = await startServer();
+      await seedVisionImages(runtime, ["stats-parent.md"], ["c", "d"]);
+
+      const started = await call(runtime.url, "POST", "/v1/vision", {
+        scopeId: DEFAULT_PRIVATE_SCOPE_ID,
+        concurrency: 2,
+      });
+      expect(started.status).toBe(202);
+      const visionJob = await waitForVisionJob(runtime.url, String(started.json.jobId));
+      expect(visionJob.status).toBe("completed");
+      expect(visionJob.imagesCaptioned).toBe(2);
+
+      // Two derived `vision://` caption rows now exist under the single parent.
+      const captionRows = runtime.engine.db
+        .prepare(
+          `SELECT COUNT(*) AS c FROM evidence
+            WHERE scope_id = ? AND status = 'active' AND source_uri LIKE 'vision://%'`,
+        )
+        .get<{ c: number }>(DEFAULT_PRIVATE_SCOPE_ID);
+      expect(Number(captionRows?.c ?? 0)).toBe(2);
+
+      const listed = await documents(runtime.url);
+      expect(listed.total).toBe(1);
+
+      const single = await call(
+        runtime.url,
+        "GET",
+        `/v1/graph?mode=stats&scope=${encodeURIComponent(DEFAULT_PRIVATE_SCOPE_ID)}`,
+      );
+      expect(single.status).toBe(200);
+      expect((single.json.stats as Json).documents).toBe(listed.total);
+      expect((single.json.stats as Json).documents).toBe(1);
+
+      const wildcard = await call(runtime.url, "GET", "/v1/graph?mode=stats");
+      expect(wildcard.status).toBe(200);
+      expect((wildcard.json.stats as Json).documents).toBe(1);
+    },
+    120_000,
   );
 });
