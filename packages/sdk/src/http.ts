@@ -1566,6 +1566,7 @@ export class CortexHttpClient implements CortexClientInterface {
         concurrency: options.concurrency,
         maxImages: options.maxImages,
         storeMedia: options.storeMedia,
+        retryFailed: options.retryFailed,
       }),
     );
     return visionStartFrom(payload, scopeId);
