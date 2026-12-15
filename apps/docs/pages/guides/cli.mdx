@@ -56,7 +56,7 @@ how harnesses hand Cortex a structured payload.
 | `worker` | Drain governed work orders with `CORTEX_BUILDER_*` | `--concurrency`, `--max-tokens`, `--max-orders` |
 | `ingest-git <repoPath>` | Feed a git repository into signed evidence | `--work-orders` |
 | `ingest-file <filePath>` | Parse one HTML/CSV/DOCX/PPTX/EPUB/PDF/JSON/YAML file into evidence | `--chunk` |
-| `ingest-dir <dir\|zip>` | Recursively import a document tree — or a `.zip` archive, including a v1 `documents-N-files.zip` — as evidence: resumable, deduplicated, 90 MB per file | `--chunk`, `--dedupe-content`, `--reconcile`, `--checkpoint`, `--raw-zip`, `--local-parse`, `--ocr`, `--daemon`, `--api-key`, `--batch-files`, `--batch-bytes`, `--work-orders` |
+| `ingest-dir <dir\|zip>` | Recursively import a document tree — or a `.zip` archive, including a v1 `documents-N-files.zip` — as evidence: resumable, deduplicated, 90 MB per file | `--chunk`, `--dedupe-content`, `--no-dedupe-content`, `--reconcile`, `--checkpoint`, `--raw-zip`, `--local-parse`, `--ocr`, `--daemon`, `--api-key`, `--batch-files`, `--batch-bytes`, `--work-orders` |
 | `watch-dir <dirPath>` | Feed a directory once or continuously | `--once`, `--work-orders` |
 | `export-md <outDir>` | Export the scope as an OKF v0.2 Markdown vault | `--scope` |
 | `import-v1 <zipOrDir>` | Import a Cortex v1 library losslessly — streaming, batched, checkpointed and resumable | `--dry-run`, `--include-collections`, `--env-file <path>`, `--allow-default-embedder` |
@@ -382,22 +382,38 @@ cortex ingest-dir scans/ --daemon "$CORTEX_URL" --local-parse --ocr
 
 Raw import is the **primary production path**: `cortex ingest-dir <zip|dir>
 --daemon <url> --checkpoint <file> --chunk` uploads the original bytes and the
-server extracts them (`Docling → pdftotext -layout → pure-JS → optional OCR`,
+server extracts them (`Docling → pdftotext -layout → pure-JS → bounded OCR`,
 every layer behind the same multi-signal quality oracle). No `--local-parse` is
 needed for text PDFs, and no `--ocr` either: the server already runs
-Poppler-first. A PDF that yields nothing readable fails that one file with
+Poppler-first and auto-OCRs scans by default when `tesseract` is installed and
+Docling is unset. A PDF that yields nothing readable fails that one file with
 `pdf.no_extractable_text`, and an installed `pdftotext` that failed on it fails
 it with `pdf.pdftotext_failed` — never glyph gibberish in the index.
+
+A `.zip` argument streams through an fd-backed ZIP/ZIP64 reader (no 128 MiB cap),
+detects a v1 library export (`manifest.json`) and points you to `cortex
+import-v1`, and turns `dedupeByContent` on by default — `--no-dedupe-content`
+opts out. The bundled standalone image ships `poppler-utils` and `tesseract-ocr`
+(`deu` + `eng`) for bounded 10-page-batched local OCR out of the box.
+
+For a **clean migration**, create a fresh scope first with `cortex scopes create
+"Team docs" --kind team --id scope:team-docs` and ingest into it: an existing
+scope can carry tombstones that a tombstone-blocked re-import still retains
+media for, but whose text can never be resurrected (`blockedFiles`). With
+`CORTEX_AUTO_ENRICH=on`, multi-batch `--daemon` uploads schedule queued
+follow-up enrichment reruns as batches land, so the scope reaches
+`graphComplete: true` rather than stopping at the first job.
 
 | Flag | Behaviour |
 | --- | --- |
 | `--daemon <url>` | Upload to that daemon (or `CORTEX_URL`); never opens SQLite. With no daemon the command parses locally and writes directly — stop `cortex serve` first, since one process writes the file |
 | `--api-key <key>` | Daemon key for the proxied path (or `CORTEX_API_KEY`) |
 | `--checkpoint <path>` | Resume file. Every completed file and its normalised-body hash is recorded, so a rerun after an interruption skips finished work and `--dedupe-content` still spans runs. Fails closed on an unreadable, non-JSON, wrong-version or other-scope checkpoint |
-| `--dedupe-content` | Skip a document whose normalised text (lower-cased, whitespace collapsed) an earlier file already carried — the `foo.docx` / `foo (1).docx` case. The report names the file it duplicated. Text only: embedded images are still registered under the existing document |
-| `--reconcile <auto\|attach_media\|supersede\|none>` | Idempotent re-ingest policy, default `auto`. `auto` attaches media to an unchanged document, supersedes a changed one under the same URI, and reconciles a raw original with its interim converted Markdown sibling (keeping that document's Tier D enrichment); `attach_media` never supersedes, `supersede` replaces the matched document, `none` disables reconciliation. The summary reports `updatedFiles` and `mediaAttached` |
+| `--dedupe-content` | Skip a document whose normalised text (lower-cased, whitespace collapsed) an earlier file already carried — the `foo.docx` / `foo (1).docx` case. Default **on** for `.zip` arguments and opt-in for directories. The report names the file it duplicated. Text only: embedded images are still registered under the existing document |
+| `--no-dedupe-content` | Opt out of the default `.zip` content dedupe, so every entry is parsed and reconciled without the body-hash skip |
+| `--reconcile <auto\|attach_media\|supersede\|none>` | Idempotent re-ingest policy, default `auto`. `auto` attaches media to an unchanged document, supersedes a changed one under the same URI, reconciles a raw original with its interim converted Markdown sibling (keeping that document's Tier D enrichment), and matches copy-suffix duplicates (`foo (1).docx`, `foo - Kopie.pdf`) onto their active canonical document; tombstone-blocked re-imports retain the active canonical parent and still attach embedded images while keeping tombstones intact. `attach_media` never supersedes, `supersede` replaces the matched document, `none` disables reconciliation. The summary reports `updatedFiles`, `mediaAttached` and `blockedFiles` |
 | `--local-parse` | Parse locally (Markdown, text, HTML, CSV, JSON/YAML, DOCX, PPTX, XLSX, EPUB, XML, PDF) and upload clean Markdown instead of raw files. Optional: the daemon parses raw bytes itself |
-| `--ocr` | Without `--local-parse`: ask the server for its bounded OCR pass, which also works on a raw daemon import. With `--local-parse`: OCR scanned PDFs locally through `pdftoppm` + `tesseract`. Missing binaries never fake a read: locally they appear in `warnings`/`parseWarnings`, and server-side OCR skips silently (`ENOENT`), so the scanned file fails closed as a per-file `pdf.no_extractable_text` (`422`) in `failures[]` |
+| `--ocr` | Without `--local-parse`: force the server's bounded 10-page-batched OCR pass (server auto-OCR already runs by default when `tesseract` is installed and Docling is unset). With `--local-parse`: OCR scanned PDFs locally through `pdftoppm` + `tesseract`. Missing binaries never fake a read: locally they appear in `warnings`/`parseWarnings`, and server-side OCR skips silently (`ENOENT`), so the scanned file fails closed as a per-file `pdf.no_extractable_text` (`422`) in `failures[]` |
 | `--batch-files <n>` / `--batch-bytes <n>` | Files (default 20) and bytes (default 10,000,000) per daemon batch |
 | `--chunk` | Chunk every document structurally; long documents chunk automatically anyway |
 | `--raw-zip` | Ingest a **v1 library** export ZIP entry-by-entry as raw files. A plain `documents-N-files.zip` needs no flag, and a library export without `--raw-zip` is refused with a message naming `cortex import-v1` |
@@ -444,7 +460,7 @@ cortex vision abort --daemon http://127.0.0.1:8787
 | `--source <uri>` | Restrict the run to one parent document URI |
 | `--dry-run` | Plan only: counts pending images and cache hits with **0 model calls and 0 writes** |
 | `--concurrency <n>` | Parallel caption calls, bounded 1–64 (default `CORTEX_VISION_CONCURRENCY`, 4) |
-| `--max-images <n>` | Upper bound on images selected for this run |
+| `--max-images <n>` | Upper bound on images selected for this run; omit to drain **all** pending images across bounded pages (no 100-image cap) |
 | `--model <m>` | Override the vision model for this invocation (local runs; the daemon uses its own resolved role) |
 | `--daemon <url>` | Run the backfill on that daemon (or `CORTEX_URL`) and poll its job. Without it the same worker runs against this store — stop the daemon first |
 | `--api-key <key>` / `--job <id>` | Daemon key and the job selector for `status` / `abort` |
@@ -456,7 +472,13 @@ command fails once with `vision_unconfigured` and names the variables to set; if
 the provider refuses image input it fails with `vision_unavailable` naming the
 model. Captions are cached by `(image_sha256, model_id, prompt_hash)`, so a rerun
 pays only for what the current model has not seen, and `vision status` reports
-`imagesPending` / `visionComplete` for the scope. See
+`imagesPending`, `imagesRemaining` and `visionComplete` for the scope. A run
+without `--max-images` drains all pending images across bounded pages; malformed
+caption responses are salvaged from balanced JSON, retried once strictly, then
+recovered from prose (`formatRetries` / `salvagedFromProse`). `vision://`
+captions group under their parent document in `GET /v1/documents` (no
+document-count inflation); with `CORTEX_AUTO_ENRICH=on`, a completed vision pass
+automatically enqueues post-vision Tier D enrichment. See
 [Vision backfill](/guides/rest-api#vision-backfill-v1vision).
 
 ### v1 migration (`import-v1`)

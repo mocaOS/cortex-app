@@ -703,11 +703,12 @@ curl -s <baseUrl>/health | jq '{tier: .capabilities.tier, ingest, docling: .capa
 
 - Both role blocks are **optional**: a fresh Tier A daemon omits them instead of spending a
   field on "off", so treat the absence as the honest negative.
-- **`capabilities.docling`** — `configured: true` means scanned and image-only PDFs are OCR'd
-  server-side. **Absent or `configured: false`** means no Docling on that server: text PDFs still
-  parse (Poppler-first), so only scans need `ocr: true` (server-side, when poppler and tesseract
-  are installed) or `--local-parse --ocr`; otherwise ask the operator for
-  `DOCLING_SERVICE_URL`.
+- **`capabilities.docling`** — `configured: true` means scanned and image-only PDFs can use
+  Docling server-side. **Absent or `configured: false`** means no Docling on that server: text
+  PDFs still parse (Poppler-first), and scans use server auto-OCR by default when `tesseract` is
+  installed (the bundled standalone image ships `poppler-utils` + `tesseract-ocr` `deu` + `eng`,
+  bounded 10-page batches); `ocr: false` disables auto-OCR, and `--local-parse --ocr` remains the
+  escape hatch. Otherwise ask the operator for `DOCLING_SERVICE_URL`.
 - **`capabilities.vision`** — the optional fourth light beside the three tier lights:
   `{ active, mode: "dedicated" | "fallback" | "off", model, concurrency, reason }`. `dedicated`
   is `CORTEX_VISION_MODEL` (plus `CORTEX_VISION_BASE_URL` / `CORTEX_VISION_API_KEY`),
@@ -723,7 +724,7 @@ curl -s <baseUrl>/health | jq '{tier: .capabilities.tier, ingest, docling: .capa
 | Artifact | Run | What survives |
 |---|---|---|
 | Cortex **v1 library export ZIP** (`manifest.json` + `documents.ndjson` / `chunks.ndjson`) | `cortex import-v1 <export.zip>` | the graph, entities, relations and beliefs — ingesting the entries raw loses them, so `ingest-dir` refuses that ZIP and points here |
-| raw **documents ZIP** (`documents-N-files.zip`) or a document folder | `cortex ingest-dir <dir\|zip> --daemon <url> --checkpoint import.ckpt.json --chunk` — the **primary production path**; no `--local-parse` needed for text PDFs | signed evidence per document, streamed from ZIP entries in bounded batches; the server does the extraction |
+| raw **documents ZIP** (`documents-N-files.zip`) or a document folder | `cortex ingest-dir <dir\|zip> --daemon <url> --checkpoint import.ckpt.json --chunk` — the **primary production path**; no `--local-parse` needed for text PDFs | signed evidence per document, streamed from ZIP/ZIP64 entries in bounded batches (no 128 MiB cap); `.zip` defaults to `dedupeByContent` on (`--no-dedupe-content` opts out) and a v1 export is auto-detected by `manifest.json`; the server does the extraction |
 | already-extracted Markdown, or one binary per call | `POST /v1/ingest/batch` | the same write path over HTTP |
 
 `ingest-dir` routes `.pdf`, `.docx`, `.pptx`, `.xlsx`, `.xml`, `.md`, `.html`, `.csv`, `.json`,
@@ -733,17 +734,20 @@ extracts the uploaded bytes itself, so `--local-parse --ocr` is only the escape 
 server with no extraction tooling.
 
 **The server's PDF pipeline is Poppler-first and fail-closed.** Per file it tries Docling
-(`DOCLING_SERVICE_URL`, the highest-fidelity path and the server-side OCR for scans) → `pdftotext -layout` (poppler-utils,
+(`DOCLING_SERVICE_URL`, the highest-fidelity path for layout/tables/heavy OCR) → `pdftotext -layout` (poppler-utils,
 *before* any pure-JS stream inflation) → the pure-JS `FlateDecode` + `ToUnicode` CMap reader
-(hosts without poppler) → optional bounded OCR (`ocr: true`). Every layer's output is judged by
+(hosts without poppler) → bounded 10-page-batched local OCR (`pdftoppm` + `tesseract -l deu+eng`,
+server auto-OCR by default when `tesseract` is installed and Docling is unset; `ocr: false`
+disables, `ocr: true` forces). Every layer's output is judged by
 one multi-signal quality oracle (letter and clean-word ratios, CID glyph noise, short-line
 fragmentation, character entropy, numeric-table tolerance), so German/Polish/Nordic/CJK prose
 and numeric tables stay readable while `a\n\na\n\nÞÞ\n\na7ÞÞ` glyph noise never is. A file with
 nothing readable fails **that file** with `pdf.no_extractable_text` (`422`) and an installed
 `pdftotext` that crashed, timed out or exited non-zero fails it with `pdf.pdftotext_failed`
-(`502`) — glyph gibberish is never indexed, and the rest of the job continues. If `ocr: true` is
-asked but `pdftoppm`/`tesseract` are not installed on the server, OCR skips silently (`ENOENT`) and
-a scan still fails closed as `pdf.no_extractable_text`; nothing is faked.
+(`502`) — glyph gibberish is never indexed, and the rest of the job continues. If
+`pdftoppm`/`tesseract` are not installed on the server, OCR skips silently (`ENOENT`) and
+a scan still fails closed as `pdf.no_extractable_text`; nothing is faked. The bundled standalone
+`Dockerfile.cortex` image ships both `poppler-utils` and `tesseract-ocr` (`deu` + `eng`).
 
 **`dedupeByContent: true` skips duplicate text, never duplicate images.** Each parsed body is
 normalised and hashed; a file whose body an earlier active document already carries is skipped
@@ -761,7 +765,11 @@ the previous revision (`updatedFiles`, `updated: true`, `replacedSourceUri` when
 and a raw original that matches an **interim converted Markdown** sibling (`report.pdf` ⇄
 `report.pdf.md`) keeps that document — its Tier D enrichment survives — while attaching the raw
 images (`updatedFiles`, `updated: true`, `mediaAttached`); a stale conversion is superseded
-instead. `attach_media` never supersedes, `supersede` always replaces the matched document, `none`
+instead. Copy-suffix duplicates (`foo (1).docx`, `foo - Kopie.pdf`) and identical bodies under
+another URI reconcile onto their already-active canonical document, and a tombstone-blocked
+re-import (`tombstone_blocked`) keeps the tombstone strictly intact while its embedded images
+still attach to the active canonical parent (`blockedFiles` + `mediaAttached`).
+`attach_media` never supersedes, `supersede` always replaces the matched document, `none`
 disables reconciliation. `updatedFiles` counts documents updated in place only — a same-URI
 supersede or a `markdown_sibling` attach/supersede — never a pure body-hash duplicate under a
 different filename (`foo (1).docx` → `foo.docx` is `duplicateOf` + `duplicateFiles`, plus
@@ -769,6 +777,8 @@ different filename (`foo (1).docx` → `foo.docx` is `duplicateOf` + `duplicateF
 Sibling matching is conservative: it needs a name match plus token similarity ≥ 0.45 (≥ 0.20
 when the document declares the incoming filename), refuses an ambiguous tie, and only ever
 considers converted-Markdown siblings, so `budget.docx` never absorbs `budget.xlsx`.
+For a clean migration create a fresh destination scope first (`cortex scopes create "Team docs"
+--kind team --id scope:team-docs`) and ingest into it.
 
 **HTTP batch.** Prefer `multipart/form-data` for large raw binaries up to `ingest.maxFileBytes`
 (90 MB), staying under `ingest.maxBatchBytes` and `ingest.maxFiles`. For text you already
@@ -791,9 +801,11 @@ no readable text fails **that file** cleanly with `pdf.no_extractable_text` (`42
 storing empty placeholder evidence; the rest of the job continues. The local parser warns first
 when you do parse on the client: `cortex ingest-dir --local-parse` (or `parseDocument`) reports
 `PDF appears to be scanned; set doclingUrl or DOCLING_SERVICE_URL for OCR`.
-Reconciled files are visible in `updatedFiles` / `items[].updated`, and embedded images registered
-in the vision store — `0` when none, on fresh documents as well as on deduped/reconciled ones —
-in `mediaAttached`.
+Reconciled files are visible in `updatedFiles` / `items[].updated`, tombstone-blocked re-imports
+in `blockedFiles`, and embedded images registered in the vision store — `0` when none, on fresh
+documents as well as on deduped/reconciled ones — in `mediaAttached`. With `CORTEX_AUTO_ENRICH`
+on, queued follow-up enrichment reruns keep moving a multi-batch upload until
+`graphComplete: true`.
 
 ### Vision backfill for embedded diagrams and screenshots
 
@@ -807,18 +819,27 @@ Ingest already registers every embedded image; captioning is a second, separatel
    never "complete".
 2. **Plan before you pay.** `cortex vision --daemon <url> --dry-run` (or
    `POST /v1/vision { "dryRun": true }`) returns the image/cache plan with zero provider calls
-   and zero writes. It does not probe the model, so a dry run never flips `/health`.
+   and zero writes. It does not probe the model, so a dry run never flips `/health`; the plan
+   carries `imagesRemaining`, `formatRetries` and `salvagedFromProse`.
 3. **Run it.** `cortex vision --daemon <url>` captions the scope; `--scope` / `--source` narrow
-   it, `--concurrency` / `--max-images` / `--model` tune it. Over HTTP: `POST /v1/vision`,
-   `GET /v1/vision/status`, `POST /v1/vision/abort`. A **real** run probes the role once: a
-   model that rejects image input latches, and `/health` then reports `active: false`,
-   `mode: "off"`, `reason: "vision_unavailable"` instead of failing every image.
+   it, `--concurrency` / `--max-images` / `--model` tune it. Omitting `--max-images` /
+   `maxImages` drains **all** pending images across bounded pages (no 100-image cap) and reports
+   `imagesRemaining` as it settles. Over HTTP: `POST /v1/vision`, `GET /v1/vision/status`,
+   `POST /v1/vision/abort`. A **real** run probes the role once: a model that rejects image
+   input latches, and `/health` then reports `active: false`, `mode: "off"`,
+   `reason: "vision_unavailable"` instead of failing every image. Malformed caption responses
+   are salvaged from balanced JSON, retried once strictly, then recovered from prose
+   (`formatRetries` / `salvagedFromProse`).
 
 Captions are cached idempotently by `(image_sha256, model_id, prompt_hash)` — the same bytes
 under the same model and prompt cost zero calls on a rerun, while a new model or prompt
-re-captions honestly. Each caption is written as signed derived evidence pointing at its parent
-document, and it is cascade-retracted and crypto-shredded with that parent: forget the document
-and the caption, its blob and its cache row go too.
+re-captions honestly, and concurrent in-flight requests for the same image SHA coalesce onto
+one call. Each caption is written as signed derived evidence pointing at its parent document,
+is grouped under that parent in `GET /v1/documents` (so `vision://` rows never inflate the
+document count), and is cascade-retracted and crypto-shredded with that parent through
+OB-08/OB-10 evidence→evidence `forget()` / `supersedeEvidence()`: forget the document and the
+caption, its blob and its cache row go too. With `CORTEX_AUTO_ENRICH` on, a completed vision
+pass automatically enqueues post-vision Tier D enrichment.
 
 ## Tiers, verified benchmarks & progressive setup
 

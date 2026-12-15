@@ -251,28 +251,32 @@ footprint shrinks back without a migration.
 
 PDF text extraction is the one parsing cost worth naming, because the deploy
 shape decides it. The bundled `deploy/coolify/Dockerfile.cortex` image installs
-`poppler-utils`, so `pdftotext` handles text-native and CID-encoded PDFs in
-about 10 MB of image and no extra process. Scanned or image-only PDFs need OCR
-and layout, which the standalone image deliberately does not carry (Docling plus
-its weights is hundreds of megabytes to multiple gigabytes). Three options cover
-that class:
+both `poppler-utils` (`pdftotext`, `pdfimages`, `pdftoppm`) and `tesseract-ocr`
+(`eng` + `deu`), so a standalone deployment reads text-native, CID-encoded and
+scanned PDFs out of the box. Extraction is Poppler-first (`Docling → pdftotext
+-layout → pure-JS → bounded local OCR`), and the OCR pass runs `pdftoppm -png
+-r 200` + `tesseract -l deu+eng` in bounded 10-page batches behind a shared
+deadline. Server-side OCR defaults to on when `tesseract` is installed and
+Docling is unset; `ocr: false` disables it for a job. Docling remains the
+optional high-fidelity path for layout, tables and heavy OCR:
 
 - deploy with `docker-compose.coolify.yml`, which runs the `docling-serve-cpu`
   sidecar on the compose network and points `DOCLING_SERVICE_URL` at it;
 - point `DOCLING_SERVICE_URL` at an external Docling service you already operate;
-- parse off-box with `cortex ingest-dir <dir|zip> --daemon <url> --local-parse
-  --ocr` on a machine that has its own OCR stack, and send the daemon text.
+- or leave Docling off and rely on the bundled local OCR, or parse off-box with
+  `cortex ingest-dir <dir|zip> --daemon <url> --local-parse --ocr` on a machine
+  that has its own OCR stack.
 
-Without any of the three, a scanned PDF produces no Markdown at all, so it fails
-cleanly as unreadable — a per-file `pdf.no_extractable_text` (`422`) in the
-ingest job's `errors[]` rather than a committed chunk of empty placeholder text,
-which is what a "successful" import of a scan used to look like. Asking for
-server-side OCR (`ocr: true`) does not change that when `pdftoppm`/`tesseract`
-are absent from the image: OCR skips silently (`ENOENT`) and the file still fails
-closed, so nothing is faked and the daemon never crashes. The PDF parser's own
-warning names the missing endpoint
-(`set doclingUrl or DOCLING_SERVICE_URL for OCR`), so the operator sees the fix,
-not just the failure.
+Every extraction layer is judged by one multi-signal quality oracle, so glyph
+gibberish is never indexed. A PDF with nothing readable fails cleanly as
+unreadable — a per-file `pdf.no_extractable_text` (`422`) in the ingest job's
+`errors[]` rather than a committed chunk of empty placeholder text — and an
+installed `pdftotext` that crashed, timed out or exited non-zero fails it with
+`pdf.pdftotext_failed` (`502`). When `tesseract` is absent from a custom image,
+OCR skips silently (`ENOENT`) and the file still fails closed, so nothing is
+faked and the daemon never crashes; the parser's own warning names the missing
+tooling (`set doclingUrl or DOCLING_SERVICE_URL for OCR`), so the operator sees
+the fix, not just the failure.
 
 `docker-compose.coolify.yml` passes every model role through as an optional
 environment value, including the fourth: `CORTEX_VISION_MODEL`,

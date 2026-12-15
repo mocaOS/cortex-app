@@ -21,16 +21,20 @@ PDFs split into two classes, and the deploy shape decides which one is covered:
 
 | Deploy shape | Bundles | Text and CID-encoded PDFs | Scanned / image-only PDFs |
 |---|---|---|---|
-| Standalone `deploy/coolify/Dockerfile.cortex` | `poppler-utils` (`pdftotext`, ~10 MB) | Extracted natively, no network | Warns that a Docling endpoint is missing |
-| `docker-compose.coolify.yml` | `poppler-utils` **and** the `docling-serve-cpu` sidecar | Extracted natively | OCR + layout through the sidecar |
-| Standalone image + `DOCLING_SERVICE_URL` | `poppler-utils`, remote Docling | Extracted natively | OCR + layout on that remote service |
+| Standalone `deploy/coolify/Dockerfile.cortex` | `poppler-utils` (`pdftotext`, `pdfimages`, `pdftoppm`) **and** `tesseract-ocr` (`deu` + `eng`) | Extracted natively, no network | Bounded 10-page-batched local OCR out of the box |
+| `docker-compose.coolify.yml` | `poppler-utils`, `tesseract-ocr` **and** the `docling-serve-cpu` sidecar | Extracted natively | OCR + layout through the sidecar |
+| Standalone image + `DOCLING_SERVICE_URL` | `poppler-utils`, `tesseract-ocr`, remote Docling | Extracted natively | OCR + layout on that remote service |
 
 The standalone image deliberately keeps Docling out: the sidecar plus its layout/OCR weights is
 hundreds of megabytes to multiple gigabytes, which is the wrong trade for a daemon that mostly
-reads text. `pdftotext` costs about 10 MB and handles real-world and CID-encoded PDFs — the common
-case where a PDF has a text layer but a font encoding that a naive extractor mangles.
+reads text. It now bundles **both** `poppler-utils` and `tesseract-ocr` (`eng` + `deu`) so a
+standalone Dockerfile app reads scans without a sidecar: `pdftotext -layout` handles text-native
+and CID-encoded PDFs, `pdfimages` feeds embedded-image extraction, and `pdftoppm` +
+`tesseract -l deu+eng` power the bounded 10-page-batched local OCR pass. Server-side OCR defaults
+on when `tesseract` is installed and Docling is unset; pass `ocr: false` to disable it for a job.
 
-For scanned or image-only PDFs on a standalone Dockerfile app, pick one:
+Docling remains the optional high-fidelity path for layout, tables and heavy OCR. For scanned or
+image-only PDFs, pick what fits the deployment:
 
 - **(a) Deploy with `docker-compose.coolify.yml`.** It starts `docling-serve-cpu` beside `cortex` and
   wires `DOCLING_SERVICE_URL` to it; the sidecar section under Option A covers the model cache and
@@ -38,12 +42,13 @@ For scanned or image-only PDFs on a standalone Dockerfile app, pick one:
 - **(b) Point `DOCLING_SERVICE_URL` at an external Docling service** you already operate, for example
   `DOCLING_SERVICE_URL=https://your-docling-host/v1/convert/file`. Nothing else changes; the daemon
   sends only the document and reads back the conversion.
-- **(c) Parse off-box with local OCR.** Run `cortex ingest-dir <dir|zip> --daemon <url> --local-parse
-  --ocr` on a machine that has its own OCR stack, and let the daemon receive the extracted text. The
-  `--local-parse` flag keeps parsing on the ingest client and `--ocr` enables it for rasters.
+- **(c) Rely on the bundled local OCR** (`poppler-utils` + `tesseract-ocr`) or parse off-box with
+  `cortex ingest-dir <dir|zip> --daemon <url> --local-parse --ocr` on a machine that has its own
+  OCR stack. The `--local-parse` flag keeps parsing on the ingest client and `--ocr` enables it for
+  rasters.
 
-Text-native extraction keeps working in every shape, so a text PDF never needs Docling; only the
-scanned class does.
+Text-native extraction keeps working in every shape, so a text PDF never needs Docling; Docling is
+only for layout/tables and heavy OCR.
 
 ## Option A — `docker-compose.coolify.yml` with persistent volumes (recommended)
 
@@ -69,8 +74,8 @@ The compose file starts a second service, `docling`
 and layout analysis of scanned or complex PDFs. Cortex calls it over the compose network at
 `DOCLING_SERVICE_URL`, which this compose file defaults to
 `http://docling:5001/v1/convert/file`. Remove the `docling` service and its `DOCLING_SERVICE_URL`
-line to run daemon-only: text-native extraction still works, and scanned PDFs report a parser warning
-asking for a Docling endpoint.
+line to run daemon-only: text-native extraction still works, and scanned PDFs fall back to the
+image's bundled bounded local OCR (`pdftoppm` + `tesseract -l deu+eng`).
 
 - **Model cache persists.** Docling downloads its layout/OCR weights into `/root/.cache`, mounted as
   the named `docling-models` volume, so a redeploy reuses them instead of downloading again.
