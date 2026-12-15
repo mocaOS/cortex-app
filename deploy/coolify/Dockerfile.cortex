@@ -9,10 +9,13 @@ RUN bun install
 RUN bun build packages/cli/src/bin.ts --target bun --outfile /out/cortex.js --external "@huggingface/transformers" --external "onnxruntime-node"
 
 FROM docker.io/oven/bun:1.2.22-slim
-# poppler-utils ships pdftotext (~10 MB): clean text extraction for real-world and
-# CID-encoded PDFs on a standalone Dockerfile deploy with no Docling sidecar.
+# poppler-utils ships pdftotext + pdftoppm: clean text extraction for real-world
+# and CID-encoded PDFs on a standalone Dockerfile deploy with no Docling sidecar.
+# tesseract-ocr with eng + deu traineddata powers the bounded local OCR fallback
+# (packages/parsers/src/pdf.ts) for scanned PDFs.
 RUN apt-get update && apt-get install -y --no-install-recommends \
       curl git ca-certificates poppler-utils \
+      tesseract-ocr tesseract-ocr-eng tesseract-ocr-deu \
     && rm -rf /var/lib/apt/lists/*
 WORKDIR /app
 COPY --from=build /out/cortex.js /app/cortex.js

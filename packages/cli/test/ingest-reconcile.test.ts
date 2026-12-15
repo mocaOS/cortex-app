@@ -27,7 +27,10 @@ import {
   canonicalStemInfo,
   findActiveDocumentByBodyHash,
   findActiveDocumentBySourceUri,
+  findAnyCanonicalSiblingForMedia,
   findConvertedMarkdownTarget,
+  findCopySuffixCanonicalTarget,
+  findTombstoneBlockedCanonicalTarget,
   parseIngestReconcileMode,
   resolveReconcilePlan,
   tokenJaccardSimilarity,
@@ -972,5 +975,352 @@ describe("resolveReconcilePlan: interim Markdown reconciliation", () => {
       newEvidenceIds: ["ev_copy"],
     });
     expect(refused.action).toBe("insert");
+  });
+});
+
+describe("resolveReconcilePlan: copy-suffix canonical matching", () => {
+  test("`foo (1).docx` reconciles into an already-active raw `foo.docx` without content dedupe", async () => {
+    const { engine, human, scopeId } = setup();
+    const canonicalUri = "upload://download-zip/foo.docx";
+    const canonicalIds = await seedDocument(engine, human, scopeId, canonicalUri, [
+      { content: REPORT_BODY },
+    ]);
+
+    const plan = resolveReconcilePlan(engine, scopeId, {
+      mode: "auto",
+      dedupeByContent: false,
+      sourceUri: "upload://download-zip/foo (1).docx",
+      filename: "foo (1).docx",
+      markdown: REPORT_BODY,
+      newEvidenceIds: ["ev_copy_docx"],
+    });
+    expect(plan.action).toBe("attach_media");
+    expect(plan.target?.matchKind).toBe("copy_suffix");
+    expect(plan.target?.sourceUri).toBe(canonicalUri);
+    expect(plan.target?.evidenceId).toBe(canonicalIds[0] as string);
+    expect(plan.target?.evidenceIds).toEqual(canonicalIds);
+  });
+
+  test("`foo (1).pdf` reconciles into `foo.pdf` after `foo.pdf` superseded `foo.md`", async () => {
+    const { engine, human, scopeId } = setup();
+    const markdownIds = await seedDocument(engine, human, scopeId, "upload://foo.md", [
+      {
+        content: [
+          "> Source: foo.pdf",
+          "",
+          "## Page 1",
+          "",
+          REPORT_BODY,
+        ].join("\n"),
+      },
+    ]);
+    const pdfIds = await seedDocument(engine, human, scopeId, "upload://foo.pdf", [
+      { content: REPORT_BODY },
+    ]);
+    // The raw PDF replaced the earlier interim Markdown conversion.
+    engine.supersedeEvidence(
+      { scopeId, evidenceId: markdownIds[0] as string, reason: "raw re-ingest reconciliation" },
+      human,
+    );
+    expect(findActiveDocumentBySourceUri(engine, scopeId, "upload://foo.md")).toBeUndefined();
+
+    const plan = resolveReconcilePlan(engine, scopeId, {
+      mode: "auto",
+      dedupeByContent: false,
+      sourceUri: "upload://download-zip/foo (1).pdf",
+      filename: "foo (1).pdf",
+      markdown: REPORT_BODY,
+      newEvidenceIds: ["ev_copy_pdf"],
+    });
+    expect(plan.action).toBe("attach_media");
+    expect(plan.target?.matchKind).toBe("copy_suffix");
+    expect(plan.target?.sourceUri).toBe("upload://foo.pdf");
+    expect(plan.target?.evidenceIds).toEqual(pdfIds);
+  });
+
+  test("normalizes ` - Kopie` and ` - Copy (2)` suffixes and reconciles both", async () => {
+    const { engine, human } = setup();
+    const kopieScope = newScope(engine, human, "Reconcile Kopie");
+    const copyScope = newScope(engine, human, "Reconcile Copy");
+
+    const kopie = canonicalStemInfo("upload://download-zip/foo - Kopie.docx");
+    expect(kopie.cleanStem).toBe("foo - Kopie");
+    expect(kopie.strippedCopyStem).toBe("foo");
+    expect(kopie.hasCopySuffix).toBe(true);
+    const copy = canonicalStemInfo("upload://download-zip/foo - Copy (2).pdf");
+    expect(copy.cleanStem).toBe("foo - Copy (2)");
+    expect(copy.strippedCopyStem).toBe("foo");
+    expect(copy.hasCopySuffix).toBe(true);
+
+    const docxIds = await seedDocument(engine, human, kopieScope, "upload://foo.docx", [
+      { content: REPORT_BODY },
+    ]);
+    const kopiePlan = resolveReconcilePlan(engine, kopieScope, {
+      mode: "auto",
+      dedupeByContent: false,
+      sourceUri: "upload://download-zip/foo - Kopie.docx",
+      filename: "foo - Kopie.docx",
+      markdown: REPORT_BODY,
+      newEvidenceIds: ["ev_kopie"],
+    });
+    expect(kopiePlan.action).toBe("attach_media");
+    expect(kopiePlan.target?.matchKind).toBe("copy_suffix");
+    expect(kopiePlan.target?.sourceUri).toBe("upload://foo.docx");
+    expect(kopiePlan.target?.evidenceIds).toEqual(docxIds);
+
+    const pdfIds = await seedDocument(engine, human, copyScope, "upload://other/foo.pdf", [
+      { content: STANDARDS_RAW },
+    ]);
+    const copyTarget = findCopySuffixCanonicalTarget(
+      engine,
+      copyScope,
+      "upload://download-zip/foo - Copy (2).pdf",
+      "foo - Copy (2).pdf",
+      STANDARDS_RAW,
+    );
+    expect(copyTarget?.matchKind).toBe("copy_suffix");
+    expect(copyTarget?.sourceUri).toBe("upload://other/foo.pdf");
+    expect(copyTarget?.evidenceIds).toEqual(pdfIds);
+    const copyPlan = resolveReconcilePlan(engine, copyScope, {
+      mode: "auto",
+      dedupeByContent: false,
+      sourceUri: "upload://download-zip/foo - Copy (2).pdf",
+      filename: "foo - Copy (2).pdf",
+      markdown: STANDARDS_RAW,
+      newEvidenceIds: ["ev_copy2"],
+    });
+    expect(copyPlan.action).toBe("attach_media");
+    expect(copyPlan.target?.matchKind).toBe("copy_suffix");
+    expect(copyPlan.target?.sourceUri).toBe("upload://other/foo.pdf");
+  });
+
+  test("never collapses a copy-suffixed file whose content is genuinely different", async () => {
+    const { engine, human, scopeId } = setup();
+    await seedDocument(engine, human, scopeId, "upload://report.docx", [
+      { content: REPORT_BODY },
+    ]);
+    const differentText = [
+      "Tomaten brauchen Sonne und regelmäßiges Gießen. Der Kompost liegt hinter dem Schuppen.",
+      "Rosen schneidet man im Frühjahr, Kräuter erst nach der Blüte.",
+    ].join("\n");
+    expect(tokenJaccardSimilarity(REPORT_BODY, differentText)).toBeLessThan(0.85);
+
+    const target = findCopySuffixCanonicalTarget(
+      engine,
+      scopeId,
+      "upload://report (1).docx",
+      "report (1).docx",
+      differentText,
+    );
+    expect(target).toBeUndefined();
+    const plan = resolveReconcilePlan(engine, scopeId, {
+      mode: "auto",
+      dedupeByContent: false,
+      sourceUri: "upload://report (1).docx",
+      filename: "report (1).docx",
+      markdown: differentText,
+      newEvidenceIds: ["ev_report_copy"],
+    });
+    expect(plan.action).toBe("insert");
+  });
+
+  test("preserves distinct provenance roots for differently named identical Markdown uploads (OB-07)", async () => {
+    const { engine, human, scopeId } = setup();
+    await seedDocument(engine, human, scopeId, "upload://a.md", [{ content: REPORT_BODY }]);
+    const plan = resolveReconcilePlan(engine, scopeId, {
+      mode: "auto",
+      dedupeByContent: false,
+      sourceUri: "upload://b.md",
+      filename: "b.md",
+      markdown: REPORT_BODY,
+      newEvidenceIds: ["ev_b"],
+    });
+    expect(plan.action).toBe("insert");
+  });
+
+  test("reconciles an uncommitted in-job seen body hash for `foo (1).docx`", async () => {
+    const { engine, scopeId } = setup();
+    const hash = bodyHashOf(REPORT_BODY);
+    // `upload://foo.docx` is still buffered in the same batch (not in SQLite).
+    const plan = resolveReconcilePlan(engine, scopeId, {
+      mode: "auto",
+      dedupeByContent: false,
+      sourceUri: "upload://download-zip/foo (1).docx",
+      filename: "foo (1).docx",
+      markdown: REPORT_BODY,
+      normalizedBodySha256: hash,
+      seenBodyHashes: new Map([[hash, "upload://download-zip/foo.docx"]]),
+      newEvidenceIds: ["ev_copy_pending"],
+    });
+    expect(plan.action).toBe("attach_media");
+    expect(plan.target?.matchKind).toBe("copy_suffix");
+    expect(plan.target?.sourceUri).toBe("upload://download-zip/foo.docx");
+    expect(plan.target?.evidenceId).toBe("");
+    expect(plan.target?.evidenceIds).toEqual([]);
+  });
+
+  test("bracketed years and 4-digit parenthesized years are not copy suffixes", async () => {
+    const { engine, human, scopeId } = setup();
+    const spec = canonicalStemInfo("upload://Spec [2026].pdf");
+    expect(spec.hasCopySuffix).toBe(false);
+    expect(spec.strippedCopyStem).toBe("Spec [2026]");
+    const report = canonicalStemInfo("upload://Report (2026).pdf");
+    expect(report.hasCopySuffix).toBe(false);
+    expect(report.strippedCopyStem).toBe("Report (2026)");
+    // Sanity: real 1–3 digit copy indexes still match.
+    expect(canonicalStemInfo("upload://foo (1).docx").hasCopySuffix).toBe(true);
+    expect(canonicalStemInfo("upload://foo (12).docx").hasCopySuffix).toBe(true);
+
+    await seedDocument(engine, human, scopeId, "upload://Spec.pdf", [
+      { content: REPORT_BODY },
+    ]);
+    await seedDocument(engine, human, scopeId, "upload://Report.pdf", [
+      { content: REPORT_BODY },
+    ]);
+    const specPlan = resolveReconcilePlan(engine, scopeId, {
+      mode: "auto",
+      dedupeByContent: false,
+      sourceUri: "upload://Spec [2026].pdf",
+      filename: "Spec [2026].pdf",
+      markdown: REPORT_BODY,
+      newEvidenceIds: ["ev_spec_year"],
+    });
+    expect(specPlan.action).toBe("insert");
+    const reportPlan = resolveReconcilePlan(engine, scopeId, {
+      mode: "auto",
+      dedupeByContent: false,
+      sourceUri: "upload://Report (2026).pdf",
+      filename: "Report (2026).pdf",
+      markdown: REPORT_BODY,
+      newEvidenceIds: ["ev_report_year"],
+    });
+    expect(reportPlan.action).toBe("insert");
+  });
+});
+
+describe("findAnyCanonicalSiblingForMedia", () => {
+  test("finds an active interim Markdown sibling when a raw upload is tombstone-blocked", async () => {
+    const { engine, human, scopeId } = setup();
+    const interimBody = [
+      "> Source: broken.pdf",
+      "",
+      "Interne Notiz über Platzkategorien und Kontingente im Spielplan.",
+    ].join("\n");
+    const rawBody = "Ein völlig anderer Text über Tomaten im Garten und Kompost hinter dem Schuppen.";
+    const markdownIds = await seedDocument(
+      engine,
+      human,
+      scopeId,
+      "upload://Standards/broken.md",
+      [{ content: interimBody }],
+    );
+
+    // Create a durable value tombstone for the raw body, then prove the raw
+    // upload's insert is completely blocked.
+    const poisonIds = await seedDocument(
+      engine,
+      human,
+      scopeId,
+      "upload://poison/seed.txt",
+      [{ content: rawBody }],
+    );
+    engine.forget({ evidenceId: poisonIds[0] as string, reason: "reconcile tombstone" }, human);
+    const blocked = await engine.recordEvidenceBatch(
+      [
+        {
+          scopeId,
+          content: rawBody,
+          sourceUri: "upload://broken.pdf",
+          sourceClass: "bulk_upload",
+        },
+      ],
+      human,
+    );
+    expect(blocked.records).toHaveLength(0);
+    expect(blocked.blocked).toHaveLength(1);
+
+    // The ordinary plan is `insert`: the bodies do not pass any similarity gate.
+    expect(
+      resolveReconcilePlan(engine, scopeId, {
+        mode: "auto",
+        dedupeByContent: false,
+        sourceUri: "upload://broken.pdf",
+        filename: "broken.pdf",
+        markdown: rawBody,
+        newEvidenceIds: ["ev_blocked"],
+      }).action,
+    ).toBe("insert");
+
+    const sibling = findAnyCanonicalSiblingForMedia(
+      engine,
+      scopeId,
+      "upload://broken.pdf",
+      "broken.pdf",
+      rawBody,
+    );
+    expect(sibling?.sourceUri).toBe("upload://Standards/broken.md");
+    expect(sibling?.evidenceId).toBe(markdownIds[0] as string);
+    expect(sibling?.evidenceIds).toEqual(markdownIds);
+    expect(sibling?.matchKind).toBe("markdown_sibling");
+
+    const aliasSibling = findTombstoneBlockedCanonicalTarget(
+      engine,
+      scopeId,
+      "upload://broken.pdf",
+      "broken.pdf",
+      rawBody,
+    );
+    expect(aliasSibling?.sourceUri).toBe("upload://Standards/broken.md");
+  });
+
+  test("never attaches a tombstone-blocked same-stem upload to unrelated content", async () => {
+    const { engine, human, scopeId } = setup();
+    const garden = [
+      "Tomaten brauchen Sonne und regelmäßiges Gießen. Der Kompost liegt hinter dem Schuppen.",
+      "Rosen schneidet man im Frühjahr, Kräuter erst nach der Blüte.",
+    ].join("\n");
+    const erp = [
+      "The tax code table maps each product category to a VAT rate.",
+      "Export invoices carry a customs tariff number and an origin country code.",
+    ].join("\n");
+    await seedDocument(engine, human, scopeId, "upload://README.md", [{ content: garden }]);
+    expect(tokenJaccardSimilarity(garden, erp)).toBe(0);
+    expect(
+      findAnyCanonicalSiblingForMedia(engine, scopeId, "upload://README.pdf", "README.pdf", erp),
+    ).toBeUndefined();
+
+    // Related same-stem interim Markdown: similarity clears the 0.25 fallback
+    // floor (but stays below the 0.45 verified sibling floor), so the fallback
+    // gate itself accepts it.
+    const storedStandards = [
+      "Die Produktstandards beschreiben Erlebnisse im Marktplatz und legen Prüfregeln für Spielstätten fest.",
+    ].join("\n");
+    const relatedStandards = [
+      storedStandards,
+      "Tomaten Sonne Kompost Schuppen Rosen Frühjahr Kräuter Blüte Steuer Zoll Rechnung Export",
+      "Produkt Kategorie Zinssatz Rabatt",
+    ].join(" ");
+    const similarity = tokenJaccardSimilarity(storedStandards, relatedStandards);
+    expect(similarity).toBeGreaterThanOrEqual(0.25);
+    expect(similarity).toBeLessThan(0.45);
+    const standardsIds = await seedDocument(
+      engine,
+      human,
+      scopeId,
+      "upload://standards.md",
+      [{ content: storedStandards, metadata: { filename: "scan-output.md" } }],
+    );
+    const target = findAnyCanonicalSiblingForMedia(
+      engine,
+      scopeId,
+      "upload://standards.pdf",
+      "standards.pdf",
+      relatedStandards,
+    );
+    expect(target?.sourceUri).toBe("upload://standards.md");
+    expect(target?.evidenceId).toBe(standardsIds[0] as string);
+    expect(target?.evidenceIds).toEqual(standardsIds);
+    expect(target?.matchKind).toBe("markdown_sibling");
+    expect(target?.similarity).toBe(similarity);
   });
 });

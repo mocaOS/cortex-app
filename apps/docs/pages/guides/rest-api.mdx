@@ -806,12 +806,17 @@ HTTP `415`, because the media type is what is unsupported), never a silently
 empty record.
 
 **PDFs: Poppler-first, quality-gated, fail-closed.** Text is extracted in four
-layers — `DOCLING_SERVICE_URL`/`doclingUrl` (highest fidelity, and the
-server-side OCR a scan needs), then `pdftotext -layout` from poppler-utils (which runs
+layers — `DOCLING_SERVICE_URL`/`doclingUrl` (highest fidelity for layout, tables
+and heavy OCR), then `pdftotext -layout` from poppler-utils (which runs
 *before* any pure-JS stream inflation, so a CID-font PDF yields clean text
 instead of glyph noise), then the pure-JS `FlateDecode` + `ToUnicode` CMap
-reader for hosts without poppler, then optional bounded OCR (`ocr: true`,
-`pdftoppm -png -r 200` + `tesseract -l deu+eng`, page- and deadline-bounded).
+reader for hosts without poppler, then server-side local OCR by default
+whenever `DOCLING_SERVICE_URL` is unset (pass `ocr: false` to disable;
+`pdftoppm -png -r 200` + `tesseract -l deu+eng`, bounded 10-page batches,
+page- and deadline-bounded). When `pdftoppm`/`tesseract` are installed (bundled
+in `Dockerfile.cortex`), scanned PDFs are OCR'd natively; when those binaries
+are absent, OCR skips silently (`ENOENT`) and the file fails closed with `422`
+`pdf.no_extractable_text`.
 Every layer's output is judged by one multi-signal quality oracle — letter and
 clean-word ratios, CID glyph noise, short-line fragmentation, character
 entropy, with a numeric-table exemption — so German, Polish, Nordic and CJK
@@ -849,23 +854,43 @@ evidence:
   (`report.pdf` ⇄ `report.pdf.md`) keeps that document — preserving its existing
   Tier D enrichment — while attaching the raw images (`updatedFiles`,
   `updated: true`, `mediaAttached`); a stale or incomplete conversion is
-  superseded instead.
+  superseded instead;
+- a **copy-suffix duplicate** (`foo (1).docx`, `foo - Kopie.pdf`) — or the same
+  normalised body under another URI — reconciles onto its already-active
+  canonical document (`duplicateFiles` + `mediaAttached`, no twin chunks);
+- a **tombstone-blocked** re-import (`tombstone_blocked`) keeps the value-keyed
+  tombstone strictly intact and writes no text, while its embedded images are
+  still extracted and attached to the existing active canonical parent
+  (`blockedFiles` + `mediaAttached`).
 
 So `updatedFiles` counts documents updated in place, never a pure body-hash
 duplicate. Candidates must clear a similarity floor (token Jaccard ≥ `0.45`, or
 ≥ `0.20` when the existing document declares the incoming filename), an
 ambiguous tie refuses to merge, and only converted-Markdown siblings are ever
-candidates, so `budget.docx` never absorbs `budget.xlsx`. `attach_media` never
-supersedes, `supersede` always replaces the matched document, and `none`
-disables reconciliation entirely (then `dedupeByContent` behaves as before).
+candidates, so `budget.docx` never absorbs `budget.xlsx`. Copy-suffix matching
+requires the same extension and a high plaintext-similarity gate (`≥ 0.85` for
+raw siblings); `.zip` imports through `cortex ingest-dir` turn
+`dedupeByContent` on by default (`--no-dedupe-content` opts out), while the HTTP
+field stays opt-in. `attach_media` never supersedes, `supersede` always replaces
+the matched document, and `none` disables reconciliation entirely (then
+`dedupeByContent` behaves as before).
 
-**`ocr`.** `ocr: true` runs the daemon's bounded local OCR pass
-(`pdftoppm` + `tesseract`, shared run deadline) on accepted files that yield no
-text. When those binaries are not installed on the server, OCR silently skips
-(`ENOENT`) and the scanned file still fails closed as a per-file `422`
-`pdf.no_extractable_text` in `job.errors[]` — no placeholder text is indexed and
-the daemon never crashes. Install poppler and tesseract (or configure Docling)
-to read scans.
+For a clean migration, create a new scope first (`cortex scopes create "Team
+docs" --kind team --id scope:team-docs`) and ingest the corpus into it; an old
+scope may carry tombstones and duplicates that a tombstone-blocked re-import can
+retain media for but never resurrect text into.
+
+**`ocr`.** Server-side local OCR defaults to enabled whenever
+`DOCLING_SERVICE_URL` is unset (pass `ocr: false` to disable; `ocr: true` forces
+it). The bounded local pass runs `pdftoppm -png -r 200` + `tesseract -l
+deu+eng` in 10-page batches behind a shared run deadline on accepted files that
+yield no text. The bundled `deploy/coolify/Dockerfile.cortex` image installs
+`poppler-utils` and `tesseract-ocr` (`deu` + `eng`) out of the box: when
+`pdftoppm`/`tesseract` are installed, scanned PDFs are OCR'd natively; when
+those binaries are absent, OCR skips silently (`ENOENT`) and the file fails
+closed with `422` `pdf.no_extractable_text` in `job.errors[]` — no placeholder
+text is indexed and the daemon never crashes. Install poppler and tesseract (or
+configure Docling) to read scans.
 
 **Observability.** `GET /v1/ingest/status?jobId=` returns the job with
 `status` (`queued` | `running` | `completed` | `failed` | `cancelled`),
@@ -903,43 +928,61 @@ configured is closed with one backfill; a new import needs none.
 
 **Dry run is free.** `dryRun: true` is synchronous and makes **0 provider calls
 and 0 writes**: it answers the plan (`imagesTotal`, `imagesCaptioned`,
-`imagesSkippedLowSignal`, `imagesFailed`, `cacheHits`, `modelCalls`,
-`inputTokens`, `outputTokens`, `elapsedMs`), so a scope can be priced before a
-single token is spent.
+`imagesSkippedLowSignal`, `imagesFailed`, `imagesUnprocessed`,
+`imagesRemaining`, `cacheHits`, `modelCalls`, `formatRetries`,
+`salvagedFromProse`, `inputTokens`, `outputTokens`, `elapsedMs`), so a scope can
+be priced before a single token is spent.
 
 **Live run answers `202`.** The body carries `jobId`, `status: "running"`, the
 resolved `model`, `concurrency`, `storeMedia`, the `scopeId` and `startedAt`. A
 second start for a scope that already has a running job re-attaches with
 `alreadyRunning: true` instead of opening a parallel run. `sourceUri` narrows the
 pass to one document (the `/ui` coverage banner runs the scope-wide pass),
-`maxImages` bounds a first pass, and `storeMedia: false` keeps the caption without
-the bytes.
+`maxImages` bounds a first pass, and omitting `maxImages` drains **all** pending
+images across bounded pages (no 100-image cap) while reporting `imagesRemaining`
+as it settles. `storeMedia: false` keeps the caption without the bytes. When
+`CORTEX_AUTO_ENRICH` is active, a completed vision pass promotes the Auto-KG
+layer and enqueues a Tier D enrichment follow-up.
+
+**Resilient caption parsing.** A malformed caption response is first salvaged
+with balanced JSON extraction, then retried once with a strict JSON
+instruction; only after that does it fall back to prose. `formatRetries` counts
+one-shot strict retries and `salvagedFromProse` counts prose recoveries, on both
+the plan/status counters and `POST /v1/vision` runs.
 
 **Idempotent by cache.** A caption is keyed by
 `(image_sha256, model_id, prompt_hash)`. Re-running a scope pays only for images
 the current model has not captioned yet: a cache hit is reported as `cacheHits`
 and never re-billed, and swapping the model re-captions without touching the
 stored images. A retry pass picks up `failed` images without re-captioning the
-successful ones.
+successful ones, and concurrent in-flight requests for the same image SHA
+coalesce onto one caption call.
 
 **Strict deletion cascade.** A caption is a child of its image and its document.
 Forgetting a document (or `DELETE /v1/documents`) retracts its evidence chunks
 through the ordinary cascade, which also deletes every `vision_images` row it
 registered — as the parent chunk it came from *and* as the evidence row its
-caption became. Caption plaintext does not outlive an erasure: the caption cache
-and the stored image bytes are content-addressed per scope and are removed in the
-same transaction as soon as no live document still references that
-`image_sha256`. A figure two documents share survives forgetting one of them,
-which is the counterfactual the counter is named for.
+caption became; the same atomic evidence→evidence derivation cascade and
+crypto-shredding runs through `forget()` and `supersedeEvidence()` across
+derived captions, blobs, beliefs and deletion certificates. Caption plaintext
+does not outlive an erasure: the
+caption cache and the stored image bytes are content-addressed per scope and are
+removed in the same transaction as soon as no live document still references
+that `image_sha256`. A figure two documents share survives forgetting one of
+them, which is the counterfactual the counter is named for.
 
-**Coverage is separate from the graph.** `GET /v1/documents` reports
-`coverage.vision` (`documentsWithImages`, `imagesTotal`, `imagesCaptioned`,
-`imagesSkippedLowSignal`, `imagesFailed`, `imagesPending`, `visionComplete`) and a
-per-document `vision` block, beside the unchanged text counters. `graphComplete`
-stays a *text* Tier D statement; `coverage.vision.visionComplete` is the
-independent image statement (`imagesTotal > 0` and every image captioned or
-honestly skipped). A scope can be text-complete and vision-incomplete, or the
-reverse, and neither implies the other.
+**Coverage is separate from the graph, and captions fold under their parent.**
+`GET /v1/documents` reports `coverage.vision` (`documentsWithImages`,
+`imagesTotal`, `imagesCaptioned`, `imagesSkippedLowSignal`, `imagesFailed`,
+`imagesPending`, `visionComplete`) and a per-document `vision` block, beside the
+unchanged text counters. `vision://` caption evidence is grouped under its
+parent document, so derived caption rows never inflate the document count or
+`totalDocuments`. `graphComplete` stays a *text* Tier D statement;
+`coverage.vision.visionComplete` is the independent image statement
+(`imagesTotal > 0` and every image captioned or honestly skipped). A scope can be
+text-complete and vision-incomplete, or the reverse, and neither implies the
+other. With `CORTEX_AUTO_ENRICH` active, a completed vision pass automatically
+enqueues post-vision Tier D enrichment for the newly captioned evidence.
 
 **Roles and status.** Starting or aborting a run is the `ingest` role
 (`cortex_in_`); polling is `read` (`cortex_ro_`). Without a resolvable vision role
@@ -1062,7 +1105,9 @@ job reports it too.
 
 Starting a job is the `ingest` role (`cortex_in_`); polling is the `read` role
 (`cortex_ro_`). `CORTEX_AUTO_ENRICH=on` fires the enrichment job automatically
-after an ingest commits, non-blocking and never failing the write.
+after an ingest commits, non-blocking and never failing the write; a queued
+follow-up rerun is scheduled when an enrichment job is already active, so
+multi-batch uploads converge to `graphComplete: true`.
 
 ## Response shape
 
