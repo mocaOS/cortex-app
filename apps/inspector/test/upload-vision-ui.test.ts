@@ -843,6 +843,7 @@ describe("image coverage and caption actions", () => {
       "docs-vision-coverage-hint": fakeNode(),
       "docs-vision-coverage-percent": fakeNode(),
       "doc-vision-start": fakeNode({ hidden: true }),
+      "doc-vision-retry-failed": fakeNode({ hidden: true }),
       "doc-vision-stop": fakeNode({ hidden: true }),
       "doc-upload-start": fakeNode({ disabled: true }),
       toast: fakeNode(),
@@ -888,7 +889,7 @@ describe("image coverage and caption actions", () => {
       expect(dom["docs-coverage-title"]?.textContent).toBe("1 / 2 docs enriched · 1 pending");
       // …and the image statement is its own line, never folded into it.
       expect(dom["docs-vision-coverage"]?.hidden).toBe(false);
-      expect(dom["docs-vision-coverage-title"]?.textContent).toBe("Images: 3/8 captioned · 4 pending");
+      expect(dom["docs-vision-coverage-title"]?.textContent).toBe("Images: 3/8 captioned · 4 pending · 1 failed");
       expect(dom["docs-vision-coverage-hint"]?.textContent).toContain("image coverage is separate from text Tier D (text gaps)");
       expect(dom["docs-vision-coverage-hint"]?.textContent).toContain("2 documents with images");
       expect(dom["docs-vision-coverage-hint"]?.textContent).toContain("1 failed");
@@ -909,7 +910,7 @@ describe("image coverage and caption actions", () => {
         vision: visionPending,
       });
       expect(dom["docs-coverage-title"]?.textContent).toBe("2 docs · 100% Tier D");
-      expect(dom["docs-vision-coverage-title"]?.textContent).toBe("Images: 3/8 captioned · 4 pending");
+      expect(dom["docs-vision-coverage-title"]?.textContent).toBe("Images: 3/8 captioned · 4 pending · 1 failed");
       expect(dom["docs-vision-coverage-hint"]?.textContent).toContain("(text complete)");
 
       // Vision complete but text still gapped: the reverse case is just as clear.
@@ -952,6 +953,151 @@ describe("image coverage and caption actions", () => {
       expect(dom["doc-vision-start"]?.title).toBe(
         "Vision is off (vision_unavailable) — configure a vision-capable model to caption images.",
       );
+    } finally {
+      restore();
+    }
+  });
+
+  test("failed-only vision coverage renders as gaps, reports failed and gates Retry failed by write capability", () => {
+    const dom = coverageDom();
+    dom["api-key-input"] = fakeNode({ tagName: "input", value: "cortex_rw_demo" });
+    const restore = installFakeDom(dom);
+    try {
+      const api = evalDocs<{
+        state: { capabilities: unknown };
+        renderDocsCoverage(coverage: unknown): void;
+      }>(["state", "renderDocsCoverage"]);
+      api.state.capabilities = { vision: { active: true, mode: "dedicated", model: "qwen2-vl-7b", reason: "" } };
+      api.renderDocsCoverage({
+        totalDocuments: 3,
+        tierDDocuments: 3,
+        unenrichedDocuments: 0,
+        totalChunks: 3,
+        enrichedChunks: 3,
+        graphComplete: true,
+        vision: {
+          documentsWithImages: 3,
+          imagesTotal: 191,
+          imagesCaptioned: 0,
+          imagesSkippedLowSignal: 0,
+          imagesFailed: 191,
+          imagesPending: 0,
+          visionComplete: false,
+        },
+      });
+
+      expect(dom["docs-vision-coverage"]?.getAttribute("data-state")).toBe("gaps");
+      expect(dom["docs-vision-coverage-percent"]?.getAttribute("data-state")).toBe("gaps");
+      expect(dom["docs-vision-coverage-title"]?.textContent).toBe("Images: 0/191 captioned · 191 failed");
+      expect(dom["docs-vision-coverage-title"]?.textContent).not.toContain("0 pending");
+      expect(dom["doc-vision-start"]?.hidden).toBe(false);
+      expect(dom["doc-vision-retry-failed"]?.hidden).toBe(false);
+      expect(dom["doc-vision-retry-failed"]?.disabled).toBe(false);
+      expect(dom["doc-vision-retry-failed"]?.textContent).toBe("Retry 191 failed");
+      expect(dom["doc-vision-retry-failed"]?.title).toBe(
+        "Retry the 191 failed image(s) in this scope without re-captioning completed ones.",
+      );
+
+      // A read-only viewer never sees the mutating retry action.
+      dom["api-key-input"].value = "cortex_ro_demo";
+      api.renderDocsCoverage({
+        totalDocuments: 3,
+        tierDDocuments: 3,
+        unenrichedDocuments: 0,
+        totalChunks: 3,
+        enrichedChunks: 3,
+        vision: {
+          documentsWithImages: 3,
+          imagesTotal: 191,
+          imagesCaptioned: 0,
+          imagesSkippedLowSignal: 0,
+          imagesFailed: 191,
+          imagesPending: 0,
+          visionComplete: false,
+        },
+      });
+      expect(dom["docs-vision-coverage"]?.getAttribute("data-state")).toBe("gaps");
+      expect(dom["doc-vision-retry-failed"]?.hidden).toBe(true);
+      expect(dom["doc-vision-retry-failed"]?.disabled).toBe(true);
+    } finally {
+      restore();
+    }
+  });
+
+  test("Retry failed posts retryFailed: true while Caption images keeps the plain scope request", async () => {
+    const dom = coverageDom();
+    dom["api-key-input"] = fakeNode({ tagName: "input", value: "cortex_rw_demo" });
+    const restore = installFakeDom(dom);
+    const stubbed = stubFetch((call) => {
+      if (call.url === "/v1/vision") return jsonResponse({ jobId: "vis_1", status: "running" });
+      if (call.url.startsWith("/v1/vision/status?")) {
+        return jsonResponse({ status: "running", imagesTotal: 8, imagesCaptioned: 5, imagesPending: 3, imagesFailed: 0 });
+      }
+      return jsonResponse({});
+    });
+    try {
+      const api = evalDocs<{
+        state: { capabilities: unknown };
+        bindDocuments(): void;
+        renderDocsCoverage(coverage: unknown): void;
+        docStopVision(): void;
+      }>(["state", "bindDocuments", "renderDocsCoverage", "docStopVision"]);
+      api.state.capabilities = { vision: { active: true, mode: "dedicated", model: "qwen2-vl-7b", reason: "" } };
+      api.renderDocsCoverage({
+        totalDocuments: 1,
+        tierDDocuments: 1,
+        unenrichedDocuments: 0,
+        totalChunks: 1,
+        enrichedChunks: 1,
+        vision: visionPending,
+      });
+      api.bindDocuments();
+      await tick();
+      stubbed.calls.length = 0;
+
+      dom["doc-vision-retry-failed"]?.emit("click");
+      await tick();
+      const retryStart = stubbed.calls.find((call) => call.url === "/v1/vision");
+      expect(retryStart).toBeDefined();
+      expect(JSON.parse(String(retryStart?.init.body))).toEqual({ scopeId: "scope:private", retryFailed: true });
+
+      api.docStopVision();
+      await tick();
+      stubbed.calls.length = 0;
+
+      dom["doc-vision-start"]?.emit("click");
+      await tick();
+      const plainStart = stubbed.calls.find((call) => call.url === "/v1/vision");
+      expect(plainStart).toBeDefined();
+      expect(JSON.parse(String(plainStart?.init.body))).toEqual({ scopeId: "scope:private" });
+      expect(JSON.parse(String(plainStart?.init.body))).not.toHaveProperty("retryFailed");
+    } finally {
+      stubbed.restore();
+      restore();
+    }
+  });
+
+  test("Retry failed stays hidden when there are zero failed images", () => {
+    const dom = coverageDom();
+    dom["api-key-input"] = fakeNode({ tagName: "input", value: "cortex_rw_demo" });
+    const restore = installFakeDom(dom);
+    try {
+      const api = evalDocs<{
+        state: { capabilities: unknown };
+        renderDocsCoverage(coverage: unknown): void;
+      }>(["state", "renderDocsCoverage"]);
+      api.state.capabilities = { vision: { active: true, mode: "dedicated", model: "qwen2-vl-7b", reason: "" } };
+      api.renderDocsCoverage({
+        totalDocuments: 2,
+        tierDDocuments: 2,
+        unenrichedDocuments: 0,
+        totalChunks: 2,
+        enrichedChunks: 2,
+        vision: { ...visionPending, imagesFailed: 0 },
+      });
+      expect(dom["docs-vision-coverage-title"]?.textContent).toBe("Images: 3/8 captioned · 4 pending");
+      expect(dom["doc-vision-retry-failed"]?.hidden).toBe(true);
+      expect(dom["doc-vision-retry-failed"]?.disabled).toBe(false);
     } finally {
       restore();
     }
@@ -1145,6 +1291,7 @@ describe("image coverage and caption actions", () => {
     expect(INSPECTOR_CLIENT_JS).toContain("/v1/ingest/abort");
     expect(INSPECTOR_CLIENT_JS).toContain("dedupeByContent");
     expect(html).toContain('id="doc-vision-start"');
+    expect(html).toContain('id="doc-vision-retry-failed"');
     expect(html).toContain('id="doc-vision-stop"');
     expect(html).toContain('id="doc-upload-stop"');
     expect(html).toContain('id="doc-dedupe-content"');
