@@ -159,7 +159,7 @@ export const VISION_MAX_CONCURRENCY = 32;
 export const VISION_EVIDENCE_SOURCE_CLASS = "agent_artifact";
 
 /** Query-independent default output budget for one caption. */
-export const VISION_DEFAULT_MAX_TOKENS = 1_024;
+export const VISION_DEFAULT_MAX_TOKENS = 2_048;
 
 /** Relations asserted as grounded beliefs per image (a hub cannot flood a run). */
 export const MAX_VISION_RELATION_BELIEFS = 8;
@@ -204,6 +204,8 @@ export interface VisionCaptionCompletion {
   usage: CompilerLlmUsage;
   /** True when descriptive prose was salvaged after JSON attempts failed. */
   salvagedFromProse?: boolean;
+  /** True when a truncated JSON object was salvaged after JSON attempts failed. */
+  salvagedFromTruncatedJson?: boolean;
   /** Number of bounded strict-JSON retries used for this caption. */
   formatRetries?: number;
 }
@@ -416,8 +418,16 @@ function stripMarkdownCodeFences(text: string): string {
       break;
     }
   }
-  if (!replaced && /^```/.test(out.trim())) {
-    out = out.trim().replace(/^```(?:json|JSON)?\s*/u, "").replace(/```$/u, "");
+  if (!replaced) {
+    const trimmed = out.trim();
+    // Also strip a leading UNCLOSED opening fence: a response truncated at
+    // max_tokens never emits the closing ```.
+    const withoutFence = trimmed.replace(/^```(?:json)?[^\S\r\n]*\r?\n?/iu, "");
+    if (withoutFence !== trimmed) {
+      out = withoutFence.replace(/```$/u, "");
+    } else if (/^```/.test(trimmed)) {
+      out = trimmed.replace(/^```(?:json|JSON)?\s*/u, "").replace(/```$/u, "");
+    }
   }
   return out.trim();
 }
@@ -428,6 +438,80 @@ function tryParseJsonText(text: string): { ok: true; value: unknown } | { ok: fa
   } catch {
     return { ok: false };
   }
+}
+
+/**
+ * Repairs raw unescaped newlines / carriage returns / tabs *inside* double-quoted
+ * JSON string literals, leaving structural whitespace between tokens untouched.
+ * A linear state machine: it never mutates commas, braces, or indentation
+ * outside a string and never trips on `\"` escapes.
+ */
+export function escapeRawNewlinesInJsonStrings(raw: string): string {
+  if (typeof raw !== "string" || raw.length === 0) return "";
+  let out = "";
+  let inString = false;
+  let escaped = false;
+  for (let index = 0; index < raw.length; index += 1) {
+    const char = raw[index] as string;
+    if (!inString) {
+      out += char;
+      if (char === '"') inString = true;
+      continue;
+    }
+    if (escaped) {
+      out += char;
+      escaped = false;
+      continue;
+    }
+    if (char === "\\") {
+      out += char;
+      escaped = true;
+      continue;
+    }
+    if (char === '"') {
+      out += char;
+      inString = false;
+      continue;
+    }
+    if (char === "\n") {
+      out += "\\n";
+      continue;
+    }
+    if (char === "\r") {
+      out += "\\r";
+      continue;
+    }
+    if (char === "\t") {
+      out += "\\t";
+      continue;
+    }
+    out += char;
+  }
+  return out;
+}
+
+function tryParseVisionJsonCandidate(
+  candidate: string,
+): { ok: true; value: unknown } | { ok: false } {
+  const direct = tryParseJsonText(candidate);
+  if (direct.ok) return direct;
+  const noTrailingCommas = stripTrailingCommasJson(candidate);
+  const fixedCommas = tryParseJsonText(noTrailingCommas);
+  if (fixedCommas.ok) return fixedCommas;
+  const escaped = escapeRawNewlinesInJsonStrings(candidate);
+  if (escaped !== candidate) {
+    const parsedEscaped = tryParseJsonText(escaped);
+    if (parsedEscaped.ok) return parsedEscaped;
+    const parsedEscapedCommas = tryParseJsonText(stripTrailingCommasJson(escaped));
+    if (parsedEscapedCommas.ok) return parsedEscapedCommas;
+  }
+  if (escaped !== noTrailingCommas) {
+    const parsedNoCommasEscaped = tryParseJsonText(
+      escapeRawNewlinesInJsonStrings(noTrailingCommas),
+    );
+    if (parsedNoCommasEscaped.ok) return parsedNoCommasEscaped;
+  }
+  return { ok: false };
 }
 
 /** Removes trailing commas before `}` / `]` outside JSON strings. */
@@ -556,15 +640,27 @@ export function extractJsonFromText(raw: string): unknown {
     if (typeof fenceMatch[1] === "string") addDirect(fenceMatch[1]);
   }
   for (const candidate of directCandidates) {
-    const parsed = tryParseJsonText(candidate);
+    const parsed = tryParseVisionJsonCandidate(candidate);
     if (parsed.ok) return unwrapSingleObjectArray(parsed.value);
-    const fixed = tryParseJsonText(stripTrailingCommasJson(candidate));
-    if (fixed.ok) return unwrapSingleObjectArray(fixed.value);
   }
 
   const balanced: string[] = [];
   const seenBalanced = new Set<string>();
   for (const source of [base, strippedFences]) {
+    /**
+     * A truncated top-level JSON object (cut off mid-string/mid-array) still
+     * contains balanced fragments such as a complete `entities` array or one
+     * `{name,type}` entity. Those nested fragments must not be mistaken for
+     * the caption object; leave the response to truncated-JSON salvage. Find
+     * the outermost container even when preceded by prose or a code fence.
+     */
+    const firstContainer = source.search(/[{\[]/u);
+    if (
+      firstContainer >= 0 &&
+      hasUnclosedTopLevelContainer(source.slice(firstContainer))
+    ) {
+      continue;
+    }
     for (const candidate of extractBalancedJsonCandidates(source)) {
       if (!seenBalanced.has(candidate)) {
         seenBalanced.add(candidate);
@@ -574,15 +670,337 @@ export function extractJsonFromText(raw: string): unknown {
   }
   balanced.sort((left, right) => right.length - left.length);
   for (const candidate of balanced) {
-    const parsed = tryParseJsonText(candidate);
+    const parsed = tryParseVisionJsonCandidate(candidate);
     if (parsed.ok) return unwrapSingleObjectArray(parsed.value);
-    const fixed = tryParseJsonText(stripTrailingCommasJson(candidate));
-    if (fixed.ok) return unwrapSingleObjectArray(fixed.value);
   }
 
   throw new CompilerLlmError("vision.invalid_payload", "caption response was not a JSON object", {
     preview: base.slice(0, 240),
   });
+}
+
+/* ------------------------------------------------ truncated-JSON salvage */
+
+interface ScannedJsonStringToken {
+  body: string;
+  /** Index of the closing quote, or `text.length` when the string is truncated. */
+  end: number;
+  closed: boolean;
+}
+
+/**
+ * True when `text` begins with `{` or `[` and that outermost container is not
+ * closed before EOF (the response was truncated).
+ */
+function hasUnclosedTopLevelContainer(text: string): boolean {
+  if (text.length === 0) return false;
+  const first = text[0];
+  if (first !== "{" && first !== "[") return false;
+  return !scanJsonContainer(text, 0).closed;
+}
+
+/** Linear, escape-aware scan of one JSON string token starting at `start` (`"`). */
+function scanJsonStringToken(text: string, start: number): ScannedJsonStringToken {
+  let escaped = false;
+  for (let index = start + 1; index < text.length; index += 1) {
+    const char = text[index] as string;
+    if (escaped) {
+      escaped = false;
+      continue;
+    }
+    if (char === "\\") {
+      escaped = true;
+      continue;
+    }
+    if (char === '"') {
+      return { body: text.slice(start + 1, index), end: index, closed: true };
+    }
+  }
+  return { body: text.slice(start + 1), end: text.length, closed: false };
+}
+
+/** Decodes one JSON string body safely, tolerating truncated escapes. */
+function decodeJsonStringSafely(body: string): string {
+  let out = "";
+  for (let index = 0; index < body.length; index += 1) {
+    const char = body[index] as string;
+    if (char !== "\\") {
+      out += char;
+      continue;
+    }
+    if (index + 1 >= body.length) break;
+    const next = body[index + 1] as string;
+    switch (next) {
+      case '"':
+        out += '"';
+        index += 1;
+        break;
+      case "\\":
+        out += "\\";
+        index += 1;
+        break;
+      case "/":
+        out += "/";
+        index += 1;
+        break;
+      case "b":
+        out += "\b";
+        index += 1;
+        break;
+      case "f":
+        out += "\f";
+        index += 1;
+        break;
+      case "n":
+        out += "\n";
+        index += 1;
+        break;
+      case "r":
+        out += "\r";
+        index += 1;
+        break;
+      case "t":
+        out += "\t";
+        index += 1;
+        break;
+      case "u": {
+        const hex = body.slice(index + 2, index + 6);
+        if (/^[0-9a-fA-F]{4}$/u.test(hex)) {
+          out += String.fromCharCode(Number.parseInt(hex, 16));
+          index += 5;
+        } else {
+          out += next;
+          index += 1;
+        }
+        break;
+      }
+      default:
+        out += next;
+        index += 1;
+        break;
+    }
+  }
+  return out;
+}
+
+/** Finds the matching end of a `{...}` / `[...]` container, string-aware. */
+function scanJsonContainer(
+  text: string,
+  start: number,
+): { end: number; closed: boolean } {
+  const stack: string[] = [];
+  let inString = false;
+  let escaped = false;
+  for (let index = start; index < text.length; index += 1) {
+    const char = text[index] as string;
+    if (inString) {
+      if (escaped) {
+        escaped = false;
+      } else if (char === "\\") {
+        escaped = true;
+      } else if (char === '"') {
+        inString = false;
+      }
+      continue;
+    }
+    if (char === '"') {
+      inString = true;
+      continue;
+    }
+    if (char === "{" || char === "[") {
+      stack.push(char === "{" ? "}" : "]");
+      continue;
+    }
+    if (char === "}" || char === "]") {
+      const expected = stack[stack.length - 1];
+      if (expected !== char) {
+        return { end: text.length, closed: false };
+      }
+      stack.pop();
+      if (stack.length === 0) return { end: index + 1, closed: true };
+    }
+  }
+  return { end: text.length, closed: false };
+}
+
+interface ScannedVisionObjectFields {
+  strings: Map<string, string>;
+  numbers: Map<string, number>;
+  arrays: Map<string, string>;
+}
+
+/**
+ * Linear, string-aware field scanner for a (possibly truncated) JSON object.
+ * Reads complete `"key": "value"` pairs and a final truncated
+ * `"key": "partial...` value cut off at EOF without requiring a closing brace.
+ */
+function scanVisionObjectFields(raw: string): ScannedVisionObjectFields {
+  const result: ScannedVisionObjectFields = {
+    strings: new Map(),
+    numbers: new Map(),
+    arrays: new Map(),
+  };
+  const start = raw.indexOf("{");
+  if (start < 0) return result;
+  const numberPattern = /-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?/y;
+  let index = start + 1;
+  while (index < raw.length) {
+    while (index < raw.length && /[\s,]/u.test(raw[index] as string)) index += 1;
+    if (index >= raw.length) break;
+    const char = raw[index] as string;
+    if (char === "}") break;
+    if (char !== '"') {
+      index += 1;
+      continue;
+    }
+    const keyToken = scanJsonStringToken(raw, index);
+    if (!keyToken.closed) break;
+    const key = decodeJsonStringSafely(keyToken.body);
+    index = keyToken.end + 1;
+    while (index < raw.length && /\s/u.test(raw[index] as string)) index += 1;
+    if (index >= raw.length) break;
+    if (raw[index] !== ":") continue;
+    index += 1;
+    while (index < raw.length && /\s/u.test(raw[index] as string)) index += 1;
+    if (index >= raw.length) break;
+    const valueStart = raw[index] as string;
+    if (valueStart === '"') {
+      const token = scanJsonStringToken(raw, index);
+      const value = decodeJsonStringSafely(token.body);
+      if (!result.strings.has(key)) result.strings.set(key, value);
+      index = token.end + 1;
+      if (!token.closed) break;
+      continue;
+    }
+    if (valueStart === "{" || valueStart === "[") {
+      const container = scanJsonContainer(raw, index);
+      if (valueStart === "[" && !result.arrays.has(key)) {
+        result.arrays.set(key, raw.slice(index, container.end));
+      }
+      index = container.end;
+      continue;
+    }
+    if (valueStart === "-" || (valueStart >= "0" && valueStart <= "9")) {
+      numberPattern.lastIndex = index;
+      const match = numberPattern.exec(raw);
+      if (match !== null && match.index === index && match[0].length > 0) {
+        const value = Number(match[0]);
+        if (Number.isFinite(value) && !result.numbers.has(key)) {
+          result.numbers.set(key, value);
+        }
+        index += match[0].length;
+        continue;
+      }
+    }
+    while (index < raw.length && !/[\s,}\]]/u.test(raw[index] as string)) index += 1;
+  }
+  return result;
+}
+
+/** Extracts only COMPLETE `{...}` objects from an array slice (stops at EOF). */
+function extractCompleteVisionObjects(arrayRaw: string): string[] {
+  const objects: string[] = [];
+  let index = 0;
+  while (index < arrayRaw.length) {
+    const char = arrayRaw[index] as string;
+    if (char === '"') {
+      const token = scanJsonStringToken(arrayRaw, index);
+      index = token.closed ? token.end + 1 : arrayRaw.length;
+      continue;
+    }
+    if (char === "{") {
+      const container = scanJsonContainer(arrayRaw, index);
+      if (!container.closed) break;
+      objects.push(arrayRaw.slice(index, container.end));
+      index = container.end;
+      continue;
+    }
+    index += 1;
+  }
+  return objects;
+}
+
+function extractVisionObjectsFromArray(arrayRaw: string | undefined): Array<Record<string, unknown>> {
+  if (typeof arrayRaw !== "string") return [];
+  const records: Array<Record<string, unknown>> = [];
+  for (const objectText of extractCompleteVisionObjects(arrayRaw)) {
+    let record: Record<string, unknown> | undefined;
+    const repaired = escapeRawNewlinesInJsonStrings(objectText);
+    for (const candidate of [objectText, repaired, stripTrailingCommasJson(repaired)]) {
+      const parsed = tryParseJsonText(candidate);
+      if (parsed.ok) {
+        record = asRecord(parsed.value);
+        if (record !== undefined) break;
+      }
+    }
+    if (record === undefined) {
+      const fields = scanVisionObjectFields(objectText);
+      if (fields.strings.size > 0) {
+        record = {};
+        for (const [key, value] of fields.strings) record[key] = value;
+      }
+    }
+    if (record !== undefined) records.push(record);
+  }
+  return records;
+}
+
+/**
+ * Salvages a caption from a truncated or malformed JSON object (e.g. a dense
+ * screenshot response cut off at `max_tokens` mid-string or mid-array).
+ *
+ * Recovers `title`, `visible_text`, `description`, any complete
+ * `entities`/`relations` objects and `confidence` (clamped, default `0.5`),
+ * returning `undefined` unless at least one of `description.length >= 10`,
+ * `visible_text.length >= 10` or `title.length >= 4` was recovered.
+ */
+export function salvageTruncatedVisionJson(
+  raw: string,
+  meta?: VisionCaptionMeta,
+): VisionCaptionPayload | undefined {
+  if (typeof raw !== "string" || raw.trim().length === 0) return undefined;
+  const stripped = stripMarkdownCodeFences(stripThinkingBlocks(raw)).trim();
+  if (!stripped.includes("{")) return undefined;
+  const fields = scanVisionObjectFields(stripped);
+  const title = cleanInline(fields.strings.get("title"), 200);
+  const visibleText = cleanVerbatim(fields.strings.get("visible_text"), 8_000);
+  const description = cleanVerbatim(fields.strings.get("description"), 4_000);
+  if (!(description.length >= 10 || visibleText.length >= 10 || title.length >= 4)) {
+    return undefined;
+  }
+  const entities = normalizeVisionEntities(
+    extractVisionObjectsFromArray(fields.arrays.get("entities")),
+  );
+  const relations = normalizeVisionRelations(
+    extractVisionObjectsFromArray(fields.arrays.get("relations")),
+  );
+  const confidenceRaw = fields.numbers.get("confidence");
+  const confidence =
+    typeof confidenceRaw === "number" && Number.isFinite(confidenceRaw)
+      ? Math.min(1, Math.max(0, confidenceRaw))
+      : 0.5;
+  const resolvedTitle =
+    title.length > 0
+      ? title
+      : deriveSalvageTitle(description.length > 0 ? description : visibleText, meta);
+  return {
+    title: resolvedTitle,
+    visible_text: visibleText,
+    description,
+    entities,
+    relations,
+    confidence,
+  };
+}
+
+/** Rough richness score used to pick the best truncated-JSON salvage across attempts. */
+function visionPayloadRichness(payload: VisionCaptionPayload): number {
+  return (
+    payload.title.length +
+    payload.visible_text.length +
+    payload.description.length +
+    25 * (payload.entities.length + payload.relations.length)
+  );
 }
 
 const VISION_PROSE_REFUSAL_PATTERNS: readonly RegExp[] = [
@@ -703,7 +1121,7 @@ export interface OpenAICompatibleVisionClientOptions {
 
 /** Strict reminder appended to the user prompt on the one-shot JSON retry. */
 export const VISION_STRICT_JSON_RETRY_REMINDER =
-  "Your previous response was not a valid JSON object. Return ONLY a single valid JSON object with keys title, visible_text, description, entities, relations, confidence — no markdown fences, no commentary.";
+  "Your previous response was not a valid JSON object. Return ONLY a single valid JSON object with keys title, visible_text, description, entities, relations, confidence — no markdown fences, no commentary. Keep visible_text under 1500 characters and entities/relations under 12 items so the JSON object completes cleanly.";
 
 /** Abort-aware sleep: `false` the moment `signal` aborts, timer always cleared. */
 function waitForRetry(ms: number, signal?: AbortSignal): Promise<boolean> {
@@ -843,8 +1261,8 @@ function extractVisionMessageContent(payload: unknown): string {
     throw new CompilerLlmError("llm.missing_content", "response did not contain any choices");
   }
   const first = asRecord(choices[0]);
-  const content = asRecord(first?.message)?.content;
-  if (typeof content === "string") return content;
+  const message = asRecord(first?.message);
+  const content = message?.content;
   if (Array.isArray(content)) {
     const joined = content
       .map((part) => {
@@ -853,8 +1271,15 @@ function extractVisionMessageContent(payload: unknown): string {
         return typeof text === "string" ? text : "";
       })
       .join("");
-    if (joined.length > 0) return joined;
+    if (joined.trim().length > 0) return joined;
   }
+  // Pick the first non-empty candidate across content and reasoning fields:
+  // reasoning models (e.g. some DeepSeek endpoints) sometimes leave `content`
+  // empty and put the JSON answer in `reasoning_content` (or `reasoning`).
+  for (const candidate of [content, message?.reasoning_content, message?.reasoning]) {
+    if (typeof candidate === "string" && candidate.trim().length > 0) return candidate;
+  }
+  if (typeof content === "string") return content;
   throw new CompilerLlmError("llm.missing_content", "response message did not contain content");
 }
 
@@ -994,6 +1419,7 @@ export class OpenAICompatibleVisionClient implements VisionLlmClient {
     let formatRetries = 0;
     let lastContent = "";
     let lastInvalidError: CompilerLlmError | undefined;
+    const truncatedSalvages: VisionCaptionPayload[] = [];
 
     for (let attempt = 0; attempt <= this.maxFormatRetries; attempt += 1) {
       if (attempt > 0) formatRetries += 1;
@@ -1002,6 +1428,8 @@ export class OpenAICompatibleVisionClient implements VisionLlmClient {
         attempt > 0
           ? `${baseUserPrompt}\n${VISION_STRICT_JSON_RETRY_REMINDER}`
           : baseUserPrompt;
+      const attemptMaxTokens =
+        attempt > 0 ? Math.min(4_096, maxTokens * 2) : maxTokens;
 
       let includeThinkingFlag = this.disableThinking && this.thinkingFlagAccepted !== false;
       let includeResponseFormat = this.responseFormatAccepted !== false;
@@ -1031,7 +1459,7 @@ export class OpenAICompatibleVisionClient implements VisionLlmClient {
             body: JSON.stringify({
               model: this.model,
               temperature: this.temperature,
-              max_tokens: maxTokens,
+              max_tokens: attemptMaxTokens,
               ...(includeResponseFormat ? { response_format: { type: "json_object" } } : {}),
               ...(this.veniceEndpoint
                 ? {
@@ -1156,12 +1584,27 @@ export class OpenAICompatibleVisionClient implements VisionLlmClient {
         };
       } catch (error) {
         if (error instanceof CompilerLlmError && error.code === "vision.invalid_payload") {
+          const truncated = salvageTruncatedVisionJson(content, options.meta);
+          if (truncated !== undefined) truncatedSalvages.push(truncated);
           lastInvalidError = error;
           if (attempt < this.maxFormatRetries) continue;
         } else {
           throw error;
         }
       }
+    }
+
+    if (truncatedSalvages.length > 0) {
+      let best = truncatedSalvages[0] as VisionCaptionPayload;
+      for (const candidate of truncatedSalvages.slice(1)) {
+        if (visionPayloadRichness(candidate) > visionPayloadRichness(best)) best = candidate;
+      }
+      return {
+        payload: best,
+        usage: aggregatedUsage(),
+        salvagedFromTruncatedJson: true,
+        ...(formatRetries > 0 ? { formatRetries } : {}),
+      };
     }
 
     const salvaged = salvageVisionCaptionFromProse(lastContent, options.meta);
@@ -1344,6 +1787,8 @@ export interface VisionPendingImage {
   imageSha256: string;
   /** Raster MIME type as verified by the store. */
   mimeType: string;
+  /** Row status when the store exposes it (`pending` / `failed` / terminal). */
+  status?: VisionImageStatus;
   mediaName?: string;
   pageNumber?: number;
 }
@@ -1459,6 +1904,10 @@ export interface VisionBackfillOptions {
   sourceUri?: string;
   /** Plan only: counts pending images and cache hits, 0 model calls, 0 writes. */
   dryRun?: boolean;
+  /** Also select previously `failed` images so they are retried. */
+  retryFailed?: boolean;
+  /** Alias for {@link retryFailed}; also selects previously `failed` images. */
+  includeFailed?: boolean;
   /** Bounded `1..32`, default {@link VISION_DEFAULT_CONCURRENCY}. */
   concurrency?: number;
   /** Upper bound on images selected for this run. */
@@ -1485,6 +1934,8 @@ export interface VisionBackfillProgress {
   imagesRemaining: number;
   /** Captions salvaged from descriptive prose after JSON attempts failed. */
   salvagedFromProse?: number;
+  /** Truncated JSON objects salvaged after JSON attempts failed. */
+  salvagedFromTruncatedJson?: number;
   /** Bounded strict-JSON retries used so far. */
   formatRetries?: number;
 }
@@ -1516,6 +1967,8 @@ export interface VisionBackfillReport {
   imagesRemaining: number;
   /** Captions salvaged from descriptive prose after JSON attempts failed. */
   salvagedFromProse?: number;
+  /** Truncated JSON objects salvaged after JSON attempts failed. */
+  salvagedFromTruncatedJson?: number;
   /** Bounded strict-JSON retries used across this run. */
   formatRetries?: number;
   errors: VisionBackfillError[];
@@ -1633,6 +2086,7 @@ export class VisionBackfillWorker {
       imagesUnprocessed: 0,
       imagesRemaining: 0,
       salvagedFromProse: 0,
+      salvagedFromTruncatedJson: 0,
       formatRetries: 0,
       errors: [],
     };
@@ -1647,18 +2101,30 @@ export class VisionBackfillWorker {
       typeof options.sourceUri === "string" && options.sourceUri.trim().length > 0
         ? options.sourceUri.trim()
         : undefined;
+    const includeFailed = options.retryFailed === true || options.includeFailed === true;
 
     /** Filters the store's answer both by shape and by the caller's scope filter. */
     const normalizeRows = (raw: unknown): VisionPendingImage[] => {
       if (!Array.isArray(raw)) return [];
-      return raw.filter(
-        (image): image is VisionPendingImage =>
-          image !== null &&
-          typeof image === "object" &&
-          typeof (image as VisionPendingImage).id === "string" &&
-          (sourceUri === undefined ||
-            (image as VisionPendingImage).parentSourceUri === sourceUri),
-      );
+      return raw.filter((image): image is VisionPendingImage => {
+        if (
+          image === null ||
+          typeof image !== "object" ||
+          typeof (image as VisionPendingImage).id !== "string"
+        ) {
+          return false;
+        }
+        if (
+          sourceUri !== undefined &&
+          (image as VisionPendingImage).parentSourceUri !== sourceUri
+        ) {
+          return false;
+        }
+        const status = (image as VisionPendingImage).status;
+        // Missing status (legacy/test mocks) behaves like `pending`.
+        if (status === undefined || status === "pending") return true;
+        return includeFailed && status === "failed";
+      });
     };
 
     const listPage = async (
@@ -1668,6 +2134,7 @@ export class VisionBackfillWorker {
       try {
         const raw = await this.store.listPendingImages(scopeId, {
           ...(sourceUri !== undefined ? { sourceUri } : {}),
+          includeFailed,
           limit,
           ...(page.offset !== undefined ? { offset: page.offset } : {}),
           ...(page.afterId !== undefined ? { afterId: page.afterId } : {}),
@@ -1681,10 +2148,10 @@ export class VisionBackfillWorker {
     const readTotalPending = async (): Promise<number | undefined> => {
       if (typeof this.store.countPendingImages !== "function") return undefined;
       try {
-        const count = await this.store.countPendingImages(
-          scopeId,
-          sourceUri !== undefined ? { sourceUri } : {},
-        );
+        const count = await this.store.countPendingImages(scopeId, {
+          ...(sourceUri !== undefined ? { sourceUri } : {}),
+          includeFailed,
+        });
         if (typeof count === "number" && Number.isFinite(count)) {
           return Math.max(0, Math.floor(count));
         }
@@ -1829,6 +2296,7 @@ export class VisionBackfillWorker {
                     cacheHits: report.cacheHits,
                     imagesRemaining: Math.max(0, scopeTotal - terminal),
                     salvagedFromProse: report.salvagedFromProse ?? 0,
+                    salvagedFromTruncatedJson: report.salvagedFromTruncatedJson ?? 0,
                     formatRetries: report.formatRetries ?? 0,
                   });
                 } catch {
@@ -1919,10 +2387,10 @@ export class VisionBackfillWorker {
 
     if (typeof this.store.countPendingImages === "function") {
       try {
-        const remaining = await this.store.countPendingImages(
-          scopeId,
-          sourceUri !== undefined ? { sourceUri } : {},
-        );
+        const remaining = await this.store.countPendingImages(scopeId, {
+          ...(sourceUri !== undefined ? { sourceUri } : {}),
+          includeFailed,
+        });
         if (typeof remaining === "number" && Number.isFinite(remaining)) {
           report.imagesRemaining = Math.max(0, Math.floor(remaining));
         } else if (totalPending !== undefined) {
@@ -2158,6 +2626,10 @@ export class VisionBackfillWorker {
       if (completion.salvagedFromProse === true) {
         context.report.salvagedFromProse =
           (context.report.salvagedFromProse ?? 0) + 1;
+      }
+      if (completion.salvagedFromTruncatedJson === true) {
+        context.report.salvagedFromTruncatedJson =
+          (context.report.salvagedFromTruncatedJson ?? 0) + 1;
       }
       /**
        * A paid caption is never thrown away because the cache write failed:
