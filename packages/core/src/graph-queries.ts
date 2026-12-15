@@ -1369,7 +1369,7 @@ const DENSE_VECTOR_PREDICATE = denseEmbedderPredicate("v.");
  * to the raw source URI. The `evidence` row itself is left untouched, so recall
  * citations still point at the exact `vision://<parent>#<sha16>` URI.
  */
-function documentKeySql(alias = "e"): string {
+export function documentKeySql(alias = "e"): string {
   return `CASE
     WHEN ${alias}.source_uri LIKE 'vision://%'
          AND json_valid(${alias}.metadata_json)
@@ -1380,6 +1380,27 @@ function documentKeySql(alias = "e"): string {
       THEN substr(${alias}.source_uri, 10, instr(${alias}.source_uri, '#') - 10)
     ELSE COALESCE(NULLIF(${alias}.source_uri, ''), 'evidence://' || ${alias}.id)
   END`;
+}
+
+/**
+ * Distinct canonical non-empty active source documents in one scope.
+ *
+ * Uses the exact {@link documentKeySql} folding expression `listScopeDocuments`
+ * groups by, so a `vision://<parent>#<sha16>` caption row counts under its
+ * parent document instead of inflating the scope's document count. The
+ * `WHERE` predicate matches the stats counters (`/v1/graph?mode=stats`,
+ * `graphInspect().stats.documents`): active rows with a non-empty `source_uri`.
+ */
+export function countCanonicalScopeDocuments(db: DatabaseHandle, scopeId: string): number {
+  const row = queryOne<{ n: number | null }>(
+    db,
+    `SELECT COUNT(DISTINCT ${documentKeySql("e")}) AS n
+       FROM evidence e
+      WHERE e.scope_id = ? AND e.status = 'active'
+        AND e.source_uri IS NOT NULL AND e.source_uri <> ''`,
+    [scopeId],
+  );
+  return Number(row?.n ?? 0);
 }
 
 /**
