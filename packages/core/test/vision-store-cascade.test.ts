@@ -1122,6 +1122,233 @@ describe("document vision coverage", () => {
 });
 
 // ---------------------------------------------------------------------------
+// 4b — B6: vision:// caption evidence groups under its parent document
+// ---------------------------------------------------------------------------
+
+describe("vision caption document grouping (B6)", () => {
+  const PARENT_DOC = "upload://manual.pdf";
+
+  interface GroupedVisionFixture extends Fixture {
+    chunks: [EvidenceRecord, EvidenceRecord];
+    captions: EvidenceRecord[];
+    shas: string[];
+    imageIds: string[];
+  }
+
+  async function seedGroupedVision(): Promise<GroupedVisionFixture> {
+    const fixture = setup();
+    const { engine, human, scopeId } = fixture;
+    const parentMetadata = { title: "Operator Manual", format: "pdf", byteLength: 2048 };
+    const chunk1 = await engine.recordEvidence(
+      {
+        scopeId,
+        content: "Manual chapter one: safety instructions for the operator.",
+        sourceUri: PARENT_DOC,
+        sourceClass: "upload",
+        metadata: parentMetadata,
+        cryptoShred: true,
+      },
+      human,
+    );
+    const chunk2 = await engine.recordEvidence(
+      {
+        scopeId,
+        content: "Manual chapter two: operating procedure for the device.",
+        sourceUri: PARENT_DOC,
+        sourceClass: "upload",
+        metadata: parentMetadata,
+        cryptoShred: true,
+      },
+      human,
+    );
+
+    const captions: EvidenceRecord[] = [];
+    const shas: string[] = [];
+    const imageIds: string[] = [];
+    for (let page = 1; page <= 3; page += 1) {
+      const sha = imageSha(`manual-figure-${page}`);
+      shas.push(sha);
+      const caption = await engine.recordEvidence(
+        {
+          scopeId,
+          content: `Image: figure${page}.png shows a labelled diagram.`,
+          sourceUri: `vision://${PARENT_DOC}#${sha.slice(0, 16)}`,
+          sourceClass: "vision_caption",
+          metadata: {
+            parentSourceUri: PARENT_DOC,
+            parentEvidenceId: chunk1.id,
+            imageSha256: sha,
+            pageNumber: page,
+            title: `Image: figure${page}.png`,
+            format: "png",
+            byteLength: 999_999,
+          },
+          cryptoShred: true,
+        },
+        human,
+      );
+      captions.push(caption);
+      engine.linkEvidenceDerivation(scopeId, caption.id, chunk1.id, "strict");
+
+      const image = engine.visionStore.registerImage({
+        scopeId,
+        parentEvidenceId: chunk1.id,
+        parentSourceUri: PARENT_DOC,
+        imageSha256: sha,
+        mimeType: "image/png",
+        byteLength: 128 + page,
+        pageNumber: page,
+        dataBase64: imageBase64(`manual-figure-${page}`),
+        now: NOW + page,
+      });
+      imageIds.push(image.id);
+      engine.visionStore.putCachedCaption({
+        scopeId,
+        imageSha256: sha,
+        modelId: "openai/gpt-vision",
+        promptHash: sha256Hex("caption-prompt@v1"),
+        captionJson: JSON.stringify({ text: `figure${page} caption` }),
+        now: NOW + page,
+      });
+      engine.visionStore.markCaptioned(image.id, caption.id, NOW + 10 + page);
+    }
+    return { ...fixture, chunks: [chunk1, chunk2], captions, shas, imageIds };
+  }
+
+  test("groups three vision:// captions under the single parent document row", async () => {
+    const { engine, scopeId } = await seedGroupedVision();
+
+    const listing = listScopeDocuments(engine.db, scopeId);
+    // One real document, not 1 parent + 3 synthetic vision:// rows.
+    expect(listing.total).toBe(1);
+    expect(listing.documents).toHaveLength(1);
+    expect(listing.coverage.totalDocuments).toBe(1);
+
+    const row = listing.documents[0];
+    expect(row).toBeDefined();
+    expect(row?.sourceUri).toBe(PARENT_DOC);
+    // Parent metadata/title/filename/format/sourceType win over the caption rows
+    // (whose metadata claimed title "Image: figure1.png", format "png", etc.).
+    expect(row?.title).toBe("Operator Manual");
+    expect(row?.filename).toBe("manual.pdf");
+    expect(row?.format).toBe("pdf");
+    expect(row?.sourceType).toBe("upload");
+    expect(row?.totalBytes).toBe(2048);
+    // All chunks roll up honestly: 2 text chunks + 3 vision caption chunks.
+    expect(row?.chunkCount).toBe(5);
+    expect(row?.vision).toEqual({
+      imagesTotal: 3,
+      imagesCaptioned: 3,
+      imagesSkippedLowSignal: 0,
+      imagesFailed: 0,
+    });
+    expect(listing.coverage.totalChunks).toBe(5);
+    expect(listing.coverage.vision).toEqual({
+      documentsWithImages: 1,
+      imagesTotal: 3,
+      imagesCaptioned: 3,
+      imagesSkippedLowSignal: 0,
+      imagesFailed: 0,
+      imagesPending: 0,
+      visionComplete: true,
+    });
+
+    // Search and source-type filters still resolve the single parent document.
+    expect(listScopeDocuments(engine.db, scopeId, { query: "manual" }).total).toBe(1);
+    const uploads = listScopeDocuments(engine.db, scopeId, { sourceType: "upload" });
+    expect(uploads.total).toBe(1);
+    expect(uploads.documents[0]?.sourceUri).toBe(PARENT_DOC);
+  });
+
+  test("keeps graphComplete false until the vision caption chunks are enriched", async () => {
+    const { engine, scopeId, chunks, captions } = await seedGroupedVision();
+
+    // Enrich the two text chunks only: the 3 vision caption chunks are still
+    // unenriched, so the graph is honestly incomplete.
+    for (const record of chunks) {
+      engine.enrichmentStore.markEvidenceEnriched({
+        evidenceId: record.id,
+        scopeId,
+        contentHash: record.contentHash,
+        modelId: "mock/model-tier-d",
+        entitiesExtracted: 1,
+        relationsExtracted: 1,
+        beliefsExtracted: 1,
+        now: NOW,
+      });
+    }
+
+    let listing = listScopeDocuments(engine.db, scopeId);
+    expect(listing.coverage.totalDocuments).toBe(1);
+    expect(listing.coverage.totalChunks).toBe(5);
+    expect(listing.coverage.enrichedChunks).toBe(2);
+    expect(listing.coverage.unenrichedChunks).toBe(3);
+    expect(listing.coverage.graphComplete).toBe(false);
+    expect(listing.documents[0]?.enrichmentStatus).toBe("partial");
+
+    // Enrich the 3 vision caption chunks: coverage closes honestly.
+    for (const record of captions) {
+      engine.enrichmentStore.markEvidenceEnriched({
+        evidenceId: record.id,
+        scopeId,
+        contentHash: record.contentHash,
+        modelId: "mock/model-tier-d",
+        entitiesExtracted: 1,
+        relationsExtracted: 1,
+        beliefsExtracted: 1,
+        now: NOW + 1,
+      });
+    }
+
+    listing = listScopeDocuments(engine.db, scopeId);
+    expect(listing.coverage.totalDocuments).toBe(1);
+    expect(listing.coverage.totalChunks).toBe(5);
+    expect(listing.coverage.enrichedChunks).toBe(5);
+    expect(listing.coverage.unenrichedChunks).toBe(0);
+    expect(listing.coverage.graphComplete).toBe(true);
+    expect(listing.coverage.tierDDocuments).toBe(1);
+    expect(listing.documents[0]?.enrichmentStatus).toBe("tier_d");
+  });
+
+  test("forgetting the parent document cascades and scrubs all vision captions and rows", async () => {
+    const { engine, human, scopeId, chunks, captions } = await seedGroupedVision();
+
+    const result = engine.forgetEvidenceBatch(
+      {
+        scopeId,
+        evidenceIds: chunks.map((record) => record.id),
+        reason: "GDPR erasure of the parent manual",
+        cryptoShred: true,
+      },
+      human,
+    );
+    expect(result.failedEvidenceIds).toEqual([]);
+    expect([...result.retractedEvidenceIds].sort()).toEqual(
+      [...chunks, ...captions].map((record) => record.id).sort(),
+    );
+
+    for (const record of [...chunks, ...captions]) {
+      expect(engine.getEvidence(record.id)?.status).toBe("retracted");
+      expect(engine.getEvidence(record.id)?.content).toBeNull();
+      expect(encryptionKeys(engine.db, record.id)).toBe(0);
+    }
+
+    expect(count(engine.db, "SELECT COUNT(*) AS n FROM vision_images WHERE scope_id = ?", scopeId)).toBe(0);
+    expect(count(engine.db, "SELECT COUNT(*) AS n FROM vision_blobs WHERE scope_id = ?", scopeId)).toBe(0);
+    expect(count(engine.db, "SELECT COUNT(*) AS n FROM vision_captions WHERE scope_id = ?", scopeId)).toBe(0);
+
+    const listing = listScopeDocuments(engine.db, scopeId);
+    expect(listing.total).toBe(0);
+    expect(listing.documents).toEqual([]);
+    expect(listing.coverage.totalDocuments).toBe(0);
+    expect(listing.coverage.totalChunks).toBe(0);
+    expect(listing.coverage.graphComplete).toBe(false);
+    expect(listing.coverage.vision?.imagesTotal).toBe(0);
+    expect(engine.verifyAuditChain().ok).toBe(true);
+  });
+});
+
+// ---------------------------------------------------------------------------
 // 5 — the new source never reads the environment
 // ---------------------------------------------------------------------------
 
