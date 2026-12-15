@@ -888,7 +888,10 @@ paths:
         verification and `full` bounded entity and contested pages with honest
         totals. Every mode is capped by `limit` (default 50, max 200) and pages
         `contested`/`full` with `offset`; no mode returns an unbounded full-graph
-        dump. `mode: "audit"` requires the `admin` role.
+        dump. `mode: "audit"` requires the `admin` role. `mode=stats` folds
+        `vision://` caption evidence under its parent document, matching
+        `GET /v1/documents`, so `stats.documents` counts documents rather than
+        derived caption rows.
 
         `stats` and `entity` read one scope, a subset (`scopes=a,b` /
         `scopeIds` / `scope_ids`) or every authorized scope (omit the selector,
@@ -4481,9 +4484,9 @@ paths:
         `200` with the plan (`imagesTotal`, `imagesCaptioned`,
         `imagesSkippedLowSignal`, `imagesFailed`, `imagesUnprocessed`,
         `imagesRemaining`, `cacheHits`, `modelCalls`, `formatRetries`,
-        `salvagedFromProse`, `inputTokens`, `outputTokens`, `elapsedMs`) and
-        makes **0 provider calls and 0 writes**, so an operator can price the
-        pass first.
+        `salvagedFromProse`, `salvagedFromTruncatedJson`, `inputTokens`,
+        `outputTokens`, `elapsedMs`) and makes **0 provider calls and 0 writes**,
+        so an operator can price the pass first.
 
         **Live run.** Otherwise it probes the role once (a transport failure is
         latched as `vision_probe_failed` but does not block the run), then answers
@@ -4505,9 +4508,11 @@ paths:
 
         **Resilient caption parsing.** A malformed caption response is first
         salvaged with balanced JSON extraction, then retried once with a strict
-        JSON instruction; only after that does it fall back to prose. `formatRetries`
-        counts the one-shot strict retries and `salvagedFromProse` counts prose
-        recoveries.
+        JSON instruction; only after that does it fall back to prose. A JSON
+        response truncated at `max_tokens` is rescued and counted in
+        `salvagedFromTruncatedJson`. `formatRetries` counts the one-shot strict
+        retries and `salvagedFromProse` counts prose recoveries. `retryFailed: true`
+        retries images previously marked `failed` alongside pending ones.
 
         **Idempotent by cache.** A caption is keyed by
         `(image_sha256, model_id, prompt_hash)`, so re-running a scope pays only
@@ -11658,7 +11663,7 @@ components:
       description: |
         Body for `POST /v1/vision`. Every field is optional. The snake_case
         aliases (`scope_id`, `source_uri`, `dry_run`, `max_images`,
-        `store_media`) are accepted too.
+        `store_media`, `retry_failed`) are accepted too.
       properties:
         scopeId:
           type: string
@@ -11670,6 +11675,10 @@ components:
           type: boolean
           default: false
           description: Plan only — counts pending images and cache hits with 0 provider calls and 0 writes, and answers `200` instead of `202`.
+        retryFailed:
+          type: boolean
+          default: false
+          description: Retry images previously marked `failed` alongside pending ones, without re-running already-captioned or skipped low-signal images. Also accepted as snake_case `retry_failed`, `includeFailed` or `include_failed`.
         concurrency:
           type: integer
           minimum: 1
@@ -11740,6 +11749,10 @@ components:
           type: integer
           minimum: 0
           description: Captions recovered from prose after the strict JSON retry also failed to parse.
+        salvagedFromTruncatedJson:
+          type: integer
+          minimum: 0
+          description: Captions rescued from truncated JSON responses that hit `max_tokens` before closing.
         inputTokens:
           type: integer
           minimum: 0
@@ -11866,6 +11879,10 @@ components:
           type: integer
           minimum: 0
           description: Captions recovered from prose after the strict JSON retry also failed to parse.
+        salvagedFromTruncatedJson:
+          type: integer
+          minimum: 0
+          description: Captions rescued from truncated JSON responses that hit `max_tokens` before closing.
         inputTokens:
           type: integer
           minimum: 0
@@ -11953,6 +11970,10 @@ components:
           type: integer
           minimum: 0
           description: Captions recovered from prose after the strict JSON retry also failed to parse.
+        salvagedFromTruncatedJson:
+          type: integer
+          minimum: 0
+          description: Captions rescued from truncated JSON responses that hit `max_tokens` before closing.
         inputTokens:
           type: integer
           minimum: 0
