@@ -33,14 +33,17 @@ import {
 import {
   OpenAICompatibleVisionClient,
   VISION_CAPTION_SYSTEM_PROMPT,
+  VISION_DEFAULT_MAX_TOKENS,
   VISION_PROMPT_HASH,
   VisionBackfillWorker,
+  escapeRawNewlinesInJsonStrings,
   formatVisionEvidenceMarkdown,
   formatVisionRelationLine,
   isAllowedVisionRasterMime,
   isVisionUnsupportedProviderError,
   parseCachedVisionCaptionJson,
   parseVisionCaptionPayload,
+  salvageTruncatedVisionJson,
   salvageVisionCaptionFromProse,
   VISION_STRICT_JSON_RETRY_REMINDER,
   type VisionCaptionCacheRecord,
@@ -603,6 +606,195 @@ describe("OpenAICompatibleVisionClient", () => {
       expect(scripted.bodies).toHaveLength(2);
     }
   });
+
+  test("salvages truncated JSON cut off mid-visible_text and mid-entities/relations", () => {
+    const cutMidVisible =
+      '{"title":"ERP order form","description":"A dense ERP order screen showing one order and its line items.","visible_text":"Order 1001\\nCustomer: ACME\\nItem: Widget';
+    const midVisible = salvageTruncatedVisionJson(cutMidVisible);
+    expect(midVisible).toBeDefined();
+    expect(midVisible?.title).toBe("ERP order form");
+    expect(midVisible?.description).toBe(
+      "A dense ERP order screen showing one order and its line items.",
+    );
+    expect(midVisible?.visible_text).toBe("Order 1001\nCustomer: ACME\nItem: Widget");
+    expect(midVisible?.confidence).toBe(0.5);
+    expect(midVisible?.entities).toEqual([]);
+    expect(midVisible?.relations).toEqual([]);
+
+    const cutMidEntities =
+      '{"title":"ERP order table","visible_text":"Order 1001\\nCustomer: ACME","description":"A dense ERP order table with customer and line item columns.","confidence":0.8,"entities":[{"name":"Order 1001","type":"order"},{"name":"ACME","type":"customer"},{"name":"Truncated';
+    const midEntities = salvageTruncatedVisionJson(cutMidEntities);
+    expect(midEntities).toBeDefined();
+    expect(midEntities?.title).toBe("ERP order table");
+    expect(midEntities?.visible_text).toBe("Order 1001\nCustomer: ACME");
+    expect(midEntities?.confidence).toBe(0.8);
+    expect(midEntities?.entities).toEqual([
+      { name: "Order 1001", type: "order" },
+      { name: "ACME", type: "customer" },
+    ]);
+    expect(midEntities?.relations).toEqual([]);
+
+    const cutMidRelations =
+      '{"title":"ERP order table","description":"An order linked to its customer and line items.","visible_text":"Order 1001","confidence":1.9,"entities":[{"name":"Order 1001","type":"order"},{"name":"ACME","type":"customer"}],"relations":[{"from":"Order 1001","type":"belongs_to","to":"ACME"},{"from":"Order 1001","type":"has_item","to":"Wid';
+    const midRelations = salvageTruncatedVisionJson(cutMidRelations);
+    expect(midRelations).toBeDefined();
+    expect(midRelations?.confidence).toBe(1);
+    expect(midRelations?.entities).toHaveLength(2);
+    expect(midRelations?.relations).toEqual([
+      { from: "Order 1001", type: "belongs_to", to: "ACME" },
+    ]);
+
+    // Not enough recovered signal is still a miss.
+    expect(salvageTruncatedVisionJson('{"title":"A","description":')).toBeUndefined();
+    expect(salvageTruncatedVisionJson("plain prose without braces")).toBeUndefined();
+  });
+
+  test("repairs raw unescaped newlines inside JSON strings but not structural whitespace", async () => {
+    const rawStructural = '{\n  "a": "x\ty"\n}';
+    expect(escapeRawNewlinesInJsonStrings(rawStructural)).toBe(
+      '{\n  "a": "x\\ty"\n}',
+    );
+
+    const rawWithNewlines =
+      '{"title":"Line chart","visible_text":"Revenue 2024\nQ1: 10\nQ2: 20","description":"A quarterly revenue line chart with two data points.","entities":[],"relations":[],"confidence":0.7}';
+    const scripted = scriptedFetch(() => jsonResponse(rawWithNewlines));
+    const client = new OpenAICompatibleVisionClient({
+      baseUrl: "https://vision.example.com/v1",
+      model: "generic-vision",
+      fetch: scripted.fetchImpl,
+      maxRateLimitWaitMs: 50,
+    });
+    const result = await client.captionImage(png());
+    expect(scripted.bodies).toHaveLength(1);
+    expect(result.formatRetries).toBeUndefined();
+    expect(result.salvagedFromTruncatedJson).toBeUndefined();
+    expect(result.payload.title).toBe("Line chart");
+    expect(result.payload.visible_text).toBe("Revenue 2024\nQ1: 10\nQ2: 20");
+    expect(result.payload.confidence).toBe(0.7);
+  });
+
+  test("falls back to reasoning_content when message.content is empty", async () => {
+    const reasoningPayload = payload({ title: "Reasoned caption" });
+    const reasoningResponse = new Response(
+      JSON.stringify({
+        choices: [
+          {
+            message: {
+              content: "",
+              reasoning_content: JSON.stringify(reasoningPayload),
+            },
+            finish_reason: "stop",
+          },
+        ],
+        usage: { prompt_tokens: 120, completion_tokens: 40 },
+      }),
+      { status: 200, headers: { "content-type": "application/json" } },
+    );
+    const scripted = scriptedFetch(() => reasoningResponse);
+    const client = new OpenAICompatibleVisionClient({
+      baseUrl: "https://vision.example.com/v1",
+      model: "reasoning-vision",
+      fetch: scripted.fetchImpl,
+      maxRateLimitWaitMs: 50,
+    });
+    const result = await client.captionImage(png());
+    expect(scripted.bodies).toHaveLength(1);
+    expect(result.payload.title).toBe("Reasoned caption");
+    expect(result.payload.confidence).toBe(0.82);
+
+    // Also handles `message.reasoning` with null `content`.
+    const reasoningFieldResponse = new Response(
+      JSON.stringify({
+        choices: [
+          {
+            message: {
+              content: null,
+              reasoning: JSON.stringify(payload({ title: "Reasoning field" })),
+            },
+          },
+        ],
+      }),
+      { status: 200, headers: { "content-type": "application/json" } },
+    );
+    const scripted2 = scriptedFetch(() => reasoningFieldResponse);
+    const client2 = new OpenAICompatibleVisionClient({
+      baseUrl: "https://vision.example.com/v1",
+      model: "reasoning-vision",
+      fetch: scripted2.fetchImpl,
+      maxRateLimitWaitMs: 50,
+    });
+    const result2 = await client2.captionImage(png());
+    expect(result2.payload.title).toBe("Reasoning field");
+  });
+
+  test("strict retry doubles max_tokens (capped at 4096) and includes concise bounds", async () => {
+    expect(VISION_DEFAULT_MAX_TOKENS).toBe(2_048);
+    const scripted = scriptedFetch((attempt) =>
+      attempt === 0
+        ? jsonResponse('{"title":"Truncated","visible_text":"partial')
+        : jsonResponse(payload({ title: "Complete after bump" })),
+    );
+    const client = new OpenAICompatibleVisionClient({
+      baseUrl: "https://vision.example.com/v1",
+      model: "generic-vision",
+      fetch: scripted.fetchImpl,
+      maxRateLimitWaitMs: 50,
+    });
+    const result = await client.captionImage(png());
+    expect(scripted.bodies).toHaveLength(2);
+    expect((scripted.bodies[0] as Record<string, unknown>).max_tokens).toBe(2_048);
+    expect((scripted.bodies[1] as Record<string, unknown>).max_tokens).toBe(4_096);
+    expect(userPartsOf(scripted.bodies[1] as Record<string, unknown>)[0]?.text).toContain(
+      "Keep visible_text under 1500 characters and entities/relations under 12 items",
+    );
+    expect(result.payload.title).toBe("Complete after bump");
+    expect(result.formatRetries).toBe(1);
+    expect(result.salvagedFromTruncatedJson).toBeUndefined();
+
+    const doubled = scriptedFetch((attempt) =>
+      attempt === 0
+        ? jsonResponse("Not JSON yet")
+        : jsonResponse(payload({ title: "Doubled" })),
+    );
+    const doubledClient = new OpenAICompatibleVisionClient({
+      baseUrl: "https://vision.example.com/v1",
+      model: "generic-vision",
+      fetch: doubled.fetchImpl,
+      maxTokens: 1_000,
+      maxRateLimitWaitMs: 50,
+    });
+    await doubledClient.captionImage(png());
+    expect((doubled.bodies[0] as Record<string, unknown>).max_tokens).toBe(1_000);
+    expect((doubled.bodies[1] as Record<string, unknown>).max_tokens).toBe(2_000);
+  });
+
+  test("salvages the richer truncated JSON when the retry also truncates", async () => {
+    const firstTruncated =
+      '{"title":"First pass","description":"Short description.","visible_text":"partial text';
+    const secondTruncated =
+      '{"title":"Second pass","description":"A richer truncated description recovered on the doubled token retry.","visible_text":"Order 1001\\nCustomer ACME\\nItem Widget\\nTotal 42.00","confidence":0.75,"entities":[{"name":"Order 1001","type":"order"}],"relations":[{"from":"Order 1001","type":"has_item","to":"Widget';
+    const scripted = scriptedFetch((attempt) =>
+      jsonResponse(attempt === 0 ? firstTruncated : secondTruncated),
+    );
+    const client = new OpenAICompatibleVisionClient({
+      baseUrl: "https://vision.example.com/v1",
+      model: "generic-vision",
+      fetch: scripted.fetchImpl,
+      maxRateLimitWaitMs: 50,
+    });
+    const result = await client.captionImage(png());
+    expect(scripted.bodies).toHaveLength(2);
+    expect(result.salvagedFromTruncatedJson).toBe(true);
+    expect(result.salvagedFromProse).toBeUndefined();
+    expect(result.formatRetries).toBe(1);
+    expect(result.payload.title).toBe("Second pass");
+    expect(result.payload.visible_text).toBe(
+      "Order 1001\nCustomer ACME\nItem Widget\nTotal 42.00",
+    );
+    expect(result.payload.entities).toEqual([{ name: "Order 1001", type: "order" }]);
+    expect(result.payload.confidence).toBe(0.75);
+    expect(result.usage).toEqual({ inputTokens: 240, outputTokens: 80 });
+  });
 });
 
 /* -------------------------------------------------------------- fake ports */
@@ -649,6 +841,8 @@ interface FakeStoreOptions {
  */
 class FakeStore implements VisionStorePort {
   pending: VisionPendingImage[];
+  /** Rows whose last caption attempt failed; returned only with `includeFailed`. */
+  failedRows: VisionPendingImage[] = [];
   blobs: Map<string, VisionImageBlob | Error>;
   cache = new Map<string, VisionCaptionCacheRecord>();
   putEntries: VisionCaptionCacheWrite[] = [];
@@ -671,6 +865,21 @@ class FakeStore implements VisionStorePort {
     }
   }
 
+  private eligibleRows(
+    scopeId: string,
+    options: { sourceUri?: string; includeFailed?: boolean } = {},
+  ): VisionPendingImage[] {
+    const includeFailed = options.includeFailed === true;
+    return [...this.pending, ...this.failedRows].filter((image) => {
+      if (image.scopeId !== scopeId) return false;
+      if (options.sourceUri !== undefined && image.parentSourceUri !== options.sourceUri) {
+        return false;
+      }
+      const status = image.status ?? "pending";
+      return status === "pending" || (includeFailed && status === "failed");
+    });
+  }
+
   listPendingImages(
     scopeId: string,
     options: {
@@ -681,11 +890,7 @@ class FakeStore implements VisionStorePort {
       afterId?: string;
     } = {},
   ): VisionPendingImage[] {
-    const rows = this.pending.filter(
-      (image) =>
-        image.scopeId === scopeId &&
-        (options.sourceUri === undefined || image.parentSourceUri === options.sourceUri),
-    );
+    const rows = this.eligibleRows(scopeId, options);
     let start = 0;
     if (typeof options.afterId === "string" && options.afterId.length > 0) {
       const anchorIndex = rows.findIndex((image) => image.id === options.afterId);
@@ -699,6 +904,13 @@ class FakeStore implements VisionStorePort {
         ? Math.max(1, Math.min(5_000, Math.floor(options.limit)))
         : 100;
     return rows.slice(start, start + limit);
+  }
+
+  countPendingImages(
+    scopeId: string,
+    options: { sourceUri?: string; includeFailed?: boolean } = {},
+  ): number {
+    return this.eligibleRows(scopeId, options).length;
   }
 
   getImageBlob(scopeId: string, imageSha256: string): VisionImageBlob | undefined {
@@ -740,18 +952,27 @@ class FakeStore implements VisionStorePort {
     this.writes += 1;
     this.statuses.push({ imageId: id, status: "captioned", detail: derivedEvidenceId });
     this.pending = this.pending.filter((image) => image.id !== id);
+    this.failedRows = this.failedRows.filter((image) => image.id !== id);
   }
 
   markSkippedLowSignal(id: string, reason?: string): void {
     this.writes += 1;
     this.statuses.push({ imageId: id, status: "skipped_low_signal", detail: reason });
     this.pending = this.pending.filter((image) => image.id !== id);
+    this.failedRows = this.failedRows.filter((image) => image.id !== id);
   }
 
   markFailed(id: string, error: string): void {
     this.writes += 1;
     this.statuses.push({ imageId: id, status: "failed", detail: error });
+    const failedRow =
+      this.pending.find((image) => image.id === id) ??
+      this.failedRows.find((image) => image.id === id);
     this.pending = this.pending.filter((image) => image.id !== id);
+    this.failedRows = this.failedRows.filter((image) => image.id !== id);
+    if (failedRow !== undefined) {
+      this.failedRows.push({ ...failedRow, status: "failed" });
+    }
   }
 
   statusOf(imageId: string): string | undefined {
@@ -1654,6 +1875,98 @@ describe("VisionBackfillWorker", () => {
     expect(report.modelCalls).toBe(2);
     expect(engine.evidence[0]?.input.content).toContain("six-step ERP supplier migration workflow");
     expect(engine.evidence[0]?.input.metadata?.visionConfidence).toBe(0.5);
+  });
+
+  test("retryFailed/includeFailed retries only failed rows and reports remaining accurately", async () => {
+    const skipSha = sha256Hex("skip-image");
+    const buildStore = (): FakeStore => {
+      const images = [
+        pendingImage({ id: "img-failed-1", imageSha256: SHA_A, status: "failed" }),
+        pendingImage({ id: "img-failed-2", imageSha256: SHA_B, status: "failed" }),
+        pendingImage({ id: "img-pending-1", imageSha256: SHA_C, status: "pending" }),
+        pendingImage({
+          id: "img-captioned",
+          imageSha256: SHA_SHARED,
+          status: "captioned",
+        }),
+        pendingImage({
+          id: "img-skipped",
+          imageSha256: skipSha,
+          status: "skipped_low_signal",
+        }),
+      ];
+      const blobs = new Map(
+        [SHA_A, SHA_B, SHA_C, SHA_SHARED, skipSha].map((sha) => [sha, blobFor(sha)]),
+      );
+      return new FakeStore({ pending: images, blobs });
+    };
+
+    // Default run selects only pending rows; failed/captioned/skipped are untouched.
+    const plainStore = buildStore();
+    const plainClient = new FakeVisionClient();
+    const plainReport = await new VisionBackfillWorker({
+      store: plainStore,
+      engine: new FakeEngine(),
+      client: plainClient,
+      signer: SIGNER,
+    }).run({ scopeId: SCOPE, concurrency: 1 });
+    expect(plainReport.imagesTotal).toBe(1);
+    expect(plainReport.imagesCaptioned).toBe(1);
+    expect(plainReport.imagesRemaining).toBe(0);
+    expect(plainClient.calls).toHaveLength(1);
+    expect(plainStore.statuses.map((entry) => entry.imageId)).toEqual(["img-pending-1"]);
+    expect(plainStore.statusOf("img-captioned")).toBeUndefined();
+    expect(plainStore.statusOf("img-skipped")).toBeUndefined();
+
+    // dryRun with retryFailed counts pending + failed rows and leaves terminal rows out.
+    const dryStore = buildStore();
+    const dryClient = new FakeVisionClient();
+    const dryReport = await new VisionBackfillWorker({
+      store: dryStore,
+      engine: new FakeEngine(),
+      client: dryClient,
+      signer: SIGNER,
+    }).run({ scopeId: SCOPE, retryFailed: true, dryRun: true, maxImages: 2 });
+    expect(dryReport.imagesTotal).toBe(2);
+    expect(dryReport.imagesRemaining).toBe(1);
+    expect(dryReport.modelCalls).toBe(2);
+    expect(dryClient.calls).toHaveLength(0);
+    expect(dryStore.writes).toBe(0);
+
+    // Live retryFailed run processes a failed row first and reports exact remaining.
+    const retryStore = buildStore();
+    const retryClient = new FakeVisionClient();
+    const worker = new VisionBackfillWorker({
+      store: retryStore,
+      engine: new FakeEngine(),
+      client: retryClient,
+      signer: SIGNER,
+    });
+    const first = await worker.run({
+      scopeId: SCOPE,
+      retryFailed: true,
+      maxImages: 1,
+      concurrency: 1,
+    });
+    expect(first.imagesTotal).toBe(1);
+    expect(first.imagesCaptioned).toBe(1);
+    expect(first.imagesRemaining).toBe(2);
+    expect(retryClient.calls).toHaveLength(1);
+    expect(retryStore.statuses.map((entry) => entry.imageId)).toEqual(["img-failed-1"]);
+
+    // `includeFailed` alias drains the remaining failed + pending rows and skips terminal rows.
+    const second = await worker.run({ scopeId: SCOPE, includeFailed: true, concurrency: 1 });
+    expect(second.imagesTotal).toBe(2);
+    expect(second.imagesCaptioned).toBe(2);
+    expect(second.imagesRemaining).toBe(0);
+    expect(retryClient.calls).toHaveLength(3);
+    expect(retryStore.statuses.map((entry) => entry.imageId)).toEqual([
+      "img-failed-1",
+      "img-failed-2",
+      "img-pending-1",
+    ]);
+    expect(retryStore.statusOf("img-captioned")).toBeUndefined();
+    expect(retryStore.statusOf("img-skipped")).toBeUndefined();
   });
 });
 
