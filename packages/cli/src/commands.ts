@@ -750,7 +750,7 @@ Commands:
   graph [query]               Inspect entities, contested beliefs and why lineage
   work [list|add|claim|submit] Coordinate work orders
   watch [list|add|intent|handoff] Local watches, intents and handoffs
-  scopes [list|create]        Inspect or create scopes (proxies to --daemon / CORTEX_URL)
+  scopes [list|create]        Inspect or create scopes (proxies to --daemon / the daemon URL env)
   verify                      Verify the Ed25519 audit hash chain offline
   approve <beliefId>          Off-agent human approval of one exact payloadHash
   worker                      Drain governed work orders with CORTEX_BUILDER_*
@@ -2176,7 +2176,7 @@ async function commandScopes(
 
 /**
  * `cortex scopes [list|create]` against a daemon — identical output shape to
- * the local command, never opens SQLite (`--daemon`, `CORTEX_URL` or a live
+ * the local command, never opens SQLite (`--daemon`, the daemon URL env or a live
  * local daemon via the lock file).
  */
 async function commandScopesOverDaemon(
@@ -6531,7 +6531,7 @@ export async function runCli(argv: string[], io: CliRunIO = {}): Promise<CliRunR
         return output(await commandWatch(args, ctx, stdin));
       }
       case "scopes": {
-        // An explicit `--daemon` / `CORTEX_URL` must always go over HTTP:
+        // An explicit `--daemon` / daemon URL env must always go over HTTP:
         // silently opening local SQLite would answer from the wrong store.
         const remoteTarget = resolveRemoteDaemonTarget(args, env);
         if (remoteTarget !== undefined) {
