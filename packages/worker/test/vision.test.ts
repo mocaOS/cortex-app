@@ -725,6 +725,31 @@ describe("OpenAICompatibleVisionClient", () => {
     });
     const result2 = await client2.captionImage(png());
     expect(result2.payload.title).toBe("Reasoning field");
+
+    // An empty reasoning_content must not shadow a populated reasoning string.
+    const shadowResponse = new Response(
+      JSON.stringify({
+        choices: [
+          {
+            message: {
+              content: "",
+              reasoning_content: "",
+              reasoning: JSON.stringify(payload({ title: "Non-empty reasoning fallback" })),
+            },
+          },
+        ],
+      }),
+      { status: 200, headers: { "content-type": "application/json" } },
+    );
+    const scripted3 = scriptedFetch(() => shadowResponse);
+    const client3 = new OpenAICompatibleVisionClient({
+      baseUrl: "https://vision.example.com/v1",
+      model: "reasoning-vision",
+      fetch: scripted3.fetchImpl,
+      maxRateLimitWaitMs: 50,
+    });
+    const result3 = await client3.captionImage(png());
+    expect(result3.payload.title).toBe("Non-empty reasoning fallback");
   });
 
   test("strict retry doubles max_tokens (capped at 4096) and includes concise bounds", async () => {
@@ -794,6 +819,37 @@ describe("OpenAICompatibleVisionClient", () => {
     expect(result.payload.entities).toEqual([{ name: "Order 1001", type: "order" }]);
     expect(result.payload.confidence).toBe(0.75);
     expect(result.usage).toEqual({ inputTokens: 240, outputTokens: 80 });
+  });
+
+  test("unclosed fence/prose never lets an inner complete entity hijack a truncated caption", async () => {
+    const truncatedWithCompleteInnerEntity =
+      '{"title":"ERP order form","description":"A dense ERP order screen showing an order and its customer.","visible_text":"Order 1001\\nCustomer ACME","entities":[{"name":"Order 1001","type":"order"},{"name":"ACME","type":"customer"}],"relations":[{"from":"Order 1001","type":"belongs_to","to":"AC';
+    const wrappedCases = [
+      `\`\`\`json\n${truncatedWithCompleteInnerEntity}`,
+      `Here is the JSON:\n${truncatedWithCompleteInnerEntity}`,
+    ];
+    for (const content of wrappedCases) {
+      const scripted = scriptedFetch(() => jsonResponse(content));
+      const client = new OpenAICompatibleVisionClient({
+        baseUrl: "https://vision.example.com/v1",
+        model: "generic-vision",
+        fetch: scripted.fetchImpl,
+        maxRateLimitWaitMs: 50,
+      });
+      const result = await client.captionImage(png());
+      expect(scripted.bodies).toHaveLength(2);
+      expect(result.salvagedFromTruncatedJson).toBe(true);
+      expect(result.payload.title).toBe("ERP order form");
+      expect(result.payload.description).toBe(
+        "A dense ERP order screen showing an order and its customer.",
+      );
+      expect(result.payload.visible_text).toBe("Order 1001\nCustomer ACME");
+      expect(result.payload.entities).toEqual([
+        { name: "Order 1001", type: "order" },
+        { name: "ACME", type: "customer" },
+      ]);
+      expect(result.payload.relations).toEqual([]);
+    }
   });
 });
 

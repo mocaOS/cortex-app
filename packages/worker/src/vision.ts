@@ -418,8 +418,16 @@ function stripMarkdownCodeFences(text: string): string {
       break;
     }
   }
-  if (!replaced && /^```/.test(out.trim())) {
-    out = out.trim().replace(/^```(?:json|JSON)?\s*/u, "").replace(/```$/u, "");
+  if (!replaced) {
+    const trimmed = out.trim();
+    // Also strip a leading UNCLOSED opening fence: a response truncated at
+    // max_tokens never emits the closing ```.
+    const withoutFence = trimmed.replace(/^```(?:json)?[^\S\r\n]*\r?\n?/iu, "");
+    if (withoutFence !== trimmed) {
+      out = withoutFence.replace(/```$/u, "");
+    } else if (/^```/.test(trimmed)) {
+      out = trimmed.replace(/^```(?:json|JSON)?\s*/u, "").replace(/```$/u, "");
+    }
   }
   return out.trim();
 }
@@ -643,13 +651,15 @@ export function extractJsonFromText(raw: string): unknown {
      * A truncated top-level JSON object (cut off mid-string/mid-array) still
      * contains balanced fragments such as a complete `entities` array or one
      * `{name,type}` entity. Those nested fragments must not be mistaken for
-     * the caption object; leave the response to truncated-JSON salvage.
+     * the caption object; leave the response to truncated-JSON salvage. Find
+     * the outermost container even when preceded by prose or a code fence.
      */
-    const trimmedSource = source.trim();
-    const firstChar = trimmedSource[0];
-    if (firstChar === "{" || firstChar === "[") {
-      const outerStart = source.indexOf(firstChar);
-      if (outerStart >= 0 && !scanJsonContainer(source, outerStart).closed) continue;
+    const firstContainer = source.search(/[{\[]/u);
+    if (
+      firstContainer >= 0 &&
+      hasUnclosedTopLevelContainer(source.slice(firstContainer))
+    ) {
+      continue;
     }
     for (const candidate of extractBalancedJsonCandidates(source)) {
       if (!seenBalanced.has(candidate)) {
@@ -676,6 +686,17 @@ interface ScannedJsonStringToken {
   /** Index of the closing quote, or `text.length` when the string is truncated. */
   end: number;
   closed: boolean;
+}
+
+/**
+ * True when `text` begins with `{` or `[` and that outermost container is not
+ * closed before EOF (the response was truncated).
+ */
+function hasUnclosedTopLevelContainer(text: string): boolean {
+  if (text.length === 0) return false;
+  const first = text[0];
+  if (first !== "{" && first !== "[") return false;
+  return !scanJsonContainer(text, 0).closed;
 }
 
 /** Linear, escape-aware scan of one JSON string token starting at `start` (`"`). */
@@ -1242,7 +1263,6 @@ function extractVisionMessageContent(payload: unknown): string {
   const first = asRecord(choices[0]);
   const message = asRecord(first?.message);
   const content = message?.content;
-  if (typeof content === "string" && content.trim().length > 0) return content;
   if (Array.isArray(content)) {
     const joined = content
       .map((part) => {
@@ -1253,10 +1273,12 @@ function extractVisionMessageContent(payload: unknown): string {
       .join("");
     if (joined.trim().length > 0) return joined;
   }
-  // Reasoning models (e.g. some DeepSeek endpoints) sometimes leave `content`
-  // empty and put the JSON answer in `reasoning_content`.
-  const reasoning = message?.reasoning_content ?? message?.reasoning;
-  if (typeof reasoning === "string" && reasoning.trim().length > 0) return reasoning;
+  // Pick the first non-empty candidate across content and reasoning fields:
+  // reasoning models (e.g. some DeepSeek endpoints) sometimes leave `content`
+  // empty and put the JSON answer in `reasoning_content` (or `reasoning`).
+  for (const candidate of [content, message?.reasoning_content, message?.reasoning]) {
+    if (typeof candidate === "string" && candidate.trim().length > 0) return candidate;
+  }
   if (typeof content === "string") return content;
   throw new CompilerLlmError("llm.missing_content", "response message did not contain content");
 }
