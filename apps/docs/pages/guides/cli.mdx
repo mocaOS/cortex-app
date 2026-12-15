@@ -50,13 +50,13 @@ how harnesses hand Cortex a structured payload.
 | `graph [query]` | Inspect entities, contested beliefs and `why` lineage | positional query, `--entity`, `--belief-id`, `--depth`, `--scope` |
 | `work [list\|add\|claim\|submit]` | Coordinate work orders and knowledge leases | `--status`, `--kind`, `--lease-owner`, `--operation`, `--ttl-ms`, `--result` |
 | `watch [list\|add\|intent\|handoff]` | Local watches, intents and handoffs | `--since-seq`, `--query`, `--subject`, `--content`, `--ttl-ms`, `--to`, `--note`, `--belief` |
-| `scopes [list\|create]` | Inspect or create scopes and policies | `--name`, `--kind`, `--id` |
+| `scopes [list\|create]` | Inspect or create scopes and policies (proxies over HTTP with `--daemon <url>`, `CORTEX_URL`, or a running local daemon lockfile) | `--name`, `--kind`, `--id`, `--daemon`, `--api-key` |
 | `verify` | Verify the Ed25519 audit hash chain offline | `--scope` |
 | `approve <beliefId>` | Off-agent human approval of one exact `payloadHash` | `--curator-id` |
 | `worker` | Drain governed work orders with `CORTEX_BUILDER_*` | `--concurrency`, `--max-tokens`, `--max-orders` |
 | `ingest-git <repoPath>` | Feed a git repository into signed evidence | `--work-orders` |
 | `ingest-file <filePath>` | Parse one HTML/CSV/DOCX/PPTX/EPUB/PDF/JSON/YAML file into evidence | `--chunk` |
-| `ingest-dir <dir\|zip>` | Recursively import a document tree — or a `.zip` archive, including a v1 `documents-N-files.zip` — as evidence: resumable, deduplicated, 90 MB per file | `--chunk`, `--dedupe-content`, `--no-dedupe-content`, `--reconcile`, `--checkpoint`, `--raw-zip`, `--local-parse`, `--ocr`, `--daemon`, `--api-key`, `--batch-files`, `--batch-bytes`, `--work-orders` |
+| `ingest-dir <dir\|zip>` | Recursively import a document tree — or a `.zip` archive, including a v1 `documents-N-files.zip` — as evidence: resumable, deduplicated, 90 MB per file | `--chunk`, `--dedupe-content`, `--no-dedupe-content`, `--reconcile`, `--checkpoint`, `--raw-zip`, `--local-parse`, `--ocr`, `--daemon`, `--api-key`, `--batch-files`, `--batch-bytes`, `--work-orders`, `--job-timeout-ms` |
 | `watch-dir <dirPath>` | Feed a directory once or continuously | `--once`, `--work-orders` |
 | `export-md <outDir>` | Export the scope as an OKF v0.2 Markdown vault | `--scope` |
 | `import-v1 <zipOrDir>` | Import a Cortex v1 library losslessly — streaming, batched, checkpointed and resumable | `--dry-run`, `--include-collections`, `--env-file <path>`, `--allow-default-embedder` |
@@ -69,7 +69,7 @@ how harnesses hand Cortex a structured payload.
 | `verify-cert <file>` | Verify a deletion certificate offline | `--expected-public-key <pemFile>`, `--json` |
 | `conflicts [list\|resolve]` | Inspect or resolve contradictions in a scope | `--scope`, `--claim-key`, `--action`, `--winner`, `--reason` |
 | `prune` | Expire TTL/pin-governed memory records | `--scope`, `--dry-run`, `--now`, `--task-ttl-ms`, `--hard-forget`, `--limit` |
-| `vision [status\|abort]` | Caption the images a document import registered, so recall can cite a diagram — dry run, live backfill, status or abort | `--scope`, `--source`, `--dry-run`, `--concurrency`, `--max-images`, `--model`, `--daemon`, `--api-key`, `--job`, `--no-wait` |
+| `vision [status\|abort]` | Caption the images a document import registered, so recall can cite a diagram — dry run, live backfill, status or abort | `--scope`, `--source`, `--dry-run`, `--retry-failed`, `--concurrency`, `--max-images`, `--model`, `--daemon`, `--api-key`, `--job`, `--no-wait`, `--job-timeout-ms` |
 | `compile-skill` | Compile a scope's beliefs into a traceable `SKILL.md` | `--name`, `--description`, `--scope`, `--out`, `--check`, `--category`, `--skill-version`, `--max-beliefs`, `--include-contested`, `--claim-key` |
 | `sync` | Live bidirectional HTTP sync with a peer daemon | `--peer`, `--direction`, `--since-seq`, `--api-key` |
 | `health` | One-shot daemon health check | `--json` |
@@ -289,6 +289,15 @@ cortex watch intent "release checklist" --ttl-ms 3600000
 cortex scopes create "Team docs" --kind team --id team:docs
 ```
 
+`cortex scopes list` and `cortex scopes create` proxy over HTTP when `--daemon
+<url>` is supplied (or `CORTEX_URL`, or a running local daemon lockfile is
+present), so a remote scope is created directly on the daemon:
+
+```bash
+cortex scopes create "Team docs" --id scope:team-docs \
+  --daemon https://knowledge.example.com --api-key "$CORTEX_API_KEY"
+```
+
 ### Governance
 
 ```bash
@@ -419,6 +428,7 @@ follow-up enrichment reruns as batches land, so the scope reaches
 | `--local-parse` | Parse locally (Markdown, text, HTML, CSV, JSON/YAML, DOCX, PPTX, XLSX, EPUB, XML, PDF) and upload clean Markdown instead of raw files. Optional: the daemon parses raw bytes itself |
 | `--ocr` | Without `--local-parse`: force the server's bounded 10-page-batched OCR pass (server-side local OCR defaults to enabled whenever `DOCLING_SERVICE_URL` is unset; pass `ocr: false` over HTTP to disable). With `--local-parse`: OCR scanned PDFs locally through `pdftoppm` + `tesseract`. Missing binaries never fake a read: locally they appear in `warnings`/`parseWarnings`, and server-side OCR skips silently (`ENOENT`), so the scanned file fails closed as a per-file `pdf.no_extractable_text` (`422`) in `failures[]` |
 | `--batch-files <n>` / `--batch-bytes <n>` | Files (default 20) and bytes (default 10,000,000) per daemon batch |
+| `--job-timeout-ms <ms>` | Liveness-aware remote job timeout (default `1800000` / 30 min): the idle window resets whenever daemon job progress advances, so long multi-hundred-page OCR jobs can run up to a 2-hour hard cap (`max(4× timeout, 2h)`) instead of timing out on the first idle window |
 | `--chunk` | Chunk every document structurally; long documents chunk automatically anyway |
 | `--raw-zip` | Ingest a **v1 library** export ZIP entry-by-entry as raw files. A plain `documents-N-files.zip` needs no flag, and a library export without `--raw-zip` is refused with a message naming `cortex import-v1` |
 | `--work-orders` | Enqueue `extract_graph` work orders per written document |
@@ -456,6 +466,9 @@ cortex vision
 cortex vision --daemon http://127.0.0.1:8787 --max-images 200
 cortex vision status --daemon http://127.0.0.1:8787
 cortex vision abort --daemon http://127.0.0.1:8787
+
+# retry only images that failed transiently, keeping completed captions
+cortex vision --daemon http://127.0.0.1:8787 --retry-failed
 ```
 
 | Flag | Behaviour |
@@ -463,11 +476,13 @@ cortex vision abort --daemon http://127.0.0.1:8787
 | `--scope <id>` | Scope to caption (default `scope:private`, or `CORTEX_SCOPE`) |
 | `--source <uri>` | Restrict the run to one parent document URI |
 | `--dry-run` | Plan only: counts pending images and cache hits with **0 model calls and 0 writes** |
+| `--retry-failed` | Retry previously failed images without re-captioning completed (or skipped low-signal) ones |
 | `--concurrency <n>` | Parallel caption calls, bounded 1–64 (default `CORTEX_VISION_CONCURRENCY`, 4) |
 | `--max-images <n>` | Upper bound on images selected for this run; omit to drain **all** pending images across bounded pages (no 100-image cap) |
 | `--model <m>` | Override the vision model for this invocation (local runs; the daemon uses its own resolved role) |
 | `--daemon <url>` | Run the backfill on that daemon (or `CORTEX_URL`) and poll its job. Without it the same worker runs against this store — stop the daemon first |
 | `--api-key <key>` / `--job <id>` | Daemon key and the job selector for `status` / `abort` |
+| `--job-timeout-ms <ms>` | Liveness-aware remote job timeout (default `1800000` / 30 min): the idle window resets whenever job progress advances, so large vision backfills can run up to a 2-hour hard cap (`max(4× timeout, 2h)`) instead of timing out on the first idle window |
 | `--no-wait` | Return the accepted `jobId` without polling to completion |
 
 `vision` requires a resolvable vision role: a dedicated `CORTEX_VISION_MODEL`
@@ -477,9 +492,11 @@ the provider refuses image input it fails with `vision_unavailable` naming the
 model. Captions are cached by `(image_sha256, model_id, prompt_hash)`, so a rerun
 pays only for what the current model has not seen, and `vision status` reports
 `imagesPending`, `imagesRemaining` and `visionComplete` for the scope. A run
-without `--max-images` drains all pending images across bounded pages; malformed
-caption responses are salvaged from balanced JSON, retried once strictly, then
-recovered from prose (`formatRetries` / `salvagedFromProse`). `vision://`
+without `--max-images` drains all pending images across bounded pages;
+`--retry-failed` retries only images previously marked `failed` without
+re-captioning completed ones; malformed caption responses are salvaged from
+balanced JSON, retried once strictly, then recovered from prose (`formatRetries`
+/ `salvagedFromProse`). `vision://`
 captions group under their parent document in `GET /v1/documents` (no
 document-count inflation); with `CORTEX_AUTO_ENRICH=on`, a completed vision pass
 automatically enqueues post-vision Tier D enrichment. See

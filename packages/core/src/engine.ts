@@ -39,6 +39,7 @@ import {
   type GraphCommunity,
 } from "./communities.ts";
 import {
+  countCanonicalScopeDocuments,
   listScopeDocuments,
   promoteAutoGraphUncapped,
   queryGraphCore,
@@ -22946,11 +22947,7 @@ export class CortexEngine {
       contested: this.listBeliefs(scope.id).filter((belief) => belief.standing === "contested"),
       stats: {
         evidence: count("evidence"),
-        documents:
-          this.writeGateway.get<{ n: number }>(
-            "SELECT COUNT(DISTINCT source_uri) AS n FROM evidence WHERE scope_id = ? AND status = 'active' AND source_uri IS NOT NULL AND source_uri <> ''",
-            [scope.id],
-          )?.n ?? 0,
+        documents: countCanonicalScopeDocuments(this.db, scope.id),
         beliefs: count("beliefs"),
         entities: count("entities"),
         relations: count("relations"),

@@ -1113,3 +1113,29 @@ describe("CortexHttpClient ingest error envelopes", () => {
     expect(accepted.status).toBe("queued");
   });
 });
+
+describe("CortexHttpClient.startVision", () => {
+  test("forwards retryFailed when set and omits it when unset", async () => {
+    const { fetchImpl, calls } = recordingFetch(() => ({
+      status: 202,
+      payload: { success: true, scopeId: SCOPE, jobId: "vision_job_1", status: "running" },
+    }));
+    const client = newClient(fetchImpl);
+
+    await client.startVision({ scopeId: SCOPE, retryFailed: true });
+
+    const withFlag = calls[0] as RecordedCall;
+    expect(withFlag.method).toBe("POST");
+    expect(withFlag.url.pathname).toBe("/v1/vision");
+    expect(withFlag.json).toEqual({ scopeId: SCOPE, retryFailed: true });
+
+    await client.startVision({ scopeId: SCOPE });
+
+    const withoutFlag = calls[1] as RecordedCall;
+    expect(withoutFlag.method).toBe("POST");
+    expect(withoutFlag.url.pathname).toBe("/v1/vision");
+    const body = withoutFlag.json as Record<string, unknown>;
+    expect("retryFailed" in body).toBe(false);
+    expect(body).toEqual({ scopeId: SCOPE });
+  });
+});

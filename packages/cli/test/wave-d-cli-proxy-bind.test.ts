@@ -778,6 +778,97 @@ describe("CLI auto-proxy", () => {
     expect(existsSync(join(otherDir, "cortex.db"))).toBe(false);
   });
 
+  test("scopes create/list with --daemon mutate the remote daemon and never open local SQLite", async () => {
+    const daemon = await startDaemon({ apiKey: "d3-scopes-secret", writeLock: false });
+    const localDir = tempDir();
+    const created = await cli([
+      "scopes",
+      "create",
+      "Knowledge",
+      "--id",
+      "scope:knowledge-clean",
+      "--daemon",
+      daemon.url,
+      "--api-key",
+      "d3-scopes-secret",
+      "--dir",
+      localDir,
+    ]);
+    expect(created.result.exitCode).toBe(0);
+    expect(created.data.command).toBe("scopes");
+    expect(created.data.action).toBe("create");
+    expect((created.data.scope as Json).id).toBe("scope:knowledge-clean");
+    expect((created.data.scope as Json).name).toBe("Knowledge");
+    expect(daemon.requests.paths).toContain("/v1/scopes");
+    // The CLI never initialized a local store for the remote command.
+    expect(existsSync(join(localDir, "cortex.db"))).toBe(false);
+
+    // The scope exists on the server's own store, visible through GET /v1/scopes.
+    const listedOnServer = await fetch(`${daemon.url}/v1/scopes`, {
+      headers: { "x-api-key": "d3-scopes-secret" },
+    });
+    expect(listedOnServer.status).toBe(200);
+    const serverBody = (await listedOnServer.json()) as Json;
+    const serverScopes = serverBody.scopes as Json[];
+    expect(
+      serverScopes.some(
+        (scope) => scope.id === "scope:knowledge-clean" && scope.name === "Knowledge",
+      ),
+    ).toBe(true);
+
+    // And `cortex scopes list --daemon` reads the same remote list.
+    const listed = await cli([
+      "scopes",
+      "list",
+      "--daemon",
+      daemon.url,
+      "--api-key",
+      "d3-scopes-secret",
+      "--dir",
+      localDir,
+    ]);
+    expect(listed.result.exitCode).toBe(0);
+    const cliScopes = listed.data.scopes as Json[];
+    expect(
+      cliScopes.some(
+        (scope) => scope.id === "scope:knowledge-clean" && scope.name === "Knowledge",
+      ),
+    ).toBe(true);
+    expect(existsSync(join(localDir, "cortex.db"))).toBe(false);
+  });
+
+  test("scopes create/list auto-proxy to a live daemon via the lock file", async () => {
+    const daemon = await startDaemon();
+    const db = sentinelDbPath(daemon.dataDir);
+    pointLockAt(daemon, db);
+
+    const created = await cli([
+      "scopes",
+      "create",
+      "Operations",
+      "--id",
+      "scope:ops-proxy",
+      "--dir",
+      daemon.dataDir,
+      "--db",
+      db,
+    ]);
+    expect(created.result.exitCode).toBe(0);
+    expect(created.data.command).toBe("scopes");
+    expect(created.data.action).toBe("create");
+    expect((created.data.scope as Json).id).toBe("scope:ops-proxy");
+    expect(daemon.requests.paths).toContain("/v1/scopes");
+    expect(daemon.engine.listScopes().map((scope) => scope.id)).toContain("scope:ops-proxy");
+
+    const listed = await cli(["scopes", "list", "--dir", daemon.dataDir, "--db", db]);
+    expect(listed.result.exitCode).toBe(0);
+    const scopes = listed.data.scopes as Json[];
+    expect(scopes.some((scope) => scope.id === "scope:ops-proxy")).toBe(true);
+    expect(daemon.requests.paths.filter((path) => path === "/v1/scopes").length).toBeGreaterThanOrEqual(
+      2,
+    );
+  });
+
   test("the direct path waits on the journal instead of failing immediately", () => {
     const dataDir = tempDir();
     const ctx = openCliContext({ dataDir, env: baseEnv() });

@@ -39,6 +39,8 @@ export {
   queryGraphCore,
   queryGraphNeighborhood,
   listScopeDocuments,
+  documentKeySql,
+  countCanonicalScopeDocuments,
   promoteAutoGraphUncapped,
   type GraphCoreNode,
   type GraphCoreEdge,

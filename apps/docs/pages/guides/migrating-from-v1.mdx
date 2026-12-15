@@ -299,14 +299,24 @@ what is already stored instead of becoming a second document:
   attached to the existing active canonical parent (`blockedFiles` +
   `mediaAttached`).
 
+**Same-stem pairs with different content.** `reconcile: "auto"` intentionally
+collapses exact duplicates and copy-suffix duplicates (`foo (1).docx`,
+`foo - Kopie.pdf`), while **keeping same-stem files under different URIs whose
+content materially differs** (below the content-similarity gate) as distinct
+documents, so separate editions or revisions are never silently overwritten.
+`auto` still supersedes changed revisions under the exact same `sourceUri`, and
+`--reconcile supersede` forces replacement of matched same-stem
+interim-Markdown siblings instead of keeping their Tier D enrichment.
+
 ### Clean-scope migration runbook
 
 If the target scope already carries tombstones or duplicates from an earlier
 attempt, ingest into a fresh scope instead of fighting them:
 
 ```bash
-# 1. create a clean destination scope
-cortex scopes create "Team docs" --kind team --id scope:team-docs
+# 1. create a clean destination scope directly on the daemon (remote creation via --daemon)
+cortex scopes create "Team docs" --kind team --id scope:team-docs \
+  --daemon http://127.0.0.1:8787 --api-key "$CORTEX_API_KEY"
 
 # 2. stream the v1 raw documents ZIP into that scope
 cortex ingest-dir documents-3-files.zip --daemon http://127.0.0.1:8787 \
@@ -315,6 +325,9 @@ cortex ingest-dir documents-3-files.zip --daemon http://127.0.0.1:8787 \
 # 3. caption embedded images, then verify text + vision coverage
 cortex vision --daemon http://127.0.0.1:8787 --scope scope:team-docs
 curl -s http://127.0.0.1:8787/v1/documents?scope=scope:team-docs | jq '.coverage'
+
+# 4. if any image captions failed transiently, retry only those (keep completed captions)
+cortex vision --daemon http://127.0.0.1:8787 --scope scope:team-docs --retry-failed
 ```
 
 A tombstone-blocked re-import in an old scope can still attach a file's embedded
@@ -326,7 +339,8 @@ trigger post-vision Tier D enrichment automatically. `cortex vision` drains all
 pending images across bounded pages unless `--max-images` bounds it, reports
 `imagesRemaining`, and salvages malformed captions through balanced JSON, a
 one-shot strict JSON retry and a prose fallback (`formatRetries` /
-`salvagedFromProse`).
+`salvagedFromProse`); `--retry-failed` retries previously failed images without
+re-captioning completed ones.
 
 | Flag | Behaviour |
 | --- | --- |
@@ -351,6 +365,21 @@ to the Markdown you send, not the original scans.
 Finish with the evidence check the other two paths use: `cortex recall` on a
 phrase you know is in a scanned document, `GET /v1/documents` for
 `coverage.vision.visionComplete`, and `cortex verify`.
+
+#### Cutover and retiring a legacy scope
+
+After verifying the fresh scope (`graphComplete: true`, `visionComplete: true`,
+and retrieval smoke checks), cut over in an operator-controlled order:
+
+1. Switch agents, CLI (`CORTEX_SCOPE=scope:team-docs`), and the `/ui` Inspector
+   to the clean scope, and issue scoped API keys limited to the clean scope so
+   the legacy `scope:private` is excluded from default wildcard recall.
+2. Keep the legacy scope read-only as a rollback safety net, or retire its
+   sources cleanly via `POST /v1/archive/by-source` (reversible, preserves
+   audit/citation anchors) or `POST /v1/forget/by-source { async: true,
+   cryptoShred: true }` (cryptographic erasure when you explicitly want the
+   legacy data removed; `cryptoShred` defaults to `false`, so
+   `cryptoShred: true` is required for cryptographic erasure).
 
 ## Offline archive import (`cortex import-v1`)
 

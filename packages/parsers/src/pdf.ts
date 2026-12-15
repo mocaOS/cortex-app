@@ -1193,7 +1193,10 @@ function runDefaultPdfToText(
     }
 
     try {
-      child = spawn("pdftotext", ["-layout", "-", "-"], { stdio: ["pipe", "pipe", "ignore"] });
+      child = spawn("pdftotext", ["-layout", "-", "-"], {
+        stdio: ["pipe", "pipe", "ignore"],
+        env: process.env,
+      });
     } catch (error) {
       // Includes `ENOENT` for a runner without poppler-utils installed.
       finish({ text: null, failed: !isMissingBinaryError(error), reason: "spawn_error" });
@@ -1297,7 +1300,7 @@ function runChildProcess(
     }
 
     try {
-      child = spawn(command, args, { stdio: ["ignore", "pipe", "ignore"] });
+      child = spawn(command, args, { stdio: ["ignore", "pipe", "ignore"], env: process.env });
     } catch (error) {
       finish({ ok: false, stdout: "", reason: "spawn_error" });
       return;

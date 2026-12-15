@@ -717,6 +717,11 @@ export interface VisionJobOptions {
   maxImages?: number;
   /** Attach the image bytes as `evidence.media` (default `true`). */
   storeMedia?: boolean;
+  /**
+   * Retry images previously marked `failed` alongside any pending images,
+   * skipping already-captioned ones.
+   */
+  retryFailed?: boolean;
 }
 
 /** `POST /v1/vision` — a dry-run plan (`200`) or a started job (`202`). */

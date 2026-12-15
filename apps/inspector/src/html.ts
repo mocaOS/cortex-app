@@ -539,6 +539,7 @@ export function renderInspectorHtml(options: InspectorOptions = {}): string {
           </div>
           <div class="coverage-banner__actions">
             <button class="btn btn--small" type="button" id="doc-vision-start" data-requires-write="self" hidden>Caption images</button>
+            <button class="btn btn--small" type="button" id="doc-vision-retry-failed" data-requires-write="self" hidden>Retry failed</button>
             <button class="btn btn--sm btn--danger" type="button" id="doc-vision-stop" data-requires-write="self" hidden>Stop</button>
           </div>
         </div>

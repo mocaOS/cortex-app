@@ -269,6 +269,11 @@ async function startMockDaemon(
     maxFileBytes?: number;
     /** Failures the "completed" job reports (typed codes included). */
     errors?: Array<{ filename: string; message: string; code?: string }>;
+    /**
+     * Custom per-poll status payload (stall/progress tests). Returning
+     * `undefined` keeps the default running-then-completed progression.
+     */
+    jobStatus?: (jobId: string, poll: number, files: string[]) => Json | undefined;
   } = {},
 ): Promise<MockDaemon> {
   const batches: CapturedBatch[] = [];
@@ -337,6 +342,11 @@ async function startMockDaemon(
         const polls = (pollsByJob.get(jobId) ?? 0) + 1;
         pollsByJob.set(jobId, polls);
         mock.polls += 1;
+        const custom = options.jobStatus?.(jobId, polls, files);
+        if (custom !== undefined) {
+          respond(res, 200, custom);
+          return;
+        }
         if (polls === 1) {
           respond(res, 200, {
             id: jobId,
@@ -823,6 +833,119 @@ describe("cortex ingest-dir: --daemon", () => {
   }, 60_000);
 });
 
+
+// ---------------------------------------------------------------------------
+// long OCR/vision poll budgets (`--job-timeout-ms`, liveness progress reset)
+// ---------------------------------------------------------------------------
+
+describe("cortex ingest-dir: --job-timeout-ms", () => {
+  test("a stalled job fails cleanly with daemon.job_timeout and keeps the earlier batch checkpoint", async () => {
+    const daemon = await startMockDaemon({
+      jobStatus: (jobId, _poll, files) => {
+        // First batch completes normally; the second job never progresses.
+        if (jobId === "job-1") return undefined;
+        return {
+          id: jobId,
+          status: "running",
+          totalFiles: files.length,
+          processedFiles: 0,
+          processedBytes: 0,
+        };
+      },
+    });
+    const docsDir = tempDir("cortex-timeout-docs-");
+    const checkpointPath = join(tempDir("cortex-timeout-checkpoint-"), "resume.json");
+    writeDocuments(docsDir, 2);
+
+    const result = await runCli(
+      [
+        "ingest-dir",
+        docsDir,
+        "--daemon",
+        daemon.url,
+        "--batch-files",
+        "1",
+        "--checkpoint",
+        checkpointPath,
+        "--job-timeout-ms",
+        "300",
+        "--json",
+      ],
+      { env: baseEnv() },
+    );
+    expect(result.exitCode).toBe(1);
+    const data = parseJson(result);
+    expect(data.success).toBe(false);
+    expect(data.code).toBe("daemon.job_timeout");
+    expect(String(data.error)).toContain("did not finish within");
+    expect(String(data.error)).toContain("--job-timeout-ms");
+    expect(String(data.error)).toContain("/v1/ingest/status?jobId=job-2");
+
+    // The first batch was checkpointed before the second job timed out.
+    const stored = JSON.parse(readFileSync(checkpointPath, "utf8")) as Json;
+    expect(Object.keys(stored.completed as Json).length).toBe(1);
+  }, 60_000);
+
+  test("progress in processedFiles/processedBytes resets the idle window past --job-timeout-ms", async () => {
+    const daemon = await startMockDaemon({
+      jobStatus: (jobId, poll, files) => {
+        if (poll >= 8) {
+          return {
+            id: jobId,
+            status: "completed",
+            scopeId: "scope:remote",
+            totalFiles: files.length,
+            processedFiles: files.length,
+            evidenceCount: files.length,
+            failedFiles: 0,
+            duplicateFiles: 0,
+            updatedFiles: 0,
+            mediaAttached: 0,
+            blockedFiles: 0,
+            bytes: poll * 1024,
+            items: files.map((filename, index) => ({
+              filename,
+              evidenceIds: [`ev-${jobId}-${index}`],
+            })),
+          };
+        }
+        return {
+          id: jobId,
+          status: "running",
+          totalFiles: files.length,
+          processedFiles: Math.min(files.length, poll),
+          processedBytes: poll * 1024,
+          currentFile: files[Math.min(files.length - 1, poll - 1)] ?? "scan.pdf",
+        };
+      },
+    });
+    const docsDir = tempDir("cortex-progress-docs-");
+    writeDocuments(docsDir, 2);
+
+    const result = await runCli(
+      [
+        "ingest-dir",
+        docsDir,
+        "--daemon",
+        daemon.url,
+        "--batch-files",
+        "2",
+        "--job-timeout-ms",
+        "350",
+        "--json",
+      ],
+      { env: baseEnv() },
+    );
+    expect(result.exitCode).toBe(0);
+    const data = parseJson(result);
+    expect(data.mode).toBe("daemon");
+    expect(data.evidence).toBe(2);
+    expect(data.failed).toBe(0);
+    // 8 polls at the fast cadence span ~800ms, more than double the 350ms
+    // idle window: only a progress-driven reset can complete cleanly.
+    expect(daemon.polls).toBeGreaterThanOrEqual(8);
+  }, 60_000);
+});
 
 // ---------------------------------------------------------------------------
 // checkpoint hardening (fail closed)
