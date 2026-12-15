@@ -37,6 +37,7 @@ export const CLIENT_DOCUMENTS = `
   // without waiting for a status answer that may never arrive.
   var docFinishUpload = null;
   var docVisionVisible = false;
+  var docVisionFailedCount = 0;
   var docVisionRunning = false;
   var docVisionPollTimer = 0;
   var docVisionJobId = '';
@@ -1678,6 +1679,10 @@ export const CLIENT_DOCUMENTS = `
       visionStart.textContent = docVisionRunning ? 'Captioning images…' : 'Caption images';
       applyWriteGate(visionStart, docVisionVisible, !docVisionActive() || docVisionRunning);
     }
+    var visionRetry = $('doc-vision-retry-failed');
+    if (visionRetry) {
+      applyWriteGate(visionRetry, docVisionVisible && docVisionFailedCount > 0 && !docVisionRunning, !docVisionActive() || docVisionRunning);
+    }
     var visionStop = $('doc-vision-stop');
     if (visionStop) {
       var showVisionStop = docVisionRunning && docCanWrite();
@@ -1984,10 +1989,12 @@ export const CLIENT_DOCUMENTS = `
     var hint = $('docs-vision-coverage-hint');
     var percentNode = $('docs-vision-coverage-percent');
     var action = $('doc-vision-start');
+    var retry = $('doc-vision-retry-failed');
     var vision = coverage && coverage.vision && typeof coverage.vision === 'object' ? coverage.vision : null;
     var n = docVisionNumbers(vision);
     if (!vision || n.total <= 0) {
       docVisionVisible = false;
+      docVisionFailedCount = 0;
       if (host) {
         host.hidden = true;
         host.setAttribute('hidden', 'hidden');
@@ -1997,24 +2004,30 @@ export const CLIENT_DOCUMENTS = `
       if (hint) hint.textContent = '';
       if (percentNode) { percentNode.textContent = '—'; percentNode.setAttribute('data-state', 'unknown'); }
       if (action) action.textContent = 'Caption images';
+      if (retry) { retry.textContent = 'Retry failed'; retry.title = ''; }
       docApplyActionGates();
       return;
     }
     docVisionVisible = true;
+    docVisionFailedCount = n.failed;
+    var hasGaps = n.pending > 0 || n.failed > 0;
     if (host) {
       host.hidden = false;
       host.removeAttribute('hidden');
-      host.setAttribute('data-state', n.pending > 0 ? 'gaps' : 'complete');
+      host.setAttribute('data-state', hasGaps ? 'gaps' : 'complete');
     }
     var done = n.captioned + n.skipped;
     var percent = Math.max(0, Math.min(100, Math.round((done / n.total) * 100)));
     if (title) {
-      title.textContent = 'Images: ' + docCountLabel(n.captioned) + '/' + docCountLabel(n.total) + ' captioned · ' +
-        (n.complete ? 'vision complete' : docCountLabel(n.pending) + ' pending');
+      var titlePrefix = 'Images: ' + docCountLabel(n.captioned) + '/' + docCountLabel(n.total) + ' captioned · ';
+      if (n.complete) title.textContent = titlePrefix + 'vision complete';
+      else if (n.pending === 0 && n.failed > 0) title.textContent = titlePrefix + docCountLabel(n.failed) + ' failed';
+      else title.textContent = titlePrefix + docCountLabel(n.pending) + ' pending' +
+        (n.failed > 0 ? ' · ' + docCountLabel(n.failed) + ' failed' : '');
     }
     if (percentNode) {
       percentNode.textContent = percent + '%';
-      percentNode.setAttribute('data-state', n.pending > 0 ? 'gaps' : 'complete');
+      percentNode.setAttribute('data-state', hasGaps ? 'gaps' : 'complete');
     }
     if (hint) {
       var textComplete = coverage.graphComplete === true;
@@ -2030,6 +2043,12 @@ export const CLIENT_DOCUMENTS = `
             ? 'Recaption every pending or previously failed image in this scope.'
             : 'Caption the ' + docCountLabel(n.pending || n.total) + ' image' + ((n.pending || n.total) === 1 ? '' : 's') + ' still waiting in this scope.')
         : 'Vision is off (' + docVisionReason() + ') — configure a vision-capable model to caption images.';
+    }
+    if (retry) {
+      retry.textContent = n.failed > 0 ? 'Retry ' + docCountLabel(n.failed) + ' failed' : 'Retry failed';
+      retry.title = n.failed > 0
+        ? 'Retry the ' + docCountLabel(n.failed) + ' failed image(s) in this scope without re-captioning completed ones.'
+        : '';
     }
     docApplyActionGates();
   }
@@ -2137,6 +2156,7 @@ export const CLIENT_DOCUMENTS = `
     var sourceUri = options.sourceUri ? String(options.sourceUri) : '';
     var body = { scopeId: scopeId };
     if (sourceUri) body.sourceUri = sourceUri;
+    if (options.retryFailed === true) body.retryFailed = true;
     docVisionRunning = true;
     docApplyActionGates();
     notify('info', 'STARTING IMAGE CAPTIONING' + (sourceUri ? ' · ' + docSafeName(sourceUri) : ''));
@@ -2158,6 +2178,10 @@ export const CLIENT_DOCUMENTS = `
 
   function docStartVision() {
     return docStartVisionJob({});
+  }
+
+  function docRetryFailedVision() {
+    return docStartVisionJob({ retryFailed: true });
   }
 
   function docVisionCaptionDocument(doc) {
@@ -2659,6 +2683,8 @@ export const CLIENT_DOCUMENTS = `
     if (uploadStop) uploadStop.addEventListener('click', function () { docStopUpload(); });
     var visionStart = $('doc-vision-start');
     if (visionStart) visionStart.addEventListener('click', function () { docStartVision(); });
+    var visionRetryFailed = $('doc-vision-retry-failed');
+    if (visionRetryFailed) visionRetryFailed.addEventListener('click', function () { docRetryFailedVision(); });
     var visionStop = $('doc-vision-stop');
     if (visionStop) visionStop.addEventListener('click', function () { docStopVision(); });
     if (dirStart) dirStart.addEventListener('click', function () { docStartDirectory(); });
