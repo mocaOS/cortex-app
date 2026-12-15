@@ -1,16 +1,16 @@
 /**
- * Slice 2B — the hardened 90 MB ingest API and the `/v1/vision*` surface.
+ * Slice 2B — the hardened 100 MB ingest API and the `/v1/vision*` surface.
  *
  * Every test drives a real `createCortexHttpServer` over an in-memory engine:
  * no injected router, no mocked handler. The heavy fixtures (21 MB document,
- * 90 MB + 1 byte refusal, a DOCX carrying a real 96×96 PNG, an XLSX, an ERP
+ * 100 MB + 1 byte refusal, a DOCX carrying a real 96×96 PNG, an XLSX, an ERP
  * XML export, a scanned PDF) are built byte-by-byte here so a failure names a
  * product behaviour rather than a missing fixture.
  *
  * The promises pinned in this file:
  *
- * 1. **90 MB per-file cap** — the parsers' single `DEFAULT_MAX_BYTES` applies
- *    to ingest (a 21 MB document is accepted), a `90 MB + 1` file is a `413`,
+ * 1. **100 MB per-file cap** — the parsers' single `DEFAULT_MAX_BYTES` applies
+ *    to ingest (a 21 MB document is accepted), a `100 MB + 1` file is a `413`,
  *    and `maxIngestFileBytes` lowers the ceiling without a new env var.
  * 2. **Honest refusals** — a plain `.zip`, a legacy OLE2 `.doc` and a scanned
  *    PDF fail their file with `unsupported_format` / `evidence.empty` instead
@@ -84,7 +84,7 @@ afterEach(async () => {
   for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
 });
 
-function tempDir(prefix = "cortex-ingest-90mb-"): string {
+function tempDir(prefix = "cortex-ingest-100mb-"): string {
   const dir = mkdtempSync(join(tmpdir(), prefix));
   dirs.push(dir);
   return dir;
@@ -99,7 +99,7 @@ interface Runtime {
 async function startServer(options: CortexHttpOptions = {}): Promise<Runtime> {
   const engine = new CortexEngine();
   engines.push(engine);
-  const signer = generateKeypair("human:ingest-90mb-test", "human");
+  const signer = generateKeypair("human:ingest-100mb-test", "human");
   engine.registerPrincipal(signer);
   const server = createCortexHttpServer(engine, signer, {
     port: 0,
@@ -385,15 +385,15 @@ function buildScannedPdf(): Uint8Array {
 }
 
 // ---------------------------------------------------------------------------
-// 1. The 90 MB per-file cap
+// 1. The 100 MB per-file cap
 // ---------------------------------------------------------------------------
 
-describe("90 MB per-file cap", () => {
+describe("100 MB per-file cap", () => {
   test(
     "accepts a 21 MB document under the default cap and completes the job",
     async () => {
       const runtime = await startServer();
-      // ~21 MB of real UTF-8 prose: over the historical 20 MB cap, under 90 MB.
+      // ~21 MB of real UTF-8 prose: over the historical 20 MB cap, under 100 MB.
       // Every paragraph is unique, so the chunker really produces thousands of
       // distinct chunks instead of collapsing identical text into one record.
       const paragraphs: string[] = ["# Zephyrquartz 21 MB runbook"];
@@ -407,7 +407,7 @@ describe("90 MB per-file cap", () => {
       }
       const bytes = text(paragraphs.join("\n\n"));
       expect(bytes.byteLength).toBeGreaterThan(20_000_000);
-      expect(bytes.byteLength).toBeLessThan(90_000_000);
+      expect(bytes.byteLength).toBeLessThan(100_000_000);
 
       const accepted = await uploadForm(runtime.url, [
         { name: "runbook-21mb.md", bytes, type: "text/markdown" },
@@ -429,10 +429,10 @@ describe("90 MB per-file cap", () => {
   );
 
   test(
-    "rejects a 90 MB + 1 byte file with 413 payload_too_large",
+    "rejects a 100 MB + 1 byte file with 413 payload_too_large",
     async () => {
       const runtime = await startServer();
-      const oversized = "y".repeat(90_000_001);
+      const oversized = "y".repeat(100_000_001);
       const response = await fetch(`${runtime.url}/v1/ingest/batch`, {
         method: "POST",
         headers: { "content-type": "application/json" },
@@ -441,7 +441,7 @@ describe("90 MB per-file cap", () => {
       expect(response.status).toBe(413);
       const payload = (await response.json()) as Json;
       expect(payload.code).toBe("payload_too_large");
-      expect(String(payload.error)).toContain("90000000 byte per-file cap");
+      expect(String(payload.error)).toContain("100000000 byte per-file cap");
     },
     180_000,
   );
@@ -665,9 +665,9 @@ describe("warnings and observability", () => {
   test("a directory import reports files over the cap instead of dropping them", async () => {
     const root = tempDir("cortex-ingest-oversize-");
     writeFileSync(join(root, "good.md"), "# Good\n\nGoodfile body.", "utf8");
-    // Sparse on disk: 90 MB + 1 without writing 90 MB.
+    // Sparse on disk: 100 MB + 1 without writing 100 MB.
     writeFileSync(join(root, "too-big.md"), "");
-    truncateSync(join(root, "too-big.md"), 90_000_001);
+    truncateSync(join(root, "too-big.md"), 100_000_001);
 
     const runtime = await startServer({ ingestDirs: [root] });
     const accepted = await call(runtime.url, "POST", "/v1/ingest/dir", { path: root });
@@ -686,14 +686,14 @@ describe("warnings and observability", () => {
     expect(job.evidenceCount).toBe(1);
     const error = (job.errors as Json[])[0];
     expect(error?.filename).toBe("too-big.md");
-    expect(String(error?.message)).toContain("exceeds the 90000000 byte per-file cap");
+    expect(String(error?.message)).toContain("exceeds the 100000000 byte per-file cap");
     expect(error?.code).toBe("payload_too_large");
 
     // A directory whose every file is oversized still accepts cleanly and
     // completes with an honest all-failed report instead of throwing.
     const onlyOversized = tempDir("cortex-ingest-all-oversize-");
     writeFileSync(join(onlyOversized, "huge.md"), "");
-    truncateSync(join(onlyOversized, "huge.md"), 90_000_001);
+    truncateSync(join(onlyOversized, "huge.md"), 100_000_001);
     const runtimeAll = await startServer({ ingestDirs: [onlyOversized] });
     const all = await call(runtimeAll.url, "POST", "/v1/ingest/dir", {
       path: onlyOversized,
@@ -756,7 +756,7 @@ describe("warnings and observability", () => {
     for (let index = 0; index < 10_001; index += 1) {
       const path = join(root, `big-${index}.md`);
       writeFileSync(path, "");
-      truncateSync(path, 90_000_001);
+      truncateSync(path, 100_000_001);
     }
     const runtime = await startServer({ ingestDirs: [root] });
     const rejected = await call(runtime.url, "POST", "/v1/ingest/dir", { path: root });
@@ -891,7 +891,7 @@ describe("/health ingest, docling and vision", () => {
     const health = await call(runtime.url, "GET", "/health");
     expect(health.status).toBe(200);
     expect(health.json.ingest).toEqual({
-      maxFileBytes: 90_000_000,
+      maxFileBytes: 100_000_000,
       maxImageBytes: 10 * 1024 * 1024,
       maxBatchBytes: 250 * 1024 * 1024,
       maxFiles: 2_000,

@@ -293,7 +293,7 @@ describe("upload pickers and accepted formats", () => {
 
       // Defaults when the daemon reports no caps at all.
       expect(api.docIngestCaps()).toEqual({
-        maxFileBytes: 90_000_000,
+        maxFileBytes: 100_000_000,
         maxImageBytes: 10 * 1024 * 1024,
         maxBatchBytes: 250 * 1024 * 1024,
         maxFiles: 2_000,
@@ -362,7 +362,7 @@ describe("multi-batch upload", () => {
 
       // Tiny daemon batch cap → every file becomes its own batch.
       api.state.health = {
-        ingest: { maxFileBytes: 90_000_000, maxImageBytes: 10 * 1024 * 1024, maxBatchBytes: 10, maxFiles: 2_000 },
+        ingest: { maxFileBytes: 100_000_000, maxImageBytes: 10 * 1024 * 1024, maxBatchBytes: 10, maxFiles: 2_000 },
       };
       api.docAddFiles([fileOf("a.md", 2048), fileOf("b.md", 2048), fileOf("c.md", 2048)]);
 
@@ -433,7 +433,7 @@ describe("multi-batch upload", () => {
         __pollTimer(): number;
       }>(["state", "docAddFiles", "docStartUpload", "docStopUpload"]);
       api.state.health = {
-        ingest: { maxFileBytes: 90_000_000, maxImageBytes: 10 * 1024 * 1024, maxBatchBytes: 1_000, maxFiles: 2_000 },
+        ingest: { maxFileBytes: 100_000_000, maxImageBytes: 10 * 1024 * 1024, maxBatchBytes: 1_000, maxFiles: 2_000 },
       };
       api.docAddFiles([fileOf("a.md", 2048), fileOf("b.md", 2048)]);
 
@@ -487,7 +487,7 @@ describe("multi-batch upload", () => {
       }>(["state", "docAddFiles", "docStartUpload"]);
       // Selected while the cap was generous, then the daemon's real cap wins.
       api.docAddFiles([fileOf("a.md", 8), fileOf("b.md", 8)]);
-      api.state.health = { ingest: { maxFileBytes: 90_000_000, maxImageBytes: 10 * 1024 * 1024, maxBatchBytes: 250_000_000, maxFiles: 1 } };
+      api.state.health = { ingest: { maxFileBytes: 100_000_000, maxImageBytes: 10 * 1024 * 1024, maxBatchBytes: 250_000_000, maxFiles: 1 } };
       api.docStartUpload();
       await tick();
       expect(dom["toast"]?.textContent).toBe("MAX 1 FILES PER UPLOAD · SELECT A SMALLER BATCH");

@@ -45,13 +45,13 @@ export * from "./code-graph.ts";
 export * from "./loader-registry.ts";
 
 /**
- * Single authoritative input ceiling: 90 MB.
+ * Single authoritative input ceiling: 100 MB.
  *
  * 149-page scanned PDFs and institution-sized workbooks are the target corpus,
  * so the ceiling is no longer the historical 64 MiB. `feeders`, connectors, the
  * CLI and the server must read this constant instead of hard-coding their own.
  */
-export const DEFAULT_MAX_BYTES = 90_000_000;
+export const DEFAULT_MAX_BYTES = 100_000_000;
 
 /** Sample window for the binary sniff: the first 8 KiB are decisive. */
 const BINARY_SAMPLE_BYTES = 8 * 1024;
@@ -235,7 +235,7 @@ function describeBinaryInput(bytes: Uint8Array): string {
 
 /**
  * Classify a ZIP by its central directory (read from the END of the archive, so
- * a 90 MB DOCX whose `word/document.xml` sits past the first megabyte is still
+ * a 100 MB DOCX whose `word/document.xml` sits past the first megabyte is still
  * recognised, and ZIP64 archives work too).
  */
 function zipKind(bytes: Uint8Array): DocumentFormat | undefined {

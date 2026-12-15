@@ -144,7 +144,7 @@ export interface ParseOptions {
   /** Docling request timeout in milliseconds (default `300_000`, i.e. 5 minutes). */
   doclingTimeoutMs?: number;
   /**
-   * Input size ceiling in bytes (default `90_000_000`, i.e. 90 MB).
+   * Input size ceiling in bytes (default `100_000_000`, i.e. 100 MB).
    *
    * Text formats are cut to `maxBytes` and report the cut in `warnings`.
    * Binary containers (PDF, DOCX, PPTX, XLSX, EPUB, images) are refused with a

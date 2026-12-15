@@ -26,8 +26,8 @@ export const CLIENT_DOCUMENTS = `
   var DOC_BATCH_FILES = 100;
   var DOC_BATCH_BYTES = 6 * 1024 * 1024;
   // Documented /health.ingest defaults, used verbatim on a daemon that does not
-  // report caps yet: 90 MB per document, 10 MiB per image, 250 MiB per batch.
-  var DOC_DEFAULT_MAX_FILE_BYTES = 90000000;
+  // report caps yet: 100 MB per document, 10 MiB per image, 250 MiB per batch.
+  var DOC_DEFAULT_MAX_FILE_BYTES = 100000000;
   var DOC_DEFAULT_MAX_IMAGE_BYTES = 10 * 1024 * 1024;
   var DOC_DEFAULT_MAX_BATCH_BYTES = 250 * 1024 * 1024;
   var docUploadRunning = false;
