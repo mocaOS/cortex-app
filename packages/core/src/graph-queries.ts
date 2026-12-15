@@ -1358,10 +1358,36 @@ function denseEmbedderPredicate(alias: string): string {
 const DENSE_VECTOR_PREDICATE = denseEmbedderPredicate("v.");
 
 /**
- * Documents grouped by `source_uri`, one row per document, with the additive
- * Tier A–D counters. Joins are skipped (and the counters pinned to 0) when the
- * database predates `vectors` / `enrichment_state`, so bare SQLite files and
- * legacy fixtures answer instead of throwing.
+ * The canonical document key for an evidence row.
+ *
+ * Derived vision caption evidence lives in its own `evidence` row with an
+ * immutable `vision://<parentSourceUri>#<sha16>` URI. Grouping documents by the
+ * raw `source_uri` turned every caption into a synthetic document, inflating
+ * `/v1/documents` from 184 real documents to 3,049 rows. The caption's parent
+ * document key is read from `metadata.parentSourceUri` (written by the vision
+ * worker), falling back to the URI between `vision://` and `#`, and only then
+ * to the raw source URI. The `evidence` row itself is left untouched, so recall
+ * citations still point at the exact `vision://<parent>#<sha16>` URI.
+ */
+function documentKeySql(alias = "e"): string {
+  return `CASE
+    WHEN ${alias}.source_uri LIKE 'vision://%'
+         AND json_valid(${alias}.metadata_json)
+         AND NULLIF(json_extract(${alias}.metadata_json, '$.parentSourceUri'), '') IS NOT NULL
+      THEN json_extract(${alias}.metadata_json, '$.parentSourceUri')
+    WHEN ${alias}.source_uri LIKE 'vision://%'
+         AND instr(${alias}.source_uri, '#') > 10
+      THEN substr(${alias}.source_uri, 10, instr(${alias}.source_uri, '#') - 10)
+    ELSE COALESCE(NULLIF(${alias}.source_uri, ''), 'evidence://' || ${alias}.id)
+  END`;
+}
+
+/**
+ * Documents grouped by canonical {@link documentKeySql} key, one row per
+ * document, with the additive Tier A–D counters. Joins are skipped (and the
+ * counters pinned to 0) when the database predates `vectors` /
+ * `enrichment_state`, so bare SQLite files and legacy fixtures answer instead
+ * of throwing.
  *
  * `hasEnrichmentStatus` is the `enrichment_state.status` column probe: when it
  * is missing, every row is treated as `enriched` (the legacy meaning), so a
@@ -1422,18 +1448,36 @@ function documentsCteSql(
   // fully encrypted document report 0 bytes. Summing the per-chunk plaintext
   // size (column, else `contentBytes`) reports the exact document total, and a
   // caller-supplied document-level `metadata.byteLength` still wins below.
-  return `SELECT COALESCE(NULLIF(e.source_uri, ''), 'evidence://' || e.id) AS doc_key,
+  const chunkBytes = `CASE
+    WHEN e.content IS NOT NULL THEN LENGTH(CAST(e.content AS BLOB))
+    WHEN json_valid(e.metadata_json)
+      THEN COALESCE(CAST(json_extract(e.metadata_json, '$.contentBytes') AS INTEGER), 0)
+    ELSE 0
+  END`;
+  // A `vision://` caption chunk derives from a real document and must never
+  // overwrite the parent's representative metadata, source class, filename,
+  // source type or byte accounting. Prefer the parent (non-vision) chunks, with
+  // a fallback so a group consisting only of caption rows is still addressable.
+  const parentRow = "(e.source_uri IS NULL OR e.source_uri NOT LIKE 'vision://%')";
+  return `SELECT ${documentKeySql("e")} AS doc_key,
                  COUNT(*) AS chunk_count,
-                 COALESCE(SUM(CASE
-                   WHEN e.content IS NOT NULL THEN LENGTH(CAST(e.content AS BLOB))
-                   WHEN json_valid(e.metadata_json)
-                     THEN COALESCE(CAST(json_extract(e.metadata_json, '$.contentBytes') AS INTEGER), 0)
-                   ELSE 0
-                 END), 0) AS total_bytes,
+                 COALESCE(SUM(CASE WHEN ${parentRow} THEN ${chunkBytes} END),
+                           SUM(${chunkBytes}), 0) AS total_bytes,
                  MAX(e.recorded_at) AS recorded_at,
-                 MAX(e.source_class) AS source_class,
-                 MAX(e.metadata_json) AS metadata_json,
-                 MIN(e.source_uri) AS source_uri,
+                 COALESCE(
+                   MAX(CASE WHEN ${parentRow} THEN e.source_class END),
+                   MAX(CASE WHEN COALESCE(e.source_class, '') <> 'vision_caption' THEN e.source_class END),
+                   MAX(e.source_class)
+                 ) AS source_class,
+                 COALESCE(
+                   MAX(CASE WHEN ${parentRow} THEN e.metadata_json END),
+                   MAX(e.metadata_json)
+                 ) AS metadata_json,
+                 COALESCE(
+                   MIN(CASE WHEN ${parentRow}
+                            THEN COALESCE(NULLIF(e.source_uri, ''), 'evidence://' || e.id) END),
+                   MIN(${documentKeySql("e")})
+                 ) AS source_uri,
                  ${embeddedChunks} AS embedded_chunks,
                  ${enrichedChunks} AS enriched_chunks,
                  ${skippedLowSignalChunks} AS skipped_low_signal_chunks,
@@ -1991,9 +2035,9 @@ function scopeDocumentTotal(gateway: WriteGateway, scopeId: string): number {
     return (
       gateway.get<{ n: number }>(
         `SELECT COUNT(*) AS n FROM (
-           SELECT COALESCE(NULLIF(source_uri, ''), 'evidence://' || id) AS doc_key
-           FROM evidence
-           WHERE scope_id = ? AND status = 'active' AND expired_at IS NULL
+           SELECT ${documentKeySql("e")} AS doc_key
+           FROM evidence e
+           WHERE e.scope_id = ? AND e.status = 'active' AND e.expired_at IS NULL
            GROUP BY doc_key
          )`,
         [scopeId],
