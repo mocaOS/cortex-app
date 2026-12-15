@@ -43,6 +43,7 @@ import { join } from "node:path";
 
 import {
   CortexEngine,
+  countCanonicalScopeDocuments,
   DEFAULT_PRIVATE_SCOPE_ID,
   generateKeypair,
   openDatabase,
@@ -1258,6 +1259,12 @@ describe("vision caption document grouping (B6)", () => {
     const uploads = listScopeDocuments(engine.db, scopeId, { sourceType: "upload" });
     expect(uploads.total).toBe(1);
     expect(uploads.documents[0]?.sourceUri).toBe(PARENT_DOC);
+
+    // F2: the stats document count folds vision:// captions under the parent
+    // exactly like /v1/documents does — one document, not 1 parent + 3 captions.
+    expect(countCanonicalScopeDocuments(engine.db, scopeId)).toBe(1);
+    expect(engine.graphInspect(scopeId).stats.documents).toBe(1);
+    expect(engine.listDocuments(scopeId).total).toBe(1);
   });
 
   test("keeps graphComplete false until the vision caption chunks are enriched", async () => {
