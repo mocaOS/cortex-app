@@ -1,6 +1,6 @@
 ---
 title: CLI reference
-description: Every cortex verb, its flags and exit codes — init, install, serve, service install|status|uninstall, record, multi-scope recall (--scope / --scopes / --all-scopes), assert, forget, governance, feeders, resumable deduplicating ingest-dir (dir or ZIP, 90 MB per file), the vision image-captioning backfill, streaming resumable import-v1 with --env-file, COGX/Mem0/Letta/OpenClaw/OKF importers, signed deletion certificates, conflict resolution, TTL pruning, the skill compiler and sync.
+description: Every cortex verb, its flags and exit codes — init, install, serve, service install|status|uninstall, record, multi-scope recall (--scope / --scopes / --all-scopes), assert, forget, governance, feeders, resumable deduplicating ingest-dir (dir or ZIP, 100 MB per file), the vision image-captioning backfill, streaming resumable import-v1 with --env-file, COGX/Mem0/Letta/OpenClaw/OKF importers, signed deletion certificates, conflict resolution, TTL pruning, the skill compiler and sync.
 ---
 
 The `cortex` binary is the whole product in one executable: onboarding, the local
@@ -56,7 +56,7 @@ how harnesses hand Cortex a structured payload.
 | `worker` | Drain governed work orders with `CORTEX_BUILDER_*` | `--concurrency`, `--max-tokens`, `--max-orders` |
 | `ingest-git <repoPath>` | Feed a git repository into signed evidence | `--work-orders` |
 | `ingest-file <filePath>` | Parse one HTML/CSV/DOCX/PPTX/EPUB/PDF/JSON/YAML file into evidence | `--chunk` |
-| `ingest-dir <dir\|zip>` | Recursively import a document tree — or a `.zip` archive, including a v1 `documents-N-files.zip` — as evidence: resumable, deduplicated, 90 MB per file | `--chunk`, `--dedupe-content`, `--no-dedupe-content`, `--reconcile`, `--checkpoint`, `--raw-zip`, `--local-parse`, `--ocr`, `--daemon`, `--api-key`, `--batch-files`, `--batch-bytes`, `--work-orders`, `--job-timeout-ms` |
+| `ingest-dir <dir\|zip>` | Recursively import a document tree — or a `.zip` archive, including a v1 `documents-N-files.zip` — as evidence: resumable, deduplicated, 100 MB per file | `--chunk`, `--dedupe-content`, `--no-dedupe-content`, `--reconcile`, `--checkpoint`, `--raw-zip`, `--local-parse`, `--ocr`, `--daemon`, `--api-key`, `--batch-files`, `--batch-bytes`, `--work-orders`, `--job-timeout-ms` |
 | `watch-dir <dirPath>` | Feed a directory once or continuously | `--once`, `--work-orders` |
 | `export-md <outDir>` | Export the scope as an OKF v0.2 Markdown vault | `--scope` |
 | `import-v1 <zipOrDir>` | Import a Cortex v1 library losslessly — streaming, batched, checkpointed and resumable | `--dry-run`, `--include-collections`, `--env-file <path>`, `--allow-default-embedder` |
@@ -433,7 +433,7 @@ follow-up enrichment reruns as batches land, so the scope reaches
 | `--raw-zip` | Ingest a **v1 library** export ZIP entry-by-entry as raw files. A plain `documents-N-files.zip` needs no flag, and a library export without `--raw-zip` is refused with a message naming `cortex import-v1` |
 | `--work-orders` | Enqueue `extract_graph` work orders per written document |
 
-Limits are the daemon's: **90 MB** per document, 10 MiB per image, 250 MiB and
+Limits are the daemon's: **100 MB** per document, 10 MiB per image, 250 MiB and
 2,000 files per batch. Server-side directory ingest reports an oversized file in
 `failedFiles`, `skippedFiles` and `errors` — never a silent drop.
 

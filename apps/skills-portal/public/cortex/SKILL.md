@@ -696,7 +696,7 @@ curl -s <baseUrl>/health | jq '{tier: .capabilities.tier, ingest, docling: .capa
 
 | Field | What it decides |
 |---|---|
-| `ingest.maxFileBytes` | per-document ceiling — `90_000_000` by default; the programmatic `CortexHttpOptions.maxIngestFileBytes` (no CLI flag, no `CORTEX_*` variable) can only lower it |
+| `ingest.maxFileBytes` | per-document ceiling — `100_000_000` by default; the programmatic `CortexHttpOptions.maxIngestFileBytes` (no CLI flag, no `CORTEX_*` variable) can only lower it |
 | `ingest.maxImageBytes` | `10 MiB` per image, because every raster byte rides inside a signed record |
 | `ingest.maxBatchBytes` | `250 MiB` per `/v1/ingest/batch` job |
 | `ingest.maxFiles` | `2_000` files per job |
@@ -785,7 +785,7 @@ For a clean migration create a fresh destination scope first (`cortex scopes cre
 --kind team --id scope:team-docs`) and ingest into it.
 
 **HTTP batch.** Prefer `multipart/form-data` for large raw binaries up to `ingest.maxFileBytes`
-(90 MB), staying under `ingest.maxBatchBytes` and `ingest.maxFiles`. For text you already
+(100 MB), staying under `ingest.maxBatchBytes` and `ingest.maxFiles`. For text you already
 extracted, JSON is cheaper:
 `{ "files": [{ "name": "notes.md", "text": "..." }], "chunk": true, "dedupeByContent": true, "reconcile": "auto" }`.
 Then follow the job instead of assuming it finished:

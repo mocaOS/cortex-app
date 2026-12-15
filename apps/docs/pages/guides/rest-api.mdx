@@ -1,6 +1,6 @@
 ---
 title: REST API
-description: The implemented /v1 route surface — records, recall, graph, multi-forge Git sources, thirteen built-in connector plugins, knowledge pages, compiled skills, scope ontology, signed deletion certificates, conflict resolution, bi-temporal entity timelines, TTL pruning and signed watch webhooks — plus 90 MB bulk ingest with dedupe and abort, the optional Vision image-captioning backfill, multi-scope reads, request and response envelopes and status-code mapping.
+description: The implemented /v1 route surface — records, recall, graph, multi-forge Git sources, thirteen built-in connector plugins, knowledge pages, compiled skills, scope ontology, signed deletion certificates, conflict resolution, bi-temporal entity timelines, TTL pruning and signed watch webhooks — plus 100 MB bulk ingest with dedupe and abort, the optional Vision image-captioning backfill, multi-scope reads, request and response envelopes and status-code mapping.
 ---
 
 Every MCP tool is also a plain HTTP route. The REST surface is the same engine
@@ -20,7 +20,7 @@ separate `X-Curator-Token` credential.
 | Method | Path | Purpose |
 | --- | --- | --- |
 | `GET` | `/` | Descriptor: name, version, engine, driver, route list |
-| `GET` | `/health` | Status, counts, principal, scopes, model ids, uptime, `ingest` caps (90 MB per document, 10 MiB per image, 250 MiB per batch, 2,000 files), `capabilities` (the 3-light stack view plus the additive `vision` fourth light and `docling.configured`) |
+| `GET` | `/health` | Status, counts, principal, scopes, model ids, uptime, `ingest` caps (100 MB per document, 10 MiB per image, 250 MiB per batch, 2,000 files), `capabilities` (the 3-light stack view plus the additive `vision` fourth light and `docling.configured`) |
 | `GET` | `/ui` | Inspector: Graph Explorer and Curator Workbench |
 | `GET` | `/mcp` | MCP transport descriptor and tool names |
 | `GET` | `/v1/curator/pending` | Beliefs awaiting off-agent approval |
@@ -765,7 +765,7 @@ Two fire-and-forget routes accept work and return `202` with a `jobId`; both
 promote the new Auto-KG layer when they finish. A third route stops a run, and
 the job status is the honest progress view.
 
-**Caps.** `90 MB` (`90,000,000` bytes) per document, `10 MiB` per image, `250 MiB`
+**Caps.** `100 MB` (`100,000,000` bytes) per document, `10 MiB` per image, `250 MiB`
 in total and `2,000` files per batch; a directory walk stops above `10,000`
 files. `GET /health` reports the same numbers under `ingest`
 (`maxFileBytes`, `maxImageBytes`, `maxBatchBytes`, `maxFiles`), so a client can
@@ -776,7 +776,7 @@ lowers the per-file ceiling programmatically (never below 1,024 bytes).
   fields (optional `scopeId`, `chunk`, `dedupeByContent`, `reconcile`, `ocr`) or JSON
   `{ files: [{ name, text | contentBase64, mimeType? }], scopeId?, chunk?, dedupeByContent?, reconcile?, ocr? }`.
   **Multipart is the form to use for large raw files**: base64 inside JSON
-  expands by 4/3, so a 90 MB document costs ~120 MB of request body and trips the
+  expands by 4/3, so a 100 MB document costs ~133 MB of request body and trips the
   transport limit before the parser sees it. A file over the cap is
   `413 payload_too_large` and the batch is refused before parsing.
 - `POST /v1/ingest/dir` takes `{ path, scopeId?, chunk?, dedupeByContent?, reconcile?, ocr? }` and
@@ -1166,7 +1166,7 @@ codes so the CLI and the daemon cannot disagree.
 | `404` | Unknown route, `*.not_found`, unresolved quote or missing belief |
 | `405` | Wrong method for an existing route |
 | `409` | Tombstone blocked, claim conflict, expired lease, supersede guard, bad sync signature |
-| `413` | A body or file above a transport or ingest cap (`payload_too_large`): 90 MB per document, 10 MiB per image, 250 MiB per batch |
+| `413` | A body or file above a transport or ingest cap (`payload_too_large`): 100 MB per document, 10 MiB per image, 250 MiB per batch |
 | `415` | A file whose bytes are an unsupported binary (`unsupported_format`): a plain `.zip`, a legacy binary `.doc`/`.xls`, a renamed non-raster. On a batch or directory ingest the same code appears per file in the job's `errors`, so the rest of the import still lands |
 | `422` | Well-formed request that violates a domain rule |
 | `429` | Reserved for per-scope rate limiting |

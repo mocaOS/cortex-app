@@ -218,7 +218,7 @@ Notes that avoid support tickets:
   better with `proxy_buffering off`.
 - Raise the body limit for media-bearing `/v1/record` calls and for
   `POST /v1/ingest/batch`: the batch route accepts multipart uploads up to
-  250 MiB total and single raw files up to 90 MB, so `client_max_body_size 260m`
+  250 MiB total and single raw files up to 100 MB, so `client_max_body_size 260m`
   leaves headroom for multipart framing above the 250 MiB payload ceiling. A
   limit below the payload fails at the proxy with a `413` before Cortex ever
   sees the request.
