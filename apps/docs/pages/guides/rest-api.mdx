@@ -755,7 +755,9 @@ uses: `why` (with `belief_id`), `neighborhood`/`entity` (with `entity`),
 (default 50, max 200) and `contested`/`full` page with `offset`, so no mode is an
 unbounded full-graph dump. `audit` verifies the Ed25519 audit chain and requires
 the `admin` role. Omitting `mode` and `limit` keeps the historical full-graph
-answer.
+answer. `mode=stats` folds `vision://` caption evidence under its parent
+document, matching `GET /v1/documents`, so `stats.documents` counts documents
+rather than derived caption rows.
 
 ## Ingest
 
@@ -922,7 +924,7 @@ configured is closed with one backfill; a new import needs none.
 
 | Call | Purpose |
 | --- | --- |
-| `POST /v1/vision` | `{ scopeId?, scope?, sourceUri?, dryRun?, concurrency?, maxImages?, storeMedia? }` — `200` dry-run plan, `202` live job |
+| `POST /v1/vision` | `{ scopeId?, scope?, sourceUri?, dryRun?, retryFailed?, concurrency?, maxImages?, storeMedia? }` — `200` dry-run plan, `202` live job |
 | `GET /v1/vision/status?jobId=` / `?scope=` | One job's progress, the scope's `visionCoverage`, and the `capability` verdict |
 | `POST /v1/vision/abort` | `{ jobId?, scopeId? }` — stop the run; `aborted: false`, `status: "idle"` when nothing was in flight |
 
@@ -930,8 +932,8 @@ configured is closed with one backfill; a new import needs none.
 and 0 writes**: it answers the plan (`imagesTotal`, `imagesCaptioned`,
 `imagesSkippedLowSignal`, `imagesFailed`, `imagesUnprocessed`,
 `imagesRemaining`, `cacheHits`, `modelCalls`, `formatRetries`,
-`salvagedFromProse`, `inputTokens`, `outputTokens`, `elapsedMs`), so a scope can
-be priced before a single token is spent.
+`salvagedFromProse`, `salvagedFromTruncatedJson`, `inputTokens`, `outputTokens`,
+`elapsedMs`), so a scope can be priced before a single token is spent.
 
 **Live run answers `202`.** The body carries `jobId`, `status: "running"`, the
 resolved `model`, `concurrency`, `storeMedia`, the `scopeId` and `startedAt`. A
@@ -946,17 +948,20 @@ layer and enqueues a Tier D enrichment follow-up.
 
 **Resilient caption parsing.** A malformed caption response is first salvaged
 with balanced JSON extraction, then retried once with a strict JSON
-instruction; only after that does it fall back to prose. `formatRetries` counts
-one-shot strict retries and `salvagedFromProse` counts prose recoveries, on both
-the plan/status counters and `POST /v1/vision` runs.
+instruction; only after that does it fall back to prose. Captions default to a
+2,048-token budget, and a caption JSON response truncated at `max_tokens` before
+closing is rescued and counted in `salvagedFromTruncatedJson`. `formatRetries`
+counts one-shot strict retries and `salvagedFromProse` counts prose recoveries,
+on both the plan/status counters and `POST /v1/vision` runs.
 
 **Idempotent by cache.** A caption is keyed by
 `(image_sha256, model_id, prompt_hash)`. Re-running a scope pays only for images
 the current model has not captioned yet: a cache hit is reported as `cacheHits`
 and never re-billed, and swapping the model re-captions without touching the
-stored images. A retry pass picks up `failed` images without re-captioning the
-successful ones, and concurrent in-flight requests for the same image SHA
-coalesce onto one caption call.
+stored images. `retryFailed: true` retries images previously marked `failed`
+alongside pending ones without re-captioning completed or skipped low-signal
+images, and concurrent in-flight requests for the same image SHA coalesce onto
+one caption call.
 
 **Strict deletion cascade.** A caption is a child of its image and its document.
 Forgetting a document (or `DELETE /v1/documents`) retracts its evidence chunks
