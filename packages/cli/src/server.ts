@@ -336,7 +336,7 @@ export interface CortexHttpOptions {
   now?: () => number;
   /**
    * Per-file document ceiling for `POST /v1/ingest/*`, in bytes. Defaults to
-   * `DEFAULT_MAX_BYTES` (90 MB) — the parsers' own single authoritative input
+   * `DEFAULT_MAX_BYTES` (100 MB) — the parsers' own single authoritative input
    * ceiling — and is bounded below at 1 KiB so a caller can never silently
    * disable ingest. Zero new env vars: `cortex serve` leaves it unset.
    */
@@ -9482,7 +9482,7 @@ async function runIngestJob(
       // Outside the per-file `try/catch` on purpose.
       //
       // A media-capable file is flushed on its own so its *first committed*
-      // evidence id is known before its images are registered, and so a 90 MB
+      // evidence id is known before its images are registered, and so a 100 MB
       // document's bytes are not held behind 400 queued chunks. A
       // `recordEvidenceBatch` failure here must reach the job's outer `catch`
       // and fail the job loudly: `flush()` already spliced those chunks out of

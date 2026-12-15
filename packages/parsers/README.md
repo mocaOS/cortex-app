@@ -37,7 +37,7 @@ performs HTTP.
 Magic-byte detection covers `.pdf`, ZIP-based Office/EPUB files, XML, HTML and
 JSON when the filename has no useful extension. ZIP-based formats are
 classified from the **central directory at the end of the archive** (ZIP64
-included), so a 90 MB DOCX whose `word/document.xml` sits past the first
+included), so a 100 MB DOCX whose `word/document.xml` sits past the first
 megabyte is still recognised. XML is decided by `looksLikeXml()` *before* HTML,
 so an `.xml` config export keeps its tags and attributes instead of being
 stripped.
@@ -46,7 +46,7 @@ stripped.
 
 ```ts
 await parseDocument(bytes, filename, {
-  maxBytes: 90_000_000,                 // 90 MB default (DEFAULT_MAX_BYTES)
+  maxBytes: 100_000_000,                // 100 MB default (DEFAULT_MAX_BYTES)
   maxRowsPerTable: 500,                 // data rows per GFM table
   maxZipEntryBytes: 32 * 1024 * 1024,   // ZIP-bomb guard per entry
   maxZipTotalBytes: 128 * 1024 * 1024,  // ZIP-bomb guard per archive
@@ -61,7 +61,7 @@ await parseDocument(bytes, filename, {
 });
 ```
 
-`DEFAULT_MAX_BYTES` (90 MB) is the default **document** ingest ceiling for
+`DEFAULT_MAX_BYTES` (100 MB) is the default **document** ingest ceiling for
 `parseDocument()`, the CLI and the server ingest routes; feeders and connectors
 import it instead of hard-coding their own copies. It is deliberately not a
 blanket limit for every byte in the system:

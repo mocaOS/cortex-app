@@ -612,10 +612,10 @@ describe("router — binary refusal", () => {
   });
 
   test("keeps valid UTF-8 text (umlauts, CJK, emoji) as text", async () => {
-    expect(looksLikeBinary(encoder.encode("Größe: 90 MB — äöü ß 漢字 🚀"))).toBe(false);
-    const parsed = await parseDocument("Größe 90 MB — 漢字", "note.txt");
+    expect(looksLikeBinary(encoder.encode("Größe: 100 MB — äöü ß 漢字 🚀"))).toBe(false);
+    const parsed = await parseDocument("Größe 100 MB — 漢字", "note.txt");
     expect(parsed.format).toBe("text");
-    expect(parsed.markdown).toContain("Größe 90 MB — 漢字");
+    expect(parsed.markdown).toContain("Größe 100 MB — 漢字");
   });
 
   test("refuses a binary blob misnamed .md instead of ingesting PK garbage", async () => {
@@ -663,8 +663,8 @@ describe("router — clean oversize handling", () => {
     expect(parsed.byteLength).toBe(100);
   });
 
-  test("exports one authoritative default ceiling of 90 MB", () => {
-    expect(DEFAULT_MAX_BYTES).toBe(90_000_000);
+  test("exports one authoritative default ceiling of 100 MB", () => {
+    expect(DEFAULT_MAX_BYTES).toBe(100_000_000);
   });
 });
 

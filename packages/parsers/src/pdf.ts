@@ -21,7 +21,7 @@
  * `errorCode` instead of poisoning the index with glyph noise.
  *
  * When a Docling service is configured the original bytes are posted there
- * FIRST — before any inflation or latin1 conversion — so OCR of a 90 MB scan
+ * FIRST — before any inflation or latin1 conversion — so OCR of a 100 MB scan
  * never allocates hundreds of megabytes of JS strings. Both the official
  * `docling-serve` (`POST /v1/convert/file`, multipart field `files`) and custom
  * sidecars (multipart field `file`) are supported.
@@ -1243,7 +1243,7 @@ function runDefaultPdfToText(
       }
       finish({ text: null, failed: true, reason: `exit_${code ?? "null"}` });
     });
-    // Zero-copy view over the caller's bytes: no full duplicate of a 90 MB PDF.
+    // Zero-copy view over the caller's bytes: no full duplicate of a 100 MB PDF.
     child.stdin?.end(Buffer.from(bytes.buffer as ArrayBuffer, bytes.byteOffset, bytes.byteLength));
   });
 }
