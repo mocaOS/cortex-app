@@ -30,6 +30,7 @@ import {
   canonicalize,
   compileSkillFromGraph,
   CortexError,
+  countCanonicalScopeDocuments,
   createKnowledgePage,
   DEFAULT_PRIVATE_SCOPE_ID,
   DEFAULT_ROUTER_TAU,
@@ -2487,14 +2488,9 @@ export function factsPerScopeCounts(
 
 /** Cheap SQL counters only — never materializes an entity or belief array. */
 function graphScopeStats(engine: CortexEngine, scopeId: string): JsonObject {
-  const documents =
-    engine.db
-      .prepare(
-        `SELECT COUNT(DISTINCT source_uri) AS n FROM evidence
-          WHERE scope_id = ? AND status = 'active'
-            AND source_uri IS NOT NULL AND source_uri <> ''`,
-      )
-      .get<{ n: number }>(scopeId)?.n ?? 0;
+  // Canonical document count: `vision://<parent>#<sha16>` caption rows fold
+  // under their parent document, exactly like `GET /v1/documents`.
+  const documents = countCanonicalScopeDocuments(engine.db, scopeId);
   const autoEntities =
     engine.db
       .prepare(
@@ -11068,6 +11064,8 @@ export interface VisionJob {
   imagesFailed: number;
   formatRetries: number;
   salvagedFromProse: number;
+  salvagedFromTruncatedJson: number;
+  retryFailed?: boolean;
   cacheHits: number;
   modelCalls: number;
   inputTokens: number;
@@ -11146,6 +11144,7 @@ function applyVisionReport(job: VisionJob, report: VisionBackfillReport): void {
   job.imagesFailed = report.imagesFailed;
   job.formatRetries = report.formatRetries ?? 0;
   job.salvagedFromProse = report.salvagedFromProse ?? 0;
+  job.salvagedFromTruncatedJson = report.salvagedFromTruncatedJson ?? 0;
   job.cacheHits = report.cacheHits;
   job.modelCalls = report.modelCalls;
   job.inputTokens = report.inputTokens;
@@ -11175,6 +11174,8 @@ function visionJobView(job: VisionJob): JsonObject {
     processed: job.processed,
     formatRetries: job.formatRetries,
     salvagedFromProse: job.salvagedFromProse,
+    salvagedFromTruncatedJson: job.salvagedFromTruncatedJson,
+    ...(job.retryFailed ? { retryFailed: true } : {}),
     cacheHits: job.cacheHits,
     modelCalls: job.modelCalls,
     inputTokens: job.inputTokens,
@@ -11237,6 +11238,9 @@ async function startVision(
   const runtime = visionRuntime(ctx);
   const sourceUri = pickString(payload, ["sourceUri", "source_uri"]);
   const dryRun = pickBoolean(payload, ["dryRun", "dry_run"]) === true;
+  const retryFailed =
+    pickBoolean(payload, ["retryFailed", "retry_failed", "includeFailed", "include_failed"]) ===
+    true;
   const storeMedia = pickBoolean(payload, ["storeMedia", "store_media"]) !== false;
   const concurrency = clampInteger(
     pickNumber(payload, ["concurrency"]),
@@ -11262,6 +11266,7 @@ async function startVision(
       scopeId,
       ...(sourceUri !== undefined ? { sourceUri } : {}),
       dryRun: true,
+      ...(retryFailed ? { retryFailed: true } : {}),
       concurrency,
       ...(maxImages !== undefined ? { maxImages } : {}),
     });
@@ -11314,10 +11319,10 @@ async function startVision(
     };
   }
 
-  const pendingBeforeRun = ctx.engine.visionStore.countPendingImages(
-    scopeId,
-    sourceUri !== undefined ? { sourceUri } : {},
-  );
+  const pendingBeforeRun = ctx.engine.visionStore.countPendingImages(scopeId, {
+    ...(sourceUri !== undefined ? { sourceUri } : {}),
+    ...(retryFailed ? { includeFailed: true } : {}),
+  });
   const initialRemaining = Math.max(0, Math.floor(pendingBeforeRun));
   const initialTotal =
     maxImages !== undefined ? Math.min(initialRemaining, maxImages) : initialRemaining;
@@ -11330,6 +11335,7 @@ async function startVision(
     storeMedia,
     ...(sourceUri !== undefined ? { sourceUri } : {}),
     ...(maxImages !== undefined ? { maxImages } : {}),
+    ...(retryFailed ? { retryFailed: true } : {}),
     processed: 0,
     imagesTotal: initialTotal,
     imagesRemaining: initialRemaining,
@@ -11338,6 +11344,7 @@ async function startVision(
     imagesFailed: 0,
     formatRetries: 0,
     salvagedFromProse: 0,
+    salvagedFromTruncatedJson: 0,
     cacheHits: 0,
     modelCalls: 0,
     inputTokens: 0,
@@ -11363,6 +11370,7 @@ async function startVision(
       storeMedia,
       ...(sourceUri !== undefined ? { sourceUri } : {}),
       ...(maxImages !== undefined ? { maxImages } : {}),
+      ...(retryFailed ? { retryFailed: true } : {}),
     },
     startedAt: job.startedAt,
     heartbeatAt: job.startedAt,
@@ -11387,6 +11395,7 @@ async function startVision(
         concurrency,
         storeMedia,
         ...(maxImages !== undefined ? { maxImages } : {}),
+        ...(retryFailed ? { retryFailed: true } : {}),
         signal: job.controller.signal,
         onProgress: (progress) => {
           job.processed = progress.processed;
@@ -11394,6 +11403,8 @@ async function startVision(
           job.imagesRemaining = Math.max(0, progress.imagesRemaining);
           job.formatRetries = progress.formatRetries ?? job.formatRetries;
           job.salvagedFromProse = progress.salvagedFromProse ?? job.salvagedFromProse;
+          job.salvagedFromTruncatedJson =
+            progress.salvagedFromTruncatedJson ?? job.salvagedFromTruncatedJson;
           job.cacheHits = progress.cacheHits;
           job.modelCalls = progress.modelCalls;
           job.elapsedMs = Math.max(0, Date.now() - job.startedAt);
@@ -11459,6 +11470,7 @@ async function startVision(
       storeMedia,
       ...(sourceUri !== undefined ? { sourceUri } : {}),
       ...(maxImages !== undefined ? { maxImages } : {}),
+      ...(retryFailed ? { retryFailed: true } : {}),
       startedAt: job.startedAt,
     },
   };
@@ -11502,6 +11514,7 @@ function visionStatusBody(url: URL, ctx: CortexHttpContext, auth?: RequestAuth):
           imagesRemaining: 0,
           formatRetries: 0,
           salvagedFromProse: 0,
+          salvagedFromTruncatedJson: 0,
           errors: [],
         }),
     visionCoverage: coverage,

@@ -223,6 +223,8 @@ const BOOLEAN_FLAGS = new Set([
   "ocr",
   "raw-zip",
   "no-wait",
+  "retry-failed",
+  "include-failed",
 ]);
 
 const SHORT_FLAGS: Record<string, string> = {
@@ -748,7 +750,7 @@ Commands:
   graph [query]               Inspect entities, contested beliefs and why lineage
   work [list|add|claim|submit] Coordinate work orders
   watch [list|add|intent|handoff] Local watches, intents and handoffs
-  scopes [list|create]        Inspect or create scopes
+  scopes [list|create]        Inspect or create scopes (proxies to --daemon / CORTEX_URL)
   verify                      Verify the Ed25519 audit hash chain offline
   approve <beliefId>          Off-agent human approval of one exact payloadHash
   worker                      Drain governed work orders with CORTEX_BUILDER_*
@@ -782,7 +784,7 @@ Global options:
   --principal <id>            Principal id used on first init
   --env-file <path>           Load KEY=VALUE operator env for this invocation only
   --local                     Ignore a running daemon and open SQLite directly
-  --daemon <url>              Proxy record/recall/assert/forget/archive to that daemon
+  --daemon <url>              Proxy record/recall/assert/forget/archive/scopes to that daemon
   -h, --help                  Show this help
   -V, --version               Print the version
 
@@ -815,6 +817,10 @@ Archive options:
   cortex unarchive <id> | --evidence <id> | --source-prefix <uri>
   --reason <text>             Archive only: why the evidence was parked
   --scope <id>                Concrete scope for the --source-prefix form
+
+Scopes options:
+  --daemon <url>              Proxy list/create to that daemon (or ${DAEMON_URL_ENV})
+  --api-key <key>             Daemon key (or CORTEX_API_KEY)
 
 Serve options:
   --port <n> --host <addr> --api-key <key> --insecure-bind
@@ -859,13 +865,18 @@ Ingest-dir options:
                               --local-parse the daemon runs its own bounded OCR
   --batch-files <n>           Files per daemon batch (default 20)
   --batch-bytes <n>           Bytes per daemon batch (default 10000000)
+  --job-timeout-ms <ms>       Idle poll window before a daemon job gives up
+                              (default 1800000; resets on progress)
 
 Vision options:
   --scope <id> --source <uri> Restrict the caption backfill to one scope / document
   --dry-run                   Plan only: no probe, no model call, no write
+  --retry-failed              Also retry previously failed images
   --concurrency <n> --max-images <n> --model <m>
   --daemon <url>              Run the backfill on that daemon (or ${DAEMON_URL_ENV})
   --api-key <key> --job <id>  Daemon key and job selector for status/abort
+  --job-timeout-ms <ms>       Idle poll window before a daemon job gives up
+                              (default 1800000; resets on progress)
   --no-wait                   Return the accepted job without polling it
 
 Import options:
@@ -2163,6 +2174,53 @@ async function commandScopes(
   throw new UsageError(`unknown scopes action "${action}"`);
 }
 
+/**
+ * `cortex scopes [list|create]` against a daemon — identical output shape to
+ * the local command, never opens SQLite (`--daemon`, `CORTEX_URL` or a live
+ * local daemon via the lock file).
+ */
+async function commandScopesOverDaemon(
+  args: ParsedInvocation,
+  target: RemoteDaemonTarget,
+  stdin: JsonObject,
+  options: { fetchImpl?: typeof fetch } = {},
+): Promise<CommandOutcome> {
+  const action = (args.positionals[0] ?? "list").toLowerCase();
+  const requestOptions = {
+    timeoutMs: 30_000,
+    ...(options.fetchImpl !== undefined ? { fetchImpl: options.fetchImpl } : {}),
+  };
+  if (action === "list") {
+    const body = await daemonRequest(target, "GET", "/v1/scopes", requestOptions);
+    const scopes = Array.isArray(body["scopes"]) ? (body["scopes"] as JsonObject[]) : [];
+    return {
+      data: { command: "scopes", action, ...body },
+      text: scopes
+        .map((scope) => `- ${String(scope["id"])} [${String(scope["kind"])}] ${String(scope["name"])}`)
+        .join("\n"),
+    };
+  }
+  if (action === "create") {
+    const name = args.positionals.slice(1).join(" ").trim() || flag(args, "name");
+    if (!name) throw new UsageError("scopes create requires a name");
+    const payload = payloadFromFlags(stdin, {
+      name,
+      kind: flag(args, "kind"),
+      id: flag(args, "id"),
+    });
+    const body = await daemonRequest(target, "POST", "/v1/scopes", {
+      json: payload,
+      ...requestOptions,
+    });
+    const scope = (body["scope"] ?? {}) as JsonObject;
+    return {
+      data: { command: "scopes", action, ...body },
+      text: `Created scope ${String(scope["id"])} (${String(scope["kind"])})`,
+    };
+  }
+  throw new UsageError(`unknown scopes action "${action}"`);
+}
+
 function commandVerify(ctx: CliContext): CommandOutcome {
   const result = ctx.engine.verifyAuditChain();
   const failures = result.failures;
@@ -3100,11 +3158,28 @@ const INGEST_DIR_REMOTE_BATCH_BYTES = 10_000_000;
 /** Ceiling used when a daemon advertises no `ingest.maxFileBytes`. */
 const INGEST_DIR_REMOTE_MAX_FILE_BYTES = DEFAULT_MAX_BYTES;
 
-/** Ceiling for one remote batch to reach a terminal state. */
-const INGEST_DIR_REMOTE_POLL_TIMEOUT_MS = 5 * 60_000;
+/** Default idle window for one remote batch to make progress (30 minutes). */
+const INGEST_DIR_REMOTE_POLL_TIMEOUT_MS = 30 * 60_000;
 
 /** Poll cadence while a daemon ingest/vision job runs. */
 const REMOTE_POLL_INTERVAL_MS = 100;
+
+/**
+ * Resolve `--job-timeout-ms` (`--poll-timeout-ms`) for daemon job polling.
+ *
+ * Explicitly passing `0` or a negative value is a usage error; positive values
+ * below 100 ms clamp to the 100 ms floor. Absent means the 30 minute default.
+ */
+function resolveRemoteJobTimeoutMs(
+  args: ParsedInvocation,
+  fallback = INGEST_DIR_REMOTE_POLL_TIMEOUT_MS,
+): number {
+  const explicit =
+    integerFlag(args, "job-timeout-ms") ?? integerFlag(args, "poll-timeout-ms");
+  if (explicit === undefined) return fallback;
+  if (explicit <= 0) throw new UsageError("--job-timeout-ms must be a positive integer (ms)");
+  return Math.max(100, explicit);
+}
 
 /** Lowercased extension without the dot; `""` when the name has none. */
 function extensionOf(name: string): string {
@@ -4066,7 +4141,50 @@ function ingestJobSnapshotFrom(payload: JsonObject, fallbackJobId?: string): Ing
   };
 }
 
-/** Poll one daemon job until it is terminal, bounded in time. */
+/**
+ * Liveness fingerprint of one daemon job poll: every monotonic progress field
+ * the ingest and vision surfaces expose, read from the top level, `job` and
+ * `progress` envelopes so both job families reset the idle window.
+ */
+function remoteJobLivenessSignature(payload: JsonObject): string {
+  const sources = [
+    payload,
+    asJsonObject(payload["job"]),
+    asJsonObject(payload["progress"]),
+  ].filter((entry): entry is JsonObject => entry !== undefined);
+  const keys = [
+    "status",
+    "processedFiles",
+    "processedBytes",
+    "evidenceCount",
+    "failedFiles",
+    "currentFile",
+    "processed",
+    "imagesCaptioned",
+    "imagesSkippedLowSignal",
+    "imagesFailed",
+    "modelCalls",
+    "heartbeatAt",
+  ];
+  return JSON.stringify(
+    keys.map((key) => {
+      for (const source of sources) {
+        const value = source[key];
+        if (value !== undefined && value !== null) return [key, value];
+      }
+      return [key, null];
+    }),
+  );
+}
+
+/**
+ * Poll one daemon job until it is terminal.
+ *
+ * `timeoutMs` is an **idle** window: any progress (a change in the liveness
+ * signature) resets it, so a long OCR/vision job that keeps advancing never
+ * times out. A hard cap (4× the idle window, at least 2 hours; 4× for short
+ * unit-test budgets) still bounds a job that emits endless heartbeats.
+ */
 async function pollRemoteJob(
   target: RemoteDaemonTarget,
   path: string,
@@ -4074,24 +4192,46 @@ async function pollRemoteJob(
   fetchImpl?: typeof fetch,
   timeoutMs = INGEST_DIR_REMOTE_POLL_TIMEOUT_MS,
 ): Promise<JsonObject> {
-  const deadline = Date.now() + timeoutMs;
+  const startedAt = Date.now();
+  const hardDeadline =
+    startedAt + (timeoutMs < 10_000 ? timeoutMs * 4 : Math.max(timeoutMs * 4, 2 * 60 * 60_000));
+  let idleDeadline = startedAt + timeoutMs;
   const separator = path.includes("?") ? "&" : "?";
+  const pollUrl = `${path}${separator}jobId=${encodeURIComponent(jobId)}`;
+  let previousSignature: string | undefined;
+  let pollCount = 0;
   for (;;) {
-    const payload = await daemonRequest(
-      target,
-      "GET",
-      `${path}${separator}jobId=${encodeURIComponent(jobId)}`,
-      { timeoutMs: 30_000, ...(fetchImpl !== undefined ? { fetchImpl } : {}) },
-    );
+    const payload = await daemonRequest(target, "GET", pollUrl, {
+      timeoutMs: 30_000,
+      ...(fetchImpl !== undefined ? { fetchImpl } : {}),
+    });
     const status = ingestJobSnapshotFrom(payload).status;
     if (isTerminalJobStatus(status)) return payload;
-    if (Date.now() >= deadline) {
+    const signature = remoteJobLivenessSignature(payload);
+    if (previousSignature !== undefined && signature !== previousSignature) {
+      idleDeadline = Math.min(hardDeadline, Date.now() + timeoutMs);
+    }
+    previousSignature = signature;
+    const now = Date.now();
+    if (now >= idleDeadline || now >= hardDeadline) {
       throw new CortexError(
         "daemon.job_timeout",
-        `job ${jobId} did not finish within ${timeoutMs}ms (last status: ${status})`,
+        `job ${jobId} did not finish within ${timeoutMs}ms (last status: ${status}); pass --job-timeout-ms <ms> or check GET ${path}?jobId=${encodeURIComponent(jobId)}`,
       );
     }
-    await sleep(REMOTE_POLL_INTERVAL_MS);
+    pollCount += 1;
+    // Gentle adaptive backoff: fast polls keep tests and small jobs snappy,
+    // longer OCR/vision jobs settle at one poll per second.
+    const interval =
+      pollCount <= 10
+        ? REMOTE_POLL_INTERVAL_MS
+        : pollCount <= 30
+          ? 250
+          : pollCount <= 60
+            ? 500
+            : 1_000;
+    const remaining = Math.min(idleDeadline, hardDeadline) - Date.now();
+    await sleep(Math.min(interval, Math.max(0, remaining)));
   }
 }
 
@@ -4851,6 +4991,7 @@ async function ingestDirRemote(
 
   const maxFiles = Math.max(1, integerFlag(args, "batch-files") ?? INGEST_DIR_REMOTE_BATCH_FILES);
   const maxBytes = Math.max(1, integerFlag(args, "batch-bytes") ?? INGEST_DIR_REMOTE_BATCH_BYTES);
+  const jobTimeoutMs = resolveRemoteJobTimeoutMs(args);
   const ocrRunner = options.ocr ?? defaultIngestOcrRunner;
   const ocrAvailable = wantOcr && (localParse ? ocrRunner.available() : false);
 
@@ -4951,13 +5092,27 @@ async function ingestDirRemote(
     const accepted = ingestJobSnapshotFrom(payload);
     const jobId = accepted.jobId;
     if (jobId !== undefined && jobId.length > 0) jobIds.push(jobId);
-    const job =
-      jobId !== undefined && jobId.length > 0
-        ? ingestJobSnapshotFrom(
-            await pollRemoteJob(target, "/v1/ingest/status", jobId, options.fetchImpl),
-            jobId,
-          )
-        : accepted;
+    let job: IngestJobSnapshot;
+    if (jobId !== undefined && jobId.length > 0) {
+      let polled: JsonObject;
+      try {
+        polled = await pollRemoteJob(
+          target,
+          "/v1/ingest/status",
+          jobId,
+          options.fetchImpl,
+          jobTimeoutMs,
+        );
+      } catch (error) {
+        // Every earlier batch is already recorded in the checkpoint; persist
+        // it before surfacing a poll timeout so a rerun resumes cleanly.
+        persistCheckpoint();
+        throw error;
+      }
+      job = ingestJobSnapshotFrom(polled, jobId);
+    } else {
+      job = accepted;
+    }
     duplicates += job.duplicateFiles;
     updatedFiles += job.updatedFiles;
     mediaAttached += job.mediaAttached;
@@ -5568,9 +5723,11 @@ export async function commandVision(
   });
   const sourceUri = flag(args, "source", "source-uri");
   const maxImages = integerFlag(args, "max-images");
+  const retryFailed = bool(args, "retry-failed", "include-failed");
   const report = await worker.run({
     scopeId: ctx.scopeId,
     dryRun,
+    ...(retryFailed ? { retryFailed: true } : {}),
     concurrency: config.concurrency,
     ...(sourceUri !== undefined && sourceUri.trim().length > 0 ? { sourceUri: sourceUri.trim() } : {}),
     ...(maxImages !== undefined ? { maxImages } : {}),
@@ -5659,11 +5816,13 @@ async function visionRemote(
   const concurrency = integerFlag(args, "concurrency");
   const maxImages = integerFlag(args, "max-images");
   const model = flag(args, "model");
+  const retryFailed = bool(args, "retry-failed", "include-failed");
   let payload = await daemonRequest(target, "POST", "/v1/vision", {
     json: {
       scopeId,
       ...(sourceUri !== undefined && sourceUri.trim().length > 0 ? { sourceUri: sourceUri.trim() } : {}),
       ...(dryRun ? { dryRun: true } : {}),
+      ...(retryFailed ? { retryFailed: true } : {}),
       ...(concurrency !== undefined ? { concurrency } : {}),
       ...(maxImages !== undefined ? { maxImages } : {}),
       ...(model !== undefined && model.trim().length > 0 ? { model: model.trim() } : {}),
@@ -5679,7 +5838,7 @@ async function visionRemote(
       "/v1/vision/status",
       acceptedJobId,
       options.fetchImpl,
-      INGEST_DIR_REMOTE_POLL_TIMEOUT_MS,
+      resolveRemoteJobTimeoutMs(args),
     );
     status = textFrom(payload["status"]) ?? status;
   }
@@ -5764,6 +5923,7 @@ const DAEMON_PROXY_COMMANDS = new Set([
   "forget",
   "archive",
   "unarchive",
+  "scopes",
 ]);
 
 /**
@@ -6371,6 +6531,22 @@ export async function runCli(argv: string[], io: CliRunIO = {}): Promise<CliRunR
         return output(await commandWatch(args, ctx, stdin));
       }
       case "scopes": {
+        // An explicit `--daemon` / `CORTEX_URL` must always go over HTTP:
+        // silently opening local SQLite would answer from the wrong store.
+        const remoteTarget = resolveRemoteDaemonTarget(args, env);
+        if (remoteTarget !== undefined) {
+          return output(await commandScopesOverDaemon(args, remoteTarget, stdin));
+        }
+        const target = await proxyTarget();
+        if (target) {
+          return output(
+            await commandScopesOverDaemon(
+              args,
+              { url: target.url, ...(target.apiKey ? { apiKey: target.apiKey } : {}) },
+              stdin,
+            ),
+          );
+        }
         ctx = openCliContext(contextOptions);
         return output(await commandScopes(args, ctx, stdin));
       }
