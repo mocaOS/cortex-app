@@ -950,3 +950,485 @@ export function applyChainScoreLifts(
   }
   return lifted;
 }
+
+// ---------------------------------------------------------------------------
+// Multi-hop (depth 2 | 3 | 4) bounded chain scoring
+// ---------------------------------------------------------------------------
+
+/** Default maximum chain depth (number of passages) for multi-hop scoring. */
+export const DEFAULT_MULTI_HOP_DEPTH = 3 as const;
+
+/** Default beam width kept between hop layers. */
+export const DEFAULT_MULTI_HOP_BEAM_WIDTH = 16;
+
+/** Default cap on returned chains. */
+export const DEFAULT_MULTI_HOP_MAX_CHAINS = 32;
+
+/** Default cap on neighbours expanded from any one node. */
+export const DEFAULT_MULTI_HOP_MAX_NEIGHBORS = 12;
+
+/** Hard ceiling on `maxDepth`: a chain is at most four passages long. */
+export const MAX_MULTI_HOP_DEPTH = 4;
+
+/** Integrity label that poisons a node or edge (I11 isolation). */
+export const UNTRUSTED_INTEGRITY = "untrusted_external";
+
+/** Maximum supported multi-hop chain depth (passage count: 2, 3 or 4). */
+export type MultiHopDepth = 2 | 3 | 4;
+
+/** One directed or undirected adjacency entry. */
+export interface MultiHopEdge {
+  /** Neighbour evidence id. */
+  id: string;
+  /** Trusted edge weight in `[0, 1]` (values outside are clamped). */
+  weight: number;
+  /**
+   * Edge integrity. An edge marked `"untrusted_external"` must never bridge or
+   * extend a chain (I11 poisoning isolation).
+   */
+  integrity?: string;
+  /**
+   * Degree of the generic hub node crossed by this edge. When provided the
+   * edge is damped by `1 / log2(hubDegree + 2)` so generic country/year hubs
+   * cannot outscore rare entity bridges.
+   */
+  hubDegree?: number;
+}
+
+export interface ScoreMultiHopChainsInput {
+  /** Seed evidence ids the chain starts from (order-independent). */
+  seedIds: readonly string[];
+  /** Base relevance score per evidence id, in `[0, 1]`. */
+  baseScores: ReadonlyMap<string, number>;
+  /**
+   * Trusted adjacency map. Treated as undirected by default (both directions
+   * are traversable); pass `directed: true` to follow listed edges only.
+   */
+  adjacency: ReadonlyMap<string, readonly MultiHopEdge[]>;
+  /**
+   * Optional query-facet coverage set per evidence id. Used to reward chains
+   * that collectively cover more of the query's required facets.
+   */
+  facetsByEvidenceId?: ReadonlyMap<string, readonly string[] | ReadonlySet<string>>;
+  /** Optional explicit set of query facets; defaults to the union of all facets. */
+  requiredFacets?: readonly string[];
+  /** Optional node integrity per evidence id (edge integrity also gates). */
+  integrityByEvidenceId?: ReadonlyMap<string, string>;
+  /** Maximum chain depth (passage count): 2, 3 (default) or 4. */
+  maxDepth?: MultiHopDepth | number;
+  /** Beam width kept between hop layers; defaults to 16. */
+  beamWidth?: number;
+  /** Maximum number of returned chains; defaults to 32. */
+  maxChains?: number;
+  /** Maximum neighbours expanded per node; defaults to 12. */
+  maxNeighborsPerNode?: number;
+  /** When true, only traverse listed edge directions; default false (undirected). */
+  directed?: boolean;
+}
+
+/** One scored multi-hop chain of `2..maxDepth` distinct evidence passages. */
+export interface MultiHopChain {
+  /** Evidence ids in traversal order (strictly simple path, unique ids). */
+  nodes: string[];
+  /** Number of passages in the chain (`nodes.length`; matches 2-hop convention). */
+  depth: number;
+  /** Final chain score in `[0, 1]`. */
+  score: number;
+  /** Edge weights for each consecutive pair, clamped to `[0, 1]`. */
+  edgeWeights: number[];
+  /** Base relevance scores for each node, clamped to `[0, 1]`. */
+  nodeScores: number[];
+  /** Fraction of required query facets covered across the chain. */
+  facetCoverage: number;
+  /** Covered required facets, sorted lexicographically. */
+  coveredFacets: string[];
+  /** Geometric-mean hub damping applied to the chain (1 when no hubDegree). */
+  hubDamping: number;
+}
+
+export interface MultiHopChainResult {
+  /** Top ranked chains: score desc, then lexicographical node tuple asc. */
+  chains: MultiHopChain[];
+  /** Best supporting chain score per evidence id present in returned chains. */
+  boostByEvidenceId: Map<string, number>;
+  /**
+   * New bridge evidence ids discovered at hop layer 3 or 4 (the 3rd/4th
+   * passage of a chain), sorted by best chain score desc then id asc. These are
+   * the candidates handed to a downstream cross-encoder for verification.
+   */
+  candidateIds: string[];
+  /** Effective (sanitized) maximum depth used. */
+  maxDepth: MultiHopDepth;
+}
+
+function isUntrustedIntegrity(integrity: string | undefined): boolean {
+  if (typeof integrity !== "string") return false;
+  return integrity.trim().toLowerCase() === UNTRUSTED_INTEGRITY;
+}
+
+function normalizeFacets(
+  raw: ReadonlySet<string> | readonly string[] | undefined,
+): Set<string> {
+  const out = new Set<string>();
+  if (raw === undefined || raw === null) return out;
+  for (const facet of raw) {
+    if (typeof facet !== "string") continue;
+    const trimmed = facet.trim();
+    if (trimmed.length > 0) out.add(trimmed);
+  }
+  return out;
+}
+
+function sanitizeMaxDepth(value: number | undefined): MultiHopDepth {
+  if (value === undefined || !Number.isFinite(value)) return DEFAULT_MULTI_HOP_DEPTH;
+  const floored = Math.floor(value);
+  if (floored <= 2) return 2;
+  if (floored >= MAX_MULTI_HOP_DEPTH) return 4;
+  return 3;
+}
+
+function sanitizeBeamWidth(value: number | undefined, fallback: number): number {
+  if (value === undefined || !Number.isFinite(value)) return fallback;
+  const floored = Math.floor(value);
+  return floored >= 1 ? floored : 1;
+}
+
+function hubDampingFor(hubDegree: number | undefined): number {
+  if (hubDegree === undefined || !Number.isFinite(hubDegree)) return 1;
+  const safeDegree = Math.max(0, hubDegree);
+  return 1 / Math.log2(safeDegree + 2);
+}
+
+/** Locale-independent lexicographical comparison of node-id tuples. */
+function compareNodeTuples(a: readonly string[], b: readonly string[]): number {
+  const length = Math.min(a.length, b.length);
+  for (let index = 0; index < length; index += 1) {
+    const left = a[index] as string;
+    const right = b[index] as string;
+    if (left !== right) return left < right ? -1 : 1;
+  }
+  return a.length - b.length;
+}
+
+interface InternalEdge {
+  id: string;
+  weight: number;
+  damping: number;
+}
+
+interface PartialPath {
+  nodes: string[];
+  edgeWeights: number[];
+  dampings: number[];
+  visited: Set<string>;
+  score: number;
+}
+
+function clampUnitWeight(value: number): number {
+  if (typeof value !== "number" || !Number.isFinite(value)) return 0;
+  if (value <= 0) return 0;
+  if (value >= 1) return 1;
+  return value;
+}
+
+/**
+ * Pure, bounded, deterministic multi-hop (depth 2 | 3 | 4) chain scorer.
+ *
+ * Extends the depth-2 passage-chain lift to coherent 3- and 4-passage bridges
+ * (`A -> B -> C`, `A -> B -> C -> D`) with zero LLM calls:
+ *
+ * - **I11 poisoning isolation (hard invariant):** an edge or node marked
+ *   `integrity: "untrusted_external"` is dropped before traversal, so it can
+ *   never bridge or extend a chain.
+ * - **Cycle prevention:** chains are strictly simple paths — no evidence id
+ *   repeats inside a chain.
+ * - **Hub damping:** an edge with `hubDegree` is damped by
+ *   `1 / log2(hubDegree + 2)` (geometric mean across hops), so generic
+ *   high-degree country/year hubs cannot outscore rare entity bridges.
+ * - **Scoring:** a length-normalized blend of geometric-mean edge weights
+ *   (coherence), node relevance, and marginal query-facet coverage across the
+ *   chain, multiplied by hub damping. A verified 3/4-hop bridge connecting a
+ *   seed to a hidden target therefore outranks disconnected distractors.
+ * - **Determinism:** seeds and neighbours are sorted independently of input
+ *   order; ties break by chain score desc, then lexicographical node-id tuple
+ *   asc.
+ *
+ * Bounded by `maxDepth <= 4`, `beamWidth` (16), `maxChains` (32) and
+ * `maxNeighborsPerNode` (12). Returns the top ranked `chains`, the best
+ * supporting chain score per evidence id (`boostByEvidenceId`), and the new
+ * depth-3/4 bridge evidence ids (`candidateIds`) for downstream cross-encoder
+ * verification.
+ */
+export function scoreMultiHopChains(
+  input: ScoreMultiHopChainsInput,
+): MultiHopChainResult {
+  const maxDepth = sanitizeMaxDepth(input.maxDepth);
+  const beamWidth = sanitizeBeamWidth(input.beamWidth, DEFAULT_MULTI_HOP_BEAM_WIDTH);
+  const maxNeighbors = sanitizeBeamWidth(
+    input.maxNeighborsPerNode,
+    DEFAULT_MULTI_HOP_MAX_NEIGHBORS,
+  );
+  const maxChains = sanitizePositiveInt(input.maxChains, DEFAULT_MULTI_HOP_MAX_CHAINS);
+  const directed = input.directed === true;
+  const adjacency = input.adjacency ?? new Map<string, readonly MultiHopEdge[]>();
+  const baseScores = input.baseScores ?? new Map<string, number>();
+  const nodeIntegrity = input.integrityByEvidenceId;
+
+  const emptyResult = (): MultiHopChainResult => ({
+    chains: [],
+    boostByEvidenceId: new Map<string, number>(),
+    candidateIds: [],
+    maxDepth,
+  });
+  if (maxChains <= 0) return emptyResult();
+
+  const isUntrustedNode = (id: string): boolean =>
+    nodeIntegrity !== undefined && isUntrustedIntegrity(nodeIntegrity.get(id));
+
+  const scoreOfNode = (id: string): number => {
+    const raw = baseScores.get(id);
+    return typeof raw === "number" && Number.isFinite(raw) ? clamp01(raw) : 0;
+  };
+
+  // Normalise facet sets and the required-facet universe.
+  const facetSets = new Map<string, Set<string>>();
+  const universe = new Set<string>();
+  if (input.facetsByEvidenceId !== undefined) {
+    for (const [id, raw] of input.facetsByEvidenceId) {
+      if (typeof id !== "string" || id.length === 0) continue;
+      const set = normalizeFacets(raw);
+      facetSets.set(id, set);
+      for (const facet of set) universe.add(facet);
+    }
+  }
+  let requiredFacetSet: Set<string>;
+  if (input.requiredFacets !== undefined) {
+    requiredFacetSet = normalizeFacets(input.requiredFacets);
+  } else {
+    requiredFacetSet = universe;
+  }
+  const requiredFacetCount = requiredFacetSet.size;
+  const requiredFacetList = [...requiredFacetSet].sort(compareChainIds);
+
+  // Build the trusted, deduplicated adjacency lookup.
+  const trustedAdjacency = new Map<string, Map<string, InternalEdge>>();
+  const addEdge = (from: string, edge: InternalEdge): void => {
+    if (from.length === 0 || edge.id.length === 0 || from === edge.id) return;
+    if (isUntrustedNode(from) || isUntrustedNode(edge.id)) return;
+    let neighbours = trustedAdjacency.get(from);
+    if (neighbours === undefined) {
+      neighbours = new Map<string, InternalEdge>();
+      trustedAdjacency.set(from, neighbours);
+    }
+    const existing = neighbours.get(edge.id);
+    if (
+      existing === undefined ||
+      edge.weight > existing.weight ||
+      (edge.weight === existing.weight && edge.damping > existing.damping)
+    ) {
+      neighbours.set(edge.id, edge);
+    }
+  };
+
+  const adjacencyEntries = [...adjacency.entries()].sort(([a], [b]) =>
+    compareChainIds(a, b),
+  );
+  for (const [from, edges] of adjacencyEntries) {
+    if (typeof from !== "string" || from.length === 0) continue;
+    for (const edge of edges ?? []) {
+      if (edge === null || typeof edge !== "object") continue;
+      const to = typeof edge.id === "string" ? edge.id.trim() : "";
+      if (to.length === 0) continue;
+      if (isUntrustedIntegrity(edge.integrity)) continue;
+      const weight = clampUnitWeight(edge.weight);
+      if (weight <= 0) continue;
+      const internal: InternalEdge = {
+        id: to,
+        weight,
+        damping: hubDampingFor(edge.hubDegree),
+      };
+      addEdge(from, internal);
+      if (!directed) {
+        addEdge(to, { id: from, weight, damping: internal.damping });
+      }
+    }
+  }
+
+  const evaluateChain = (
+    nodes: readonly string[],
+    edgeWeights: readonly number[],
+    dampings: readonly number[],
+  ): MultiHopChain => {
+    const depth = nodes.length;
+    const hops = depth - 1;
+    const nodeScores = nodes.map((id) => scoreOfNode(id));
+
+    let weightProduct = 1;
+    let dampingProduct = 1;
+    for (let index = 0; index < hops; index += 1) {
+      weightProduct *= edgeWeights[index] ?? 0;
+      dampingProduct *= dampings[index] ?? 1;
+    }
+    const edgeGeo = hops > 0 ? Math.pow(weightProduct, 1 / hops) : 0;
+    const dampingGeo = hops > 0 ? Math.pow(dampingProduct, 1 / hops) : 1;
+    // Length-normalized coherence: geometric-mean edge weight, mildly
+    // discounted per hop so longer chains do not win by accident.
+    const coherence = hops > 0 ? clamp01(edgeGeo / Math.sqrt(hops)) : 0;
+
+    // Node relevance with a floor so a hidden target (base score 0 or low) is
+    // not multiplied out of existence by the bridge.
+    let nodeRelevanceSum = 0;
+    for (const nodeScore of nodeScores) nodeRelevanceSum += 0.25 + 0.75 * nodeScore;
+    const nodeRelevance = nodeScores.length === 0 ? 0 : nodeRelevanceSum / nodeScores.length;
+
+    // Marginal query-facet coverage across the whole chain.
+    let coverage = 0;
+    let coveredFacets: string[] = [];
+    if (requiredFacetCount > 0) {
+      const covered = new Set<string>();
+      for (const id of nodes) {
+        const set = facetSets.get(id);
+        if (set === undefined) continue;
+        for (const facet of set) {
+          if (requiredFacetSet.has(facet)) covered.add(facet);
+        }
+      }
+      coverage = covered.size / requiredFacetCount;
+      coveredFacets = requiredFacetList.filter((facet) => covered.has(facet));
+    }
+
+    const baseScore =
+      0.4 * coherence +
+      0.25 * edgeGeo +
+      0.2 * coverage +
+      0.15 * nodeRelevance;
+    const score = clamp01(baseScore * (Number.isFinite(dampingGeo) ? dampingGeo : 0));
+
+    return {
+      nodes: [...nodes],
+      depth,
+      score,
+      edgeWeights: edgeWeights.map((weight) => clamp01(weight)),
+      nodeScores,
+      facetCoverage: coverage,
+      coveredFacets,
+      hubDamping: Number.isFinite(dampingGeo) ? dampingGeo : 0,
+    };
+  };
+
+  // Deduplicate seeds, drop untrusted ones, and sort for input-order independence.
+  const seedSet = new Set<string>();
+  for (const rawSeed of input.seedIds ?? []) {
+    if (typeof rawSeed !== "string") continue;
+    const seed = rawSeed.trim();
+    if (seed.length === 0) continue;
+    if (isUntrustedNode(seed)) continue;
+    seedSet.add(seed);
+  }
+  const seeds = [...seedSet].sort(compareChainIds);
+
+  const chainsByKey = new Map<string, MultiHopChain>();
+  const comparePaths = (a: PartialPath, b: PartialPath): number => {
+    const diff = b.score - a.score;
+    if (Math.abs(diff) > 1e-12) return diff;
+    return compareNodeTuples(a.nodes, b.nodes);
+  };
+
+  for (const seed of seeds) {
+    const root: PartialPath = {
+      nodes: [seed],
+      edgeWeights: [],
+      dampings: [],
+      visited: new Set<string>([seed]),
+      score: 1,
+    };
+    let frontier: PartialPath[] = [root];
+
+    for (let depth = 2; depth <= maxDepth; depth += 1) {
+      const expanded: PartialPath[] = [];
+      for (const path of frontier) {
+        const last = path.nodes[path.nodes.length - 1] as string;
+        const neighbours = trustedAdjacency.get(last);
+        if (neighbours === undefined || neighbours.size === 0) continue;
+
+        // Deterministic neighbour ranking, bounded by maxNeighborsPerNode.
+        const rankedNeighbours = [...neighbours.values()]
+          .filter((edge) => !path.visited.has(edge.id))
+          .map((edge) => {
+            const relevance = 0.25 + 0.75 * scoreOfNode(edge.id);
+            const heuristic = edge.weight * edge.damping * relevance;
+            return { edge, heuristic };
+          })
+          .sort(
+            (a, b) =>
+              b.heuristic - a.heuristic ||
+              compareChainIds(a.edge.id, b.edge.id),
+          )
+          .slice(0, maxNeighbors);
+
+        for (const { edge } of rankedNeighbours) {
+          if (path.visited.has(edge.id)) continue;
+          const nodes = [...path.nodes, edge.id];
+          const edgeWeights = [...path.edgeWeights, edge.weight];
+          const dampings = [...path.dampings, edge.damping];
+          const chain = evaluateChain(nodes, edgeWeights, dampings);
+          const key = nodes.join("\u0000");
+          const existing = chainsByKey.get(key);
+          if (existing === undefined || chain.score > existing.score) {
+            chainsByKey.set(key, chain);
+          }
+          const visited = new Set(path.visited);
+          visited.add(edge.id);
+          expanded.push({
+            nodes,
+            edgeWeights,
+            dampings,
+            visited,
+            score: chain.score,
+          });
+        }
+      }
+
+      expanded.sort(comparePaths);
+      frontier = expanded.slice(0, beamWidth);
+      if (frontier.length === 0) break;
+    }
+  }
+
+  const allChains = [...chainsByKey.values()];
+  allChains.sort((a, b) => {
+    const diff = b.score - a.score;
+    if (Math.abs(diff) > 1e-12) return diff;
+    return compareNodeTuples(a.nodes, b.nodes);
+  });
+  const chains = allChains.slice(0, maxChains);
+
+  const boostByEvidenceId = new Map<string, number>();
+  const candidateBoost = new Map<string, number>();
+  for (const chain of chains) {
+    for (let index = 0; index < chain.nodes.length; index += 1) {
+      const id = chain.nodes[index] as string;
+      const existing = boostByEvidenceId.get(id);
+      if (existing === undefined || chain.score > existing) {
+        boostByEvidenceId.set(id, chain.score);
+      }
+      // Hop layers 3 and 4 are the new bridge/target evidence (`index >= 2`).
+      if (index >= 2) {
+        const candidateExisting = candidateBoost.get(id);
+        if (candidateExisting === undefined || chain.score > candidateExisting) {
+          candidateBoost.set(id, chain.score);
+        }
+      }
+    }
+  }
+  const candidateIds = [...candidateBoost.entries()]
+    .sort((a, b) => b[1] - a[1] || compareChainIds(a[0], b[0]))
+    .map(([id]) => id);
+
+  return {
+    chains,
+    boostByEvidenceId,
+    candidateIds,
+    maxDepth,
+  };
+}
