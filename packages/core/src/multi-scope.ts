@@ -68,40 +68,6 @@ export interface MultiScopeRecallOptions {
   sourceFilter?: SourceFilter;
 }
 
-/**
- * Canonical filter provenance attached to `stats.filter` when a pushed-in
- * filter narrowed a recall's candidate set.
- *
- * One discriminated union names every filter variant so a caller can tell
- * exactly which filter was applied without parsing prose.
- */
-export type RecallFilterStats =
-  | {
-      /** Caller-supplied source include/exclude filter applied per scope. */
-      type: "sourceFilter";
-      /** The filter came from the recall caller's request. */
-      provenance: "caller";
-      include: string[];
-      exclude: string[];
-    }
-  | {
-      /** Fail-closed target scope allowlist applied to the query. */
-      type: "scopeFilter";
-      /** The scope allowlist came from the caller or authorization resolution. */
-      provenance: "caller" | "authorization";
-      scopeIds: string[];
-    };
-
-/** Build the canonical `stats.filter` provenance for an active source filter. */
-function buildRecallFilterStats(filter: SourceFilter): RecallFilterStats {
-  return {
-    type: "sourceFilter",
-    provenance: "caller",
-    include: [...filter.include],
-    exclude: [...filter.exclude],
-  };
-}
-
 /** Clamp one probe score to finite `[0, 1]`; non-finite values become `0`. */
 function clampProbeScore(value: number): number {
   if (!Number.isFinite(value)) return 0;
@@ -499,7 +465,6 @@ function abstainedResponse(
   scopeFacets: ScopeFacet[],
   scopesScreened?: number,
   phases: RecallPhaseStats = emptyRecallPhases(),
-  filter?: RecallFilterStats,
 ): RecallResponse {
   return {
     status: "nothing_known",
@@ -517,8 +482,7 @@ function abstainedResponse(
       scopesQueried: [...scopesQueried],
       phases,
       ...(scopesScreened !== undefined ? { scopesScreened } : {}),
-      ...(filter !== undefined ? { filter } : {}),
-    } as RecallStats & { filter?: RecallFilterStats },
+    },
   };
 }
 
@@ -579,17 +543,7 @@ export async function recallAcrossScopes(
 
   // (a) No authorized/existing scope: honest empty answer, never a fallback.
   if (targetScopeIds.length === 0) {
-    return abstainedResponse(
-      query,
-      k,
-      adapter.now() - startedAt,
-      "scope_empty",
-      [],
-      [],
-      undefined,
-      emptyRecallPhases(),
-      activeFilter !== undefined ? buildRecallFilterStats(activeFilter) : undefined,
-    );
+    return abstainedResponse(query, k, adapter.now() - startedAt, "scope_empty", [], []);
   }
 
   // (b) Single target: delegate to the exact single-scope pipeline and keep the
@@ -636,8 +590,7 @@ export async function recallAcrossScopes(
         abstained,
         scopesQueried: [scopeId],
         phases: response.stats.phases ?? emptyRecallPhases(),
-        filter: buildRecallFilterStats(activeFilter),
-      } as RecallStats & { filter: RecallFilterStats },
+      },
     };
     if (abstentionReason !== undefined) next.abstentionReason = abstentionReason;
     else delete next.abstentionReason;
@@ -721,7 +674,6 @@ export async function recallAcrossScopes(
         [],
         scopesScreened,
         mergeRecallPhases([], coordinatorPhases()),
-        activeFilter !== undefined ? buildRecallFilterStats(activeFilter) : undefined,
       );
     }
     activeScopeIds = chosen.map((signal) => signal.scopeId);
@@ -811,7 +763,6 @@ export async function recallAcrossScopes(
       [],
       scopesScreened,
       mergeRecallPhases(perScopeResponses, coordinatorPhases()),
-      activeFilter !== undefined ? buildRecallFilterStats(activeFilter) : undefined,
     );
   }
 
@@ -960,8 +911,7 @@ export async function recallAcrossScopes(
       // breakdown a single-scope pass does, including the coordinator's own
       // pre-screen, rerank, global-scoring and packing work.
       phases: mergeRecallPhases(perScopeResponses, coordinatorPhases()),
-      ...(activeFilter !== undefined ? { filter: buildRecallFilterStats(activeFilter) } : {}),
-    } as RecallStats & { filter?: RecallFilterStats },
+    },
   };
   return response;
 }

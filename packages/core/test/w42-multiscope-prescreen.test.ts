@@ -212,18 +212,6 @@ describe("source-filter pushdown on the single-scope fast path", () => {
     expect(response.fencedContext).not.toContain("repo://noisy");
     expect(response.fencedContext).not.toContain("ev_noisy");
     expect(response.scopeFacets).toEqual([{ scopeId: "scope:only", count: 1 }]);
-    const stats = response.stats as {
-      filter?: {
-        type?: string;
-        provenance?: string;
-        include?: string[];
-        exclude?: string[];
-      };
-    };
-    expect(stats.filter?.type).toBe("sourceFilter");
-    expect(stats.filter?.provenance).toBe("caller");
-    expect(stats.filter?.include).toEqual(["repo://target"]);
-    expect(stats.filter?.exclude).toEqual([]);
   });
 
   test("returns honest filtered_by_source when every single-scope hit is excluded", async () => {
