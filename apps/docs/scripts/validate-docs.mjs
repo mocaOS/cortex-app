@@ -939,6 +939,38 @@ function checkSpecDocs(root, failures) {
   return checks;
 }
 
+function checkChangelogStructure(pages, failures) {
+  let checks = 0;
+  const changelog = pages.find((page) => page.path === "/changelog");
+  if (!changelog) return checks;
+  let inFence = false;
+  let heading = null;
+  let subheadings = 0;
+  const finish = () => {
+    if (heading === null) return;
+    checks += 1;
+    if (subheadings === 0) {
+      failures.push(`changelog: "${heading}" has no ### subheadlines`);
+    }
+  };
+  for (const line of changelog.source.split(/\r?\n/u)) {
+    if (/^```/u.test(line.trim())) {
+      inFence = !inFence;
+      continue;
+    }
+    if (inFence) continue;
+    if (/^##\s+/u.test(line)) {
+      finish();
+      heading = line.trim();
+      subheadings = 0;
+    } else if (/^###\s+/u.test(line) && heading !== null) {
+      subheadings += 1;
+    }
+  }
+  finish();
+  return checks;
+}
+
 function extractEndpointRows(pages) {
   const rows = [];
   for (const page of pages) {
@@ -1120,6 +1152,7 @@ export async function validateRepo(options) {
 
   checks += checkOpenApiSchemaParity(root, openapiSource, serverSource, failures);
   checks += checkSpecDocs(root, failures);
+  checks += checkChangelogStructure(pages, failures);
 
   for (const row of extractEndpointRows(pages)) {
     checks += 1;

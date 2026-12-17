@@ -225,6 +225,38 @@ test("undocumented CORTEX_* env var is rejected", () => {
   assertFail(runValidator(["--root", root]), /CORTEX_UNDOCUMENTED_SECRET is read in source/u);
 });
 
+test("dated changelog entries must include ### subheadlines", () => {
+  const root = buildFixture({
+    "apps/docs/pages/changelog.mdx": `---
+title: Changelog
+description: Fixture changelog page.
+---
+
+## December 18, 2026
+
+- Flat bullet without subsections.
+`,
+  });
+  assertFail(runValidator(["--root", root]), /"## December 18, 2026" has no ### subheadlines/u);
+});
+
+test("dated changelog entries with ### subheadlines pass", () => {
+  const root = buildFixture({
+    "apps/docs/pages/changelog.mdx": `---
+title: Changelog
+description: Fixture changelog page.
+---
+
+## December 18, 2026
+
+### Feature group
+
+- A bulleted change.
+`,
+  });
+  assertPass(runValidator(["--root", root]));
+});
+
 test("nav path without a page is rejected", () => {
   const root = buildFixture({
     "apps/docs/pages/guides/cli.mdx": null,

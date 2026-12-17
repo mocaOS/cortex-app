@@ -95,6 +95,16 @@ hanging suite had no timeout and the shell was abandoned.
 
 Whenever the 4-tier benchmark ladder (`evals/tier-ladder/results/tier-comparison.{md,json}`) changes, the Cortex skill (`apps/skills-portal/public/cortex/SKILL.md`, rebuilt with `node apps/skills-portal/scripts/build-manifest.mjs`) MUST carry the latest verified 4-tier scores, latency/cost tradeoffs, and the progressive onboarding workflow (auto-detect and configure the best available endpoints for instant uploads, then guide benchmark-backed tier upgrades on request) so agent harnesses such as Hermes can give grounded configuration advice.
 
+## Changelog structure
+
+Every dated release entry in `apps/docs/pages/changelog.mdx` MUST follow the
+same outline as its neighbours: a `## <Month D, YYYY>` heading (optionally with
+the release in parentheses, e.g. `## December 17, 2026 (v2.0.1)`), followed by
+thematic `### <headline>` subsections with bulleted details underneath. Never
+publish a flat bullet-only release entry — the changelog's on-this-page
+navigation is generated from `###` headings, so a missing subsection level
+breaks the sidebar and page outline.
+
 ## Naming and anonymity hygiene
 
 Cortex naming is the only naming: `cortex/*@1` schemas, `CG-01..CG-11` graph
