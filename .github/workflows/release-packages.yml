@@ -237,10 +237,23 @@ jobs:
             *) dist_tag=latest ;;
           esac
           for name in @mocaos/cortex-core @mocaos/cortex-mcp @mocaos/cortex-client @mocaos/cortex @mocaos/cortex-pi; do
-            resolved="$(npm view "$name@$dist_tag" version)"
-            echo "$name@$dist_tag -> $resolved"
+            resolved=""
+            # npm reports "Your package is being processed and may take a few
+            # minutes to become available" right after publish; retry the
+            # registry read with bounded backoff instead of false-failing at 1s.
+            for attempt in $(seq 1 16); do
+              resolved="$(npm view "$name@$dist_tag" version 2>/dev/null || true)"
+              if [ "$resolved" = "$version" ]; then
+                break
+              fi
+              if [ "$attempt" -lt 16 ]; then
+                echo "$name@$dist_tag -> ${resolved:-unavailable} (attempt $attempt/16; waiting for registry propagation)"
+                sleep 15
+              fi
+            done
+            echo "$name@$dist_tag -> ${resolved:-unavailable}"
             if [ "$resolved" != "$version" ]; then
-              echo "::error::$name@$dist_tag resolved to $resolved, expected $version" >&2
+              echo "::error::$name@$dist_tag resolved to ${resolved:-unavailable}, expected $version" >&2
               exit 1
             fi
           done
