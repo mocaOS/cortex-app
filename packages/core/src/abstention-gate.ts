@@ -113,9 +113,8 @@ const HOMONYM_RERANK_CEILING = 0.8;
 const MISSING_ANCHOR_DENSE_CEILING = 0.65;
 const MISSING_ANCHOR_RERANK_CEILING = 0.55;
 /** Premise-support guard thresholds. */
-const PREMISE_DENSE_CEILING = 0.62;
-const PREMISE_RERANK_CEILING = 0.45;
-const PREMISE_COVERAGE_RATIO = 0.35;
+const PREMISE_DENSE_CEILING = 0.6;
+const PREMISE_RERANK_CEILING = 0.4;
 const MIN_PREMISE_CONTENT_TOKENS = 3;
 /** Conservative prefix matching minimum, aligned with the CPU reranker. */
 const PREFIX_MATCH_MIN_STEM = 6;
@@ -323,7 +322,7 @@ interface HardAnchors {
  * `DSGVO-17-Prüfung`) are deliberately NOT absorbed.
  */
 const CODE_IDENTIFIER_PATTERN =
-  /(?<![A-Za-z0-9])[A-Za-z]{1,10}[-_]?\d+(?:\.\d+)?(?![A-Za-z0-9])/gu;
+  /(?<![A-Za-z0-9])[A-Za-z]{1,16}[-_]?\d+(?:\.\d+)?(?![A-Za-z0-9])/gu;
 
 function splitCodeIdentifier(value: string): { base: string; suffix: string } | undefined {
   const match = /^([\p{L}]+)(.*)$/u.exec(value);
@@ -407,6 +406,33 @@ function scanQueryTokens(query: string): QueryToken[] {
 
 function isLeadOnlyWord(token: QueryToken): boolean {
   return isRetrievalStopword(token.lower) || QUESTION_AND_LEAD_WORDS.has(token.lower);
+}
+
+/**
+ * Pure syntactic detector for multi-hop / relational queries: a relative or
+ * conditional clause (`that`, `when`, `which`, `whose`, `where`, …) after the
+ * leading question word connects two entities/clauses. One supporting hop can
+ * legitimately lack the other hop's entity, so same-language missing-anchor
+ * and unsupported-premise guards must stand down on these queries.
+ */
+const CLAUSE_CONNECTOR_WORDS: ReadonlySet<string> = new Set([
+  "that", "which", "when", "whose", "where", "who", "whom", "if", "while",
+  "unless", "whether", "whoever", "whichever", "whenever", "wherever",
+]);
+
+export function isMultiHopOrClauseQuery(query: string): boolean {
+  const normalized = normalizeText(query)
+    .replace(/[^\p{L}\p{N}]+/gu, " ")
+    .trim();
+  if (normalized.length === 0) return false;
+  const tokens = normalized.split(" ");
+  // A connector in leading position is the interrogative head ("Which team…",
+  // "Where does…"), not a relative/conditional clause link.
+  for (let index = 1; index < tokens.length; index += 1) {
+    const token = tokens[index];
+    if (token !== undefined && CLAUSE_CONNECTOR_WORDS.has(token)) return true;
+  }
+  return false;
 }
 
 function extractHardAnchors(query: string): HardAnchors {
@@ -518,6 +544,7 @@ interface PreparedCandidate {
   lowered: string;
   wordStems: Set<string>;
   wordTokens: string[];
+  casedTokens: string[];
   codeAnchors: CodeAnchor[];
   score: number;
   denseScore: number;
@@ -525,6 +552,14 @@ interface PreparedCandidate {
   ftsHit: boolean;
   claimKeyHit: boolean;
   isFallbackOnly: boolean;
+}
+
+const CASED_TOKEN_PATTERN = /[\p{L}\p{N}]+/gu;
+
+function tokenizeCasedWords(text: string): string[] {
+  const normalized = text.normalize("NFKC");
+  CASED_TOKEN_PATTERN.lastIndex = 0;
+  return normalized.match(CASED_TOKEN_PATTERN) ?? [];
 }
 
 function prepareCandidate(candidate: AbstentionCandidate): PreparedCandidate {
@@ -546,6 +581,7 @@ function prepareCandidate(candidate: AbstentionCandidate): PreparedCandidate {
     lowered,
     wordStems,
     wordTokens,
+    casedTokens: tokenizeCasedWords(candidate.content),
     codeAnchors: extractCodeAnchors(candidate.content),
     score,
     denseScore,
@@ -638,6 +674,109 @@ function isBoilerplateToken(token: string): boolean {
   return BOILERPLATE_STEMS.has(token) || BOILERPLATE_STEMS.has(retrievalStem(token));
 }
 
+// ---------------------------------------------------------------------------
+// Interrogative-target extraction (precision-first Rule 3)
+// ---------------------------------------------------------------------------
+
+const TARGET_PREPOSITION_BOUNDARY_WORDS: ReadonlySet<string> = new Set([
+  "for", "of", "in", "on", "about", "regarding", "concerning", "under", "from",
+  "at", "by", "with", "to", "into", "over", "between", "among", "during",
+]);
+
+const TARGET_PREDICATE_BOUNDARY_WORDS: ReadonlySet<string> = new Set([
+  "is", "are", "was", "were", "does", "do", "did", "should", "can", "could",
+  "will", "would", "shall", "may", "might", "must", "has", "have", "had",
+  "certified", "certify", "owns", "own", "owned", "uses", "use", "used",
+  "require", "requires", "required", "applies", "apply", "applied", "supplies",
+  "supply", "supplied", "hosts", "host", "hosted", "contains", "contain",
+  "covers", "cover", "works", "work", "allows", "allow", "gives", "give",
+  "reports", "report", "performs", "perform", "handles", "handle", "manages",
+  "manage", "runs", "run", "defines", "define", "sets", "set", "names", "name",
+  "stores", "store", "keeps", "keep", "approves", "approve", "approved",
+  "escalates", "escalate", "mandates", "mandate", "mandated", "signs", "sign",
+  "targets", "target", "receives", "receive", "writes", "write", "connects",
+  "connect", "depends", "depend", "needs", "need", "provides", "provide",
+  "offers", "offer", "takes", "take", "makes", "make", "comes", "come",
+  "becomes", "become", "serves", "serve", "belongs", "belong", "includes",
+  "include", "protects", "protect", "prevents", "prevent", "starts", "start",
+  "ends", "end",
+]);
+
+function finalizeTargetTokens(raw: readonly string[]): string[] {
+  const out: string[] = [];
+  for (const token of raw) {
+    if (token.length < 2 && !/\d/u.test(token)) continue;
+    if (isRetrievalStopword(token)) continue;
+    if (QUESTION_AND_LEAD_WORDS.has(token)) continue;
+    if (!out.includes(token)) out.push(token);
+  }
+  return out;
+}
+
+function collectTargetTokens(
+  tokens: readonly string[],
+  start: number,
+  stopAtStopword: boolean,
+  stopAtPreposition: boolean,
+  stopAtPredicate: boolean,
+): string[] {
+  const collected: string[] = [];
+  for (let index = start; index < tokens.length; index += 1) {
+    const token = tokens[index];
+    if (token === undefined) continue;
+    if (stopAtPredicate && TARGET_PREDICATE_BOUNDARY_WORDS.has(token)) break;
+    if (stopAtPreposition && TARGET_PREPOSITION_BOUNDARY_WORDS.has(token)) break;
+    if (stopAtStopword && isRetrievalStopword(token)) break;
+    collected.push(token);
+  }
+  return finalizeTargetTokens(collected);
+}
+
+/**
+ * Extract the explicit asked-for target noun phrase from standard
+ * interrogative heads, stripping only stop/filler words. Genuine target nouns
+ * such as `team` and `pager` are preserved.
+ */
+function extractInterrogativeTarget(query: string): string[] {
+  const tokens = tokenizeWords(query);
+  const first = tokens[0];
+  const second = tokens[1];
+  const third = tokens[2];
+  if (first === "what" && (second === "is" || second === "are")) {
+    const start = third === "the" ? 3 : 2;
+    return collectTargetTokens(tokens, start, true, true, false);
+  }
+  if (first === "how" && second === "many") {
+    return collectTargetTokens(tokens, 2, true, true, true);
+  }
+  if (first === "which") {
+    return collectTargetTokens(tokens, 1, false, true, true);
+  }
+  return [];
+}
+
+/** Generic adjective/geographic prefixes that do not identify an entity alone. */
+const GENERIC_PROPER_PREFIXES: ReadonlySet<string> = new Set([
+  "new", "old", "north", "south", "east", "west", "upper", "lower", "central",
+  "first", "last", "main", "general", "public", "private", "global", "local",
+]);
+
+function genericPrefixIsLowercaseContinuation(
+  candidate: PreparedCandidate,
+  word: string,
+): boolean {
+  if (!GENERIC_PROPER_PREFIXES.has(word)) return false;
+  const tokens = candidate.casedTokens;
+  for (let index = 0; index + 1 < tokens.length; index += 1) {
+    const token = tokens[index];
+    const next = tokens[index + 1];
+    if (token === undefined || next === undefined) continue;
+    if (token.toLowerCase() !== word) continue;
+    if (/^\p{Ll}/u.test(next)) return true;
+  }
+  return false;
+}
+
 function buildDiagnostics(context: GateContext): AbstentionGateDiagnostics {
   const diagnostics: AbstentionGateDiagnostics = {
     anchorsFound: context.anchors.labels,
@@ -668,12 +807,18 @@ function evaluateRule2a(
 ): AbstentionReason | undefined {
   const { top3, anchors, topDense, topRerank } = context;
   if (input.neuralReranked && (topRerank ?? 0) >= HOMONYM_RERANK_CEILING) return undefined;
+  // Code/version identifiers are language-independent (Orion-9 != Orion-7 in
+  // every language), so Rule 2a intentionally runs even on cross-lingual
+  // queries; only numeric-suffix expansion and confidence guards suppress it.
   for (const codeAnchor of anchors.code) {
     if (top3.some((candidate) => codeTokenPresent(candidate, codeAnchor.value))) continue;
     const queryCore = numericCore(codeAnchor);
     // A high-confidence match may be a spelled-out expansion of the same
-    // identifier (e.g. IL-6 vs Interleukin-6): suppress the homonym refusal.
-    if (topDense >= 0.72 && queryCore !== "") {
+    // identifier (e.g. IL-6 vs Interleukin-6): suppress the homonym refusal
+    // even if the document also mentions a sibling like IL-8.
+    const expansionConfident =
+      topDense >= 0.72 || (input.neuralReranked && (topRerank ?? 0) >= 0.7);
+    if (expansionConfident && queryCore !== "") {
       const expanded = top3.some((candidate) =>
         candidate.codeAnchors.some(
           (candidateAnchor) =>
@@ -711,12 +856,19 @@ function evaluateRule2b(
     const words = [...new Set(phrase.words)];
     if (words.length < 2) continue;
     if (top3.some((candidate) => phrasePresentIn(candidate, words))) continue;
-    const present = words.filter((word) =>
-      top3.some((candidate) => tokenPresentIn(candidate, word)),
+    const present = words.filter((word, index) =>
+      top3.some((candidate) => {
+        if (!tokenPresentIn(candidate, word)) return false;
+        // A generic adjective/geographic prefix ("New" in "New laws") is not
+        // a shared proper-entity prefix when the following candidate word is
+        // lowercase; Rule 2c handles low-confidence missing-entity cases.
+        if (index === 0 && genericPrefixIsLowercaseContinuation(candidate, word)) {
+          return false;
+        }
+        return true;
+      }),
     );
-    const missing = words.filter(
-      (word) => !top3.some((candidate) => tokenPresentIn(candidate, word)),
-    );
+    const missing = words.filter((word) => !present.includes(word));
     // Either partial-overlap direction is a near homonym: some words of the
     // named entity grounded a candidate while a distinguishing proper word did
     // not ("Aurora Payroll"/"Aurora Payments", "Cinderworks Cloud"/
@@ -728,8 +880,11 @@ function evaluateRule2b(
 
 function evaluateRule3(context: GateContext, input: AbstentionGateInput): AbstentionReason | undefined {
   if (context.crossLingual) return undefined;
+  if (isMultiHopOrClauseQuery(input.query)) return undefined;
   const { top, top3, anchors, topDense, topRerank } = context;
   if (!top) return undefined;
+  if (topDense >= PREMISE_DENSE_CEILING) return undefined;
+  if (input.neuralReranked && (topRerank ?? 0) >= PREMISE_RERANK_CEILING) return undefined;
   // The premise guard only applies when an entity anchor grounded the top
   // candidate: the corpus knows the entity, the question asks a property.
   const anchorsPresentInTop =
@@ -748,25 +903,31 @@ function evaluateRule3(context: GateContext, input: AbstentionGateInput): Absten
   }
   if (contentTokens.length < MIN_PREMISE_CONTENT_TOKENS) return undefined;
 
+  const tokenCovered = (token: string): boolean => {
+    const stem = retrievalStem(token);
+    return top3.some((candidate) => stemCovered(stem, candidate.wordStems));
+  };
+
+  // (a) Explicit interrogative target support: ask for a specific target
+  // noun phrase; zero target-token coverage across the top candidates means
+  // the corpus knows the entity but not the asked property.
+  const target = extractInterrogativeTarget(input.query);
+  if (target.length >= 1 && target.every((token) => !tokenCovered(token))) {
+    return "insufficient_premise_support";
+  }
+
+  // (b) Fallback: at least two non-anchor distinguishing content tokens exist
+  // and none of them appear anywhere across the top-3 candidates.
   const distinguishing: string[] = [];
   for (const token of contentTokens) {
     if (anchors.words.has(token)) continue;
     if (isBoilerplateToken(token)) continue;
     distinguishing.push(token);
   }
-  if (distinguishing.length === 0) return undefined;
-
-  let covered = 0;
-  for (const token of distinguishing) {
-    const stem = retrievalStem(token);
-    if (top3.some((candidate) => stemCovered(stem, candidate.wordStems))) covered += 1;
+  if (distinguishing.length >= 2 && distinguishing.every((token) => !tokenCovered(token))) {
+    return "insufficient_premise_support";
   }
-  const coverageRatio = covered / distinguishing.length;
-  if (coverageRatio >= PREMISE_COVERAGE_RATIO) return undefined;
-
-  if (topDense >= PREMISE_DENSE_CEILING) return undefined;
-  if (input.neuralReranked && (topRerank ?? 0) >= PREMISE_RERANK_CEILING) return undefined;
-  return "insufficient_premise_support";
+  return undefined;
 }
 
 function evaluateRule1(context: GateContext, input: AbstentionGateInput): AbstentionReason | undefined {
@@ -797,6 +958,7 @@ function evaluateRule1(context: GateContext, input: AbstentionGateInput): Absten
 
 function evaluateRule2c(context: GateContext, input: AbstentionGateInput): AbstentionReason | undefined {
   if (context.crossLingual) return undefined;
+  if (isMultiHopOrClauseQuery(input.query)) return undefined;
   const { top3, anchors, topDense, topRerank } = context;
   if (anchors.code.length === 0 && anchors.properTokens.length === 0) return undefined;
   const missingCode = anchors.code.some(

@@ -10,6 +10,7 @@ import { describe, expect, test } from "bun:test";
 
 import {
   evaluateAbstentionGate,
+  isMultiHopOrClauseQuery,
   type AbstentionCandidate,
   type AbstentionGateInput,
 } from "../src/abstention-gate.ts";
@@ -687,6 +688,177 @@ describe("reviewer regressions — true abstentions", () => {
     expect(verdict.abstain).toBe(false);
     expect(verdict.diagnostics.anchorsFound).toContain("dsgvo-17");
     expect(verdict.diagnostics.anchorsFound).not.toContain("dsgvo-17-prüfung");
+  });
+});
+
+describe("final review regressions — multi-hop and target precision", () => {
+  test("pure multi-hop detector recognizes relative/conditional clauses", () => {
+    expect(
+      isMultiHopOrClauseQuery("Which compliance rule applies to the region that receives Meridian replicas?"),
+    ).toBe(true);
+    expect(
+      isMultiHopOrClauseQuery("Which team and pager should be used when the Meridian database fails?"),
+    ).toBe(true);
+    expect(
+      isMultiHopOrClauseQuery("Who owns the database that the Atlas gateway writes into?"),
+    ).toBe(true);
+    expect(
+      isMultiHopOrClauseQuery("What is the budget for the Harborlight Bridge inspection?"),
+    ).toBe(false);
+    expect(isMultiHopOrClauseQuery("Which database engine does the Copperfin deploy train use?")).toBe(
+      false,
+    );
+  });
+
+  test("q21 multi-hop query with absent hop-2 entity does not abstain", () => {
+    const verdict = evaluateAbstentionGate(
+      baseInput({
+        query: "Which compliance rule applies to the region that receives Meridian replicas?",
+        candidates: [
+          candidate(
+            "ev_en_compliance_dsgvo17",
+            "Compliance rule DSGVO-17: EU tenant data must remain in the Frankfurt region and be erased within 30 days of a verified deletion request.",
+            0.58,
+            { denseScore: 0.58, rerankScore: 0.3, ftsHit: true },
+          ),
+        ],
+        ftsTotalCandidates: 1,
+      }),
+    );
+    expect(verdict.abstain).toBe(false);
+  });
+
+  test("q22 multi-hop query against ev_en_escalation alone at 0.58/0.3 does not abstain", () => {
+    const verdict = evaluateAbstentionGate(
+      baseInput({
+        query: "Which team and pager should be used when the Meridian database fails?",
+        candidates: [
+          candidate(
+            "ev_en_escalation",
+            "Escalation: the payments team escalates Meridian outages to the platform on-call through the Atlantis pager.",
+            0.58,
+            { denseScore: 0.58, rerankScore: 0.3, ftsHit: true },
+          ),
+        ],
+        ftsTotalCandidates: 1,
+      }),
+    );
+    expect(verdict.abstain).toBe(false);
+  });
+
+  test("q28 multi-hop query with absent Atlas entity does not abstain", () => {
+    const verdict = evaluateAbstentionGate(
+      baseInput({
+        query: "Who owns the database that the Atlas gateway writes into?",
+        candidates: [
+          candidate(
+            "ev_en_service_catalog",
+            "Service catalog: the Meridian database belongs to the payments team; its owner principal is human:payments-lead.",
+            0.58,
+            { denseScore: 0.58, rerankScore: 0.3, ftsHit: true },
+          ),
+        ],
+        ftsTotalCandidates: 1,
+      }),
+    );
+    expect(verdict.abstain).toBe(false);
+  });
+
+  test("IL-6 query against Interleukin-6 plus an IL-8 mention does not abstain", () => {
+    for (const [dense, rerank] of [
+      [0.78, 0.72],
+      [0.6, 0.72],
+    ] as const) {
+      const verdict = evaluateAbstentionGate(
+        baseInput({
+          query: "What does IL-6 blockade reduce in autoimmune disease?",
+          candidates: [
+            candidate(
+              "c1",
+              "Interleukin-6 signaling drives inflammation, while IL-8 recruits neutrophils.",
+              dense,
+              { denseScore: dense, rerankScore: rerank, ftsHit: true },
+            ),
+          ],
+          ftsTotalCandidates: 1,
+        }),
+      );
+      expect(verdict.abstain).toBe(false);
+    }
+  });
+
+  test("'New York' against 'New laws' does not falsely trigger near_homonym_mismatch", () => {
+    const verdict = evaluateAbstentionGate(
+      baseInput({
+        query: "What is the population of New York?",
+        candidates: [
+          candidate("c1", "New laws require all vehicles to be registered locally.", 0.75, {
+            denseScore: 0.75,
+            rerankScore: 0.7,
+            ftsHit: true,
+          }),
+        ],
+        ftsTotalCandidates: 1,
+      }),
+    );
+    expect(verdict.abstain).toBe(false);
+  });
+
+  test("Orion-9 vs Orion-7 still abstains across languages (numeric version differs)", () => {
+    const verdict = evaluateAbstentionGate(
+      baseInput({
+        query: "Was ist die SLA für Orion-9?",
+        candidates: [
+          candidate("c1", "Orion-7 has 99.9% SLA.", 0.6, {
+            denseScore: 0.6,
+            rerankScore: 0.45,
+            ftsHit: true,
+          }),
+        ],
+        ftsTotalCandidates: 1,
+      }),
+    );
+    expect(verdict.abstain).toBe(true);
+    expect(verdict.reason).toBe("near_homonym_mismatch");
+  });
+
+  test("negative controls: unsupported premises at 0.52/0.15 abstain", () => {
+    const cases: Array<{ query: string; content: string }> = [
+      {
+        query: "What is the budget for the Harborlight Bridge inspection?",
+        content: "The Harborlight Bridge inspection is scheduled every 60 days.",
+      },
+      {
+        query: "How many engineers work on the Nimbus-4 billing service?",
+        content: "The Nimbus-4 billing service targets a p95 latency of 180 milliseconds.",
+      },
+      {
+        query: "Which database engine does the Copperfin deploy train use?",
+        content: "The Copperfin deploy train is currently named marigold.",
+      },
+      {
+        query: "Which auditor certified compliance rule GLASS-12?",
+        content:
+          "Compliance rule GLASS-12 requires audit exports to be stored in the Reykjavik region.",
+      },
+    ];
+    for (const item of cases) {
+      const verdict = evaluateAbstentionGate(
+        baseInput({
+          query: item.query,
+          candidates: [
+            candidate("c1", item.content, 0.52, {
+              denseScore: 0.52,
+              rerankScore: 0.15,
+              ftsHit: true,
+            }),
+          ],
+          ftsTotalCandidates: 1,
+        }),
+      );
+      expect(verdict.abstain).toBe(true);
+      expect(verdict.reason).toBe("insufficient_premise_support");
+    }
   });
 });
 
