@@ -9,7 +9,13 @@ import { mkdirSync, writeFileSync } from "node:fs";
 import { performance } from "node:perf_hooks";
 import { join } from "node:path";
 
-import { CortexEngine, bytesToFloat32, generateKeypair, type PrincipalKeypair } from "@mocaos/cortex-core";
+import {
+  CortexEngine,
+  bytesToFloat32,
+  generateKeypair,
+  type PrincipalKeypair,
+  type RecallPhaseStats,
+} from "@mocaos/cortex-core";
 
 import {
   fileSize,
@@ -40,13 +46,50 @@ export interface ArmResult {
 
 /**
  * Per-leg latency. `fts` and `vector` are measured directly on the same
- * engine, scope and query; `ppr` is the remaining recall wall time and is
- * documented as such in the method section.
+ * engine, scope and query; `ppr` uses the real per-phase timing reported in
+ * `response.stats.phases.pprMs` when the engine provides it, falling back to
+ * the recall wall remainder only when `phases.pprMs` is undefined.
  */
 export interface LegLatencyStats {
   fts: LatencyStats;
   vector: LatencyStats;
   ppr: LatencyStats;
+}
+
+/** Per-phase recall latency read directly from `response.stats.phases`. */
+export interface PhaseLatencyStats {
+  visibility: LatencyStats;
+  fts: LatencyStats;
+  vector: LatencyStats;
+  ppr: LatencyStats;
+  fusion: LatencyStats;
+  excerpt: LatencyStats;
+  db: LatencyStats;
+}
+
+/** One Doc 03 §10 envelope check with its observed value and honest verdict. */
+export interface EnvelopeCheck {
+  id: string;
+  target: string;
+  observed: string;
+  met: boolean;
+}
+
+/** Transparent pass/fail table against the Doc 03 §10 targets. */
+export interface TargetEnvelope {
+  passed: boolean;
+  checks: EnvelopeCheck[];
+}
+
+/** Wildcard recall across every scope in the fixture (multi-scope mode). */
+export interface MultiScopeScaleResult {
+  scopes: number;
+  recall: LatencyStats;
+  recallQueries: number;
+  phases: PhaseLatencyStats;
+  forbiddenQueries: number;
+  forbiddenHits: number;
+  forbiddenHitRate: number;
 }
 
 export interface ScaleResult {
@@ -60,8 +103,12 @@ export interface ScaleResult {
   writes: LatencyStats;
   writeToReadable: LatencyStats;
   recall: LatencyStats;
+  /** First recall on freshly reopened DB / cold cache (baseline for warm). */
+  coldRecallMs: number;
   recallQueries: number;
   legs: LegLatencyStats;
+  phases: PhaseLatencyStats;
+  targets: TargetEnvelope;
   arms: ArmResult[];
   dbBytes: number;
   bytesPerRecord: number;
@@ -71,9 +118,12 @@ export interface ScaleResult {
   /** Resident bytes of the in-memory binary vector cache (a pure cache). */
   residentVectorBytes: number;
   residentVectorCount: number;
+  /** Process resident set size after the warm recall sweep (MiB). */
+  rssMiB: number;
   forbiddenQueries: number;
   forbiddenHits: number;
   forbiddenHitRate: number;
+  multiScope?: MultiScopeScaleResult;
 }
 
 export interface BenchmarkReport {
@@ -89,6 +139,7 @@ export interface BenchmarkReport {
     queryCount: number;
     k: number;
     seed: number;
+    multiScope: boolean;
   };
   scales: ScaleResult[];
   conformance?: ConformanceSummary;
@@ -100,6 +151,7 @@ export interface BenchmarkOptions {
   k?: number;
   seed?: number;
   includeConformance?: boolean;
+  multiScope?: boolean;
 }
 
 const SUBJECTS = [
@@ -166,6 +218,120 @@ function median(values: number[]): number {
   return sorted[Math.floor(sorted.length / 2)] ?? 0;
 }
 
+interface PhaseBuckets {
+  visibility: number[];
+  fts: number[];
+  vector: number[];
+  ppr: number[];
+  fusion: number[];
+  excerpt: number[];
+  db: number[];
+}
+
+function emptyPhaseBuckets(): PhaseBuckets {
+  return { visibility: [], fts: [], vector: [], ppr: [], fusion: [], excerpt: [], db: [] };
+}
+
+function finiteNonNegative(value: unknown): value is number {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0;
+}
+
+/**
+ * Records the engine's real `stats.phases` timings. Returns the reported
+ * `pprMs` when present so callers can use it instead of a wall-time estimate.
+ */
+function pushPhaseSamples(
+  buckets: PhaseBuckets,
+  phases: RecallPhaseStats | undefined,
+): { pprMs?: number } {
+  if (!phases) return {};
+  if (finiteNonNegative(phases.visibilityMs)) buckets.visibility.push(phases.visibilityMs);
+  if (finiteNonNegative(phases.ftsMs)) buckets.fts.push(phases.ftsMs);
+  if (finiteNonNegative(phases.vectorMs)) buckets.vector.push(phases.vectorMs);
+  if (finiteNonNegative(phases.fusionMs)) buckets.fusion.push(phases.fusionMs);
+  if (finiteNonNegative(phases.excerptMs)) buckets.excerpt.push(phases.excerptMs);
+  if (finiteNonNegative(phases.dbMs)) buckets.db.push(phases.dbMs);
+  if (finiteNonNegative(phases.pprMs)) {
+    buckets.ppr.push(phases.pprMs);
+    return { pprMs: phases.pprMs };
+  }
+  return {};
+}
+
+function toPhaseStats(buckets: PhaseBuckets): PhaseLatencyStats {
+  return {
+    visibility: latencyStats(buckets.visibility),
+    fts: latencyStats(buckets.fts),
+    vector: latencyStats(buckets.vector),
+    ppr: latencyStats(buckets.ppr),
+    fusion: latencyStats(buckets.fusion),
+    excerpt: latencyStats(buckets.excerpt),
+    db: latencyStats(buckets.db),
+  };
+}
+
+export interface TargetEnvelopeInput {
+  records: number;
+  writes: LatencyStats;
+  writeToReadable: LatencyStats;
+  recall: LatencyStats;
+  bytesPerRecord: number;
+  rssMiB: number;
+  forbiddenHitRate: number;
+}
+
+/**
+ * Explicit check against the Doc 03 §10 performance targets. Every check is
+ * reported with its observed value and a boolean `met`; misses are never
+ * hidden. The recall p95 budget is <50 ms at <=100k records and <120 ms at
+ * 1M-scale records (scope-partitioned ceiling).
+ */
+export function evaluateTargets(input: TargetEnvelopeInput): TargetEnvelope {
+  const recallP95Limit = input.records <= 100_000 ? 50 : 120;
+  const checks: EnvelopeCheck[] = [
+    {
+      id: "write_p95",
+      target: "write p95 < 5 ms",
+      observed: `${input.writes.p95} ms`,
+      met: input.writes.samples > 0 && input.writes.p95 < 5,
+    },
+    {
+      id: "write_to_readable_p95",
+      target: "write-to-readable p95 < 10 ms",
+      observed: `${input.writeToReadable.p95} ms`,
+      met: input.writeToReadable.samples > 0 && input.writeToReadable.p95 < 10,
+    },
+    {
+      id: "recall_p95",
+      target: `recall p95 < ${recallP95Limit} ms`,
+      observed: `${input.recall.p95} ms`,
+      met: input.recall.samples > 0 && input.recall.p95 < recallP95Limit,
+    },
+    {
+      id: "bytes_per_record",
+      target: "bytes/record <= 1638.4 B (1.6 KB)",
+      observed: `${input.bytesPerRecord} B`,
+      met: input.bytesPerRecord > 0 && input.bytesPerRecord <= 1638.4,
+    },
+    {
+      id: "rss_mib",
+      target: "idle RSS < 80 MiB",
+      observed: `${input.rssMiB} MiB`,
+      met: input.rssMiB > 0 && input.rssMiB < 80,
+    },
+    {
+      id: "forbidden_hit_rate",
+      target: "forbidden-hit rate === 0%",
+      observed: `${input.forbiddenHitRate}%`,
+      met: input.forbiddenHitRate === 0,
+    },
+  ];
+  return {
+    passed: checks.every((check) => check.met),
+    checks,
+  };
+}
+
 interface RecallSample {
   scopeIndex: number;
   subject: string;
@@ -184,9 +350,10 @@ export async function runBenchmark(options: BenchmarkOptions = {}): Promise<Benc
   const queryCount = options.queryCount ?? 40;
   const k = options.k ?? 8;
   const seed = options.seed ?? 0xc0def00d;
+  const multiScope = options.multiScope ?? false;
   const results: ScaleResult[] = [];
   for (const records of scales) {
-    results.push(await runScale(records, queryCount, k, seed));
+    results.push(await runScale(records, queryCount, k, seed, multiScope));
   }
   const conformance = options.includeConformance ? await runAllSuites() : undefined;
   const totals = {
@@ -197,22 +364,30 @@ export async function runBenchmark(options: BenchmarkOptions = {}): Promise<Benc
       arch: process.arch,
       driver: results[0]?.driver ?? "unknown",
     },
-    config: { scales, queryCount, k, seed },
+    config: { scales, queryCount, k, seed, multiScope },
     scales: results,
     ...(conformance ? { conformance } : {}),
   };
   return totals;
 }
 
-async function runScale(records: number, queryCount: number, k: number, seed: number): Promise<ScaleResult> {
+async function runScale(
+  records: number,
+  queryCount: number,
+  k: number,
+  seed: number,
+  multiScope: boolean,
+): Promise<ScaleResult> {
   const workspace = tempWorkspace(`cortex-bench-${records}-`);
   const clock = makeClock();
   const dbPath = join(workspace.dir, "bench.db");
   const engine = new CortexEngine({ dbPath, now: clock.now });
+  let engineClosed = false;
   const human: PrincipalKeypair = generateKeypair("human:bench", "human");
   engine.registerPrincipal(human);
+  const scopeCount = multiScope ? 8 : 3;
   const scopes: string[] = [];
-  for (let index = 0; index < 3; index += 1) {
+  for (let index = 0; index < scopeCount; index += 1) {
     scopes.push(
       engine.createScope(
         { id: `scope:bench-${index}`, name: `Bench scope ${index}`, kind: "private" },
@@ -325,6 +500,7 @@ async function runScale(records: number, queryCount: number, k: number, seed: nu
     const ftsLatencies: number[] = [];
     const vectorLatencies: number[] = [];
     const pprLatencies: number[] = [];
+    const phaseBuckets = emptyPhaseBuckets();
     let forbiddenHits = 0;
     let forbiddenQueries = 0;
     const generalQueries: Array<{ scopeId: string; query: string }> = [];
@@ -342,6 +518,7 @@ async function runScale(records: number, queryCount: number, k: number, seed: nu
       const response = await engine.recall({ scopeId, query, k });
       const recallMs = performance.now() - startedAt;
       recallLatencies.push(recallMs);
+      const { pprMs: reportedPprMs } = pushPhaseSamples(phaseBuckets, response.stats.phases);
       const leaked = response.items.some(
         (item) =>
           item.content.toLowerCase().includes("zephyrquill") ||
@@ -375,8 +552,13 @@ async function runScale(records: number, queryCount: number, k: number, seed: nu
       const vectorMs = performance.now() - vectorStartedAt;
       vectorLatencies.push(vectorMs);
 
-      // Remainder of the recall wall time: ego-graph build + PageRank + fusion.
-      pprLatencies.push(Math.max(0, recallMs - ftsMs - vectorMs));
+      // PPR uses the engine's real phases.pprMs when reported; the wall-time
+      // remainder is only a fallback for an engine without phase telemetry.
+      pprLatencies.push(
+        reportedPprMs !== undefined
+          ? reportedPprMs
+          : Math.max(0, recallMs - ftsMs - vectorMs),
+      );
 
       const legCandidates: Array<[string, number]> = [
         ["fts-evidence", ftsCounts.evidence],
@@ -393,7 +575,43 @@ async function runScale(records: number, queryCount: number, k: number, seed: nu
       }
     }
 
+    // Multi-scope wildcard recall across every scope in the fixture.
+    let multiScopeResult: MultiScopeScaleResult | undefined;
+    if (multiScope) {
+      const wildcardLatencies: number[] = [];
+      const wildcardPhaseBuckets = emptyPhaseBuckets();
+      let wildcardForbiddenHits = 0;
+      let wildcardForbiddenQueries = 0;
+      for (const { query } of generalQueries) {
+        const startedAt = performance.now();
+        const response = await engine.recall({ scopeIds: "*", query, k });
+        wildcardLatencies.push(performance.now() - startedAt);
+        pushPhaseSamples(wildcardPhaseBuckets, response.stats.phases);
+        const leaked = response.items.some(
+          (item) =>
+            item.content.toLowerCase().includes("zephyrquill") ||
+            item.content.toLowerCase().includes("zx-99") ||
+            item.content.toLowerCase().includes("nightfall"),
+        );
+        if (leaked) wildcardForbiddenHits += 1;
+        wildcardForbiddenQueries += 1;
+      }
+      multiScopeResult = {
+        scopes: scopes.length,
+        recall: latencyStats(wildcardLatencies),
+        recallQueries: wildcardForbiddenQueries,
+        phases: toPhaseStats(wildcardPhaseBuckets),
+        forbiddenQueries: wildcardForbiddenQueries,
+        forbiddenHits: wildcardForbiddenHits,
+        forbiddenHitRate:
+          wildcardForbiddenQueries === 0
+            ? 0
+            : round((wildcardForbiddenHits / wildcardForbiddenQueries) * 100, 1),
+      };
+    }
+
     engine.db.exec("PRAGMA wal_checkpoint(TRUNCATE)");
+    const driver = engine.db.driver;
     const counts = {
       evidence: scalar(engine, "SELECT COUNT(*) AS n FROM evidence"),
       beliefs: scalar(engine, "SELECT COUNT(*) AS n FROM beliefs"),
@@ -427,6 +645,40 @@ async function runScale(records: number, queryCount: number, k: number, seed: nu
       medianCandidates: Math.round(median(accumulator.candidates)),
       maxCandidates: accumulator.candidates.reduce((max, value) => Math.max(max, value), 0),
     }));
+    const rssMiB = round(process.memoryUsage().rss / (1024 * 1024), 1);
+
+    // Cold recall: close the warm engine, reopen the same on-disk DB, and time
+    // the very first recall against a cold cache.
+    engine.close();
+    engineClosed = true;
+    let coldRecallMs = 0;
+    const coldQuery = generalQueries[0];
+    if (coldQuery) {
+      const coldEngine = new CortexEngine({ dbPath, now: clock.now });
+      try {
+        const coldStartedAt = performance.now();
+        await coldEngine.recall({ scopeId: coldQuery.scopeId, query: coldQuery.query, k });
+        coldRecallMs = round(performance.now() - coldStartedAt);
+      } finally {
+        coldEngine.close();
+      }
+    }
+
+    const writesStats = latencyStats(writes);
+    const writeToReadableStats = latencyStats(writeToReadable);
+    const recallStats = latencyStats(recallLatencies);
+    const bytesPerRecord = round(dbBytes / storedRecords, 1);
+    const forbiddenHitRate =
+      forbiddenQueries === 0 ? 0 : round((forbiddenHits / forbiddenQueries) * 100, 1);
+    const targets = evaluateTargets({
+      records,
+      writes: writesStats,
+      writeToReadable: writeToReadableStats,
+      recall: recallStats,
+      bytesPerRecord,
+      rssMiB,
+      forbiddenHitRate,
+    });
 
     return {
       records,
@@ -435,30 +687,35 @@ async function runScale(records: number, queryCount: number, k: number, seed: nu
       entities: counts.entities,
       relations: counts.relations,
       scopes: scopes.length,
-      driver: engine.db.driver,
-      writes: latencyStats(writes),
-      writeToReadable: latencyStats(writeToReadable),
-      recall: latencyStats(recallLatencies),
+      driver,
+      writes: writesStats,
+      writeToReadable: writeToReadableStats,
+      recall: recallStats,
+      coldRecallMs,
       recallQueries: forbiddenQueries,
       legs: {
         fts: latencyStats(ftsLatencies),
         vector: latencyStats(vectorLatencies),
         ppr: latencyStats(pprLatencies),
       },
+      phases: toPhaseStats(phaseBuckets),
+      targets,
       arms: armResults,
       dbBytes,
-      bytesPerRecord: round(dbBytes / storedRecords, 1),
+      bytesPerRecord,
       sourceBytes,
       indexBytes,
       indexToSourceRatio: sourceBytes === 0 ? 0 : round(indexBytes / sourceBytes, 2),
       residentVectorBytes: resident.binaryBytes,
       residentVectorCount: resident.vectors,
+      rssMiB,
       forbiddenQueries,
       forbiddenHits,
-      forbiddenHitRate: forbiddenQueries === 0 ? 0 : round((forbiddenHits / forbiddenQueries) * 100, 1),
+      forbiddenHitRate,
+      ...(multiScopeResult ? { multiScope: multiScopeResult } : {}),
     };
   } finally {
-    engine.close();
+    if (!engineClosed) engine.close();
     workspace.dispose();
   }
 }
@@ -547,17 +804,37 @@ export function renderBenchmarkMarkdown(report: BenchmarkReport): string {
     lines.push(renderConformanceMarkdown(report.conformance));
     lines.push("");
   }
+  const triple = (stats: LatencyStats): string => `${stats.p50}/${stats.p95}/${stats.p99}`;
   lines.push("## Latency and footprint");
   lines.push("");
   lines.push(
-    "| Records | Evidence | Beliefs | Write p50/p95/p99 (ms) | Write→readable p50/p95 (ms) | Recall p50/p95/p99 (ms) | Bytes/record | DB file (MiB) | Index/source | Forbidden-hit rate |",
+    "| Records | Evidence | Beliefs | Write p50/p95/p99 (ms) | Write→readable p50/p95 (ms) | Recall p50/p95/p99 (ms) | Cold recall (ms) | RSS (MiB) | Bytes/record | DB file (MiB) | Index/source | Forbidden-hit rate |",
   );
-  lines.push("| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |");
+  lines.push("| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |");
   for (const scale of report.scales) {
     lines.push(
-      `| ${scale.records} | ${scale.evidence} | ${scale.beliefs} | ${scale.writes.p50}/${scale.writes.p95}/${scale.writes.p99} | ${scale.writeToReadable.p50}/${scale.writeToReadable.p95} | ${scale.recall.p50}/${scale.recall.p95}/${scale.recall.p99} | ${scale.bytesPerRecord} | ${round(scale.dbBytes / (1024 * 1024), 1)} | ${scale.indexToSourceRatio}× | ${scale.forbiddenHitRate}% |`,
+      `| ${scale.records} | ${scale.evidence} | ${scale.beliefs} | ${triple(scale.writes)} | ${scale.writeToReadable.p50}/${scale.writeToReadable.p95} | ${triple(scale.recall)} | ${scale.coldRecallMs} | ${scale.rssMiB} | ${scale.bytesPerRecord} | ${round(scale.dbBytes / (1024 * 1024), 1)} | ${scale.indexToSourceRatio}× | ${scale.forbiddenHitRate}% |`,
     );
   }
+  lines.push("");
+  lines.push("### Doc 03 §10 target envelope");
+  lines.push("");
+  lines.push("| Records | Check | Target | Observed | Status |");
+  lines.push("| ---: | --- | --- | ---: | --- |");
+  for (const scale of report.scales) {
+    for (const check of scale.targets.checks) {
+      lines.push(
+        `| ${scale.records} | ${check.id} | ${check.target} | ${check.observed} | ${check.met ? "PASS" : "FAIL"} |`,
+      );
+    }
+  }
+  lines.push("");
+  const totalChecks = report.scales.reduce((sum, scale) => sum + scale.targets.checks.length, 0);
+  const metChecks = report.scales.reduce(
+    (sum, scale) => sum + scale.targets.checks.filter((check) => check.met).length,
+    0,
+  );
+  lines.push(`Envelope checks met: ${metChecks}/${totalChecks}.`);
   lines.push("");
   lines.push("### Per-leg recall latency");
   lines.push("");
@@ -568,10 +845,38 @@ export function renderBenchmarkMarkdown(report: BenchmarkReport): string {
   for (const scale of report.scales) {
     const { fts, vector, ppr } = scale.legs;
     lines.push(
-      `| ${scale.records} | ${fts.p50}/${fts.p95}/${fts.p99} | ${vector.p50}/${vector.p95}/${vector.p99} | ${ppr.p50}/${ppr.p95}/${ppr.p99} | ${scale.recall.p50}/${scale.recall.p95}/${scale.recall.p99} |`,
+      `| ${scale.records} | ${triple(fts)} | ${triple(vector)} | ${triple(ppr)} | ${triple(scale.recall)} |`,
     );
   }
   lines.push("");
+  lines.push("### Per-phase recall latency (from `stats.phases`)");
+  lines.push("");
+  lines.push(
+    "| Records | Visibility p50/p95/p99 (ms) | FTS p50/p95/p99 (ms) | Vector p50/p95/p99 (ms) | PPR p50/p95/p99 (ms) | Fusion p50/p95/p99 (ms) | Excerpt p50/p95/p99 (ms) | DB p50/p95/p99 (ms) |",
+  );
+  lines.push("| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |");
+  for (const scale of report.scales) {
+    const phases = scale.phases;
+    lines.push(
+      `| ${scale.records} | ${triple(phases.visibility)} | ${triple(phases.fts)} | ${triple(phases.vector)} | ${triple(phases.ppr)} | ${triple(phases.fusion)} | ${triple(phases.excerpt)} | ${triple(phases.db)} |`,
+    );
+  }
+  lines.push("");
+  if (report.scales.some((scale) => scale.multiScope)) {
+    lines.push("### Multi-scope wildcard recall");
+    lines.push("");
+    lines.push(
+      "| Records | Scopes | Wildcard recall p50/p95/p99 (ms) | Queries | Forbidden-hit rate |",
+    );
+    lines.push("| ---: | ---: | ---: | ---: | ---: |");
+    for (const scale of report.scales) {
+      if (!scale.multiScope) continue;
+      lines.push(
+        `| ${scale.records} | ${scale.multiScope.scopes} | ${triple(scale.multiScope.recall)} | ${scale.multiScope.recallQueries} | ${scale.multiScope.forbiddenHitRate}% |`,
+      );
+    }
+    lines.push("");
+  }
   for (const scale of report.scales) {
     lines.push(`## Retrieval arms at ${scale.records} records (${scale.recallQueries} queries)`);
     lines.push("");
@@ -585,7 +890,7 @@ export function renderBenchmarkMarkdown(report: BenchmarkReport): string {
   lines.push("## Method");
   lines.push("");
   lines.push(
-    "- Deterministic fixtures: seeded content, fixed clock, 3 private scopes, one forbidden record written then crypto-shredded before every recall sweep.",
+    "- Deterministic fixtures: seeded content, fixed clock, 3 private scopes (8 in `--multi-scope` mode, which adds an 8-scope wildcard recall row per scale), one forbidden record written then crypto-shredded before every recall sweep.",
   );
   lines.push(
     "- `bytes/record` = on-disk DB (plus WAL) divided by stored evidence + belief rows. `index/source` = FTS5 blocks + quantized vectors + audit-chain hashes/signatures + derivation edges, divided by plaintext evidence + belief bytes.",
@@ -594,21 +899,66 @@ export function renderBenchmarkMarkdown(report: BenchmarkReport): string {
     "- Five retrieval arms are the engine's own legs: FTS evidence, FTS belief, dense vector shortlist, HippoRAG-2 personalized PageRank, and RRF fusion/rerank.",
   );
   lines.push(
-    "- Per-leg milliseconds are leg-isolated on the same engine, scope and query: FTS = the two bm25 `MATCH` queries; vector = query embedding + binary-bit shortlist scan + exact Float32 rescore via the in-memory `InMemoryVectorIndex`; PPR = the recall wall remainder (2-hop ego-graph build + personalized PageRank + RRF fusion + payload assembly).",
+    "- Per-leg milliseconds: FTS and vector are leg-isolated on the same engine, scope and query (FTS = the two bm25 `MATCH` queries; vector = query embedding + binary-bit shortlist scan + exact Float32 rescore via the in-memory `InMemoryVectorIndex`). PPR is the engine's real `stats.phases.pprMs` when reported; only an engine with no `phases.pprMs` falls back to the recall wall remainder.",
+  );
+  lines.push(
+    "- Per-phase rows come directly from `response.stats.phases` (`visibilityMs`, `ftsMs`, `vectorMs`, `pprMs`, `fusionMs`, `excerptMs`, `dbMs`) on every measured recall; they are not wall-time estimates.",
+  );
+  lines.push(
+    "- Cold recall is the first recall after closing the warm engine and reopening the same on-disk DB (cold cache); warm recall is the p50/p95/p99 sweep on the long-lived engine. `RSS` is `process.memoryUsage().rss` after the warm sweep.",
   );
   lines.push(
     "- `write→readable` is measured from write start until the first recall that serves the new row. `forbidden-hit rate` counts any recall query that returns the shredded record.",
+  );
+  lines.push(
+    "- Target envelope compares observed numbers directly against Doc 03 §10: write p95 < 5 ms, write→readable p95 < 10 ms, recall p95 < 50 ms (<=100k records) or < 120 ms (1M-scale), bytes/record <= 1638.4 B, RSS < 80 MiB, forbidden-hit rate === 0%. Misses are shown as FAIL.",
   );
   lines.push("");
   return lines.join("\n");
 }
 
+function parseScales(value: string): number[] | undefined {
+  const parsed = value
+    .split(",")
+    .map((entry) => Number(entry.trim()))
+    .filter((entry) => Number.isFinite(entry) && entry > 0)
+    .map((entry) => Math.floor(entry));
+  return parsed.length > 0 ? parsed : undefined;
+}
+
 if (import.meta.main) {
-  const report = await runBenchmark({ scales: [1_000, 10_000, 25_000], queryCount: 40, includeConformance: true });
+  const args = process.argv.slice(2);
+  let scales = [1_000, 10_000, 25_000];
+  let multiScope = false;
+  let writeResults = true;
+  for (let index = 0; index < args.length; index += 1) {
+    const arg = args[index];
+    if (arg === "--scales") {
+      const value = args[index + 1] ?? "";
+      index += 1;
+      const parsed = parseScales(value);
+      if (parsed) scales = parsed;
+    } else if (arg?.startsWith("--scales=")) {
+      const parsed = parseScales(arg.slice("--scales=".length));
+      if (parsed) scales = parsed;
+    } else if (arg === "--multi-scope") {
+      multiScope = true;
+    } else if (arg === "--no-write") {
+      writeResults = false;
+    }
+  }
+  const report = await runBenchmark({
+    scales,
+    queryCount: 40,
+    includeConformance: true,
+    multiScope,
+  });
   const markdown = renderBenchmarkMarkdown(report);
-  const resultsDir = join(import.meta.dir, "..", "results");
-  mkdirSync(resultsDir, { recursive: true });
-  writeFileSync(join(resultsDir, "conformance-report.json"), `${JSON.stringify(report, null, 2)}\n`);
-  writeFileSync(join(resultsDir, "conformance-report.md"), markdown);
+  if (writeResults) {
+    const resultsDir = join(import.meta.dir, "..", "results");
+    mkdirSync(resultsDir, { recursive: true });
+    writeFileSync(join(resultsDir, "conformance-report.json"), `${JSON.stringify(report, null, 2)}\n`);
+    writeFileSync(join(resultsDir, "conformance-report.md"), markdown);
+  }
   console.log(markdown);
 }
