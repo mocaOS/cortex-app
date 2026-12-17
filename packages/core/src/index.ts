@@ -357,5 +357,14 @@ export * from "./predicate-scan.ts";
 // ---- Shared source-prefix filter ----
 //
 // Include/exclude source filtering is one contract across CLI, MCP and SDK;
-// the matcher lives here so no surface can drift from the path-boundary rule.
-export * from "./source-filter.ts";
+// the matchers live here so no surface can drift from the path-boundary rule
+// or from how a belief is attributed through its citations.
+export {
+  MAX_SOURCE_FILTER_ENTRIES,
+  matchesSourceFilter,
+  matchesSourcePrefix,
+  parseSourceFilter,
+  recallItemMatchesSourceFilter,
+  type SourceFilter,
+  type SourceFilterInput,
+} from "./source-filter.ts";

@@ -25,9 +25,9 @@ import {
   listKnowledgePages,
   listScopeConflicts,
   loadKnowledgePage,
-  matchesSourceFilter,
   parseSourceFilter,
   pruneExpiredRecords,
+  recallItemMatchesSourceFilter,
   reembedScopeVectors,
   renderDeletionCertificateMarkdown,
   renderKnowledgePageMarkdown,
@@ -334,25 +334,6 @@ function statsSourcePrefixRows(
 }
 
 /**
- * Does one recalled item belong to the source filter?
- *
- * Evidence is attributable through its own `sourceUri`. A belief is only as
- * attributable as its citations, so it survives when at least one cited
- * evidence row matches; a belief with no citation at all passes only when no
- * include list is active (an exclude-only filter cannot attribute it).
- */
-function recallItemMatchesSourceFilter(item: RecallItem, filter: SourceFilter): boolean {
-  if (item.sourceUri !== undefined) return matchesSourceFilter(item.sourceUri, filter);
-  const citationUris = (item.citations ?? [])
-    .map((citation) => citation.sourceUri)
-    .filter((uri): uri is string => uri !== undefined);
-  if (citationUris.length > 0) {
-    return citationUris.some((uri) => matchesSourceFilter(uri, filter));
-  }
-  return matchesSourceFilter(undefined, filter);
-}
-
-/**
  * Rebuild the fenced block from the surviving items exactly like the daemon:
  * a concrete single scope keeps the single-scope line shape (no `scope=`
  * attribute), while `"*"` and an explicit list stamp `scope=<id>` so a reader
@@ -542,7 +523,7 @@ export class LocalCortexClient implements CortexClientInterface {
         ...response.stats,
         k: requestedK,
         returned: items.length,
-        abstained: empty ? true : response.stats.abstained,
+        abstained: empty,
       },
     };
   }
