@@ -93,6 +93,13 @@ export interface AblationLeverFlags {
   coverageWindow?: boolean;
   comparativeFairness?: boolean;
   predicateScan?: boolean;
+  /* Wave 42 — calibrated dense-only abstention gate (default-ON; `false` disables). */
+  abstentionGate?: boolean;
+  /* Wave 43 — multi-hop chains, coverage selector, graph fast pass, strict FTS skip. */
+  multiHopChains?: boolean;
+  coverageSelector?: boolean;
+  graphFastPass?: boolean;
+  ftsStrictSkip?: boolean;
 }
 
 /**
@@ -341,12 +348,58 @@ export const WAVE36_LEVER_FLAG_MAP: Record<Wave36LeverId, Wave36LeverFlags> = {
   "36D5": ["comparativeFairness"],
 };
 
+/* ------------------------------------------------------- Wave 43 levers */
+
+/**
+ * Ordered Wave 42/43 lever codes, as the checkpoint numbers them.
+ *
+ * `W43A` is the Wave 42 calibrated dense-only abstention gate; `W43B..W43E`
+ * are the Wave 43 retrieval levers (depth-3/4 multi-hop chains, the submodular
+ * coverage-constrained selector, the graph fast pass, and strict FTS skip).
+ */
+export type Wave43LeverId = "W43A" | "W43B" | "W43C" | "W43D" | "W43E";
+
+export interface Wave43LeverSpec {
+  id: Wave43LeverId;
+  /** The flag the code disables (every Wave 43 lever is a single flag). */
+  flag: keyof AblationLeverFlags;
+  name: string;
+}
+
+/**
+ * Wave 43 lever metadata, ordered as the wiring names it.
+ *
+ * Every code names exactly one flag, so a code and its kebab alias
+ * (`W43B` / `multi-hop-chains`) disable the same mechanism. The Wave 27 grid
+ * and `WAVE28_LEVERS` stay frozen so historical matrix columns never shift.
+ */
+export const WAVE43_LEVERS: readonly Wave43LeverSpec[] = [
+  { id: "W43A", flag: "abstentionGate", name: "calibrated dense-only abstention gate" },
+  { id: "W43B", flag: "multiHopChains", name: "depth-3/4 multi-hop chains" },
+  { id: "W43C", flag: "coverageSelector", name: "coverage-constrained evidence selector" },
+  { id: "W43D", flag: "graphFastPass", name: "graph fast pass" },
+  { id: "W43E", flag: "ftsStrictSkip", name: "strict FTS skip" },
+];
+
+/** The flags one Wave 43 lever code disables (always exactly one). */
+export type Wave43LeverFlags = readonly (keyof AblationLeverFlags)[];
+
+/** Code-to-flags lookup; total over {@link Wave43LeverId}. */
+export const WAVE43_LEVER_FLAG_MAP: Record<Wave43LeverId, Wave43LeverFlags> = {
+  W43A: ["abstentionGate"],
+  W43B: ["multiHopChains"],
+  W43C: ["coverageSelector"],
+  W43D: ["graphFastPass"],
+  W43E: ["ftsStrictSkip"],
+};
+
 /** Every flag this module knows, Wave 27 first so old grids keep their order. */
 const ALL_LEVER_FLAGS: readonly (keyof AblationLeverFlags)[] = [
   ...ABLATION_LEVERS,
   ...WAVE28_LEVERS.map((lever) => lever.flag),
   ...WAVE35_LEVERS.flatMap((lever) => WAVE35_LEVER_FLAG_MAP[lever.id]),
   ...WAVE36_LEVERS.flatMap((lever) => WAVE36_LEVER_FLAG_MAP[lever.id]),
+  ...WAVE43_LEVERS.flatMap((lever) => WAVE43_LEVER_FLAG_MAP[lever.id]),
 ];
 
 /**
@@ -363,10 +416,10 @@ function normalizeLeverToken(token: string): string {
 /**
  * Resolves one `--ablate` token into the flags it disables.
  *
- * Wave 28 codes (`L1`..`L8`), Wave 35 codes (`35A1`..`35B4`) and Wave 36 codes
- * (`36A1`, `36D1`..`36D5`) resolve through their maps (a Wave 35 code may name
- * two flags); anything else is matched against a known flag name, separators and
- * case folded.
+ * Wave 28 codes (`L1`..`L8`), Wave 35 codes (`35A1`..`35B4`), Wave 36 codes
+ * (`36A1`, `36D1`..`36D5`) and Wave 43 codes (`W43A`..`W43E`) resolve through
+ * their maps (a Wave 35 code may name two flags); anything else is matched
+ * against a known flag name, separators and case folded.
  */
 function resolveLeverFlags(
   token: string,
@@ -378,6 +431,8 @@ function resolveLeverFlags(
   if (byWave35Code !== undefined) return byWave35Code;
   const byWave36Code = WAVE36_LEVER_FLAG_MAP[folded.toUpperCase() as Wave36LeverId];
   if (byWave36Code !== undefined) return byWave36Code;
+  const byWave43Code = WAVE43_LEVER_FLAG_MAP[folded.toUpperCase() as Wave43LeverId];
+  if (byWave43Code !== undefined) return byWave43Code;
   const normalized = normalizeLeverToken(token);
   const flag = ALL_LEVER_FLAGS.find(
     (candidate) => normalizeLeverToken(candidate) === normalized,
@@ -391,11 +446,13 @@ function resolveLeverFlags(
  *
  * Accepts Wave 28 codes (`L1`, `l3,l5` — case-insensitive), Wave 35 codes
  * (`35A1`..`35B4`, each disabling every flag it names), Wave 36 codes
- * (`36A1`, `36D1`..`36D5`) and flag names in camelCase or kebab-case
- * (`hopChains` / `hop-chains`, `set-risk`, `time-buckets`, `rm3-prf`,
- * `anchor-binding`, `comparative-fairness`), comma-separated, trimmed. An
- * unknown token throws rather than being ignored: a silently dropped lever
- * would make a variant look ablated when it still had every mechanism on.
+ * (`36A1`, `36D1`..`36D5`), Wave 43 codes (`W43A`..`W43E`) and flag names in
+ * camelCase or kebab-case (`hopChains` / `hop-chains`, `set-risk`,
+ * `time-buckets`, `rm3-prf`, `anchor-binding`, `comparative-fairness`,
+ * `abstention-gate`, `multi-hop-chains`, `coverage-selector`,
+ * `graph-fast-pass`, `fts-strict-skip`), comma-separated, trimmed. An unknown
+ * token throws rather than being ignored: a silently dropped lever would make
+ * a variant look ablated when it still had every mechanism on.
  */
 export function parseAblateArg(raw: string): AblationLeverFlags {
   const tokens = raw
@@ -404,7 +461,7 @@ export function parseAblateArg(raw: string): AblationLeverFlags {
     .filter((token) => token.length > 0);
   if (tokens.length === 0) {
     throw new Error(
-      `parseAblateArg: no levers named in "${raw}"; expected Wave 28 codes L1-L8, Wave 35 codes 35A1-35B4, Wave 36 codes 36A1/36D1-36D5 or flag names`,
+      `parseAblateArg: no levers named in "${raw}"; expected Wave 28 codes L1-L8, Wave 35 codes 35A1-35B4, Wave 36 codes 36A1/36D1-36D5, Wave 43 codes W43A-W43E or flag names`,
     );
   }
 
@@ -413,7 +470,7 @@ export function parseAblateArg(raw: string): AblationLeverFlags {
     const resolved = resolveLeverFlags(token);
     if (!resolved || resolved.length === 0) {
       throw new Error(
-        `parseAblateArg: unknown lever "${token}"; expected Wave 28 codes L1-L8, Wave 35 codes 35A1-35B4, Wave 36 codes 36A1/36D1-36D5 or one of: ${ALL_LEVER_FLAGS.join(", ")}`,
+        `parseAblateArg: unknown lever "${token}"; expected Wave 28 codes L1-L8, Wave 35 codes 35A1-35B4, Wave 36 codes 36A1/36D1-36D5, Wave 43 codes W43A-W43E or one of: ${ALL_LEVER_FLAGS.join(", ")}`,
       );
     }
     // A code may name a paired mechanism (`35A1` = selective BM25 + RM3), so
