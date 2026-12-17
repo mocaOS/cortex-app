@@ -329,11 +329,37 @@ export function selectSalientCommunitySubgraph(
 // Structural community-quality diagnostics
 // ---------------------------------------------------------------------------
 
+export type NodeLookupMap =
+  | ReadonlyMap<string, string>
+  | Readonly<Record<string, string>>;
+
 /** Minimal community shape needed to evaluate a partition. */
 export interface CommunityQualityCommunity {
   id: string;
   entityNames: readonly string[];
   evidenceIds: readonly string[];
+  /**
+   * Explicit full membership as node ids (entities + evidence). When present
+   * these take precedence over display labels in `entityNames`.
+   */
+  memberIds?: readonly string[];
+  /**
+   * Explicit entity node ids when `entityNames` carries display labels only.
+   * Evidence nodes still come from `evidenceIds`.
+   */
+  entityIds?: readonly string[];
+}
+
+function lookupNodeMap(
+  map: NodeLookupMap | undefined,
+  key: string,
+): string | undefined {
+  if (!map) return undefined;
+  if (map instanceof Map) return map.get(key);
+  if (Object.prototype.hasOwnProperty.call(map, key)) {
+    return (map as Record<string, string>)[key];
+  }
+  return undefined;
 }
 
 export interface CommunityQualityReport {
@@ -369,22 +395,34 @@ function roundMetric(value: number, digits = 4): number {
  *   `K_c` the summed degree of community `c` and `m` total edge weight;
  * - `avgInternalEdgeDensity`: mean `internal distinct pairs / n(n-1)/2` across
  *   communities with at least two members;
- * - `crossCommunityEdgeRatio`: crossing edge weight / total edge weight;
+ * - `crossCommunityEdgeRatio`: edge weight whose endpoints land in different
+ *   communities / total edge weight. Unassigned nodes each become their own
+ *   singleton community, so edges touching them count as crossing;
  * - `weightedTopicPurity` (optional): member-weighted dominant-domain share
- *   when `nodeDomainById` labels nodes (members without a label are skipped).
+ *   when `nodeDomainById` labels nodes (members without a label are skipped;
+ *   only declared communities are evaluated).
  *
  * Pure and deterministic. Invalid edges (self-loop, non-finite or <= 0
  * weight) are ignored. A node listed in more than one community belongs to
- * the first community in input order.
+ * the first community in input order (it is not added to later communities).
+ * Members come from explicit `memberIds` / `entityIds` when given; otherwise
+ * `evidenceIds` plus `entityNames` mapped through `nodeLabelToId` (display
+ * labels fall back to themselves when no map entry exists).
+ *
+ * Unassigned nodes present in `edges` are treated as singleton communities,
+ * including their `-(k_i / 2m)^2` modularity term, so partial partitions never
+ * inflate modularity.
  */
 export function evaluateCommunityQuality(
   communities: readonly CommunityQualityCommunity[],
   edges: readonly CommunityGraphEdge[],
-  nodeDomainById?: ReadonlyMap<string, string> | Readonly<Record<string, string>>,
+  nodeDomainById?: NodeLookupMap,
+  nodeLabelToId?: NodeLookupMap,
 ): CommunityQualityReport {
+  const declaredCount = communities.length;
   const communityByNode = new Map<string, number>();
   const membersByCommunity: Array<Set<string>> = communities.map(() => new Set<string>());
-  for (let index = 0; index < communities.length; index += 1) {
+  for (let index = 0; index < declaredCount; index += 1) {
     const community = communities[index];
     if (!community) continue;
     const members = membersByCommunity[index] as Set<string>;
@@ -392,14 +430,28 @@ export function evaluateCommunityQuality(
       if (typeof raw !== "string") return;
       const id = raw.trim();
       if (id.length === 0) return;
-      if (!members.has(id)) members.add(id);
-      if (!communityByNode.has(id)) communityByNode.set(id, index);
+      // First community wins strictly: do not add to later communities.
+      if (communityByNode.has(id)) return;
+      communityByNode.set(id, index);
+      members.add(id);
     };
+    const hasExplicitIds =
+      Array.isArray(community.memberIds) || Array.isArray(community.entityIds);
     if (Array.isArray(community.evidenceIds)) {
       for (const id of community.evidenceIds) addMember(id);
     }
-    if (Array.isArray(community.entityNames)) {
-      for (const id of community.entityNames) addMember(id);
+    if (Array.isArray(community.memberIds)) {
+      for (const id of community.memberIds) addMember(id);
+    }
+    if (Array.isArray(community.entityIds)) {
+      for (const id of community.entityIds) addMember(id);
+    }
+    if (!hasExplicitIds && Array.isArray(community.entityNames)) {
+      for (const label of community.entityNames) {
+        if (typeof label !== "string") continue;
+        const mapped = lookupNodeMap(nodeLabelToId, label.trim());
+        addMember(mapped ?? label);
+      }
     }
   }
 
@@ -416,17 +468,30 @@ export function evaluateCommunityQuality(
     nodeDegree.set(edge.target, (nodeDegree.get(edge.target) ?? 0) + edge.weight);
   }
 
-  const internalWeight = communities.map(() => 0);
-  const internalPairs: Array<Set<string>> = communities.map(() => new Set<string>());
+  // Every unassigned node that appears in a valid edge is its own singleton
+  // community: its degree penalty is counted and its edges cross boundaries.
+  const unassignedIds: string[] = [];
+  for (const nodeId of nodeDegree.keys()) {
+    if (!communityByNode.has(nodeId)) unassignedIds.push(nodeId);
+  }
+  unassignedIds.sort(compareStrings);
+  for (const nodeId of unassignedIds) {
+    const index = membersByCommunity.length;
+    communityByNode.set(nodeId, index);
+    membersByCommunity.push(new Set<string>([nodeId]));
+  }
+  const totalCommunityCount = membersByCommunity.length;
+
+  const internalWeight: number[] = Array.from({ length: totalCommunityCount }, () => 0);
+  const internalPairs: Array<Set<string>> = Array.from(
+    { length: totalCommunityCount },
+    () => new Set<string>(),
+  );
   let crossWeight = 0;
   for (const edge of validEdges) {
     const sourceCommunity = communityByNode.get(edge.source);
     const targetCommunity = communityByNode.get(edge.target);
-    if (
-      sourceCommunity !== undefined &&
-      targetCommunity !== undefined &&
-      sourceCommunity === targetCommunity
-    ) {
+    if (sourceCommunity !== undefined && sourceCommunity === targetCommunity) {
       internalWeight[sourceCommunity] =
         (internalWeight[sourceCommunity] ?? 0) + edge.weight;
       const pairKey =
@@ -434,12 +499,12 @@ export function evaluateCommunityQuality(
           ? `${edge.source}\u0000${edge.target}`
           : `${edge.target}\u0000${edge.source}`;
       internalPairs[sourceCommunity]?.add(pairKey);
-    } else if (sourceCommunity !== undefined || targetCommunity !== undefined) {
+    } else {
       crossWeight += edge.weight;
     }
   }
 
-  const communityDegree = communities.map(() => 0);
+  const communityDegree: number[] = Array.from({ length: totalCommunityCount }, () => 0);
   for (const [nodeId, communityIndex] of communityByNode) {
     communityDegree[communityIndex] =
       (communityDegree[communityIndex] ?? 0) + (nodeDegree.get(nodeId) ?? 0);
@@ -448,7 +513,7 @@ export function evaluateCommunityQuality(
   let modularity = 0;
   if (totalWeight > 0) {
     const twoM = 2 * totalWeight;
-    for (let index = 0; index < communities.length; index += 1) {
+    for (let index = 0; index < totalCommunityCount; index += 1) {
       if ((membersByCommunity[index]?.size ?? 0) === 0) continue;
       const internalShare = (internalWeight[index] ?? 0) / totalWeight;
       const degreeShare = (communityDegree[index] ?? 0) / twoM;
@@ -458,7 +523,7 @@ export function evaluateCommunityQuality(
 
   let densitySum = 0;
   let densityCommunities = 0;
-  for (let index = 0; index < communities.length; index += 1) {
+  for (let index = 0; index < declaredCount; index += 1) {
     const size = membersByCommunity[index]?.size ?? 0;
     if (size < 2) continue;
     const possiblePairs = (size * (size - 1)) / 2;
@@ -472,23 +537,15 @@ export function evaluateCommunityQuality(
 
   let weightedTopicPurity: number | undefined;
   if (nodeDomainById) {
-    const lookupDomain = (nodeId: string): string | undefined => {
-      if (nodeDomainById instanceof Map) {
-        return nodeDomainById.get(nodeId);
-      }
-      if (Object.prototype.hasOwnProperty.call(nodeDomainById, nodeId)) {
-        return (nodeDomainById as Record<string, string>)[nodeId];
-      }
-      return undefined;
-    };
     let weightedSum = 0;
     let totalLabelled = 0;
-    for (const members of membersByCommunity) {
-      if (members.size === 0) continue;
+    for (let index = 0; index < declaredCount; index += 1) {
+      const members = membersByCommunity[index];
+      if (!members || members.size === 0) continue;
       const tally = new Map<string, number>();
       let labelled = 0;
       for (const nodeId of members) {
-        const domain = lookupDomain(nodeId);
+        const domain = lookupNodeMap(nodeDomainById, nodeId);
         if (typeof domain !== "string" || domain.length === 0) continue;
         tally.set(domain, (tally.get(domain) ?? 0) + 1);
         labelled += 1;

@@ -25,7 +25,44 @@ import {
 import { searchCommunityIndex } from "../src/community-index.ts";
 import { float32ToBytes, quantizeBinary, uint32ToBytes } from "../src/embedder.ts";
 import { EnrichmentStore } from "../src/enrichment-store.ts";
-import { openDatabase } from "../src/sqlite.ts";
+import { openDatabase, type DatabaseHandle, type SqlValue } from "../src/sqlite.ts";
+
+interface SqlLogEntry {
+  sql: string;
+  rows: number;
+}
+
+/** Thin DatabaseHandle wrapper recording every prepared SQL statement and row count. */
+function spyOnSql(db: DatabaseHandle): { wrapped: DatabaseHandle; log: SqlLogEntry[] } {
+  const log: SqlLogEntry[] = [];
+  const wrapped: DatabaseHandle = {
+    driver: db.driver,
+    path: db.path,
+    exec: (sql) => db.exec(sql),
+    prepare: (sql) => {
+      const statement = db.prepare(sql);
+      const entry: SqlLogEntry = { sql, rows: 0 };
+      log.push(entry);
+      return {
+        run: (...params: SqlValue[]) => statement.run(...params),
+        get: <T = Record<string, unknown>>(...params: SqlValue[]): T | undefined => {
+          const row = statement.get<T>(...params);
+          entry.rows = row === undefined ? 0 : 1;
+          return row;
+        },
+        all: <T = Record<string, unknown>>(...params: SqlValue[]): T[] => {
+          const rows = statement.all<T>(...params);
+          entry.rows = rows.length;
+          return rows;
+        },
+        finalize: () => statement.finalize(),
+      };
+    },
+    transaction: <T>(fn: () => T): T => db.transaction(fn),
+    close: () => db.close(),
+  };
+  return { wrapped, log };
+}
 
 // ---------------------------------------------------------------------------
 // Salience-weighted subgraph selection
@@ -165,6 +202,136 @@ describe("evaluateCommunityQuality", () => {
     expect("weightedTopicPurity" in report).toBe(false);
     expect(report.modularity).toBeCloseTo(0.5, 4);
   });
+
+  test("returns finite zeros for an empty graph", () => {
+    const report = evaluateCommunityQuality([], []);
+    expect(report).toEqual({
+      modularity: 0,
+      avgInternalEdgeDensity: 0,
+      crossCommunityEdgeRatio: 0,
+    });
+  });
+
+  test("treats a singleton community and unassigned neighbour as singletons with negative degree terms", () => {
+    const report = evaluateCommunityQuality(
+      [{ id: "community:single", entityNames: ["solo"], evidenceIds: [] }],
+      [{ source: "solo", target: "outsider", weight: 1 }],
+    );
+    expect(report.modularity).toBeCloseTo(-0.5, 4);
+    expect(report.avgInternalEdgeDensity).toBe(0);
+    expect(report.crossCommunityEdgeRatio).toBeCloseTo(1, 4);
+  });
+
+  test("honours first-community-wins for duplicate membership", () => {
+    const report = evaluateCommunityQuality(
+      [
+        {
+          id: "community:first",
+          entityNames: [],
+          evidenceIds: [],
+          memberIds: ["x", "y"],
+        },
+        {
+          id: "community:second",
+          entityNames: [],
+          evidenceIds: [],
+          memberIds: ["x", "y", "z"],
+        },
+      ],
+      [
+        { source: "x", target: "y", weight: 1 },
+        { source: "y", target: "z", weight: 1 },
+      ],
+      new Map([
+        ["x", "finance"],
+        ["y", "finance"],
+        ["z", "operations"],
+      ]),
+    );
+    // Second community owns only z; x/y are not duplicated into its membership.
+    expect(report.modularity).toBeCloseTo(-0.125, 4);
+    expect(report.avgInternalEdgeDensity).toBeCloseTo(1, 4);
+    expect(report.crossCommunityEdgeRatio).toBeCloseTo(0.5, 4);
+    expect(report.weightedTopicPurity).toBeCloseTo(1, 4);
+  });
+
+  test("treats unassigned nodes as singleton communities in modularity and cross-edge ratio", () => {
+    const withUnassigned = [
+      ...cleanEdges,
+      ...clusterA.map((id) => ({ source: "z_unassigned", target: id, weight: 1 })),
+    ];
+    const report = evaluateCommunityQuality(
+      [
+        { id: "community:a", entityNames: clusterA, evidenceIds: [] },
+        { id: "community:b", entityNames: clusterB, evidenceIds: [] },
+      ],
+      withUnassigned,
+    );
+    // Explicit formula: A 0.125 + B 0.234375 + z singleton -0.015625 = 0.34375.
+    expect(report.modularity).toBeCloseTo(0.34375, 3);
+    // The four edges touching unassigned z cross into the singleton.
+    expect(report.crossCommunityEdgeRatio).toBeCloseTo(0.25, 4);
+  });
+
+  test("maps non-ID display labels through nodeLabelToId and supports explicit member ids", () => {
+    const edges: CommunityGraphEdge[] = [
+      { source: "ent_a", target: "ev_a", weight: 1 },
+      { source: "ent_b", target: "ev_b", weight: 1 },
+    ];
+    const nodeDomains = new Map<string, string>([
+      ["ent_a", "finance"],
+      ["ev_a", "finance"],
+      ["ent_b", "operations"],
+      ["ev_b", "operations"],
+    ]);
+    const labelToId = new Map<string, string>([
+      ["Finance Team", "ent_a"],
+      ["Risk Desk", "ent_b"],
+    ]);
+    const displayCommunities = [
+      { id: "community:a", entityNames: ["Finance Team"], evidenceIds: ["ev_a"] },
+      { id: "community:b", entityNames: ["Risk Desk"], evidenceIds: ["ev_b"] },
+    ];
+
+    // Without the label->id map, display labels are not node ids => partial
+    // partition with unassigned endpoints scores badly.
+    const withoutMap = evaluateCommunityQuality(displayCommunities, edges, nodeDomains);
+    expect(withoutMap.modularity).toBeLessThan(0);
+
+    const viaLabels = evaluateCommunityQuality(
+      displayCommunities,
+      edges,
+      nodeDomains,
+      labelToId,
+    );
+    expect(viaLabels.modularity).toBeCloseTo(0.5, 4);
+    expect(viaLabels.avgInternalEdgeDensity).toBeCloseTo(1, 4);
+    expect(viaLabels.crossCommunityEdgeRatio).toBeCloseTo(0, 4);
+    expect(viaLabels.weightedTopicPurity).toBeCloseTo(1, 4);
+
+    const viaExplicit = evaluateCommunityQuality(
+      [
+        {
+          id: "community:a",
+          entityNames: ["Finance Team"],
+          evidenceIds: [],
+          memberIds: ["ent_a", "ev_a"],
+        },
+        {
+          id: "community:b",
+          entityNames: ["Risk Desk"],
+          evidenceIds: ["ev_b"],
+          entityIds: ["ent_b"],
+        },
+      ],
+      edges,
+      nodeDomains,
+    );
+    expect(viaExplicit.modularity).toBeCloseTo(0.5, 4);
+    expect(viaExplicit.avgInternalEdgeDensity).toBeCloseTo(1, 4);
+    expect(viaExplicit.crossCommunityEdgeRatio).toBeCloseTo(0, 4);
+    expect(viaExplicit.weightedTopicPurity).toBeCloseTo(1, 4);
+  });
 });
 
 // ---------------------------------------------------------------------------
@@ -211,6 +378,56 @@ function randomOrthogonal(query: Float32Array, rng: () => number): Float32Array 
   return normalizeVector(projected);
 }
 
+function addCommunityWithVector(
+  store: EnrichmentStore,
+  visible: Set<string>,
+  input: {
+    scopeId?: string;
+    communityId: string;
+    title: string;
+    summary: string;
+    evidenceId: string;
+    vector: Float32Array;
+    embedderId?: string;
+  },
+): void {
+  const scopeId = input.scopeId ?? SCOPE_A;
+  store.upsertCommunitySummary({
+    scopeId,
+    communityId: input.communityId,
+    title: input.title,
+    summary: input.summary,
+    entityNames: [],
+    evidenceIds: [input.evidenceId],
+    size: 1,
+    cohesion: 0.5,
+    modelId: "model:w41",
+  });
+  store.upsertCommunitySummaryVector({
+    scopeId,
+    communityId: input.communityId,
+    embedderId: input.embedderId ?? EMBEDDER,
+    dim: input.vector.length,
+    binary: uint32ToBytes(quantizeBinary(input.vector)),
+    float: float32ToBytes(input.vector),
+  });
+  visible.add(input.evidenceId);
+}
+
+function plantedVector(
+  query: Float32Array,
+  targetCosine: number,
+  rng: () => number,
+): Float32Array {
+  const orthogonal = randomOrthogonal(query, rng);
+  const combined = new Float32Array(query.length);
+  const orthScale = Math.sqrt(Math.max(0, 1 - targetCosine * targetCosine));
+  for (let i = 0; i < query.length; i += 1) {
+    combined[i] = targetCosine * (query[i] ?? 0) + orthScale * (orthogonal[i] ?? 0);
+  }
+  return normalizeVector(combined);
+}
+
 describe("searchCommunityIndex — binary-shortlisted dense leg at scale", () => {
   test("returns the exact planted top-5 over 300 normalized vectors and enforces scope/embedder isolation", () => {
     const db = openDatabase(":memory:");
@@ -220,73 +437,33 @@ describe("searchCommunityIndex — binary-shortlisted dense leg at scale", () =>
       const rng = makeRng(0x41c0ffee);
       const visible = new Set<string>();
 
-      const addCommunityWithVector = (input: {
-        scopeId?: string;
-        communityId: string;
-        title: string;
-        summary: string;
-        evidenceId: string;
-        vector: Float32Array;
-        embedderId?: string;
-      }): void => {
-        const scopeId = input.scopeId ?? SCOPE_A;
-        store.upsertCommunitySummary({
-          scopeId,
-          communityId: input.communityId,
-          title: input.title,
-          summary: input.summary,
-          entityNames: [],
-          evidenceIds: [input.evidenceId],
-          size: 1,
-          cohesion: 0.5,
-          modelId: "model:w41",
-        });
-        store.upsertCommunitySummaryVector({
-          scopeId,
-          communityId: input.communityId,
-          embedderId: input.embedderId ?? EMBEDDER,
-          dim: input.vector.length,
-          binary: uint32ToBytes(quantizeBinary(input.vector)),
-          float: float32ToBytes(input.vector),
-        });
-        visible.add(input.evidenceId);
-      };
-
       const plantedCosines = [0.99, 0.97, 0.95, 0.93, 0.91];
       for (let rank = 0; rank < plantedCosines.length; rank += 1) {
         const target = plantedCosines[rank] as number;
-        const orthogonal = randomOrthogonal(query, rng);
-        const combined = new Float32Array(DIM);
-        const orthScale = Math.sqrt(Math.max(0, 1 - target * target));
-        for (let i = 0; i < DIM; i += 1) {
-          combined[i] = target * (query[i] ?? 0) + orthScale * (orthogonal[i] ?? 0);
-        }
-        const vector = normalizeVector(combined);
-        addCommunityWithVector({
+        addCommunityWithVector(store, visible, {
           communityId: `community:plant-${rank + 1}`,
           title: `Planted ${rank + 1}`,
           summary: `Planted community ${rank + 1}.`,
           evidenceId: `ev_plant_${rank + 1}`,
-          vector,
+          vector: plantedVector(query, target, rng),
         });
       }
 
       // 295 orthogonal normalized distractor embeddings: cosine 0 to the query.
       for (let index = 1; index <= 295; index += 1) {
         const suffix = String(index).padStart(3, "0");
-        const vector = randomOrthogonal(query, rng);
-        addCommunityWithVector({
+        addCommunityWithVector(store, visible, {
           communityId: `community:noise-${suffix}`,
           title: `Noise ${suffix}`,
           summary: `Unrelated community ${suffix}.`,
           evidenceId: `ev_noise_${suffix}`,
-          vector,
+          vector: randomOrthogonal(query, rng),
         });
       }
 
       // Same scope, different embedder: a perfect-cosine vector that must not
       // be compared against an EMBEDDER query (OB-13).
-      addCommunityWithVector({
+      addCommunityWithVector(store, visible, {
         communityId: "community:foreign-exact",
         title: "Foreign embedder",
         summary: "Foreign embedder exact match.",
@@ -296,7 +473,7 @@ describe("searchCommunityIndex — binary-shortlisted dense leg at scale", () =>
       });
 
       // Other scope, same embedder: a perfect-cosine vector that must never leak.
-      addCommunityWithVector({
+      addCommunityWithVector(store, visible, {
         scopeId: SCOPE_B,
         communityId: "community:scope-b-exact",
         title: "Scope B exact",
@@ -305,7 +482,8 @@ describe("searchCommunityIndex — binary-shortlisted dense leg at scale", () =>
         vector: query,
       });
 
-      const hits = searchCommunityIndex(db, {
+      const { wrapped, log } = spyOnSql(db);
+      const hits = searchCommunityIndex(wrapped, {
         scopeId: SCOPE_A,
         queryTokens: [],
         visibleEvidenceIds: visible,
@@ -313,6 +491,23 @@ describe("searchCommunityIndex — binary-shortlisted dense leg at scale", () =>
         queryVector: query,
         topK: 5,
       });
+
+      // True two-stage fetch: Stage 1 selects only (community_id, binary),
+      // Stage 2 selects float for the 64 shortlisted ids only (< 300 rows).
+      const vectorQueries = log.filter((entry) =>
+        entry.sql.includes("FROM community_summary_vectors"),
+      );
+      expect(vectorQueries).toHaveLength(2);
+      const stage1 = vectorQueries[0]!;
+      expect(stage1.sql).not.toContain("float");
+      expect(stage1.sql).toContain("SELECT community_id, binary");
+      expect(stage1.rows).toBe(300);
+      const stage2 = vectorQueries[1]!;
+      expect(stage2.sql).toContain("float");
+      expect(stage2.sql).toContain("community_id IN (");
+      expect(stage2.sql).toContain("scope_id = ?");
+      expect(stage2.sql).toContain("embedder_id = ?");
+      expect(stage2.rows).toBe(64);
 
       expect(hits.map((hit) => hit.communityId)).toEqual([
         "community:plant-1",
@@ -351,6 +546,68 @@ describe("searchCommunityIndex — binary-shortlisted dense leg at scale", () =>
       });
       expect(otherHits.map((hit) => hit.communityId)).toEqual(["community:foreign-exact"]);
       expect(otherHits[0]!.denseScore).toBeCloseTo(1, 4);
+    } finally {
+      db.close();
+    }
+  });
+
+  test("visibility guard prevents 150 invisible high-similarity communities from evicting 5 visible communities", () => {
+    const db = openDatabase(":memory:");
+    const store = new EnrichmentStore(db, { now: () => NOW });
+    try {
+      const query = normalizeVector(new Float32Array(DIM).fill(1));
+      const rng = makeRng(0x41c0ffee);
+      const visible = new Set<string>();
+      const invisibleSeen = new Set<string>();
+
+      // 150 invisible/retracted communities whose vectors exactly match the
+      // query (Hamming distance 0). Without the visibility-before-truncation
+      // guard they would fill the 64-slot shortlist and evict every visible row.
+      for (let index = 1; index <= 150; index += 1) {
+        const suffix = String(index).padStart(3, "0");
+        addCommunityWithVector(store, invisibleSeen, {
+          communityId: `community:invisible-${suffix}`,
+          title: `Invisible ${suffix}`,
+          summary: `Invisible community ${suffix}.`,
+          evidenceId: `ev_invisible_${suffix}`,
+          vector: query,
+        });
+      }
+
+      const visibleCosines = [0.96, 0.94, 0.92, 0.9, 0.88];
+      for (let rank = 0; rank < visibleCosines.length; rank += 1) {
+        addCommunityWithVector(store, visible, {
+          communityId: `community:visible-${rank + 1}`,
+          title: `Visible ${rank + 1}`,
+          summary: `Visible community ${rank + 1}.`,
+          evidenceId: `ev_visible_${rank + 1}`,
+          vector: plantedVector(query, visibleCosines[rank] as number, rng),
+        });
+      }
+
+      const hits = searchCommunityIndex(db, {
+        scopeId: SCOPE_A,
+        queryTokens: [],
+        visibleEvidenceIds: visible,
+        embedderId: EMBEDDER,
+        queryVector: query,
+        topK: 5,
+      });
+
+      expect(hits.map((hit) => hit.communityId)).toEqual([
+        "community:visible-1",
+        "community:visible-2",
+        "community:visible-3",
+        "community:visible-4",
+        "community:visible-5",
+      ]);
+      expect(hits).toHaveLength(5);
+      for (let rank = 0; rank < visibleCosines.length; rank += 1) {
+        expect(hits[rank]!.denseScore).toBeCloseTo(visibleCosines[rank] as number, 3);
+      }
+      for (const hit of hits) {
+        expect(hit.communityId.startsWith("community:invisible-")).toBe(false);
+      }
     } finally {
       db.close();
     }
