@@ -14,17 +14,15 @@ import {
   CortexError,
   DEFAULT_PRIVATE_SCOPE_ID,
   canonicalize,
-  matchesSourceFilter,
-  matchesSourcePrefix,
   normalizeValueKey,
   parseSourceFilter,
+  recallItemMatchesSourceFilter,
   sha256Hex,
   type BeliefKind,
   type BeliefRecord,
   type CortexEngine,
   type EvidenceMedia,
   type PrincipalKeypair,
-  type RecallItem,
   type RecallResponse,
   type ScopeRecord,
   type ScopeStatsRecord,
@@ -701,40 +699,6 @@ const CHANGE_OF_EVENT: Record<string, string> = {
   "belief.retract": "retracted",
   "belief.approve": "accepted",
 };
-
-/**
- * Does one recalled item survive the caller's source filter?
- *
- * Every attributable URI — the item's own `sourceUri` and every citation's
- * `sourceUri` — participates in the check. Exclude always wins: if *any*
- * attributable URI matches *any* excluded prefix the item is dropped
- * immediately, even when another citation is included or matches. Only after
- * passing the exclude checks does a non-empty include list require at least
- * one attributable URI to match it. An item with no attributable URI falls
- * back to `matchesSourceFilter(undefined, filter)`, which passes an
- * exclude-only filter (nothing to exclude) and fails any include list.
- */
-function recallItemMatchesSourceFilter(item: RecallItem, filter: SourceFilter): boolean {
-  const attributableUris: string[] = [];
-  if (item.sourceUri !== undefined) attributableUris.push(item.sourceUri);
-  for (const citation of item.citations ?? []) {
-    if (citation.sourceUri !== undefined) attributableUris.push(citation.sourceUri);
-  }
-  if (attributableUris.length === 0) {
-    return matchesSourceFilter(undefined, filter);
-  }
-  if (
-    attributableUris.some((uri) =>
-      filter.exclude.some((prefix) => matchesSourcePrefix(uri, prefix)),
-    )
-  ) {
-    return false;
-  }
-  if (filter.include.length === 0) return true;
-  return attributableUris.some((uri) =>
-    filter.include.some((prefix) => matchesSourcePrefix(uri, prefix)),
-  );
-}
 
 async function recall(ctx: ToolContext, args: Args): Promise<ToolOutcome> {
   const scopes = resolveMcpReadScopes(ctx, args);

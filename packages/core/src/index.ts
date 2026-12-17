@@ -368,3 +368,6 @@ export {
   type SourceFilter,
   type SourceFilterInput,
 } from "./source-filter.ts";
+
+// ---- Wave 41 structured evidence locators ----
+export * from "./evidence-locator.ts";
