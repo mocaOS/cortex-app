@@ -24,7 +24,7 @@
  * shared bilingual stopword list.
  */
 
-import { isRetrievalStopword } from "./stopwords.ts";
+import { isRetrievalStopword, retrievalStem } from "./stopwords.ts";
 
 /** Default character budget for one excerpt (≈800 tokens at 4 chars/token). */
 export const DEFAULT_EXCERPT_MAX_CHARS = 3_200;
@@ -412,6 +412,241 @@ function isWhitespaceChar(char: string | undefined): boolean {
   return char === " " || char === "\n" || char === "\t" || char === "\r" || char === undefined;
 }
 
+interface QueryStemWeight {
+  stem: string;
+  weight: number;
+}
+
+interface StructuredLineEntry {
+  ordinal: number;
+  text: string;
+}
+
+interface ScoredStructuredLine extends StructuredLineEntry {
+  score: number;
+  hits: number;
+}
+
+function buildQueryStemWeights(query: string): QueryStemWeight[] {
+  const weights = new Map<string, number>();
+  for (const term of extractQueryTerms(query)) {
+    const stem = retrievalStem(term);
+    if (stem.length < 2) continue;
+    weights.set(stem, (weights.get(stem) ?? 0) + 1);
+  }
+  return [...weights.entries()].map(([stem, weight]) => ({ stem, weight }));
+}
+
+function structuredLineTokenStems(line: string): string[] {
+  const spaced = line
+    .replace(/([\p{Ll}\p{N}])([\p{Lu}])/gu, "$1 $2")
+    .toLowerCase();
+  const tokens = spaced.match(/[\p{L}\p{N}]{2,}/gu) ?? [];
+  return tokens.map((token) => retrievalStem(token));
+}
+
+function scoreStructuredLine(
+  line: string,
+  stemWeights: ReadonlyMap<string, number>,
+): { score: number; hits: number } {
+  const matched = new Set<string>();
+  let coverage = 0;
+  let hits = 0;
+  for (const stem of structuredLineTokenStems(line)) {
+    const weight = stemWeights.get(stem);
+    if (weight === undefined) continue;
+    if (!matched.has(stem)) {
+      matched.add(stem);
+      coverage += weight;
+    }
+    hits += weight;
+  }
+  return { score: coverage * 10 + Math.min(hits, 20), hits };
+}
+
+function truncateStructuredHeader(line: string, limit: number): string {
+  if (limit <= 0) return "";
+  if (line.length <= limit) return line;
+  let cut = limit;
+  const slice = line.slice(0, cut);
+  const breakIndex = Math.max(slice.lastIndexOf(" "), slice.lastIndexOf("\t"));
+  if (breakIndex >= Math.floor(limit * 0.6)) cut = breakIndex;
+  return line.slice(0, cut).trimEnd();
+}
+
+function clipStructuredLine(
+  line: string,
+  stemWeights: readonly QueryStemWeight[],
+  budget: number,
+): string {
+  if (budget <= 0) return "";
+  if (line.length <= budget) return line;
+  const lower = line.toLowerCase();
+  let matchIndex = -1;
+  let matchLength = 0;
+  for (const { stem } of stemWeights) {
+    const index = lower.indexOf(stem);
+    if (index === -1) continue;
+    if (matchIndex === -1 || index < matchIndex) {
+      matchIndex = index;
+      matchLength = stem.length;
+    }
+  }
+  let start =
+    matchIndex === -1
+      ? 0
+      : Math.max(0, matchIndex - Math.floor(budget / 3));
+  if (matchIndex !== -1) {
+    if (matchIndex < start) start = matchIndex;
+    const matchEnd = matchIndex + matchLength;
+    if (matchEnd > start + budget) start = Math.max(0, matchEnd - budget);
+    if (matchIndex < start) start = Math.max(0, matchIndex);
+  }
+  if (start + budget > line.length) start = Math.max(0, line.length - budget);
+  let end = Math.min(line.length, start + budget);
+  if (start > 0 && !isWhitespaceChar(line[start - 1]) && !isWhitespaceChar(line[start])) {
+    for (let index = start; index < Math.min(end, start + 16); index += 1) {
+      if (isWhitespaceChar(line[index])) {
+        if (matchIndex === -1 || index + 1 <= matchIndex) start = index + 1;
+        break;
+      }
+    }
+  }
+  if (end < line.length && !isWhitespaceChar(line[end - 1]) && !isWhitespaceChar(line[end])) {
+    const matchEnd = matchIndex === -1 ? -1 : matchIndex + matchLength;
+    for (let index = end - 1; index > Math.max(start, end - 16); index -= 1) {
+      if (isWhitespaceChar(line[index])) {
+        if (index >= matchEnd) end = index;
+        break;
+      }
+    }
+  }
+  return line.slice(start, end).trim();
+}
+
+function renderStructuredLines(
+  selected: ReadonlyMap<number, string>,
+): string {
+  const ordinals = [...selected.keys()].sort((left, right) => left - right);
+  const groups: string[] = [];
+  let group: string[] = [];
+  let previous = -2;
+  for (const ordinal of ordinals) {
+    const text = selected.get(ordinal);
+    if (text === undefined) continue;
+    if (group.length > 0 && ordinal === previous + 1) {
+      group.push(text);
+    } else {
+      if (group.length > 0) groups.push(group.join("\n"));
+      group = [text];
+    }
+    previous = ordinal;
+  }
+  if (group.length > 0) groups.push(group.join("\n"));
+  return groups.join(WINDOW_SEPARATOR);
+}
+
+/**
+ * Query-line-anchored excerpt for structured/multi-line documents (XML
+ * Markdown, GFM tables, bulleted clauses). Scores compact lines by distinct
+ * query-token coverage after {@link retrievalStem} folding so an `"approved"`
+ * query matches an `"approval"` line, then keeps the compact title/header line
+ * plus the highest-scoring lines and their immediate neighbours inside
+ * `maxChars`. Returns `null` when the document is not line-structured or no
+ * line matches, so the caller falls back to the paragraph window selector.
+ */
+function extractStructuredLineExcerpt(
+  query: string,
+  document: string,
+  maxChars: number,
+  quotes: readonly string[] | undefined,
+): string | null {
+  if (maxChars <= 0 || document.length <= maxChars) return null;
+  if (!document.includes("\n")) return null;
+  // A matched quote must stay verbatim; let the quote-anchored selector own it.
+  if (quotes && quotes.some((quote) => quote.trim().length > 0 && document.includes(quote.trim()))) {
+    return null;
+  }
+  const queryStems = buildQueryStemWeights(query);
+  if (queryStems.length === 0) return null;
+  const stemWeights = new Map<string, number>(
+    queryStems.map(({ stem, weight }) => [stem, weight]),
+  );
+
+  const lines = document.split("\n");
+  const entries: StructuredLineEntry[] = [];
+  for (let index = 0; index < lines.length; index += 1) {
+    const text = (lines[index] ?? "").replace(/\r$/, "");
+    if (text.trim().length > 0) entries.push({ ordinal: entries.length, text });
+  }
+  if (entries.length < 3) return null;
+  const compactLimit = Math.max(96, Math.floor(maxChars * 0.9));
+  const compactCount = entries.filter((entry) => entry.text.length <= compactLimit).length;
+  if (compactCount < 3) return null;
+
+  const scored: ScoredStructuredLine[] = [];
+  for (const entry of entries) {
+    const result = scoreStructuredLine(entry.text, stemWeights);
+    if (result.score > 0) {
+      scored.push({ ...entry, score: result.score, hits: result.hits });
+    }
+  }
+  if (scored.length === 0) return null;
+
+  const rankedSeeds = [...scored].sort(
+    (left, right) =>
+      right.score - left.score ||
+      right.hits - left.hits ||
+      (left.ordinal === 0 ? 1 : 0) - (right.ordinal === 0 ? 1 : 0) ||
+      left.ordinal - right.ordinal,
+  );
+
+  const headerEntry = entries[0];
+  if (headerEntry === undefined) return null;
+  const headerLimit =
+    headerEntry.text.length <= Math.floor(maxChars * 0.5)
+      ? headerEntry.text.length
+      : Math.max(40, Math.min(220, Math.floor(maxChars * 0.35)));
+  const headerText = truncateStructuredHeader(headerEntry.text, headerLimit);
+  if (headerText.length === 0) return null;
+
+  const selected = new Map<number, string>();
+  selected.set(0, headerText);
+
+  const tryAdd = (ordinal: number, text: string): boolean => {
+    const candidate = new Map(selected);
+    candidate.set(ordinal, text);
+    if (renderStructuredLines(candidate).length > maxChars) return false;
+    selected.set(ordinal, text);
+    return true;
+  };
+
+  for (const seed of rankedSeeds) {
+    if (!selected.has(seed.ordinal)) {
+      if (!tryAdd(seed.ordinal, seed.text)) {
+        const baseLength = renderStructuredLines(selected).length;
+        const separatorCost = seed.ordinal === 0 ? 0 : WINDOW_SEPARATOR.length;
+        const available = maxChars - baseLength - separatorCost;
+        if (available >= 16) {
+          const clipped = clipStructuredLine(seed.text, queryStems, available);
+          if (clipped.length > 0) tryAdd(seed.ordinal, clipped);
+        }
+      }
+    }
+    for (const neighbourOrdinal of [seed.ordinal - 1, seed.ordinal + 1]) {
+      if (neighbourOrdinal < 0 || neighbourOrdinal >= entries.length) continue;
+      if (selected.has(neighbourOrdinal)) continue;
+      const neighbour = entries[neighbourOrdinal];
+      if (neighbour === undefined) continue;
+      if (!tryAdd(neighbourOrdinal, neighbour.text)) continue;
+    }
+  }
+
+  if (selected.size < 2) return null;
+  const rendered = renderStructuredLines(selected);
+  return rendered.length > 0 && rendered.length <= maxChars ? rendered : null;
+}
+
 export interface PackRecallItemsOptions {
   query: string;
   k: number;
@@ -431,6 +666,21 @@ export interface PackedRecallResult<T> {
 
 function countTokens<T extends { content: string }>(items: readonly T[]): number {
   return items.reduce((sum, item) => sum + estimateTokensCount(item.content), 0);
+}
+
+function excerptItemContent(
+  query: string,
+  content: string,
+  maxChars: number,
+  quotes: readonly string[] | undefined,
+  maxWindows: number,
+): string {
+  const structured = extractStructuredLineExcerpt(query, content, maxChars, quotes);
+  if (structured !== null) return structured;
+  return extractMultiWindowExcerpt(query, content, maxChars, {
+    quotes,
+    maxWindows,
+  });
 }
 
 /**
@@ -480,11 +730,12 @@ export function packRecallItems<T extends { id: string; content: string }>(
         if (options.fullContent === true) {
           content = item.content.slice(0, charBudget);
         } else {
-          content = extractMultiWindowExcerpt(
+          content = excerptItemContent(
             options.query,
             item.content,
             charBudget,
-            { quotes: options.quotesById?.get(item.id) },
+            options.quotesById?.get(item.id),
+            2,
           );
         }
         if (content !== item.content) excerptedCount += 1;
@@ -508,38 +759,81 @@ export function packRecallItems<T extends { id: string; content: string }>(
     selected.length,
   ).fill(undefined);
   let remainingChars = totalCharBudget;
-  let pendingIndices = selected.map((_, index) => index);
 
-  // Water-filling pass: short items claim their exact length so they stay
-  // verbatim; their unused share is what the long items divide below.
-  while (pendingIndices.length > 0) {
-    const share = remainingChars / pendingIndices.length;
-    const shortPosition = pendingIndices.findIndex(
-      (index) => (selected[index]?.content.length ?? 0) <= share,
-    );
-    if (shortPosition === -1) break;
-    const shortIndex = pendingIndices[shortPosition];
-    if (shortIndex === undefined) break;
-    const length = selected[shortIndex]?.content.length ?? 0;
-    budgets[shortIndex] = length;
-    remainingChars -= length;
-    pendingIndices = pendingIndices.filter(
-      (_value, position) => position !== shortPosition,
-    );
+  // Rank-weighted water-filling with a guaranteed per-item floor. Short items
+  // (<= minItemChars) claim their exact length so they stay 100% verbatim.
+  // Long items are guaranteed the floor plus a modest rank-weighted share
+  // (rank 1: 1.5, ranks 2-3: 1.25, ranks 4+: 1.0) of what remains; items whose
+  // weighted share covers their whole content are finalized verbatim and their
+  // unused room returns to the pool. Any item whose weighted share falls below
+  // the floor is frozen at the floor first, so no candidate that fits is ever
+  // dropped unfairly when the budget is tight.
+  const rankWeight = (index: number): number =>
+    index === 0 ? 1.5 : index <= 2 ? 1.25 : 1.0;
+
+  for (let index = 0; index < selected.length; index += 1) {
+    const length = selected[index]?.content.length ?? 0;
+    if (length <= minItemChars) {
+      budgets[index] = length;
+      remainingChars -= length;
+    }
   }
 
-  if (pendingIndices.length > 0) {
-    const weights = pendingIndices.map((index) =>
-      index === 0 ? 1.25 : index === 1 ? 1.1 : 1,
+  let activeIndices = selected
+    .map((_item, index) => index)
+    .filter(
+      (index) =>
+        budgets[index] === undefined &&
+        (selected[index]?.content.length ?? 0) > minItemChars,
     );
-    const weightSum = weights.reduce((sum, weight) => sum + weight, 0);
-    pendingIndices.forEach((index, position) => {
-      const share = Math.floor(
-        (remainingChars * (weights[position] ?? 1)) / weightSum,
-      );
-      // Multiples of four keep ceil(share / 4) exact in token space.
-      budgets[index] = Math.max(0, share - (share % 4));
-    });
+
+  while (activeIndices.length > 0) {
+    const weightSum = activeIndices.reduce(
+      (sum, index) => sum + rankWeight(index),
+      0,
+    );
+    const shares = new Map<number, number>();
+    for (const index of activeIndices) {
+      shares.set(index, (remainingChars * rankWeight(index)) / weightSum);
+    }
+    const contentLength = (index: number): number =>
+      selected[index]?.content.length ?? 0;
+
+    // 1. Freeze items whose weighted share cannot meet the minimum floor.
+    const underFloor = activeIndices.filter(
+      (index) => (shares.get(index) ?? 0) < minItemChars,
+    );
+    if (underFloor.length > 0) {
+      for (const index of underFloor) {
+        budgets[index] = minItemChars;
+        remainingChars -= minItemChars;
+      }
+      const frozen = new Set(underFloor);
+      activeIndices = activeIndices.filter((index) => !frozen.has(index));
+      continue;
+    }
+
+    // 2. An item whose share covers its whole content becomes verbatim and
+    //    releases its unused allocation back to the pool.
+    const finalizeIndex = activeIndices
+      .filter((index) => contentLength(index) <= (shares.get(index) ?? 0))
+      .sort((left, right) => contentLength(left) - contentLength(right))[0];
+    if (finalizeIndex !== undefined) {
+      const length = contentLength(finalizeIndex);
+      budgets[finalizeIndex] = length;
+      remainingChars -= length;
+      activeIndices = activeIndices.filter((index) => index !== finalizeIndex);
+      continue;
+    }
+
+    // 3. Modest rank-weighted split; multiples of four keep ceil(share / 4)
+    //    exact in token space and never overshoot the remaining budget.
+    for (const index of activeIndices) {
+      const share = Math.floor(shares.get(index) ?? 0);
+      const aligned = share - (share % 4);
+      budgets[index] = aligned >= minItemChars ? aligned : share;
+    }
+    activeIndices = [];
   }
 
   const items: T[] = [];
@@ -550,14 +844,12 @@ export function packRecallItems<T extends { id: string; content: string }>(
       items.push(item);
       return;
     }
-    const content = extractMultiWindowExcerpt(
+    const content = excerptItemContent(
       options.query,
       item.content,
       budget,
-      {
-        quotes: options.quotesById?.get(item.id),
-        maxWindows: budget >= 800 ? 2 : 1,
-      },
+      options.quotesById?.get(item.id),
+      budget >= 800 ? 2 : 1,
     );
     if (content !== item.content) excerptedCount += 1;
     items.push({ ...item, content });
