@@ -33,7 +33,13 @@
  * - every returned number is finite.
  */
 
-import { bytesToFloat32, cosineFloat32 } from "./embedder.ts";
+import {
+  bytesToFloat32,
+  bytesToUint32,
+  cosineFloat32,
+  hammingDistance,
+  quantizeBinary,
+} from "./embedder.ts";
 import { minMaxNormalize } from "./fusion.ts";
 import { bindParams, type DatabaseHandle } from "./sqlite.ts";
 
@@ -54,6 +60,15 @@ const FTS_WEIGHT = 0.4;
 const FTS_ONLY_WEIGHT = 0.75;
 /** Cap on distinct query tokens handed to FTS5. */
 const MAX_FTS_TOKENS = 32;
+/**
+ * Dense leg scan bound. At or below this many stored community vectors the
+ * exact Float32 cosine scan is cheap enough (and stays byte-identical to the
+ * original loop). Above it, stage 1 shortlists by sign-bit Hamming distance
+ * before stage 2 decodes exact Float32 vectors for the shortlist only.
+ */
+const DENSE_EXACT_SCAN_LIMIT = 128;
+const DENSE_SHORTLIST_MIN = 64;
+const DENSE_SHORTLIST_MULTIPLIER = 8;
 
 // ---------------------------------------------------------------------------
 // Public shapes
@@ -114,7 +129,12 @@ interface FtsRow {
   rank: number;
 }
 
-interface VectorRow {
+interface CommunityBinaryVectorRow {
+  community_id: string;
+  binary: Uint8Array | null;
+}
+
+interface CommunityFloatVectorRow {
   community_id: string;
   float: Uint8Array | null;
 }
@@ -257,11 +277,54 @@ function ftsLeg(
 }
 
 /**
+ * Community ids whose visible provenance survives the caller's visibility set.
+ *
+ * Stage-1 Hamming truncation must never let an invisible/retracted community
+ * crowd a visible one out of the shortlist, so the dense leg filters to this
+ * set before ranking binary distances.
+ */
+function loadVisibleCommunityIds(
+  db: DatabaseHandle,
+  scopeId: string,
+  visibleEvidenceIds: ReadonlySet<string>,
+): Set<string> {
+  const visible = new Set<string>();
+  let rows: Array<{ community_id: string; evidence_ids_json: string | null }>;
+  try {
+    rows = db
+      .prepare(
+        `SELECT community_id, evidence_ids_json
+         FROM community_summaries
+         WHERE scope_id = ?`,
+      )
+      .all<{ community_id: string; evidence_ids_json: string | null }>(
+        ...bindParams([scopeId]),
+      );
+  } catch {
+    return visible;
+  }
+  for (const row of rows) {
+    if (!row) continue;
+    if (typeof row.community_id !== "string" || row.community_id.length === 0) continue;
+    const evidenceIds = parseEvidenceIds(row.evidence_ids_json);
+    if (evidenceIds.some((id) => visibleEvidenceIds.has(id))) {
+      visible.add(row.community_id);
+    }
+  }
+  return visible;
+}
+
+/**
  * Dense leg: exact `(scope_id, embedder_id, dim)` match, then cosine.
  *
  * The strict triple is the stamped-embedder rule: a vector produced by another
  * model (or another width of the same model) is a different space and is never
  * compared against this query vector. Vectors below `minCosine` are dropped.
+ *
+ * Two-stage SQL fetch: stage 1 projects only `(community_id, binary)` over the
+ * section (zero `float` blobs loaded); stage 2 fetches `float` only for the
+ * shortlisted community ids. At `<= 128` rows every visible row is fetched in
+ * stage 2 so the exact scan stays byte-identical to the original loop.
  */
 function denseLeg(
   db: DatabaseHandle,
@@ -269,32 +332,110 @@ function denseLeg(
   embedderId: string,
   queryVector: Float32Array,
   minCosine: number,
+  topK: number,
+  visibleCommunityIds: ReadonlySet<string>,
 ): Map<string, number> {
   const scores = new Map<string, number>();
   const dim = queryVector.length;
-  if (dim === 0) return scores;
-  let rows: VectorRow[];
+  if (dim === 0 || visibleCommunityIds.size === 0) return scores;
+
+  // ---- stage 1: binary-only projection over the strict partition ----
+  let rows: CommunityBinaryVectorRow[];
   try {
     rows = db
       .prepare(
-        `SELECT community_id, float FROM community_summary_vectors
+        `SELECT community_id, binary FROM community_summary_vectors
          WHERE scope_id = ? AND embedder_id = ? AND dim = ?`,
       )
-      .all<VectorRow>(...bindParams([scopeId, embedderId, dim]));
+      .all<CommunityBinaryVectorRow>(...bindParams([scopeId, embedderId, dim]));
   } catch {
     return scores;
   }
-  for (const row of rows) {
-    if (typeof row.community_id !== "string" || row.community_id.length === 0) continue;
-    if (!(row.float instanceof Uint8Array)) continue;
-    if (row.float.byteLength < dim * 4) continue;
-    const vector = bytesToFloat32(row.float);
+  if (rows.length === 0) return scores;
+
+  const shortlist: string[] = [];
+  if (rows.length <= DENSE_EXACT_SCAN_LIMIT) {
+    // Exact scan path: fetch every visible row in stage 2 (<=128 rows).
+    const seen = new Set<string>();
+    for (const row of rows) {
+      if (!row) continue;
+      if (typeof row.community_id !== "string" || row.community_id.length === 0) continue;
+      if (!visibleCommunityIds.has(row.community_id)) continue;
+      if (seen.has(row.community_id)) continue;
+      seen.add(row.community_id);
+      shortlist.push(row.community_id);
+    }
+  } else {
+    const words = Math.max(1, Math.ceil(dim / 32));
+    const queryBits = quantizeBinary(queryVector);
+    const shortlistSize = Math.max(topK * DENSE_SHORTLIST_MULTIPLIER, DENSE_SHORTLIST_MIN);
+    const candidates: Array<{ communityId: string; distance: number; index: number }> = [];
+    for (let index = 0; index < rows.length; index += 1) {
+      const row = rows[index];
+      if (!row) continue;
+      if (typeof row.community_id !== "string" || row.community_id.length === 0) continue;
+      // Visibility guard happens BEFORE Hamming truncation.
+      if (!visibleCommunityIds.has(row.community_id)) continue;
+      const binary = row.binary;
+      if (!(binary instanceof Uint8Array) || binary.byteLength < words * 4) continue;
+      const bits = bytesToUint32(binary);
+      if (bits.length < words) continue;
+      candidates.push({
+        communityId: row.community_id,
+        distance: hammingDistance(queryBits, bits),
+        index,
+      });
+    }
+    if (candidates.length === 0) return scores;
+    // Deterministic order: Hamming asc, communityId asc, then source row order.
+    candidates.sort(
+      (a, b) =>
+        a.distance - b.distance ||
+        compareIds(a.communityId, b.communityId) ||
+        a.index - b.index,
+    );
+    const limit = Math.max(1, Math.min(shortlistSize, candidates.length));
+    for (const entry of candidates.slice(0, limit)) shortlist.push(entry.communityId);
+  }
+  if (shortlist.length === 0) return scores;
+
+  // ---- stage 2: fetch `float` only for shortlisted community ids ----
+  const floats = new Map<string, Uint8Array>();
+  for (const batch of chunk(shortlist, ID_CHUNK)) {
+    if (batch.length === 0) continue;
+    let fetched: CommunityFloatVectorRow[];
+    try {
+      fetched = db
+        .prepare(
+          `SELECT community_id, float FROM community_summary_vectors
+           WHERE scope_id = ? AND embedder_id = ? AND dim = ?
+             AND community_id IN (${placeholders(batch.length)})`,
+        )
+        .all<CommunityFloatVectorRow>(
+          ...bindParams([scopeId, embedderId, dim, ...batch]),
+        );
+    } catch {
+      continue;
+    }
+    for (const row of fetched) {
+      if (!row) continue;
+      if (typeof row.community_id !== "string" || row.community_id.length === 0) continue;
+      if (!(row.float instanceof Uint8Array)) continue;
+      floats.set(row.community_id, row.float);
+    }
+  }
+
+  for (const communityId of shortlist) {
+    const float = floats.get(communityId);
+    if (!float) continue;
+    if (float.byteLength < dim * 4) continue;
+    const vector = bytesToFloat32(float);
     if (vector.length !== dim) continue;
     const cosine = cosineFloat32(queryVector, vector);
     if (!Number.isFinite(cosine)) continue;
     if (cosine < minCosine) continue;
-    const prior = scores.get(row.community_id);
-    if (prior === undefined || cosine > prior) scores.set(row.community_id, cosine);
+    const prior = scores.get(communityId);
+    if (prior === undefined || cosine > prior) scores.set(communityId, cosine);
   }
   return scores;
 }
@@ -347,6 +488,8 @@ export function searchCommunityIndex(
         embedderId,
         queryVector as Float32Array,
         normalizeMinCosine(options.minCosine),
+        topK,
+        loadVisibleCommunityIds(db, scopeId, visibleEvidenceIds),
       )
     : new Map<string, number>();
 
