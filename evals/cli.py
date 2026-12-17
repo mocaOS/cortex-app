@@ -19,6 +19,9 @@ input, 2 usage error.
   stability      Verdict stability across reruns (flip rate, k-of-n, hard gate).
   brittleness    Median perturbations to failure with censored survivors.
   sample         Blended human-review sample (failure/uncertain/random).
+  cluster-ci     Cluster-aware bootstrap 95% CI for correlated per-item scores.
+  composite-ci   Suite-weighted composite bootstrap 95% CI.
+  paired-scores  Continuous paired before/after scores with sign test and CI.
 """
 
 from __future__ import annotations
@@ -43,13 +46,16 @@ from evals.lib.stats import (  # noqa: E402
     build_heatmap,
     calibrate_cascade,
     check_leakage,
+    cluster_bootstrap_ci,
     compare_paired,
+    composite_bootstrap_ci,
     compute_iaa,
     estimate_judge_rate,
     evaluate_retrieval,
     find_outliers,
     load_pairs_from_records,
     load_pairs_from_sides,
+    paired_continuous_compare,
     parse_blend,
     parse_test_pairs,
     slice_rates,
@@ -188,7 +194,83 @@ def build_parser() -> argparse.ArgumentParser:
     p_samp.add_argument("--passed-field", default="all_checks_passed")
     p_samp.add_argument("--json", action="store_true")
 
+    p_cc = sub.add_parser("cluster-ci", help="Cluster-aware bootstrap 95%% CI for correlated per-item scores")
+    p_cc.add_argument("--input", type=Path, required=True,
+                      help="JSON/JSONL items {cluster, value} or [cluster, value]")
+    p_cc.add_argument("--seed", type=int, default=42)
+    p_cc.add_argument("--resamples", type=int, default=2000)
+    p_cc.add_argument("--alpha", type=float, default=0.05)
+    p_cc.add_argument("--json", action="store_true")
+
+    p_comp = sub.add_parser("composite-ci", help="Suite-weighted composite bootstrap 95%% CI")
+    p_comp.add_argument("--input", type=Path, required=True,
+                        help="JSON mapping suite -> {weight, scores} (or {suites: {...}})")
+    p_comp.add_argument("--seed", type=int, default=42)
+    p_comp.add_argument("--resamples", type=int, default=2000)
+    p_comp.add_argument("--alpha", type=float, default=0.05)
+    p_comp.add_argument("--json", action="store_true")
+
+    p_ps = sub.add_parser("paired-scores",
+                          help="Continuous paired before/after scores with sign test and bootstrap CI")
+    p_ps.add_argument("--before", type=Path, required=True,
+                      help="Before scores: mapping id -> score, or records {id, score}")
+    p_ps.add_argument("--after", type=Path, required=True,
+                      help="After scores: mapping id -> score, or records {id, score}")
+    p_ps.add_argument("--seed", type=int, default=42)
+    p_ps.add_argument("--resamples", type=int, default=2000)
+    p_ps.add_argument("--tie-eps", type=float, default=1e-6)
+    p_ps.add_argument("--json", action="store_true")
+
     return parser
+
+
+def _coerce_cli_score(value: Any, label: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise EvalStatsError(f"{label} must be numeric, got {value!r}")
+    number = float(value)
+    if number != number or number in (float("inf"), float("-inf")):
+        raise EvalStatsError(f"{label} must be finite, got {value!r}")
+    return number
+
+
+def _load_score_map(data: Any, side: str) -> dict[str, float]:
+    """Load a key -> score map from a JSON mapping or JSON/JSONL record list."""
+    if isinstance(data, dict):
+        for key in ("scores", "records"):
+            if key in data and isinstance(data[key], (dict, list)):
+                data = data[key]
+                break
+    if isinstance(data, dict):
+        scores: dict[str, float] = {}
+        for raw_key, raw_value in data.items():
+            key = str(raw_key)
+            if key in scores:
+                raise EvalStatsError(f"duplicate key {key!r} in --{side}")
+            scores[key] = _coerce_cli_score(raw_value, f"--{side}[{key!r}]")
+        if not scores:
+            raise EvalStatsError(f"--{side} score mapping is empty")
+        return scores
+    if isinstance(data, list):
+        scores = {}
+        for idx, row in enumerate(data):
+            if not isinstance(row, dict):
+                raise EvalStatsError(f"--{side} record index {idx} must be a JSON object")
+            raw_key = row.get("id", row.get("query_id"))
+            if raw_key is None:
+                raise EvalStatsError(f"--{side} record index {idx} needs an 'id'")
+            raw_value = row.get("score", row.get("value"))
+            if raw_value is None:
+                raise EvalStatsError(f"--{side} record index {idx} needs a 'score'")
+            key = str(raw_key)
+            if key in scores:
+                raise EvalStatsError(f"duplicate key {key!r} in --{side}")
+            scores[key] = _coerce_cli_score(raw_value, f"--{side}[{key!r}]")
+        if not scores:
+            raise EvalStatsError(f"--{side} score records are empty")
+        return scores
+    raise EvalStatsError(
+        f"--{side} must be a JSON mapping of id -> score or a JSON/JSONL list of {{id, score}} records"
+    )
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -320,6 +402,39 @@ def main(argv: list[str] | None = None) -> int:
             )
             _emit(result, args.json)
             return EXIT_OK
+
+        if args.command == "cluster-ci":
+            result = cluster_bootstrap_ci(
+                load_json_or_jsonl(args.input),
+                seed=args.seed,
+                resamples=args.resamples,
+                alpha=args.alpha,
+            )
+            _emit(result, args.json)
+            return EXIT_OK
+
+        if args.command == "composite-ci":
+            result = composite_bootstrap_ci(
+                load_json_or_jsonl(args.input),
+                seed=args.seed,
+                resamples=args.resamples,
+                alpha=args.alpha,
+            )
+            _emit(result, args.json)
+            return EXIT_OK
+
+        if args.command == "paired-scores":
+            before_map = _load_score_map(load_json_or_jsonl(args.before), "before")
+            after_map = _load_score_map(load_json_or_jsonl(args.after), "after")
+            result = paired_continuous_compare(
+                before_map,
+                after_map,
+                seed=args.seed,
+                resamples=args.resamples,
+                tie_eps=args.tie_eps,
+            )
+            _emit(result, args.json)
+            return EXIT_FAIL if result["verdict"] == "regressed" else EXIT_OK
 
     except EvalStatsError as exc:
         print(f"error: {exc}", file=sys.stderr)
