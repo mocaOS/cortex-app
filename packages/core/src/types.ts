@@ -7,6 +7,7 @@
  */
 
 import type { ScopeOntology } from "./ontology.ts";
+import type { EvidenceLocator } from "./evidence-locator.ts";
 
 export type ScopeKind = "private" | "team" | "org";
 
@@ -647,6 +648,8 @@ export interface RecallCitation {
   contentHash: string;
   quote?: string;
   sourceUri?: string;
+  /** Optional structured source coordinates for the cited evidence. */
+  locator?: EvidenceLocator;
 }
 
 export interface ContestedAlternative {
@@ -675,6 +678,8 @@ export interface RecallItem {
   citations?: RecallCitation[];
   contestedAlternatives?: ContestedAlternative[];
   derivedFrom?: string[];
+  /** Optional structured source coordinates for this item's evidence. */
+  locator?: EvidenceLocator;
 }
 
 export interface RecallLegStats {

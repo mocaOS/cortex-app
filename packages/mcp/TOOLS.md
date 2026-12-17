@@ -501,6 +501,94 @@ Propose a belief derived from existing evidence or beliefs. Required: `operation
         }
       }
     },
+    "EvidenceLocator": {
+      "type": "object",
+      "required": [
+        "kind"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "kind": {
+          "enum": [
+            "page",
+            "section",
+            "lines",
+            "table_cell",
+            "xml_path",
+            "image",
+            "document"
+          ]
+        },
+        "sourceUri": {
+          "type": "string"
+        },
+        "contentHash": {
+          "type": "string"
+        },
+        "page": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "pageEnd": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "headingPath": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "section": {
+          "type": "string"
+        },
+        "startLine": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "endLine": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "sheet": {
+          "type": "string"
+        },
+        "row": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "column": {
+          "type": "string"
+        },
+        "cellRange": {
+          "type": "string"
+        },
+        "xmlPath": {
+          "type": "string"
+        },
+        "parentSourceUri": {
+          "type": "string"
+        },
+        "parentEvidenceId": {
+          "type": "string"
+        },
+        "imageSha256": {
+          "type": "string"
+        },
+        "mediaName": {
+          "type": "string"
+        },
+        "derivedCaption": {
+          "type": "boolean"
+        },
+        "validAt": {
+          "type": "number"
+        },
+        "recordedAt": {
+          "type": "number"
+        }
+      }
+    },
     "Citation": {
       "type": "object",
       "required": [
@@ -544,6 +632,12 @@ Propose a belief derived from existing evidence or beliefs. Required: `operation
         },
         "source_class": {
           "$ref": "#/$defs/SourceClass"
+        },
+        "locator": {
+          "$ref": "#/$defs/EvidenceLocator"
+        },
+        "locator_label": {
+          "type": "string"
         }
       }
     },
@@ -694,6 +788,12 @@ Propose a belief derived from existing evidence or beliefs. Required: `operation
             "bound",
             "control"
           ]
+        },
+        "locator": {
+          "$ref": "#/$defs/EvidenceLocator"
+        },
+        "locator_label": {
+          "type": "string"
         }
       }
     },
@@ -1178,6 +1278,94 @@ Retract knowledge by exactly one target, always with a `reason`: `evidence_id` (
         }
       }
     },
+    "EvidenceLocator": {
+      "type": "object",
+      "required": [
+        "kind"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "kind": {
+          "enum": [
+            "page",
+            "section",
+            "lines",
+            "table_cell",
+            "xml_path",
+            "image",
+            "document"
+          ]
+        },
+        "sourceUri": {
+          "type": "string"
+        },
+        "contentHash": {
+          "type": "string"
+        },
+        "page": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "pageEnd": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "headingPath": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "section": {
+          "type": "string"
+        },
+        "startLine": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "endLine": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "sheet": {
+          "type": "string"
+        },
+        "row": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "column": {
+          "type": "string"
+        },
+        "cellRange": {
+          "type": "string"
+        },
+        "xmlPath": {
+          "type": "string"
+        },
+        "parentSourceUri": {
+          "type": "string"
+        },
+        "parentEvidenceId": {
+          "type": "string"
+        },
+        "imageSha256": {
+          "type": "string"
+        },
+        "mediaName": {
+          "type": "string"
+        },
+        "derivedCaption": {
+          "type": "boolean"
+        },
+        "validAt": {
+          "type": "number"
+        },
+        "recordedAt": {
+          "type": "number"
+        }
+      }
+    },
     "Citation": {
       "type": "object",
       "required": [
@@ -1221,6 +1409,12 @@ Retract knowledge by exactly one target, always with a `reason`: `evidence_id` (
         },
         "source_class": {
           "$ref": "#/$defs/SourceClass"
+        },
+        "locator": {
+          "$ref": "#/$defs/EvidenceLocator"
+        },
+        "locator_label": {
+          "type": "string"
         }
       }
     },
@@ -1371,6 +1565,12 @@ Retract knowledge by exactly one target, always with a `reason`: `evidence_id` (
             "bound",
             "control"
           ]
+        },
+        "locator": {
+          "$ref": "#/$defs/EvidenceLocator"
+        },
+        "locator_label": {
+          "type": "string"
         }
       }
     },
@@ -2012,6 +2212,94 @@ Read-only, scope-filtered graph inspection; `mode` picks the view and each mode 
         }
       }
     },
+    "EvidenceLocator": {
+      "type": "object",
+      "required": [
+        "kind"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "kind": {
+          "enum": [
+            "page",
+            "section",
+            "lines",
+            "table_cell",
+            "xml_path",
+            "image",
+            "document"
+          ]
+        },
+        "sourceUri": {
+          "type": "string"
+        },
+        "contentHash": {
+          "type": "string"
+        },
+        "page": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "pageEnd": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "headingPath": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "section": {
+          "type": "string"
+        },
+        "startLine": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "endLine": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "sheet": {
+          "type": "string"
+        },
+        "row": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "column": {
+          "type": "string"
+        },
+        "cellRange": {
+          "type": "string"
+        },
+        "xmlPath": {
+          "type": "string"
+        },
+        "parentSourceUri": {
+          "type": "string"
+        },
+        "parentEvidenceId": {
+          "type": "string"
+        },
+        "imageSha256": {
+          "type": "string"
+        },
+        "mediaName": {
+          "type": "string"
+        },
+        "derivedCaption": {
+          "type": "boolean"
+        },
+        "validAt": {
+          "type": "number"
+        },
+        "recordedAt": {
+          "type": "number"
+        }
+      }
+    },
     "Citation": {
       "type": "object",
       "required": [
@@ -2055,6 +2343,12 @@ Read-only, scope-filtered graph inspection; `mode` picks the view and each mode 
         },
         "source_class": {
           "$ref": "#/$defs/SourceClass"
+        },
+        "locator": {
+          "$ref": "#/$defs/EvidenceLocator"
+        },
+        "locator_label": {
+          "type": "string"
         }
       }
     },
@@ -2205,6 +2499,12 @@ Read-only, scope-filtered graph inspection; `mode` picks the view and each mode 
             "bound",
             "control"
           ]
+        },
+        "locator": {
+          "$ref": "#/$defs/EvidenceLocator"
+        },
+        "locator_label": {
+          "type": "string"
         }
       }
     },
@@ -2794,6 +3094,94 @@ Recall before you answer: call this before stating anything about the codebase o
         }
       }
     },
+    "EvidenceLocator": {
+      "type": "object",
+      "required": [
+        "kind"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "kind": {
+          "enum": [
+            "page",
+            "section",
+            "lines",
+            "table_cell",
+            "xml_path",
+            "image",
+            "document"
+          ]
+        },
+        "sourceUri": {
+          "type": "string"
+        },
+        "contentHash": {
+          "type": "string"
+        },
+        "page": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "pageEnd": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "headingPath": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "section": {
+          "type": "string"
+        },
+        "startLine": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "endLine": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "sheet": {
+          "type": "string"
+        },
+        "row": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "column": {
+          "type": "string"
+        },
+        "cellRange": {
+          "type": "string"
+        },
+        "xmlPath": {
+          "type": "string"
+        },
+        "parentSourceUri": {
+          "type": "string"
+        },
+        "parentEvidenceId": {
+          "type": "string"
+        },
+        "imageSha256": {
+          "type": "string"
+        },
+        "mediaName": {
+          "type": "string"
+        },
+        "derivedCaption": {
+          "type": "boolean"
+        },
+        "validAt": {
+          "type": "number"
+        },
+        "recordedAt": {
+          "type": "number"
+        }
+      }
+    },
     "Citation": {
       "type": "object",
       "required": [
@@ -2837,6 +3225,12 @@ Recall before you answer: call this before stating anything about the codebase o
         },
         "source_class": {
           "$ref": "#/$defs/SourceClass"
+        },
+        "locator": {
+          "$ref": "#/$defs/EvidenceLocator"
+        },
+        "locator_label": {
+          "type": "string"
         }
       }
     },
@@ -2987,6 +3381,12 @@ Recall before you answer: call this before stating anything about the codebase o
             "bound",
             "control"
           ]
+        },
+        "locator": {
+          "$ref": "#/$defs/EvidenceLocator"
+        },
+        "locator_label": {
+          "type": "string"
         }
       }
     },
@@ -3552,6 +3952,94 @@ Append one immutable, content-addressed, Ed25519-signed evidence record to a sco
         }
       }
     },
+    "EvidenceLocator": {
+      "type": "object",
+      "required": [
+        "kind"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "kind": {
+          "enum": [
+            "page",
+            "section",
+            "lines",
+            "table_cell",
+            "xml_path",
+            "image",
+            "document"
+          ]
+        },
+        "sourceUri": {
+          "type": "string"
+        },
+        "contentHash": {
+          "type": "string"
+        },
+        "page": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "pageEnd": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "headingPath": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "section": {
+          "type": "string"
+        },
+        "startLine": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "endLine": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "sheet": {
+          "type": "string"
+        },
+        "row": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "column": {
+          "type": "string"
+        },
+        "cellRange": {
+          "type": "string"
+        },
+        "xmlPath": {
+          "type": "string"
+        },
+        "parentSourceUri": {
+          "type": "string"
+        },
+        "parentEvidenceId": {
+          "type": "string"
+        },
+        "imageSha256": {
+          "type": "string"
+        },
+        "mediaName": {
+          "type": "string"
+        },
+        "derivedCaption": {
+          "type": "boolean"
+        },
+        "validAt": {
+          "type": "number"
+        },
+        "recordedAt": {
+          "type": "number"
+        }
+      }
+    },
     "Citation": {
       "type": "object",
       "required": [
@@ -3595,6 +4083,12 @@ Append one immutable, content-addressed, Ed25519-signed evidence record to a sco
         },
         "source_class": {
           "$ref": "#/$defs/SourceClass"
+        },
+        "locator": {
+          "$ref": "#/$defs/EvidenceLocator"
+        },
+        "locator_label": {
+          "type": "string"
         }
       }
     },
@@ -3745,6 +4239,12 @@ Append one immutable, content-addressed, Ed25519-signed evidence record to a sco
             "bound",
             "control"
           ]
+        },
+        "locator": {
+          "$ref": "#/$defs/EvidenceLocator"
+        },
+        "locator_label": {
+          "type": "string"
         }
       }
     },
@@ -4387,6 +4887,94 @@ Append one immutable, content-addressed, Ed25519-signed evidence record to a sco
         }
       }
     },
+    "EvidenceLocator": {
+      "type": "object",
+      "required": [
+        "kind"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "kind": {
+          "enum": [
+            "page",
+            "section",
+            "lines",
+            "table_cell",
+            "xml_path",
+            "image",
+            "document"
+          ]
+        },
+        "sourceUri": {
+          "type": "string"
+        },
+        "contentHash": {
+          "type": "string"
+        },
+        "page": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "pageEnd": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "headingPath": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "section": {
+          "type": "string"
+        },
+        "startLine": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "endLine": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "sheet": {
+          "type": "string"
+        },
+        "row": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "column": {
+          "type": "string"
+        },
+        "cellRange": {
+          "type": "string"
+        },
+        "xmlPath": {
+          "type": "string"
+        },
+        "parentSourceUri": {
+          "type": "string"
+        },
+        "parentEvidenceId": {
+          "type": "string"
+        },
+        "imageSha256": {
+          "type": "string"
+        },
+        "mediaName": {
+          "type": "string"
+        },
+        "derivedCaption": {
+          "type": "boolean"
+        },
+        "validAt": {
+          "type": "number"
+        },
+        "recordedAt": {
+          "type": "number"
+        }
+      }
+    },
     "Citation": {
       "type": "object",
       "required": [
@@ -4430,6 +5018,12 @@ Append one immutable, content-addressed, Ed25519-signed evidence record to a sco
         },
         "source_class": {
           "$ref": "#/$defs/SourceClass"
+        },
+        "locator": {
+          "$ref": "#/$defs/EvidenceLocator"
+        },
+        "locator_label": {
+          "type": "string"
         }
       }
     },
@@ -4580,6 +5174,12 @@ Append one immutable, content-addressed, Ed25519-signed evidence record to a sco
             "bound",
             "control"
           ]
+        },
+        "locator": {
+          "$ref": "#/$defs/EvidenceLocator"
+        },
+        "locator_label": {
+          "type": "string"
         }
       }
     },
@@ -5166,6 +5766,94 @@ Append one immutable, content-addressed, Ed25519-signed evidence record to a sco
         }
       }
     },
+    "EvidenceLocator": {
+      "type": "object",
+      "required": [
+        "kind"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "kind": {
+          "enum": [
+            "page",
+            "section",
+            "lines",
+            "table_cell",
+            "xml_path",
+            "image",
+            "document"
+          ]
+        },
+        "sourceUri": {
+          "type": "string"
+        },
+        "contentHash": {
+          "type": "string"
+        },
+        "page": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "pageEnd": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "headingPath": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "section": {
+          "type": "string"
+        },
+        "startLine": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "endLine": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "sheet": {
+          "type": "string"
+        },
+        "row": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "column": {
+          "type": "string"
+        },
+        "cellRange": {
+          "type": "string"
+        },
+        "xmlPath": {
+          "type": "string"
+        },
+        "parentSourceUri": {
+          "type": "string"
+        },
+        "parentEvidenceId": {
+          "type": "string"
+        },
+        "imageSha256": {
+          "type": "string"
+        },
+        "mediaName": {
+          "type": "string"
+        },
+        "derivedCaption": {
+          "type": "boolean"
+        },
+        "validAt": {
+          "type": "number"
+        },
+        "recordedAt": {
+          "type": "number"
+        }
+      }
+    },
     "Citation": {
       "type": "object",
       "required": [
@@ -5209,6 +5897,12 @@ Append one immutable, content-addressed, Ed25519-signed evidence record to a sco
         },
         "source_class": {
           "$ref": "#/$defs/SourceClass"
+        },
+        "locator": {
+          "$ref": "#/$defs/EvidenceLocator"
+        },
+        "locator_label": {
+          "type": "string"
         }
       }
     },
@@ -5359,6 +6053,12 @@ Append one immutable, content-addressed, Ed25519-signed evidence record to a sco
             "bound",
             "control"
           ]
+        },
+        "locator": {
+          "$ref": "#/$defs/EvidenceLocator"
+        },
+        "locator_label": {
+          "type": "string"
         }
       }
     },
@@ -5907,6 +6607,94 @@ Append one immutable, content-addressed, Ed25519-signed evidence record to a sco
         }
       }
     },
+    "EvidenceLocator": {
+      "type": "object",
+      "required": [
+        "kind"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "kind": {
+          "enum": [
+            "page",
+            "section",
+            "lines",
+            "table_cell",
+            "xml_path",
+            "image",
+            "document"
+          ]
+        },
+        "sourceUri": {
+          "type": "string"
+        },
+        "contentHash": {
+          "type": "string"
+        },
+        "page": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "pageEnd": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "headingPath": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "section": {
+          "type": "string"
+        },
+        "startLine": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "endLine": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "sheet": {
+          "type": "string"
+        },
+        "row": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "column": {
+          "type": "string"
+        },
+        "cellRange": {
+          "type": "string"
+        },
+        "xmlPath": {
+          "type": "string"
+        },
+        "parentSourceUri": {
+          "type": "string"
+        },
+        "parentEvidenceId": {
+          "type": "string"
+        },
+        "imageSha256": {
+          "type": "string"
+        },
+        "mediaName": {
+          "type": "string"
+        },
+        "derivedCaption": {
+          "type": "boolean"
+        },
+        "validAt": {
+          "type": "number"
+        },
+        "recordedAt": {
+          "type": "number"
+        }
+      }
+    },
     "Citation": {
       "type": "object",
       "required": [
@@ -5950,6 +6738,12 @@ Append one immutable, content-addressed, Ed25519-signed evidence record to a sco
         },
         "source_class": {
           "$ref": "#/$defs/SourceClass"
+        },
+        "locator": {
+          "$ref": "#/$defs/EvidenceLocator"
+        },
+        "locator_label": {
+          "type": "string"
         }
       }
     },
@@ -6100,6 +6894,12 @@ Append one immutable, content-addressed, Ed25519-signed evidence record to a sco
             "bound",
             "control"
           ]
+        },
+        "locator": {
+          "$ref": "#/$defs/EvidenceLocator"
+        },
+        "locator_label": {
+          "type": "string"
         }
       }
     },
