@@ -121,7 +121,7 @@ __all__ = [
     "format_tier_advice",
 ]
 
-CLIENT_VERSION = "2.0.1"
+CLIENT_VERSION = "2.1.0"
 DEFAULT_URL = "http://127.0.0.1:8787"
 DEFAULT_SCOPE = "private"
 #: Read-side wildcard: search every scope the caller is authorized to read.

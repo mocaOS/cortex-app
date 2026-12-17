@@ -93,7 +93,7 @@ __all__ = [
 ]
 
 #: Bumped in lockstep with the daemon it was cut against.
-SDK_VERSION = "2.0.1"
+SDK_VERSION = "2.1.0"
 
 DEFAULT_BASE_URL = "http://127.0.0.1:8787"
 DEFAULT_SCOPE_ID = "scope:private"

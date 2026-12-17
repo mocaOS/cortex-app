@@ -3,7 +3,7 @@ name: release-packages
 # Distribution gate for the five publishable `@mocaos/*` npm packages and the
 # `mocaos-cortex` PyPI wheel.
 #
-# Triggered ONLY by a semver release tag (`v2.0.1`) or by a
+# Triggered ONLY by a semver release tag (`v2.1.0`) or by a
 # manual dispatch, which defaults to `dry_run: true`. A branch push must never
 # publish anything: the npm/PyPI artefact has to be traceable to an immutable
 # tag, and `main` still carries v1 while `v2` is promoted (see
@@ -435,12 +435,12 @@ jobs:
             - npm: [`@mocaos/cortex`](https://www.npmjs.com/package/@mocaos/cortex), `@mocaos/cortex-core`, `@mocaos/cortex-mcp`, `@mocaos/cortex-client`, `@mocaos/cortex-pi`
             - PyPI: [`mocaos-cortex`](https://pypi.org/project/mocaos-cortex/) (zero-dependency Python SDK)
 
-            ## Highlights since `v2.0.0`
+            ## Highlights since `v2.0.1`
 
-            - **Multi-scope search & source-prefix parity:** default wildcard recall across every authorized scope with fail-closed allowlists, Zipf-proof lexical pre-screening, bounded wave-2 widening and source-prefix pushdown (`1.000` wildcard Recall@5 / `0` false starvation across `N=1..60` scopes), plus MCP source-filter parity and structured `locator` / `locatorLabel` projections across Core, 8-tool MCP, Hermes, Vercel AI SDK and the zero-dependency Python SDK.
-            - **Calibrated abstention & retrieval intelligence:** dense-only `evaluateAbstentionGate()` lifted the live 60-query 4-model benchmark to **95.0% (57/60)**, **100.0% (5/5)** correct abstentions, MRR@5 `0.732`, NDCG@5 `0.894` (paired Tier 0 → Full verdict `improved`); leg-separated proposition lift lifted graph-only recall `83.22 → 89.44`; O(N) query-line-anchored excerpt packing reached `100%` CGC@512–4096 across all 9 parser slices.
-            - **Knowledge-graph quality & ingestion:** single-build `EntityBlockingIndex` resolved `200/200` cross-window pairs in the live 5,200-entity probe with `0` false merges; provenance-anchored zero-LLM relation co-grounding raised Tier D evidence links `5,420 → 12,492`; active cold Tier D now carries `9,475` entities (`90.9%` typed), `8,924` quote-verified beliefs and `136` community summaries.
-            - **Document & multimodal ingest:** 100 MB per-document ingest, native XLSX/XML parsers, Poppler-first PDFs with bundled `tesseract-ocr` (`deu+eng`), streaming ZIP/ZIP64 import, vision model role with automatic fallback and image-derived provenance, plus four new offline judge-free evaluation suites and strict receipt-parity CI.
+            - **GitHub Issue #6 fixed — real ONNX pair reranking & honest fallback:** `OnnxLocalReranker` now scores real `(query, document)` pairs via `tokenizer(..., { text_pair })` + `model(inputs).logits` (`sigmoid` for single-logit heads, softmax positive probability for 2-class heads) across both `onnx:hs-rerank-1` and `onnx:ms-marco-minilm`, with honest `effectiveMode`/`degraded` state, mode-tagged rerank caching, first-call neural-fallback guard, one-time fallback warning, and degraded reporting on `/health`.
+            - **Self-hosting operations & observability:** unified `GET /v1/jobs` & `GET /v1/jobs/:id` (scope-isolated, durable + live) with CLI `cortex jobs`, TS & Python SDK parity and Inspector job history; bounded `engine.prewarmScope` + opt-in `cortex serve --warmup` (`visibilityMs` `5.49 ms → 0.04 ms` on cold reopen); zero-LLM `diagnoseCommunities` + `GET /v1/graph/communities/diagnose` + `--reset-phase` v1 checkpoint reset; `import-v1` phase timings & enrich ETA accuracy; `cortex backup`/`restore` over `@mocaos/cortex-recovery`; Hermes 4th Vision light + list-typed `plugin.yaml` capabilities.
+            - **Verifiable trust, citations & abstention:** belief `integrity` bound into signed `payload_hash` + legacy equal-or-down tamper detection; `verifyAuditChain` `elapsedMs`/phase timings + explicitly scoped `mode: "incremental"` (fail-closed `checkpoint_hash_mismatch`); offline deletion certificates independently verifying tombstone + `forget` audit-entry signatures and belief-only shred scope; `evidence_id`-scoped verbatim quote verification + full 6-cause `citations_unresolved` taxonomy; 160-probe 10-category abstention calibration with risk-coverage curve (`AURC 0.3582` Tier 0) and honest hard-negative reporting.
+            - **Reproducible benchmarks, reconciliation & external adapters:** 34-entry External vs Cortex-authored benchmark registry, `cortex/benchmark-manifest@1`, Python+TS Wilson/cluster/composite/paired statistics, one-command reproduction runner, committed Dec 11 vs Dec 17 paired reconciliation (`d2bcf9f` / `v2.0.1` canonical; Tier D `musique_2wiki` `+0.0215` CI `[+0.0032, +0.0482]`; cross-lingual `0.975→0.926` traced to `07ad959`/`9a9f99e` `shouldPreserveBalancedPprWeight`), full external adapters (`BEIR-18/public-14`, `BRIGHT-12`, `MTEB`, `LongMemEval-S/M`, `LoCoMo`, `MultiHop-RAG`, `TimeQA`, `MQuAKE`, `CRAG`, `RGB`, `ALCE`, `RAGBench/TRACe`, `TREC 2024 RAG`, `KILT`, `STaRK`, `GraphRAG-Bench`, `PoisonedRAG`, `BIPIA`, `ClashEval`), `evals/ops-scale-bench` (10k/60k/250k scale lab), `/benchmarks` docs hub (9 pages) and `evals/reproduce/` independent reproduction kit.
 
             ## Benchmarks (7-suite `standard`, 1,776 docs / 280 queries, `0` forbidden hits, `0` provider errors)
 

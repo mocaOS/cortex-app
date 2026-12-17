@@ -150,7 +150,7 @@ function remote(): { client: CortexHttpClient; calls: RecordedCall[] } {
     const key = `${method} ${url.pathname}`;
     switch (key) {
       case "GET /health":
-        return json({ status: "ok", version: "2.0.1", capabilities: CAPABILITIES });
+        return json({ status: "ok", version: "2.1.0", capabilities: CAPABILITIES });
       case "POST /v1/enrich":
         return json(ENRICH_JOB, 202);
       case "GET /v1/enrich/status":
@@ -187,7 +187,7 @@ describe("CortexHttpClient — wave 23 tier and job routes", () => {
 
     expect(health.ok).toBe(true);
     expect(health.mode).toBe("http");
-    expect(health.version).toBe("2.0.1");
+    expect(health.version).toBe("2.1.0");
     expect(health.capabilities).toEqual(CAPABILITIES);
     expect(health.capabilities?.tier).toBe("full");
     expect(health.capabilities?.reranker.mode).toBe("cpu");

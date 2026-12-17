@@ -31,7 +31,7 @@ pub mod embedder;
 
 pub use error::{CortexError, ReasonCode, Result};
 
-/// Crate version (`2.0.1`).
+/// Crate version (`2.1.0`).
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// Frozen record/recall contract ids this binary speaks.

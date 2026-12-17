@@ -62,7 +62,7 @@ CHECKPOINT_MESSAGES = [
 
 DEFAULT_HEALTH = {
     "status": "ok",
-    "version": "2.0.1",
+    "version": "2.1.0",
     "scopes": 1,
     "evidenceCount": 4,
     "beliefCount": 2,
