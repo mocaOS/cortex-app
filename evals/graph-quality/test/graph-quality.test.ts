@@ -97,6 +97,22 @@ describe("knowledge graph quality benchmark — entity resolution", () => {
     expect(stress.windowedRecall).toBe(0);
     expect(stress.recallDrop).toBeCloseTo(1, 6);
   });
+
+  test("live GraphEnrichmentWorker.entityResolutionPhase() cross-window probe executes cleanly and accounts for all 200 pairs", () => {
+    const probe = report.tasks.entityResolution.liveWorkerWindowProbe;
+    expect(probe.totalEntities).toBe(5_200);
+    expect(probe.windowSize).toBe(5_000);
+    expect(probe.windowExcludedEntities).toBe(200);
+    expect(probe.pairsTotal).toBe(200);
+    expect(probe.liveWorkerMergedPairs).toBeGreaterThanOrEqual(0);
+    expect(probe.liveWorkerMissedPairs).toBeGreaterThanOrEqual(0);
+    expect(probe.liveWorkerMergedPairs).toBeLessThanOrEqual(200);
+    expect(probe.liveWorkerMissedPairs).toBeLessThanOrEqual(200);
+    expect(probe.liveWorkerMergedPairs + probe.liveWorkerMissedPairs).toBe(200);
+    expect(probe.falseMerges).toBe(0);
+    expect(probe.liveWorkerElapsedMs).toBeGreaterThanOrEqual(0);
+    expect(probe.liveWorkerElapsedMs).toBeLessThan(10_000);
+  });
 });
 
 describe("knowledge graph quality benchmark — relation grounding", () => {
@@ -173,6 +189,7 @@ describe("knowledge graph quality benchmark — hard invariants and CLI", () => 
     const rendered = renderReport(report);
     expect(rendered).toContain("untrustedBridgeLeakCount=0");
     expect(rendered).toContain("postForgetLeakCount=0");
+    expect(rendered).toContain("live worker probe (GraphEnrichmentWorker.entityResolutionPhase)");
     expect(rendered).toContain("head-truncation baseline");
     expect(rendered).toContain("verdict: all hard invariants pass");
   });

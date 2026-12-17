@@ -36,7 +36,7 @@ import {
   type EntityCandidate,
   type IntegrityLevel,
 } from "@mocaos/cortex-core";
-import { GraphEnrichmentWorker } from "@mocaos/cortex-worker";
+import { GraphEnrichmentWorker, ensureGraphEnrichmentSchema } from "@mocaos/cortex-worker";
 
 import {
   HARD_NON_DUPLICATE_PAIRS,
@@ -94,6 +94,18 @@ export interface WindowStressResult {
   note: string;
 }
 
+export interface LiveWorkerWindowProbeResult {
+  totalEntities: number;
+  windowSize: number;
+  windowExcludedEntities: number;
+  pairsTotal: number;
+  liveWorkerMergedPairs: number;
+  liveWorkerMissedPairs: number;
+  falseMerges: number;
+  liveWorkerElapsedMs: number;
+  note: string;
+}
+
 export interface EntityResolutionResult {
   goldSet: {
     trueDuplicates: number;
@@ -111,6 +123,7 @@ export interface EntityResolutionResult {
   falseMerges: FalseMergeRecord[];
   missedDuplicates: MissedDuplicateRecord[];
   windowStress: WindowStressResult;
+  liveWorkerWindowProbe: LiveWorkerWindowProbeResult;
 }
 
 type GoldOutcome =
@@ -304,7 +317,134 @@ function runWindowStressProbe(): WindowStressResult {
   }
 }
 
-export function runEntityResolutionBenchmark(): EntityResolutionResult {
+interface EntityResolutionWorkerInternals {
+  entityResolutionPhase(): Promise<number>;
+}
+
+/**
+ * Live cross-window probe of the production `GraphEnrichmentWorker`'s
+ * `entityResolutionPhase()` over the same 5,200-entity stress scope the
+ * simulated probe above models: 200 older curated canonicals, 4,800 fillers,
+ * and 200 newer `llm:` duplicates at the tail.
+ *
+ * On `main` (Wave 41) the newest-first `LIMIT 5_000` window drops the 200 old
+ * canonicals, so the worker honestly reports 0/200 merged pairs. Once the
+ * cross-window resolution fix lands it flips to 200/200 without touching this
+ * probe.
+ */
+export async function runLiveWorkerWindowProbe(): Promise<LiveWorkerWindowProbeResult> {
+  const engine = new CortexEngine({ now: () => FIXED_NOW });
+  try {
+    const signer = generateKeypair("human:graph-quality-live-worker", "human");
+    engine.registerPrincipal(signer);
+    const scope = engine.createScope(
+      { name: "graph-quality live worker window probe", kind: "team" },
+      signer,
+    );
+    const scopeId = scope.id;
+    ensureGraphEnrichmentSchema(engine.db);
+
+    const insert = engine.db.prepare(
+      `INSERT INTO entities
+       (id, scope_id, name, normalized_name, kind, created_at, created_by, aliases_json)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+    );
+    engine.writeGateway.transaction(() => {
+      for (let index = 0; index < WINDOW_STRESS_PAIR_COUNT; index += 1) {
+        const pad = String(index + 1).padStart(4, "0");
+        const name = `Kestrel Freight ${pad}`;
+        insert.run(
+          `stress_old_${pad}`,
+          scopeId,
+          name,
+          normalizeValueText(name),
+          "organization",
+          FIXED_NOW + index,
+          "human:graph-quality-live-worker",
+          null,
+        );
+      }
+      for (let index = 0; index < WINDOW_STRESS_FILLER_COUNT; index += 1) {
+        const pad = String(index + 1).padStart(4, "0");
+        const name = `Filler Ledger ${pad}`;
+        insert.run(
+          `stress_filler_${pad}`,
+          scopeId,
+          name,
+          normalizeValueText(name),
+          "organization",
+          FIXED_NOW + 1_000 + index,
+          "human:graph-quality-live-worker",
+          null,
+        );
+      }
+      for (let index = 0; index < WINDOW_STRESS_PAIR_COUNT; index += 1) {
+        const pad = String(index + 1).padStart(4, "0");
+        const canonical = `Kestrel Freight ${pad}`;
+        const variant = `${canonical} Incorporated`;
+        insert.run(
+          `stress_new_${pad}`,
+          scopeId,
+          variant,
+          normalizeValueText(variant),
+          "organization",
+          FIXED_NOW + 10_000 + index,
+          "llm:graph-quality-live-worker",
+          JSON.stringify([canonical]),
+        );
+      }
+    });
+
+    const worker = new GraphEnrichmentWorker({
+      engine,
+      signer,
+      scopeId,
+      llm: stubLlmClient(),
+    });
+    const internals = worker as unknown as EntityResolutionWorkerInternals;
+
+    const startedAt = performance.now();
+    await internals.entityResolutionPhase();
+    const liveWorkerElapsedMs = Math.round(performance.now() - startedAt);
+
+    const remainingRows = engine.db
+      .prepare(`SELECT id FROM entities WHERE scope_id = ?`)
+      .all<{ id: string }>(scopeId);
+    const remainingIds = new Set(remainingRows.map((row) => row.id));
+    let missed = 0;
+    let oldLost = 0;
+    let fillerLost = 0;
+    for (let index = 0; index < WINDOW_STRESS_PAIR_COUNT; index += 1) {
+      const pad = String(index + 1).padStart(4, "0");
+      if (remainingIds.has(`stress_new_${pad}`)) missed += 1;
+      if (!remainingIds.has(`stress_old_${pad}`)) oldLost += 1;
+    }
+    for (let index = 0; index < WINDOW_STRESS_FILLER_COUNT; index += 1) {
+      const pad = String(index + 1).padStart(4, "0");
+      if (!remainingIds.has(`stress_filler_${pad}`)) fillerLost += 1;
+    }
+    const merged = WINDOW_STRESS_PAIR_COUNT - missed;
+    const totalEntities = WINDOW_STRESS_TOTAL_ENTITIES;
+    const windowSize = Math.min(MAX_RESOLUTION_ENTITIES, totalEntities);
+
+    return {
+      totalEntities,
+      windowSize,
+      windowExcludedEntities: totalEntities - windowSize,
+      pairsTotal: WINDOW_STRESS_PAIR_COUNT,
+      liveWorkerMergedPairs: merged,
+      liveWorkerMissedPairs: missed,
+      falseMerges: oldLost + fillerLost,
+      liveWorkerElapsedMs,
+      note:
+        "Runs the real GraphEnrichmentWorker.entityResolutionPhase() on a fresh 5,200-entity SQLite scope; merged+missed must always equal 200 and curated canonicals/fillers must never be merged away.",
+    };
+  } finally {
+    engine.close();
+  }
+}
+
+export async function runEntityResolutionBenchmark(): Promise<EntityResolutionResult> {
   let trueMerged = 0;
   let trueAmbiguous = 0;
   let trueNovel = 0;
@@ -377,6 +517,7 @@ export function runEntityResolutionBenchmark(): EntityResolutionResult {
     falseMerges,
     missedDuplicates,
     windowStress: runWindowStressProbe(),
+    liveWorkerWindowProbe: await runLiveWorkerWindowProbe(),
   };
 }
 
@@ -1265,7 +1406,7 @@ export interface GraphQualityReport {
 
 export async function runGraphQualityBenchmark(): Promise<GraphQualityReport> {
   const startedAt = performance.now();
-  const entityResolution = runEntityResolutionBenchmark();
+  const entityResolution = await runEntityResolutionBenchmark();
   const relationGrounding = await runRelationGroundingBenchmark();
   const communityPurity = await runCommunityPurityBenchmark();
   const promptSurvival = runPromptSurvivalBenchmark();
@@ -1330,6 +1471,9 @@ export function renderReport(report: GraphQualityReport): string {
   );
   lines.push(
     `   window stress pairs: full=${entityResolution.windowStress.fullScopeMergedPairs}/${entityResolution.windowStress.pairsTotal} windowed=${entityResolution.windowStress.windowedMergedPairs}/${entityResolution.windowStress.pairsTotal} blindspotMissedPairs=${entityResolution.windowStress.windowBlindspotMissedPairs} recallDrop=${entityResolution.windowStress.recallDrop.toFixed(4)}`,
+  );
+  lines.push(
+    `   live worker probe (GraphEnrichmentWorker.entityResolutionPhase): merged=${entityResolution.liveWorkerWindowProbe.liveWorkerMergedPairs}/${entityResolution.liveWorkerWindowProbe.pairsTotal} missed=${entityResolution.liveWorkerWindowProbe.liveWorkerMissedPairs}/${entityResolution.liveWorkerWindowProbe.pairsTotal} falseMerges=${entityResolution.liveWorkerWindowProbe.falseMerges} elapsedMs=${entityResolution.liveWorkerWindowProbe.liveWorkerElapsedMs}`,
   );
   lines.push("");
   lines.push("2. Relation grounding & poisoning isolation");
