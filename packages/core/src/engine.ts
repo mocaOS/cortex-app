@@ -294,6 +294,9 @@ import {
   type MarkdownExportResult,
   type PrincipalKeypair,
   type PrincipalRecord,
+  type PrewarmScopeOptions,
+  type PrewarmScopeResult,
+  type PrewarmScopesOptions,
   type PromoteAutoGraphOptions,
   type PromoteAutoGraphResult,
   type RebuildResult,
@@ -1066,6 +1069,27 @@ const MAX_RERANK_SCORE_CACHE = 512;
  * from growing without bound; the least recently memoized scope is dropped.
  */
 const MAX_SCOPE_MEMO_ENTRIES = 32;
+
+/**
+ * Default cold-start warm-up budgets (doc 22 §2.5).
+ *
+ * Warm-up is strictly bounded: at most this many scopes are materialized per
+ * daemon warm-up run and a scope larger than the row caps is skipped with a
+ * `skippedReason` instead of allocating hundred-thousand-row maps.
+ */
+const PREWARM_DEFAULT_MAX_SCOPES = 16;
+const PREWARM_DEFAULT_MAX_EVIDENCE_ROWS = 500_000;
+const PREWARM_DEFAULT_MAX_BELIEF_ROWS = 2_000_000;
+
+/** One cheap macrotask yield so a warm-up never starves `/health`. */
+function prewarmYieldToEventLoop(): Promise<void> {
+  return new Promise<void>((resolve) => {
+    const immediate = (globalThis as { setImmediate?: (callback: () => void) => unknown })
+      .setImmediate;
+    if (typeof immediate === "function") immediate(() => resolve());
+    else setTimeout(() => resolve(), 0);
+  });
+}
 
 /**
  * Wave 27 additive retrieval legs.
@@ -11987,6 +12011,241 @@ export class CortexEngine {
       .sort((a, b) => b.score - a.score || a.seq - b.seq || (a.id < b.id ? -1 : 1))
       .slice(0, CLAIM_KEY_LOOKUP_LIMIT)
       .map((row) => ({ id: row.id, type: "belief" as const, score: row.score }));
+  }
+
+  // ---- bounded cold-start warm-up (doc 22 §2.5) ----
+
+  /** Numeric change epoch for one scope across the four memoized tables. */
+  private prewarmScopeEpoch(scopeId: string): number {
+    const tables = ["evidence", "beliefs", "entities", "entity_aliases"] as const;
+    let epoch = 0;
+    for (const table of tables) {
+      try {
+        epoch = Math.max(epoch, this.scopeTableEpoch(scopeId, table));
+      } catch {
+        /* a legacy DB without the epoch table falls through to the counter */
+      }
+    }
+    return epoch;
+  }
+
+  /** Indexed COUNT(*) over one scope's table for the warm-up row budget. */
+  private prewarmRowCount(scopeId: string, table: "evidence" | "beliefs"): number {
+    try {
+      const row = this.writeGateway.get<{ n: number | bigint }>(
+        `SELECT COUNT(*) AS n FROM ${table} WHERE scope_id = ?`,
+        [scopeId],
+      );
+      return Number(row?.n ?? 0);
+    } catch {
+      return 0;
+    }
+  }
+
+  /** A skipped/aborted warm-up result that still reports the scope epoch. */
+  private prewarmSkippedResult(
+    scopeId: string,
+    reason: string,
+    startedAt: number,
+    evidenceRows = 0,
+    beliefRows = 0,
+    entityCount = 0,
+    phases: { visibilityMs: number; entityIndexMs: number } = {
+      visibilityMs: 0,
+      entityIndexMs: 0,
+    },
+  ): PrewarmScopeResult {
+    const roundMs = (value: number): number => Math.round(Math.max(0, value) * 100) / 100;
+    return {
+      scopeId,
+      warmed: false,
+      skippedReason: reason,
+      evidenceRows,
+      beliefRows,
+      entityCount,
+      epoch: this.prewarmScopeEpoch(scopeId),
+      elapsedMs: roundMs(performance.now() - startedAt),
+      phases,
+    };
+  }
+
+  /**
+   * Bounded, read-only cold-start warm-up for one scope.
+   *
+   * Materializes exactly the lazy epoch-stamped caches a default-live recall
+   * reads on its first call — `scopeLiveEvidenceMap`, `scopeLiveBeliefMap`,
+   * the known-entity dictionary and (unless `includeEntityIndex === false`)
+   * the in-RAM entity/alias search index. Zero LLM calls, zero embedder/network
+   * calls, zero writes: every cache stays keyed by the existing O(1) watermark,
+   * so a write after warm-up bumps `scope_change_epochs` and invalidates
+   * automatically.
+   *
+   * A scope over `maxEvidenceRows` / `maxBeliefRows`, an unknown scope or an
+   * already-aborted `signal` returns `warmed: false` with `skippedReason`
+   * rather than throwing or allocating past budget.
+   */
+  async prewarmScope(
+    scopeId: string,
+    opts: PrewarmScopeOptions = {},
+  ): Promise<PrewarmScopeResult> {
+    const startedAt = performance.now();
+    const roundMs = (value: number): number => Math.round(Math.max(0, value) * 100) / 100;
+    const phases = { visibilityMs: 0, entityIndexMs: 0 };
+    const signal = opts.signal;
+    if (signal?.aborted) {
+      return this.prewarmSkippedResult(scopeId, "aborted", startedAt);
+    }
+    if (!this.getScope(scopeId)) {
+      return this.prewarmSkippedResult(scopeId, "scope_not_found", startedAt);
+    }
+    const evidenceCount = this.prewarmRowCount(scopeId, "evidence");
+    const beliefCount = this.prewarmRowCount(scopeId, "beliefs");
+    const maxEvidenceRows = opts.maxEvidenceRows ?? PREWARM_DEFAULT_MAX_EVIDENCE_ROWS;
+    const maxBeliefRows = opts.maxBeliefRows ?? PREWARM_DEFAULT_MAX_BELIEF_ROWS;
+    if (Number.isFinite(maxEvidenceRows) && evidenceCount > maxEvidenceRows) {
+      return this.prewarmSkippedResult(
+        scopeId,
+        "max_evidence_rows",
+        startedAt,
+        evidenceCount,
+        beliefCount,
+      );
+    }
+    if (Number.isFinite(maxBeliefRows) && beliefCount > maxBeliefRows) {
+      return this.prewarmSkippedResult(
+        scopeId,
+        "max_belief_rows",
+        startedAt,
+        evidenceCount,
+        beliefCount,
+      );
+    }
+    // Cooperative first yield: a daemon that starts warm-up after listen keeps
+    // serving `/health` instead of blocking on a synchronous first scope.
+    await prewarmYieldToEventLoop();
+    if (signal?.aborted) {
+      return this.prewarmSkippedResult(scopeId, "aborted", startedAt);
+    }
+    const visibilityStartedAt = performance.now();
+    const evidenceMap = this.scopeLiveEvidenceMap(scopeId);
+    if (signal?.aborted) {
+      phases.visibilityMs = roundMs(performance.now() - visibilityStartedAt);
+      return this.prewarmSkippedResult(
+        scopeId,
+        "aborted",
+        startedAt,
+        evidenceMap.size,
+        0,
+        0,
+        phases,
+      );
+    }
+    const beliefMap = this.scopeLiveBeliefMap(scopeId);
+    phases.visibilityMs = roundMs(performance.now() - visibilityStartedAt);
+    if (signal?.aborted) {
+      return this.prewarmSkippedResult(
+        scopeId,
+        "aborted",
+        startedAt,
+        evidenceMap.size,
+        beliefMap.size,
+        0,
+        phases,
+      );
+    }
+    let entityCount = 0;
+    if (opts.includeEntityIndex !== false) {
+      const entityStartedAt = performance.now();
+      this.loadScopeKnownEntities(scopeId, false);
+      this.loadScopeKnownEntities(scopeId, true);
+      const index = this.scopeEntitySearchIndex(scopeId);
+      entityCount = index.entities.length;
+      phases.entityIndexMs = roundMs(performance.now() - entityStartedAt);
+    }
+    if (signal?.aborted) {
+      return this.prewarmSkippedResult(
+        scopeId,
+        "aborted",
+        startedAt,
+        evidenceMap.size,
+        beliefMap.size,
+        entityCount,
+        phases,
+      );
+    }
+    return {
+      scopeId,
+      warmed: true,
+      evidenceRows: evidenceMap.size,
+      beliefRows: beliefMap.size,
+      entityCount,
+      epoch: this.prewarmScopeEpoch(scopeId),
+      elapsedMs: roundMs(performance.now() - startedAt),
+      phases,
+    };
+  }
+
+  /**
+   * Warm multiple scopes under one bounded budget.
+   *
+   * When `scopeIds` is omitted the store's scopes are prioritized by size
+   * (evidence + belief rows) then recency, and only the first `maxScopes`
+   * (default 16) are materialized; the rest are returned as skipped
+   * `max_scopes` results. Yields to the event loop between scopes and honors
+   * `signal` so a daemon warm-up never blocks `/health`.
+   */
+  async prewarmScopes(
+    scopeIds?: string[],
+    opts: PrewarmScopesOptions = {},
+  ): Promise<PrewarmScopeResult[]> {
+    const startedAt = performance.now();
+    const signal = opts.signal;
+    const maxScopes = Math.max(
+      0,
+      Math.floor(opts.maxScopes ?? PREWARM_DEFAULT_MAX_SCOPES),
+    );
+    const results: PrewarmScopeResult[] = [];
+    const emit = (result: PrewarmScopeResult): void => {
+      results.push(result);
+      try {
+        opts.onScopeResult?.(result);
+      } catch {
+        /* a progress consumer must never break the warm-up */
+      }
+    };
+    let candidates: string[];
+    if (scopeIds !== undefined && scopeIds.length > 0) {
+      candidates = [...new Set(scopeIds)];
+    } else {
+      const sized = this.listScopes().map((scope) => ({
+        scope,
+        size:
+          this.prewarmRowCount(scope.id, "evidence") +
+          this.prewarmRowCount(scope.id, "beliefs"),
+      }));
+      sized.sort(
+        (a, b) =>
+          b.size - a.size ||
+          b.scope.createdAt - a.scope.createdAt ||
+          (a.scope.id < b.scope.id ? -1 : a.scope.id > b.scope.id ? 1 : 0),
+      );
+      candidates = sized.map((entry) => entry.scope.id);
+    }
+    for (let index = 0; index < candidates.length; index += 1) {
+      const scopeId = candidates[index] as string;
+      if (signal?.aborted) {
+        emit(this.prewarmSkippedResult(scopeId, "aborted", startedAt));
+        break;
+      }
+      if (index >= maxScopes) {
+        emit(this.prewarmSkippedResult(scopeId, "max_scopes", startedAt));
+        continue;
+      }
+      const result = await this.prewarmScope(scopeId, opts);
+      emit(result);
+      if (index + 1 < candidates.length) await prewarmYieldToEventLoop();
+    }
+    return results;
   }
 
   /**

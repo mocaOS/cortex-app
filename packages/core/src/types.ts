@@ -1510,6 +1510,50 @@ export interface OperationalMetrics {
   totalFacts: number;
 }
 
+/**
+ * Bounded, read-only cold-start warm-up options (`engine.prewarmScope`).
+ *
+ * Warm-up materializes the epoch-stamped lazy caches a default-live recall
+ * reads on its first call — the live evidence/belief visibility maps, the
+ * entity search index and the known-entity dictionary — without any LLM,
+ * embedder, network or write. `maxEvidenceRows` / `maxBeliefRows` bound the
+ * per-scope memory budget: a scope over budget is skipped with a
+ * `skippedReason` instead of being materialized.
+ */
+export interface PrewarmScopeOptions {
+  maxEvidenceRows?: number;
+  maxBeliefRows?: number;
+  includeEntityIndex?: boolean;
+  signal?: AbortSignal;
+}
+
+/**
+ * Per-scope warm-up result (`engine.prewarmScope`).
+ *
+ * `warmed` is true only when the visibility maps (and, unless disabled, the
+ * entity index) were materialized for the reported `epoch`. A skipped or
+ * aborted scope carries `skippedReason` and never throws.
+ */
+export interface PrewarmScopeResult {
+  scopeId: string;
+  warmed: boolean;
+  skippedReason?: string;
+  evidenceRows: number;
+  beliefRows: number;
+  entityCount: number;
+  epoch: number;
+  elapsedMs: number;
+  phases: { visibilityMs: number; entityIndexMs: number };
+}
+
+/** Multi-scope warm-up budget and progress hook (`engine.prewarmScopes`). */
+export interface PrewarmScopesOptions extends PrewarmScopeOptions {
+  /** Cap on scopes actually warmed (default 16); the rest are skipped. */
+  maxScopes?: number;
+  /** Optional per-scope completion hook so a daemon can publish live progress. */
+  onScopeResult?: (result: PrewarmScopeResult) => void;
+}
+
 /** Structured, machine-readable engine failure. */
 export class CortexError extends Error {
   readonly code: string;
