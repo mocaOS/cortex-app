@@ -258,6 +258,9 @@ import {
   type CreateIntentInput,
   type CreateWatchInput,
   type CreateWorkOrderInput,
+  type CommunityDiagnosis,
+  type CommunityDiagnosisCheckpoint,
+  type CommunityDiagnosisOptions,
   type CommunitySearchHit,
   type CommunitySearchResult,
   type CommunityStatsResult,
@@ -22274,6 +22277,245 @@ export class CortexEngine {
         cohesion: community.cohesion,
       })),
     };
+  }
+
+  /**
+   * Zero-LLM, 100% read-only migration & community-summary diagnostic.
+   *
+   * A v1 migration can leave a Tier-D scope with 0 community summaries in
+   * several distinct ways: the archive carried no `communities.ndjson`, the
+   * `communities` checkpoint completed empty, the enrichment worker never ran
+   * with `mode: "communities"`, detected clusters are below the size floor, or
+   * the only evidence is `untrusted_external`. This method names which of
+   * those is true and returns the exact next command — without writing a row
+   * or calling a model.
+   */
+  diagnoseCommunities(
+    scopeId: string,
+    opts: CommunityDiagnosisOptions = {},
+  ): CommunityDiagnosis {
+    const scope = this.requireScope(scopeId);
+    const minCommunitySize = Math.max(
+      1,
+      Math.trunc(
+        Number.isFinite(opts.minCommunitySize)
+          ? (opts.minCommunitySize as number)
+          : COMMUNITY_SUMMARY_MIN_SIZE,
+      ),
+    );
+
+    // ---- stored summaries (v1-import vs worker) ----
+    let storedTotal = 0;
+    let storedFromV1 = 0;
+    try {
+      const rows = this.writeGateway.all<{ model_id: string }>(
+        "SELECT model_id FROM community_summaries WHERE scope_id = ?",
+        [scope.id],
+      );
+      storedTotal = rows.length;
+      storedFromV1 = rows.filter((row) => row.model_id === "v1-import").length;
+    } catch {
+      // A store without the enrichment tables has no stored summaries.
+    }
+    const storedFromWorker = Math.max(0, storedTotal - storedFromV1);
+    const lastEnrich = this.communityEnrichState(scope.id, storedFromWorker);
+
+    // ---- detected communities (same read-only partition as the public API) ----
+    const detected = this.detectCommunities(scope.id);
+    let ltMin = 0;
+    let eqOrGtMin = 0;
+    let maxSize = 0;
+    for (const community of detected) {
+      if (community.size >= minCommunitySize) eqOrGtMin += 1;
+      else ltMin += 1;
+      if (community.size > maxSize) maxSize = community.size;
+    }
+
+    // ---- eligibility counts ----
+    let activeEvidenceCount = 0;
+    let untrustedExternalCount = 0;
+    let nonCoOccursRelationsCount = 0;
+    try {
+      const active = this.writeGateway.get<{ n: number | null }>(
+        "SELECT COUNT(*) AS n FROM evidence WHERE scope_id = ? AND status = 'active'",
+        [scope.id],
+      );
+      activeEvidenceCount = Math.max(0, Number(active?.n ?? 0));
+      const untrusted = this.writeGateway.get<{ n: number | null }>(
+        `SELECT COUNT(*) AS n FROM evidence
+         WHERE scope_id = ? AND status = 'active' AND integrity = 'untrusted_external'`,
+        [scope.id],
+      );
+      untrustedExternalCount = Math.max(0, Number(untrusted?.n ?? 0));
+      const relations = this.writeGateway.get<{ n: number | null }>(
+        `SELECT COUNT(*) AS n FROM relations
+         WHERE scope_id = ? AND predicate <> 'co_occurs'`,
+        [scope.id],
+      );
+      nonCoOccursRelationsCount = Math.max(0, Number(relations?.n ?? 0));
+    } catch {
+      // Evidence/relations tables exist on every engine; keep 0 on a read error.
+    }
+    const eligibleEvidenceCount = Math.max(0, activeEvidenceCount - untrustedExternalCount);
+
+    // ---- v1 import checkpoints (missing table tolerated) ----
+    let tablePresent = false;
+    let checkpoints: CommunityDiagnosisCheckpoint[] = [];
+    try {
+      const table = this.writeGateway.get<{ name: string }>(
+        "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'import_checkpoints'",
+      );
+      if (table !== undefined) {
+        tablePresent = true;
+        const rows = this.writeGateway.all<{
+          import_id: string;
+          scope_id: string;
+          phase: string;
+          cursor: number;
+          rows_done: number;
+          completed: number;
+          updated_at: number;
+        }>(
+          `SELECT import_id, scope_id, phase, cursor, rows_done, completed, updated_at
+           FROM import_checkpoints
+           WHERE scope_id = ?
+           ORDER BY updated_at DESC, phase ASC`,
+          [scope.id],
+        );
+        checkpoints = rows.map((row) => ({
+          importId: row.import_id,
+          scopeId: row.scope_id,
+          phase: row.phase,
+          cursor: Math.max(0, Number(row.cursor ?? 0)),
+          rowsDone: Math.max(0, Number(row.rows_done ?? 0)),
+          completed: Number(row.completed ?? 0) === 1,
+          updatedAt: Number(row.updated_at ?? 0),
+        }));
+      }
+    } catch {
+      tablePresent = false;
+      checkpoints = [];
+    }
+    const completedPhases = [
+      ...new Set(checkpoints.filter((row) => row.completed).map((row) => row.phase)),
+    ];
+    const incompletePhases = [
+      ...new Set(checkpoints.filter((row) => !row.completed).map((row) => row.phase)),
+    ];
+    const skippedPhases = [
+      ...new Set(
+        checkpoints
+          .filter((row) => row.completed && row.rowsDone === 0)
+          .map((row) => row.phase),
+      ),
+    ];
+    const communitiesCheckpoint = checkpoints.find((row) => row.phase === "communities");
+
+    // ---- likely causes (deterministic, ordered) ----
+    const likelyCauses: string[] = [];
+    if (storedTotal > 0) likelyCauses.push("summaries_present");
+    if (untrustedExternalCount > 0) likelyCauses.push("untrusted_external_evidence_excluded");
+    if (activeEvidenceCount > 0 && eligibleEvidenceCount === 0) {
+      likelyCauses.push("no_eligible_evidence");
+    }
+    if (detected.length > 0 && eqOrGtMin === 0) {
+      likelyCauses.push("communities_below_min_size");
+    }
+    if (detected.length === 0) {
+      likelyCauses.push("no_detected_communities");
+    }
+    if (tablePresent) {
+      if (communitiesCheckpoint === undefined || communitiesCheckpoint.rowsDone === 0) {
+        likelyCauses.push("no_v1_communities_stream_or_empty");
+      } else if (!communitiesCheckpoint.completed) {
+        likelyCauses.push("v1_communities_phase_incomplete");
+      }
+    }
+    if (storedTotal === 0) {
+      if (tablePresent && communitiesCheckpoint !== undefined && communitiesCheckpoint.rowsDone > 0) {
+        // The v1 import had communities but no community_summaries row exists:
+        // either the phase did not finish or summaries were pruned later.
+        if (!communitiesCheckpoint.completed) {
+          if (!likelyCauses.includes("v1_communities_phase_incomplete")) {
+            likelyCauses.push("v1_communities_phase_incomplete");
+          }
+        } else {
+          likelyCauses.push("v1_communities_not_summarized");
+        }
+      } else {
+        likelyCauses.push("enrich_communities_not_run");
+      }
+    }
+
+    // ---- recommended next action ----
+    let recommendedAction: string;
+    const needsV1CommunityReimport =
+      tablePresent &&
+      (communitiesCheckpoint === undefined || communitiesCheckpoint.rowsDone === 0);
+    if (storedTotal > 0) {
+      recommendedAction = "none — community summaries are present";
+    } else if (needsV1CommunityReimport) {
+      recommendedAction = `cortex import-v1 <zip-or-dir> --scope ${scope.id} --reset-phase communities`;
+    } else if (tablePresent && communitiesCheckpoint !== undefined && !communitiesCheckpoint.completed) {
+      recommendedAction = `cortex import-v1 <zip-or-dir> --scope ${scope.id} --reset-phase communities`;
+    } else {
+      recommendedAction = `POST /v1/enrich { "scopeId": "${scope.id}", "mode": "communities" }`;
+    }
+
+    return {
+      scopeId: scope.id,
+      minCommunitySize,
+      storedSummaries: {
+        total: storedTotal,
+        fromV1Import: storedFromV1,
+        fromWorker: storedFromWorker,
+      },
+      detectedCommunities: {
+        total: detected.length,
+        eligibleCount: eqOrGtMin,
+        minCommunitySize,
+        sizeHistogram: { ltMin, eqOrGtMin, maxSize },
+      },
+      eligibility: {
+        activeEvidenceCount,
+        untrustedExternalCount,
+        eligibleEvidenceCount,
+        nonCoOccursRelationsCount,
+      },
+      v1ImportCheckpoints: {
+        tablePresent,
+        checkpoints,
+        completedPhases,
+        incompletePhases,
+        skippedPhases,
+        skippedCount: skippedPhases.length,
+      },
+      lastEnrich,
+      likelyCauses,
+      recommendedAction,
+    };
+  }
+
+  /** Read-only enrichment-state summary for the community diagnostic. */
+  private communityEnrichState(
+    scopeId: string,
+    workerSummaries: number,
+  ): CommunityDiagnosis["lastEnrich"] {
+    let enrichedEvidenceCount = 0;
+    let lastEnrichedAt: number | null = null;
+    try {
+      const row = this.writeGateway.get<{ n: number | null; last: number | null }>(
+        `SELECT COUNT(*) AS n, MAX(enriched_at) AS last
+         FROM enrichment_state WHERE scope_id = ?`,
+        [scopeId],
+      );
+      enrichedEvidenceCount = Math.max(0, Number(row?.n ?? 0));
+      const last = row?.last === null || row?.last === undefined ? null : Number(row.last);
+      lastEnrichedAt = last !== null && Number.isFinite(last) ? last : null;
+    } catch {
+      // The enrichment table is absent until the first enrichment write.
+    }
+    return { enrichedEvidenceCount, lastEnrichedAt, workerSummaries };
   }
 
   /**

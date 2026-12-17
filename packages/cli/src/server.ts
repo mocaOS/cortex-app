@@ -3181,6 +3181,27 @@ export function analyzeCommunitiesFromPayload(
 }
 
 /**
+ * `GET /v1/graph/communities/diagnose` — zero-LLM, read-only migration &
+ * community-summary diagnostic. Strictly scope-clipped: an explicit scope
+ * outside a scoped key's allowlist is `403 scope_forbidden` before any data.
+ */
+export function diagnoseCommunitiesFromPayload(
+  payload: JsonObject,
+  ctx: CortexHttpContext,
+  auth?: RequestAuth,
+): JsonObject {
+  const engine = ctx.engine;
+  const rawScope = firstDefined(payload, ["scope", "scopeId", "scope_id"]);
+  const scopeId = resolveScopeId(engine, rawScope, ctx.options?.defaultScopeId);
+  assertAuthAllowsScope(auth, scopeId);
+  const minRaw = pickNumber(payload, ["minCommunitySize", "min_community_size", "minSize"]);
+  const result = engine.diagnoseCommunities(scopeId, {
+    ...(minRaw !== undefined ? { minCommunitySize: minRaw } : {}),
+  });
+  return { success: true, scope: scopeId, ...result };
+}
+
+/**
  * Cheap community total for a live-corpus scope.
  *
  * `searchCommunities(scopeId, "", 1)` re-runs Louvain whenever the graph
@@ -13382,6 +13403,7 @@ async function dispatch(
         "POST /v1/graph/entity",
         "GET /v1/graph/communities/search",
         "POST /v1/graph/communities/search",
+        "GET /v1/graph/communities/diagnose",
         "POST /v1/graph/communities/analyze",
         "GET /v1/documents",
         "DELETE /v1/documents",
@@ -14123,6 +14145,19 @@ async function dispatch(
   if (path === "/v1/graph/communities/analyze") {
     if (method !== "POST") return methodNotAllowed(path, method);
     return jsonResponse(analyzeCommunitiesFromPayload(await readJsonBody(request, limit), ctx));
+  }
+
+  if (path === "/v1/graph/communities/diagnose") {
+    if (method !== "GET") return methodNotAllowed(path, method);
+    const payload = queryPayload(url, [
+      "scope",
+      "scope_id",
+      "scopeId",
+      "minCommunitySize",
+      "min_community_size",
+      "minSize",
+    ]);
+    return jsonResponse(diagnoseCommunitiesFromPayload(payload, ctx, requestAuth));
   }
 
   if (path === "/v1/graph") {

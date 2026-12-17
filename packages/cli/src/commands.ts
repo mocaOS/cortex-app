@@ -215,6 +215,7 @@ const BOOLEAN_FLAGS = new Set([
   "hard-forget",
   "all-scopes",
   "allow-default-embedder",
+  "force-reimport",
   "local",
   "insecure-bind",
   "dedupe-content",
@@ -761,6 +762,7 @@ Commands:
   watch-dir <dirPath>         Feed a directory once (--once) or continuously
   vision [status|abort]       Caption document images into governed evidence (backfill)
   export-md <outDir>          Export the scope as an OKF v0.2 Markdown vault
+  diagnose communities        Zero-LLM read-only migration & community-summary diagnostic
   import-v1 <zipOrDir>        Import a Cortex v1 library losslessly
   import-cogx <dir>           Import a COGX archive losslessly (checksummed)
   import-mem0 <file>          Import a Mem0 export or history log
@@ -892,6 +894,9 @@ Vision options:
 
 Import options:
   --dry-run --include-collections --allow-default-embedder
+  --reset-phase <phase>       Clear only this import checkpoint phase before re-running
+                              (documents|chunks|entities|relationships|communities|retired)
+  --force-reimport            Clear every checkpoint phase for this import/scope and re-run
   --scope <id>                Target scope (default CORTEX_SCOPE or scope:private)
   --env-file <path>           Load the daemon's embedder env for this import
   --no-verify-checksums       Import a COGX archive without verifying checksums
@@ -901,6 +906,12 @@ Import options:
 Ecosystem import options:
   --dry-run                   Parse and count without writing anything
   --scope <id>                Target scope (default CORTEX_SCOPE or scope:private)
+
+Diagnose options:
+  cortex diagnose communities [--min-size <n>]
+  --scope <id>                Target scope (default CORTEX_SCOPE or scope:private)
+  --min-size <n>              Minimum community size that counts as eligible (default 3)
+  --json                      Machine-readable diagnosis (zero LLM calls, zero writes)
 
 Deletion certificate options:
   --out <file.md>             Write the Markdown receipt to a file
@@ -2388,6 +2399,8 @@ async function commandImport(
   const dryRun = bool(args, "dry-run");
   const includeCollections = bool(args, "include-collections");
   const allowDefaultEmbedder = bool(args, "allow-default-embedder");
+  const resetPhases = flagAll(args, "reset-phase");
+  const forceReimport = bool(args, "force-reimport");
   const embedder = activeEmbedder(ctx);
   const embeddings = ctx.models.summary.capabilities.embeddings;
   const tier = ctx.models.summary.capabilities.tier;
@@ -2401,7 +2414,13 @@ async function commandImport(
     dryRun,
     includeCollections,
     allowDefaultEmbedder,
-  } as V1ImportOptions & { allowDefaultEmbedder?: boolean };
+    ...(resetPhases.length > 0 ? { resetPhases } : {}),
+    ...(forceReimport ? { forceReimport: true } : {}),
+  } as V1ImportOptions & {
+    allowDefaultEmbedder?: boolean;
+    resetPhases?: readonly string[];
+    forceReimport?: boolean;
+  };
 
   const summary = await ctx.engine.importV1Library(source, ctx.scopeId, ctx.identity, options);
 
@@ -2454,8 +2473,43 @@ async function commandImport(
       embedderDim: embedder.dim,
       tier,
       allowDefaultEmbedder,
+      ...(resetPhases.length > 0 ? { resetPhases } : {}),
+      ...(forceReimport ? { forceReimport } : {}),
       verification,
     },
+    text,
+  };
+}
+
+/**
+ * `cortex diagnose communities` — zero-LLM, read-only diagnostic for a scope's
+ * migrated v1 checkpoints and stored community summaries. Never writes a row.
+ */
+function commandDiagnose(args: ParsedInvocation, ctx: CliContext): CommandOutcome {
+  const subject = (args.positionals[0] ?? "").trim().toLowerCase();
+  if (subject !== "communities") {
+    throw new UsageError(
+      `diagnose requires a subject (expected "communities"; got "${subject || "(none)"}")`,
+    );
+  }
+  const minSize = integerFlag(args, "min-size");
+  const diagnosis = ctx.engine.diagnoseCommunities(ctx.scopeId, {
+    ...(minSize !== undefined ? { minCommunitySize: minSize } : {}),
+  });
+  const checkpoints = diagnosis.v1ImportCheckpoints.tablePresent
+    ? `v1 checkpoints: ${diagnosis.v1ImportCheckpoints.checkpoints.length} row(s), skipped ${diagnosis.v1ImportCheckpoints.skippedCount}`
+    : "v1 checkpoints: none (no import_checkpoints table)";
+  const text = [
+    `Community diagnosis for ${diagnosis.scopeId} (zero-LLM, read-only)`,
+    `  summaries   : ${diagnosis.storedSummaries.total} total (v1-import ${diagnosis.storedSummaries.fromV1Import}, worker ${diagnosis.storedSummaries.fromWorker})`,
+    `  detected    : ${diagnosis.detectedCommunities.total} total, ${diagnosis.detectedCommunities.eligibleCount} >= size ${diagnosis.minCommunitySize} (max ${diagnosis.detectedCommunities.sizeHistogram.maxSize})`,
+    `  eligibility : ${diagnosis.eligibility.eligibleEvidenceCount}/${diagnosis.eligibility.activeEvidenceCount} active evidence eligible, ${diagnosis.eligibility.untrustedExternalCount} untrusted_external, ${diagnosis.eligibility.nonCoOccursRelationsCount} non-co_occurs relations`,
+    `  ${checkpoints}`,
+    `  likely causes: ${diagnosis.likelyCauses.length > 0 ? diagnosis.likelyCauses.join(", ") : "none"}`,
+    `  next: ${diagnosis.recommendedAction}`,
+  ].join("\n");
+  return {
+    data: { command: "diagnose", subcommand: "communities", ...diagnosis },
     text,
   };
 }
@@ -6725,6 +6779,10 @@ export async function runCli(argv: string[], io: CliRunIO = {}): Promise<CliRunR
       case "import-v1": {
         ctx = openCliContext(contextOptions);
         return output(await commandImport(args, ctx));
+      }
+      case "diagnose": {
+        ctx = openCliContext(contextOptions);
+        return output(commandDiagnose(args, ctx));
       }
       case "import-cogx": {
         ctx = openCliContext(contextOptions);

@@ -1907,6 +1907,7 @@ export const CLIENT_CORE = `
       toggle.setAttribute('aria-expanded', next ? 'true' : 'false');
       toggle.textContent = next ? 'Hide ▴' : 'Details ▾';
     }
+    if (next && typeof loadJobsHistory === 'function') loadJobsHistory();
     return next;
   }
 

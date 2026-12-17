@@ -256,6 +256,15 @@ export function renderInspectorHtml(options: InspectorOptions = {}): string {
       <div class="global-job-details__row"><dt>Skipped</dt><dd id="global-job-detail-skipped">none</dd></div>
       <div class="global-job-details__row"><dt>Errors</dt><dd id="global-job-detail-errors">0</dd></div>
     </dl>
+    <div class="global-jobs" id="global-jobs-history" aria-label="Durable job history">
+      <div class="global-jobs__head">
+        <span class="eyebrow">Job history</span>
+        <button class="btn btn--sm btn--ghost" type="button" id="global-jobs-refresh">Refresh</button>
+        <span class="small muted" id="global-jobs-note" role="status" aria-live="polite"></span>
+      </div>
+      <div id="global-jobs-list" role="list"></div>
+      <div class="global-job-detail" id="global-job-detail" hidden></div>
+    </div>
   </div>
   <div class="offline-banner" id="offline-banner" role="alert" hidden>
     <span class="offline-banner__dot" aria-hidden="true"></span>
