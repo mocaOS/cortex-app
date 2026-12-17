@@ -242,7 +242,7 @@ the stateless revision. Its twelve tools:
 |---|---|---|
 | `cortex_health` | — | `GET /health` |
 | `cortex_record` | `content` **required**, `scope`, `source_class`, `source_uri`, `valid_at`, `idempotency_key`, `metadata` | `cortex_record` |
-| `cortex_recall` | `query` **required**, `scope`/`scope_id` (`"*"` allowed), `scopes`/`scope_ids` (`string[] \| "*"`), `k`, `max_tokens`, `min_standing`, `include_history`, `as_of`, `as_of_valid`, `as_of_recorded`, `include_evidence`, `include_beliefs`, `rerank`, `use_decomposer`, `sourcePrefix` (`source_prefix`) | `cortex_recall` |
+| `cortex_recall` | `query` **required**, `scope`/`scope_id` (`"*"` allowed), `scopes`/`scope_ids` (`string[] \| "*"`), `k`, `max_tokens`, `min_standing`, `include_history`, `as_of`, `as_of_valid`, `as_of_recorded`, `include_evidence`, `include_beliefs`, `rerank`, `use_decomposer`, `sourcePrefix` (`source_prefix`), `includeSourcePrefixes` (`include_source_prefixes`), `excludeSourcePrefixes` (`exclude_source_prefixes`) | `cortex_recall` |
 | `cortex_assert` | `content`, `claim_key`, `derived_from` **all required**; `quotes` is `string[]` | `cortex_assert` |
 | `cortex_forget` | `reason` **required**, `evidence_id`, `belief_id`, `value`, `scope`, `crypto_shred` | `cortex_forget` |
 | `cortex_watch` | `scope`, `since_seq` | `cortex_watch` |
@@ -266,14 +266,19 @@ reports `status: "partial"`; if the filter removes everything that cleared the f
 is `status: "nothing_known"` with `stats.abstainReason: "filtered_by_type"` — an honest empty
 result, not an error.
 
-`sourcePrefix` (`source_prefix`) narrows a scope-wide answer to one document or repository
-before the block is rebuilt. A URI value (`gitlab://org/repo-a`) is a path-boundary prefix
-match — the sibling `gitlab://org/repo-ab/…` never matches — a value ending in `/` is a plain
-prefix, and a bare path (`org/repo`) is a path-segment match, so `org/repo-old` never matches
-either. Beliefs follow their citations: a belief citing filtered evidence is kept, an uncited
-one is dropped. The rebuilt answer reports `sourcePrefix`, `itemsFiltered`, `itemsReturned`,
-sanitized `source=` metadata on `fencedContext` evidence lines, and a compact `sourceFacets`
-array (`[{ sourceUri, count }]`, most-cited first) so sibling repositories stay
+`sourcePrefix` (`source_prefix`), `includeSourcePrefixes` (`include_source_prefixes`), and
+`excludeSourcePrefixes` (`exclude_source_prefixes`) narrow a scope-wide or multi-scope answer
+before the block is rebuilt (supported identically on both the daemon bridge and the canonical
+8-tool MCP server; exclude wins and identical prefixes on both sides fail closed). A URI value
+(`gitlab://org/repo-a`) is a path-boundary prefix match — the sibling `gitlab://org/repo-ab/…`
+never matches — a value ending in `/` is a plain prefix, and a bare path (`org/repo`) is a
+path-segment match, so `org/repo-old` never matches either. Beliefs follow their citations: a
+belief citing filtered evidence is kept, an uncited one is dropped. Every recalled item and
+citation also projects optional structured `locator` (`EvidenceLocator`: PDF page, XLSX
+sheet/cell, XML path, Markdown section/lines, vision derived caption) and sanitized
+`locatorLabel` fields. The rebuilt answer reports `sourcePrefix`, `itemsFiltered`,
+`itemsReturned`, sanitized `source=` metadata on `fencedContext` evidence lines, and a compact
+`sourceFacets` array (`[{ sourceUri, count }]`, most-cited first) so sibling repositories stay
 distinguishable; when nothing survives, `status: "nothing_known"` with
 `stats.abstainReason: "filtered_by_source"`.
 

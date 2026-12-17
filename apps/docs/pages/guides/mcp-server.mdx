@@ -152,8 +152,14 @@ document: `includeSourcePrefixes` (`include_source_prefixes`) keeps only sources
 under the listed prefixes, and `excludeSourcePrefixes`
 (`exclude_source_prefixes`) drops them. Exclude always wins, and the same prefix
 on both sides is rejected as a conflict instead of silently making the include
-unreachable. Omitting all three prefix arguments sends exactly the request an
-older client sent.
+unreachable. All three prefix arguments work identically on both the daemon HTTP
+`/mcp` bridge and the standalone canonical 8-tool MCP server (`cortex-mcp`), and
+omitting them sends exactly the request an older client sent.
+
+Every recalled item and belief citation also surfaces optional structured
+**`locator`** (`EvidenceLocator`: PDF pages, XLSX sheets/cells, XML paths,
+Markdown sections/lines, vision derived captions) and sanitized **`locatorLabel`**
+fields so MCP agents can cite exact locations inside source documents.
 
 ### `cortex_assert`
 

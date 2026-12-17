@@ -143,8 +143,8 @@
       "files": [
         {
           "path": "/mcp/SKILL.md",
-          "sha256": "59ecdcefbf8061d352653858d93e55fe41f60e5090364285f480578980fca04f",
-          "bytes": 49452
+          "sha256": "cbb0bd67066ec41450a56d673abd48c6b77800fcd11e1241e4b1faef960334f7",
+          "bytes": 50020
         }
       ]
     },
@@ -289,6 +289,6 @@
     "active": 16,
     "archived": 0,
     "files": 17,
-    "bytes": 375430
+    "bytes": 375998
   }
 }

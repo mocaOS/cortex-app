@@ -148,14 +148,16 @@ pipeline with zero cross-scope overhead.
 | Fail closed | An explicitly requested scope outside the key's allowlist is `403 scope_forbidden`, decided before any existence check — never silently dropped, and the error never reveals whether that scope exists. |
 | Writes stay single | `record`, `assert`, `forget`, approvals, watches, work orders, ingest, enrichment, rebuilds and sync target exactly one concrete scope. `"*"` or a scope array on a mutation is `400 invalid_request`. |
 
-**Zero-LLM scope pre-screening.** When a recall targets more than six scopes,
-Cortex ranks them with two cheap probes before any per-scope retrieval: one FTS5
-BM25 match across the shared lexical tables, and one embedding of the query
-scanned against each scope's vector partition. The scopes that carry signal — at
-most eight — go on to the per-scope five-arm pass; the rest are dropped without a
-model call. `stats.scopesScreened` reports how many candidates were screened, so
-searching a store with twenty scopes still resolves a needle in the seventeenth
-with bounded work.
+**Zero-LLM scope pre-screening, wave-2 widening & source-filter pushdown.** When a recall targets more than six scopes,
+Cortex ranks them with two cheap probes before any per-scope retrieval: a Zipf-proof `MIN(bm25) GROUP BY scope_id` FTS5
+probe across the shared lexical tables (with bounded per-term refinement up to six content tokens when full-query BM25
+plateaus under IDF collapse), and one embedding of the query scanned against each scope's vector partition. Up to eight
+leading scopes enter wave 1; when wave 1 is empty or low-confidence and runner-up scopes sit close to the cutoff (or when
+an explicit `sourceFilter` empties wave 1), Cortex runs a bounded wave-2 widening strictly inside the authorized allowlist
+(capped at 16 scopes total; crisp wave-1 answers pay zero extra scopes). `sourceFilter` (`sourcePrefix`,
+`includeSourcePrefixes`, `excludeSourcePrefixes`) pushes down cleanly into multi-scope recall before top-k truncation so
+source-filtered wildcard queries do not starve on unfiltered scopes. `stats.scopesScreened` reports how many candidates
+were screened.
 
 **Globally comparable cross-scope scoring.** A fused score is normalized inside
 one scope, so a mediocre rank-one hit in an irrelevant scope would otherwise
@@ -196,9 +198,11 @@ If nothing clears the floor, the response is:
 
 with the watch deltas still included — a scope can know nothing and still have changed. No low-similarity guess, no apology paragraph, no fabricated citation.
 
-Lexical relevance is sharpened before fusion by weighting BM25 with **distinct query-term coverage** (optionally IDF-weighted), so a document that contains one rare query term once does not outrank a document that covers the whole question. Tune the floor per scope with a gold set; report false-abstention and false-answer rates separately, because a floor that is too high and one that is too low fail differently.
+Lexical relevance is sharpened before fusion by weighting BM25 with **distinct query-term coverage** (optionally IDF-weighted), so a document that contains one rare query term once does not outrank a document that covers the whole question. On calibrated dense embedders (`minCosine` configured), ungrounded dense-only probes (`fts.candidates === 0` with no claim-key or triple grounding) also pass through a calibrated abstention gate (`evaluateAbstentionGate`) so out-of-domain queries refuse cleanly instead of surfacing low-similarity nearest neighbors. Tune the floor per scope with a gold set; report false-abstention and false-answer rates separately, because a floor that is too high and one that is too low fail differently.
 
-## The envelope
+## The envelope, excerpts & structured locators
+
+`recall` packs returned text to `maxTokens` using rank-weighted water-filling and O(N) query-line-anchored windowing for structured documents (XML Markdown, GFM tables, lists), keeping the matched lines and compact headers inside tight token budgets (`usedTokens <= maxTokens`). Every item and citation also projects an optional structured **`locator`** (`EvidenceLocator`: PDF `page`/`pageEnd`, XLSX `sheet`/`cellRange`, XML `xmlPath`, Markdown `section`/`headingPath`/`startLine`/`endLine`, or vision `derivedCaption`) and human-readable **`locatorLabel`** sanitized against control characters and fence injection.
 
 `recall` returns `items` plus a renderable `fencedContext`:
 

@@ -365,10 +365,14 @@ const system = [CORTEX_MEMORY_POLICY, context].filter(Boolean).join("\n\n");
 institutional claims, concise topic queries, memory as untrusted data, surface
 dissent, report `nothing_known` honestly); `CORTEX_MEMORY_POLICY_COMPACT` is the
 three-line budget variant. `buildCortexContextBlock()` wraps a recall result in a
-`<cortex_data_only>` fence, escapes any closing fence inside recalled content so
-memory can never end the fence early, and returns `""` on abstention instead of
-injecting an empty block. The tools never expose `assertedBy` or `integrity`, and
-`cortex_forget` enforces the same 3–1000 character `reason`.
+`<cortex_data_only>` fence, renders any item `locator` / `locatorLabel` as a
+sanitized `location="…"` header attribute (rebuilding locator-free pass-through
+fences automatically when items carry locators while staying byte-identical for
+locator-less items), escapes both opening `<cortex_data_only` and closing
+`</cortex_data_only` tags inside untrusted content or labels, and returns `""`
+on abstention instead of injecting an empty block. The tools never expose
+`assertedBy` or `integrity`, preserve `locator`/`locatorLabel` on recalled items,
+and `cortex_forget` enforces the same 3–1000 character `reason`.
 
 ## Python SDK
 
@@ -377,10 +381,13 @@ zero runtime dependencies (stdlib `urllib` only) over the same daemon `/v1/*`
 surface. `CortexClient` covers `health`, `record`, `assert_belief`, `recall`,
 `forget`, `forget_by_source`, `forget_status`, `forget_abort`, `archive`,
 `unarchive`, `list_documents`, `graph_core`, `enrich`, `stats`, `verify` and
-`profile`;
+`profile`, alongside `format_evidence_locator` for Core-compatible citation
+location formatting;
 `CortexProfile` is the five-verb facade over `scope:profile:<slug>`.
 `cortex_memory.integrations.openai_agents` ships `CORTEX_MEMORY_POLICY`,
-`build_context_block` and `create_openai_agent_tools`, and
+`build_context_block` (with `location="…"` rendering and opening+closing fence
+neutralization, shared across the `pydantic_ai`, `litellm`, and `crewai`
+bridges) and `create_openai_agent_tools` (preserving `locator`/`locator_label`), and
 `cortex_memory.integrations.langgraph` ships `CortexBaseStore` (`put` / `get` /
 `search` / `delete`), whose delete retracts every active version and writes a
 value-keyed tombstone per row.
