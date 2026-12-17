@@ -212,6 +212,7 @@ const BOOLEAN_FLAGS = new Set([
   "no-verify-checksums",
   "require-checksums",
   "include-contested",
+  "incremental",
   "hard-forget",
   "all-scopes",
   "allow-default-embedder",
@@ -805,6 +806,14 @@ Recall options:
   --all-scopes                Search every scope in the store
   Recall defaults to every scope; CORTEX_SCOPE pins one scope unless
   --all-scopes or --scope "*" is passed. Writes stay strictly single-scope.
+
+Verify options:
+  --incremental               Verify from the last persisted checkpoint to the head
+                              (explicitly scoped; never claims historical rows were
+                              re-scanned — full verification is still required for
+                              historical tamper)
+  --since-seq <n>             Incremental mode from an explicit audit sequence (implies
+                              --incremental)
 
 Assert options:
   --claim-key <key> --content <text> --derived-from <id> (repeatable)
@@ -2357,11 +2366,26 @@ async function commandJobs(
   };
 }
 
-function commandVerify(ctx: CliContext): CommandOutcome {
-  const result = ctx.engine.verifyAuditChain();
+function commandVerify(args: ParsedInvocation, ctx: CliContext): CommandOutcome {
+  const sinceSeqRaw = integerFlag(args, "since-seq");
+  if (sinceSeqRaw !== undefined && sinceSeqRaw < 0) {
+    throw new UsageError("--since-seq must be a non-negative integer");
+  }
+  const incremental = bool(args, "incremental") || sinceSeqRaw !== undefined;
+  const result = ctx.engine.verifyAuditChain(
+    incremental
+      ? {
+          mode: "incremental",
+          ...(sinceSeqRaw !== undefined ? { sinceSeq: sinceSeqRaw } : {}),
+        }
+      : {},
+  );
   const failures = result.failures;
+  const timing = `elapsed ${result.elapsedMs.toFixed(1)} ms; phases audit=${result.phases.auditChainMs.toFixed(1)}ms evidence=${result.phases.evidenceMs.toFixed(1)}ms beliefs=${result.phases.beliefsMs.toFixed(1)}ms tombstones=${result.phases.tombstonesMs.toFixed(1)}ms`;
   const text = result.ok
-    ? `Audit chain OK: ${result.auditEntries} entries, ${result.evidenceChecked} evidence, ${result.beliefChecked} beliefs, ${result.tombstoneChecked} tombstones (head ${result.headHash.slice(0, 16)}…)`
+    ? result.mode === "incremental"
+      ? `Incremental audit verification OK (since seq ${result.coverage.sinceAuditSeq ?? 0}, audit rows ${result.coverage.auditRowsChecked}/${result.auditEntries}): ${result.evidenceChecked} evidence, ${result.beliefChecked} beliefs, ${result.tombstoneChecked} tombstones (${timing}; full verification required for historical tamper; head ${result.headHash.slice(0, 16)}…)`
+      : `Audit chain OK: ${result.auditEntries} entries, ${result.evidenceChecked} evidence, ${result.beliefChecked} beliefs, ${result.tombstoneChecked} tombstones (${timing}; head ${result.headHash.slice(0, 16)}…)`
     : `Audit chain FAILED (${failures.length}):\n${failures.join("\n")}`;
   return {
     data: { command: "verify", success: result.ok, ...result },
@@ -6748,7 +6772,7 @@ export async function runCli(argv: string[], io: CliRunIO = {}): Promise<CliRunR
       }
       case "verify": {
         ctx = openCliContext(contextOptions);
-        return output(commandVerify(ctx));
+        return output(commandVerify(args, ctx));
       }
       case "approve": {
         ctx = openCliContext(contextOptions);

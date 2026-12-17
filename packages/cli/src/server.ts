@@ -14692,7 +14692,29 @@ async function dispatch(
 
   if (path === "/v1/verify") {
     if (method !== "POST") return methodNotAllowed(path, method);
-    const result = ctx.engine.verifyAuditChain();
+    const payload = await readJsonBody(request, limit);
+    const rawMode = firstDefined(payload, ["mode"]);
+    let mode: "full" | "incremental" | undefined;
+    if (rawMode !== undefined) {
+      if (rawMode !== "full" && rawMode !== "incremental") {
+        throw new CortexError("invalid_request", 'mode must be "full" or "incremental"');
+      }
+      mode = rawMode;
+    }
+    const rawSinceSeq = firstDefined(payload, ["sinceSeq", "since_seq"]);
+    let sinceSeq: number | undefined;
+    if (rawSinceSeq !== undefined) {
+      const parsed = typeof rawSinceSeq === "number" ? rawSinceSeq : Number(rawSinceSeq);
+      if (!Number.isFinite(parsed) || parsed < 0) {
+        throw new CortexError("invalid_request", "sinceSeq must be a non-negative number");
+      }
+      sinceSeq = Math.trunc(parsed);
+    }
+    const resolvedMode = mode ?? (sinceSeq !== undefined ? "incremental" : "full");
+    const result = ctx.engine.verifyAuditChain({
+      mode: resolvedMode,
+      ...(sinceSeq !== undefined ? { sinceSeq } : {}),
+    });
     return jsonResponse({ success: true, ...result });
   }
 

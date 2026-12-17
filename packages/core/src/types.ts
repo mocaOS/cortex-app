@@ -1005,6 +1005,38 @@ export interface ApprovalResult {
   auditHash: string;
 }
 
+export type VerifyAuditMode = "full" | "incremental";
+
+export interface VerifyAuditOptions {
+  /**
+   * `"full"` (default) re-verifies the complete audit chain and every
+   * evidence, belief and tombstone row. `"incremental"` verifies the chain
+   * from a persisted checkpoint (or an explicit `sinceSeq`) through the
+   * latest audit row and only the records newly created/referenced after
+   * that checkpoint; it never claims historical untouched rows were scanned.
+   */
+  mode?: VerifyAuditMode;
+  /** Explicit starting audit sequence for incremental mode (default: checkpoint). */
+  sinceSeq?: number;
+}
+
+export interface VerifyAuditPhaseTimings {
+  auditChainMs: number;
+  evidenceMs: number;
+  beliefsMs: number;
+  tombstonesMs: number;
+}
+
+export interface VerifyAuditCoverage {
+  auditRowsChecked: number;
+  evidenceChecked: number;
+  beliefsChecked: number;
+  tombstonesChecked: number;
+  sinceAuditSeq?: number;
+  latestAuditSeq: number;
+  fullVerificationRequiredForHistoricalTamper: boolean;
+}
+
 export interface VerifyAuditResult {
   ok: boolean;
   auditEntries: number;
@@ -1013,7 +1045,21 @@ export interface VerifyAuditResult {
   tombstoneChecked: number;
   failures: string[];
   headHash: string;
+  /**
+   * Wave 47 additive timing/mode/coverage telemetry. Optional on the shared
+   * interface so older/out-of-tree verifiers (e.g. the Postgres hub adapter)
+   * remain assignable; `CortexEngine.verifyAuditChain()` always returns the
+   * complete {@link VerifyAuditReport}.
+   */
+  elapsedMs?: number;
+  phases?: VerifyAuditPhaseTimings;
+  mode?: VerifyAuditMode;
+  coverage?: VerifyAuditCoverage;
 }
+
+/** Complete `VerifyAuditResult` produced by `CortexEngine.verifyAuditChain()`. */
+export type VerifyAuditReport = VerifyAuditResult &
+  Required<Pick<VerifyAuditResult, "elapsedMs" | "phases" | "mode" | "coverage">>;
 
 export interface RebuildResult {
   scopeId: string;
@@ -1069,6 +1115,14 @@ export interface SyncBundle {
    * `invalidAt` is what keeps `verifyAuditChain()` exact after a supersede.
    */
   signedTemporalBoundaries?: Array<{ beliefId: string; invalidAt: number | null }>;
+  /**
+   * The `integrity` each exported belief was signed with (Wave 47). New v2
+   * beliefs bind `integrity` into their `payload_hash` preimage and carry
+   * `signed_integrity` locally; a replica needs this stamp to reproduce the
+   * exact signed preimage. Absent on bundles exported by older builds, whose
+   * beliefs are verified through the legacy preimage + equal-or-down check.
+   */
+  signedIntegrities?: Array<{ beliefId: string; integrity: IntegrityLevel }>;
   signature?: string;
 }
 
