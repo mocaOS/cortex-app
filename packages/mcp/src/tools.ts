@@ -444,6 +444,9 @@ const recallInput = z
     watch_cursor: z.string().optional(),
     explain: z.boolean().optional(),
     rerank: z.boolean().optional(),
+    source_prefix: z.string().min(1).max(512).optional(),
+    include_source_prefixes: z.array(z.string().min(1).max(512)).max(200).optional(),
+    exclude_source_prefixes: z.array(z.string().min(1).max(512)).max(200).optional(),
   })
   .strict();
 
