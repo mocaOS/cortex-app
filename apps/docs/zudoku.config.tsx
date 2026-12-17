@@ -208,6 +208,22 @@ const config: ZudokuConfig = {
       ],
     },
     {
+      type: "category",
+      label: "Benchmarks",
+      icon: "bar-chart-3",
+      items: [
+        "/benchmarks/overview",
+        "/benchmarks/external",
+        "/benchmarks/authored",
+        "/benchmarks/accountability",
+        "/benchmarks/operations",
+        "/benchmarks/release-comparisons",
+        "/benchmarks/known-limitations",
+        "/benchmarks/reproduce",
+        "/benchmarks/independent-reproductions",
+      ],
+    },
+    {
       type: "link",
       to: "/api",
       label: "API Reference",

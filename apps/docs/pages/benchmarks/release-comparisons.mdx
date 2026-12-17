@@ -1,0 +1,232 @@
+---
+title: Release comparisons
+description: Exact paired reconciliation of the Dec 11 (2f7e6bd), Dec 12 (9a21ead) and Dec 17 (d2bcf9f / v2.0.1) tier-ladder receipts — per-tier paired CIs and sign tests, the significant musique_2wiki gain, and the proven shouldPreserveBalancedPprWeight (07ad959 / 9a9f99e) cause of the cross-lingual rank-1↔2 inversion, ruling out leg-separation and abstention.
+---
+
+This page summarizes the public reconciliation receipt at
+`evals/tier-ladder/results/reconciliation-2026-12-11-vs-17.md` (machine
+receipt: `reconciliation-2026-12-11-vs-17.json`, schema
+`cortex/reconciliation-receipt@1`).
+
+## Canonical run declaration
+
+- **Canonical run:** commit **`d2bcf9f`** / release tag **`v2.0.1`**, executed
+  `2026-12-17T14:38:09.932Z`, scale `standard`, `mock: false`.
+- **Historical receipts preserved:** Dec 11 **`2f7e6bd`** (Tier D 5-core 93.86)
+  and Dec 12 **`9a21ead`** remain archived as historical receipts and are
+  **not** canonical.
+- **Paired basis:** 1,120 matched pairs on exact `(suite, queryId)` keys from
+  1,120 Dec 11 records and 1,120 Dec 17 records; tie epsilon `1e-6`; exact
+  two-sided sign test over non-tied pairs; paired bootstrap 95% CI with
+  `seed = 42` and 2,000 resamples. Verdict rule: `improved` only when the
+  bootstrap 95% CI of the mean paired delta is strictly above zero, `regressed`
+  when strictly below zero, otherwise `inconclusive`.
+
+**Answer to the question "is the Dec 11 to Dec 17 shift noise or a
+leg-separation/abstention trade-off?"** It is **noise at the composite level**
+(all four tiers are inconclusive; every 95% CI spans zero), with **one causal
+non-noise change** on `crosslingual_semantic`. It is **not** a leg-separation or
+abstention trade-off: all four cross-lingual flips are rank-1↔2 swaps with
+Recall@5 preserved at 100% and no abstentions.
+
+## Tiers A–D paired statistics (Dec 11 vs Dec 17)
+
+Overall across all matched pairs (all tiers): `n = 1120`, before mean `0.7694`,
+after mean `0.7681`, mean Δ `-0.0013`, 95% CI `[-0.0057, 0.0033]`, wins / losses
+/ ties `141 / 122 / 857`, sign-test p `0.2670` → **inconclusive**.
+
+| Tier | Matched n | Before mean | After mean | Mean Δ | 95% CI | Wins | Losses | Ties | Sign-test p | Verdict |
+| --- | ---: | ---: | ---: | ---: | --- | ---: | ---: | ---: | ---: | --- |
+| **A** | 280 | 0.6763 | 0.6773 | +0.0011 | [-0.0009, 0.0038] | 4 | 3 | 273 | 1.000 | inconclusive |
+| **B** | 280 | 0.7131 | 0.7102 | -0.0029 | [-0.0152, 0.0085] | 45 | 47 | 188 | 0.9170 | inconclusive |
+| **C** | 280 | 0.8127 | 0.8085 | -0.0042 | [-0.0113, 0.0021] | 43 | 33 | 204 | 0.3019 | inconclusive |
+| **D** | 280 | 0.8756 | 0.8766 | +0.0010 | [-0.0109, 0.0129] | 49 | 39 | 192 | 0.3374 | inconclusive |
+
+Headline paired verdict: **inconclusive** — Tier D, all suites: `n = 280`,
+mean Δ `+0.0010`, 95% CI `[-0.0109, 0.0129]`, sign-test p `0.3374`,
+wins/losses/ties `49 / 39 / 192`.
+
+## External slices vs Cortex-authored suites
+
+External slices are the three frozen cache-backed suites: `musique_2wiki`,
+`beir_scifact`, `longmemeval`. Cortex-authored suites are
+`crosslingual_semantic`, `graphrag_governance`, `multihop_hidden_bridge` and
+`crossdoc_synthesis`.
+
+### External slices — per-tier block
+
+| Tier | Matched n | Before mean | After mean | Mean Δ | 95% CI | Wins | Losses | Ties | Sign-test p | Verdict | Composite before | Composite after | Composite Δ |
+| --- | ---: | ---: | ---: | ---: | --- | ---: | ---: | ---: | ---: | --- | ---: | ---: | ---: |
+| **A** | 140 | 0.7530 | 0.7551 | +0.0021 | [-0.0017, 0.0073] | 4 | 3 | 133 | 1.000 | inconclusive | 0.7556 | 0.7571 | +0.0015 |
+| **B** | 140 | 0.7953 | 0.7847 | -0.0106 | [-0.0261, 0.0047] | 14 | 17 | 109 | 0.7201 | inconclusive | 0.7952 | 0.7877 | -0.0075 |
+| **C** | 140 | 0.8569 | 0.8534 | -0.0035 | [-0.0113, 0.0030] | 9 | 11 | 120 | 0.8238 | inconclusive | 0.8571 | 0.8529 | -0.0042 |
+| **D** | 140 | 0.9165 | 0.9225 | +0.0060 | [-0.0096, 0.0224] | 14 | 8 | 118 | 0.2863 | inconclusive | 0.9161 | 0.9230 | +0.0069 |
+
+### External slices — per-suite breakdown
+
+| Tier | Suite | Matched n | Before mean | After mean | Mean Δ | 95% CI | Wins | Losses | Ties | Sign-test p | Verdict |
+| --- | --- | ---: | ---: | ---: | ---: | --- | ---: | ---: | ---: | ---: | --- |
+| **A** | `musique_2wiki` | 40 | 0.7650 | 0.7656 | +0.0005 | [-0.0025, 0.0046] | 1 | 1 | 38 | 1.000 | inconclusive |
+| **A** | `beir_scifact` | 60 | 0.7373 | 0.7433 | +0.0060 | [0.0000, 0.0179] | 2 | 0 | 58 | 0.5000 | inconclusive |
+| **A** | `longmemeval` | 40 | 0.7644 | 0.7624 | -0.0020 | [-0.0080, 0.0040] | 1 | 2 | 37 | 1.000 | inconclusive |
+| **B** | `musique_2wiki` | 40 | 0.7754 | 0.7655 | -0.0099 | [-0.0302, 0.0060] | 5 | 5 | 30 | 1.000 | inconclusive |
+| **B** | `beir_scifact` | 60 | 0.7957 | 0.7667 | -0.0290 | [-0.0610, -0.0003] | 4 | 11 | 45 | 0.1185 | regressed |
+| **B** | `longmemeval` | 40 | 0.8144 | 0.8309 | +0.0164 | [0.0023, 0.0356] | 5 | 1 | 34 | 0.2188 | improved |
+| **C** | `musique_2wiki` | 40 | 0.8180 | 0.8117 | -0.0063 | [-0.0253, 0.0099] | 4 | 8 | 28 | 0.3877 | inconclusive |
+| **C** | `beir_scifact` | 60 | 0.8561 | 0.8567 | +0.0006 | [-0.0018, 0.0041] | 2 | 2 | 56 | 1.000 | inconclusive |
+| **C** | `longmemeval` | 40 | 0.8971 | 0.8902 | -0.0069 | [-0.0269, 0.0046] | 3 | 1 | 36 | 0.6250 | inconclusive |
+| **D** | `musique_2wiki` | 40 | 0.9174 | 0.9389 | **+0.0215** | **[0.0032, 0.0482]** | 8 | 1 | 31 | **0.03906** | **improved** |
+| **D** | `beir_scifact` | 60 | 0.9189 | 0.9195 | +0.0007 | [-0.0333, 0.0320] | 5 | 4 | 51 | 1.000 | inconclusive |
+| **D** | `longmemeval` | 40 | 0.9120 | 0.9106 | -0.0015 | [-0.0106, 0.0084] | 1 | 3 | 36 | 0.6250 | inconclusive |
+
+The `musique_2wiki` Tier D gain is the only strictly positive paired CI in the
+external breakdown: `+0.0215`, 95% CI `[0.0032, 0.0482]`, 8 wins / 1 loss / 31
+ties, sign-test p `0.03906` → **improved**. Tier B `beir_scifact` regressed
+(`-0.0290`, CI `[-0.0610, -0.0003]`) and Tier B `longmemeval` improved
+(`+0.0164`, CI `[0.0023, 0.0356]`); the block-level verdicts remain
+inconclusive.
+
+### Cortex-authored suites — per-tier block
+
+| Tier | Matched n | Before mean | After mean | Mean Δ | 95% CI | Wins | Losses | Ties | Sign-test p | Verdict | Composite before | Composite after | Composite Δ |
+| --- | ---: | ---: | ---: | ---: | --- | ---: | ---: | ---: | ---: | --- | ---: | ---: | ---: |
+| **A** | 140 | 0.5996 | 0.5996 | 0.0000 | [0.0000, 0.0000] | 0 | 0 | 140 | 1.000 | inconclusive | 0.5916 | 0.5916 | 0.0000 |
+| **B** | 140 | 0.6309 | 0.6357 | +0.0048 | [-0.0137, 0.0253] | 31 | 30 | 79 | 1.000 | inconclusive | 0.6263 | 0.6286 | +0.0023 |
+| **C** | 140 | 0.7684 | 0.7635 | -0.0049 | [-0.0168, 0.0055] | 34 | 22 | 84 | 0.1409 | inconclusive | 0.7760 | 0.7695 | -0.0065 |
+| **D** | 140 | 0.8348 | 0.8307 | -0.0041 | [-0.0230, 0.0141] | 35 | 31 | 74 | 0.7122 | inconclusive | 0.8352 | 0.8286 | -0.0066 |
+
+Per-suite authored losses are concentrated in `crosslingual_semantic`:
+
+- **Tier C:** `n = 30`, before `0.9754`, after `0.9385`, mean Δ `-0.0369`,
+  95% CI `[-0.0738, 0.0000]`, wins/losses/ties `0 / 3 / 27`, sign-test p
+  `0.2500` → **inconclusive**.
+- **Tier D:** `n = 30`, before `0.9754`, after `0.9262`, mean Δ `-0.0492`,
+  95% CI `[-0.0984, -0.0123]`, wins/losses/ties `0 / 4 / 26`, sign-test p
+  `0.1250` → **regressed**.
+- Tier C `multihop_hidden_bridge` scored `+0.0129`, CI `[-0.0089, 0.0342]`,
+  20 wins / 7 losses / 13 ties, p `0.01916` → **inconclusive** by the CI rule.
+  Tier D `multihop_hidden_bridge` scored `+0.0140`, CI `[-0.0140, 0.0427]`,
+  14 / 7 / 19, p `0.1892` → inconclusive. Tier D `crossdoc_synthesis` scored
+  `+0.0072`, CI `[-0.0191, 0.0356]`, 17 / 15 / 8, p `0.8601` → inconclusive.
+
+## Cross-lingual causal forensics
+
+**Root cause:** one query-time code regression (balanced PPR weight
+restoration) plus amplifying embedding/reranker nondeterminism; **not**
+graph-only, **not** leg-separation, **not** abstention.
+
+- **Primary commits:** `07ad959` and `9a9f99e`, both dated 2026-12-12 (the date
+  of the intermediate historical receipt `9a21ead`):
+  - `07ad959` — "feat(core): retrieval & abstention levers from the 4-model
+    forensics"; introduced `shouldPreserveBalancedPprWeight()` and wired the
+    optional `preservePprWeight` override into `tierCFusionWeights()`.
+  - `9a9f99e` — "fix(core): review findings on the retrieval & abstention
+    slice"; refined
+    `pprCollapsed = pprTieBreaker || ((semantic || sharpDenseProfile === echo) && input.preservePprWeight !== true)`.
+- **Function:** `shouldPreserveBalancedPprWeight()`.
+- **Mechanism:** on cross-lingual fast passes (`noDecomposer` true,
+  `calibratedHeadCoverage` `0 < 0.85`, 21–36 PPR candidates with best mass
+  0.08–0.26), `shouldPreserveBalancedPprWeight()` returns `true` and restores
+  the balanced PPR weight `0.16` (`TIER_C_PPR_WEIGHT`) instead of the collapsed
+  `0.04` (`TIER_C_SHARP_SIMPLE_PPR_WEIGHT`) on the `semantic` profile. The PPR
+  (`co_occurs` Auto-KG) leg ranks the same-topic `:de` distractor at PPR rank 0
+  for all four affected queries, letting it overtake the gold `:en` passage
+  inside `blendPostRerank()`.
+
+### Preserve-weight diagnostics on the four affected queries
+
+| Query | Profile | Preserve? | Head coverage | PPR candidates | PPR best mass | Dense top-1 / top-2 |
+| --- | --- | --- | ---: | ---: | ---: | --- |
+| `q:xl:antibiotic:de` | `semantic` | true | 0 | 35 | 0.15815 | 0.69370 / 0.65713 |
+| `q:xl:preservation:paraphrase` | `semantic` | true | 0 | 36 | 0.08116 | 0.70835 / 0.64231 |
+| `q:xl:retraction:de` | `semantic` | true | 0 | 36 | 0.23655 | 0.69213 / 0.64783 |
+| `q:xl:cardiac:de` | `semantic` | true | 0 | 21 | 0.25953 | 0.79272 / 0.68772 |
+
+### Swap signature and what was ruled out
+
+Every loss is an exact rank-1↔2 swap: the gold `:en` passage is displaced by its
+same-topic `:de` distractor, nDCG@10 moves `1.000000 → 0.630930` (Δ `-0.369070`),
+Recall@5 stays at 100% before and after, route stays `routed_fast` on Tier D and
+no abstention occurred. The four Tier D affected queries are
+`q:xl:antibiotic:de`, `q:xl:cardiac:de`,
+`q:xl:preservation:paraphrase` and `q:xl:retraction:de`; Tier C flips the same
+three as Tier D minus the D-only cardiac query.
+
+- **Leg separation ruled out:** same-snapshot replay with `preservePprWeight`
+  disabled reproduces the Dec 11 gold-#1 ordering; Tier C has 0 beliefs so
+  proposition lift is empty. The proposition-lift dense/FTS scale separation is
+  ranking-neutral on these queries.
+- **Abstention gate ruled out:** no abstention fired; route stayed `routed_fast`
+  on all four losses; Recall@5 stayed 100%. The calibrated dense abstention
+  gate is ranking-neutral on these queries.
+- **Graph drift not the primary cause:** Tier C has zero beliefs and identical
+  evidence/entities/relations in both snapshots, yet flips the same three
+  queries as Tier D; Tier D graph drift contributes only to the D-only
+  `cardiac:de` flip around a tiny margin.
+
+## Snapshot compatibility, vector drift and enrichment drift
+
+### Snapshot schema compatibility
+
+| Metric | Value |
+| --- | --- |
+| Matched snapshot pairs | 28 |
+| Compatible for query replay | 28/28 |
+| Incompatible pairs | 0 |
+| Identical evidence corpus SHA-256 | 28/28 |
+| Schema-identical pairs (exact) | 0/28 |
+| Additive schema only | yes |
+| Removed tables / columns / type changes | 0 / 0 / 0 |
+| Evidence content-hash mismatches | 0 |
+
+Additive schema evolution present on all matched pairs: new table
+`scope_change_epochs`; new columns `beliefs.signed_invalid_at`,
+`beliefs.signed_invalid_at_set`, `derivations.attached_after_sign`,
+`enrichment_state.prompt_hash` and `traversal_traces.beyond_reachability`. No
+table, column or type was removed; all 28 pairs remain query-replay compatible.
+
+### Cross-lingual snapshot and enrichment drift
+
+| Metric | Value |
+| --- | --- |
+| `crosslingual_semantic` split hash | `251b7a424b57` |
+| Evidence corpus SHA-256 (both snapshots) | `7620dfb3753df3ca6fa12d13992a23f3f4a88ec30ef8dfce5e555ead548cf778` |
+| Evidence rows | 45 (identical) |
+| Tier C graph (beliefs / entities / relations) | 0 / 60 / 4 |
+| Tier D beliefs | 61 → 51 (-10) |
+| Tier D entities | 65 → 56 (-9) |
+| Tier D relations | 28 → 22 (-6) |
+| Tier D community summaries | 13 → 10 (-3) |
+| Tier D claim facets | 48 → 39 (-9) |
+| Tier D evidence links | 126 → 139 (+13) |
+
+Canonical Tier D graph growth across all suites (Dec 11 → Dec 17): beliefs
+6,465 → 8,924 (`+2,459`); evidence links 5,514 → 12,492 (`+6,978`).
+
+### Stored evidence-vector drift (`crosslingual_semantic`, tiers C and D)
+
+45 evidence rows compared: 38 byte-identical vectors, 7 drifted vectors; cosine
+range of drifted vectors `0.99988–0.999925`; min / median / mean cosine
+`0.999880 / 1.000000 / 0.999985`; max cosine drift `0.000120`; max L2 distance
+`0.015466`; max absolute coordinate delta `0.002104`; evidence content-hash
+mismatches `0`. **Classification:** amplifying noise, not the primary cause —
+dense-only ranking keeps the gold `:en` passage rank 1 on all four queries. The
+seven drifted evidence ids are `xl:inflation:en`, `xl:preservation:en`,
+`xl:inflation:de`, `xl:coral:near`, `xl:inflation:near`, `xl:preservation:de`
+and `xl:cardiac:en`.
+
+## Machine verification and next-wave ablation
+
+- Schema `cortex/reconciliation-receipt@1`; all seven frozen split hashes match
+  `evals/tier-ladder/results/tier-comparison.json` (allMatch = true); zero
+  public-safety leaks in the Markdown and JSON receipts; offline verification is
+  `evals/tier-ladder/test/reconciliation-receipt.test.ts`.
+- **Recommendation:** revisit `shouldPreserveBalancedPprWeight` only after the
+  reporting contracts are frozen. Do not change ranking constants prematurely;
+  the cross-lingual regression is isolated to this one weight restoration on
+  these inputs and reproduces deterministically in same-snapshot replay.
+- **Candidate ablation:** gate `shouldPreserveBalancedPprWeight` off for
+  cross-lingual semantic fast passes or raise its head-coverage / PPR-mass
+  thresholds, then rerun paired Dec 11-versus-new `crosslingual_semantic` and
+  `multihop_hidden_bridge` slices while keeping Recall@5 and abstention
+  behavior unchanged.
