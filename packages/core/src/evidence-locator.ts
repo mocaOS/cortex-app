@@ -156,11 +156,12 @@ function collapseWhitespace(value: string): string {
   return value.replace(/\s+/g, " ").trim();
 }
 
-/** Remove ANSI escapes and C0/DEL control characters; collapse whitespace. */
+/** Remove 7-bit/8-bit ANSI escapes and C0/C1 control characters; collapse whitespace. */
 function sanitizeText(value: string): string {
   return value
-    .replace(/\u001b\[[0-9;]*[A-Za-z]/g, " ")
-    .replace(/[\u0000-\u001F\u007F]+/g, " ")
+    .replace(/\u001b\[[0-9;?]*[ -/]*[@-~]/g, " ")
+    .replace(/\u009b[0-9;?]*[ -/]*[@-~]/g, " ")
+    .replace(/[\u0000-\u001F\u007F-\u009F]+/g, " ")
     .replace(/\s+/g, " ")
     .trim();
 }
@@ -217,6 +218,19 @@ function isGfmTableSeparator(line: string): boolean {
   return sawCell;
 }
 
+interface GfmTableInfo {
+  /** Heading (or chunk breadcrumb) the table sits under, if any. */
+  heading?: string;
+  /** Trimmed header cell texts. */
+  header: string[];
+  /** Number of non-header body rows actually present. */
+  dataRowCount: number;
+  /** Header row plus body rows (1-based spreadsheet row bound). */
+  totalRowCount: number;
+  /** Widest row in cells (1-based spreadsheet column bound). */
+  columnCount: number;
+}
+
 interface ContentInspection {
   headingTitles: string[];
   headingPaths: string[][];
@@ -225,7 +239,32 @@ interface ContentInspection {
   pages: number[];
   hasTable: boolean;
   tableHeading?: string;
+  tables: GfmTableInfo[];
   breadcrumbPath?: string[];
+}
+
+function splitGfmTableRow(line: string): string[] {
+  let trimmed = line.trim();
+  if (trimmed.startsWith("|")) trimmed = trimmed.slice(1);
+  if (trimmed.endsWith("|") && !trimmed.endsWith("\\|")) trimmed = trimmed.slice(0, -1);
+  const cells: string[] = [];
+  let current = "";
+  for (let index = 0; index < trimmed.length; index += 1) {
+    const ch = trimmed[index] as string;
+    if (ch === "\\" && trimmed[index + 1] === "|") {
+      current += "\\|";
+      index += 1;
+      continue;
+    }
+    if (ch === "|") {
+      cells.push(current.trim());
+      current = "";
+      continue;
+    }
+    current += ch;
+  }
+  cells.push(current.trim());
+  return cells;
 }
 
 function detectBreadcrumb(lines: readonly string[]): string[] | undefined {
@@ -247,9 +286,14 @@ function inspectContent(content: string): ContentInspection {
   const headingTitles: string[] = [];
   const headingPaths: string[][] = [];
   const pages: number[] = [];
+  const tables: GfmTableInfo[] = [];
   const stack: MarkdownHeading[] = [];
   const nonPageStack: MarkdownHeading[] = [];
-  let hasTable = false;
+  const breadcrumbPath = detectBreadcrumb(lines);
+  const breadcrumbHeading =
+    breadcrumbPath !== undefined && breadcrumbPath.length > 0
+      ? (breadcrumbPath[breadcrumbPath.length - 1] as string)
+      : undefined;
   let tableHeading: string | undefined;
 
   for (let index = 0; index < lines.length; index += 1) {
@@ -276,24 +320,42 @@ function inspectContent(content: string): ContentInspection {
       }
       continue;
     }
-    if (!hasTable && line.trimStart().startsWith("|")) {
-      const next = lines[index + 1];
-      if (next !== undefined && isGfmTableSeparator(next)) {
-        hasTable = true;
-        const top = nonPageStack[nonPageStack.length - 1];
-        tableHeading = top?.title;
-      }
+    if (!line.trimStart().startsWith("|")) continue;
+    const next = lines[index + 1];
+    if (next === undefined || !isGfmTableSeparator(next)) continue;
+    const header = splitGfmTableRow(line);
+    let columnCount = header.length;
+    let dataRowCount = 0;
+    let cursor = index + 2;
+    while (cursor < lines.length) {
+      const rowLine = lines[cursor] as string;
+      if (!rowLine.trimStart().startsWith("|")) break;
+      const cells = splitGfmTableRow(rowLine);
+      if (cells.some((cell) => cell.length > 0)) dataRowCount += 1;
+      if (cells.length > columnCount) columnCount = cells.length;
+      cursor += 1;
     }
+    const top = nonPageStack[nonPageStack.length - 1];
+    const headingForTable = top?.title ?? breadcrumbHeading;
+    tables.push({
+      ...(headingForTable !== undefined ? { heading: headingForTable } : {}),
+      header,
+      dataRowCount,
+      totalRowCount: 1 + dataRowCount,
+      columnCount,
+    });
+    if (tableHeading === undefined) tableHeading = headingForTable;
+    index = cursor - 1;
   }
 
-  const breadcrumbPath = detectBreadcrumb(lines);
   return {
     headingTitles,
     headingPaths,
     lastHeadingPath: stack.map((frame) => frame.title),
     nonPageLastHeadingPath: nonPageStack.map((frame) => frame.title),
     pages,
-    hasTable,
+    hasTable: tables.length > 0,
+    tables,
     ...(tableHeading !== undefined ? { tableHeading } : {}),
     ...(breadcrumbPath !== undefined ? { breadcrumbPath } : {}),
   };
@@ -663,8 +725,27 @@ export function extractEvidenceLocator(input: EvidenceLocatorInput): EvidenceLoc
     return locator;
   }
 
-  // 2. PDF / OCR pages: `## Page N` markers or `pageNumber` metadata.
-  const metaPage = readPositiveInt(metadata.pageNumber) ?? readPositiveInt(metadata.page);
+  // 2. PDF / OCR pages: `## Page N` markers, `pageNumber` metadata, or the
+  // real chunker metadata `headingPath: ["Page 17", "8.2"]`.
+  const pageHeadingPath = readStringArray(metadata.headingPath);
+  let metadataPageFromHeading: number | undefined;
+  if (pageHeadingPath !== undefined) {
+    for (const segment of pageHeadingPath) {
+      const parsedPage = parsePageTitle(segment);
+      if (parsedPage !== undefined) {
+        metadataPageFromHeading = parsedPage;
+        break;
+      }
+    }
+  }
+  if (metadataPageFromHeading === undefined) {
+    const metadataHeadingText = readString(metadata.heading);
+    if (metadataHeadingText !== undefined) metadataPageFromHeading = parsePageTitle(metadataHeadingText);
+  }
+  const metaPage =
+    readPositiveInt(metadata.pageNumber) ??
+    readPositiveInt(metadata.page) ??
+    metadataPageFromHeading;
   const metaPageEnd = readPositiveInt(metadata.pageEnd);
   const firstMarkerPage = info.pages[0];
   const page = metaPage ?? firstMarkerPage;
@@ -826,7 +907,7 @@ function endsWithPath(full: readonly string[], tail: readonly string[]): boolean
 function verifyContentHash(locator: EvidenceLocator, evidence: EvidenceLocatorEvidence): boolean {
   if (locator.contentHash === undefined) return true;
   const claimed = normalizeHash(locator.contentHash);
-  if (claimed.length === 0) return true;
+  if (claimed.length === 0) return false;
   const candidates: string[] = [];
   if (typeof evidence.contentHash === "string" && evidence.contentHash.trim().length > 0) {
     candidates.push(normalizeHash(evidence.contentHash));
@@ -920,6 +1001,24 @@ function verifyLineRange(locator: EvidenceLocator, evidence: EvidenceLocatorEvid
   return true;
 }
 
+function isSpreadsheetSource(evidence: EvidenceLocatorEvidence): boolean {
+  const metadata = evidence.metadata ?? {};
+  for (const candidate of [evidence.sourceUri, readString(metadata.filename)]) {
+    if (candidate === undefined) continue;
+    const path = stripQueryAndFragment(candidate).toLowerCase();
+    if (
+      path.endsWith(".xlsx") ||
+      path.endsWith(".xls") ||
+      path.endsWith(".csv") ||
+      path.endsWith(".tsv")
+    ) {
+      return true;
+    }
+  }
+  const format = readString(metadata.format)?.toLowerCase();
+  return format === "xlsx" || format === "csv" || format === "tsv";
+}
+
 function verifySheet(
   sheet: string,
   evidence: EvidenceLocatorEvidence,
@@ -928,9 +1027,16 @@ function verifySheet(
   const claimed = normalizeText(sheet);
   if (claimed.length === 0) return false;
   const metadata = evidence.metadata ?? {};
+  let nameFound = false;
+  let directSheetMetadata = false;
+  let metadataHeadingMatched = false;
+  let metadataPathMatched = false;
   for (const key of ["sheet", "sheetName"]) {
     const value = readString(metadata[key]);
-    if (value !== undefined && normalizeText(value) === claimed) return true;
+    if (value !== undefined && normalizeText(value) === claimed) {
+      nameFound = true;
+      directSheetMetadata = true;
+    }
   }
   const metadataHeading = readString(metadata.heading);
   if (
@@ -938,25 +1044,160 @@ function verifySheet(
     parsePageTitle(metadataHeading) === undefined &&
     normalizeText(metadataHeading) === claimed
   ) {
-    return true;
+    nameFound = true;
+    metadataHeadingMatched = true;
   }
   const metadataPath = readStringArray(metadata.headingPath);
   if (metadataPath !== undefined) {
     for (const segment of metadataPath) {
       if (parsePageTitle(segment) !== undefined) continue;
-      if (normalizeText(segment) === claimed) return true;
+      if (normalizeText(segment) === claimed) {
+        nameFound = true;
+        metadataPathMatched = true;
+      }
     }
   }
   for (const title of info.headingTitles) {
     if (parsePageTitle(title) !== undefined) continue;
-    if (normalizeText(title) === claimed) return true;
+    if (normalizeText(title) === claimed) nameFound = true;
   }
   if (info.breadcrumbPath !== undefined) {
     for (const segment of info.breadcrumbPath) {
-      if (normalizeText(segment) === claimed) return true;
+      if (normalizeText(segment) === claimed) nameFound = true;
     }
   }
+  let tableHeadingMatched = false;
+  for (const table of info.tables) {
+    if (table.heading !== undefined && normalizeText(table.heading) === claimed) {
+      nameFound = true;
+      tableHeadingMatched = true;
+    }
+  }
+  if (!nameFound) return false;
+  if (directSheetMetadata) return true;
+  if (isSpreadsheetSource(evidence)) return true;
+  if (tableHeadingMatched) return true;
+  // A non-tabular heading (e.g. a DOCX `## Security` section) is never a
+  // valid sheet merely because the heading text matches.
+  if (info.hasTable && (metadataHeadingMatched || metadataPathMatched)) {
+    return info.tables.some(
+      (table) => table.heading === undefined || normalizeText(table.heading) === claimed,
+    );
+  }
   return false;
+}
+
+function columnLettersToIndex(letters: string): number {
+  let index = 0;
+  for (const ch of letters.toUpperCase()) {
+    index = index * 26 + (ch.charCodeAt(0) - 64);
+  }
+  return index;
+}
+
+function parseCellReference(reference: string): { row: number; column: number } | undefined {
+  const match = /^([A-Za-z]{1,3})(\d+)$/.exec(reference);
+  if (match === null) return undefined;
+  const row = readPositiveInt(match[2]);
+  if (row === undefined) return undefined;
+  const column = columnLettersToIndex(match[1] as string);
+  if (column < 1) return undefined;
+  return { row, column };
+}
+
+function cellRangeWithinTable(range: string, table: GfmTableInfo): boolean {
+  const parts = range.split(":");
+  if (parts.length > 2) return false;
+  const start = parseCellReference(parts[0] as string);
+  if (start === undefined) return false;
+  const end = parts.length === 2 ? parseCellReference(parts[1] as string) : start;
+  if (end === undefined) return false;
+  if (start.column > end.column || start.row > end.row) return false;
+  if (start.row < 1 || end.row > table.totalRowCount) return false;
+  if (start.column < 1 || end.column > table.columnCount) return false;
+  return true;
+}
+
+function columnWithinTable(column: string, table: GfmTableInfo): boolean {
+  if (/^[A-Z]{1,3}$/.test(column)) {
+    const index = columnLettersToIndex(column);
+    return index >= 1 && index <= table.columnCount;
+  }
+  const normalized = normalizeText(column);
+  for (const header of table.header) {
+    if (normalizeText(header) === normalized) return true;
+  }
+  return false;
+}
+
+function selectTableForSheet(info: ContentInspection, sheet: string | undefined): GfmTableInfo | undefined {
+  if (info.tables.length === 0) return undefined;
+  if (sheet !== undefined) {
+    const claimed = normalizeText(sheet);
+    const matched = info.tables.find(
+      (table) => table.heading !== undefined && normalizeText(table.heading) === claimed,
+    );
+    if (matched !== undefined) return matched;
+  }
+  return info.tables[0];
+}
+
+function verifyCell(
+  locator: EvidenceLocator,
+  evidence: EvidenceLocatorEvidence,
+  info: ContentInspection,
+): boolean {
+  const rangeClaimed = locator.cellRange !== undefined;
+  const rowClaimed = locator.row !== undefined;
+  const columnClaimed = locator.column !== undefined;
+  if (!rangeClaimed && !rowClaimed && !columnClaimed) return true;
+
+  const metadataCoords = readCellCoordinates(evidence.metadata ?? {});
+  let claimedRange: string | undefined;
+  if (rangeClaimed) {
+    claimedRange = normalizeCellRange(locator.cellRange as string);
+    if (claimedRange === undefined) return false;
+    if (metadataCoords.cellRange !== undefined) {
+      if (metadataCoords.cellRange.toUpperCase() !== claimedRange) return false;
+    }
+  }
+  let claimedRow: number | undefined;
+  if (rowClaimed) {
+    if (!isPositiveInt(locator.row)) return false;
+    claimedRow = locator.row;
+    if (metadataCoords.row !== undefined && metadataCoords.row !== claimedRow) return false;
+  }
+  let claimedColumn: string | undefined;
+  if (columnClaimed) {
+    const rawColumn = readString(locator.column);
+    if (rawColumn === undefined) return false;
+    claimedColumn = normalizeColumn(rawColumn);
+    if (claimedColumn === undefined) return false;
+    if (
+      metadataCoords.column !== undefined &&
+      normalizeColumn(metadataCoords.column) !== claimedColumn
+    ) {
+      return false;
+    }
+  }
+
+  const rangeNeedsTable = rangeClaimed && metadataCoords.cellRange === undefined;
+  const rowNeedsTable = rowClaimed && metadataCoords.row === undefined;
+  const columnNeedsTable = columnClaimed && metadataCoords.column === undefined;
+  if (!rangeNeedsTable && !rowNeedsTable && !columnNeedsTable) return true;
+
+  const table = selectTableForSheet(info, locator.sheet);
+  if (table === undefined) return false;
+  if (rangeNeedsTable && claimedRange !== undefined && !cellRangeWithinTable(claimedRange, table)) {
+    return false;
+  }
+  if (rowNeedsTable && claimedRow !== undefined && claimedRow > table.totalRowCount) {
+    return false;
+  }
+  if (columnNeedsTable && claimedColumn !== undefined && !columnWithinTable(claimedColumn, table)) {
+    return false;
+  }
+  return true;
 }
 
 function verifyHeadingPath(
@@ -993,11 +1234,15 @@ function verifyHeadingPath(
   return false;
 }
 
+const NUMERIC_CLAUSE_RE = /^\d+(?:\.\d+)*$/;
+
 function sectionTextMatches(candidate: string, claimed: string): boolean {
   if (candidate.length === 0 || claimed.length === 0) return false;
   if (candidate === claimed) return true;
-  if (candidate.startsWith(`${claimed} `)) return true;
-  if (claimed.startsWith(`${candidate} `)) return true;
+  // Only an exact numeric clause prefix may match a longer heading
+  // (`8.2` vs `8.2 Termination`); arbitrary trailing words never match.
+  if (NUMERIC_CLAUSE_RE.test(claimed) && candidate.startsWith(`${claimed} `)) return true;
+  if (NUMERIC_CLAUSE_RE.test(candidate) && claimed.startsWith(`${candidate} `)) return true;
   return false;
 }
 
@@ -1055,8 +1300,14 @@ function verifyImageSha(locator: EvidenceLocator, evidence: EvidenceLocatorEvide
 }
 
 function isVisionEvidence(locator: EvidenceLocator, evidence: EvidenceLocatorEvidence): boolean {
-  if (typeof evidence.sourceUri === "string") return evidence.sourceUri.startsWith("vision://");
-  if (typeof locator.sourceUri === "string") return locator.sourceUri.startsWith("vision://");
+  if (typeof evidence.sourceUri === "string" && evidence.sourceUri.startsWith("vision://")) {
+    return true;
+  }
+  if (typeof locator.sourceUri === "string" && locator.sourceUri.startsWith("vision://")) {
+    return true;
+  }
+  if (readString(evidence.metadata?.imageSha256) !== undefined) return true;
+  if (locator.kind === "image" && locator.derivedCaption === false) return true;
   return false;
 }
 
@@ -1064,8 +1315,8 @@ function isVisionEvidence(locator: EvidenceLocator, evidence: EvidenceLocatorEvi
  * Independently verify every coordinate a locator claims against the stored
  * evidence record. Returns stable reason codes:
  * `content_hash_mismatch`, `page_unverified`, `line_range_unverified`,
- * `sheet_unverified`, `image_sha_mismatch`, `section_unverified`,
- * `derived_caption_disguised`.
+ * `sheet_unverified`, `cell_unverified`, `image_sha_mismatch`,
+ * `section_unverified`, `derived_caption_disguised`.
  */
 export function verifyEvidenceLocator(
   locator: EvidenceLocator,
@@ -1080,6 +1331,7 @@ export function verifyEvidenceLocator(
   if (locator.sheet !== undefined && !verifySheet(locator.sheet, evidence, info)) {
     reasons.push("sheet_unverified");
   }
+  if (!verifyCell(locator, evidence, info)) reasons.push("cell_unverified");
   if (!verifyImageSha(locator, evidence)) reasons.push("image_sha_mismatch");
   const headingPathClaimed =
     Array.isArray(locator.headingPath) &&
@@ -1109,6 +1361,19 @@ const FIELD_SEPARATOR = " \u00b7 ";
 const RANGE_DASH = "\u2013";
 const SCHEME_PREFIX_RE = /^[A-Za-z][A-Za-z0-9+.-]*$/;
 const USERINFO_CREDENTIAL_RE = /^[^@/\s]+:[^@/\s]*@/;
+const MATRIX_SESSION_NAME_RE = /^(?:jsessionid|sessionid|phpsessid|sid)\b/i;
+
+/** Strip RFC 3986 matrix parameters such as `;jsessionid=ABC123`. */
+function stripMatrixParameters(segment: string): string {
+  for (let index = 0; index < segment.length; index += 1) {
+    if (segment[index] !== ";") continue;
+    const rest = segment.slice(index + 1);
+    if (rest.includes("=") || MATRIX_SESSION_NAME_RE.test(rest)) {
+      return segment.slice(0, index);
+    }
+  }
+  return segment;
+}
 
 function decodeUriSafe(value: string): string {
   try {
@@ -1120,9 +1385,9 @@ function decodeUriSafe(value: string): string {
 
 /**
  * Extract a clean display filename from `upload://`, `github://`, `vision://`,
- * `file://`, `http(s)://` and similar URIs. Query strings, fragments and
- * authority credentials are stripped, nested `vision://` wrappers are peeled,
- * and control characters are removed.
+ * `file://`, `http(s)://` and similar URIs. Query strings, fragments, URI
+ * matrix parameters (`;jsessionid=…`) and authority credentials are stripped,
+ * nested `vision://` wrappers are peeled, and control characters are removed.
  */
 function cleanFileNameFromUri(uri: string): string | undefined {
   let current = uri.trim();
@@ -1142,6 +1407,7 @@ function cleanFileNameFromUri(uri: string): string | undefined {
     const nested = cleanFileNameFromUri(last);
     if (nested !== undefined) return nested;
   }
+  last = stripMatrixParameters(last);
   last = last.replace(USERINFO_CREDENTIAL_RE, "");
   let cleaned = decodeUriSafe(last);
   cleaned = sanitizeText(cleaned);

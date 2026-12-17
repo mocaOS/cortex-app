@@ -525,3 +525,219 @@ describe("formatEvidenceLocator — clean deterministic citations", () => {
     ).toBe("Quarterly Report.pdf \u00b7 pp. 3\u20135");
   });
 });
+
+describe("reviewer regressions — sheet/table backing and cell bounds", () => {
+  test("a non-table DOCX heading is never accepted as a spreadsheet sheet", () => {
+    const evidence: EvidenceLocatorEvidence = {
+      content: DOCX_CONTENT,
+      contentHash: "hash-policy-approvals",
+      sourceUri: DOCX_INPUT.sourceUri,
+      metadata: DOCX_INPUT.metadata,
+    };
+    const fabricated: EvidenceLocator = {
+      kind: "table_cell",
+      sourceUri: DOCX_INPUT.sourceUri,
+      contentHash: "hash-policy-approvals",
+      sheet: "Security",
+    };
+    expect(verifyEvidenceLocator(fabricated, evidence)).toEqual({
+      verified: false,
+      reasons: ["sheet_unverified"],
+    });
+  });
+
+  test("spreadsheet cell coordinates verify against metadata or real GFM table bounds", () => {
+    const evidence: EvidenceLocatorEvidence = {
+      content: XLSX_CONTENT,
+      contentHash: "hash-cell-bounds",
+      sourceUri: "upload://Financial Plan.xlsx",
+      metadata: { sheet: "Forecast 2027" },
+    };
+    const inBounds: EvidenceLocator = {
+      kind: "table_cell",
+      sourceUri: "upload://Financial Plan.xlsx",
+      contentHash: "hash-cell-bounds",
+      sheet: "Forecast 2027",
+      cellRange: "B2",
+    };
+    expect(verifyEvidenceLocator(inBounds, evidence)).toEqual({ verified: true, reasons: [] });
+    const headerColumn: EvidenceLocator = {
+      kind: "table_cell",
+      sourceUri: "upload://Financial Plan.xlsx",
+      contentHash: "hash-cell-bounds",
+      sheet: "Forecast 2027",
+      row: 2,
+      column: "Q1",
+    };
+    expect(verifyEvidenceLocator(headerColumn, evidence)).toEqual({ verified: true, reasons: [] });
+    const fabricatedRange: EvidenceLocator = {
+      kind: "table_cell",
+      sourceUri: "upload://Financial Plan.xlsx",
+      contentHash: "hash-cell-bounds",
+      sheet: "Forecast 2027",
+      cellRange: "Z999",
+    };
+    expect(verifyEvidenceLocator(fabricatedRange, evidence)).toEqual({
+      verified: false,
+      reasons: ["cell_unverified"],
+    });
+    const fabricatedRow: EvidenceLocator = {
+      kind: "table_cell",
+      sourceUri: "upload://Financial Plan.xlsx",
+      contentHash: "hash-cell-bounds",
+      sheet: "Forecast 2027",
+      row: 99999,
+      column: "A",
+    };
+    expect(verifyEvidenceLocator(fabricatedRow, evidence)).toEqual({
+      verified: false,
+      reasons: ["cell_unverified"],
+    });
+    const fabricatedHeader: EvidenceLocator = {
+      kind: "table_cell",
+      sourceUri: "upload://Financial Plan.xlsx",
+      contentHash: "hash-cell-bounds",
+      sheet: "Forecast 2027",
+      row: 2,
+      column: "Fabricated Column",
+    };
+    expect(verifyEvidenceLocator(fabricatedHeader, evidence)).toEqual({
+      verified: false,
+      reasons: ["cell_unverified"],
+    });
+  });
+
+  test("fabricated cellRange contradicting metadata is rejected", () => {
+    const { locator, evidence } = verifiedFor(XLSX_INPUT);
+    const fabricated: EvidenceLocator = { ...locator, cellRange: "Z999" };
+    expect(verifyEvidenceLocator(fabricated, evidence)).toEqual({
+      verified: false,
+      reasons: ["cell_unverified"],
+    });
+  });
+});
+
+describe("reviewer regressions — derived caption URI precedence", () => {
+  test("locator.sourceUri vision:// with upload:// evidence and derivedCaption: false is rejected", () => {
+    const evidence: EvidenceLocatorEvidence = {
+      content: VISION_CONTENT,
+      contentHash: "hash-vision",
+      sourceUri: "upload://architecture.pptx",
+      metadata: VISION_METADATA,
+    };
+    const disguised: EvidenceLocator = {
+      kind: "image",
+      sourceUri: `vision://upload://architecture.pptx#${"a".repeat(16)}`,
+      parentSourceUri: "upload://architecture.pptx",
+      parentEvidenceId: "ev_parent_1",
+      contentHash: "hash-vision",
+      page: 4,
+      imageSha256: "a".repeat(64),
+      mediaName: "slide4.png",
+      derivedCaption: false,
+    };
+    expect(verifyEvidenceLocator(disguised, evidence)).toEqual({
+      verified: false,
+      reasons: ["derived_caption_disguised"],
+    });
+  });
+});
+
+describe("reviewer regressions — section matching", () => {
+  test("fabricated trailing words after a real heading are rejected", () => {
+    const { locator, evidence } = verifiedFor(DOCX_INPUT);
+    const fabricated: EvidenceLocator = {
+      ...locator,
+      section: "Approvals fabricated suffix",
+    };
+    expect(verifyEvidenceLocator(fabricated, evidence)).toEqual({
+      verified: false,
+      reasons: ["section_unverified"],
+    });
+  });
+
+  test("exact numeric clause prefix still matches the fuller heading", () => {
+    const evidence: EvidenceLocatorEvidence = {
+      content: "## Page 1\n\n## 8.2 Termination\n\nEither party may terminate with notice.",
+      contentHash: "hash-clause-prefix",
+      sourceUri: "upload://Supplier Agreement.pdf",
+    };
+    const locator: EvidenceLocator = {
+      kind: "page",
+      sourceUri: "upload://Supplier Agreement.pdf",
+      contentHash: "hash-clause-prefix",
+      page: 1,
+      section: "8.2",
+    };
+    expect(verifyEvidenceLocator(locator, evidence)).toEqual({ verified: true, reasons: [] });
+  });
+});
+
+describe("reviewer regressions — real chunker PDF headingPath", () => {
+  test("headingPath [\"Page 17\", \"8.2\"] extracts page 17 and verifies symmetrically", () => {
+    const content =
+      "Page 17 > 8.2\n\nEither party may terminate this agreement with thirty (30) days written notice.";
+    const input: EvidenceLocatorInput = {
+      content,
+      sourceUri: "upload://Supplier Agreement.pdf",
+      contentHash: "hash-pdf-chunk",
+      metadata: {
+        filename: "Supplier Agreement.pdf",
+        format: "pdf",
+        headingPath: ["Page 17", "8.2"],
+        heading: "8.2",
+        startLine: 40,
+        endLine: 55,
+        contentHash: "hash-chunk-body",
+      },
+    };
+    const { locator } = verifiedFor(input);
+    expect(locator.kind).toBe("page");
+    expect(locator.page).toBe(17);
+    expect(locator.headingPath).toEqual(["8.2"]);
+    expect(locator.section).toBe("8.2");
+    expect(formatEvidenceLocator(locator)).toBe(
+      "Supplier Agreement.pdf \u00b7 p. 17 \u00b7 \u00a78.2",
+    );
+  });
+});
+
+describe("reviewer regressions — content hash and sanitization", () => {
+  test("whitespace-only contentHash is rejected, not silently bypassed", () => {
+    const { locator, evidence } = verifiedFor(PDF_INPUT);
+    const fabricated: EvidenceLocator = { ...locator, contentHash: "   " };
+    expect(verifyEvidenceLocator(fabricated, evidence)).toEqual({
+      verified: false,
+      reasons: ["content_hash_mismatch"],
+    });
+  });
+
+  test("C1 control characters and 8-bit CSI sequences are stripped", () => {
+    const label = formatEvidenceLocator({
+      kind: "section",
+      sourceUri: "upload://policy.md",
+      headingPath: ["Security\u0085", "Approvals\u009b31m"],
+      startLine: 42,
+      endLine: 58,
+    });
+    expect(label).toBe("policy.md \u00b7 Security > Approvals \u00b7 L42\u2013L58");
+    expect(label).not.toMatch(/[\u0000-\u001F\u007F-\u009F]/);
+  });
+
+  test("URI matrix parameters like ;jsessionid=... are stripped from filenames", () => {
+    const matrix = formatEvidenceLocator({
+      kind: "page",
+      sourceUri:
+        "https://files.example.test/docs/Supplier Agreement.pdf;jsessionid=ABC123?download=1",
+      page: 2,
+    });
+    expect(matrix).toBe("Supplier Agreement.pdf \u00b7 p. 2");
+    expect(matrix).not.toContain("jsessionid");
+    expect(
+      formatEvidenceLocator({
+        kind: "document",
+        sourceUri: "upload://policy.md;jsessionid=SECRET",
+      }),
+    ).toBe("policy.md");
+  });
+});
