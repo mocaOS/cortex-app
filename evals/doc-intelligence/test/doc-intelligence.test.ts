@@ -387,6 +387,7 @@ describe("positive controls and Complete Grounded Context", () => {
     expect(second.overall.allSupportAt5).toBe(report.overall.allSupportAt5);
     expect(second.overall.ndcgAt10).toBe(report.overall.ndcgAt10);
     expect(second.overall.correctAbstentionRate).toBe(report.overall.correctAbstentionRate);
+    expect(second.locatorMetrics).toEqual(report.locatorMetrics);
     for (const slice of SLICES) {
       expect(second.bySlice[slice.id].completeGroundedContext).toEqual(
         report.bySlice[slice.id].completeGroundedContext,
@@ -430,6 +431,53 @@ describe("positive controls and Complete Grounded Context", () => {
   });
 });
 
+describe("evidence locator verification gate", () => {
+  test("every retrieved gold locator verifies and every fabrication is rejected", () => {
+    const metrics = report.locatorMetrics;
+    expect(metrics.totalChecked).toBeGreaterThan(0);
+    expect(metrics.verifiedCount).toBe(metrics.totalChecked);
+    expect(metrics.verifiedRate).toBe(1);
+    expect(metrics.verifiedRate).toBeGreaterThanOrEqual(0.98);
+
+    expect(metrics.negativeControlsTotal).toBeGreaterThanOrEqual(SLICES.length);
+    expect(metrics.negativeControlsRejected).toBe(metrics.negativeControlsTotal);
+    expect(metrics.negativeControlRejectRate).toBe(1);
+
+    for (const slice of SLICES) {
+      const sliceMetrics = metrics.bySlice[slice.id];
+      expect(sliceMetrics).toBeDefined();
+      if (!sliceMetrics) continue;
+      expect(sliceMetrics.negativeControlsTotal).toBeGreaterThan(0);
+      expect(sliceMetrics.negativeControlsRejected).toBe(sliceMetrics.negativeControlsTotal);
+      expect(sliceMetrics.negativeControlRejectRate).toBe(1);
+    }
+
+    const imageKind = metrics.byKind.image;
+    expect(imageKind).toBeDefined();
+    if (!imageKind) return;
+    expect(imageKind.totalChecked).toBeGreaterThan(0);
+    expect(imageKind.derivedCaptionTrueCount).toBe(imageKind.totalChecked);
+    expect(imageKind.derivedCaptionTrueCount).toBeGreaterThan(0);
+  });
+
+  test("vision caption locators are marked derivedCaption: true", () => {
+    const captionIds = new Set(
+      report.ingestion.find((entry) => entry.key === "vision_caption")?.evidenceIds ?? [],
+    );
+    expect(captionIds.size).toBeGreaterThan(0);
+    const visionOutcomes = report.outcomes.filter(
+      (outcome) => outcome.slice === "vision_captions" && outcome.goldIds.length > 0,
+    );
+    expect(visionOutcomes.length).toBeGreaterThan(0);
+    for (const outcome of visionOutcomes) {
+      expect(outcome.goldIds.some((id) => captionIds.has(id))).toBe(true);
+    }
+    const imageKind = report.locatorMetrics.byKind.image;
+    expect(imageKind?.derivedCaptionTrueCount ?? 0).toBeGreaterThan(0);
+    expect(imageKind?.derivedCaptionTrueCount).toBe(imageKind?.totalChecked);
+  });
+});
+
 describe("hermeticity", () => {
   test("0 network calls, 0 new CORTEX_* env vars and 0 secrets/hosts in corpus data", () => {
     expect(fetchCalls).toBe(0);
@@ -457,6 +505,7 @@ describe("hermeticity", () => {
 
     const markdown = renderMarkdown(report);
     expect(markdown).toContain("# Cortex Document Intelligence");
+    expect(markdown).toContain("Evidence locator verification gate");
     expect(markdown).toContain("Summary metrics");
     expect(markdown).toContain("Per-slice Wilson 95% confidence intervals");
     expect(() => JSON.parse(JSON.stringify(report))).not.toThrow();

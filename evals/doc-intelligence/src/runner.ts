@@ -23,7 +23,11 @@
 
 import {
   CortexEngine,
+  extractEvidenceLocator,
   generateKeypair,
+  verifyEvidenceLocator,
+  type EvidenceLocator,
+  type EvidenceLocatorEvidence,
   type RecallItem,
   type RecallResponse,
 } from "@mocaos/cortex-core";
@@ -141,6 +145,36 @@ export interface LifecycleSummary {
   };
 }
 
+export interface LocatorKindMetrics {
+  totalChecked: number;
+  verifiedCount: number;
+  verifiedRate: number;
+  negativeControlsTotal: number;
+  negativeControlsRejected: number;
+  negativeControlRejectRate: number;
+  derivedCaptionTrueCount: number;
+}
+
+export interface LocatorSliceMetrics {
+  totalChecked: number;
+  verifiedCount: number;
+  verifiedRate: number;
+  negativeControlsTotal: number;
+  negativeControlsRejected: number;
+  negativeControlRejectRate: number;
+}
+
+export interface LocatorMetrics {
+  totalChecked: number;
+  verifiedCount: number;
+  verifiedRate: number;
+  negativeControlsTotal: number;
+  negativeControlsRejected: number;
+  negativeControlRejectRate: number;
+  byKind: Record<string, LocatorKindMetrics>;
+  bySlice: Record<string, LocatorSliceMetrics>;
+}
+
 export interface DocumentIntelligenceReport {
   suite: "doc-intelligence";
   rung: 1;
@@ -156,6 +190,7 @@ export interface DocumentIntelligenceReport {
   };
   overall: AggregateMetrics;
   bySlice: Record<SliceId, AggregateMetrics>;
+  locatorMetrics: LocatorMetrics;
   ingestion: IngestionSummary[];
   lifecycle: LifecycleSummary;
   outcomes: QueryOutcome[];
@@ -421,7 +456,8 @@ async function ingestFixture(
   engine: CortexEngine,
   signer: ReturnType<typeof generateKeypair>,
   fixture: FixtureSpec,
-): Promise<{ chunks: IngestedChunk[]; summary: IngestionSummary }> {
+  parentImageSha256?: string,
+): Promise<{ chunks: IngestedChunk[]; summary: IngestionSummary; parsedSha256: string }> {
   const parsed = await parseDocument(fixture.bytes, fixture.filename, PARSE_OPTIONS);
   if (parsed.format !== fixture.expectedFormat) {
     throw new Error(
@@ -453,6 +489,12 @@ async function ingestFixture(
           chunkId: chunk.id,
           headingPath: chunk.headingPath,
           contentHash: chunk.contentHash,
+          // A derived vision:// caption points at its parent image: record the
+          // real SHA-256 of that image's bytes so the locator's imageSha256
+          // claim can be independently verified.
+          ...(fixture.sourceUri.startsWith("vision://") && parentImageSha256 !== undefined
+            ? { imageSha256: parentImageSha256 }
+            : {}),
           ...(fixture.derivedFromFixtureKey !== undefined
             ? { derivedFromFixtureKey: fixture.derivedFromFixtureKey }
             : {}),
@@ -490,7 +532,262 @@ async function ingestFixture(
         ? { derivedFromKey: fixture.derivedFromFixtureKey }
         : {}),
     },
+    parsedSha256: parsed.sha256,
   };
+}
+
+interface LocatorGateBucket {
+  totalChecked: number;
+  verifiedCount: number;
+  negativeControlsTotal: number;
+  negativeControlsRejected: number;
+  derivedCaptionTrueCount: number;
+}
+
+function emptyLocatorBucket(): LocatorGateBucket {
+  return {
+    totalChecked: 0,
+    verifiedCount: 0,
+    negativeControlsTotal: 0,
+    negativeControlsRejected: 0,
+    derivedCaptionTrueCount: 0,
+  };
+}
+
+function ratio(successes: number, total: number): number {
+  return total > 0 ? round6(successes / total) : 0;
+}
+
+function evidenceForLocator(record: {
+  content: string | null;
+  contentHash: string;
+  sourceUri?: string;
+  metadata?: Record<string, unknown>;
+}): EvidenceLocatorEvidence {
+  return {
+    content: record.content,
+    contentHash: record.contentHash,
+    ...(record.sourceUri !== undefined ? { sourceUri: record.sourceUri } : {}),
+    ...(record.metadata !== undefined ? { metadata: record.metadata } : {}),
+  };
+}
+
+function extractForStored(record: {
+  content: string | null;
+  contentHash: string;
+  sourceUri?: string;
+  metadata?: Record<string, unknown>;
+  validAt?: number;
+  recordedAt?: number;
+}): EvidenceLocator {
+  return extractEvidenceLocator({
+    content: record.content ?? "",
+    ...(record.sourceUri !== undefined ? { sourceUri: record.sourceUri } : {}),
+    contentHash: record.contentHash,
+    ...(record.validAt !== undefined ? { validAt: record.validAt } : {}),
+    ...(record.recordedAt !== undefined ? { recordedAt: record.recordedAt } : {}),
+    ...(record.metadata !== undefined ? { metadata: record.metadata } : {}),
+  });
+}
+
+interface FabricatedLocator {
+  reason: string;
+  locator: EvidenceLocator;
+}
+
+/**
+ * Paired negative controls for one verified locator. Each fabrication claims a
+ * coordinate that cannot exist in the stored evidence: a fabricated page, an
+ * out-of-bounds cell, a wrong content hash, and (for vision evidence) a
+ * caption disguised as verbatim source text.
+ */
+function fabricateInvalidLocators(
+  locator: EvidenceLocator,
+  evidence: EvidenceLocatorEvidence,
+): FabricatedLocator[] {
+  const sourceUri = locator.sourceUri ?? evidence.sourceUri;
+  const contentHash = locator.contentHash ?? evidence.contentHash;
+  const controls: FabricatedLocator[] = [
+    {
+      reason: "wrong_page",
+      locator: {
+        kind: "page",
+        ...(sourceUri !== undefined ? { sourceUri } : {}),
+        ...(contentHash !== undefined ? { contentHash } : {}),
+        page: (locator.page ?? 1) + 10_000,
+      },
+    },
+    {
+      reason: "out_of_bounds_cell",
+      locator: {
+        kind: "table_cell",
+        ...(sourceUri !== undefined ? { sourceUri } : {}),
+        ...(contentHash !== undefined ? { contentHash } : {}),
+        sheet: locator.sheet ?? "Budget_2027",
+        cellRange: "Z999",
+      },
+    },
+    {
+      reason: "wrong_content_hash",
+      locator: {
+        ...locator,
+        contentHash:
+          locator.contentHash?.toLowerCase() === "0".repeat(64)
+            ? "1".repeat(64)
+            : "0".repeat(64),
+      },
+    },
+  ];
+  if (locator.kind === "image" || evidence.sourceUri?.startsWith("vision://") === true) {
+    controls.push({
+      reason: "derived_caption_disguised",
+      locator: { ...locator, kind: "image", derivedCaption: false },
+    });
+  }
+  return controls;
+}
+
+function finalizeLocatorMetrics(
+  total: LocatorGateBucket,
+  byKind: Map<string, LocatorGateBucket>,
+  bySlice: Map<string, LocatorGateBucket>,
+): LocatorMetrics {
+  const kindMetrics: Record<string, LocatorKindMetrics> = {};
+  for (const [kind, bucket] of [...byKind.entries()].sort(([left], [right]) =>
+    left.localeCompare(right),
+  )) {
+    kindMetrics[kind] = {
+      totalChecked: bucket.totalChecked,
+      verifiedCount: bucket.verifiedCount,
+      verifiedRate: ratio(bucket.verifiedCount, bucket.totalChecked),
+      negativeControlsTotal: bucket.negativeControlsTotal,
+      negativeControlsRejected: bucket.negativeControlsRejected,
+      negativeControlRejectRate: ratio(
+        bucket.negativeControlsRejected,
+        bucket.negativeControlsTotal,
+      ),
+      derivedCaptionTrueCount: bucket.derivedCaptionTrueCount,
+    };
+  }
+  const sliceMetrics: Record<string, LocatorSliceMetrics> = {};
+  for (const [slice, bucket] of [...bySlice.entries()].sort(([left], [right]) =>
+    left.localeCompare(right),
+  )) {
+    sliceMetrics[slice] = {
+      totalChecked: bucket.totalChecked,
+      verifiedCount: bucket.verifiedCount,
+      verifiedRate: ratio(bucket.verifiedCount, bucket.totalChecked),
+      negativeControlsTotal: bucket.negativeControlsTotal,
+      negativeControlsRejected: bucket.negativeControlsRejected,
+      negativeControlRejectRate: ratio(
+        bucket.negativeControlsRejected,
+        bucket.negativeControlsTotal,
+      ),
+    };
+  }
+  return {
+    totalChecked: total.totalChecked,
+    verifiedCount: total.verifiedCount,
+    verifiedRate: ratio(total.verifiedCount, total.totalChecked),
+    negativeControlsTotal: total.negativeControlsTotal,
+    negativeControlsRejected: total.negativeControlsRejected,
+    negativeControlRejectRate: ratio(
+      total.negativeControlsRejected,
+      total.negativeControlsTotal,
+    ),
+    byKind: kindMetrics,
+    bySlice: sliceMetrics,
+  };
+}
+
+function runLocatorGate(
+  engine: CortexEngine,
+  outcomes: readonly QueryOutcome[],
+  allChunks: readonly IngestedChunk[],
+): LocatorMetrics {
+  const total = emptyLocatorBucket();
+  const byKind = new Map<string, LocatorGateBucket>();
+  const bySlice = new Map<string, LocatorGateBucket>();
+  const sliceBucket = (slice: string): LocatorGateBucket => {
+    let bucket = bySlice.get(slice);
+    if (bucket === undefined) {
+      bucket = emptyLocatorBucket();
+      bySlice.set(slice, bucket);
+    }
+    return bucket;
+  };
+  const kindBucket = (kind: string): LocatorGateBucket => {
+    let bucket = byKind.get(kind);
+    if (bucket === undefined) {
+      bucket = emptyLocatorBucket();
+      byKind.set(kind, bucket);
+    }
+    return bucket;
+  };
+  const recordNegativeControls = (
+    slice: string,
+    kind: string,
+    locator: EvidenceLocator,
+    evidence: EvidenceLocatorEvidence,
+  ): void => {
+    const sliceStats = sliceBucket(slice);
+    const kindStats = kindBucket(kind);
+    for (const control of fabricateInvalidLocators(locator, evidence)) {
+      const result = verifyEvidenceLocator(control.locator, evidence);
+      total.negativeControlsTotal += 1;
+      sliceStats.negativeControlsTotal += 1;
+      kindStats.negativeControlsTotal += 1;
+      if (!result.verified) {
+        total.negativeControlsRejected += 1;
+        sliceStats.negativeControlsRejected += 1;
+        kindStats.negativeControlsRejected += 1;
+      }
+    }
+  };
+
+  for (const outcome of outcomes) {
+    if (outcome.kind !== "answer" && outcome.kind !== "historical") continue;
+    const retrieved = new Set(outcome.retrievedIds);
+    const retrievedGold = outcome.goldIds.filter((id) => retrieved.has(id));
+    for (const evidenceId of retrievedGold) {
+      const stored = engine.getEvidence(evidenceId);
+      if (stored === undefined) continue;
+      const evidence = evidenceForLocator(stored);
+      const locator = extractForStored(stored);
+      const verification = verifyEvidenceLocator(locator, evidence);
+      const sliceStats = sliceBucket(outcome.slice);
+      const kindStats = kindBucket(locator.kind);
+      total.totalChecked += 1;
+      sliceStats.totalChecked += 1;
+      kindStats.totalChecked += 1;
+      if (verification.verified) {
+        total.verifiedCount += 1;
+        sliceStats.verifiedCount += 1;
+        kindStats.verifiedCount += 1;
+      }
+      if (locator.derivedCaption === true) {
+        kindStats.derivedCaptionTrueCount += 1;
+      }
+      recordNegativeControls(outcome.slice, locator.kind, locator, evidence);
+    }
+  }
+
+  // Every slice gets at least one negative control, including slices with no
+  // answerable gold evidence (the abstention probes), which are paired against
+  // a real stored record from the corpus.
+  const fallbackId = allChunks[0]?.evidenceId;
+  const fallbackRecord = fallbackId !== undefined ? engine.getEvidence(fallbackId) : undefined;
+  if (fallbackRecord !== undefined) {
+    const fallbackEvidence = evidenceForLocator(fallbackRecord);
+    const fallbackLocator = extractForStored(fallbackRecord);
+    for (const slice of SLICES) {
+      const stats = sliceBucket(slice.id);
+      if (stats.negativeControlsTotal > 0) continue;
+      recordNegativeControls(slice.id, fallbackLocator.kind, fallbackLocator, fallbackEvidence);
+    }
+  }
+
+  return finalizeLocatorMetrics(total, byKind, bySlice);
 }
 
 export async function runDocumentIntelligenceEval(): Promise<DocumentIntelligenceReport> {
@@ -511,9 +808,23 @@ export async function runDocumentIntelligenceEval(): Promise<DocumentIntelligenc
     const ingestedByFixture = new Map<string, IngestedChunk[]>();
     const ingestion: IngestionSummary[] = [];
     const allChunks: IngestedChunk[] = [];
+    const parsedShaByFixture = new Map<string, string>();
 
     for (const fixture of FIXTURES) {
-      const { chunks, summary } = await ingestFixture(engine, signer, fixture);
+      const parentImageSha256 =
+        fixture.derivedFromFixtureKey !== undefined &&
+        fixture.sourceUri.startsWith("vision://")
+          ? parsedShaByFixture.get(fixture.derivedFromFixtureKey)
+          : undefined;
+      const { chunks, summary, parsedSha256 } = await ingestFixture(
+        engine,
+        signer,
+        fixture,
+        parentImageSha256,
+      );
+      if (fixture.expectedFormat === "image") {
+        parsedShaByFixture.set(fixture.key, parsedSha256);
+      }
       ingestedByFixture.set(fixture.key, chunks);
       allChunks.push(...chunks);
       ingestion.push(summary);
@@ -636,6 +947,7 @@ export async function runDocumentIntelligenceEval(): Promise<DocumentIntelligenc
       );
     }
     const overall = aggregate("overall", outcomes);
+    const locatorMetrics = runLocatorGate(engine, outcomes, allChunks);
 
     return {
       suite: "doc-intelligence",
@@ -652,6 +964,7 @@ export async function runDocumentIntelligenceEval(): Promise<DocumentIntelligenc
       },
       overall,
       bySlice,
+      locatorMetrics,
       ingestion,
       lifecycle,
       outcomes,
@@ -688,6 +1001,16 @@ export function renderMarkdown(report: DocumentIntelligenceReport): string {
   lines.push("");
   lines.push(
     `**Hard gates:** staleRevisionHits = **${report.hardGates.staleRevisionHits}**, forbiddenHits = **${report.hardGates.forbiddenHits}**, status = **${report.hardGates.passed ? "PASS" : "FAIL"}**`,
+  );
+  lines.push("");
+  lines.push("## Evidence locator verification gate");
+  lines.push("");
+  lines.push(
+    "| Gate | Checked | Verified | Verified rate | Negative controls | Rejected | Reject rate |",
+  );
+  lines.push("| --- | ---: | ---: | ---: | ---: | ---: | ---: |");
+  lines.push(
+    `| locator | ${report.locatorMetrics.totalChecked} | ${report.locatorMetrics.verifiedCount} | ${pct(report.locatorMetrics.verifiedRate)} | ${report.locatorMetrics.negativeControlsTotal} | ${report.locatorMetrics.negativeControlsRejected} | ${pct(report.locatorMetrics.negativeControlRejectRate)} |`,
   );
   lines.push("");
   lines.push("## Summary metrics");
