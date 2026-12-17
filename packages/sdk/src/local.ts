@@ -342,14 +342,11 @@ function statsSourcePrefixRows(
  */
 function fenceFilteredRecallItems(items: readonly RecallItem[], multiScope: boolean): string {
   if (items.length === 0) return "";
+  const sanitize = (value: string): string => value.replace(/[\r\n\]]/gu, " ").trim();
   const lines = items.map((item) => {
-    const scopeAttr = multiScope
-      ? ` scope=${item.scopeId.replace(/[\r\n\]]+/g, " ").trim()}`
-      : "";
+    const scopeAttr = multiScope ? ` scope=${sanitize(item.scopeId)}` : "";
     if (item.type === "evidence") {
-      const source = item.sourceUri
-        ? ` source=${item.sourceUri.replace(/[\r\n\]]+/g, " ")}`
-        : "";
+      const source = item.sourceUri ? ` source=${sanitize(item.sourceUri)}` : "";
       return `[evidence ${item.id}${scopeAttr} trust=${item.integrity}${source}] ${item.content}`;
     }
     return `[belief ${item.id}${scopeAttr} standing=${item.standing ?? "proposed"}] ${item.content}`;
@@ -516,13 +513,9 @@ export class LocalCortexClient implements CortexClientInterface {
       .slice(0, requestedK);
     const empty = items.length === 0;
     const filteredBySource = empty && preFilterCount > 0;
-    // Same narrowed-answer status the daemon reports (`partial`), even though
-    // the core `RecallResponse` union predates that value; an empty answer is
-    // the honest `nothing_known` abstention on both surfaces.
-    const status = (empty ? "nothing_known" : "partial") as RecallResponse["status"];
     return {
       ...response,
-      status,
+      status: empty ? "nothing_known" : response.status,
       items,
       fencedContext: fenceFilteredRecallItems(items, multiScope),
       ...(filteredBySource ? { abstentionReason: "filtered_by_source" } : {}),
