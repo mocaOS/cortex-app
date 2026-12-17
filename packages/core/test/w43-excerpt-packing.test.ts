@@ -198,6 +198,78 @@ describe("w43 structured line-anchored excerpt packing", () => {
       expect(result.items.length).toBeGreaterThan(0);
     }
   });
+
+  test("case-insensitive quote anchoring is never dropped by structured line selection", () => {
+    const quote = "We Keep Relearning Release Review Loops";
+    const body = "We keep relearning release review loops";
+    const lines: string[] = [
+      "# complianceExport: order ORD-9042 approval ledger",
+    ];
+    for (let index = 1; index < 40; index += 1) {
+      if (index === 6) {
+        lines.push(
+          '  - approval: Dr. Hartmann (level="2", decision="approved", approvedBy="Dr. Hartmann")',
+        );
+      } else if (index === 35) {
+        lines.push(`  - note: ${body}`);
+      } else {
+        lines.push(
+          `  - field-${String(index).padStart(2, "0")}: routine record detail for shipment`,
+        );
+      }
+    }
+    const structured = lines.join("\n");
+    expect(structured.split("\n")).toHaveLength(40);
+    expect(structured.slice(0, 1_200)).not.toContain(body);
+
+    const result = packRecallItems([{ id: "structured-quote", content: structured }], {
+      query: ORDER_QUERY,
+      k: 1,
+      maxTokens: 300,
+      quotesById: new Map([["structured-quote", [quote]]]),
+    });
+
+    expect(result.items).toHaveLength(1);
+    expect(result.usedTokens).toBeLessThanOrEqual(300);
+    const content = result.items[0]?.content ?? "";
+    expect(content.toLowerCase()).toContain(quote.toLowerCase());
+    expect(content).toContain(body);
+  });
+
+  test("10,000 matching structured lines finish quickly and stay within maxChars", () => {
+    const lines = ["# approval ledger"];
+    for (let index = 0; index < 10_000; index += 1) {
+      lines.push(
+        `  - approval ${index}: approved level Dr. Hartmann`,
+      );
+    }
+    const structured = lines.join("\n");
+    const started = performance.now();
+    const result = packRecallItems(
+      [{ id: "huge-structured", content: structured }],
+      {
+        query: ORDER_QUERY,
+        k: 1,
+        maxTokens: 512,
+      },
+    );
+    const elapsedMs = performance.now() - started;
+
+    expect(result.usedTokens).toBeLessThanOrEqual(512);
+    expect(result.items[0]?.content.length).toBeLessThanOrEqual(2_048);
+    expect(result.items[0]?.content).toContain("Dr. Hartmann");
+    expect(elapsedMs).toBeLessThan(100);
+  });
+
+  test("tiny maxTokens budgets 0..3 stay within budget on the k<=1 path", () => {
+    for (const maxTokens of [0, 1, 2, 3]) {
+      const result = packRecallItems(
+        [{ id: "tiny", content: "x".repeat(400) }],
+        { query: "tiny", k: 1, maxTokens },
+      );
+      expect(result.usedTokens).toBeLessThanOrEqual(maxTokens);
+    }
+  });
 });
 
 const MULTIHOP_FACTS: ReadonlyArray<{

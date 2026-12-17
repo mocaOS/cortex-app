@@ -35,6 +35,7 @@ const DEFAULT_HEADER_MAX_CHARS = 220;
 const HEADER_SNAP_MIN_CHARS = 40;
 const BOUNDARY_SNAP_CHARS = 32;
 const MIN_EXCERPT_WINDOW = 32;
+const MAX_STRUCTURED_SEEDS = 64;
 
 /**
  * Coarse token estimate used for packing decisions: four characters per token,
@@ -417,12 +418,9 @@ interface QueryStemWeight {
   weight: number;
 }
 
-interface StructuredLineEntry {
+interface ScoredStructuredLine {
   ordinal: number;
   text: string;
-}
-
-interface ScoredStructuredLine extends StructuredLineEntry {
   score: number;
   hits: number;
 }
@@ -437,29 +435,67 @@ function buildQueryStemWeights(query: string): QueryStemWeight[] {
   return [...weights.entries()].map(([stem, weight]) => ({ stem, weight }));
 }
 
-function structuredLineTokenStems(line: string): string[] {
-  const spaced = line
-    .replace(/([\p{Ll}\p{N}])([\p{Lu}])/gu, "$1 $2")
-    .toLowerCase();
-  const tokens = spaced.match(/[\p{L}\p{N}]{2,}/gu) ?? [];
-  return tokens.map((token) => retrievalStem(token));
+interface QueryStemInfo {
+  bit: number;
+  weight: number;
 }
 
 function scoreStructuredLine(
   line: string,
-  stemWeights: ReadonlyMap<string, number>,
+  stemInfo: ReadonlyMap<string, QueryStemInfo>,
+  stemCache: Map<string, string>,
 ): { score: number; hits: number } {
-  const matched = new Set<string>();
+  let mask = 0;
   let coverage = 0;
   let hits = 0;
-  for (const stem of structuredLineTokenStems(line)) {
-    const weight = stemWeights.get(stem);
-    if (weight === undefined) continue;
-    if (!matched.has(stem)) {
-      matched.add(stem);
-      coverage += weight;
+  const spaced = line.replace(/([a-z0-9])([A-Z])/g, "$1 $2").toLowerCase();
+  let start = -1;
+  const length = spaced.length;
+  for (let index = 0; index < length; index += 1) {
+    const code = spaced.charCodeAt(index);
+    const isToken =
+      (code >= 48 && code <= 57) ||
+      (code >= 97 && code <= 122) ||
+      (code >= 192 && code <= 383 && code !== 215 && code !== 247);
+    if (!isToken) {
+      if (start >= 0) {
+        if (index - start >= 3) {
+          const token = spaced.slice(start, index);
+          let stem = stemCache.get(token);
+          if (stem === undefined) {
+            stem = retrievalStem(token);
+            stemCache.set(token, stem);
+          }
+          const info = stemInfo.get(stem);
+          if (info !== undefined) {
+            if ((mask & info.bit) === 0) {
+              mask |= info.bit;
+              coverage += info.weight;
+            }
+            hits += info.weight;
+          }
+        }
+        start = -1;
+      }
+      continue;
     }
-    hits += weight;
+    if (start < 0) start = index;
+  }
+  if (start >= 0 && length - start >= 3) {
+    const token = spaced.slice(start);
+    let stem = stemCache.get(token);
+    if (stem === undefined) {
+      stem = retrievalStem(token);
+      stemCache.set(token, stem);
+    }
+    const info = stemInfo.get(stem);
+    if (info !== undefined) {
+      if ((mask & info.bit) === 0) {
+        mask |= info.bit;
+        coverage += info.weight;
+      }
+      hits += info.weight;
+    }
   }
   return { score: coverage * 10 + Math.min(hits, 20), hits };
 }
@@ -564,69 +600,133 @@ function extractStructuredLineExcerpt(
   if (maxChars <= 0 || document.length <= maxChars) return null;
   if (!document.includes("\n")) return null;
   // A matched quote must stay verbatim; let the quote-anchored selector own it.
-  if (quotes && quotes.some((quote) => quote.trim().length > 0 && document.includes(quote.trim()))) {
-    return null;
-  }
+  // Use the same case-insensitive lookup as the anchor so any quote it would
+  // recognize is never dropped by structured line scoring.
+  if (quotes && findQuoteAnchor(document, quotes, 0) !== null) return null;
   const queryStems = buildQueryStemWeights(query);
   if (queryStems.length === 0) return null;
-  const stemWeights = new Map<string, number>(
-    queryStems.map(({ stem, weight }) => [stem, weight]),
-  );
+  const stemInfo = new Map<string, QueryStemInfo>();
+  queryStems.forEach(({ stem, weight }, index) => {
+    stemInfo.set(stem, { bit: 1 << index, weight });
+  });
 
   const lines = document.split("\n");
-  const entries: StructuredLineEntry[] = [];
-  for (let index = 0; index < lines.length; index += 1) {
-    const text = (lines[index] ?? "").replace(/\r$/, "");
-    if (text.trim().length > 0) entries.push({ ordinal: entries.length, text });
+  const entries: string[] = [];
+  for (const raw of lines) {
+    const text = raw.endsWith("\r") ? raw.slice(0, -1) : raw;
+    if (text.trim().length > 0) entries.push(text);
   }
   if (entries.length < 3) return null;
   const compactLimit = Math.max(96, Math.floor(maxChars * 0.9));
-  const compactCount = entries.filter((entry) => entry.text.length <= compactLimit).length;
+  let compactCount = 0;
+  for (const text of entries) {
+    if (text.length <= compactLimit) compactCount += 1;
+  }
   if (compactCount < 3) return null;
 
-  const scored: ScoredStructuredLine[] = [];
-  for (const entry of entries) {
-    const result = scoreStructuredLine(entry.text, stemWeights);
-    if (result.score > 0) {
-      scored.push({ ...entry, score: result.score, hits: result.hits });
+  const rankedSeeds: ScoredStructuredLine[] = [];
+  const stemCache = new Map<string, string>();
+  const beatsValues = (
+    score: number,
+    hits: number,
+    ordinal: number,
+    existing: ScoredStructuredLine,
+  ): boolean => {
+    if (score !== existing.score) return score > existing.score;
+    if (hits !== existing.hits) return hits > existing.hits;
+    const leftHeader = ordinal === 0 ? 1 : 0;
+    const rightHeader = existing.ordinal === 0 ? 1 : 0;
+    if (leftHeader !== rightHeader) return leftHeader < rightHeader;
+    return ordinal < existing.ordinal;
+  };
+  for (let ordinal = 0; ordinal < entries.length; ordinal += 1) {
+    const text = entries[ordinal];
+    if (text === undefined) continue;
+    const result = scoreStructuredLine(text, stemInfo, stemCache);
+    if (result.score <= 0) continue;
+    const worst = rankedSeeds[rankedSeeds.length - 1];
+    if (worst !== undefined && !beatsValues(result.score, result.hits, ordinal, worst)) {
+      if (rankedSeeds.length < MAX_STRUCTURED_SEEDS) {
+        rankedSeeds.push({ ordinal, text, score: result.score, hits: result.hits });
+      }
+      continue;
+    }
+    let position = rankedSeeds.length;
+    for (let index = 0; index < rankedSeeds.length; index += 1) {
+      const existing = rankedSeeds[index];
+      if (
+        existing !== undefined &&
+        beatsValues(result.score, result.hits, ordinal, existing)
+      ) {
+        position = index;
+        break;
+      }
+    }
+    if (position < MAX_STRUCTURED_SEEDS) {
+      rankedSeeds.splice(position, 0, {
+        ordinal,
+        text,
+        score: result.score,
+        hits: result.hits,
+      });
+      if (rankedSeeds.length > MAX_STRUCTURED_SEEDS) rankedSeeds.pop();
     }
   }
-  if (scored.length === 0) return null;
-
-  const rankedSeeds = [...scored].sort(
-    (left, right) =>
-      right.score - left.score ||
-      right.hits - left.hits ||
-      (left.ordinal === 0 ? 1 : 0) - (right.ordinal === 0 ? 1 : 0) ||
-      left.ordinal - right.ordinal,
-  );
+  if (rankedSeeds.length === 0) return null;
 
   const headerEntry = entries[0];
   if (headerEntry === undefined) return null;
   const headerLimit =
-    headerEntry.text.length <= Math.floor(maxChars * 0.5)
-      ? headerEntry.text.length
+    headerEntry.length <= Math.floor(maxChars * 0.5)
+      ? headerEntry.length
       : Math.max(40, Math.min(220, Math.floor(maxChars * 0.35)));
-  const headerText = truncateStructuredHeader(headerEntry.text, headerLimit);
+  const headerText = truncateStructuredHeader(headerEntry, headerLimit);
   if (headerText.length === 0) return null;
 
   const selected = new Map<number, string>();
   selected.set(0, headerText);
+  let renderedLength = headerText.length;
+
+  const separatorLength = (left: number, right: number): number =>
+    right === left + 1 ? 1 : WINDOW_SEPARATOR.length;
+
+  // Length delta of inserting one line at `ordinal`, computed in O(selected)
+  // without copying the map or re-rendering the whole excerpt.
+  const insertionDelta = (ordinal: number, textLength: number): number => {
+    let previous: number | undefined;
+    let next: number | undefined;
+    for (const existing of selected.keys()) {
+      if (existing < ordinal && (previous === undefined || existing > previous)) {
+        previous = existing;
+      }
+      if (existing > ordinal && (next === undefined || existing < next)) {
+        next = existing;
+      }
+    }
+    let delta = textLength;
+    if (previous !== undefined) delta += separatorLength(previous, ordinal);
+    if (next !== undefined) delta += separatorLength(ordinal, next);
+    if (previous !== undefined && next !== undefined) {
+      delta -= separatorLength(previous, next);
+    }
+    return delta;
+  };
 
   const tryAdd = (ordinal: number, text: string): boolean => {
-    const candidate = new Map(selected);
-    candidate.set(ordinal, text);
-    if (renderStructuredLines(candidate).length > maxChars) return false;
+    if (selected.has(ordinal)) return false;
+    const delta = insertionDelta(ordinal, text.length);
+    if (renderedLength + delta > maxChars) return false;
     selected.set(ordinal, text);
+    renderedLength += delta;
     return true;
   };
 
   for (const seed of rankedSeeds) {
+    if (maxChars - renderedLength <= 0) break;
     if (!selected.has(seed.ordinal)) {
       if (!tryAdd(seed.ordinal, seed.text)) {
-        const baseLength = renderStructuredLines(selected).length;
-        const separatorCost = seed.ordinal === 0 ? 0 : WINDOW_SEPARATOR.length;
-        const available = maxChars - baseLength - separatorCost;
+        const overhead = insertionDelta(seed.ordinal, 0);
+        const available = maxChars - renderedLength - overhead;
         if (available >= 16) {
           const clipped = clipStructuredLine(seed.text, queryStems, available);
           if (clipped.length > 0) tryAdd(seed.ordinal, clipped);
@@ -634,11 +734,12 @@ function extractStructuredLineExcerpt(
       }
     }
     for (const neighbourOrdinal of [seed.ordinal - 1, seed.ordinal + 1]) {
+      if (maxChars - renderedLength <= 0) break;
       if (neighbourOrdinal < 0 || neighbourOrdinal >= entries.length) continue;
       if (selected.has(neighbourOrdinal)) continue;
       const neighbour = entries[neighbourOrdinal];
       if (neighbour === undefined) continue;
-      if (!tryAdd(neighbourOrdinal, neighbour.text)) continue;
+      if (!tryAdd(neighbourOrdinal, neighbour)) continue;
     }
   }
 
@@ -712,6 +813,9 @@ export function packRecallItems<T extends { id: string; content: string }>(
   if (totalTokens <= options.maxTokens) {
     return { items: [...top], usedTokens: totalTokens, excerptedCount: 0 };
   }
+  if (options.maxTokens <= 0) {
+    return { items: [], usedTokens: 0, excerptedCount: 0 };
+  }
 
   if (options.fullContent === true || options.k <= 1 || top.length === 1) {
     const packed: T[] = [];
@@ -725,7 +829,10 @@ export function packRecallItems<T extends { id: string; content: string }>(
         continue;
       }
       if (packed.length === 0 && item.content.length > 16) {
-        const charBudget = Math.max(16, options.maxTokens * 4);
+        const charBudget =
+          options.maxTokens >= 4
+            ? Math.max(16, options.maxTokens * 4)
+            : Math.max(0, options.maxTokens * 4);
         let content: string;
         if (options.fullContent === true) {
           content = item.content.slice(0, charBudget);
