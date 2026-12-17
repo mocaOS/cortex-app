@@ -1,0 +1,140 @@
+---
+title: Benchmarks overview
+description: Methodology behind Cortex benchmarks — machine-verifiable run manifests, Wilson and seeded bootstrap confidence intervals, paired comparisons, low-sample flags, strict External vs Cortex-authored separation, and the canonical v2.0.1 release receipt at commit d2bcf9f.
+---
+
+In Cortex, a benchmark number is a receipt, not a slogan. Every published run
+names its commit, models, dataset hashes, seeds and accounting; every rate
+carries an interval; losses and ties are reported beside wins; and external
+benchmarks are never blended with Cortex-authored evaluations.
+
+This page explains the methodology and the canonical release receipt. The other
+pages in this section hold the complete status matrices, the honesty ledger and
+the reproduction instructions:
+
+- [External benchmarks](/benchmarks/external) — the complete registry status matrix, licenses, caveats and fair baseline arms.
+- [Cortex-authored evaluations](/benchmarks/authored) — the four authored ladder suites, the 60-query bilingual institutional suite and the 160-probe abstention calibration curve.
+- [Accountability and deletion](/benchmarks/accountability) — 41/41 conformance checks, tamper detection, crypto-shredding, offline Ed25519 deletion certificates and citation verification.
+- [Self-hosting operations](/benchmarks/operations) — the 10k / 60k / 250k operational protocol, cold-start warm-up, crash recovery and backup/restore.
+- [Release comparisons](/benchmarks/release-comparisons) — the exact Dec 11 vs Dec 12 vs Dec 17 paired reconciliation and its causal forensics.
+- [Known limitations](/benchmarks/known-limitations) — the prominent, unflattering ledger to read before citing any number.
+- [Reproduce](/benchmarks/reproduce) — the under-5-minute zero-key smoke profile, the under-60-minute canonical profile and offline manifest verification.
+- [Independent reproductions](/benchmarks/independent-reproductions) — the public third-party ledger, submission bundle and non-cherry-picking rules.
+
+## Canonical release receipt
+
+The current canonical benchmark receipt is release **`v2.0.1`** at commit
+**`d2bcf9f`**, executed `2026-12-17T14:38:09.932Z` at scale `standard`
+(`mock: false`, schema `cortex-tier-ladder/1`): 7 frozen suites (3 external
+slices and 4 Cortex-authored suites), 1,776 documents, 280 queries, 0 forbidden
+hits and 0 provider errors.
+
+| Tier | Label | 5-core composite | All-suite composite | Δ vs A | Query p50 / p95 | Forbidden hits | Provider errors |
+| --- | --- | ---: | ---: | ---: | --- | ---: | ---: |
+| **A** | Basic (CPU rerank, zero keys) | 72.71 | 67.59 | 0.00 | 61.2 / 387.5 ms | 0 | 0 |
+| **B** | Improved (+ dedicated reranker) | 75.37 | 69.97 | +2.66 | 878.0 / 2348.5 ms | 0 | 0 |
+| **C** | Embeddings (+ dense vectors + reranker) | 88.66 | 80.54 | +15.95 | 676.0 / 1636.0 ms | 0 | 0 |
+| **D** | Full stack (+ parallel LLM graph, belief and community enrichment) | 93.29 | 88.63 | +20.58 | 1726.4 / 10501.9 ms | 0 | 0 |
+
+The 5-core composite is `100 ×` the mean of the five core frozen suite scores;
+the all-suite composite adds the two separation suites. Earlier receipts remain
+archived as historical records and are **not** canonical: Dec 11 `2f7e6bd`
+(Tier D 5-core 93.86) and Dec 12 `9a21ead`. See
+[Release comparisons](/benchmarks/release-comparisons) for the paired
+statistical reconciliation and the exact verdict.
+
+## Deterministic run manifests
+
+Every published run emits a public-safe `cortex/benchmark-manifest@1` JSON
+receipt. The manifest is machine-verifiable offline:
+
+- `schema`: `"cortex/benchmark-manifest@1"`.
+- `gitCommit`, `gitDirty`, `cortexVersion`, and an actual UTC ISO-8601
+  `executedAt` (placeholder dates are rejected).
+- `profile`: `smoke`, `reproduce`, `external` or `production`; `status`:
+  `complete`, `partial`, `degraded` or `failed`.
+- `canonicalEligible`: `true` only when the worktree is clean, there are zero
+  provider errors, the run is complete, every suite is complete and no model
+  role is degraded.
+- `datasets[]`: `id`, `origin` (`external` or `cortex_authored`), `upstreamRef`,
+  `license`, `accessStatus`, `contentSha256`, `splitHash`, `splitRule`,
+  `nDocuments` and `nQueries`.
+- `models`: model IDs or revisions only — never URLs, hosts, IPs or secrets —
+  for embedder (plus dimension), reranker, ingest, decomposer, reader and judge.
+- `flags`: the full explicit retrieval/ablation flag map.
+- `environment` (`runtime`, `os`, `arch`, `cpuCount`, `totalMemoryMb`), `seeds`
+  (`bootstrapSeed`, `samplingSeed`, `resamples`) and `accounting` (`wallMs`,
+  `ingestMs`, `enrichMs`, `queryMs`, embed/rerank/LLM counts and tokens,
+  `providerErrors`, `skippedCases`, `failedCases`).
+- `suites[]` results and a canonical `manifestSha256` over the sorted-key JSON
+  of every other field.
+
+An offline verifier checks the schema, required fields, digest consistency,
+canonical-eligibility rules, the low-sample rule (`n < 30` requires
+`lowSampleWarning: true`) and a public-safety leak scan (private URLs, IPv4
+literals, bearer tokens, API keys and local home paths). There are exactly four
+run profiles: the zero-key `smoke` check (under 5 minutes), the canonical
+`reproduce` profile (under 60 minutes on the documented Tier-D reference box),
+the full `external` campaign (hours to days) and the synthetic `production`
+operational lab (10k / 60k / 250k evidence records).
+
+## Statistical rules
+
+The TypeScript (`evals/credibility/src/stats.ts`) and Python
+(`evals/lib/stats.py`) libraries apply the same contract to every suite:
+
+- **Binary rates** (pass, abstention, citation) are reported as `(passed, n)`
+  with exact **Wilson 95% confidence intervals**.
+- **Continuous per-query retrieval metrics** report `n`, mean and seeded
+  **bootstrap 95% confidence intervals** (`seed = 42`, `resamples >= 2000`).
+- **Comparisons pair on exact `(suite, queryId)`** and report `wins`, `losses`,
+  `ties`, `meanDelta`, an exact two-sided sign-test p-value and a paired
+  bootstrap 95% confidence interval. Mismatched query sets fail loudly rather
+  than being silently aligned.
+- **Conversation benchmarks** such as LoCoMo use cluster-aware bootstrap
+  resampling by conversation so correlated items are not treated as
+  independent.
+- **Low-sample honesty:** any slice with `n < 30` must set
+  `lowSampleWarning: true`; the manifest verifier rejects a suite that omits it.
+- **Completeness:** headline tables list every registered suite, including
+  losses and ties, and never omit a failing suite.
+- **Verdicts:** `improved` only when the paired bootstrap 95% CI of the mean
+  delta is strictly above zero, `regressed` only when strictly below zero, and
+  `inconclusive` otherwise.
+
+## External vs Cortex-authored separation
+
+The frozen registry contains 34 entries: **27 external benchmarks** and
+**7 Cortex-authored suites**. Every entry declares its origin and requires
+separation in headline tables. The two lists are never combined into one
+unlabeled table or average, and an authored fallback is never labeled as an
+external dataset score.
+
+External suites include the frozen cache-backed slices used by the tier ladder
+(MuSiQue + 2WikiMultiHopQA, BEIR SciFact, LongMemEval oracle) and the full
+external benchmarks in the status matrix — BEIR SciFact full, LongMemEval-S and
+LongMemEval-M, MultiHop-RAG, BRIGHT, ALCE, BEIR public-14 and licensed-4, MTEB
+retrieval, CRAG, RGB, RAGBench/TRACe, TREC 2024 RAG, KILT, STaRK,
+GraphRAG-Bench, LoCoMo, TimeQA, MQuAKE, PoisonedRAG, BIPIA and ClashEval, with
+WebQSP and ComplexWebQuestions explicitly deferred.
+
+Cortex-authored suites include the cross-lingual semantic, GraphRAG governance,
+hidden-bridge multi-hop and cross-document synthesis ladder suites, plus the
+abstention benchmark, the 41-check conformance suite and the synthetic
+self-hosting scale lab.
+
+## What the numbers do and do not claim
+
+- Public external datasets are pretraining-contaminated; report paired
+  within-system deltas with intervals, not state-of-the-art claims.
+- Cortex-authored suites are contamination-resistant relative to public
+  datasets but are not neutral third-party benchmarks.
+- Full-protocol external adapters exist for the registered benchmarks; the
+  status matrix reports each upstream's access and licensing state honestly,
+  including `planned`, `license_review`, `access_restricted` and `deferred`
+  rows. No score is claimed for a suite that has not produced a verified
+  receipt.
+- Nothing is threshold-tuned on a held-out test split; dev/test selection is
+  documented where calibration is involved.
+- Read [Known limitations](/benchmarks/known-limitations) before citing any
+  headline number.

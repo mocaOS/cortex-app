@@ -1,0 +1,188 @@
+---
+title: Reproduce
+description: Step-by-step instructions for the under-5-minute zero-key smoke profile, the under-60-minute canonical reproduce profile on the documented Tier-D reference box, offline cortex/benchmark-manifest@1 verification, and the hardware and model checklist.
+---
+
+Every public claim has a one-command reproduction path. The reproduction runner
+lives at `evals/credibility/src/repro-runner.ts`; the standalone third-party kit
+lives under `evals/reproduce/`. There are **zero new `CORTEX_*` environment
+variables** — only existing canonical names are read, and their values are
+never printed or written into a manifest.
+
+## Profiles at a glance
+
+| Profile | Target | What runs | Live models / dataset cache |
+| --- | --- | --- | --- |
+| `smoke` | **under 5 minutes** | conformance (`run-all.ts`) + abstention benchmark + tier-ladder `--mock --scale quick` | Zero-key; no dataset cache required |
+| `reproduce` | **under 60 minutes** on the documented Tier-D reference box | canonical 4-tier ladder (`--scale standard --cache-off --rerank-prefix`) + conformance + live 60-query benchmark | Requires live model roles and cached datasets; missing prerequisites mark the run `degraded` |
+| `external` | **hours-to-days** (explicitly not an under-1-hour run) | full external benchmark runner with `--suites <selector>` | Live roles and dataset cache for selected suites |
+| `production` | multi-hour operational lab | synthetic 10k / 60k / 250k evidence-record benchmark | Synthetic workload; zero-key default roles |
+
+## Quick start: under-5-minute zero-key smoke
+
+From a clean checkout with Bun 1.2.x or Node 22+:
+
+```bash
+# 1. Optional preflight: runtimes, hardware, cache, git state, configured roles
+timeout 60 bun run evals/credibility/src/repro-runner.ts preflight --profile smoke --json
+
+# 2. Zero-key smoke run (target under 5 minutes)
+timeout 600 bun run evals/credibility/src/repro-runner.ts run --profile smoke \
+  --out .cortex/runs/smoke --json
+```
+
+The smoke profile executes:
+
+1. `bun run evals/conformance/src/run-all.ts` — 41 frozen core checks plus the
+   separate 9 paired multi-scope checks (100-second step budget);
+2. `bun run evals/abstention-bench/src/runner.ts` — the 90-query abstention and
+   evidence-sufficiency benchmark (100-second step budget);
+3. `bun run evals/tier-ladder/src/run.ts --mock --scale quick` — the hermetic
+   mock 4-tier ladder (100-second step budget).
+
+It needs no API keys, no network and no dataset cache. `smoke` is always
+`canonicalEligible: false` because it is a zero-key mock profile. Each step is
+bounded by its own timeout and the process group is reaped on expiry.
+
+## Canonical reproduce: under 60 minutes
+
+### Documented Tier-D reference box
+
+The under-60-minute target is defined on:
+
+- Linux `x86_64`;
+- 16 vCPU, 64 GB RAM, NVMe SSD;
+- Bun 1.2.x, Node 22.x, Python 3.11;
+- the live embedding, rerank and ingest roles served over the existing
+  OpenAI-compatible endpoint configuration.
+
+A smaller machine is allowed; `preflight --profile reproduce` emits a
+`hardware_below_reference` warning and the run may exceed the target.
+
+### Step-by-step
+
+```bash
+# 1. Preflight the canonical profile (no secrets printed)
+timeout 60 bun run evals/credibility/src/repro-runner.ts preflight --profile reproduce \
+  --cache-dir ~/.local/state/cortex-bench-cache --json
+
+# 2. Ensure the cached datasets are present (see the cache list below) and the
+#    git worktree is clean — a dirty tree makes canonicalEligible false.
+
+# 3. Run the canonical profile (bounded target under 60 minutes)
+timeout 3600 bun run evals/credibility/src/repro-runner.ts run --profile reproduce \
+  --out .cortex/runs/reproduce \
+  --cache-dir ~/.local/state/cortex-bench-cache
+
+# 4. Verify the emitted manifest offline (no network, no keys)
+timeout 60 bun run evals/credibility/src/repro-runner.ts verify \
+  .cortex/runs/reproduce/manifest.json --json
+```
+
+The canonical profile runs, with bounded per-step timeouts:
+
+1. **Tier ladder** (2,700-second budget):
+   `bun run evals/tier-ladder/src/run.ts --scale standard --cache-off --rerank-prefix`
+   with `--cache-dir` when provided. `standard` is 1,776 documents / 280 queries
+   across 7 frozen suites (3 external slices and 4 Cortex-authored suites),
+   embedding cache off and query/rerank prefixes applied. It writes
+   `evals/tier-ladder/results/tier-comparison.json` and `.md`.
+2. **Conformance** (180-second budget):
+   `bun run evals/conformance/src/run-all.ts` — 41/41 core checks plus 9/9
+   paired multi-scope checks.
+3. **Live 60-query bilingual benchmark** (600-second budget):
+   `bun run evals/live-benchmark/src/runner.ts` — naive, Tier 0 and four-model
+   arms on the same 60 queries; writes `evals/live-benchmark/results/`.
+
+The runner writes `manifest.json` (`cortex/benchmark-manifest@1` with
+`manifestSha256`) and `summary.md` to `--out` (default
+`.cortex/runs/repro-<profile>`). Overall status is `complete` only when every
+step exits 0 with no warnings; a missing live role or dataset marks the run
+`degraded` and `canonicalEligible: false` — it never silently falls back to a
+canonical-looking result.
+
+### Required cache datasets
+
+Cache directory precedence: `--cache-dir` then `CORTEX_BENCH_CACHE_DIR` then
+`~/.local/state/cortex-bench-cache`. The `reproduce` profile requires:
+
+- `musique_ans_v1.0_dev.jsonl` (MuSiQue-Ans dev);
+- `2wiki_val_100.json` (2WikiMultiHopQA validation);
+- `longmemeval_oracle.json` (LongMemEval oracle slice);
+- extracted `scifact/` directory (BEIR SciFact).
+
+If any is missing, preflight and run report the missing filenames (never
+absolute paths) and mark the affected steps degraded.
+
+### Live model configuration (existing env names only)
+
+Use the existing canonical variables, never new ones:
+
+- Shared provider base: `CORTEX_LLM_BASE_URL`, or per-role overrides
+  `CORTEX_EMBEDDING_BASE_URL`, `CORTEX_RERANK_BASE_URL` and
+  `CORTEX_INGEST_BASE_URL`.
+- Model IDs: `CORTEX_EMBEDDING_MODEL` (plus optional `CORTEX_EMBEDDING_DIM`),
+  `CORTEX_RERANK_MODEL`, `CORTEX_INGEST_MODEL`.
+- The live 60-query benchmark additionally uses `CORTEX_BENCH_BASE_URL` and
+  `CORTEX_BENCH_API_KEY` (and optionally `CORTEX_BENCH_*_MODEL` overrides).
+- API keys: the matching `*_API_KEY` variables; values are never printed or
+  written into a manifest. Only sanitized model IDs or revisions appear.
+
+## Offline manifest verification
+
+Two independent offline checks are available:
+
+```bash
+# 1. The reproducibility runner verifier
+bun run evals/credibility/src/repro-runner.ts verify <manifest.json> --json
+
+# 2. The independent submission verifier (for third-party bundles)
+bun run evals/reproduce/verify-submission.ts <submission-dir> --json
+```
+
+`verify` checks readable JSON, the exact `cortex/benchmark-manifest@1`
+structure, schema equality, `manifestSha256` recomputation over the canonical
+sorted-key JSON (excluding `manifestSha256`), canonical-eligibility
+consistency, the low-sample rule (`n < 30` requires `lowSampleWarning: true`)
+and a leak scan for bearer tokens, API keys, `key=value` secrets, IPv4
+literals, private hosts (`localhost`, `.local`, `.internal`, `.lan`) and
+private paths. Public `datasets[].upstreamRef` URLs are allowed; no other URL
+is. Exit code `0` means valid, `1` invalid, `2` usage error.
+
+## Hardware and model checklist
+
+Before publishing or submitting a reproduction, confirm each item:
+
+- **Git state:** exact `gitCommit` recorded and `gitDirty: false` for a
+  canonical-eligible run; historical runs may set `gitDirty` but remain honestly
+  non-canonical.
+- **Runtime and OS:** record `environment.runtime` (e.g. `bun 1.2.22`),
+  `environment.os`, `environment.arch`, `environment.cpuCount` and
+  `environment.totalMemoryMb`; compare against the Tier-D reference box.
+- **Storage:** NVMe SSD and enough free space for the database, WAL and output
+  manifests; never copy an open WAL database file manually.
+- **Model IDs and revisions:** embedder (with dimension), reranker, ingest,
+  decomposer, reader and judge model IDs/revisions recorded in `models`; mark a
+  role `degraded: true` with a reason if it fell back (for example ONNX to CPU),
+  and remember a degraded role makes `canonicalEligible: false`.
+- **Provider health:** zero provider errors (`accounting.providerErrors === 0`);
+  record skipped and failed cases honestly.
+- **Seeds:** `bootstrapSeed: 42`, `samplingSeed: 42`, `resamples: 2000`.
+- **Manifest digest:** record `manifestSha256`; a third-party submission also
+  declares the same digest and passes `verifyBenchmarkManifest()` with zero
+  errors and zero leaks.
+- **Bounds and cleanup:** end every command with a process timeout, reap the
+  process group on expiry, and tear down daemons, sandboxes and temporary
+  databases in the same session.
+- **Disclosure:** publish the full command, hardware, model IDs, runtime,
+  discrepancies and failure log using the template at
+  `evals/reproduce/REPRODUCTION-SUBMISSION.md`.
+
+## If a run fails or diverges
+
+A failed or divergent run is still evidence. Keep the complete command,
+manifest, failure log and every attempted run (do not re-run until a favorable
+result and hide the earlier attempts). Add the discrepancy to the submission
+template and publish it — the public ledger lists failed and divergent runs
+alongside matching runs. See
+[Independent reproductions](/benchmarks/independent-reproductions).

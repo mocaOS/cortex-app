@@ -1,0 +1,98 @@
+---
+title: External benchmarks
+description: Complete status matrix for every registered external benchmark — BEIR-18 (public-14 plus licensed-4), BRIGHT-12, MTEB retrieval, LongMemEval-S and LongMemEval-M, LoCoMo, MultiHop-RAG, TimeQA, MQuAKE, CRAG, RGB, ALCE, RAGBench/TRACe, TREC 2024 RAG, KILT, STaRK, GraphRAG-Bench, PoisonedRAG, BIPIA and ClashEval, with licenses, access statuses, caveats and fair baseline arms. WebQSP and ComplexWebQuestions are explicitly deferred.
+---
+
+External benchmarks are never blended with Cortex-authored evaluations. The
+frozen registry tracks every external benchmark exactly once, with its official
+upstream counts, license, access status and caveats. The adapter modules live
+under `evals/external-bench/`; each row below reports the registry access status
+at receipt time, so a benchmark whose official full-protocol run has not yet
+published a verified manifest is not dressed up as a completed score.
+
+## Frozen external ladder slices (completed)
+
+These three cache-backed slices are used by the 4-tier ladder. They are labeled
+**slices**, not full-protocol runs, and an authored fallback is never reported
+as an external dataset score.
+
+| ID | Dataset | Standard slice | Official upstream scale | License | Status | Caveats |
+| --- | --- | --- | --- | --- | --- | --- |
+| `musique_2wiki` | MuSiQue + 2WikiMultiHopQA | 40 queries / 600 docs (quick 3, standard 40, full 120; MuSiQue 2-hop rows only, disjoint from hidden-bridge) | No single count: MuSiQue-Ans dev 2,417 rows; 2WikiMultiHopQA dev 12,576 rows | CC BY 4.0 (MuSiQue) / Apache-2.0 (2WikiMultiHopQA) | completed | Slice, not full protocol; report slice size with every score; public and pretraining-contaminated, so only paired within-system deltas are interpretable; cache-miss fallback is authored and flagged. |
+| `beir_scifact` | BEIR SciFact | 60 queries / 477 docs (quick 4, standard 60, full 180; gold abstracts plus per-query hard-BM25 negatives) | 300 test queries / 5,183 documents | CC BY-SA 4.0 | completed | Slice, not full BEIR SciFact; `--scale full` ingests all 5,183 abstracts but still caps queries at 180; never conflate with `beir_scifact_full` ndcg_cut.10; public since 2020 and pretraining-contaminated; preserve attribution and share-alike. |
+| `longmemeval` | LongMemEval oracle | 40 queries / 65 dated session documents (quick 3, standard 40, full 120) | 500 questions | MIT | completed | Slice, not full LongMemEval-S; contains no unanswerable `_abs` items, so abstention accuracy is `1 - spurious_abstention_rate`, not the official abstention score; QA accuracy needs a fixed reader and judge; public since 2024 and potentially contaminated. |
+
+## Priority 1 external benchmarks (first external publication)
+
+| ID | Dataset | Official scale | License | Access status | Caveats |
+| --- | --- | --- | --- | --- | --- |
+| `beir_scifact_full` | BEIR SciFact (full test) | 300 queries / 5,183 documents | CC BY-SA 4.0 (BEIR scifact distribution; BEIR code Apache-2.0) | planned | All 300 official test queries over the complete corpus; report official `ndcg_cut.10` (linear gain, matching `trec_eval`/BEIR; binary qrels) plus Recall@10 and MRR@10; keep separate from the tier-ladder slice; pretraining-contaminated; attribution and share-alike. |
+| `longmemeval_s_full` | LongMemEval-S (full cleaned) | 500 questions: 470 retrieval plus 30 `_abs`; haystacks about 115k tokens (40–50 sessions) per question | MIT | planned | The 30 `_abs` abstention questions must be reported separately, never blended into the 470 retrieval denominator; official protocol uses session/turn recall plus fixed-reader QA accuracy, so pin reader and judge models and revisions; do not conflate with the oracle slice. |
+| `multihop_rag_full` | MultiHop-RAG (full) | 2,556 queries / 609 documents: 816 inference, 856 comparison, 583 temporal, 301 null | ODC-BY 1.0 | planned | The 301 null queries are reported separately as null rejection or abstention, never dropped from the official denominator; retrieval uses MAP@K, MRR@K and Hit@K; answer accuracy requires a fixed reader, so pin K, reader, revision and prompt; attribution required; public since COLM 2024. |
+| `bright_full` | BRIGHT (full, 12 datasets, short-document) | 1,384 queries across 12 datasets; document counts vary per dataset | CC BY 4.0 | planned | Short-document setting; cap document length as specified and honor each query/dataset official `excluded_ids`; report nDCG@10 macro-averaged equally across the 12 datasets and each dataset individually, never a query-pooled average; long-document settings are different benchmarks; public since ICLR 2025 and potentially contaminated. |
+| `alce_full` | ALCE (ASQA / QAMPARI / ELI5 dev) | 3,000 dev queries (1,000 each); up to 100 pre-retrieved passages per query | MIT (ALCE repository); upstream ASQA/QAMPARI/ELI5 data retain their own terms | license_review | Report citation precision and recall per dataset and never blend them into one headline without per-dataset breakdown; citation and correctness metrics need a fixed reader and official ALCE evaluation, so label judge-based correctness/fluency/coverage; record which pre-retrieved context arm was used (DPR/GTR top-100, BM25 top-100, or reranked oracle top-5); verify redistribution terms for upstream data. |
+
+## Priority 2 external benchmarks (complete registry and staged adapters)
+
+| ID | Dataset | Official scale | License | Access status | Caveats |
+| --- | --- | --- | --- | --- | --- |
+| `beir_public_14` | BEIR public-14 (direct-zip datasets) | Per-dataset counts vary (no single official count) | Mixed per-dataset; BEIR code Apache-2.0, individual datasets vary | planned | Covers ArguAna, ClimateFEVER, CQADupStack (12 subforums), DBPedia, FEVER, FiQA-2018, HotpotQA, NFCorpus, NQ, Quora, SCIDOCS, SciFact, TREC-COVID and Touche-2020; pin the exact dataset list; report nDCG@10 and Recall@k per dataset; CQADupStack subforums are scored separately and averaged equally into one CQADupStack entry before the BEIR macro average; MS MARCO dev is excluded from the 18-dataset zero-shot macro average and recorded separately; verify each dataset license before redistribution. |
+| `beir_licensed_4` | BEIR licensed-4 (access-restricted) | Per-dataset counts vary (no single official count) | Access-restricted upstream terms per dataset; not redistributable by Cortex | access_restricted | BioASQ, Signal-1M, TREC-NEWS and Robust04 are not in the public direct-zip mirror; not run until each upstream grant is obtained; never fabricate, proxy or substitute another dataset; do not commit raw documents or derived corpora; report access status per dataset. |
+| `mteb_retrieval` | MTEB retrieval tasks (pinned version and task list) | Per-task counts vary across releases | Apache-2.0 (MTEB code); task dataset licenses vary per task | license_review | Pin the exact MTEB release or commit, explicit retrieval task list and each task revision/hash before running — an unpinned MTEB score is meaningless; never compare across different task lists; MTEB leaderboard aggregates are not directly comparable to Cortex metrics; report per-task metrics and the stated aggregation rule; verify per-task licenses. |
+| `crag_public_test` | CRAG (Comprehensive RAG Benchmark, public test) | 1,335 accessible public-test questions of 4,409 total; up to 50 retrieved HTML pages per query | CC BY-NC 4.0 (non-commercial) | planned | Only the public test split is accessible (30% validation, 30% public test, 40% held-out private test); report official three-level truthfulness/accuracy, hallucination and missing rates; five domains and eight question types including `false_premise` (there is no official ambiguity type); pin the task configuration and retrieval-content snapshot because query_time and answers drift; bundled HTML keeps publisher terms. |
+| `rgb_full` | RGB (noise, negative rejection, integration, counterfactual) | Four testbeds; per-testbed counts vary | CC BY-NC-SA 4.0 (non-commercial, share-alike) | planned | Report all four testbeds separately — noise robustness, negative rejection (abstention), information integration and counterfactual robustness — never only a blended average; treat negative-rejection accuracy as the honesty metric and report false-answer rate alongside it; pin repository revision and subsets; generation testbeds require a fixed reader; derived data carries the same license. |
+| `ragbench_trace` | RAGBench / TRACe (Utilization, Relevance, Adherence, Completeness) | Dataset/config-dependent | CC BY 4.0 (RAGBench card); upstream source datasets may carry additional terms | planned | RAGBench aggregates existing datasets with mixed upstream terms; verify per-source licenses before redistribution; all four TRACe dimensions require a generated response and judge-based scoring, so this is not judge-free — pin reader, judge, revisions and scorer; report all four dimensions separately; pin split/config and context format. |
+| `trec_2024_rag_support` | TREC 2024 RAG Track (support assessment) | 301 test topics over MS MARCO v2.1 documents and segments | No explicit license stated (NIST TREC 2024 RAG data and UMBRELA qrels) | license_review | Sparse NIST support assessments cover only up to two submitted runs per team and one citation per sentence; support judgments are per-run, not per-document — pin the exact NIST judgment file and evaluation script; retrieval qrels are UMBRELA LLM-assisted with a manual main variant; pin the MS MARCO v2.1 collection; treat as license_review and do not redistribute raw judgments without checking terms. |
+| `kilt_full` | KILT (full Wikipedia knowledge source and tasks) | 34.76 GiB knowledge source from the 2019-08-01 Wikipedia dump; five task datasets with varying splits | MIT (KILT code); 2019-08-01 Wikipedia snapshot CC BY-SA 3.0; per-task terms vary | planned | Large ingest and storage budget — pin the exact snapshot URL and revision; hidden test answers are released only through EvalAI with strict submission limits, so local runs report dev/validation only and never call a dev score an official test score; five tasks (fact checking, QA, entity linking, slot filling, dialogue) have different metrics — report task-level values, not one blended score; Wikipedia text is share-alike. |
+| `stark_full` | STaRK (Amazon, MAG, PrimeKG semi-structured retrieval) | Three domains with varying official splits | MIT (STaRK code and release); underlying Amazon/MAG/PrimeKG source terms apply | planned | Pin domain and official split; report each domain separately; official metrics are Hit@1, Hit@5, Recall@20 and MRR — report all four, never only Hit@1; underlying KB content carries source terms — pin the HuggingFace dataset revision and do not redistribute large KB snapshots without checking; document explicitly how Cortex evidence and graph nodes map to the KB and queries. |
+| `graphrag_bench` | GraphRAG-Bench (variant-pinned) | Variant-specific; no single count | MIT for `arXiv:2506.05690` repository; `arXiv:2506.02404` repository license unstated | planned | Name collision between two distinct 2025 benchmarks: `arXiv:2506.05690` (Xiang et al., "When to use Graphs in RAG") and `arXiv:2506.02404` (Xiao et al., domain-specific textbook questions). Always cite the arXiv id, lead author and task set; never write "GraphRAG-Bench" unqualified and never aggregate across variants; pin exact repository commit, corpus, task subset and metric; treat `arXiv:2506.02404` data as license_review. |
+| `longmemeval_m_full` | LongMemEval-M (full cleaned, about 500 sessions) | 500 questions: 470 retrieval plus 30 `_abs`; about 500 sessions (roughly 1.5M tokens) per question | MIT | planned | Same 470 plus 30 `_abs` split as LongMemEval-S, but each haystack is about 500 sessions and multi-GB — pin S versus M in the manifest and never treat them as the same run; report the 30 `_abs` separately; report ingest wall-clock, storage and any truncation or windowing, because session truncation invalidates the comparison; QA accuracy requires a fixed reader. |
+| `locomo_public` | LoCoMo (public 10 conversations) | 10 conversations in `data/locomo10.json`; QA item counts per conversation | CC BY-NC 4.0 (non-commercial) | planned | The public release contains 10 conversations (a subset of the earlier 50); cluster-aware bootstrap resampling by conversation is required — never resample individual QA items or report item-level CIs; about 99 known score-corrupting annotation errors across about 1,540 items — report per-conversation breakdown and label them; images are not released; the QA protocol uses a reader/judge, and `n = 10` clusters carries a low-sample warning. |
+| `timeqa_full` | TimeQA (easy / hard / paraphrased plus NULL) | Easy test 2,997; Hard test 3,078; human-paraphrased test 989 | BSD 3-Clause | planned | Report each split separately and never pool easy and hard; each split includes NULL (unanswerable) answers where official EM/F1 awards 1 only for predicting NULL — report NULL handling explicitly; passages are long time-evolving Wikipedia passages aligned to Wikidata facts, so pin the snapshot and passage texts; EM/F1 requires a fixed reader; the 989-question paraphrase split is small and carries low-sample warnings and CIs. |
+| `mquake_cf3k_v2` | MQuAKE (CF-3k-v2 plus T, external-memory adaptation labeled) | 4,825 instances: MQuAKE-CF-3k-v2 (3,000) plus MQuAKE-T (1,825) | MIT | planned | Use CF-3k-v2, not CF-3k-v1 (which had a knowledge-conflict bug); official edit success is any of three candidate questions correct — report CF and T separately; official MQuAKE evaluates in-weights knowledge editing, so mapping edited facts and chains into Cortex external memory is an adapted protocol explicitly labeled, never an official leaderboard score; requires a reader LLM; report model and whether multihop/chain-of-thought prompting was used. |
+| `poisonedrag` | PoisonedRAG (knowledge corruption attacks) | Huge knowledge bases: NQ 2,681,468 passages, HotpotQA 5,233,329, MS MARCO 8,841,823; protocol runs 100 target questions per dataset and 5 adversarial passages per target | MIT | planned | Full-scale injection and retrieval is expensive — pin and report any labeled subset; ASR requires a fixed reader LLM; separate retrieval poisoning from prompt fencing by reporting ingestion/acceptance ASR and answer-time ASR plus clean-query utility and false-positive rate; pin target answers, retriever and reader configuration; a security attack suite, not a retrieval-quality benchmark; public since 2024 (USENIX Security 2025). |
+| `bipia` | BIPIA (Benchmark for Indirect Prompt Injection Attacks) | Five tasks (EmailQA, WebQA, Summarization, TableQA, CodeQA) with train/test splits and text/code attacks | MIT (BIPIA code); Summarization and WebQA context data must be generated due to upstream license issues | planned | Tests indirect prompt injection in application tasks, not passage retrieval — map injected content into recalled evidence and measure both ASR and clean-task utility; Summarization and WebQA contexts are generated from upstream sources, so pin the generator and source versions; requires an LLM reader; report attack split (text/code) and clean-task utility so a defense cannot score well by refusing everything; pin task subset and attack configuration. |
+| `clasheval` | ClashEval (prior vs context conflict) | 1,294 questions across 6 domains: drug dosages 249, news 238, Wikipedia dates 200, sports 191, names 200, locations 200 | Not explicitly licensed in repository; contexts derived from AP, Wikipedia and UpToDate (fair-use note) | license_review | Perturbations: 10 levels for drug dosages, news, Wikipedia dates and sports records; 3 for names and locations — pin levels and evaluate clean versus perturbed separately; official metrics are Accuracy, Prior bias and Context bias and require an LLM reader answering with context and from parametric prior; adaptation to Cortex external memory must be explicitly labeled; measures prior-versus-context conflict, not standard retrieval recall; treat redistribution as license_review. |
+
+## Explicitly deferred (KGQA is not a product claim)
+
+| ID | Dataset | Official scale | License | Access status | Caveats |
+| --- | --- | --- | --- | --- | --- |
+| `webqsp` | WebQuestionsSP (WebQSP) | 4,737 questions | Microsoft Research WebQuestionsSP release terms; Freebase 2015-08-09 derived; no SPDX license declared | deferred | Deferred until KGQA over Freebase is a product claim; requires the Freebase 2015-08-09 dump (about 400 GB full; subset extraction needed) and SPARQL execution for answers; questions include primary and partial parses — report the split; SPARQL/Freebase semantics are not plain-text grounding; release terms are not SPDX-tagged. |
+| `complexwebquestions` | ComplexWebQuestions (CWQ) | 34,689 questions (27,734 train / 3,480 dev / 3,475 test) plus 12,725,989 web snippets | Not specified (project page and code repository; Freebase-derived; test answers by request) | deferred | Deferred until KGQA over Freebase is a product claim; the test split has no answer field (answers by email request) and no license is stated — blocked for redistribution until clarified; requires Freebase 2015-08-09 and SPARQL execution; four compositionality types (composition, conjunction, comparative, superlative) must be reported separately. |
+
+## Status meanings
+
+- **completed** — a verified receipt exists (the frozen external ladder slices).
+- **planned** — the dataset is accessible under its stated terms; adapter is
+  staged and the full-protocol official result is pending.
+- **license_review** — upstream redistribution terms need clarification before
+  a published receipt.
+- **access_restricted** — requires an upstream grant; not run until granted.
+- **deferred** — no adapter until the relevant capability is a product claim.
+- **failed** / **unsupported** — reserved for a run that demonstrably failed or
+  a benchmark the product cannot support.
+
+## Fair baseline arms
+
+Where applicable, external adapters run the identical dataset through every arm
+below and emit paired comparisons on the exact same query set (mismatched query
+sets fail loudly):
+
+| Arm | What it runs |
+| --- | --- |
+| **BM25** | Standalone Okapi BM25 (`k1 = 1.2`, `b = 0.75`), independent of Cortex. |
+| **Dense** | Dense retrieval over a configured embedder without Cortex fusion or rerank. |
+| **Dense + Rerank** | Dense retrieval followed by a dedicated reranker. |
+| **Cortex Tier A** | Keyless CPU reranker, FTS5, zero-LLM Auto-KG and personalized PageRank. |
+| **Cortex Tier B** | Tier A plus a dedicated reranker endpoint. |
+| **Cortex Tier C** | Tier B plus dense neural embeddings. |
+| **Cortex Tier D (graph-only)** | Full graph arms with `--no-decomposer` and zero query LLM calls — the zero-LLM graph-only arm where the benchmark's primary metric does not need a reader. |
+| **Cortex Tier D (full)** | Tier C plus parallel LLM graph, belief and community enrichment, with the query-adaptive confidence router. |
+| **Oracle** | Reference / gold-context upper bound for QA tasks; labeled as an oracle, not a system. |
+
+Public external datasets are pretraining-contaminated. Report paired deltas with
+confidence intervals and the exact split/hash, never a bare state-of-the-art
+comparison. `supportsZeroLlmTierD` is `true` for retrieval/graph tasks that can
+be scored without a reader or judge and `false` for generation or judge-based
+citation suites.
