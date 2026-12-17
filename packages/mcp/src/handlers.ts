@@ -14,6 +14,8 @@ import {
   CortexError,
   DEFAULT_PRIVATE_SCOPE_ID,
   canonicalize,
+  extractEvidenceLocator,
+  formatEvidenceLocator,
   normalizeValueKey,
   parseSourceFilter,
   recallItemMatchesSourceFilter,
@@ -829,6 +831,47 @@ async function recall(ctx: ToolContext, args: Args): Promise<ToolOutcome> {
     const standing = item.standing ?? "accepted";
     const evidence = item.type === "evidence" ? ctx.engine.getEvidence(item.id) : undefined;
     const belief = item.type === "belief" ? ctx.engine.getBelief(item.id) : undefined;
+    const locator =
+      item.locator ??
+      (evidence
+        ? extractEvidenceLocator({
+            content: evidence.content ?? "",
+            sourceUri: evidence.sourceUri,
+            sourceClass: evidence.sourceClass,
+            contentHash: evidence.contentHash,
+            validAt: evidence.validAt,
+            recordedAt: evidence.recordedAt,
+            metadata: evidence.metadata,
+          })
+        : undefined);
+    const wireCitations = (item.citations ?? []).map((citation) => {
+      const citationEvidence = ctx.engine.getEvidence(citation.evidenceId);
+      const citationLocator =
+        citation.locator ??
+        (citationEvidence
+          ? extractEvidenceLocator({
+              content: citationEvidence.content ?? "",
+              sourceUri: citationEvidence.sourceUri,
+              sourceClass: citationEvidence.sourceClass,
+              contentHash: citationEvidence.contentHash,
+              validAt: citationEvidence.validAt,
+              recordedAt: citationEvidence.recordedAt,
+              metadata: citationEvidence.metadata,
+            })
+          : undefined);
+      return {
+        evidence_id: citation.evidenceId,
+        quote: citation.quote ?? "",
+        quote_digest: citation.contentHash,
+        verified_at: citation.quote ? iso(ctx.engine.now()) : null,
+        offset: null,
+        source_uri: citation.sourceUri ?? null,
+        source_class: citationEvidence?.sourceClass ?? "human_document",
+        ...(citationLocator
+          ? { locator: citationLocator, locator_label: formatEvidenceLocator(citationLocator) }
+          : {}),
+      };
+    });
     return {
       id: item.id,
       type: item.type,
@@ -842,15 +885,8 @@ async function recall(ctx: ToolContext, args: Args): Promise<ToolOutcome> {
       valid_at: iso(item.validAt ?? belief?.validAt ?? evidence?.validAt),
       invalid_at: iso(item.invalidAt ?? belief?.invalidAt),
       recorded_at: iso(item.recordedAt) ?? iso(ctx.engine.now()),
-      citations: (item.citations ?? []).map((citation) => ({
-        evidence_id: citation.evidenceId,
-        quote: citation.quote ?? "",
-        quote_digest: citation.contentHash,
-        verified_at: citation.quote ? iso(ctx.engine.now()) : null,
-        offset: null,
-        source_uri: citation.sourceUri ?? null,
-        source_class: ctx.engine.getEvidence(citation.evidenceId)?.sourceClass ?? "human_document",
-      })),
+      ...(locator ? { locator, locator_label: formatEvidenceLocator(locator) } : {}),
+      citations: wireCitations,
       derived_from: item.derivedFrom ?? [],
       contested_alternatives: (item.contestedAlternatives ?? []).map((alternative) => ({
         belief_id: alternative.beliefId,

@@ -81,6 +81,7 @@ import sys
 import threading
 import time
 import unicodedata
+import urllib.parse
 from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Sequence
 
@@ -584,6 +585,203 @@ def _format_citation(cite: Any) -> str:
             return source_uri
         return str(cite)
     return str(cite)
+
+
+# ---------------------------------------------------------------------------
+# Structured evidence-locator label formatting (stdlib-only mirror)
+# ---------------------------------------------------------------------------
+
+_LOCATOR_FIELD_SEP = " \u00b7 "
+_LOCATOR_RANGE_DASH = "\u2013"
+_LOCATOR_SCHEME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*$")
+_LOCATOR_MATRIX_SESSION_RE = re.compile(
+    r"^(?:jsessionid|sessionid|phpsessid|sid)\b", re.IGNORECASE
+)
+_LOCATOR_USERINFO_RE = re.compile(r"^[^@/\s]+:[^@/\s]*@")
+_LOCATOR_ANSI_RE = re.compile(r"\u001b\[[0-9;?]*[ -/]*[@-~]")
+_LOCATOR_CONTROL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]+")
+
+
+def _locator_sanitize(value: Any) -> str:
+    text = str(value if value is not None else "")
+    text = _LOCATOR_ANSI_RE.sub(" ", text)
+    text = _LOCATOR_CONTROL_RE.sub(" ", text)
+    return _PLAIN.sub(" ", text).strip()
+
+
+def _locator_int(value: Any) -> Optional[int]:
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value if value >= 1 else None
+    if isinstance(value, str) and value.strip().isdigit():
+        parsed = int(value.strip())
+        return parsed if parsed >= 1 else None
+    return None
+
+
+def _locator_file_name(uri: Any) -> str:
+    if not isinstance(uri, str):
+        return ""
+    current = uri.strip()
+    if not current:
+        return ""
+    for index, char in enumerate(current):
+        if char in "?#":
+            current = current[:index]
+            break
+    for _ in range(4):
+        separator = current.find("://")
+        if separator < 0:
+            break
+        if not _LOCATOR_SCHEME_RE.match(current[:separator]):
+            break
+        current = current[separator + 3 :]
+    current = current.replace("\\", "/")
+    segments = [segment for segment in current.split("/") if segment]
+    last = segments[-1] if segments else current
+    if "://" in last:
+        nested = _locator_file_name(last)
+        if nested:
+            return nested
+    for index, char in enumerate(last):
+        if char == ";":
+            rest = last[index + 1 :]
+            if "=" in rest or _LOCATOR_MATRIX_SESSION_RE.match(rest):
+                last = last[:index]
+                break
+    last = _LOCATOR_USERINFO_RE.sub("", last)
+    try:
+        last = urllib.parse.unquote(last)
+    except Exception:
+        pass
+    return _locator_sanitize(last)
+
+
+def _locator_heading_label(locator: Mapping[str, Any]) -> str:
+    path = locator.get("headingPath")
+    if isinstance(path, list):
+        segments = [
+            _locator_sanitize(segment)
+            for segment in path
+            if isinstance(segment, str)
+        ]
+        segments = [segment for segment in segments if segment]
+        if segments:
+            return " > ".join(segments)
+    section = locator.get("section")
+    if isinstance(section, str):
+        clean = _locator_sanitize(section)
+        if clean:
+            return clean
+    return ""
+
+
+def _locator_cell_label(locator: Mapping[str, Any]) -> str:
+    cell_range = locator.get("cellRange")
+    if isinstance(cell_range, str):
+        clean = _locator_sanitize(cell_range).upper()
+        if clean:
+            return clean
+    row = _locator_int(locator.get("row"))
+    raw_column = locator.get("column")
+    column = _locator_sanitize(raw_column) if isinstance(raw_column, str) else ""
+    if row is not None and column:
+        if re.fullmatch(r"[A-Za-z]{1,3}", column):
+            return f"{column.upper()}{row}"
+        return f"{column}{row}"
+    if row is not None:
+        return f"row {row}"
+    return column
+
+
+def _format_locator(locator: Mapping[str, Any]) -> str:
+    """Mirror of core ``formatEvidenceLocator`` for locator dicts without a label."""
+    parts: List[str] = []
+    kind = str(locator.get("kind") or "document")
+    raw_source = locator.get("sourceUri")
+    raw_parent = locator.get("parentSourceUri")
+    source_uri = raw_source if isinstance(raw_source, str) else ""
+    parent_uri = raw_parent if isinstance(raw_parent, str) else ""
+    name_source = (
+        parent_uri if kind == "image" and parent_uri else (source_uri or parent_uri)
+    )
+    file_name = _locator_file_name(name_source)
+    if not file_name and source_uri and source_uri != name_source:
+        file_name = _locator_file_name(source_uri)
+    if file_name:
+        parts.append(file_name)
+
+    page = _locator_int(locator.get("page"))
+    page_end = _locator_int(locator.get("pageEnd"))
+    if kind == "image":
+        if page is not None:
+            if page_end is not None and page_end > page:
+                parts.append(f"pp. {page}{_LOCATOR_RANGE_DASH}{page_end}")
+            else:
+                parts.append(f"p. {page}")
+        parts.append(
+            "image (derived caption)"
+            if locator.get("derivedCaption") is True
+            else "image"
+        )
+    elif kind == "page":
+        if page is not None:
+            if page_end is not None and page_end > page:
+                parts.append(f"pp. {page}{_LOCATOR_RANGE_DASH}{page_end}")
+            else:
+                parts.append(f"p. {page}")
+        section_source = locator.get("section")
+        if not isinstance(section_source, str) or not section_source.strip():
+            path = locator.get("headingPath")
+            if isinstance(path, list) and path:
+                for segment in reversed(path):
+                    if isinstance(segment, str) and segment.strip():
+                        section_source = segment
+                        break
+        if isinstance(section_source, str):
+            clean = _locator_sanitize(section_source)
+            if clean:
+                parts.append(
+                    clean if clean.startswith("\u00a7") else f"\u00a7{clean}"
+                )
+    elif kind == "table_cell":
+        sheet = locator.get("sheet")
+        if isinstance(sheet, str):
+            clean = _locator_sanitize(sheet)
+            if clean:
+                parts.append(clean)
+        cell = _locator_cell_label(locator)
+        if cell:
+            parts.append(cell)
+    elif kind == "xml_path":
+        xml_path = locator.get("xmlPath")
+        if isinstance(xml_path, str) and xml_path.strip():
+            clean = _locator_sanitize(xml_path)
+            if clean:
+                parts.append(clean)
+        else:
+            heading = _locator_heading_label(locator)
+            if heading:
+                parts.append(heading)
+    else:
+        heading = _locator_heading_label(locator)
+        if heading:
+            parts.append(heading)
+        start = _locator_int(locator.get("startLine"))
+        end = _locator_int(locator.get("endLine"))
+        if start is not None or end is not None:
+            if start is not None and end is not None:
+                parts.append(
+                    f"L{start}"
+                    if start == end
+                    else f"L{start}{_LOCATOR_RANGE_DASH}L{end}"
+                )
+            else:
+                parts.append(f"L{start if start is not None else end}")
+    if not parts:
+        return "document"
+    return _LOCATOR_FIELD_SEP.join(parts)
 
 
 def _is_erasure_text(text: str) -> bool:
@@ -1839,6 +2037,14 @@ class CortexMemoryProvider(MemoryProvider):
             if not text:
                 continue
             kind = str(raw.get("type") or raw.get("kind") or "evidence")
+            raw_locator = raw.get("locator")
+            locator = dict(raw_locator) if isinstance(raw_locator, Mapping) else {}
+            raw_label = raw.get("locator_label")
+            if not isinstance(raw_label, str) or not raw_label.strip():
+                raw_label = raw.get("locatorLabel")
+            locator_label = _normalize_text(raw_label) if isinstance(raw_label, str) else ""
+            if not locator_label and locator:
+                locator_label = _format_locator(locator)
             item = {
                 "type": kind,
                 "id": str(raw.get("id") or raw.get("evidence_id") or raw.get("belief_id") or ""),
@@ -1848,6 +2054,8 @@ class CortexMemoryProvider(MemoryProvider):
                 # Provenance is first-class on every record (evidence *and*
                 # belief): a Hermes agent cites the exact source it relied on.
                 "source_uri": str(raw.get("sourceUri") or raw.get("source_uri") or ""),
+                "locator": locator,
+                "locator_label": locator_label,
                 "citations": [
                     _format_citation(cite)
                     for cite in (
@@ -1902,6 +2110,9 @@ class CortexMemoryProvider(MemoryProvider):
             source_uri = item.get("source_uri") or ""
             if source_uri:
                 lines.append(f"  source: {source_uri}")
+            locator_label = item.get("locator_label") or ""
+            if locator_label:
+                lines.append(f"  location: {locator_label}")
             citations = [cite for cite in item.get("citations") or [] if cite]
             if citations:
                 lines.append(f"  cites: {', '.join(citations[:6])}")
