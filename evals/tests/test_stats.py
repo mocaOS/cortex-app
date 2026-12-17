@@ -537,6 +537,219 @@ class EvalStatsMathTests(unittest.TestCase):
         self.assertEqual(auto["blend_used"], [30, 35, 35])
         self.assertEqual(auto["blend_reason"], "auto: failure share below 5%")
 
+    def test_wilson_ci_95_five_of_five_and_public_wrapper(self):
+        ci = stats.wilson_ci95(5, 5)
+        self.assertEqual(ci, [0.565518, 1.0])
+        self.assertAlmostEqual(ci[0], 0.5655, places=4)
+        self.assertEqual(ci[1], 1.0)
+        self.assertEqual(stats._wilson(5, 5), ci)
+        self.assertEqual(stats.wilson_ci95(6, 8), [0.409275, 0.928521])
+        with self.assertRaises(stats.EvalStatsError):
+            stats.wilson_ci95(0, 0)
+        with self.assertRaises(stats.EvalStatsError):
+            stats.wilson_ci95(6, 5)
+
+    def test_cluster_bootstrap_ci_resamples_whole_clusters(self):
+        # Two perfectly separated conversations: resampling whole clusters sees
+        # the between-conversation spread rather than pretending n=30 items are
+        # independent observations.
+        extreme = [("conv-a", 0.0)] * 10 + [("conv-b", 1.0)] * 20
+        res = stats.cluster_bootstrap_ci(extreme, seed=42, resamples=500)
+        self.assertEqual(res["n"], 30)
+        self.assertEqual(res["n_clusters"], 2)
+        self.assertAlmostEqual(res["mean"], 0.666667, places=6)
+        self.assertFalse(res["low_sample_warning"])
+        self.assertEqual(res["seed"], 42)
+        self.assertEqual(res["resamples"], 500)
+        self.assertGreaterEqual(res["ci_95"][0], 0.0)
+        self.assertLessEqual(res["ci_95"][1], 1.0)
+        self.assertGreater(res["ci_95"][1] - res["ci_95"][0], 0.2)
+        self.assertEqual(res, stats.cluster_bootstrap_ci(extreme, seed=42, resamples=500))
+
+        correlated = (
+            [("conv-a", 0.10), ("conv-a", 0.12), ("conv-a", 0.11), ("conv-a", 0.13)]
+            + [("conv-b", 0.80), ("conv-b", 0.82), ("conv-b", 0.79), ("conv-b", 0.81)]
+            + [("conv-c", 0.45), ("conv-c", 0.47), ("conv-c", 0.44), ("conv-c", 0.46)]
+        )
+        clustered = stats.cluster_bootstrap_ci(correlated, seed=42, resamples=500)
+        naive = stats.mean_bootstrap_ci([value for _, value in correlated], seed=42, resamples=500)
+        clustered_width = clustered["ci_95"][1] - clustered["ci_95"][0]
+        naive_width = naive["ci_95"][1] - naive["ci_95"][0]
+        self.assertGreater(clustered_width, naive_width)
+        self.assertTrue(clustered["low_sample_warning"])
+        self.assertEqual(clustered["n_clusters"], 3)
+        as_dicts = [{"cluster": cluster, "value": value} for cluster, value in correlated]
+        self.assertEqual(clustered, stats.cluster_bootstrap_ci(as_dicts, seed=42, resamples=500))
+
+        # One item per cluster mirrors the plain mean bootstrap stream exactly.
+        per_item = stats.cluster_bootstrap_ci(
+            [("a", 0.1), ("b", 0.2), ("c", 0.3), ("d", 0.4)],
+            seed=42,
+            resamples=300,
+        )
+        plain = stats.mean_bootstrap_ci([0.1, 0.2, 0.3, 0.4], seed=42, resamples=300)
+        self.assertEqual(per_item["mean"], plain["mean"])
+        self.assertEqual(per_item["ci_95"], plain["ci_95"])
+
+        with self.assertRaises(stats.EvalStatsError):
+            stats.cluster_bootstrap_ci([], seed=42)
+        with self.assertRaises(stats.EvalStatsError):
+            stats.cluster_bootstrap_ci([("a", 0.1, 0.2)], seed=42)
+        with self.assertRaises(stats.EvalStatsError):
+            stats.cluster_bootstrap_ci([{"cluster": "a"}], seed=42)
+        with self.assertRaises(stats.EvalStatsError):
+            stats.cluster_bootstrap_ci([("a", "not-a-number")], seed=42)
+
+    def test_composite_bootstrap_ci_preserves_weights_and_flags_low_n(self):
+        ext_scores = [0.80, 0.82, 0.78, 0.85, 0.81, 0.79, 0.84, 0.83, 0.80, 0.86] * 4
+        auth_scores = [0.50, 0.52, 0.48, 0.55, 0.49, 0.51, 0.47, 0.53, 0.50, 0.54] * 4
+        suites = {
+            "external": {"weight": 0.7, "scores": ext_scores},
+            "authored": {"weight": 0.3, "scores": auth_scores},
+        }
+        res = stats.composite_bootstrap_ci(suites, seed=42, resamples=400)
+        self.assertEqual(res["n"], 80)
+        self.assertFalse(res["low_sample_warning"])
+        self.assertEqual(sorted(res["per_suite"]), ["authored", "external"])
+        self.assertEqual(res["per_suite"]["external"]["weight"], 0.7)
+        self.assertEqual(res["per_suite"]["external"]["n"], 40)
+        self.assertAlmostEqual(res["per_suite"]["external"]["mean"], 0.818, places=5)
+        self.assertAlmostEqual(res["per_suite"]["authored"]["mean"], 0.509, places=5)
+        self.assertAlmostEqual(res["composite"], 0.7 * 0.818 + 0.3 * 0.509, places=5)
+        self.assertLessEqual(res["ci_95"][0], res["composite"])
+        self.assertGreaterEqual(res["ci_95"][1], res["composite"])
+        self.assertFalse(res["per_suite"]["external"]["low_sample_warning"])
+        self.assertEqual(res, stats.composite_bootstrap_ci(suites, seed=42, resamples=400))
+
+        swapped = stats.composite_bootstrap_ci(
+            {
+                "external": {"weight": 0.3, "scores": ext_scores},
+                "authored": {"weight": 0.7, "scores": auth_scores},
+            },
+            seed=42,
+            resamples=400,
+        )
+        self.assertAlmostEqual(swapped["composite"], 0.3 * 0.818 + 0.7 * 0.509, places=5)
+        self.assertLess(swapped["composite"], res["composite"])
+
+        small = stats.composite_bootstrap_ci(
+            {"suites": {"tiny": {"weight": 1.0, "scores": [0.2, 0.3, 0.4]}}},
+            seed=42,
+            resamples=200,
+        )
+        self.assertTrue(small["low_sample_warning"])
+        self.assertTrue(small["per_suite"]["tiny"]["low_sample_warning"])
+        self.assertEqual(small["per_suite"]["tiny"]["n"], 3)
+
+        with self.assertRaises(stats.EvalStatsError):
+            stats.composite_bootstrap_ci({})
+        with self.assertRaises(stats.EvalStatsError):
+            stats.composite_bootstrap_ci({"a": {"weight": -1, "scores": [1.0]}})
+        with self.assertRaises(stats.EvalStatsError):
+            stats.composite_bootstrap_ci({"a": {"weight": 1, "scores": []}})
+        with self.assertRaises(stats.EvalStatsError):
+            stats.composite_bootstrap_ci({"a": {"weight": 0, "scores": [1.0]}})
+        with self.assertRaises(stats.EvalStatsError):
+            stats.composite_bootstrap_ci({"a": {"scores": [1.0]}})
+
+    def test_paired_continuous_compare_verdicts_and_mismatch_refusal(self):
+        before = {f"q{i}": 0.5 for i in range(80)}
+        after = dict(before)
+        for i in range(11):
+            after[f"q{i}"] = 1.5
+        after["q11"] = -0.5
+        res = stats.paired_continuous_compare(before, after, seed=42, resamples=1000)
+        self.assertEqual(res["n"], 80)
+        self.assertEqual(res["before_mean"], 0.5)
+        self.assertEqual(res["after_mean"], 0.625)
+        self.assertEqual(res["mean_delta"], 0.125)
+        self.assertEqual((res["wins"], res["losses"], res["ties"]), (11, 1, 68))
+        self.assertEqual(res["sign_test_p"], 0.006348)
+        self.assertGreater(res["ci_95_delta"][0], 0)
+        self.assertEqual(res["verdict"], "improved")
+        self.assertFalse(res["low_sample_warning"])
+        self.assertEqual(res["seed"], 42)
+        self.assertEqual(res["resamples"], 1000)
+        self.assertEqual(res, stats.paired_continuous_compare(before, after, seed=42, resamples=1000))
+
+        self.assertAlmostEqual(stats.exact_sign_test_p(11, 1), 0.00634765625, places=12)
+        self.assertEqual(stats.exact_sign_test_p(0, 0), 1.0)
+        self.assertEqual(stats.exact_sign_test_p(3, 3), 1.0)
+        self.assertAlmostEqual(stats.exact_sign_test_p(0, 5), 0.0625, places=12)
+
+        # Balanced discordant pairs: mean delta zero, CI covers zero, never
+        # claims equivalence.
+        before_flat = {f"q{i}": 0.5 for i in range(40)}
+        after_flat = dict(before_flat)
+        for i in range(3):
+            after_flat[f"q{i}"] = 0.6
+        for i in range(3, 6):
+            after_flat[f"q{i}"] = 0.4
+        flat = stats.paired_continuous_compare(before_flat, after_flat, seed=42, resamples=500)
+        self.assertEqual(flat["mean_delta"], 0.0)
+        self.assertEqual((flat["wins"], flat["losses"], flat["ties"]), (3, 3, 34))
+        self.assertEqual(flat["sign_test_p"], 1.0)
+        self.assertEqual(flat["verdict"], "inconclusive")
+        self.assertLessEqual(flat["ci_95_delta"][0], 0.0)
+        self.assertGreaterEqual(flat["ci_95_delta"][1], 0.0)
+
+        # All ties collapse to a zero-width CI and stay inconclusive.
+        all_ties = stats.paired_continuous_compare(
+            {"a": 1.0, "b": 2.0}, {"a": 1.0, "b": 2.0}, resamples=200
+        )
+        self.assertEqual((all_ties["wins"], all_ties["losses"], all_ties["ties"]), (0, 0, 2))
+        self.assertEqual(all_ties["sign_test_p"], 1.0)
+        self.assertEqual(all_ties["ci_95_delta"], [0.0, 0.0])
+        self.assertEqual(all_ties["verdict"], "inconclusive")
+        self.assertTrue(all_ties["low_sample_warning"])
+        near_tie = stats.paired_continuous_compare(
+            {"a": 1.0}, {"a": 1.0 + 5e-7}, tie_eps=1e-6
+        )
+        self.assertEqual((near_tie["wins"], near_tie["losses"], near_tie["ties"]), (0, 0, 1))
+
+        # Regression: CI entirely below zero.
+        before_reg = {f"q{i}": 0.5 for i in range(60)}
+        after_reg = dict(before_reg)
+        for i in range(2):
+            after_reg[f"q{i}"] = 0.6
+        for i in range(2, 32):
+            after_reg[f"q{i}"] = 0.4
+        reg = stats.paired_continuous_compare(before_reg, after_reg, seed=42, resamples=500)
+        self.assertEqual(reg["verdict"], "regressed")
+        self.assertLess(reg["ci_95_delta"][1], 0.0)
+        self.assertEqual((reg["wins"], reg["losses"], reg["ties"]), (2, 30, 28))
+
+        # Low-n flag accompanies an otherwise improved interval.
+        small_before = {f"q{i}": 0.0 for i in range(10)}
+        small_after = {f"q{i}": 1.0 for i in range(10)}
+        small = stats.paired_continuous_compare(small_before, small_after, seed=42, resamples=300)
+        self.assertTrue(small["low_sample_warning"])
+        self.assertEqual(small["verdict"], "improved")
+        self.assertEqual(small["wins"], 10)
+
+        empty = stats.paired_continuous_compare({}, {}, resamples=100)
+        self.assertEqual(empty["n"], 0)
+        self.assertEqual(empty["verdict"], "inconclusive")
+        self.assertTrue(empty["low_sample_warning"])
+        self.assertEqual(empty["sign_test_p"], 1.0)
+        self.assertEqual(empty["ci_95_delta"], [0.0, 0.0])
+
+        # Mismatched key sets raise ValueError loudly, naming the offenders.
+        with self.assertRaises(ValueError) as ctx:
+            stats.paired_continuous_compare({"a": 1.0, "b": 2.0}, {"a": 1.0, "c": 2.0})
+        message = str(ctx.exception)
+        self.assertIsInstance(ctx.exception, stats.EvalStatsError)
+        self.assertIn("mismatched", message)
+        self.assertIn("b (before)", message)
+        self.assertIn("c (after)", message)
+
+        with self.assertRaises(stats.EvalStatsError):
+            stats.paired_continuous_compare({"a": "bad"}, {"a": 1.0})
+        with self.assertRaises(stats.EvalStatsError):
+            stats.paired_continuous_compare({"a": 1.0}, {"a": 1.0}, tie_eps=-0.1)
+        with self.assertRaises(stats.EvalStatsError):
+            stats.exact_sign_test_p(-1, 0)
+
 
 class EvalStatsCliTests(unittest.TestCase):
     def setUp(self):
@@ -740,6 +953,122 @@ class EvalStatsCliTests(unittest.TestCase):
         passed = self.run_cli("stability", "--input", str(path), "--json")
         self.assertEqual(passed.returncode, 0, passed.stderr)
         self.assertEqual(json.loads(passed.stdout)["gate"], "pass")
+
+    def test_cli_cluster_ci_and_composite_ci(self):
+        cluster_path = self.cwd / "clusters.jsonl"
+        rows = (
+            [{"cluster": "conv-1", "value": 0.2 + i * 0.01} for i in range(5)]
+            + [{"cluster": "conv-2", "value": 0.8 - i * 0.01} for i in range(5)]
+            + [{"cluster": "conv-3", "value": 0.5 + i * 0.01} for i in range(5)]
+        )
+        cluster_path.write_text(
+            "\n".join(json.dumps(row) for row in rows) + "\n", encoding="utf-8"
+        )
+        proc = self.run_cli(
+            "cluster-ci", "--input", str(cluster_path),
+            "--resamples", "300", "--seed", "42", "--json",
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        payload = json.loads(proc.stdout)
+        self.assertEqual(payload["n"], 15)
+        self.assertEqual(payload["n_clusters"], 3)
+        self.assertTrue(payload["low_sample_warning"])
+        self.assertEqual(payload["seed"], 42)
+        self.assertEqual(len(payload["ci_95"]), 2)
+        self.assertLessEqual(payload["ci_95"][0], payload["ci_95"][1])
+
+        composite_path = self.cwd / "composite.json"
+        composite_path.write_text(
+            json.dumps({
+                "external": {"weight": 0.7, "scores": [0.8, 0.85, 0.9, 0.82, 0.88]},
+                "authored": {"weight": 0.3, "scores": [0.4, 0.45, 0.5, 0.42, 0.48]},
+            }),
+            encoding="utf-8",
+        )
+        comp = self.run_cli(
+            "composite-ci", "--input", str(composite_path), "--resamples", "300", "--json",
+        )
+        self.assertEqual(comp.returncode, 0, comp.stderr)
+        comp_payload = json.loads(comp.stdout)
+        self.assertEqual(sorted(comp_payload["per_suite"]), ["authored", "external"])
+        self.assertEqual(comp_payload["per_suite"]["external"]["n"], 5)
+        self.assertTrue(comp_payload["low_sample_warning"])
+        self.assertAlmostEqual(comp_payload["composite"], 0.7 * 0.85 + 0.3 * 0.45, places=5)
+
+        wrapped = self.cwd / "wrapped_composite.json"
+        wrapped.write_text(
+            json.dumps({"suites": {"only": {"weight": 1.0, "scores": [0.5]}}}),
+            encoding="utf-8",
+        )
+        wr = self.run_cli("composite-ci", "--input", str(wrapped), "--resamples", "100", "--json")
+        self.assertEqual(wr.returncode, 0, wr.stderr)
+        self.assertEqual(json.loads(wr.stdout)["n"], 1)
+
+        bad = self.run_cli("cluster-ci", "--input", str(composite_path), "--json")
+        self.assertEqual(bad.returncode, 1)
+        self.assertIn("error:", bad.stderr)
+
+    def test_cli_paired_scores_verdicts_and_mismatch(self):
+        before = {f"q{i}": 0.5 for i in range(40)}
+        after = dict(before)
+        for i in range(11):
+            after[f"q{i}"] = 0.9
+        after["q11"] = 0.1
+        before_path = self.cwd / "before_scores.json"
+        after_path = self.cwd / "after_scores.json"
+        before_path.write_text(json.dumps(before), encoding="utf-8")
+        after_path.write_text(json.dumps(after), encoding="utf-8")
+
+        proc = self.run_cli(
+            "paired-scores", "--before", str(before_path), "--after", str(after_path),
+            "--resamples", "500", "--seed", "42", "--json",
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        payload = json.loads(proc.stdout)
+        self.assertEqual(payload["n"], 40)
+        self.assertEqual((payload["wins"], payload["losses"], payload["ties"]), (11, 1, 28))
+        self.assertEqual(payload["sign_test_p"], 0.006348)
+        self.assertEqual(payload["verdict"], "improved")
+        self.assertFalse(payload["low_sample_warning"])
+
+        # JSONL record-list input form agrees with the mapping form.
+        records_path = self.cwd / "after_records.jsonl"
+        records_path.write_text(
+            "\n".join(json.dumps({"id": key, "score": value}) for key, value in after.items()) + "\n",
+            encoding="utf-8",
+        )
+        rec = self.run_cli(
+            "paired-scores", "--before", str(before_path), "--after", str(records_path),
+            "--resamples", "500", "--seed", "42", "--json",
+        )
+        self.assertEqual(rec.returncode, 0, rec.stderr)
+        self.assertEqual(json.loads(rec.stdout), payload)
+
+        regressed = {f"q{i}": 0.4 for i in range(40)}
+        reg_path = self.cwd / "regressed_scores.json"
+        reg_path.write_text(json.dumps(regressed), encoding="utf-8")
+        reg = self.run_cli(
+            "paired-scores", "--before", str(before_path), "--after", str(reg_path),
+            "--resamples", "200", "--json",
+        )
+        self.assertEqual(reg.returncode, 1, reg.stderr)
+        reg_payload = json.loads(reg.stdout)
+        self.assertEqual(reg_payload["verdict"], "regressed")
+        self.assertEqual(reg_payload["losses"], 40)
+
+        mismatched = dict(after)
+        mismatched.pop("q0")
+        mismatched["q-extra"] = 0.5
+        mismatched_path = self.cwd / "mismatched_scores.json"
+        mismatched_path.write_text(json.dumps(mismatched), encoding="utf-8")
+        bad = self.run_cli(
+            "paired-scores", "--before", str(before_path), "--after", str(mismatched_path),
+            "--resamples", "200", "--json",
+        )
+        self.assertEqual(bad.returncode, 1)
+        self.assertIn("error:", bad.stderr)
+        self.assertIn("mismatch", bad.stderr.lower())
+        self.assertIn("q0", bad.stderr)
 
 
 if __name__ == "__main__":
