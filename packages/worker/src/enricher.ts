@@ -737,8 +737,8 @@ const MAX_PROVENANCE_GROUNDED_LINKS = 4_000;
 const PROVENANCE_GROUNDED_CONFIDENCE = 0.75;
 /** Candidate chunk pairs evaluated per relation before moving on. */
 const MAX_PROVENANCE_PAIRS_PER_RELATION = 32;
-/** Existing `relation_grounded` rows read once to avoid downgrading a link. */
-const MAX_PROVENANCE_EXISTING_LINKS = 20_000;
+/** Bound on the pass's temporary evidence-record cache (evicts oldest). */
+const MAX_PROVENANCE_RECORD_CACHE = 2_000;
 /** Bound on the per-evidence sentence cache (cleared at run end). */
 const MAX_SENTENCE_CACHE_ENTRIES = 20_000;
 
@@ -2280,57 +2280,63 @@ export class GraphEnrichmentWorker {
 
   /** One enrichment pass. Safe to call repeatedly; the store is incremental. */
   async run(): Promise<GraphEnrichmentResult> {
-    this.startedAt = Date.now();
-    this.progress = this.freshProgress(this.mode === "full" ? "extracting" : "communities");
-    this.windowRemaining = new Map();
-    this.windowTotals = new Map();
-    this.windowFailures = new Set();
-    this.writtenBeliefIds = new Set();
-    this.sentenceSpanCache.clear();
-    this.activeOntology = this.resolveActiveOntology();
-    this.extractionPromptHashCache = undefined;
-    ensureGraphEnrichmentSchema(this.engine.db);
-    this.emit();
+    try {
+      this.startedAt = Date.now();
+      this.progress = this.freshProgress(this.mode === "full" ? "extracting" : "communities");
+      this.windowRemaining = new Map();
+      this.windowTotals = new Map();
+      this.windowFailures = new Set();
+      this.writtenBeliefIds = new Set();
+      this.sentenceSpanCache.clear();
+      this.activeOntology = this.resolveActiveOntology();
+      this.extractionPromptHashCache = undefined;
+      ensureGraphEnrichmentSchema(this.engine.db);
+      this.emit();
 
-    if (this.mode === "full") {
-      await this.timedPhase("extract", () => this.extractPhase());
-      if (this.cancelled()) return this.finish("cancelled");
-      // Wave 36: the entities this run just wrote are vectorized *before*
-      // entity resolution. `entityResolutionPhase` uses the stored
-      // `entity_vectors` cosine channel, which was always empty on a first
-      // ingest (vectors were only written later in `vectorizeGraphPhase`), so
-      // the resolver ran blind on exactly the run that created the duplicates.
-      // Belief/triple/context/community vectors stay in `vectorizeGraphPhase`.
-      await this.timedPhase("consolidate", async () => {
-        await this.vectorizePendingEntitiesPhase();
-        await this.consolidatePhase();
-      });
-      if (this.cancelled()) return this.finish("cancelled");
-      // Wave 32: once Tier D typed entities/relations exist in the scope, the
-      // stale Tier A (`ent_auto_*` / `co_occurs`) scaffolding is retired.
-      await this.retireAutoScaffoldingPhase();
-      if (this.cancelled()) return this.finish("cancelled");
-      await this.timedPhase("vectorize", () => this.vectorizeGraphPhase());
-      if (this.cancelled()) return this.finish("cancelled");
-      await this.timedPhase("semanticGain", () => this.semanticGainPhase());
-      if (this.cancelled()) return this.finish("cancelled");
-      // Wave 35: two zero-socket bridge passes over what the run already
-      // wrote — claim-key algebra first (beliefs), then the rare join-key
-      // index (evidence text). Neither spends a model call.
-      await this.timedPhase("claimAlgebra", () => this.claimAlgebraPhase());
-      if (this.cancelled()) return this.finish("cancelled");
-      await this.timedPhase("joinKeys", () => this.joinKeyPhase());
-      if (this.cancelled()) return this.finish("cancelled");
+      if (this.mode === "full") {
+        await this.timedPhase("extract", () => this.extractPhase());
+        if (this.cancelled()) return this.finish("cancelled");
+        // Wave 36: the entities this run just wrote are vectorized *before*
+        // entity resolution. `entityResolutionPhase` uses the stored
+        // `entity_vectors` cosine channel, which was always empty on a first
+        // ingest (vectors were only written later in `vectorizeGraphPhase`), so
+        // the resolver ran blind on exactly the run that created the duplicates.
+        // Belief/triple/context/community vectors stay in `vectorizeGraphPhase`.
+        await this.timedPhase("consolidate", async () => {
+          await this.vectorizePendingEntitiesPhase();
+          await this.consolidatePhase();
+        });
+        if (this.cancelled()) return this.finish("cancelled");
+        // Wave 32: once Tier D typed entities/relations exist in the scope, the
+        // stale Tier A (`ent_auto_*` / `co_occurs`) scaffolding is retired.
+        await this.retireAutoScaffoldingPhase();
+        if (this.cancelled()) return this.finish("cancelled");
+        await this.timedPhase("vectorize", () => this.vectorizeGraphPhase());
+        if (this.cancelled()) return this.finish("cancelled");
+        await this.timedPhase("semanticGain", () => this.semanticGainPhase());
+        if (this.cancelled()) return this.finish("cancelled");
+        // Wave 35: two zero-socket bridge passes over what the run already
+        // wrote — claim-key algebra first (beliefs), then the rare join-key
+        // index (evidence text). Neither spends a model call.
+        await this.timedPhase("claimAlgebra", () => this.claimAlgebraPhase());
+        if (this.cancelled()) return this.finish("cancelled");
+        await this.timedPhase("joinKeys", () => this.joinKeyPhase());
+        if (this.cancelled()) return this.finish("cancelled");
+      }
+      await this.timedPhase("communities", () => this.communitiesPhase());
+      // Wave D2 — lightweight post-run integrity check over exactly the beliefs
+      // this run wrote. Zero sockets; a mismatch is reported, never thrown.
+      if (this.verifyWrittenBeliefs) {
+        await this.timedPhase("verify", async () => {
+          this.verifyBeliefPayloadHashes();
+        });
+      }
+      return this.finish(this.cancelled() ? "cancelled" : "completed");
+    } finally {
+      // Wave 43: even an uncaught phase failure must not retain parsed evidence
+      // text from the sentence cache in a long-lived worker.
+      this.sentenceSpanCache.clear();
     }
-    await this.timedPhase("communities", () => this.communitiesPhase());
-    // Wave D2 — lightweight post-run integrity check over exactly the beliefs
-    // this run wrote. Zero sockets; a mismatch is reported, never thrown.
-    if (this.verifyWrittenBeliefs) {
-      await this.timedPhase("verify", async () => {
-        this.verifyBeliefPayloadHashes();
-      });
-    }
-    return this.finish(this.cancelled() ? "cancelled" : "completed");
   }
 
   /**
@@ -4399,12 +4405,18 @@ export class GraphEnrichmentWorker {
    * Guards:
    *  - hub entities whose evidence df exceeds {@link MAX_PROVENANCE_BRIDGE_ENTITY_DF}
    *    are skipped (no quadratic flood from generic entities);
-   *  - pairs the relation's own evidence provenance already covers, and pairs
-   *    with a stronger existing `relation_grounded` link, are left untouched;
+   *  - every generated link is anchored to the relation's own provenance
+   *    (`src ∈ source_evidence_ids ∨ dst ∈ source_evidence_ids`) while pairs
+   *    with BOTH endpoints in that provenance — the direct grounding path's
+   *    job — are left untouched; a `forget()` of a provenance chunk always
+   *    scrubs the link, and an unanchored `C ↔ D` pair can never drift;
+   *  - a candidate is checked against the exact existing link row before an
+   *    upsert, so a stronger `0.9` direct link is never downgraded to `0.75`;
    *  - links carry `PROVENANCE_GROUNDED_CONFIDENCE` (below direct grounding's
    *    0.9) and the weaker endpoint integrity (I11), so an `untrusted_external`
    *    chunk can never launder itself into a trusted bridge;
-   *  - the pass yields every {@link PHASE_YIELD_INTERVAL_MS} ms, honours
+   *  - the pass yields every {@link PHASE_YIELD_INTERVAL_MS} ms (dropping its
+   *    record cache so a concurrent retraction is re-read), honours
    *    `this.cancelled()`, and caps links per relation and per run.
    *
    * Zero LLM calls.
@@ -4477,33 +4489,40 @@ export class GraphEnrichmentWorker {
       }
     }
 
-    const existingLinks = new Map<string, number>();
+    let existingLinkStatement: ReturnType<typeof this.engine.db.prepare> | undefined;
     try {
-      const rows = this.engine.db
-        .prepare(
-          `SELECT relation_id AS relation_id, src_evidence_id AS src_evidence_id,
-                  dst_evidence_id AS dst_evidence_id, confidence AS confidence
-             FROM evidence_links
-            WHERE scope_id = ? AND kind = 'relation_grounded'
-            ORDER BY id ASC
-            LIMIT ?`,
-        )
-        .all<{
-          relation_id: string | null;
-          src_evidence_id: string;
-          dst_evidence_id: string;
-          confidence: number;
-        }>(this.scopeId, MAX_PROVENANCE_EXISTING_LINKS);
-      for (const row of rows) {
-        if (typeof row.relation_id !== "string" || row.relation_id.length === 0) continue;
-        existingLinks.set(
-          `${row.relation_id}\u0000${row.src_evidence_id}\u0000${row.dst_evidence_id}`,
-          row.confidence,
-        );
-      }
+      existingLinkStatement = this.engine.db.prepare(
+        `SELECT confidence AS confidence FROM evidence_links
+          WHERE scope_id = ? AND kind = 'relation_grounded'
+            AND relation_id = ? AND src_evidence_id = ? AND dst_evidence_id = ?
+          ORDER BY confidence DESC
+          LIMIT 1`,
+      );
     } catch {
-      // An unreadable link table only risks rewriting an equivalent derived link.
+      existingLinkStatement = undefined;
     }
+    /** Exact confidence of an existing relation_grounded link (0 when absent). */
+    const existingConfidenceFor = (
+      relationId: string,
+      srcEvidenceId: string,
+      dstEvidenceId: string,
+    ): number => {
+      if (existingLinkStatement === undefined) return 0;
+      try {
+        const row = existingLinkStatement.get<{ confidence: number }>(
+          this.scopeId,
+          relationId,
+          srcEvidenceId,
+          dstEvidenceId,
+        );
+        return typeof row?.confidence === "number" && Number.isFinite(row.confidence)
+          ? row.confidence
+          : 0;
+      } catch {
+        // An unreadable link table only risks rewriting an equivalent derived link.
+        return 0;
+      }
+    };
 
     const store = this.engine.enrichmentStore;
     const recordCache = new Map<string, EvidenceRecord | null>();
@@ -4522,6 +4541,10 @@ export class GraphEnrichmentWorker {
         !(typeof record.expiredAt === "number" && record.expiredAt <= Date.now())
           ? record
           : null;
+      if (recordCache.size >= MAX_PROVENANCE_RECORD_CACHE) {
+        const oldest = recordCache.keys().next().value as string | undefined;
+        if (oldest !== undefined) recordCache.delete(oldest);
+      }
       recordCache.set(id, usable);
       return usable;
     };
@@ -4530,6 +4553,9 @@ export class GraphEnrichmentWorker {
     const maybeYield = async (): Promise<void> => {
       if (Date.now() - lastYieldAt >= PHASE_YIELD_INTERVAL_MS) {
         await yieldEventLoop();
+        // Wave 43: an async yield lets a concurrent forget()/archive retract
+        // evidence; drop every cached record so the next read revalidates it.
+        recordCache.clear();
         lastYieldAt = Date.now();
       }
     };
@@ -4563,16 +4589,19 @@ export class GraphEnrichmentWorker {
           if (srcEvidenceId === dstEvidenceId) continue;
           if (pairs >= MAX_PROVENANCE_PAIRS_PER_RELATION) break;
           pairs += 1;
-          // Pairs inside the relation's own recorded provenance are the direct
-          // grounding path's job; only fill the genuinely missing bridges.
+          // Anchor every bridge to the relation's own provenance: pairs with
+          // BOTH endpoints covered belong to the direct grounding path, and a
+          // pair with NEITHER endpoint covered is an ungrounded C ↔ D drift.
+          const srcInProvenance = relationEvidence.has(srcEvidenceId);
+          const dstInProvenance = relationEvidence.has(dstEvidenceId);
+          if (srcInProvenance && dstInProvenance) continue;
+          if (!srcInProvenance && !dstInProvenance) continue;
           if (
-            relationEvidence.has(srcEvidenceId) &&
-            relationEvidence.has(dstEvidenceId)
+            existingConfidenceFor(relation.id, srcEvidenceId, dstEvidenceId) >=
+            PROVENANCE_GROUNDED_CONFIDENCE
           ) {
             continue;
           }
-          const key = `${relation.id}\u0000${srcEvidenceId}\u0000${dstEvidenceId}`;
-          if ((existingLinks.get(key) ?? 0) >= PROVENANCE_GROUNDED_CONFIDENCE) continue;
           const srcRecord = readRecord(srcEvidenceId);
           const dstRecord = readRecord(dstEvidenceId);
           if (srcRecord === null || dstRecord === null) continue;
@@ -4582,6 +4611,8 @@ export class GraphEnrichmentWorker {
             srcEvidenceId,
           );
           try {
+            // Synchronous from the active/unexpired check to the upsert: no
+            // await separates the two.
             const id = store.upsertEvidenceLink({
               scopeId: this.scopeId,
               srcEvidenceId,
@@ -4594,10 +4625,7 @@ export class GraphEnrichmentWorker {
               // I11: the weakest endpoint decides the link integrity.
               integrity: lowestIntegrity([srcRecord.integrity, dstRecord.integrity]),
             });
-            if (id.length > 0) {
-              written += 1;
-              existingLinks.set(key, PROVENANCE_GROUNDED_CONFIDENCE);
-            }
+            if (id.length > 0) written += 1;
           } catch {
             // A derived link failure never fails the pass.
           }

@@ -84,6 +84,7 @@ interface WorkerInternals {
     evidenceIds: readonly string[];
   }): void;
   finish(phase: "completed"): unknown;
+  run(): Promise<unknown>;
   sentenceSpanCache: Map<string, unknown>;
 }
 
@@ -428,5 +429,140 @@ describe("Wave 43B — entity-provenance relation co-grounding", () => {
 
     internals.finish("completed");
     expect(internals.sentenceSpanCache.size).toBe(0);
+  });
+
+  test("a phase throwing inside run() still clears the sentence cache (try/finally)", async () => {
+    const { engine, human, agent, scopeId } = setup();
+    const chunkA = await record(engine, human, scopeId, {
+      content: HELIOS_CHUNK,
+      sourceUri: "doc://w43b/throw-a",
+    });
+    const chunkB = await record(engine, human, scopeId, {
+      content: MERIDIAN_CHUNK,
+      sourceUri: "doc://w43b/throw-b",
+    });
+    const internals = workerFor(engine, agent, scopeId);
+    internals.linkRelationEvidence({
+      relationId: "rel_w43_throw",
+      predicate: "DEPENDS_ON",
+      isCanonical: true,
+      source: "Helios Engine",
+      target: "Meridian Vault",
+      evidenceIds: [chunkA.id, chunkB.id],
+    });
+    expect(internals.sentenceSpanCache.size).toBeGreaterThan(0);
+
+    // Inject an uncaught phase failure into run().
+    (internals as unknown as Record<string, unknown>).extractPhase = () => {
+      throw new Error("w43 injected phase failure");
+    };
+    await expect(internals.run()).rejects.toThrow("w43 injected phase failure");
+    expect(internals.sentenceSpanCache.size).toBe(0);
+  });
+
+  /* --------------------------- 6. existing direct link is never downgraded */
+
+  test("preserves an existing 0.9 direct relation_grounded link verbatim (no downgrade to 0.75)", async () => {
+    const { engine, human, agent, scopeId } = setup();
+    const chunkA = await record(engine, human, scopeId, {
+      content: HELIOS_CHUNK,
+      sourceUri: "doc://w43b/direct-a",
+    });
+    const chunkB = await record(engine, human, scopeId, {
+      content: MERIDIAN_CHUNK,
+      sourceUri: "doc://w43b/direct-b",
+    });
+    const e1 = mintEntity(engine, scopeId, "Helios Engine", [chunkA.id]);
+    const e2 = mintEntity(engine, scopeId, "Meridian Vault", [chunkB.id]);
+    const relation = mintRelation(engine, scopeId, e1, e2, "DEPENDS_ON", [chunkA.id]);
+    const direct = engine.enrichmentStore.upsertEvidenceLink({
+      scopeId,
+      srcEvidenceId: chunkA.id,
+      dstEvidenceId: chunkB.id,
+      kind: "relation_grounded",
+      relationId: relation.id,
+      predicate: "DIRECT_ANCHOR",
+      sentenceOffset: 123,
+      confidence: 0.9,
+      integrity: "verified_internal",
+    });
+
+    await workerFor(engine, agent, scopeId).linkEntityProvenanceRelationsPhase();
+
+    const links = engine.enrichmentStore
+      .listEvidenceLinksFrom(scopeId, [chunkA.id, chunkB.id], {
+        kind: "relation_grounded",
+      })
+      .filter((link) => link.relationId === relation.id);
+    expect(links).toHaveLength(1);
+    const link = links[0]!;
+    expect(link.id).toBe(direct);
+    expect(link.confidence).toBe(0.9);
+    expect(link.predicate).toBe("DIRECT_ANCHOR");
+    expect(link.sentenceOffset).toBe(123);
+    expect(link.integrity).toBe("verified_internal");
+  });
+
+  /* ------------------- 7. provenance anchoring + forget() over all chunks */
+
+  test("anchors links to relation provenance (no C<->D drift) and forget() of the provenance chunk scrubs them all", async () => {
+    const { engine, human, agent, scopeId } = setup();
+    const chunkA = await record(engine, human, scopeId, {
+      content: HELIOS_CHUNK,
+      sourceUri: "doc://w43b/anchor-a",
+    });
+    const chunkB = await record(engine, human, scopeId, {
+      content: MERIDIAN_CHUNK,
+      sourceUri: "doc://w43b/anchor-b",
+    });
+    const chunkC = await record(engine, human, scopeId, {
+      content:
+        "Second Helios note. Helios Engine also watches the settlement queue for drift.",
+      sourceUri: "doc://w43b/anchor-c",
+    });
+    const chunkD = await record(engine, human, scopeId, {
+      content:
+        "Second Vault note. Meridian Vault mirrors every envelope to a standby region.",
+      sourceUri: "doc://w43b/anchor-d",
+    });
+    const e1 = mintEntity(engine, scopeId, "Helios Engine", [chunkA.id, chunkC.id]);
+    const e2 = mintEntity(engine, scopeId, "Meridian Vault", [chunkB.id, chunkD.id]);
+    const relation = mintRelation(engine, scopeId, e1, e2, "DEPENDS_ON", [chunkA.id]);
+
+    await workerFor(engine, agent, scopeId).linkEntityProvenanceRelationsPhase();
+
+    const links = engine.enrichmentStore
+      .listEvidenceLinksFrom(
+        scopeId,
+        [chunkA.id, chunkB.id, chunkC.id, chunkD.id],
+        { kind: "relation_grounded" },
+      )
+      .filter((link) => link.relationId === relation.id);
+    const pairs = new Set(
+      links.map((link) => `${link.srcEvidenceId}->${link.dstEvidenceId}`),
+    );
+    // Only pairs anchored to the relation's own provenance chunk A exist.
+    expect(pairs).toEqual(
+      new Set([`${chunkA.id}->${chunkB.id}`, `${chunkA.id}->${chunkD.id}`]),
+    );
+    // The unanchored C<->D (and C<->B) pairs never drift into links.
+    expect(pairs.has(`${chunkC.id}->${chunkD.id}`)).toBe(false);
+    expect(pairs.has(`${chunkC.id}->${chunkB.id}`)).toBe(false);
+    for (const link of links) {
+      expect(
+        link.srcEvidenceId === chunkA.id || link.dstEvidenceId === chunkA.id,
+      ).toBe(true);
+    }
+
+    engine.forget(
+      { scopeId, evidenceId: chunkA.id, reason: "wave43 anchor forget proof", cryptoShred: false },
+      human,
+    );
+    const remaining = engine.enrichmentStore.listEvidenceLinksFrom(
+      scopeId,
+      [chunkA.id, chunkB.id, chunkC.id, chunkD.id],
+      { kind: "relation_grounded" },
+    );
+    expect(remaining).toHaveLength(0);
   });
 });
