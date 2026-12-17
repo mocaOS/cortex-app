@@ -15,7 +15,7 @@
  *   check is exact (`org/repo/` never matches `org/repo-old/`).
  */
 
-import { CortexError } from "./types.ts";
+import { CortexError, type RecallItem } from "./types.ts";
 
 export interface SourceFilter {
   include: string[];
@@ -109,4 +109,47 @@ export function matchesSourceFilter(uri: string | undefined, filter: SourceFilte
   }
   if (filter.include.length === 0) return true;
   return filter.include.some((prefix) => matchesSourcePrefix(uri, prefix));
+}
+
+/**
+ * Does one recall item survive the caller's source filter?
+ *
+ * One rule for every surface (daemon `/v1/recall`, MCP and the embedded SDK):
+ *
+ * - **Exclude is absolute.** If the item's own `sourceUri` or *any* citation
+ *   of a belief falls under an excluded prefix, the item is dropped — even
+ *   when another citation would satisfy an include list. A belief is only as
+ *   attributable as the evidence under it, so one excluded source taints it.
+ * - Evidence is attributable through its own `sourceUri`.
+ * - A belief is attributable through its `citations` and survives an include
+ *   filter when at least one cited evidence row survives the filter.
+ * - An item with no attributable URI at all (an uncited belief, or an evidence
+ *   row recorded without a source) survives an exclude-only filter (empty
+ *   include list): there is no source to exclude and none to require. It never
+ *   survives an include filter because its source cannot be proven.
+ *
+ * The prefix matching itself is {@link matchesSourceFilter} /
+ * {@link matchesSourcePrefix}, so the path-boundary rules (`repo-a` never
+ * matches `repo-ab`) hold on every surface.
+ */
+export function recallItemMatchesSourceFilter(
+  item: Pick<RecallItem, "type" | "sourceUri" | "citations">,
+  filter: SourceFilter,
+): boolean {
+  const citationUris =
+    item.type === "belief"
+      ? (item.citations ?? [])
+          .map((citation) => citation.sourceUri)
+          .filter((uri): uri is string => typeof uri === "string" && uri.length > 0)
+      : [];
+  const attributableUris = [
+    ...(typeof item.sourceUri === "string" && item.sourceUri.length > 0 ? [item.sourceUri] : []),
+    ...citationUris,
+  ];
+  const isExcluded = (uri: string): boolean =>
+    filter.exclude.some((prefix) => matchesSourcePrefix(uri, prefix));
+  if (attributableUris.some(isExcluded)) return false;
+  if (filter.include.length === 0) return true;
+  if (item.sourceUri !== undefined && matchesSourceFilter(item.sourceUri, filter)) return true;
+  return citationUris.some((uri) => matchesSourceFilter(uri, filter));
 }
