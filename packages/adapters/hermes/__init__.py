@@ -87,7 +87,7 @@ from typing import Any, Dict, List, Mapping, Optional, Sequence
 
 logger = logging.getLogger(__name__)
 
-__version__ = "2.0.0"
+__version__ = "2.0.1"
 __all__ = [
     "CortexMemoryProvider",
     "MemoryProvider",

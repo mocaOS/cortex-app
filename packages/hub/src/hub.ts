@@ -1164,7 +1164,7 @@ export function createTeamHub(options: TeamHubOptions): TeamHub {
           success: true,
           status: "ok",
           service: "cortex-hub",
-          version: "2.0.0",
+          version: "2.0.1",
           mode: "hub",
           scopes: engine.listScopes().length,
           principals: engine.listPrincipals().length,
@@ -1184,7 +1184,7 @@ export function createTeamHub(options: TeamHubOptions): TeamHub {
         status = 200;
         return json({
           name: "cortex-hub",
-          version: "2.0.0",
+          version: "2.0.1",
           mode: "hub",
           principalId: authCtx.principalId,
           role: authCtx.role,

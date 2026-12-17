@@ -9,6 +9,8 @@ All notable changes to Cortex are documented here, organized by date.
 
 ## December 17, 2026
 
+**Release `v2.0.1`** packages all of the following December 17 improvements across npm (`@mocaos/cortex*`), PyPI (`mocaos-cortex`) and the GitHub Release.
+
 ### Retrieval intelligence, calibrated abstention & tight-budget excerpt packing
 
 - **Leg-separated proposition lift (`+6.22 pts` on graph-only recall).** Separated dense neural belief scores (`topDenseBeliefScore` in `[0, 1]`) from raw BM25 FTS belief scores (`topFtsBeliefScore`) and PPR belief scores inside `proposition-index.ts`, eliminating BM25-to-cosine scale poisoning when belief lifts merge into calibrated dense scores. On identical Tier D snapshots with zero query-time LLM calls (`--no-decomposer`), 5-core composite jumped **`83.22 → 89.44`** (`+6.22 pts`, beating Tier C `88.57`), `crosslingual_semantic` jumped **`0.804 → 0.975`** (`+17.1 pp`), and `multihop_hidden_bridge` jumped **`0.314 → 0.387`**.

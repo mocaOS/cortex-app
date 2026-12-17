@@ -10,7 +10,7 @@ name: rust-release
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag to build (e.g. v2.0.0)"
+        description: "Release tag to build (e.g. v2.0.1)"
         required: true
         type: string
 
