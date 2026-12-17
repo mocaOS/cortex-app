@@ -1079,8 +1079,8 @@ const MAX_SCOPE_MEMO_ENTRIES = 32;
  * `skippedReason` instead of allocating hundred-thousand-row maps.
  */
 const PREWARM_DEFAULT_MAX_SCOPES = 16;
-const PREWARM_DEFAULT_MAX_EVIDENCE_ROWS = 500_000;
-const PREWARM_DEFAULT_MAX_BELIEF_ROWS = 2_000_000;
+const PREWARM_DEFAULT_MAX_EVIDENCE_ROWS = 100_000;
+const PREWARM_DEFAULT_MAX_BELIEF_ROWS = 300_000;
 
 /** One cheap macrotask yield so a warm-up never starves `/health`. */
 function prewarmYieldToEventLoop(): Promise<void> {
@@ -12418,6 +12418,7 @@ export class CortexEngine {
     }
     const visibilityStartedAt = performance.now();
     const evidenceMap = this.scopeLiveEvidenceMap(scopeId);
+    await prewarmYieldToEventLoop();
     if (signal?.aborted) {
       phases.visibilityMs = roundMs(performance.now() - visibilityStartedAt);
       return this.prewarmSkippedResult(
@@ -12432,6 +12433,7 @@ export class CortexEngine {
     }
     const beliefMap = this.scopeLiveBeliefMap(scopeId);
     phases.visibilityMs = roundMs(performance.now() - visibilityStartedAt);
+    await prewarmYieldToEventLoop();
     if (signal?.aborted) {
       return this.prewarmSkippedResult(
         scopeId,
@@ -12821,14 +12823,18 @@ export class CortexEngine {
     signature = this.activeRecallSignature,
   ): Promise<Array<{ index: number; score: number }>> {
     const queryHash = sha256Hex(query).slice(0, 16);
-    const keys = documents.map((document, index) => {
-      const anchors = (quotes?.[index] ?? []).join("\u0001");
-      return [
+    const modeTag = (reranker.effectiveMode ?? reranker.mode ?? "cpu") as string;
+    const keyFor = (mode: string, document: string, anchors: string): string =>
+      [
         reranker.id,
+        mode,
         signature,
         queryHash,
         sha256Hex(`${document}\u0000${anchors}`).slice(0, 32),
       ].join("\u0000");
+    const keys = documents.map((document, index) => {
+      const anchors = (quotes?.[index] ?? []).join("\u0001");
+      return keyFor(modeTag, document, anchors);
     });
     const cachedScores = new Map<number, number>();
     const missing: number[] = [];
@@ -12853,12 +12859,15 @@ export class CortexEngine {
     const options: RerankCallOptions | undefined =
       quotes === undefined ? undefined : { quotes: missing.map((index) => quotes[index]) };
     const fresh = await reranker.rerank(query, subset, undefined, options);
+    const postModeTag = (reranker.effectiveMode ?? reranker.mode ?? "cpu") as string;
     const rows: Array<{ index: number; score: number }> = [];
     for (const row of fresh) {
       const index = missing[row.index];
       if (index === undefined) continue;
       rows.push({ index, score: row.score });
-      const key = keys[index] as string;
+      const document = documents[index] ?? "";
+      const anchors = (quotes?.[index] ?? []).join("\u0001");
+      const key = postModeTag === modeTag ? (keys[index] as string) : keyFor(postModeTag, document, anchors);
       this.rerankScoreCache.delete(key);
       this.rerankScoreCache.set(key, row.score);
       while (this.rerankScoreCache.size > MAX_RERANK_SCORE_CACHE) {
@@ -18160,7 +18169,16 @@ export class CortexEngine {
         // Strict fallback admission. A fallback-only passage is returned only
         // when the cross-encoder assigns it a real probability, so a genuinely
         // out-of-domain query (every document < 0.10) still abstains honestly.
-        if (rerankFallbackIds.size > 0) {
+        if (rerankFallbackIds.size > 0 && rerankerMode === "cpu") {
+          // Issue #6 first-call guard: if the reranker fell back to CPU on this
+          // very call, do NOT admit below-floor fallback candidates via neural
+          // probability gates — drop them so first-call behavior matches CPU mode.
+          for (const id of rerankFallbackIds) droppedRerankFallbackIds.add(id);
+          scored = scored.filter((entry) => {
+            const candidate = window[entry.index];
+            return candidate === undefined || !droppedRerankFallbackIds.has(candidate.id);
+          });
+        } else if (rerankFallbackIds.size > 0) {
           const allScoresInUnitInterval = primaryScored.every(
             (entry) =>
               Number.isFinite(entry.score) && entry.score >= 0 && entry.score <= 1,

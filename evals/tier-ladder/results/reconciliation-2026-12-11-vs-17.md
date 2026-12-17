@@ -33,7 +33,7 @@ Overall across all matched pairs (all tiers): n=1120, before 0.7694, after 0.768
 | **C** | 280 | 0.8127 | 0.8085 | -0.0042 | [-0.0113, 0.0021] | 43 | 33 | 204 | 0.3019 | **inconclusive** |
 | **D** | 280 | 0.8756 | 0.8766 | +0.0010 | [-0.0109, 0.0129] | 49 | 39 | 192 | 0.3374 | **inconclusive** |
 
-All four tiers are `inconclusive`: every 95% bootstrap CI spans zero, so the composite-level Dec 11→17 shift is statistically indistinguishable from noise. The only attributable, non-noise movement is the cross-lingual rank inversion in §4.
+All four tiers are `inconclusive` overall: every tier-level 95% bootstrap CI spans zero, so the composite-level Dec 11→17 shift is statistically indistinguishable from noise. Per-suite, four individual cells have CIs excluding zero (B `beir_scifact` regressed, B `longmemeval` improved, D `musique_2wiki` improved, and D `crosslingual_semantic` regressed); the sole movement with an identified causal code regression is the cross-lingual rank inversion in §4.
 
 ## 3. External Slices vs Cortex-Authored Suites
 

@@ -261,17 +261,28 @@ describe("buildBenchmarkManifest", () => {
     ).not.toThrow();
   });
 
-  test("allows historical timestamps only with explicit opt-in", () => {
+  test("allows non-placeholder historical timestamps only with explicit opt-in and rejects placeholder in verify", () => {
+    const historicalTs = "2026-11-15T12:00:00.000Z";
     const manifest = buildBenchmarkManifest(
+      baseInput({
+        executedAt: historicalTs,
+        allowHistoricalTimestamp: true,
+      }),
+    );
+    expect(manifest.executedAt).toBe(historicalTs);
+    const result = verifyBenchmarkManifest(manifest);
+    expect(result.ok).toBe(true);
+    expect(result.warnings.some((w) => w.includes("predates"))).toBe(true);
+
+    const placeholderManifest = buildBenchmarkManifest(
       baseInput({
         executedAt: PLACEHOLDER_EXECUTED_AT,
         allowHistoricalTimestamp: true,
       }),
     );
-    expect(manifest.executedAt).toBe(PLACEHOLDER_EXECUTED_AT);
-    const result = verifyBenchmarkManifest(manifest);
-    expect(result.ok).toBe(true);
-    expect(result.warnings.some((w) => w.includes("predates"))).toBe(true);
+    const placeholderVerify = verifyBenchmarkManifest(placeholderManifest);
+    expect(placeholderVerify.ok).toBe(false);
+    expect(placeholderVerify.errors.some((e) => e.includes("placeholder"))).toBe(true);
     expect(() =>
       buildBenchmarkManifest(
         baseInput({ executedAt: "garbage", allowHistoricalTimestamp: true }),

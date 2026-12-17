@@ -1950,6 +1950,8 @@ interface VerifiedBeliefRow {
   /** D1 columns — present only after the additive schema merge. */
   signed_invalid_at_set?: number;
   signed_invalid_at?: number | null;
+  /** Wave 47 column — exact integrity level bound into the signed payload_hash. */
+  signed_integrity?: string | null;
 }
 
 /* ------------------------------------------------------------------ worker */
@@ -2389,10 +2391,15 @@ export class GraphEnrichmentWorker {
       valid_at: number | null;
       builder_model: string | null;
       builder_endpoint: string | null;
+      signed_integrity?: string | null;
     },
     derivedFrom: readonly string[],
     invalidAt: number | null,
   ): string {
+    const signedIntegrity =
+      typeof row.signed_integrity === "string" && row.signed_integrity.length > 0
+        ? row.signed_integrity
+        : undefined;
     return sha256Hex(
       canonicalize({
         scopeId: row.scope_id,
@@ -2404,6 +2411,7 @@ export class GraphEnrichmentWorker {
         invalidAt: invalidAt ?? null,
         builderModel: row.builder_model ?? null,
         builderEndpoint: row.builder_endpoint ?? null,
+        ...(signedIntegrity !== undefined ? { integrity: signedIntegrity } : {}),
       }),
     );
   }
@@ -2542,10 +2550,11 @@ export class GraphEnrichmentWorker {
       const tracksAttachedAfterSign = derivationColumns.has("attached_after_sign");
       const tracksSignedInvalidAt =
         beliefColumns.has("signed_invalid_at_set") && beliefColumns.has("signed_invalid_at");
+      const tracksSignedIntegrity = beliefColumns.has("signed_integrity");
       const beliefSelect = `id, scope_id, kind, claim_key, content, valid_at, invalid_at,
                     builder_model, builder_endpoint, payload_hash, recorded_at, standing${
                       tracksSignedInvalidAt ? ", signed_invalid_at_set, signed_invalid_at" : ""
-                    }`;
+                    }${tracksSignedIntegrity ? ", signed_integrity" : ""}`;
       const derivationSelect = `child_id, parent_id, created_at,
                     rowid AS derivation_rowid${
                       tracksAttachedAfterSign ? ", attached_after_sign" : ""

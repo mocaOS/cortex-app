@@ -924,7 +924,17 @@ describe("CortexHttpClient", () => {
       (await local.why(remoteBelief.id))?.derivedFrom,
     );
 
-    expect(await http.verifyAudit()).toEqual(await local.verifyAudit());
+    const httpVerify = await http.verifyAudit();
+    const localVerify = await local.verifyAudit();
+    const { elapsedMs: httpElapsed, phases: httpPhases, ...httpDet } = httpVerify;
+    const { elapsedMs: localElapsed, phases: localPhases, ...localDet } = localVerify;
+    expect(httpDet).toEqual(localDet);
+    expect(typeof httpElapsed).toBe("number");
+    expect(typeof localElapsed).toBe("number");
+    expect(httpElapsed).toBeGreaterThanOrEqual(0);
+    expect(localElapsed).toBeGreaterThanOrEqual(0);
+    expect(httpPhases).toBeDefined();
+    expect(localPhases).toBeDefined();
   });
 
   test("rejects a missing baseUrl and never resolves against an unknown route", async () => {

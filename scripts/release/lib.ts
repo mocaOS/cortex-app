@@ -76,6 +76,7 @@ export const CLI_BUNDLED = [
   { short: "connectors", dir: "packages/connectors", name: "@mocaos/cortex-connectors" },
   { short: "sync", dir: "packages/sync", name: "@mocaos/cortex-sync" },
   { short: "worker", dir: "packages/worker", name: "@mocaos/cortex-worker" },
+  { short: "recovery", dir: "ops/recovery", name: "@mocaos/cortex-recovery" },
   { short: "inspector", dir: "apps/inspector", name: "@mocaos/cortex-inspector" },
 ];
 

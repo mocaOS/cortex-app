@@ -79,12 +79,13 @@ External slices are the three frozen cache-backed suites: `musique_2wiki`,
 | **D** | `beir_scifact` | 60 | 0.9189 | 0.9195 | +0.0007 | [-0.0333, 0.0320] | 5 | 4 | 51 | 1.000 | inconclusive |
 | **D** | `longmemeval` | 40 | 0.9120 | 0.9106 | -0.0015 | [-0.0106, 0.0084] | 1 | 3 | 36 | 0.6250 | inconclusive |
 
-The `musique_2wiki` Tier D gain is the only strictly positive paired CI in the
-external breakdown: `+0.0215`, 95% CI `[0.0032, 0.0482]`, 8 wins / 1 loss / 31
-ties, sign-test p `0.03906` → **improved**. Tier B `beir_scifact` regressed
-(`-0.0290`, CI `[-0.0610, -0.0003]`) and Tier B `longmemeval` improved
-(`+0.0164`, CI `[0.0023, 0.0356]`); the block-level verdicts remain
-inconclusive.
+Among Tier D's external suites, `musique_2wiki` is the only suite whose paired
+95% CI excludes zero: `+0.0215`, 95% CI `[0.0032, 0.0482]`, 8 wins / 1 loss / 31
+ties, sign-test p `0.03906` → **improved** (`beir_scifact` and `longmemeval` are
+inconclusive at Tier D). At Tier B, two additional external CIs exclude zero:
+`beir_scifact` regressed (`-0.0290`, CI `[-0.0610, -0.0003]`) and `longmemeval`
+improved (`+0.0164`, CI `[0.0023, 0.0356]`); every tier's pooled external block
+verdict remains inconclusive.
 
 ### Cortex-authored suites — per-tier block
 

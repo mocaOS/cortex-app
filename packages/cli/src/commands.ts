@@ -2410,17 +2410,6 @@ function commandVerify(args: ParsedInvocation, ctx: CliContext): CommandOutcome 
 const BENCHMARK_MANIFEST_SCHEMA = "cortex/benchmark-manifest@1";
 const BENCHMARK_PROFILES = ["smoke", "reproduce", "external", "production"] as const;
 type CliBenchmarkProfile = (typeof BENCHMARK_PROFILES)[number];
-const REPRODUCE_REQUIRED_ENV = [
-  "CORTEX_LLM_BASE_URL",
-  "CORTEX_EMBEDDING_BASE_URL",
-  "CORTEX_RERANK_BASE_URL",
-  "CORTEX_INGEST_BASE_URL",
-  "CORTEX_EMBEDDING_MODEL",
-  "CORTEX_RERANK_MODEL",
-  "CORTEX_INGEST_MODEL",
-  "CORTEX_BENCH_BASE_URL",
-  "CORTEX_BENCH_API_KEY",
-] as const;
 const REPRODUCE_CACHE_FILES = [
   "musique_ans_v1.0_dev.jsonl",
   "2wiki_val_100.json",
@@ -2805,7 +2794,7 @@ function cacheCheck(dir: string, entries: readonly string[]): JsonObject {
     let present = false;
     try {
       const info = statSync(path);
-      present = name === "scifact" ? info.isDirectory() : info.isFile() || info.isDirectory();
+      present = info.isFile() || info.isDirectory();
     } catch {
       present = false;
     }
@@ -2885,20 +2874,32 @@ async function commandBenchmark(args: ParsedInvocation, env: Record<string, stri
     );
     const expectedCache = profile === "reproduce" ? [...REPRODUCE_CACHE_FILES] : [];
     const cache = cacheCheck(cacheDir, expectedCache);
-    const requiredEnv = profile === "reproduce" ? [...REPRODUCE_REQUIRED_ENV] : [];
-    const missingEnv = requiredEnv.filter((name) => (env[name] ?? "").trim().length === 0);
     const configuredRoles: string[] = [];
-    if ((env.CORTEX_EMBEDDING_MODEL ?? "").trim().length > 0) configuredRoles.push("embedder");
-    if ((env.CORTEX_RERANK_MODEL ?? "").trim().length > 0) configuredRoles.push("reranker");
-    if ((env.CORTEX_INGEST_MODEL ?? "").trim().length > 0) configuredRoles.push("ingest");
+    let modelConfigError: string | undefined;
+    try {
+      const stack = loadModelStackFromEnv(env);
+      const caps = stack.summary.capabilities;
+      if (caps.embeddings.active) configuredRoles.push("embedder");
+      if (caps.reranker.active && caps.reranker.mode !== "cpu") configuredRoles.push("reranker");
+      if (caps.llmIngestion.active) configuredRoles.push("ingest");
+    } catch (error) {
+      modelConfigError = (error as Error).message;
+    }
+    const missingRoles =
+      profile === "reproduce"
+        ? (["embedder", "reranker", "ingest"] as const).filter((role) => !configuredRoles.includes(role))
+        : [];
     const git = gitStateForBenchmark();
     const warnings: Array<{ code: string; message: string }> = [];
     const errors: Array<{ code: string; message: string }> = [];
+    if (modelConfigError) {
+      warnings.push({ code: "model_config_invalid", message: modelConfigError });
+    }
     if (profile === "reproduce") {
-      if (missingEnv.length > 0) {
+      if (missingRoles.length > 0) {
         warnings.push({
           code: "missing_live_env",
-          message: `missing live model env vars (names only): ${missingEnv.join(", ")}`,
+          message: `missing live model roles for reproduce profile: ${missingRoles.join(", ")}`,
         });
       }
       if (!cache.complete) {
@@ -2910,7 +2911,7 @@ async function commandBenchmark(args: ParsedInvocation, env: Record<string, stri
     }
     const canonicalReady =
       profile === "reproduce"
-        ? missingEnv.length === 0 && cache.complete === true && git.dirty === false
+        ? missingRoles.length === 0 && !modelConfigError && cache.complete === true && git.dirty === false
         : profile === "external"
           ? git.dirty === false
           : true;
@@ -2934,7 +2935,7 @@ async function commandBenchmark(args: ParsedInvocation, env: Record<string, stri
       },
       cache,
       git,
-      models: { configuredRoles, requiredEnvVars: requiredEnv, missingEnvVars: missingEnv },
+      models: { configuredRoles, missingRoles },
       warnings,
       errors,
     };

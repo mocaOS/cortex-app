@@ -135,6 +135,7 @@ export interface CategoryCalibrationReport {
   category: ExpandedCategoryId;
   label: string;
   n: number;
+  lowSampleWarning: boolean;
   primaryMetric: string;
   primarySuccesses: number;
   primaryRate: number;
@@ -383,6 +384,7 @@ function buildCategoryCalibrationReport(
     category,
     label: spec?.label ?? category,
     n,
+    lowSampleWarning: n < 30,
     primaryMetric: primaryMetricFor(category),
     primarySuccesses: successes,
     primaryRate: primary.rate,

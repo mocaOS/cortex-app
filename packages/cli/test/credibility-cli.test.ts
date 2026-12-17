@@ -194,7 +194,7 @@ describe("cortex benchmark wiring", () => {
     expect(warnings.some((warning) => warning.code === "missing_live_env")).toBe(true);
     expect(warnings.some((warning) => warning.code === "missing_cache_datasets")).toBe(true);
     const messages = warnings.map((warning) => warning.message).join("\n");
-    expect(messages).toContain("CORTEX_EMBEDDING_MODEL");
+    expect(messages).toContain("embedder");
     expect(messages).not.toContain("http://");
     expect(messages).not.toContain("10.20.30.40");
   });

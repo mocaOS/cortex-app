@@ -3283,6 +3283,9 @@ export function diagnoseCommunitiesFromPayload(
 ): JsonObject {
   const engine = ctx.engine;
   const rawScope = firstDefined(payload, ["scope", "scopeId", "scope_id"]);
+  if (typeof rawScope === "string" && rawScope.trim().length > 0) {
+    assertAuthAllowsScope(auth, rawScope.trim());
+  }
   const scopeId = resolveScopeId(engine, rawScope, ctx.options?.defaultScopeId);
   assertAuthAllowsScope(auth, scopeId);
   const minRaw = pickNumber(payload, ["minCommunitySize", "min_community_size", "minSize"]);
@@ -8377,6 +8380,20 @@ export function coerceSyncBundle(value: unknown): SyncBundle {
                 typeof entry["invalidAt"] === "number" && Number.isFinite(entry["invalidAt"])
                   ? entry["invalidAt"]
                   : null,
+            })),
+        }
+      : {}),
+    ...(Array.isArray(record["signedIntegrities"])
+      ? {
+          signedIntegrities: (record["signedIntegrities"] as Array<Record<string, unknown>>)
+            .filter(
+              (entry) =>
+                typeof entry?.["beliefId"] === "string" &&
+                typeof entry?.["integrity"] === "string",
+            )
+            .map((entry) => ({
+              beliefId: entry["beliefId"] as string,
+              integrity: entry["integrity"] as IntegrityLevel,
             })),
         }
       : {}),

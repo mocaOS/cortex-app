@@ -1038,6 +1038,8 @@ export function verifyBenchmarkManifest(
     const parsed = parseIsoTimestamp(m.executedAt);
     if (parsed === null) {
       errors.push("executedAt must be a valid ISO-8601 timestamp with timezone");
+    } else if (m.executedAt === PLACEHOLDER_EXECUTED_AT) {
+      errors.push(`executedAt must not be the placeholder timestamp ${PLACEHOLDER_EXECUTED_AT}`);
     } else if (parsed < MIN_EXECUTED_AT_MS) {
       warnings.push(
         `executedAt ${m.executedAt} predates ${MIN_EXECUTED_AT_ISO} (historical backfill)`,

@@ -259,7 +259,11 @@ function argumentValue(flag: string): string | undefined {
   return value && !value.startsWith("--") ? value : undefined;
 }
 
-if (import.meta.main) {
+const invokedDirectly =
+  typeof process.argv[1] === "string" &&
+  /(?:^|[\\/])rehearsal\.(?:ts|mjs|js)$/u.test(process.argv[1]);
+
+if (import.meta.main && invokedDirectly) {
   const report = await runRehearsal({
     ...(argumentValue("--root") ? { root: argumentValue("--root") as string } : {}),
     keep: process.argv.includes("--keep"),

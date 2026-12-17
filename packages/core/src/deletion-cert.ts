@@ -921,6 +921,17 @@ export function verifyDeletionCertificateOffline(
             "tombstone proof Ed25519 signature is invalid for its canonical payload",
           );
         }
+        if (
+          typeof cert.tombstoneSignature === "string" &&
+          cert.tombstoneSignature.length > 0 &&
+          signature !== cert.tombstoneSignature
+        ) {
+          tombstoneBindingOk = false;
+          fail(
+            "TOMBSTONE_BINDING_MISMATCH",
+            "tombstone proof signature does not match certificate tombstoneSignature",
+          );
+        }
 
         let parsedBody: Record<string, unknown> | undefined;
         try {
