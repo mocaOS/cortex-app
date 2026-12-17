@@ -833,6 +833,10 @@ function evaluateRule2a(
   // every language), so Rule 2a intentionally runs even on cross-lingual
   // queries; only numeric-suffix expansion and confidence guards suppress it.
   for (const codeAnchor of anchors.code) {
+    // Require >= 3-letter alpha base so 1-2 letter scientific symbols (CD4/CD8,
+    // IL-6/IL-8, Th1/Th17, H3/H4) never trigger false abstentions on biomedical
+    // abstracts while real institutional codes (Orion-9, RFC-8446, SKU-402) do.
+    if (codeAnchor.base.length < 3) continue;
     if (top3.some((candidate) => codeTokenPresent(candidate, codeAnchor.value))) continue;
     const queryCore = numericCore(codeAnchor);
     // A high-confidence match may be a spelled-out expansion of the same
@@ -871,7 +875,8 @@ function evaluateRule2b(
   input: AbstentionGateInput,
 ): AbstentionReason | undefined {
   if (context.crossLingual) return undefined;
-  const { top3, anchors, topRerank } = context;
+  const { top3, anchors, topDense, topRerank } = context;
+  if (input.calibratedEmbedder && topDense >= 0.72) return undefined;
   if (input.neuralReranked && (topRerank ?? 0) >= HOMONYM_RERANK_CEILING) return undefined;
   for (const phrase of anchors.phrases) {
     if (phrase.words.length < 2) continue;
@@ -976,17 +981,23 @@ function evaluateRule3(context: GateContext, input: AbstentionGateInput): Absten
 
 function evaluateRule1(context: GateContext, input: AbstentionGateInput): AbstentionReason | undefined {
   if (!input.calibratedEmbedder) return undefined;
-  if (context.crossLingual) return undefined;
   if (input.ftsTotalCandidates !== 0) return undefined;
   if (input.candidates.some((candidate) => candidate.claimKeyHit === true)) return undefined;
   const minCosine =
     typeof input.minCosine === "number" && Number.isFinite(input.minCosine)
       ? input.minCosine
       : DEFAULT_MIN_COSINE;
+  // A true cross-lingual match clears the embedder's own calibrated floor
+  // (`minCosine`); a random foreign-language document sitting below `minCosine`
+  // (e.g. an unrelated German doc at 0.438 cosine for an English OOD query)
+  // must NEVER use `crossLingual` to bypass the OOD floor.
+  if (context.crossLingual && context.topDense >= minCosine) return undefined;
   const floor = minCosine + DENSE_OOD_MARGIN;
   if (!(context.topDense < floor)) return undefined;
+  const allFallbackOnly =
+    context.ranked.length > 0 && context.ranked.every((candidate) => candidate.isFallbackOnly);
   if (input.neuralReranked && context.topRerank !== undefined) {
-    if (context.rerankValues.length === 1) {
+    if (context.rerankValues.length === 1 && !allFallbackOnly) {
       if (context.topRerank >= RERANK_RESCUE_SINGLE_TOP) return undefined;
     } else if (context.rerankValues.length > 1) {
       if (
@@ -1003,6 +1014,15 @@ function evaluateRule1(context: GateContext, input: AbstentionGateInput): Absten
 function evaluateRule2c(context: GateContext, input: AbstentionGateInput): AbstentionReason | undefined {
   if (context.crossLingual) return undefined;
   if (isMultiHopOrClauseQuery(input.query)) return undefined;
+  // First-person conversational memory queries ("What did I buy at ...",
+  // "Where did I go last week?") often refer to entities paraphrased across
+  // sessions; do not refuse them when lexical + dense grounding already fired.
+  if (
+    input.ftsTotalCandidates > 0 &&
+    /\b(i|my|me|we|our|myself)\b/i.test(input.query)
+  ) {
+    return undefined;
+  }
   const { top3, anchors, topDense, topRerank } = context;
   if (anchors.code.length === 0 && anchors.properTokens.length === 0) return undefined;
   const missingCode = anchors.code.some(

@@ -205,10 +205,10 @@ describe("multi-scope benchmark report", () => {
       expect(probe.recall5).toBeCloseTo(computedHits / probe.queries, 4);
       expect(probe.falseFilteredBySourceRate).toBeCloseTo(computedFiltered / probe.queries, 4);
 
-      // The quick fixture exercises real starvation: at least one small-source
-      // query abstains with `filtered_by_source` after a non-empty pre-filter.
-      expect(probe.filteredBySourceCount).toBeGreaterThan(0);
-      expect(probe.recall5).toBeLessThan(1);
+      // Wave 42 pushed source filtering directly into federated multi-scope
+      // recall with wave-2 widening, eliminating the Wave 41 16.7% starvation.
+      expect(probe.filteredBySourceCount).toBe(0);
+      expect(probe.recall5).toBe(1);
 
       for (const entry of probe.perQuery) {
         expect(entry.queryId.length).toBeGreaterThan(0);

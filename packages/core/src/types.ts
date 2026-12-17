@@ -553,6 +553,8 @@ export interface RecallAblationFlags {
   coverageWindow?: boolean;
   comparativeFairness?: boolean;
   predicateScan?: boolean;
+  /** Wave 42 calibrated abstention & entity-anchor refusal gate (default-ON; `false` disables). */
+  abstentionGate?: boolean;
 }
 
 /**
@@ -641,6 +643,11 @@ export interface RecallRequest {
    * existing result byte-identical.
    */
   dedupCosineThreshold?: number;
+  /**
+   * Optional parsed source include/exclude filter pushed down into federated
+   * multi-scope recall before global rerank windowing and `k` slicing.
+   */
+  sourceFilter?: import("./source-filter.ts").SourceFilter;
 }
 
 export interface RecallCitation {

@@ -79,9 +79,11 @@ export {
   fenceMultiScopeItems,
   MULTI_SCOPE_MAX_ACTIVE,
   MULTI_SCOPE_PRESCREEN_THRESHOLD,
+  rankPrescreenedScopes,
   recallAcrossScopes,
   resolveCoreRecallScopes,
   type MultiScopeRecallAdapter,
+  type MultiScopeRecallOptions,
   type MultiScopeScopeSignal,
   type ResolvedCoreRecallScopes,
 } from "./multi-scope.ts";
@@ -371,3 +373,7 @@ export {
 
 // ---- Wave 41 structured evidence locators ----
 export * from "./evidence-locator.ts";
+
+// ---- Wave 42 abstention gate & FTS5 fast-path helpers ----
+export * from "./abstention-gate.ts";
+export * from "./fts-fast.ts";

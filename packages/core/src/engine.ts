@@ -33,11 +33,19 @@ import {
 } from "./auto-graph.ts";
 import {
   detectCommunities,
+  selectSalientCommunitySubgraph,
   summarizeCommunities,
   type CommunityGraphEdge,
   type CommunityGraphNode,
   type GraphCommunity,
 } from "./communities.ts";
+import { evaluateAbstentionGate } from "./abstention-gate.ts";
+import { extractEvidenceLocator } from "./evidence-locator.ts";
+import {
+  batchTokenDocFreqs,
+  prescreenLexicalBalanced,
+  queryFtsWithInlineContent,
+} from "./fts-fast.ts";
 import {
   countCanonicalScopeDocuments,
   listScopeDocuments,
@@ -11647,8 +11655,18 @@ export class CortexEngine {
   ): Map<string, number> {
     const weights = new Map<string, number>();
     if (totalDocs <= 0) return weights;
-    for (const token of [...new Set(tokens)].slice(0, IDF_DF_TOKEN_LIMIT)) {
-      const docFreq = this.tokenDocFreq(scopeId, token);
+    const bounded = [...new Set(tokens)].slice(0, IDF_DF_TOKEN_LIMIT);
+    const watermark = this.evidenceVisibilityWatermark(scopeId);
+    const freqs = batchTokenDocFreqs(
+      this.db,
+      scopeId,
+      bounded,
+      this.tokenDocFreqCache,
+      watermark,
+      { totalDocs, maxEntries: MAX_TOKEN_DOC_FREQ_ENTRIES },
+    );
+    for (const token of bounded) {
+      const docFreq = freqs.get(token) ?? 0;
       if (docFreq <= 0) continue;
       weights.set(token, idfRareWeight(docFreq, totalDocs));
     }
@@ -11746,39 +11764,24 @@ export class CortexEngine {
     const expression = ftsExpression(broadTokens, multilingualExtras);
     if (expression.length === 0) return [];
     const strict = ftsStrictExpression(tokens);
-    const scores = new Map<string, number>();
-    const collect = (match: string, limit: number): void => {
-      if (match.length === 0) return;
-      const rows = this.writeGateway.all<{ id: string; rank: number }>(
-        `SELECT id, bm25(${table}, 0.0, 0.0, 1.0) AS rank FROM ${table}
-         WHERE ${table} MATCH ? AND scope_id = ? ORDER BY rank LIMIT ${limit}`,
-        [match, scopeId],
-      );
-      for (const row of rows) {
-        const score = Math.max(0, -row.rank);
-        const prior = scores.get(row.id);
-        if (prior === undefined || score > prior) scores.set(row.id, score);
-      }
-    };
-    try {
-      // Strict first: an exact multi-term match must never be displaced by the
-      // broad leg's row cap.
-      collect(strict, FTS_STRICT_LIMIT);
-      collect(expression, FTS_BROAD_LIMIT);
-    } catch {
-      // malformed FTS expression: the leg contributes nothing
-      return [];
-    }
-    const ranked = [...scores.entries()]
-      .map(([id, score]) => ({ id, score }))
-      .sort((a, b) => b.score - a.score || (a.id < b.id ? -1 : 1));
+    const inlineHits = queryFtsWithInlineContent(this.db, {
+      table,
+      scopeId,
+      expression,
+      limit: FTS_BROAD_LIMIT,
+      ...(strict.length > 0 ? { strictExpression: strict, strictLimit: FTS_STRICT_LIMIT } : {}),
+      mode: "exact",
+    });
+    if (inlineHits.length === 0) return [];
+    const ranked = inlineHits.map((hit) => ({ id: hit.id, score: hit.score, content: hit.content }));
     const head = ranked.slice(0, FTS_COVERAGE_DEPTH);
     for (const candidate of head) {
-      const ratio = queryCoverage(tokens, contentFor(candidate.id) ?? "", idfWeights);
+      const text = candidate.content.length > 0 ? candidate.content : (contentFor(candidate.id) ?? "");
+      const ratio = queryCoverage(tokens, text, idfWeights);
       if (ratio > 0) candidate.score *= 1 + FTS_COVERAGE_WEIGHT * ratio;
     }
     head.sort((a, b) => b.score - a.score || (a.id < b.id ? -1 : 1));
-    return [...head, ...ranked.slice(FTS_COVERAGE_DEPTH)];
+    return [...head, ...ranked.slice(FTS_COVERAGE_DEPTH)].map(({ id, score }) => ({ id, score }));
   }
 
   /**
@@ -11989,7 +11992,12 @@ export class CortexEngine {
         stats: { ...response.stats, scopesQueried: [single] },
       };
     }
-    return recallAcrossScopes(this.multiScopeRecallAdapter(), request, resolved.scopeIds);
+    return recallAcrossScopes(
+      this.multiScopeRecallAdapter(),
+      request,
+      resolved.scopeIds,
+      request.sourceFilter ? { sourceFilter: request.sourceFilter } : undefined,
+    );
   }
 
   /**
@@ -12075,28 +12083,10 @@ export class CortexEngine {
 
     const expression = ftsExpression(normalizeQueryTokens(query));
     if (expression.length > 0) {
-      for (let offset = 0; offset < ids.length; offset += 100) {
-        const chunk = ids.slice(offset, offset + 100);
-        const placeholders = chunk.map(() => "?").join(",");
-        for (const table of ["evidence_fts", "belief_fts"] as const) {
-          try {
-            const rows = this.writeGateway.all<{ scope_id: string; rank: number }>(
-              `SELECT scope_id, bm25(${table}, 0.0, 0.0, 1.0) AS rank FROM ${table}
-                WHERE ${table} MATCH ? AND scope_id IN (${placeholders})
-                ORDER BY rank LIMIT 120`,
-              [expression, ...chunk],
-            );
-            for (const row of rows) {
-              const signal = signals.get(row.scope_id);
-              if (!signal) continue;
-              const raw = Math.max(0, -row.rank);
-              const normalized = raw / (raw + 2.5);
-              if (normalized > signal.lexical) signal.lexical = normalized;
-            }
-          } catch {
-            // A malformed expression contributes no lexical signal.
-          }
-        }
+      const lexicalByScope = prescreenLexicalBalanced(this.db, ids, expression);
+      for (const [scopeId, normalized] of lexicalByScope.entries()) {
+        const signal = signals.get(scopeId);
+        if (signal && normalized > signal.lexical) signal.lexical = normalized;
       }
     }
 
@@ -14044,20 +14034,22 @@ export class CortexEngine {
         if (
           lift.matchedQuotes.length > 0 &&
           (this.embedder.minCosine === undefined ||
-            lift.topBeliefScore >= PROPOSITION_QUOTE_ANCHOR_MIN_SCORE)
+            lift.topDenseBeliefScore >= PROPOSITION_QUOTE_ANCHOR_MIN_SCORE)
         ) {
           quotesById.set(lift.evidenceId, [...lift.matchedQuotes]);
         }
-        // A calibrated embedder's belief cosine is a real relevance signal for
-        // the parent evidence it was derived from; an uncalibrated one is not.
+        // Wave 42A1: ONLY calibrated dense belief cosines (`topDenseBeliefScore`,
+        // clamped `[0, 1]` from `leg === "dense"`) may update `denseScores`. Raw
+        // BM25 scores from `leg === "fts"` live on an unbounded scale (`> 1.0`)
+        // and must NEVER overwrite `[0, 1]` dense cosines.
         if (
           this.embedder.minCosine !== undefined &&
-          lift.topBeliefScore >= PROPOSITION_LIFT_CALIBRATED_MIN_SCORE &&
-          lift.topBeliefScore > (denseScores.get(lift.evidenceId) ?? 0)
+          lift.topDenseBeliefScore >= PROPOSITION_LIFT_CALIBRATED_MIN_SCORE &&
+          lift.topDenseBeliefScore > (denseScores.get(lift.evidenceId) ?? 0)
         ) {
           denseScores.set(
             lift.evidenceId,
-            Math.max(denseScores.get(lift.evidenceId) ?? 0, lift.topBeliefScore * 0.95),
+            Math.max(denseScores.get(lift.evidenceId) ?? 0, lift.topDenseBeliefScore * 0.95),
           );
         }
       }
@@ -14068,8 +14060,9 @@ export class CortexEngine {
     // Only evidence the direct legs did *not* already rank joins the lift leg
     // for an uncalibrated (Tier 0) embedder, so a single lexical belief never
     // double-counts an already-ranked passage. For a calibrated neural embedder
-    // (`minCosine !== undefined`), only high-precision proposition matches
-    // (`>= 0.58`) lift parent evidence so low-cosine beliefs never add noise.
+    // (`minCosine !== undefined`), only high-precision *dense* proposition matches
+    // (`topDenseBeliefScore >= 0.58`) lift parent evidence so raw BM25 FTS belief
+    // noise never displaces dense cross-lingual/semantic rankings.
     const directEvidenceIds = new Set<string>([
       ...ftsEvidence.map((hit) => hit.id),
       ...ftsRareEvidence.map((hit) => hit.id),
@@ -14080,13 +14073,13 @@ export class CortexEngine {
       propositionLifts
         .filter((lift) =>
           calibratedEmbedder
-            ? lift.topBeliefScore >= PROPOSITION_LIFT_CALIBRATED_MIN_SCORE
+            ? lift.topDenseBeliefScore >= PROPOSITION_LIFT_CALIBRATED_MIN_SCORE
             : !directEvidenceIds.has(lift.evidenceId),
         )
         .map((lift) => ({
           id: lift.evidenceId,
           type: "evidence" as const,
-          score: lift.score,
+          score: calibratedEmbedder ? lift.topDenseBeliefScore : lift.score,
         }));
 
     // ---- L3: Anthropic Contextual Retrieval (context header legs) ----
@@ -20918,7 +20911,116 @@ export class CortexEngine {
         // The temporal window is additive: a failure keeps the score order.
       }
     }
-    const abstained = relevant.length === 0;
+    let abstained = relevant.length === 0;
+    // Wave 42A2: calibrated dense-only abstention gate.
+    // Fires ONLY in the ungrounded calibrated dense-only regime (`fts === 0`,
+    // no claim-key hit, no triple hit) where neural embedders assign moderate
+    // 0.43–0.55 cosine to unrelated surviving documents (including foreign-
+    // language docs). Preserves Wave 28's lone non-reranked spill-over rescue
+    // (`denseFallbackOnlyIds.size === 1 && !neuralReranked`) and Wave B's true
+    // single-document (`routerRerankScores.size === 1`) `>= 0.72` floor while
+    // passing the full scored rerank window so a 15-doc OOD window reduced to
+    // 1 item by `passesRelevanceFloor` never masquerades as a 1-doc corpus.
+    const neuralRerankActiveForGate =
+      reranked && rerankerMode !== "cpu" && routerRerankScores.size > 0;
+    const isLoneUnrerankedFallback =
+      !neuralRerankActiveForGate &&
+      denseFallbackOnlyIds.size === 1 &&
+      windowedRelevant.length === 1 &&
+      denseFallbackOnlyIds.has(windowedRelevant[0]!.id);
+    const queryWordCountForGate = query
+      .trim()
+      .split(/\s+/u)
+      .filter((token) => token.length > 0).length;
+    const isSingleDocDecisiveRerank =
+      neuralRerankActiveForGate &&
+      routerRerankScores.size === 1 &&
+      (legVector.candidates === 1 || queryWordCountForGate >= RERANK_FALLBACK_MIN_QUERY_TOKENS) &&
+      (routerRerankScores.get(windowedRelevant[0]?.id ?? "") ?? 0) >=
+        RERANK_FALLBACK_DECISIVE_SINGLE_TOP_PROBABILITY;
+    if (
+      !abstained &&
+      ablation.abstentionGate !== false &&
+      calibratedEmbedder &&
+      legFts.candidates === 0 &&
+      claimKeyBeliefs.length === 0 &&
+      tripleEvidenceHits.length === 0 &&
+      !isLoneUnrerankedFallback &&
+      !isSingleDocDecisiveRerank &&
+      windowedRelevant.length > 0
+    ) {
+      const beliefDenseScores = new Map<string, number>();
+      for (const hit of vectorBeliefHits) {
+        const prior = beliefDenseScores.get(hit.id);
+        if (prior === undefined || hit.score > prior) beliefDenseScores.set(hit.id, hit.score);
+      }
+      // Include all candidates that entered the rerank window (not only those
+      // surviving `passesRelevanceFloor`) so multi-document rerank spread sees
+      // the true tail distribution.
+      const seenGateIds = new Set<string>();
+      const gateSource: FusedCandidate[] = [];
+      for (const candidate of windowedRelevant.slice(0, Math.max(5, Math.min(k, 10)))) {
+        seenGateIds.add(candidate.id);
+        gateSource.push(candidate);
+      }
+      if (neuralRerankActiveForGate && gateSource.length < routerRerankScores.size) {
+        for (const candidate of orderedCandidates) {
+          if (gateSource.length >= 20) break;
+          if (seenGateIds.has(candidate.id)) continue;
+          if (!routerRerankScores.has(candidate.id)) continue;
+          seenGateIds.add(candidate.id);
+          gateSource.push(candidate);
+        }
+      }
+      const gateCandidates = gateSource.map((candidate) => {
+        const text =
+          this.candidateContent(candidate, evidenceVisible, beliefsVisible, evidenceTextCache) ?? "";
+        const dense =
+          candidate.type === "evidence"
+            ? denseScores.get(candidate.id)
+            : beliefDenseScores.get(candidate.id);
+        const rr = routerRerankScores.get(candidate.id);
+        return {
+          id: candidate.id,
+          content: text,
+          score: candidate.score,
+          ...(dense !== undefined ? { denseScore: dense } : {}),
+          ...(rr !== undefined ? { rerankScore: rr } : {}),
+          ftsHit: false,
+          claimKeyHit: false,
+          isFallbackOnly: denseFallbackOnlyIds.has(candidate.id),
+        };
+      });
+      const allFallbackOnly =
+        windowedRelevant.length > 0 &&
+        windowedRelevant.every((candidate) => denseFallbackOnlyIds.has(candidate.id));
+      const queryWordCount = query.trim().split(/\s+/u).filter((token) => token.length > 0).length;
+      if (
+        allFallbackOnly &&
+        neuralRerankActiveForGate &&
+        queryWordCount < RERANK_FALLBACK_MIN_QUERY_TOKENS
+      ) {
+        abstained = true;
+        if (telemetry.abstentionReason === undefined) {
+          telemetry.abstentionReason = "ungrounded_dense_ood";
+        }
+      } else {
+        const verdict = evaluateAbstentionGate({
+          query,
+          candidates: gateCandidates,
+          calibratedEmbedder: true,
+          ...(this.embedder.minCosine !== undefined ? { minCosine: this.embedder.minCosine } : {}),
+          neuralReranked: neuralRerankActiveForGate,
+          ftsTotalCandidates: 0,
+        });
+        if (verdict.abstain) {
+          abstained = true;
+          if (verdict.reason !== undefined && telemetry.abstentionReason === undefined) {
+            telemetry.abstentionReason = verdict.reason;
+          }
+        }
+      }
+    }
     // Calibrated multilingual dense coverage: on a calibrated embedder the
     // cosine is a real relevance scale, so a cross-lingual paraphrase the
     // lexical arms miss still reads as *covered* — that is what keeps the
@@ -21341,6 +21443,15 @@ export class CortexEngine {
           if (!row) continue;
           const record = this.evidenceFromRow(row);
           if (record.content === null) continue;
+          const locator = extractEvidenceLocator({
+            content: record.content,
+            ...(record.sourceUri ? { sourceUri: record.sourceUri } : {}),
+            sourceClass: record.sourceClass,
+            contentHash: record.contentHash,
+            ...(record.validAt !== undefined ? { validAt: record.validAt } : {}),
+            recordedAt: record.recordedAt,
+            ...(record.metadata ? { metadata: record.metadata } : {}),
+          });
           item = {
             id: record.id,
             type: "evidence",
@@ -21352,6 +21463,7 @@ export class CortexEngine {
             integrity: record.integrity,
             recordedAt: record.recordedAt,
             ...(record.sourceUri ? { sourceUri: record.sourceUri } : {}),
+            locator,
           };
         } else {
           const row = beliefsVisible.get(candidate.id);
@@ -21361,11 +21473,24 @@ export class CortexEngine {
             .filter((edge) => edge.parent_type === "evidence")
             .map((edge) => this.getEvidenceRow(edge.parent_id))
             .filter((evidence): evidence is EvidenceRow => Boolean(evidence))
-            .map((evidence) => ({
-              evidenceId: evidence.id,
-              contentHash: evidence.content_hash,
-              ...(evidence.source_uri ? { sourceUri: evidence.source_uri } : {}),
-            }));
+            .map((evidence) => {
+              const evRecord = this.evidenceFromRow(evidence);
+              const locator = extractEvidenceLocator({
+                content: evRecord.content ?? "",
+                ...(evRecord.sourceUri ? { sourceUri: evRecord.sourceUri } : {}),
+                sourceClass: evRecord.sourceClass,
+                contentHash: evRecord.contentHash,
+                ...(evRecord.validAt !== undefined ? { validAt: evRecord.validAt } : {}),
+                recordedAt: evRecord.recordedAt,
+                ...(evRecord.metadata ? { metadata: evRecord.metadata } : {}),
+              });
+              return {
+                evidenceId: evidence.id,
+                contentHash: evidence.content_hash,
+                ...(evidence.source_uri ? { sourceUri: evidence.source_uri } : {}),
+                locator,
+              };
+            });
           const alternatives = this.activeBeliefsByClaim(scope.id, belief.claimKey)
             .filter((other) => other.id !== belief.id && other.normalizedContent !== belief.normalizedContent)
             .map((other) => ({
@@ -22467,22 +22592,25 @@ export class CortexEngine {
     const entityIdByName = new Map<string, string>();
     const entityCount = { value: 0 };
     const evidenceCount = { value: 0 };
+    const entityBufferCap = COMMUNITY_MAX_ENTITY_NODES * 2;
+    const evidenceBufferCap = COMMUNITY_MAX_EVIDENCE_NODES * 2;
+    const edgeBufferCap = COMMUNITY_MAX_EDGES * 2;
     const addEntity = (id: string, label: string): boolean => {
       if (nodes.has(id)) return true;
-      if (entityCount.value >= COMMUNITY_MAX_ENTITY_NODES) return false;
+      if (entityCount.value >= entityBufferCap) return false;
       nodes.set(id, { id, type: "entity", label });
       entityCount.value += 1;
       return true;
     };
     const addEvidence = (id: string): boolean => {
       if (nodes.has(id)) return nodes.get(id)?.type === "evidence";
-      if (evidenceCount.value >= COMMUNITY_MAX_EVIDENCE_NODES) return false;
+      if (evidenceCount.value >= evidenceBufferCap) return false;
       nodes.set(id, { id, type: "evidence" });
       evidenceCount.value += 1;
       return true;
     };
     const addEdge = (source: string, target: string, weight: number): void => {
-      if (edges.length >= COMMUNITY_MAX_EDGES) return;
+      if (edges.length >= edgeBufferCap) return;
       if (source === target || !nodes.has(source) || !nodes.has(target)) return;
       edges.push({ source, target, weight });
     };
@@ -22549,7 +22677,20 @@ export class CortexEngine {
       if (!addEvidence(row.owner_id)) continue;
       addEdge(entityNodeId, row.owner_id, row.weight > 0 ? row.weight : 1);
     }
-    return { nodes: [...nodes.values()], edges };
+    const allNodes = [...nodes.values()];
+    if (
+      entityCount.value > COMMUNITY_MAX_ENTITY_NODES ||
+      evidenceCount.value > COMMUNITY_MAX_EVIDENCE_NODES ||
+      edges.length > COMMUNITY_MAX_EDGES
+    ) {
+      const selected = selectSalientCommunitySubgraph(allNodes, edges, {
+        maxEntityNodes: COMMUNITY_MAX_ENTITY_NODES,
+        maxEvidenceNodes: COMMUNITY_MAX_EVIDENCE_NODES,
+        maxEdges: COMMUNITY_MAX_EDGES,
+      });
+      return { nodes: [...selected.nodes], edges: [...selected.edges] };
+    }
+    return { nodes: allNodes, edges };
   }
 
   private buildWhy(beliefId: string, depth: number, seen: Set<string>): WhyNode | undefined {

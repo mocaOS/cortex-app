@@ -486,57 +486,26 @@ test("bad root and unknown argument are argument errors", () => {
 // Actual repository (read-only)
 // ---------------------------------------------------------------------------
 
-test("real repository executes cleanly and reports existing live pass-rate drift without modifying docs", () => {
+test("real repository executes cleanly with zero errors and zero drift warnings without modifying docs", () => {
   const watched = [README_MD, SKILL_MD, V1_V2_MDX, TIER_JSON, LIVE_JSON];
   const before = new Map(watched.map((rel) => [rel, readFileSync(join(REPO_ROOT, rel), "utf8")]));
 
   const result = checkReceiptParity(REPO_ROOT);
   assert.equal(result.ok, true, JSON.stringify(result.errors, null, 2));
   assert.deepEqual(result.errors, []);
-  assert.ok(result.warnings.length > 0, "expected the committed live pass-rate drift to be reported");
-  assert.ok(
-    result.warnings.some(
-      (finding) =>
-        finding.file === README_MD && /95\.0%/u.test(finding.message) && /91\.7%/u.test(finding.message),
-    ),
-    "README 95.0% vs latest live report 91.7% should be flagged",
-  );
-  assert.ok(
-    result.warnings.some(
-      (finding) => finding.file === V1_V2_MDX && /95\.0%/u.test(finding.message) && /91\.7%/u.test(finding.message),
-    ),
-    "v1-vs-v2 95.0% vs latest live report 91.7% should be flagged",
-  );
-  assert.ok(
-    result.warnings.some(
-      (finding) =>
-        finding.file === SKILL_MD && /83\.3%/u.test(finding.message) && /81\.7%/u.test(finding.message),
-    ),
-    "SKILL.md 83.3% vs latest live report 81.7% should be flagged",
-  );
-  assert.ok(
-    result.warnings.some(
-      (finding) =>
-        finding.file === SKILL_MD && /95\.0%/u.test(finding.message) && /91\.7%/u.test(finding.message),
-    ),
-    "SKILL.md 95.0% vs latest live report 91.7% should be flagged",
-  );
+  assert.deepEqual(result.warnings, [], JSON.stringify(result.warnings, null, 2));
 
   for (const [rel, content] of before) {
     assert.equal(readFileSync(join(REPO_ROOT, rel), "utf8"), content, `${rel} must not be modified`);
   }
 });
 
-test("CLI --root . --json runs cleanly against the real repository", () => {
-  const result = runCli(["--root", REPO_ROOT, "--json"]);
+test("CLI --root . --strict --json runs cleanly against the real repository", () => {
+  const result = runCli(["--root", REPO_ROOT, "--strict", "--json"]);
   assert.equal(result.status, 0, result.stderr);
   const parsed = JSON.parse(result.stdout);
   assert.equal(parsed.ok, true);
   assert.deepEqual(parsed.errors, []);
+  assert.deepEqual(parsed.warnings, []);
   assert.ok(Array.isArray(parsed.findings));
-  assert.ok(parsed.warnings.length > 0);
-  const flaggedFiles = new Set(parsed.warnings.map((finding) => finding.file));
-  assert.ok(flaggedFiles.has(README_MD), "README.md drift must be flagged");
-  assert.ok(flaggedFiles.has(SKILL_MD), "SKILL.md drift must be flagged");
-  assert.ok(flaggedFiles.has(V1_V2_MDX), "v1-vs-v2.mdx drift must be flagged");
 });

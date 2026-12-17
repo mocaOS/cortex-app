@@ -483,6 +483,7 @@ export class LocalCortexClient implements CortexClientInterface {
             ...engineRequest,
             scopeId: undefined,
             scopeIds: resolved.kind === "wildcard" ? ALL_SCOPES_WILDCARD : resolved.scopeIds,
+            ...(hasSourceFilter ? { sourceFilter: filter } : {}),
           });
     return this.applySourceFilter(response, filter, requestedK, resolved.kind !== "single");
   }
@@ -512,7 +513,8 @@ export class LocalCortexClient implements CortexClientInterface {
       .filter((item) => recallItemMatchesSourceFilter(item, filter))
       .slice(0, requestedK);
     const empty = items.length === 0;
-    const filteredBySource = empty && preFilterCount > 0;
+    const filteredBySource =
+      empty && (preFilterCount > 0 || response.abstentionReason === "filtered_by_source");
     return {
       ...response,
       status: empty ? "nothing_known" : response.status,

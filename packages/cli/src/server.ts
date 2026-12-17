@@ -1291,7 +1291,9 @@ export async function recallFromPayload(
     ...(recordTrace !== undefined ? { recordTrace } : {}),
     ...(useDecomposer !== undefined ? { useDecomposer } : {}),
   };
-  const response = await engine.recall(request);
+  const response = await engine.recall(
+    !wasExplicitSingle && hasSourceFilter ? { ...request, sourceFilter } : request,
+  );
   /**
    * Honest view filters: `RecallRequest` carries no type switch, so a caller
    * that asks for `include_evidence: false` / `include_beliefs: false` gets the
@@ -1354,7 +1356,8 @@ export async function recallFromPayload(
       .filter((item) => recallItemMatchesSourceFilter(item, sourceFilter))
       .slice(0, requestedK);
     const empty = matched.length === 0;
-    const filteredBySource = empty && preFilterCount > 0;
+    const filteredBySource =
+      empty && (preFilterCount > 0 || response.abstentionReason === "filtered_by_source");
     const baseStats = (body["stats"] as JsonObject | undefined) ?? response.stats;
     body = {
       ...body,
