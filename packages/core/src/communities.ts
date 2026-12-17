@@ -225,6 +225,295 @@ export function summarizeCommunities(
   }));
 }
 
+// ---------------------------------------------------------------------------
+// Salience-weighted subgraph selection
+// ---------------------------------------------------------------------------
+
+export interface CommunitySubgraphLimits {
+  /** Maximum entity nodes to keep (default: all entities). */
+  maxEntityNodes?: number;
+  /** Maximum evidence nodes to keep (default: all evidence). */
+  maxEvidenceNodes?: number;
+  /** Maximum edges to keep (default: all edges between selected nodes). */
+  maxEdges?: number;
+}
+
+function normalizeSubgraphLimit(value: number | undefined, fallback: number): number {
+  if (value === undefined || !Number.isFinite(value)) return fallback;
+  return Math.max(0, Math.floor(value));
+}
+
+function compareStrings(a: string, b: string): number {
+  if (a === b) return 0;
+  return a < b ? -1 : 1;
+}
+
+/**
+ * Selects a bounded community subgraph by structural salience, not ID order.
+ *
+ * Truncating entities/evidence by `ORDER BY id` silently keeps whichever ids
+ * were created first and can drop every high-degree institutional hub added
+ * late in a corpus. Here each node's salience is its total incident edge
+ * weight, with incident edge count as the first tie-break and the node id as
+ * the final deterministic tie-break. Entity and evidence caps are applied to
+ * their own pools; edges are then restricted to selected endpoints and kept in
+ * descending weight order (source/target id tie-break). Pure and deterministic:
+ * the same inputs always produce the same subgraph.
+ */
+export function selectSalientCommunitySubgraph(
+  nodes: readonly CommunityGraphNode[],
+  edges: readonly CommunityGraphEdge[],
+  limits: CommunitySubgraphLimits = {},
+): CommunityGraph {
+  const nodeById = new Map<string, CommunityGraphNode>();
+  for (const node of nodes) {
+    if (!nodeById.has(node.id)) nodeById.set(node.id, node);
+  }
+  const degree = new Map<string, number>();
+  const weightSum = new Map<string, number>();
+  const validEdges: CommunityGraphEdge[] = [];
+  for (const edge of edges) {
+    if (!edge) continue;
+    if (edge.source === edge.target) continue;
+    if (!Number.isFinite(edge.weight) || edge.weight <= 0) continue;
+    if (!nodeById.has(edge.source) || !nodeById.has(edge.target)) continue;
+    validEdges.push(edge);
+    degree.set(edge.source, (degree.get(edge.source) ?? 0) + 1);
+    degree.set(edge.target, (degree.get(edge.target) ?? 0) + 1);
+    weightSum.set(edge.source, (weightSum.get(edge.source) ?? 0) + edge.weight);
+    weightSum.set(edge.target, (weightSum.get(edge.target) ?? 0) + edge.weight);
+  }
+
+  const bySalience = (a: CommunityGraphNode, b: CommunityGraphNode): number => {
+    const aw = weightSum.get(a.id) ?? 0;
+    const bw = weightSum.get(b.id) ?? 0;
+    if (bw !== aw) return bw - aw;
+    const ad = degree.get(a.id) ?? 0;
+    const bd = degree.get(b.id) ?? 0;
+    if (bd !== ad) return bd - ad;
+    return compareStrings(a.id, b.id);
+  };
+
+  const entityNodes = [...nodeById.values()]
+    .filter((node) => node.type === "entity")
+    .sort(bySalience);
+  const evidenceNodes = [...nodeById.values()]
+    .filter((node) => node.type === "evidence")
+    .sort(bySalience);
+
+  const maxEntityNodes = normalizeSubgraphLimit(limits.maxEntityNodes, entityNodes.length);
+  const maxEvidenceNodes = normalizeSubgraphLimit(limits.maxEvidenceNodes, evidenceNodes.length);
+  const selectedEntities = entityNodes.slice(0, maxEntityNodes);
+  const selectedEvidence = evidenceNodes.slice(0, maxEvidenceNodes);
+  const selectedNodes = [...selectedEntities, ...selectedEvidence].sort((a, b) =>
+    compareStrings(a.id, b.id),
+  );
+  const selectedIds = new Set(selectedNodes.map((node) => node.id));
+
+  const candidateEdges = validEdges
+    .filter((edge) => selectedIds.has(edge.source) && selectedIds.has(edge.target))
+    .sort(
+      (a, b) =>
+        b.weight - a.weight ||
+        compareStrings(a.source, b.source) ||
+        compareStrings(a.target, b.target),
+    );
+  const maxEdges = normalizeSubgraphLimit(limits.maxEdges, candidateEdges.length);
+  return {
+    nodes: selectedNodes,
+    edges: candidateEdges.slice(0, maxEdges),
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Structural community-quality diagnostics
+// ---------------------------------------------------------------------------
+
+/** Minimal community shape needed to evaluate a partition. */
+export interface CommunityQualityCommunity {
+  id: string;
+  entityNames: readonly string[];
+  evidenceIds: readonly string[];
+}
+
+export interface CommunityQualityReport {
+  /** Weighted Newman modularity in roughly `[-0.5, 1]`, rounded to 4 decimals. */
+  modularity: number;
+  /** Mean internal edge density over communities of size >= 2, in `[0, 1]`. */
+  avgInternalEdgeDensity: number;
+  /** Fraction of total edge weight crossing community boundaries, in `[0, 1]`. */
+  crossCommunityEdgeRatio: number;
+  /**
+   * Size-weighted average purity of communities against `nodeDomainById`
+   * (dominant-domain share per community), rounded to 4 decimals. Present only
+   * when a domain map is supplied.
+   */
+  weightedTopicPurity?: number;
+}
+
+function roundMetric(value: number, digits = 4): number {
+  if (!Number.isFinite(value)) return 0;
+  const factor = 10 ** digits;
+  const rounded = Math.round(value * factor) / factor;
+  return rounded === 0 ? 0 : rounded;
+}
+
+/**
+ * Evaluates the structural quality of a community partition honestly.
+ *
+ * Mock-embedding similarity can make a bad partition look coherent, so these
+ * diagnostics compare the *declared* partition against the real edge graph:
+ *
+ * - `modularity`: weighted undirected Newman modularity,
+ *   `sum_c (W_c / m - (K_c / 2m)^2)`, where `W_c` is internal edge weight,
+ *   `K_c` the summed degree of community `c` and `m` total edge weight;
+ * - `avgInternalEdgeDensity`: mean `internal distinct pairs / n(n-1)/2` across
+ *   communities with at least two members;
+ * - `crossCommunityEdgeRatio`: crossing edge weight / total edge weight;
+ * - `weightedTopicPurity` (optional): member-weighted dominant-domain share
+ *   when `nodeDomainById` labels nodes (members without a label are skipped).
+ *
+ * Pure and deterministic. Invalid edges (self-loop, non-finite or <= 0
+ * weight) are ignored. A node listed in more than one community belongs to
+ * the first community in input order.
+ */
+export function evaluateCommunityQuality(
+  communities: readonly CommunityQualityCommunity[],
+  edges: readonly CommunityGraphEdge[],
+  nodeDomainById?: ReadonlyMap<string, string> | Readonly<Record<string, string>>,
+): CommunityQualityReport {
+  const communityByNode = new Map<string, number>();
+  const membersByCommunity: Array<Set<string>> = communities.map(() => new Set<string>());
+  for (let index = 0; index < communities.length; index += 1) {
+    const community = communities[index];
+    if (!community) continue;
+    const members = membersByCommunity[index] as Set<string>;
+    const addMember = (raw: unknown): void => {
+      if (typeof raw !== "string") return;
+      const id = raw.trim();
+      if (id.length === 0) return;
+      if (!members.has(id)) members.add(id);
+      if (!communityByNode.has(id)) communityByNode.set(id, index);
+    };
+    if (Array.isArray(community.evidenceIds)) {
+      for (const id of community.evidenceIds) addMember(id);
+    }
+    if (Array.isArray(community.entityNames)) {
+      for (const id of community.entityNames) addMember(id);
+    }
+  }
+
+  const validEdges: CommunityGraphEdge[] = [];
+  let totalWeight = 0;
+  const nodeDegree = new Map<string, number>();
+  for (const edge of edges) {
+    if (!edge) continue;
+    if (edge.source === edge.target) continue;
+    if (!Number.isFinite(edge.weight) || edge.weight <= 0) continue;
+    validEdges.push(edge);
+    totalWeight += edge.weight;
+    nodeDegree.set(edge.source, (nodeDegree.get(edge.source) ?? 0) + edge.weight);
+    nodeDegree.set(edge.target, (nodeDegree.get(edge.target) ?? 0) + edge.weight);
+  }
+
+  const internalWeight = communities.map(() => 0);
+  const internalPairs: Array<Set<string>> = communities.map(() => new Set<string>());
+  let crossWeight = 0;
+  for (const edge of validEdges) {
+    const sourceCommunity = communityByNode.get(edge.source);
+    const targetCommunity = communityByNode.get(edge.target);
+    if (
+      sourceCommunity !== undefined &&
+      targetCommunity !== undefined &&
+      sourceCommunity === targetCommunity
+    ) {
+      internalWeight[sourceCommunity] =
+        (internalWeight[sourceCommunity] ?? 0) + edge.weight;
+      const pairKey =
+        edge.source < edge.target
+          ? `${edge.source}\u0000${edge.target}`
+          : `${edge.target}\u0000${edge.source}`;
+      internalPairs[sourceCommunity]?.add(pairKey);
+    } else if (sourceCommunity !== undefined || targetCommunity !== undefined) {
+      crossWeight += edge.weight;
+    }
+  }
+
+  const communityDegree = communities.map(() => 0);
+  for (const [nodeId, communityIndex] of communityByNode) {
+    communityDegree[communityIndex] =
+      (communityDegree[communityIndex] ?? 0) + (nodeDegree.get(nodeId) ?? 0);
+  }
+
+  let modularity = 0;
+  if (totalWeight > 0) {
+    const twoM = 2 * totalWeight;
+    for (let index = 0; index < communities.length; index += 1) {
+      if ((membersByCommunity[index]?.size ?? 0) === 0) continue;
+      const internalShare = (internalWeight[index] ?? 0) / totalWeight;
+      const degreeShare = (communityDegree[index] ?? 0) / twoM;
+      modularity += internalShare - degreeShare * degreeShare;
+    }
+  }
+
+  let densitySum = 0;
+  let densityCommunities = 0;
+  for (let index = 0; index < communities.length; index += 1) {
+    const size = membersByCommunity[index]?.size ?? 0;
+    if (size < 2) continue;
+    const possiblePairs = (size * (size - 1)) / 2;
+    const density = possiblePairs > 0 ? (internalPairs[index]?.size ?? 0) / possiblePairs : 0;
+    densitySum += Math.max(0, Math.min(1, density));
+    densityCommunities += 1;
+  }
+  const avgInternalEdgeDensity =
+    densityCommunities > 0 ? densitySum / densityCommunities : 0;
+  const crossCommunityEdgeRatio = totalWeight > 0 ? crossWeight / totalWeight : 0;
+
+  let weightedTopicPurity: number | undefined;
+  if (nodeDomainById) {
+    const lookupDomain = (nodeId: string): string | undefined => {
+      if (nodeDomainById instanceof Map) {
+        return nodeDomainById.get(nodeId);
+      }
+      if (Object.prototype.hasOwnProperty.call(nodeDomainById, nodeId)) {
+        return (nodeDomainById as Record<string, string>)[nodeId];
+      }
+      return undefined;
+    };
+    let weightedSum = 0;
+    let totalLabelled = 0;
+    for (const members of membersByCommunity) {
+      if (members.size === 0) continue;
+      const tally = new Map<string, number>();
+      let labelled = 0;
+      for (const nodeId of members) {
+        const domain = lookupDomain(nodeId);
+        if (typeof domain !== "string" || domain.length === 0) continue;
+        tally.set(domain, (tally.get(domain) ?? 0) + 1);
+        labelled += 1;
+      }
+      if (labelled === 0) continue;
+      let dominant = 0;
+      for (const count of tally.values()) {
+        if (count > dominant) dominant = count;
+      }
+      weightedSum += (dominant / labelled) * labelled;
+      totalLabelled += labelled;
+    }
+    weightedTopicPurity = totalLabelled > 0 ? weightedSum / totalLabelled : 0;
+  }
+
+  return {
+    modularity: roundMetric(modularity),
+    avgInternalEdgeDensity: roundMetric(avgInternalEdgeDensity),
+    crossCommunityEdgeRatio: roundMetric(crossCommunityEdgeRatio),
+    ...(weightedTopicPurity !== undefined
+      ? { weightedTopicPurity: roundMetric(weightedTopicPurity) }
+      : {}),
+  };
+}
+
 function slugify(text: string): string {
   return text
     .normalize("NFKC")

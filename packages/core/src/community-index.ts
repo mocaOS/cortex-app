@@ -33,7 +33,13 @@
  * - every returned number is finite.
  */
 
-import { bytesToFloat32, cosineFloat32 } from "./embedder.ts";
+import {
+  bytesToFloat32,
+  bytesToUint32,
+  cosineFloat32,
+  popcount32,
+  quantizeBinary,
+} from "./embedder.ts";
 import { minMaxNormalize } from "./fusion.ts";
 import { bindParams, type DatabaseHandle } from "./sqlite.ts";
 
@@ -54,6 +60,15 @@ const FTS_WEIGHT = 0.4;
 const FTS_ONLY_WEIGHT = 0.75;
 /** Cap on distinct query tokens handed to FTS5. */
 const MAX_FTS_TOKENS = 32;
+/**
+ * Dense leg scan bound. At or below this many stored community vectors the
+ * exact Float32 cosine scan is cheap enough (and stays byte-identical to the
+ * original loop). Above it, stage 1 shortlists by sign-bit Hamming distance
+ * before stage 2 decodes exact Float32 vectors for the shortlist only.
+ */
+const DENSE_EXACT_SCAN_LIMIT = 128;
+const DENSE_SHORTLIST_MIN = 64;
+const DENSE_SHORTLIST_MULTIPLIER = 8;
 
 // ---------------------------------------------------------------------------
 // Public shapes
@@ -116,6 +131,7 @@ interface FtsRow {
 
 interface VectorRow {
   community_id: string;
+  binary?: Uint8Array | null;
   float: Uint8Array | null;
 }
 
@@ -269,6 +285,7 @@ function denseLeg(
   embedderId: string,
   queryVector: Float32Array,
   minCosine: number,
+  topK: number,
 ): Map<string, number> {
   const scores = new Map<string, number>();
   const dim = queryVector.length;
@@ -277,25 +294,81 @@ function denseLeg(
   try {
     rows = db
       .prepare(
-        `SELECT community_id, float FROM community_summary_vectors
+        `SELECT community_id, binary, float FROM community_summary_vectors
          WHERE scope_id = ? AND embedder_id = ? AND dim = ?`,
       )
       .all<VectorRow>(...bindParams([scopeId, embedderId, dim]));
   } catch {
     return scores;
   }
-  for (const row of rows) {
+  const scoreRow = (row: VectorRow): void => {
+    if (typeof row.community_id !== "string" || row.community_id.length === 0) return;
+    if (!(row.float instanceof Uint8Array)) return;
+    if (row.float.byteLength < dim * 4) return;
+    const vector = bytesToFloat32(row.float);
+    if (vector.length !== dim) return;
+    const cosine = cosineFloat32(queryVector, vector);
+    if (!Number.isFinite(cosine)) return;
+    if (cosine < minCosine) return;
+    const prior = scores.get(row.community_id);
+    if (prior === undefined || cosine > prior) scores.set(row.community_id, cosine);
+  };
+
+  if (rows.length <= DENSE_EXACT_SCAN_LIMIT) {
+    // Exact scan path: unchanged from the original implementation.
+    for (const row of rows) scoreRow(row);
+    return scores;
+  }
+
+  // Stage 1: binary sign-bit Hamming shortlist. Rows carry a stored `binary`
+  // BLOB; a missing/short BLOB falls back to quantizing that row's float.
+  const words = Math.max(1, Math.ceil(dim / 32));
+  const queryBits = quantizeBinary(queryVector);
+  const shortlistSize = Math.max(topK * DENSE_SHORTLIST_MULTIPLIER, DENSE_SHORTLIST_MIN);
+  const candidates: Array<{
+    row: VectorRow;
+    distance: number;
+    communityId: string;
+    index: number;
+  }> = [];
+  for (let index = 0; index < rows.length; index += 1) {
+    const row = rows[index];
+    if (!row) continue;
     if (typeof row.community_id !== "string" || row.community_id.length === 0) continue;
     if (!(row.float instanceof Uint8Array)) continue;
     if (row.float.byteLength < dim * 4) continue;
-    const vector = bytesToFloat32(row.float);
-    if (vector.length !== dim) continue;
-    const cosine = cosineFloat32(queryVector, vector);
-    if (!Number.isFinite(cosine)) continue;
-    if (cosine < minCosine) continue;
-    const prior = scores.get(row.community_id);
-    if (prior === undefined || cosine > prior) scores.set(row.community_id, cosine);
+    let bits: Uint32Array | null = null;
+    if (row.binary instanceof Uint8Array && row.binary.byteLength >= words * 4) {
+      const decoded = bytesToUint32(row.binary);
+      if (decoded.length >= words) bits = decoded;
+    }
+    if (!bits) {
+      const vector = bytesToFloat32(row.float);
+      if (vector.length !== dim) continue;
+      bits = quantizeBinary(vector);
+    }
+    let distance = 0;
+    for (let w = 0; w < words; w += 1) {
+      distance += popcount32((bits[w] ?? 0) ^ (queryBits[w] ?? 0));
+    }
+    candidates.push({
+      row,
+      distance,
+      communityId: row.community_id,
+      index,
+    });
   }
+  // Deterministic order: Hamming asc, communityId asc, then source row order.
+  candidates.sort(
+    (a, b) =>
+      a.distance - b.distance ||
+      compareIds(a.communityId, b.communityId) ||
+      a.index - b.index,
+  );
+  const shortlist = candidates.slice(0, Math.max(1, Math.min(shortlistSize, candidates.length)));
+
+  // Stage 2: exact Float32 cosine on the shortlist only.
+  for (const entry of shortlist) scoreRow(entry.row);
   return scores;
 }
 
@@ -347,6 +420,7 @@ export function searchCommunityIndex(
         embedderId,
         queryVector as Float32Array,
         normalizeMinCosine(options.minCosine),
+        topK,
       )
     : new Map<string, number>();
 
