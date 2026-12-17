@@ -627,6 +627,106 @@ function candidateTokenCost(candidate: CoverageConstrainedCandidate): number {
   return cost;
 }
 
+/** Distinct provenance key used to deduplicate corroborating support. */
+function corroborationProvenanceKey(candidate: CoverageConstrainedCandidate): string {
+  if (hasIdentity(candidate.sourceKey)) return `source:${candidate.sourceKey}`;
+  if (hasIdentity(candidate.principalId)) return `principal:${candidate.principalId}`;
+  return `id:${candidate.id}`;
+}
+
+/**
+ * Whether two high-cosine independent candidates belong to the same claim
+ * scope. When either carries a `claimKey`, both must name the same claim; when
+ * neither does, counting falls back to the high-cosine cluster.
+ */
+function sameCorroborationClaimScope(
+  left: CoverageConstrainedCandidate,
+  right: CoverageConstrainedCandidate,
+): boolean {
+  const leftClaim = hasIdentity(left.claimKey) ? left.claimKey : undefined;
+  const rightClaim = hasIdentity(right.claimKey) ? right.claimKey : undefined;
+  if (leftClaim === undefined && rightClaim === undefined) return true;
+  return leftClaim === rightClaim;
+}
+
+function compareCanonicalText(left: string | undefined, right: string | undefined): number {
+  const leftValue = left ?? "";
+  const rightValue = right ?? "";
+  if (leftValue === rightValue) return 0;
+  return leftValue < rightValue ? -1 : 1;
+}
+
+function canonicalIdList(ids: readonly string[] | undefined): string {
+  if (ids === undefined) return "";
+  return [...ids].sort().join("\u0000");
+}
+
+function canonicalVector(vector: Float32Array | undefined): { length: number; values: number[] } {
+  if (vector === undefined) return { length: 0, values: [] };
+  const values: number[] = [];
+  for (let index = 0; index < vector.length; index += 1) {
+    const value = vector[index] ?? 0;
+    values.push(Number.isNaN(value) ? 0 : value);
+  }
+  return { length: vector.length, values };
+}
+
+/**
+ * Total canonical order over raw input candidates:
+ * `(id ASC, relevance DESC, sourceKey ASC, principalId ASC, claimKey ASC)`
+ * followed by deterministic field tie-breakers. Sorting by this order before
+ * indexing makes duplicate-id collapse and every tie-break independent of the
+ * caller's input permutation.
+ */
+function compareCoverageCandidatesCanonical(
+  left: CoverageConstrainedCandidate,
+  right: CoverageConstrainedCandidate,
+): number {
+  if (left.id !== right.id) return left.id < right.id ? -1 : 1;
+
+  const leftRelevance = coverageRelevance(left.relevance);
+  const rightRelevance = coverageRelevance(right.relevance);
+  if (leftRelevance !== rightRelevance) return rightRelevance - leftRelevance;
+
+  const sourceOrder = compareCanonicalText(left.sourceKey, right.sourceKey);
+  if (sourceOrder !== 0) return sourceOrder;
+  const principalOrder = compareCanonicalText(left.principalId, right.principalId);
+  if (principalOrder !== 0) return principalOrder;
+  const claimOrder = compareCanonicalText(left.claimKey, right.claimKey);
+  if (claimOrder !== 0) return claimOrder;
+
+  const leftFacets = coverageFacetList(left.facets).sort().join("\u0000");
+  const rightFacets = coverageFacetList(right.facets).sort().join("\u0000");
+  if (leftFacets !== rightFacets) return leftFacets < rightFacets ? -1 : 1;
+
+  const costOrder = candidateTokenCost(left) - candidateTokenCost(right);
+  if (costOrder !== 0) return costOrder;
+
+  const contradictsOrder = compareCanonicalText(
+    canonicalIdList(left.contradictsIds),
+    canonicalIdList(right.contradictsIds),
+  );
+  if (contradictsOrder !== 0) return contradictsOrder;
+
+  const chainOrder = compareCanonicalText(
+    canonicalIdList(left.chainIds),
+    canonicalIdList(right.chainIds),
+  );
+  if (chainOrder !== 0) return chainOrder;
+
+  const leftVector = canonicalVector(left.vector);
+  const rightVector = canonicalVector(right.vector);
+  if (leftVector.length !== rightVector.length) {
+    return leftVector.length - rightVector.length;
+  }
+  for (let index = 0; index < leftVector.length; index += 1) {
+    const leftValue = leftVector.values[index] ?? 0;
+    const rightValue = rightVector.values[index] ?? 0;
+    if (leftValue !== rightValue) return leftValue < rightValue ? -1 : 1;
+  }
+  return 0;
+}
+
 /**
  * Greedy submodular Coverage-Constrained Evidence-Set Selector.
  *
@@ -656,7 +756,20 @@ export function selectCoverageConstrainedSet(
   candidates: readonly CoverageConstrainedCandidate[],
   options: CoverageConstrainedOptions = { k: 0 },
 ): CoverageConstrainedResult {
-  const pool = candidates ?? [];
+  // Canonicalize input order BEFORE indexing: duplicate ids collapse to the
+  // canonical highest-relevance entry, and every downstream tie-break is
+  // independent of the caller's array permutation.
+  const canonicalCandidates = [...(candidates ?? [])].sort(
+    compareCoverageCandidatesCanonical,
+  );
+  const pool: CoverageConstrainedCandidate[] = [];
+  const seenCandidateIds = new Set<string>();
+  for (const candidate of canonicalCandidates) {
+    if (candidate === undefined) continue;
+    if (seenCandidateIds.has(candidate.id)) continue;
+    seenCandidateIds.add(candidate.id);
+    pool.push(candidate);
+  }
   const count = pool.length;
   const budget = Math.max(0, Math.floor(options.k));
   const tokenBudget =
@@ -785,7 +898,7 @@ export function selectCoverageConstrainedSet(
     if (candidate === undefined) return 0;
     const conflictSet = conflictPartners[candidateIndex];
     let worstPenalty = 0;
-    let corroborators = 0;
+    const corroboratorProvenance = new Set<string>();
     let maxCorroborationCos = 0;
 
     for (const selectedIndex of selectedIndices) {
@@ -804,8 +917,13 @@ export function selectCoverageConstrainedSet(
         cos >= CORROBORATION_SIMILARITY_THRESHOLD &&
         areIndependentSources(candidate, other)
       ) {
-        corroborators += 1;
-        if (cos > maxCorroborationCos) maxCorroborationCos = cos;
+        // Count distinct provenance keys only (two chunks from the same
+        // source never double-count), and scope the count to the candidate's
+        // claimKey when present so unrelated claims keep independent caps.
+        if (sameCorroborationClaimScope(candidate, other)) {
+          corroboratorProvenance.add(corroborationProvenanceKey(other));
+          if (cos > maxCorroborationCos) maxCorroborationCos = cos;
+        }
         continue;
       }
       if (cos >= SAME_SOURCE_DUPLICATE_THRESHOLD) {
@@ -813,10 +931,12 @@ export function selectCoverageConstrainedSet(
       }
     }
 
-    // `maxCorroborations` counts total corroborating members for the claim
-    // (the first member, already selected, plus up to `max - 1` partners). A
-    // candidate that would exceed the cap pays the beyond-cap penalty.
-    if (corroborators > 0 && corroborators >= maxCorroborations) {
+    // `maxCorroborations` counts distinct corroborating provenance sources
+    // for the claim (the first source already selected plus up to `max - 1`
+    // independent partners). A candidate that would exceed the cap pays the
+    // beyond-cap penalty.
+    const corroboratorCount = corroboratorProvenance.size;
+    if (corroboratorCount > 0 && corroboratorCount >= maxCorroborations) {
       worstPenalty = Math.max(
         worstPenalty,
         BEYOND_CORROBORATION_CAP_PENALTY * maxCorroborationCos,
@@ -868,7 +988,7 @@ export function selectCoverageConstrainedSet(
       const candidate = pool[index];
       if (candidate === undefined) continue;
       const cost = candidateTokenCost(candidate);
-      if (tokenBudget !== undefined && tokenUsed + cost > tokenBudget + COVERAGE_TIE_EPSILON) {
+      if (tokenBudget !== undefined && tokenUsed + cost > tokenBudget) {
         continue;
       }
       const redundancyPenalty = redundancyFor(index);

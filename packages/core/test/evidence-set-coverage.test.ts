@@ -45,6 +45,12 @@ function vectorAtCosine(cos: number): Float32Array {
   return unitVector([clamped, Math.sqrt(Math.max(0, 1 - clamped * clamped)), 0]);
 }
 
+/** Unit vector at `degrees` in the xy-plane (x-axis = 0 degrees). */
+function vectorAtAngle(degrees: number): Float32Array {
+  const radians = (degrees * Math.PI) / 180;
+  return unitVector([Math.cos(radians), Math.sin(radians), 0]);
+}
+
 function cosine(left: Float32Array | undefined, right: Float32Array | undefined): number {
   if (left === undefined || right === undefined) return 0;
   const length = Math.min(left.length, right.length);
@@ -290,6 +296,199 @@ describe("selectCoverageConstrainedSet — bridge completeness", () => {
   });
 });
 
+describe("selectCoverageConstrainedSet — corroboration cap provenance and claim scope", () => {
+  const corroborationBase = (): CoverageConstrainedCandidate[] => [
+    {
+      id: "source-a-chunk-1",
+      relevance: 0.95,
+      facets: ["facet:1"],
+      sourceKey: "doc://source-a",
+      vector: vectorAtAngle(25),
+    },
+    {
+      id: "source-a-chunk-2",
+      relevance: 0.93,
+      facets: ["facet:2"],
+      sourceKey: "doc://source-a",
+      vector: vectorAtAngle(-25),
+    },
+    {
+      id: "source-b",
+      relevance: 0.60,
+      facets: ["facet:3"],
+      sourceKey: "doc://source-b",
+      vector: unitVector([1, 0, 0]),
+    },
+    {
+      id: "competitor-d",
+      relevance: 0.50,
+      facets: ["facet:3"],
+      sourceKey: "doc://source-d",
+      vector: unitVector([0, 0, 1]),
+    },
+  ];
+
+  test("two chunks from the same sourceKey do not consume the corroboration cap for a second independent source", () => {
+    const candidates = corroborationBase();
+    // Sanity on the geometry: both source-a chunks are cosine ~0.906 to
+    // source-b, while source-a chunks are only ~0.643 to each other.
+    expect(cosine(candidates[0]!.vector, candidates[2]!.vector)).toBeGreaterThanOrEqual(
+      0.90,
+    );
+    expect(cosine(candidates[1]!.vector, candidates[2]!.vector)).toBeGreaterThanOrEqual(
+      0.90,
+    );
+    expect(cosine(candidates[0]!.vector, candidates[1]!.vector)).toBeLessThan(0.88);
+
+    const result = selectCoverageConstrainedSet(candidates, { k: 3 });
+    const selectedIds = result.selected.map((candidate) => candidate.id);
+
+    expect(selectedIds).toContain("source-a-chunk-1");
+    expect(selectedIds).toContain("source-a-chunk-2");
+    expect(selectedIds).toContain("source-b");
+    expect(selectedIds).not.toContain("competitor-d");
+    expect(result.redundancyPenalized).not.toContain("source-b");
+  });
+
+  test("distinct claimKeys maintain independent corroboration caps", () => {
+    const withClaimKeys = (claimKeyForB: string): CoverageConstrainedCandidate[] =>
+      corroborationBase().map((candidate) => {
+        if (candidate.id.startsWith("source-a")) {
+          return { ...candidate, claimKey: "claim:1" };
+        }
+        if (candidate.id === "source-b") {
+          return { ...candidate, claimKey: claimKeyForB };
+        }
+        return candidate;
+      });
+
+    // Two distinct sources (source-a and source-c) already support claim:1 so
+    // the per-claim cap is at two distinct provenance keys.
+    const claimOneCandidates = withClaimKeys("claim:1").map((candidate) => {
+      if (candidate.id === "source-a-chunk-2") {
+        return { ...candidate, sourceKey: "doc://source-c" };
+      }
+      return candidate;
+    });
+    const capped = selectCoverageConstrainedSet(claimOneCandidates, { k: 3 });
+    expect(capped.selected.map((candidate) => candidate.id)).not.toContain("source-b");
+
+    // Same geometry and same two claim:1 sources selected, but source-b now
+    // carries an unrelated claimKey: claim:1's two distinct sources must not
+    // consume claim:2's cap.
+    const independentCandidates = claimOneCandidates.map((candidate) =>
+      candidate.id === "source-b"
+        ? { ...candidate, claimKey: "claim:2" }
+        : candidate,
+    );
+    const independent = selectCoverageConstrainedSet(independentCandidates, { k: 3 });
+    expect(independent.selected.map((candidate) => candidate.id)).toContain("source-b");
+    expect(independent.redundancyPenalized).not.toContain("source-b");
+  });
+});
+
+describe("selectCoverageConstrainedSet — canonical duplicate-ID and malformed-input determinism", () => {
+  const duplicatePool: CoverageConstrainedCandidate[] = [
+    {
+      id: "dup",
+      relevance: 0.4,
+      facets: ["facet:b"],
+      sourceKey: "doc://dup-low",
+      vector: new Float32Array([1, 0]),
+    },
+    {
+      id: "dup",
+      relevance: 0.9,
+      facets: ["facet:a"],
+      sourceKey: "doc://dup-high",
+      vector: new Float32Array([1, 0, 0]),
+    },
+    // Missing facets + zero-norm vector.
+    { id: "nofacets", relevance: 0.7, vector: new Float32Array([0, 0, 0]) },
+    // Mismatched vector lengths against `long`.
+    { id: "short", relevance: 0.6, facets: ["facet:b"], vector: new Float32Array([1, 0]) },
+    {
+      id: "long",
+      relevance: 0.5,
+      facets: ["facet:c"],
+      vector: new Float32Array([1, 0, 0, 0]),
+    },
+    { id: "novector", relevance: 0.8, facets: ["facet:a"], sourceKey: "doc://novec" },
+    // Same id + same relevance: canonical order falls to sourceKey ASC.
+    {
+      id: "tie",
+      relevance: 0.55,
+      facets: ["facet:c"],
+      sourceKey: "doc://z",
+      vector: new Float32Array([1, 0, 0]),
+    },
+    {
+      id: "tie",
+      relevance: 0.55,
+      facets: ["facet:c"],
+      sourceKey: "doc://a",
+      vector: new Float32Array([1, 0, 0]),
+    },
+  ];
+
+  const summarizeDetailed = (
+    result: ReturnType<typeof selectCoverageConstrainedSet>,
+  ) => ({
+    selected: result.selected.map((candidate) => ({
+      id: candidate.id,
+      relevance: candidate.relevance,
+      sourceKey: candidate.sourceKey ?? null,
+      facets: [...(candidate.facets ?? [])],
+    })),
+    dropped: result.dropped.map((candidate) => ({
+      id: candidate.id,
+      relevance: candidate.relevance,
+      sourceKey: candidate.sourceKey ?? null,
+      facets: [...(candidate.facets ?? [])],
+    })),
+    coverageFraction: result.coverageFraction,
+    corroboratedPairs: result.corroboratedPairs,
+    preservedConflicts: result.preservedConflicts,
+    redundancyPenalized: result.redundancyPenalized,
+  });
+
+  test("collapses duplicate ids to the canonical highest-relevance entry and is shuffle-invariant", () => {
+    const permutations: CoverageConstrainedCandidate[][] = [
+      duplicatePool,
+      [...duplicatePool].reverse(),
+      [
+        duplicatePool[3]!,
+        duplicatePool[0]!,
+        duplicatePool[7]!,
+        duplicatePool[4]!,
+        duplicatePool[1]!,
+        duplicatePool[6]!,
+        duplicatePool[2]!,
+        duplicatePool[5]!,
+      ],
+    ];
+    for (const options of [{ k: 3 }, { k: 6 }]) {
+      const reference = selectCoverageConstrainedSet(duplicatePool, options);
+      const expected = summarizeDetailed(reference);
+      for (const permutation of permutations) {
+        const actual = selectCoverageConstrainedSet(permutation, options);
+        expect(summarizeDetailed(actual)).toEqual(expected);
+      }
+
+      const allReturned = [...reference.selected, ...reference.dropped];
+      const dupEntries = allReturned.filter((candidate) => candidate.id === "dup");
+      expect(dupEntries).toHaveLength(1);
+      expect(dupEntries[0]?.relevance).toBe(0.9);
+      expect(dupEntries[0]?.sourceKey).toBe("doc://dup-high");
+
+      const tieEntries = allReturned.filter((candidate) => candidate.id === "tie");
+      expect(tieEntries).toHaveLength(1);
+      expect(tieEntries[0]?.sourceKey).toBe("doc://a");
+      expect(allReturned).toHaveLength(6);
+    }
+  });
+});
+
 describe("selectCoverageConstrainedSet — hard k, tokenBudget and determinism", () => {
   const pool: CoverageConstrainedCandidate[] = [
     {
@@ -350,7 +549,7 @@ describe("selectCoverageConstrainedSet — hard k, tokenBudget and determinism",
     expect(negative.dropped).toHaveLength(pool.length);
   });
 
-  test("respects optional tokenBudget as a hard ceiling", () => {
+  test("respects optional tokenBudget as an exact hard ceiling (zero overflow)", () => {
     const result = selectCoverageConstrainedSet(pool, { k: 5, tokenBudget: 8 });
     const spent = result.selected.reduce(
       (sum, candidate) => sum + (candidate.tokenCost ?? 0),
@@ -362,6 +561,36 @@ describe("selectCoverageConstrainedSet — hard k, tokenBudget and determinism",
     const zeroBudget = selectCoverageConstrainedSet(pool, { k: 5, tokenBudget: 0 });
     expect(zeroBudget.selected).toEqual([]);
     expect(zeroBudget.dropped).toHaveLength(pool.length);
+
+    // Even a sub-ULP-looking overflow (5e-10 over budget) must be rejected;
+    // no epsilon slack is allowed on the token budget.
+    const overByFraction: CoverageConstrainedCandidate[] = [
+      {
+        id: "over-by-5e-10",
+        relevance: 0.99,
+        facets: ["facet:1"],
+        tokenCost: 1 + 5e-10,
+      },
+    ];
+    const rejected = selectCoverageConstrainedSet(overByFraction, {
+      k: 1,
+      tokenBudget: 1,
+    });
+    expect(rejected.selected).toEqual([]);
+    expect(rejected.dropped.map((candidate) => candidate.id)).toEqual([
+      "over-by-5e-10",
+    ]);
+
+    const exactFit: CoverageConstrainedCandidate[] = [
+      { id: "exact-fit", relevance: 0.99, facets: ["facet:1"], tokenCost: 1 },
+    ];
+    const accepted = selectCoverageConstrainedSet(exactFit, {
+      k: 1,
+      tokenBudget: 1,
+    });
+    expect(accepted.selected.map((candidate) => candidate.id)).toEqual([
+      "exact-fit",
+    ]);
   });
 
   test("deterministic under shuffled inputs", () => {
