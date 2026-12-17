@@ -79,8 +79,10 @@ import {
   EXTENDED_SUITE_ORDER,
   extendedDocumentSourceUri,
   loadExtendedSuite,
+  redundancyAt8,
   scoreCrossdocSynthesis,
   scoreMultihopHiddenBridge,
+  themeCoverageAt8,
   type ExtendedSuiteId,
   type ExtendedSuiteSlice,
 } from "./suites-multihop.ts";
@@ -1114,11 +1116,12 @@ export function createTierStack(tier: TierId, options: StackOptions): TierStack 
         );
         decomposerLabel = sanitizeModelName(model);
       }
-      if (tier === "tier-d-full") {
+      if (tier === "tier-d-full" && decomposerOnD) {
         // Tier D is the only tier with an LLM role, so it is also the only tier
         // that can screen retrieved triple facts (HippoRAG-2 recognition memory).
         // The engine consults this filter on every recall where `tripleIndex`
-        // yields candidates; it always fails open.
+        // yields candidates; it always fails open. The Wave 41 "D graph-only"
+        // arm (`disableDecomposer`) omits it too so query time stays 0 LLM calls.
         recognitionFilter = new CountingRecognitionFilter(
           new HttpRecognitionFilter({
             baseUrl,
@@ -1635,6 +1638,73 @@ interface ExtendedSuiteQueryLike {
   synthesisType?: string;
 }
 
+/**
+ * Wave 41: one query's contribution to its suite's exact primary metric.
+ *
+ * Mirrors the per-suite aggregation in `scoreSuite` / `scoreExtendedSuite` so
+ * `pairedVsC` compares the same quantity the headline suite score reports:
+ * `musique_2wiki` = 0.5·SupportRecall@5 + 0.5·nDCG@10,
+ * `multihop_hidden_bridge` = 0.5·AllSupport@5 + 0.5·nDCG@10,
+ * `crossdoc_synthesis` = mean(ThemeCoverage@8, EvidenceRecall@8, 1-Redundancy@8),
+ * retrieval suites = nDCG@10, and `graphrag_governance` by query kind
+ * (theme coverage / alias recall@5 / contested top-5 / forbidden-free gate).
+ */
+function queryPrimaryScore(
+  slice: AnySuiteSlice,
+  query: SuiteQuery,
+  outcome: QueryOutcome | undefined,
+  themeByDoc: Map<string, string>,
+): number {
+  const ranked = outcome?.ranked ?? [];
+  const relevant = new Map(Object.entries(query.relevance ?? {}));
+  const required = query.required ?? [...relevant.keys()];
+  const top5 = new Set(ranked.slice(0, 5));
+  switch (slice.id) {
+    case "musique_2wiki": {
+      return 0.5 * recallAtK(ranked, new Set(required), 5) + 0.5 * ndcgAtK(ranked, relevant, 10);
+    }
+    case "beir_scifact":
+    case "longmemeval":
+    case "crosslingual_semantic": {
+      return ndcgAtK(ranked, relevant, 10);
+    }
+    case "graphrag_governance": {
+      const themes = query.themes ?? [];
+      if (themes.length > 0) return themeCoverage(ranked, themes, themeByDoc, 8);
+      if (query.id.includes(":alias:")) {
+        return recallAtK(ranked, new Set(required), 5);
+      }
+      const contested = query.contestedDocs ?? [];
+      const forbiddenTokens = query.forbiddenTokens ?? [];
+      const forgotten = new Set(query.forgottenDocIds ?? []);
+      const haystack = `${ranked.join(" ")}\n${(outcome?.contents ?? []).join("\n")}`.toLowerCase();
+      const forbiddenHit =
+        forbiddenTokens.some((token) => haystack.includes(token.toLowerCase())) ||
+        ranked.some((id) => forgotten.has(id));
+      if (contested.length > 0) {
+        if (forbiddenHit) return 0;
+        return contested.filter((id) => top5.has(id)).length / contested.length;
+      }
+      if (forbiddenTokens.length > 0 || forgotten.size > 0) return forbiddenHit ? 0 : 1;
+      return ndcgAtK(ranked, relevant, 10);
+    }
+    case "multihop_hidden_bridge": {
+      const allSupport5 = required.length > 0 && required.every((id) => top5.has(id)) ? 1 : 0;
+      return 0.5 * allSupport5 + 0.5 * ndcgAtK(ranked, relevant, 10);
+    }
+    case "crossdoc_synthesis": {
+      const themeCoverage8 = themeCoverageAt8(ranked, query.themes ?? [], themeByDoc);
+      const evidenceRecall8 = recallAtK(ranked, new Set(required), 8);
+      const redundancy8 = redundancyAt8(ranked, themeByDoc);
+      return mean([themeCoverage8, evidenceRecall8, 1 - redundancy8]);
+    }
+    default: {
+      const exhaustive: never = slice;
+      throw new Error(`no primary score for suite ${String(exhaustive)}`);
+    }
+  }
+}
+
 /* ------------------------------------------------------------------ runner */
 
 export interface RunOptions {
@@ -1742,6 +1812,7 @@ async function recallFor(
   useDecomposer: boolean,
   ablation?: RecallAblationFlags,
   wave28?: { routerTau?: number; conformalAlpha?: number },
+  disableRecognitionFilter = false,
 ): Promise<QueryOutcome> {
   const started = performance.now();
   const response = await session.engine.recall({
@@ -1750,6 +1821,9 @@ async function recallFor(
     k: 10,
     rerank: true,
     ...(useDecomposer ? { useDecomposer: true } : {}),
+    // Wave 41: the D graph-only arm explicitly disables recognition screening
+    // as well, so all query-time LLM legs are off (0 LLM calls at query time).
+    ...(disableRecognitionFilter ? { useRecognitionFilter: false } : {}),
     ...(ablation ? { ablation } : {}),
     ...(wave28?.routerTau !== undefined ? { routerTau: wave28.routerTau } : {}),
     ...(wave28?.conformalAlpha !== undefined ? { conformalAlpha: wave28.conformalAlpha } : {}),
@@ -1816,6 +1890,10 @@ async function runSuiteOnTier(
   // default, Tier C only when `enableDecomposerOnC` attached one, and never
   // when `disableDecomposer` left Tier D graph-only).
   const useDecomposer = Boolean(stack.decomposer);
+  // The D graph-only arm has no recognition filter; pass the explicit off flag
+  // so even a stale engine default cannot spend a query-time LLM call.
+  const disableRecognitionFilter =
+    stack.tier === "tier-d-full" && stack.recognitionFilter === undefined;
 
   try {
     // Learn a remote embedder's width before ingest/recall uses `dim`.
@@ -1933,7 +2011,15 @@ async function runSuiteOnTier(
           ? { conformalAlpha: options.conformalAlpha }
           : undefined;
     for (const query of slice.queries) {
-      const outcome = await recallFor(session, query, stack, useDecomposer, options.ablation, wave28);
+      const outcome = await recallFor(
+        session,
+        query,
+        stack,
+        useDecomposer,
+        options.ablation,
+        wave28,
+        disableRecognitionFilter,
+      );
       outcomes.push(outcome);
       if (outcome.router?.route === "escalated") {
         routerAccumulator.escalated += 1;
@@ -2003,12 +2089,12 @@ async function runSuiteOnTier(
       if (hit || outcome.ranked.some((id) => forgotten.has(id))) forbiddenHits += 1;
     }
 
-    // Wave 41: per-query primary scores (always recorded, independent of
+    // Wave 41: per-query suite-primary scores (always recorded, independent of
     // `--dump-queries`) are the join key for the paired D-vs-C comparison.
     const queryScores: PairedQueryScore[] = slice.queries.map((query, index) => ({
       suite: slice.id,
       queryId: query.id,
-      score: queryScoreRecord(stack, slice, query, outcomes[index]).score,
+      score: queryPrimaryScore(slice, query, outcomes[index], themeByDoc),
     }));
 
     // Wave 41: per-query support samples for failure-stage attribution. A

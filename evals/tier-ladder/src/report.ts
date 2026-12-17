@@ -295,9 +295,12 @@ export function matchedFastBaselineP50(
 
 const SUPPORT_CONTEXT_BUDGETS = [512, 1024, 2048, 4096] as const;
 
-/** Estimated token count of one content string (`ceil(len / 4)`). */
+/**
+ * Coarse token estimate matching `packages/core/src/excerpt.ts`: four
+ * characters per token, never less than one token.
+ */
 export function estimateContentTokens(content: string): number {
-  return Math.ceil(content.length / 4);
+  return Math.max(1, Math.ceil(content.length / 4));
 }
 
 /**
@@ -351,9 +354,11 @@ export function summarizeSupportAttribution(
     }
     addStage(suite, stage);
 
-    // Grounded-context budget coverage: every required id must have been
-    // retrieved with its content, and the sum of `ceil(len / 4)` token
-    // estimates across those contents must fit inside the budget.
+    // Grounded-context budget coverage over the returned (packed) supporting
+    // excerpts: every required id must have been retrieved with non-empty
+    // content, and the sum of `max(1, ceil(len / 4))` token estimates across
+    // those contents must fit inside the budget. Missing and empty/whitespace
+    // content is incomplete, never a "0-token complete" excerpt.
     const contentById = new Map<string, string>();
     for (const [index, id] of sample.ranked.entries()) {
       if (contentById.has(id)) continue;
@@ -364,7 +369,7 @@ export function summarizeSupportAttribution(
     let tokens = 0;
     for (const id of sample.supportIds) {
       const content = contentById.get(id);
-      if (content === undefined) {
+      if (content === undefined || content.trim().length === 0) {
         complete = false;
         break;
       }
@@ -405,18 +410,41 @@ function mulberry32(seed: number): () => number {
   };
 }
 
-/** Exact two-sided sign test over non-tied pairs (binomial p = 0.5). */
-function signTestTwoSided(wins: number, losses: number): number {
+/**
+ * Exact two-sided sign test over non-tied pairs (binomial p = 0.5).
+ *
+ * Probabilities are summed in log-space with loop-computed log-factorials so
+ * large-n cases stay exact and cannot underflow: `n = 2000` balanced used to
+ * evaluate `0.5^2000 = 0` and return `0` instead of `1`.
+ */
+export function signTestTwoSided(wins: number, losses: number): number {
   const n = wins + losses;
   if (n === 0) return 1;
+  if (wins === losses) return 1;
   const k = Math.min(wins, losses);
-  let term = Math.pow(0.5, n);
-  let tail = term;
-  for (let i = 1; i <= k; i += 1) {
-    term *= (n - i + 1) / i;
-    tail += term;
+  const logFactorials = new Array<number>(n + 1);
+  logFactorials[0] = 0;
+  for (let i = 1; i <= n; i += 1) {
+    logFactorials[i] = (logFactorials[i - 1] ?? 0) + Math.log(i);
   }
-  return Math.min(1, 2 * tail);
+  const logN = logFactorials[n] ?? 0;
+  const logTerms: number[] = [];
+  let maxLog = Number.NEGATIVE_INFINITY;
+  for (let i = 0; i <= k; i += 1) {
+    const logTerm =
+      logN - (logFactorials[i] ?? 0) - (logFactorials[n - i] ?? 0) - n * Math.LN2;
+    logTerms.push(logTerm);
+    if (logTerm > maxLog) maxLog = logTerm;
+  }
+  let scaledSum = 0;
+  for (const logTerm of logTerms) scaledSum += Math.exp(logTerm - maxLog);
+  const logTail = maxLog + Math.log(scaledSum);
+  const p = 2 * Math.exp(logTail);
+  if (!Number.isFinite(p)) return 1;
+  if (p <= 0) return Number.MIN_VALUE;
+  // Trim the last log/exp rounding noise (e.g. 0.6249999999999999 -> 0.625)
+  // while preserving 12 significant digits and tiny probabilities.
+  return Number(Math.min(1, p).toPrecision(12));
 }
 
 /** Linear-interpolated quantile of an ascending-sorted sample. */
@@ -644,9 +672,10 @@ export interface SupportSuiteAttribution extends SupportStageCounts {
 
 /**
  * Fraction of support queries whose required evidence contents fit inside
- * each estimated-token budget. A query only counts as complete at a budget
- * when every required support id was retrieved and the sum of
- * `ceil(content.length / 4)` over those contents is at most the budget.
+ * each estimated-token budget. Budgets evaluate the returned (packed)
+ * supporting excerpts: a query only counts as complete at a budget when every
+ * required support id was retrieved with non-empty content and the sum of
+ * `max(1, ceil(content.length / 4))` over those contents is at most the budget.
  */
 export interface SupportBudgetCoverage {
   "512": number;
@@ -1307,7 +1336,7 @@ export function renderComparisonMarkdown(report: TierLadderReport): string {
     lines.push("## Missing-support failure-stage attribution");
     lines.push("");
     lines.push(
-      "Every query carrying required/gold support ids lands in one stage: `allInTop5` = all required ids in the top 5, `top10 not top5` = all required ids in the top 10 but not all in top 5, `missing from top10` = at least one required id outside the top 10. Context-fit is the fraction of support queries whose required evidence contents fit inside 512 / 1024 / 2048 / 4096 estimated tokens (`ceil(len/4)`).",
+      "Every query carrying required/gold support ids lands in one stage: `allInTop5` = all required ids in the top 5, `top10 not top5` = all required ids in the top 10 but not all in top 5, `missing from top10` = at least one required id outside the top 10. Context-fit is the fraction of support queries whose returned (packed) supporting excerpts are non-empty, cover every required id, and fit inside 512 / 1024 / 2048 / 4096 estimated tokens (`max(1, ceil(len/4))`).",
     );
     lines.push("");
     lines.push(

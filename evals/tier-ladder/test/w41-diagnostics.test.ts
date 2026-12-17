@@ -17,10 +17,22 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import { parseCliArgs, runTierLadder, usageText } from "../src/run.ts";
 import {
+  RunEmbeddingCache,
+  createMockFetch,
+  createTierStack,
+  freshMockStats,
+  freshUsage,
+  parseCliArgs,
+  readLadderEnv,
+  runTierLadder,
+  usageText,
+} from "../src/run.ts";
+import {
+  estimateContentTokens,
   findLeaks,
   renderComparisonMarkdown,
+  signTestTwoSided,
   summarizePairedComparison,
   summarizeSupportAttribution,
   supportStage,
@@ -30,6 +42,21 @@ import {
 
 const cacheDir = mkdtempSync(join(tmpdir(), "cortex-w41-cache-"));
 afterAll(() => rmSync(cacheDir, { recursive: true, force: true }));
+
+function tierDStack(disableDecomposer: boolean) {
+  const usage = freshUsage();
+  const cache = new RunEmbeddingCache(usage);
+  const mockStats = freshMockStats();
+  return createTierStack("tier-d-full", {
+    mock: true,
+    envConfig: readLadderEnv({}),
+    usage,
+    cache,
+    mockFetch: createMockFetch(mockStats),
+    mockStats,
+    ...(disableDecomposer ? { disableDecomposer: true } : {}),
+  });
+}
 
 const mockBase = {
   scale: "quick" as const,
@@ -75,6 +102,19 @@ describe("wave 41 — 2×2 causal decomposition", () => {
     expect(tier?.routerStats).toBeUndefined();
     // Default mock runs stay deterministic: no executedAt unless requested.
     expect(graphOnly.executedAt).toBeUndefined();
+
+    // The recognition filter is an LLM leg too: the graph-only arm omits it
+    // entirely so query time spends literally zero LLM calls.
+    const defaultStack = tierDStack(false);
+    const graphOnlyStack = tierDStack(true);
+    expect(defaultStack.recognitionFilter).toBeDefined();
+    expect(defaultStack.decomposer).toBeDefined();
+    expect(graphOnlyStack.recognitionFilter).toBeUndefined();
+    expect(graphOnlyStack.decomposer).toBeUndefined();
+    expect(graphOnlyStack.labels.decomposer).toBeNull();
+    expect(graphOnly.mockStats?.recognitions ?? 0).toBe(0);
+    expect(graphOnly.mockStats?.heavyRounds ?? 0).toBe(0);
+    expect(graphOnly.mockStats?.decompositions ?? 0).toBe(0);
   });
 
   test("enableDecomposerOnC attaches the decomposer on Tier C without graph enrichment", async () => {
@@ -220,6 +260,29 @@ describe("wave 41 — missing-support failure-stage attribution", () => {
       "4096": 0.6,
     });
   });
+
+  test("empty, whitespace-only or missing content is never counted as complete", () => {
+    // Matches packages/core/src/excerpt.ts: at least 1 token for any string.
+    expect(estimateContentTokens("")).toBe(1);
+    expect(estimateContentTokens("a")).toBe(1);
+    expect(estimateContentTokens("abcde")).toBe(2);
+
+    const summary = summarizeSupportAttribution([
+      { suite: "s", supportIds: ["e1"], ranked: ["e1"], rankedContents: [""] },
+      { suite: "s", supportIds: ["e2"], ranked: ["e2"], rankedContents: ["   \n\t "] },
+      { suite: "s", supportIds: ["e3"], ranked: ["e3"] }, // content missing entirely
+    ]);
+    expect(summary).toBeDefined();
+    if (!summary) return;
+    expect(summary.totalQueries).toBe(3);
+    expect(summary.allInTop5).toBe(3);
+    expect(summary.completeGroundedContextAtBudgets).toEqual({
+      "512": 0,
+      "1024": 0,
+      "2048": 0,
+      "4096": 0,
+    });
+  });
 });
 
 describe("wave 41 — paired D-vs-C statistics", () => {
@@ -331,6 +394,42 @@ describe("wave 41 — paired D-vs-C statistics", () => {
     expect(multi?.bySuite.reduce((sum, entry) => sum + entry.n, 0)).toBe(multi?.n);
   });
 
+  test("signTestTwoSided stays exact in log space for large n", () => {
+    // n = 2000 balanced: mathematically 1 (previously 0.5^2000 underflowed to 0).
+    expect(signTestTwoSided(1000, 1000)).toBe(1);
+    // n = 280, 160 wins / 120 losses: exact two-sided binomial p = 0.0196067…
+    const p = signTestTwoSided(160, 120);
+    expect(p).toBeGreaterThan(0);
+    expect(p).toBeCloseTo(0.01960672729028148, 10);
+    // Extreme imbalance stays non-zero in log space instead of underflowing.
+    expect(signTestTwoSided(2000, 0)).toBeGreaterThan(0);
+  });
+
+  test("pairedVsC per-suite mean delta matches the suite primary score difference", async () => {
+    const report = await runTierLadder({
+      ...mockBase,
+      tiers: ["tier-c-embeddings", "tier-d-full"],
+      suites: ["multihop_hidden_bridge", "crossdoc_synthesis"],
+    });
+    const tierC = report.tiers.find((tier) => tier.tier === "C");
+    const tierD = report.tiers.find((tier) => tier.tier === "D");
+    const paired = tierD?.pairedVsC;
+    expect(tierC).toBeDefined();
+    expect(tierD).toBeDefined();
+    expect(paired).toBeDefined();
+    if (!tierC || !tierD || !paired) return;
+    for (const suiteId of ["multihop_hidden_bridge", "crossdoc_synthesis"] as const) {
+      const cScore = tierC.suites.find((suite) => suite.suite === suiteId)?.score;
+      const dScore = tierD.suites.find((suite) => suite.suite === suiteId)?.score;
+      const bucket = paired.bySuite.find((entry) => entry.suite === suiteId);
+      expect(cScore).toBeDefined();
+      expect(dScore).toBeDefined();
+      expect(bucket).toBeDefined();
+      expect(bucket?.n).toBeGreaterThan(0);
+      expect(bucket?.meanDelta ?? Number.NaN).toBeCloseTo((dScore ?? 0) - (cScore ?? 0), 4);
+    }
+  });
+
   test("a real C+D mock ladder attaches pairedVsC to Tier D, repeatably", async () => {
     const options = {
       ...mockBase,
@@ -382,6 +481,8 @@ describe("wave 41 — markdown rendering & honest execution metadata", () => {
     expect(markdown).toContain("## Missing-support failure-stage attribution");
     expect(markdown).toContain("## Paired D vs C per-query comparison");
     expect(markdown).toContain("Context ≤512");
+    expect(markdown).toContain("returned (packed) supporting excerpts");
+    expect(markdown).toContain("max(1, ceil(len/4))");
     expect(markdown).toContain("Bootstrap 95% CI");
     expect(markdown).toContain(`executed ${report.executedAt}`);
     expect(markdown).not.toContain("executed undefined");
