@@ -57,6 +57,7 @@ function scopeResponse(
   scopeId: string,
   query: string,
   items: RecallItem[],
+  phases?: RecallResponse["stats"]["phases"],
 ): RecallResponse {
   const abstained = items.length === 0;
   return {
@@ -77,6 +78,7 @@ function scopeResponse(
       returned: items.length,
       abstained,
       elapsedMs: 1,
+      ...(phases !== undefined ? { phases } : {}),
     },
   };
 }
@@ -158,6 +160,92 @@ describe("rankPrescreenedScopes", () => {
     ]);
     expect(ranked.map((signal) => signal.scopeId)).toEqual(["scope:a", "scope:b"]);
   });
+
+  test("clamps NaN, negative and infinite probe scores without breaking ordering", () => {
+    const ranked = rankPrescreenedScopes([
+      { scopeId: "scope:nan", lexical: Number.NaN, dense: Number.NaN, nonEmpty: true },
+      { scopeId: "scope:neg", lexical: -0.5, dense: -1, nonEmpty: true },
+      {
+        scopeId: "scope:inf",
+        lexical: Number.POSITIVE_INFINITY,
+        dense: Number.POSITIVE_INFINITY,
+        nonEmpty: true,
+      },
+      { scopeId: "scope:good", lexical: 0.5, dense: 0.2, nonEmpty: true },
+      { scopeId: "scope:tieB", lexical: 0.2, dense: 0.1, nonEmpty: true },
+      { scopeId: "scope:tieA", lexical: 0.2, dense: 0.1, nonEmpty: true },
+    ]);
+    // 0.5 * 1.25 + 0.2 = 0.825; ties at 0.35 break by id; bad inputs clamp to 0.
+    expect(ranked.map((signal) => signal.scopeId)).toEqual([
+      "scope:good",
+      "scope:tieA",
+      "scope:tieB",
+      "scope:inf",
+      "scope:nan",
+      "scope:neg",
+    ]);
+  });
+});
+
+describe("source-filter pushdown on the single-scope fast path", () => {
+  test("filters items and rebuilds a scoped fencedContext, slicing to k", async () => {
+    const { adapter } = makeAdapter({
+      signals: () => [],
+      recall: (scopeId, request) =>
+        scopeResponse(scopeId, request.query, [
+          evidenceItem(scopeId, "ev_noisy", "repo://noisy", "Noisy fact."),
+          evidenceItem(scopeId, "ev_target", "repo://target", "Target fact one."),
+          evidenceItem(scopeId, "ev_target2", "repo://target", "Target fact two."),
+        ]),
+    });
+
+    const response = await recallAcrossScopes(
+      adapter,
+      { query: "target fact", k: 1 },
+      ["scope:only"],
+      { sourceFilter: { include: ["repo://target"], exclude: [] } },
+    );
+    expect(response.status).toBe("ok");
+    expect(response.items.map((item) => item.id)).toEqual(["ev_target"]);
+    expect(response.fencedContext).toContain("scope=scope:only");
+    expect(response.fencedContext).toContain("source=repo://target");
+    expect(response.fencedContext).not.toContain("repo://noisy");
+    expect(response.fencedContext).not.toContain("ev_noisy");
+    expect(response.scopeFacets).toEqual([{ scopeId: "scope:only", count: 1 }]);
+    const stats = response.stats as {
+      filter?: {
+        type?: string;
+        provenance?: string;
+        include?: string[];
+        exclude?: string[];
+      };
+    };
+    expect(stats.filter?.type).toBe("sourceFilter");
+    expect(stats.filter?.provenance).toBe("caller");
+    expect(stats.filter?.include).toEqual(["repo://target"]);
+    expect(stats.filter?.exclude).toEqual([]);
+  });
+
+  test("returns honest filtered_by_source when every single-scope hit is excluded", async () => {
+    const { adapter } = makeAdapter({
+      signals: () => [],
+      recall: (scopeId, request) =>
+        scopeResponse(scopeId, request.query, [
+          evidenceItem(scopeId, "ev_noisy", "repo://noisy", "Noisy fact."),
+        ]),
+    });
+
+    const response = await recallAcrossScopes(
+      adapter,
+      { query: "target fact", k: 5 },
+      ["scope:only"],
+      { sourceFilter: { include: ["repo://target"], exclude: [] } },
+    );
+    expect(response.status).toBe("nothing_known");
+    expect(response.items).toEqual([]);
+    expect(response.fencedContext).toBe("");
+    expect(response.abstentionReason).toBe("filtered_by_source");
+  });
 });
 
 describe("adaptive wave-2 scope widening", () => {
@@ -208,6 +296,46 @@ describe("adaptive wave-2 scope widening", () => {
     expect(prescreenedScopes).toEqual(ids);
   });
 
+  test("wave 2 rescues a sparse needle whose probe signal is zero (nonEmpty only)", async () => {
+    const ids = scopeIds(10);
+    const { adapter, queriedScopes } = makeAdapter({
+      signals: (scopes) =>
+        scopes.map((scopeId) => {
+          const index = ids.indexOf(scopeId);
+          if (index < MULTI_SCOPE_MAX_ACTIVE) {
+            return { scopeId, lexical: 0.9, dense: 0.4, nonEmpty: true };
+          }
+          if (scopeId === "scope:s10") {
+            // Sparse needle: global top-120 probe missed it, but it is non-empty.
+            return { scopeId, lexical: 0, dense: 0, nonEmpty: true };
+          }
+          return { scopeId, lexical: 0, dense: 0, nonEmpty: false };
+        }),
+      recall: (scopeId, request) =>
+        scopeId === "scope:s10"
+          ? scopeResponse(scopeId, request.query, [
+              evidenceItem(
+                scopeId,
+                "ev_sparse_needle",
+                "repo://target",
+                "The sparse scope needle token is XQ-101.",
+              ),
+            ])
+          : scopeResponse(scopeId, request.query, []),
+    });
+
+    const response = await recallAcrossScopes(
+      adapter,
+      { query: "sparse scope needle XQ-101", k: 5 },
+      ids,
+    );
+    expect(response.status).toBe("ok");
+    expect(response.items[0]?.id).toBe("ev_sparse_needle");
+    expect(response.items[0]?.scopeId).toBe("scope:s10");
+    expect(queriedScopes).toContain("scope:s10");
+    expect(response.scopesQueried).toContain("scope:s10");
+  });
+
   test("does not run wave 2 when wave 1 already returns items", async () => {
     const ids = scopeIds(14);
     const { adapter, queriedScopes } = makeAdapter({
@@ -234,6 +362,68 @@ describe("adaptive wave-2 scope widening", () => {
     expect(response.items[0]?.id).toBe("ev_wave1_answer");
     expect(queriedScopes).toEqual(ids.slice(0, MULTI_SCOPE_MAX_ACTIVE));
     expect(response.scopesQueried).toEqual(ids.slice(0, MULTI_SCOPE_MAX_ACTIVE));
+  });
+
+  test("wave 2 is strictly capped at 16 scopes and phases accumulate across both waves", async () => {
+    const ids = scopeIds(20);
+    const perScopePhases = {
+      visibilityMs: 1,
+      embedMs: 2,
+      ftsMs: 7,
+      vectorMs: 3,
+      contextMs: 0,
+      tripleMs: 0,
+      pprMs: 0,
+      propositionLiftMs: 0,
+      fusionMs: 0,
+      rerankHttpMs: 0,
+      chainScoringMs: 0,
+      excerptMs: 0,
+      decryptMs: 0,
+      dbMs: 0,
+      embedCacheHit: false,
+      rerankCacheHits: 0,
+    } satisfies NonNullable<RecallResponse["stats"]["phases"]>;
+    const { adapter, queriedScopes } = makeAdapter({
+      signals: (scopes) => rankedSignals(scopes),
+      recall: (scopeId, request) => {
+        const index = ids.indexOf(scopeId);
+        // Scopes 17..20 hold the answer but must never be queried by wave 2.
+        if (index >= 16) {
+          return scopeResponse(
+            scopeId,
+            request.query,
+            [
+              evidenceItem(
+                scopeId,
+                `ev_late_${scopeId}`,
+                "repo://target",
+                "A late-scope answer beyond the wave-2 cap.",
+              ),
+            ],
+            perScopePhases,
+          );
+        }
+        return scopeResponse(scopeId, request.query, [], perScopePhases);
+      },
+    });
+
+    const response = await recallAcrossScopes(
+      adapter,
+      { query: "late scope answer beyond wave 2", k: 5 },
+      ids,
+    );
+    expect(queriedScopes).toHaveLength(16);
+    expect(response.scopesQueried).toHaveLength(16);
+    const queriedSet = new Set(queriedScopes);
+    for (const lateScope of ids.slice(16)) {
+      expect(queriedSet.has(lateScope)).toBe(false);
+    }
+    expect(response.status).toBe("nothing_known");
+    expect(response.items).toEqual([]);
+    // Phases from all 16 per-scope responses (wave 1 + wave 2) accumulate.
+    expect(response.stats.phases?.ftsMs).toBe(16 * perScopePhases.ftsMs);
+    expect(response.stats.phases?.embedMs).toBeGreaterThanOrEqual(16 * perScopePhases.embedMs);
   });
 });
 

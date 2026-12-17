@@ -69,18 +69,63 @@ export interface MultiScopeRecallOptions {
 }
 
 /**
+ * Canonical filter provenance attached to `stats.filter` when a pushed-in
+ * filter narrowed a recall's candidate set.
+ *
+ * One discriminated union names every filter variant so a caller can tell
+ * exactly which filter was applied without parsing prose.
+ */
+export type RecallFilterStats =
+  | {
+      /** Caller-supplied source include/exclude filter applied per scope. */
+      type: "sourceFilter";
+      /** The filter came from the recall caller's request. */
+      provenance: "caller";
+      include: string[];
+      exclude: string[];
+    }
+  | {
+      /** Fail-closed target scope allowlist applied to the query. */
+      type: "scopeFilter";
+      /** The scope allowlist came from the caller or authorization resolution. */
+      provenance: "caller" | "authorization";
+      scopeIds: string[];
+    };
+
+/** Build the canonical `stats.filter` provenance for an active source filter. */
+function buildRecallFilterStats(filter: SourceFilter): RecallFilterStats {
+  return {
+    type: "sourceFilter",
+    provenance: "caller",
+    include: [...filter.include],
+    exclude: [...filter.exclude],
+  };
+}
+
+/** Clamp one probe score to finite `[0, 1]`; non-finite values become `0`. */
+function clampProbeScore(value: number): number {
+  if (!Number.isFinite(value)) return 0;
+  return Math.min(1, Math.max(0, value));
+}
+
+/**
  * Rank zero-LLM probe signals for the active-scope selection.
  *
  * A strong exact lexical hit is crisp evidence that the scope holds the query
  * term, while a flat dense score (`0.35` across every giant scope) is noisy.
  * Weighting lexical at `1.25` when present keeps an exact hit ahead of a
- * dense-only distractor. Deterministic tie-break by `scopeId` ascending.
+ * dense-only distractor. Both inputs are clamped to finite `[0, 1]` first so
+ * `NaN`, `Infinity` and negative values never break sort transitivity or the
+ * deterministic `scopeId` ascending tie-break.
  */
 export function rankPrescreenedScopes(
   signals: readonly MultiScopeScopeSignal[],
 ): MultiScopeScopeSignal[] {
-  const combined = (signal: MultiScopeScopeSignal): number =>
-    (signal.lexical > 0 ? 1.25 * signal.lexical : signal.lexical) + signal.dense;
+  const combined = (signal: MultiScopeScopeSignal): number => {
+    const lexical = clampProbeScore(signal.lexical);
+    const dense = clampProbeScore(signal.dense);
+    return (lexical > 0 ? 1.25 * lexical : 0) + dense;
+  };
   return [...signals].sort(
     (a, b) => combined(b) - combined(a) || a.scopeId.localeCompare(b.scopeId),
   );
@@ -454,6 +499,7 @@ function abstainedResponse(
   scopeFacets: ScopeFacet[],
   scopesScreened?: number,
   phases: RecallPhaseStats = emptyRecallPhases(),
+  filter?: RecallFilterStats,
 ): RecallResponse {
   return {
     status: "nothing_known",
@@ -471,7 +517,8 @@ function abstainedResponse(
       scopesQueried: [...scopesQueried],
       phases,
       ...(scopesScreened !== undefined ? { scopesScreened } : {}),
-    },
+      ...(filter !== undefined ? { filter } : {}),
+    } as RecallStats & { filter?: RecallFilterStats },
   };
 }
 
@@ -532,7 +579,17 @@ export async function recallAcrossScopes(
 
   // (a) No authorized/existing scope: honest empty answer, never a fallback.
   if (targetScopeIds.length === 0) {
-    return abstainedResponse(query, k, adapter.now() - startedAt, "scope_empty", [], []);
+    return abstainedResponse(
+      query,
+      k,
+      adapter.now() - startedAt,
+      "scope_empty",
+      [],
+      [],
+      undefined,
+      emptyRecallPhases(),
+      activeFilter !== undefined ? buildRecallFilterStats(activeFilter) : undefined,
+    );
   }
 
   // (b) Single target: delegate to the exact single-scope pipeline and keep the
@@ -540,16 +597,51 @@ export async function recallAcrossScopes(
   if (targetScopeIds.length === 1) {
     const scopeId = targetScopeIds[0] as string;
     const response = await adapter.recallSingleScope({ ...request, scopeId });
-    return {
+    if (activeFilter === undefined) {
+      return {
+        ...response,
+        scopesQueried: [scopeId],
+        scopeFacets: computeScopeFacets(response.items),
+        stats: {
+          ...response.stats,
+          scopesQueried: [scopeId],
+          phases: response.stats.phases ?? emptyRecallPhases(),
+        },
+      };
+    }
+    // A single scope is still a multi-scope projection when a pushed-in source
+    // filter is active: excluded sources never survive into `items` or the
+    // fenced block, and an all-excluded result is an honest abstention.
+    const preFilterCount = response.items.length;
+    const filteredItems = response.items
+      .filter((item) => recallItemMatchesSourceFilter(item, activeFilter))
+      .slice(0, k);
+    const abstained = filteredItems.length === 0;
+    const filteredBySource = abstained && preFilterCount > 0;
+    const abstentionReason = filteredBySource
+      ? "filtered_by_source"
+      : abstained
+        ? (response.abstentionReason ?? "no_candidates")
+        : undefined;
+    const next: RecallResponse = {
       ...response,
+      status: abstained ? "nothing_known" : "ok",
+      items: filteredItems,
+      fencedContext: fenceMultiScopeItems(filteredItems),
       scopesQueried: [scopeId],
-      scopeFacets: computeScopeFacets(response.items),
+      scopeFacets: computeScopeFacets(filteredItems),
       stats: {
         ...response.stats,
+        returned: filteredItems.length,
+        abstained,
         scopesQueried: [scopeId],
         phases: response.stats.phases ?? emptyRecallPhases(),
-      },
+        filter: buildRecallFilterStats(activeFilter),
+      } as RecallStats & { filter: RecallFilterStats },
     };
+    if (abstentionReason !== undefined) next.abstentionReason = abstentionReason;
+    else delete next.abstentionReason;
+    return next;
   }
 
   // (c) Cheap zero-LLM scope pre-screening for large scope sets.
@@ -608,8 +700,16 @@ export async function recallAcrossScopes(
       ),
     );
     const positive = rankedScopes.filter((signal) => signal.lexical > 0 || signal.dense > 0);
-    const pool =
-      positive.length > 0 ? positive : rankedScopes.filter((signal) => signal.nonEmpty);
+    const positiveSet = new Set(positive.map((signal) => signal.scopeId));
+    // Positive-signal scopes rank first, followed by every remaining non-empty
+    // scope in ranked order: a sparse needle whose global top-120 probe missed
+    // (`lexical: 0, dense: 0, nonEmpty: true`) can still be rescued by wave 2.
+    const pool = [
+      ...positive,
+      ...rankedScopes.filter(
+        (signal) => signal.nonEmpty && !positiveSet.has(signal.scopeId),
+      ),
+    ];
     const chosen = pool.slice(0, MULTI_SCOPE_MAX_ACTIVE);
     if (chosen.length === 0) {
       return abstainedResponse(
@@ -621,6 +721,7 @@ export async function recallAcrossScopes(
         [],
         scopesScreened,
         mergeRecallPhases([], coordinatorPhases()),
+        activeFilter !== undefined ? buildRecallFilterStats(activeFilter) : undefined,
       );
     }
     activeScopeIds = chosen.map((signal) => signal.scopeId);
@@ -682,7 +783,11 @@ export async function recallAcrossScopes(
     }
   }
 
-  const watchDeltas = mergeWatchDeltas(groups.map((group) => group.response.watchDeltas));
+  // Preserve watch deltas from every per-scope response that ran — including
+  // wave-1 scopes whose hits were later eliminated by the source filter.
+  const watchDeltas = mergeWatchDeltas(
+    perScopeResponses.map((response) => response.watchDeltas),
+  );
 
   // (e) Globally comparable cross-scope ranking.
   const merged = new Map<string, RecallItem>();
@@ -706,6 +811,7 @@ export async function recallAcrossScopes(
       [],
       scopesScreened,
       mergeRecallPhases(perScopeResponses, coordinatorPhases()),
+      activeFilter !== undefined ? buildRecallFilterStats(activeFilter) : undefined,
     );
   }
 
@@ -854,7 +960,8 @@ export async function recallAcrossScopes(
       // breakdown a single-scope pass does, including the coordinator's own
       // pre-screen, rerank, global-scoring and packing work.
       phases: mergeRecallPhases(perScopeResponses, coordinatorPhases()),
-    },
+      ...(activeFilter !== undefined ? { filter: buildRecallFilterStats(activeFilter) } : {}),
+    } as RecallStats & { filter?: RecallFilterStats },
   };
   return response;
 }
