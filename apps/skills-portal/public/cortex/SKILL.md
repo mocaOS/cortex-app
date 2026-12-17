@@ -957,10 +957,12 @@ same model identities on both sides, with a frozen v1 build and a replaceable v2
   a **6-of-6** head-to-head win across every benchmark at the largest shared scale (the raw 4-query
   BEIR quick sub-slice stays printed at `76.77` vs `78.77` for transparency: 3 ties and 1 rank on
   1 query).
-- 60-query bilingual institutional benchmark: naive **48.3%** → v1 search **55.0%** →
-  Tier 0 **83.3%** → full **95.0%**, with the step change on the accountability slices —
-  implicit contradiction `0/10 → 10/10`, poisoning & injection `0/10 → 10/10`, correct
-  abstentions `0/5 → 5/5`.
+- 60-query bilingual institutional benchmark: naive **48.3%** (29/60) → v1 search **55.0%**
+  (33/60) → Tier 0 **81.7%** (49/60) → full four-model **91.7%** (55/60), with the step change
+  on the accountability slices — implicit contradiction `0/10 → 10/10` and poisoning & injection
+  `0/10 → 9/10` on the full stack (`10/10` keyless Tier 0), correct abstentions `0/5 → 5/5` on
+  keyless Tier 0. The four-model stack is lower on abstention probes: **3/5** — an explicit
+  **60.0% (3/5)** limit, reported rather than hidden.
 
 Receipts: `evals/v1-comparison/README.md` and `evals/v1-comparison/DIAGNOSTICS.md`. The
 published page is **`/v1-vs-v2`** on the docs site. Never mix a `standard` v2 row into the

@@ -160,7 +160,7 @@ detect what the machine can reach and pick its own tier, from a local utility on
 to an institutional knowledge graph on a server.
 
 <div align="center">
-<img src="apps/docs/public/threads/tweet3.jpg" alt="Architecture shift from Cortex v1 to v2: 5 containers (~9 GB) to 1 process (<60 MB), 26.9 min to 1.96 min enrichment (13.8x), 55.0% to 95.0% institutional pass rate, and 41/41 offline conformance" width="100%">
+<img src="apps/docs/public/threads/tweet3.jpg" alt="Architecture shift from Cortex v1 to v2: 5 containers (~9 GB) to 1 process (<60 MB), 26.9 min to 1.96 min enrichment (13.8x), 55.0% on v1 to 91.7% institutional pass rate on v2, and 41/41 offline conformance" width="100%">
 <sub><b>One SQLite file, four additive tiers.</b> From a 5-container Neo4j stack (~9 GB) to one embedded SQLite process (&lt;60 MB) with 13.8× faster enrichment.</sub>
 </div>
 
@@ -214,8 +214,8 @@ Measured against frozen Cortex v1 (`ced8620`) on the exact same embedding, reran
 </div>
 
 <div align="center">
-<img src="apps/docs/public/threads/tweet5.jpg" alt="60-query bilingual institutional pass rate: naive 48.3%, v1 search 55.0%, v2 Tier 0 keyless 83.3%, v2 full stack 95.0%, with contradictions 0/10 to 10/10, quarantine 0/10 to 10/10, and abstentions 0/5 to 5/5" width="100%">
-<sub><b>60-query bilingual institutional benchmark (EN + DE).</b> Pass rate moves from 55.0% on v1 to 95.0% on v2 (83.3% keyless), with contradictions, poison quarantine, and abstention all moving from zero to full marks.</sub>
+<img src="apps/docs/public/threads/tweet5.jpg" alt="60-query bilingual institutional pass rate: naive 48.3%, v1 search 55.0%, v2 Tier 0 keyless 81.7%, v2 full stack 91.7%, with contradictions 0/10 to 10/10, poisoning 0/10 to 10/10 keyless / 9/10 full stack, and correct abstentions 0/5 to 5/5 keyless / 3/5 at Arm C" width="100%">
+<sub><b>60-query bilingual institutional benchmark (EN + DE).</b> Pass rate moves from 55.0% on v1 to 91.7% on v2 (81.7% keyless; 55/60), with contradictions 0/10 → 10/10, poisoning 0/10 → 10/10 keyless / 9/10 full-stack, and correct abstentions 0/5 → 5/5 keyless / 3/5 at Arm C — an explicit limit of 60.0% (3/5) on the abstention probes.</sub>
 </div>
 
 ## Ecosystem

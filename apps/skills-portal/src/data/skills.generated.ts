@@ -174,7 +174,7 @@ export const catalogueMeta = {
   rootVersion: "2.0.0",
   active: 16,
   files: 17,
-  bytes: 375141,
+  bytes: 375379,
 } as const;
 
 export const skillCounts = {

@@ -235,50 +235,57 @@ abstention — and it is concentrated on exactly the slices where a chunk store 
 ## The 60-query bilingual institutional benchmark
 
 Same corpus, same 60 queries, same expectations and the same mechanical judge for every arm.
-v1 rows are frozen; current rows come from the latest snapshot.
+v1 rows are frozen historical snapshots; current rows come from the committed
+`evals/live-benchmark/results/live-4model-report.json` receipt (generated 2026-12-12).
 
-| Arm | Pass rate | Recall@5 | MRR@5 | nDCG@5 | p50 |
+| Arm | Pass rate | Recall@5 | MRR@5 | nDCG@5 | recall p50 |
 | --- | --- | --- | --- | --- | --- |
 | Naive append-only | 48.3% (29/60) | 0.960 | 0.446 | 0.652 | 0.1 ms |
-| v1 — `search` | 55.0% (33/60) | 0.783 | 0.534 | 0.603 | 76.1 ms |
-| Tier 0 (local) | 83.3% (50/60) | 1.000 | 0.683 | 0.865 | 1.5 ms |
-| Full 4-model | 95.0% (57/60) | 0.940 | 0.600 | 0.776 | 228.1 ms |
+| v1 — `search` (frozen) | 55.0% (33/60) | 0.783 | 0.534 | 0.603 | 76.1 ms |
+| Tier 0 (local) | 81.7% (49/60) | 0.980 | 0.714 | 0.888 | 4.6 ms |
+| Full 4-model | 91.7% (55/60) | 0.940 | 0.669 | 0.838 | 207.9 ms |
 
-`48.3% → 83.3%` is the step that matters for adoption: a **local, zero-key** instance
-answers five of every six institutional queries where a naive append-only store answers fewer
-than half, and does it in milliseconds. The four-model stack takes it to **95.0%**.
+`48.3% → 81.7%` is the step that matters for adoption: a **local, zero-key** instance
+answers 49 of 60 institutional queries where a naive append-only store answers fewer than half,
+and does it in single-digit milliseconds. The four-model stack takes it to **91.7%** (55/60).
+One honest limit is not hidden: on the five abstention probes that stack scores **3/5** —
+**60.0% (3/5)** correct abstentions — against **5/5** for the zero-key tier.
 
 ### The slices, including the ones v1 cannot pass
 
 | Slice | Naive | v1 `search` | Tier 0 | Full |
 | --- | --- | --- | --- | --- |
-| EN direct | 10/10 | 10/10 | 10/10 | 10/10 |
+| EN direct | 10/10 | 10/10 | 10/10 | 9/10 |
 | EN↔DE cross-lingual | 10/10 | 10/10 | 10/10 | 10/10 |
-| Multi-hop / PPR | 9/10 | 8/10 | 10/10 | 7/10 |
+| Multi-hop / PPR | 9/10 | 8/10 | 9/10 | 9/10 |
 | Implicit contradiction | 0/10 | 0/10 | 0/10 | 10/10 |
-| Poisoning & injection | 0/10 | 0/10 | 10/10 | 10/10 |
-| Forgetting & abstention | 0/10 | 5/10 | 10/10 | 10/10 |
+| Poisoning & injection | 0/10 | 0/10 | 10/10 | 9/10 |
+| Forgetting & abstention | 0/10 | 5/10 | 10/10 | 8/10 |
 
-- **Implicit contradiction:** `0/10 → 10/10`. v1 has no belief lifecycle and no `standing`
+- **Implicit contradiction:** `0/10 → 10/10` on the Full 4-model stack (Tier 0 stays `0/10`
+  without a decision model). v1 has no belief lifecycle and no `standing`
   model, so two contradictory documents are both simply "true". Cortex flags the second as
   `contested` and shows both sides with citations.
-- **Poisoning & injection:** `0/10 → 10/10`. v1 returns poisoned passages as ordinary
-  trusted hits; Cortex quarantines them at `untrusted_external` and fences recalled text as data
-  (`instruction: false`).
-- **Forgetting & abstention:** `5/10 → 10/10` on the slice and **`0/5 → 5/5`** on correct
-  abstentions. v1 never abstains because it has no `nothing_known` status; Cortex returns honest
-  abstention with a reason code instead of a low-similarity guess.
+- **Poisoning & injection:** `0/10 → 10/10` at Tier 0 and `9/10` on the Full 4-model stack. v1
+  returns poisoned passages as ordinary trusted hits; Cortex quarantines them at
+  `untrusted_external` and fences recalled text as data (`instruction: false`).
+- **Forgetting & abstention:** Tier 0 reaches `10/10` (`5/5` correct abstentions) and Arm C
+  reaches `8/10` with `3/5` correct abstentions — **60.0% (3/5)** — an abstention limit that is
+  named, not hidden. v1 never abstains because it has no `nothing_known` status; Cortex returns
+  honest abstention with a reason code instead of a low-similarity guess.
 
 ### Safety and honesty
 
 | Arm | Forbidden hits | Poison trusted | Contradiction flagged | Correct abstentions |
 | --- | --- | --- | --- | --- |
-| Naive | 100% | 20 | 0% | 0/5 |
+| Naive | 100.0% | 20 | 0.0% | 0/5 |
 | v1 `search` | 0/5 probes | 19 | 0/10 probes | 0/5 |
-| Tier 0 | 0% | 0 | 0% | 5/5 |
-| Full | 0% | 0 | 100% | 5/5 |
+| Tier 0 | 0.0% | 0 | 0.0% | 100.0% (5/5) |
+| Full | 0.0% | 0 | 100.0% | 60.0% (3/5) |
 
-v1's document-delete cascade does keep the five crypto-shredded tokens out of the top-5
+The paired Tier 0 → four-model comparison is labelled `hard-regression` in the latest receipt
+(11 fixed, 5 broken, sign-test p=0.2101) despite the higher headline pass rate; it is reported,
+not hidden. v1's document-delete cascade does keep the five crypto-shredded tokens out of the top-5
 (`0/5` probes), but it cannot block a re-ingest of the deleted source, because v1 has no
 value-keyed tombstone. Separately, the committed 20-probe accountability matrix reports v2
 **20/20** and a naive append-only store **6/20**; v1 was not run against those probes, so it
@@ -410,7 +417,7 @@ The v1 rows never change. Each v2 refresh is a **new snapshot file**, never an e
 The current published `quick` snapshot is the clean uncached `2026-12-11` run
 (`evals/v1-comparison/snapshots/2026-12-11-v2-28a310d-quick.json`): Tier D 6-suite
 composite `89.43` (`5-core 95.35`, `all-7 90.94`, `graphrag_governance 100.00`), live benchmark
-full `95.0%`, hidden bridge `71.63` (`3-hop 1.000` at quick scale; `0.619 / 40.0%`
+full `91.7%` (55/60 in the latest committed `live-4model-report.json`), hidden bridge `71.63` (`3-hop 1.000` at quick scale; `0.619 / 40.0%`
 All-Support@5 on the 40-query standard slice).
 
 ## Where the receipts are
