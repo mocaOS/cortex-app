@@ -12,14 +12,15 @@
  * construction. Only wall-clock latency naturally varies between runs.
  *
  * For every tier it measures:
- *  - oracle vs wildcard Recall@5 and retention,
- *  - wildcard MRR@10 and NDCG@10 (binary relevance),
+ *  - oracle vs wildcard Recall@5 and retention (recall sliced at top-5),
+ *  - wildcard MRR@10 and NDCG@10 (binary relevance over the requested top-10),
  *  - zero-LLM pre-screen hit rate (does the `> 6` scope pre-screen keep the
  *    sparse target scope inside `MULTI_SCOPE_MAX_ACTIVE = 8`?),
  *  - cross-scope leak count on explicit single-scope queries (must be 0),
  *  - wildcard latency percentiles (p50 / p95 / p99),
- *  - the aggregated `stats.phases` breakdown and whether the summed phases
- *    exceed the engine's own wall-clock `stats.elapsedMs`.
+ *  - the aggregated `stats.phases` breakdown and whether the sum of the
+ *    mutually exclusive phases exceeds the engine's own wall-clock
+ *    `stats.elapsedMs`.
  *
  * The N = 20 tier also runs a source-filtered wildcard starvation probe through
  * `LocalCortexClient` (`scopeIds: "*"` + a small `sourcePrefix`), measuring
@@ -44,7 +45,10 @@ import { createLocalCortex, type LocalCortexClient } from "@mocaos/cortex-client
 
 export const MULTI_SCOPE_BENCH_SCHEMA = "cortex/multi-scope-bench@1" as const;
 export const BENCH_SEED = 20261217;
-export const BENCH_K = 5;
+/** Requested result depth for oracle/wildcard ranking (MRR@10 / NDCG@10). */
+export const BENCH_K = 10;
+/** Recall@k cutoff stays at 5, sliced from the returned top-10 ranking. */
+export const BENCH_RECALL_AT = 5;
 export const SOURCE_FILTER_TIER_SCOPE_COUNT = 20;
 /** Every needle fact lives under this small source prefix for the probe. */
 export const NEEDLE_SOURCE_PREFIX = "needle-source/";
@@ -94,11 +98,11 @@ export interface MultiScopeTierResult {
   queryCount: number;
   /** Mean single-scope pinned oracle Recall@5. */
   oracleRecall5: number;
-  /** Mean wildcard `"*"` Recall@5 (`k = 5`). */
+  /** Mean wildcard `"*"` Recall@5 (sliced at top-5 of the `k = 10` ranking). */
   wildcardRecall5: number;
   /** `wildcardRecall5 / oracleRecall5` (`0` when oracle recall is `0`). */
   recallRetentionRatio: number;
-  /** Mean wildcard MRR@10 over the returned top-k (bounded by `k = 5`). */
+  /** Mean wildcard MRR@10 over the requested top-10 ranking. */
   wildcardMrr10: number;
   /** Mean wildcard binary-gain NDCG@10 over the returned top-k. */
   wildcardNdcg10: number;
@@ -118,8 +122,11 @@ export interface MultiScopeTierResult {
   /** Mean per-wildcard-query phase milliseconds from `stats.phases`. */
   phases: TierPhaseAverages;
   /**
-   * Count of wildcard queries where the sum of all millisecond fields in
-   * `stats.phases` exceeded the engine-reported wall-clock `stats.elapsedMs`.
+   * Count of wildcard queries where the sum of the mutually exclusive
+   * sequential phase fields in `stats.phases` exceeded the engine-reported
+   * wall-clock `stats.elapsedMs`. Overlapping rollups (`dbMs`, `decryptMs`) and
+   * the `pprMs` tail enclosed by `fusionMs` are excluded, matching Cortex's
+   * own phase-accounting convention.
    */
   phaseSumExceedsElapsedCount: number;
 }
@@ -154,6 +161,7 @@ export interface MultiScopeBenchReport {
   scale: BenchScale;
   seed: number;
   k: number;
+  recallAt: number;
   prescreenThreshold: number;
   maxActiveScopes: number;
   tiers: MultiScopeTierResult[];
@@ -186,23 +194,51 @@ const VOCABULARY: readonly string[] = [
   "forecast",
   "roster",
   "escalation",
+  "procurement",
+  "logistics",
+  "warehouse",
+  "fulfillment",
+  "settlement",
+  "remittance",
+  "treasury",
+  "liquidity",
+  "allocation",
+  "retention",
+  "onboarding",
+  "training",
+  "certification",
+  "inspection",
+  "maintenance",
+  "deployment",
+  "rollback",
+  "monitoring",
+  "alerting",
+  "triage",
+  "postmortem",
+  "backlog",
+  "sprint",
+  "roadmap",
 ];
 
-const PHASE_MS_FIELDS = [
+/**
+ * Mutually exclusive sequential phase fields, matching Cortex's own
+ * non-overlapping accounting in `packages/core/test/subsecond-recall-perf.test.ts`:
+ * `dbMs` sums the SQL legs, `decryptMs` is a cumulative rollup, and `pprMs`
+ * sits inside the `fusionMs` block. Summing only these fields detects genuine
+ * accounting/concurrency anomalies instead of double-counting rollups.
+ */
+const NON_OVERLAPPING_PHASE_MS_FIELDS = [
   "visibilityMs",
   "embedMs",
   "ftsMs",
   "vectorMs",
   "contextMs",
   "tripleMs",
-  "pprMs",
   "propositionLiftMs",
   "fusionMs",
   "rerankHttpMs",
   "chainScoringMs",
   "excerptMs",
-  "decryptMs",
-  "dbMs",
 ] as const;
 
 function round(value: number, digits = 4): number {
@@ -228,6 +264,52 @@ function noisyScopeCountFor(scopeCount: number): number {
   if (scopeCount <= 1) return 0;
   if (scopeCount <= 7) return Math.min(2, scopeCount - 1);
   return Math.min(4, Math.max(2, Math.floor(scopeCount / 5)));
+}
+
+export interface BenchQueryPlan {
+  queryId: string;
+  query: string;
+  topicWords: string[];
+  token: string;
+  targetIndex: number;
+}
+
+/**
+ * Pure deterministic query-plan builder for one tier.
+ *
+ * Topic windows start at stride 4 over a 48-word vocabulary, so up to 12
+ * queries (the `full`-scale maximum) get strictly unique 3-word topic strings
+ * with zero collisions inside a tier. The unique answer token is kept out of
+ * the query on purpose: pre-screening competition is about the shared domain
+ * vocabulary, not a single rare query term.
+ */
+export function buildQueryPlans(scopeCount: number, queriesPerTier: number): BenchQueryPlan[] {
+  const noisyCount = noisyScopeCountFor(scopeCount);
+  const needleCount = scopeCount - noisyCount;
+  const queryCount = Math.min(queriesPerTier, needleCount);
+  const targetIndices: number[] = [];
+  for (let index = 0; index < queryCount; index += 1) {
+    const target = Math.min(
+      needleCount - 1,
+      Math.floor(((index + 1) * needleCount) / queryCount) - 1,
+    );
+    targetIndices.push(target);
+  }
+  return targetIndices.map((targetIndex, index) => {
+    const topicWords = [
+      vocabWord(index * 4),
+      vocabWord(index * 4 + 1),
+      vocabWord(index * 4 + 2),
+    ];
+    const token = `zephyrq${index}s${scopeCount}quartz`;
+    return {
+      queryId: `tier${scopeCount}-q${index}`,
+      query: topicWords.join(" "),
+      topicWords,
+      token,
+      targetIndex,
+    };
+  });
 }
 
 /**
@@ -260,25 +342,29 @@ function zipfNoisySizes(noisyCount: number, docsPerNoisyScope: number): number[]
   return sizes;
 }
 
-function sumPhaseMs(phases: RecallPhaseStats | undefined): number {
+export function sumNonOverlappingPhaseMs(phases: RecallPhaseStats | undefined): number {
   if (!phases) return 0;
   let total = 0;
-  for (const field of PHASE_MS_FIELDS) {
+  for (const field of NON_OVERLAPPING_PHASE_MS_FIELDS) {
     const value = phases[field];
     if (typeof value === "number" && Number.isFinite(value) && value > 0) total += value;
   }
   return total;
 }
 
-function recallAtK(response: RecallResponse, expectedIds: readonly string[], k: number): number {
-  if (expectedIds.length === 0) return 0;
+export function recallAtK(
+  response: RecallResponse,
+  expectedIds: readonly string[],
+  k: number,
+): number {
   const expected = new Set(expectedIds);
+  if (expected.size === 0) return 0;
   const top = response.items.slice(0, k);
-  let matched = 0;
+  const matched = new Set<string>();
   for (const item of top) {
-    if (expected.has(item.id)) matched += 1;
+    if (expected.has(item.id)) matched.add(item.id);
   }
-  return matched / expectedIds.length;
+  return Math.min(1, matched.size / expected.size);
 }
 
 function mrrAtK(response: RecallResponse, expectedIds: readonly string[], k: number): number {
@@ -293,16 +379,20 @@ function mrrAtK(response: RecallResponse, expectedIds: readonly string[], k: num
 }
 
 function ndcgAtK(response: RecallResponse, expectedIds: readonly string[], k: number): number {
-  if (expectedIds.length === 0) return 0;
   const expected = new Set(expectedIds);
+  if (expected.size === 0) return 0;
   const top = response.items.slice(0, k);
   let dcg = 0;
+  const seen = new Set<string>();
   for (let index = 0; index < top.length; index += 1) {
     const item = top[index];
-    if (item && expected.has(item.id)) dcg += 1 / Math.log2(index + 2);
+    if (item && expected.has(item.id) && !seen.has(item.id)) {
+      seen.add(item.id);
+      dcg += 1 / Math.log2(index + 2);
+    }
   }
   let idcg = 0;
-  const idealCount = Math.min(expectedIds.length, k);
+  const idealCount = Math.min(expected.size, k);
   for (let index = 0; index < idealCount; index += 1) idcg += 1 / Math.log2(index + 2);
   return idcg > 0 ? dcg / idcg : 0;
 }
@@ -359,13 +449,8 @@ interface SeededTier {
   documentCount: number;
 }
 
-interface QueryPlan {
-  queryId: string;
-  query: string;
-  topicWords: string[];
-  token: string;
+interface QueryPlan extends BenchQueryPlan {
   targetScope: string;
-  targetIndex: number;
 }
 
 async function recordDocument(
@@ -417,32 +502,15 @@ async function seedTier(
   }
 
   const allScopes = store.engine.listScopes().map((scope) => scope.id);
-  const queryCount = Math.min(config.queriesPerTier, needleScopes.length);
-  const targetIndices: number[] = [];
-  for (let index = 0; index < queryCount; index += 1) {
-    const target = Math.min(
-      needleScopes.length - 1,
-      Math.floor(((index + 1) * needleScopes.length) / queryCount) - 1,
-    );
-    targetIndices.push(target);
-  }
-
-  const plans: QueryPlan[] = targetIndices.map((targetIndex, index) => {
-    const targetScope = needleScopes[targetIndex];
-    if (!targetScope) {
-      throw new Error(`tier ${scopeCount}: missing needle scope at index ${targetIndex}`);
-    }
-    const topicWords = [vocabWord(index * 4), vocabWord(index * 4 + 1), vocabWord(index * 4 + 2)];
-    const token = `zephyrq${index}s${scopeCount}quartz`;
-    return {
-      queryId: `tier${scopeCount}-q${index}`,
-      query: `${topicWords.join(" ")}`,
-      topicWords,
-      token,
-      targetScope,
-      targetIndex,
-    };
-  });
+  const plans: QueryPlan[] = buildQueryPlans(scopeCount, config.queriesPerTier).map(
+    (plan) => {
+      const targetScope = needleScopes[plan.targetIndex];
+      if (!targetScope) {
+        throw new Error(`tier ${scopeCount}: missing needle scope at index ${plan.targetIndex}`);
+      }
+      return { ...plan, targetScope };
+    },
+  );
 
   // Zipf-skewed noisy scopes: a few large distractor scopes sharing the
   // benchmark's domain vocabulary with every query.
@@ -535,7 +603,7 @@ async function runSourceFilterProbe(
       query: query.query,
       k: BENCH_K,
     });
-    const top = response.items.slice(0, BENCH_K);
+    const top = response.items.slice(0, BENCH_RECALL_AT);
     const hit = hasExpectedId(top, query.expectedItemId);
     const filteredBySource = response.abstentionReason === "filtered_by_source";
     perQuery.push({
@@ -601,7 +669,7 @@ async function runTier(
         query: query.query,
         k: BENCH_K,
       });
-      oracleRecallSum += recallAtK(oracle, [query.expectedItemId], BENCH_K);
+      oracleRecallSum += recallAtK(oracle, [query.expectedItemId], BENCH_RECALL_AT);
       for (const item of oracle.items) {
         if (item.scopeId !== query.targetScope) crossScopeLeakCount += 1;
       }
@@ -615,9 +683,9 @@ async function runTier(
       const wallMs = Math.max(0, performance.now() - wildcardStartedAt);
       latencies.push(wallMs);
 
-      wildcardRecallSum += recallAtK(wildcard, [query.expectedItemId], BENCH_K);
-      mrrSum += mrrAtK(wildcard, [query.expectedItemId], 10);
-      ndcgSum += ndcgAtK(wildcard, [query.expectedItemId], 10);
+      wildcardRecallSum += recallAtK(wildcard, [query.expectedItemId], BENCH_RECALL_AT);
+      mrrSum += mrrAtK(wildcard, [query.expectedItemId], BENCH_K);
+      ndcgSum += ndcgAtK(wildcard, [query.expectedItemId], BENCH_K);
 
       const queried = wildcard.scopesQueried ?? [];
       if (queried.includes(query.targetScope)) prescreenHitCount += 1;
@@ -631,7 +699,7 @@ async function runTier(
       phaseTotals.vectorMs += phases?.vectorMs ?? 0;
       phaseTotals.pprMs += phases?.pprMs ?? 0;
       phaseTotals.dbMs += phases?.dbMs ?? 0;
-      const phaseSum = sumPhaseMs(phases);
+      const phaseSum = sumNonOverlappingPhaseMs(phases);
       const elapsedMs = wildcard.stats.elapsedMs;
       if (phaseSum > elapsedMs) phaseSumExceedsElapsedCount += 1;
 
@@ -645,7 +713,7 @@ async function runTier(
         const decoy = await store.engine.recall({
           scopeId: decoyScope,
           query: query.query,
-          k: 10,
+          k: BENCH_K,
         });
         for (const item of decoy.items) {
           if (item.scopeId !== decoyScope || item.id === query.expectedItemId) {
@@ -735,6 +803,7 @@ export async function runMultiScopeBench(
     scale,
     seed: BENCH_SEED,
     k: BENCH_K,
+    recallAt: BENCH_RECALL_AT,
     prescreenThreshold: MULTI_SCOPE_PRESCREEN_THRESHOLD,
     maxActiveScopes: MULTI_SCOPE_MAX_ACTIVE,
     tiers,
@@ -756,7 +825,9 @@ export function formatMultiScopeBenchMarkdown(report: MultiScopeBenchReport): st
   lines.push("");
   lines.push(`- schema: \`${report.schema}\``);
   lines.push(`- scale: \`${report.scale}\``);
-  lines.push(`- seed: \`${report.seed}\` · k: \`${report.k}\``);
+  lines.push(
+    `- seed: \`${report.seed}\` · k: \`${report.k}\` · recall@${report.recallAt}: top-${report.recallAt}`,
+  );
   lines.push(
     `- pre-screen threshold: \`${report.prescreenThreshold}\` · max active scopes: \`${report.maxActiveScopes}\``,
   );

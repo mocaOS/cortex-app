@@ -45,38 +45,49 @@ Each tier creates a fresh store with exactly `N` scopes:
   shared vocabulary.
 - **Queries** are spread across needle scopes including the tail
   (`floor((i + 1) * needleCount / queryCount) - 1`) so a sparse tail scope is
-  always exercised deterministically.
+  always exercised deterministically. Topic windows step by 4 over a 48-word
+  vocabulary, so every query string inside a tier is strictly unique up to the
+  `full`-scale maximum of 12 queries (zero collisions).
 - Every target fact lives under the small source prefix `needle-source/`;
   distractors live under `noise-source/` and sparse filler facts under
   `filler-source/`.
 
 For each query the tier runs:
 
-1. a **single-scope pinned oracle** (`scopeId: targetScope`, `k = 5`),
-2. a **multi-scope wildcard** (`scopeIds: "*"`, `k = 5`), and
+1. a **single-scope pinned oracle** (`scopeId: targetScope`, `k = 10`),
+2. a **multi-scope wildcard** (`scopeIds: "*"`, `k = 10`), and
 3. an **explicit single-scope decoy probe** pinned to another concrete scope to
    assert zero cross-scope leaks.
+
+Recall@5 is sliced from the top-5 of the returned ranking, while MRR@10 and
+NDCG@10 are evaluated over the genuine top-10 ranking requested from recall.
 
 ## Metrics
 
 | Field | Meaning |
 | --- | --- |
-| `oracleRecall5` | Mean Recall@5 of the pinned single-scope oracle (binary relevance). |
-| `wildcardRecall5` | Mean Recall@5 of the default `"*"` multi-scope recall. |
+| `oracleRecall5` | Mean Recall@5 of the pinned single-scope oracle (top-5 slice, binary relevance). |
+| `wildcardRecall5` | Mean Recall@5 of the default `"*"` multi-scope recall (top-5 slice of the `k = 10` ranking). |
 | `recallRetentionRatio` | `wildcardRecall5 / oracleRecall5` (`0` when oracle recall is `0`). |
-| `wildcardMrr10` | Mean MRR@10 of wildcard results (bounded by `k = 5`). |
-| `wildcardNdcg10` | Mean binary-gain NDCG@10 of wildcard results (bounded by `k = 5`). |
+| `wildcardMrr10` | Mean MRR@10 of wildcard results over the requested top-10 ranking. |
+| `wildcardNdcg10` | Mean binary-gain NDCG@10 of wildcard results over the requested top-10 ranking. |
 | `prescreenHitRate` | Fraction of queries whose target scope appears in `response.scopesQueried`. |
 | `scopesScreenedMax` | Maximum `stats.scopesScreened` observed (`0` when no pre-screen ran). |
 | `maxScopesQueried` | Maximum `scopesQueried.length` observed (bounded by 8 after pre-screen). |
 | `crossScopeLeakCount` | Items outside the pinned scope (or the target item under a decoy) on explicit single-scope queries; must be `0`. |
 | `p50Ms` / `p95Ms` / `p99Ms` | Nearest-rank wildcard wall-clock latency percentiles. |
 | `phases.visibilityMs` / `ftsMs` / `vectorMs` / `pprMs` / `dbMs` | Mean per-wildcard-query phase milliseconds from `stats.phases`. |
-| `phaseSumExceedsElapsedCount` | Wildcard queries where the sum of all `stats.phases` millisecond fields exceeded the engine-reported wall-clock `stats.elapsedMs`. |
+| `phaseSumExceedsElapsedCount` | Wildcard queries where the sum of the mutually exclusive sequential phase fields exceeded the engine-reported wall-clock `stats.elapsedMs`. |
 
-The phase counter is an explicit accounting check: `stats.phases` fields are
-additive and `dbMs` rolls up sub-phases, so summing them can legitimately exceed
-`elapsedMs`. The benchmark reports that rather than hiding it.
+The phase counter is an explicit accounting check and sums **only** the
+mutually exclusive sequential segments (`visibilityMs`, `embedMs`, `ftsMs`,
+`vectorMs`, `contextMs`, `tripleMs`, `propositionLiftMs`, `fusionMs`,
+`rerankHttpMs`, `chainScoringMs`, `excerptMs`), matching Cortex's own
+accounting in `packages/core/test/subsecond-recall-perf.test.ts`. `dbMs` and
+`decryptMs` are cumulative rollups over other phases, and `pprMs` sits inside
+the `fusionMs` block, so they are excluded — summing them would double-count
+and produce false positives. The reported phase table still shows `dbMs` and
+`pprMs` as the engine reports them.
 
 ### Source-filtered starvation probe
 
@@ -93,7 +104,7 @@ sourcePrefix: "needle-source/", k: 5 })` and records:
 
 ## Quick-scale findings (illustrative; latency is timing-sensitive)
 
-At `quick` scale (`seed = 20261217`, `k = 5`):
+At `quick` scale (`seed = 20261217`, `k = 10`, `Recall@5` sliced at top-5):
 
 | scopes | oracle R@5 | wildcard R@5 | MRR@10 | NDCG@10 | pre-screen hit | leaks |
 | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -108,6 +119,7 @@ demonstrate the tail risk: at `N = 20` and `N = 60` one sparse needle scope is
 pushed out of the bounded active set, dropping wildcard Recall@5 and the
 pre-screen hit rate to `0.833`. The source-filtered probe records the same
 starvation (`recall5 = 0.833`, `falseFilteredBySourceRate = 0.167`). Oracle
-Recall@5 stays `1.0` and cross-scope leaks stay `0` at every tier. Phase sums
-exceed `stats.elapsedMs` on most wildcard queries because `stats.phases`
-double-counts coordinator and nested `dbMs` work.
+Recall@5 stays `1.0` and cross-scope leaks stay `0` at every tier. With the
+non-overlapping phase sum, `phaseSumExceedsElapsedCount` is `0/22`: no wildcard
+query's disjoint phase sum exceeds its wall-clock `stats.elapsedMs`. Every
+query string inside each tier is unique up to the `full`-scale 12-query tier.

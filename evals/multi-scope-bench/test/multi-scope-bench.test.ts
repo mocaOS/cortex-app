@@ -14,16 +14,23 @@ import { describe, expect, test } from "bun:test";
 import {
   MULTI_SCOPE_MAX_ACTIVE,
   MULTI_SCOPE_PRESCREEN_THRESHOLD,
+  type RecallPhaseStats,
+  type RecallResponse,
 } from "@mocaos/cortex-core";
 
 import {
   BENCH_K,
+  BENCH_RECALL_AT,
   BENCH_SEED,
   BENCH_SCALE_CONFIGS,
   MULTI_SCOPE_BENCH_SCHEMA,
+  buildQueryPlans,
   formatMultiScopeBenchMarkdown,
   parseBenchArgs,
+  recallAtK,
   runMultiScopeBench,
+  sumNonOverlappingPhaseMs,
+  type BenchScale,
   type MultiScopeBenchReport,
 } from "../src/bench.ts";
 
@@ -55,7 +62,9 @@ describe("multi-scope benchmark report", () => {
       expect(report.scale).toBe("quick");
       expect(report.seed).toBe(BENCH_SEED);
       expect(report.k).toBe(BENCH_K);
-      expect(report.k).toBe(5);
+      expect(report.k).toBe(10);
+      expect(report.recallAt).toBe(BENCH_RECALL_AT);
+      expect(report.recallAt).toBe(5);
       expect(report.prescreenThreshold).toBe(MULTI_SCOPE_PRESCREEN_THRESHOLD);
       expect(report.prescreenThreshold).toBe(6);
       expect(report.maxActiveScopes).toBe(MULTI_SCOPE_MAX_ACTIVE);
@@ -214,6 +223,88 @@ describe("multi-scope benchmark report", () => {
           expect(entry.filteredBySource).toBe(false);
         }
       }
+    },
+    TEST_TIMEOUT_MS,
+  );
+
+  test(
+    "query plans are strictly unique within every tier across quick, standard and full",
+    () => {
+      const scales: readonly BenchScale[] = ["quick", "standard", "full"];
+      for (const scale of scales) {
+        const config = BENCH_SCALE_CONFIGS[scale];
+        for (const scopeCount of config.tiers) {
+          const plans = buildQueryPlans(scopeCount, config.queriesPerTier);
+          expect(plans.length).toBeGreaterThan(0);
+          expect(new Set(plans.map((plan) => plan.query)).size).toBe(plans.length);
+          expect(new Set(plans.map((plan) => plan.queryId)).size).toBe(plans.length);
+          expect(new Set(plans.map((plan) => plan.token)).size).toBe(plans.length);
+        }
+      }
+      // Full-scale maximum: 12 queries in a 100-scope tier must all differ.
+      const fullPlans = buildQueryPlans(100, BENCH_SCALE_CONFIGS.full.queriesPerTier);
+      expect(fullPlans).toHaveLength(12);
+      expect(new Set(fullPlans.map((plan) => plan.query)).size).toBe(12);
+    },
+    TEST_TIMEOUT_MS,
+  );
+
+  test(
+    "non-overlapping phase sum excludes dbMs, decryptMs and pprMs rollups",
+    () => {
+      const phases: RecallPhaseStats = {
+        visibilityMs: 1,
+        embedMs: 2,
+        ftsMs: 3,
+        vectorMs: 4,
+        contextMs: 5,
+        tripleMs: 6,
+        propositionLiftMs: 7,
+        fusionMs: 8,
+        rerankHttpMs: 9,
+        chainScoringMs: 10,
+        excerptMs: 11,
+        // Overlapping rollups / enclosed tails must not be added on top.
+        pprMs: 500,
+        decryptMs: 600,
+        dbMs: 1_000,
+        embedCacheHit: false,
+        rerankCacheHits: 0,
+      };
+      const sum = sumNonOverlappingPhaseMs(phases);
+      expect(sum).toBe(66);
+      expect(sum).toBeLessThan(phases.dbMs ?? 0);
+      expect(sumNonOverlappingPhaseMs(undefined)).toBe(0);
+    },
+    TEST_TIMEOUT_MS,
+  );
+
+  test(
+    "recallAtK de-duplicates repeated returned IDs and stays bounded by 1",
+    () => {
+      const duplicateResponse = {
+        items: [{ id: "ev_dup" }, { id: "ev_dup" }, { id: "ev_dup" }],
+      } as unknown as RecallResponse;
+      expect(recallAtK(duplicateResponse, ["ev_dup"], 5)).toBe(1);
+
+      const mixedResponse = {
+        items: [{ id: "ev_a" }, { id: "ev_a" }, { id: "ev_b" }],
+      } as unknown as RecallResponse;
+      expect(recallAtK(mixedResponse, ["ev_a", "ev_b"], 5)).toBe(1);
+
+      const topFiveResponse = {
+        items: [
+          { id: "x1" },
+          { id: "x2" },
+          { id: "x3" },
+          { id: "x4" },
+          { id: "x5" },
+          { id: "ev_a" },
+        ],
+      } as unknown as RecallResponse;
+      expect(recallAtK(topFiveResponse, ["ev_a"], 5)).toBe(0);
+      expect(recallAtK(topFiveResponse, ["ev_a"], 6)).toBe(1);
+      expect(recallAtK(topFiveResponse, [], 5)).toBe(0);
     },
     TEST_TIMEOUT_MS,
   );
