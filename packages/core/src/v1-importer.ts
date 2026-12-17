@@ -397,6 +397,29 @@ function reportError(summary: V1ImportSummary, message: string): void {
   summary.errors.push(message);
 }
 
+function noteSkip(summary: V1ImportSummary, reason: string, count = 1): void {
+  if (count <= 0) return;
+  const reasons = summary.skippedReasons;
+  reasons[reason] = (reasons[reason] ?? 0) + count;
+}
+
+function normalizeResetPhases(raw: readonly string[] | undefined): StreamingImportPhase[] {
+  if (!raw || raw.length === 0) return [];
+  const out = new Set<StreamingImportPhase>();
+  for (const entry of raw) {
+    const normalized = String(entry).trim().toLowerCase();
+    const mapped = normalized === "retired_entities" ? "retired" : normalized;
+    if (!(STREAMING_IMPORT_PHASES as readonly string[]).includes(mapped)) {
+      throw new CortexError(
+        "invalid_request",
+        `unknown import phase '${entry}' (expected ${STREAMING_IMPORT_PHASES.join(", ")})`,
+      );
+    }
+    out.add(mapped as StreamingImportPhase);
+  }
+  return [...out];
+}
+
 function resolveDerivedFrom(
   context: PhaseContext,
   row: Record<string, unknown>,
@@ -456,6 +479,8 @@ async function recordStreamProvenance(
   const result = await context.engine.recordEvidenceBatch(inputs, context.signer);
   context.summary.evidenceCreated += result.records.length;
   context.summary.skipped += result.blocked.length + result.duplicates.length;
+  noteSkip(context.summary, "blocked_tombstone", result.blocked.length);
+  noteSkip(context.summary, "duplicate", result.duplicates.length);
   const sectionByEvidence = new Map<string, V1StreamName>();
   for (const record of result.records) {
     context.summary.evidenceIds.push(record.id);
@@ -518,6 +543,7 @@ async function runEvidencePhase(
     return;
   }
   if (total === 0) {
+    noteSkip(context.summary, "stream_absent");
     context.engine.writeGateway.transaction(() => {
       writeCheckpoint(context.engine, context.importId, context.scopeId, phase, 0, 0, true, context.now());
     });
@@ -536,6 +562,8 @@ async function runEvidencePhase(
     const result = await context.engine.recordEvidenceBatch(inputs, context.signer);
     context.summary.evidenceCreated += result.records.length;
     context.summary.skipped += result.blocked.length + result.duplicates.length;
+    noteSkip(context.summary, "blocked_tombstone", result.blocked.length);
+    noteSkip(context.summary, "duplicate", result.duplicates.length);
     const mappings: Array<{ v1Id: string; v2Id: string }> = [];
     for (const record of result.records) {
       context.summary.evidenceIds.push(record.id);
@@ -577,6 +605,7 @@ async function runEvidencePhase(
     const built = build(row, index);
     if (!built) {
       context.summary.skipped += 1;
+      noteSkip(context.summary, "missing_fields");
     } else {
       batch.push(built.input);
     }
@@ -620,6 +649,7 @@ async function runBeliefPhase(
     return;
   }
   if (total === 0) {
+    noteSkip(context.summary, "stream_absent");
     context.engine.writeGateway.transaction(() => {
       writeCheckpoint(context.engine, context.importId, context.scopeId, phase, 0, 0, true, context.now());
     });
@@ -653,6 +683,7 @@ async function runBeliefPhase(
     }
     for (const failure of result.failed) {
       context.summary.skipped += 1;
+      noteSkip(context.summary, "belief_failed");
       reportError(context.summary, `v1 ${phase} ${failure.claimKey}: ${failure.error}`);
     }
     context.engine.writeGateway.transaction(() => {
@@ -673,9 +704,18 @@ async function runBeliefPhase(
   for await (const { row, index } of streamV1Section(context.sourcePath, section)) {
     if (index < startIndex) continue;
     const derivedFrom = resolveDerivedFrom(context, row, section);
+    if (derivedFrom.length === 0) {
+      context.summary.skipped += 1;
+      noteSkip(context.summary, "missing_provenance");
+      processed = index + 1;
+      cursor = index + 1;
+      if (batch.length >= context.batchSize) await flush();
+      continue;
+    }
     const input = build(row, derivedFrom);
     if (!input) {
       context.summary.skipped += 1;
+      noteSkip(context.summary, "missing_fields");
     } else {
       batch.push(input);
     }
@@ -709,6 +749,7 @@ async function runRetiredPhase(
   const section = PHASE_SECTION[phase];
   const total = stats.get(section)?.records ?? 0;
   if (total === 0) {
+    noteSkip(context.summary, "stream_absent");
     context.engine.writeGateway.transaction(() => {
       writeCheckpoint(context.engine, context.importId, context.scopeId, phase, 0, 0, true, context.now());
     });
@@ -731,6 +772,7 @@ async function runRetiredPhase(
     const name = stringField(row, ["name", "label", "canonical_name"]);
     if (!name) {
       context.summary.skipped += 1;
+      noteSkip(context.summary, "missing_fields");
     } else {
       context.engine.forget(
         {
@@ -845,6 +887,7 @@ export async function runStreamingV1Import(
     relationsCreated: 0,
     scopesCreated: 0,
     skipped: 0,
+    skippedReasons: {},
     embeddingCompatible: true,
     warnings: [],
     errors: [],
@@ -886,6 +929,7 @@ export async function runStreamingV1Import(
     summary.skipped = summary.retiredEntities;
     for (const phase of STREAMING_IMPORT_PHASES) {
       const total = stats.get(PHASE_SECTION[phase])?.records ?? 0;
+      if (total === 0) noteSkip(summary, "stream_absent");
       options.onProgress?.({ phase, done: total, total, skipped: total === 0 ? true : undefined });
     }
     return summary;
@@ -893,6 +937,22 @@ export async function runStreamingV1Import(
 
   // ---- step 3: additive checkpoint + id-map tables ----
   ensureImportTables(engine);
+  const resetPhases = normalizeResetPhases(options.resetPhases);
+  const phasesToReset =
+    options.forceReimport === true ? [...STREAMING_IMPORT_PHASES] : resetPhases;
+  if (phasesToReset.length > 0) {
+    // Only checkpoint rows are cleared: evidence, beliefs, tombstones (OB-09)
+    // and the v1→v2 id map stay exactly where they were.
+    engine.writeGateway.transaction(() => {
+      for (const phase of phasesToReset) {
+        engine.writeGateway.run(
+          `DELETE FROM import_checkpoints
+           WHERE import_id = ? AND scope_id = ? AND phase = ?`,
+          [importId, scopeId, phase],
+        );
+      }
+    });
+  }
   const context: PhaseContext = {
     engine,
     signer,

@@ -1178,6 +1178,72 @@ export interface CommunityStatsResult {
   largest: Array<{ id: string; label: string; size: number; cohesion: number }>;
 }
 
+export interface CommunityDiagnosisOptions {
+  /** Minimum detected community size that counts as summary-eligible (default 3). */
+  minCommunitySize?: number;
+}
+
+export interface CommunityDiagnosisCheckpoint {
+  importId: string;
+  scopeId: string;
+  phase: string;
+  cursor: number;
+  rowsDone: number;
+  completed: boolean;
+  updatedAt: number;
+}
+
+/**
+ * Zero-LLM, read-only migration & community-summary diagnostic.
+ *
+ * Answers "why does my migrated scope show 0 community summaries?" without
+ * writing a single row or calling a model. Every field is derived from stored
+ * checkpoints, `community_summaries`, evidence/relation counts and one
+ * deterministic `detectCommunities()` pass.
+ */
+export interface CommunityDiagnosis {
+  scopeId: string;
+  minCommunitySize: number;
+  storedSummaries: {
+    total: number;
+    fromV1Import: number;
+    fromWorker: number;
+  };
+  detectedCommunities: {
+    total: number;
+    eligibleCount: number;
+    minCommunitySize: number;
+    sizeHistogram: {
+      ltMin: number;
+      eqOrGtMin: number;
+      maxSize: number;
+    };
+  };
+  eligibility: {
+    activeEvidenceCount: number;
+    untrustedExternalCount: number;
+    eligibleEvidenceCount: number;
+    nonCoOccursRelationsCount: number;
+  };
+  v1ImportCheckpoints: {
+    tablePresent: boolean;
+    checkpoints: CommunityDiagnosisCheckpoint[];
+    completedPhases: string[];
+    incompletePhases: string[];
+    skippedPhases: string[];
+    skippedCount: number;
+  };
+  lastEnrich: {
+    enrichedEvidenceCount: number;
+    lastEnrichedAt: number | null;
+    workerSummaries: number;
+  };
+  /** Human-clear diagnostic codes/reasons, never raw model prose. */
+  likelyCauses: string[];
+  /** Actionable next command for an operator. */
+  recommendedAction: string;
+}
+
 export interface EntityLookupNeighbor {
   id: string;
   name: string;
@@ -1260,6 +1326,17 @@ export interface V1ImportOptions {
   /** Resume from persisted `import_checkpoints` rows (default `true`). */
   resume?: boolean;
   /**
+   * Clear ONLY these persisted `import_checkpoints` phases before re-running
+   * (e.g. `["communities"]`). Tombstones, evidence and the id map are untouched,
+   * so `OB-02`/`OB-09` remain intact.
+   */
+  resetPhases?: readonly string[];
+  /**
+   * Clear every persisted `import_checkpoints` phase for this import/scope
+   * before re-running. Tombstones, evidence and the id map are untouched.
+   */
+  forceReimport?: boolean;
+  /**
    * Keep the per-stream `v1://…/<stream>.ndjson` provenance evidence rows in
    * the active recall pool. Default `false`: they are archived immediately
    * after creation, so they remain valid citation anchors for the imported
@@ -1291,6 +1368,12 @@ export interface V1ImportSummary {
   relationsCreated: number;
   scopesCreated: number;
   skipped: number;
+  /**
+   * Additive breakdown of `skipped` by reason (`missing_provenance`,
+   * `stream_absent`, `blocked_tombstone`, `duplicate`, `missing_fields`,
+   * `belief_failed`). Never changes existing counters.
+   */
+  skippedReasons: Record<string, number>;
   embeddingCompatible: boolean;
   warnings: string[];
   errors: string[];
