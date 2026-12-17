@@ -538,6 +538,189 @@ describe("Wave 42 C1 — canonical winner ordering", () => {
   }, 30_000);
 });
 
+/* ------------------------- 3b. ambiguous-only candidates join the index */
+
+describe("Wave 42 C1 — ambiguous-only candidates resolve intra-batch", () => {
+  test("two same-kind llm duplicates merge while the curated org stays untouched", async () => {
+    const { engine, agent, scopeId } = setup();
+    seedEntity(engine, scopeId, {
+      id: "ent_curated_acme_org",
+      name: "Acme",
+      kind: "organization",
+      createdBy: "human:w42",
+      createdAt: 500,
+    });
+    seedEntity(engine, scopeId, {
+      id: "ent_llm_acme_tech",
+      name: "Acme",
+      kind: "technology",
+      createdBy: "llm:w42",
+      createdAt: 1_000,
+    });
+    seedEntity(engine, scopeId, {
+      id: "ent_llm_beta_tech",
+      name: "Beta",
+      kind: "technology",
+      createdBy: "llm:w42",
+      createdAt: 2_000,
+      aliases: ["Acme"],
+    });
+
+    const worker = new GraphEnrichmentWorker({
+      engine,
+      signer: agent,
+      llm: emptyLlm(),
+      scopeId,
+      concurrency: 1,
+    });
+    const merged = await runEntityResolution(worker);
+
+    expect(merged).toBe(1);
+    // The two same-kind tech duplicates fold into one another …
+    expect(
+      countRows(
+        engine,
+        `SELECT COUNT(*) AS n FROM entities WHERE scope_id = ? AND kind = 'technology'`,
+        scopeId,
+      ),
+    ).toBe(1);
+    expect(
+      countRows(
+        engine,
+        `SELECT COUNT(*) AS n FROM entities WHERE scope_id = ? AND id = 'ent_llm_beta_tech'`,
+        scopeId,
+      ),
+    ).toBe(0);
+    // … and the curated organization named "Acme" is untouched.
+    expect(
+      countRows(
+        engine,
+        `SELECT COUNT(*) AS n FROM entities WHERE scope_id = ? AND id = 'ent_curated_acme_org' AND kind = 'organization'`,
+        scopeId,
+      ),
+    ).toBe(1);
+    expect(
+      countRows(engine, `SELECT COUNT(*) AS n FROM entities WHERE scope_id = ?`, scopeId),
+    ).toBe(2);
+  }, 30_000);
+});
+
+/* --------------------- 3c. transitive alias-chain convergence in one run */
+
+describe("Wave 42 C1 — transitive alias-chain convergence", () => {
+  test("curated Alpha One absorbs X Corp and Gamma Inc in a single run", async () => {
+    const { engine, agent, scopeId } = setup();
+    seedEntity(engine, scopeId, {
+      id: "ent_curated_alpha_one",
+      name: "Alpha One",
+      kind: "organization",
+      createdBy: "human:w42",
+      createdAt: 500,
+    });
+    seedEntity(engine, scopeId, {
+      id: "ent_llm_xcorp",
+      name: "X Corp",
+      kind: "organization",
+      createdBy: "llm:w42",
+      createdAt: 1_000,
+      aliases: ["Alpha One"],
+    });
+    seedEntity(engine, scopeId, {
+      id: "ent_llm_gamma",
+      name: "Gamma Inc",
+      kind: "organization",
+      createdBy: "llm:w42",
+      createdAt: 2_000,
+      aliases: ["X Corp"],
+    });
+
+    const worker = new GraphEnrichmentWorker({
+      engine,
+      signer: agent,
+      llm: emptyLlm(),
+      scopeId,
+      concurrency: 1,
+    });
+    const merged = await runEntityResolution(worker);
+
+    expect(merged).toBe(2);
+    expect(
+      countRows(engine, `SELECT COUNT(*) AS n FROM entities WHERE scope_id = ?`, scopeId),
+    ).toBe(1);
+    const survivor = engine.db
+      .prepare(`SELECT id, aliases_json FROM entities WHERE scope_id = ?`)
+      .get<{ id: string; aliases_json: string | null }>(scopeId);
+    expect(survivor?.id).toBe("ent_curated_alpha_one");
+    const aliases = JSON.parse(survivor?.aliases_json ?? "[]") as string[];
+    expect(aliases).toContain("X Corp");
+    expect(aliases).toContain("Gamma Inc");
+  }, 30_000);
+});
+
+/* ------------------------- 3d. multi-batch incremental indexing (>250) */
+
+describe("Wave 42 C1 — multi-batch incremental indexing", () => {
+  test("300 llm pending entities converge across 250-entity batches", async () => {
+    const { engine, agent, scopeId } = setup();
+    const pairCount = 150;
+    const base = 1_700_000_000_000;
+    engine.db.transaction(() => {
+      for (let index = 0; index < pairCount; index += 1) {
+        const pad = String(index + 1).padStart(4, "0");
+        const canonical = `Orbit Node ${pad}`;
+        seedEntity(engine, scopeId, {
+          id: `batch_llm_old_${pad}`,
+          name: canonical,
+          kind: "technology",
+          createdBy: "llm:w42",
+          createdAt: base + index,
+        });
+      }
+      for (let index = 0; index < pairCount; index += 1) {
+        const pad = String(index + 1).padStart(4, "0");
+        const canonical = `Orbit Node ${pad}`;
+        seedEntity(engine, scopeId, {
+          id: `batch_llm_new_${pad}`,
+          name: `${canonical} Incorporated`,
+          kind: "technology",
+          createdBy: "llm:w42",
+          createdAt: base + 500 + index,
+          aliases: [canonical],
+        });
+      }
+    });
+
+    expect(
+      countRows(engine, `SELECT COUNT(*) AS n FROM entities WHERE scope_id = ?`, scopeId),
+    ).toBe(300);
+
+    const worker = new GraphEnrichmentWorker({
+      engine,
+      signer: agent,
+      llm: emptyLlm(),
+      scopeId,
+      concurrency: 1,
+    });
+    const merged = await runEntityResolution(worker);
+
+    expect(merged).toBe(pairCount);
+    expect(
+      countRows(
+        engine,
+        `SELECT COUNT(*) AS n FROM entities WHERE scope_id = ? AND id LIKE 'batch\\_llm\\_old\\_%' ESCAPE '\\'`,
+        scopeId,
+      ),
+    ).toBe(pairCount);
+    expect(
+      countRows(
+        engine,
+        `SELECT COUNT(*) AS n FROM entities WHERE scope_id = ? AND id LIKE 'batch\\_llm\\_new\\_%' ESCAPE '\\'`,
+        scopeId,
+      ),
+    ).toBe(0);
+  }, 30_000);
+});
+
 /* -------------------------------------------------------- 4. abort signal */
 
 describe("Wave 42 C1 — AbortSignal halts cleanly", () => {

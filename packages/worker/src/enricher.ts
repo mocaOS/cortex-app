@@ -5384,6 +5384,31 @@ export class GraphEnrichmentWorker {
     };
 
     /**
+     * Transitive canonical redirect for merges discovered in this pass. A
+     * loser may still carry name/aliases that a later incoming entity matches,
+     * so every pair is resolved to its surviving root before orientation or
+     * queuing (and the winner id can never be absorbed twice).
+     */
+    const mergedInto = new Map<string, string>();
+    const resolveRoot = (id: string): string => {
+      let current = id;
+      const visited: string[] = [];
+      const seen = new Set<string>();
+      for (;;) {
+        const next = mergedInto.get(current);
+        if (next === undefined || next === current) break;
+        if (seen.has(next)) break;
+        seen.add(current);
+        visited.push(current);
+        current = next;
+      }
+      if (current !== id) {
+        for (const node of visited) mergedInto.set(node, current);
+      }
+      return current;
+    };
+
+    /**
      * Canonical direction of one merge, deterministic and never reversed:
      * curated beats extractor-authored, then the higher relation degree wins
      * (so a fresh one-edge duplicate can never absorb an older hub), then the
@@ -5393,10 +5418,13 @@ export class GraphEnrichmentWorker {
       aId: string,
       bId: string,
     ): { winnerId: string; loserId: string } => {
-      const a = byId.get(aId);
-      const b = byId.get(bId);
+      const aRoot = resolveRoot(aId);
+      const bRoot = resolveRoot(bId);
+      if (aRoot === bRoot) return { winnerId: aRoot, loserId: bRoot };
+      const a = byId.get(aRoot);
+      const b = byId.get(bRoot);
       if (a === undefined || b === undefined) {
-        return { winnerId: aId, loserId: bId };
+        return { winnerId: aRoot, loserId: bRoot };
       }
       let aWins: boolean;
       if (a.auto !== b.auto) {
@@ -5419,6 +5447,15 @@ export class GraphEnrichmentWorker {
     const ambiguous: Array<{ a: string; b: string }> = [];
     const ambiguousKeys = new Set<string>();
 
+    const recordAutoMerge = (incomingId: string, existingId: string, lsh: boolean): void => {
+      const pair = canonicalPair(incomingId, existingId);
+      if (pair.winnerId === pair.loserId) return;
+      merges.push({ ...pair, lsh });
+      const winnerRoot = resolveRoot(pair.winnerId);
+      const loserRoot = resolveRoot(pair.loserId);
+      if (winnerRoot !== loserRoot) mergedInto.set(loserRoot, winnerRoot);
+    };
+
     /**
      * Pass 1 — pure discovery, deliberately **outside** any write transaction
      * (the resolver is CPU work over names/bands; holding a SQLite write lock
@@ -5432,30 +5469,58 @@ export class GraphEnrichmentWorker {
       resolution: ReturnType<typeof resolveEntityCandidatesWithIndex>,
     ): void => {
       for (const match of resolution.exactMatches) {
-        const pair = canonicalPair(match.incomingId, match.existingId);
-        if (pair.winnerId !== pair.loserId) merges.push({ ...pair, lsh: false });
+        recordAutoMerge(match.incomingId, match.existingId, false);
       }
       for (const auto of resolution.lshAutoMerges) {
-        const pair = canonicalPair(auto.incomingId, auto.existingId);
-        if (pair.winnerId !== pair.loserId) merges.push({ ...pair, lsh: true });
+        recordAutoMerge(auto.incomingId, auto.existingId, true);
       }
       if (client !== undefined) {
         for (const pair of resolution.ambiguousPairs) {
           if (ambiguous.length >= MAX_AMBIGUOUS_COLLECTED) break;
+          const aRoot = resolveRoot(pair.incomingId);
+          const bRoot = resolveRoot(pair.existingId);
+          if (aRoot === bRoot) continue;
           // Canonical (unordered) key: one `decide()` per pair, never twice.
           const key =
-            pair.incomingId < pair.existingId
-              ? `${pair.incomingId}\u0000${pair.existingId}`
-              : `${pair.existingId}\u0000${pair.incomingId}`;
+            aRoot < bRoot
+              ? `${aRoot}\u0000${bRoot}`
+              : `${bRoot}\u0000${aRoot}`;
           if (ambiguousKeys.has(key)) continue;
           ambiguousKeys.add(key);
           ambiguous.push(
-            pair.incomingId < pair.existingId
-              ? { a: pair.incomingId, b: pair.existingId }
-              : { a: pair.existingId, b: pair.incomingId },
+            aRoot < bRoot
+              ? { a: aRoot, b: bRoot }
+              : { a: bRoot, b: aRoot },
           );
         }
       }
+    };
+
+    /**
+     * Exact-name collisions can contain both a kind-incompatible curated hit
+     * (e.g. an `organization` named "Acme") and a same-kind extractor hit
+     * (e.g. a `technology` named "Acme"). When the only compatible exact-name
+     * hits collapse to one root, that root owns the merge; other signals stay
+     * ambiguous for adjudication.
+     */
+    const compatibleExactRoot = (
+      incomingId: string,
+      resolution: ReturnType<typeof resolveEntityCandidatesWithIndex>,
+    ): string | undefined => {
+      const pairs = resolution.ambiguousPairs.filter(
+        (pair) => pair.incomingId === incomingId,
+      );
+      if (pairs.length === 0) return undefined;
+      const compatibleRoots = new Set<string>();
+      for (const pair of pairs) {
+        if (!pair.reasons.includes("ambiguous_exact_name")) return undefined;
+        if (pair.reasons.includes("kind_incompatible")) continue;
+        if (pair.reasons.length !== 1) return undefined;
+        compatibleRoots.add(resolveRoot(pair.existingId));
+      }
+      if (compatibleRoots.size !== 1) return undefined;
+      const root = [...compatibleRoots][0] as string;
+      return resolveRoot(incomingId) === root ? undefined : root;
     };
 
     // Deterministic canonical priority: curated before extractor-authored, then
@@ -5497,35 +5562,52 @@ export class GraphEnrichmentWorker {
       } catch {
         resolution = undefined;
       }
-      if (resolution !== undefined) recordResolution(resolution);
+      const batchAutoMerged = new Set<string>();
+      if (resolution !== undefined) {
+        for (const match of resolution.exactMatches) batchAutoMerged.add(match.incomingId);
+        for (const auto of resolution.lshAutoMerges) batchAutoMerged.add(auto.incomingId);
+        recordResolution(resolution);
+      }
 
-      // A batch only queries the index as it stood at batch start. Candidates
-      // that matched nothing are walked in canonical order against the
-      // incrementally grown index: a duplicate *inside* one batch still folds
-      // into the higher-priority node, and an unmatched canonical is inserted
-      // for subsequent batches (losers are never added to the index).
-      const novel = resolution?.novelEntities ?? batch.map((candidate) => candidate.id);
-      for (const novelId of novel) {
+      // A batch only queries the index as it stood at batch start. Every
+      // candidate is then walked in canonical order against the incrementally
+      // grown index: candidates that did not auto-merge (novel *and*
+      // ambiguous-only ones) are resolved again so intra-batch duplicates
+      // still fold into the higher-priority node, auto-merged losers keep their
+      // name/aliases indexed for transitive alias chains, and every candidate
+      // that did not auto-merge is inserted for subsequent candidates/batches.
+      for (const candidate of batch) {
         if (this.cancelled()) break;
         await maybeYield();
         if (this.cancelled()) break;
-        const node = byId.get(novelId);
-        if (node === undefined || index.has(node.candidate.id)) continue;
+        const node = byId.get(candidate.id);
+        if (node === undefined) continue;
+        if (batchAutoMerged.has(candidate.id)) {
+          // Auto-merged against the pre-batch index. Its redirect is recorded
+          // and its aliases stay queryable so later candidates reach the root.
+          index.add(node.candidate);
+          continue;
+        }
+        if (index.has(node.candidate.id)) continue;
         let single: ReturnType<typeof resolveEntityCandidatesWithIndex> | undefined;
         try {
           single = resolveEntityCandidatesWithIndex([node.candidate], index);
         } catch {
           single = undefined;
         }
-        if (
+        if (single !== undefined) recordResolution(single);
+        const autoMerged =
           single !== undefined &&
-          (single.exactMatches.length > 0 ||
-            single.lshAutoMerges.length > 0 ||
-            single.ambiguousPairs.length > 0)
-        ) {
-          recordResolution(single);
-          continue;
+          (single.exactMatches.length > 0 || single.lshAutoMerges.length > 0);
+        if (!autoMerged) {
+          const compatibleRoot =
+            single !== undefined ? compatibleExactRoot(node.candidate.id, single) : undefined;
+          if (compatibleRoot !== undefined) {
+            recordAutoMerge(node.candidate.id, compatibleRoot, false);
+          }
         }
+        // Index the candidate whether it auto-merged (as a redirectable alias
+        // carrier) or only produced ambiguous/novel residue.
         index.add(node.candidate);
       }
     }
