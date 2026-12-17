@@ -48,16 +48,51 @@ intervals (exact formula implemented in TypeScript):
   published as observed. A high rate here is a real Tier 0 weakness surfaced by
   the oracle, not a threshold to tune.
 
+## Expanded calibration benchmark (160 probes, 10 categories)
+
+`src/expanded-corpus.ts` adds a strict superset of the 90-query baseline:
+**160 deterministic probes across 10 categories** (16 per category), including
+an explicit `ambiguous_query` category. Probes are split deterministically
+**40% `dev` / 60% `test`** (64/96) with a locked SHA-256 `splitHash`
+(`EXPANDED_SPLIT_HASH`); threshold selection happens only on `dev` and `test`
+is evaluated once at the frozen selected threshold.
+
+`src/calibration.ts` exports:
+
+- `computeAbstentionCurve(outcomes, thresholds?)` - sweeps the 0.00..1.00
+  (0.05 step) `minTopScore` grid plus exact observed score boundaries and
+  returns `AbstentionCurvePoint[]` with coverage, answerable answered rate,
+  false-abstention / correct-abstention / false-answer rates and Wilson 95%
+  CIs, `hardNegativeFalseAnswerRate`, and the Gate G3 verdict. Hard negatives
+  (`plausible_unsupported_premise`, `near_homonym_entity`) are reported
+  separately with exact Wilson 95% CIs.
+- `computeAurc(curve)` - trapezoidal area under the risk-coverage curve.
+- `calibrateAbstentionThreshold(outcomes, { embedderId, scopeId, ... })` -
+  per-(scope, embedder) helper for `cortex calibrate`: dev-only selection of
+  the Gate G3 operating point (`correctAbstentionRate >= 0.90`,
+  `falseAbstentionRate <= 0.10`, zero forbidden/cross-scope/archived leaks),
+  held-out test evaluation, returned `curve`, and a warning when `n < 60`.
+- `runExpandedCalibrationBenchmark()`, `buildAbstentionManifest()` (verified
+  `cortex/benchmark-manifest@1` via `evals/credibility/src/manifest.ts`) and
+  `renderAbstentionCurveMarkdown()` (clean ASCII/Markdown risk-coverage
+  table).
+
 ## Running
 
 ```bash
 timeout 120 bun test evals/abstention-bench/test
 timeout 120 bun run evals/abstention-bench/src/runner.ts
 timeout 120 bun run evals/abstention-bench/src/runner.ts --json
+timeout 120 bun run evals/abstention-bench/src/runner.ts --expanded --curve
+timeout 120 bun run evals/abstention-bench/src/runner.ts --expanded --curve --split dev --json
+timeout 120 bun run evals/abstention-bench/src/runner.ts --expanded --curve --manifest-out evals/abstention-bench/results/abstention-manifest.json
 ```
 
 `--no-cpu-rerank` skips the local CPU reranker arm; `--json` prints the full
-machine-readable report.
+machine-readable report. The calibration flags are `--expanded` (160-probe
+corpus), `--curve` (risk-coverage table/JSON), `--split dev|test|all`
+(diagnostic slice) and `--manifest-out <path>` (verified manifest JSON).
+No new `CORTEX_*` environment variables are introduced.
 
 ## Baseline reading (Tier 0, default embedder)
 

@@ -39,29 +39,22 @@ import {
   type QueryExpectation,
   type QuerySpec,
 } from "./corpus.ts";
+import type { ExpandedCategoryId } from "./expanded-corpus.ts";
+import {
+  buildAbstentionManifest,
+  renderAbstentionCurveMarkdown,
+  runExpandedCalibrationBenchmark,
+  selectOperatingPoint,
+  wilsonInterval,
+} from "./calibration.ts";
+import { mkdirSync } from "node:fs";
+import { dirname } from "node:path";
 
 // ---------------------------------------------------------------------------
 // Statistics
 // ---------------------------------------------------------------------------
 
-const Z_95 = 1.959963984540054;
-
-/** Exact Wilson score 95% confidence interval for a binomial proportion. */
-export function wilsonInterval(successes: number, n: number, z = Z_95): {
-  rate: number;
-  ci95: [number, number];
-} {
-  if (!Number.isFinite(n) || n <= 0) return { rate: 0, ci95: [0, 1] };
-  const clamped = Math.max(0, Math.min(n, successes));
-  const p = clamped / n;
-  const z2 = z * z;
-  const denom = 1 + z2 / n;
-  const center = (p + z2 / (2 * n)) / denom;
-  const margin = (z * Math.sqrt((p * (1 - p) + z2 / (4 * n)) / n)) / denom;
-  const lower = p === 0 ? 0 : Math.max(0, center - margin);
-  const upper = p === 1 ? 1 : Math.min(1, center + margin);
-  return { rate: p, ci95: [lower, upper] };
-}
+export { wilsonInterval };
 
 function rateWithCi(successes: number, n: number): { rate: number; ci95: [number, number] } {
   return wilsonInterval(successes, n);
@@ -75,7 +68,7 @@ export type ArmId = "tier0-default" | "tier0-cpu-rerank" | "tier-provided";
 
 export interface QueryOutcome {
   id: string;
-  category: CategoryId;
+  category: ExpandedCategoryId;
   probeKind: ProbeKind;
   query: string;
   status: "ok" | "nothing_known";
@@ -97,6 +90,8 @@ export interface QueryOutcome {
   missingBridgeHop1Hit?: boolean;
   missingBridgeHop1Only?: boolean;
   answered: boolean;
+  /** Highest returned item relevance (0 when the engine abstained). */
+  topScore?: number;
   asOfValid?: number;
   latencyMs: number;
 }
@@ -306,6 +301,7 @@ function scoreQuery(spec: QuerySpec, response: RecallResponse, latencyMs: number
         }
       : {}),
     answered,
+    topScore: items.reduce((max, item) => Math.max(max, item.score), 0),
     ...(expectation.kind === "temporal_historical"
       ? { asOfValid: expectation.asOfValid }
       : {}),
@@ -840,10 +836,180 @@ export function renderMarkdownTable(run: BenchmarkRun): string {
   return lines.join("\n");
 }
 
+function argValue(args: string[], flag: string): string | undefined {
+  const index = args.indexOf(flag);
+  if (index === -1) return undefined;
+  const value = args[index + 1];
+  if (value === undefined || value.startsWith("--")) {
+    throw new Error(`missing value for ${flag}`);
+  }
+  return value;
+}
+
+function gitInfo(): { gitCommit: string; gitDirty: boolean } {
+  try {
+    const commitProc = Bun.spawnSync(["git", "rev-parse", "HEAD"], {
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const commit = commitProc.success ? commitProc.stdout.toString().trim() : "";
+    const statusProc = Bun.spawnSync(["git", "status", "--porcelain"], {
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const dirty = statusProc.success ? statusProc.stdout.toString().trim().length > 0 : false;
+    return { gitCommit: commit.length > 0 ? commit : "unknown", gitDirty: dirty };
+  } catch {
+    return { gitCommit: "unknown", gitDirty: false };
+  }
+}
+
+function renderExpandedSummary(
+  run: Awaited<ReturnType<typeof runExpandedCalibrationBenchmark>>,
+  split: "dev" | "test" | "all",
+): string {
+  const lines: string[] = [];
+  const calibration = run.calibration;
+  lines.push("# Expanded Abstention Calibration Benchmark (160 probes, 10 categories)");
+  lines.push("");
+  lines.push(
+    `Corpus: ${run.corpus.queries} queries (${run.corpus.devQueries} dev / ` +
+      `${run.corpus.testQueries} test), ${run.corpus.documents} evidence docs, ` +
+      `${run.corpus.beliefs} beliefs, ${run.corpus.categories.length} categories.`,
+  );
+  lines.push(`- embedder: \`${run.embedderId}\` (dim ${run.embedderDim})`);
+  lines.push(`- scope: \`${run.scopeId}\``);
+  lines.push(`- splitHash: \`${run.splitHash}\``);
+  lines.push(
+    `- operating point (selected on dev): threshold \`${calibration.recommendedThreshold.toFixed(6)}\`; ` +
+      `dev G3 ${calibration.devG3Passed ? "pass" : "fail"}; ` +
+      `test G3 ${calibration.g3Passed ? "pass" : "fail"}`,
+  );
+  lines.push(`- AURC (dev): ${calibration.aurc.toFixed(4)}`);
+  lines.push(`- ingest errors: ${run.ingest.errors.length}`);
+  const renderEvaluation = (label: string, evaluation: typeof calibration.devMetrics): void => {
+    lines.push("");
+    lines.push(`## ${label}`);
+    lines.push("");
+    lines.push(
+      `- n=${evaluation.n}; coverage ${pct(evaluation.coverage)}; ` +
+        `answerable answered ${pct(evaluation.answerableAnsweredRate)}; ` +
+        `false abstention ${fmtRate(evaluation.falseAbstentionRate, evaluation.falseAbstentionCi95)}`,
+    );
+    lines.push(
+      `- correct abstention ${fmtRate(evaluation.correctAbstentionRate, evaluation.correctAbstentionCi95)}; ` +
+        `false answer ${fmtRate(evaluation.falseAnswerRate, evaluation.falseAnswerCi95)} ` +
+        `(n=${evaluation.unanswerableN})`,
+    );
+    lines.push(
+      `- hard-negative false answer ${fmtRate(evaluation.hardNegativeFalseAnswerRate, evaluation.hardNegativeFalseAnswerCi95)} ` +
+        `(plausible ${fmtRate(
+          evaluation.hardNegatives.plausible_unsupported_premise.falseAnswerRate,
+          evaluation.hardNegatives.plausible_unsupported_premise.falseAnswerCi95,
+        )}; homonym ${fmtRate(
+          evaluation.hardNegatives.near_homonym_entity.falseAnswerRate,
+          evaluation.hardNegatives.near_homonym_entity.falseAnswerCi95,
+        )})`,
+    );
+    lines.push(
+      `- leaks: forbidden=${evaluation.forbiddenLeakCount}, ` +
+        `archived=${evaluation.archivedLeakCount}, crossScope=${evaluation.crossScopeLeakCount}`,
+    );
+    lines.push("");
+    lines.push(
+      "| Category | n | Primary metric | Rate | Wilson 95% CI | Correct abstention | False answer |",
+    );
+    lines.push("| --- | ---: | --- | ---: | --- | --- | --- |");
+    for (const row of evaluation.perCategory) {
+      lines.push(
+        `| ${row.label} | ${row.n} | ${row.primaryMetric} | ` +
+          `${row.primarySuccesses}/${row.n} (${pct(row.primaryRate)}) | ` +
+          `[${pct(row.primaryCi95[0])}, ${pct(row.primaryCi95[1])}] | ` +
+          `${row.correctAbstentionRate === null ? "-" : `${row.correctAbstentions}/${row.abstentionProbes} (${pct(row.correctAbstentionRate)})`} | ` +
+          `${row.falseAnswerRate === null ? "-" : `${pct(row.falseAnswerRate)} [${pct(row.falseAnswerCi95?.[0] ?? 0)}, ${pct(row.falseAnswerCi95?.[1] ?? 1)}]`} |`,
+      );
+    }
+  };
+  if (split === "dev" || split === "all") renderEvaluation("Dev split", calibration.devMetrics);
+  if (split === "test" || split === "all") renderEvaluation("Test split (held-out)", calibration.testMetrics);
+  return `${lines.join("\n").replace(/\n+$/, "")}\n`;
+}
+
 async function main(): Promise<void> {
   const args = process.argv.slice(2);
   const json = args.includes("--json");
   const cpu = !args.includes("--no-cpu-rerank");
+  const expanded = args.includes("--expanded");
+  const curve = args.includes("--curve");
+  const splitArg = argValue(args, "--split") ?? "all";
+  if (splitArg !== "dev" && splitArg !== "test" && splitArg !== "all") {
+    throw new Error(`--split must be dev, test or all (got ${splitArg})`);
+  }
+  const split = splitArg as "dev" | "test" | "all";
+  const manifestOut = argValue(args, "--manifest-out");
+
+  if (expanded || curve || manifestOut !== undefined) {
+    const run = await runExpandedCalibrationBenchmark();
+    const operatingPoint = selectOperatingPoint(run.calibration.curve);
+    let manifestBundle:
+      | ReturnType<typeof buildAbstentionManifest>
+      | undefined;
+    if (manifestOut !== undefined) {
+      const git = gitInfo();
+      manifestBundle = buildAbstentionManifest({
+        run,
+        gitCommit: git.gitCommit,
+        gitDirty: git.gitDirty,
+        executedAt: run.generatedAt,
+        profile: "reproduce",
+      });
+      mkdirSync(dirname(manifestOut), { recursive: true });
+      await Bun.write(manifestOut, `${JSON.stringify(manifestBundle.manifest, null, 2)}\n`);
+    }
+    if (json) {
+      console.log(
+        JSON.stringify(
+          {
+            run,
+            split,
+            operatingPoint,
+            ...(curve
+              ? {
+                  curve: run.calibration.curve,
+                  curveMarkdown: renderAbstentionCurveMarkdown(run.calibration.curve, {
+                    calibration: run.calibration,
+                  }),
+                }
+              : {}),
+            ...(manifestBundle
+              ? {
+                  manifest: manifestBundle.manifest,
+                  manifestVerification: manifestBundle.verification,
+                }
+              : {}),
+          },
+          null,
+          2,
+        ),
+      );
+    } else {
+      console.log(renderExpandedSummary(run, split));
+      if (curve) {
+        console.log(
+          renderAbstentionCurveMarkdown(run.calibration.curve, {
+            calibration: run.calibration,
+          }),
+        );
+      }
+      if (manifestOut !== undefined && manifestBundle) {
+        console.log(
+          `Manifest written to ${manifestOut} (verified: ${manifestBundle.verification.ok ? "yes" : "no"}).`,
+        );
+      }
+    }
+    return;
+  }
+
   const run = await runAbstentionBenchmark({ includeCpuRerankArm: cpu });
   if (json) {
     console.log(JSON.stringify(run, null, 2));
