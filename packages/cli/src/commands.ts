@@ -218,6 +218,7 @@ const BOOLEAN_FLAGS = new Set([
   "force-reimport",
   "local",
   "insecure-bind",
+  "warmup",
   "dedupe-content",
   "no-dedupe-content",
   "local-parse",
@@ -838,6 +839,9 @@ Jobs options:
 Serve options:
   --port <n> --host <addr> --api-key <key> --insecure-bind
   --curator-token <token> --curator-id <principal>   (off-agent approval)
+  --warmup                    Warm recall caches asynchronously after listen
+  --warmup-scopes <csv>       Restrict warm-up to these scope ids
+  --warmup-max-scopes <n>     Cap scopes warmed at startup (default 16)
   Defaults come from the existing daemon host/port env vars, then
   127.0.0.1:8787; explicit flags always win.
 
@@ -6259,6 +6263,18 @@ async function commandServe(
   });
   ctx.engine.registerPrincipal(curator);
   const curatorToken = flag(args, "curator-token") ?? env.CORTEX_CURATOR_TOKEN;
+  const warmup = bool(args, "warmup");
+  const warmupScopesRaw = flag(args, "warmup-scopes");
+  const warmupScopes =
+    warmupScopesRaw === undefined
+      ? undefined
+      : warmupScopesRaw
+          .split(",")
+          .map((value) => value.trim())
+          .filter((value) => value.length > 0);
+  const warmupMaxScopesRaw = integerFlag(args, "warmup-max-scopes");
+  const warmupMaxScopes =
+    warmupMaxScopesRaw === undefined ? undefined : Math.max(0, warmupMaxScopesRaw);
   const server = createCortexHttpServer(ctx.engine, ctx.identity, {
     ...(apiKey ? { apiKey } : {}),
     ...(curatorToken ? { curatorToken } : {}),
@@ -6275,6 +6291,9 @@ async function commandServe(
       ? { decisionClient: models.decisionModel }
       : {}),
     defaultRerank: Boolean(models.reranker),
+    ...(warmup ? { warmup: true } : {}),
+    ...(warmupScopes && warmupScopes.length > 0 ? { warmupScopes } : {}),
+    ...(warmupMaxScopes !== undefined ? { warmupMaxScopes } : {}),
     onRequest: bool(args, "quiet")
       ? undefined
       : (info) => {

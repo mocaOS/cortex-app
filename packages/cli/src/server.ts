@@ -81,6 +81,7 @@ import {
   type PrincipalKeypair,
   type PrincipalKind,
   type OperationalMetrics,
+  type PrewarmScopeResult,
   type RecallRequest,
   type RecallItem,
   type ReembedProgress,
@@ -352,6 +353,18 @@ export interface CortexHttpOptions {
    */
   allowLocalOcr?: boolean;
   /**
+   * Opt-in bounded cold-start warm-up (`cortex serve --warmup`). When `true`
+   * the daemon listens immediately and warms the lazy recall caches for up to
+   * the first `warmupMaxScopes` scopes asynchronously in the background.
+   * Telemetry is additive on `/health` (`warmup`) and `GET /v1/warmup/status`.
+   * Zero new env vars.
+   */
+  warmup?: boolean;
+  /** Restrict `--warmup` to these scope ids (default: auto-ranked scopes). */
+  warmupScopes?: string[];
+  /** Cap scopes warmed by `--warmup` (default engine bound 16). */
+  warmupMaxScopes?: number;
+  /**
    * Explicit vision role override (the dedicated-model env role's equivalent).
    * When absent the role falls back to the already-configured builder LLM, and
    * with neither the daemon stays text-only and reports `vision.mode: "off"`.
@@ -440,6 +453,84 @@ function authOptionsFor(ctx: CortexHttpContext): AuthOptions {
 const DEFAULT_MAX_BODY_BYTES = 8 * 1024 * 1024;
 const AUX_SCHEMA_READY = new WeakSet<CortexEngine>();
 const STARTED_AT = new WeakMap<CortexEngine, number>();
+
+// ---------------------------------------------------------------------------
+// Wave 46 — bounded, opt-in cold-start warm-up state (doc 22 §2.5)
+// ---------------------------------------------------------------------------
+
+export type WarmupState = "idle" | "warming" | "ready" | "aborted" | "failed";
+
+export interface WarmupSnapshot {
+  state: WarmupState;
+  scopesWarmed: number;
+  scopesSkipped: number;
+  totalElapsedMs: number;
+  results: PrewarmScopeResult[];
+  error?: string;
+}
+
+interface WarmupController {
+  snapshot(): WarmupSnapshot;
+  abort(): void;
+  done: Promise<void>;
+}
+
+const WARMUP_CONTROLLERS = new WeakMap<CortexHttpContext, WarmupController>();
+
+function idleWarmupSnapshot(): WarmupSnapshot {
+  return { state: "idle", scopesWarmed: 0, scopesSkipped: 0, totalElapsedMs: 0, results: [] };
+}
+
+function warmupSnapshotFor(ctx: CortexHttpContext): WarmupSnapshot {
+  return WARMUP_CONTROLLERS.get(ctx)?.snapshot() ?? idleWarmupSnapshot();
+}
+
+/** Additive read-only `/health` warm-up telemetry (no SQL, no syscalls). */
+function warmupHealthTelemetry(ctx: CortexHttpContext): JsonObject {
+  const snapshot = warmupSnapshotFor(ctx);
+  return {
+    warmup: {
+      state: snapshot.state,
+      scopesWarmed: snapshot.scopesWarmed,
+      scopesSkipped: snapshot.scopesSkipped,
+      elapsedMs: snapshot.totalElapsedMs,
+      ...(snapshot.error !== undefined ? { error: snapshot.error } : {}),
+    },
+  };
+}
+
+/** Push the event loop one turn so listen wins before warm-up DB reads. */
+function warmupYield(immediateFn: ((callback: () => void) => unknown) | undefined): Promise<void> {
+  return new Promise<void>((resolve) => {
+    if (typeof immediateFn === "function") immediateFn(() => resolve());
+    else setTimeout(() => resolve(), 0);
+  });
+}
+
+/**
+ * `GET /v1/warmup/status` — complete warm-up readiness telemetry, clipped to a
+ * scoped key's allowlist so a restricted key never learns another scope's result.
+ */
+function warmupStatusBody(ctx: CortexHttpContext, auth?: RequestAuth): JsonObject {
+  const snapshot = warmupSnapshotFor(ctx);
+  const allowed = new Set(
+    allowedScopesForAuth(
+      auth,
+      snapshot.results.map((result) => result.scopeId),
+    ),
+  );
+  const results = snapshot.results.filter((result) => allowed.has(result.scopeId));
+  const scopesWarmed = results.filter((result) => result.warmed).length;
+  return {
+    success: true,
+    state: snapshot.state,
+    scopesWarmed,
+    scopesSkipped: results.length - scopesWarmed,
+    totalElapsedMs: snapshot.totalElapsedMs,
+    results,
+    ...(snapshot.error !== undefined ? { error: snapshot.error } : {}),
+  };
+}
 
 // ---------------------------------------------------------------------------
 // payload coercion
@@ -5828,6 +5919,9 @@ export function healthBody(ctx: CortexHttpContext, auth?: RequestAuth): JsonObje
     // allowlist. Served from the in-process liveness map plus the startup
     // snapshot, so it costs zero SQL on a warm probe.
     jobs: daemonJobsSummary(ctx, auth),
+    // Wave 46: bounded cold-start warm-up readiness telemetry, read from an
+    // in-process controller (zero SQL, zero syscalls).
+    ...warmupHealthTelemetry(ctx),
     // The store this daemon actually opened, so an operator (and the Inspector)
     // can cross-check `cortex serve`'s `--db` against `/health`. `:memory:`
     // normalizes to `null` — a RAM store has no path worth reporting.
@@ -13380,6 +13474,7 @@ async function dispatch(
       driver: ctx.engine.db.driver,
       routes: [
         "GET /health",
+        "GET /v1/warmup/status",
         "GET /ui",
         "POST /v1/record",
         "POST /v1/recall",
@@ -13495,6 +13590,11 @@ async function dispatch(
   if (path === "/health") {
     if (method !== "GET") return methodNotAllowed(path, method);
     return jsonResponse(healthBody(ctx, requestAuth));
+  }
+
+  if (path === "/v1/warmup/status") {
+    if (method !== "GET" && method !== "HEAD") return methodNotAllowed(path, method);
+    return jsonResponse(warmupStatusBody(ctx, requestAuth));
   }
 
   if (path === "/mcp") {
@@ -14767,6 +14867,96 @@ export function createCortexHttpServer(
     void handleNodeRequest(request, response, ctx);
   });
 
+  // Wave 46 — opt-in bounded cold-start warm-up (`cortex serve --warmup`).
+  // The controller is attached before the socket exists so `/health` and
+  // `GET /v1/warmup/status` always report telemetry; the actual work starts
+  // on a macrotask so `listen()` binds immediately and `/health` answers
+  // without waiting for Scope cache materialization. `close()` aborts it.
+  let warmupController: WarmupController | undefined;
+  if (options.warmup === true) {
+    const warmupAbort = new AbortController();
+    const results: PrewarmScopeResult[] = [];
+    let state: WarmupState = "idle";
+    let startedAt = 0;
+    let finishedElapsedMs = 0;
+    let errorMessage: string | undefined;
+    let resolveDone: (() => void) | undefined;
+    let doneResolved = false;
+    const done = new Promise<void>((resolve) => {
+      resolveDone = resolve;
+    });
+    const finish = (): void => {
+      if (doneResolved) return;
+      doneResolved = true;
+      resolveDone?.();
+    };
+    const controller: WarmupController = {
+      snapshot: () => {
+        const scopesWarmed = results.reduce((count, result) => count + (result.warmed ? 1 : 0), 0);
+        const runningElapsed =
+          state === "warming" && startedAt > 0 ? Math.max(0, Date.now() - startedAt) : 0;
+        return {
+          state,
+          scopesWarmed,
+          scopesSkipped: results.length - scopesWarmed,
+          totalElapsedMs:
+            state === "warming" ? runningElapsed : Math.max(0, finishedElapsedMs),
+          results: results.map((result) => ({ ...result, phases: { ...result.phases } })),
+          ...(errorMessage !== undefined ? { error: errorMessage } : {}),
+        };
+      },
+      abort: () => {
+        warmupAbort.abort();
+      },
+      done,
+    };
+    warmupController = controller;
+    WARMUP_CONTROLLERS.set(ctx, controller);
+    const immediateFn = (globalThis as { setImmediate?: (callback: () => void) => unknown })
+      .setImmediate;
+    const runWarmup = async (): Promise<void> => {
+      // Yield first so `listen()` binds and `/health` answers immediately.
+      await warmupYield(immediateFn);
+      if (warmupAbort.signal.aborted) {
+        state = "aborted";
+        finishedElapsedMs = 0;
+        finish();
+        return;
+      }
+      state = "warming";
+      startedAt = Date.now();
+      try {
+        const returned = await engine.prewarmScopes(options.warmupScopes, {
+          signal: warmupAbort.signal,
+          ...(options.warmupMaxScopes !== undefined
+            ? { maxScopes: options.warmupMaxScopes }
+            : {}),
+          onScopeResult: (result) => {
+            results.push(result);
+          },
+        });
+        if (returned.length > results.length) {
+          for (let index = results.length; index < returned.length; index += 1) {
+            const result = returned[index];
+            if (result !== undefined) results.push(result);
+          }
+        }
+        state = warmupAbort.signal.aborted ? "aborted" : "ready";
+      } catch (error) {
+        if (warmupAbort.signal.aborted) {
+          state = "aborted";
+        } else {
+          state = "failed";
+          errorMessage = error instanceof Error ? error.message : String(error);
+        }
+      } finally {
+        finishedElapsedMs = startedAt > 0 ? Date.now() - startedAt : 0;
+        finish();
+      }
+    };
+    void runWarmup();
+  }
+
   // Background repository + connector auto-sync. One lightweight tick per
   // minute; an in-flight guard means a slow clone or a slow upstream API can
   // never overlap itself, `nextSyncDue` honours the exponential backoff a
@@ -14863,15 +15053,18 @@ export function createCortexHttpServer(
       server.listen(port, host);
     });
 
-  const close = (): Promise<void> =>
-    new Promise((resolvePromise, reject) => {
-      clearInterval(autoSyncTimer);
+  const close = async (): Promise<void> => {
+    clearInterval(autoSyncTimer);
+    warmupController?.abort();
+    if (warmupController) await warmupController.done.catch(() => undefined);
+    await new Promise<void>((resolvePromise, reject) => {
       if (!server.listening) {
         resolvePromise();
         return;
       }
       server.close((error) => (error ? reject(error) : resolvePromise()));
     });
+  };
 
   return {
     server,
