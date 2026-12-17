@@ -1338,3 +1338,292 @@ export function planEnrichment(
       .slice(0, 20),
   };
 }
+
+/* ------------------------------------- observed-vs-ETA accuracy telemetry */
+
+/** Target band for a dry-run ETA error: `<= 20%` (doc 22 §2.5 / plan §46C). */
+export const ETA_TARGET_BAND_PCT = 20;
+
+/**
+ * The dry-run estimate shape accepted by {@link compareEnrichmentPlanToActual}.
+ *
+ * An {@link EnrichmentPlan} is directly assignable: it carries
+ * `estimatedBatches`, `estimatedSeconds`, `estimatedInputTokens` and
+ * `estimatedOutputTokens`. `estimatedLlmCalls`, `estimatedDurationSec` and
+ * `estimatedMs` are accepted as explicit aliases so a caller can compare any
+ * plan-shaped estimate without synthesising an `EnrichmentPlan`.
+ */
+export interface EnrichmentPlanEstimate {
+  estimatedLlmCalls?: number;
+  estimatedBatches?: number;
+  estimatedInputTokens?: number;
+  estimatedOutputTokens?: number;
+  estimatedMs?: number;
+  estimatedDurationSec?: number;
+  estimatedSeconds?: number;
+  concurrency?: number;
+  plannedChunks?: number;
+}
+
+/**
+ * The observed outcome of one enrichment run, accepted by
+ * {@link compareEnrichmentPlanToActual}.
+ *
+ * A `GraphEnrichmentResult` is directly assignable: it carries `elapsedMs`,
+ * `phaseCalls`, `inputTokens`, `outputTokens` and `processedChunks`. `wallMs`
+ * and `llmCalls` are explicit aliases: when both `wallMs` and `elapsedMs` are
+ * present `wallMs` wins, and when `llmCalls` is absent the call count is
+ * derived from the observed `phaseCalls` (extraction + semantic-gain LLM +
+ * community LLM calls; bisection/salvage/deterministic counters are not calls).
+ */
+export interface ObservedEnrichmentActual {
+  wallMs?: number;
+  elapsedMs?: number;
+  llmCalls?: number;
+  phaseCalls?: {
+    extract?: number;
+    bisections?: number;
+    salvaged?: number;
+    semanticGainLlm?: number;
+    semanticGainDet?: number;
+    communities?: number;
+  };
+  inputTokens?: number;
+  outputTokens?: number;
+  processedChunks?: number;
+}
+
+/** Exact comparison of one dry-run plan against one observed run. */
+export interface EnrichmentEtaComparison {
+  /** The target band this comparison was judged against (`20` = 20%). */
+  targetBandPct: number;
+  estimatedMs: number;
+  actualMs: number;
+  /** `actualMs - estimatedMs`; positive means the run was slower than predicted. */
+  etaErrorMs: number;
+  /**
+   * `|actualMs - estimatedMs| / estimatedMs * 100`, or `null` when the
+   * estimate is zero and the actual is non-zero (no relative error is defined).
+   * Both zero yields `0`.
+   */
+  etaErrorPct: number | null;
+  /**
+   * Signed ETA bias: `(actualMs - estimatedMs) / estimatedMs * 100`.
+   * Positive = underestimated (run was slower than predicted);
+   * negative = overestimated (run was faster than predicted).
+   */
+  etaBiasPct: number | null;
+  estimatedCalls: number;
+  actualCalls: number;
+  callsErrorPct: number | null;
+  estimatedInputTokens: number;
+  actualInputTokens: number;
+  inputTokensErrorPct: number | null;
+  estimatedOutputTokens: number;
+  actualOutputTokens: number;
+  outputTokensErrorPct: number | null;
+  /** Observed `(inputTokens + outputTokens) / processedChunks`. */
+  actualTokensPerChunk: number;
+  actualInputTokensPerChunk: number;
+  actualOutputTokensPerChunk: number;
+  actualCallsPerMinute: number;
+  actualChunksPerMinute: number;
+  /** True when `etaErrorPct !== null && etaErrorPct <= targetBandPct`. */
+  withinTargetBand: boolean;
+}
+
+function nonNegative(value: number | undefined): number {
+  if (typeof value !== "number" || !Number.isFinite(value)) return 0;
+  return value > 0 ? value : 0;
+}
+
+function relativeErrorPct(estimated: number, actual: number, signed: boolean): number | null {
+  if (estimated <= 0) {
+    return actual <= 0 ? 0 : null;
+  }
+  const delta = actual - estimated;
+  return ((signed ? delta : Math.abs(delta)) / estimated) * 100;
+}
+
+function estimateDurationMs(plan: EnrichmentPlanEstimate): number {
+  if (plan.estimatedMs !== undefined) return nonNegative(plan.estimatedMs);
+  if (plan.estimatedDurationSec !== undefined) return nonNegative(plan.estimatedDurationSec) * 1000;
+  return nonNegative(plan.estimatedSeconds) * 1000;
+}
+
+function observedDurationMs(actual: ObservedEnrichmentActual): number {
+  if (actual.wallMs !== undefined) return nonNegative(actual.wallMs);
+  return nonNegative(actual.elapsedMs);
+}
+
+function observedLlmCalls(actual: ObservedEnrichmentActual): number {
+  if (actual.llmCalls !== undefined) return nonNegative(actual.llmCalls);
+  const calls = actual.phaseCalls;
+  if (calls === undefined) return 0;
+  return (
+    nonNegative(calls.extract) +
+    nonNegative(calls.semanticGainLlm) +
+    nonNegative(calls.communities)
+  );
+}
+
+/**
+ * Wave 46 (D-15) — compare a zero-LLM dry-run plan against the observed run.
+ *
+ * Pure and exact: every relative error is derived from the observed wall time,
+ * call count and token usage, and the ETA error is checked against the
+ * `<= 20%` target band (doc 22 §2.5 / plan §46C).
+ */
+export function compareEnrichmentPlanToActual(
+  plan: EnrichmentPlanEstimate,
+  actual: ObservedEnrichmentActual,
+): EnrichmentEtaComparison {
+  const estimatedMs = estimateDurationMs(plan);
+  const actualMs = observedDurationMs(actual);
+  const estimatedCalls =
+    plan.estimatedLlmCalls !== undefined
+      ? nonNegative(plan.estimatedLlmCalls)
+      : nonNegative(plan.estimatedBatches);
+  const actualCalls = observedLlmCalls(actual);
+  const estimatedInputTokens = nonNegative(plan.estimatedInputTokens);
+  const estimatedOutputTokens = nonNegative(plan.estimatedOutputTokens);
+  const actualInputTokens = nonNegative(actual.inputTokens);
+  const actualOutputTokens = nonNegative(actual.outputTokens);
+  const processedChunks = nonNegative(actual.processedChunks);
+  const actualMinutes = actualMs / 60_000;
+  const etaErrorPct = relativeErrorPct(estimatedMs, actualMs, false);
+  const etaBiasPct = relativeErrorPct(estimatedMs, actualMs, true);
+
+  const actualTokensPerChunk =
+    processedChunks > 0 ? (actualInputTokens + actualOutputTokens) / processedChunks : 0;
+  const actualInputTokensPerChunk =
+    processedChunks > 0 ? actualInputTokens / processedChunks : 0;
+  const actualOutputTokensPerChunk =
+    processedChunks > 0 ? actualOutputTokens / processedChunks : 0;
+  const actualCallsPerMinute = actualMinutes > 0 ? actualCalls / actualMinutes : 0;
+  const actualChunksPerMinute = actualMinutes > 0 ? processedChunks / actualMinutes : 0;
+
+  return {
+    targetBandPct: ETA_TARGET_BAND_PCT,
+    estimatedMs,
+    actualMs,
+    etaErrorMs: actualMs - estimatedMs,
+    etaErrorPct,
+    etaBiasPct,
+    estimatedCalls,
+    actualCalls,
+    callsErrorPct: relativeErrorPct(estimatedCalls, actualCalls, false),
+    estimatedInputTokens,
+    actualInputTokens,
+    inputTokensErrorPct: relativeErrorPct(estimatedInputTokens, actualInputTokens, false),
+    estimatedOutputTokens,
+    actualOutputTokens,
+    outputTokensErrorPct: relativeErrorPct(estimatedOutputTokens, actualOutputTokens, false),
+    actualTokensPerChunk,
+    actualInputTokensPerChunk,
+    actualOutputTokensPerChunk,
+    actualCallsPerMinute,
+    actualChunksPerMinute,
+    withinTargetBand: etaErrorPct !== null && etaErrorPct <= ETA_TARGET_BAND_PCT,
+  };
+}
+
+/** Aggregate summary across a set of ETA comparisons. */
+export interface EnrichmentEtaAggregate {
+  /** Total samples considered. */
+  count: number;
+  /** Samples with a defined relative ETA error (`etaErrorPct !== null`). */
+  measuredCount: number;
+  medianEtaErrorPct: number | null;
+  p95EtaErrorPct: number | null;
+  meanEtaErrorPct: number | null;
+  /** Median signed bias; positive = underestimated / slower than predicted. */
+  medianBiasPct: number | null;
+  biasDirection: "underestimated" | "overestimated" | "mixed" | "none";
+  underestimatedCount: number;
+  overestimatedCount: number;
+  withinTargetBandCount: number;
+  /** Fraction in `0..1` of all samples inside the target band. */
+  targetBandPassRate: number;
+  targetBandPct: number;
+}
+
+function medianOf(sorted: readonly number[]): number | null {
+  if (sorted.length === 0) return null;
+  const middle = Math.floor(sorted.length / 2);
+  if (sorted.length % 2 === 1) return sorted[middle] ?? null;
+  const lower = sorted[middle - 1] ?? 0;
+  const upper = sorted[middle] ?? 0;
+  return (lower + upper) / 2;
+}
+
+/** Nearest-rank quantile (`q` in `0..1`). */
+function nearestRankQuantile(sorted: readonly number[], q: number): number | null {
+  if (sorted.length === 0) return null;
+  const rank = Math.ceil(q * sorted.length);
+  const index = Math.min(sorted.length - 1, Math.max(0, rank - 1));
+  return sorted[index] ?? null;
+}
+
+/**
+ * Wave 46 (D-15) — aggregate ETA accuracy across multiple observed runs:
+ * median and p95 absolute ETA error %, signed bias direction, and the
+ * target-band (`<= 20%`) pass rate.
+ */
+export function aggregateEtaAccuracy(
+  samples: readonly EnrichmentEtaComparison[],
+): EnrichmentEtaAggregate {
+  const errors: number[] = [];
+  const biases: number[] = [];
+  let withinTargetBandCount = 0;
+  for (const sample of samples) {
+    if (sample.etaErrorPct !== null && Number.isFinite(sample.etaErrorPct)) {
+      errors.push(sample.etaErrorPct);
+    }
+    if (sample.etaBiasPct !== null && Number.isFinite(sample.etaBiasPct)) {
+      biases.push(sample.etaBiasPct);
+    }
+    if (sample.withinTargetBand) withinTargetBandCount += 1;
+  }
+  const sortedErrors = [...errors].sort((left, right) => left - right);
+  const sortedBiases = [...biases].sort((left, right) => left - right);
+  const medianEtaErrorPct = medianOf(sortedErrors);
+  const p95EtaErrorPct = nearestRankQuantile(sortedErrors, 0.95);
+  const meanEtaErrorPct =
+    sortedErrors.length === 0
+      ? null
+      : sortedErrors.reduce((sum, value) => sum + value, 0) / sortedErrors.length;
+  const medianBiasPct = medianOf(sortedBiases);
+  let underestimatedCount = 0;
+  let overestimatedCount = 0;
+  for (const bias of biases) {
+    if (bias > 0) underestimatedCount += 1;
+    else if (bias < 0) overestimatedCount += 1;
+  }
+  let biasDirection: EnrichmentEtaAggregate["biasDirection"];
+  if (medianBiasPct === null || (underestimatedCount === 0 && overestimatedCount === 0)) {
+    biasDirection = "none";
+  } else if (medianBiasPct > 0) {
+    biasDirection = "underestimated";
+  } else if (medianBiasPct < 0) {
+    biasDirection = "overestimated";
+  } else if (underestimatedCount > 0 && overestimatedCount > 0) {
+    biasDirection = "mixed";
+  } else {
+    biasDirection = "none";
+  }
+  return {
+    count: samples.length,
+    measuredCount: errors.length,
+    medianEtaErrorPct,
+    p95EtaErrorPct,
+    meanEtaErrorPct,
+    medianBiasPct,
+    biasDirection,
+    underestimatedCount,
+    overestimatedCount,
+    withinTargetBandCount,
+    targetBandPassRate: samples.length > 0 ? withinTargetBandCount / samples.length : 0,
+    targetBandPct: ETA_TARGET_BAND_PCT,
+  };
+}
