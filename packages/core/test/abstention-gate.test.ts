@@ -822,6 +822,24 @@ describe("final review regressions — multi-hop and target precision", () => {
     expect(verdict.reason).toBe("near_homonym_mismatch");
   });
 
+  test("signature algorithm query against Marlin docs at 0.52/0.15 does not abstain", () => {
+    const verdict = evaluateAbstentionGate(
+      baseInput({
+        query: "Which signature algorithm does Marlin authentication use for session tokens?",
+        candidates: [
+          candidate(
+            "ev_ans_09",
+            "The Marlin authentication service signs session tokens with Ed25519.",
+            0.52,
+            { denseScore: 0.52, rerankScore: 0.15, ftsHit: true },
+          ),
+        ],
+        ftsTotalCandidates: 1,
+      }),
+    );
+    expect(verdict.abstain).toBe(false);
+  });
+
   test("negative controls: unsupported premises at 0.52/0.15 abstain", () => {
     const cases: Array<{ query: string; content: string }> = [
       {

@@ -644,6 +644,22 @@ function stemCovered(queryStem: string, stems: ReadonlySet<string>): boolean {
   return false;
 }
 
+const ALPHABETIC_ROOT_PATTERN = /^\p{L}+$/u;
+
+/**
+ * True when two stems share a >= 4-character alphabetic root with a >= 3-char
+ * derivational gap (`sign`/`signature`, `auth`/`authentication`), while keeping
+ * short unrelated extensions (`audit`/`auditor`) apart.
+ */
+function sharesAlphabeticRoot(a: string, b: string): boolean {
+  if (a.length < 4 || b.length < 4) return false;
+  if (!ALPHABETIC_ROOT_PATTERN.test(a) || !ALPHABETIC_ROOT_PATTERN.test(b)) return false;
+  const shorter = a.length <= b.length ? a : b;
+  const longer = a.length <= b.length ? b : a;
+  if (longer.length - shorter.length < 3) return false;
+  return longer.startsWith(shorter);
+}
+
 // ---------------------------------------------------------------------------
 // Main entry
 // ---------------------------------------------------------------------------
@@ -736,6 +752,12 @@ function collectTargetTokens(
  * Extract the explicit asked-for target noun phrase from standard
  * interrogative heads, stripping only stop/filler words. Genuine target nouns
  * such as `team` and `pager` are preserved.
+ *
+ * Callers combine this with an overall non-anchor coverage check: when the
+ * top candidates already cover `>= 3` distinct non-anchor query content
+ * tokens (e.g. `authentication`, `session`, `tokens`), target absence alone
+ * is not enough — overall non-anchor coverage must also be `< 0.5` before
+ * declaring `insufficient_premise_support`.
  */
 function extractInterrogativeTarget(query: string): string[] {
   const tokens = tokenizeWords(query);
@@ -905,15 +927,37 @@ function evaluateRule3(context: GateContext, input: AbstentionGateInput): Absten
 
   const tokenCovered = (token: string): boolean => {
     const stem = retrievalStem(token);
-    return top3.some((candidate) => stemCovered(stem, candidate.wordStems));
+    return top3.some((candidate) => {
+      if (stemCovered(stem, candidate.wordStems)) return true;
+      // Morphological root coverage: `sign` → `signature`, `auth` →
+      // `authentication`, `cert` → `certificate`, `sync` → `synchronization`.
+      // Both sides must share a >= 4-char alphabetic root; the >= 3-char
+      // length gap keeps unrelated short extensions (audit/auditor) distinct.
+      for (const candidateStem of candidate.wordStems) {
+        if (sharesAlphabeticRoot(stem, candidateStem)) return true;
+      }
+      return false;
+    });
   };
 
   // (a) Explicit interrogative target support: ask for a specific target
   // noun phrase; zero target-token coverage across the top candidates means
-  // the corpus knows the entity but not the asked property.
+  // the corpus knows the entity but not the asked property. If the candidates
+  // already cover >= 3 distinct non-anchor content tokens, target absence is
+  // not decisive on its own: overall non-anchor coverage must also be < 0.5.
   const target = extractInterrogativeTarget(input.query);
   if (target.length >= 1 && target.every((token) => !tokenCovered(token))) {
-    return "insufficient_premise_support";
+    const nonAnchorContent: string[] = [];
+    for (const token of contentTokens) {
+      if (anchors.words.has(token)) continue;
+      if (!nonAnchorContent.includes(token)) nonAnchorContent.push(token);
+    }
+    const nonAnchorCovered = nonAnchorContent.filter((token) => tokenCovered(token)).length;
+    const overallCoverage =
+      nonAnchorContent.length > 0 ? nonAnchorCovered / nonAnchorContent.length : 0;
+    if (nonAnchorCovered < 3 || overallCoverage < 0.5) {
+      return "insufficient_premise_support";
+    }
   }
 
   // (b) Fallback: at least two non-anchor distinguishing content tokens exist
