@@ -31,10 +31,10 @@
  *   never falsely abstained: lexical overlap is expected to be zero.
  * - Short/broad queries (< 3 non-stopword content tokens) never trigger the
  *   unsupported-premise guard.
- * - High-confidence semantic matches (`topDense >= 0.68` or `topRerank >=
- *   0.65` for Rule 3; `topDense >= 0.62` or crisp reranker spread for Rule 1)
- *   always pass, so conceptual paraphrases and cross-lingual EN/DE matches
- *   are not rejected.
+ * - High-confidence semantic matches (`topDense >= 0.62` or neural
+ *   `topRerank >= 0.45` for Rule 3; `topDense >= 0.56` or a crisp neural
+ *   reranker win for Rule 1) always pass, so conceptual paraphrases and
+ *   cross-lingual EN/DE matches are not rejected.
  *
  * Zero `process.env` reads, zero I/O, zero external dependencies.
  */
@@ -104,19 +104,26 @@ export interface AbstentionGateVerdict {
 const DENSE_OOD_MARGIN = 0.06;
 const DEFAULT_MIN_COSINE = 0.5;
 /** A reranker rescues a low-dense match only when it is both strong and crisp. */
-const RERANK_RESCUE_TOP = 0.72;
+const RERANK_RESCUE_TOP = 0.75;
+const RERANK_RESCUE_SINGLE_TOP = 0.78;
 const RERANK_RESCUE_SPREAD = 0.2;
 /** A very confident neural rerank overrides proper-name homonym detection. */
-const HOMONYM_RERANK_CEILING = 0.85;
-/** Dense band below which a missing entity anchor is decisive. */
+const HOMONYM_RERANK_CEILING = 0.8;
+/** Dense band and rerank ceiling below which a missing entity anchor is decisive. */
 const MISSING_ANCHOR_DENSE_CEILING = 0.65;
+const MISSING_ANCHOR_RERANK_CEILING = 0.55;
 /** Premise-support guard thresholds. */
-const PREMISE_DENSE_CEILING = 0.68;
-const PREMISE_RERANK_CEILING = 0.65;
+const PREMISE_DENSE_CEILING = 0.62;
+const PREMISE_RERANK_CEILING = 0.45;
+const PREMISE_COVERAGE_RATIO = 0.35;
 const MIN_PREMISE_CONTENT_TOKENS = 3;
 /** Conservative prefix matching minimum, aligned with the CPU reranker. */
 const PREFIX_MATCH_MIN_STEM = 6;
 const TOP_CANDIDATES = 3;
+
+function sanitizeScore(value: unknown): number {
+  return typeof value === "number" && Number.isFinite(value) ? value : 0;
+}
 
 // ---------------------------------------------------------------------------
 // Tokenization and normalization
@@ -164,12 +171,6 @@ function containsToken(loweredText: string, token: string): boolean {
   return false;
 }
 
-function clamp01(value: number): number {
-  if (!Number.isFinite(value) || value <= 0) return 0;
-  if (value >= 1) return 1;
-  return value;
-}
-
 function median(values: readonly number[]): number {
   if (values.length === 0) return 0;
   const sorted = [...values].sort((a, b) => a - b);
@@ -185,7 +186,7 @@ function median(values: readonly number[]): number {
 // ---------------------------------------------------------------------------
 
 const ENGLISH_CUES: ReadonlySet<string> = new Set([
-  "the", "a", "an", "is", "are", "was", "were", "what", "which", "who", "whom",
+  "the", "a", "is", "are", "was", "were", "what", "which", "who", "whom",
   "whose", "when", "where", "why", "how", "does", "do", "did", "for", "of", "to",
   "with", "from", "that", "this", "these", "those", "have", "has", "had", "will",
   "would", "should", "could", "can", "not", "and", "or", "but", "by", "on", "at",
@@ -269,20 +270,22 @@ function dominantScript(text: string): string | undefined {
 
 function detectCrossLingual(
   query: string,
-  topContent: string,
+  contents: readonly string[],
   explicit: boolean | undefined,
 ): boolean {
   if (explicit === true) return true;
   const queryScript = dominantScript(query);
-  const contentScript = dominantScript(topContent);
-  if (queryScript && contentScript && queryScript !== contentScript) return true;
   const queryLanguage = detectLanguage(query);
-  const contentLanguage = detectLanguage(topContent);
-  return (
-    queryLanguage !== "unknown" &&
-    contentLanguage !== "unknown" &&
-    queryLanguage !== contentLanguage
-  );
+  // Inspect every top candidate: a same-language distractor at rank 1 must not
+  // hide a cross-lingual gold document at rank 2 or 3.
+  for (const content of contents) {
+    const contentScript = dominantScript(content);
+    if (queryScript && contentScript && queryScript !== contentScript) return true;
+    if (queryLanguage === "unknown") continue;
+    const contentLanguage = detectLanguage(content);
+    if (contentLanguage !== "unknown" && contentLanguage !== queryLanguage) return true;
+  }
+  return false;
 }
 
 // ---------------------------------------------------------------------------
@@ -306,14 +309,21 @@ interface ProperPhrase {
 interface HardAnchors {
   code: CodeAnchor[];
   phrases: ProperPhrase[];
+  /** Genuine mid-sentence Capitalized proper-noun tokens (single-word anchors). */
+  properTokens: string[];
   /** Flattened diagnostic labels for anchorsFound. */
   labels: string[];
   /** Lowercased words belonging to any anchor (for Rule 3 exclusion). */
   words: Set<string>;
 }
 
+/**
+ * Strict code/version identifier: ASCII letters, optional separator, digits,
+ * optional decimal version. Trailing noun suffixes (`p95-Latenz`,
+ * `DSGVO-17-Prüfung`) are deliberately NOT absorbed.
+ */
 const CODE_IDENTIFIER_PATTERN =
-  /(?<![\p{L}\p{N}])(?=[\p{L}\p{N}._-]*\d)[\p{L}]+(?:[-_]?\d+)(?:[._-]\d+)*(?:[-_][\p{L}]+)?(?![\p{L}\p{N}])|(?<![\p{L}\p{N}])\d+[-_][\p{L}]+(?![\p{L}\p{N}])/gu;
+  /(?<![A-Za-z0-9])[A-Za-z]{1,10}[-_]?\d+(?:\.\d+)?(?![A-Za-z0-9])/gu;
 
 function splitCodeIdentifier(value: string): { base: string; suffix: string } | undefined {
   const match = /^([\p{L}]+)(.*)$/u.exec(value);
@@ -353,10 +363,19 @@ const QUESTION_AND_LEAD_WORDS: ReadonlySet<string> = new Set([
   "what", "which", "who", "whom", "whose", "when", "where", "why", "how", "is",
   "are", "was", "were", "does", "do", "did", "can", "could", "will", "would",
   "should", "must", "has", "have", "had", "tell", "show", "give", "list", "find",
-  "name", "please", "wie", "wer", "wann", "wo", "warum", "welche", "welcher",
+  "name", "please", "compare", "explain", "describe", "summarize", "summarise",
+  "check", "wie", "was", "wer", "wann", "wo", "warum", "welche", "welcher",
   "welches", "welchen", "welchem", "womit", "wofür", "wodurch", "wieso", "weshalb",
   "ist", "sind", "war", "waren", "hat", "haben", "kann", "können", "muss", "müssen",
   "soll", "sollen", "gibt", "nenne", "zeige", "bitte",
+]);
+
+/** Capitalized common/calendar words that are not proper-noun anchors. */
+const COMMON_CAPITALIZED_WORDS: ReadonlySet<string> = new Set([
+  "monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday",
+  "january", "february", "march", "april", "may", "june", "july", "august",
+  "september", "october", "november", "december", "english", "german", "europe",
+  "european", "north", "south", "east", "west", "internet", "intranet",
 ]);
 
 const QUERY_TOKEN_PATTERN = /[\p{L}\p{N}][\p{L}\p{N}_-]*/gu;
@@ -394,15 +413,27 @@ function extractHardAnchors(query: string): HardAnchors {
   const code = extractCodeAnchors(query);
   const tokens = scanQueryTokens(query);
   const phrases: ProperPhrase[] = [];
+  const properTokens: string[] = [];
   const labels: string[] = [];
   const words = new Set<string>();
   const seenLabels = new Set<string>();
+  const phraseTokenSet = new Set<string>();
 
   const addLabel = (label: string): void => {
     if (seenLabels.has(label)) return;
     seenLabels.add(label);
     labels.push(label);
   };
+  const addWordParts = (text: string): void => {
+    for (const part of text.match(WORD_TOKEN_PATTERN) ?? []) words.add(part.toLowerCase());
+  };
+  const matchesCodeAnchor = (lower: string): boolean =>
+    code.some(
+      (anchor) =>
+        lower === anchor.value ||
+        lower.startsWith(`${anchor.value}-`) ||
+        lower.startsWith(`${anchor.value}_`),
+    );
   const addPhraseWords = (phraseWords: string[]): void => {
     const normalizedWords = phraseWords
       .map((word) => word.toLowerCase())
@@ -414,79 +445,67 @@ function extractHardAnchors(query: string): HardAnchors {
     phrases.push({ words: normalizedWords });
     addLabel(key);
     for (const word of normalizedWords) {
-      for (const part of word.match(WORD_TOKEN_PATTERN) ?? []) words.add(part.toLowerCase());
+      addWordParts(word);
+      phraseTokenSet.add(word);
     }
   };
 
   // Code anchors are already exact identifiers; register them first.
   for (const anchor of code) {
     addLabel(anchor.value);
-    for (const part of anchor.value.match(WORD_TOKEN_PATTERN) ?? []) {
-      words.add(part.toLowerCase());
-    }
+    addWordParts(anchor.value);
   }
 
-  // Build runs of consecutive capitalized, non-stopword tokens.
-  let run: QueryToken[] = [];
-  const flushRun = (): void => {
-    if (run.length >= 2) {
-      addPhraseWords(run.map((token) => token.lower));
-      run = [];
-      return;
-    }
-    const single = run[0];
-    run = [];
-    if (!single) return;
-    // A sentence-initial capitalized ordinary word ("Quokka sourdough…") is
-    // not a proper noun unless it starts a multi-word capitalized phrase.
-    if (single.sentenceStart) return;
-    if (QUESTION_AND_LEAD_WORDS.has(single.lower)) return;
-    // Determine whether the next token is a lowercase domain noun; if so,
-    // keep the capitalized proper name + distinguishing domain noun as a
-    // multi-word anchor ("Sirocco sequencer", "Emberglass vault").
-    const index = tokens.indexOf(single);
-    const next = index >= 0 ? tokens[index + 1] : undefined;
-    const nextIsDomainNoun =
-      next !== undefined &&
-      !next.sentenceStart &&
-      !next.capitalized &&
-      !isRetrievalStopword(next.lower) &&
-      next.lower.length >= 2 &&
-      LETTERS_ONLY_PATTERN.test(next.lower) &&
-      !QUESTION_AND_LEAD_WORDS.has(next.lower);
-    if (nextIsDomainNoun && next) {
-      addPhraseWords([single.lower, next.lower]);
-      return;
-    }
-    addPhraseWords([single.lower]);
-  };
-
-  for (let index = 0; index < tokens.length; index += 1) {
-    const token = tokens[index];
-    if (!token) continue;
-    const eligible = token.capitalized && !isLeadOnlyWord(token);
-    if (!eligible || token.sentenceStart) {
-      flushRun();
-      // A sentence-start capitalized token may still begin a proper phrase
-      // when the next token is also capitalized ("Aurora Payroll owner?").
-      if (eligible && token.sentenceStart) {
-        const next = tokens[index + 1];
-        if (
-          next &&
-          !next.sentenceStart &&
-          next.capitalized &&
-          !isLeadOnlyWord(next)
-        ) {
-          run.push(token);
-        }
+  // German nouns are always capitalized, so a single capitalized token in a
+  // German query is not evidence of a proper noun. Code anchors still apply.
+  const queryIsGerman = detectLanguage(query) === "de";
+  if (!queryIsGerman) {
+    // ONLY consecutive mid-sentence Capitalized tokens form multi-word proper
+    // noun phrases. A capitalized word + lowercase word is never merged.
+    let run: QueryToken[] = [];
+    const flushRun = (): void => {
+      if (run.length >= 2) {
+        addPhraseWords(run.map((token) => token.lower));
       }
-      continue;
-    }
-    run.push(token);
-  }
-  flushRun();
+      for (const token of run) {
+        if (matchesCodeAnchor(token.lower)) continue;
+        if (COMMON_CAPITALIZED_WORDS.has(token.lower)) continue;
+        if (!properTokens.includes(token.lower)) properTokens.push(token.lower);
+      }
+      run = [];
+    };
 
-  return { code, phrases, labels, words };
+    for (const token of tokens) {
+      const eligible =
+        token.capitalized &&
+        !token.sentenceStart &&
+        !isLeadOnlyWord(token) &&
+        !COMMON_CAPITALIZED_WORDS.has(token.lower);
+      if (!eligible) {
+        flushRun();
+        continue;
+      }
+      run.push(token);
+    }
+    flushRun();
+
+    for (const token of properTokens) {
+      if (phraseTokenSet.has(token)) continue;
+      addLabel(token);
+      addWordParts(token);
+    }
+    // Phrase tokens are also genuine proper-noun tokens for missing-anchor
+    // checks, but their parts are already registered through addPhraseWords.
+    for (const phrase of phrases) {
+      for (const word of phrase.words) {
+        if (matchesCodeAnchor(word)) continue;
+        if (COMMON_CAPITALIZED_WORDS.has(word)) continue;
+        if (!properTokens.includes(word)) properTokens.push(word);
+      }
+    }
+  }
+
+  return { code, phrases, properTokens, labels, words };
 }
 
 // ---------------------------------------------------------------------------
@@ -516,10 +535,11 @@ function prepareCandidate(candidate: AbstentionCandidate): PreparedCandidate {
     wordStems.add(token);
     wordStems.add(retrievalStem(token));
   }
-  const denseScore =
-    typeof candidate.denseScore === "number" && Number.isFinite(candidate.denseScore)
-      ? candidate.denseScore
-      : candidate.score;
+  const score = sanitizeScore(candidate.score);
+  const hasDense = candidate.denseScore !== undefined;
+  const denseScore = hasDense ? sanitizeScore(candidate.denseScore) : score;
+  const hasRerank = candidate.rerankScore !== undefined;
+  const rerankScore = hasRerank ? sanitizeScore(candidate.rerankScore) : undefined;
   return {
     id: candidate.id,
     content: candidate.content,
@@ -527,20 +547,27 @@ function prepareCandidate(candidate: AbstentionCandidate): PreparedCandidate {
     wordStems,
     wordTokens,
     codeAnchors: extractCodeAnchors(candidate.content),
-    score: candidate.score,
+    score,
     denseScore,
-    rerankScore:
-      typeof candidate.rerankScore === "number" && Number.isFinite(candidate.rerankScore)
-        ? candidate.rerankScore
-        : undefined,
+    rerankScore,
     ftsHit: candidate.ftsHit,
     claimKeyHit: candidate.claimKeyHit === true,
     isFallbackOnly: candidate.isFallbackOnly === true,
   };
 }
 
+/** Stem/plural-aware token presence: `incident` matches `incidents`. */
+function tokenPresentIn(candidate: PreparedCandidate, word: string): boolean {
+  const lower = word.toLowerCase();
+  if (lower.length === 0) return false;
+  if (containsToken(candidate.lowered, lower)) return true;
+  const stem = retrievalStem(lower);
+  if (candidate.wordStems.has(stem)) return true;
+  return stemCovered(stem, candidate.wordStems);
+}
+
 function phrasePresentIn(candidate: PreparedCandidate, words: readonly string[]): boolean {
-  return words.every((word) => containsToken(candidate.lowered, word));
+  return words.every((word) => tokenPresentIn(candidate, word));
 }
 
 function anchorPresentIn(candidate: PreparedCandidate, anchor: CodeAnchor | ProperPhrase): boolean {
@@ -552,10 +579,17 @@ function codeTokenPresent(candidate: PreparedCandidate, value: string): boolean 
   return containsToken(candidate.lowered, value);
 }
 
+function numericCore(anchor: CodeAnchor): string {
+  return anchor.suffix.replace(/[^0-9.]/gu, "");
+}
+
 function isSiblingCode(queryAnchor: CodeAnchor, candidateAnchor: CodeAnchor): boolean {
   if (queryAnchor.value === candidateAnchor.value) return false;
   if (queryAnchor.base !== candidateAnchor.base) return false;
   if (queryAnchor.suffix === candidateAnchor.suffix) return false;
+  if (numericCore(queryAnchor) === numericCore(candidateAnchor) && numericCore(queryAnchor) !== "") {
+    return false;
+  }
   if (queryAnchor.base.length >= 2) return true;
   // Single-letter families ("v4.2" vs "v2") only count when the numeric head
   // agrees, so unrelated version tokens do not become false homonyms.
@@ -587,8 +621,21 @@ interface GateContext {
   codeTokensMissing: string[];
   topDense: number;
   topRerank: number | undefined;
-  rerankSpread: number;
+  rerankValues: number[];
+  medianRerank: number;
   crossLingual: boolean;
+}
+
+const BOILERPLATE_WORDS: ReadonlyArray<string> = [
+  "service", "system", "rule", "policy", "team", "doc", "document", "use", "using",
+  "used", "work", "working",
+];
+const BOILERPLATE_STEMS: ReadonlySet<string> = new Set(
+  BOILERPLATE_WORDS.flatMap((word) => [word, retrievalStem(word)]),
+);
+
+function isBoilerplateToken(token: string): boolean {
+  return BOILERPLATE_STEMS.has(token) || BOILERPLATE_STEMS.has(retrievalStem(token));
 }
 
 function buildDiagnostics(context: GateContext): AbstentionGateDiagnostics {
@@ -615,10 +662,28 @@ function makeVerdict(
   return verdict;
 }
 
-function evaluateRule2a(context: GateContext): AbstentionReason | undefined {
-  const { top3, anchors } = context;
+function evaluateRule2a(
+  context: GateContext,
+  input: AbstentionGateInput,
+): AbstentionReason | undefined {
+  const { top3, anchors, topDense, topRerank } = context;
+  if (input.neuralReranked && (topRerank ?? 0) >= HOMONYM_RERANK_CEILING) return undefined;
   for (const codeAnchor of anchors.code) {
     if (top3.some((candidate) => codeTokenPresent(candidate, codeAnchor.value))) continue;
+    const queryCore = numericCore(codeAnchor);
+    // A high-confidence match may be a spelled-out expansion of the same
+    // identifier (e.g. IL-6 vs Interleukin-6): suppress the homonym refusal.
+    if (topDense >= 0.72 && queryCore !== "") {
+      const expanded = top3.some((candidate) =>
+        candidate.codeAnchors.some(
+          (candidateAnchor) =>
+            candidateAnchor.value !== codeAnchor.value &&
+            candidateAnchor.base !== codeAnchor.base &&
+            numericCore(candidateAnchor) === queryCore,
+        ),
+      );
+      if (expanded) continue;
+    }
     let hasSibling = false;
     for (const candidate of top3) {
       for (const candidateAnchor of candidate.codeAnchors) {
@@ -643,14 +708,20 @@ function evaluateRule2b(
   if (input.neuralReranked && (topRerank ?? 0) >= HOMONYM_RERANK_CEILING) return undefined;
   for (const phrase of anchors.phrases) {
     if (phrase.words.length < 2) continue;
-    const words = phrase.words;
+    const words = [...new Set(phrase.words)];
+    if (words.length < 2) continue;
     if (top3.some((candidate) => phrasePresentIn(candidate, words))) continue;
-    const first = words[0];
-    const last = words[words.length - 1];
-    if (first === undefined || last === undefined) continue;
-    const firstPresent = top3.some((candidate) => containsToken(candidate.lowered, first));
-    const lastPresent = top3.some((candidate) => containsToken(candidate.lowered, last));
-    if (firstPresent && !lastPresent) return "near_homonym_mismatch";
+    const present = words.filter((word) =>
+      top3.some((candidate) => tokenPresentIn(candidate, word)),
+    );
+    const missing = words.filter(
+      (word) => !top3.some((candidate) => tokenPresentIn(candidate, word)),
+    );
+    // Either partial-overlap direction is a near homonym: some words of the
+    // named entity grounded a candidate while a distinguishing proper word did
+    // not ("Aurora Payroll"/"Aurora Payments", "Cinderworks Cloud"/
+    // "Cinderworks Analytics").
+    if (present.length > 0 && missing.length > 0) return "near_homonym_mismatch";
   }
   return undefined;
 }
@@ -659,19 +730,20 @@ function evaluateRule3(context: GateContext, input: AbstentionGateInput): Absten
   if (context.crossLingual) return undefined;
   const { top, top3, anchors, topDense, topRerank } = context;
   if (!top) return undefined;
-  // The premise guard only applies when the entity anchor itself grounded the
-  // top candidate: the corpus knows the entity, the question asks a property.
-  const anchorsPresentInTop = [
-    ...anchors.code.filter((anchor) => anchorPresentIn(top, anchor)),
-    ...anchors.phrases.filter((phrase) => anchorPresentIn(top, phrase)),
-  ];
-  if (anchorsPresentInTop.length === 0) return undefined;
+  // The premise guard only applies when an entity anchor grounded the top
+  // candidate: the corpus knows the entity, the question asks a property.
+  const anchorsPresentInTop =
+    anchors.code.some((anchor) => anchorPresentIn(top, anchor)) ||
+    anchors.phrases.some((phrase) => anchorPresentIn(top, phrase)) ||
+    anchors.properTokens.some((token) => tokenPresentIn(top, token));
+  if (!anchorsPresentInTop) return undefined;
 
   const queryTokens = tokenizeWords(input.query);
   const contentTokens: string[] = [];
   for (const token of queryTokens) {
     if (token.length < 2 && !/\d/u.test(token)) continue;
     if (isRetrievalStopword(token)) continue;
+    if (QUESTION_AND_LEAD_WORDS.has(token)) continue;
     contentTokens.push(token);
   }
   if (contentTokens.length < MIN_PREMISE_CONTENT_TOKENS) return undefined;
@@ -679,17 +751,21 @@ function evaluateRule3(context: GateContext, input: AbstentionGateInput): Absten
   const distinguishing: string[] = [];
   for (const token of contentTokens) {
     if (anchors.words.has(token)) continue;
+    if (isBoilerplateToken(token)) continue;
     distinguishing.push(token);
   }
   if (distinguishing.length === 0) return undefined;
 
+  let covered = 0;
   for (const token of distinguishing) {
     const stem = retrievalStem(token);
-    if (top3.some((candidate) => stemCovered(stem, candidate.wordStems))) return undefined;
+    if (top3.some((candidate) => stemCovered(stem, candidate.wordStems))) covered += 1;
   }
+  const coverageRatio = covered / distinguishing.length;
+  if (coverageRatio >= PREMISE_COVERAGE_RATIO) return undefined;
 
   if (topDense >= PREMISE_DENSE_CEILING) return undefined;
-  if (topRerank !== undefined && topRerank >= PREMISE_RERANK_CEILING) return undefined;
+  if (input.neuralReranked && (topRerank ?? 0) >= PREMISE_RERANK_CEILING) return undefined;
   return "insufficient_premise_support";
 }
 
@@ -698,30 +774,42 @@ function evaluateRule1(context: GateContext, input: AbstentionGateInput): Absten
   if (context.crossLingual) return undefined;
   if (input.ftsTotalCandidates !== 0) return undefined;
   if (input.candidates.some((candidate) => candidate.claimKeyHit === true)) return undefined;
-  const floor = (input.minCosine ?? DEFAULT_MIN_COSINE) + DENSE_OOD_MARGIN;
+  const minCosine =
+    typeof input.minCosine === "number" && Number.isFinite(input.minCosine)
+      ? input.minCosine
+      : DEFAULT_MIN_COSINE;
+  const floor = minCosine + DENSE_OOD_MARGIN;
   if (!(context.topDense < floor)) return undefined;
-  const rerankCrisp =
-    context.topRerank !== undefined &&
-    context.topRerank >= RERANK_RESCUE_TOP &&
-    context.rerankSpread >= RERANK_RESCUE_SPREAD;
-  if (rerankCrisp) return undefined;
+  if (input.neuralReranked && context.topRerank !== undefined) {
+    if (context.rerankValues.length === 1) {
+      if (context.topRerank >= RERANK_RESCUE_SINGLE_TOP) return undefined;
+    } else if (context.rerankValues.length > 1) {
+      if (
+        context.topRerank >= RERANK_RESCUE_TOP &&
+        context.topRerank - context.medianRerank >= RERANK_RESCUE_SPREAD
+      ) {
+        return undefined;
+      }
+    }
+  }
   return "ungrounded_dense_ood";
 }
 
 function evaluateRule2c(context: GateContext, input: AbstentionGateInput): AbstentionReason | undefined {
   if (context.crossLingual) return undefined;
-  if (input.ftsTotalCandidates !== 0) return undefined;
-  const allCandidates = context.ranked;
-  const queryAnchors: Array<CodeAnchor | ProperPhrase> = [
-    ...context.anchors.code,
-    ...context.anchors.phrases,
-  ];
-  if (queryAnchors.length === 0) return undefined;
-  const missing = queryAnchors.filter(
-    (anchor) => !allCandidates.some((candidate) => anchorPresentIn(candidate, anchor)),
+  const { top3, anchors, topDense, topRerank } = context;
+  if (anchors.code.length === 0 && anchors.properTokens.length === 0) return undefined;
+  const missingCode = anchors.code.some(
+    (anchor) => !top3.some((candidate) => codeTokenPresent(candidate, anchor.value)),
   );
-  if (missing.length === 0) return undefined;
-  if (context.topDense >= MISSING_ANCHOR_DENSE_CEILING) return undefined;
+  const missingProper = anchors.properTokens.some(
+    (token) => !top3.some((candidate) => tokenPresentIn(candidate, token)),
+  );
+  if (!missingCode && !missingProper) return undefined;
+  if (topDense >= MISSING_ANCHOR_DENSE_CEILING) return undefined;
+  if (input.neuralReranked && (topRerank ?? 0) >= MISSING_ANCHOR_RERANK_CEILING) {
+    return undefined;
+  }
   return "missing_entity_anchor";
 }
 
@@ -752,6 +840,14 @@ export function evaluateAbstentionGate(input: AbstentionGateInput): AbstentionGa
       anchorsMatched.push(phrase.words.join(" "));
     }
   }
+  for (const token of anchors.properTokens) {
+    if (
+      !anchorsMatched.includes(token) &&
+      top3.some((candidate) => tokenPresentIn(candidate, token))
+    ) {
+      anchorsMatched.push(token);
+    }
+  }
   const codeTokensMissing: string[] = [];
   for (const codeAnchor of anchors.code) {
     if (!top3.some((candidate) => codeTokenPresent(candidate, codeAnchor.value))) {
@@ -761,15 +857,13 @@ export function evaluateAbstentionGate(input: AbstentionGateInput): AbstentionGa
 
   const topDense = top ? top.denseScore : 0;
   const topRerank = top ? top.rerankScore : undefined;
-  const rerankValues = prepared
+  const rerankValues = ranked
     .map((candidate) => candidate.rerankScore)
     .filter((value): value is number => value !== undefined);
   const medianRerank = median(rerankValues);
-  const rerankSpread =
-    topRerank !== undefined ? clamp01(topRerank - medianRerank) : 0;
   const crossLingual = detectCrossLingual(
     input.query,
-    top?.content ?? "",
+    top3.map((candidate) => candidate.content),
     input.crossLingualLikely,
   );
 
@@ -782,31 +876,29 @@ export function evaluateAbstentionGate(input: AbstentionGateInput): AbstentionGa
     codeTokensMissing,
     topDense,
     topRerank,
-    rerankSpread,
+    rerankValues,
+    medianRerank,
     crossLingual,
   };
 
-  if (ranked.length === 0) {
-    return makeVerdict(
-      context,
-      input.calibratedEmbedder ? "ungrounded_dense_ood" : "missing_entity_anchor",
-    );
+  if (input.query.trim().length === 0 || ranked.length === 0) {
+    return makeVerdict(context, "ungrounded_dense_ood");
   }
 
-  const rule2a = evaluateRule2a(context);
+  const rule2a = evaluateRule2a(context, input);
   if (rule2a) return makeVerdict(context, rule2a);
 
   const rule2b = evaluateRule2b(context, input);
   if (rule2b) return makeVerdict(context, rule2b);
+
+  const rule2c = evaluateRule2c(context, input);
+  if (rule2c) return makeVerdict(context, rule2c);
 
   const rule3 = evaluateRule3(context, input);
   if (rule3) return makeVerdict(context, rule3);
 
   const rule1 = evaluateRule1(context, input);
   if (rule1) return makeVerdict(context, rule1);
-
-  const rule2c = evaluateRule2c(context, input);
-  if (rule2c) return makeVerdict(context, rule2c);
 
   return makeVerdict(context);
 }

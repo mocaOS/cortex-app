@@ -397,6 +397,299 @@ describe("Rule 2c — same-language missing entity anchor", () => {
   });
 });
 
+describe("reviewer regressions — zero false abstentions", () => {
+  test("DSGVO-17 query does not treat 'DSGVO-17 require' as a proper phrase", () => {
+    const verdict = evaluateAbstentionGate(
+      baseInput({
+        query: "What does compliance rule DSGVO-17 require for EU tenant data?",
+        candidates: [
+          candidate(
+            "c1",
+            "Compliance rule DSGVO-17: EU tenant data must remain in the Frankfurt region and be erased within 30 days of a verified deletion request.",
+            0.52,
+            { denseScore: 0.52, rerankScore: 0.15, ftsHit: true },
+          ),
+        ],
+        ftsTotalCandidates: 1,
+      }),
+    );
+    expect(verdict.abstain).toBe(false);
+    expect(verdict.diagnostics.anchorsFound).toContain("dsgvo-17");
+    expect(verdict.diagnostics.anchorsFound).not.toContain("dsgvo-17 require");
+  });
+
+  test("'Meridian database' is not merged into a proper phrase against 'Meridian outages'", () => {
+    const verdict = evaluateAbstentionGate(
+      baseInput({
+        query: "Who owns the Meridian database?",
+        candidates: [
+          candidate("c1", "Meridian outages are tracked weekly.", 0.64, {
+            denseScore: 0.64,
+            rerankScore: 0.2,
+            ftsHit: true,
+          }),
+        ],
+        ftsTotalCandidates: 1,
+      }),
+    );
+    expect(verdict.abstain).toBe(false);
+    expect(verdict.diagnostics.anchorsFound).toContain("meridian");
+    expect(verdict.diagnostics.anchorsFound).not.toContain("meridian database");
+  });
+
+  test("plural/singular phrase tokens match cleanly ('Meridian incidents' vs 'Meridian incident')", () => {
+    for (const query of [
+      "Which runbook is mandated for Meridian incidents and who mandates it?",
+      "Which runbook applies to Meridian Incidents?",
+    ]) {
+      const verdict = evaluateAbstentionGate(
+        baseInput({
+          query,
+          candidates: [
+            candidate(
+              "c1",
+              "The Sable runbook is mandated by the payments team for Meridian incident.",
+              0.58,
+              { denseScore: 0.58, rerankScore: 0.3, ftsHit: true },
+            ),
+          ],
+          ftsTotalCandidates: 1,
+        }),
+      );
+      expect(verdict.abstain).toBe(false);
+    }
+  });
+
+  test("German p95-Latenz query against English p95 latency gold doc abstains false", () => {
+    const verdict = evaluateAbstentionGate(
+      baseInput({
+        query: "Welche p95-Latenz und monatliche Verfügbarkeit garantiert der öffentliche Recall-Endpunkt?",
+        candidates: [
+          candidate(
+            "c1",
+            "The public Recall endpoint guarantees a p95 latency of 180 ms and 99.95% monthly availability.",
+            0.6,
+            { denseScore: 0.6, rerankScore: 0.2, ftsHit: false },
+          ),
+        ],
+        ftsTotalCandidates: 0,
+      }),
+    );
+    expect(verdict.abstain).toBe(false);
+    expect(verdict.diagnostics.crossLingualDetected).toBe(true);
+    expect(verdict.diagnostics.anchorsFound).toContain("p95");
+    expect(verdict.diagnostics.anchorsFound).not.toContain("p95-latenz");
+  });
+
+  test("German Perovskit query against English doc is cross-lingual and abstains false", () => {
+    const verdict = evaluateAbstentionGate(
+      baseInput({
+        query: "Warum verlieren Perovskit-Solarzellen schnell an Leistung?",
+        candidates: [
+          candidate(
+            "c1",
+            "Perovskite solar cells degrade under humidity unless encapsulated with an oxide layer.",
+            0.5,
+            { denseScore: 0.5, rerankScore: 0.1, ftsHit: false },
+          ),
+        ],
+        ftsTotalCandidates: 0,
+      }),
+    );
+    expect(verdict.abstain).toBe(false);
+    expect(verdict.diagnostics.crossLingualDetected).toBe(true);
+  });
+
+  test("cross-lingual detection inspects all top-3 candidates, not only rank 1", () => {
+    const verdict = evaluateAbstentionGate(
+      baseInput({
+        query: "Warum verlieren Perovskit-Solarzellen schnell an Leistung?",
+        candidates: [
+          candidate("c1", "Unrelated English distractor about bicycles.", 0.62, {
+            denseScore: 0.62,
+            rerankScore: 0.3,
+            ftsHit: true,
+          }),
+          candidate(
+            "c2",
+            "Perovskite solar cells degrade under humidity unless encapsulated with an oxide layer.",
+            0.58,
+            { denseScore: 0.58, rerankScore: 0.2, ftsHit: true },
+          ),
+        ],
+        ftsTotalCandidates: 2,
+      }),
+    );
+    expect(verdict.diagnostics.crossLingualDetected).toBe(true);
+    expect(verdict.abstain).toBe(false);
+  });
+
+  test("imperative lead 'Compare' is not merged into the proper phrase", () => {
+    const verdict = evaluateAbstentionGate(
+      baseInput({
+        query: "Compare Aurora Payments with team-core ownership",
+        candidates: [
+          candidate("c1", "Aurora Payments is owned by team-core.", 0.64, {
+            denseScore: 0.64,
+            rerankScore: 0.4,
+            ftsHit: true,
+          }),
+        ],
+        ftsTotalCandidates: 1,
+      }),
+    );
+    expect(verdict.abstain).toBe(false);
+    expect(verdict.diagnostics.anchorsFound).toContain("aurora payments");
+    expect(verdict.diagnostics.anchorsFound).not.toContain("compare aurora payments");
+  });
+
+  test("single-candidate rerank score 0.86 rescues a low-dense match", () => {
+    const verdict = evaluateAbstentionGate(
+      baseInput({
+        query: "How is the inspection scheduled?",
+        candidates: [
+          candidate("c1", "The inspection is scheduled every 60 days.", 0.5, {
+            denseScore: 0.5,
+            rerankScore: 0.86,
+            ftsHit: false,
+          }),
+        ],
+        ftsTotalCandidates: 0,
+      }),
+    );
+    expect(verdict.abstain).toBe(false);
+  });
+
+  test("NaN scores are sanitized to 0 and never leak into diagnostics", () => {
+    const verdict = evaluateAbstentionGate(
+      baseInput({
+        query: "What does compliance rule DSGVO-17 require for EU tenant data?",
+        candidates: [
+          candidate(
+            "c1",
+            "Compliance rule DSGVO-17: EU tenant data must remain in the Frankfurt region.",
+            Number.NaN,
+            {
+              score: Number.NaN,
+              denseScore: Number.NaN,
+              rerankScore: Number.NaN,
+              ftsHit: true,
+            },
+          ),
+        ],
+        ftsTotalCandidates: 1,
+      }),
+    );
+    expect(verdict.abstain).toBe(false);
+    expect(Number.isFinite(verdict.diagnostics.topDense)).toBe(true);
+    expect(verdict.diagnostics.topDense).toBe(0);
+    expect(verdict.diagnostics.topRerank).toBe(0);
+    expect(Number.isFinite(verdict.diagnostics.topRerank ?? Number.NaN)).toBe(true);
+  });
+
+  test("NaN scores on an OOD query abstain cleanly with finite diagnostics", () => {
+    const verdict = evaluateAbstentionGate(
+      baseInput({
+        query: "Quokka sourdough hydration?",
+        candidates: [
+          candidate("c1", "Unrelated document.", Number.NaN, {
+            score: Number.NaN,
+            denseScore: Number.NaN,
+            rerankScore: Number.NaN,
+            ftsHit: false,
+          }),
+        ],
+        ftsTotalCandidates: 0,
+      }),
+    );
+    expect(verdict.abstain).toBe(true);
+    expect(verdict.reason).toBe("ungrounded_dense_ood");
+    expect(verdict.diagnostics.topDense).toBe(0);
+    expect(verdict.diagnostics.topRerank).toBe(0);
+  });
+
+  test("empty query and empty candidates return clean ungrounded_dense_ood", () => {
+    const emptyQuery = evaluateAbstentionGate(
+      baseInput({
+        query: "",
+        candidates: [candidate("c1", "Some document.", 0.9, { denseScore: 0.9, ftsHit: true })],
+        ftsTotalCandidates: 1,
+      }),
+    );
+    expect(emptyQuery.abstain).toBe(true);
+    expect(emptyQuery.reason).toBe("ungrounded_dense_ood");
+
+    const emptyCandidates = evaluateAbstentionGate(
+      baseInput({
+        query: "What is the SLA for Orion-9?",
+        candidates: [],
+        calibratedEmbedder: false,
+        ftsTotalCandidates: 0,
+      }),
+    );
+    expect(emptyCandidates.abstain).toBe(true);
+    expect(emptyCandidates.reason).toBe("ungrounded_dense_ood");
+  });
+});
+
+describe("reviewer regressions — true abstentions", () => {
+  test("Cinderworks Cloud vs Cinderworks Analytics abstains near_homonym_mismatch", () => {
+    const verdict = evaluateAbstentionGate(
+      baseInput({
+        query: "Which team owns the Cinderworks Cloud Amber queue?",
+        candidates: [
+          candidate("c1", "Cinderworks Analytics owns the Amber queue.", 0.6, {
+            denseScore: 0.6,
+            rerankScore: 0.3,
+            ftsHit: true,
+          }),
+        ],
+        ftsTotalCandidates: 1,
+      }),
+    );
+    expect(verdict.abstain).toBe(true);
+    expect(verdict.reason).toBe("near_homonym_mismatch");
+  });
+
+  test("Equinox portal vs Solstice portal abstains missing_entity_anchor even with fts hits", () => {
+    const verdict = evaluateAbstentionGate(
+      baseInput({
+        query: "How often does the Equinox portal rotate certificates?",
+        candidates: [
+          candidate("c1", "The Solstice portal rotates certificates every 30 days.", 0.55, {
+            denseScore: 0.55,
+            rerankScore: 0.2,
+            ftsHit: true,
+          }),
+        ],
+        ftsTotalCandidates: 3,
+      }),
+    );
+    expect(verdict.abstain).toBe(true);
+    expect(verdict.reason).toBe("missing_entity_anchor");
+  });
+
+  test("strict code splitting keeps DSGVO-17 as the code and ignores the noun suffix", () => {
+    const verdict = evaluateAbstentionGate(
+      baseInput({
+        query: "Was verlängert die DSGVO-17-Prüfung?",
+        candidates: [
+          candidate(
+            "c1",
+            "Aufbewahrung: Die Frankfurt-Evidenz wird nach 400 Tagen krypto-geschreddert; ein Legal Hold der DSGVO-17-Prüfung verlängert die Frist.",
+            0.65,
+            { denseScore: 0.65, rerankScore: 0.5, ftsHit: true },
+          ),
+        ],
+        ftsTotalCandidates: 1,
+      }),
+    );
+    expect(verdict.abstain).toBe(false);
+    expect(verdict.diagnostics.anchorsFound).toContain("dsgvo-17");
+    expect(verdict.diagnostics.anchorsFound).not.toContain("dsgvo-17-prüfung");
+  });
+});
+
 describe("diagnostics and purity", () => {
   test("exposes anchors and scores without environment access", () => {
     const verdict = evaluateAbstentionGate(
