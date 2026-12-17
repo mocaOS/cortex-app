@@ -81,8 +81,12 @@ export interface StackCapabilities {
   tierLabel: string;
   reranker: {
     active: boolean;
-    mode: "cpu" | "gpu" | "off";
+    mode: "cpu" | "gpu" | "onnx" | "off";
     model: string | null;
+    /** True when an ONNX reranker fell back to the CPU heuristic at runtime. */
+    degraded?: boolean;
+    /** Concise reason for the degraded fallback, when degraded. */
+    degradedReason?: string;
   };
   embeddings: {
     active: boolean;
@@ -319,7 +323,7 @@ function buildEmbedder(env: CliEnv, egress: Set<string>): EmbedderBuild | undefi
 
 interface RerankerBuild {
   reranker: Reranker;
-  mode: "cpu" | "gpu";
+  mode: "cpu" | "gpu" | "onnx";
   model: string;
 }
 
@@ -380,7 +384,7 @@ function buildReranker(
     }
     return {
       reranker: new OnnxLocalReranker({ preset: onnxPreset }),
-      mode: "cpu",
+      mode: "onnx",
       model: `${ONNX_RERANKER_PREFIX}${onnxPreset}`,
     };
   }
@@ -474,7 +478,8 @@ function buildCapabilities(
   ingestConcurrency: number,
   autoEnrich: boolean,
 ): StackCapabilities {
-  const rerankMode = reranker?.mode ?? "off";
+  const rerankerDegraded = reranker?.reranker.degraded === true;
+  const rerankMode = rerankerDegraded ? "cpu" : (reranker?.mode ?? "off");
   const embeddingsMode = embedder?.mode ?? "hash";
 
   const embeddingsActive = embeddingsMode !== "hash";
@@ -496,6 +501,14 @@ function buildCapabilities(
       active: rerankerActive,
       mode: rerankMode,
       model: reranker ? reranker.model : null,
+      ...(rerankerDegraded
+        ? {
+            degraded: true,
+            ...(reranker?.reranker.degradedReason !== undefined
+              ? { degradedReason: reranker.reranker.degradedReason }
+              : {}),
+          }
+        : {}),
     },
     embeddings: {
       active: embeddingsActive,

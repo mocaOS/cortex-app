@@ -1202,6 +1202,28 @@ const TIER_B_HOP_WEIGHT = 0.24;
  * **non-CPU** reranker (`rerankerMode !== "cpu"`); a calibrated Tier C/D pass
  * never reaches this branch.
  */
+/**
+ * Resolve the reranker mode that post-rerank fusion trust may rely on.
+ *
+ * `effectiveMode` wins over the static `mode` so a reranker that degraded at
+ * runtime (e.g. ONNX falling back to the CPU heuristic) can never feed CPU
+ * heuristic scores into neural-calibrated fusion / abstention / pin-floor
+ * branches. Called both pre-rerank and again after the rerank call returns,
+ * because the very first call is what can trigger the fallback.
+ */
+function effectiveRerankerMode(
+  reranker: Reranker | undefined,
+  convexFusion: boolean | undefined,
+): RerankerMode {
+  if (convexFusion === false) return "cpu";
+  const advertised = reranker?.effectiveMode ?? reranker?.mode;
+  if (advertised === "cpu") return "cpu";
+  if (advertised === "onnx") return "onnx";
+  if (advertised === "gpu" || advertised === "http") return "gpu";
+  if (reranker && isCpuRerankerId(reranker.id)) return "cpu";
+  return "gpu";
+}
+
 export function tierBFusionProfile(input: {
   rerankerMode: RerankerMode;
   hasCalibratedEmbedder: boolean;
@@ -13702,14 +13724,10 @@ export class CortexEngine {
      * read this pass's window decides whether evidence below the embedder's own
      * calibrated floor may be admitted at all (Wave 40D).
      */
-    const rerankerMode: RerankerMode =
-      ablation.convexFusion === false
-        ? "cpu"
-        : this.reranker?.mode !== undefined
-          ? this.reranker.mode
-          : this.reranker && isCpuRerankerId(this.reranker.id)
-            ? "cpu"
-            : "gpu";
+    let rerankerMode: RerankerMode = effectiveRerankerMode(
+      this.reranker,
+      ablation.convexFusion,
+    );
     /** A neural cross-encoder will score this pass's window. */
     const neuralRerankerRuns =
       request.rerank === true && this.reranker !== undefined && rerankerMode !== "cpu";
@@ -17559,6 +17577,11 @@ export class CortexEngine {
         ]);
         phases.rerankHttpMs = roundMs(performance.now() - rerankHttpStartedAt);
         rerankCacheHits = rerankCacheCounter.hits;
+        // Re-check effective mode after the rerank call: a fallback triggered
+        // on this very call switched effectiveMode to "cpu". Downstream chain
+        // scoring, fusion, abstention and pin-floor branches must not trust
+        // CPU heuristic scores as neural-calibrated.
+        rerankerMode = effectiveRerankerMode(this.reranker, ablation.convexFusion);
         // Multi-hop sub-query cross-encoder max-pooling: a 2nd-hop bridge
         // passage often lacks the original question's surface terms, so scoring
         // the window in parallel against concrete IRCoT follow-up / sub-queries

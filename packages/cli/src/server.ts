@@ -84,6 +84,7 @@ import {
   type RecallRequest,
   type RecallItem,
   type ReembedProgress,
+  type Reranker,
   type RelationEdge,
   type RelationInput,
   type ScopeKind,
@@ -4579,6 +4580,50 @@ function roleCapabilities(ctx: CortexHttpContext, always: boolean): RoleCapabili
 }
 
 /**
+ * Live reranker light derived from the engine's reranker instance.
+ *
+ * Reads honest runtime state (`effectiveMode`, `degraded`, `degradedReason`):
+ * an active ONNX reranker reports `mode: "onnx"`, and one that fell back to
+ * the CPU heuristic reports `mode: "cpu"`, `degraded: true` and its reason.
+ */
+function liveRerankerCapability(
+  reranker: Reranker | undefined,
+): StackCapabilities["reranker"] | undefined {
+  if (!reranker?.id) return undefined;
+  const id = reranker.id;
+  const advertised = reranker.effectiveMode ?? reranker.mode;
+  const onnx =
+    id.startsWith("onnx-rerank:") ||
+    id.startsWith("onnx:") ||
+    advertised === "onnx" ||
+    reranker.mode === "onnx";
+  const degraded = reranker.degraded === true || (onnx && advertised === "cpu");
+  if (degraded) {
+    return {
+      active: true,
+      mode: "cpu",
+      model: id,
+      degraded: true,
+      ...(reranker.degradedReason !== undefined
+        ? { degradedReason: reranker.degradedReason }
+        : {}),
+    };
+  }
+  if (onnx) {
+    return { active: true, mode: "onnx", model: id };
+  }
+  if (
+    reranker.mode === "cpu" ||
+    advertised === "cpu" ||
+    id === CPU_RERANKER_ID ||
+    isCpuRerankerId(id)
+  ) {
+    return { active: true, mode: "cpu", model: "cpu" };
+  }
+  return { active: true, mode: "gpu", model: id };
+}
+
+/**
  * 3-light capability view for one daemon instance.
  *
  * A caller that already built the stack (`cortex serve`) passes the exact
@@ -4602,7 +4647,26 @@ export function deriveCapabilities(
   if (ctx.options?.capabilities) {
     const provided = ctx.options.capabilities;
     const additive = roleCapabilities(ctx, false);
-    const withRoles = Object.keys(additive).length > 0 ? { ...provided, ...additive } : provided;
+    const liveReranker = liveRerankerCapability(ctx.engine.reranker);
+    // Keep the static summary intact unless the live reranker has honest
+    // state to add or correct (e.g. ONNX active, or ONNX degraded to CPU).
+    const overlayReranker =
+      liveReranker !== undefined &&
+      (liveReranker.degraded === true ||
+        liveReranker.mode === "onnx" ||
+        provided.reranker.mode === "onnx");
+    const withLiveReranker = overlayReranker
+      ? {
+          ...provided,
+          reranker: {
+            ...liveReranker,
+            // Preserve the operator-facing model label (e.g. `onnx:hs-rerank-1`).
+            model: provided.reranker.model ?? liveReranker.model,
+          },
+        }
+      : provided;
+    const withRoles =
+      Object.keys(additive).length > 0 ? { ...withLiveReranker, ...additive } : withLiveReranker;
     if (provided.lazyEnrich !== undefined || lazyView.enabled) {
       return { ...withRoles, lazyEnrich: { ...lazyView } };
     }
@@ -4625,29 +4689,12 @@ export function deriveCapabilities(
     embeddingsModel = embedderId;
   }
 
-  const reranker = ctx.engine.reranker;
-  const rerankerId = reranker?.id;
-  let rerankMode: StackCapabilities["reranker"]["mode"];
-  let rerankModel: string | null;
-  if (!rerankerId) {
-    rerankMode = "off";
-    rerankModel = null;
-  } else if (
-    reranker?.mode === "cpu" ||
-    rerankerId === CPU_RERANKER_ID ||
-    isCpuRerankerId(rerankerId)
-  ) {
-    rerankMode = "cpu";
-    rerankModel = "cpu";
-  } else {
-    rerankMode = "gpu";
-    rerankModel = rerankerId;
-  }
+  const rerankerLight = liveRerankerCapability(ctx.engine.reranker);
+  const rerankMode = rerankerLight?.mode ?? "off";
 
   const builderLlm = ctx.options?.builderLlm;
   const llmActive = Boolean(builderLlm || ctx.options?.compilerLlm);
   const embeddingsActive = embeddingsMode !== "hash";
-  const rerankerActive = rerankMode !== "off";
   const tier: StackCapabilities["tier"] = llmActive
     ? "full"
     : embeddingsActive
@@ -4659,7 +4706,7 @@ export function deriveCapabilities(
   return {
     tier,
     tierLabel: TIER_LABELS[tier],
-    reranker: { active: rerankerActive, mode: rerankMode, model: rerankModel },
+    reranker: rerankerLight ?? { active: false, mode: "off", model: null },
     embeddings: {
       active: embeddingsActive,
       mode: embeddingsMode,
