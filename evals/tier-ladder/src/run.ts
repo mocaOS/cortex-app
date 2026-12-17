@@ -88,13 +88,19 @@ import {
   buildComparisonReport,
   matchedFastBaselineP50,
   renderComparisonMarkdown,
+  summarizePairedComparison,
+  summarizeSupportAttribution,
   writeComparisonReport,
   type AnySuiteId,
   type GraphRichness,
+  type PairedComparisonSummary,
+  type PairedQueryScore,
   type QueryLatencySample,
   type RouterSuiteAttribution,
   type RouterTierAttribution,
   type SuiteScore,
+  type SupportAttributionSummary,
+  type SupportSample,
   type TierEnrichmentStats,
   type TierReport,
   type TierLadderReport,
@@ -106,6 +112,15 @@ export type {
   RouterSuiteAttribution,
   RouterTierAttribution,
   RouterTierStats,
+  PairedComparisonSummary,
+  PairedQueryScore,
+  PairedSuiteComparison,
+  SupportAttributionSummary,
+  SupportBudgetCoverage,
+  SupportSample,
+  SupportStage,
+  SupportStageCounts,
+  SupportSuiteAttribution,
   TierLadderReport,
   TierReport,
   SuiteScore,
@@ -971,6 +986,18 @@ export interface StackOptions {
   queryPrefixEnabled?: boolean;
   /** Opt-in qwen3 rerank instruction prefix (default false). */
   rerankPrefixEnabled?: boolean;
+  /**
+   * Wave 41 (2×2 causal decomposition): Tier D still builds the enriched LLM
+   * graph, but recalls with no decomposer and therefore spends zero query-time
+   * LLM calls (the "D graph-only" arm).
+   */
+  disableDecomposer?: boolean;
+  /**
+   * Wave 41 (2×2 causal decomposition): attach the query decomposer on Tier C
+   * (query-time reasoning without graph enrichment) when the ingest/builder
+   * model is configured, or in `--mock` mode.
+   */
+  enableDecomposerOnC?: boolean;
 }
 
 function sanitizeModelName(model: string): string {
@@ -1059,42 +1086,52 @@ export function createTierStack(tier: TierId, options: StackOptions): TierStack 
   let recognitionFilter: RecognitionFilter | undefined;
   let ingestModel: string | null = null;
   let decomposerLabel: string | null = null;
-  if (tier === "tier-d-full") {
+  const decomposerOnC = tier === "tier-c-embeddings" && options.enableDecomposerOnC === true;
+  const decomposerOnD = tier === "tier-d-full" && options.disableDecomposer !== true;
+  if (tier === "tier-d-full" || decomposerOnC) {
     const baseUrl = options.mock ? "mock://llm" : env.ingest.baseUrl;
     const model = options.mock ? "mock-ingest-v1" : env.ingest.model;
     if (baseUrl && model) {
-      const client = new OpenAICompatibleCompilerClient({
-        baseUrl,
-        model,
-        ...(!options.mock && env.ingest.apiKey ? { apiKey: env.ingest.apiKey } : {}),
-        ...fetchOption,
-      });
-      llm = new CountingLlm(client, options.usage);
-      ingestModel = sanitizeModelName(model);
-      decomposer = new CountingDecomposer(
-        new HttpQueryDecomposer({
+      if (tier === "tier-d-full") {
+        const client = new OpenAICompatibleCompilerClient({
           baseUrl,
           model,
           ...(!options.mock && env.ingest.apiKey ? { apiKey: env.ingest.apiKey } : {}),
           ...fetchOption,
-        }),
-        options.usage,
-      );
-      decomposerLabel = sanitizeModelName(model);
-      // Tier D is the only tier with an LLM role, so it is also the only tier
-      // that can screen retrieved triple facts (HippoRAG-2 recognition memory).
-      // The engine consults this filter on every recall where `tripleIndex`
-      // yields candidates; it always fails open.
-      recognitionFilter = new CountingRecognitionFilter(
-        new HttpRecognitionFilter({
-          baseUrl,
-          model,
-          ...(!options.mock && env.ingest.apiKey ? { apiKey: env.ingest.apiKey } : {}),
-          ...fetchOption,
-        }),
-      );
-    } else {
+        });
+        llm = new CountingLlm(client, options.usage);
+        ingestModel = sanitizeModelName(model);
+      }
+      if (decomposerOnD || decomposerOnC) {
+        decomposer = new CountingDecomposer(
+          new HttpQueryDecomposer({
+            baseUrl,
+            model,
+            ...(!options.mock && env.ingest.apiKey ? { apiKey: env.ingest.apiKey } : {}),
+            ...fetchOption,
+          }),
+          options.usage,
+        );
+        decomposerLabel = sanitizeModelName(model);
+      }
+      if (tier === "tier-d-full") {
+        // Tier D is the only tier with an LLM role, so it is also the only tier
+        // that can screen retrieved triple facts (HippoRAG-2 recognition memory).
+        // The engine consults this filter on every recall where `tripleIndex`
+        // yields candidates; it always fails open.
+        recognitionFilter = new CountingRecognitionFilter(
+          new HttpRecognitionFilter({
+            baseUrl,
+            model,
+            ...(!options.mock && env.ingest.apiKey ? { apiKey: env.ingest.apiKey } : {}),
+            ...fetchOption,
+          }),
+        );
+      }
+    } else if (tier === "tier-d-full") {
       degraded.push("ingest_endpoint_missing");
+    } else if (decomposerOnC) {
+      degraded.push("decomposer_endpoint_missing");
     }
   }
 
@@ -1306,6 +1343,10 @@ export interface SuiteRunResult {
   queryRecords?: QueryScoreDump[];
   /** Wave 33B: Tier D enrichment receipt (Tier D suites only). */
   enrichment?: SuiteEnrichmentReceipt;
+  /** Wave 41: per-query primary scores (always recorded) for paired D-vs-C stats. */
+  queryScores?: PairedQueryScore[];
+  /** Wave 41: per-query support/grounding samples for failure-stage attribution. */
+  supportSamples?: SupportSample[];
 }
 
 /**
@@ -1638,6 +1679,23 @@ export interface RunOptions {
   dumpQueriesPath?: string;
   /** Optional directory for reusable post-enrich SQLite snapshots during ablations (OFF by default). */
   snapshotDir?: string;
+  /**
+   * Wave 41 (2×2 causal decomposition): Tier D still runs graph enrichment,
+   * but recalls with no decomposer and spends 0 query-time LLM calls.
+   */
+  disableDecomposer?: boolean;
+  /**
+   * Wave 41 (2×2 causal decomposition): attach the query decomposer on Tier C
+   * (query-time reasoning without graph enrichment) when an ingest/builder
+   * model is configured or in `--mock` mode.
+   */
+  enableDecomposerOnC?: boolean;
+  /**
+   * Wave 41: record the real wall-clock UTC ISO timestamp as `executedAt`.
+   * The CLI sets this for live runs; mock/deterministic runs omit it unless
+   * explicitly requested, so `generatedAt` stays the deterministic engine clock.
+   */
+  recordExecutedAt?: boolean;
 }
 
 const RESULTS_DIR = resolve(dirname(fileURLToPath(import.meta.url)), "..", "results");
@@ -1754,7 +1812,10 @@ async function runSuiteOnTier(
   }
   const session = openSession(stack, slice.id, options.now, snapshotPath ?? ":memory:");
   const { engine, human, agent, scopeId } = session;
-  const useDecomposer = stack.tier === "tier-d-full" && Boolean(stack.decomposer);
+  // Wave 41: any stack carrying a decomposer recalls with it (Tier D by
+  // default, Tier C only when `enableDecomposerOnC` attached one, and never
+  // when `disableDecomposer` left Tier D graph-only).
+  const useDecomposer = Boolean(stack.decomposer);
 
   try {
     // Learn a remote embedder's width before ingest/recall uses `dim`.
@@ -1863,7 +1924,7 @@ async function runSuiteOnTier(
     // The confidence router and CHASE sizing are Tier D concerns: only Tier D
     // carries a decomposer/LLM role, so a τ on the request is forwarded there.
     const wave28 =
-      stack.tier === "tier-d-full"
+      stack.tier === "tier-d-full" || Boolean(stack.decomposer)
         ? {
             ...(options.routerTau !== undefined ? { routerTau: options.routerTau } : {}),
             ...(options.conformalAlpha !== undefined ? { conformalAlpha: options.conformalAlpha } : {}),
@@ -1942,6 +2003,33 @@ async function runSuiteOnTier(
       if (hit || outcome.ranked.some((id) => forgotten.has(id))) forbiddenHits += 1;
     }
 
+    // Wave 41: per-query primary scores (always recorded, independent of
+    // `--dump-queries`) are the join key for the paired D-vs-C comparison.
+    const queryScores: PairedQueryScore[] = slice.queries.map((query, index) => ({
+      suite: slice.id,
+      queryId: query.id,
+      score: queryScoreRecord(stack, slice, query, outcomes[index]).score,
+    }));
+
+    // Wave 41: per-query support samples for failure-stage attribution. A
+    // query names its support set through `required` or, when absent, through
+    // the relevance gold keys; queries with no support ids are skipped.
+    const supportSamples: SupportSample[] = [];
+    for (const [index, query] of slice.queries.entries()) {
+      const outcome = outcomes[index];
+      if (!outcome) continue;
+      const relevanceIds = Object.keys(query.relevance ?? {});
+      const requiredIds = (query.required ?? []).filter((id) => id.length > 0);
+      const supportIds = requiredIds.length > 0 ? [...requiredIds] : relevanceIds;
+      if (supportIds.length === 0) continue;
+      supportSamples.push({
+        suite: slice.id,
+        supportIds,
+        ranked: [...outcome.ranked],
+        rankedContents: outcome.ranked.map((_, rankIndex) => outcome.contents[rankIndex] ?? ""),
+      });
+    }
+
     return {
       suite: slice.id,
       score,
@@ -1960,6 +2048,8 @@ async function runSuiteOnTier(
       router: routerAccumulator,
       queryTelemetry,
       ...(enrichmentReceipt ? { enrichment: enrichmentReceipt } : {}),
+      queryScores,
+      supportSamples,
       notes: [
         ...slice.notes,
         ...(enrichment
@@ -2579,6 +2669,24 @@ export function attachMatchedFastBaseline(
   }
 }
 
+/**
+ * Wave 41: attach the paired D-vs-C comparison to Tier D's report when both
+ * tiers ran in the same ladder invocation. Matched by `(suite, queryId)`; a
+ * C-less or D-less run is left untouched.
+ */
+export function attachPairedVsC(
+  tierReports: readonly TierReport[],
+  scoresByTier: ReadonlyMap<string, readonly PairedQueryScore[]>,
+): void {
+  const baseline = tierReports.find((report) => report.tier === "C");
+  const candidate = tierReports.find((report) => report.tier === "D");
+  if (!baseline || !candidate) return;
+  const baselineScores = scoresByTier.get(baseline.id) ?? [];
+  const candidateScores = scoresByTier.get(candidate.id) ?? [];
+  const summary = summarizePairedComparison(baselineScores, candidateScores);
+  if (summary) candidate.pairedVsC = summary;
+}
+
 export async function runTierLadder(options: RunOptions = {}): Promise<TierLadderReport> {
   const scale = options.scale ?? "standard";
   const mock = options.mock ?? false;
@@ -2625,6 +2733,7 @@ export async function runTierLadder(options: RunOptions = {}): Promise<TierLadde
     const tiersOut: TierReport[] = [];
     const queryRecords: QueryScoreRecord[] = [];
     const telemetryByTier = new Map<string, QueryTelemetry[]>();
+    const scoresByTier = new Map<string, PairedQueryScore[]>();
     for (const tierId of tiers) {
       const spec = TIERS.find((entry) => entry.id === tierId);
       if (!spec) throw new Error(`tier-ladder: unknown tier ${tierId}`);
@@ -2638,6 +2747,8 @@ export async function runTierLadder(options: RunOptions = {}): Promise<TierLadde
         ...(mock ? { mockStats } : {}),
         ...(options.queryPrefixEnabled === false ? { queryPrefixEnabled: false } : {}),
         ...(options.rerankPrefixEnabled === true ? { rerankPrefixEnabled: true } : {}),
+        ...(options.disableDecomposer === true ? { disableDecomposer: true } : {}),
+        ...(options.enableDecomposerOnC === true ? { enableDecomposerOnC: true } : {}),
       });
       const suiteResults: SuiteRunResult[] = [];
       for (const slice of slices) {
@@ -2664,6 +2775,10 @@ export async function runTierLadder(options: RunOptions = {}): Promise<TierLadde
         tierId,
         suiteResults.flatMap((result) => result.queryTelemetry),
       );
+      scoresByTier.set(
+        tierId,
+        suiteResults.flatMap((result) => result.queryScores ?? []),
+      );
       const latencies = suiteResults.flatMap((result) => result.latencies);
       const graph: GraphRichness = suiteResults.reduce<GraphRichness>(
         (total, result) => ({
@@ -2682,6 +2797,9 @@ export async function runTierLadder(options: RunOptions = {}): Promise<TierLadde
       );
       const routerStats = summarizeRouter(suiteResults);
       const enrichmentStats = summarizeTierEnrichment(suiteResults);
+      const supportAttribution = summarizeSupportAttribution(
+        suiteResults.flatMap((result) => result.supportSamples ?? []),
+      );
       tiersOut.push({
         id: spec.id,
         tier: spec.tier,
@@ -2715,6 +2833,7 @@ export async function runTierLadder(options: RunOptions = {}): Promise<TierLadde
         macroComposite: 0,
         ...(routerStats ? { routerStats } : {}),
         ...(enrichmentStats ? { enrichment: enrichmentStats } : {}),
+        ...(supportAttribution ? { supportAttribution } : {}),
         deltaVsTierA: 0,
         ingestMs: Number(suiteResults.reduce((sum, result) => sum + result.ingestMs + result.autoGraphMs, 0).toFixed(3)),
         enrichMs: Number(suiteResults.reduce((sum, result) => sum + result.enrichMs, 0).toFixed(3)),
@@ -2741,11 +2860,14 @@ export async function runTierLadder(options: RunOptions = {}): Promise<TierLadde
     // Matched-query fast-vs-C baseline: only meaningful once every requested
     // tier has run, and a no-op when Tier C was not part of this run.
     attachMatchedFastBaseline(tiersOut, telemetryByTier);
+    // Wave 41 paired D-vs-C comparison: same constraint (both tiers ran).
+    attachPairedVsC(tiersOut, scoresByTier);
 
     const report = buildComparisonReport({
       scale,
       mock,
       generatedAt: new Date(now).toISOString(),
+      ...(options.recordExecutedAt === true ? { executedAt: new Date().toISOString() } : {}),
       outDir: options.outDir ?? RESULTS_DIR,
       tiers: tiersOut,
       suites: slices.map((slice) => ({
@@ -2822,6 +2944,10 @@ export interface CliOptions {
   enrichProfile?: "full" | "fast";
   queryPrefixEnabled: boolean;
   rerankPrefixEnabled: boolean;
+  /** Wave 41: `--no-decomposer` builds Tier D's graph but recalls without a decomposer. */
+  disableDecomposer: boolean;
+  /** Wave 41: `--decomposer-on-c` attaches the decomposer on Tier C. */
+  enableDecomposerOnC: boolean;
   dumpQueriesPath?: string;
   snapshotDir?: string;
 }
@@ -2846,6 +2972,8 @@ export function parseCliArgs(argv: readonly string[]): CliOptions {
     semanticGain: true,
     queryPrefixEnabled: true,
     rerankPrefixEnabled: false,
+    disableDecomposer: false,
+    enableDecomposerOnC: false,
   };
   for (let index = 0; index < argv.length; index += 1) {
     const arg = argv[index];
@@ -2941,6 +3069,12 @@ export function parseCliArgs(argv: readonly string[]): CliOptions {
       case "--rerank-prefix":
         options.rerankPrefixEnabled = true;
         break;
+      case "--no-decomposer":
+        options.disableDecomposer = true;
+        break;
+      case "--decomposer-on-c":
+        options.enableDecomposerOnC = true;
+        break;
       case "--ablation": {
         const value = argv[index + 1];
         if (!value) {
@@ -3003,6 +3137,8 @@ export function usageText(): string {
     "  --conformal-alpha <number>    CHASE conformal significance level α (default: 0.20)",
     "  --ablate <spec>               Wave 28 levers to disable, e.g. L1,L5 or hopChains",
     "  --no-semantic-gain            disable SG²RAG semantic-gain edges on Tier D ingest",
+    "  --no-decomposer               Tier D graph-only arm: enriched graph, no query-time decomposer/LLM",
+    "  --decomposer-on-c             attach the query decomposer on Tier C (query-time reasoning, no enrichment)",
     "  --profile full|fast           deprecated no-op (Tier D is one unified pipeline)",
     "  --ablation '<json>'           per-request recall levers, e.g. '{\"convexFusion\":false}'",
     "  --dump-queries <path>         write per-query scores (tier/suite) for diffQueryOutcomes",
@@ -3045,6 +3181,9 @@ async function main(): Promise<void> {
     ...(cli.enrichProfile ? { enrichProfile: cli.enrichProfile } : {}),
     ...(cli.queryPrefixEnabled === false ? { queryPrefixEnabled: false } : {}),
     ...(cli.rerankPrefixEnabled ? { rerankPrefixEnabled: true } : {}),
+    ...(cli.disableDecomposer ? { disableDecomposer: true } : {}),
+    ...(cli.enableDecomposerOnC ? { enableDecomposerOnC: true } : {}),
+    ...(cli.mock ? {} : { recordExecutedAt: true }),
     ...(cli.dumpQueriesPath ? { dumpQueriesPath: cli.dumpQueriesPath } : {}),
     ...(cli.snapshotDir ? { snapshotDir: cli.snapshotDir } : {}),
   });
