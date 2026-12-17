@@ -290,6 +290,10 @@ _EXCERPT_ELLIPSIS = "…"
 _EXCERPT_SEPARATOR = " … "
 _EXCERPT_TOKEN_RE = re.compile(r"[^\W_]+", re.UNICODE)
 _EXCERPT_SENTENCE_BREAK_RE = re.compile(r"(?<=[.!?])\s+")
+_FENCE_TAG_RE = re.compile(r"<(?=/?cortex_data_only\b)", re.IGNORECASE)
+#: Upper bound on query-match candidates evaluated per excerpt (stratified
+#: across the full passage so deep matches still compete).
+_EXCERPT_MAX_MATCHES = 256
 #: Function words that carry no retrieval signal in a recall query (English
 #: and German). Tokens shorter than 3 chars are dropped regardless.
 _EXCERPT_STOPWORDS = frozenset(
@@ -336,14 +340,26 @@ def _excerpt_span_score(span_text: str, tokens: Sequence[str]) -> tuple:
 def _excerpt_sentence_span(
     text: str, position: int, floor: int, budget: int
 ) -> Optional[tuple]:
-    """Enclosing sentence around ``position`` when it fits in ``budget``."""
-    sentence_start = 0
-    for match in _EXCERPT_SENTENCE_BREAK_RE.finditer(text[:position]):
+    """Enclosing sentence around ``position`` when it fits in ``budget``.
+
+    Scans only a bounded local window around ``position`` (never ``text[:position]``
+    per match), keeping the whole helper linear in the number of candidates.
+    """
+    local_start = max(floor, position - 2 * budget)
+    local_end = min(len(text), position + 2 * budget)
+    sentence_start = local_start
+    for match in _EXCERPT_SENTENCE_BREAK_RE.finditer(text, local_start, position):
         sentence_start = match.end()
     if sentence_start < floor:
         sentence_start = floor
-    following = _EXCERPT_SENTENCE_BREAK_RE.search(text, position)
-    sentence_end = following.start() if following else len(text)
+    following = _EXCERPT_SENTENCE_BREAK_RE.search(text, position, local_end)
+    if following is not None:
+        sentence_end = following.start()
+    elif local_end < len(text):
+        # No sentence break within 2*budget: the sentence is too long anyway.
+        return None
+    else:
+        sentence_end = len(text)
     if sentence_end - sentence_start > budget:
         return None
     if not (sentence_start <= position < sentence_end):
@@ -388,15 +404,17 @@ def _select_query_excerpt(text: str, query: str, limit: int = _EXCERPT_LIMIT) ->
     passage. When ``query`` names tokens that occur past the opening header,
     pick a compact window (bounded to ``limit``) that keeps the brief opening
     context and the highest-density region around those query terms. With no
-    query, or no match past the header, fall back to the historical
-    ``text[:limit].rstrip() + "…"`` behaviour so one-argument callers render
-    exactly as before.
+    query, or no match past the header, fall back to head truncation bounded
+    strictly to ``limit`` so one-argument callers keep the historical shape.
     """
     if limit <= 0:
         return ""
     if len(text) <= limit:
         return text
-    fallback = text[:limit].rstrip() + _EXCERPT_ELLIPSIS
+    fallback = (
+        text[: max(0, limit - len(_EXCERPT_ELLIPSIS))].rstrip()
+        + _EXCERPT_ELLIPSIS
+    )
     tokens = _excerpt_query_tokens(query)
     if not tokens:
         return fallback
@@ -409,9 +427,37 @@ def _select_query_excerpt(text: str, query: str, limit: int = _EXCERPT_LIMIT) ->
     pattern = re.compile(
         "|".join(re.escape(token) for token in tokens), re.IGNORECASE
     )
-    matches = [match for match in pattern.finditer(text) if match.end() > head_budget]
-    if not matches:
+    all_matches = list(pattern.finditer(text))
+    # Only matches starting at or past the header budget count as post-head;
+    # never split a straddling token across the head/window boundary.
+    post_head = [match for match in all_matches if match.start() >= head_budget]
+    if not post_head:
         return fallback
+    if len(post_head) > _EXCERPT_MAX_MATCHES:
+        last = len(post_head) - 1
+        step = last / (_EXCERPT_MAX_MATCHES - 1)
+        post_head = [
+            post_head[int(round(index * step))]
+            for index in range(_EXCERPT_MAX_MATCHES)
+        ]
+    matches = post_head
+
+    head_cut = head_budget
+    if (
+        head_budget < len(text)
+        and text[head_budget - 1].isspace() is False
+        and text[head_budget].isspace() is False
+    ):
+        cut = text.rfind(" ", 0, head_budget)
+        if cut >= head_budget // 2:
+            head_cut = cut
+        else:
+            # No usable word boundary: if a query token straddles the header
+            # limit, end the header before that token rather than mid-token.
+            for crossing in all_matches:
+                if crossing.start() < head_budget < crossing.end():
+                    head_cut = crossing.start()
+                    break
 
     spans: List[tuple] = []
     for match in matches:
@@ -445,23 +491,17 @@ def _select_query_excerpt(text: str, query: str, limit: int = _EXCERPT_LIMIT) ->
     if len(body) > body_budget:
         body = body[:body_budget].rstrip()
 
-    head = text[:head_budget].rstrip()
-    if (
-        head_budget < len(text)
-        and head
-        and not text[head_budget - 1].isspace()
-        and not text[head_budget].isspace()
-    ):
-        cut = text.rfind(" ", 0, head_budget)
-        if cut >= head_budget // 2:
-            head = text[:cut].rstrip()
+    head = text[:head_cut].rstrip()
 
     tail = _EXCERPT_ELLIPSIS if end < len(text) else ""
     excerpt = f"{head}{_EXCERPT_SEPARATOR}{body}{tail}"
     if len(excerpt) > limit:
         # Defensive bound: never exceed the requested limit.
-        excerpt = excerpt[: max(0, limit - len(_EXCERPT_ELLIPSIS))].rstrip()
-        excerpt += _EXCERPT_ELLIPSIS
+        if limit > len(_EXCERPT_ELLIPSIS):
+            excerpt = excerpt[: limit - len(_EXCERPT_ELLIPSIS)].rstrip()
+            excerpt += _EXCERPT_ELLIPSIS
+        else:
+            excerpt = excerpt[:limit]
     return excerpt
 
 
@@ -1878,7 +1918,11 @@ class CortexMemoryProvider(MemoryProvider):
     @staticmethod
     def _fence(body: str, *, query: str = "") -> str:
         header = f"query: {query}" if query else "query: (prefetch)"
-        return f"{FENCE_OPEN}\n{header}\n{body}\n{FENCE_CLOSE}"
+        # Neutralize any literal fence tags inside the untrusted payload (and
+        # query header) so adversary text cannot close or spoof the fence.
+        safe_header = _FENCE_TAG_RE.sub("&lt;", header)
+        safe_body = _FENCE_TAG_RE.sub("&lt;", body)
+        return f"{FENCE_OPEN}\n{safe_header}\n{safe_body}\n{FENCE_CLOSE}"
 
     # -- checkpoint ledger ----------------------------------------------------
 
