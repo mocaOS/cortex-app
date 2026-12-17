@@ -2042,7 +2042,7 @@ class CortexMemoryProvider(MemoryProvider):
             raw_label = raw.get("locator_label")
             if not isinstance(raw_label, str) or not raw_label.strip():
                 raw_label = raw.get("locatorLabel")
-            locator_label = _normalize_text(raw_label) if isinstance(raw_label, str) else ""
+            locator_label = _locator_sanitize(raw_label) if isinstance(raw_label, str) else ""
             if not locator_label and locator:
                 locator_label = _format_locator(locator)
             item = {
