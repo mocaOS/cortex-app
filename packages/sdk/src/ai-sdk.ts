@@ -11,6 +11,8 @@
  * surface dissent and report `nothing_known` honestly.
  */
 
+import { formatEvidenceLocator, type EvidenceLocator } from "@mocaos/cortex-core";
+
 import { CortexError } from "./types.ts";
 import type {
   CortexClientInterface,
@@ -97,6 +99,10 @@ export interface CortexRecallToolResult {
     standing?: string;
     claimKey?: string;
     recordedAt: number;
+    /** Optional structured source coordinates (page, sheet/cell, section, …). */
+    locator?: EvidenceLocator;
+    /** Compact citation label derived from `locator`. */
+    locatorLabel?: string;
   }>;
   /** Data-fenced context block, or `""` on abstention. */
   context: string;
@@ -148,10 +154,27 @@ export interface CreateCortexToolsOptions {
   rerank?: boolean;
 }
 
+/**
+ * One item that can be data-fenced into a system prompt.
+ *
+ * `locator` and `locatorLabel` are additive and optional: an item without
+ * either renders byte-identically to the pre-locator format.
+ */
+export interface CortexContextItem {
+  id: string;
+  type?: string;
+  content: string;
+  integrity?: string;
+  /** Optional structured source coordinates (PDF page, sheet/cell, …). */
+  locator?: EvidenceLocator;
+  /** Pre-formatted citation label; derived from `locator` when absent. */
+  locatorLabel?: string;
+}
+
 /** Anything that can be data-fenced into a system prompt. */
 export interface CortexContextSource {
   status: "ok" | "nothing_known";
-  items: ReadonlyArray<{ id: string; type?: string; content: string; integrity?: string }>;
+  items: ReadonlyArray<CortexContextItem>;
   fencedContext?: string;
 }
 
@@ -172,6 +195,41 @@ function escapeClosingFences(text: string): string {
 /** How many closing fences a string contains, including the final one. */
 function countClosingFences(text: string): number {
   return text.match(CLOSING_FENCE_PATTERN)?.length ?? 0;
+}
+
+const ANSI_ESCAPE_PATTERN = /\u001b\[[0-9;?]*[ -/]*[@-~]/g;
+const C1_ANSI_ESCAPE_PATTERN = /\u009b[0-9;?]*[ -/]*[@-~]/g;
+const CONTROL_CHAR_PATTERN = /[\u0000-\u001F\u007F-\u009F]+/g;
+
+/** Remove ANSI escapes and control characters; collapse whitespace. */
+function sanitizeLocatorLabel(value: string): string {
+  return value
+    .replace(ANSI_ESCAPE_PATTERN, " ")
+    .replace(C1_ANSI_ESCAPE_PATTERN, " ")
+    .replace(CONTROL_CHAR_PATTERN, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+/**
+ * Resolve the compact location label for one context item. Missing
+ * locators/labels resolve to `undefined` so locator-less items stay
+ * byte-identical to the pre-Wave-43 rendering.
+ */
+function formatContextItemLocator(item: CortexContextItem): string | undefined {
+  const alias = (item as { locator_label?: unknown }).locator_label;
+  const rawLabel =
+    typeof item.locatorLabel === "string"
+      ? item.locatorLabel
+      : typeof alias === "string"
+        ? alias
+        : undefined;
+  let label = rawLabel !== undefined ? sanitizeLocatorLabel(rawLabel) : "";
+  if (label.length === 0 && item.locator !== undefined) {
+    label = sanitizeLocatorLabel(formatEvidenceLocator(item.locator));
+  }
+  if (label.length === 0) return undefined;
+  return escapeClosingFences(label).replace(/"/g, "&quot;");
 }
 
 /**
@@ -212,7 +270,9 @@ export function buildCortexContextBlock(result: CortexContextSource): string {
   const lines = result.items.map((item) => {
     const kind = item.type === "belief" ? "belief" : "evidence";
     const trust = item.integrity !== undefined ? ` trust=${item.integrity}` : "";
-    return `[${kind} ${item.id}${trust}] ${escapeClosingFences(item.content)}`;
+    const label = formatContextItemLocator(item);
+    const location = label !== undefined ? ` location="${label}"` : "";
+    return `[${kind} ${item.id}${trust}${location}] ${escapeClosingFences(item.content)}`;
   });
   return `${DATA_FENCE_OPEN}\n${lines.join("\n")}\n${DATA_FENCE_CLOSE}`;
 }
@@ -329,6 +389,9 @@ export function createCortexTools(
           ...(item.standing !== undefined ? { standing: item.standing } : {}),
           ...(item.claimKey !== undefined ? { claimKey: item.claimKey } : {}),
           recordedAt: item.recordedAt,
+          ...(item.locator !== undefined
+            ? { locator: item.locator, locatorLabel: formatEvidenceLocator(item.locator) }
+            : {}),
         })),
         context: buildCortexContextBlock(recalled),
       };
