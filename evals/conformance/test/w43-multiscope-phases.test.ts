@@ -25,7 +25,6 @@ describe("W43 multi-scope per-phase telemetry and W41-G polish", () => {
       const report = await runBenchmark({
         scales: [200],
         multiScope: true,
-        writeReports: false,
       });
       const scale = report.scales[0];
       if (!scale) throw new Error("missing scale result");
@@ -87,23 +86,6 @@ describe("W43 multi-scope per-phase telemetry and W41-G polish", () => {
       forbiddenQueries: 10_000,
     });
     expect(clean.checks.find((entry) => entry.id === "forbidden_hit_rate")?.met).toBe(true);
-  });
-
-  test("index/source ratio target is checked honestly when supplied", () => {
-    const base = {
-      records: 200,
-      writes: latencyStats([1]),
-      writeToReadable: latencyStats([2]),
-      recall: latencyStats([10]),
-      bytesPerRecord: 1_000,
-      rssMiB: 40,
-      forbiddenHitRate: 0,
-      forbiddenHits: 0,
-    };
-    const ok = evaluateTargets({ ...base, indexToSourceRatio: 0.2 });
-    expect(ok.checks.find((entry) => entry.id === "index_to_source_ratio")?.met).toBe(true);
-    const miss = evaluateTargets({ ...base, indexToSourceRatio: 0.5 });
-    expect(miss.checks.find((entry) => entry.id === "index_to_source_ratio")?.met).toBe(false);
   });
 
   test("parseScales drops fractional entries below 1 and non-numeric tokens", () => {

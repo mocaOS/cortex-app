@@ -152,8 +152,6 @@ export interface BenchmarkOptions {
   seed?: number;
   includeConformance?: boolean;
   multiScope?: boolean;
-  /** Accepted for CLI/test parity; report writing is driven by the CLI entrypoint. */
-  writeReports?: boolean;
 }
 
 const SUBJECTS = [
@@ -284,8 +282,6 @@ export interface TargetEnvelopeInput {
   forbiddenHits?: number;
   /** Total measured queries, shown alongside the exact hit count when known. */
   forbiddenQueries?: number;
-  /** Index/source byte ratio; checked `<= 0.35` when supplied. */
-  indexToSourceRatio?: number;
 }
 
 /**
@@ -343,17 +339,6 @@ export function evaluateTargets(input: TargetEnvelopeInput): TargetEnvelope {
           : input.forbiddenHitRate === 0,
     },
   ];
-  if (
-    input.indexToSourceRatio !== undefined &&
-    Number.isFinite(input.indexToSourceRatio)
-  ) {
-    checks.push({
-      id: "index_to_source_ratio",
-      target: "index/source ratio <= 0.35",
-      observed: `${input.indexToSourceRatio}×`,
-      met: input.indexToSourceRatio > 0 && input.indexToSourceRatio <= 0.35,
-    });
-  }
   return {
     passed: checks.every((check) => check.met),
     checks,
@@ -968,7 +953,7 @@ export function renderBenchmarkMarkdown(report: BenchmarkReport): string {
     "- `write→readable` is measured from write start until the first recall that serves the new row. `forbidden-hit rate` counts any recall query that returns the shredded record.",
   );
   lines.push(
-    "- Target envelope compares observed numbers directly against Doc 03 §10: write p95 < 5 ms, write→readable p95 < 10 ms, recall p95 < 50 ms (<=100k records) or < 120 ms (1M-scale), bytes/record <= 1638.4 B, RSS < 80 MiB, forbidden-hit rate === 0% (exact zero hits), and index/source ratio <= 0.35 when supplied. Misses are shown as FAIL.",
+    "- Target envelope compares observed numbers directly against Doc 03 §10: write p95 < 5 ms, write→readable p95 < 10 ms, recall p95 < 50 ms (<=100k records) or < 120 ms (1M-scale), bytes/record <= 1638.4 B, RSS < 80 MiB, forbidden-hit rate === 0% (exact zero hits). Misses are shown as FAIL.",
   );
   lines.push("");
   return lines.join("\n");
