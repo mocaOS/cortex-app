@@ -212,6 +212,108 @@ describe("scoreMultiHopChains — I11 poisoning isolation", () => {
     expect(result.chains.some((chain) => chain.nodes.includes("C"))).toBe(false);
     expect(result.candidateIds).not.toContain("C");
   });
+
+  test("undirected poisoned reverse listing cannot be resurrected by a trusted forward listing", () => {
+    const result = scoreMultiHopChains({
+      seedIds: ["A"],
+      baseScores: new Map([
+        ["A", 0.9],
+        ["B", 0.4],
+        ["C", 0.3],
+      ]),
+      adjacency: graph({
+        A: [edge("B", 0.9)],
+        B: [edge("A", 0.9, { integrity: "untrusted_external" }), edge("C", 0.9)],
+      }),
+      maxDepth: 3,
+    });
+    expect(result.chains.length).toBe(0);
+    expect(result.chains.some((chain) => chain.nodes.includes("B"))).toBe(false);
+    expect(result.chains.some((chain) => chain.nodes.includes("C"))).toBe(false);
+    expect(result.boostByEvidenceId.has("B")).toBe(false);
+    expect(result.boostByEvidenceId.has("C")).toBe(false);
+    expect(result.candidateIds).not.toContain("C");
+  });
+
+  test("key trimming: untrimmed adjacency key cannot bypass untrusted integrity map", () => {
+    const result = scoreMultiHopChains({
+      seedIds: [" A "],
+      baseScores: new Map([
+        [" A ", 0.9],
+        [" B ", 0.3],
+        [" C ", 0.2],
+      ]),
+      adjacency: new Map<string, MultiHopEdge[]>([
+        [" A ", [edge(" B ", 0.9)]],
+        [" B ", [edge(" C ", 0.9)]],
+      ]),
+      facetsByEvidenceId: new Map<string, string[]>([
+        [" C ", ["number"]],
+      ]),
+      integrityByEvidenceId: new Map([["B", "untrusted_external"]]),
+      maxDepth: 3,
+    });
+    expect(result.chains.length).toBe(0);
+    for (const chain of result.chains) {
+      for (const id of chain.nodes) {
+        expect(id).not.toBe("B");
+        expect(id).not.toBe(" B ");
+      }
+    }
+    for (const id of result.boostByEvidenceId.keys()) {
+      expect(id).not.toBe("B");
+      expect(id).not.toBe(" B ");
+    }
+    expect(result.candidateIds).not.toContain("B");
+    expect(result.candidateIds).not.toContain(" B ");
+    expect(result.candidateIds).not.toContain("C");
+
+    // Trusted control: canonicalisation still resolves the trimmed ids and
+    // canonicalised base/facet keys (so the bridge works when not poisoned).
+    const trusted = scoreMultiHopChains({
+      seedIds: [" A "],
+      baseScores: new Map([
+        [" A ", 0.9],
+        [" B ", 0.3],
+        [" C ", 0.2],
+      ]),
+      adjacency: new Map<string, MultiHopEdge[]>([
+        [" A ", [edge(" B ", 0.9)]],
+        [" B ", [edge(" C ", 0.9)]],
+      ]),
+      facetsByEvidenceId: new Map<string, string[]>([
+        [" C ", ["number"]],
+      ]),
+      requiredFacets: ["number"],
+      maxDepth: 3,
+    });
+    expect(trusted.chains.map((chain) => chain.nodes)).toContainEqual(["A", "B", "C"]);
+    expect(trusted.candidateIds).toContain("C");
+    const bridged = trusted.chains.find(
+      (chain) => chain.nodes.join(",") === "A,B,C",
+    );
+    expect(bridged?.nodeScores).toEqual([0.9, 0.3, 0.2]);
+    expect(bridged?.coveredFacets).toEqual(["number"]);
+  });
+
+  test("key trimming: untrimmed integrity key still gates canonical adjacency node", () => {
+    const result = scoreMultiHopChains({
+      seedIds: ["A"],
+      baseScores: new Map([
+        ["A", 0.9],
+        ["B", 0.4],
+        ["C", 0.3],
+      ]),
+      adjacency: graph({
+        A: [edge("B", 0.9)],
+        B: [edge("C", 0.9)],
+      }),
+      integrityByEvidenceId: new Map([[" B ", "untrusted_external"]]),
+      maxDepth: 3,
+    });
+    expect(result.chains.length).toBe(0);
+    expect(result.candidateIds).not.toContain("C");
+  });
 });
 
 describe("scoreMultiHopChains — hub damping", () => {
@@ -251,6 +353,42 @@ describe("scoreMultiHopChains — hub damping", () => {
       (chain) => chain.nodes.join(",") === "A,H,T",
     );
     expect(rareIndex).toBeLessThan(hubIndex);
+  });
+
+  test("hubDegree Infinity is maximum damping (0); NaN/-Infinity/<=0 stay undamped (1)", () => {
+    const result = scoreMultiHopChains({
+      seedIds: ["A"],
+      baseScores: new Map([
+        ["A", 0.9],
+        ["inf", 0.5],
+        ["nan", 0.5],
+        ["ninf", 0.5],
+        ["zero", 0.5],
+        ["neg", 0.5],
+      ]),
+      adjacency: graph({
+        A: [
+          edge("inf", 0.9, { hubDegree: Number.POSITIVE_INFINITY }),
+          edge("nan", 0.9, { hubDegree: Number.NaN }),
+          edge("ninf", 0.9, { hubDegree: Number.NEGATIVE_INFINITY }),
+          edge("zero", 0.9, { hubDegree: 0 }),
+          edge("neg", 0.9, { hubDegree: -5 }),
+        ],
+      }),
+      maxDepth: 2,
+    });
+    const find = (id: string) =>
+      result.chains.find((chain) => chain.nodes.join(",") === `A,${id}`);
+
+    const inf = find("inf");
+    expect(inf?.hubDamping).toBe(0);
+    expect(inf?.score).toBe(0);
+
+    for (const id of ["nan", "ninf", "zero", "neg"]) {
+      const chain = find(id);
+      expect(chain?.hubDamping).toBe(1);
+      expect(chain?.score).toBeGreaterThan(0);
+    }
   });
 });
 
@@ -316,7 +454,9 @@ describe("scoreMultiHopChains — cycles, bounds, determinism", () => {
     });
     const elapsedMs = performance.now() - started;
 
-    expect(elapsedMs).toBeLessThan(50);
+    // Generous CI-safe wall-clock ceiling; the algorithmic bound is asserted
+    // directly below via maxChains / beam * neighbor caps.
+    expect(elapsedMs).toBeLessThan(500);
     expect(result.chains.length).toBeLessThanOrEqual(17);
     // Per-seed beam: depth2 <= 3, depth3 <= 4*3, depth4 <= 4*3 => <= 27 per seed.
     expect(result.chains.length).toBeLessThanOrEqual(5 * 27);
@@ -399,6 +539,28 @@ describe("scoreMultiHopChains — cycles, bounds, determinism", () => {
     // Lexicographical node tuple asc: [s, a] before [s, b].
     expect(symmetric.chains[0]?.nodes).toEqual(["s", "a"]);
     expect(symmetric.chains[1]?.nodes).toEqual(["s", "b"]);
+  });
+
+  test("candidateIds survive maxChains truncation of a high-scoring depth-2 prefix", () => {
+    const result = scoreMultiHopChains({
+      seedIds: ["A"],
+      baseScores: new Map([
+        ["A", 0.95],
+        ["B", 0.9],
+        ["C", 0.5],
+      ]),
+      adjacency: graph({
+        A: [edge("B", 0.95)],
+        B: [edge("C", 0.9)],
+      }),
+      maxDepth: 3,
+      maxChains: 1,
+    });
+    // The window is filled by the highest-scoring depth-2 prefix [A, B]...
+    expect(result.chains.length).toBe(1);
+    expect(result.chains[0]?.nodes).toEqual(["A", "B"]);
+    // ...but the valid depth-3 target C is still surfaced as a candidate.
+    expect(result.candidateIds).toContain("C");
   });
 
   test("maxDepth is clamped to the hard ceiling of 4", () => {

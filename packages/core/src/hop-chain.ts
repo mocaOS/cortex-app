@@ -1094,9 +1094,12 @@ function sanitizeBeamWidth(value: number | undefined, fallback: number): number 
 }
 
 function hubDampingFor(hubDegree: number | undefined): number {
-  if (hubDegree === undefined || !Number.isFinite(hubDegree)) return 1;
-  const safeDegree = Math.max(0, hubDegree);
-  return 1 / Math.log2(safeDegree + 2);
+  if (typeof hubDegree !== "number") return 1;
+  // Positive infinity means an unbounded generic hub: maximum damping.
+  if (hubDegree === Number.POSITIVE_INFINITY) return 0;
+  // NaN, -Infinity and non-positive degrees stay safely undamped.
+  if (!Number.isFinite(hubDegree) || hubDegree <= 0) return 1;
+  return 1 / Math.log2(hubDegree + 2);
 }
 
 /** Locale-independent lexicographical comparison of node-id tuples. */
@@ -1182,23 +1185,56 @@ export function scoreMultiHopChains(
   });
   if (maxChains <= 0) return emptyResult();
 
-  const isUntrustedNode = (id: string): boolean =>
-    nodeIntegrity !== undefined && isUntrustedIntegrity(nodeIntegrity.get(id));
+  // Canonicalise every evidence-id key at ingestion (`.trim()`) so an
+  // untrusted entry for `"B"` also gates `" B "` and vice versa. Any untrusted
+  // entry for a canonical id wins over a trusted duplicate.
+  const untrustedNodeIds = new Set<string>();
+  if (nodeIntegrity !== undefined) {
+    for (const [rawId, integrity] of nodeIntegrity) {
+      if (typeof rawId !== "string") continue;
+      const id = rawId.trim();
+      if (id.length === 0) continue;
+      if (isUntrustedIntegrity(integrity)) untrustedNodeIds.add(id);
+    }
+  }
+  const isUntrustedNode = (id: string): boolean => untrustedNodeIds.has(id);
+
+  const canonicalBaseScores = new Map<string, number>();
+  for (const [rawId, rawScore] of baseScores) {
+    if (typeof rawId !== "string") continue;
+    const id = rawId.trim();
+    if (id.length === 0) continue;
+    if (typeof rawScore !== "number" || !Number.isFinite(rawScore)) continue;
+    const existing = canonicalBaseScores.get(id);
+    // Deterministic merge for duplicate keys after trimming: keep the highest.
+    if (existing === undefined || rawScore > existing) {
+      canonicalBaseScores.set(id, rawScore);
+    }
+  }
 
   const scoreOfNode = (id: string): number => {
-    const raw = baseScores.get(id);
+    const raw = canonicalBaseScores.get(id);
     return typeof raw === "number" && Number.isFinite(raw) ? clamp01(raw) : 0;
   };
 
-  // Normalise facet sets and the required-facet universe.
+  // Normalise facet sets and the required-facet universe (canonical keys).
   const facetSets = new Map<string, Set<string>>();
   const universe = new Set<string>();
   if (input.facetsByEvidenceId !== undefined) {
-    for (const [id, raw] of input.facetsByEvidenceId) {
-      if (typeof id !== "string" || id.length === 0) continue;
+    for (const [rawId, raw] of input.facetsByEvidenceId) {
+      if (typeof rawId !== "string") continue;
+      const id = rawId.trim();
+      if (id.length === 0) continue;
       const set = normalizeFacets(raw);
-      facetSets.set(id, set);
-      for (const facet of set) universe.add(facet);
+      let merged = facetSets.get(id);
+      if (merged === undefined) {
+        merged = new Set<string>();
+        facetSets.set(id, merged);
+      }
+      for (const facet of set) {
+        merged.add(facet);
+        universe.add(facet);
+      }
     }
   }
   let requiredFacetSet: Set<string>;
@@ -1210,11 +1246,43 @@ export function scoreMultiHopChains(
   const requiredFacetCount = requiredFacetSet.size;
   const requiredFacetList = [...requiredFacetSet].sort(compareChainIds);
 
+  const pairKey = (from: string, to: string): string => `${from}\u0000${to}`;
+
+  // Canonicalise adjacency source keys and collect every poisoned pair BEFORE
+  // building the trusted graph. When undirected, a poisoned `A -> B` listing
+  // poisons `(A, B)` *and* `(B, A)` so a trusted reverse listing `B -> A` can
+  // never resurrect the poisoned edge.
+  interface CanonicalAdjacencyEntry {
+    from: string;
+    edges: readonly MultiHopEdge[];
+  }
+  const canonicalAdjacency: CanonicalAdjacencyEntry[] = [];
+  const poisonedPairs = new Set<string>();
+  const rawAdjacencyEntries = [...adjacency.entries()].sort(([a], [b]) =>
+    compareChainIds(typeof a === "string" ? a.trim() : "", typeof b === "string" ? b.trim() : ""),
+  );
+  for (const [rawFrom, edges] of rawAdjacencyEntries) {
+    if (typeof rawFrom !== "string") continue;
+    const from = rawFrom.trim();
+    if (from.length === 0) continue;
+    const list = edges ?? [];
+    canonicalAdjacency.push({ from, edges: list });
+    for (const edge of list) {
+      if (edge === null || typeof edge !== "object") continue;
+      const to = typeof edge.id === "string" ? edge.id.trim() : "";
+      if (to.length === 0 || to === from) continue;
+      if (!isUntrustedIntegrity(edge.integrity)) continue;
+      poisonedPairs.add(pairKey(from, to));
+      if (!directed) poisonedPairs.add(pairKey(to, from));
+    }
+  }
+
   // Build the trusted, deduplicated adjacency lookup.
   const trustedAdjacency = new Map<string, Map<string, InternalEdge>>();
   const addEdge = (from: string, edge: InternalEdge): void => {
     if (from.length === 0 || edge.id.length === 0 || from === edge.id) return;
     if (isUntrustedNode(from) || isUntrustedNode(edge.id)) return;
+    if (poisonedPairs.has(pairKey(from, edge.id))) return;
     let neighbours = trustedAdjacency.get(from);
     if (neighbours === undefined) {
       neighbours = new Map<string, InternalEdge>();
@@ -1230,16 +1298,13 @@ export function scoreMultiHopChains(
     }
   };
 
-  const adjacencyEntries = [...adjacency.entries()].sort(([a], [b]) =>
-    compareChainIds(a, b),
-  );
-  for (const [from, edges] of adjacencyEntries) {
-    if (typeof from !== "string" || from.length === 0) continue;
-    for (const edge of edges ?? []) {
+  for (const { from, edges } of canonicalAdjacency) {
+    for (const edge of edges) {
       if (edge === null || typeof edge !== "object") continue;
       const to = typeof edge.id === "string" ? edge.id.trim() : "";
       if (to.length === 0) continue;
       if (isUntrustedIntegrity(edge.integrity)) continue;
+      if (poisonedPairs.has(pairKey(from, to))) continue;
       const weight = clampUnitWeight(edge.weight);
       if (weight <= 0) continue;
       const internal: InternalEdge = {
@@ -1404,25 +1469,31 @@ export function scoreMultiHopChains(
   const chains = allChains.slice(0, maxChains);
 
   const boostByEvidenceId = new Map<string, number>();
-  const candidateBoost = new Map<string, number>();
   for (const chain of chains) {
-    for (let index = 0; index < chain.nodes.length; index += 1) {
-      const id = chain.nodes[index] as string;
+    for (const id of chain.nodes) {
       const existing = boostByEvidenceId.get(id);
       if (existing === undefined || chain.score > existing) {
         boostByEvidenceId.set(id, chain.score);
       }
-      // Hop layers 3 and 4 are the new bridge/target evidence (`index >= 2`).
-      if (index >= 2) {
-        const candidateExisting = candidateBoost.get(id);
-        if (candidateExisting === undefined || chain.score > candidateExisting) {
-          candidateBoost.set(id, chain.score);
-        }
+    }
+  }
+
+  // Candidate bridges are derived from ALL discovered chains (before the
+  // `maxChains` truncation), so high-scoring depth-2 prefix chains filling the
+  // returned window can never silently drop a valid depth-3/4 target.
+  const candidateBoost = new Map<string, number>();
+  for (const chain of allChains) {
+    for (let index = 2; index < chain.nodes.length; index += 1) {
+      const id = chain.nodes[index] as string;
+      const existing = candidateBoost.get(id);
+      if (existing === undefined || chain.score > existing) {
+        candidateBoost.set(id, chain.score);
       }
     }
   }
   const candidateIds = [...candidateBoost.entries()]
     .sort((a, b) => b[1] - a[1] || compareChainIds(a[0], b[0]))
+    .slice(0, maxChains)
     .map(([id]) => id);
 
   return {
