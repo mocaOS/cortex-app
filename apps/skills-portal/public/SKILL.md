@@ -162,25 +162,25 @@ change is an environment edit — never a migration, a re-upload or a re-index.
 suites, 0 forbidden hits, 0 provider errors**. `--cache-off` disables the durable **disk L2**
 cache, so no vectors survive from one run to the next; repeated texts inside one run are still
 answered from that run's in-memory **L1**, which is shared across tiers and counted as in-run
-dedupe (`2,218` L1 hits across the run: `7` in Tier C and `2,211` in Tier D). Composite (5-core) = 100 ×
+dedupe (`2,277` L1 hits across the run: `7` in Tier C and `2,270` in Tier D). Composite (5-core) = 100 ×
 mean of the five frozen 5-core suites; the all-suite composite adds the two Cortex-authored
 multi-hop & synthesis separation suites.
 
 | Tier | You add | 5-core composite | All suites | Δ vs A | Query p50 / p95 |
 |---|---|---|---|---|---|
-| **A** Basic | nothing — CPU rerank, 0 keys, 0 sockets | **72.71** | 67.59 | 0.00 pts | 42.9 / 299.8 ms |
-| **B** Improved | a GPU reranker | **75.79** | 69.97 | +3.08 pts | 782.3 / 2170.0 ms |
-| **C** Embeddings | + dense neural vectors | **89.61** | 81.37 | +16.90 pts | 597.4 / 1411.4 ms |
-| **D** Full stack | + 32× parallel LLM graph ingest | **93.39** | 88.35 | +20.68 pts | 1231.7 / 5902.1 ms |
+| **A** Basic | nothing — CPU rerank, 0 keys, 0 sockets | **72.71** | 67.59 | 0.00 pts | 61.2 / 387.5 ms |
+| **B** Improved | a GPU reranker | **75.37** | 69.97 | +2.66 pts | 878.0 / 2348.5 ms |
+| **C** Embeddings | + dense neural vectors | **88.66** | 80.54 | +15.95 pts | 676.0 / 1636.0 ms |
+| **D** Full stack | + 32× parallel LLM graph ingest | **93.29** | 88.63 | +20.58 pts | 1726.4 / 10501.9 ms |
 
 **The multi-hop separation is where Tier D earns its cost.** On `musique_2wiki`,
 `multihop_hidden_bridge` and `crossdoc_synthesis` — the suites that need traversal and
-cross-document synthesis — Tier D scores **80.85** against Tier C's **67.84**: **+13.01 pp**,
-**1.192× C**. The lift is specific: `musique_2wiki 0.820 → 0.911` (`allSupport5 60.0% → 87.5%`,
-4-hop `0.994`), `multihop_hidden_bridge 0.369 → 0.650` (3-hop `0.446 → 0.676`, 4-hop `0.253 →
-0.611`), `crossdoc_synthesis 0.847 → 0.865` (non-redundancy `79.4% → 87.5%`), `graphrag_governance
-0.936 → 0.953` (`90.0%` alias resolution), and community-summary quality `0 → 53.8%`. The 5-core
-headline moves **+3.78** points, so sell Tier D on multi-hop and graph structure, never on a
+cross-document synthesis — Tier D scores **82.62** against Tier C's **67.22**: **+15.40 pp**,
+**1.229× C**. The lift is specific: `musique_2wiki 0.812 → 0.939` (`allSupport5 62.5% → 90.0%`,
+4-hop `0.994`), `multihop_hidden_bridge 0.362 → 0.664` (3-hop `0.423 → 0.735`, 4-hop `0.272 →
+0.557`), `crossdoc_synthesis 0.842 → 0.876` (non-redundancy `78.1% → 85.6%`), `graphrag_governance
+0.936 → 0.969` (`95.0%` alias resolution), and community-summary quality `0 → 58.3%`. The 5-core
+headline moves **+4.63** points, so sell Tier D on multi-hop and graph structure, never on a
 headline. `multihop_hidden_bridge` and `crossdoc_synthesis` are Cortex-authored multi-hop &
 synthesis separation suites, not external vendor claims.
 

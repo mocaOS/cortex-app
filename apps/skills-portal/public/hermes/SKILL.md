@@ -530,9 +530,9 @@ provider first, then raise the server's tier deliberately, in two steps:
 The verified 4-tier table — 1,776 documents, 280 queries, 7 frozen suites, 0 forbidden hits,
 0 provider errors, measured with `Qwen/Qwen3-VL-Reranker-2B`, `Qwen/Qwen3-VL-Embedding-2B` and
 `jcartu/WARMIND-1017-DUO-FLARE-gb202` — lives in
-`/cortex/SKILL.md#tiers-verified-benchmarks--progressive-setup`: A **72.71**, B **75.79**
-(+3.08), C **89.61** (+16.90), D **93.39** (+20.68) 5-core composite (all-suite A 67.59 → D
-88.35; multi-hop/synthesis block D **80.85** vs C **67.84**, +13.01 pp / 1.192×). What each rung
+`/cortex/SKILL.md#tiers-verified-benchmarks--progressive-setup`: A **72.71**, B **75.37**
+(+2.66), C **88.66** (+15.95), D **93.29** (+20.58) 5-core composite (all-suite A 67.59 → D
+88.63; multi-hop/synthesis block D **82.62** vs C **67.22**, +15.40 pp / 1.229×). What each rung
 means for a Hermes profile:
 
 | Server tier | What changes in Hermes |
@@ -544,12 +544,12 @@ means for a Hermes profile:
 
 On "optimize my Cortex config", check `hermes cortex status` (expect `provider=cortex`,
 `available: true`, the intended `url` and `scope`) plus `/health`, then quote the measured
-tradeoff: A → B **+3.08 pts** at zero ingest cost; B → C **+13.82 pts**, most on cross-lingual
-`0.527 → 0.975`, in-place `POST /v1/reembed` with zero re-uploads; C → D **+13.01 pp** on the
-multi-hop/synthesis block (`80.85` vs `67.84`, `1.192× C`: `multihop_hidden_bridge 0.369 → 0.650`,
-`musique_2wiki 0.820 → 0.911`, `crossdoc_synthesis 0.847 → 0.865`, `graphrag_governance 0.936 →
-0.953`), paid for in background ingest tokens and an escalated tail while routed-fast queries
-stay at `1.016×` matched Tier C p50. State
+tradeoff: A → B **+2.66 pts** at zero ingest cost; B → C **+13.29 pts**, most on cross-lingual
+`0.493 → 0.938`, in-place `POST /v1/reembed` with zero re-uploads; C → D **+15.40 pp** on the
+multi-hop/synthesis block (`82.62` vs `67.22`, `1.229× C`: `multihop_hidden_bridge 0.362 → 0.664`,
+`musique_2wiki 0.812 → 0.939`, `crossdoc_synthesis 0.842 → 0.876`, `graphrag_governance 0.936 →
+0.969`), paid for in background ingest tokens and an escalated tail while routed-fast queries
+stay at `1.035×` matched Tier C p50. State
 what the corpus justifies and what it does not; do not upgrade a zero-egress profile for points it
 cannot use.
 

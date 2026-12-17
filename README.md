@@ -160,7 +160,7 @@ detect what the machine can reach and pick its own tier, from a local utility on
 to an institutional knowledge graph on a server.
 
 <div align="center">
-<img src="apps/docs/public/threads/tweet3.jpg" alt="Architecture shift from Cortex v1 to v2: 5 containers (~9 GB) to 1 process (<60 MB), 26.9 min to 1.96 min enrichment (13.8x), 55.0% on v1 to 91.7% institutional pass rate on v2, and 41/41 offline conformance" width="100%">
+<img src="apps/docs/public/threads/tweet3.jpg" alt="Architecture shift from Cortex v1 to v2: 5 containers (~9 GB) to 1 process (<60 MB), 26.9 min to 1.96 min enrichment (13.8x), 55.0% on v1 to 95.0% institutional pass rate on v2, and 41/41 offline conformance" width="100%">
 <sub><b>One SQLite file, four additive tiers.</b> From a 5-container Neo4j stack (~9 GB) to one embedded SQLite process (&lt;60 MB) with 13.8× faster enrichment.</sub>
 </div>
 
@@ -170,33 +170,36 @@ to an institutional knowledge graph on a server.
 
 | Tier | What turns on | Keys | Composite (5-core) | All-suite | Query p50 / p95 |
 |---|---|---|---|---|---|
-| **A** Basic | Deterministic embedder + CPU reranker | none | **72.71** | 67.59 | 42.9 / 299.8 ms |
-| **B** Improved | + GPU reranker | 1 endpoint | **75.79** | 69.97 | 782.3 / 2170.0 ms |
-| **C** Embeddings | + neural embeddings (`/v1/reembed`) | 1 endpoint | **89.61** | 81.37 | 597.4 / 1411.4 ms |
-| **D** Full stack | + 32× parallel typed KG, beliefs, communities (`/v1/enrich`) | 1 endpoint | **93.39** | 88.35 | 1231.7 / 5902.1 ms |
+| **A** Basic | Deterministic embedder + CPU reranker | none | **72.71** | 67.59 | 61.2 / 387.5 ms |
+| **B** Improved | + GPU reranker | 1 endpoint | **75.37** | 69.97 | 878.0 / 2348.5 ms |
+| **C** Embeddings | + neural embeddings (`/v1/reembed`) | 1 endpoint | **88.66** | 80.54 | 676.0 / 1636.0 ms |
+| **D** Full stack | + 32× parallel typed KG, beliefs, communities (`/v1/enrich`) | 1 endpoint | **93.29** | 88.63 | 1726.4 / 10501.9 ms |
 
 Measured in one clean uninterrupted run with disk cache off (`--scale standard --cache-off`) on
 seven frozen suites — 1,776 documents, 280 queries, 0 forbidden hits, 0 provider errors in every
-tier. The ladder is strictly monotonic (all-suite composite **67.59 → 69.97 → 81.37 → 88.35**;
-multi-hop & synthesis block **D 80.85 vs C 67.84, +13.01 pp / 1.192×**). Tier D enriches all
-1,776 chunks cleanly (`1,763` enriched + `13` low-signal stubs, `0` failed) into **6,315
-quote-verified beliefs, 4,278 typed relations, 6,187 typed entities and 139 community summaries**,
-using **530 rerank calls** and 580 LLM extraction/community calls. Tier D adds **+20.68 points**
-over the keyless Tier A. Per-suite at Tier D: MuSiQue/2Wiki **0.911** (`87.5%` All-Support@5,
-4-hop **0.994**), BEIR SciFact **0.921**, LongMemEval **0.909**, cross-lingual **0.975**,
-GraphRAG governance **0.953**, cross-doc synthesis **0.865**, hidden bridge **0.650** (4-hop
-**0.611**, `37.5%` All-Support@5). On BEIR SciFact `standard` (477 docs / 60 queries), Tier D
-scores **92.1%** nDCG@10 against frozen v1's best **82.80%** (**+9.3 pts**, 98.3% Recall@10,
-90.3% MRR@10). Tier D latency is printed as the receipt: overall p50 `1231.7` ms / p95 `5902.1` ms,
-with the routed-fast path at `399.4` ms p50 versus a matched Tier C `393.2` ms (**`1.016×`** —
-effectively zero graph overhead on single-hop queries) for a `58.2%` escalation rate, and keyless
-Tier A running at **`42.9` ms p50 / `299.8` ms p95**. Method and per-suite breakdowns:
+tier. The ladder is strictly monotonic (all-suite composite **67.59 → 69.97 → 80.54 → 88.63**;
+multi-hop & synthesis block **D 82.62 vs C 67.22, +15.40 pp / 1.229×**; paired D vs C across
+all 280 queries: **101 wins / 14 losses / 165 ties, `p < 0.0001`, 95% CI `[+6.31, +10.73 pp]`**).
+Tier D enriches 1,776 chunks (`1,762` enriched + `13` low-signal stubs, `1` failed, `0` dropped
+quotes) into **8,924 quote-verified beliefs, 5,879 typed relations, 8,616 typed entities,
+12,492 evidence links and 136 community summaries**, using **529 rerank calls** and 1,691 LLM
+extraction/community calls. Tier D adds **+20.58 points** over keyless Tier A. Per-suite at
+Tier D: MuSiQue/2Wiki **0.939** (`90.0%` All-Support@5, 4-hop **0.994**), BEIR SciFact **0.920**,
+LongMemEval **0.911**, cross-lingual **0.926** (`100%` Recall@5), GraphRAG governance **0.969**
+(`95.0%` alias resolution, `58.3%` community-summary quality), cross-doc synthesis **0.876**
+(`91.0%` theme coverage), hidden bridge **0.664** (`+30.2 pp` vs C; 3-hop **0.735**, 4-hop
+**0.557** / `31.3%` All-Support@5). On BEIR SciFact `standard` (477 docs / 60 queries), Tier D
+scores **92.0%** nDCG@10 against frozen v1's best **82.80%** (**+9.2 pts**, 98.3% Recall@10,
+90.4% MRR@10). Tier D latency is printed as the receipt: overall p50 `1726.4` ms / p95 `10501.9` ms
+(shared GPU host), with the routed-fast path at `454.6` ms p50 versus a matched Tier C `439.4` ms
+(**`1.035×`** — near-zero graph overhead on single-hop queries) for a `59.6%` escalation rate, and
+keyless Tier A running at **`61.2` ms p50 / `387.5` ms p95**. Method and per-suite breakdowns:
 [`tier-comparison.md`](evals/tier-ladder/results/tier-comparison.md),
 [`14-MODULAR-TIERS-AND-PARALLEL-ENRICHMENT.md`](docs/v2/14-MODULAR-TIERS-AND-PARALLEL-ENRICHMENT.md).
 
 <div align="center">
-<img src="apps/docs/public/threads/tweet6.jpg" alt="Strictly monotonic Cortex v2 standard 7-suite ladder from Tier A 72.71 to Tier D 93.39 with 41/41 offline conformance checks plus 41/41 positive controls, 0 forbidden hits, and 0 provider errors" width="100%">
-<sub><b>Standard 7-suite ladder &amp; offline verification.</b> Monotonic progression from Tier A (72.71) to Tier D (93.39 5-core) with 41/41 conformance checks + 41/41 positive controls, 0 forbidden hits, and 0 provider errors.</sub>
+<img src="apps/docs/public/threads/tweet6.jpg" alt="Strictly monotonic Cortex v2 standard 7-suite ladder from Tier A 72.71 to Tier D 93.29 with 41/41 offline conformance checks plus 41/41 positive controls, 0 forbidden hits, and 0 provider errors" width="100%">
+<sub><b>Standard 7-suite ladder &amp; offline verification.</b> Monotonic progression from Tier A (72.71) to Tier D (93.29 5-core / 88.63 all-suite) with 41/41 conformance checks + 41/41 positive controls, 0 forbidden hits, and 0 provider errors.</sub>
 </div>
 
 #### Cortex v1 → v2
@@ -214,8 +217,8 @@ Measured against frozen Cortex v1 (`ced8620`) on the exact same embedding, reran
 </div>
 
 <div align="center">
-<img src="apps/docs/public/threads/tweet5.jpg" alt="60-query bilingual institutional pass rate: naive 48.3%, v1 search 55.0%, v2 Tier 0 keyless 81.7%, v2 full stack 91.7%, with contradictions 0/10 to 10/10, poisoning 0/10 to 10/10 keyless / 9/10 full stack, and correct abstentions 0/5 to 5/5 keyless / 3/5 at Arm C" width="100%">
-<sub><b>60-query bilingual institutional benchmark (EN + DE).</b> Pass rate moves from 55.0% on v1 to 91.7% on v2 (81.7% keyless; 55/60), with contradictions 0/10 → 10/10, poisoning 0/10 → 10/10 keyless / 9/10 full-stack, and correct abstentions 0/5 → 5/5 keyless / 3/5 at Arm C — an explicit limit of 60.0% (3/5) on the abstention probes.</sub>
+<img src="apps/docs/public/threads/tweet5.jpg" alt="60-query bilingual institutional pass rate: naive 48.3%, v1 search 55.0%, v2 Tier 0 keyless 81.7%, v2 full stack 95.0%, with contradictions 0/10 to 10/10, poisoning 0/10 to 10/10 keyless / 9/10 full stack, and correct abstentions 0/5 to 5/5 at both Tier 0 and Arm C" width="100%">
+<sub><b>60-query bilingual institutional benchmark (EN + DE).</b> Pass rate moves from 55.0% on v1 to 95.0% on v2 (81.7% keyless; 57/60, MRR@5 0.732, NDCG@5 0.894, paired Tier 0 → Full verdict <code>improved</code>), with contradictions 0/10 → 10/10, poisoning 0/10 → 10/10 keyless / 9/10 full-stack, and correct abstentions 0/5 → 5/5 on both Tier 0 and the full four-model stack.</sub>
 </div>
 
 ## Ecosystem

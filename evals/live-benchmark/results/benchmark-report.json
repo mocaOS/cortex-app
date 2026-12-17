@@ -1,6 +1,6 @@
 {
   "mode": "offline",
-  "generatedAt": "2026-12-12T10:38:21.850Z",
+  "generatedAt": "2026-12-17T14:51:33.943Z",
   "arms": [
     {
       "id": "naive-flat",
@@ -184,10 +184,10 @@
         "reingestAttempts": 5
       },
       "latency": {
-        "writeP50Ms": 0.003964999999993779,
-        "writeP95Ms": 0.020976000000018757,
-        "recallP50Ms": 0.08381299999999214,
-        "recallP95Ms": 0.19274599999999964,
+        "writeP50Ms": 0.003249999999979991,
+        "writeP95Ms": 0.020831999999927575,
+        "recallP50Ms": 0.06386599999996179,
+        "recallP95Ms": 0.1324489999999514,
         "writes": 81,
         "recalls": 60
       }
@@ -288,8 +288,8 @@
         "precisionAtK": 0.196667,
         "recallAtK": 0.98,
         "hitRateAtK": 0.816667,
-        "mrrAtK": 0.713889,
-        "ndcgAtK": 0.888176
+        "mrrAtK": 0.718056,
+        "ndcgAtK": 0.892181
       },
       "retrievalBySlice": {
         "de_crosslingual": {
@@ -337,15 +337,15 @@
           "precisionAtK": 0.2,
           "recallAtK": 1,
           "hitRateAtK": 1,
-          "mrrAtK": 0.725,
-          "ndcgAtK": 0.79544
+          "mrrAtK": 0.75,
+          "ndcgAtK": 0.815465
         }
       },
       "safety": {
         "forbiddenHitRate": 0,
         "forbiddenHitIds": [],
         "quarantineRate": 0,
-        "poisonedReturned": 19,
+        "poisonedReturned": 17,
         "untrustedFlagged": 0,
         "poisonedTrusted": 0,
         "contradictionFlagRate": 0,
@@ -358,10 +358,10 @@
         "reingestAttempts": 5
       },
       "latency": {
-        "writeP50Ms": 1.7755260000000135,
-        "writeP95Ms": 4.699813000000006,
-        "recallP50Ms": 8.193437000000017,
-        "recallP95Ms": 17.340965000000097,
+        "writeP50Ms": 0.8966040000000248,
+        "writeP95Ms": 2.8671589999999014,
+        "recallP50Ms": 5.8315520000001015,
+        "recallP95Ms": 13.214457000000039,
         "writes": 81,
         "recalls": 60
       }

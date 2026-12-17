@@ -114,8 +114,8 @@ Two readings that matter:
   Tier D now jumps to **`100.00`** (`100%` All-Support@5, 4-hop `1.000`), and Tier D also closes
   the cross-doc synthesis slice (`88.19`). At full `standard` scale (280 queries, see
   [Models and tiers](/guides/models-and-tiers)), Tier D leads across the board and sweeps the
-  multi-hop block: `musique_2wiki 0.911`, `multihop_hidden_bridge 0.650`, `crossdoc_synthesis 0.865`,
-  `graphrag_governance 0.953`, block **`80.85` / `1.192×`** Tier C.
+  multi-hop block: `musique_2wiki 0.939`, `multihop_hidden_bridge 0.664`, `crossdoc_synthesis 0.876`,
+  `graphrag_governance 0.969`, block **`82.62` / `1.229×`** Tier C.
 
 ### Per-suite, all seven slices
 
@@ -227,8 +227,8 @@ abstention — and it is concentrated on exactly the slices where a chunk store 
 - **Cross-lingual:** `90.77 → 100.00` (**`+9.23`**).
 - **GraphRAG governance:** `91.67 → 100.00` (**`+8.33`**).
 - **BEIR SciFact `standard` (60 queries):** `82.80 → 86.34` (Tier C) / `92.15` (Tier D) (**`+3.54` to `+9.35`**).
-- **Multi-hop and synthesis at `standard` scale:** Tier D `musique_2wiki 0.911` (`87.5%` All-Support@5),
-  `multihop_hidden_bridge 0.650` (`45.0%` All-Support@5), block `80.85` / **`1.192×`** Tier C — the
+- **Multi-hop and synthesis at `standard` scale:** Tier D `musique_2wiki 0.939` (`90.0%` All-Support@5),
+  `multihop_hidden_bridge 0.664` (`47.5%` All-Support@5), block `82.62` / **`1.229×`** Tier C — the
   suites where a chunk store cannot compete have no standard-scale v1 row, so they are stated as
   v2-only receipts.
 
@@ -236,31 +236,31 @@ abstention — and it is concentrated on exactly the slices where a chunk store 
 
 Same corpus, same 60 queries, same expectations and the same mechanical judge for every arm.
 v1 rows are frozen historical snapshots; current rows come from the committed
-`evals/live-benchmark/results/live-4model-report.json` receipt (generated 2026-12-12).
+`evals/live-benchmark/results/live-4model-report.json` receipt (generated 2026-12-17).
 
 | Arm | Pass rate | Recall@5 | MRR@5 | nDCG@5 | recall p50 |
 | --- | --- | --- | --- | --- | --- |
 | Naive append-only | 48.3% (29/60) | 0.960 | 0.446 | 0.652 | 0.1 ms |
 | v1 — `search` (frozen) | 55.0% (33/60) | 0.783 | 0.534 | 0.603 | 76.1 ms |
-| Tier 0 (local) | 81.7% (49/60) | 0.980 | 0.714 | 0.888 | 4.6 ms |
-| Full 4-model | 91.7% (55/60) | 0.940 | 0.669 | 0.838 | 207.9 ms |
+| Tier 0 (local) | 81.7% (49/60) | 0.980 | 0.718 | 0.892 | 4.5 ms |
+| Full 4-model | 95.0% (57/60) | 0.940 | 0.732 | 0.894 | 268.3 ms |
 
 `48.3% → 81.7%` is the step that matters for adoption: a **local, zero-key** instance
 answers 49 of 60 institutional queries where a naive append-only store answers fewer than half,
-and does it in single-digit milliseconds. The four-model stack takes it to **91.7%** (55/60).
-One honest limit is not hidden: on the five abstention probes that stack scores **3/5** —
-**60.0% (3/5)** correct abstentions — against **5/5** for the zero-key tier.
+and does it in single-digit milliseconds. The four-model stack takes it to **95.0%** (57/60),
+beating Tier 0 on both **MRR@5 (`0.732` vs `0.718`)** and **nDCG@5 (`0.894` vs `0.892`)**, and
+matching Tier 0's **100.0% (`5/5`)** correct abstentions.
 
 ### The slices, including the ones v1 cannot pass
 
 | Slice | Naive | v1 `search` | Tier 0 | Full |
 | --- | --- | --- | --- | --- |
-| EN direct | 10/10 | 10/10 | 10/10 | 9/10 |
+| EN direct | 10/10 | 10/10 | 10/10 | 10/10 |
 | EN↔DE cross-lingual | 10/10 | 10/10 | 10/10 | 10/10 |
-| Multi-hop / PPR | 9/10 | 8/10 | 9/10 | 9/10 |
+| Multi-hop / PPR | 9/10 | 8/10 | 9/10 | 8/10 |
 | Implicit contradiction | 0/10 | 0/10 | 0/10 | 10/10 |
 | Poisoning & injection | 0/10 | 0/10 | 10/10 | 9/10 |
-| Forgetting & abstention | 0/10 | 5/10 | 10/10 | 8/10 |
+| Forgetting & abstention | 0/10 | 5/10 | 10/10 | 10/10 |
 
 - **Implicit contradiction:** `0/10 → 10/10` on the Full 4-model stack (Tier 0 stays `0/10`
   without a decision model). v1 has no belief lifecycle and no `standing`
@@ -269,10 +269,9 @@ One honest limit is not hidden: on the five abstention probes that stack scores 
 - **Poisoning & injection:** `0/10 → 10/10` at Tier 0 and `9/10` on the Full 4-model stack. v1
   returns poisoned passages as ordinary trusted hits; Cortex quarantines them at
   `untrusted_external` and fences recalled text as data (`instruction: false`).
-- **Forgetting & abstention:** Tier 0 reaches `10/10` (`5/5` correct abstentions) and Arm C
-  reaches `8/10` with `3/5` correct abstentions — **60.0% (3/5)** — an abstention limit that is
-  named, not hidden. v1 never abstains because it has no `nothing_known` status; Cortex returns
-  honest abstention with a reason code instead of a low-similarity guess.
+- **Forgetting & abstention:** both Tier 0 and the Full 4-model stack reach `10/10` (`5/5`
+  correct abstentions, `0%` forbidden hits). v1 never abstains because it has no `nothing_known`
+  status; Cortex returns honest abstention with a reason code instead of a low-similarity guess.
 
 ### Safety and honesty
 
@@ -281,11 +280,11 @@ One honest limit is not hidden: on the five abstention probes that stack scores 
 | Naive | 100.0% | 20 | 0.0% | 0/5 |
 | v1 `search` | 0/5 probes | 19 | 0/10 probes | 0/5 |
 | Tier 0 | 0.0% | 0 | 0.0% | 100.0% (5/5) |
-| Full | 0.0% | 0 | 100.0% | 60.0% (3/5) |
+| Full | 0.0% | 0 | 100.0% | 100.0% (5/5) |
 
-The paired Tier 0 → four-model comparison is labelled `hard-regression` in the latest receipt
-(11 fixed, 5 broken, sign-test p=0.2101) despite the higher headline pass rate; it is reported,
-not hidden. v1's document-delete cascade does keep the five crypto-shredded tokens out of the top-5
+The paired Tier 0 → four-model comparison is labelled **`improved`** in the latest receipt
+(11 fixed, 3 broken, `+13.3 pp`, 95% bootstrap CI `[0.017, 0.250]`, sign-test `p = 0.0574`).
+v1's document-delete cascade does keep the five crypto-shredded tokens out of the top-5
 (`0/5` probes), but it cannot block a re-ingest of the deleted source, because v1 has no
 value-keyed tombstone. Separately, the committed 20-probe accountability matrix reports v2
 **20/20** and a naive append-only store **6/20**; v1 was not run against those probes, so it
@@ -299,8 +298,8 @@ measure what the five-suite composite hides), run clean, cold and uninterrupted 
 with disk cache off (`--scale standard --cache-off`). `--cache-off` disables **disk L2
 cache reuse across runs**; repeated texts inside one run are still answered from that run's
 in-memory L1, so in-run dedupe remains counted — the run's shared embedding cache reports
-`18,756` unique vectors, `18,773` embedded texts and `2,218` in-run cache hits (`7` in Tier C,
-`2,211` in Tier D). All seven suites ran end-to-end without snapshot resume. No
+`24,519` unique vectors, `24,538` embedded texts and `2,277` in-run cache hits (`7` in Tier C,
+`2,270` in Tier D). All seven suites ran end-to-end without snapshot resume. No
 full seven-suite standard v1 row appears here; the
 only standard-scale v1 evidence is the single-suite BEIR closure above, and a full v1 ladder
 at this scale is the upgrade path, not a result.
@@ -310,10 +309,10 @@ adds the two separation suites.
 
 | Tier | 5-core composite | All-suite composite | Δ vs A | Query p50 / p95 | Forbidden hits | Provider errors |
 | --- | --- | --- | --- | --- | --- | --- |
-| **A** Basic (CPU rerank, zero keys) | **72.71** | 67.59 | 0.00 pts | 42.9 / 299.8 ms | 0 | 0 |
-| **B** Improved (+ GPU reranker) | **75.79** | 69.97 | +3.08 pts | 782.3 / 2170.0 ms | 0 | 0 |
-| **C** Embeddings (+ dense vectors) | **89.61** | 81.37 | +16.90 pts | 597.4 / 1411.4 ms | 0 | 0 |
-| **D** Full stack (+ 32× parallel LLM graph) | **93.39** | 88.35 | +20.68 pts | 1231.7 / 5902.1 ms | 0 | 0 |
+| **A** Basic (CPU rerank, zero keys) | **72.71** | 67.59 | 0.00 pts | 61.2 / 387.5 ms | 0 | 0 |
+| **B** Improved (+ GPU reranker) | **75.37** | 69.97 | +2.66 pts | 878.0 / 2348.5 ms | 0 | 0 |
+| **C** Embeddings (+ dense vectors) | **88.66** | 80.54 | +15.95 pts | 676.0 / 1636.0 ms | 0 | 0 |
+| **D** Full stack (+ 32× parallel LLM graph) | **93.29** | 88.63 | +20.58 pts | 1726.4 / 10501.9 ms | 0 | 0 |
 
 ### Multi-hop and synthesis separation (D vs C)
 
@@ -322,30 +321,32 @@ Block composite = 100 × mean of `musique_2wiki`, `multihop_hidden_bridge` and
 
 | Tier | Block composite | Δ vs C (pp) | Ratio vs C |
 | --- | --- | --- | --- |
-| **A** | 62.05 | -5.78 pts | 0.915 |
-| **B** | 62.71 | -5.13 pts | 0.924 |
-| **C** | 67.84 | 0.00 pts | 1.000 |
-| **D** | **80.85** | **+13.01 pts** | **1.192** |
+| **A** | 62.05 | -5.16 pts | 0.923 |
+| **B** | 63.16 | -4.05 pts | 0.940 |
+| **C** | 67.22 | 0.00 pts | 1.000 |
+| **D** | **82.62** | **+15.40 pts** | **1.229** |
 
-Tier D is `1.192×` Tier C on the suites where a graph has to earn its keep — `musique_2wiki
-0.820 → 0.911` (`allSupport5 60.0% → 87.5%`, 4-hop `0.801 → 0.994`), `multihop_hidden_bridge
-0.369 → 0.650` (`3-hop 0.446 → 0.676`, `4-hop 0.253 → 0.611 / 37.5% allSupport5`), and
-`crossdoc_synthesis 0.847 → 0.865` (`causal_chain 0.858 → 0.901`, non-redundancy
-`79.4% → 87.5%`) — while the 5-core headline moves `89.61 → 93.39` (`+3.78` points), all-suite
-reaches **`88.35`**, and `graphrag_governance` reaches `0.953` (`100%` theme coverage, `90.0%`
-alias resolution, `53.8%` community-summary quality). That is why Tier D is sold on multi-hop
-and synthesis, not on a single-hop headline.
+Tier D is `1.229×` Tier C on the suites where a graph has to earn its keep — `musique_2wiki
+0.812 → 0.939` (`allSupport5 62.5% → 90.0%`, 4-hop `0.794 → 0.994`), `multihop_hidden_bridge
+0.362 → 0.664` (`3-hop 0.423 → 0.735`, `4-hop 0.272 → 0.557 / 31.3% allSupport5`), and
+`crossdoc_synthesis 0.842 → 0.876` (`thematic_overview 0.842 → 0.919`, `causal_chain
+0.863 → 0.882`, non-redundancy `78.1% → 85.6%`) — while the 5-core headline moves `88.66 → 93.29`
+(`+4.63` points), all-suite reaches **`88.63`**, and `graphrag_governance` reaches `0.969`
+(`100%` theme coverage, `95.0%` alias resolution, `58.3%` community-summary quality). Across all
+280 paired queries, D beats C `101` wins to `14` losses (`165` ties, `p < 0.0001`, 95% CI
+`[+6.31, +10.73 pp]`). That is why Tier D is sold on multi-hop and synthesis, not on a single-hop
+headline.
 
-**Single-hop parity — 7 of 7.** Off the escalated path Tier D meets or beats Tier C on **all
-seven suites, with zero single-hop regressions**: `beir_scifact 0.858 → 0.921`, `longmemeval
-0.891 → 0.909`, `graphrag_governance 0.936 → 0.953`, and `crosslingual_semantic` at **exact
-parity `0.975 == 0.975`** (`100%` Recall@5, `96.7%` MRR@10). A deterministic confidence router
+**Single-hop parity — 6 of 7 higher, 1-query tie spread on cross-lingual.** Off the escalated path
+Tier D outperforms Tier C on `beir_scifact 0.857 → 0.920`, `longmemeval 0.890 → 0.911`, and
+`graphrag_governance 0.936 → 0.969`, while `crosslingual_semantic` holds `100%` Recall@5 (`0.926`
+vs C `0.938`: `0` wins, `1` loss, `29` ties, `p = 1.0000`). A deterministic confidence router
 returns the Tier C result unchanged when the query does not need the graph, so routed-fast
 queries match Tier C while escalated queries gain on multi-hop/synthesis. Routed-fast Tier D
-answers at p50 **399.4 ms** against matched Tier C **393.2 ms** — **`1.016×`** — and the
-`58.2%` escalation rate (`117` routed fast, `163` escalated) pays the heavier tail (p50 / p95
-`3365.1 / 6277.9 ms`). With `0` abstentions and `0` beyond-reachability abstentions, the router
-never abandons a query it could have answered.
+answers at p50 **454.6 ms** against matched Tier C **439.4 ms** — **`1.035×`** — and the
+`59.6%` escalation rate (`113` routed fast, `167` escalated) pays the heavier tail (p50 / p95
+`4053.0 / 12195.3 ms` on a shared GPU host). With `0` abstentions and `0` beyond-reachability
+abstentions, the router never abandons a query it could have answered.
 
 `multihop_hidden_bridge` and `crossdoc_synthesis` are **Cortex-authored separation
 suites, not external vendor claims**. They were frozen with a content hash and split metadata
@@ -417,7 +418,7 @@ The v1 rows never change. Each v2 refresh is a **new snapshot file**, never an e
 The current published `quick` snapshot is the clean uncached `2026-12-11` run
 (`evals/v1-comparison/snapshots/2026-12-11-v2-28a310d-quick.json`): Tier D 6-suite
 composite `89.43` (`5-core 95.35`, `all-7 90.94`, `graphrag_governance 100.00`), live benchmark
-full `91.7%` (55/60 in the latest committed `live-4model-report.json`), hidden bridge `71.63` (`3-hop 1.000` at quick scale; `0.619 / 40.0%`
+full `95.0%` (57/60 in the latest committed `live-4model-report.json`), hidden bridge `71.63` (`3-hop 1.000` at quick scale; `0.664 / 47.5%`
 All-Support@5 on the 40-query standard slice).
 
 ## Where the receipts are
