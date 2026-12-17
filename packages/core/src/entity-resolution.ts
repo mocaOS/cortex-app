@@ -553,6 +553,14 @@ export interface EntityResolutionOptions {
   maxAmbiguousPerIncoming?: number;
   /** Overrides {@link DEFAULT_IDENTITY_KEYS}. */
   identityKeys?: readonly string[];
+  /**
+   * Maximum number of sign-bit nearest existing embeddings passed to the exact
+   * Float32 cosine stage per incoming entity. This is the knob that replaces
+   * the old O(n²) embedding scan: the binary shortlist is O(n · words) per
+   * query and bounded to `K` exact cosines. Default
+   * {@link DEFAULT_VECTOR_SHORTLIST_SIZE} (`32`).
+   */
+  vectorShortlistSize?: number;
 }
 
 export type ExactMatchChannel = "identity_property" | "exact_name";
@@ -622,6 +630,12 @@ export interface EntityResolutionStats {
   lshComparisons: number;
   jaccardComparisons: number;
   embeddingComparisons: number;
+  /** Blocking index builds performed by this resolution (`1` normally, `0` with a reused index). */
+  indexRebuilds: number;
+  /** Distinct candidate pairs surfaced by the blocking channels for decisioning. */
+  candidatesProcessed: number;
+  /** Exact Float32 cosine evaluations performed after the binary vector shortlist. */
+  cosineEvaluations: number;
 }
 
 export interface EntityResolutionResult {
@@ -745,6 +759,353 @@ interface IdentityHit {
   compatible: boolean;
 }
 
+// ---------------------------------------------------------------------------
+// 6. Reusable blocking index (build once, query many, add incrementally)
+// ---------------------------------------------------------------------------
+
+/** Default sign-bit vector shortlist width (`K`). */
+export const DEFAULT_VECTOR_SHORTLIST_SIZE = 32;
+
+export interface EntityBlockingIndexOptions {
+  /** Overrides {@link DEFAULT_IDENTITY_KEYS}. */
+  identityKeys?: readonly string[];
+  /** Sign-bit shortlist width before exact cosine. Default `32`. */
+  vectorShortlistSize?: number;
+}
+
+export interface EntityIdentityHit {
+  existingId: string;
+  key: string;
+  value: string;
+}
+
+export interface EntityFuzzyLookup {
+  /** Incoming feature set when the entropy gate admitted the name. */
+  features: Set<string> | undefined;
+  /** Existing ids sharing at least one LSH band, mapped to their shared band count. */
+  sharedBands: Map<string, number>;
+}
+
+const POPCOUNT_16: Uint8Array = (() => {
+  const table = new Uint8Array(1 << 16);
+  for (let index = 1; index < table.length; index += 1) {
+    table[index] = (table[index >>> 1] ?? 0) + (index & 1);
+  }
+  return table;
+})();
+
+function popcount32(value: number): number {
+  const unsigned = value >>> 0;
+  return (POPCOUNT_16[unsigned & 0xffff] ?? 0) + (POPCOUNT_16[unsigned >>> 16] ?? 0);
+}
+
+/**
+ * Pack the sign of each embedding coordinate into 32-bit words (`1` when the
+ * coordinate is negative, `0` otherwise). Hamming distance between two sign
+ * words is the binary-quantized shortlist metric; exact Float32 cosine still
+ * decides every shortlisted pair.
+ */
+function packSignBits(embedding: ArrayLike<number>): Uint32Array {
+  const words = new Uint32Array(Math.max(1, Math.ceil(embedding.length / 32)));
+  for (let index = 0; index < embedding.length; index += 1) {
+    const value = embedding[index] ?? 0;
+    if (value < 0) {
+      const wordIndex = index >>> 5;
+      words[wordIndex] = ((words[wordIndex] ?? 0) | (1 << (index & 31))) >>> 0;
+    }
+  }
+  return words;
+}
+
+/**
+ * Deterministic blocking index over the existing side of an entity-resolution
+ * pass. Stores all four blocking structures once so repeated/batched queries
+ * (and newly accepted canonical entities via {@link add}) never rebuild them.
+ */
+export class EntityBlockingIndex {
+  private readonly allowedIdentityKeys: ReadonlySet<string>;
+  private readonly vectorShortlistSize: number;
+  private readonly entityById = new Map<string, EntityCandidate>();
+  private readonly identityIndex = new Map<string, string[]>();
+  private readonly nameIndex = new Map<string, string[]>();
+  private readonly bandIndex = new Map<number, string[]>();
+  private readonly fuzzyFeaturesById = new Map<string, Set<string>>();
+  private readonly embeddingIds: string[] = [];
+  private readonly embeddingBits: Uint32Array[] = [];
+  private fuzzyEligibleCount = 0;
+
+  constructor(
+    existing: readonly EntityCandidate[] = [],
+    options: EntityBlockingIndexOptions = {},
+  ) {
+    this.allowedIdentityKeys = new Set(
+      (options.identityKeys ?? DEFAULT_IDENTITY_KEYS).map(normalizeIdentityKey),
+    );
+    const requestedShortlist =
+      options.vectorShortlistSize ?? DEFAULT_VECTOR_SHORTLIST_SIZE;
+    this.vectorShortlistSize = Number.isFinite(requestedShortlist)
+      ? Math.max(1, Math.trunc(requestedShortlist))
+      : DEFAULT_VECTOR_SHORTLIST_SIZE;
+    for (const entity of existing) this.add(entity);
+  }
+
+  /** Number of unique existing entities currently indexed. */
+  get size(): number {
+    return this.entityById.size;
+  }
+
+  /** Existing entities that cleared the entropy gate and entered the LSH index. */
+  get fuzzyEligibleExisting(): number {
+    return this.fuzzyEligibleCount;
+  }
+
+  has(id: string): boolean {
+    return this.entityById.has(id);
+  }
+
+  get(id: string): EntityCandidate | undefined {
+    return this.entityById.get(id);
+  }
+
+  getFuzzyFeatures(id: string): Set<string> | undefined {
+    return this.fuzzyFeaturesById.get(id);
+  }
+
+  /**
+   * Add one entity to every blocking structure. Returns `false` (and changes
+   * nothing) when an entity with the same id was already indexed — matching
+   * the resolver's first-wins duplicate-id rule.
+   */
+  add(entity: EntityCandidate): boolean {
+    if (this.entityById.has(entity.id)) return false;
+    this.entityById.set(entity.id, entity);
+
+    const primaryNormalized = normalizeValueText(entity.name);
+    for (const [key, value] of identityEntries(entity, this.allowedIdentityKeys)) {
+      pushIndex(this.identityIndex, `${key}\u0000${value}`, entity.id);
+    }
+    for (const name of normalizedNames(primaryNormalized, entity.aliases)) {
+      pushIndex(this.nameIndex, name, entity.id);
+    }
+    const compact = compactNormalized(primaryNormalized);
+    if (isEligibleCompact(primaryNormalized, compact)) {
+      this.fuzzyEligibleCount += 1;
+      const features = featuresOfCompact(primaryNormalized, compact);
+      this.fuzzyFeaturesById.set(entity.id, features);
+      for (const band of bandKeysOfSignature(signatureOfFeatures(features))) {
+        const bucket = this.bandIndex.get(band);
+        if (bucket) bucket.push(entity.id);
+        else this.bandIndex.set(band, [entity.id]);
+      }
+    }
+    if (hasEmbedding(entity)) {
+      this.embeddingIds.push(entity.id);
+      this.embeddingBits.push(packSignBits(entity.embedding ?? []));
+    }
+    return true;
+  }
+
+  /** All exact identity-property hits for `entity`, in deterministic key order. */
+  lookupIdentityHits(entity: EntityCandidate): EntityIdentityHit[] {
+    const hits: EntityIdentityHit[] = [];
+    for (const [key, value] of identityEntries(entity, this.allowedIdentityKeys)) {
+      const bucket = this.identityIndex.get(`${key}\u0000${value}`);
+      if (!bucket) continue;
+      for (const existingId of bucket) hits.push({ existingId, key, value });
+    }
+    return hits;
+  }
+
+  /** Exact normalized-name/alias hits keyed by existing id, preserving name-key order. */
+  lookupNameHits(entity: EntityCandidate, excludeId?: string): Map<string, string[]> {
+    const primaryNormalized = normalizeValueText(entity.name);
+    const hits = new Map<string, string[]>();
+    for (const nameKey of normalizedNames(primaryNormalized, entity.aliases)) {
+      const bucket = this.nameIndex.get(nameKey);
+      if (!bucket) continue;
+      for (const existingId of bucket) {
+        if (existingId === excludeId) continue;
+        const values = hits.get(existingId);
+        if (values) values.push(nameKey);
+        else hits.set(existingId, [nameKey]);
+      }
+    }
+    return hits;
+  }
+
+  /**
+   * LSH candidate lookup for an already-normalized incoming name. Returns the
+   * incoming feature set (when eligible) plus each candidate's shared-band
+   * count. Byte-identical to the inline MinHash/LSH logic it replaces.
+   */
+  lookupFuzzyCandidates(
+    primaryNormalized: string,
+    excludeId?: string,
+  ): EntityFuzzyLookup {
+    const compact = compactNormalized(primaryNormalized);
+    if (!isEligibleCompact(primaryNormalized, compact)) {
+      return { features: undefined, sharedBands: new Map<string, number>() };
+    }
+    const features = featuresOfCompact(primaryNormalized, compact);
+    const sharedBands = new Map<string, number>();
+    for (const band of bandKeysOfSignature(signatureOfFeatures(features))) {
+      const bucket = this.bandIndex.get(band);
+      if (!bucket) continue;
+      for (const existingId of bucket) {
+        if (existingId === excludeId) continue;
+        sharedBands.set(existingId, (sharedBands.get(existingId) ?? 0) + 1);
+      }
+    }
+    return { features, sharedBands };
+  }
+
+  /**
+   * Binary-quantized embedding shortlist: the up-to-`K` existing entities
+   * whose sign-bit words are closest in Hamming distance to `embedding`.
+   * Ties break on index insertion order so the shortlist is deterministic.
+   */
+  lookupEmbeddingShortlist(
+    embedding: ArrayLike<number>,
+    excludeId?: string,
+  ): EntityCandidate[] {
+    const total = this.embeddingIds.length;
+    if (total === 0 || embedding.length === 0) return [];
+    const queryBits = packSignBits(embedding);
+    const queryWordCount = queryBits.length;
+    const limit = this.vectorShortlistSize;
+    const bestIndices: number[] = [];
+    const bestDistances: number[] = [];
+    let count = 0;
+
+    const better = (
+      distance: number,
+      insertionIndex: number,
+      otherDistance: number,
+      otherIndex: number,
+    ): boolean =>
+      distance < otherDistance ||
+      (distance === otherDistance && insertionIndex < otherIndex);
+
+    for (let insertionIndex = 0; insertionIndex < total; insertionIndex += 1) {
+      const id = this.embeddingIds[insertionIndex];
+      if (id === undefined || id === excludeId) continue;
+      const candidateBits = this.embeddingBits[insertionIndex];
+      if (candidateBits === undefined) continue;
+      let distance = 0;
+      if (candidateBits.length === queryWordCount) {
+        for (let word = 0; word < queryWordCount; word += 1) {
+          distance += popcount32((queryBits[word] ?? 0) ^ (candidateBits[word] ?? 0));
+        }
+      } else {
+        const wordCount = Math.max(queryWordCount, candidateBits.length);
+        for (let word = 0; word < wordCount; word += 1) {
+          distance += popcount32((queryBits[word] ?? 0) ^ (candidateBits[word] ?? 0));
+        }
+      }
+
+      if (count < limit) {
+        let position = count;
+        while (
+          position > 0 &&
+          better(
+            distance,
+            insertionIndex,
+            bestDistances[position - 1] ?? 0,
+            bestIndices[position - 1] ?? 0,
+          )
+        ) {
+          bestDistances[position] = bestDistances[position - 1] ?? 0;
+          bestIndices[position] = bestIndices[position - 1] ?? 0;
+          position -= 1;
+        }
+        bestDistances[position] = distance;
+        bestIndices[position] = insertionIndex;
+        count += 1;
+      } else if (
+        better(
+          distance,
+          insertionIndex,
+          bestDistances[limit - 1] ?? Number.POSITIVE_INFINITY,
+          bestIndices[limit - 1] ?? Number.POSITIVE_INFINITY,
+        )
+      ) {
+        let position = limit - 1;
+        while (
+          position > 0 &&
+          better(
+            distance,
+            insertionIndex,
+            bestDistances[position - 1] ?? 0,
+            bestIndices[position - 1] ?? 0,
+          )
+        ) {
+          bestDistances[position] = bestDistances[position - 1] ?? 0;
+          bestIndices[position] = bestIndices[position - 1] ?? 0;
+          position -= 1;
+        }
+        bestDistances[position] = distance;
+        bestIndices[position] = insertionIndex;
+      }
+    }
+
+    const shortlist: EntityCandidate[] = [];
+    for (const insertionIndex of bestIndices) {
+      const id = this.embeddingIds[insertionIndex];
+      if (id === undefined) continue;
+      const entity = this.entityById.get(id);
+      if (entity) shortlist.push(entity);
+    }
+    return shortlist;
+  }
+}
+
+function pushIndex(index: Map<string, string[]>, key: string, id: string): void {
+  const bucket = index.get(key);
+  if (!bucket) {
+    index.set(key, [id]);
+    return;
+  }
+  if (!bucket.includes(id)) bucket.push(id);
+}
+
+/** Build a reusable blocking index over `existing` in one pass. */
+export function buildEntityBlockingIndex(
+  existing: readonly EntityCandidate[],
+  options: EntityBlockingIndexOptions = {},
+): EntityBlockingIndex {
+  return new EntityBlockingIndex(existing, options);
+}
+
+export function resolveEntityCandidates(
+  incoming: readonly EntityCandidate[],
+  existing: readonly EntityCandidate[],
+  options: EntityResolutionOptions = {},
+): EntityResolutionResult {
+  const index = buildEntityBlockingIndex(existing, {
+    identityKeys: options.identityKeys,
+    vectorShortlistSize: options.vectorShortlistSize,
+  });
+  return resolveWithIndex(incoming, index, options, existing.length, 1);
+}
+
+/**
+ * Resolve incoming candidates against a reusable {@link EntityBlockingIndex}.
+ *
+ * Callers that process many batches against the same existing set (or accept
+ * canonical entities incrementally with {@link EntityBlockingIndex.add}) call
+ * this instead of {@link resolveEntityCandidates} to avoid rebuilding the
+ * index for every batch. The index's identity-key and vector-shortlist settings
+ * govern its lookups; `options` still controls thresholds, ambiguous caps and
+ * `maxAmbiguousPerIncoming`.
+ */
+export function resolveEntityCandidatesWithIndex(
+  incoming: readonly EntityCandidate[],
+  index: EntityBlockingIndex,
+  options: EntityResolutionOptions = {},
+): EntityResolutionResult {
+  return resolveWithIndex(incoming, index, options, index.size, 0);
+}
+
 /**
  * Run the three blocking channels and return a fully deterministic plan.
  *
@@ -753,10 +1114,12 @@ interface IdentityHit {
  * order, and every per-entity ranking breaks ties on id, so two calls with the
  * same arrays produce deeply equal results.
  */
-export function resolveEntityCandidates(
+function resolveWithIndex(
   incoming: readonly EntityCandidate[],
-  existing: readonly EntityCandidate[],
-  options: EntityResolutionOptions = {},
+  index: EntityBlockingIndex,
+  options: EntityResolutionOptions,
+  existingCount: number,
+  indexRebuilds: number,
 ): EntityResolutionResult {
   const lshJaccardThreshold = clamp01(
     options.lshJaccardThreshold ?? DEFAULT_LSH_JACCARD_THRESHOLD,
@@ -781,66 +1144,24 @@ export function resolveEntityCandidates(
   const maxAmbiguous = Number.isFinite(requestedMaxAmbiguous)
     ? Math.max(0, Math.trunc(requestedMaxAmbiguous))
     : DEFAULT_MAX_AMBIGUOUS_PER_INCOMING;
-  const allowedIdentityKeys = new Set(
-    (options.identityKeys ?? DEFAULT_IDENTITY_KEYS).map(normalizeIdentityKey),
-  );
 
   const stats: EntityResolutionStats = {
     incomingCount: incoming.length,
-    existingCount: existing.length,
+    existingCount,
     exactMatches: 0,
     lshAutoMerges: 0,
     ambiguousPairs: 0,
     novelEntities: 0,
-    fuzzyEligibleExisting: 0,
+    fuzzyEligibleExisting: index.fuzzyEligibleExisting,
     identityComparisons: 0,
     nameComparisons: 0,
     lshComparisons: 0,
     jaccardComparisons: 0,
     embeddingComparisons: 0,
+    indexRebuilds,
+    candidatesProcessed: 0,
+    cosineEvaluations: 0,
   };
-
-  // --- Build the existing-side indexes once (O(n)) -------------------------
-  const existingById = new Map<string, EntityCandidate>();
-  const byIdentity = new Map<string, string[]>();
-  const byName = new Map<string, string[]>();
-  const byBand = new Map<number, string[]>();
-  const fuzzyFeatures = new Map<string, Set<string>>();
-  const embeddingIndex: EntityCandidate[] = [];
-
-  const pushIndex = (index: Map<string, string[]>, key: string, id: string): void => {
-    const bucket = index.get(key);
-    if (!bucket) {
-      index.set(key, [id]);
-      return;
-    }
-    if (!bucket.includes(id)) bucket.push(id);
-  };
-
-  for (const entity of existing) {
-    if (existingById.has(entity.id)) continue;
-    existingById.set(entity.id, entity);
-
-    const primaryNormalized = normalizeValueText(entity.name);
-    for (const [key, value] of identityEntries(entity, allowedIdentityKeys)) {
-      pushIndex(byIdentity, `${key}\u0000${value}`, entity.id);
-    }
-    for (const name of normalizedNames(primaryNormalized, entity.aliases)) {
-      pushIndex(byName, name, entity.id);
-    }
-    const compact = compactNormalized(primaryNormalized);
-    if (isEligibleCompact(primaryNormalized, compact)) {
-      stats.fuzzyEligibleExisting += 1;
-      const features = featuresOfCompact(primaryNormalized, compact);
-      fuzzyFeatures.set(entity.id, features);
-      for (const band of bandKeysOfSignature(signatureOfFeatures(features))) {
-        const bucket = byBand.get(band);
-        if (bucket) bucket.push(entity.id);
-        else byBand.set(band, [entity.id]);
-      }
-    }
-    if (hasEmbedding(entity)) embeddingIndex.push(entity);
-  }
 
   const exactMatches: ExactMatch[] = [];
   const lshAutoMerges: LshAutoMerge[] = [];
@@ -870,7 +1191,7 @@ export function resolveEntityCandidates(
 
     // The same id on both sides *is* the same node; report the trivially true
     // merge instead of asking the channels to rediscover it.
-    if (existingById.has(entity.id)) {
+    if (index.has(entity.id)) {
       exactMatches.push({
         incomingId: entity.id,
         existingId: entity.id,
@@ -884,28 +1205,26 @@ export function resolveEntityCandidates(
 
     // --- Channel 1: identity properties -----------------------------------
     const identityHits = new Map<string, IdentityHit>();
-    for (const [key, value] of identityEntries(entity, allowedIdentityKeys)) {
-      const bucket = byIdentity.get(`${key}\u0000${value}`);
-      if (!bucket) continue;
-      for (const existingId of bucket) {
-        if (existingId === entity.id) continue;
-        const other = existingById.get(existingId);
-        if (!other) continue;
-        stats.identityComparisons += 1;
-        const hit = identityHits.get(existingId) ?? {
-          id: existingId,
-          keys: new Set<string>(),
-          values: [],
-          compatible: false,
-        };
-        hit.keys.add(key);
-        hit.values.push(`${key}=${value}`);
-        hit.compatible = hit.compatible || kindsCompatible(entity.kind, other.kind);
-        identityHits.set(existingId, hit);
-      }
+    for (const hitEntry of index.lookupIdentityHits(entity)) {
+      const existingId = hitEntry.existingId;
+      if (existingId === entity.id) continue;
+      const other = index.get(existingId);
+      if (!other) continue;
+      stats.identityComparisons += 1;
+      const hit = identityHits.get(existingId) ?? {
+        id: existingId,
+        keys: new Set<string>(),
+        values: [],
+        compatible: false,
+      };
+      hit.keys.add(hitEntry.key);
+      hit.values.push(`${hitEntry.key}=${hitEntry.value}`);
+      hit.compatible = hit.compatible || kindsCompatible(entity.kind, other.kind);
+      identityHits.set(existingId, hit);
     }
 
     if (identityHits.size > 0) {
+      stats.candidatesProcessed += identityHits.size;
       const hits = [...identityHits.values()].sort(
         (left, right) => right.keys.size - left.keys.size || compareIds(left, right),
       );
@@ -949,22 +1268,13 @@ export function resolveEntityCandidates(
 
     // --- Channel 2: exact normalized name / alias -------------------------
     const primaryNormalized = normalizeValueText(entity.name);
-    const nameHits = new Map<string, string[]>();
-    for (const nameKey of normalizedNames(primaryNormalized, entity.aliases)) {
-      const bucket = byName.get(nameKey);
-      if (!bucket) continue;
-      for (const existingId of bucket) {
-        if (existingId === entity.id) continue;
-        stats.nameComparisons += 1;
-        const values = nameHits.get(existingId) ?? [];
-        values.push(nameKey);
-        nameHits.set(existingId, values);
-      }
-    }
+    const nameHits = index.lookupNameHits(entity, entity.id);
+    for (const values of nameHits.values()) stats.nameComparisons += values.length;
 
     if (nameHits.size === 1) {
+      stats.candidatesProcessed += 1;
       const [existingId, values] = [...nameHits.entries()][0] ?? ["", []];
-      const other = existingById.get(existingId);
+      const other = index.get(existingId);
       if (other) {
         const matchedValue = values.slice().sort()[0] ?? "";
         if (kindsCompatible(entity.kind, other.kind)) {
@@ -986,10 +1296,11 @@ export function resolveEntityCandidates(
         continue;
       }
     } else if (nameHits.size > 1) {
+      stats.candidatesProcessed += nameHits.size;
       // Several distinct existing entities answer to the same string: never
       // pick one silently, hand the whole set to adjudication.
       for (const existingId of [...nameHits.keys()].sort().slice(0, maxAmbiguous)) {
-        const other = existingById.get(existingId);
+        const other = index.get(existingId);
         const compatible = other ? kindsCompatible(entity.kind, other.kind) : true;
         const reasons: AmbiguousReason[] = ["ambiguous_exact_name"];
         if (!compatible) reasons.push("kind_incompatible");
@@ -1005,32 +1316,23 @@ export function resolveEntityCandidates(
     }
 
     // --- Channel 3: entropy-gated MinHash/LSH + embeddings ----------------
-    const incomingCompact = compactNormalized(primaryNormalized);
-    const incomingEligible = isEligibleCompact(primaryNormalized, incomingCompact);
-    const incomingFeatures = incomingEligible
-      ? featuresOfCompact(primaryNormalized, incomingCompact)
-      : undefined;
+    const fuzzyLookup = index.lookupFuzzyCandidates(primaryNormalized, entity.id);
+    const incomingFeatures = fuzzyLookup.features;
     const pairs = new Map<string, PairRecord>();
-
-    if (incomingFeatures) {
-      for (const band of bandKeysOfSignature(signatureOfFeatures(incomingFeatures))) {
-        const bucket = byBand.get(band);
-        if (!bucket) continue;
-        for (const existingId of bucket) {
-          if (existingId === entity.id) continue;
-          if (!pairs.has(existingId)) pairs.set(existingId, { sharedBands: 0 });
-          const record = pairs.get(existingId);
-          if (record) record.sharedBands += 1;
-        }
-      }
+    for (const [existingId, sharedBands] of fuzzyLookup.sharedBands) {
+      pairs.set(existingId, { sharedBands });
     }
 
     if (hasEmbedding(entity)) {
-      for (const other of embeddingIndex) {
+      // Sign-bit binary shortlist narrows the embedding channel to at most
+      // `K` nearest candidates before the exact Float32 cosine runs.
+      const shortlist = index.lookupEmbeddingShortlist(entity.embedding ?? [], entity.id);
+      for (const other of shortlist) {
         if (other.id === entity.id) continue;
         // Incompatible kinds are not skipped: they must reach adjudication with
         // `kind_incompatible`, exactly like the identity and name channels.
         stats.embeddingComparisons += 1;
+        stats.cosineEvaluations += 1;
         const cosine = cosineSimilarity(entity.embedding ?? [], other.embedding ?? []);
         if (cosine < ambiguousCosineFloor) continue;
         const record = pairs.get(other.id) ?? { sharedBands: 0 };
@@ -1039,15 +1341,16 @@ export function resolveEntityCandidates(
       }
     }
 
+    stats.candidatesProcessed += pairs.size;
     const autoMerges: LshAutoMerge[] = [];
     const candidates: AmbiguousPair[] = [];
 
     for (const [existingId, record] of pairs) {
-      const other = existingById.get(existingId);
+      const other = index.get(existingId);
       if (!other) continue;
       const compatibleKinds = kindsCompatible(entity.kind, other.kind);
 
-      const otherFeatures = fuzzyFeatures.get(existingId);
+      const otherFeatures = index.getFuzzyFeatures(existingId);
       let jaccard: number | undefined;
       if (incomingFeatures && otherFeatures) {
         stats.lshComparisons += 1;
