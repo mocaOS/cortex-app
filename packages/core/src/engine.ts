@@ -2407,6 +2407,100 @@ interface ResolvedParent {
 }
 
 /**
+ * Citation-conformance cause taxonomy (docs/v2/22 §3, docs/v2/04 §3.7).
+ * Each failed quote names exactly one cause so an agent can repair precisely.
+ */
+export type CitationUnresolvedCause =
+  | "quote_not_found"
+  | "quote_not_verbatim"
+  | "parent_missing"
+  | "parent_cross_scope"
+  | "parent_retracted"
+  | "parent_mismatch";
+
+/** A quote as accepted by the verifier: bare text or an evidence-pinned citation. */
+interface NormalizedQuoteCitation {
+  quote: string;
+  evidenceId?: string;
+}
+
+/** Unicode NFC + whitespace-collapsed verbatim comparison form (docs/v2/04 §6.3). */
+function nfcCollapsedWhitespace(value: string): string {
+  return value.normalize("NFC").replace(/\s+/gu, " ").trim();
+}
+
+const QUOTE_STOPWORDS = new Set([
+  "a",
+  "an",
+  "and",
+  "are",
+  "as",
+  "at",
+  "be",
+  "but",
+  "by",
+  "for",
+  "from",
+  "has",
+  "have",
+  "in",
+  "is",
+  "it",
+  "of",
+  "on",
+  "or",
+  "that",
+  "the",
+  "this",
+  "to",
+  "was",
+  "were",
+  "with",
+]);
+
+/**
+ * Share of the quote's significant tokens that appear anywhere in the cited
+ * content. Used only after exact and case/punctuation-normalized substring
+ * checks fail, to separate a paraphrase (`quote_not_verbatim`) from an
+ * invented quote absent from the evidence (`quote_not_found`).
+ */
+function paraphraseTokenCoverage(quote: string, content: string): number {
+  const quoteTokens = normalizeValueText(quote)
+    .split(" ")
+    .filter((token) => token.length >= 2 && !QUOTE_STOPWORDS.has(token));
+  if (quoteTokens.length < 3) return 0;
+  const contentTokens = new Set(normalizeValueText(content).split(" "));
+  let matched = 0;
+  for (const token of quoteTokens) {
+    if (contentTokens.has(token)) matched += 1;
+  }
+  return matched / quoteTokens.length;
+}
+
+type QuoteContentOutcome = "verified" | "quote_not_verbatim" | "quote_not_found";
+
+/** Classify one quote against one evidence payload (verbatim first, then near). */
+function classifyQuoteAgainstContent(
+  quote: string,
+  content: string | undefined,
+): QuoteContentOutcome {
+  if (typeof content !== "string") return "quote_not_found";
+  const normalizedQuote = nfcCollapsedWhitespace(quote);
+  if (normalizedQuote.length === 0) return "quote_not_found";
+  if (nfcCollapsedWhitespace(content).includes(normalizedQuote)) return "verified";
+  // Case / punctuation / Unicode-form mismatch: the words are there, the
+  // bytes are not verbatim.
+  const foldedQuote = normalizeValueText(quote);
+  if (foldedQuote.length > 0 && normalizeValueText(content).includes(foldedQuote)) {
+    return "quote_not_verbatim";
+  }
+  // High-overlap paraphrase: almost every significant token is present, but
+  // the quote is not a contiguous normalized substring.
+  if (paraphraseTokenCoverage(quote, content) >= 0.8) return "quote_not_verbatim";
+  return "quote_not_found";
+}
+
+/**
  * One fully validated belief assertion, frozen just before commit.
  *
  * `assertBelief()` and `assertBeliefBatch()` share this shape so the standing /
@@ -5774,26 +5868,166 @@ export class CortexEngine {
     return parents;
   }
 
-  private verifyQuotes(quotes: string[], parents: ResolvedParent[]): void {
-    if (quotes.length === 0) return;
+  /**
+   * Accept both legacy bare-string quotes and structured citation objects
+   * (`{ evidence_id, quote }` on the wire, `{ evidenceId, quote }` in-process).
+   */
+  private normalizeQuoteCitations(rawQuotes: readonly unknown[]): NormalizedQuoteCitation[] {
+    const citations: NormalizedQuoteCitation[] = [];
+    for (const raw of rawQuotes) {
+      if (typeof raw === "string") {
+        citations.push({ quote: raw });
+        continue;
+      }
+      if (raw !== null && typeof raw === "object" && !Array.isArray(raw)) {
+        const entry = raw as { quote?: unknown; evidenceId?: unknown; evidence_id?: unknown };
+        const quote = typeof entry.quote === "string" ? entry.quote : "";
+        const rawEvidenceId =
+          typeof entry.evidenceId === "string"
+            ? entry.evidenceId
+            : typeof entry.evidence_id === "string"
+              ? entry.evidence_id
+              : undefined;
+        const evidenceId = rawEvidenceId?.trim();
+        citations.push({ quote, ...(evidenceId ? { evidenceId } : {}) });
+        continue;
+      }
+      citations.push({ quote: "" });
+    }
+    return citations;
+  }
+
+  private quoteTextsForInput(rawQuotes: readonly unknown[] | undefined): string[] {
+    if (!rawQuotes || rawQuotes.length === 0) return [];
+    return this.normalizeQuoteCitations(rawQuotes)
+      .map((citation) => citation.quote.trim())
+      .filter((quote) => quote.length > 0);
+  }
+
+  private citationError(
+    cause: CitationUnresolvedCause,
+    message: string,
+    details: Record<string, unknown>,
+  ): CortexError {
+    return new CortexError(cause, message, { cause, ...details });
+  }
+
+  /**
+   * Fail-closed verbatim quote verification (docs/v2/04 §3.7, §6.3).
+   *
+   *  - An explicit `evidence_id` pins the quote strictly to THAT evidence
+   *    record: a misattributed quote can never resolve against a sibling
+   *    parent. Non-parent, cross-scope, missing and retracted parents fail with
+   *    `parent_mismatch`, `parent_cross_scope`, `parent_missing` and
+   *    `parent_retracted`.
+   *  - A bare quote (legacy form with no evidence_id) keeps matching against
+   *    the `derived_from` evidence parents using Unicode NFC +
+   *    whitespace-collapsed exact comparison.
+   *  - Exact-match failure distinguishes `quote_not_verbatim` (case /
+   *    punctuation / high-overlap paraphrase present) from `quote_not_found`
+   *    (quote absent altogether).
+   *
+   * Returns the trimmed quote texts for metadata storage.
+   */
+  private verifyQuotes(
+    rawQuotes: readonly unknown[],
+    parents: ResolvedParent[],
+    scopeId: string,
+  ): string[] {
+    if (rawQuotes.length === 0) return [];
     const evidenceParents = parents.filter((parent) => parent.type === "evidence");
     if (evidenceParents.length === 0) {
       throw new CortexError("quote.no_evidence_parent", "quotes require cited evidence parents");
     }
-    for (const quote of quotes) {
-      const trimmed = quote.trim();
+    const parentById = new Map(evidenceParents.map((parent) => [parent.id, parent]));
+    const citations = this.normalizeQuoteCitations(rawQuotes);
+    const stored: string[] = [];
+    for (const citation of citations) {
+      const trimmed = citation.quote.trim();
       if (trimmed.length === 0) {
         throw new CortexError("quote.empty", "empty quote cannot be verified");
       }
-      const found = evidenceParents.some(
-        (parent) => typeof parent.content === "string" && parent.content.includes(trimmed),
-      );
-      if (!found) {
-        throw new CortexError("quote_not_found", "quote does not appear verbatim in cited evidence", {
-          quote: trimmed,
-        });
+      if (citation.evidenceId !== undefined) {
+        const pinnedParent = parentById.get(citation.evidenceId);
+        if (!pinnedParent) {
+          const evidence = this.getEvidenceRow(citation.evidenceId);
+          if (!evidence) {
+            throw this.citationError(
+              "parent_missing",
+              `quote cites evidence ${citation.evidenceId} which does not exist`,
+              { evidence_id: citation.evidenceId, quote: trimmed },
+            );
+          }
+          if (evidence.scope_id !== scopeId) {
+            throw this.citationError(
+              "parent_cross_scope",
+              `quote cites evidence ${citation.evidenceId} which lives in another scope`,
+              { evidence_id: citation.evidenceId, quote: trimmed },
+            );
+          }
+          if (!isEvidenceStatusAlive(evidence.status)) {
+            throw this.citationError(
+              "parent_retracted",
+              `quote cites evidence ${citation.evidenceId} which is retracted`,
+              { evidence_id: citation.evidenceId, quote: trimmed },
+            );
+          }
+          throw this.citationError(
+            "parent_mismatch",
+            `quote cites evidence ${citation.evidenceId} which is not a derivation parent`,
+            { evidence_id: citation.evidenceId, quote: trimmed },
+          );
+        }
+        const outcome = classifyQuoteAgainstContent(trimmed, pinnedParent.content);
+        if (outcome === "verified") {
+          stored.push(trimmed);
+          continue;
+        }
+        if (outcome === "quote_not_verbatim") {
+          throw this.citationError(
+            "quote_not_verbatim",
+            `quote is not verbatim in cited evidence ${citation.evidenceId}`,
+            { evidence_id: citation.evidenceId, quote: trimmed },
+          );
+        }
+        throw this.citationError(
+          "quote_not_found",
+          `quote does not appear verbatim in cited evidence ${citation.evidenceId}`,
+          { evidence_id: citation.evidenceId, quote: trimmed },
+        );
       }
+      let verified = false;
+      let nearMatch = false;
+      let nearEvidenceId: string | undefined;
+      for (const parent of evidenceParents) {
+        const outcome = classifyQuoteAgainstContent(trimmed, parent.content);
+        if (outcome === "verified") {
+          verified = true;
+          break;
+        }
+        if (outcome === "quote_not_verbatim") {
+          nearMatch = true;
+          nearEvidenceId = nearEvidenceId ?? parent.id;
+        }
+      }
+      if (verified) {
+        stored.push(trimmed);
+        continue;
+      }
+      if (nearMatch) {
+        throw this.citationError(
+          "quote_not_verbatim",
+          "quote is not verbatim in the cited evidence (normalized mismatch)",
+          { quote: trimmed, ...(nearEvidenceId ? { evidence_id: nearEvidenceId } : {}) },
+        );
+      }
+      throw this.citationError(
+        "quote_not_found",
+        "quote does not appear verbatim in cited evidence",
+        { quote: trimmed },
+      );
     }
+    return stored;
   }
 
   private collectBeliefSupport(
@@ -6145,8 +6379,7 @@ export class CortexEngine {
       throw new CortexError("belief.missing_derivation", "at least one evidence/belief parent is required");
     }
     const parents = this.resolveParents(scope.id, derivedFrom);
-    const quotes = input.quotes ?? [];
-    this.verifyQuotes(quotes, parents);
+    const quotes = this.verifyQuotes(input.quotes ?? [], parents, scope.id);
 
     const normalizedContent = normalizeValueText(content);
     const contentTombstone = this.writeGateway.tombstoneForValue(scope.id, content);
@@ -6597,9 +6830,7 @@ export class CortexEngine {
       implicitConflicts,
       groupStanding,
     } = prepared;
-    const quotes = (input.quotes ?? [])
-      .map((quote) => quote.trim())
-      .filter((quote) => quote.length > 0);
+    const quotes = this.quoteTextsForInput(input.quotes);
     /**
      * Every support parent this replay attaches, sorted and deduplicated.
      *

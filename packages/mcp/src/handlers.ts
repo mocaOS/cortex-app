@@ -36,7 +36,7 @@ import {
   type ScopeKind,
 } from "@mocaos/cortex-core";
 
-import { ToolError, toToolError } from "./errors.ts";
+import { CITATION_CAUSE_CODES, ToolError, toToolError } from "./errors.ts";
 import {
   digest,
   estimateTokens,
@@ -600,7 +600,17 @@ async function assert(ctx: ToolContext, args: Args): Promise<ToolOutcome> {
         claimKey,
         content,
         derivedFrom,
-        quotes: (args.quotes as Array<{ quote: string }> | undefined)?.map((entry) => entry.quote),
+        // Preserve the `evidence_id` on every wire citation so the core
+        // verifier scopes the quote to THAT evidence parent (never a sibling).
+        quotes: (args.quotes as Array<{ quote: string; evidence_id?: string }> | undefined)?.map(
+          (entry) =>
+            ({
+              quote: entry.quote,
+              ...(typeof entry.evidence_id === "string" && entry.evidence_id.length > 0
+                ? { evidence_id: entry.evidence_id }
+                : {}),
+            }),
+          ) as unknown as string[],
         entities: (args.entities as Array<{ name: string }> | undefined)?.map((entry) => entry.name),
         relations: (args.relations as
           | Array<{ source: string; target: string; rel_type: string; confidence?: number }>
@@ -679,10 +689,34 @@ async function assert(ctx: ToolContext, args: Args): Promise<ToolOutcome> {
     rememberReplay(ctx, "cortex_assert", scopeId, args, structuredContent);
     return { structuredContent };
   } catch (error) {
-    if (error instanceof CortexError && error.code === "quote_not_found") {
-      throw new ToolError("citations_unresolved", "a quote was not found verbatim in the cited evidence", {
-        details: { cause: "quote_not_found", ...(error.details ?? {}) },
-      });
+    if (error instanceof CortexError && CITATION_CAUSE_CODES.includes(error.code)) {
+      const cause = error.code;
+      const baseDetails: Record<string, unknown> = { ...(error.details ?? {}), cause };
+      const quote = typeof baseDetails["quote"] === "string" ? baseDetails["quote"] : undefined;
+      const evidenceId =
+        typeof baseDetails["evidence_id"] === "string" ? baseDetails["evidence_id"] : undefined;
+      const violations =
+        quote !== undefined
+          ? [{ ...(evidenceId !== undefined ? { evidence_id: evidenceId } : {}), quote }]
+          : [];
+      const reasonByCause: Record<string, string> = {
+        quote_not_found: "a quote was not found in the cited evidence",
+        quote_not_verbatim: "a quote is not verbatim in the cited evidence",
+        parent_missing: "a quoted evidence parent does not exist",
+        parent_cross_scope: "a quoted evidence parent lives in another scope",
+        parent_retracted: "a quoted evidence parent is retracted",
+        parent_mismatch: "a quoted evidence parent is not a derivation parent",
+      };
+      throw new ToolError(
+        "citations_unresolved",
+        reasonByCause[cause] ?? "a quote could not be resolved against the cited evidence",
+        {
+          details: {
+            ...baseDetails,
+            ...(violations.length > 0 ? { violations } : {}),
+          },
+        },
+      );
     }
     throw toToolError(error);
   }
