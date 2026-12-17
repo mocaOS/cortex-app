@@ -35,6 +35,7 @@ import {
 import { packRecallItems } from "./excerpt.ts";
 import { normalizeRerankScores } from "./fusion.ts";
 import { recallItemMatchesSourceFilter, type SourceFilter } from "./source-filter.ts";
+import { isRetrievalStopword } from "./stopwords.ts";
 
 /** Above this many candidate scopes a zero-LLM probe narrows the active set. */
 export const MULTI_SCOPE_PRESCREEN_THRESHOLD = 6;
@@ -45,6 +46,25 @@ export const MULTI_SCOPE_RERANK_WINDOW = 40;
 /** Hard cap on the per-scope candidate depth (filter-before-`k`). */
 export const MULTI_SCOPE_PER_SCOPE_K = 25;
 
+/**
+ * Below this full-query lexical probe score every query term is so ubiquitous
+ * across scopes that BM25 has IDF-collapsed to a near-zero plateau. Raw
+ * full-query BM25 magnitude then reflects how many of those ubiquitous terms a
+ * scope happens to repeat rather than whether the scope holds a concentrated
+ * match, so a bounded per-term probe refines the ranking.
+ */
+const MULTI_SCOPE_LEXICAL_COLLAPSE_FLOOR = 0.01;
+/** Hard cap on distinct single-term probes issued when lexical collapsed. */
+const MULTI_SCOPE_TERM_PROBE_LIMIT = 6;
+/** A runner-up must probe within this ratio of the last active scope. */
+const MULTI_SCOPE_RUNNER_UP_RATIO = 0.85;
+/**
+ * Wave-1 global lexical+dense confidence margin: below this best merged signal
+ * a bounded second wave may query eligible runner-up scopes (never more than
+ * `MULTI_SCOPE_MAX_ACTIVE` extra, so total queried scopes stay `<= 16`).
+ */
+const MULTI_SCOPE_WAVE1_WEAK_SIGNAL = 0.25;
+
 /** Per-scope probe signal collected by the zero-LLM pre-screen. */
 export interface MultiScopeScopeSignal {
   scopeId: string;
@@ -54,6 +74,14 @@ export interface MultiScopeScopeSignal {
   dense: number;
   /** Whether the scope holds any evidence/belief row at all. */
   nonEmpty: boolean;
+  /**
+   * Best single-term normalized lexical probe score in the scope, present only
+   * when the full-query lexical signal IDF-collapsed and a bounded per-term
+   * probe refined the ranking. A sparse scope that concentrates one query term
+   * in a short document scores higher here than a scope padding every
+   * ubiquitous query term across a long noisy document.
+   */
+  peakLexical?: number;
 }
 
 /** Optional behavior knobs for {@link recallAcrossScopes}. */
@@ -75,26 +103,98 @@ function clampProbeScore(value: number): number {
 }
 
 /**
- * Rank zero-LLM probe signals for the active-scope selection.
+ * Combined zero-LLM probe score keyed by scope id.
  *
  * A strong exact lexical hit is crisp evidence that the scope holds the query
  * term, while a flat dense score (`0.35` across every giant scope) is noisy.
  * Weighting lexical at `1.25` when present keeps an exact hit ahead of a
- * dense-only distractor. Both inputs are clamped to finite `[0, 1]` first so
- * `NaN`, `Infinity` and negative values never break sort transitivity or the
- * deterministic `scopeId` ascending tie-break.
+ * dense-only distractor. When full-query BM25 has IDF-collapsed, `peakLexical`
+ * (the best single-term probe) is normalized against the batch maximum and
+ * given the same `1.25` weight, so a concentrated sparse match outranks a
+ * document that merely repeats every ubiquitous query term. Every input is
+ * clamped to finite `[0, 1]` first so `NaN`, `Infinity` and negative values
+ * never break sort transitivity or the deterministic `scopeId` tie-break.
+ */
+function combinedProbeScores(
+  signals: readonly MultiScopeScopeSignal[],
+): Map<string, number> {
+  let maxPeak = 0;
+  for (const signal of signals) {
+    if (signal.peakLexical === undefined) continue;
+    const peak = clampProbeScore(signal.peakLexical);
+    if (peak > maxPeak) maxPeak = peak;
+  }
+  const scores = new Map<string, number>();
+  for (const signal of signals) {
+    const lexical = clampProbeScore(signal.lexical);
+    const dense = clampProbeScore(signal.dense);
+    const peak =
+      signal.peakLexical === undefined ? 0 : clampProbeScore(signal.peakLexical);
+    const peakNorm = maxPeak > 0 ? peak / maxPeak : 0;
+    scores.set(
+      signal.scopeId,
+      (lexical > 0 ? 1.25 * lexical : 0) +
+        (peakNorm > 0 ? 1.25 * peakNorm : 0) +
+        dense,
+    );
+  }
+  return scores;
+}
+
+/**
+ * Rank zero-LLM probe signals for the active-scope selection.
+ *
+ * Deterministic: ties always break by `scopeId` ascending.
  */
 export function rankPrescreenedScopes(
   signals: readonly MultiScopeScopeSignal[],
 ): MultiScopeScopeSignal[] {
-  const combined = (signal: MultiScopeScopeSignal): number => {
-    const lexical = clampProbeScore(signal.lexical);
-    const dense = clampProbeScore(signal.dense);
-    return (lexical > 0 ? 1.25 * lexical : 0) + dense;
-  };
+  const scores = combinedProbeScores(signals);
   return [...signals].sort(
-    (a, b) => combined(b) - combined(a) || a.scopeId.localeCompare(b.scopeId),
+    (a, b) =>
+      (scores.get(b.scopeId) ?? 0) - (scores.get(a.scopeId) ?? 0) ||
+      a.scopeId.localeCompare(b.scopeId),
   );
+}
+
+/**
+ * Distinct content-bearing query tokens for bounded per-term probing.
+ *
+ * Mirrors the tokenizer's stopword and lone-letter rules; never returns more
+ * than {@link MULTI_SCOPE_TERM_PROBE_LIMIT} tokens, and falls back to the raw
+ * tokens when a stopword-only query would otherwise yield none.
+ */
+function queryProbeTokens(query: string): string[] {
+  const raw = String(query ?? "").normalize("NFKC");
+  const matches = raw.toLowerCase().match(/[\p{L}\p{N}]+/gu) ?? [];
+  const tokens: string[] = [];
+  const seen = new Set<string>();
+  const push = (token: string): boolean => {
+    if (token.length === 0 || seen.has(token)) return false;
+    seen.add(token);
+    tokens.push(token);
+    return tokens.length >= MULTI_SCOPE_TERM_PROBE_LIMIT;
+  };
+  for (const token of matches) {
+    if (token.length === 1 && !/\d/u.test(token)) continue;
+    if (isRetrievalStopword(token)) continue;
+    if (push(token)) return tokens;
+  }
+  if (tokens.length > 0) return tokens;
+  for (const token of matches) {
+    if (push(token)) break;
+  }
+  return tokens;
+}
+
+/** True when a full-query lexical probe has IDF-collapsed to a tiny plateau. */
+function lexicalProbeCollapsed(signals: readonly MultiScopeScopeSignal[]): boolean {
+  let maxLexical = 0;
+  for (const signal of signals) {
+    const lexical = clampProbeScore(signal.lexical);
+    if (lexical > maxLexical) maxLexical = lexical;
+  }
+  return maxLexical > 0 && maxLexical < MULTI_SCOPE_LEXICAL_COLLAPSE_FLOOR;
 }
 
 /**
@@ -517,6 +617,91 @@ interface RankedCandidate {
   score: number;
 }
 
+interface GlobalSignalMaps {
+  lexical: Map<string, number>;
+  dense: Map<string, number>;
+  /**
+   * Relative peak single-term lexical scores keyed by item key, present only
+   * when the full-query BM25 signal across candidates had IDF-collapsed.
+   */
+  refinedLexical?: Map<string, number>;
+}
+
+/**
+ * Compute the globally comparable per-item lexical + dense signals once.
+ *
+ * When every candidate's full-query normalized BM25 is below
+ * {@link MULTI_SCOPE_LEXICAL_COLLAPSE_FLOOR} (query terms appear in nearly
+ * every scope, so IDF ≈ 0), raw BM25 magnitude is meaningless: a scope
+ * repeating every ubiquitous term out-scores a sparse scope that concentrates
+ * one. A bounded per-term probe extracts each candidate's peak single-term
+ * BM25, normalizes it against the batch maximum and substitutes it as the
+ * lexical signal so a concentrated match is not buried by term-count padding.
+ */
+async function computeGlobalSignals(
+  adapter: MultiScopeRecallAdapter,
+  query: string,
+  items: readonly RecallItem[],
+  queryVector: Float32Array | undefined,
+): Promise<GlobalSignalMaps> {
+  const [lexical, dense] = await Promise.all([
+    adapter.lexicalScores(query, items).catch(() => new Map<string, number>()),
+    adapter.denseScores(items, queryVector).catch(() => new Map<string, number>()),
+  ]);
+  if (items.length <= 1) return { lexical, dense };
+  let maxLexical = 0;
+  for (const value of lexical.values()) {
+    const normalized = clamp01(value);
+    if (normalized > maxLexical) maxLexical = normalized;
+  }
+  if (maxLexical <= 0 || maxLexical >= MULTI_SCOPE_LEXICAL_COLLAPSE_FLOOR) {
+    return { lexical, dense };
+  }
+  const tokens = queryProbeTokens(query);
+  if (tokens.length === 0) return { lexical, dense };
+  const peakByKey = new Map<string, number>();
+  for (const term of tokens) {
+    let termScores: Map<string, number>;
+    try {
+      termScores = await adapter.lexicalScores(term, items);
+    } catch {
+      continue;
+    }
+    for (const [key, value] of termScores) {
+      const normalized = clamp01(value);
+      if (normalized > (peakByKey.get(key) ?? 0)) peakByKey.set(key, normalized);
+    }
+  }
+  let maxPeak = 0;
+  for (const value of peakByKey.values()) {
+    if (value > maxPeak) maxPeak = value;
+  }
+  if (maxPeak <= 0) return { lexical, dense };
+  const refinedLexical = new Map<string, number>();
+  for (const item of items) {
+    const key = multiScopeItemKey(item);
+    refinedLexical.set(key, clamp01((peakByKey.get(key) ?? 0) / maxPeak));
+  }
+  return { lexical, dense, refinedLexical };
+}
+
+/** Re-usable Regime-2 candidate signal cache for the wave-1 confidence gate. */
+interface CachedGlobalSignals extends GlobalSignalMaps {
+  keys: Set<string>;
+}
+
+function collectMergedCandidates(groups: readonly ScopedRecallGroup[]): RecallItem[] {
+  const merged = new Map<string, RecallItem>();
+  for (const group of groups) {
+    for (const item of group.items) {
+      const key = multiScopeItemKey(item);
+      const prior = merged.get(key);
+      if (prior === undefined || item.score > prior.score) merged.set(key, item);
+    }
+  }
+  return [...merged.values()];
+}
+
 /**
  * §3.2 — federated multi-scope recall.
  *
@@ -602,6 +787,9 @@ export async function recallAcrossScopes(
   // Ranked scopes beyond wave 1, used only as a bounded second wave when wave 1
   // yields zero surviving items. Always a subset of `targetScopeIds`.
   let pendingWaveScopeIds: string[] = [];
+  // Runner-up scopes whose probe signal sits within the confidence band of the
+  // last active scope; eligible for confidence-triggered wave-2 widening only.
+  let confidenceWaveScopeIds: string[] = [];
   let scopesScreened: number | undefined;
   let queryVectorPromise: Promise<Float32Array | undefined> | undefined;
   // Coordinator-owned phase timing (doc 21 §1.3): the query embed, the probe,
@@ -643,16 +831,61 @@ export async function recallAcrossScopes(
       signals = [];
     }
     prescreenProbeMs += Math.max(0, adapter.now() - prescreenStartedAt);
+    const targetScopeIdSet = new Set(targetScopeIds);
     const byScope = new Map<string, MultiScopeScopeSignal>();
-    for (const signal of signals) byScope.set(signal.scopeId, signal);
+    for (const signal of signals) {
+      if (targetScopeIdSet.has(signal.scopeId)) byScope.set(signal.scopeId, signal);
+    }
     // Only scopes from the fail-closed `targetScopeIds` allowlist are ranked;
     // any extra signal returned by the adapter is ignored.
-    const rankedScopes = rankPrescreenedScopes(
+    let rankedScopes = rankPrescreenedScopes(
       targetScopeIds.map(
         (scopeId) => byScope.get(scopeId) ?? { scopeId, lexical: 0, dense: 0, nonEmpty: false },
       ),
     );
-    const positive = rankedScopes.filter((signal) => signal.lexical > 0 || signal.dense > 0);
+    // IDF-collapse refinement: when every full-query lexical probe is a tiny
+    // plateau, rank by bounded per-term peak concentration instead. Only the
+    // allowlisted target scopes are ever probed or admitted.
+    if (lexicalProbeCollapsed(rankedScopes)) {
+      const tokens = queryProbeTokens(query);
+      if (tokens.length > 0) {
+        const peakByScope = new Map<string, number>();
+        const termStartedAt = adapter.now();
+        for (const term of tokens) {
+          let termSignals: MultiScopeScopeSignal[] = [];
+          try {
+            termSignals = await adapter.prescreenScopes(targetScopeIds, term, undefined);
+          } catch {
+            termSignals = [];
+          }
+          for (const termSignal of termSignals) {
+            if (!targetScopeIdSet.has(termSignal.scopeId)) continue;
+            const lexical = clampProbeScore(termSignal.lexical);
+            if (lexical > (peakByScope.get(termSignal.scopeId) ?? 0)) {
+              peakByScope.set(termSignal.scopeId, lexical);
+            }
+          }
+        }
+        prescreenProbeMs += Math.max(0, adapter.now() - termStartedAt);
+        let maxPeak = 0;
+        for (const value of peakByScope.values()) {
+          if (value > maxPeak) maxPeak = value;
+        }
+        if (maxPeak > 0) {
+          rankedScopes = rankPrescreenedScopes(
+            rankedScopes.map((signal) => ({
+              ...signal,
+              peakLexical: peakByScope.get(signal.scopeId) ?? 0,
+            })),
+          );
+        }
+      }
+    }
+    const probeScores = combinedProbeScores(rankedScopes);
+    const positive = rankedScopes.filter(
+      (signal) =>
+        signal.lexical > 0 || signal.dense > 0 || (signal.peakLexical ?? 0) > 0,
+    );
     const positiveSet = new Set(positive.map((signal) => signal.scopeId));
     // Positive-signal scopes rank first, followed by every remaining non-empty
     // scope in ranked order: a sparse needle whose global top-120 probe missed
@@ -679,9 +912,21 @@ export async function recallAcrossScopes(
     activeScopeIds = chosen.map((signal) => signal.scopeId);
     // Wave 2 is strictly bounded: at most `MULTI_SCOPE_MAX_ACTIVE` more scopes,
     // so no pre-screened recall ever queries more than 16 scopes in total.
-    pendingWaveScopeIds = pool
-      .slice(MULTI_SCOPE_MAX_ACTIVE, MULTI_SCOPE_MAX_ACTIVE * 2)
-      .map((signal) => signal.scopeId);
+    const pendingSignals = pool.slice(MULTI_SCOPE_MAX_ACTIVE, MULTI_SCOPE_MAX_ACTIVE * 2);
+    pendingWaveScopeIds = pendingSignals.map((signal) => signal.scopeId);
+    const boundarySignal = chosen[chosen.length - 1];
+    const boundaryScore =
+      boundarySignal === undefined ? 0 : (probeScores.get(boundarySignal.scopeId) ?? 0);
+    confidenceWaveScopeIds =
+      boundaryScore > 0
+        ? pendingSignals
+            .filter(
+              (signal) =>
+                (probeScores.get(signal.scopeId) ?? 0) >=
+                MULTI_SCOPE_RUNNER_UP_RATIO * boundaryScore,
+            )
+            .map((signal) => signal.scopeId)
+        : [];
   }
 
   // (d) Filter-before-`k` per-scope recall. Every response that ran feeds the
@@ -723,15 +968,64 @@ export async function recallAcrossScopes(
   };
   await runScopeWave(activeScopeIds);
 
-  // (d.2) Adaptive second wave: only when wave 1 produced zero surviving items
-  // and screened scopes remain beyond rank `MULTI_SCOPE_MAX_ACTIVE`. Bounded to
-  // one extra wave (`<= 16` scopes total) and strictly inside `targetScopeIds`.
+  // (d.2) Adaptive second wave, strictly bounded to one extra wave (`<= 16`
+  // scopes total) and always inside the fail-closed `targetScopeIds` allowlist.
+  let cachedWave1Signals: CachedGlobalSignals | undefined;
   if (groups.length === 0 && pendingWaveScopeIds.length > 0) {
+    // Wave 1 abstained everywhere: widen across the ranked runner-up scopes.
     const waveTwo = pendingWaveScopeIds.slice(0, MULTI_SCOPE_MAX_ACTIVE);
     pendingWaveScopeIds = [];
+    confidenceWaveScopeIds = [];
     if (waveTwo.length > 0) {
       activeScopeIds = [...activeScopeIds, ...waveTwo];
       await runScopeWave(waveTwo);
+    }
+  } else if (groups.length > 0 && confidenceWaveScopeIds.length > 0) {
+    // Confidence-triggered widening: when runner-up scopes probe within the
+    // boundary band, check wave 1's best merged lexical+dense signal first. A
+    // crisp wave-1 answer keeps the active set untouched and reuses these
+    // signals for Regime 2; only a weak/flat wave-1 best signal pays the extra
+    // bounded wave.
+    const wave1Candidates = collectMergedCandidates(groups);
+    if (wave1Candidates.length > 0) {
+      const queryVector = await getQueryVector();
+      const confidenceStartedAt = adapter.now();
+      const signals = await computeGlobalSignals(
+        adapter,
+        query,
+        wave1Candidates,
+        queryVector,
+      );
+      globalScoringMs += Math.max(0, adapter.now() - confidenceStartedAt);
+      const hasGlobalSignals = signals.lexical.size > 0 || signals.dense.size > 0;
+      const calibrated = adapter.isCalibratedEmbedder();
+      const lexicalForConfidence = signals.refinedLexical ?? signals.lexical;
+      let bestSignal = 0;
+      if (hasGlobalSignals) {
+        for (const item of wave1Candidates) {
+          const key = multiScopeItemKey(item);
+          const bm25Norm = clamp01(lexicalForConfidence.get(key) ?? 0);
+          const denseCos = clamp01(signals.dense.get(key) ?? 0);
+          const relevance = calibrated
+            ? 0.62 * denseCos + 0.28 * bm25Norm
+            : 0.55 * bm25Norm + 0.3 * denseCos;
+          if (relevance > bestSignal) bestSignal = relevance;
+        }
+      }
+      if (hasGlobalSignals && bestSignal < MULTI_SCOPE_WAVE1_WEAK_SIGNAL) {
+        const waveTwo = confidenceWaveScopeIds.slice(0, MULTI_SCOPE_MAX_ACTIVE);
+        pendingWaveScopeIds = [];
+        confidenceWaveScopeIds = [];
+        if (waveTwo.length > 0) {
+          activeScopeIds = [...activeScopeIds, ...waveTwo];
+          await runScopeWave(waveTwo);
+        }
+      } else {
+        cachedWave1Signals = {
+          ...signals,
+          keys: new Set(wave1Candidates.map((item) => multiScopeItemKey(item))),
+        };
+      }
     }
   }
 
@@ -826,18 +1120,36 @@ export async function recallAcrossScopes(
   if (ranked === undefined) {
     // Regime 2 — global FTS5 BM25 + global dense cosine.
     const queryVector = await getQueryVector();
-    const globalScoringStartedAt = adapter.now();
-    const [lexical, dense] = await Promise.all([
-      adapter.lexicalScores(query, candidates).catch(() => new Map<string, number>()),
-      adapter.denseScores(candidates, queryVector).catch(() => new Map<string, number>()),
-    ]);
-    globalScoringMs += Math.max(0, adapter.now() - globalScoringStartedAt);
+    let lexical: Map<string, number>;
+    let dense: Map<string, number>;
+    let refinedLexical: Map<string, number> | undefined;
+    const reusable =
+      cachedWave1Signals !== undefined &&
+      cachedWave1Signals.keys.size === candidates.length &&
+      candidates.every((item) =>
+        cachedWave1Signals!.keys.has(multiScopeItemKey(item)),
+      )
+        ? cachedWave1Signals
+        : undefined;
+    if (reusable !== undefined) {
+      lexical = reusable.lexical;
+      dense = reusable.dense;
+      refinedLexical = reusable.refinedLexical;
+    } else {
+      const globalScoringStartedAt = adapter.now();
+      const signals = await computeGlobalSignals(adapter, query, candidates, queryVector);
+      globalScoringMs += Math.max(0, adapter.now() - globalScoringStartedAt);
+      lexical = signals.lexical;
+      dense = signals.dense;
+      refinedLexical = signals.refinedLexical;
+    }
     const calibrated = adapter.isCalibratedEmbedder();
     crossScopeScoring = calibrated ? "dense_bm25" : "bm25_score";
+    const lexicalMap = refinedLexical ?? lexical;
     ranked = candidates
       .map((item) => {
         const key = multiScopeItemKey(item);
-        const bm25Norm = clamp01(lexical.get(key) ?? 0);
+        const bm25Norm = clamp01(lexicalMap.get(key) ?? 0);
         const denseCos = clamp01(dense.get(key) ?? 0);
         const perScopeScore = clamp01(item.score);
         let score = calibrated
