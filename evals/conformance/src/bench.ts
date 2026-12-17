@@ -152,6 +152,8 @@ export interface BenchmarkOptions {
   seed?: number;
   includeConformance?: boolean;
   multiScope?: boolean;
+  /** Accepted for CLI/test parity; report writing is driven by the CLI entrypoint. */
+  writeReports?: boolean;
 }
 
 const SUBJECTS = [
@@ -278,6 +280,12 @@ export interface TargetEnvelopeInput {
   bytesPerRecord: number;
   rssMiB: number;
   forbiddenHitRate: number;
+  /** Exact forbidden hit count (preferred over the rounded percentage). */
+  forbiddenHits?: number;
+  /** Total measured queries, shown alongside the exact hit count when known. */
+  forbiddenQueries?: number;
+  /** Index/source byte ratio; checked `<= 0.35` when supplied. */
+  indexToSourceRatio?: number;
 }
 
 /**
@@ -321,11 +329,31 @@ export function evaluateTargets(input: TargetEnvelopeInput): TargetEnvelope {
     },
     {
       id: "forbidden_hit_rate",
-      target: "forbidden-hit rate === 0%",
-      observed: `${input.forbiddenHitRate}%`,
-      met: input.forbiddenHitRate === 0,
+      target: "forbidden-hit rate === 0% (zero forbidden hits)",
+      observed:
+        input.forbiddenHits !== undefined
+          ? input.forbiddenQueries !== undefined
+            ? `${input.forbiddenHits}/${input.forbiddenQueries} hits (${input.forbiddenHitRate}%)`
+            : `${input.forbiddenHits} hits (${input.forbiddenHitRate}%)`
+          : `${input.forbiddenHitRate}%`,
+      // Exact count when supplied so a 1-in-10,000 hit cannot round to 0.0%.
+      met:
+        input.forbiddenHits !== undefined
+          ? Number.isFinite(input.forbiddenHits) && input.forbiddenHits === 0
+          : input.forbiddenHitRate === 0,
     },
   ];
+  if (
+    input.indexToSourceRatio !== undefined &&
+    Number.isFinite(input.indexToSourceRatio)
+  ) {
+    checks.push({
+      id: "index_to_source_ratio",
+      target: "index/source ratio <= 0.35",
+      observed: `${input.indexToSourceRatio}×`,
+      met: input.indexToSourceRatio > 0 && input.indexToSourceRatio <= 0.35,
+    });
+  }
   return {
     passed: checks.every((check) => check.met),
     checks,
@@ -678,6 +706,8 @@ async function runScale(
       bytesPerRecord,
       rssMiB,
       forbiddenHitRate,
+      forbiddenHits,
+      forbiddenQueries,
     });
 
     return {
@@ -788,6 +818,22 @@ function ftsMatches(
   }
 }
 
+function formatOptionalNumber(value: number | undefined): string {
+  return typeof value === "number" && Number.isFinite(value) ? `${value}` : "n/a";
+}
+
+function statsTriple(stats: LatencyStats | undefined): string {
+  if (
+    !stats ||
+    !Number.isFinite(stats.p50) ||
+    !Number.isFinite(stats.p95) ||
+    !Number.isFinite(stats.p99)
+  ) {
+    return "n/a";
+  }
+  return `${stats.p50}/${stats.p95}/${stats.p99}`;
+}
+
 export function renderBenchmarkMarkdown(report: BenchmarkReport): string {
   const lines: string[] = [];
   lines.push("# Cortex conformance & performance report");
@@ -813,7 +859,7 @@ export function renderBenchmarkMarkdown(report: BenchmarkReport): string {
   lines.push("| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |");
   for (const scale of report.scales) {
     lines.push(
-      `| ${scale.records} | ${scale.evidence} | ${scale.beliefs} | ${triple(scale.writes)} | ${scale.writeToReadable.p50}/${scale.writeToReadable.p95} | ${triple(scale.recall)} | ${scale.coldRecallMs} | ${scale.rssMiB} | ${scale.bytesPerRecord} | ${round(scale.dbBytes / (1024 * 1024), 1)} | ${scale.indexToSourceRatio}× | ${scale.forbiddenHitRate}% |`,
+      `| ${scale.records} | ${scale.evidence} | ${scale.beliefs} | ${triple(scale.writes)} | ${scale.writeToReadable.p50}/${scale.writeToReadable.p95} | ${triple(scale.recall)} | ${formatOptionalNumber(scale.coldRecallMs)} | ${formatOptionalNumber(scale.rssMiB)} | ${scale.bytesPerRecord} | ${round(scale.dbBytes / (1024 * 1024), 1)} | ${scale.indexToSourceRatio}× | ${scale.forbiddenHitRate}% |`,
     );
   }
   lines.push("");
@@ -822,16 +868,20 @@ export function renderBenchmarkMarkdown(report: BenchmarkReport): string {
   lines.push("| Records | Check | Target | Observed | Status |");
   lines.push("| ---: | --- | --- | ---: | --- |");
   for (const scale of report.scales) {
-    for (const check of scale.targets.checks) {
+    for (const check of scale.targets?.checks ?? []) {
       lines.push(
         `| ${scale.records} | ${check.id} | ${check.target} | ${check.observed} | ${check.met ? "PASS" : "FAIL"} |`,
       );
     }
   }
   lines.push("");
-  const totalChecks = report.scales.reduce((sum, scale) => sum + scale.targets.checks.length, 0);
+  const totalChecks = report.scales.reduce(
+    (sum, scale) => sum + ((scale.targets?.checks ?? []).length),
+    0,
+  );
   const metChecks = report.scales.reduce(
-    (sum, scale) => sum + scale.targets.checks.filter((check) => check.met).length,
+    (sum, scale) =>
+      sum + (scale.targets?.checks ?? []).filter((check) => check.met).length,
     0,
   );
   lines.push(`Envelope checks met: ${metChecks}/${totalChecks}.`);
@@ -855,11 +905,18 @@ export function renderBenchmarkMarkdown(report: BenchmarkReport): string {
     "| Records | Visibility p50/p95/p99 (ms) | FTS p50/p95/p99 (ms) | Vector p50/p95/p99 (ms) | PPR p50/p95/p99 (ms) | Fusion p50/p95/p99 (ms) | Excerpt p50/p95/p99 (ms) | DB p50/p95/p99 (ms) |",
   );
   lines.push("| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |");
+  const phaseRow = (label: string, phases: PhaseLatencyStats | undefined): string =>
+    `| ${label} | ${statsTriple(phases?.visibility)} | ${statsTriple(phases?.fts)} | ${statsTriple(phases?.vector)} | ${statsTriple(phases?.ppr)} | ${statsTriple(phases?.fusion)} | ${statsTriple(phases?.excerpt)} | ${statsTriple(phases?.db)} |`;
   for (const scale of report.scales) {
-    const phases = scale.phases;
-    lines.push(
-      `| ${scale.records} | ${triple(phases.visibility)} | ${triple(phases.fts)} | ${triple(phases.vector)} | ${triple(phases.ppr)} | ${triple(phases.fusion)} | ${triple(phases.excerpt)} | ${triple(phases.db)} |`,
-    );
+    lines.push(phaseRow(`${scale.records}`, scale.phases));
+    if (scale.multiScope) {
+      lines.push(
+        phaseRow(
+          `${scale.records} (×${scale.multiScope.scopes}-scope wildcard)`,
+          scale.multiScope.phases,
+        ),
+      );
+    }
   }
   lines.push("");
   if (report.scales.some((scale) => scale.multiScope)) {
@@ -872,7 +929,7 @@ export function renderBenchmarkMarkdown(report: BenchmarkReport): string {
     for (const scale of report.scales) {
       if (!scale.multiScope) continue;
       lines.push(
-        `| ${scale.records} | ${scale.multiScope.scopes} | ${triple(scale.multiScope.recall)} | ${scale.multiScope.recallQueries} | ${scale.multiScope.forbiddenHitRate}% |`,
+        `| ${scale.records} | ${scale.multiScope.scopes} | ${statsTriple(scale.multiScope.recall)} | ${scale.multiScope.recallQueries} | ${scale.multiScope.forbiddenHitRate}% |`,
       );
     }
     lines.push("");
@@ -902,7 +959,7 @@ export function renderBenchmarkMarkdown(report: BenchmarkReport): string {
     "- Per-leg milliseconds: FTS and vector are leg-isolated on the same engine, scope and query (FTS = the two bm25 `MATCH` queries; vector = query embedding + binary-bit shortlist scan + exact Float32 rescore via the in-memory `InMemoryVectorIndex`). PPR is the engine's real `stats.phases.pprMs` when reported; only an engine with no `phases.pprMs` falls back to the recall wall remainder.",
   );
   lines.push(
-    "- Per-phase rows come directly from `response.stats.phases` (`visibilityMs`, `ftsMs`, `vectorMs`, `pprMs`, `fusionMs`, `excerptMs`, `dbMs`) on every measured recall; they are not wall-time estimates.",
+    "- Per-phase rows come directly from `response.stats.phases` (`visibilityMs`, `ftsMs`, `vectorMs`, `pprMs`, `fusionMs`, `excerptMs`, `dbMs`) on every measured recall; they are not wall-time estimates. In `--multi-scope` mode the `×N-scope wildcard` row reports the same phase telemetry for the all-scope wildcard sweep.",
   );
   lines.push(
     "- Cold recall is the first recall after closing the warm engine and reopening the same on-disk DB (cold cache); warm recall is the p50/p95/p99 sweep on the long-lived engine. `RSS` is `process.memoryUsage().rss` after the warm sweep.",
@@ -911,18 +968,22 @@ export function renderBenchmarkMarkdown(report: BenchmarkReport): string {
     "- `write→readable` is measured from write start until the first recall that serves the new row. `forbidden-hit rate` counts any recall query that returns the shredded record.",
   );
   lines.push(
-    "- Target envelope compares observed numbers directly against Doc 03 §10: write p95 < 5 ms, write→readable p95 < 10 ms, recall p95 < 50 ms (<=100k records) or < 120 ms (1M-scale), bytes/record <= 1638.4 B, RSS < 80 MiB, forbidden-hit rate === 0%. Misses are shown as FAIL.",
+    "- Target envelope compares observed numbers directly against Doc 03 §10: write p95 < 5 ms, write→readable p95 < 10 ms, recall p95 < 50 ms (<=100k records) or < 120 ms (1M-scale), bytes/record <= 1638.4 B, RSS < 80 MiB, forbidden-hit rate === 0% (exact zero hits), and index/source ratio <= 0.35 when supplied. Misses are shown as FAIL.",
   );
   lines.push("");
   return lines.join("\n");
 }
 
-function parseScales(value: string): number[] | undefined {
-  const parsed = value
-    .split(",")
-    .map((entry) => Number(entry.trim()))
-    .filter((entry) => Number.isFinite(entry) && entry > 0)
-    .map((entry) => Math.floor(entry));
+export function parseScales(value: string): number[] | undefined {
+  const parsed: number[] = [];
+  for (const raw of value.split(",")) {
+    const trimmed = raw.trim();
+    if (trimmed.length === 0) continue;
+    const entry = Number(trimmed);
+    if (!Number.isFinite(entry)) continue;
+    const floored = Math.floor(entry);
+    if (floored >= 1) parsed.push(floored);
+  }
   return parsed.length > 0 ? parsed : undefined;
 }
 
@@ -934,10 +995,12 @@ if (import.meta.main) {
   for (let index = 0; index < args.length; index += 1) {
     const arg = args[index];
     if (arg === "--scales") {
-      const value = args[index + 1] ?? "";
-      index += 1;
-      const parsed = parseScales(value);
-      if (parsed) scales = parsed;
+      const value = args[index + 1];
+      if (value !== undefined && !value.startsWith("--")) {
+        index += 1;
+        const parsed = parseScales(value);
+        if (parsed) scales = parsed;
+      }
     } else if (arg?.startsWith("--scales=")) {
       const parsed = parseScales(arg.slice("--scales=".length));
       if (parsed) scales = parsed;
