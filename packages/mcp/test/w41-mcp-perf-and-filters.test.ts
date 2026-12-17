@@ -127,6 +127,7 @@ interface FilterFixture {
   beliefA: string;
   beliefAB: string;
   beliefB: string;
+  beliefMixed: string;
 }
 
 /** One scope, three repos (repo-a, repo-ab, repo-b) with evidence + citing beliefs. */
@@ -181,8 +182,29 @@ async function seedFilterFixture(): Promise<FilterFixture> {
     `${QUERY} belief bravo forbidden-repo-b-token cited from repo b.`,
     evidenceB,
   );
+  const beliefMixed = (
+    await engine.assertBelief(
+      {
+        scopeId: FILTER_SCOPE,
+        kind: "fact",
+        claimKey: "filter#mixed",
+        content: `${QUERY} belief mixed cited from two repos mixed-citation-secret-token.`,
+        derivedFrom: [evidenceA, evidenceB],
+      },
+      human,
+    )
+  ).id;
 
-  return { harness, evidenceA, evidenceAB, evidenceB, beliefA, beliefAB, beliefB };
+  return {
+    harness,
+    evidenceA,
+    evidenceAB,
+    evidenceB,
+    beliefA,
+    beliefAB,
+    beliefB,
+    beliefMixed,
+  };
 }
 
 function itemIds(body: any): string[] {
@@ -326,6 +348,49 @@ describe("W41 C2 — cortex_recall source-prefix filters", () => {
     expect(body.fenced_context).not.toContain("forbidden-repo-b-token");
   });
 
+  test("exclude wins for a belief cited from both an included and an excluded repo", async () => {
+    const fixture = await seedFilterFixture();
+    const { harness } = fixture;
+
+    // Positive controls: the mixed-citation belief is recalled unfiltered and
+    // when the include list matches one of its citations with no exclude.
+    const unfiltered = await harness.tool("cortex_recall", {
+      query: QUERY,
+      scope_id: FILTER_SCOPE,
+      k: 10,
+    });
+    expect(unfiltered.isError).toBeUndefined();
+    expect(itemIds(unfiltered.structuredContent)).toContain(fixture.beliefMixed);
+    expect(unfiltered.structuredContent.fenced_context).toContain(
+      "mixed-citation-secret-token",
+    );
+
+    const included = await harness.tool("cortex_recall", {
+      query: QUERY,
+      scope_id: FILTER_SCOPE,
+      k: 10,
+      include_source_prefixes: ["gitlab://org/repo-a"],
+    });
+    expect(included.isError).toBeUndefined();
+    expect(itemIds(included.structuredContent)).toContain(fixture.beliefMixed);
+    expect(included.structuredContent.fenced_context).toContain("mixed-citation-secret-token");
+
+    // Exclude wins: ANY excluded citation taints the whole belief, even though
+    // its other citation comes from repo-a.
+    const excluded = await harness.tool("cortex_recall", {
+      query: QUERY,
+      scope_id: FILTER_SCOPE,
+      k: 10,
+      exclude_source_prefixes: ["gitlab://org/repo-b"],
+    });
+    expect(excluded.isError).toBeUndefined();
+    const body = excluded.structuredContent;
+    const ids = itemIds(body);
+    expect(ids).toContain(fixture.beliefA);
+    expect(ids).not.toContain(fixture.beliefMixed);
+    expect(body.fenced_context).not.toContain("mixed-citation-secret-token");
+  });
+
   test("a prefix on both sides is a clean invalid_argument error", async () => {
     const fixture = await seedFilterFixture();
     const { harness } = fixture;
@@ -380,5 +445,19 @@ describe("W41 C2 — cortex_recall source-prefix filters", () => {
     expect(names).toEqual([...TOOL_NAMES]);
     expect(names).toEqual([...names].sort());
     expect(new Set(names).size).toBe(8);
+
+    const recallTool = listed.result.tools.find(
+      (tool: { name: string }) => tool.name === "cortex_recall",
+    );
+    for (const field of [
+      "source_prefix",
+      "include_source_prefixes",
+      "exclude_source_prefixes",
+    ]) {
+      expect(recallTool.inputSchema.properties[field]).toBeDefined();
+    }
+    expect(
+      recallTool.outputSchema.$defs.RecallStats.properties.abstain_reason.enum,
+    ).toContain("filtered_by_source");
   });
 });

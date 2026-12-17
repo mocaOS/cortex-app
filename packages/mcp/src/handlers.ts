@@ -15,6 +15,7 @@ import {
   DEFAULT_PRIVATE_SCOPE_ID,
   canonicalize,
   matchesSourceFilter,
+  matchesSourcePrefix,
   normalizeValueKey,
   parseSourceFilter,
   sha256Hex,
@@ -704,24 +705,35 @@ const CHANGE_OF_EVENT: Record<string, string> = {
 /**
  * Does one recalled item survive the caller's source filter?
  *
- * Evidence is attributable through its own `sourceUri`; a belief is only as
- * attributable as the citations under it. When `sourceUri` is absent, the
- * citations are checked **before** falling back to an unattributed match:
- * `matchesSourceFilter(undefined, excludeOnlyFilter)` answers `true` (there is
- * no URI to exclude), which would otherwise let a belief cited from an
- * excluded source bypass the filter entirely.
+ * Every attributable URI — the item's own `sourceUri` and every citation's
+ * `sourceUri` — participates in the check. Exclude always wins: if *any*
+ * attributable URI matches *any* excluded prefix the item is dropped
+ * immediately, even when another citation is included or matches. Only after
+ * passing the exclude checks does a non-empty include list require at least
+ * one attributable URI to match it. An item with no attributable URI falls
+ * back to `matchesSourceFilter(undefined, filter)`, which passes an
+ * exclude-only filter (nothing to exclude) and fails any include list.
  */
 function recallItemMatchesSourceFilter(item: RecallItem, filter: SourceFilter): boolean {
-  if (item.sourceUri !== undefined) {
-    return matchesSourceFilter(item.sourceUri, filter);
+  const attributableUris: string[] = [];
+  if (item.sourceUri !== undefined) attributableUris.push(item.sourceUri);
+  for (const citation of item.citations ?? []) {
+    if (citation.sourceUri !== undefined) attributableUris.push(citation.sourceUri);
   }
-  const citationUris = (item.citations ?? [])
-    .map((citation) => citation.sourceUri)
-    .filter((uri): uri is string => uri !== undefined);
-  if (citationUris.length > 0) {
-    return citationUris.some((uri) => matchesSourceFilter(uri, filter));
+  if (attributableUris.length === 0) {
+    return matchesSourceFilter(undefined, filter);
   }
-  return matchesSourceFilter(undefined, filter);
+  if (
+    attributableUris.some((uri) =>
+      filter.exclude.some((prefix) => matchesSourcePrefix(uri, prefix)),
+    )
+  ) {
+    return false;
+  }
+  if (filter.include.length === 0) return true;
+  return attributableUris.some((uri) =>
+    filter.include.some((prefix) => matchesSourcePrefix(uri, prefix)),
+  );
 }
 
 async function recall(ctx: ToolContext, args: Args): Promise<ToolOutcome> {

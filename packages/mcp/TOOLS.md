@@ -800,6 +800,7 @@ Propose a belief derived from existing evidence or beliefs. Required: `operation
             "scope_empty",
             "filtered_by_as_of",
             "filtered_by_standing",
+            "filtered_by_source",
             "budget_exhausted"
           ]
         },
@@ -1476,6 +1477,7 @@ Retract knowledge by exactly one target, always with a `reason`: `evidence_id` (
             "scope_empty",
             "filtered_by_as_of",
             "filtered_by_standing",
+            "filtered_by_source",
             "budget_exhausted"
           ]
         },
@@ -2309,6 +2311,7 @@ Read-only, scope-filtered graph inspection; `mode` picks the view and each mode 
             "scope_empty",
             "filtered_by_as_of",
             "filtered_by_standing",
+            "filtered_by_source",
             "budget_exhausted"
           ]
         },
@@ -2543,6 +2546,32 @@ Recall before you answer: call this before stating anything about the codebase o
       "type": "boolean",
       "default": false,
       "description": "Opt-in cross-encoder rerank of the top fused candidates; off by default and only effective when the server has a reranker configured."
+    },
+    "source_prefix": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 512,
+      "description": "Single-include shorthand: keep only items whose evidence source (or, for a belief, any citation source) matches this prefix on a path boundary."
+    },
+    "include_source_prefixes": {
+      "type": "array",
+      "maxItems": 200,
+      "items": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 512
+      },
+      "description": "Keep only items attributable to at least one of these source prefixes. Exclude always wins."
+    },
+    "exclude_source_prefixes": {
+      "type": "array",
+      "maxItems": 200,
+      "items": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 512
+      },
+      "description": "Drop any item whose evidence source or any citation source matches one of these prefixes; exclude always wins."
     }
   }
 }
@@ -3064,6 +3093,7 @@ Recall before you answer: call this before stating anything about the codebase o
             "scope_empty",
             "filtered_by_as_of",
             "filtered_by_standing",
+            "filtered_by_source",
             "budget_exhausted"
           ]
         },
@@ -3821,6 +3851,7 @@ Append one immutable, content-addressed, Ed25519-signed evidence record to a sco
             "scope_empty",
             "filtered_by_as_of",
             "filtered_by_standing",
+            "filtered_by_source",
             "budget_exhausted"
           ]
         },
@@ -4655,6 +4686,7 @@ Append one immutable, content-addressed, Ed25519-signed evidence record to a sco
             "scope_empty",
             "filtered_by_as_of",
             "filtered_by_standing",
+            "filtered_by_source",
             "budget_exhausted"
           ]
         },
@@ -5433,6 +5465,7 @@ Append one immutable, content-addressed, Ed25519-signed evidence record to a sco
             "scope_empty",
             "filtered_by_as_of",
             "filtered_by_standing",
+            "filtered_by_source",
             "budget_exhausted"
           ]
         },
@@ -6173,6 +6206,7 @@ Append one immutable, content-addressed, Ed25519-signed evidence record to a sco
             "scope_empty",
             "filtered_by_as_of",
             "filtered_by_standing",
+            "filtered_by_source",
             "budget_exhausted"
           ]
         },
