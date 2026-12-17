@@ -377,3 +377,6 @@ export * from "./evidence-locator.ts";
 // ---- Wave 42 abstention gate & FTS5 fast-path helpers ----
 export * from "./abstention-gate.ts";
 export * from "./fts-fast.ts";
+
+// ---- Wave 43 retrieval bridge & coverage synthesis adapters ----
+export * from "./w43-retrieval-bridge.ts";

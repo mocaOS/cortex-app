@@ -199,6 +199,11 @@ import { filterOrRepairByAnchor, verifyAnchorContainment } from "./anchor-bindin
 import { selectComparativeFairWindow } from "./comparative-fairness.ts";
 import { selectPredicateClusterCoverage } from "./predicate-scan.ts";
 import {
+  applyCoverageConstrainedSynthesis,
+  expandMultiHopBridgeCandidates,
+  type SynthesisCandidateInput,
+} from "./w43-retrieval-bridge.ts";
+import {
   bytesToFloat32,
   bytesToInt8,
   bytesToUint32,
@@ -16298,6 +16303,49 @@ export class CortexEngine {
                       }
                     }
                   }
+                  // ---- Wave 43B: Depth-3/4 multi-hop bridge candidate discovery ----
+                  // Opt-in (`ablation.multiHopChains === true`, NORC-11): live Wave 43
+                  // same-snapshot ablations on `multihop_hidden_bridge` measured
+                  // `0.663` (loose 0.15/8) and `0.637` (tight 0.28/4) vs `0.674`
+                  // mean OFF (`0.679` / `0.669`), because injecting extra unverified
+                  // 3/4-hop candidates before the reranker cap slightly diluted the
+                  // existing verified hop pool. The pure adapter stays exported,
+                  // tested, and opt-in for targeted deep-chain experiments.
+                  if (ablation.multiHopChains === true && bridgeSeeds.length >= 2) {
+                    const integrityByEvidenceId = new Map<string, string>();
+                    for (const [evId, row] of evidenceVisible) {
+                      integrityByEvidenceId.set(evId, row.integrity);
+                    }
+                    const bridgeBaseScores = new Map<string, number>();
+                    for (const seedId of bridgeSeeds) {
+                      bridgeBaseScores.set(
+                        seedId,
+                        Math.max(denseScores.get(seedId) ?? 0, 0.5),
+                      );
+                    }
+                    const expanded = expandMultiHopBridgeCandidates({
+                      seedIds: bridgeSeeds.slice(0, 6),
+                      existingCandidateIds: new Set<string>([...knownBridgeIds, ...pushedIds]),
+                      baseScores: bridgeBaseScores,
+                      adjacency,
+                      expandNeighbors: (frontierIds) =>
+                        this.buildCrossDocBridgeAdjacency(
+                          scope.id,
+                          frontierIds,
+                          evidenceVisible,
+                          getTypedRelDegrees,
+                        ),
+                      integrityByEvidenceId,
+                      maxDepth: pipeline.policy?.profile === "deep_mediated" ? 4 : 3,
+                      maxAddedCandidates: 4,
+                      minChainScore: 0.28,
+                    });
+                    const depthCeiling =
+                      BRIDGE_PRE_RERANK_MAX + BRIDGE_RARE_SINGLE_ANCHOR_MAX + 4;
+                    for (const bridgeId of expanded.addedCandidateIds) {
+                      inject(bridgeId, depthCeiling);
+                    }
+                  }
                 }
               } catch {
                 // Bridge injection is additive: a failure keeps the chain intact.
@@ -19325,10 +19373,12 @@ export class CortexEngine {
           }
         }
         // Cosine near-duplicates inside the vetted set (bounded: <= 16 docs).
+        let vettedExactVectors: Map<string, Float32Array> | undefined;
         try {
           const exactVectors = this.loadExactVectors(
             vettedIds.map((id) => ({ itemType: "evidence" as const, itemId: id })),
           );
+          vettedExactVectors = exactVectors;
           for (let left = 0; left < vettedIds.length; left += 1) {
             const leftVector = exactVectors.get(`evidence:${vettedIds[left] as string}`);
             if (!leftVector) continue;
@@ -19438,6 +19488,7 @@ export class CortexEngine {
         });
         // Complementary lift: a Novel/Significant neighbour of an already
         // selected seed is exactly the passage the answer still lacks.
+        let novelBonusById = new Map<string, number>();
         if (novelNeighbors.size > 0 && selection.selectedIds.length > 0) {
           const bonusById = new Map<string, number>();
           for (const [id, seeds] of novelNeighbors) {
@@ -19449,6 +19500,7 @@ export class CortexEngine {
             }
             if (bonus > 0) bonusById.set(id, bonus);
           }
+          novelBonusById = bonusById;
           if (bonusById.size > 0) {
             selection = selectNoisyOrFacetSet({
               query,
@@ -19459,7 +19511,78 @@ export class CortexEngine {
             });
           }
         }
-        if (selection.selectedIds.length > 0) {
+        // ---- Wave 43B: Corroboration- & coverage-constrained synthesis selection ----
+        // Opt-in (`ablation.coverageSelector === true`, NORC-11): live Wave 43
+        // same-snapshot ablation showed replacing `selectNoisyOrFacetSet` +
+        // SG²RAG `Redundant`/`Minor` suppression regressed `crossdoc_synthesis`
+        // `0.864 -> 0.848` (6 wins / 19 losses, primarily `causal_chain`), so
+        // the pure adapter stays exported, tested, and opt-in rather than
+        // default-ON.
+        let coverageSelectedIds: readonly string[] | undefined;
+        let coverageFractionReading: number | undefined;
+        if (ablation.coverageSelector === true && vettedPool.length > 1) {
+          const facetTokens = facetsForRouting.map((facet) => {
+            const tokens = facet.tokens
+              .map((tok) => retrievalStem(tok.toLowerCase()))
+              .filter((tok) => tok.length >= 2 && !isRetrievalStopword(tok));
+            return { facetId: facet.id, tokens: [...new Set(tokens)] };
+          });
+          const synthesisInputs: SynthesisCandidateInput[] = vettedPool.map((candidate) => {
+            const text = this.readEvidenceText(
+              candidate.id,
+              evidenceVisible,
+              evidenceTextCache,
+            );
+            const textStems = new Set(
+              text
+                .toLowerCase()
+                .split(/[^a-z0-9\u00c0-\u024f]+/i)
+                .map((tok) => retrievalStem(tok))
+                .filter((tok) => tok.length >= 2),
+            );
+            const matchedFacets: string[] = [];
+            for (const { facetId, tokens } of facetTokens) {
+              if (tokens.length === 0) continue;
+              let hits = 0;
+              for (const tok of tokens) {
+                if (textStems.has(tok)) hits += 1;
+              }
+              const required = tokens.length <= 2 ? 1 : Math.ceil(tokens.length * 0.5);
+              if (hits >= required) matchedFacets.push(facetId);
+            }
+            const evRow = evidenceVisible.get(candidate.id);
+            const sibling = siblingOf.get(candidate.id);
+            const base = Math.min(
+              1,
+              Math.max(0, scoreByCandidateId.get(candidate.id) ?? candidate.score),
+            );
+            const bonus = novelBonusById.get(candidate.id) ?? 0;
+            const vec = vettedExactVectors?.get(`evidence:${candidate.id}`);
+            return {
+              id: candidate.id,
+              score: Math.min(1, base + bonus),
+              ...(evRow?.source_uri ? { sourceUri: evRow.source_uri } : {}),
+              ...(evRow?.asserted_by ? { principalId: evRow.asserted_by } : {}),
+              ...(matchedFacets.length > 0 ? { facets: matchedFacets } : {}),
+              ...(vec !== undefined ? { vector: vec } : {}),
+              ...(sibling !== undefined ? { contradictsIds: [sibling] } : {}),
+            };
+          });
+          const coverageResult = applyCoverageConstrainedSynthesis({
+            candidates: synthesisInputs,
+            k: budget,
+            preserveTopHead: 2,
+            maxCorroborationsPerClaim: 2,
+          });
+          if (coverageResult.selectedIds.length > 0) {
+            coverageSelectedIds = coverageResult.selectedIds;
+            coverageFractionReading = coverageResult.coverageFraction;
+          }
+        }
+        if (
+          (coverageSelectedIds !== undefined && coverageSelectedIds.length > 0) ||
+          selection.selectedIds.length > 0
+        ) {
           const candidateById = new Map(
             orderedCandidates.map((candidate) => [candidate.id, candidate] as const),
           );
@@ -19470,20 +19593,26 @@ export class CortexEngine {
             headIds.add(candidate.id);
             head.push(candidate);
           };
-          // Greedy selection order first. A near-duplicate paraphrase of an
-          // already-chosen passage never gets a second slot — but which of the
-          // pair survives is decided by graph complementarity, then content
-          // length, then relevance (never by a 0.005 score accident).
-          for (const id of selection.selectedIds) {
-            const incumbent = head.find((entry) => isRedundantWithAny(id, [entry.id]));
-            if (incumbent) {
-              if (!preferOver(id, incumbent.id)) continue;
-              const slot = head.indexOf(incumbent);
-              if (slot === -1) continue;
-              head.splice(slot, 1);
-              headIds.delete(incumbent.id);
+          if (coverageSelectedIds !== undefined && coverageSelectedIds.length > 0) {
+            for (const id of coverageSelectedIds) {
+              pushHead(candidateById.get(id));
             }
-            pushHead(candidateById.get(id));
+          } else {
+            // Greedy selection order first. A near-duplicate paraphrase of an
+            // already-chosen passage never gets a second slot — but which of the
+            // pair survives is decided by graph complementarity, then content
+            // length, then relevance (never by a 0.005 score accident).
+            for (const id of selection.selectedIds) {
+              const incumbent = head.find((entry) => isRedundantWithAny(id, [entry.id]));
+              if (incumbent) {
+                if (!preferOver(id, incumbent.id)) continue;
+                const slot = head.indexOf(incumbent);
+                if (slot === -1) continue;
+                head.splice(slot, 1);
+                headIds.delete(incumbent.id);
+              }
+              pushHead(candidateById.get(id));
+            }
           }
           // Head = the selector's own order only. The tail keeps the reranked
           // order: filling the head to the whole budget from the vetted pool
@@ -19510,7 +19639,7 @@ export class CortexEngine {
             facetCoverageApplied = true;
           }
           telemetry.facetsCovered = Math.round(
-            selection.meanFacetCoverage * facetsForRouting.length,
+            (coverageFractionReading ?? selection.meanFacetCoverage) * facetsForRouting.length,
           );
           telemetry.facetsTotal = facetsForRouting.length;
         }

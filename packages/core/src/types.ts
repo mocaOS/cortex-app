@@ -555,6 +555,30 @@ export interface RecallAblationFlags {
   predicateScan?: boolean;
   /** Wave 42 calibrated abstention & entity-anchor refusal gate (default-ON; `false` disables). */
   abstentionGate?: boolean;
+  /**
+   * Wave 43 levers (`NORC-11` anti-bloat ablation discipline).
+   *
+   * Live Wave 43 same-snapshot causal ablations proved both `multiHopChains`
+   * (`0.663` / `0.637` vs `0.674` mean OFF on `multihop_hidden_bridge`) and
+   * `coverageSelector` (`0.848` vs `0.864`, 6 wins / 19 losses on
+   * `crossdoc_synthesis`) regress by default, so — identical to the pruned
+   * Wave 35/36 levers above — they are **opt-in** (`=== true`): absent or
+   * `false` leaves them off, `true` enables them. Their pure adapters in
+   * `w43-retrieval-bridge.ts` stay exported and tested.
+   *
+   * - `multiHopChains`: bounded depth-3/4 frontier expansion via
+   *   `expandMultiHopBridgeCandidates()` inside Heavy Mode pre-rerank bridge
+   *   injection (`deep_mediated` / `targeted_bridge`).
+   * - `coverageSelector`: corroboration- and coverage-aware synthesis selection
+   *   via `applyCoverageConstrainedSynthesis()` on `global_synthesis` /
+   *   `comparative_dual` vetted pools.
+   * - `graphFastPass`: reserved Wave 43 fast-pass router flag.
+   * - `ftsStrictSkip`: reserved Wave 43 FTS fast-skip flag.
+   */
+  multiHopChains?: boolean;
+  coverageSelector?: boolean;
+  graphFastPass?: boolean;
+  ftsStrictSkip?: boolean;
 }
 
 /**
