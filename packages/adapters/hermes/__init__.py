@@ -280,6 +280,191 @@ def _normalize_text(value: Any) -> str:
     return _PLAIN.sub(" ", text).strip()
 
 
+# ---------------------------------------------------------------------------
+# Query-aware excerpt selection (deterministic, stdlib only)
+# ---------------------------------------------------------------------------
+
+_EXCERPT_LIMIT = 400
+_EXCERPT_HEAD_CHARS = 120
+_EXCERPT_ELLIPSIS = "…"
+_EXCERPT_SEPARATOR = " … "
+_EXCERPT_TOKEN_RE = re.compile(r"[^\W_]+", re.UNICODE)
+_EXCERPT_SENTENCE_BREAK_RE = re.compile(r"(?<=[.!?])\s+")
+#: Function words that carry no retrieval signal in a recall query (English
+#: and German). Tokens shorter than 3 chars are dropped regardless.
+_EXCERPT_STOPWORDS = frozenset(
+    {
+        "the", "and", "are", "was", "were", "for", "with", "that", "this",
+        "from", "how", "why", "when", "who", "which", "what", "where", "can",
+        "does", "did", "has", "have", "had", "not", "but", "about", "into",
+        "over", "under", "between", "its", "their", "there", "then", "than",
+        "der", "die", "das", "den", "dem", "des", "und", "ist", "sind", "war",
+        "fuer", "für", "mit", "von", "vom", "ein", "eine", "einen", "einem",
+        "einer", "eines", "auf", "aus", "bei", "nach", "zu", "zum", "zur",
+        "im", "am", "wer", "wie", "was", "wo", "wann", "warum", "welche",
+        "welcher", "welches", "nicht", "oder", "auch", "man", "sich", "als",
+        "bis", "durch", "gegen", "ohne", "über", "unter", "vor",
+    }
+)
+
+
+def _excerpt_query_tokens(query: str) -> List[str]:
+    """Meaningful lower-cased query tokens (length >= 3, no stopwords)."""
+    normalized = _normalize_text(query).lower()
+    tokens: List[str] = []
+    seen = set()
+    for token in _EXCERPT_TOKEN_RE.findall(normalized):
+        if len(token) < 3 or token in _EXCERPT_STOPWORDS or token in seen:
+            continue
+        seen.add(token)
+        tokens.append(token)
+    return tokens
+
+
+def _excerpt_span_score(span_text: str, tokens: Sequence[str]) -> tuple:
+    lower = span_text.lower()
+    distinct = 0
+    total = 0
+    for token in tokens:
+        count = lower.count(token)
+        if count:
+            distinct += 1
+            total += count
+    return (distinct, total)
+
+
+def _excerpt_sentence_span(
+    text: str, position: int, floor: int, budget: int
+) -> Optional[tuple]:
+    """Enclosing sentence around ``position`` when it fits in ``budget``."""
+    sentence_start = 0
+    for match in _EXCERPT_SENTENCE_BREAK_RE.finditer(text[:position]):
+        sentence_start = match.end()
+    if sentence_start < floor:
+        sentence_start = floor
+    following = _EXCERPT_SENTENCE_BREAK_RE.search(text, position)
+    sentence_end = following.start() if following else len(text)
+    if sentence_end - sentence_start > budget:
+        return None
+    if not (sentence_start <= position < sentence_end):
+        return None
+    return (sentence_start, sentence_end)
+
+
+def _excerpt_centered_span(
+    text: str, position: int, floor: int, budget: int
+) -> tuple:
+    start = position - budget // 3
+    if start < floor:
+        start = floor
+    max_start = max(floor, len(text) - budget)
+    if start > max_start:
+        start = max_start
+    end = min(len(text), start + budget)
+    if end - start < budget:
+        start = max(floor, end - budget)
+    return (start, end)
+
+
+def _excerpt_trim_span(
+    text: str, start: int, end: int, anchor: int, floor: int
+) -> tuple:
+    """Trim partial words at the edges without losing ``anchor``."""
+    if start > floor and not text[start - 1].isspace() and not text[start].isspace():
+        space = text.find(" ", start, min(end, anchor) + 1)
+        if space != -1 and space + 1 <= anchor:
+            start = space + 1
+    if end < len(text) and not text[end].isspace() and not text[end - 1].isspace():
+        space = text.rfind(" ", anchor, end)
+        if space != -1 and space > anchor:
+            end = space
+    return (start, end)
+
+
+def _select_query_excerpt(text: str, query: str, limit: int = _EXCERPT_LIMIT) -> str:
+    """Select a query-relevant excerpt of at most ``limit`` characters.
+
+    Blind head truncation loses an answer that sits deep in a long evidence
+    passage. When ``query`` names tokens that occur past the opening header,
+    pick a compact window (bounded to ``limit``) that keeps the brief opening
+    context and the highest-density region around those query terms. With no
+    query, or no match past the header, fall back to the historical
+    ``text[:limit].rstrip() + "…"`` behaviour so one-argument callers render
+    exactly as before.
+    """
+    if limit <= 0:
+        return ""
+    if len(text) <= limit:
+        return text
+    fallback = text[:limit].rstrip() + _EXCERPT_ELLIPSIS
+    tokens = _excerpt_query_tokens(query)
+    if not tokens:
+        return fallback
+    head_budget = min(_EXCERPT_HEAD_CHARS, max(0, limit // 3))
+    body_budget = (
+        limit - head_budget - len(_EXCERPT_SEPARATOR) - len(_EXCERPT_ELLIPSIS)
+    )
+    if body_budget < 24:
+        return fallback
+    pattern = re.compile(
+        "|".join(re.escape(token) for token in tokens), re.IGNORECASE
+    )
+    matches = [match for match in pattern.finditer(text) if match.end() > head_budget]
+    if not matches:
+        return fallback
+
+    spans: List[tuple] = []
+    for match in matches:
+        anchor = match.start()
+        sentence_span = _excerpt_sentence_span(text, anchor, head_budget, body_budget)
+        if sentence_span is not None:
+            spans.append(_excerpt_trim_span(text, *sentence_span, anchor, head_budget))
+        centered_span = _excerpt_centered_span(text, anchor, head_budget, body_budget)
+        spans.append(_excerpt_trim_span(text, *centered_span, anchor, head_budget))
+
+    best_span: Optional[tuple] = None
+    best_score = (-1, -1)
+    for start, end in sorted(set(spans)):
+        if end <= start:
+            continue
+        window = text[start:end].strip()
+        if not window:
+            continue
+        score = _excerpt_span_score(window, tokens)
+        if score > best_score:
+            best_score = score
+            best_span = (start, end)
+
+    if best_span is None:
+        return fallback
+
+    start, end = best_span
+    body = text[start:end].strip()
+    if not body:
+        return fallback
+    if len(body) > body_budget:
+        body = body[:body_budget].rstrip()
+
+    head = text[:head_budget].rstrip()
+    if (
+        head_budget < len(text)
+        and head
+        and not text[head_budget - 1].isspace()
+        and not text[head_budget].isspace()
+    ):
+        cut = text.rfind(" ", 0, head_budget)
+        if cut >= head_budget // 2:
+            head = text[:cut].rstrip()
+
+    tail = _EXCERPT_ELLIPSIS if end < len(text) else ""
+    excerpt = f"{head}{_EXCERPT_SEPARATOR}{body}{tail}"
+    if len(excerpt) > limit:
+        # Defensive bound: never exceed the requested limit.
+        excerpt = excerpt[: max(0, limit - len(_EXCERPT_ELLIPSIS))].rstrip()
+        excerpt += _EXCERPT_ELLIPSIS
+    return excerpt
+
+
 def _content_text(content: Any) -> str:
     if isinstance(content, str):
         return _normalize_text(content)
@@ -1232,7 +1417,9 @@ class CortexMemoryProvider(MemoryProvider):
             "status": status,
             "count": len(items),
             "items": items,
-            "fenced": self._fence(self._render_items(items), query=query),
+            "fenced": self._fence(
+                self._render_items(items, query=query), query=query
+            ),
             "instruction": False,
         }
         # Additive, honest provenance: which scopes actually answered. An
@@ -1580,7 +1767,9 @@ class CortexMemoryProvider(MemoryProvider):
         if status == "nothing_known" or not items:
             rendered = ""
         else:
-            rendered = self._fence(self._render_items(items), query=query)
+            rendered = self._fence(
+                self._render_items(items, query=query), query=query
+            )
         with self._lock:
             self._prefetch_last_ms = elapsed_ms
             if cache_key:
@@ -1641,7 +1830,13 @@ class CortexMemoryProvider(MemoryProvider):
             status = "nothing_known"
         return items, status
 
-    def _render_items(self, items: Sequence[Mapping[str, Any]]) -> str:
+    def _render_items(
+        self,
+        items: Sequence[Mapping[str, Any]],
+        *,
+        query: str = "",
+        max_item_chars: int = _EXCERPT_LIMIT,
+    ) -> str:
         lines: List[str] = [
             "Cortex recall (evidence first, then labelled beliefs; verify before relying):"
         ]
@@ -1659,8 +1854,10 @@ class CortexMemoryProvider(MemoryProvider):
                 head_parts.append(f"scope={scope_id}")
             head = f"- [{' '.join(head_parts)}]"
             quote = item.get("text", "")
-            if len(quote) > 400:
-                quote = quote[:400].rstrip() + "…"
+            if len(quote) > max_item_chars:
+                quote = _select_query_excerpt(
+                    quote, query, limit=max_item_chars
+                )
             lines.append(f'{head} "{quote}"')
             source_uri = item.get("source_uri") or ""
             if source_uri:
