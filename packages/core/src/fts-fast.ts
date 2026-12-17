@@ -143,12 +143,15 @@ export function queryFtsWithInlineContent(
       : "";
   if (broadExpression.length === 0 && strictExpression.length === 0) return [];
 
-  const skipThreshold =
+  // Any fractional value below 1 (e.g. 0.5) floors to 0 and must mean
+  // "disabled": a threshold of 0 would make `strictCount >= 0` skip the broad
+  // leg even when the strict leg returned zero rows.
+  const thresholdRaw =
     typeof input.skipBroadWhenStrictSufficient === "number" &&
-    Number.isFinite(input.skipBroadWhenStrictSufficient) &&
-    input.skipBroadWhenStrictSufficient > 0
+    Number.isFinite(input.skipBroadWhenStrictSufficient)
       ? Math.floor(input.skipBroadWhenStrictSufficient)
-      : undefined;
+      : 0;
+  const skipThreshold = thresholdRaw >= 1 ? thresholdRaw : undefined;
   const exactMode = input.mode === "exact";
 
   const sql = `SELECT id, content, bm25(${table}, 0.0, 0.0, 1.0) AS rank FROM ${table}
@@ -284,6 +287,15 @@ export function batchTokenDocFreqs<W extends TokenDocFreqWatermark>(
     Number.isFinite(options.totalDocs) &&
     options.totalDocs <= 0;
 
+  // Short-circuit BEFORE touching the cache: an empty corpus means every
+  // token's document frequency is 0. Returning stale cached non-zero counts
+  // would be wrong, and writing 0s into the cache would poison later calls
+  // that read the real corpus.
+  if (skipDatabase) {
+    for (const token of uniqueTokens) result.set(token, 0);
+    return result;
+  }
+
   const countSql = `SELECT COUNT(*) AS n FROM (
     SELECT 1 FROM evidence_fts
     WHERE evidence_fts MATCH ? AND scope_id = ?
@@ -311,14 +323,19 @@ export function batchTokenDocFreqs<W extends TokenDocFreqWatermark>(
     const key = tokenDocFreqCacheKey(scopeId, token);
     const cached = cache.get(key);
     if (cached !== undefined && cached.watermark === watermark) {
+      // Refresh LRU order on a cache hit so eviction is true least-recently-used.
+      cache.delete(key);
+      cache.set(key, cached);
       result.set(token, cached.value);
       continue;
     }
     let docFreq = 0;
+    let executed = false;
     const stmt = getCountStmt();
     if (stmt !== undefined) {
       try {
         const row = stmt.get<{ n?: unknown }>(`"${token}"`, scopeId, cap);
+        executed = true;
         const n = row?.n;
         if (typeof n === "number" && Number.isFinite(n)) {
           docFreq = Math.min(cap, Math.max(0, Math.floor(n)));
@@ -326,14 +343,17 @@ export function batchTokenDocFreqs<W extends TokenDocFreqWatermark>(
           docFreq = Math.min(cap, Math.max(0, Number(n)));
         }
       } catch {
+        // SQL error fallback 0: do NOT cache a value no query produced.
         docFreq = 0;
       }
     }
-    cache.set(key, { watermark, value: docFreq });
-    while (cache.size > maxEntries) {
-      const oldest = cache.keys().next().value;
-      if (oldest === undefined) break;
-      cache.delete(oldest);
+    if (executed) {
+      cache.set(key, { watermark, value: docFreq });
+      while (cache.size > maxEntries) {
+        const oldest = cache.keys().next().value;
+        if (oldest === undefined) break;
+        cache.delete(oldest);
+      }
     }
     result.set(token, docFreq);
   }
