@@ -1050,6 +1050,74 @@ export interface ForgetJobSnapshot {
   error?: string;
 }
 
+/**
+ * Unified daemon job vocabulary (`GET /v1/jobs`, `GET /v1/jobs/:id`).
+ *
+ * `DaemonJobKind` names the durable job families; a vision backfill is an
+ * `enrich` job with `phase: "vision"`.
+ */
+export type DaemonJobKind = "ingest" | "enrich" | "reembed" | "forget";
+
+export type DaemonJobStatus =
+  | "queued"
+  | "running"
+  | "completed"
+  | "failed"
+  | "aborted"
+  | "interrupted";
+
+/**
+ * One job as the unified API returns it: durable rows, live in-memory rows and
+ * the merged view share this shape. Raw requests (and any headers/secrets) are
+ * never included; `live` is true when fresh in-memory progress was merged.
+ */
+export interface DaemonJobView {
+  jobId: string;
+  scopeId: string;
+  kind: DaemonJobKind;
+  status: DaemonJobStatus | (string & {});
+  lastStatus?: string;
+  phase?: string;
+  progress?: unknown;
+  result?: unknown;
+  error?: string | null;
+  createdAt: number;
+  startedAt?: number;
+  heartbeatAt?: number;
+  finishedAt?: number;
+  /** True when the answer has a durable `daemon_jobs` row. */
+  durable?: boolean;
+  /** True when live in-memory progress was merged onto the row. */
+  live?: boolean;
+}
+
+/** Filters and pagination for `listJobs()`. */
+export interface ListJobsOptions {
+  kind?: DaemonJobKind;
+  status?: DaemonJobStatus;
+  scopeId?: string;
+  /** Page size, clamped server-side to `1..200` (default 20). */
+  limit?: number;
+  /** Rows to skip, clamped to `>= 0` (default 0). */
+  offset?: number;
+}
+
+/** `GET /v1/jobs` — newest-first page plus exact pagination metadata. */
+export interface ListJobsResponse {
+  success: boolean;
+  jobs: DaemonJobView[];
+  total: number;
+  limit: number;
+  offset: number;
+  hasMore: boolean;
+}
+
+/** `GET /v1/jobs/:id` — one live or durable job. */
+export interface GetJobResponse {
+  success: boolean;
+  job: DaemonJobView;
+}
+
 /** Options for `stats()`: one concrete scope, an explicit subset, or `"*"`. */
 export interface StatsOptions {
   scopeId?: string;
@@ -1852,6 +1920,13 @@ export interface CortexClientInterface {
   forgetAbort?(options?: ForgetJobOptions): Promise<AbortJobResponse>;
   /** Evidence/belief/entity counters for one scope, a subset, or every authorized scope. */
   stats?(options?: StatsOptions): Promise<StatsResult>;
+
+  // ---- unified background jobs (optional on the shared surface) ----
+
+  /** `GET /v1/jobs` — durable + live job history, strictly scope-clipped. */
+  listJobs?(options?: ListJobsOptions): Promise<ListJobsResponse>;
+  /** `GET /v1/jobs/:id` — one job; 404 outside the caller's scope. */
+  getJob?(jobId: string): Promise<GetJobResponse>;
 
   listScopes(): Promise<ScopeRecord[]>;
   createScope(input: CreateScopeInput, signer?: PrincipalKeypair): Promise<ScopeRecord>;

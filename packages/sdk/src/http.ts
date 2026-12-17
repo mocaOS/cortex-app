@@ -81,6 +81,8 @@ import {
   type CreateWebhookInput,
   type CuratorCredential,
   type DeleteDocumentOptions,
+  type DaemonJobKind,
+  type DaemonJobView,
   type DeleteSourceResponse,
   type EnrichJobResponse,
   type EnrichInput,
@@ -92,6 +94,7 @@ import {
   type ForgetJobOptions,
   type ForgetRequest,
   type ForgetStatusResponse,
+  type GetJobResponse,
   type GitBrowseInput,
   type GitBrowseResult,
   type GitForgeVendor,
@@ -120,6 +123,8 @@ import {
   type IngestWaitOptions,
   type ListApiKeysOptions,
   type ListDocumentsOptions,
+  type ListJobsOptions,
+  type ListJobsResponse,
   type LookupEntityOptions,
   type PagePatchInput,
   type ProfileOptions,
@@ -998,6 +1003,41 @@ function certificateVerification(payload: unknown): { valid: boolean; issues: st
   return { valid, issues };
 }
 
+/** Normalise one unified job row (`GET /v1/jobs` / `GET /v1/jobs/:id`). */
+function daemonJobViewFrom(value: unknown): DaemonJobView | undefined {
+  const obj = asObject(value);
+  if (obj === undefined) return undefined;
+  const jobId = firstString(obj.jobId, obj.job_id, obj.id);
+  const kind = firstString(obj.kind);
+  const status = firstString(obj.status);
+  if (jobId === undefined || kind === undefined || status === undefined) return undefined;
+  const scopeId = firstString(obj.scopeId, obj.scope_id, obj.scope) ?? "";
+  const view: DaemonJobView = {
+    jobId,
+    scopeId,
+    kind: kind as DaemonJobKind,
+    status,
+    createdAt: numberField(obj.createdAt) ?? 0,
+  };
+  const lastStatus = firstString(obj.lastStatus);
+  if (lastStatus !== undefined) view.lastStatus = lastStatus;
+  const phase = firstString(obj.phase);
+  if (phase !== undefined) view.phase = phase;
+  if (obj.progress !== undefined) view.progress = obj.progress;
+  if (obj.result !== undefined) view.result = obj.result;
+  if (typeof obj.error === "string") view.error = obj.error;
+  else if (obj.error === null) view.error = null;
+  const startedAt = numberField(obj.startedAt);
+  if (startedAt !== undefined) view.startedAt = startedAt;
+  const heartbeatAt = numberField(obj.heartbeatAt);
+  if (heartbeatAt !== undefined) view.heartbeatAt = heartbeatAt;
+  const finishedAt = numberField(obj.finishedAt);
+  if (finishedAt !== undefined) view.finishedAt = finishedAt;
+  if (typeof obj.durable === "boolean") view.durable = obj.durable;
+  if (typeof obj.live === "boolean") view.live = obj.live;
+  return view;
+}
+
 /**
  * Remote Cortex client. Create with `new CortexHttpClient({ baseUrl })`.
  */
@@ -1207,6 +1247,72 @@ export class CortexHttpClient implements CortexClientInterface {
         ? { scopeId: this.writeScope(options.scopeId, "forgetAbort") }
         : {}),
     });
+  }
+
+  // ---- unified background jobs ----
+
+  /**
+   * `GET /v1/jobs` — newest-first page of durable + live background jobs.
+   *
+   * Filters and pagination are forwarded verbatim; the daemon validates
+   * `kind`/`status`, clamps `limit` to `1..200`, and clips rows to the API
+   * key's authorized scopes.
+   */
+  async listJobs(options: ListJobsOptions = {}): Promise<ListJobsResponse> {
+    const query = queryString({
+      kind: options.kind,
+      status: options.status,
+      scopeId: options.scopeId,
+      limit:
+        options.limit !== undefined && Number.isFinite(options.limit)
+          ? options.limit
+          : undefined,
+      offset:
+        options.offset !== undefined && Number.isFinite(options.offset)
+          ? options.offset
+          : undefined,
+    });
+    const payload = await this.request<unknown>("GET", `/v1/jobs${query}`);
+    const obj = asObject(payload);
+    if (obj === undefined) {
+      throw new CortexError("invalid_response", "GET /v1/jobs returned no object");
+    }
+    const jobs: DaemonJobView[] = [];
+    if (Array.isArray(obj.jobs)) {
+      for (const entry of obj.jobs) {
+        const job = daemonJobViewFrom(entry);
+        if (job !== undefined) jobs.push(job);
+      }
+    }
+    return {
+      success: obj.success !== false,
+      jobs,
+      total: numberField(obj.total) ?? jobs.length,
+      limit: numberField(obj.limit) ?? (options.limit !== undefined ? options.limit : 20),
+      offset: numberField(obj.offset) ?? (options.offset !== undefined ? options.offset : 0),
+      hasMore: obj.hasMore === true,
+    };
+  }
+
+  /** `GET /v1/jobs/:id` — one live or durable job; 404 outside the caller's scope. */
+  async getJob(jobId: string): Promise<GetJobResponse> {
+    const id = cleanId(jobId);
+    if (id.length === 0) {
+      throw new CortexError("invalid_request", "jobId is required");
+    }
+    const payload = await this.request<unknown>(
+      "GET",
+      `/v1/jobs/${encodeURIComponent(id)}`,
+    );
+    const obj = asObject(payload);
+    if (obj === undefined) {
+      throw new CortexError("invalid_response", "GET /v1/jobs/:id returned no object");
+    }
+    const job = daemonJobViewFrom(obj.job !== undefined ? obj.job : obj);
+    if (job === undefined) {
+      throw new CortexError("invalid_response", "GET /v1/jobs/:id returned no job");
+    }
+    return { success: obj.success !== false, job };
   }
 
   // ---- graph ----

@@ -751,6 +751,7 @@ Commands:
   work [list|add|claim|submit] Coordinate work orders
   watch [list|add|intent|handoff] Local watches, intents and handoffs
   scopes [list|create]        Inspect or create scopes (proxies to --daemon / the daemon URL env)
+  jobs [list|get <id>]        Inspect background ingest/enrich/reembed/forget jobs on a daemon
   verify                      Verify the Ed25519 audit hash chain offline
   approve <beliefId>          Off-agent human approval of one exact payloadHash
   worker                      Drain governed work orders with CORTEX_BUILDER_*
@@ -820,6 +821,16 @@ Archive options:
 
 Scopes options:
   --daemon <url>              Proxy list/create to that daemon (or ${DAEMON_URL_ENV})
+  --api-key <key>             Daemon key (or CORTEX_API_KEY)
+
+Jobs options:
+  list                        Recent background jobs, newest first (default)
+  get <id>                    One job by id (live progress or durable history)
+  --kind <k>                  ingest|enrich|reembed|forget
+  --status <s>                queued|running|completed|failed|aborted|interrupted
+  --scope <id>                Scope id filter
+  --limit <n> --offset <n>    Page size (default 20, max 200) and offset
+  --url <url>                 Daemon URL (or --daemon / ${DAEMON_URL_ENV})
   --api-key <key>             Daemon key (or CORTEX_API_KEY)
 
 Serve options:
@@ -2219,6 +2230,116 @@ async function commandScopesOverDaemon(
     };
   }
   throw new UsageError(`unknown scopes action "${action}"`);
+}
+
+async function resolveJobsDaemonTarget(
+  args: ParsedInvocation,
+  env: Record<string, string | undefined>,
+): Promise<RemoteDaemonTarget> {
+  const apiKeyRaw = flag(args, "api-key", "apiKey") ?? env.CORTEX_API_KEY;
+  const apiKey = apiKeyRaw !== undefined && apiKeyRaw.trim().length > 0 ? apiKeyRaw.trim() : undefined;
+  const url = resolveRemoteDaemonUrl(flag(args, "daemon", "url"), env);
+  if (url !== undefined) {
+    return { url, ...(apiKey !== undefined ? { apiKey } : {}) };
+  }
+  const target = await resolveProxyTarget(args, env);
+  if (target !== undefined) {
+    return { url: target.url, ...(target.apiKey !== undefined ? { apiKey: target.apiKey } : {}) };
+  }
+  throw new UsageError(
+    "cortex jobs requires a daemon: pass --url <url> (or --daemon) or start `cortex serve`",
+  );
+}
+
+function jobSummaryLine(job: JsonObject): string {
+  const jobId = String(job["jobId"] ?? "");
+  const kind = String(job["kind"] ?? "");
+  const status = String(job["status"] ?? "");
+  const scopeId = String(job["scopeId"] ?? "");
+  const phase = typeof job["phase"] === "string" && job["phase"].length > 0 ? ` phase=${job["phase"]}` : "";
+  const live = job["live"] === true ? " live" : "";
+  return `- ${jobId} [${kind}] ${status} scope=${scopeId}${phase}${live}`;
+}
+
+function jobDetailText(job: JsonObject): string {
+  const lines = [
+    `${String(job["jobId"] ?? "")} [${String(job["kind"] ?? "")}] ${String(job["status"] ?? "")}`,
+    `  scope: ${String(job["scopeId"] ?? "")}`,
+  ];
+  if (typeof job["phase"] === "string" && job["phase"].length > 0) {
+    lines.push(`  phase: ${job["phase"]}`);
+  }
+  if (job["lastStatus"] !== undefined) lines.push(`  lastStatus: ${String(job["lastStatus"])}`);
+  if (job["createdAt"] !== undefined) lines.push(`  createdAt: ${String(job["createdAt"])}`);
+  if (job["startedAt"] !== undefined) lines.push(`  startedAt: ${String(job["startedAt"])}`);
+  if (job["finishedAt"] !== undefined) lines.push(`  finishedAt: ${String(job["finishedAt"])}`);
+  if (job["error"] !== null && job["error"] !== undefined) {
+    lines.push(`  error: ${String(job["error"])}`);
+  }
+  return lines.join("\n");
+}
+
+/**
+ * `cortex jobs [list|get <id>]` — unified background job view over the daemon
+ * HTTP API (`GET /v1/jobs` and `GET /v1/jobs/:id`). Never opens local SQLite:
+ * the job ledger is the daemon's operational state, local or remote.
+ */
+async function commandJobs(
+  args: ParsedInvocation,
+  env: Record<string, string | undefined>,
+  options: { fetchImpl?: typeof fetch } = {},
+): Promise<CommandOutcome> {
+  const action = (args.positionals[0] ?? "list").toLowerCase();
+  if (action !== "list" && action !== "get") {
+    throw new UsageError(`unknown jobs action "${action}" (expected list or get)`);
+  }
+  const target = await resolveJobsDaemonTarget(args, env);
+  const requestOptions = {
+    timeoutMs: 30_000,
+    ...(options.fetchImpl !== undefined ? { fetchImpl: options.fetchImpl } : {}),
+  };
+  if (action === "get") {
+    const jobId = (args.positionals[1] ?? flag(args, "id", "job-id", "job") ?? "").trim();
+    if (jobId.length === 0) throw new UsageError("jobs get requires a job id");
+    const payload = await daemonRequest(
+      target,
+      "GET",
+      `/v1/jobs/${encodeURIComponent(jobId)}`,
+      requestOptions,
+    );
+    const job = asJsonObject(payload["job"]) ?? payload;
+    return {
+      data: { command: "jobs", action, mode: "daemon", daemonUrl: target.url, ...payload },
+      text: jobDetailText(job),
+    };
+  }
+  const kindRaw = flag(args, "kind");
+  const statusRaw = flag(args, "status");
+  const scopeRaw = flag(args, "scope");
+  const limitRaw = integerFlag(args, "limit");
+  const offsetRaw = integerFlag(args, "offset");
+  const params = new URLSearchParams();
+  if (kindRaw !== undefined && kindRaw.trim().length > 0) params.set("kind", kindRaw.trim());
+  if (statusRaw !== undefined && statusRaw.trim().length > 0) params.set("status", statusRaw.trim());
+  if (scopeRaw !== undefined && scopeRaw.trim().length > 0) params.set("scopeId", scopeRaw.trim());
+  if (limitRaw !== undefined) params.set("limit", String(limitRaw));
+  if (offsetRaw !== undefined) params.set("offset", String(offsetRaw));
+  const query = params.toString();
+  const payload = await daemonRequest(
+    target,
+    "GET",
+    `/v1/jobs${query.length > 0 ? `?${query}` : ""}`,
+    requestOptions,
+  );
+  const jobs = Array.isArray(payload["jobs"])
+    ? payload["jobs"].filter((entry): entry is JsonObject =>
+        typeof entry === "object" && entry !== null && !Array.isArray(entry),
+      )
+    : [];
+  return {
+    data: { command: "jobs", action, mode: "daemon", daemonUrl: target.url, ...payload },
+    text: jobs.length === 0 ? "No jobs." : jobs.map((job) => jobSummaryLine(job)).join("\n"),
+  };
 }
 
 function commandVerify(ctx: CliContext): CommandOutcome {
@@ -6530,6 +6651,8 @@ export async function runCli(argv: string[], io: CliRunIO = {}): Promise<CliRunR
         ctx = openCliContext(contextOptions);
         return output(await commandWatch(args, ctx, stdin));
       }
+      case "jobs":
+        return output(await commandJobs(args, env));
       case "scopes": {
         // An explicit `--daemon` / daemon URL env must always go over HTTP:
         // silently opening local SQLite would answer from the wrong store.
