@@ -1344,6 +1344,11 @@ export interface OnnxRerankerPreset {
    * the reranker always returns calibrated probabilities in `[0, 1]`.
    */
   applySigmoid?: boolean;
+  /**
+   * Maximum tokens per `(query, document)` pair passed to the tokenizer as
+   * `max_length`. Bounds CPU RAM on long documents; see the preset defaults.
+   */
+  maxLength?: number;
   license?: string;
   note?: string;
 }
@@ -1351,6 +1356,8 @@ export interface OnnxRerankerPreset {
 export const ONNX_RERANKER_PRESETS: Record<string, OnnxRerankerPreset> = {
   "ms-marco-minilm": {
     model: "Xenova/ms-marco-MiniLM-L-6-v2",
+    // BERT-style cross-encoder; 512 tokens is the trained context bound.
+    maxLength: 512,
     license: "Apache-2.0",
     note: "Compact English MS MARCO cross-encoder (sequence classification).",
   },
@@ -1360,22 +1367,63 @@ export const ONNX_RERANKER_PRESETS: Record<string, OnnxRerankerPreset> = {
     dtype: "fp32",
     // The HF single-label head returns raw logits through ONNX; calibrate them.
     applySigmoid: true,
+    // ModernBERT supports 8,192 ctx; 2,048 bounds CPU attention memory while
+    // keeping long passages useful.
+    maxLength: 2048,
     license: "MIT",
     note: "Zero-key multilingual cross-encoder: 114M ModernBERT, 8,192 ctx, 8 languages.",
   },
 };
 
-/** Minimal slice of the transformers.js `text-classification` pipeline. */
-export type OnnxTextClassificationPipeline = (
+/** Default max tokens per pair for custom models without a preset bound. */
+const DEFAULT_ONNX_RERANK_MAX_LENGTH = 512;
+/** Documents scored per ONNX forward pass. */
+const DEFAULT_ONNX_RERANK_BATCH_SIZE = 16;
+
+export interface OnnxTokenizerPairOptions {
+  text_pair: string[];
+  padding: boolean;
+  truncation: boolean;
+  max_length?: number;
+}
+
+export interface OnnxLogitsTensor {
+  readonly data: ArrayLike<number>;
+  readonly dims: readonly number[];
+}
+
+export interface OnnxModelOutput {
+  readonly logits?: OnnxLogitsTensor;
+}
+
+/**
+ * Minimal slice of the real transformers.js `text-classification` pipeline.
+ *
+ * In `@huggingface/transformers@3.x` the pipeline's callable `_call` does NOT
+ * support `[query, document]` text pairs (`text.replaceAll is not a function`).
+ * Pair scoring therefore tokenizes explicitly with `text_pair` and invokes the
+ * underlying model to read `logits` directly.
+ */
+export interface OnnxTextClassificationPipeline {
+  tokenizer(texts: string[], options: OnnxTokenizerPairOptions): unknown;
+  model(inputs: unknown): Promise<OnnxModelOutput>;
+}
+
+/** Legacy callable pipeline shape accepted from older injected fakes. */
+export type OnnxLegacyTextClassificationPipeline = (
   inputs: Array<[string, string]>,
   options?: Record<string, unknown>,
 ) => Promise<unknown>;
+
+export type OnnxAnyRerankerPipeline =
+  | OnnxTextClassificationPipeline
+  | OnnxLegacyTextClassificationPipeline;
 
 export type OnnxRerankerPipelineFactory = (
   task: "text-classification",
   model: string,
   options: Record<string, unknown>,
-) => Promise<OnnxTextClassificationPipeline>;
+) => Promise<OnnxAnyRerankerPipeline>;
 
 export interface OnnxLocalRerankerOptions {
   /** Named preset or a custom model id. Default preset: `ms-marco-minilm`. */
@@ -1384,12 +1432,18 @@ export interface OnnxLocalRerankerOptions {
   model?: string;
   device?: string;
   dtype?: string;
+  /** Documents per ONNX forward pass (default 16). */
+  batchSize?: number;
+  /** Max tokens per pair (defaults to the preset's bound, else 512). */
+  maxLength?: number;
   /** Injectable pipeline factory for hermetic tests. */
   pipelineFactory?: OnnxRerankerPipelineFactory;
   /** Injectable dynamic module loader for hermetic missing-dependency tests. */
   loadModule?: (specifier: string) => Promise<{ pipeline?: OnnxRerankerPipelineFactory }>;
   /** Fall back to `CpuCrossFeatureReranker` when ONNX is unavailable. Default `true`. */
   fallbackToCpu?: boolean;
+  /** Injectable warning sink for the one-time degraded-fallback notice. */
+  logger?: { warn(message: string): void };
 }
 
 export const ONNX_RERANKER_MISSING_DEPENDENCY_MESSAGE =
@@ -1411,23 +1465,17 @@ function isClassificationRow(value: unknown): value is ClassificationRow {
   );
 }
 
+/** Legacy callable-pipeline row scoring (kept for older injected fakes). */
 function scoreOutputGroup(group: unknown, applySigmoid: boolean): number {
   const items = Array.isArray(group) ? group : [group];
   const rows = items.filter(isClassificationRow);
   if (rows.length === 0) return 0;
-  // A single-label head emits exactly one row whose label is arbitrary
-  // (`LABEL_0`) and whose value is the relevance logit. Reading that row as the
-  // negative class (the historical two-class reading) would invert a strong
-  // match into ~0, so `applySigmoid` presets take the row as-is.
   if (applySigmoid && rows.length === 1) return calibrateScore(rows[0]?.score ?? 0, true);
   const positive = rows.find((row) => /label_1|positive|relevant|true/iu.test(row.label ?? ""));
   if (positive) return calibrateScore(positive.score ?? 0, applySigmoid);
   const negative = rows.find((row) => /label_0|negative|irrelevant|false/iu.test(row.label ?? ""));
   if (negative) {
     const score = negative.score ?? 0;
-    // Probabilities: invert the negative class. Logits: the complement of the
-    // sigmoid, never `sigmoid(1 - logit)` — the latter is not monotone in the
-    // logit and compresses the useful range.
     return applySigmoid ? 1 - sigmoid(score) : clamp01(1 - score);
   }
   return calibrateScore(Math.max(...rows.map((row) => row.score ?? 0)), applySigmoid);
@@ -1440,40 +1488,164 @@ function sigmoid(value: number): number {
 }
 
 /**
- * Maps a cross-encoder score into `[0, 1]`.
+ * Maps a legacy cross-encoder probability/logit into `[0, 1]`.
  *
  * A head that emits probabilities (no `applySigmoid`) only needs the clamp.
- * A head that emits raw logits gets the logistic applied **unconditionally**:
- * the sigmoid is strictly monotone, so `-2.0 → 0.119`, `0 → 0.5`,
- * `1.5 → 0.818`, `3.5 → 0.971`. Keeping values in `[0, 1]` untouched would
- * break exactly that ordering (`logit 1.5` would score below `logit 1.0`, and
- * `logit 0` below `logit -0.1`), which a raw-logit head cannot tolerate.
+ * A head that emits raw logits gets the logistic applied unconditionally so
+ * ordering stays monotone across the `[0, 1]` boundary.
  */
 function calibrateScore(value: number, applySigmoid: boolean): number {
   return applySigmoid ? sigmoid(value) : clamp01(value);
 }
 
 /**
+ * Numerically-stable softmax row probabilities.
+ *
+ * Subtracts the row max before `exp` so large logits cannot overflow.
+ * Non-finite entries contribute zero; an all-missing row scores zero.
+ */
+function stableSoftmaxRow(
+  data: ArrayLike<number>,
+  offset: number,
+  count: number,
+): number[] {
+  let max = Number.NEGATIVE_INFINITY;
+  for (let index = 0; index < count; index += 1) {
+    const value = Number(data[offset + index]);
+    if (Number.isFinite(value) && value > max) max = value;
+  }
+  if (!Number.isFinite(max)) return new Array<number>(count).fill(0);
+  let sum = 0;
+  for (let index = 0; index < count; index += 1) {
+    const value = Number(data[offset + index]);
+    if (Number.isFinite(value)) sum += Math.exp(value - max);
+  }
+  if (!Number.isFinite(sum) || sum <= 0) return new Array<number>(count).fill(0);
+  const probabilities = new Array<number>(count);
+  for (let index = 0; index < count; index += 1) {
+    const value = Number(data[offset + index]);
+    probabilities[index] = Number.isFinite(value) ? Math.exp(value - max) / sum : 0;
+  }
+  return probabilities;
+}
+
+/**
+ * Convert one tokenizer/model call's `logits` tensor into calibrated scores.
+ *
+ * `logits.dims = [rows, numLabels]`:
+ *   - `numLabels === 1`: `sigmoid(logit)` (single-label cross-encoders such as
+ *     `hs-rerank-1` and Xenova `ms-marco-MiniLM-L-6-v2`)
+ *   - `numLabels === 2`: stable softmax `P(class 1)` (positive class)
+ *   - `numLabels > 2`: stable softmax max-class probability
+ */
+function logitsToScores(output: OnnxModelOutput | undefined, expectedRows: number): number[] {
+  const tensor = output?.logits;
+  if (
+    tensor === undefined ||
+    tensor === null ||
+    typeof tensor !== "object" ||
+    tensor.data === undefined ||
+    tensor.data === null ||
+    tensor.dims === undefined ||
+    tensor.dims === null ||
+    tensor.dims.length < 1
+  ) {
+    throw new Error("OnnxLocalReranker: model returned no logits tensor");
+  }
+  const rows = Number(tensor.dims[0]);
+  const numLabels = tensor.dims.length >= 2 ? Number(tensor.dims[1]) : 1;
+  if (rows !== expectedRows) {
+    throw new Error(
+      `OnnxLocalReranker: model returned ${rows} score rows for ${expectedRows} query/document pairs`,
+    );
+  }
+  if (!Number.isInteger(numLabels) || numLabels < 1) {
+    throw new Error(
+      `OnnxLocalReranker: model returned invalid logits dims [${Array.from(tensor.dims).join(", ")}]`,
+    );
+  }
+  if (tensor.data.length < rows * numLabels) {
+    throw new Error(
+      `OnnxLocalReranker: logits data length ${tensor.data.length} does not match dims [${Array.from(tensor.dims).join(", ")}]`,
+    );
+  }
+  const scores: number[] = new Array<number>(rows);
+  for (let row = 0; row < rows; row += 1) {
+    const offset = row * numLabels;
+    if (numLabels === 1) {
+      scores[row] = sigmoid(Number(tensor.data[offset] ?? 0));
+    } else if (numLabels === 2) {
+      const probabilities = stableSoftmaxRow(tensor.data, offset, 2);
+      scores[row] = clamp01(probabilities[1] ?? 0);
+    } else {
+      const probabilities = stableSoftmaxRow(tensor.data, offset, numLabels);
+      let best = 0;
+      for (const probability of probabilities) {
+        if (probability > best) best = probability;
+      }
+      scores[row] = clamp01(best);
+    }
+  }
+  return scores;
+}
+
+/** Concise, single-line error text for degraded state and warnings. */
+function errorDetailText(error: unknown): string {
+  if (error instanceof Error) {
+    const code = (error as { code?: unknown }).code;
+    const prefix = error.name && error.name !== "Error" ? `${error.name}: ` : "";
+    return `${prefix}${typeof code === "string" ? `${code}: ` : ""}${error.message}`;
+  }
+  if (typeof error === "object" && error !== null) {
+    const record = error as { code?: unknown; message?: unknown };
+    const code = typeof record.code === "string" ? `${record.code}: ` : "";
+    return `${code}${String(record.message ?? error)}`;
+  }
+  return String(error);
+}
+
+function shortErrorDetail(error: unknown, maxLength = 300): string {
+  const detail = errorDetailText(error).replace(/\s+/gu, " ").trim();
+  if (detail.length <= maxLength) return detail;
+  return `${detail.slice(0, maxLength - 1)}…`;
+}
+
+function isMissingOptionalDependency(error: unknown): boolean {
+  const detail = errorDetailText(error);
+  if (detail.includes(ONNX_RERANKER_MISSING_DEPENDENCY_MESSAGE)) return true;
+  return /(?:MODULE_NOT_FOUND|ERR_MODULE_NOT_FOUND|Cannot find package|Cannot find module|requires the optional '@huggingface\/transformers' package)/iu.test(
+    detail,
+  );
+}
+
+/**
  * Optional local CPU ONNX cross-encoder.
  *
- * Stamps `id = "onnx-rerank:<model>"`. With `fallbackToCpu` (default) a
- * missing `@huggingface/transformers` install silently delegates to
- * `CpuCrossFeatureReranker`; with `fallbackToCpu: false` it throws one
- * actionable error instead.
+ * Stamps `id = "onnx-rerank:<model>"` and scores real `(query, document)`
+ * pairs through `pipeline.tokenizer(..., { text_pair })` + `pipeline.model()`.
+ * With `fallbackToCpu` (default) a missing package or runtime scoring error
+ * delegates to `CpuCrossFeatureReranker`, logs one warning, and exposes honest
+ * degraded state (`degraded`, `degradedReason`, `effectiveMode: "cpu"`); with
+ * `fallbackToCpu: false` it throws an error that distinguishes the two causes.
  */
 export class OnnxLocalReranker implements Reranker {
   readonly id: string;
-  readonly mode = "onnx" as const;
   readonly model: string;
   readonly preset?: string;
   private readonly device: string;
   private readonly dtype: string;
   private readonly applySigmoid: boolean;
+  private readonly batchSize: number;
+  private readonly maxLength: number;
   private readonly pipelineFactory?: OnnxRerankerPipelineFactory;
   private readonly loadModule?: (specifier: string) => Promise<{ pipeline?: OnnxRerankerPipelineFactory }>;
   private readonly fallbackToCpu: boolean;
+  private readonly logger: { warn(message: string): void };
   private readonly cpuFallback = new CpuCrossFeatureReranker();
-  private pipeline?: Promise<OnnxTextClassificationPipeline>;
+  private pipeline?: Promise<OnnxAnyRerankerPipeline>;
+  private _degraded = false;
+  private _degradedReason?: string;
+  private _warnedFallback = false;
 
   constructor(options: OnnxLocalRerankerOptions = {}) {
     const presetName =
@@ -1488,13 +1660,49 @@ export class OnnxLocalReranker implements Reranker {
     // without an explicit dtype keeps the historical `q8` default.
     this.dtype = preset?.dtype ?? options.dtype ?? "q8";
     this.applySigmoid = preset?.applySigmoid ?? false;
+    this.batchSize =
+      typeof options.batchSize === "number" &&
+      Number.isFinite(options.batchSize) &&
+      options.batchSize >= 1
+        ? Math.floor(options.batchSize)
+        : DEFAULT_ONNX_RERANK_BATCH_SIZE;
+    const requestedMaxLength = options.maxLength ?? preset?.maxLength;
+    this.maxLength =
+      typeof requestedMaxLength === "number" &&
+      Number.isFinite(requestedMaxLength) &&
+      requestedMaxLength >= 1
+        ? Math.floor(requestedMaxLength)
+        : DEFAULT_ONNX_RERANK_MAX_LENGTH;
     this.pipelineFactory = options.pipelineFactory;
     this.loadModule = options.loadModule;
     this.fallbackToCpu = options.fallbackToCpu ?? true;
+    this.logger = options.logger ?? {
+      warn: (message: string) => console.warn(message),
+    };
     this.id = `onnx-rerank:${this.model}`;
   }
 
-  private async loadPipeline(): Promise<OnnxTextClassificationPipeline> {
+  /** Active execution mode: `"cpu"` once ONNX has fallen back, else `"onnx"`. */
+  get effectiveMode(): "cpu" | "onnx" {
+    return this._degraded ? "cpu" : "onnx";
+  }
+
+  /** Mode advertised to fusion trust; matches `effectiveMode`. */
+  get mode(): "cpu" | "onnx" {
+    return this.effectiveMode;
+  }
+
+  /** True after ONNX scoring failed and the CPU fallback took over. */
+  get degraded(): boolean {
+    return this._degraded;
+  }
+
+  /** Concise reason for the degraded state, when degraded. */
+  get degradedReason(): string | undefined {
+    return this._degradedReason;
+  }
+
+  private async loadPipeline(): Promise<OnnxAnyRerankerPipeline> {
     if (!this.pipeline) {
       const factory =
         this.pipelineFactory ?? (await loadTransformersPipelineFactory(this.loadModule));
@@ -1506,6 +1714,7 @@ export class OnnxLocalReranker implements Reranker {
     return this.pipeline;
   }
 
+  /** Legacy callable pipeline output normaliser. */
   private normalizeOutput(output: unknown, expected: number): number[] {
     let groups: unknown[];
     if (expected === 1 && Array.isArray(output) && output.every(isClassificationRow)) {
@@ -1527,9 +1736,54 @@ export class OnnxLocalReranker implements Reranker {
 
   private async scoreDocuments(query: string, documents: string[]): Promise<number[]> {
     const pipeline = await this.loadPipeline();
-    const pairs: Array<[string, string]> = documents.map((document) => [query, document]);
-    const output = await pipeline(pairs, { top_k: undefined });
-    return this.normalizeOutput(output, pairs.length);
+    if (typeof pipeline === "function") {
+      const pairs: Array<[string, string]> = documents.map((document) => [query, document]);
+      const output = await pipeline(pairs, { top_k: undefined });
+      return this.normalizeOutput(output, pairs.length);
+    }
+    if (typeof pipeline.tokenizer !== "function" || typeof pipeline.model !== "function") {
+      throw new Error(
+        "OnnxLocalReranker: pipeline does not expose tokenizer()/model() for pair scoring",
+      );
+    }
+    const scores: number[] = [];
+    for (let start = 0; start < documents.length; start += this.batchSize) {
+      const batch = documents.slice(start, start + this.batchSize);
+      const inputs = pipeline.tokenizer(
+        batch.map(() => query),
+        {
+          text_pair: batch,
+          padding: true,
+          truncation: true,
+          max_length: this.maxLength,
+        },
+      );
+      const output = await pipeline.model(inputs);
+      scores.push(...logitsToScores(output, batch.length));
+    }
+    return scores;
+  }
+
+  private errorMessage(error: unknown): string {
+    const missing = isMissingOptionalDependency(error);
+    const detail = shortErrorDetail(error);
+    if (missing) {
+      if (detail.includes("Install it with")) {
+        return (
+          `OnnxLocalReranker: local ONNX reranking is unavailable (${detail}) ` +
+          "Set `fallbackToCpu: true` to use the built-in CPU reranker."
+        );
+      }
+      return (
+        `OnnxLocalReranker: local ONNX reranking is unavailable (${detail}). ` +
+        `${ONNX_RERANKER_MISSING_DEPENDENCY_MESSAGE} ` +
+        "Set `fallbackToCpu: true` to use the built-in CPU reranker."
+      );
+    }
+    return (
+      `OnnxLocalReranker: local ONNX reranking failed (${detail}). ` +
+      "Set `fallbackToCpu: true` to use the built-in CPU reranker."
+    );
   }
 
   async rerank(query: string, documents: string[], topN?: number): Promise<RerankResult[]> {
@@ -1537,13 +1791,20 @@ export class OnnxLocalReranker implements Reranker {
     let scores: number[];
     try {
       scores = await this.scoreDocuments(query, documents);
+      // A later success clears the degraded latch so callers see honest state.
+      this._degraded = false;
+      this._degradedReason = undefined;
     } catch (error) {
       if (!this.fallbackToCpu) {
-        const detail = error instanceof Error ? error.message : String(error);
-        throw new Error(
-          `OnnxLocalReranker: local ONNX reranking is unavailable (${detail}). ` +
-            "Install the optional '@huggingface/transformers' package or inject a " +
-            "`pipelineFactory`; set `fallbackToCpu: true` to use the built-in CPU reranker.",
+        throw new Error(this.errorMessage(error));
+      }
+      this._degraded = true;
+      this._degradedReason = shortErrorDetail(error);
+      if (!this._warnedFallback) {
+        this._warnedFallback = true;
+        this.logger.warn(
+          `OnnxLocalReranker: ONNX scoring for ${this.model} failed (${this._degradedReason}); ` +
+            "falling back to CpuCrossFeatureReranker (effectiveMode=cpu).",
         );
       }
       return this.cpuFallback.rerank(query, documents, topN);
@@ -1570,8 +1831,15 @@ async function loadTransformersPipelineFactory(
       throw new Error("module has no `pipeline` export");
     }
     return module.pipeline;
-  } catch {
-    throw new Error(ONNX_RERANKER_MISSING_DEPENDENCY_MESSAGE);
+  } catch (error) {
+    if (isMissingOptionalDependency(error)) {
+      throw new Error(ONNX_RERANKER_MISSING_DEPENDENCY_MESSAGE);
+    }
+    const detail = shortErrorDetail(error);
+    throw new Error(
+      `OnnxLocalReranker: failed to load '@huggingface/transformers' (${detail}). ` +
+        "The package is installed but could not be initialised.",
+    );
   }
 }
 

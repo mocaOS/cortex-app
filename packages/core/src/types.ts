@@ -9,6 +9,25 @@
 import type { ScopeOntology } from "./ontology.ts";
 import type { EvidenceLocator } from "./evidence-locator.ts";
 
+/**
+ * Honest runtime state on the pluggable `Reranker` contract.
+ *
+ * Additive optional fields: a reranker may degrade at runtime (e.g.
+ * `OnnxLocalReranker` falling back to `CpuCrossFeatureReranker`) and advertise
+ * the effective mode so the engine never treats degraded CPU heuristic scores
+ * as neural-calibrated.
+ */
+declare module "./reranker.ts" {
+  interface Reranker {
+    /** Effective execution mode after runtime degradation, when it differs from `mode`. */
+    readonly effectiveMode?: "cpu" | "http" | "onnx";
+    /** True once the reranker has fallen back to a degraded path. */
+    readonly degraded?: boolean;
+    /** Concise, sanitized reason for the degraded state. */
+    readonly degradedReason?: string;
+  }
+}
+
 export type ScopeKind = "private" | "team" | "org";
 
 export interface ScopePolicy {
