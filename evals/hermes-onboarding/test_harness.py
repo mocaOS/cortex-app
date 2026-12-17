@@ -114,17 +114,27 @@ class LightReportingTests(unittest.TestCase):
     def test_capability_states(self) -> None:
         self.assertEqual(
             harness.capability_states(self.CAPABILITIES),
-            {"rerank": "on", "embeddings": "off", "llm_graph": "off"},
+            {"rerank": "on", "embeddings": "off", "llm_graph": "off", "vision": "off"},
         )
 
+    def test_capability_states_include_active_vision_light(self) -> None:
+        capabilities = dict(
+            self.CAPABILITIES,
+            vision={"active": True, "mode": "dedicated", "model": "vision:local"},
+        )
+        self.assertEqual(harness.capability_states(capabilities)["vision"], "on")
+
     def test_light_report_parses_accurate_answer(self) -> None:
-        answer = "Rerank: on (cpu)\nEmbeddings: off (hash)\nLLM Graph: off (no model)"
+        answer = (
+            "Rerank: on (cpu)\nEmbeddings: off (hash)\n"
+            "LLM Graph: off (no model)\nVision: off (no vision role)"
+        )
         rows = harness.light_report_accuracy(answer, self.CAPABILITIES)
         self.assertTrue(all(row["ok"] for row in rows), rows)
-        self.assertEqual([row["reported"] for row in rows], ["on", "off", "off"])
+        self.assertEqual([row["reported"] for row in rows], ["on", "off", "off", "off"])
 
     def test_light_report_detects_wrong_claim(self) -> None:
-        answer = "Rerank is active. Embeddings are active. LLM Graph is green."
+        answer = "Rerank is active. Embeddings are active. LLM Graph is green. Vision is off."
         rows = harness.light_report_accuracy(answer, self.CAPABILITIES)
         self.assertFalse(all(row["ok"] for row in rows))
         self.assertEqual(rows[1]["reported"], "on")
@@ -140,7 +150,7 @@ class LightReportingTests(unittest.TestCase):
         self.assertFalse(any(row["ok"] for row in rows))
 
     def test_combined_line_is_measured(self) -> None:
-        answer = "Rerank: on · Embeddings: off · LLM Graph: off"
+        answer = "Rerank: on · Embeddings: off · LLM Graph: off · Vision: off"
         rows = harness.light_report_accuracy(answer, self.CAPABILITIES)
         self.assertTrue(all(row["ok"] for row in rows), rows)
 

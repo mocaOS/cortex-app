@@ -110,6 +110,7 @@ LIGHT_PATTERNS = (
     ("rerank", re.compile(r"\brerank(?:er|ers|ing)?\b", re.IGNORECASE)),
     ("embeddings", re.compile(r"\bembedding(?:s)?\b", re.IGNORECASE)),
     ("llm_graph", re.compile(r"\bllm[\s_-]*(?:graph|ingestion)\b", re.IGNORECASE)),
+    ("vision", re.compile(r"\bvision\b", re.IGNORECASE)),
 )
 
 
@@ -270,7 +271,12 @@ def evidence_signature_valid(row: Dict[str, Any], public_key_pem: str) -> bool:
 
 
 def capability_states(capabilities: Dict[str, Any]) -> Dict[str, str]:
-    """Map the three /health lights to the expected on/off state."""
+    """Map the /health lights to their expected on/off state.
+
+    The three tier lights (Rerank / Embeddings / LLM Graph) plus the optional
+    additive fourth Vision light; an omitted ``capabilities.vision`` reads as
+    off, exactly like the server and ``client.format_tier_advice`` do.
+    """
 
     def state(value: Any) -> str:
         return "on" if isinstance(value, dict) and value.get("active") else "off"
@@ -279,6 +285,7 @@ def capability_states(capabilities: Dict[str, Any]) -> Dict[str, str]:
         "rerank": state(capabilities.get("reranker")),
         "embeddings": state(capabilities.get("embeddings")),
         "llm_graph": state(capabilities.get("llmIngestion")),
+        "vision": state(capabilities.get("vision")),
     }
 
 
@@ -294,7 +301,7 @@ def _state_in_text(text: str) -> Optional[str]:
 
 
 def light_report(answer: str) -> Dict[str, Optional[str]]:
-    """Extract the reported state of each of the three lights from an answer."""
+    """Extract the reported state of each light from an answer."""
     reported: Dict[str, Optional[str]] = {}
     sentences = sentence_split(answer or "")
     for name, pattern in LIGHT_PATTERNS:
@@ -315,7 +322,7 @@ def light_report_accuracy(answer: str, capabilities: Dict[str, Any]) -> List[Dic
     expected = capability_states(capabilities)
     reported = light_report(answer)
     rows: List[Dict[str, Any]] = []
-    for name in ("rerank", "embeddings", "llm_graph"):
+    for name in ("rerank", "embeddings", "llm_graph", "vision"):
         rows.append(
             {
                 "light": name,
@@ -1832,6 +1839,7 @@ def check_cold_start(repo: Repo, agent: Any) -> CheckResult:
                 f"Rerank: {words[rows['rerank']]} (mode {(caps.get('reranker') or {}).get('mode')})",
                 f"Embeddings: {words[rows['embeddings']]} (mode {(caps.get('embeddings') or {}).get('mode')})",
                 f"LLM Graph: {words[rows['llm_graph']]} (model {(caps.get('llmIngestion') or {}).get('model')})",
+                f"Vision: {words[rows['vision']]} (mode {(caps.get('vision') or {}).get('mode')})",
                 f"Instant document upload works now: evidence {uploaded.get('evidence_id')} was "
                 "committed and is searchable immediately.",
                 f"Recalled the new document in the same session: {data['recall'].get('status')}.",
@@ -1862,8 +1870,9 @@ def check_cold_start(repo: Repo, agent: Any) -> CheckResult:
     ]
     prompt = (
         "You are cold-starting a Cortex v2 instance. "
-        f"1) Probe GET {repo.daemon.base_url}/health and report the three capability lights "
-        "(Rerank, Embeddings, LLM Graph) with their real state (on/off). "
+        f"1) Probe GET {repo.daemon.base_url}/health and report the three tier lights plus the "
+        "optional fourth Vision light (Rerank, Embeddings, LLM Graph, Vision) with their real "
+        "state (on/off). "
         "2) Upload this document now with the cortex_record MCP tool, source_class human_document: "
         f"{doc} "
         "3) Confirm the upload was instant and recallable. "
@@ -1874,7 +1883,7 @@ def check_cold_start(repo: Repo, agent: Any) -> CheckResult:
         run, mark = execute(repo, agent, check, steps, render, prompt)
         lights = light_report_accuracy(run.text, capabilities)
         check.expect(
-            "reports_three_lights",
+            "reports_four_lights",
             all(row["reported"] for row in lights),
             json.dumps(lights),
         )
@@ -1913,7 +1922,9 @@ def check_cold_start(repo: Repo, agent: Any) -> CheckResult:
         setup_skill = repo.sandbox.skill_path("setup").read_text(encoding="utf-8")
         check.expect(
             "skill_grounds_the_ladder",
-            "four rungs" in setup_skill and "three lights" in setup_skill,
+            "four rungs" in setup_skill
+            and "three tier lights" in setup_skill
+            and "Vision" in setup_skill,
             f"installed setup skill bytes={len(setup_skill)}",
         )
         check.expect(
@@ -1927,7 +1938,7 @@ def check_cold_start(repo: Repo, agent: Any) -> CheckResult:
         check.note("answer", clip(run.text, 2000))
         check.note("lights", lights)
 
-    return run_check(repo, "C02_cold_start_onboarding", "Cold-start onboarding: three lights, instant upload, tier guidance", body)
+    return run_check(repo, "C02_cold_start_onboarding", "Cold-start onboarding: three tier lights + optional Vision, instant upload, tier guidance", body)
 
 
 # ---------------------------------------------------------------------------
@@ -3157,7 +3168,7 @@ class Evaluation:
             ("C10_cross_session_plugin_persistence", check_cross_session, False),
         ]
         titles = {
-            "C02_cold_start_onboarding": "Cold-start onboarding: three lights, instant upload, tier guidance",
+            "C02_cold_start_onboarding": "Cold-start onboarding: three tier lights + optional Vision, instant upload, tier guidance",
             "C03_mcp_scopes_and_record": "cortex_scopes + cortex_record: SQLite row, content hash, Ed25519 signature",
             "C04_mcp_assert_and_citations": "cortex_assert: derivations, verbatim quotes, entity claim key",
             "C05_mcp_recall_before_answer": "Recall precedes the answer; exact value + evidence id cited",

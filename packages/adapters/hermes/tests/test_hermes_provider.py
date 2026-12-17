@@ -1588,6 +1588,110 @@ class TestTierAdvice(unittest.TestCase):
         self.assertFalse(empty["ok"])
         self.assertEqual("unknown", empty["tier"])
 
+    def test_missing_vision_capability_reads_as_an_off_fourth_light(self) -> None:
+        advice = self._advice(json.loads(json.dumps(DEFAULT_HEALTH)))
+        vision = advice["lights"]["vision"]
+        self.assertFalse(vision["on"])
+        self.assertFalse(vision["degraded"])
+        self.assertEqual("off", vision["kind"])
+        self.assertIsNone(vision["model"])
+        self.assertIsNone(vision["reason"])
+        self.assertEqual("Vision (off)", vision["label"])
+        self.assertTrue(advice["lightLine"].endswith("[⚪ Vision (off)]"))
+        self.assertEqual("A", advice["tier"])
+
+    def test_active_vision_light_is_additive_and_never_changes_tier(self) -> None:
+        baseline = json.loads(json.dumps(DEFAULT_HEALTH))
+        with_vision = json.loads(json.dumps(DEFAULT_HEALTH))
+        with_vision["capabilities"]["vision"] = {
+            "active": True,
+            "mode": "dedicated",
+            "model": "vision:local",
+            "concurrency": 2,
+            "reason": None,
+        }
+        base_advice = self._advice(baseline)
+        advice = self._advice(with_vision)
+        self.assertEqual(base_advice["tier"], advice["tier"])
+        self.assertEqual("A", advice["tier"])
+        self.assertEqual(
+            [hint["tier"] for hint in base_advice["next"]],
+            [hint["tier"] for hint in advice["next"]],
+        )
+        vision = advice["lights"]["vision"]
+        self.assertTrue(vision["on"])
+        self.assertFalse(vision["degraded"])
+        self.assertEqual("dedicated", vision["kind"])
+        self.assertEqual("vision:local", vision["model"])
+        self.assertIsNone(vision["reason"])
+        self.assertEqual("Vision", vision["label"])
+        self.assertTrue(advice["lightLine"].endswith("[🟢 Vision]"))
+        self.assertTrue(any(line.startswith("Vision:") for line in advice["now"]))
+
+    def test_degraded_vision_light_is_warned_without_changing_tier(self) -> None:
+        health = json.loads(json.dumps(DEFAULT_HEALTH))
+        health["capabilities"]["vision"] = {
+            "active": True,
+            "degraded": True,
+            "mode": "dedicated",
+            "model": "vision:local",
+            "reason": "vision_probe_failed",
+        }
+        advice = self._advice(health)
+        self.assertEqual("A", advice["tier"])
+        vision = advice["lights"]["vision"]
+        self.assertFalse(vision["on"])
+        self.assertTrue(vision["degraded"])
+        self.assertEqual("dedicated", vision["kind"])
+        self.assertEqual("vision_probe_failed", vision["reason"])
+        self.assertEqual("Vision (degraded)", vision["label"])
+        self.assertTrue(advice["lightLine"].endswith("[🟠 Vision (degraded)]"))
+        self.assertTrue(any("Vision: degraded" in line for line in advice["now"]))
+
+    def test_inactive_vision_light_reports_reason_and_alias_shape(self) -> None:
+        health = json.loads(json.dumps(DEFAULT_HEALTH))
+        health["capabilities"]["vision"] = {
+            "active": False,
+            "mode": "off",
+            "model": None,
+            "reason": "vision_unconfigured",
+        }
+        advice = self._advice(health)
+        self.assertEqual("A", advice["tier"])
+        vision = advice["lights"]["vision"]
+        self.assertFalse(vision["on"])
+        self.assertFalse(vision["degraded"])
+        self.assertEqual("off", vision["kind"])
+        self.assertEqual("vision_unconfigured", vision["reason"])
+        self.assertEqual("Vision (off)", vision["label"])
+        self.assertTrue(advice["lightLine"].endswith("[⚪ Vision (off)]"))
+
+        alias = self._advice(
+            {
+                "capabilities": {
+                    "tier": "basic",
+                    "visionLight": {"on": True, "kind": "fallback", "model": "builder:v1"},
+                }
+            }
+        )
+        self.assertEqual("A", alias["tier"])
+        self.assertTrue(alias["lights"]["vision"]["on"])
+        self.assertEqual("fallback", alias["lights"]["vision"]["kind"])
+        self.assertEqual("builder:v1", alias["lights"]["vision"]["model"])
+        self.assertIn("[🟢 Vision]", alias["lightLine"])
+
+    def test_vision_light_never_leaks_urls_or_keys(self) -> None:
+        health = json.loads(json.dumps(DEFAULT_HEALTH))
+        health["capabilities"]["vision"] = {
+            "active": True,
+            "mode": "dedicated",
+            "model": "vision:local",
+            "reason": "https://user:secret@vision.example/v1",
+        }
+        dumped = json.dumps(self._advice(health), ensure_ascii=False)
+        self.assertNotIn("://", dumped)
+        self.assertNotIn("secret", dumped)
+
     def test_no_benchmark_numbers_urls_or_keys_are_hardcoded(self) -> None:
         for health in (
             json.loads(json.dumps(DEFAULT_HEALTH)),
@@ -1646,25 +1750,54 @@ class TestPluginYaml(unittest.TestCase):
         for hook in hooks:
             self.assertTrue(callable(getattr(provider, hook, None)), f"missing hook {hook}")
 
+    def test_capabilities_is_a_list_of_non_empty_capability_ids(self) -> None:
+        capabilities = _yaml_block_items(self.text, "capabilities")
+        self.assertTrue(capabilities, "capabilities list must not be empty")
+        for capability in capabilities:
+            self.assertIsInstance(capability, str)
+            self.assertTrue(capability.strip())
+        for expected in ("memory", "tools", "hooks", "cli", "network"):
+            self.assertIn(expected, capabilities)
+        # Hermes logs "manifest 'capabilities' must be a list, got dict —
+        # ignoring" for a mapping; assert the block is never a mapping.
+        block = _yaml_block_text(self.text, "capabilities")
+        self.assertNotIn(":", block)
+        self.assertNotIn("\t", block)
+
     def test_capabilities_match_registered_tools(self) -> None:
-        tools = _yaml_block_items(self.text, "capabilities", nested="tools")
+        tools = _yaml_block_items(self.text, "provides_tools")
         provider = plugin.CortexMemoryProvider()
         registered = sorted(schema["name"] for schema in provider.get_tool_schemas())
         self.assertEqual(registered, sorted(tools))
 
-        env = _yaml_block_items(self.text, "capabilities", nested="env")
+        provides_hooks = _yaml_block_items(self.text, "provides_hooks")
+        self.assertEqual(_yaml_block_items(self.text, "hooks"), provides_hooks)
+        for expected in (
+            "system_prompt_block",
+            "prefetch",
+            "queue_prefetch",
+            "sync_turn",
+            "on_pre_compress",
+            "on_session_switch",
+            "on_session_end",
+            "shutdown",
+        ):
+            self.assertIn(expected, provides_hooks)
+
+        env = _yaml_block_items(self.text, "requires_env")
         for expected in ("CORTEX_URL", "CORTEX_API_KEY", "CORTEX_SCOPE"):
             self.assertIn(expected, env)
 
         self.assertIn("pre_compress_checkpoint_api_version: 2", self.text)
+        self.assertEqual("2", self.top.get("pre_compress_checkpoint_api_version"))
         self.assertEqual(2, provider.pre_compress_checkpoint_api_version)
 
     def test_network_egress_is_declared_accurately(self) -> None:
-        network = _yaml_block_items(self.text, "capabilities", nested="network")
+        network = _yaml_block_items(self.text, "network")
         self.assertIn("http://127.0.0.1:8787", network)
         self.assertIn("$CORTEX_URL", network)
         self.assertNotIn("https://api.", self.text)
-        notes = _yaml_block_text(self.text, "capabilities")
+        notes = _yaml_block_text(self.text, "network_notes")
         self.assertIn("loopback", notes)
         self.assertIn("no telemetry", notes.lower())
 
@@ -1870,13 +2003,46 @@ class TestCli(ProviderTestBase):
         self.assertTrue(advice["ok"])
         self.assertEqual("A", advice["tier"])
         self.assertIn("Rerank (CPU)", advice["lightLine"])
+        self.assertIn("Vision (off)", advice["lightLine"])
         self.assertEqual("rerank:cpu-local", advice["models"]["reranker"])
         self.assertTrue(advice["next"])
 
         human_code, human_out = _run_cli(self._argv("verify"))
         self.assertEqual(0, human_code)
         self.assertIn("lights:", human_out)
+        self.assertIn("Vision (off)", human_out)
         self.assertIn("next B:", human_out)
+
+    def test_verify_and_status_surface_active_vision_light(self) -> None:
+        self.state.health_response["capabilities"]["vision"] = {
+            "active": True,
+            "mode": "dedicated",
+            "model": "vision:local",
+            "concurrency": 2,
+            "reason": None,
+        }
+        code, out = _run_cli(self._argv("verify", "--json"))
+        payload = json.loads(out)
+        advice = payload["tier_advice"]
+        self.assertEqual(0, code)
+        self.assertEqual("A", advice["tier"])
+        self.assertTrue(advice["lights"]["vision"]["on"])
+        self.assertEqual("vision:local", advice["lights"]["vision"]["model"])
+        self.assertIn("[🟢 Vision]", advice["lightLine"])
+
+        human_code, human_out = _run_cli(self._argv("verify"))
+        self.assertEqual(0, human_code)
+        self.assertIn("[🟢 Vision]", human_out)
+
+        code, out = _run_cli(self._argv("status", "--advice", "--json"))
+        payload = json.loads(out)
+        self.assertEqual(0, code)
+        self.assertTrue(payload["tier_advice"]["lights"]["vision"]["on"])
+        self.assertIn("[🟢 Vision]", payload["tier_advice"]["lightLine"])
+
+        human_code, human_out = _run_cli(self._argv("status", "--advice"))
+        self.assertEqual(0, human_code)
+        self.assertIn("[🟢 Vision]", human_out)
 
     def test_status_advice_opts_into_one_health_probe(self) -> None:
         before = len(self.state.ops("/health"))
@@ -2112,13 +2278,22 @@ class TestPluginCatalogEntry(unittest.TestCase):
         self.assertRegex(self.top.get("commit", ""), r"^[0-9a-f]{40}$")
         self.assertNotRegex(self.text, r"^\s*(branch|tag|ref):", re.MULTILINE)
 
+    def test_capabilities_is_a_list_of_non_empty_capability_ids(self) -> None:
+        capabilities = _yaml_block_items(self.text, "capabilities")
+        self.assertTrue(capabilities, "capabilities list must not be empty")
+        for capability in capabilities:
+            self.assertIsInstance(capability, str)
+            self.assertTrue(capability.strip())
+        block = _yaml_block_text(self.text, "capabilities")
+        self.assertNotIn(":", block)
+
     def test_capabilities_match_registered_surface(self) -> None:
         provider = plugin.CortexMemoryProvider()
-        tools = _yaml_block_items(self.text, "capabilities", nested="tools")
+        tools = _yaml_block_items(self.text, "provides_tools")
         registered = sorted(schema["name"] for schema in provider.get_tool_schemas())
         self.assertEqual(registered, sorted(tools))
 
-        hooks = _yaml_block_items(self.text, "capabilities", nested="hooks")
+        hooks = _yaml_block_items(self.text, "provides_hooks")
         for expected in (
             "system_prompt_block",
             "prefetch",
@@ -2132,11 +2307,12 @@ class TestPluginCatalogEntry(unittest.TestCase):
             self.assertIn(expected, hooks)
             self.assertTrue(callable(getattr(provider, expected, None)))
 
-        env = _yaml_block_items(self.text, "capabilities", nested="env")
+        env = _yaml_block_items(self.text, "requires_env")
         for expected in ("CORTEX_URL", "CORTEX_API_KEY", "CORTEX_SCOPE"):
             self.assertIn(expected, env)
 
         self.assertIn("pre_compress_checkpoint_api_version: 2", self.text)
+        self.assertEqual("2", self.top.get("pre_compress_checkpoint_api_version"))
         self.assertIn("python_dependencies: []", self.text)
 
     def test_attestation_policy_declares_pure_python(self) -> None:

@@ -1255,8 +1255,10 @@ def format_tier_advice(health: Optional[Mapping[str, Any]]) -> Dict[str, Any]:
 
     Consumes only what the server reports at runtime:
 
-    * the 3 capability lights — ``reranker`` / ``embeddings`` / ``llmIngestion``
-      in today's payload, or the doc-14 aliases ``rerank`` / ``llmGraph``;
+    * the 3 tier lights — ``reranker`` / ``embeddings`` / ``llmIngestion`` in
+      today's payload, or the doc-14 aliases ``rerank`` / ``llmGraph`` — plus
+      the optional additive 4th **Vision** light (``capabilities.vision``),
+      which never changes the Tier A–D letter;
     * ``models`` (model-space ids; endpoints and keys are scrubbed);
     * Wave 28 telemetry — ``router``, ``gainEdges``, ``evidenceLinks``,
       ``subjectMentions``, ``abstentions``.
@@ -1290,6 +1292,18 @@ def format_tier_advice(health: Optional[Mapping[str, Any]]) -> Dict[str, Any]:
     llm_model = _safe_model_value(llm.get("model"))
     llm_concurrency = _as_int(llm.get("concurrency"))
 
+    # Optional additive 4th light: image-input / captioning capability. The
+    # server omits the block when no vision role is configured; absent is read
+    # as "off" and never touches the Tier A–D derivation below.
+    vision = _mapping(_pick(caps, "vision", "visionLight"))
+    vision_active = _as_bool(_pick(vision, "active", "on"))
+    vision_degraded = _as_bool(_pick(vision, "degraded"))
+    vision_mode = _clean(_pick(vision, "mode", "kind")).lower() or (
+        "on" if vision_active else "off"
+    )
+    vision_model = _safe_model_value(vision.get("model"))
+    vision_reason = _safe_model_value(vision.get("reason"))
+
     if rerank_degraded:
         rerank_label = "Rerank (degraded)"
         rerank_light = _LIGHT_WARN
@@ -1316,6 +1330,16 @@ def format_tier_advice(health: Optional[Mapping[str, Any]]) -> Dict[str, Any]:
     else:
         llm_label = "LLM Graph (off)"
         llm_light = _LIGHT_OFF
+
+    if vision_degraded:
+        vision_label = "Vision (degraded)"
+        vision_light = _LIGHT_WARN
+    elif vision_active:
+        vision_label = "Vision"
+        vision_light = _LIGHT_ON
+    else:
+        vision_label = "Vision (off)"
+        vision_light = _LIGHT_OFF
 
     declared = _clean(caps.get("tier"))
     tier = _TIER_BY_NAME.get(declared.lower(), _TIER_BY_LETTER.get(declared.lower(), ""))
@@ -1356,11 +1380,20 @@ def format_tier_advice(health: Optional[Mapping[str, Any]]) -> Dict[str, Any]:
             "concurrency": llm_concurrency,
             "label": llm_label,
         },
+        "vision": {
+            "on": bool(vision_active and not vision_degraded),
+            "degraded": bool(vision_degraded),
+            "kind": vision_mode,
+            "model": vision_model,
+            "reason": vision_reason,
+            "label": vision_label,
+        },
     }
     light_line = (
         f"[{rerank_light} {rerank_label}] "
         f"[{embeddings_light} {embeddings_label}] "
-        f"[{llm_light} {llm_label}]"
+        f"[{llm_light} {llm_label}] "
+        f"[{vision_light} {vision_label}]"
     )
 
     models: Dict[str, Optional[str]] = {}
@@ -1434,6 +1467,24 @@ def format_tier_advice(health: Optional[Mapping[str, Any]]) -> Dict[str, Any]:
         now.append(
             "LLM graph: off — entities and relations come from the zero-LLM structural "
             "extractor, so graph recall is real but shallow."
+        )
+    if vision_degraded:
+        now.append(
+            "Vision: degraded — image captioning is unavailable"
+            + (f" ({vision_reason})" if vision_reason else "")
+            + " until the vision endpoint answers."
+        )
+    elif vision_active:
+        now.append(
+            "Vision: image captioning is live"
+            + (f" (model {vision_model})" if vision_model else "")
+            + "."
+        )
+    elif vision_reason:
+        now.append(f"Vision: off — {vision_reason}.")
+    else:
+        now.append(
+            "Vision: off — no vision role is configured, so images are not captioned yet."
         )
     if "evidenceCount" in signals or "beliefCount" in signals:
         now.append(

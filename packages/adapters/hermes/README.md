@@ -14,8 +14,9 @@ the transcript as signed evidence *before* any lossy rewrite.
 - The server's structured error codes (`tombstone_blocked`, `scope_forbidden`,
   `insufficient_role`, …) survive into the tool envelope and the raised error.
 - `hermes cortex verify` / `status --advice` render live tier advice from
-  `/health` — the 3 capability lights, the model ids and the retrieval counters,
-  with no benchmark number, URL or key baked in.
+  `/health` — the 3 tier lights plus the optional additive 4th Vision light,
+  the model ids and the retrieval counters, with no benchmark number, URL or
+  key baked in.
 
 ## 1-minute install
 
@@ -342,11 +343,16 @@ branch on the contract instead of parsing prose.
 `format_tier_advice(health)` in `client.py` turns the daemon's own `/health`
 payload into progressive guidance — no benchmark number, URL or key is baked in:
 
-- the **3 lights** (`capabilities.reranker`, `capabilities.embeddings`,
+- the **3 tier lights** (`capabilities.reranker`, `capabilities.embeddings`,
   `capabilities.llmIngestion`, or the doc-14 aliases `rerank`/`llmGraph`), with
-  the configured concurrency shown as reported (e.g. `LLM Graph (32x)`);
+  the configured concurrency shown as reported (e.g. `LLM Graph (32x)`), plus
+  the optional additive **4th Vision light** (`capabilities.vision`: `active`,
+  `mode`/`kind`, `model`, `reason`, `degraded`) — `🟢 Vision` when active,
+  `🟠 Vision (degraded)` when degraded and `⚪ Vision (off)` when inactive or
+  absent; Vision is independent and **never** changes the Tier A–D letter;
 - `capabilities.tier` mapped to the A/B/C/D ladder (`basic`→A, `improved`→B,
-  `embeddings`→C, `full`→D), derived from the lights when the field is absent;
+  `embeddings`→C, `full`→D), derived from the three tier lights when the field
+  is absent;
 - `models` (model-space ids only — endpoint-looking or key-looking values are
   scrubbed);
 - retrieval telemetry — `router`, `gainEdges`, `evidenceLinks`, `subjectMentions`,
@@ -364,7 +370,7 @@ hermes cortex status --advice        # one /health probe, same advice (plain
 
 ```
 tier A — Basic (CPU)
-lights: [🟢 Rerank (CPU)] [⚪ Embeddings (hash)] [⚪ LLM Graph (off)]
+lights: [🟢 Rerank (CPU)] [⚪ Embeddings (hash)] [⚪ LLM Graph (off)] [⚪ Vision (off)]
 now: Instant uploads: new evidence and beliefs are searchable as soon as they are written …
 signal: Query router: off — no ingest role is configured, so queries stay on the local graph path …
 next B: Every recall is reordered by a dedicated reranking endpoint. (set CORTEX_RERANK_MODEL; no re-upload)
@@ -412,9 +418,12 @@ The ready-to-submit manifest is `plugin-catalog-entry.yaml`. Exact steps for a
    `hermes plugins validate <path-to-packages/adapters/hermes> --install-deps`
    must pass with no warnings.
 3. **Copy the entry.** `cp plugin-catalog-entry.yaml
-   <hermes-agent>/plugin-catalog/cortex.yaml`, then confirm the `capabilities`
-   block still matches what registers — `tools`, `hooks` and `env` are asserted
-   against the provider by the test suite, so rerun it first.
+   <hermes-agent>/plugin-catalog/cortex.yaml`, then confirm `capabilities`
+   remains a flat list of capability IDs (Hermes logs
+   `"manifest 'capabilities' must be a list, got dict — ignoring"` for a
+   mapping) and that `provides_tools`, `provides_hooks` and `requires_env`
+   still match what registers — the test suite asserts them against the
+   provider, so rerun it first.
 4. **Attest.** `attestation_policy` states the plugin is pure Python,
    standard-library only, ships zero compiled binaries (ELF/Mach-O/PE/WASM) and
    no self-updater; credentials come only from Hermes' secret scope. Nothing
@@ -429,10 +438,12 @@ Before opening a catalog PR:
 - [ ] One entry file (`__init__.py`) and `register(ctx)` constructs a **new**
       provider instance — no module-level singleton or mutable state.
 - [ ] `plugin.yaml` carries `name`, `version`, `description`, `requires_hermes`,
-      `hooks`, and a `capabilities` block whose tools/hooks/env match what
+      `hooks`, a list-typed `capabilities` (`memory`, `tools`, `hooks`, `cli`,
+      `network`, `pre_compress_checkpoint_v2` — never a YAML mapping), and
+      `provides_tools` / `provides_hooks` / `requires_env` matching what
       actually registers (`python3 -m unittest discover -s tests` asserts this).
-- [ ] `plugin.yaml`'s `capabilities.network` states the real egress: the loopback
-      daemon (`http://127.0.0.1:8787`) plus the single operator-configured
+- [ ] `plugin.yaml`'s `network` states the real egress: the loopback daemon
+      (`http://127.0.0.1:8787`) plus the single operator-configured
       `$CORTEX_URL` hub — nothing else.
 - [ ] `hermes plugins validate <path> --install-deps` passes.
 - [ ] Install path documented as `$HERMES_HOME/plugins/cortex/` with the exact
@@ -463,7 +474,9 @@ Stdlib `unittest` only; the suite runs a real loopback `http.server` and never
 reaches the public internet. Alongside the provider hooks and tools it covers
 the structured error codes, the timeout precedence, the split-brain rule for the
 CLI fallback, the live `/health` tier advice (both the current capability shape
-and the doc-14 aliases), the configuration panel (`config_schema.py`: secret
+and the doc-14 aliases, including the additive 4th Vision light across active,
+degraded, inactive and absent payloads without changing Tier A–D), the
+configuration panel (`config_schema.py`: secret
 filtering, `0600` atomic writes), the multi-scope read contract
 (`test_multi_scope_hermes.py`: default full authorized scope, explicit
 `scope_id` / `scope_ids` / `"*"` forwarding, pinned-scope recall and prefetch,
