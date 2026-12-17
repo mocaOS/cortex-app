@@ -36,6 +36,14 @@ export interface EvidencePropositionLift {
   evidenceId: string;
   score: number;
   topBeliefScore: number;
+  /** Best dense-leg score for this evidence, clamped to `[0, 1]` (0 when no dense hit matched). */
+  topDenseBeliefScore: number;
+  /** Best raw FTS-leg score for this evidence (0 when no FTS hit matched). */
+  topFtsBeliefScore: number;
+  /** Best PPR-leg score for this evidence (0 when no PPR hit matched). */
+  topPprBeliefScore: number;
+  /** Sorted deduplicated legs that matched this evidence (`dense`, `fts`, `ppr`). */
+  matchedLegs: PropositionLeg[];
   matchedBeliefCount: number;
   matchedBeliefIds: string[];
   matchedQuotes: string[];
@@ -81,10 +89,18 @@ const DEFAULT_TOP_BELIEFS = 64;
 const MAX_QUOTES_PER_EVIDENCE = 6;
 const IN_CHUNK_SIZE = 200;
 const OTHER_LEG_BONUS = 0.15;
+const LEG_ORDER: readonly PropositionLeg[] = ["dense", "fts", "ppr"];
 
 interface ScoredBelief {
   beliefId: string;
   score: number;
+}
+
+interface BeliefHitSummary {
+  /** Combined multi-leg score (best leg + bonus for other legs). */
+  score: number;
+  /** Best finite positive raw score per leg, used for per-leg reporting and selection. */
+  legs: Map<PropositionLeg, number>;
 }
 
 interface DerivationRow {
@@ -105,7 +121,14 @@ interface BeliefRow {
 interface Contribution {
   beliefId: string;
   score: number;
+  legs: Map<PropositionLeg, number>;
   quotes: readonly string[];
+}
+
+function clampDenseScore(value: number): number {
+  if (!Number.isFinite(value) || value <= 0) return 0;
+  if (value >= 1) return 1;
+  return value;
 }
 
 function chunk<T>(items: readonly T[], size: number): T[][] {
@@ -129,7 +152,7 @@ function placeholders(count: number): string {
 function dedupeBeliefHits(
   hits: readonly PropositionHit[],
   visibleBeliefIds: IdVisibilitySet,
-): Map<string, number> {
+): Map<string, BeliefHitSummary> {
   const legsByBelief = new Map<string, Map<PropositionLeg, number>>();
   for (const hit of hits) {
     if (!hit) continue;
@@ -146,7 +169,7 @@ function dedupeBeliefHits(
     if (previous === undefined || hit.score > previous) legs.set(hit.leg, hit.score);
   }
 
-  const combined = new Map<string, number>();
+  const combined = new Map<string, BeliefHitSummary>();
   for (const [beliefId, legs] of legsByBelief) {
     const values = [...legs.values()].sort((a, b) => b - a);
     const best = values[0];
@@ -155,7 +178,7 @@ function dedupeBeliefHits(
     for (let i = 1; i < values.length; i += 1) others += values[i] as number;
     let score = best + OTHER_LEG_BONUS * others;
     if (!Number.isFinite(score)) score = best;
-    combined.set(beliefId, score);
+    combined.set(beliefId, { score, legs });
   }
   return combined;
 }
@@ -165,11 +188,31 @@ function compareIds(a: string, b: string): number {
   return a < b ? -1 : 1;
 }
 
-function orderTopBeliefs(combined: Map<string, number>, limit: number): ScoredBelief[] {
-  const ranked = [...combined.entries()]
+/**
+ * Rank belief hits per leg so an unbounded raw scale (e.g. BM25 FTS scores in
+ * the `4.5–12` range) can never crowd calibrated `[0, 1]` dense scores out of
+ * the inspection window. Each leg offers up to `limit` of its own top hits;
+ * the union is then ordered by the combined multi-leg score for determinism.
+ */
+function orderTopBeliefs(combined: Map<string, BeliefHitSummary>, limit: number): ScoredBelief[] {
+  const selected = new Map<string, number>();
+  for (const leg of LEG_ORDER) {
+    const legRanked: Array<{ beliefId: string; legScore: number; score: number }> = [];
+    for (const [beliefId, summary] of combined) {
+      const legScore = summary.legs.get(leg);
+      if (legScore === undefined) continue;
+      legRanked.push({ beliefId, legScore, score: summary.score });
+    }
+    legRanked.sort((a, b) =>
+      b.legScore === a.legScore ? compareIds(a.beliefId, b.beliefId) : b.legScore - a.legScore,
+    );
+    for (const item of legRanked.slice(0, limit)) {
+      if (!selected.has(item.beliefId)) selected.set(item.beliefId, item.score);
+    }
+  }
+  return [...selected.entries()]
     .map(([beliefId, score]) => ({ beliefId, score }))
     .sort((a, b) => (b.score === a.score ? compareIds(a.beliefId, b.beliefId) : b.score - a.score));
-  return ranked.slice(0, limit);
 }
 
 /** Reads `quotes` from metadata JSON, tolerating missing / malformed data. */
@@ -283,6 +326,11 @@ export function propagatePropositionsToEvidence(
 
   const includeCommunity = options.includeCommunityBeliefs === true;
   const scoreByBelief = new Map(topBeliefs.map((belief) => [belief.beliefId, belief.score]));
+  const hitByBelief = new Map<string, BeliefHitSummary>();
+  for (const belief of topBeliefs) {
+    const summary = combined.get(belief.beliefId);
+    if (summary) hitByBelief.set(belief.beliefId, summary);
+  }
 
   // evidenceId -> beliefId -> contribution
   const contributions = new Map<string, Map<string, Contribution>>();
@@ -293,6 +341,8 @@ export function propagatePropositionsToEvidence(
     if (!visibleBeliefIds.has(beliefId)) continue;
     const score = scoreByBelief.get(beliefId);
     if (score === undefined || !Number.isFinite(score)) continue;
+    const hit = hitByBelief.get(beliefId);
+    const legScores = hit ? new Map(hit.legs) : new Map<PropositionLeg, number>();
     const belief = beliefs.get(beliefId);
     // Row missing => belief is not in this scope (or never persisted): skip.
     if (!belief) continue;
@@ -306,15 +356,21 @@ export function propagatePropositionsToEvidence(
     }
     const existing = byEvidence.get(beliefId);
     if (!existing) {
-      byEvidence.set(beliefId, { beliefId, score, quotes });
+      byEvidence.set(beliefId, { beliefId, score, legs: legScores, quotes });
     } else {
       const mergedQuotes = [...existing.quotes];
       for (const quote of quotes) {
         if (!mergedQuotes.includes(quote)) mergedQuotes.push(quote);
       }
+      const mergedLegs = new Map(existing.legs);
+      for (const [leg, value] of legScores) {
+        const previous = mergedLegs.get(leg);
+        if (previous === undefined || value > previous) mergedLegs.set(leg, value);
+      }
       byEvidence.set(beliefId, {
         beliefId,
         score: Math.max(existing.score, score),
+        legs: mergedLegs,
         quotes: mergedQuotes,
       });
     }
@@ -342,10 +398,33 @@ export function propagatePropositionsToEvidence(
       if (matchedQuotes.length >= MAX_QUOTES_PER_EVIDENCE) break;
     }
 
+    let topDenseBeliefScore = 0;
+    let topFtsBeliefScore = 0;
+    let topPprBeliefScore = 0;
+    const matchedLegSet = new Set<PropositionLeg>();
+    for (const contribution of ranked) {
+      for (const [leg, raw] of contribution.legs) {
+        if (!Number.isFinite(raw)) continue;
+        matchedLegSet.add(leg);
+        if (leg === "dense") {
+          topDenseBeliefScore = Math.max(topDenseBeliefScore, clampDenseScore(raw));
+        } else if (leg === "fts") {
+          topFtsBeliefScore = Math.max(topFtsBeliefScore, raw);
+        } else if (leg === "ppr") {
+          topPprBeliefScore = Math.max(topPprBeliefScore, raw);
+        }
+      }
+    }
+    const matchedLegs = LEG_ORDER.filter((leg) => matchedLegSet.has(leg));
+
     lifts.push({
       evidenceId,
       score,
       topBeliefScore: best.score,
+      topDenseBeliefScore,
+      topFtsBeliefScore,
+      topPprBeliefScore,
+      matchedLegs,
       matchedBeliefCount: ranked.length,
       matchedBeliefIds: ranked.map((item) => item.beliefId),
       matchedQuotes,
