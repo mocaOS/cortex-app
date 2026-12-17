@@ -202,6 +202,8 @@ export function requiredRoleForHttp(method: string, path: string): ApiKeyRole {
   }
   // Wave D4b — read-only statistics, clipped to the caller's scopes.
   if (route === "/v1/stats") return "read";
+  // Wave 46 — unified background job history: observation only, always read.
+  if (route === "/v1/jobs" || route.startsWith("/v1/jobs/")) return "read";
   // Read-only graph/recall POSTs are still `read`: they compute, never write.
   if (route === "/v1/recall" || route === "/v1/graph" || route === "/v1/graph/entity") {
     return "read";

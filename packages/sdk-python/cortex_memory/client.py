@@ -1037,6 +1037,63 @@ class CortexClient:
             body["scope"] = self._write_scope(scope_id, scope)
         return self._request("POST", "/v1/forget/abort", body)
 
+    # -- unified background jobs --------------------------------------------
+
+    def list_jobs(
+        self,
+        kind: Optional[str] = None,
+        status: Optional[str] = None,
+        scope_id: Optional[str] = None,
+        limit: Optional[int] = None,
+        offset: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        """``GET /v1/jobs`` — newest-first page of durable + live daemon jobs.
+
+        ``kind`` (``ingest|enrich|reembed|forget``) and ``status``
+        (``queued|running|completed|failed|aborted|interrupted``) are validated
+        by the daemon; ``scope_id`` narrows to one scope and is rejected with
+        ``scope_forbidden`` when a scoped API key does not own it. Pagination
+        is returned unchanged (``jobs``, ``total``, ``limit``, ``offset``,
+        ``hasMore``).
+        """
+        params: Dict[str, Any] = {}
+        if kind is not None:
+            value = str(kind).strip()
+            if value:
+                params["kind"] = value
+        if status is not None:
+            value = str(status).strip()
+            if value:
+                params["status"] = value
+        if scope_id is not None:
+            scope = _singular_scope(scope_id)
+            if scope is not None:
+                params["scopeId"] = scope
+        for field, value in (("limit", limit), ("offset", offset)):
+            if value is None:
+                continue
+            try:
+                params[field] = int(value)
+            except (TypeError, ValueError) as exc:
+                raise CortexError(
+                    f"{field} must be an integer", code="invalid_request"
+                ) from exc
+        return self._request("GET", f"/v1/jobs{_query_string(params)}")
+
+    def get_job(self, job_id: str) -> Dict[str, Any]:
+        """``GET /v1/jobs/:id`` — one live or durable job by id.
+
+        The id is path-encoded; an unknown id (or one outside a scoped API
+        key's allowlist) surfaces the daemon's ``404 not_found`` as
+        :class:`CortexError` with ``status == 404``.
+        """
+        identifier = _clean_id(job_id)
+        if not identifier:
+            raise CortexError("job_id must be non-empty", code="invalid_request")
+        return self._request(
+            "GET", f"/v1/jobs/{urllib.parse.quote(identifier, safe='')}"
+        )
+
     def archive(
         self,
         *,

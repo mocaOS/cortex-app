@@ -180,6 +180,8 @@ import {
   type ReconcilePlan,
 } from "./ingest-reconcile.ts";
 import {
+  DAEMON_JOB_KINDS,
+  DAEMON_JOB_STATUSES,
   DaemonJobStore,
   type DaemonJobKind,
   type DaemonJobRecord,
@@ -5175,6 +5177,426 @@ function durableJobView(record: DaemonJobRecord): JsonObject {
     ...(record.finishedAt !== undefined ? { finishedAt: record.finishedAt } : {}),
     durable: true,
   };
+}
+
+// ---------------------------------------------------------------------------
+// Wave 46 — unified jobs surface (`GET /v1/jobs`, `GET /v1/jobs/:id`)
+// ---------------------------------------------------------------------------
+
+const JOBS_API_DEFAULT_LIMIT = 20;
+const JOBS_API_MAX_LIMIT = 200;
+/** Durable rows scanned before merging; retention keeps the table bounded. */
+const JOBS_API_DURABLE_SCAN_LIMIT = 1_000;
+
+interface LiveJobFields {
+  id: string;
+  scopeId: string;
+  status: DaemonJobStatus;
+  lastStatus?: DaemonJobTerminalStatus;
+  phase?: string;
+  progress: unknown;
+  result: unknown;
+  error?: string;
+  createdAt: number;
+  startedAt?: number;
+  heartbeatAt?: number;
+  finishedAt?: number;
+}
+
+function isDaemonJobKind(value: string): value is DaemonJobKind {
+  return (DAEMON_JOB_KINDS as readonly string[]).includes(value);
+}
+
+function isDaemonJobStatus(value: string): value is DaemonJobStatus {
+  return (DAEMON_JOB_STATUSES as readonly string[]).includes(value);
+}
+
+function terminalJobStatusOf(status: DaemonJobStatus): DaemonJobTerminalStatus | undefined {
+  return status === "completed" ||
+    status === "failed" ||
+    status === "aborted" ||
+    status === "interrupted"
+    ? status
+    : undefined;
+}
+
+function pickJobsQueryString(url: URL, keys: readonly string[]): string | undefined {
+  for (const key of keys) {
+    const raw = url.searchParams.get(key);
+    if (raw !== null) {
+      const trimmed = raw.trim();
+      if (trimmed.length > 0) return trimmed;
+    }
+  }
+  return undefined;
+}
+
+function parseJobsIntQuery(url: URL, key: string, fallback: number): number {
+  const raw = url.searchParams.get(key);
+  if (raw === null || raw.trim().length === 0) return fallback;
+  const value = Number(raw);
+  if (!Number.isFinite(value)) return fallback;
+  return Math.trunc(value);
+}
+
+/**
+ * One live in-memory job as the unified job view. It shares the durable
+ * projection's field names, adds `live: true` and `durable` (whether a ledger
+ * row exists), and never carries raw requests or secrets.
+ */
+function unifiedLiveJobView(
+  kind: DaemonJobKind,
+  fields: LiveJobFields,
+  durable?: DaemonJobRecord,
+): JsonObject {
+  const phase = fields.phase ?? durable?.phase;
+  const startedAt = fields.startedAt ?? durable?.startedAt;
+  const heartbeatAt = fields.heartbeatAt ?? durable?.heartbeatAt;
+  const finishedAt = fields.finishedAt ?? durable?.finishedAt;
+  const progress =
+    fields.progress !== undefined && fields.progress !== null
+      ? fields.progress
+      : durable?.progress ?? null;
+  const result =
+    fields.result !== undefined && fields.result !== null
+      ? fields.result
+      : durable?.result ?? null;
+  const error = fields.error ?? durable?.error;
+  return {
+    jobId: fields.id,
+    scopeId: fields.scopeId,
+    kind,
+    status: fields.status,
+    ...(fields.lastStatus ? { lastStatus: fields.lastStatus } : {}),
+    ...(phase ? { phase } : {}),
+    progress,
+    result,
+    error: error ?? null,
+    createdAt: durable?.createdAt ?? fields.createdAt,
+    ...(startedAt !== undefined ? { startedAt } : {}),
+    ...(heartbeatAt !== undefined ? { heartbeatAt } : {}),
+    ...(finishedAt !== undefined ? { finishedAt } : {}),
+    durable: durable !== undefined,
+    live: true,
+  };
+}
+
+function forgetUnifiedLiveView(job: ForgetJob, durable?: DaemonJobRecord): JsonObject {
+  const status: DaemonJobStatus = job.status;
+  const terminal = terminalJobStatusOf(status);
+  return unifiedLiveJobView(
+    "forget",
+    {
+      id: job.id,
+      scopeId: job.scopeId,
+      status,
+      ...(job.lastStatus ?? terminal ? { lastStatus: job.lastStatus ?? terminal } : {}),
+      phase: job.phase,
+      progress: forgetJobProgress(job),
+      result: terminal ? { evidenceIds: [...job.retractedEvidenceIds] } : null,
+      ...(job.error ? { error: job.error } : {}),
+      createdAt: job.createdAt,
+      startedAt: job.startedAt,
+      ...(job.heartbeatAt !== undefined ? { heartbeatAt: job.heartbeatAt } : {}),
+      ...(job.finishedAt !== undefined ? { finishedAt: job.finishedAt } : {}),
+    },
+    durable,
+  );
+}
+
+function ingestUnifiedLiveView(job: IngestJob, durable?: DaemonJobRecord): JsonObject {
+  const status = ledgerStatus(job.status);
+  const terminal = terminalJobStatusOf(status);
+  const result = terminal
+    ? {
+        evidenceCount: job.evidenceCount,
+        duplicateFiles: job.duplicateFiles,
+        updatedFiles: job.updatedFiles,
+        mediaAttached: job.mediaAttached,
+        blockedFiles: job.blockedFiles,
+        warningFiles: job.warningFiles,
+        skippedFiles: job.skippedFiles,
+        ...(job.graphEntities !== undefined ? { graphEntities: job.graphEntities } : {}),
+        ...(job.graphRelations !== undefined ? { graphRelations: job.graphRelations } : {}),
+      }
+    : null;
+  const error = job.errors[0]?.message;
+  return unifiedLiveJobView(
+    "ingest",
+    {
+      id: job.id,
+      scopeId: job.scopeId,
+      status,
+      ...(terminal ? { lastStatus: terminal } : {}),
+      phase: job.kind,
+      progress: ingestJobProgress(job),
+      result,
+      ...(error ? { error } : {}),
+      createdAt: job.createdAt,
+      ...(job.startedAt !== undefined ? { startedAt: job.startedAt } : {}),
+      ...(job.finishedAt !== undefined ? { finishedAt: job.finishedAt } : {}),
+    },
+    durable,
+  );
+}
+
+function enrichUnifiedLiveView(job: EnrichJob, durable?: DaemonJobRecord): JsonObject {
+  const status = ledgerStatus(job.status);
+  const lastStatus =
+    job.lastStatus !== undefined ? ledgerLastStatus(job.lastStatus) : terminalJobStatusOf(status);
+  const phase = job.progress?.phase;
+  return unifiedLiveJobView(
+    "enrich",
+    {
+      id: job.id,
+      scopeId: job.scopeId,
+      status,
+      ...(lastStatus ? { lastStatus } : {}),
+      ...(phase ? { phase } : {}),
+      progress: job.progress ? enrichJobProgressRecord(job.progress) : null,
+      result: null,
+      ...(job.error ? { error: job.error } : {}),
+      createdAt: job.startedAt,
+      startedAt: job.startedAt,
+      ...(job.finishedAt !== undefined ? { finishedAt: job.finishedAt } : {}),
+    },
+    durable,
+  );
+}
+
+function visionUnifiedLiveView(job: VisionJob, durable?: DaemonJobRecord): JsonObject {
+  const status = ledgerStatus(job.status);
+  const lastStatus =
+    job.lastStatus !== undefined ? ledgerLastStatus(job.lastStatus) : terminalJobStatusOf(status);
+  return unifiedLiveJobView(
+    "enrich",
+    {
+      id: job.id,
+      scopeId: job.scopeId,
+      status,
+      ...(lastStatus ? { lastStatus } : {}),
+      phase: "vision",
+      progress: visionJobView(job),
+      result: null,
+      ...(job.error ? { error: job.error } : {}),
+      createdAt: job.startedAt,
+      startedAt: job.startedAt,
+      ...(job.finishedAt !== undefined ? { finishedAt: job.finishedAt } : {}),
+    },
+    durable,
+  );
+}
+
+function reembedUnifiedLiveView(job: ReembedJob, durable?: DaemonJobRecord): JsonObject {
+  const status = ledgerStatus(job.status);
+  const lastStatus =
+    job.lastStatus !== undefined ? ledgerLastStatus(job.lastStatus) : terminalJobStatusOf(status);
+  return unifiedLiveJobView(
+    "reembed",
+    {
+      id: job.id,
+      scopeId: job.scopeId,
+      status,
+      ...(lastStatus ? { lastStatus } : {}),
+      phase: "reembed",
+      progress: job.progress ?? null,
+      result: null,
+      ...(job.error ? { error: job.error } : {}),
+      createdAt: job.startedAt,
+      startedAt: job.startedAt,
+      ...(job.finishedAt !== undefined ? { finishedAt: job.finishedAt } : {}),
+    },
+    durable,
+  );
+}
+
+function liveDaemonJobViewById(
+  jobId: string,
+  durable?: DaemonJobRecord,
+): JsonObject | undefined {
+  const forget = FORGET_JOBS.get(jobId);
+  if (forget !== undefined) return forgetUnifiedLiveView(forget, durable);
+  const ingest = INGEST_JOBS.get(jobId);
+  if (ingest !== undefined) return ingestUnifiedLiveView(ingest, durable);
+  const enrich = ENRICH_JOBS.get(jobId);
+  if (enrich !== undefined) return enrichUnifiedLiveView(enrich, durable);
+  const vision = VISION_JOBS.get(jobId);
+  if (vision !== undefined) return visionUnifiedLiveView(vision, durable);
+  const reembed = REEMBED_JOBS.get(jobId);
+  if (reembed !== undefined) return reembedUnifiedLiveView(reembed, durable);
+  return undefined;
+}
+
+function collectLiveDaemonJobViews(
+  durableById: Map<string, DaemonJobRecord>,
+  activeIds: ReadonlySet<string>,
+): JsonObject[] {
+  // The job maps are module-global (one daemon per process in production), so
+  // only rows owned by *this* engine's ledger or active set are merged; a
+  // second engine sharing the module never sees another store's stale maps.
+  const owns = (id: string): boolean => activeIds.has(id) || durableById.has(id);
+  const views: JsonObject[] = [];
+  for (const job of FORGET_JOBS.values()) {
+    if (!owns(job.id)) continue;
+    views.push(forgetUnifiedLiveView(job, durableById.get(job.id)));
+  }
+  for (const job of INGEST_JOBS.values()) {
+    if (!owns(job.id)) continue;
+    views.push(ingestUnifiedLiveView(job, durableById.get(job.id)));
+  }
+  for (const job of ENRICH_JOBS.values()) {
+    if (!owns(job.id)) continue;
+    views.push(enrichUnifiedLiveView(job, durableById.get(job.id)));
+  }
+  for (const job of VISION_JOBS.values()) {
+    if (!owns(job.id)) continue;
+    views.push(visionUnifiedLiveView(job, durableById.get(job.id)));
+  }
+  for (const job of REEMBED_JOBS.values()) {
+    if (!owns(job.id)) continue;
+    views.push(reembedUnifiedLiveView(job, durableById.get(job.id)));
+  }
+  return views;
+}
+
+/** `GET /v1/jobs` — durable + live job history, strictly scope-clipped. */
+function jobsListBody(
+  url: URL,
+  ctx: CortexHttpContext,
+  auth?: RequestAuth,
+): JsonObject {
+  const kindRaw = pickJobsQueryString(url, ["kind"]);
+  let kind: DaemonJobKind | undefined;
+  if (kindRaw !== undefined) {
+    if (!isDaemonJobKind(kindRaw)) {
+      throw new CortexError(
+        "invalid_request",
+        `kind must be one of ${DAEMON_JOB_KINDS.join(", ")}`,
+      );
+    }
+    kind = kindRaw;
+  }
+  const statusRaw = pickJobsQueryString(url, ["status"]);
+  let status: DaemonJobStatus | undefined;
+  if (statusRaw !== undefined) {
+    if (!isDaemonJobStatus(statusRaw)) {
+      throw new CortexError(
+        "invalid_request",
+        `status must be one of ${DAEMON_JOB_STATUSES.join(", ")}`,
+      );
+    }
+    status = statusRaw;
+  }
+  const limit = Math.min(
+    JOBS_API_MAX_LIMIT,
+    Math.max(1, parseJobsIntQuery(url, "limit", JOBS_API_DEFAULT_LIMIT)),
+  );
+  const offset = Math.max(0, parseJobsIntQuery(url, "offset", 0));
+
+  const rawScope = pickJobsQueryString(url, ["scopeId", "scope_id", "scope"]);
+  let explicitScope: string | undefined;
+  if (rawScope !== undefined) {
+    // Authorization BEFORE existence: an unauthorized explicit scope is 403
+    // and never reveals whether the scope (or any job inside it) exists.
+    assertAuthAllowsScope(auth, rawScope);
+    explicitScope = resolveScopeId(ctx.engine, rawScope, ctx.options?.defaultScopeId);
+    assertAuthAllowsScope(auth, explicitScope);
+  }
+  const allowed = explicitScope === undefined ? callerScopeAllowlist(ctx, auth) : undefined;
+
+  const activity = daemonActivity(ctx);
+  let durableRecords: DaemonJobRecord[] = [];
+  try {
+    const store = activity.store;
+    if (store !== undefined) {
+      durableRecords = store.list({
+        ...(explicitScope !== undefined ? { scopeId: explicitScope } : {}),
+        ...(allowed !== undefined ? { scopeIds: allowed } : {}),
+        limit: JOBS_API_DURABLE_SCAN_LIMIT,
+      });
+    }
+  } catch {
+    /* a read-only/locked ledger still serves live jobs */
+    durableRecords = [];
+  }
+
+  const durableById = new Map<string, DaemonJobRecord>();
+  const merged = new Map<string, JsonObject>();
+  for (const record of durableRecords) {
+    durableById.set(record.id, record);
+    merged.set(record.id, { ...durableJobView(record), live: false });
+  }
+  const activeIds = new Set(activity.active.keys());
+  for (const view of collectLiveDaemonJobViews(durableById, activeIds)) {
+    const jobId = typeof view["jobId"] === "string" ? view["jobId"] : undefined;
+    if (jobId !== undefined) merged.set(jobId, view);
+  }
+
+  const allowedSet = allowed !== undefined ? new Set(allowed) : undefined;
+  const filtered = [...merged.values()].filter((job) => {
+    const scopeId = typeof job["scopeId"] === "string" ? job["scopeId"] : "";
+    if (explicitScope !== undefined && scopeId !== explicitScope) return false;
+    if (allowedSet !== undefined && !allowedSet.has(scopeId)) return false;
+    if (kind !== undefined && job["kind"] !== kind) return false;
+    if (status !== undefined && job["status"] !== status) return false;
+    return true;
+  });
+  filtered.sort((left, right) => {
+    const leftCreated = typeof left["createdAt"] === "number" ? left["createdAt"] : 0;
+    const rightCreated = typeof right["createdAt"] === "number" ? right["createdAt"] : 0;
+    if (rightCreated !== leftCreated) return rightCreated - leftCreated;
+    const leftId = typeof left["jobId"] === "string" ? left["jobId"] : "";
+    const rightId = typeof right["jobId"] === "string" ? right["jobId"] : "";
+    return rightId.localeCompare(leftId);
+  });
+  const total = filtered.length;
+  const page = filtered.slice(offset, offset + limit);
+  return {
+    success: true,
+    jobs: page,
+    total,
+    limit,
+    offset,
+    hasMore: offset + page.length < total,
+  };
+}
+
+/** `GET /v1/jobs/:id` — a live or durable job, 404 outside the caller's scope. */
+function jobsDetailBody(
+  ctx: CortexHttpContext,
+  jobId: string,
+  auth?: RequestAuth,
+): JsonObject {
+  let durable: DaemonJobRecord | undefined;
+  try {
+    durable = daemonActivity(ctx).store?.get(jobId);
+  } catch {
+    durable = undefined;
+  }
+  const activity = daemonActivity(ctx);
+  let liveView = liveDaemonJobViewById(jobId, durable);
+  if (liveView !== undefined && durable === undefined && !activity.active.has(jobId)) {
+    // A stale module-global map entry from another engine/store is not this
+    // daemon's job; treat it as missing rather than leaking it.
+    liveView = undefined;
+  }
+  if (liveView === undefined && durable === undefined) {
+    throw new CortexError("not_found", `unknown job ${jobId}`);
+  }
+  const scopeId =
+    liveView !== undefined && typeof liveView["scopeId"] === "string"
+      ? liveView["scopeId"]
+      : durable!.scopeId;
+  const authorized =
+    auth?.mode !== "scoped" || !auth.record
+      ? true
+      : keyAllowsScopeId(auth.record, scopeId);
+  if (!authorized) {
+    // Same 404 as a missing id: never reveal another scope's job existence.
+    throw new CortexError("not_found", `unknown job ${jobId}`);
+  }
+  if (liveView !== undefined) return { success: true, job: liveView };
+  return { success: true, job: { ...durableJobView(durable!), live: false } };
 }
 
 /** One durable job of `kind`, scope-checked, or `undefined`. */
@@ -13018,6 +13440,8 @@ async function dispatch(
         "POST /v1/ingest/dir",
         "GET /v1/ingest/status",
         "GET /v1/ingest/jobs",
+        "GET /v1/jobs",
+        "GET /v1/jobs/:id",
         "POST /v1/ingest/abort",
         "POST /v1/enrich",
         "GET /v1/enrich/status",
@@ -13966,6 +14390,26 @@ async function dispatch(
       },
       201,
     );
+  }
+
+  if (path === "/v1/jobs") {
+    if (method !== "GET" && method !== "HEAD") return methodNotAllowed(path, method);
+    return jsonResponse(jobsListBody(url, ctx, requestAuth));
+  }
+
+  const jobsDetailMatch = /^\/v1\/jobs\/([^/]+)$/u.exec(path);
+  if (jobsDetailMatch) {
+    if (method !== "GET" && method !== "HEAD") return methodNotAllowed(path, method);
+    let jobId: string;
+    try {
+      jobId = decodeURIComponent(jobsDetailMatch[1] as string);
+    } catch {
+      throw new CortexError("invalid_request", "malformed job id");
+    }
+    if (jobId.trim().length === 0) {
+      throw new CortexError("invalid_request", "malformed job id");
+    }
+    return jsonResponse(jobsDetailBody(ctx, jobId, requestAuth));
   }
 
   if (path === "/v1/ingest/batch") {
