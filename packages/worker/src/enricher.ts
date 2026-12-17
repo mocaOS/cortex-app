@@ -197,6 +197,7 @@ import {
   bidirectionalClaimAlgebraLinks,
   bidirectionalJoinKeyLinks,
   buildCorefPromptPreamble,
+  buildEntityBlockingIndex,
   buildEntityScopedClaimKey,
   buildEntitySynonymEdges,
   buildHybridSemanticGain,
@@ -226,7 +227,7 @@ import {
   RELATION_SCHEMA_VERSION,
   renderOntologyPromptSection,
   resolveCoref,
-  resolveEntityCandidates,
+  resolveEntityCandidatesWithIndex,
   selectGainNeighbors,
   semanticGainCacheKey,
   SEMANTIC_GAIN_DEFAULT_NEIGHBORS,
@@ -651,10 +652,24 @@ const ENDPOINT_ALIGNMENT_CONFIDENCE = 0.6;
  * at the Wave 28 cap of `600`.
  */
 const MAX_SEMANTIC_GAIN_CHUNKS = 2_500;
-/** Scope entities loaded for the Wave 31 deterministic resolution pass. */
-const MAX_RESOLUTION_ENTITIES = 5_000;
-/** Bound on the resolver's O(n²) cosine channel (embeddings loaded below it). */
-const MAX_RESOLUTION_EMBEDDINGS = 1_000;
+/**
+ * Wave 42: scope entities loaded for the deterministic resolution pass.
+ *
+ * The Wave 41 window stress proved the old newest-first `5,000` cap dropped
+ * every older canonical row once a scope crossed it (200/200 cross-window
+ * duplicates missed). Resolution now builds ONE `EntityBlockingIndex` and
+ * walks the whole window, so the ceiling covers realistic scopes without
+ * losing older canonical entities.
+ */
+const MAX_RESOLUTION_ENTITIES = 50_000;
+/**
+ * Wave 42: embeddings loaded below this ceiling. The blocking index uses
+ * binary-quantized Hamming top-32 shortlisting instead of the old O(n²)
+ * cosine scan, so the semantic channel stays cheap on large scopes.
+ */
+const MAX_RESOLUTION_EMBEDDINGS = 25_000;
+/** Incoming entities resolved against the blocking index per bounded batch. */
+const RESOLUTION_RESOLVE_BATCH = 250;
 /**
  * Wave 38 (38-2) — below this scope entity count the singleton-entity
  * embedding triage is inert: every entity is embedded exactly as before, so
@@ -5269,20 +5284,22 @@ export class GraphEnrichmentWorker {
   }
 
   /**
-   * Wave 31 deterministic entity resolution (`entity-resolution.ts`).
+   * Wave 31 / Wave 42 deterministic entity resolution (`entity-resolution.ts`).
    *
-   * The newest {@link MAX_RESOLUTION_ENTITIES} scope entities are the
-   * candidates (so the duplicates a run just created are always in the window),
-   * and their `entity_vectors` rows are loaded by id. Because both resolver
-   * sides must be disjoint, the candidate list is split recursively: each level
-   * resolves the two cross halves in both directions and then recurses, so every
-   * pair is compared exactly once at O(n log n) name and LSH-band work, with the
-   * abort signal checked on every iteration and **no write transaction held**
-   * while the resolver runs. Identity-property and exact-name matches are
-   * applied first, then every MinHash/LSH auto-merge at Jaccard >= 0.9 — all
-   * through the existing `mergeEntityInto` (relations rewired, aliases and
-   * evidence links preserved, loser vectors and synonym edges dropped) inside
-   * one short transaction afterwards.
+   * Up to {@link MAX_RESOLUTION_ENTITIES} scope entities are the candidates,
+   * and their `entity_vectors` rows are loaded by id below
+   * {@link MAX_RESOLUTION_EMBEDDINGS}. Wave 42 replaces the recursive halving
+   * (which rebuilt every blocking index at each level) with ONE
+   * `EntityBlockingIndex`: curated/seed nodes seed the index in deterministic
+   * canonical order, extractor-authored nodes are resolved against it in
+   * bounded batches, and unmatched incoming nodes are added incrementally so
+   * later batches resolve against them with zero index rebuilds. The abort
+   * signal and the cooperative yield are honoured on every batch, and **no
+   * write transaction is held** while the resolver runs. Identity-property and
+   * exact-name matches are applied first, then every MinHash/LSH auto-merge at
+   * Jaccard >= 0.9 — all through the existing `mergeEntityInto` (relations
+   * rewired, aliases and evidence links preserved, loser vectors and synonym
+   * edges dropped) inside short micro-transactions afterwards.
    *
    * The canonical winner of every merge is deterministic: curated before
    * extractor-authored, then higher relation degree, then older `created_at`,
@@ -5344,6 +5361,7 @@ export class GraphEnrichmentWorker {
       });
     }
     if (nodes.length < 2 || !nodes.some((node) => node.auto)) return 0;
+    if (this.cancelled()) return 0;
 
     const byId = new Map<string, ResolutionNode>();
     for (const node of nodes) if (!byId.has(node.candidate.id)) byId.set(node.candidate.id, node);
@@ -5366,6 +5384,31 @@ export class GraphEnrichmentWorker {
     };
 
     /**
+     * Transitive canonical redirect for merges discovered in this pass. A
+     * loser may still carry name/aliases that a later incoming entity matches,
+     * so every pair is resolved to its surviving root before orientation or
+     * queuing (and the winner id can never be absorbed twice).
+     */
+    const mergedInto = new Map<string, string>();
+    const resolveRoot = (id: string): string => {
+      let current = id;
+      const visited: string[] = [];
+      const seen = new Set<string>();
+      for (;;) {
+        const next = mergedInto.get(current);
+        if (next === undefined || next === current) break;
+        if (seen.has(next)) break;
+        seen.add(current);
+        visited.push(current);
+        current = next;
+      }
+      if (current !== id) {
+        for (const node of visited) mergedInto.set(node, current);
+      }
+      return current;
+    };
+
+    /**
      * Canonical direction of one merge, deterministic and never reversed:
      * curated beats extractor-authored, then the higher relation degree wins
      * (so a fresh one-edge duplicate can never absorb an older hub), then the
@@ -5375,10 +5418,13 @@ export class GraphEnrichmentWorker {
       aId: string,
       bId: string,
     ): { winnerId: string; loserId: string } => {
-      const a = byId.get(aId);
-      const b = byId.get(bId);
+      const aRoot = resolveRoot(aId);
+      const bRoot = resolveRoot(bId);
+      if (aRoot === bRoot) return { winnerId: aRoot, loserId: bRoot };
+      const a = byId.get(aRoot);
+      const b = byId.get(bRoot);
       if (a === undefined || b === undefined) {
-        return { winnerId: aId, loserId: bId };
+        return { winnerId: aRoot, loserId: bRoot };
       }
       let aWins: boolean;
       if (a.auto !== b.auto) {
@@ -5401,78 +5447,169 @@ export class GraphEnrichmentWorker {
     const ambiguous: Array<{ a: string; b: string }> = [];
     const ambiguousKeys = new Set<string>();
 
+    const recordAutoMerge = (incomingId: string, existingId: string, lsh: boolean): void => {
+      const pair = canonicalPair(incomingId, existingId);
+      if (pair.winnerId === pair.loserId) return;
+      merges.push({ ...pair, lsh });
+      const winnerRoot = resolveRoot(pair.winnerId);
+      const loserRoot = resolveRoot(pair.loserId);
+      if (winnerRoot !== loserRoot) mergedInto.set(loserRoot, winnerRoot);
+    };
+
     /**
      * Pass 1 — pure discovery, deliberately **outside** any write transaction
      * (the resolver is CPU work over names/bands; holding a SQLite write lock
-     * through it would block every other writer). The two resolver sides must be
-     * disjoint, so the candidate list is halved recursively: each level resolves
-     * the two cross halves in both directions and then recurses, comparing every
-     * pair exactly once at O(n log n) band work without ever missing a pair. The
-     * abort signal is honoured on every iteration.
+     * through it would block every other writer). One reusable blocking index
+     * is built once from the curated/seed nodes; extractor-authored nodes are
+     * resolved against it in bounded batches, so no index is ever rebuilt. The
+     * abort signal is honoured on every batch and every incremental candidate,
+     * and the loop yields every {@link PHASE_YIELD_INTERVAL_MS} ms.
      */
-    const groups: ResolutionNode[][] = [nodes];
-    // Wave 33 (perf): a 5,000-node recursive LSH pass is pure CPU work, so the
-    // loop yields to the event loop every {@link PHASE_YIELD_INTERVAL_MS} ms.
-    // `/health`, `/ui` and `/v1/recall` therefore never wait more than ~15 ms,
-    // even while the whole candidate window is compared.
+    const recordResolution = (
+      resolution: ReturnType<typeof resolveEntityCandidatesWithIndex>,
+    ): void => {
+      for (const match of resolution.exactMatches) {
+        recordAutoMerge(match.incomingId, match.existingId, false);
+      }
+      for (const auto of resolution.lshAutoMerges) {
+        recordAutoMerge(auto.incomingId, auto.existingId, true);
+      }
+      if (client !== undefined) {
+        for (const pair of resolution.ambiguousPairs) {
+          if (ambiguous.length >= MAX_AMBIGUOUS_COLLECTED) break;
+          const aRoot = resolveRoot(pair.incomingId);
+          const bRoot = resolveRoot(pair.existingId);
+          if (aRoot === bRoot) continue;
+          // Canonical (unordered) key: one `decide()` per pair, never twice.
+          const key =
+            aRoot < bRoot
+              ? `${aRoot}\u0000${bRoot}`
+              : `${bRoot}\u0000${aRoot}`;
+          if (ambiguousKeys.has(key)) continue;
+          ambiguousKeys.add(key);
+          ambiguous.push(
+            aRoot < bRoot
+              ? { a: aRoot, b: bRoot }
+              : { a: bRoot, b: aRoot },
+          );
+        }
+      }
+    };
+
+    /**
+     * Exact-name collisions can contain both a kind-incompatible curated hit
+     * (e.g. an `organization` named "Acme") and a same-kind extractor hit
+     * (e.g. a `technology` named "Acme"). When the only compatible exact-name
+     * hits collapse to one root, that root owns the merge; other signals stay
+     * ambiguous for adjudication.
+     */
+    const compatibleExactRoot = (
+      incomingId: string,
+      resolution: ReturnType<typeof resolveEntityCandidatesWithIndex>,
+    ): string | undefined => {
+      const pairs = resolution.ambiguousPairs.filter(
+        (pair) => pair.incomingId === incomingId,
+      );
+      if (pairs.length === 0) return undefined;
+      const compatibleRoots = new Set<string>();
+      for (const pair of pairs) {
+        if (!pair.reasons.includes("ambiguous_exact_name")) return undefined;
+        if (pair.reasons.includes("kind_incompatible")) continue;
+        if (pair.reasons.length !== 1) return undefined;
+        compatibleRoots.add(resolveRoot(pair.existingId));
+      }
+      if (compatibleRoots.size !== 1) return undefined;
+      const root = [...compatibleRoots][0] as string;
+      return resolveRoot(incomingId) === root ? undefined : root;
+    };
+
+    // Deterministic canonical priority: curated before extractor-authored, then
+    // higher relation degree, older `created_at`, smaller id. This is the same
+    // order `canonicalPair` uses, so the winning canonical entity is always
+    // indexed (or inserted) before a later/lower-priority duplicate is walked.
+    nodes.sort((left, right) => {
+      if (left.auto !== right.auto) return left.auto ? 1 : -1;
+      if (left.degree !== right.degree) return right.degree - left.degree;
+      if (left.createdAt !== right.createdAt) return left.createdAt - right.createdAt;
+      if (left.candidate.id < right.candidate.id) return -1;
+      if (left.candidate.id > right.candidate.id) return 1;
+      return 0;
+    });
+
+    const index = buildEntityBlockingIndex(
+      nodes.filter((node) => !node.auto).map((node) => node.candidate),
+    );
+    const pending = nodes.filter((node) => node.auto);
+
     let lastYieldAt = Date.now();
-    while (groups.length > 0) {
-      if (this.cancelled()) break;
+    const maybeYield = async (): Promise<void> => {
       if (Date.now() - lastYieldAt >= PHASE_YIELD_INTERVAL_MS) {
         await yieldEventLoop();
         lastYieldAt = Date.now();
-        if (this.cancelled()) break;
       }
-      const group = groups.pop() as ResolutionNode[];
-      if (group.length < 2) continue;
-      const mid = Math.floor(group.length / 2);
-      const left = group.slice(0, mid);
-      const right = group.slice(mid);
-      const sides: Array<[ResolutionNode[], ResolutionNode[]]> = [
-        [left, right],
-        [right, left],
-      ];
-      for (const [sources, targets] of sides) {
+    };
+
+    for (let start = 0; start < pending.length; start += RESOLUTION_RESOLVE_BATCH) {
+      if (this.cancelled()) break;
+      await maybeYield();
+      if (this.cancelled()) break;
+      const batch = pending
+        .slice(start, start + RESOLUTION_RESOLVE_BATCH)
+        .map((node) => node.candidate);
+      let resolution: ReturnType<typeof resolveEntityCandidatesWithIndex> | undefined;
+      try {
+        resolution = resolveEntityCandidatesWithIndex(batch, index);
+      } catch {
+        resolution = undefined;
+      }
+      const batchAutoMerged = new Set<string>();
+      if (resolution !== undefined) {
+        for (const match of resolution.exactMatches) batchAutoMerged.add(match.incomingId);
+        for (const auto of resolution.lshAutoMerges) batchAutoMerged.add(auto.incomingId);
+        recordResolution(resolution);
+      }
+
+      // A batch only queries the index as it stood at batch start. Every
+      // candidate is then walked in canonical order against the incrementally
+      // grown index: candidates that did not auto-merge (novel *and*
+      // ambiguous-only ones) are resolved again so intra-batch duplicates
+      // still fold into the higher-priority node, auto-merged losers keep their
+      // name/aliases indexed for transitive alias chains, and every candidate
+      // that did not auto-merge is inserted for subsequent candidates/batches.
+      for (const candidate of batch) {
         if (this.cancelled()) break;
-        const incoming = sources.filter((node) => node.auto).map((node) => node.candidate);
-        if (incoming.length === 0) continue;
-        const existing = targets.map((node) => node.candidate);
-        if (existing.length === 0) continue;
-        let resolution: ReturnType<typeof resolveEntityCandidates>;
-        try {
-          resolution = resolveEntityCandidates(incoming, existing);
-        } catch {
+        await maybeYield();
+        if (this.cancelled()) break;
+        const node = byId.get(candidate.id);
+        if (node === undefined) continue;
+        if (batchAutoMerged.has(candidate.id)) {
+          // Auto-merged against the pre-batch index. Its redirect is recorded
+          // and its aliases stay queryable so later candidates reach the root.
+          index.add(node.candidate);
           continue;
         }
-        for (const match of resolution.exactMatches) {
-          const pair = canonicalPair(match.incomingId, match.existingId);
-          if (pair.winnerId !== pair.loserId) merges.push({ ...pair, lsh: false });
+        if (index.has(node.candidate.id)) continue;
+        let single: ReturnType<typeof resolveEntityCandidatesWithIndex> | undefined;
+        try {
+          single = resolveEntityCandidatesWithIndex([node.candidate], index);
+        } catch {
+          single = undefined;
         }
-        for (const auto of resolution.lshAutoMerges) {
-          const pair = canonicalPair(auto.incomingId, auto.existingId);
-          if (pair.winnerId !== pair.loserId) merges.push({ ...pair, lsh: true });
-        }
-        if (client !== undefined) {
-          for (const pair of resolution.ambiguousPairs) {
-            if (ambiguous.length >= MAX_AMBIGUOUS_COLLECTED) break;
-            // Canonical (unordered) key: one `decide()` per pair, never twice.
-            const key =
-              pair.incomingId < pair.existingId
-                ? `${pair.incomingId}\u0000${pair.existingId}`
-                : `${pair.existingId}\u0000${pair.incomingId}`;
-            if (ambiguousKeys.has(key)) continue;
-            ambiguousKeys.add(key);
-            ambiguous.push(
-              pair.incomingId < pair.existingId
-                ? { a: pair.incomingId, b: pair.existingId }
-                : { a: pair.existingId, b: pair.incomingId },
-            );
+        if (single !== undefined) recordResolution(single);
+        const autoMerged =
+          single !== undefined &&
+          (single.exactMatches.length > 0 || single.lshAutoMerges.length > 0);
+        if (!autoMerged) {
+          const compatibleRoot =
+            single !== undefined ? compatibleExactRoot(node.candidate.id, single) : undefined;
+          if (compatibleRoot !== undefined) {
+            recordAutoMerge(node.candidate.id, compatibleRoot, false);
           }
         }
+        // Index the candidate whether it auto-merged (as a redirectable alias
+        // carrier) or only produced ambiguous/novel residue.
+        index.add(node.candidate);
       }
-      // Curated-only groups can never produce an auto-merge.
-      if (left.length >= 2 && left.some((node) => node.auto)) groups.push(left);
-      if (right.length >= 2 && right.some((node) => node.auto)) groups.push(right);
     }
 
     // Pass 2 — apply the discovered merges in bounded micro-transactions, with
@@ -5535,9 +5672,10 @@ export class GraphEnrichmentWorker {
 
   /**
    * Stored `entity_vectors` embeddings for exactly the selected entities, so the
-   * resolver's semantic channel sees aligned rows. Only loaded below
-   * {@link MAX_RESOLUTION_EMBEDDINGS}: the resolver's cosine channel is O(n²),
-   * which is not worth paying on a very large scope.
+   * resolver's semantic channel sees aligned rows. Only loaded up to
+   * {@link MAX_RESOLUTION_EMBEDDINGS}: the blocking index shortlists the 32
+   * nearest sign-bit vectors before exact cosine, so the channel stays cheap
+   * on large scopes instead of paying the old O(n²) scan.
    */
   private loadEntityEmbeddings(ids: readonly string[]): Map<string, Float32Array> {
     const embeddings = new Map<string, Float32Array>();
