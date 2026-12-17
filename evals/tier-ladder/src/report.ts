@@ -291,6 +291,291 @@ export function matchedFastBaselineP50(
   return nearestRank(matched, 50);
 }
 
+/* ------------------------------------------- Wave 41 diagnostic helpers */
+
+const SUPPORT_CONTEXT_BUDGETS = [512, 1024, 2048, 4096] as const;
+
+/**
+ * Coarse token estimate matching `packages/core/src/excerpt.ts`: four
+ * characters per token, never less than one token.
+ */
+export function estimateContentTokens(content: string): number {
+  return Math.max(1, Math.ceil(content.length / 4));
+}
+
+/**
+ * Deterministic failure stage of one query's required support ids against the
+ * ranked result list. Returns `undefined` when the query names no support id.
+ */
+export function supportStage(
+  supportIds: readonly string[],
+  ranked: readonly string[],
+): SupportStage | undefined {
+  if (supportIds.length === 0) return undefined;
+  const top5 = new Set(ranked.slice(0, 5));
+  const top10 = new Set(ranked.slice(0, 10));
+  if (supportIds.every((id) => top5.has(id))) return "allInTop5";
+  if (supportIds.every((id) => top10.has(id))) return "allInTop10NotTop5";
+  return "missingFromTop10";
+}
+
+function emptyStageCounts(): SupportStageCounts {
+  return { totalQueries: 0, allInTop5: 0, allInTop10NotTop5: 0, missingFromTop10: 0 };
+}
+
+function addStage(counts: SupportStageCounts, stage: SupportStage): void {
+  counts.totalQueries += 1;
+  if (stage === "allInTop5") counts.allInTop5 += 1;
+  else if (stage === "allInTop10NotTop5") counts.allInTop10NotTop5 += 1;
+  else counts.missingFromTop10 += 1;
+}
+
+/**
+ * Fold per-query support samples into deterministic failure-stage counts,
+ * a per-suite breakdown and the grounded-context budget coverage fractions.
+ * Returns `undefined` when no sample carried any support id.
+ */
+export function summarizeSupportAttribution(
+  samples: readonly SupportSample[],
+): SupportAttributionSummary | undefined {
+  const total = emptyStageCounts();
+  const bySuite = new Map<string, SupportSuiteAttribution>();
+  const budgetCounts: Record<string, number> = { "512": 0, "1024": 0, "2048": 0, "4096": 0 };
+  let classified = 0;
+  for (const sample of samples) {
+    const stage = supportStage(sample.supportIds, sample.ranked);
+    if (stage === undefined) continue;
+    classified += 1;
+    addStage(total, stage);
+    let suite = bySuite.get(sample.suite);
+    if (!suite) {
+      suite = { suite: sample.suite, ...emptyStageCounts() };
+      bySuite.set(sample.suite, suite);
+    }
+    addStage(suite, stage);
+
+    // Grounded-context budget coverage over the returned (packed) supporting
+    // excerpts: every required id must have been retrieved with non-empty
+    // content, and the sum of `max(1, ceil(len / 4))` token estimates across
+    // those contents must fit inside the budget. Missing and empty/whitespace
+    // content is incomplete, never a "0-token complete" excerpt.
+    const contentById = new Map<string, string>();
+    for (const [index, id] of sample.ranked.entries()) {
+      if (contentById.has(id)) continue;
+      const content = sample.rankedContents?.[index];
+      if (content !== undefined) contentById.set(id, content);
+    }
+    let complete = true;
+    let tokens = 0;
+    for (const id of sample.supportIds) {
+      const content = contentById.get(id);
+      if (content === undefined || content.trim().length === 0) {
+        complete = false;
+        break;
+      }
+      tokens += estimateContentTokens(content);
+    }
+    if (!complete) continue;
+    for (const budget of SUPPORT_CONTEXT_BUDGETS) {
+      if (tokens <= budget) budgetCounts[String(budget)] = (budgetCounts[String(budget)] ?? 0) + 1;
+    }
+  }
+  if (classified === 0) return undefined;
+  const fraction = (count: number): number => Number((count / classified).toFixed(4));
+  return {
+    ...total,
+    bySuite: [...bySuite.values()],
+    completeGroundedContextAtBudgets: {
+      "512": fraction(budgetCounts["512"] ?? 0),
+      "1024": fraction(budgetCounts["1024"] ?? 0),
+      "2048": fraction(budgetCounts["2048"] ?? 0),
+      "4096": fraction(budgetCounts["4096"] ?? 0),
+    },
+  };
+}
+
+export const PAIRED_BOOTSTRAP_SEED = 42;
+export const PAIRED_BOOTSTRAP_RESAMPLES = 2000;
+const PAIRED_DELTA_EPSILON = 1e-6;
+
+/** Small deterministic PRNG (mulberry32) for the seeded paired bootstrap. */
+function mulberry32(seed: number): () => number {
+  let state = seed >>> 0;
+  return () => {
+    state = (state + 0x6d2b79f5) >>> 0;
+    let t = state;
+    t = Math.imul(t ^ (t >>> 15), t | 1);
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+/**
+ * Exact two-sided sign test over non-tied pairs (binomial p = 0.5).
+ *
+ * Probabilities are summed in log-space with loop-computed log-factorials so
+ * large-n cases stay exact and cannot underflow: `n = 2000` balanced used to
+ * evaluate `0.5^2000 = 0` and return `0` instead of `1`.
+ */
+export function signTestTwoSided(wins: number, losses: number): number {
+  const n = wins + losses;
+  if (n === 0) return 1;
+  if (wins === losses) return 1;
+  const k = Math.min(wins, losses);
+  const logFactorials = new Array<number>(n + 1);
+  logFactorials[0] = 0;
+  for (let i = 1; i <= n; i += 1) {
+    logFactorials[i] = (logFactorials[i - 1] ?? 0) + Math.log(i);
+  }
+  const logN = logFactorials[n] ?? 0;
+  const logTerms: number[] = [];
+  let maxLog = Number.NEGATIVE_INFINITY;
+  for (let i = 0; i <= k; i += 1) {
+    const logTerm =
+      logN - (logFactorials[i] ?? 0) - (logFactorials[n - i] ?? 0) - n * Math.LN2;
+    logTerms.push(logTerm);
+    if (logTerm > maxLog) maxLog = logTerm;
+  }
+  let scaledSum = 0;
+  for (const logTerm of logTerms) scaledSum += Math.exp(logTerm - maxLog);
+  const logTail = maxLog + Math.log(scaledSum);
+  const p = 2 * Math.exp(logTail);
+  if (!Number.isFinite(p)) return 1;
+  if (p <= 0) return Number.MIN_VALUE;
+  // Trim the last log/exp rounding noise (e.g. 0.6249999999999999 -> 0.625)
+  // while preserving 12 significant digits and tiny probabilities.
+  return Number(Math.min(1, p).toPrecision(12));
+}
+
+/** Linear-interpolated quantile of an ascending-sorted sample. */
+function quantileSorted(sorted: readonly number[], q: number): number {
+  if (sorted.length === 0) return 0;
+  const position = q * (sorted.length - 1);
+  const lower = Math.floor(position);
+  const upper = Math.ceil(position);
+  const weight = position - lower;
+  return (sorted[lower] ?? 0) * (1 - weight) + (sorted[upper] ?? 0) * weight;
+}
+
+interface PairedDeltaStats {
+  n: number;
+  wins: number;
+  losses: number;
+  ties: number;
+  meanDelta: number;
+  signTestP: number;
+  ci95Delta: [number, number];
+}
+
+function pairedDeltaStats(
+  deltas: readonly number[],
+  seed: number,
+  resamples: number,
+): PairedDeltaStats {
+  const n = deltas.length;
+  let wins = 0;
+  let losses = 0;
+  let ties = 0;
+  let sum = 0;
+  for (const delta of deltas) {
+    sum += delta;
+    if (delta > PAIRED_DELTA_EPSILON) wins += 1;
+    else if (delta < -PAIRED_DELTA_EPSILON) losses += 1;
+    else ties += 1;
+  }
+  const meanDelta = n === 0 ? 0 : sum / n;
+  const signTestP = signTestTwoSided(wins, losses);
+  let ci95Delta: [number, number] = [0, 0];
+  if (n > 0 && resamples > 0) {
+    const rng = mulberry32(seed);
+    const means: number[] = new Array(resamples);
+    for (let r = 0; r < resamples; r += 1) {
+      let total = 0;
+      for (let i = 0; i < n; i += 1) {
+        const index = Math.min(n - 1, Math.floor(rng() * n));
+        total += deltas[index] ?? 0;
+      }
+      means[r] = total / n;
+    }
+    means.sort((left, right) => left - right);
+    ci95Delta = [
+      Number(quantileSorted(means, 0.025).toFixed(6)),
+      Number(quantileSorted(means, 0.975).toFixed(6)),
+    ];
+  } else if (n > 0) {
+    ci95Delta = [Number(meanDelta.toFixed(6)), Number(meanDelta.toFixed(6))];
+  }
+  return {
+    n,
+    wins,
+    losses,
+    ties,
+    meanDelta: Number(meanDelta.toFixed(6)),
+    signTestP,
+    ci95Delta,
+  };
+}
+
+/**
+ * Paired comparison of `candidate` (Tier D) against `baseline` (Tier C),
+ * matched by `(suite, queryId)` in deterministic `(suite, queryId)` order.
+ * Unmatched keys are ignored; returns `undefined` when nothing matches.
+ */
+export function summarizePairedComparison(
+  baseline: readonly PairedQueryScore[],
+  candidate: readonly PairedQueryScore[],
+  options: { seed?: number; resamples?: number } = {},
+): PairedComparisonSummary | undefined {
+  const seed = options.seed ?? PAIRED_BOOTSTRAP_SEED;
+  const resamples = options.resamples ?? PAIRED_BOOTSTRAP_RESAMPLES;
+  const candidateByKey = new Map<string, number>();
+  for (const sample of candidate) {
+    candidateByKey.set(`${sample.suite}::${sample.queryId}`, sample.score);
+  }
+  const seen = new Set<string>();
+  const matched: Array<{ suite: string; queryId: string; delta: number }> = [];
+  for (const baselineSample of baseline) {
+    const key = `${baselineSample.suite}::${baselineSample.queryId}`;
+    if (seen.has(key)) continue;
+    const candidateScore = candidateByKey.get(key);
+    if (candidateScore === undefined) continue;
+    if (!Number.isFinite(candidateScore) || !Number.isFinite(baselineSample.score)) continue;
+    seen.add(key);
+    matched.push({
+      suite: baselineSample.suite,
+      queryId: baselineSample.queryId,
+      delta: candidateScore - baselineSample.score,
+    });
+  }
+  if (matched.length === 0) return undefined;
+  matched.sort(
+    (left, right) =>
+      left.suite.localeCompare(right.suite) || left.queryId.localeCompare(right.queryId),
+  );
+  const overall = pairedDeltaStats(
+    matched.map((row) => row.delta),
+    seed,
+    resamples,
+  );
+  const deltaBySuite = new Map<string, number[]>();
+  for (const row of matched) {
+    const list = deltaBySuite.get(row.suite);
+    if (list) list.push(row.delta);
+    else deltaBySuite.set(row.suite, [row.delta]);
+  }
+  const bySuite: PairedSuiteComparison[] = [...deltaBySuite.entries()].map(
+    ([suite, deltas]) => ({
+      suite,
+      ...pairedDeltaStats(deltas, seed, resamples),
+    }),
+  );
+  return {
+    ...overall,
+    bootstrap: { seed, resamples },
+    bySuite,
+  };
+}
+
 /**
  * The Tier C → Tier D separation block: a composite over whichever of
  * `musique_2wiki`, `multihop_hidden_bridge` and `crossdoc_synthesis` ran, plus
@@ -362,6 +647,96 @@ export interface TierMode {
   mock: boolean;
 }
 
+/**
+ * Wave 41: missing-support failure-stage counts.
+ *
+ * Every query that names required/gold support ids (via `required` or the
+ * relevance keys) lands in exactly one stage:
+ *
+ * - `allInTop5`: every required support id is in the returned top 5;
+ * - `allInTop10NotTop5`: every required id is in the top 10, but not all in top 5;
+ * - `missingFromTop10`: at least one required id fell outside the top 10.
+ */
+export type SupportStage = "allInTop5" | "allInTop10NotTop5" | "missingFromTop10";
+
+export interface SupportStageCounts {
+  totalQueries: number;
+  allInTop5: number;
+  allInTop10NotTop5: number;
+  missingFromTop10: number;
+}
+
+export interface SupportSuiteAttribution extends SupportStageCounts {
+  suite: string;
+}
+
+/**
+ * Fraction of support queries whose required evidence contents fit inside
+ * each estimated-token budget. Budgets evaluate the returned (packed)
+ * supporting excerpts: a query only counts as complete at a budget when every
+ * required support id was retrieved with non-empty content and the sum of
+ * `max(1, ceil(content.length / 4))` over those contents is at most the budget.
+ */
+export interface SupportBudgetCoverage {
+  "512": number;
+  "1024": number;
+  "2048": number;
+  "4096": number;
+}
+
+export interface SupportAttributionSummary extends SupportStageCounts {
+  bySuite: SupportSuiteAttribution[];
+  completeGroundedContextAtBudgets: SupportBudgetCoverage;
+}
+
+/** One per-query input to `summarizeSupportAttribution`. */
+export interface SupportSample {
+  suite: string;
+  /** Required support ids (from `required` or the relevance gold keys). */
+  supportIds: readonly string[];
+  /** Ranked retrieved ids, in order. */
+  ranked: readonly string[];
+  /** Retrieved content per ranked id, parallel to `ranked` (for budget coverage). */
+  rankedContents?: readonly string[];
+}
+
+/** One matched per-query score used by the paired D-vs-C summary. */
+export interface PairedQueryScore {
+  suite: string;
+  queryId: string;
+  score: number;
+}
+
+export interface PairedSuiteComparison {
+  suite: string;
+  n: number;
+  wins: number;
+  losses: number;
+  ties: number;
+  meanDelta: number;
+  signTestP: number;
+  ci95Delta: [number, number];
+}
+
+/**
+ * Wave 41: deterministic paired comparison of Tier D against Tier C over the
+ * identical `(suite, queryId)` query set. `wins` means `D > C + 1e-6`, `losses`
+ * means `D < C - 1e-6`, everything else is a tie. `signTestP` is the exact
+ * two-sided sign test over non-tied pairs; `ci95Delta` is a seeded bootstrap
+ * 95% confidence interval over the mean paired delta.
+ */
+export interface PairedComparisonSummary {
+  n: number;
+  wins: number;
+  losses: number;
+  ties: number;
+  meanDelta: number;
+  signTestP: number;
+  ci95Delta: [number, number];
+  bootstrap: { seed: number; resamples: number };
+  bySuite: PairedSuiteComparison[];
+}
+
 export interface TierReport {
   id: string;
   tier: "A" | "B" | "C" | "D";
@@ -385,6 +760,10 @@ export interface TierReport {
   routerStats?: RouterTierStats | RouterTierAttribution;
   /** Wave 33B: Tier D enrichment receipt (absent on tiers A–C). */
   enrichment?: TierEnrichmentStats;
+  /** Wave 41: missing-support failure-stage attribution for this tier. */
+  supportAttribution?: SupportAttributionSummary;
+  /** Wave 41: paired per-query comparison against Tier C (Tier D, when C ran). */
+  pairedVsC?: PairedComparisonSummary;
   deltaVsTierA: number;
   ingestMs: number;
   enrichMs: number;
@@ -409,6 +788,12 @@ export interface SuiteManifest {
 export interface TierLadderReport {
   schema: "cortex-tier-ladder/1";
   generatedAt: string;
+  /**
+   * Wave 41: actual wall-clock UTC ISO timestamp of the live run. Omitted for
+   * deterministic/mock runs unless explicitly requested, so `generatedAt` keeps
+   * the deterministic engine clock that snapshots compare against.
+   */
+  executedAt?: string;
   scale: Scale;
   mock: boolean;
   outDir: string;
@@ -423,6 +808,7 @@ export interface BuildReportInput {
   scale: Scale;
   mock: boolean;
   generatedAt: string;
+  executedAt?: string;
   tiers: TierReport[];
   suites: SuiteManifest[];
   cache: { vectors: number; embedTexts: number; embedCacheHits: number };
@@ -523,6 +909,7 @@ export function buildComparisonReport(input: BuildReportInput): TierLadderReport
   return {
     schema: "cortex-tier-ladder/1",
     generatedAt: input.generatedAt,
+    ...(input.executedAt !== undefined ? { executedAt: input.executedAt } : {}),
     scale: input.scale,
     mock: input.mock,
     outDir: publicOutDir(input.outDir ?? RESULTS_RELATIVE),
@@ -609,8 +996,9 @@ export function renderComparisonMarkdown(report: TierLadderReport): string {
   const lines: string[] = [];
   lines.push("# Cortex v2 — 4-Tier RAG & Knowledge-Graph Ladder");
   lines.push("");
+  const executedAt = report.executedAt ? ` · executed ${report.executedAt}` : "";
   lines.push(
-    `${report.mock ? "Deterministic mock transport" : "Live model roles"} · scale \`${report.scale}\` · generated ${report.generatedAt}`,
+    `${report.mock ? "Deterministic mock transport" : "Live model roles"} · scale \`${report.scale}\` · generated ${report.generatedAt}${executedAt}`,
   );
   lines.push("");
   lines.push(
@@ -940,6 +1328,79 @@ export function renderComparisonMarkdown(report: TierLadderReport): string {
     );
   }
   lines.push("");
+
+  const supportTiers = report.tiers.filter(
+    (tier) => tier.supportAttribution !== undefined,
+  );
+  if (supportTiers.length > 0) {
+    lines.push("## Missing-support failure-stage attribution");
+    lines.push("");
+    lines.push(
+      "Every query carrying required/gold support ids lands in one stage: `allInTop5` = all required ids in the top 5, `top10 not top5` = all required ids in the top 10 but not all in top 5, `missing from top10` = at least one required id outside the top 10. Context-fit is the fraction of support queries whose returned (packed) supporting excerpts are non-empty, cover every required id, and fit inside 512 / 1024 / 2048 / 4096 estimated tokens (`max(1, ceil(len/4))`).",
+    );
+    lines.push("");
+    lines.push(
+      "| Tier | Support queries | All in top 5 | Top10 not top5 | Missing from top10 | Context ≤512 | ≤1024 | ≤2048 | ≤4096 |",
+    );
+    lines.push("|---|---|---|---|---|---|---|---|---|");
+    for (const tier of supportTiers) {
+      const stats = tier.supportAttribution;
+      if (!stats) continue;
+      const rate = (count: number): string =>
+        pct(stats.totalQueries === 0 ? 0 : count / stats.totalQueries);
+      const budgets = stats.completeGroundedContextAtBudgets;
+      lines.push(
+        `| **${tier.tier}** | ${stats.totalQueries} | ${stats.allInTop5} (${rate(stats.allInTop5)}) | ${stats.allInTop10NotTop5} (${rate(stats.allInTop10NotTop5)}) | ${stats.missingFromTop10} (${rate(stats.missingFromTop10)}) | ${pct(budgets["512"])} | ${pct(budgets["1024"])} | ${pct(budgets["2048"])} | ${pct(budgets["4096"])} |`,
+      );
+    }
+    lines.push("");
+    lines.push(
+      "| Tier | Suite | Support queries | All in top 5 | Top10 not top5 | Missing from top10 |",
+    );
+    lines.push("|---|---|---|---|---|---|");
+    for (const tier of supportTiers) {
+      for (const suite of tier.supportAttribution?.bySuite ?? []) {
+        lines.push(
+          `| **${tier.tier}** | ${suite.suite} | ${suite.totalQueries} | ${suite.allInTop5} | ${suite.allInTop10NotTop5} | ${suite.missingFromTop10} |`,
+        );
+      }
+    }
+    lines.push("");
+  }
+
+  const pairedTiers = report.tiers.filter((tier) => tier.pairedVsC !== undefined);
+  if (pairedTiers.length > 0) {
+    lines.push("## Paired D vs C per-query comparison");
+    lines.push("");
+    lines.push(
+      "Matched by `(suite, queryId)` on the identical frozen slices: `D wins` = D > C + 1e-6, `D losses` = D < C − 1e-6, everything else is a tie. `sign-test p` is the exact two-sided sign test over non-tied pairs; `bootstrap 95% CI` is seeded (seed 42, 2000 resamples) over the paired mean delta.",
+    );
+    lines.push("");
+    lines.push(
+      "| Tier | Matched n | D wins | D losses | Ties | Mean Δ | Sign-test p | Bootstrap 95% CI |",
+    );
+    lines.push("|---|---|---|---|---|---|---|---|");
+    for (const tier of pairedTiers) {
+      const stats = tier.pairedVsC;
+      if (!stats) continue;
+      lines.push(
+        `| **${tier.tier}** | ${stats.n} | ${stats.wins} | ${stats.losses} | ${stats.ties} | ${stats.meanDelta.toFixed(4)} | ${stats.signTestP.toFixed(4)} | [${stats.ci95Delta[0].toFixed(4)}, ${stats.ci95Delta[1].toFixed(4)}] |`,
+      );
+    }
+    lines.push("");
+    lines.push(
+      "| Tier | Suite | Matched n | D wins | D losses | Ties | Mean Δ | Sign-test p | Bootstrap 95% CI |",
+    );
+    lines.push("|---|---|---|---|---|---|---|---|---|");
+    for (const tier of pairedTiers) {
+      for (const suite of tier.pairedVsC?.bySuite ?? []) {
+        lines.push(
+          `| **${tier.tier}** | ${suite.suite} | ${suite.n} | ${suite.wins} | ${suite.losses} | ${suite.ties} | ${suite.meanDelta.toFixed(4)} | ${suite.signTestP.toFixed(4)} | [${suite.ci95Delta[0].toFixed(4)}, ${suite.ci95Delta[1].toFixed(4)}] |`,
+        );
+      }
+    }
+    lines.push("");
+  }
 
   lines.push("## Model / token usage");
   lines.push("");
