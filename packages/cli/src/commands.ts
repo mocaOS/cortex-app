@@ -2881,7 +2881,6 @@ async function commandBenchmark(args: ParsedInvocation, env: Record<string, stri
     const profile = rawProfile as CliBenchmarkProfile;
     const cacheDir = resolve(
       flag(args, "cache-dir")?.trim() ||
-        env.CORTEX_BENCH_CACHE_DIR?.trim() ||
         join(homedir(), ".local", "state", "cortex-bench-cache"),
     );
     const expectedCache = profile === "reproduce" ? [...REPRODUCE_CACHE_FILES] : [];
