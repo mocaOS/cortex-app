@@ -29,7 +29,13 @@ import re
 from dataclasses import dataclass
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence
 
-from ..client import MAX_REASON_LENGTH, MIN_REASON_LENGTH, CortexError
+from ..client import (
+    MAX_REASON_LENGTH,
+    MIN_REASON_LENGTH,
+    CortexError,
+    _locator_sanitize,
+    format_evidence_locator,
+)
 from ..profile import as_profile, recall_for_tool
 
 __all__ = [
@@ -68,6 +74,8 @@ DATA_FENCE_CLOSE = "</cortex_data_only>"
 
 #: Any closing fence, with optional whitespace: the prompt-breakout vector.
 _CLOSING_FENCE = re.compile(r"</\s*cortex_data_only", re.IGNORECASE)
+#: Any opening fence: an injected second open tag is also a breakout vector.
+_OPENING_FENCE = re.compile(r"<\s*cortex_data_only", re.IGNORECASE)
 _TRAILING_CLOSE = re.compile(r"</\s*cortex_data_only\s*>\s*$", re.IGNORECASE)
 
 DEFAULT_RECALL_K = 8
@@ -89,8 +97,9 @@ def _field(source: Any, *names: str) -> Any:
 
 
 def _escape_closing_fences(text: str) -> str:
-    """Escape every closing fence so recalled content can never end the fence."""
-    return _CLOSING_FENCE.sub("&lt;/cortex_data_only", text)
+    """Escape every closing and opening fence so memory cannot break the fence."""
+    text = _CLOSING_FENCE.sub("&lt;/cortex_data_only", text)
+    return _OPENING_FENCE.sub("&lt;cortex_data_only", text)
 
 
 def _sanitize_fenced_context(fenced: str) -> str:
@@ -104,15 +113,34 @@ def _sanitize_fenced_context(fenced: str) -> str:
     return f"{DATA_FENCE_OPEN}\n{escaped}\n{DATA_FENCE_CLOSE}"
 
 
+def _context_item_label(item: Any) -> str:
+    """Resolve a compact, sanitized location label for one recall item."""
+    raw_label = _field(item, "locator_label", "locatorLabel")
+    label = _locator_sanitize(raw_label) if isinstance(raw_label, str) else ""
+    if not label:
+        locator = _field(item, "locator")
+        if isinstance(locator, Mapping) and locator:
+            label = _locator_sanitize(format_evidence_locator(locator))
+    if not label:
+        return ""
+    return _escape_closing_fences(label).replace('"', "&quot;")
+
+
 def build_context_block(recall_res: Any) -> str:
     """Wrap a recall result in a ``<cortex_data_only>`` fence.
 
     Returns ``""`` when the recall abstained (``status: "nothing_known"``) or
     returned no items, so an empty memory never injects noise into a prompt.
 
-    Recalled content is untrusted: any ``</cortex_data_only`` inside an item
-    (or inside a pass-through ``fenced_context``) is escaped, so memory can
-    never end the fence early and smuggle instructions into the prompt.
+    Accepts dicts or attribute objects. Item lines carry
+    ``location="<label>"`` in the header when a locator or locator label is
+    present; without either, the output is byte-identical to the pre-locator
+    format. A pass-through ``fenced_context`` is preserved verbatim unless an
+    item carries a locator the fence does not already render.
+
+    Recalled content is untrusted: any ``</cortex_data_only`` or
+    ``<cortex_data_only`` inside an item (or inside a pass-through fence) is
+    escaped, so memory can never end the fence early or spoof a second block.
     """
     if recall_res is None:
         return ""
@@ -121,22 +149,29 @@ def build_context_block(recall_res: Any) -> str:
     item_list = list(items) if isinstance(items, (list, tuple)) else []
     if status == "nothing_known" or not item_list:
         return ""
+    labels = [_context_item_label(item) for item in item_list]
+    has_locator = any(labels)
     fenced = _field(recall_res, "fenced_context", "fencedContext", "fenced")
     if isinstance(fenced, str):
         fenced = fenced.strip()
         if fenced.startswith("<cortex_data_only"):
-            well_formed = fenced.endswith(DATA_FENCE_CLOSE) and len(
-                _CLOSING_FENCE.findall(fenced)
-            ) == 1
-            return fenced if well_formed else _sanitize_fenced_context(fenced)
+            has_rendered_location = bool(
+                re.search(r'location="', fenced, re.IGNORECASE)
+            )
+            if not has_locator or has_rendered_location:
+                well_formed = fenced.endswith(DATA_FENCE_CLOSE) and len(
+                    _CLOSING_FENCE.findall(fenced)
+                ) == 1
+                return fenced if well_formed else _sanitize_fenced_context(fenced)
     lines: List[str] = []
-    for item in item_list:
+    for item, label in zip(item_list, labels):
         kind = "belief" if str(_field(item, "type") or "") == "belief" else "evidence"
         identifier = str(_field(item, "id") or "")
         integrity = _field(item, "integrity")
         trust = f" trust={integrity}" if integrity else ""
+        location = f' location="{label}"' if label else ""
         content = _escape_closing_fences(str(_field(item, "content") or ""))
-        lines.append(f"[{kind} {identifier}{trust}] {content}")
+        lines.append(f"[{kind} {identifier}{trust}{location}] {content}")
     return f"{DATA_FENCE_OPEN}\n" + "\n".join(lines) + f"\n{DATA_FENCE_CLOSE}"
 
 
@@ -206,6 +241,31 @@ def _optional_int(args: Mapping[str, Any], field: str) -> Optional[int]:
     return int(value)
 
 
+def _recall_tool_item(item: Any) -> Dict[str, Any]:
+    """Project one recall item, preserving ``locator`` / ``locator_label``.
+
+    Locator-less items omit both keys, so callers see zero diff.
+    """
+    out: Dict[str, Any] = {
+        "id": str(_field(item, "id") or ""),
+        "type": str(_field(item, "type") or "evidence"),
+        "content": str(_field(item, "content") or ""),
+        "score": _field(item, "score"),
+        "integrity": _field(item, "integrity"),
+    }
+    raw_locator = _field(item, "locator")
+    locator = dict(raw_locator) if isinstance(raw_locator, Mapping) else {}
+    raw_label = _field(item, "locator_label", "locatorLabel")
+    label = _locator_sanitize(raw_label) if isinstance(raw_label, str) else ""
+    if locator and not label:
+        label = format_evidence_locator(locator)
+    if locator:
+        out["locator"] = locator
+    if label:
+        out["locator_label"] = label
+    return out
+
+
 def create_openai_agent_tools(
     target: Any,
     *,
@@ -258,16 +318,7 @@ def create_openai_agent_tools(
         )
         result: Dict[str, Any] = {
             "status": recalled["status"],
-            "items": [
-                {
-                    "id": str(_field(item, "id") or ""),
-                    "type": str(_field(item, "type") or "evidence"),
-                    "content": str(_field(item, "content") or ""),
-                    "score": _field(item, "score"),
-                    "integrity": _field(item, "integrity"),
-                }
-                for item in recalled["items"]
-            ],
+            "items": [_recall_tool_item(item) for item in recalled["items"]],
             "context": build_context_block(recalled),
         }
         if recalled.get("abstention_reason"):
