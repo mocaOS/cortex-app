@@ -50,6 +50,7 @@ from .client import (
     CortexClient,
     CortexError,
     CortexScopeError,
+    format_evidence_locator,
     validate_forget_reason,
 )
 from .profile import (
@@ -81,6 +82,7 @@ __all__ = [
     "SDK_VERSION",
     "__version__",
     "as_profile",
+    "format_evidence_locator",
     "normalize_recall",
     "profile_scope_id",
     "sanitize_profile_name",

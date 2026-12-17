@@ -66,6 +66,8 @@ Example::
 from __future__ import annotations
 
 import json
+import math
+import re
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -85,6 +87,8 @@ __all__ = [
     "MAX_REASON_LENGTH",
     "MIN_REASON_LENGTH",
     "SDK_VERSION",
+    "format_evidence_locator",
+    "normalize_recall_item",
     "validate_forget_reason",
 ]
 
@@ -284,6 +288,250 @@ def _write_source_prefix(value: Any, field: str = "source_prefix") -> str:
 
 def _dict(value: Any) -> Dict[str, Any]:
     return dict(value) if isinstance(value, Mapping) else {}
+
+
+# ---------------------------------------------------------------------------
+# Structured evidence locators (stdlib-only mirror of core formatEvidenceLocator)
+# ---------------------------------------------------------------------------
+
+_LOCATOR_FIELD_SEP = " \u00b7 "
+_LOCATOR_RANGE_DASH = "\u2013"
+_LOCATOR_SCHEME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*$")
+_LOCATOR_MATRIX_SESSION_RE = re.compile(
+    r"^(?:jsessionid|sessionid|phpsessid|sid)\b", re.IGNORECASE
+)
+_LOCATOR_USERINFO_RE = re.compile(r"^[^@/\s]+:[^@/\s]*@")
+_LOCATOR_ANSI_RE = re.compile(r"\u001b\[[0-9;?]*[ -/]*[@-~]")
+_LOCATOR_C1_ANSI_RE = re.compile(r"\u009b[0-9;?]*[ -/]*[@-~]")
+_LOCATOR_CONTROL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]+")
+_LOCATOR_WHITESPACE_RE = re.compile(r"\s+")
+
+
+def _locator_sanitize(value: Any) -> str:
+    """Strip ANSI escapes and control characters; collapse whitespace."""
+    text = str(value if value is not None else "")
+    text = _LOCATOR_ANSI_RE.sub(" ", text)
+    text = _LOCATOR_C1_ANSI_RE.sub(" ", text)
+    text = _LOCATOR_CONTROL_RE.sub(" ", text)
+    return _LOCATOR_WHITESPACE_RE.sub(" ", text).strip()
+
+
+def _locator_int(value: Any) -> Optional[int]:
+    """Exact parity with JS ``Number.isInteger(n) && n >= 1``.
+
+    Strings (``"17"``) are rejected and ``bool`` is never an int here.
+    """
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value if value >= 1 else None
+    if isinstance(value, float):
+        if math.isfinite(value) and value.is_integer():
+            parsed = int(value)
+            return parsed if parsed >= 1 else None
+    return None
+
+
+def _locator_file_name(uri: Any) -> str:
+    """Clean display filename from a URI (query/fragment, credentials stripped)."""
+    if not isinstance(uri, str):
+        return ""
+    current = uri.strip()
+    if not current:
+        return ""
+    for index, char in enumerate(current):
+        if char in "?#":
+            current = current[:index]
+            break
+    for _ in range(4):
+        separator = current.find("://")
+        if separator < 0:
+            break
+        if not _LOCATOR_SCHEME_RE.match(current[:separator]):
+            break
+        current = current[separator + 3 :]
+    current = current.replace("\\", "/")
+    segments = [segment for segment in current.split("/") if segment]
+    last = segments[-1] if segments else current
+    if "://" in last:
+        nested = _locator_file_name(last)
+        if nested:
+            return nested
+    for index, char in enumerate(last):
+        if char == ";":
+            rest = last[index + 1 :]
+            if "=" in rest or _LOCATOR_MATRIX_SESSION_RE.match(rest):
+                last = last[:index]
+                break
+    last = _LOCATOR_USERINFO_RE.sub("", last)
+    try:
+        last = urllib.parse.unquote(last)
+    except Exception:
+        pass
+    return _locator_sanitize(last)
+
+
+def _locator_heading_label(locator: Mapping[str, Any]) -> str:
+    path = locator.get("headingPath")
+    if isinstance(path, (list, tuple)):
+        segments = [
+            _locator_sanitize(segment)
+            for segment in path
+            if isinstance(segment, str)
+        ]
+        segments = [segment for segment in segments if segment]
+        if segments:
+            return " > ".join(segments)
+    section = locator.get("section")
+    if isinstance(section, str):
+        clean = _locator_sanitize(section)
+        if clean:
+            return clean
+    return ""
+
+
+def _locator_cell_label(locator: Mapping[str, Any]) -> str:
+    cell_range = locator.get("cellRange")
+    if isinstance(cell_range, str):
+        clean = _locator_sanitize(cell_range).upper()
+        if clean:
+            return clean
+    row = _locator_int(locator.get("row"))
+    raw_column = locator.get("column")
+    column = _locator_sanitize(raw_column) if isinstance(raw_column, str) else ""
+    if row is not None and column:
+        if re.fullmatch(r"[A-Za-z]{1,3}", column):
+            return f"{column.upper()}{row}"
+        return f"{column}{row}"
+    if row is not None:
+        return f"row {row}"
+    return column
+
+
+def format_evidence_locator(locator: Mapping[str, Any]) -> str:
+    """Render a compact, deterministic citation label (core parity).
+
+    Mirrors the TypeScript ``formatEvidenceLocator`` with only the standard
+    library: PDF pages and sections, spreadsheet sheets and cell ranges, XML
+    hierarchy paths, Markdown headings and line spans, and vision captions
+    (explicitly marked ``image (derived caption)``). Control characters and
+    URI query/fragment/credential fragments are never emitted.
+    """
+    mapping: Mapping[str, Any] = locator if isinstance(locator, Mapping) else {}
+    parts: list = []
+    kind = str(mapping.get("kind") or "document")
+    raw_source = mapping.get("sourceUri")
+    raw_parent = mapping.get("parentSourceUri")
+    source_uri = raw_source if isinstance(raw_source, str) else ""
+    parent_uri = raw_parent if isinstance(raw_parent, str) else ""
+    name_source = (
+        parent_uri if kind == "image" and parent_uri else (source_uri or parent_uri)
+    )
+    file_name = _locator_file_name(name_source)
+    if not file_name and source_uri and source_uri != name_source:
+        file_name = _locator_file_name(source_uri)
+    if file_name:
+        parts.append(file_name)
+
+    page = _locator_int(mapping.get("page"))
+    page_end = _locator_int(mapping.get("pageEnd"))
+    if kind == "image":
+        if page is not None:
+            if page_end is not None and page_end > page:
+                parts.append(f"pp. {page}{_LOCATOR_RANGE_DASH}{page_end}")
+            else:
+                parts.append(f"p. {page}")
+        parts.append(
+            "image (derived caption)"
+            if mapping.get("derivedCaption") is True
+            else "image"
+        )
+    elif kind == "page":
+        if page is not None:
+            if page_end is not None and page_end > page:
+                parts.append(f"pp. {page}{_LOCATOR_RANGE_DASH}{page_end}")
+            else:
+                parts.append(f"p. {page}")
+        section_source = mapping.get("section")
+        if section_source is None:
+            path = mapping.get("headingPath")
+            if isinstance(path, (list, tuple)) and path:
+                last_segment = path[-1]
+                if isinstance(last_segment, str):
+                    section_source = last_segment
+        if isinstance(section_source, str):
+            clean = _locator_sanitize(section_source)
+            if clean:
+                parts.append(
+                    clean if clean.startswith("\u00a7") else f"\u00a7{clean}"
+                )
+    elif kind == "table_cell":
+        sheet = mapping.get("sheet")
+        if isinstance(sheet, str):
+            clean = _locator_sanitize(sheet)
+            if clean:
+                parts.append(clean)
+        cell = _locator_cell_label(mapping)
+        if cell:
+            parts.append(cell)
+    elif kind == "xml_path":
+        xml_path = mapping.get("xmlPath")
+        if isinstance(xml_path, str):
+            clean = _locator_sanitize(xml_path)
+            if clean:
+                parts.append(clean)
+        else:
+            heading = _locator_heading_label(mapping)
+            if heading:
+                parts.append(heading)
+    else:
+        heading = _locator_heading_label(mapping)
+        if heading:
+            parts.append(heading)
+        start = _locator_int(mapping.get("startLine"))
+        end = _locator_int(mapping.get("endLine"))
+        if start is not None or end is not None:
+            if start is not None and end is not None:
+                parts.append(
+                    f"L{start}"
+                    if start == end
+                    else f"L{start}{_LOCATOR_RANGE_DASH}L{end}"
+                )
+            else:
+                parts.append(f"L{start if start is not None else end}")
+    if not parts:
+        return "document"
+    return _LOCATOR_FIELD_SEP.join(parts)
+
+
+def normalize_recall_item(item: Mapping[str, Any]) -> Dict[str, Any]:
+    """Preserve a recall item's ``locator`` / ``locator_label`` safely.
+
+    Locator-less items are returned unchanged (no extra keys are injected),
+    so callers stay 100% backwards-compatible. An explicit label is
+    sanitized (ANSI/control chars stripped); when only a structured locator
+    is present the label is derived via :func:`format_evidence_locator`.
+    """
+    result: Dict[str, Any] = dict(item) if isinstance(item, Mapping) else {}
+    raw_locator = result.get("locator")
+    locator = dict(raw_locator) if isinstance(raw_locator, Mapping) else {}
+    raw_label = result.get("locator_label")
+    if not isinstance(raw_label, str) or not raw_label.strip():
+        raw_label = result.get("locatorLabel")
+    locator_label = _locator_sanitize(raw_label) if isinstance(raw_label, str) else ""
+    if not locator_label and locator:
+        locator_label = format_evidence_locator(locator)
+    if locator:
+        result["locator"] = locator
+    elif "locator" in result:
+        result.pop("locator", None)
+    if locator_label:
+        result["locator_label"] = locator_label
+    elif "locator_label" in result:
+        result.pop("locator_label", None)
+    if "locatorLabel" in result:
+        result.pop("locatorLabel", None)
+    return result
 
 
 # ---------------------------------------------------------------------------
