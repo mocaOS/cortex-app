@@ -7,8 +7,10 @@ implements the arithmetic behind those claims.
 
 `evals/lib/stats.py` is stdlib-only Python 3.11+, deterministic at a fixed seed,
 and importable from any working directory. `evals/cli.py` exposes the same
-functions as twelve subcommands with `--json` output and exit codes `0` / `1` /
-`2` (ok / finding-or-failure / usage error).
+functions as fifteen subcommands with `--json` output and exit codes `0` / `1` /
+`2` (ok / finding-or-failure / usage error). The three paired/bootstrap
+subcommands added for cross-version and cross-tier benchmark reporting are
+`cluster-ci`, `composite-ci` and `paired-scores`.
 
 ## 1. Where evaluation sits in the method
 
@@ -196,6 +198,9 @@ python3 evals/cli.py retrieval --input evals/fixtures/retrieval.json \
 | `stability` | Rerun variance: flip rate, k-of-n pass rule, hard-case gate |
 | `brittleness` | Perturbations to failure, survivors as censored lower bounds |
 | `sample` | Blended human-review sample across failure, uncertainty and random strata |
+| `cluster-ci` | Cluster-aware bootstrap 95 % CI for correlated per-item scores (e.g. multi-turn conversations, document clusters) |
+| `composite-ci` | Suite-weighted composite bootstrap 95 % CI |
+| `paired-scores` | Continuous paired before/after scores on exact ids: wins/losses/ties, mean delta, exact sign test and paired bootstrap 95 % CI |
 
 ```text
 python3 evals/cli.py heatmap --input traces.jsonl
@@ -203,7 +208,19 @@ python3 evals/cli.py compare --before v1.jsonl --after v2.jsonl --bootstraps 200
 python3 evals/cli.py stability --input reruns.jsonl --k 3
 python3 evals/cli.py check-leakage --dataset golden.jsonl --prompts prompts/*.md
 python3 evals/cli.py sample --input traces.jsonl --size 50 --auto-blend
+python3 evals/cli.py cluster-ci --input clusters.jsonl --seed 42 --resamples 2000 --json
+python3 evals/cli.py composite-ci --input suites.json --seed 42 --resamples 2000 --json
+python3 evals/cli.py paired-scores --before dec11.json --after dec17.json --seed 42 --resamples 2000 --json
 ```
+
+`cluster-ci` resamples whole clusters rather than individual items, so
+correlated multi-turn or per-document observations do not produce an
+artificially narrow interval. `composite-ci` bootstraps a weighted suite
+composite from per-suite scores. `paired-scores` pairs on exact ids and fails
+loudly on mismatched query sets, reporting wins, losses, ties, the mean delta,
+the exact two-sided sign-test p-value and the paired bootstrap 95 % CI — the
+same statistical contract the benchmark receipts (`cortex/benchmark-manifest@1`
+and `cortex/reconciliation-receipt@1`) are checked against.
 
 ## 8. Wiring evaluation into Cortex
 

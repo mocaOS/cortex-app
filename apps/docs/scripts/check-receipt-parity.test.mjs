@@ -26,6 +26,24 @@ const LIVE_JSON = "evals/live-benchmark/results/live-4model-report.json";
 const SKILL_MD = "apps/skills-portal/public/cortex/SKILL.md";
 const README_MD = "README.md";
 const V1_V2_MDX = "apps/docs/pages/v1-vs-v2.mdx";
+const RECON_JSON = "evals/tier-ladder/results/reconciliation-2026-12-11-vs-17.json";
+const RECON_MD = "evals/tier-ladder/results/reconciliation-2026-12-11-vs-17.md";
+const ZUDOKU_CONFIG = "apps/docs/zudoku.config.tsx";
+const BENCHMARK_PAGES = [
+  "overview",
+  "external",
+  "authored",
+  "accountability",
+  "operations",
+  "release-comparisons",
+  "known-limitations",
+  "reproduce",
+  "independent-reproductions",
+];
+
+function fakeSplitHash(index) {
+  return `d${String(index + 1).padStart(63, "0")}`;
+}
 
 const TEMP_DIRS = [];
 after(() => {
@@ -49,6 +67,15 @@ function baseTierReceipt() {
     generatedAt: "2026-01-01T00:00:00.000Z",
     scale: "standard",
     mock: false,
+    suites: [
+      "musique_2wiki",
+      "beir_scifact",
+      "longmemeval",
+      "crosslingual_semantic",
+      "graphrag_governance",
+      "multihop_hidden_bridge",
+      "crossdoc_synthesis",
+    ].map((id, index) => ({ id, splitHash: fakeSplitHash(index) })),
     tiers: tiers.map(([tier, fiveCore, allSuite, deltaVsA, p50, p95, blockScore, blockDelta, ratio]) => ({
       id: `tier-${tier.toLowerCase()}`,
       tier,
@@ -246,9 +273,118 @@ ${blockRows}
 `;
 }
 
+function baseReconciliationReceipt(tier = baseTierReceipt()) {
+  const stats = [
+    ["A", 280, 0.676262, 0.677331, 0.001069, 4, 3, 273, 1.0, "inconclusive"],
+    ["B", 280, 0.7131, 0.7102, -0.0029, 45, 47, 188, 0.917, "inconclusive"],
+    ["C", 280, 0.8127, 0.8085, -0.0042, 43, 33, 204, 0.3019, "inconclusive"],
+    ["D", 280, 0.8756, 0.8766, 0.001, 49, 39, 192, 0.3374, "inconclusive"],
+  ];
+  return {
+    schema: "cortex/reconciliation-receipt@1",
+    generatedFor: "Fixture reconciliation receipt",
+    executedAt: "2026-12-17T14:38:09.932Z",
+    scale: "standard",
+    mock: false,
+    canonicalRun: {
+      canonicalCommit: "d2bcf9f",
+      releaseTag: "v2.0.1",
+      executedAt: "2026-12-17T14:38:09.932Z",
+    },
+    answer: { verdict: "inconclusive" },
+    queryDumpReconciliation: {
+      records: { before: 1120, after: 1120, matched: 1120 },
+      headlineVerdict: "inconclusive",
+      tiers: stats.map(([tierLetter, n, beforeMean, afterMean, meanDelta, wins, losses, ties, signTestP, verdict]) => ({
+        tier: tierLetter,
+        overall: {
+          n,
+          beforeMean,
+          afterMean,
+          meanDelta,
+          wins,
+          losses,
+          ties,
+          signTestP,
+          ci95Delta: [-0.001, 0.003],
+          verdict,
+        },
+      })),
+    },
+    splitHashes: {
+      matched: 7,
+      allMatch: true,
+      suites: (tier.suites ?? []).map((suite) => ({
+        suite: suite.id,
+        before: suite.splitHash,
+        after: suite.splitHash,
+        match: true,
+      })),
+    },
+  };
+}
+
+function signedDelta(value) {
+  if (Math.abs(value) <= 0.00005) return "0.0000";
+  return `${value > 0 ? "+" : ""}${value.toFixed(4)}`;
+}
+
+function reconciliationMarkdown(recon, tier) {
+  const headlineRows = tier.tiers
+    .map(
+      (t) =>
+        `| **${t.tier}** | Tier ${t.tier} | ${t.macroComposite.toFixed(2)} | ${t.allSuitesComposite.toFixed(2)} | ${signedPts(t.deltaVsTierA)} | ${t.queryLatency.p50Ms.toFixed(1)} ms | ${t.queryLatency.p95Ms.toFixed(1)} ms | ${t.multihopBlock.score.toFixed(2)} | ${t.forbiddenHits} | ${t.usage.providerErrors} |`,
+    )
+    .join("\n");
+  const statsRows = recon.queryDumpReconciliation.tiers
+    .map(({ tier: letter, overall: o }) => {
+      const [lo, hi] = o.ci95Delta;
+      return `| **${letter}** | ${o.n} | ${o.beforeMean.toFixed(4)} | ${o.afterMean.toFixed(4)} | ${signedDelta(o.meanDelta)} | [${lo.toFixed(4)}, ${hi.toFixed(4)}] | ${o.wins} | ${o.losses} | ${o.ties} | ${o.signTestP.toFixed(4)} | **${o.verdict}** |`;
+    })
+    .join("\n");
+  const matched = recon.queryDumpReconciliation.records.matched;
+  const canonical = recon.canonicalRun;
+  return `# Reconciliation Receipt — Dec 11 (\`2f7e6bd\`) vs Dec 17 (\`${canonical.canonicalCommit}\` / \`${canonical.releaseTag}\`)
+
+Schema: \`${recon.schema}\` · scale \`${recon.scale}\` · mock \`${recon.mock}\` · canonical run executed at \`${canonical.executedAt}\`.
+
+Paired on exact \`(suite, queryId)\` keys: **${matched}** matched pairs.
+
+## 1. Canonical Run Declaration
+
+- **Canonical run:** commit \`${canonical.canonicalCommit}\` / release tag \`${canonical.releaseTag}\`, executed \`${canonical.executedAt}\`.
+- **Answer:** ${recon.answer.verdict}.
+
+### Canonical Dec 17 ladder headline
+
+| Tier | Label | 5-core composite | All-suite composite | Δ vs A | Query p50 | Query p95 | Multi-hop block | Forbidden hits | Provider errors |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|
+${headlineRows}
+
+## 2. Paired Dec 11 vs Dec 17 Statistics — Tiers A–D Overall
+
+| Tier | Matched n | Before mean | After mean | Mean Δ | 95% CI | Wins | Losses | Ties | Sign-test p | Verdict |
+|---|---:|---:|---:|---:|---|---:|---:|---:|---:|---|
+${statsRows}
+`;
+}
+
+function benchmarkPage(name) {
+  return `---\ntitle: Fixture ${name}\ndescription: Fixture benchmarks ${name} page.\n---\n\n# ${name}\n\nPublic benchmark page without internal markers.\n`;
+}
+
+function zudokuConfig(overrides = {}) {
+  const routes = BENCHMARK_PAGES.filter((name) => overrides.omit !== name).map(
+    (name) => `        "/benchmarks/${name}",`,
+  );
+  return `const config = {\n  navigation: [\n    {\n      type: "category",\n      label: "Benchmarks",\n      items: [\n${routes.join("\n")}\n      ],\n    },\n  ],\n};\nexport default config;\n`;
+}
+
 function buildFixture(overrides = {}) {
   const tier = overrides.tier ?? baseTierReceipt();
   const live = overrides.live ?? baseLiveReport();
+  const recon = overrides.recon ?? baseReconciliationReceipt(tier);
+  const pageOverrides = overrides.benchmarkPages ?? {};
   const files = {
     [TIER_JSON]: overrides.tierRaw ?? JSON.stringify(tier, null, 2),
     [TIER_MD]: overrides.tierMd ?? tierMarkdown(tier),
@@ -256,7 +392,18 @@ function buildFixture(overrides = {}) {
     [SKILL_MD]: overrides.skillMd ?? skillMarkdown(tier),
     [README_MD]: overrides.readmeMd ?? readmeMarkdown(tier),
     [V1_V2_MDX]: overrides.v1v2Md ?? v1v2Markdown(tier, live),
+    [RECON_JSON]: "reconRaw" in overrides ? overrides.reconRaw : JSON.stringify(recon, null, 2),
+    [RECON_MD]: "reconMd" in overrides ? overrides.reconMd : reconciliationMarkdown(recon, tier),
+    [ZUDOKU_CONFIG]: overrides.zudokuConfig ?? zudokuConfig(),
   };
+  for (const name of BENCHMARK_PAGES) {
+    files[`apps/docs/pages/benchmarks/${name}.mdx`] = Object.prototype.hasOwnProperty.call(
+      pageOverrides,
+      name,
+    )
+      ? pageOverrides[name]
+      : benchmarkPage(name);
+  }
   const root = mkdtempSync(join(tmpdir(), "cortex-receipt-parity-"));
   TEMP_DIRS.push(root);
   for (const [path, content] of Object.entries(files)) {
@@ -483,11 +630,155 @@ test("bad root and unknown argument are argument errors", () => {
 });
 
 // ---------------------------------------------------------------------------
+// Extended reconciliation & public benchmark-docs checks
+// ---------------------------------------------------------------------------
+
+test("missing reconciliation receipt is a hard error", () => {
+  const root = buildFixture({ reconRaw: null });
+  const result = checkReceiptParity(root);
+  assert.equal(result.ok, false);
+  assert.ok(
+    result.errors.some(
+      (finding) => finding.file === RECON_JSON && /missing receipt/u.test(finding.message),
+    ),
+    JSON.stringify(result.errors, null, 2),
+  );
+});
+
+test("reconciliation receipt with a wrong schema fails", () => {
+  const tier = baseTierReceipt();
+  const recon = baseReconciliationReceipt(tier);
+  recon.schema = "cortex/reconciliation-receipt@0";
+  const root = buildFixture({ tier, recon });
+  const result = checkReceiptParity(root);
+  assert.equal(result.ok, false);
+  assert.ok(
+    result.errors.some(
+      (finding) =>
+        finding.file === RECON_JSON &&
+        /schema is "cortex\/reconciliation-receipt@0", expected "cortex\/reconciliation-receipt@1"/u.test(
+          finding.message,
+        ),
+    ),
+    JSON.stringify(result.errors, null, 2),
+  );
+});
+
+test("reconciliation split hash drifting from tier-comparison.json fails", () => {
+  const tier = baseTierReceipt();
+  const recon = baseReconciliationReceipt(tier);
+  recon.splitHashes.suites[3].after = "f".repeat(64);
+  const root = buildFixture({ tier, recon });
+  const result = checkReceiptParity(root);
+  assert.equal(result.ok, false);
+  assert.ok(
+    result.errors.some(
+      (finding) =>
+        finding.file === RECON_JSON &&
+        /split hash for crosslingual_semantic \(after\)/u.test(finding.message),
+    ),
+    JSON.stringify(result.errors, null, 2),
+  );
+});
+
+test("reconciliation receipt carrying a private path leak fails", () => {
+  const tier = baseTierReceipt();
+  const recon = baseReconciliationReceipt(tier);
+  recon.generatedFor = "ran on /home/alice/worktree";
+  const root = buildFixture({ tier, recon });
+  const result = checkReceiptParity(root);
+  assert.equal(result.ok, false);
+  assert.ok(
+    result.errors.some(
+      (finding) =>
+        finding.file === RECON_JSON &&
+        /public-safety leak \(private_path\): \/home\/alice/u.test(finding.message),
+    ),
+    JSON.stringify(result.errors, null, 2),
+  );
+});
+
+test("reconciliation markdown drifting from the receipt JSON fails", () => {
+  const tier = baseTierReceipt();
+  const recon = baseReconciliationReceipt(tier);
+  const md = reconciliationMarkdown(recon, tier)
+    .replace("| **D** | 280 | 0.8756 | 0.8766 | +0.0010 |", "| **D** | 280 | 0.8756 | 0.8766 | +0.0099 |")
+    .replace("| 49 | 39 | 192 |", "| 40 | 39 | 201 |");
+  const root = buildFixture({ tier, recon, reconMd: md });
+  const result = checkReceiptParity(root);
+  assert.equal(result.ok, false);
+  const reconErrors = result.errors.filter((finding) => finding.file === RECON_MD);
+  assert.ok(
+    reconErrors.some((finding) => /tier D mean delta .* does not match/u.test(finding.message)),
+    JSON.stringify(reconErrors, null, 2),
+  );
+  assert.ok(
+    reconErrors.some((finding) => /tier D wins .* does not match/u.test(finding.message)),
+    JSON.stringify(reconErrors, null, 2),
+  );
+});
+
+test("missing /benchmarks/*.mdx page is a hard error", () => {
+  const root = buildFixture({ benchmarkPages: { overview: null } });
+  const result = checkReceiptParity(root);
+  assert.equal(result.ok, false);
+  assert.ok(
+    result.errors.some(
+      (finding) =>
+        finding.file === "apps/docs/pages/benchmarks/overview.mdx" &&
+        /missing benchmark page/u.test(finding.message),
+    ),
+    JSON.stringify(result.errors, null, 2),
+  );
+});
+
+test("benchmark page missing from zudoku.config.tsx navigation fails", () => {
+  const root = buildFixture({ zudokuConfig: zudokuConfig({ omit: "known-limitations" }) });
+  const result = checkReceiptParity(root);
+  assert.equal(result.ok, false);
+  assert.ok(
+    result.errors.some(
+      (finding) =>
+        finding.file === ZUDOKU_CONFIG &&
+        /benchmark page \/benchmarks\/known-limitations is not referenced/u.test(finding.message),
+    ),
+    JSON.stringify(result.errors, null, 2),
+  );
+});
+
+test("benchmark pages with internal Wave N or W27F markers fail", () => {
+  const root = buildFixture({
+    benchmarkPages: {
+      operations: benchmarkPage("operations") + "\nBuilt in Wave 47.\n",
+      external: benchmarkPage("external") + "\nTracked as W27F.\n",
+    },
+  });
+  const result = checkReceiptParity(root);
+  assert.equal(result.ok, false);
+  assert.ok(
+    result.errors.some(
+      (finding) =>
+        finding.file === "apps/docs/pages/benchmarks/operations.mdx" &&
+        /internal marker "Wave 47"/u.test(finding.message),
+    ),
+    JSON.stringify(result.errors, null, 2),
+  );
+  assert.ok(
+    result.errors.some(
+      (finding) =>
+        finding.file === "apps/docs/pages/benchmarks/external.mdx" &&
+        /internal marker "W27F"/u.test(finding.message),
+    ),
+    JSON.stringify(result.errors, null, 2),
+  );
+});
+
+// ---------------------------------------------------------------------------
 // Actual repository (read-only)
 // ---------------------------------------------------------------------------
 
 test("real repository executes cleanly with zero errors and zero drift warnings without modifying docs", () => {
-  const watched = [README_MD, SKILL_MD, V1_V2_MDX, TIER_JSON, LIVE_JSON];
+  const watched = [README_MD, SKILL_MD, V1_V2_MDX, TIER_JSON, LIVE_JSON, RECON_JSON, RECON_MD];
   const before = new Map(watched.map((rel) => [rel, readFileSync(join(REPO_ROOT, rel), "utf8")]));
 
   const result = checkReceiptParity(REPO_ROOT);

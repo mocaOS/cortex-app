@@ -51,6 +51,38 @@ const LIVE_JSON = "evals/live-benchmark/results/live-4model-report.json";
 const SKILL_MD = "apps/skills-portal/public/cortex/SKILL.md";
 const README_MD = "README.md";
 const V1_V2_MDX = "apps/docs/pages/v1-vs-v2.mdx";
+const RECON_JSON = "evals/tier-ladder/results/reconciliation-2026-12-11-vs-17.json";
+const RECON_MD = "evals/tier-ladder/results/reconciliation-2026-12-11-vs-17.md";
+const ZUDOKU_CONFIG = "apps/docs/zudoku.config.tsx";
+const BENCHMARKS_DIR = "apps/docs/pages/benchmarks";
+
+/** The nine public `/benchmarks/*` pages wired into zudoku.config.tsx. */
+const BENCHMARK_PAGES = [
+  "overview",
+  "external",
+  "authored",
+  "accountability",
+  "operations",
+  "release-comparisons",
+  "known-limitations",
+  "reproduce",
+  "independent-reproductions",
+];
+
+const RECONCILIATION_SCHEMA = "cortex/reconciliation-receipt@1";
+const EXPECTED_SPLIT_SUITES = 7;
+
+/** Internal campaign markers that must never leak into public benchmark pages. */
+const INTERNAL_WAVE_RE = /\bWave\s+\d+\b|\bW27F\b/u;
+
+/** Public-safety leak scan for receipts (secrets and private filesystem paths). */
+const LEAK_URL_RE = /\b[a-z][a-z0-9+.-]*:\/\/[^\s"'<>)\]}]+/gi;
+const LEAK_IPV4_RE = /\b(?:\d{1,3}\.){3}\d{1,3}\b/g;
+const LEAK_BEARER_RE = /\bBearer\s+[A-Za-z0-9._~+/=-]{8,}/gi;
+const LEAK_KEY_RE = /\b(?:sk-[A-Za-z0-9_-]{6,}|ctx_[A-Za-z0-9_-]{6,}|cortex_(?:ro|in|rw|ad)_[A-Za-z0-9_-]{6,})/g;
+const LEAK_HOME_RE = /(?<![A-Za-z0-9._-])(?:\/home\/[A-Za-z0-9._-]+|\/Users\/[A-Za-z0-9._-]+)/g;
+const LEAK_FILE_URL_RE = /\bfile:\/\/[^\s"'<>)\]}]+/gi;
+const LEAK_ENV_ASSIGN_RE = /\bCORTEX_[A-Z0-9_]+\s*=/g;
 
 const EXPECTED_TIERS = ["A", "B", "C", "D"];
 const EXPECTED_ARM_IDS = {
@@ -637,6 +669,419 @@ function checkLivePassRates(source, relPath, live, ctx) {
   });
 }
 
+function isValidIpv4(text) {
+  const parts = text.split(".");
+  if (parts.length !== 4) return false;
+  return parts.every((part) => /^\d{1,3}$/u.test(part) && Number(part) <= 255);
+}
+
+function isPrivateLeakHost(hostname) {
+  let host = hostname.trim().toLowerCase();
+  if (host.startsWith("[") && host.endsWith("]")) host = host.slice(1, -1);
+  host = host.replace(/\.$/u, "");
+  if (host.length === 0) return false;
+  if (host === "localhost" || host.endsWith(".localhost")) return true;
+  if (isValidIpv4(host)) {
+    const parts = host.split(".").map(Number);
+    const a = parts[0];
+    const b = parts[1];
+    if (a === 10 || a === 127 || a === 0) return true;
+    if (a === 169 && b === 254) return true;
+    if (a === 172 && b >= 16 && b <= 31) return true;
+    if (a === 192 && b === 168) return true;
+    if (a === 100 && b >= 64 && b <= 127) return true;
+  }
+  return (
+    host.endsWith(".local") ||
+    host.endsWith(".internal") ||
+    host.endsWith(".lan") ||
+    host.endsWith(".corp") ||
+    host.endsWith(".home") ||
+    host.endsWith(".private") ||
+    host.endsWith(".intranet")
+  );
+}
+
+function isPrivateLeakUrl(raw) {
+  const trimmed = raw.replace(/[.,;:]+$/u, "");
+  try {
+    return isPrivateLeakHost(new URL(trimmed).hostname);
+  } catch {
+    const afterScheme = trimmed.replace(/^[a-z][a-z0-9+.-]*:\/\//iu, "");
+    const authority = afterScheme.split(/[/?#]/u)[0] ?? "";
+    const withoutCreds = authority.includes("@")
+      ? authority.slice(authority.lastIndexOf("@") + 1)
+      : authority;
+    const host = withoutCreds.replace(/^\[/u, "").replace(/\]$/u, "").replace(/:\d+$/u, "");
+    return isPrivateLeakHost(host);
+  }
+}
+
+/** Scan a public receipt for secrets, private URLs/IPs and local paths. */
+function scanPublicLeaks(serialized) {
+  const leaks = [];
+  const seen = new Set();
+  const add = (kind, match) => {
+    const key = `${kind}\u0000${match}`;
+    if (seen.has(key)) return;
+    seen.add(key);
+    leaks.push({ kind, match });
+  };
+  for (const match of serialized.matchAll(LEAK_URL_RE)) {
+    const raw = match[0];
+    if (raw.length > 0 && isPrivateLeakUrl(raw)) add("private_url", raw.replace(/[.,;:]+$/u, ""));
+  }
+  for (const match of serialized.matchAll(LEAK_IPV4_RE)) {
+    const raw = match[0];
+    if (raw.length > 0 && isValidIpv4(raw)) add("ipv4", raw);
+  }
+  for (const match of serialized.matchAll(LEAK_BEARER_RE)) {
+    if (match[0].length > 0) add("bearer_token", match[0]);
+  }
+  for (const match of serialized.matchAll(LEAK_KEY_RE)) {
+    if (match[0].length > 0) add("api_key", match[0]);
+  }
+  for (const match of serialized.matchAll(LEAK_HOME_RE)) {
+    if (match[0].length > 0) add("private_path", match[0]);
+  }
+  for (const match of serialized.matchAll(LEAK_FILE_URL_RE)) {
+    if (match[0].length > 0) add("private_path", match[0]);
+  }
+  for (const match of serialized.matchAll(LEAK_ENV_ASSIGN_RE)) {
+    if (match[0].length > 0) add("env_secret_assignment", match[0]);
+  }
+  return leaks;
+}
+
+/**
+ * Reconciliation receipt (`cortex/reconciliation-receipt@1`) parity:
+ * schema, the seven split hashes against tier-comparison.json, zero
+ * secret/private-path leaks, and agreement with its markdown receipt.
+ */
+function checkReconciliationReceipt(root, tierReceipt, tiers, ctx) {
+  const { addError, bump } = ctx;
+  const jsonPath = resolve(root, RECON_JSON);
+  bump();
+  if (!existsSync(jsonPath)) {
+    addError("reconciliation", `missing receipt ${RECON_JSON}`, { file: RECON_JSON });
+    return;
+  }
+  let raw;
+  let recon;
+  try {
+    raw = readText(jsonPath);
+    recon = JSON.parse(raw);
+  } catch (error) {
+    addError("reconciliation", `${RECON_JSON} is not valid JSON: ${error.message}`, { file: RECON_JSON });
+    return;
+  }
+
+  bump();
+  if (recon?.schema !== RECONCILIATION_SCHEMA) {
+    addError(
+      "reconciliation",
+      `${RECON_JSON}: schema is ${JSON.stringify(recon?.schema ?? null)}, expected "${RECONCILIATION_SCHEMA}"`,
+      { file: RECON_JSON },
+    );
+  }
+
+  // ---- split hashes must match the seven suites in tier-comparison.json ----
+  const tierSuites = Array.isArray(tierReceipt?.suites) ? tierReceipt.suites : [];
+  const tierHashBySuite = new Map(
+    tierSuites
+      .filter((suite) => typeof suite?.id === "string" && typeof suite?.splitHash === "string")
+      .map((suite) => [suite.id, suite.splitHash]),
+  );
+  const splitHashes = recon?.splitHashes;
+  bump();
+  if (!splitHashes || !Array.isArray(splitHashes.suites)) {
+    addError("reconciliation", `${RECON_JSON}: splitHashes.suites is missing`, { file: RECON_JSON });
+  } else {
+    bump();
+    if (splitHashes.matched !== EXPECTED_SPLIT_SUITES) {
+      addError(
+        "reconciliation",
+        `${RECON_JSON}: splitHashes.matched is ${JSON.stringify(splitHashes.matched ?? null)}, expected ${EXPECTED_SPLIT_SUITES}`,
+        { file: RECON_JSON },
+      );
+    }
+    bump();
+    if (splitHashes.allMatch !== true) {
+      addError("reconciliation", `${RECON_JSON}: splitHashes.allMatch is not true`, { file: RECON_JSON });
+    }
+    bump();
+    if (splitHashes.suites.length !== EXPECTED_SPLIT_SUITES) {
+      addError(
+        "reconciliation",
+        `${RECON_JSON}: splitHashes.suites has ${splitHashes.suites.length} entries, expected ${EXPECTED_SPLIT_SUITES}`,
+        { file: RECON_JSON },
+      );
+    }
+    const seenSuites = new Set();
+    for (const entry of splitHashes.suites) {
+      const suite = entry?.suite;
+      if (typeof suite !== "string") {
+        bump();
+        addError("reconciliation", `${RECON_JSON}: splitHashes entry without a suite id`, { file: RECON_JSON });
+        continue;
+      }
+      seenSuites.add(suite);
+      const expected = tierHashBySuite.get(suite);
+      bump();
+      if (expected === undefined) {
+        addError(
+          "reconciliation",
+          `${RECON_JSON}: splitHashes suite "${suite}" is not in ${TIER_JSON}`,
+          { file: RECON_JSON },
+        );
+        continue;
+      }
+      for (const side of ["before", "after"]) {
+        bump();
+        if (entry?.[side] !== expected) {
+          addError(
+            "reconciliation",
+            `${RECON_JSON}: split hash for ${suite} (${side}) ${JSON.stringify(entry?.[side] ?? null)} does not match ${TIER_JSON} ${expected}`,
+            { file: RECON_JSON },
+          );
+        }
+      }
+      bump();
+      if (entry?.match !== true) {
+        addError("reconciliation", `${RECON_JSON}: split hash for ${suite} is not marked match: true`, {
+          file: RECON_JSON,
+        });
+      }
+    }
+    for (const suite of tierHashBySuite.keys()) {
+      bump();
+      if (!seenSuites.has(suite)) {
+        addError("reconciliation", `${RECON_JSON}: splitHashes is missing suite "${suite}" from ${TIER_JSON}`, {
+          file: RECON_JSON,
+        });
+      }
+    }
+  }
+
+  // ---- zero secret / private-path leaks ------------------------------------
+  const leaks = scanPublicLeaks(raw);
+  bump();
+  if (leaks.length === 0) {
+    // counted once as a clean scan; every leak adds its own error below
+  }
+  for (const leak of leaks) {
+    addError(
+      "reconciliation-leak",
+      `${RECON_JSON}: public-safety leak (${leak.kind}): ${leak.match}`,
+      { file: RECON_JSON },
+    );
+  }
+
+  // ---- reconcile with the markdown receipt ---------------------------------
+  const mdPath = resolve(root, RECON_MD);
+  bump();
+  if (!existsSync(mdPath)) {
+    addError("reconciliation-md-parity", `missing receipt ${RECON_MD}`, { file: RECON_MD });
+    return;
+  }
+  const mdSource = readText(mdPath);
+
+  if (typeof recon?.schema === "string") {
+    bump();
+    if (!mdSource.includes(recon.schema)) {
+      addError(
+        "reconciliation-md-parity",
+        `${RECON_MD}: does not name schema ${recon.schema}`,
+        { file: RECON_MD },
+      );
+    }
+  }
+  const canonical = recon?.canonicalRun ?? {};
+  for (const [label, value] of [
+    ["canonical commit", canonical.canonicalCommit],
+    ["release tag", canonical.releaseTag],
+    ["executedAt", canonical.executedAt],
+  ]) {
+    if (typeof value !== "string" || value.length === 0) continue;
+    bump();
+    if (!mdSource.includes(value)) {
+      addError("reconciliation-md-parity", `${RECON_MD}: does not mention ${label} ${value}`, {
+        file: RECON_MD,
+      });
+    }
+  }
+  const matched = finiteOrUndefined(recon?.queryDumpReconciliation?.records?.matched);
+  if (matched !== undefined) {
+    bump();
+    if (!new RegExp(`\\b${matched}\\b`, "u").test(mdSource)) {
+      addError(
+        "reconciliation-md-parity",
+        `${RECON_MD}: does not mention the ${matched} matched pairs reported in ${RECON_JSON}`,
+        { file: RECON_MD },
+      );
+    }
+  }
+
+  const mdTables = parseMarkdownTables(mdSource);
+  if (tierReceipt) {
+    // The canonical Dec 17 ladder headline table must match tier-comparison.json.
+    checkDocTiers(mdSource, RECON_MD, tiers, mdTables, ctx);
+  }
+
+  const headlineVerdict =
+    recon?.queryDumpReconciliation?.headlineVerdict ?? recon?.answer?.verdict;
+  if (typeof headlineVerdict === "string" && headlineVerdict.length > 0) {
+    bump();
+    if (!mdSource.toLowerCase().includes(headlineVerdict.toLowerCase())) {
+      addError(
+        "reconciliation-md-parity",
+        `${RECON_MD}: does not state the headline verdict "${headlineVerdict}"`,
+        { file: RECON_MD },
+      );
+    }
+  }
+
+  // Per-tier overall paired table (section 2) vs queryDumpReconciliation.tiers.
+  const reconTiers = Array.isArray(recon?.queryDumpReconciliation?.tiers)
+    ? recon.queryDumpReconciliation.tiers
+    : [];
+  const overallTable = mdTables.find(
+    (candidate) =>
+      candidate.header.some((cell) => /matched n/iu.test(cell)) &&
+      candidate.header.some((cell) => /before mean/iu.test(cell)) &&
+      candidate.header.some((cell) => /after mean/iu.test(cell)) &&
+      candidate.header.some((cell) => /verdict/iu.test(cell)),
+  );
+  bump();
+  if (!overallTable) {
+    addError(
+      "reconciliation-md-parity",
+      `${RECON_MD}: per-tier paired statistics table is missing`,
+      { file: RECON_MD },
+    );
+  } else if (reconTiers.length > 0) {
+    const idx = {
+      n: overallTable.header.findIndex((cell) => /matched n/iu.test(cell)),
+      before: overallTable.header.findIndex((cell) => /before mean/iu.test(cell)),
+      after: overallTable.header.findIndex((cell) => /after mean/iu.test(cell)),
+      delta: overallTable.header.findIndex((cell) => /mean Δ|mean delta/iu.test(cell)),
+      wins: overallTable.header.findIndex((cell) => /^wins$/iu.test(cleanCell(cell))),
+      losses: overallTable.header.findIndex((cell) => /^losses$/iu.test(cleanCell(cell))),
+      ties: overallTable.header.findIndex((cell) => /^ties$/iu.test(cleanCell(cell))),
+      p: overallTable.header.findIndex((cell) => /sign-test p/iu.test(cell)),
+      verdict: overallTable.header.findIndex((cell) => /^verdict$/iu.test(cleanCell(cell))),
+    };
+    const rows = new Map();
+    for (const row of overallTable.rows) {
+      const letter = tierLetter(row.cells[0]);
+      if (letter && !rows.has(letter)) rows.set(letter, row);
+    }
+    for (const expectedTier of reconTiers) {
+      const letter = expectedTier?.tier;
+      const expected = expectedTier?.overall;
+      if (typeof letter !== "string" || !expected) continue;
+      const row = rows.get(letter);
+      bump();
+      if (!row) {
+        addError(
+          "reconciliation-md-parity",
+          `${RECON_MD}: tier ${letter} row is missing from the paired statistics table`,
+          { file: RECON_MD },
+        );
+        continue;
+      }
+      const exactFields = [
+        ["n", idx.n, expected.n],
+        ["wins", idx.wins, expected.wins],
+        ["losses", idx.losses, expected.losses],
+        ["ties", idx.ties, expected.ties],
+      ];
+      for (const [label, column, want] of exactFields) {
+        if (column < 0 || !isFiniteNumber(want)) continue;
+        const found = firstNumber(row.cells[column]);
+        bump();
+        if (found !== want) {
+          addError(
+            "reconciliation-md-parity",
+            `${RECON_MD}:${row.line}: tier ${letter} ${label} ${row.cells[column]} does not match ${RECON_JSON} ${want}`,
+            { file: RECON_MD, line: row.line },
+          );
+        }
+      }
+      const approxFields = [
+        ["before mean", idx.before, expected.beforeMean],
+        ["after mean", idx.after, expected.afterMean],
+        ["mean delta", idx.delta, expected.meanDelta],
+        ["sign-test p", idx.p, expected.signTestP],
+      ];
+      for (const [label, column, want] of approxFields) {
+        if (column < 0 || !isFiniteNumber(want)) continue;
+        const found = firstNumber(row.cells[column]);
+        bump();
+        if (!numbersMatch(found, want, 0.0001)) {
+          addError(
+            "reconciliation-md-parity",
+            `${RECON_MD}:${row.line}: tier ${letter} ${label} ${row.cells[column]} does not match ${RECON_JSON} ${want}`,
+            { file: RECON_MD, line: row.line },
+          );
+        }
+      }
+      if (idx.verdict >= 0 && typeof expected.verdict === "string") {
+        bump();
+        if (cleanCell(row.cells[idx.verdict] ?? "").toLowerCase() !== expected.verdict.toLowerCase()) {
+          addError(
+            "reconciliation-md-parity",
+            `${RECON_MD}:${row.line}: tier ${letter} verdict ${row.cells[idx.verdict]} does not match ${RECON_JSON} ${expected.verdict}`,
+            { file: RECON_MD, line: row.line },
+          );
+        }
+      }
+    }
+  }
+}
+
+/**
+ * The nine public `/benchmarks/*.mdx` pages: all exist, are referenced in
+ * `zudoku.config.tsx`, and carry zero internal "Wave N" / "W27F" markers.
+ */
+function checkBenchmarkPages(root, ctx) {
+  const { addError, bump } = ctx;
+  const configPath = resolve(root, ZUDOKU_CONFIG);
+  bump();
+  const configSource = existsSync(configPath) ? readText(configPath) : "";
+  if (configSource.length === 0) {
+    addError("benchmarks-docs", `missing ${ZUDOKU_CONFIG}`, { file: ZUDOKU_CONFIG });
+  }
+  for (const name of BENCHMARK_PAGES) {
+    const relPath = `${BENCHMARKS_DIR}/${name}.mdx`;
+    const fullPath = resolve(root, relPath);
+    const route = `/benchmarks/${name}`;
+    bump();
+    if (configSource.length > 0 && !configSource.includes(`"${route}"`) && !configSource.includes(`'${route}'`)) {
+      addError(
+        "benchmarks-docs",
+        `${ZUDOKU_CONFIG}: benchmark page ${route} is not referenced in the navigation`,
+        { file: ZUDOKU_CONFIG },
+      );
+    }
+    bump();
+    if (!existsSync(fullPath)) {
+      addError("benchmarks-docs", `missing benchmark page ${relPath}`, { file: relPath });
+      continue;
+    }
+    const source = readText(fullPath);
+    const marker = INTERNAL_WAVE_RE.exec(source);
+    bump();
+    if (marker) {
+      addError(
+        "benchmarks-docs",
+        `${relPath}: internal marker "${marker[0]}" in user-facing benchmark docs`,
+        { file: relPath },
+      );
+    }
+  }
+}
+
 /**
  * Pure receipt-consistency check. Reads only; writes nothing.
  * @param {string} rootDir repository root
@@ -841,6 +1286,12 @@ export function checkReceiptParity(rootDir) {
       checkLivePassRates(source, relPath, live, ctx);
     }
   }
+
+  // ---- 6. Dec 11 vs Dec 17 reconciliation receipt ----------------------------
+  checkReconciliationReceipt(root, tierReceipt, tiers, ctx);
+
+  // ---- 7. Public /benchmarks documentation pages -----------------------------
+  checkBenchmarkPages(root, ctx);
 
   const errors = findings.filter((finding) => finding.severity === "error");
   const warnings = findings.filter((finding) => finding.severity === "warning");
