@@ -29,11 +29,13 @@
  *      and all-suite scores, latency, Δ vs A, forbidden hits, the incremental
  *      upgrade deltas and the Tier D enrichment receipts (dropped quotes,
  *      skipped low-signal), all matching tier-comparison.json.
- *   5. README.md and apps/docs/pages/v1-vs-v2.mdx carry the same tier-ladder
- *      scores; where they cite the 60-query institutional pass rate, a value
- *      that does not match the latest committed live-4model-report.json is a
- *      warning unless the line clearly distinguishes it (frozen v1, prior
- *      report, quick snapshot, superseded, historical).
+ *   5. README.md, apps/docs/pages/v1-vs-v2.mdx and SKILL.md carry the same
+ *      tier-ladder scores; where they cite the 60-query institutional pass
+ *      rate, a value that does not match the latest committed
+ *      live-4model-report.json is a warning unless the paragraph clearly
+ *      distinguishes it (frozen v1, prior report, quick snapshot, superseded,
+ *      historical). Wrapped prose is inspected with the adjacent lines so a
+ *      label and its percentages may span a newline.
  */
 
 import { existsSync, readFileSync, statSync } from "node:fs";
@@ -158,6 +160,15 @@ function scanZeroKeys(value, pathSegments, visit) {
   }
 }
 
+function isFiniteNumber(value) {
+  return typeof value === "number" && Number.isFinite(value);
+}
+
+/** Numeric receipt value, or undefined when the field is missing/non-numeric. */
+function finiteOrUndefined(value) {
+  return isFiniteNumber(value) ? value : undefined;
+}
+
 function extractTiers(tierReceipt) {
   const map = new Map();
   const tiers = Array.isArray(tierReceipt?.tiers) ? tierReceipt.tiers : [];
@@ -166,30 +177,62 @@ function extractTiers(tierReceipt) {
     if (!letter) continue;
     map.set(letter, {
       letter,
-      fiveCore: Number(tier.macroComposite),
-      allSuite: Number(tier.allSuitesComposite),
-      deltaVsA: Number(tier.deltaVsTierA ?? 0),
-      p50Ms: Number(tier.queryLatency?.p50Ms),
-      p95Ms: Number(tier.queryLatency?.p95Ms),
-      providerErrors: Number(tier.usage?.providerErrors ?? 0),
-      forbiddenHits: Number(tier.forbiddenHits ?? 0),
+      fiveCore: finiteOrUndefined(tier.macroComposite),
+      allSuite: finiteOrUndefined(tier.allSuitesComposite),
+      deltaVsA: finiteOrUndefined(tier.deltaVsTierA),
+      p50Ms: finiteOrUndefined(tier.queryLatency?.p50Ms),
+      p95Ms: finiteOrUndefined(tier.queryLatency?.p95Ms),
+      providerErrors: finiteOrUndefined(tier.usage?.providerErrors),
+      forbiddenHits: finiteOrUndefined(tier.forbiddenHits),
       multihop: tier.multihopBlock
         ? {
-            score: Number(tier.multihopBlock.score),
-            deltaVsC: Number(tier.multihopBlock.deltaVsC),
-            ratioVsC: Number(tier.multihopBlock.ratioVsC),
+            score: finiteOrUndefined(tier.multihopBlock.score),
+            deltaVsC: finiteOrUndefined(tier.multihopBlock.deltaVsC),
+            ratioVsC: finiteOrUndefined(tier.multihopBlock.ratioVsC),
           }
         : undefined,
       enrichment: tier.enrichment
         ? {
-            skippedLowSignal: Number(tier.enrichment.skippedLowSignal ?? 0),
-            quoteDropped: Number(tier.enrichment.efficiency?.quoteDropped ?? 0),
-            providerErrors: Number(tier.usage?.providerErrors ?? 0),
+            skippedLowSignal: finiteOrUndefined(tier.enrichment.skippedLowSignal),
+            quoteDropped: finiteOrUndefined(tier.enrichment.efficiency?.quoteDropped),
+            providerErrors: finiteOrUndefined(tier.usage?.providerErrors),
           }
         : undefined,
     });
   }
   return map;
+}
+
+/** Report missing/non-numeric fields used by the parity checks. */
+function validateTierFields(tiersArray, ctx) {
+  const { addError, bump } = ctx;
+  for (const tier of tiersArray) {
+    const letter = typeof tier?.tier === "string" ? tier.tier : undefined;
+    if (!letter) continue;
+    const required = [
+      ["macroComposite", tier.macroComposite],
+      ["allSuitesComposite", tier.allSuitesComposite],
+      ["queryLatency.p50Ms", tier.queryLatency?.p50Ms],
+      ["queryLatency.p95Ms", tier.queryLatency?.p95Ms],
+    ];
+    if (tier.multihopBlock !== undefined) {
+      required.push(
+        ["multihopBlock.score", tier.multihopBlock?.score],
+        ["multihopBlock.deltaVsC", tier.multihopBlock?.deltaVsC],
+        ["multihopBlock.ratioVsC", tier.multihopBlock?.ratioVsC],
+      );
+    }
+    for (const [field, value] of required) {
+      bump();
+      if (!isFiniteNumber(value)) {
+        addError(
+          "receipt-consistency",
+          `${TIER_JSON}: tier ${letter} is missing numeric field ${field}`,
+          { file: TIER_JSON },
+        );
+      }
+    }
+  }
 }
 
 /**
@@ -242,7 +285,7 @@ function checkDocTiers(source, relPath, tiers, tables, ctx) {
     const cellFive = row.cells[idx.five];
     const foundFive = firstNumber(cellFive);
     bump();
-    if (!numbersMatch(foundFive, expected.fiveCore, 0.005)) {
+    if (expected.fiveCore !== undefined && !numbersMatch(foundFive, expected.fiveCore, 0.005)) {
       addError(
         "doc-tier-parity",
         `${relPath}:${row.line}: tier ${letter} 5-core composite ${cellFive} does not match receipt ${expected.fiveCore.toFixed(2)}`,
@@ -253,7 +296,7 @@ function checkDocTiers(source, relPath, tiers, tables, ctx) {
     const cellAll = row.cells[idx.all];
     const foundAll = firstNumber(cellAll);
     bump();
-    if (!numbersMatch(foundAll, expected.allSuite, 0.005)) {
+    if (expected.allSuite !== undefined && !numbersMatch(foundAll, expected.allSuite, 0.005)) {
       addError(
         "doc-tier-parity",
         `${relPath}:${row.line}: tier ${letter} all-suite composite ${cellAll} does not match receipt ${expected.allSuite.toFixed(2)}`,
@@ -265,7 +308,7 @@ function checkDocTiers(source, relPath, tiers, tables, ctx) {
       const cell = row.cells[idx.delta];
       const found = firstNumber(cell);
       bump();
-      if (!numbersMatch(found, expected.deltaVsA, 0.005)) {
+      if (expected.deltaVsA !== undefined && !numbersMatch(found, expected.deltaVsA, 0.005)) {
         addError(
           "doc-tier-parity",
           `${relPath}:${row.line}: tier ${letter} Δ vs A ${cell} does not match receipt ${signedPts(expected.deltaVsA)}`,
@@ -279,9 +322,11 @@ function checkDocTiers(source, relPath, tiers, tables, ctx) {
       const match = /([\d.]+)\s*\/\s*([\d.]+)\s*ms/u.exec(cell);
       bump();
       if (
-        !match ||
-        !numbersMatch(Number(match[1]), expected.p50Ms, 0.06) ||
-        !numbersMatch(Number(match[2]), expected.p95Ms, 0.06)
+        expected.p50Ms !== undefined &&
+        expected.p95Ms !== undefined &&
+        (!match ||
+          !numbersMatch(Number(match[1]), expected.p50Ms, 0.06) ||
+          !numbersMatch(Number(match[2]), expected.p95Ms, 0.06))
       ) {
         addError(
           "doc-tier-parity",
@@ -295,7 +340,7 @@ function checkDocTiers(source, relPath, tiers, tables, ctx) {
       const cell = row.cells[idx.forbidden];
       const found = firstNumber(cell);
       bump();
-      if (found !== expected.forbiddenHits) {
+      if (expected.forbiddenHits !== undefined && found !== expected.forbiddenHits) {
         addError(
           "doc-tier-parity",
           `${relPath}:${row.line}: tier ${letter} forbidden hits ${cell} does not match receipt ${expected.forbiddenHits}`,
@@ -308,7 +353,7 @@ function checkDocTiers(source, relPath, tiers, tables, ctx) {
       const cell = row.cells[idx.provider];
       const found = firstNumber(cell);
       bump();
-      if (found !== expected.providerErrors) {
+      if (expected.providerErrors !== undefined && found !== expected.providerErrors) {
         addError(
           "doc-tier-parity",
           `${relPath}:${row.line}: tier ${letter} provider errors ${cell} does not match receipt ${expected.providerErrors}`,
@@ -320,7 +365,7 @@ function checkDocTiers(source, relPath, tiers, tables, ctx) {
 }
 
 /** Check any multi-hop & synthesis separation block table against the receipt. */
-function checkMultihopTable(source, relPath, tiers, tables, ctx, required) {
+function checkMultihopTable(relPath, tiers, tables, ctx, required) {
   const { addError, bump } = ctx;
   const table = tables.find((candidate) => candidate.header.some((cell) => /block composite/iu.test(cell)));
   bump();
@@ -358,7 +403,7 @@ function checkMultihopTable(source, relPath, tiers, tables, ctx, required) {
       const cell = row.cells[idx.score];
       const found = firstNumber(cell);
       bump();
-      if (!numbersMatch(found, expected.score, 0.005)) {
+      if (expected.score !== undefined && !numbersMatch(found, expected.score, 0.005)) {
         addError(
           "receipt-md-parity",
           `${relPath}:${row.line}: tier ${letter} multi-hop block score ${cell} does not match receipt ${expected.score.toFixed(2)}`,
@@ -370,7 +415,7 @@ function checkMultihopTable(source, relPath, tiers, tables, ctx, required) {
       const cell = row.cells[idx.delta];
       const found = firstNumber(cell);
       bump();
-      if (!numbersMatch(found, expected.deltaVsC, 0.005)) {
+      if (expected.deltaVsC !== undefined && !numbersMatch(found, expected.deltaVsC, 0.005)) {
         addError(
           "receipt-md-parity",
           `${relPath}:${row.line}: tier ${letter} multi-hop Δ vs C ${cell} does not match receipt ${signedPts(expected.deltaVsC)}`,
@@ -382,7 +427,7 @@ function checkMultihopTable(source, relPath, tiers, tables, ctx, required) {
       const cell = row.cells[idx.ratio];
       const found = firstNumber(cell);
       bump();
-      if (!numbersMatch(found, expected.ratioVsC, 0.0006)) {
+      if (expected.ratioVsC !== undefined && !numbersMatch(found, expected.ratioVsC, 0.0006)) {
         addError(
           "receipt-md-parity",
           `${relPath}:${row.line}: tier ${letter} multi-hop ratio vs C ${cell} does not match receipt ${expected.ratioVsC.toFixed(3)}`,
@@ -457,7 +502,7 @@ function checkSkillProse(source, relPath, tiers, ctx) {
       bump();
       const found = Number(dropped[1].replace(/,/gu, ""));
       bump();
-      if (found !== enrichment.quoteDropped) {
+      if (enrichment.quoteDropped !== undefined && found !== enrichment.quoteDropped) {
         addError(
           "skill-parity",
           `${relPath}: Tier D dropped quotes ${found} does not match receipt ${enrichment.quoteDropped}`,
@@ -470,7 +515,7 @@ function checkSkillProse(source, relPath, tiers, ctx) {
       bump();
       const found = Number(skipped[1].replace(/,/gu, ""));
       bump();
-      if (found !== enrichment.skippedLowSignal) {
+      if (enrichment.skippedLowSignal !== undefined && found !== enrichment.skippedLowSignal) {
         addError(
           "skill-parity",
           `${relPath}: Tier D skipped low-signal chunks ${found} does not match receipt ${enrichment.skippedLowSignal}`,
@@ -492,7 +537,7 @@ function checkReadmeEnrichmentProse(source, relPath, tiers, ctx) {
   bump();
   const found = Number(match[1].replace(/,/gu, ""));
   bump();
-  if (found !== enrichment.skippedLowSignal) {
+  if (enrichment.skippedLowSignal !== undefined && found !== enrichment.skippedLowSignal) {
     addError(
       "skill-parity",
       `${relPath}: Tier D low-signal stub count ${found} does not match receipt ${enrichment.skippedLowSignal}`,
@@ -522,25 +567,38 @@ function checkLivePassRates(source, relPath, live, ctx) {
 
   const PASS_CLUSTER =
     /pass\s*rate|institutional|keyless|benchmark|\d+\s*\/\s*60|full\s*(?:4-model|stack)|four-model|Tier\s*0/iu;
-  const clustered = (line, start, end) => PASS_CLUSTER.test(line.slice(Math.max(0, start - 40), Math.min(line.length, end + 40)));
 
-  const lines = source.split(/\r?\n/u);
-  lines.forEach((rawLine, index) => {
-    // Ignore HTML attribute percentages such as width="100%".
-    const line = rawLine.replace(/\bwidth="\d+%"/gu, 'width=""');
-    const isPassRateContext = /pass\s*rate|institutional|\d+\s*\/\s*60\b|keyless/iu.test(line);
+  // Ignore HTML attribute percentages such as width="100%".
+  const lines = source.split(/\r?\n/u).map((line) => line.replace(/\bwidth="\d+%"/gu, 'width=""'));
+  lines.forEach((line, index) => {
+    // Wrapped prose may put the pass-rate label on an adjacent line; inspect
+    // the current line together with its immediate neighbours.
+    const prev = lines[index - 1] ?? "";
+    const next = lines[index + 1] ?? "";
+    const context = `${prev} ${line} ${next}`;
+    const baseOffset = prev.length + 1;
+    const windowAround = (startInLine, endInLine) =>
+      context.slice(
+        Math.max(0, baseOffset + startInLine - 40),
+        Math.min(context.length, baseOffset + endInLine + 40),
+      );
+
+    const isPassRateContext = /pass\s*rate|institutional|\d+\s*\/\s*60\b|keyless/iu.test(context);
     if (!isPassRateContext) return;
-    if (DISTINGUISHED_MARKERS.test(line)) return;
-    const hasV1 = /\bv1\b/iu.test(line);
+    if (DISTINGUISHED_MARKERS.test(context)) return;
+    const hasV1 = /\bv1\b/iu.test(context);
 
     const seen = new Set();
     for (const match of line.matchAll(/(\d+(?:\.\d+)?)\s*%/gu)) {
       const raw = match[1];
       const value = Number(raw);
       if (!Number.isFinite(value)) continue;
-      if (!clustered(line, match.index, match.index + match[0].length)) continue;
+      if (!PASS_CLUSTER.test(windowAround(match.index, match.index + match[0].length))) continue;
       // A pass-rate claim is not followed by another metric name.
-      const tail = line.slice(match.index + match[0].length, match.index + match[0].length + 28);
+      const tail = context.slice(
+        baseOffset + match.index + match[0].length,
+        baseOffset + match.index + match[0].length + 28,
+      );
       if (
         /^\s*`?\s*(?:escalation|all-?support|recall|mrr|ndcg|theme[\s-]coverage|alias[\s-]resolution|non-?redundancy|coverage|forbidden|of\b)/iu.test(
           tail,
@@ -622,6 +680,7 @@ export function checkReceiptParity(rootDir) {
         ctx.addError("receipt", `${TIER_JSON} is missing tier ${letter}`, { file: TIER_JSON });
       }
     }
+    validateTierFields(Array.isArray(tierReceipt.tiers) ? tierReceipt.tiers : [], ctx);
     // Zero provider errors and zero forbidden hits anywhere in the receipt.
     scanZeroKeys(tierReceipt, [TIER_JSON], (pathSegments, key, value) => {
       ctx.bump();
@@ -743,7 +802,7 @@ export function checkReceiptParity(rootDir) {
     const mdSource = readText(mdPath);
     const mdTables = parseMarkdownTables(mdSource);
     checkDocTiers(mdSource, TIER_MD, tiers, mdTables, ctx);
-    checkMultihopTable(mdSource, TIER_MD, tiers, mdTables, ctx, true);
+    checkMultihopTable(TIER_MD, tiers, mdTables, ctx, true);
   }
 
   // ---- 4. SKILL.md ------------------------------------------------------------
@@ -757,6 +816,9 @@ export function checkReceiptParity(rootDir) {
     if (tierReceipt) {
       checkDocTiers(skillSource, SKILL_MD, tiers, skillTables, ctx);
       checkSkillProse(skillSource, SKILL_MD, tiers, ctx);
+    }
+    if (liveReceipt) {
+      checkLivePassRates(skillSource, SKILL_MD, live, ctx);
     }
   }
 
@@ -772,7 +834,7 @@ export function checkReceiptParity(rootDir) {
     const tables = parseMarkdownTables(source);
     if (tierReceipt) {
       checkDocTiers(source, relPath, tiers, tables, ctx);
-      checkMultihopTable(source, relPath, tiers, tables, ctx, false);
+      checkMultihopTable(relPath, tiers, tables, ctx, false);
       if (relPath === README_MD) checkReadmeEnrichmentProse(source, relPath, tiers, ctx);
     }
     if (liveReceipt) {

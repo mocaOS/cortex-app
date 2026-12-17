@@ -89,7 +89,7 @@ function baseLiveReport({ fullPassed = 55, fullRate = 55 / 60 } = {}) {
     safety: { abstentionAccuracy: 1, forbiddenHitRate: 0 },
   });
   const naive = arm("naive-flat", "Arm A — naive flat memory", 29, 60, 29 / 60);
-  const tier0 = arm("cortex-v2-local", "Arm B — Cortex v2 Tier 0 (local)", 50, 60, 50 / 60);
+  const tier0 = arm("cortex-v2-local", "Arm B — Cortex v2 Tier 0 (local)", 49, 60, 49 / 60);
   const full = arm("cortex-v2-full-4model", "Arm C — Cortex v2 four-model stack", fullPassed, 60, fullRate);
   return {
     mode: "offline+live",
@@ -201,7 +201,7 @@ ${rows}
 
 Tier D enriches cleanly (\`${d.enrichment.skippedLowSignal}\` low-signal stubs).
 
-60-query bilingual institutional benchmark. Pass rate moves from 55.0% on v1 to ${livePass} on v2 (83.3% keyless).
+60-query bilingual institutional benchmark. Pass rate moves from 55.0% on v1 to ${livePass} on v2 (81.7% keyless).
 `;
 }
 
@@ -241,7 +241,7 @@ ${blockRows}
 |---|---|---|
 | Naive append-only | 48.3% (29/60) | 0.960 |
 | v1 — \`search\` | 55.0% (33/60) | 0.783 |
-| Tier 0 (local) | 83.3% (50/60) | 1.000 |
+| Tier 0 (local) | 81.7% (49/60) | 1.000 |
 | Full 4-model | ${livePass} | 0.940 |
 `;
 }
@@ -319,6 +319,86 @@ test("mismatched live-4model-report pass rate (91.7%) vs README (95.0%) is flagg
   assert.ok(warning, "expected README 95.0% live pass-rate drift warning");
   assert.match(warning.message, /README\.md:\d+: cites pass rate 95\.0%.*full 91\.7% \(55\/60\)/u);
   assert.ok(result.warnings.some((finding) => finding.file === README_MD && /57\/60/u.test(finding.message)));
+});
+
+test("SKILL.md live pass-rate drift is flagged", () => {
+  const tier = baseTierReceipt();
+  const root = buildFixture({
+    tier,
+    skillMd: `${skillMarkdown(tier)}
+60-query bilingual institutional benchmark: naive 48.3% → v1 search 55.0% → Tier 0 83.3% → full 95.0%.
+`,
+  });
+  const result = checkReceiptParity(root);
+  assert.equal(result.ok, true, "live drift is a warning, not a hard error");
+  assert.deepEqual(result.errors, []);
+  const skillWarnings = result.warnings.filter((finding) => finding.file === SKILL_MD);
+  assert.ok(
+    skillWarnings.some(
+      (finding) => /cites pass rate 95\.0%/u.test(finding.message) && /full 91\.7% \(55\/60\)/u.test(finding.message),
+    ),
+    JSON.stringify(skillWarnings, null, 2),
+  );
+  assert.ok(
+    skillWarnings.some(
+      (finding) => /cites pass rate 83\.3%/u.test(finding.message) && /tier0 81\.7% \(49\/60\)/u.test(finding.message),
+    ),
+    JSON.stringify(skillWarnings, null, 2),
+  );
+});
+
+test("wrapped-line pass-rate claims spanning a newline are flagged", () => {
+  const tier = baseTierReceipt();
+  const clean = readmeMarkdown(tier);
+  const wrapped = clean.replace(
+    "60-query bilingual institutional benchmark. Pass rate moves from 55.0% on v1 to 91.7% (55/60) on v2 (81.7% keyless).",
+    "60-query bilingual institutional benchmark:\nnaive 48.3% → Tier 0 83.3% → full 95.0%.",
+  );
+  assert.notEqual(wrapped, clean);
+  const root = buildFixture({ tier, readmeMd: wrapped });
+  const result = checkReceiptParity(root);
+  assert.equal(result.ok, true);
+  assert.deepEqual(result.errors, []);
+  const readmeWarnings = result.warnings.filter((finding) => finding.file === README_MD);
+  assert.ok(
+    readmeWarnings.some(
+      (finding) => /cites pass rate 95\.0%/u.test(finding.message) && /full 91\.7% \(55\/60\)/u.test(finding.message),
+    ),
+    JSON.stringify(readmeWarnings, null, 2),
+  );
+  assert.ok(
+    readmeWarnings.some(
+      (finding) => /cites pass rate 83\.3%/u.test(finding.message) && /tier0 81\.7% \(49\/60\)/u.test(finding.message),
+    ),
+    JSON.stringify(readmeWarnings, null, 2),
+  );
+});
+
+test("missing required tier field gives a clean diagnostic instead of NaN", () => {
+  const base = baseTierReceipt();
+  const broken = JSON.parse(JSON.stringify(base));
+  delete broken.tiers[3].macroComposite;
+  const root = buildFixture({
+    tierRaw: JSON.stringify(broken, null, 2),
+    tierMd: tierMarkdown(base),
+    skillMd: skillMarkdown(base),
+    readmeMd: readmeMarkdown(base),
+    v1v2Md: v1v2Markdown(base),
+  });
+  const result = checkReceiptParity(root);
+  assert.equal(result.ok, false);
+  assert.ok(
+    result.errors.some(
+      (finding) =>
+        finding.file === TIER_JSON &&
+        /tier D is missing numeric field macroComposite/u.test(finding.message),
+    ),
+    JSON.stringify(result.errors, null, 2),
+  );
+  assert.ok(
+    result.errors.every((finding) => !/NaN/u.test(finding.message)),
+    JSON.stringify(result.errors, null, 2),
+  );
 });
 
 test("provider error > 0 in tier-comparison.json is a hard error", () => {
@@ -423,9 +503,23 @@ test("real repository executes cleanly and reports existing live pass-rate drift
   );
   assert.ok(
     result.warnings.some(
-      (finding) => finding.file === V1_V2_MDX && /95\.0%/u.test(finding.message),
+      (finding) => finding.file === V1_V2_MDX && /95\.0%/u.test(finding.message) && /91\.7%/u.test(finding.message),
     ),
     "v1-vs-v2 95.0% vs latest live report 91.7% should be flagged",
+  );
+  assert.ok(
+    result.warnings.some(
+      (finding) =>
+        finding.file === SKILL_MD && /83\.3%/u.test(finding.message) && /81\.7%/u.test(finding.message),
+    ),
+    "SKILL.md 83.3% vs latest live report 81.7% should be flagged",
+  );
+  assert.ok(
+    result.warnings.some(
+      (finding) =>
+        finding.file === SKILL_MD && /95\.0%/u.test(finding.message) && /91\.7%/u.test(finding.message),
+    ),
+    "SKILL.md 95.0% vs latest live report 91.7% should be flagged",
   );
 
   for (const [rel, content] of before) {
@@ -441,4 +535,8 @@ test("CLI --root . --json runs cleanly against the real repository", () => {
   assert.deepEqual(parsed.errors, []);
   assert.ok(Array.isArray(parsed.findings));
   assert.ok(parsed.warnings.length > 0);
+  const flaggedFiles = new Set(parsed.warnings.map((finding) => finding.file));
+  assert.ok(flaggedFiles.has(README_MD), "README.md drift must be flagged");
+  assert.ok(flaggedFiles.has(SKILL_MD), "SKILL.md drift must be flagged");
+  assert.ok(flaggedFiles.has(V1_V2_MDX), "v1-vs-v2.mdx drift must be flagged");
 });
