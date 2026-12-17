@@ -424,3 +424,566 @@ export function selectEvidenceSet(input: SelectEvidenceSetInput): EvidenceSetRes
     reachabilityCeilingHit: false,
   };
 }
+
+// ---------------------------------------------------------------------------
+// Wave 41 / Lever L — Coverage-Constrained Evidence-Set Selector
+// ---------------------------------------------------------------------------
+//
+// Rung 0 forensics on `crossdoc_synthesis` showed Tier D achieving *higher*
+// non-redundancy (87.5% vs 79.4%) while losing gold EvidenceRecall@8 on 14 of
+// 40 queries (winning 1). Plain cosine deduplication and theme diversity treat
+// **independent corroboration** and **multi-evidence facet supports** as
+// "redundant" and drop required documents.
+//
+// `selectCoverageConstrainedSet()` is a pure, deterministic, submodular greedy
+// selector that separates three things cosine dedup conflates:
+//
+//  1. **Facet coverage** — newly covered required facets earn a diminishing
+//     marginal gain that dominates secondary redundancy penalties.
+//  2. **Contested claims** — when a selected candidate has a conflicting
+//     partner inside the pool, that partner is boosted so the disagreement is
+//     preserved rather than silently collapsed.
+//  3. **Corroboration vs duplication** — two high-cosine candidates from
+//     distinct `sourceKey`s (or distinct `principalId`s) are independent
+//     corroboration and receive zero redundancy penalty up to
+//     `maxCorroborationsPerClaim` (default 2); same-source near-duplicate
+//     chunks (`same sourceKey` and cosine `>= 0.88`) receive a strong penalty.
+//  4. **Bridge completeness** — a candidate that completes a partial
+//     `chainIds` set earns a bounded completeness bonus.
+//
+// Selection is deterministic under any input permutation: objective ties break
+// on `(relevance DESC, id ASC)`, and every multiplicative input is normalized.
+
+/** Default selector weights (documented; not a per-suite knob). */
+export const DEFAULT_COVERAGE_MAX_CORROBORATIONS = 2;
+
+const COVERAGE_WEIGHT_DEFAULT = 1.0;
+const COVERAGE_RELEVANCE_WEIGHT_DEFAULT = 0.35;
+const COVERAGE_CONFLICT_BONUS_DEFAULT = 1.5;
+const COVERAGE_CHAIN_BONUS_DEFAULT = 0.6;
+const COVERAGE_REDUNDANCY_WEIGHT_DEFAULT = 1.0;
+
+/** High-cosine independent support threshold. */
+const CORROBORATION_SIMILARITY_THRESHOLD = 0.90;
+/** Same-source near-duplicate chunk threshold. */
+const SAME_SOURCE_DUPLICATE_THRESHOLD = 0.88;
+/** Strong penalty for same-source near-duplicate chunks. */
+const STRONG_REDUNDANCY_PENALTY = 0.9;
+/** Moderate penalty for high-cosine pairs that are neither independent nor
+ * same-source (e.g. same principal, or identity is absent). */
+const MODERATE_REDUNDANCY_PENALTY = 0.55;
+/** Penalty applied once a claim exceeds its corroboration allowance. */
+const BEYOND_CORROBORATION_CAP_PENALTY = 0.6;
+/** Float slack for objective equality; ties then use relevance/id. */
+const COVERAGE_TIE_EPSILON = 1e-9;
+
+/** One candidate offered to the coverage-constrained selector. */
+export interface CoverageConstrainedCandidate {
+  /** Stable id echoed back in the result and used for tie-breaking. */
+  id: string;
+  /** Base retrieval relevance in `[0, 1]` (values outside are clamped). */
+  relevance: number;
+  /** Query facets / themes / entities covered by this candidate. */
+  facets?: readonly string[];
+  /** Canonical document/source URI without a chunk fragment. */
+  sourceKey?: string;
+  /** Author / assertedBy identity for independent corroboration detection. */
+  principalId?: string;
+  /** Optional claim identity. */
+  claimKey?: string;
+  /** Conflicting candidate ids that must be preserved as a contested pair. */
+  contradictsIds?: readonly string[];
+  /** Bridge-chain partner ids whose joint selection earns a completeness bonus. */
+  chainIds?: readonly string[];
+  /** Optional dense vector for near-duplicate / corroboration scoring. */
+  vector?: Float32Array;
+  /** Optional token estimate charged against `tokenBudget`. */
+  tokenCost?: number;
+}
+
+export interface CoverageConstrainedOptions {
+  /** Hard upper bound on selected items (floored; negatives clamp to `0`). */
+  k: number;
+  /** Optional hard token budget; candidates that do not fit are skipped. */
+  tokenBudget?: number;
+  /** Max corroborating members per claim exempt from redundancy penalty. */
+  maxCorroborationsPerClaim?: number;
+  /** Optional explicit required facet universe (defaults to candidate union). */
+  requiredFacets?: readonly string[];
+  /** Weight of newly covered required facets (defaults to `1.0`). */
+  coverageWeight?: number;
+  /** Weight of clamped relevance (defaults to `0.35`). */
+  relevanceWeight?: number;
+  /** Bonus for the partner of an already-selected conflicting candidate. */
+  conflictBonusWeight?: number;
+  /** Bounded bonus for completing a partial bridge chain. */
+  chainBonusWeight?: number;
+  /** Multiplier applied to computed redundancy penalties. */
+  redundancyWeight?: number;
+}
+
+/** One pair of selected candidates that independently corroborate a claim. */
+export interface CorroboratedPair {
+  a: string;
+  b: string;
+  similarity: number;
+}
+
+/** One contested pair preserved together in the selected set. */
+export interface PreservedConflict {
+  a: string;
+  b: string;
+}
+
+export interface CoverageConstrainedResult {
+  selected: CoverageConstrainedCandidate[];
+  dropped: CoverageConstrainedCandidate[];
+  coverageFraction: number;
+  corroboratedPairs: CorroboratedPair[];
+  preservedConflicts: PreservedConflict[];
+  /** Ids that received a non-zero redundancy penalty during selection. */
+  redundancyPenalized: string[];
+}
+
+/** Non-finite / out-of-range relevance collapses safely into `[0, 1]`. */
+function coverageRelevance(value: number): number {
+  return Number.isFinite(value) ? clamp01(value) : 0;
+}
+
+/** Resolve an optional non-negative weight against its documented default. */
+function resolveCoverageWeight(value: number | undefined, fallback: number): number {
+  if (typeof value !== "number" || !Number.isFinite(value) || value < 0) return fallback;
+  return value;
+}
+
+/** Normalize an optional facet list into a deduplicated string list. */
+function coverageFacetList(facets: readonly string[] | undefined): string[] {
+  if (facets === undefined) return [];
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const facet of facets) {
+    if (typeof facet !== "string" || facet.length === 0 || seen.has(facet)) continue;
+    seen.add(facet);
+    out.push(facet);
+  }
+  return out;
+}
+
+/** True when `key` is a non-empty identity string. */
+function hasIdentity(value: string | undefined): value is string {
+  return typeof value === "string" && value.length > 0;
+}
+
+/** Same canonical document/source URI. */
+function isSameSource(
+  left: CoverageConstrainedCandidate,
+  right: CoverageConstrainedCandidate,
+): boolean {
+  return hasIdentity(left.sourceKey) && left.sourceKey === right.sourceKey;
+}
+
+/**
+ * Whether two candidates come from independent sources: distinct `sourceKey`s
+ * when both are present, otherwise distinct `principalId`s when both are
+ * present. Missing identity on both sides is *not* treated as independent.
+ */
+function areIndependentSources(
+  left: CoverageConstrainedCandidate,
+  right: CoverageConstrainedCandidate,
+): boolean {
+  if (hasIdentity(left.sourceKey) && hasIdentity(right.sourceKey)) {
+    return left.sourceKey !== right.sourceKey;
+  }
+  if (hasIdentity(left.principalId) && hasIdentity(right.principalId)) {
+    return left.principalId !== right.principalId;
+  }
+  return false;
+}
+
+/** Cosine similarity in `[0, 1]`; missing/zero vectors yield `0`. */
+function coverageCosine(a: Float32Array | undefined, b: Float32Array | undefined): number {
+  if (a === undefined || b === undefined) return 0;
+  const length = Math.min(a.length, b.length);
+  if (length === 0) return 0;
+  let dot = 0;
+  let normA = 0;
+  let normB = 0;
+  for (let index = 0; index < length; index += 1) {
+    const av = a[index] ?? 0;
+    const bv = b[index] ?? 0;
+    dot += av * bv;
+    normA += av * av;
+    normB += bv * bv;
+  }
+  if (normA <= 0 || normB <= 0) return 0;
+  const cos = dot / Math.sqrt(normA * normB);
+  return Number.isFinite(cos) ? clamp01(cos) : 0;
+}
+
+/** Sanitize a token estimate: negative/NaN costs collapse to `0`. */
+function candidateTokenCost(candidate: CoverageConstrainedCandidate): number {
+  const cost = candidate.tokenCost;
+  if (typeof cost !== "number" || !Number.isFinite(cost) || cost <= 0) return 0;
+  return cost;
+}
+
+/**
+ * Greedy submodular Coverage-Constrained Evidence-Set Selector.
+ *
+ * At each step every unselected, budget-affordable candidate is scored by
+ *
+ *     coverageWeight * facetGain(d | S)
+ *   + relevanceWeight * relevance(d)
+ *   + conflictBonus(d | S)
+ *   + chainBonus(d | S)
+ *   - redundancyPenalty(d | S)
+ *
+ * where `facetGain` is the fraction of *still uncovered* required facets `d`
+ * covers (a monotone submodular set function, so the first witness for an
+ * uncovered facet always outranks another paraphrase), `conflictBonus` fires
+ * when `d` is the conflicting partner of an already-selected candidate,
+ * `chainBonus` grows as a partial `chainIds` chain nears completion, and
+ * `redundancyPenalty` is strong for same-source near-duplicate chunks, zero
+ * for independent corroboration within the allowance, and moderate otherwise.
+ *
+ * Selection never exceeds `k` (floored to an integer) or `tokenBudget`, is
+ * deterministic under shuffled inputs (ties break `relevance DESC, id ASC`),
+ * and returns the selection diagnostics:
+ * `{ selected, dropped, coverageFraction, corroboratedPairs,
+ * preservedConflicts, redundancyPenalized }`.
+ */
+export function selectCoverageConstrainedSet(
+  candidates: readonly CoverageConstrainedCandidate[],
+  options: CoverageConstrainedOptions = { k: 0 },
+): CoverageConstrainedResult {
+  const pool = candidates ?? [];
+  const count = pool.length;
+  const budget = Math.max(0, Math.floor(options.k));
+  const tokenBudget =
+    typeof options.tokenBudget === "number" && Number.isFinite(options.tokenBudget)
+      ? Math.max(0, options.tokenBudget)
+      : undefined;
+  const coverageWeight = resolveCoverageWeight(
+    options.coverageWeight,
+    COVERAGE_WEIGHT_DEFAULT,
+  );
+  const relevanceWeight = resolveCoverageWeight(
+    options.relevanceWeight,
+    COVERAGE_RELEVANCE_WEIGHT_DEFAULT,
+  );
+  const conflictBonusWeight = resolveCoverageWeight(
+    options.conflictBonusWeight,
+    COVERAGE_CONFLICT_BONUS_DEFAULT,
+  );
+  const chainBonusWeight = resolveCoverageWeight(
+    options.chainBonusWeight,
+    COVERAGE_CHAIN_BONUS_DEFAULT,
+  );
+  const redundancyWeight = resolveCoverageWeight(
+    options.redundancyWeight,
+    COVERAGE_REDUNDANCY_WEIGHT_DEFAULT,
+  );
+  const maxCorroborations =
+    typeof options.maxCorroborationsPerClaim === "number" &&
+    Number.isFinite(options.maxCorroborationsPerClaim)
+      ? Math.max(0, Math.floor(options.maxCorroborationsPerClaim))
+      : DEFAULT_COVERAGE_MAX_CORROBORATIONS;
+
+  // ---- Index candidates and precompute adjacency/similarity deterministically.
+  const idToIndex = new Map<string, number>();
+  for (let index = 0; index < count; index += 1) {
+    const id = pool[index]?.id;
+    if (typeof id === "string" && !idToIndex.has(id)) idToIndex.set(id, index);
+  }
+
+  const conflictPartners: Array<Set<number>> = pool.map(() => new Set<number>());
+  const chainPartners: Array<Set<number>> = pool.map(() => new Set<number>());
+  for (let index = 0; index < count; index += 1) {
+    const candidate = pool[index];
+    if (candidate === undefined) continue;
+    for (const partnerId of candidate.contradictsIds ?? []) {
+      const partnerIndex = idToIndex.get(partnerId);
+      if (partnerIndex === undefined || partnerIndex === index) continue;
+      conflictPartners[index]?.add(partnerIndex);
+      conflictPartners[partnerIndex]?.add(index);
+    }
+    for (const partnerId of candidate.chainIds ?? []) {
+      const partnerIndex = idToIndex.get(partnerId);
+      if (partnerIndex === undefined || partnerIndex === index) continue;
+      chainPartners[index]?.add(partnerIndex);
+      chainPartners[partnerIndex]?.add(index);
+    }
+  }
+
+  const facetsByIndex: string[][] = pool.map((candidate) =>
+    coverageFacetList(candidate.facets),
+  );
+  const requiredFacets = new Set<string>();
+  if (options.requiredFacets !== undefined) {
+    for (const facet of coverageFacetList(options.requiredFacets)) {
+      requiredFacets.add(facet);
+    }
+  } else {
+    for (const facets of facetsByIndex) {
+      for (const facet of facets) requiredFacets.add(facet);
+    }
+  }
+  const requiredFacetCount = requiredFacets.size;
+
+  const similarity: number[][] = Array.from({ length: count }, () =>
+    new Array<number>(count).fill(0),
+  );
+  for (let left = 0; left < count; left += 1) {
+    for (let right = left + 1; right < count; right += 1) {
+      const cos = coverageCosine(pool[left]?.vector, pool[right]?.vector);
+      const rowLeft = similarity[left];
+      const rowRight = similarity[right];
+      if (rowLeft !== undefined) rowLeft[right] = cos;
+      if (rowRight !== undefined) rowRight[left] = cos;
+    }
+  }
+
+  // Canonical sort order of indices for stable tie-breaking on identical ids.
+  const relevanceOf = (index: number): number =>
+    coverageRelevance(pool[index]?.relevance ?? 0);
+  const idOf = (index: number): string => pool[index]?.id ?? "";
+  const preferIndex = (left: number, right: number): boolean => {
+    const leftRelevance = relevanceOf(left);
+    const rightRelevance = relevanceOf(right);
+    if (leftRelevance !== rightRelevance) return leftRelevance > rightRelevance;
+    const leftId = idOf(left);
+    const rightId = idOf(right);
+    if (leftId !== rightId) return leftId < rightId;
+    return left < right;
+  };
+
+  const compareForOutput = (left: number, right: number): number => {
+    if (preferIndex(left, right)) return -1;
+    if (preferIndex(right, left)) return 1;
+    return 0;
+  };
+
+  const selectedIndices: number[] = [];
+  const selectedSet = new Set<number>();
+  const coveredFacets = new Set<string>();
+  const penalizedIds = new Set<string>();
+  let tokenUsed = 0;
+
+  /**
+   * Strongest redundancy penalty `candidate` incurs against `selectedSet`.
+   *
+   * Same-source near-duplicate chunks (`same sourceKey`, cosine `>= 0.88`)
+   * receive the strong penalty even when the principal differs. Independent
+   * high-cosine support (`cosine >= 0.90`, distinct source/principal) is
+   * exempt while the claim holds at most `maxCorroborations` members total;
+   * support past that cap earns the beyond-cap penalty. High-cosine pairs that
+   * are neither independent nor same-source receive a moderate penalty.
+   * Conflicting partners are never treated as redundant against each other.
+   */
+  const redundancyFor = (candidateIndex: number): number => {
+    const candidate = pool[candidateIndex];
+    if (candidate === undefined) return 0;
+    const conflictSet = conflictPartners[candidateIndex];
+    let worstPenalty = 0;
+    let corroborators = 0;
+    let maxCorroborationCos = 0;
+
+    for (const selectedIndex of selectedIndices) {
+      if (conflictSet?.has(selectedIndex)) continue;
+      const other = pool[selectedIndex];
+      if (other === undefined) continue;
+      const cos = similarity[candidateIndex]?.[selectedIndex] ?? 0;
+      if (cos <= 0) continue;
+      if (isSameSource(candidate, other)) {
+        if (cos >= SAME_SOURCE_DUPLICATE_THRESHOLD) {
+          worstPenalty = Math.max(worstPenalty, STRONG_REDUNDANCY_PENALTY * cos);
+        }
+        continue;
+      }
+      if (
+        cos >= CORROBORATION_SIMILARITY_THRESHOLD &&
+        areIndependentSources(candidate, other)
+      ) {
+        corroborators += 1;
+        if (cos > maxCorroborationCos) maxCorroborationCos = cos;
+        continue;
+      }
+      if (cos >= SAME_SOURCE_DUPLICATE_THRESHOLD) {
+        worstPenalty = Math.max(worstPenalty, MODERATE_REDUNDANCY_PENALTY * cos);
+      }
+    }
+
+    // `maxCorroborations` counts total corroborating members for the claim
+    // (the first member, already selected, plus up to `max - 1` partners). A
+    // candidate that would exceed the cap pays the beyond-cap penalty.
+    if (corroborators > 0 && corroborators >= maxCorroborations) {
+      worstPenalty = Math.max(
+        worstPenalty,
+        BEYOND_CORROBORATION_CAP_PENALTY * maxCorroborationCos,
+      );
+    }
+    return worstPenalty * redundancyWeight;
+  };
+
+  const facetGainFor = (candidateIndex: number): number => {
+    if (requiredFacetCount === 0) return 0;
+    const facets = facetsByIndex[candidateIndex] ?? [];
+    let newlyCovered = 0;
+    const seen = new Set<string>();
+    for (const facet of facets) {
+      if (seen.has(facet)) continue;
+      seen.add(facet);
+      if (requiredFacets.has(facet) && !coveredFacets.has(facet)) newlyCovered += 1;
+    }
+    return newlyCovered / requiredFacetCount;
+  };
+
+  const conflictBonusFor = (candidateIndex: number): number => {
+    const conflictSet = conflictPartners[candidateIndex];
+    if (conflictSet === undefined || conflictSet.size === 0) return 0;
+    for (const partner of conflictSet) {
+      if (selectedSet.has(partner)) return conflictBonusWeight;
+    }
+    return 0;
+  };
+
+  const chainBonusFor = (candidateIndex: number): number => {
+    const partners = chainPartners[candidateIndex];
+    if (partners === undefined || partners.size === 0) return 0;
+    let selectedPartners = 0;
+    for (const partner of partners) {
+      if (selectedSet.has(partner)) selectedPartners += 1;
+    }
+    if (selectedPartners === 0) return 0;
+    const afterFraction = (selectedPartners + 1) / (partners.size + 1);
+    const completionProgress = selectedPartners / partners.size;
+    return chainBonusWeight * afterFraction * completionProgress;
+  };
+
+  while (selectedIndices.length < budget) {
+    let bestIndex = -1;
+    let bestValue = 0;
+    for (let index = 0; index < count; index += 1) {
+      if (selectedSet.has(index)) continue;
+      const candidate = pool[index];
+      if (candidate === undefined) continue;
+      const cost = candidateTokenCost(candidate);
+      if (tokenBudget !== undefined && tokenUsed + cost > tokenBudget + COVERAGE_TIE_EPSILON) {
+        continue;
+      }
+      const redundancyPenalty = redundancyFor(index);
+      if (redundancyPenalty > 0) penalizedIds.add(candidate.id);
+      const value =
+        coverageWeight * facetGainFor(index) +
+        relevanceWeight * relevanceOf(index) +
+        conflictBonusFor(index) +
+        chainBonusFor(index) -
+        redundancyPenalty;
+      if (bestIndex === -1) {
+        bestIndex = index;
+        bestValue = value;
+        continue;
+      }
+      if (value > bestValue + COVERAGE_TIE_EPSILON) {
+        bestIndex = index;
+        bestValue = value;
+        continue;
+      }
+      if (
+        Math.abs(value - bestValue) <= COVERAGE_TIE_EPSILON &&
+        preferIndex(index, bestIndex)
+      ) {
+        bestIndex = index;
+        bestValue = value;
+      }
+    }
+    if (bestIndex === -1) break;
+    selectedIndices.push(bestIndex);
+    selectedSet.add(bestIndex);
+    tokenUsed += candidateTokenCost(pool[bestIndex] ?? { id: "", relevance: 0 });
+    for (const facet of facetsByIndex[bestIndex] ?? []) {
+      if (requiredFacets.has(facet)) coveredFacets.add(facet);
+    }
+  }
+
+  const selectedSorted = [...selectedIndices].sort(compareForOutput);
+  const droppedIndices: number[] = [];
+  for (let index = 0; index < count; index += 1) {
+    if (!selectedSet.has(index)) droppedIndices.push(index);
+  }
+  droppedIndices.sort(compareForOutput);
+
+  const corroboratedPairs: CorroboratedPair[] = [];
+  for (let left = 0; left < selectedIndices.length; left += 1) {
+    const leftIndex = selectedIndices[left];
+    if (leftIndex === undefined) continue;
+    for (let right = left + 1; right < selectedIndices.length; right += 1) {
+      const rightIndex = selectedIndices[right];
+      if (rightIndex === undefined) continue;
+      const leftCandidate = pool[leftIndex];
+      const rightCandidate = pool[rightIndex];
+      if (leftCandidate === undefined || rightCandidate === undefined) continue;
+      const cos = similarity[leftIndex]?.[rightIndex] ?? 0;
+      if (
+        cos >= CORROBORATION_SIMILARITY_THRESHOLD &&
+        !isSameSource(leftCandidate, rightCandidate) &&
+        areIndependentSources(leftCandidate, rightCandidate)
+      ) {
+        const ids = [leftCandidate.id, rightCandidate.id].sort();
+        corroboratedPairs.push({
+          a: ids[0] ?? "",
+          b: ids[1] ?? "",
+          similarity: cos,
+        });
+      }
+    }
+  }
+  corroboratedPairs.sort((left, right) => {
+    if (left.a !== right.a) return left.a < right.a ? -1 : 1;
+    if (left.b !== right.b) return left.b < right.b ? -1 : 1;
+    return 0;
+  });
+
+  const conflictKeys = new Set<string>();
+  const preservedConflicts: PreservedConflict[] = [];
+  for (const leftIndex of selectedIndices) {
+    const partners = conflictPartners[leftIndex];
+    if (partners === undefined) continue;
+    for (const rightIndex of partners) {
+      if (!selectedSet.has(rightIndex)) continue;
+      const leftId = idOf(leftIndex);
+      const rightId = idOf(rightIndex);
+      const ids = leftId <= rightId ? [leftId, rightId] : [rightId, leftId];
+      const key = `${ids[0] ?? ""}\u0000${ids[1] ?? ""}`;
+      if (conflictKeys.has(key)) continue;
+      conflictKeys.add(key);
+      preservedConflicts.push({ a: ids[0] ?? "", b: ids[1] ?? "" });
+    }
+  }
+  preservedConflicts.sort((left, right) => {
+    if (left.a !== right.a) return left.a < right.a ? -1 : 1;
+    if (left.b !== right.b) return left.b < right.b ? -1 : 1;
+    return 0;
+  });
+
+  const coverageFraction =
+    requiredFacetCount === 0
+      ? 0
+      : clamp01(coveredFacets.size / requiredFacetCount);
+
+  const selected = selectedSorted
+    .map((index) => pool[index])
+    .filter((candidate): candidate is CoverageConstrainedCandidate => candidate !== undefined);
+  const dropped = droppedIndices
+    .map((index) => pool[index])
+    .filter((candidate): candidate is CoverageConstrainedCandidate => candidate !== undefined);
+
+  return {
+    selected,
+    dropped,
+    coverageFraction,
+    corroboratedPairs,
+    preservedConflicts,
+    redundancyPenalized: [...penalizedIds].sort(),
+  };
+}
