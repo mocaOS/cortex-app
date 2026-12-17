@@ -211,6 +211,7 @@ export const SHARED_DEFS: JsonSchema = {
           "scope_empty",
           "filtered_by_as_of",
           "filtered_by_standing",
+          "filtered_by_source",
           "budget_exhausted",
         ],
       },
@@ -444,6 +445,9 @@ const recallInput = z
     watch_cursor: z.string().optional(),
     explain: z.boolean().optional(),
     rerank: z.boolean().optional(),
+    source_prefix: z.string().min(1).max(512).optional(),
+    include_source_prefixes: z.array(z.string().min(1).max(512)).max(200).optional(),
+    exclude_source_prefixes: z.array(z.string().min(1).max(512)).max(200).optional(),
   })
   .strict();
 
@@ -1149,6 +1153,27 @@ export const TOOL_DEFINITIONS: readonly ToolDefinition[] = [
           default: false,
           description:
             "Opt-in cross-encoder rerank of the top fused candidates; off by default and only effective when the server has a reranker configured.",
+        },
+        source_prefix: {
+          type: "string",
+          minLength: 1,
+          maxLength: 512,
+          description:
+            "Single-include shorthand: keep only items whose evidence source (or, for a belief, any citation source) matches this prefix on a path boundary.",
+        },
+        include_source_prefixes: {
+          type: "array",
+          maxItems: 200,
+          items: { type: "string", minLength: 1, maxLength: 512 },
+          description:
+            "Keep only items attributable to at least one of these source prefixes. Exclude always wins.",
+        },
+        exclude_source_prefixes: {
+          type: "array",
+          maxItems: 200,
+          items: { type: "string", minLength: 1, maxLength: 512 },
+          description:
+            "Drop any item whose evidence source or any citation source matches one of these prefixes; exclude always wins.",
         },
       },
     },

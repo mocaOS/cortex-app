@@ -14,15 +14,21 @@ import {
   CortexError,
   DEFAULT_PRIVATE_SCOPE_ID,
   canonicalize,
+  matchesSourceFilter,
+  matchesSourcePrefix,
   normalizeValueKey,
+  parseSourceFilter,
   sha256Hex,
   type BeliefKind,
   type BeliefRecord,
   type CortexEngine,
   type EvidenceMedia,
   type PrincipalKeypair,
+  type RecallItem,
   type RecallResponse,
   type ScopeRecord,
+  type ScopeStatsRecord,
+  type SourceFilter,
   type IntegrityLevel,
   type Standing,
   type WorkOrder,
@@ -344,11 +350,25 @@ function beliefStandingCounts(beliefs: BeliefRecord[]): Record<string, number> {
   return counts;
 }
 
-function scopeCounts(engine: CortexEngine, scopeId: string): Record<string, number> {
+function scopeCounts(
+  engine: CortexEngine,
+  scopeId: string,
+  knownCounts?: ScopeStatsRecord["counts"],
+): Record<string, number> {
+  const counts = knownCounts ?? engine.scopeStats().find((stats) => stats.id === scopeId)?.counts;
   return {
-    evidence: engine.listEvidence(scopeId, true).length,
-    beliefs: engine.listBeliefs(scopeId, true).length,
-    tombstones: engine.graphInspect(scopeId).stats.tombstones,
+    // `listEvidence(scopeId, true)` counts active + retracted rows; archived
+    // rows stay excluded. `scopeStats()` reports the same split from cheap
+    // indexed COUNT(*) queries, never by hydrating and decrypting the table.
+    evidence: (counts?.evidence ?? 0) + (counts?.retractedEvidence ?? 0),
+    beliefs: counts?.beliefs ?? 0,
+    // Same indexed COUNT(*) `graphInspect()` reports, without hydrating the
+    // graph (or listing beliefs) just to read one number.
+    tombstones:
+      engine.writeGateway.get<{ n: number }>(
+        "SELECT COUNT(*) AS n FROM tombstones WHERE scope_id = ?",
+        [scopeId],
+      )?.n ?? 0,
     principals: engine.listPrincipals().length,
   };
 }
@@ -364,14 +384,18 @@ function scopePolicy(scope: ScopeRecord, extra: Record<string, unknown> = {}): R
   };
 }
 
-function scopeView(engine: CortexEngine, scope: ScopeRecord): Record<string, unknown> {
+function scopeView(
+  engine: CortexEngine,
+  scope: ScopeRecord,
+  knownCounts?: ScopeStatsRecord["counts"],
+): Record<string, unknown> {
   return {
     id: scope.id,
     name: scope.name,
     kind: scope.kind,
     policy: scopePolicy(scope),
     created_at: iso(scope.createdAt),
-    counts: scopeCounts(engine, scope.id),
+    counts: scopeCounts(engine, scope.id, knownCounts),
   };
 }
 
@@ -678,6 +702,40 @@ const CHANGE_OF_EVENT: Record<string, string> = {
   "belief.approve": "accepted",
 };
 
+/**
+ * Does one recalled item survive the caller's source filter?
+ *
+ * Every attributable URI — the item's own `sourceUri` and every citation's
+ * `sourceUri` — participates in the check. Exclude always wins: if *any*
+ * attributable URI matches *any* excluded prefix the item is dropped
+ * immediately, even when another citation is included or matches. Only after
+ * passing the exclude checks does a non-empty include list require at least
+ * one attributable URI to match it. An item with no attributable URI falls
+ * back to `matchesSourceFilter(undefined, filter)`, which passes an
+ * exclude-only filter (nothing to exclude) and fails any include list.
+ */
+function recallItemMatchesSourceFilter(item: RecallItem, filter: SourceFilter): boolean {
+  const attributableUris: string[] = [];
+  if (item.sourceUri !== undefined) attributableUris.push(item.sourceUri);
+  for (const citation of item.citations ?? []) {
+    if (citation.sourceUri !== undefined) attributableUris.push(citation.sourceUri);
+  }
+  if (attributableUris.length === 0) {
+    return matchesSourceFilter(undefined, filter);
+  }
+  if (
+    attributableUris.some((uri) =>
+      filter.exclude.some((prefix) => matchesSourcePrefix(uri, prefix)),
+    )
+  ) {
+    return false;
+  }
+  if (filter.include.length === 0) return true;
+  return attributableUris.some((uri) =>
+    filter.include.some((prefix) => matchesSourcePrefix(uri, prefix)),
+  );
+}
+
 async function recall(ctx: ToolContext, args: Args): Promise<ToolOutcome> {
   const scopes = resolveMcpReadScopes(ctx, args);
   const query = requireString(args, "query");
@@ -687,6 +745,26 @@ async function recall(ctx: ToolContext, args: Args): Promise<ToolOutcome> {
   const includeBeliefs = (args.include_beliefs as boolean | undefined) ?? true;
   const kinds = args.kinds as string[] | undefined;
   const recallQuery = typeof args.entity === "string" ? `${query} ${args.entity}` : query;
+
+  // Unified source-prefix filter (`@mocaos/cortex-core`'s `parseSourceFilter`):
+  // `source_prefix` is the single-include shorthand; include/exclude lists
+  // narrow it, exclude always wins, and a prefix on both sides is a caller
+  // error mapped onto `invalid_argument`.
+  let sourceFilter: SourceFilter;
+  try {
+    sourceFilter = parseSourceFilter({
+      ...(typeof args.source_prefix === "string" ? { sourcePrefix: args.source_prefix } : {}),
+      ...(Array.isArray(args.include_source_prefixes)
+        ? { includeSourcePrefixes: args.include_source_prefixes as readonly string[] }
+        : {}),
+      ...(Array.isArray(args.exclude_source_prefixes)
+        ? { excludeSourcePrefixes: args.exclude_source_prefixes as readonly string[] }
+        : {}),
+    });
+  } catch (error) {
+    throw toToolError(error);
+  }
+  const hasSourceFilter = sourceFilter.include.length > 0 || sourceFilter.exclude.length > 0;
 
   // R3 — an authorized set that is empty is answered honestly, never widened.
   if (scopes.scopeIds.length === 0) {
@@ -732,9 +810,14 @@ async function recall(ctx: ToolContext, args: Args): Promise<ToolOutcome> {
     return { structuredContent, text: renderJson({ status: structuredContent.status, stats }) };
   }
 
+  // A source filter runs after ranking, so ask the engine for a wider
+  // candidate window (bounded at 100) or a narrowing filter could starve the
+  // page while matching items sat just below the cut.
+  const candidateK = hasSourceFilter ? Math.min(100, Math.max(k * 4, 40)) : k;
+
   const request = {
     query: recallQuery,
-    k,
+    k: candidateK,
     maxTokens,
     minStanding: (args.min_standing as Standing | undefined) ?? "proposed",
     includeHistory: (args.include_history as boolean | undefined) ?? false,
@@ -768,6 +851,13 @@ async function recall(ctx: ToolContext, args: Args): Promise<ToolOutcome> {
     const before = items.length;
     items = items.filter((item) => item.type !== "belief");
     if (items.length !== before) filtered = true;
+  }
+  const preFilterCount = items.length;
+  let filteredBySource = false;
+  if (hasSourceFilter) {
+    items = items.filter((item) => recallItemMatchesSourceFilter(item, sourceFilter));
+    if (items.length !== preFilterCount) filtered = true;
+    filteredBySource = items.length === 0 && preFilterCount > 0;
   }
   items = items.slice(0, k);
 
@@ -825,14 +915,22 @@ async function recall(ctx: ToolContext, args: Args): Promise<ToolOutcome> {
     summary: delta.summary.slice(0, 400),
   }));
 
-  const storedEvidence = scopesQueried.reduce(
-    (sum, id) => sum + ctx.engine.listEvidence(id, true).length,
-    0,
+  // Cheap indexed `COUNT(*)` per scope (via `scopeStats()`): never hydrate or
+  // decrypt every evidence/belief row just to report the store size.
+  // `counts.evidence + counts.retractedEvidence` equals
+  // `listEvidence(scopeId, true).length` and `counts.beliefs` equals
+  // `listBeliefs(scopeId, true).length`.
+  const countsByScope = new Map(
+    ctx.engine.scopeStats().map((stats) => [stats.id, stats.counts] as const),
   );
-  const storedBeliefs = scopesQueried.reduce(
-    (sum, id) => sum + ctx.engine.listBeliefs(id, true).length,
-    0,
-  );
+  let storedEvidence = 0;
+  let storedBeliefs = 0;
+  for (const id of scopesQueried) {
+    const counts = countsByScope.get(id);
+    if (!counts) continue;
+    storedEvidence += counts.evidence + counts.retractedEvidence;
+    storedBeliefs += counts.beliefs;
+  }
   const empty = storedEvidence === 0 && storedBeliefs === 0;
   const status: "ok" | "nothing_known" | "partial" =
     wireItems.length === 0 ? "nothing_known" : filtered ? "partial" : "ok";
@@ -859,9 +957,11 @@ async function recall(ctx: ToolContext, args: Args): Promise<ToolOutcome> {
     abstained: status === "nothing_known",
     abstain_reason:
       status === "nothing_known"
-        ? empty
-          ? "scope_empty"
-          : "no_candidates"
+        ? filteredBySource
+          ? "filtered_by_source"
+          : empty
+            ? "scope_empty"
+            : "no_candidates"
         : undefined,
     latency_ms: response.stats.elapsedMs,
     reranked: response.stats.reranked === true,
@@ -2029,7 +2129,12 @@ function scopes(ctx: ToolContext, args: Args): ToolOutcome {
 
   try {
     if (action === "list" || action === "stats") {
-      const all = visibleScopes(ctx).map((scope) => scopeView(ctx.engine, scope));
+      const countsByScope = new Map(
+        ctx.engine.scopeStats().map((stats) => [stats.id, stats.counts] as const),
+      );
+      const all = visibleScopes(ctx).map((scope) =>
+        scopeView(ctx.engine, scope, countsByScope.get(scope.id)),
+      );
       const principals = ctx.engine.listPrincipals().map((principal) => ({
         principal_id: principal.principalId,
         kind: principal.kind,
