@@ -204,6 +204,8 @@ export interface DaemonJobListOptions {
   scopeIds?: readonly string[];
   status?: DaemonJobStatus;
   limit?: number;
+  /** Rows to skip before the page; negative/non-finite values clamp to `0`. */
+  offset?: number;
 }
 
 /** Compact projection of one live job for the `/health` payload. */
@@ -299,6 +301,11 @@ function normalizeHistory(value: number | undefined): number {
 function normalizeLimit(value: number | undefined): number {
   if (value === undefined || !Number.isFinite(value)) return DEFAULT_LIST_LIMIT;
   return Math.min(MAX_LIST_LIMIT, Math.max(1, Math.trunc(value)));
+}
+
+function normalizeOffset(value: number | undefined): number {
+  if (value === undefined || !Number.isFinite(value)) return 0;
+  return Math.max(0, Math.trunc(value));
 }
 
 function requireKind(value: string): DaemonJobKind {
@@ -648,8 +655,8 @@ export class DaemonJobStore {
     const rows = this.allRows<DaemonJobRow>(
       `SELECT ${SELECT_COLUMNS} FROM daemon_jobs${where}
         ORDER BY created_at DESC, id DESC
-        LIMIT ?`,
-      [...params, normalizeLimit(options.limit)],
+        LIMIT ? OFFSET ?`,
+      [...params, normalizeLimit(options.limit), normalizeOffset(options.offset)],
     );
     return rows.map(rowToRecord);
   }

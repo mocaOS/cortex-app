@@ -31,6 +31,9 @@ quality of an evaluation, judge, retrieval arm, routing tier or review sample:
                  censored lower bounds.
   sampling       Blended human-review sample across failure, uncertainty and
                  random strata.
+  uncertainty    Cluster-aware and suite-weighted composite bootstrap 95%
+                 confidence intervals, continuous paired comparisons with
+                 exact sign tests, and exact Wilson intervals (Wave 45).
 """
 
 from __future__ import annotations
@@ -52,21 +55,27 @@ __all__ = [
     "build_heatmap",
     "calibrate_cascade",
     "check_leakage",
+    "cluster_bootstrap_ci",
     "cohens_kappa",
     "compare_paired",
+    "composite_bootstrap_ci",
     "compute_iaa",
     "estimate_judge_rate",
     "evaluate_retrieval",
+    "exact_sign_test_p",
     "find_outliers",
     "fleiss_kappa",
     "krippendorff_alpha",
     "load_json_or_jsonl",
     "load_pairs_from_records",
     "load_pairs_from_sides",
+    "mean_bootstrap_ci",
+    "paired_continuous_compare",
     "parse_blend",
     "parse_test_pairs",
     "slice_rates",
     "weighted_kappa",
+    "wilson_ci95",
 ]
 
 
@@ -1753,4 +1762,443 @@ def blended_sample(
         "seed": seed,
         "warnings": warnings,
         "note": "Estimate overall quality from the 'random' stratum only; the other strata are deliberately biased.",
+    }
+
+
+# ---------------------------------------------------------------------------
+# 13. Uncertainty Toolkit — Cluster Bootstrap, Composite Bootstrap and
+#     Continuous Paired Comparison (Wave 45, doc 22 §1.2)
+# ---------------------------------------------------------------------------
+
+
+_MASK32 = 0xFFFFFFFF
+_LOW_SAMPLE_N = 30
+
+
+def _mulberry32(seed: int) -> Any:
+    """Deterministic 32-bit PRNG matching the TypeScript ``mulberry32``.
+
+    Both libraries consume the identical stream at a fixed seed so resampled
+    intervals agree between the Python and TypeScript toolkits.
+    """
+    state = int(seed) & _MASK32
+
+    def _next() -> float:
+        nonlocal state
+        state = (state + 0x6D2B79F5) & _MASK32
+        t = state
+        t = ((t ^ (t >> 15)) * (t | 1)) & _MASK32
+        mixed = ((t ^ (t >> 7)) * (t | 61)) & _MASK32
+        t = (t ^ ((t + mixed) & _MASK32)) & _MASK32
+        return ((t ^ (t >> 14)) & _MASK32) / 4294967296.0
+
+    return _next
+
+
+def _naive_sum(values: list[float]) -> float:
+    """Left-to-right float sum (matches TypeScript accumulation exactly)."""
+    total = 0.0
+    for value in values:
+        total += value
+    return total
+
+
+def _round6(value: float) -> float:
+    rounded = round(value, 6)
+    return 0.0 if rounded == 0 else rounded
+
+
+def _quantile_sorted(sorted_values: list[float], q: float) -> float:
+    """Linear-interpolated quantile of an ascending-sorted sample."""
+    if not sorted_values:
+        raise EvalStatsError("cannot compute quantile of an empty sample")
+    if len(sorted_values) == 1:
+        return sorted_values[0]
+    position = q * (len(sorted_values) - 1)
+    lower = math.floor(position)
+    upper = math.ceil(position)
+    if lower == upper:
+        return sorted_values[lower]
+    weight = position - lower
+    return sorted_values[lower] * (1.0 - weight) + sorted_values[upper] * weight
+
+
+def _coerce_number(value: Any, label: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise EvalStatsError(f"{label} must be numeric, got {value!r}")
+    number = float(value)
+    if not math.isfinite(number):
+        raise EvalStatsError(f"{label} must be finite, got {value!r}")
+    return number
+
+
+def _validate_bootstrap_args(seed: Any, resamples: Any) -> None:
+    if isinstance(seed, bool) or not isinstance(seed, int):
+        raise EvalStatsError("seed must be an integer")
+    if isinstance(resamples, bool) or not isinstance(resamples, int) or resamples < 1:
+        raise EvalStatsError("resamples must be an integer of at least 1")
+
+
+def _validate_alpha(alpha: Any) -> float:
+    if isinstance(alpha, bool) or not isinstance(alpha, (int, float)):
+        raise EvalStatsError("alpha must be a number in (0, 1)")
+    value = float(alpha)
+    if not math.isfinite(value) or not (0.0 < value < 1.0):
+        raise EvalStatsError("alpha must be in (0, 1)")
+    return value
+
+
+def wilson_ci95(k: int, n: int) -> list[float]:
+    """Exact 95% Wilson score interval for k positives in n observations."""
+    return _wilson(k, n)
+
+
+def mean_bootstrap_ci(
+    values: Any,
+    *,
+    seed: int = 42,
+    resamples: int = 2000,
+    alpha: float = 0.05,
+) -> dict[str, Any]:
+    """Seeded percentile bootstrap 95% CI for the mean of continuous values."""
+    _validate_bootstrap_args(seed, resamples)
+    alpha = _validate_alpha(alpha)
+    if not isinstance(values, (list, tuple)) or not values:
+        raise EvalStatsError("mean bootstrap needs at least one numeric value")
+    nums = [_coerce_number(value, f"values[{idx}]") for idx, value in enumerate(values)]
+    n = len(nums)
+    mean = _naive_sum(nums) / n
+
+    rng = _mulberry32(seed)
+    samples: list[float] = []
+    for _ in range(resamples):
+        total = 0.0
+        for _i in range(n):
+            idx = min(n - 1, int(rng() * n))
+            total += nums[idx]
+        samples.append(total / n)
+    samples.sort()
+    low = _quantile_sorted(samples, alpha / 2.0)
+    high = _quantile_sorted(samples, 1.0 - alpha / 2.0)
+    return {
+        "n": n,
+        "mean": _round6(mean),
+        "ci_95": [_round6(low), _round6(high)],
+        "seed": seed,
+        "resamples": resamples,
+        "low_sample_warning": n < _LOW_SAMPLE_N,
+    }
+
+
+def _normalize_cluster_items(items: Any) -> tuple[dict[str, list[float]], int]:
+    if isinstance(items, dict):
+        if isinstance(items.get("items"), (list, tuple)):
+            items = items["items"]
+        elif isinstance(items.get("records"), (list, tuple)):
+            items = items["records"]
+    if not isinstance(items, (list, tuple)):
+        raise EvalStatsError(
+            "cluster items must be a list of (cluster, value) pairs or {cluster, value} objects"
+        )
+    clusters: dict[str, list[float]] = {}
+    n = 0
+    for idx, item in enumerate(items):
+        if isinstance(item, (list, tuple)) and len(item) == 2:
+            cluster, raw_value = item[0], item[1]
+        elif isinstance(item, dict) and "cluster" in item and "value" in item:
+            cluster, raw_value = item["cluster"], item["value"]
+        else:
+            raise EvalStatsError(
+                f"cluster item {idx} must be a (cluster, value) pair or {{'cluster', 'value'}} object"
+            )
+        if cluster is None:
+            raise EvalStatsError(f"cluster item {idx} needs a non-null 'cluster'")
+        key = str(cluster)
+        value = _coerce_number(raw_value, f"cluster item {idx} value")
+        clusters.setdefault(key, []).append(value)
+        n += 1
+    if n == 0:
+        raise EvalStatsError("cluster bootstrap needs at least one item")
+    return clusters, n
+
+
+def cluster_bootstrap_ci(
+    items: Any,
+    *,
+    seed: int = 42,
+    resamples: int = 2000,
+    alpha: float = 0.05,
+) -> dict[str, Any]:
+    """Cluster-aware bootstrap 95% CI for correlated per-item scores.
+
+    Whole clusters (for example LoCoMo conversations) are resampled with
+    replacement instead of individual items, so correlated conversations widen
+    the interval honestly rather than pretending every item is independent.
+    """
+    _validate_bootstrap_args(seed, resamples)
+    alpha = _validate_alpha(alpha)
+    clusters, n = _normalize_cluster_items(items)
+    names = sorted(clusters)
+    groups = [clusters[name] for name in names]
+    n_clusters = len(groups)
+    mean = _naive_sum([value for group in groups for value in group]) / n
+
+    rng = _mulberry32(seed)
+    samples: list[float] = []
+    for _ in range(resamples):
+        draw_total = 0.0
+        draw_count = 0
+        for _c in range(n_clusters):
+            idx = min(n_clusters - 1, int(rng() * n_clusters))
+            for value in groups[idx]:
+                draw_total += value
+                draw_count += 1
+        samples.append(draw_total / draw_count)
+    samples.sort()
+    low = _quantile_sorted(samples, alpha / 2.0)
+    high = _quantile_sorted(samples, 1.0 - alpha / 2.0)
+    return {
+        "n": n,
+        "n_clusters": n_clusters,
+        "mean": _round6(mean),
+        "ci_95": [_round6(low), _round6(high)],
+        "seed": seed,
+        "resamples": resamples,
+        "low_sample_warning": n < _LOW_SAMPLE_N,
+    }
+
+
+def composite_bootstrap_ci(
+    suites: Any,
+    *,
+    seed: int = 42,
+    resamples: int = 2000,
+    alpha: float = 0.05,
+) -> dict[str, Any]:
+    """Suite-weighted composite bootstrap 95% CI preserving registered weights.
+
+    Each suite is resampled independently within itself, then combined with the
+    registered suite weights (normalised over their positive sum). Per-suite
+    means and intervals are returned alongside the composite so no suite is
+    hidden inside a single headline number.
+    """
+    _validate_bootstrap_args(seed, resamples)
+    alpha = _validate_alpha(alpha)
+    if isinstance(suites, dict) and "suites" in suites and isinstance(suites["suites"], dict):
+        suites = suites["suites"]
+    if not isinstance(suites, dict) or not suites:
+        raise EvalStatsError(
+            "composite bootstrap needs a non-empty mapping of suite -> {weight, scores}"
+        )
+    raw_by_name: dict[str, Any] = {}
+    for raw_name, entry in suites.items():
+        name = str(raw_name)
+        if name in raw_by_name:
+            raise EvalStatsError(f"duplicate suite name {name!r}")
+        raw_by_name[name] = entry
+
+    names = sorted(raw_by_name)
+    parsed: list[tuple[str, float, list[float], list[float]]] = []
+    total_weight = 0.0
+    total_n = 0
+    for name in names:
+        entry = raw_by_name[name]
+        if not isinstance(entry, dict) or "weight" not in entry or "scores" not in entry:
+            raise EvalStatsError(f"suite {name!r} must be {{'weight', 'scores'}}")
+        weight = _coerce_number(entry["weight"], f"suite {name!r} weight")
+        if weight < 0:
+            raise EvalStatsError(f"suite {name!r} weight must be >= 0")
+        raw_scores = entry["scores"]
+        if not isinstance(raw_scores, (list, tuple)) or not raw_scores:
+            raise EvalStatsError(f"suite {name!r} needs a non-empty 'scores' list")
+        scores = [
+            _coerce_number(value, f"suite {name!r} score[{idx}]")
+            for idx, value in enumerate(raw_scores)
+        ]
+        total_weight += weight
+        total_n += len(scores)
+        parsed.append((name, weight, scores, []))
+    if total_weight <= 0.0:
+        raise EvalStatsError("composite suite weights must sum to a value above 0")
+
+    suite_means: dict[str, float] = {}
+    composite_weighted = 0.0
+    for name, weight, scores, _samples in parsed:
+        point = _naive_sum(scores) / len(scores)
+        suite_means[name] = point
+        composite_weighted += weight * point
+    composite = composite_weighted / total_weight
+
+    rng = _mulberry32(seed)
+    composite_samples: list[float] = []
+    for _ in range(resamples):
+        weighted_total = 0.0
+        for name, weight, scores, suite_samples in parsed:
+            k = len(scores)
+            draw_total = 0.0
+            for _i in range(k):
+                idx = min(k - 1, int(rng() * k))
+                draw_total += scores[idx]
+            draw_mean = draw_total / k
+            suite_samples.append(draw_mean)
+            weighted_total += weight * draw_mean
+        composite_samples.append(weighted_total / total_weight)
+
+    per_suite: dict[str, Any] = {}
+    any_low = False
+    for name, weight, scores, suite_samples in parsed:
+        k = len(scores)
+        suite_samples.sort()
+        low = _quantile_sorted(suite_samples, alpha / 2.0)
+        high = _quantile_sorted(suite_samples, 1.0 - alpha / 2.0)
+        low_flag = k < _LOW_SAMPLE_N
+        any_low = any_low or low_flag
+        per_suite[name] = {
+            "weight": _round6(weight),
+            "n": k,
+            "mean": _round6(suite_means[name]),
+            "ci_95": [_round6(low), _round6(high)],
+            "low_sample_warning": low_flag,
+        }
+
+    composite_samples.sort()
+    comp_low = _quantile_sorted(composite_samples, alpha / 2.0)
+    comp_high = _quantile_sorted(composite_samples, 1.0 - alpha / 2.0)
+    return {
+        "composite": _round6(composite),
+        "ci_95": [_round6(comp_low), _round6(comp_high)],
+        "per_suite": per_suite,
+        "n": total_n,
+        "low_sample_warning": total_n < _LOW_SAMPLE_N or any_low,
+        "seed": seed,
+        "resamples": resamples,
+    }
+
+
+def exact_sign_test_p(wins: int, losses: int) -> float:
+    """Exact two-sided binomial sign test p-value over discordant pairs."""
+    for label, value in (("wins", wins), ("losses", losses)):
+        if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+            raise EvalStatsError(f"{label} must be a non-negative integer")
+    m = wins + losses
+    if m == 0:
+        return 1.0
+    tail = sum(math.comb(m, i) for i in range(min(wins, losses) + 1))
+    return min(1.0, (2 * tail) / (2 ** m))
+
+
+def _normalize_score_map(data: Any, side: str) -> dict[str, float]:
+    if not isinstance(data, dict):
+        raise EvalStatsError(f"{side} must be a mapping of key -> numeric score")
+    normalized: dict[str, float] = {}
+    for raw_key, raw_value in data.items():
+        key = str(raw_key)
+        if key in normalized:
+            raise EvalStatsError(f"duplicate {side} key {key!r}")
+        normalized[key] = _coerce_number(raw_value, f"{side}[{key!r}]")
+    return normalized
+
+
+def paired_continuous_compare(
+    before_map: Any,
+    after_map: Any,
+    *,
+    seed: int = 42,
+    resamples: int = 2000,
+    tie_eps: float = 1e-6,
+) -> dict[str, Any]:
+    """Paired comparison of continuous per-query scores over identical keys.
+
+    Key sets MUST match exactly; a mismatch fails loudly instead of silently
+    dropping queries. Reports exact wins/losses/ties (with ``tie_eps``), an
+    exact two-sided sign test over discordant pairs, a seeded paired bootstrap
+    95% CI for the mean delta, a low-sample warning when ``n < 30`` and an
+    honest verdict. An inconclusive CI never claims equivalence.
+    """
+    _validate_bootstrap_args(seed, resamples)
+    if isinstance(tie_eps, bool) or not isinstance(tie_eps, (int, float)):
+        raise EvalStatsError("tie_eps must be a finite non-negative number")
+    tie_eps_value = float(tie_eps)
+    if not math.isfinite(tie_eps_value) or tie_eps_value < 0:
+        raise EvalStatsError("tie_eps must be a finite non-negative number")
+
+    before = _normalize_score_map(before_map, "before")
+    after = _normalize_score_map(after_map, "after")
+    before_keys = set(before)
+    after_keys = set(after)
+    only_before = sorted(before_keys - after_keys)
+    only_after = sorted(after_keys - before_keys)
+    if only_before or only_after:
+        named = [f"{key} (before)" for key in only_before] + [f"{key} (after)" for key in only_after]
+        summary = ", ".join(named[:5])
+        if len(named) > 5:
+            summary += f", ... (+{len(named) - 5} more)"
+        raise EvalStatsError("mismatched query sets between before and after: " + summary)
+
+    keys = sorted(before_keys)
+    n = len(keys)
+    before_total = 0.0
+    after_total = 0.0
+    delta_total = 0.0
+    wins = 0
+    losses = 0
+    ties = 0
+    deltas: list[float] = []
+    for key in keys:
+        before_value = before[key]
+        after_value = after[key]
+        delta = after_value - before_value
+        before_total += before_value
+        after_total += after_value
+        delta_total += delta
+        deltas.append(delta)
+        if delta > tie_eps_value:
+            wins += 1
+        elif delta < -tie_eps_value:
+            losses += 1
+        else:
+            ties += 1
+
+    before_mean = before_total / n if n else 0.0
+    after_mean = after_total / n if n else 0.0
+    mean_delta = delta_total / n if n else 0.0
+    sign_test_p = exact_sign_test_p(wins, losses)
+
+    if n > 0:
+        rng = _mulberry32(seed)
+        samples: list[float] = []
+        for _ in range(resamples):
+            total = 0.0
+            for _i in range(n):
+                idx = min(n - 1, int(rng() * n))
+                total += deltas[idx]
+            samples.append(total / n)
+        samples.sort()
+        low = _quantile_sorted(samples, 0.025)
+        high = _quantile_sorted(samples, 0.975)
+    else:
+        low = 0.0
+        high = 0.0
+
+    if low > 0.0:
+        verdict = "improved"
+    elif high < 0.0:
+        verdict = "regressed"
+    else:
+        verdict = "inconclusive"
+
+    return {
+        "n": n,
+        "before_mean": _round6(before_mean),
+        "after_mean": _round6(after_mean),
+        "mean_delta": _round6(mean_delta),
+        "wins": wins,
+        "losses": losses,
+        "ties": ties,
+        "sign_test_p": _round6(sign_test_p),
+        "ci_95_delta": [_round6(low), _round6(high)],
+        "low_sample_warning": n < _LOW_SAMPLE_N,
+        "verdict": verdict,
+        "seed": seed,
+        "resamples": resamples,
     }

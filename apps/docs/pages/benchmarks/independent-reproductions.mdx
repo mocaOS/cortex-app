@@ -1,0 +1,133 @@
+---
+title: Independent reproductions
+description: Public ledger for third-party community and researcher reproductions of Cortex benchmarks — currently 0 independent submissions verified so far with the call for the first independent reproduction open — plus the required submission bundle, acceptance criteria and non-cherry-picking rules that publish failed and divergent runs alongside matching runs.
+---
+
+## Current status
+
+**0 independent submissions verified so far; call for the first independent
+reproduction open.**
+
+Every published Cortex benchmark number is currently first-party evidence. The
+public ledger below starts empty and will list every verified independent
+submission — matching, divergent and failed runs alike.
+
+| Submitted | Submitter / affiliation | Commit | Profile | Hardware | Manifest SHA-256 | Outcome | Discrepancies | Artifacts |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| _No verified independent submissions yet — awaiting the first submission._ | | | | | | | | |
+
+To submit, run the [reproduce profile](/benchmarks/reproduce), verify your
+bundle offline, and follow the submission template at
+`evals/reproduce/REPRODUCTION-SUBMISSION.md`. The self-contained kit lives
+under `evals/reproduce/` (`README.md`, `REPRODUCTION-SUBMISSION.md` and the
+offline verifier `verify-submission.ts`).
+
+## Required submission bundle
+
+A submission directory contains the machine-readable submission
+(`submission.json`, schema `cortex/reproduction-submission@1`) and the run
+receipt (`manifest.json`, schema `cortex/benchmark-manifest@1`), plus any raw
+logs you choose to include. Both are public-safe: no private paths, private
+hosts, IPv4 literals, bearer tokens or API keys.
+
+`submission.json` carries:
+
+- `schema`: `"cortex/reproduction-submission@1"`.
+- `submitter`: `name` (non-empty), `affiliation` (non-empty — a person or team
+  outside the Cortex maintainers, with any funding or conflict of interest
+  disclosed), optional `contact`, and `independent: true`.
+- `gitCommit`, `cortexVersion`, `profile` (`smoke`, `reproduce`, `external` or
+  `production`) and the exact `command` executed.
+- `manifestSha256` matching the `manifest.json` receipt, and optional
+  `manifestPath` (default `manifest.json`).
+- `hardware`: `os`, `arch`, `cpuCount`, `totalMemoryMb`, optional `cpuModel`,
+  `disk` and `gpu`. These must agree with `manifest.environment`.
+- `runtime`: `runtime` (e.g. `bun 1.2.22`), `wallSeconds`, UTC ISO-8601
+  `executedAt` and optional live-model notes.
+- `discrepancies`: an array of entries with `id`, `area`, `severity`
+  (`info`, `minor`, `major` or `blocking`) and a non-empty `description`;
+  expected and observed values may be included.
+- `discrepancyAccounting`: `reviewed: true`, and integer counts
+  `matchingSuites`, `divergentSuites` and `failedSuites` that sum exactly to
+  the number of suites in `manifest.json` — no suite may be silently dropped.
+- `failureLog`: a string recording failures, timeouts and every attempted run
+  (use an empty string only when there were none).
+- Optional `notes` with reproduction observations.
+
+Model IDs and revisions are read from `manifest.json`; never put URLs, keys,
+private hostnames or local filesystem paths in either file.
+
+## Verification command
+
+Run the offline verifier from the repository root (no network, no keys, zero
+new `CORTEX_*` environment variables):
+
+```bash
+timeout 60 bun run evals/reproduce/verify-submission.ts <submission-dir> --json
+```
+
+The verifier exits `0` only when the bundle passes every check, `1` when it is
+invalid and `2` on usage errors. It validates:
+
+1. `manifest.json` passes `verifyBenchmarkManifest()` (schema, required fields,
+   canonical digest, canonical-eligibility consistency, low-sample rule and
+   manifest leak scan);
+2. zero leaks across the submission and manifest artifacts (private URLs,
+   IPv4 literals, bearer tokens, API keys and local home paths);
+3. `submitter.name` and `submitter.affiliation` are non-empty and
+   `submitter.independent === true`;
+4. hardware and runtime fields are present, the runtime timestamp is valid
+   UTC ISO-8601, and hardware fields match `manifest.environment`;
+5. `manifestSha256` matches the manifest receipt, the profile and git commit
+   agree with the manifest, and the command is non-empty;
+6. discrepancy accounting is complete: matching, divergent and failed suite
+   counts are non-negative integers that sum to `manifest.suites.length`; if
+   any suite diverged or failed, at least one discrepancy entry must explain
+   it; `discrepancyAccounting.reviewed` must be `true`; and `failureLog` is
+   present as a string.
+
+The same logic is exported as a library (`verifySubmissionDirectory()` and
+`verifySubmissionObjects()` from `evals/reproduce/verify-submission.ts`) so
+automation can embed the check without spawning a CLI.
+
+## Acceptance criteria
+
+A submission is accepted into the public ledger only when:
+
+1. The offline verifier returns `ok: true` with zero errors.
+2. The submitter is independent of day-to-day Cortex development and marks the
+   submission `independent: true`; the affiliation is non-empty and any
+   funding, employment or collaboration is disclosed in the submission.
+3. The run used a clean or explicitly dirty git commit recorded in the
+   manifest; a `canonicalEligible: true` claim requires a complete run on a
+   clean tree with zero provider errors and no degraded model role. A dirty
+   tree, partial run or degraded role is accepted as evidence, labeled honestly
+   as non-canonical.
+4. Hardware, runtime, OS, CPU/RAM and model IDs/revisions are recorded, and
+   seeds are `bootstrapSeed: 42`, `samplingSeed: 42`, `resamples: 2000`.
+5. Discrepancy accounting covers every suite in the manifest, and the failure
+   log names every failed or divergent step and every attempt.
+6. Every suite is reported — wins, losses, ties, skipped, failed and
+   low-sample warnings — with confidence intervals; no suite is removed from
+   the denominator because it regressed.
+
+## Non-cherry-picking rules
+
+- **Failed and divergent runs are published alongside matching runs.** A
+  submission that diverges from a Cortex receipt is valuable evidence, not a
+  rejection; the ledger records its outcome and discrepancies verbatim.
+- Every attempt is disclosed. Re-running until a favorable result without
+  listing the earlier attempts invalidates the submission.
+- No silent omission: a suite that failed, timed out, was skipped or used a
+  fallback stays in the manifest with its status and appears in the ledger.
+- Headline tables keep external benchmarks and Cortex-authored suites separate;
+  an authored fallback is never presented as an external dataset score.
+- Submitters may add commentary, but the verifier's result and the exact
+  `manifestSha256` are listed beside it so readers can reproduce the check.
+- Conflicts of interest are disclosed; a vendor or maintainer run is labeled as
+  such rather than counted as an independent submission.
+
+Read [Known limitations](/benchmarks/known-limitations) for the current
+known-open issues that a reproduction is most likely to encounter, and
+[External benchmarks](/benchmarks/external) for the status of every external
+suite.

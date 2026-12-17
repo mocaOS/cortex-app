@@ -14,8 +14,11 @@ info:
     **Authority.** This document describes exactly the routes implemented by the
     dispatcher in `packages/cli/src/server.ts` (`GET /` returns the same list).
     Wider REST shapes described in the v2 protocol contract (`docs/v2/04` §7,
-    e.g. `/v1/beliefs`, `/v1/principals`, `/v1/jobs`) are a *target* surface and
-    are not implemented; only the routes below exist today. The operator
+    e.g. `/v1/beliefs`, `/v1/principals`) are a *target* surface and
+    are not implemented; only the routes below exist today. The unified
+    `GET /v1/jobs` and `GET /v1/jobs/{id}` history, `GET /v1/warmup/status`,
+    and `GET /v1/graph/communities/diagnose` routes are part of this contract.
+    The operator
     surfaces from `docs/v2/13` — documents, git sources on GitHub/GitLab/Gitea,
     connector plugins, knowledge pages and compiled skills, scoped API keys and
     ingest jobs — are implemented and part of this contract, as are the two
@@ -114,7 +117,9 @@ paths:
         and a `capabilities` object that is the single source of truth for the
         three lights: the derived `tier` (`basic` | `improved` | `embeddings` |
         `full`), its `tierLabel`, the reranker light (`mode` `cpu` | `gpu` |
-        `off`), the embeddings light (`mode` `remote` | `onnx` | `hash`, plus the
+        `onnx` | `off`; an ONNX reranker that falls back reports `mode: "cpu"`,
+        `degraded: true` and its `degradedReason`), the embeddings light (`mode`
+        `remote` | `onnx` | `hash`, plus the
         configured `concurrency`) and the LLM-ingestion light (`model`,
         `concurrency`, `autoEnrich`). A light is green only when its role is
         actually configured; the deterministic hash embedder is explicitly not
@@ -139,6 +144,12 @@ paths:
         provider already contradicted one, or on a daemon that derives its own
         capability view, so a three-light summary stays unchanged while vision is
         simply off.
+
+        Additive `warmup` telemetry (`state`, `scopesWarmed`, `scopesSkipped`,
+        `elapsedMs`, optional `error`) reports the opt-in bounded cold-start
+        warm-up started by `cortex serve --warmup` without any SQL or syscall;
+        `state` is `idle` when warm-up was never requested. The full per-scope
+        results live on `GET /v1/warmup/status`.
 
         **Pure read-only probe.** `/health` authenticates with usage recording
         disabled, so a health probe never executes `UPDATE api_keys` and never
@@ -258,7 +269,11 @@ paths:
                   - POST /v1/graph/entity
                   - GET /v1/graph/communities/search
                   - POST /v1/graph/communities/search
+                  - GET /v1/graph/communities/diagnose
                   - POST /v1/graph/communities/analyze
+                  - GET /v1/warmup/status
+                  - GET /v1/jobs
+                  - GET /v1/jobs/:id
                   - GET /v1/documents
                   - DELETE /v1/documents
                   - GET /v1/keys
@@ -1703,23 +1718,294 @@ paths:
           $ref: "#/components/responses/Unprocessable"
         "500":
           $ref: "#/components/responses/Error"
+  /v1/jobs:
+    get:
+      tags: [Ingest]
+      summary: Unified durable + live job history
+      description: |
+        Returns daemon jobs (`ingest`, `enrich`, `reembed`, `forget`) from the
+        durable `daemon_jobs` ledger merged with currently active in-memory
+        jobs, newest first. Strictly clipped to the caller's scope allowlist:
+        an explicit `scopeId` outside the key's allowlist is `403
+        scope_forbidden`, and a scoped key never learns another scope's job
+        exists. `kind` and `status` filter after the scope clip; `limit`
+        defaults to 20 (max 200) and `offset` pages. Requires the `read` role.
+      operationId: listJobs
+      parameters:
+        - name: kind
+          in: query
+          required: false
+          description: Job kind filter.
+          schema:
+            type: string
+            enum: [ingest, enrich, reembed, forget]
+        - name: status
+          in: query
+          required: false
+          description: Job lifecycle status filter.
+          schema:
+            type: string
+            enum: [queued, running, completed, failed, aborted, interrupted]
+        - name: scopeId
+          in: query
+          required: false
+          description: One scope id or alias (`scope` / `scope_id` accepted).
+          schema:
+            type: string
+          example: scope:private
+        - name: limit
+          in: query
+          required: false
+          description: Page size (1–200, default 20).
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 200
+            default: 20
+        - name: offset
+          in: query
+          required: false
+          description: Rows to skip (default 0).
+          schema:
+            type: integer
+            minimum: 0
+            default: 0
+      responses:
+        "200":
+          description: One page of job views plus the total matching count.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ListJobsResponse"
+              example:
+                success: true
+                jobs:
+                  - jobId: ingest-01H8ZQ4C7V9M2K3P
+                    scopeId: scope:private
+                    kind: ingest
+                    status: completed
+                    lastStatus: completed
+                    phase: batch
+                    progress: null
+                    result: null
+                    error: null
+                    createdAt: 1789257600000
+                    startedAt: 1789257601000
+                    finishedAt: 1789257610000
+                    durable: true
+                    live: false
+                total: 1
+                limit: 20
+                offset: 0
+                hasMore: false
+        "400":
+          $ref: "#/components/responses/Error"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "500":
+          $ref: "#/components/responses/Error"
+  /v1/jobs/{id}:
+    get:
+      tags: [Ingest]
+      summary: One unified job by id
+      description: |
+        Returns one live or durable job view. A missing id, or a job that lives
+        in a scope outside the caller's key allowlist, answers the same `404
+        not_found` — existence outside the allowlist is never revealed.
+      operationId: getJob
+      parameters:
+        - name: id
+          in: path
+          required: true
+          description: Job id (`ingest-…`, `enrich-…`, `reembed-…`, `forget-…`).
+          schema:
+            type: string
+      responses:
+        "200":
+          description: The job view.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/GetJobResponse"
+              example:
+                success: true
+                job:
+                  jobId: ingest-01H8ZQ4C7V9M2K3P
+                  scopeId: scope:private
+                  kind: ingest
+                  status: completed
+                  lastStatus: completed
+                  phase: batch
+                  progress: null
+                  result: null
+                  error: null
+                  createdAt: 1789257600000
+                  startedAt: 1789257601000
+                  finishedAt: 1789257610000
+                  durable: true
+                  live: false
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "500":
+          $ref: "#/components/responses/Error"
+  /v1/warmup/status:
+    get:
+      tags: [Health]
+      summary: Cold-start warm-up readiness telemetry
+      description: |
+        Complete readiness telemetry for the opt-in bounded warm-up started by
+        `cortex serve --warmup` (or the idle snapshot when warm-up was not
+        requested). Results are clipped to a scoped key's allowlist so a
+        restricted key never learns another scope's warm-up result. Read-only,
+        zero SQL.
+      operationId: getWarmupStatus
+      responses:
+        "200":
+          description: Warm-up snapshot.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/WarmupStatusResponse"
+              example:
+                success: true
+                state: ready
+                scopesWarmed: 1
+                scopesSkipped: 0
+                totalElapsedMs: 412
+                results:
+                  - scopeId: scope:private
+                    warmed: true
+                    evidenceRows: 1284
+                    beliefRows: 342
+                    entityCount: 917
+                    epoch: 3
+                    elapsedMs: 380
+                    phases:
+                      visibilityMs: 240
+                      entityIndexMs: 140
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "500":
+          $ref: "#/components/responses/Error"
+  /v1/graph/communities/diagnose:
+    get:
+      tags: [Graph]
+      summary: Zero-LLM community-summary diagnostic
+      description: |
+        Read-only diagnostic answering why a (typically v1-migrated) scope has
+        zero community summaries: stored v1-import vs worker summaries, the
+        detected community count and size histogram against
+        `minCommunitySize`, untrusted/ineligible evidence counts, last enrich
+        status, v1 import checkpoints, deterministic likely causes and an
+        actionable next command. Runs no LLM call and writes nothing.
+      operationId: diagnoseCommunities
+      parameters:
+        - name: scope
+          in: query
+          required: false
+          description: Scope id or alias (`scopeId` / `scope_id` accepted); defaults to the daemon's default scope. An explicit scope outside the key's allowlist is `403 scope_forbidden`.
+          schema:
+            type: string
+          example: scope:private
+        - name: minCommunitySize
+          in: query
+          required: false
+          description: Minimum detected community size that counts as summary-eligible (`min_community_size` / `minSize` accepted; default 3).
+          schema:
+            type: integer
+            minimum: 1
+            default: 3
+      responses:
+        "200":
+          description: Diagnostic report.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CommunityDiagnosis"
+              example:
+                success: true
+                scope: scope:private
+                scopeId: scope:private
+                minCommunitySize: 3
+                storedSummaries:
+                  total: 0
+                  fromV1Import: 0
+                  fromWorker: 0
+                detectedCommunities:
+                  total: 7
+                  eligibleCount: 4
+                  minCommunitySize: 3
+                  sizeHistogram:
+                    ltMin: 3
+                    eqOrGtMin: 4
+                    maxSize: 14
+                eligibility:
+                  activeEvidenceCount: 1284
+                  untrustedExternalCount: 12
+                  eligibleEvidenceCount: 1272
+                  nonCoOccursRelationsCount: 2104
+                v1ImportCheckpoints:
+                  tablePresent: true
+                  checkpoints:
+                    - importId: imp_01H8ZQ4C7V9M2K3P
+                      scopeId: scope:private
+                      phase: communities
+                      cursor: 0
+                      rowsDone: 0
+                      completed: true
+                      updatedAt: 1789257600000
+                  completedPhases: [evidence, beliefs, entities, relations, communities]
+                  incompletePhases: []
+                  skippedPhases: [communities]
+                  skippedCount: 1
+                lastEnrich:
+                  enrichedEvidenceCount: 0
+                  lastEnrichedAt: null
+                  workerSummaries: 0
+                likelyCauses: [communities_checkpoint_empty]
+                recommendedAction: 'POST /v1/enrich { mode: "communities" }'
+        "400":
+          $ref: "#/components/responses/Error"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "500":
+          $ref: "#/components/responses/Error"
   /v1/verify:
     post:
       tags: [Verify]
-      summary: Verify the whole audit chain
+      summary: Verify the audit chain (full or explicit incremental)
       description: |
         Re-walks the audit chain: every entry's hash link, every stored Ed25519
         signature, and every evidence/belief/tombstone signature it covers.
         `ok: false` lists each failure; it is a report, not an error response.
+
+        The optional body selects the verification mode. `mode: "full"` (the
+        default, also chosen when only an empty body is sent) re-verifies the
+        complete chain and every stored record. `mode: "incremental"` verifies
+        the chain from a persisted checkpoint (or an explicit `sinceSeq`)
+        through the latest audit row and only the records newly written or
+        referenced since then; the report honestly says `mode: "incremental"`,
+        returns `coverage` with `fullVerificationRequiredForHistoricalTamper:
+        true`, and never masquerades as a full scan. Every response carries
+        additive `elapsedMs`, per-phase `phases` timings (`auditChainMs`,
+        `evidenceMs`, `beliefsMs`, `tombstonesMs`), `mode` and `coverage`.
       operationId: verifyAuditChain
       requestBody:
         required: false
         content:
           application/json:
             schema:
-              type: object
-              description: Empty object; verification covers the whole store.
-              additionalProperties: false
+              $ref: "#/components/schemas/VerifyRequest"
             example: {}
       responses:
         "200":
@@ -1737,6 +2023,20 @@ paths:
                 tombstoneChecked: 3
                 failures: []
                 headHash: 8a0c2e4f6a8b0c2d4e6f8a0c2e4b6d8f0a2c4e6b8d0f2a4c6e8b0d2f4a6c8e0b
+                elapsedMs: 42
+                phases:
+                  auditChainMs: 8
+                  evidenceMs: 22
+                  beliefsMs: 10
+                  tombstonesMs: 2
+                mode: full
+                coverage:
+                  auditRowsChecked: 1284
+                  evidenceChecked: 1284
+                  beliefsChecked: 342
+                  tombstonesChecked: 3
+                  latestAuditSeq: 1284
+                  fullVerificationRequiredForHistoricalTamper: true
         "401":
           $ref: "#/components/responses/Unauthorized"
         "500":
@@ -9563,10 +9863,76 @@ components:
           type: boolean
           description: True when the exporter key was newly pinned on this import.
       additionalProperties: false
+    VerifyRequest:
+      type: object
+      description: |
+        Optional body for `POST /v1/verify`. An empty body (or omitted body)
+        means a full store-wide verification. `mode: "incremental"` verifies
+        from the persisted checkpoint or an explicit `sinceSeq`, and reports
+        its reduced coverage honestly rather than claiming a full scan.
+      properties:
+        mode:
+          type: string
+          enum: [full, incremental]
+          default: full
+          description: Verification mode; defaults to `full`, or `incremental` when only `sinceSeq` is sent.
+        sinceSeq:
+          type: integer
+          minimum: 0
+          description: Explicit starting audit sequence for incremental verification.
+      additionalProperties: false
+    VerifyAuditPhaseTimings:
+      type: object
+      description: Per-phase wall-clock timings of one audit-chain verification (milliseconds).
+      required: [auditChainMs, evidenceMs, beliefsMs, tombstonesMs]
+      properties:
+        auditChainMs:
+          type: number
+          minimum: 0
+        evidenceMs:
+          type: number
+          minimum: 0
+        beliefsMs:
+          type: number
+          minimum: 0
+        tombstonesMs:
+          type: number
+          minimum: 0
+      additionalProperties: false
+    VerifyAuditCoverage:
+      type: object
+      description: |
+        What this verification actually covered. In `incremental` mode
+        `fullVerificationRequiredForHistoricalTamper` is `true`: tampering
+        before the checkpoint is not ruled out by an incremental run.
+      required: [auditRowsChecked, evidenceChecked, beliefsChecked, tombstonesChecked, latestAuditSeq, fullVerificationRequiredForHistoricalTamper]
+      properties:
+        auditRowsChecked:
+          type: integer
+          minimum: 0
+        evidenceChecked:
+          type: integer
+          minimum: 0
+        beliefsChecked:
+          type: integer
+          minimum: 0
+        tombstonesChecked:
+          type: integer
+          minimum: 0
+        sinceAuditSeq:
+          type: integer
+          minimum: 0
+          description: Starting audit sequence used by an incremental run; omitted for full runs.
+        latestAuditSeq:
+          type: integer
+          minimum: 0
+        fullVerificationRequiredForHistoricalTamper:
+          type: boolean
+      additionalProperties: false
     VerifyResult:
       type: object
-      description: Whole-store audit-chain verdict.
-      required: [success, ok, auditEntries, evidenceChecked, beliefChecked, tombstoneChecked, failures, headHash]
+      description: Whole-store (or explicitly labeled incremental) audit-chain verdict.
+      required: [success, ok, auditEntries, evidenceChecked, beliefChecked, tombstoneChecked, failures, headHash, elapsedMs, phases, mode, coverage]
       properties:
         success:
           type: boolean
@@ -9588,6 +9954,17 @@ components:
           description: One line per broken hash link or bad signature; empty when `ok` is true.
         headHash:
           type: string
+        elapsedMs:
+          type: number
+          minimum: 0
+          description: Total verification wall time in milliseconds.
+        phases:
+          $ref: "#/components/schemas/VerifyAuditPhaseTimings"
+        mode:
+          type: string
+          enum: [full, incremental]
+        coverage:
+          $ref: "#/components/schemas/VerifyAuditCoverage"
       additionalProperties: false
     Health:
       type: object
@@ -9820,6 +10197,328 @@ components:
           type: number
           minimum: 0
           description: Milliseconds since this engine instance started.
+        warmup:
+          $ref: "#/components/schemas/HealthWarmup"
+      additionalProperties: false
+    HealthWarmup:
+      type: object
+      description: |
+        Additive cold-start warm-up telemetry on `GET /health`, read from the
+        in-process warm-up controller (zero SQL, zero syscalls). `state` is
+        `idle` when the daemon was started without `--warmup`.
+      required: [state, scopesWarmed, scopesSkipped, elapsedMs]
+      properties:
+        state:
+          type: string
+          enum: [idle, warming, ready, aborted, failed]
+        scopesWarmed:
+          type: integer
+          minimum: 0
+        scopesSkipped:
+          type: integer
+          minimum: 0
+        elapsedMs:
+          type: number
+          minimum: 0
+        error:
+          type: string
+          description: Failure message when `state` is `failed` or `aborted`.
+      additionalProperties: false
+    DaemonJobView:
+      type: object
+      description: |
+        One unified daemon job view (live in-memory or durable ledger row).
+        Both sources share the same lifecycle vocabulary so a restart changes
+        the answer's provenance (`durable`, `live`), never its shape.
+        `progress` and `result` are opaque JSON whose detail depends on `kind`.
+      required: [jobId, scopeId, kind, status, progress, result, error, createdAt, durable, live]
+      properties:
+        jobId:
+          type: string
+        scopeId:
+          type: string
+        kind:
+          type: string
+          enum: [ingest, enrich, reembed, forget]
+        status:
+          type: string
+          enum: [queued, running, completed, failed, aborted, interrupted]
+        lastStatus:
+          type: string
+          enum: [completed, failed, aborted, interrupted]
+          description: Terminal status when finer than `status`.
+        phase:
+          type: string
+        progress:
+          type: [object, "null"]
+          description: Kind-specific progress payload, or `null`.
+        result:
+          type: [object, "null"]
+          description: Kind-specific terminal result, or `null` while running.
+        error:
+          type: [string, "null"]
+          description: Terminal or first failure message, or `null`.
+        createdAt:
+          type: integer
+        startedAt:
+          type: integer
+        heartbeatAt:
+          type: integer
+        finishedAt:
+          type: integer
+        durable:
+          type: boolean
+          description: True when a durable `daemon_jobs` ledger row backs this view.
+        live:
+          type: boolean
+          description: True when this view came from an active in-memory job.
+      additionalProperties: false
+    ListJobsResponse:
+      type: object
+      required: [success, jobs, total, limit, offset, hasMore]
+      properties:
+        success:
+          type: boolean
+          const: true
+        jobs:
+          type: array
+          items:
+            $ref: "#/components/schemas/DaemonJobView"
+        total:
+          type: integer
+          minimum: 0
+          description: Total matching jobs after scope clipping and filtering.
+        limit:
+          type: integer
+          minimum: 1
+          maximum: 200
+        offset:
+          type: integer
+          minimum: 0
+        hasMore:
+          type: boolean
+      additionalProperties: false
+    GetJobResponse:
+      type: object
+      required: [success, job]
+      properties:
+        success:
+          type: boolean
+          const: true
+        job:
+          $ref: "#/components/schemas/DaemonJobView"
+      additionalProperties: false
+    WarmupScopeResult:
+      type: object
+      description: Per-scope warm-up result (`engine.prewarmScope`).
+      required: [scopeId, warmed, evidenceRows, beliefRows, entityCount, epoch, elapsedMs, phases]
+      properties:
+        scopeId:
+          type: string
+        warmed:
+          type: boolean
+        skippedReason:
+          type: string
+        evidenceRows:
+          type: integer
+          minimum: 0
+        beliefRows:
+          type: integer
+          minimum: 0
+        entityCount:
+          type: integer
+          minimum: 0
+        epoch:
+          type: integer
+        elapsedMs:
+          type: number
+          minimum: 0
+        phases:
+          type: object
+          required: [visibilityMs, entityIndexMs]
+          properties:
+            visibilityMs:
+              type: number
+              minimum: 0
+            entityIndexMs:
+              type: number
+              minimum: 0
+          additionalProperties: false
+      additionalProperties: false
+    WarmupStatusResponse:
+      type: object
+      description: |
+        Readiness telemetry for `GET /v1/warmup/status`; results are clipped
+        to a scoped key's allowlist.
+      required: [success, state, scopesWarmed, scopesSkipped, totalElapsedMs, results]
+      properties:
+        success:
+          type: boolean
+          const: true
+        state:
+          type: string
+          enum: [idle, warming, ready, aborted, failed]
+        scopesWarmed:
+          type: integer
+          minimum: 0
+        scopesSkipped:
+          type: integer
+          minimum: 0
+        totalElapsedMs:
+          type: number
+          minimum: 0
+        results:
+          type: array
+          items:
+            $ref: "#/components/schemas/WarmupScopeResult"
+        error:
+          type: string
+      additionalProperties: false
+    CommunityDiagnosisCheckpoint:
+      type: object
+      required: [importId, scopeId, phase, cursor, rowsDone, completed, updatedAt]
+      properties:
+        importId:
+          type: string
+        scopeId:
+          type: string
+        phase:
+          type: string
+        cursor:
+          type: integer
+          minimum: 0
+        rowsDone:
+          type: integer
+          minimum: 0
+        completed:
+          type: boolean
+        updatedAt:
+          type: integer
+      additionalProperties: false
+    CommunityDiagnosis:
+      type: object
+      description: |
+        Zero-LLM, read-only migration & community-summary diagnostic returned
+        by `GET /v1/graph/communities/diagnose` (`engine.diagnoseCommunities`).
+      required: [success, scope, scopeId, minCommunitySize, storedSummaries, detectedCommunities, eligibility, v1ImportCheckpoints, lastEnrich, likelyCauses, recommendedAction]
+      properties:
+        success:
+          type: boolean
+          const: true
+        scope:
+          type: string
+          description: Resolved scope id.
+        scopeId:
+          type: string
+        minCommunitySize:
+          type: integer
+          minimum: 1
+        storedSummaries:
+          type: object
+          required: [total, fromV1Import, fromWorker]
+          properties:
+            total:
+              type: integer
+              minimum: 0
+            fromV1Import:
+              type: integer
+              minimum: 0
+            fromWorker:
+              type: integer
+              minimum: 0
+          additionalProperties: false
+        detectedCommunities:
+          type: object
+          required: [total, eligibleCount, minCommunitySize, sizeHistogram]
+          properties:
+            total:
+              type: integer
+              minimum: 0
+            eligibleCount:
+              type: integer
+              minimum: 0
+            minCommunitySize:
+              type: integer
+              minimum: 1
+            sizeHistogram:
+              type: object
+              required: [ltMin, eqOrGtMin, maxSize]
+              properties:
+                ltMin:
+                  type: integer
+                  minimum: 0
+                eqOrGtMin:
+                  type: integer
+                  minimum: 0
+                maxSize:
+                  type: integer
+                  minimum: 0
+              additionalProperties: false
+          additionalProperties: false
+        eligibility:
+          type: object
+          required: [activeEvidenceCount, untrustedExternalCount, eligibleEvidenceCount, nonCoOccursRelationsCount]
+          properties:
+            activeEvidenceCount:
+              type: integer
+              minimum: 0
+            untrustedExternalCount:
+              type: integer
+              minimum: 0
+            eligibleEvidenceCount:
+              type: integer
+              minimum: 0
+            nonCoOccursRelationsCount:
+              type: integer
+              minimum: 0
+          additionalProperties: false
+        v1ImportCheckpoints:
+          type: object
+          required: [tablePresent, checkpoints, completedPhases, incompletePhases, skippedPhases, skippedCount]
+          properties:
+            tablePresent:
+              type: boolean
+            checkpoints:
+              type: array
+              items:
+                $ref: "#/components/schemas/CommunityDiagnosisCheckpoint"
+            completedPhases:
+              type: array
+              items:
+                type: string
+            incompletePhases:
+              type: array
+              items:
+                type: string
+            skippedPhases:
+              type: array
+              items:
+                type: string
+            skippedCount:
+              type: integer
+              minimum: 0
+          additionalProperties: false
+        lastEnrich:
+          type: object
+          required: [enrichedEvidenceCount, lastEnrichedAt, workerSummaries]
+          properties:
+            enrichedEvidenceCount:
+              type: integer
+              minimum: 0
+            lastEnrichedAt:
+              type: [integer, "null"]
+            workerSummaries:
+              type: integer
+              minimum: 0
+          additionalProperties: false
+        likelyCauses:
+          type: array
+          items:
+            type: string
+          description: Deterministic diagnostic codes/reasons, never raw model prose.
+        recommendedAction:
+          type: string
+          description: Actionable next command for an operator (e.g. a `POST /v1/enrich` call).
       additionalProperties: false
     RootDescriptor:
       type: object
@@ -12082,11 +12781,17 @@ components:
               description: True when a reranker is configured (`mode` is not `off`).
             mode:
               type: string
-              enum: [cpu, gpu, off]
-              description: Built-in CPU cross-feature reranker, remote GPU `/rerank`, or disabled.
+              enum: [cpu, gpu, onnx, off]
+              description: 'Built-in CPU cross-feature reranker, remote GPU `/rerank`, real local ONNX pair scoring (`onnx:hs-rerank-1` / `onnx:ms-marco-minilm`), or disabled. An ONNX reranker that falls back to the CPU heuristic reports `mode: "cpu"` with `degraded: true`.'
             model:
               type: [string, "null"]
-              description: "`cpu` for the built-in reranker, the wire model for a GPU endpoint, `null` when off."
+              description: "`cpu` for the built-in reranker, the wire model for a GPU endpoint, `onnx:<preset>` for local ONNX, `null` when off."
+            degraded:
+              type: boolean
+              description: True when an ONNX reranker failed and fell back to the CPU heuristic.
+            degradedReason:
+              type: string
+              description: Real error that caused the degraded CPU fallback; present only when `degraded` is true.
           additionalProperties: false
         embeddings:
           type: object

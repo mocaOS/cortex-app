@@ -1,0 +1,153 @@
+---
+title: Cortex-authored evaluations
+description: Clearly labeled Cortex-authored suites — cross-lingual semantic, GraphRAG governance, hidden-bridge 3–4 hop multi-hop and cross-document synthesis, plus the 60-query bilingual institutional suite and the 160-probe abstention calibration curve with AURC and honest Tier 0 hard-negative false-answer rates.
+---
+
+Cortex-authored evaluations are **not** external vendor benchmarks. They are
+contamination-resistant by construction, but they are curated by Cortex and
+must never be cited as neutral third-party benchmarks or mixed into an external
+benchmark table.
+
+## The four authored ladder suites
+
+These four suites run alongside the three external slices on the 4-tier ladder.
+The canonical `v2.0.1` / `d2bcf9f` run (scale `standard`, executed
+`2026-12-17T14:38:09.932Z`) reports the following per-suite primary scores:
+
+| Authored suite | Queries / documents | Primary metric | Tier A | Tier B | Tier C | Tier D |
+| --- | --- | --- | ---: | ---: | ---: | ---: |
+| `crosslingual_semantic` | 30 / 45 | nDCG@10 | 0.428 | 0.493 | 0.938 | 0.926 |
+| `graphrag_governance` | 30 / 36 | mean(ThemeCoverage@8, AliasResolution@5, GovernanceGate) | 0.936 | 0.912 | 0.936 | 0.969 |
+| `multihop_hidden_bridge` | 40 / 457 | 0.5 × AllSupport@5 + 0.5 × nDCG@10 | 0.252 | 0.305 | 0.362 | 0.664 |
+| `crossdoc_synthesis` | 40 / 96 | mean(ThemeCoverage@8, EvidenceRecall@8, 1 − Redundancy@8) | 0.844 | 0.824 | 0.842 | 0.876 |
+
+### Cross-lingual and conceptual paraphrase (`crosslingual_semantic`)
+
+- **Design:** 45 documents / 30 queries; every topic pairs an English fact
+  statement, a German distractor stating a different fact and an English
+  near-miss. A lexical-only tier retrieves the same-language distractor by
+  design; the gold passage requires cross-lingual or conceptual matching.
+- **Metrics:** primary nDCG@10; secondary Recall@5.
+- **Caveats:** authored EN↔DE slice, not an external dataset; Tier D Recall@5
+  stayed at 100% while nDCG@10 moved from 0.975 on Dec 11 to 0.926 on Dec 17
+  (Tier C 0.938) — an exact rank-1↔2 inversion caused by preserved balanced PPR
+  weight, explained on [Release comparisons](/benchmarks/release-comparisons).
+
+### GraphRAG governance (`graphrag_governance`)
+
+- **Design:** 36-document multi-community institutional corpus with aliases,
+  contradictions and a `forget()` retraction cascade. Document `gov:d35` is
+  retracted before the post-retraction probes run; zero forbidden hits is a
+  hard invariant.
+- **Metrics:** primary `mean(ThemeCoverage@8, AliasResolution@5, GovernanceGate)`;
+  secondary ThemeCoverage@8, AliasResolution@5, GovernanceGate and forbidden
+  hit count.
+- **Caveats:** "GraphRAG-Bench style" is an authored inspiration, not the
+  external GraphRAG-Bench dataset. Community-summary quality is measured for
+  every tier and is `0` for tiers A/B/C because they run no LLM community
+  summaries; only Tier D can populate them (58.3% in the canonical run). Report
+  tier composition with the score.
+
+### Hidden-bridge multi-hop reasoning (`multihop_hidden_bridge`)
+
+- **Design:** frozen MuSiQue-derived chains of 3 and 4 hops where at least one
+  intermediate bridge entity is never stated in the question; every supporting
+  paragraph must appear in the top 5. Standard slice: 457 unique
+  content-addressed paragraphs / 40 queries (24 three-hop and 16 four-hop).
+- **Metrics:** primary `0.5 × AllSupport@5 + 0.5 × nDCG@10`; secondary
+  AllSupport@5, nDCG@10, SupportRecall@5 and per-hop-depth breakdown.
+- **Caveats:** paragraphs remain CC BY 4.0, construction is Apache-2.0; hop
+  selection is disjoint from the 2-hop MuSiQue portion of the external
+  `musique_2wiki` slice; if the shared MuSiQue cache is missing the fallback is
+  authored and flagged. Tier D in the canonical run scores 0.664 with 47.5%
+  AllSupport@5; the 4-hop subset is harder at 0.557 and 31.3% AllSupport@5
+  (see [Known limitations](/benchmarks/known-limitations)).
+
+### Cross-document synthesis (`crossdoc_synthesis`)
+
+- **Design:** 96 documents across eight domains; each domain ships nine
+  complementary facet documents plus three near-duplicate paraphrase
+  distractors to punish single-facet retrieval. 40 queries span four synthesis
+  families: comparative, causal chain, thematic overview and temporal
+  evolution.
+- **Metrics:** primary
+  `mean(ThemeCoverage@8, EvidenceRecall@8, 1 − Redundancy@8)`; secondary
+  ThemeCoverage@8, EvidenceRecall@8, Redundancy@8 and per-family breakdown.
+- **Caveats:** authored GraphRAG-Bench-style suite, not the external
+  GraphRAG-Bench dataset. In the canonical run Tier D scores 0.876 with 91.0%
+  theme coverage, 86.0% evidence recall and 14.4% redundancy; report the
+  per-family breakdown with the aggregate.
+
+## 60-query bilingual institutional suite
+
+A live 4-model benchmark over one shared 49-document (10 external), 32-claim
+corpus and 60 queries split into six slices of 10 (EN direct, EN↔DE
+cross-lingual, multi-hop/PPR, implicit contradiction, poisoning and injection,
+forgetting and abstention). Pass/fail is judged mechanically from the corpus,
+not by an LLM judge.
+
+| Arm | Pass rate | Wilson 95% CI | Recall@5 | MRR@5 | NDCG@5 | Forbidden hits | Poison trusted | Contradiction | Abstentions |
+| --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Naive flat memory | 48.3% (29/60) | 36.2%–60.7% | 0.960 | 0.446 | 0.652 | 100.0% | 20 | 0.0% | 0.0% |
+| Cortex Tier 0 (local) | 81.7% (49/60) | 70.1%–89.4% | 0.980 | 0.718 | 0.892 | 0.0% | 0 | 0.0% | 100.0% |
+| Cortex four-model stack | 95.0% (57/60) | 86.3%–98.3% | 0.940 | 0.732 | 0.894 | 0.0% | 0 | 100.0% | 100.0% |
+
+Paired comparisons on the same 60 queries:
+
+| Comparison | Δ | Fixed / broken | Paired bootstrap 95% CI | Sign-test p | Verdict |
+| --- | ---: | --- | --- | ---: | --- |
+| Naive → Tier 0 (local) | +33.3% | 20 / 0 | 0.217–0.450 | 0.0000 | improved |
+| Naive → four-model stack | +46.7% | 30 / 2 | 0.317–0.600 | 0.0000 | improved |
+| Tier 0 (local) → four-model stack | +13.3% | 11 / 3 | 0.017–0.250 | 0.0574 | improved |
+
+Caveats: each of the six slices has `n = 10`, so per-slice Wilson intervals
+are wide and flagged low-n; the five correct abstentions on the four-model arm
+are a `5/5` sample whose Wilson 95% CI is 56.6%–100%; the naive arm is a real
+keyword plus bag-of-words baseline, not a disabled-retrieval strawman; only
+model names are recorded (never endpoints or keys).
+
+## 160-probe abstention calibration curve
+
+The abstention benchmark has a 90-query baseline (9 categories × 10) and an
+expanded 160-probe corpus (10 categories × 16, adding `ambiguous_query`). The
+expanded corpus is split deterministically 40% dev / 60% test (64 / 96) by a
+locked rule and SHA-256 split hash
+`940cfdf20cdfe0958c921be1f129fba37a01e89268f89ae444558c7767cb5411`;
+threshold selection happens only on dev and the held-out test split is evaluated
+once at the frozen threshold.
+
+For the default Tier 0 embedder `cortex-ngram-hash-v2@256` (scope
+`scope:abstention-bench`):
+
+- **AURC (dev risk-coverage area):** `0.3582` (trapezoidal area under the
+  risk-coverage curve over the deterministic threshold sweep).
+- **Selected operating threshold:** `0.060912` (dev only); the Gate G3 target
+  (`correctAbstentionRate ≥ 0.90`, `falseAbstentionRate ≤ 0.10`, zero leaks)
+  is **not** met on either dev or held-out test.
+- **Held-out test (`n = 96`):** coverage 61.5%; correct abstention 47.6%
+  (35.8%–59.7%); false abstention 7.7% (1.4%–33.3%); false answer 52.4%
+  (40.3%–64.2%); hard-negative false answer 89.5% (68.6%–97.1%).
+- **Tier 0 hard-negative false-answer rates are a real finding, not a
+  threshold to tune:**
+
+| Hard-negative category | Dev false answers | Held-out test false answers |
+| --- | --- | --- |
+| `plausible_unsupported_premise` | 100% (6/6), CI 61.0%–100% | **100% (10/10)**, CI 72.2%–100% |
+| `near_homonym_entity` | 85.7% (6/7), CI 48.7%–97.4% | **77.8% (7/9)**, CI 45.3%–93.7% |
+
+- **Zero leaks:** forbidden, archived and cross-scope leak counts are 0 on
+  both dev and test.
+
+The 90-query baseline Tier 0 arm holds answerable Recall@5 at 100% with 0%
+false abstention, 100% contested surfacing, 100% temporal accuracy, zero
+forbidden/archived/cross-scope leaks, and 45.5% correct abstention overall; it
+also reports 100% false-answer rates on both hard-negative categories. The
+risk-coverage curve exports every threshold point with coverage, answerable
+answered rate, false-abstention/correct-abstention/false-answer rates with
+Wilson 95% CIs and the G3 verdict. The full calibration manifest is built with
+`cortex/benchmark-manifest@1` and verified offline.
+
+The remaining authored suites in the registry are the 41-check
+[conformance suite](/benchmarks/accountability) and the synthetic
+[self-hosting scale lab](/benchmarks/operations); neither is a retrieval-quality
+benchmark.

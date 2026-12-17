@@ -7,6 +7,7 @@ export const CLIENT_INIT = `
     bindStackControls();
     bindSignOut();
     bindGlobalJobBar();
+    bindJobsHistory();
     bindTabs();
     bindDialog();
     bindDocuments();

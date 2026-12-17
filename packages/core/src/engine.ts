@@ -258,6 +258,9 @@ import {
   type CreateIntentInput,
   type CreateWatchInput,
   type CreateWorkOrderInput,
+  type CommunityDiagnosis,
+  type CommunityDiagnosisCheckpoint,
+  type CommunityDiagnosisOptions,
   type CommunitySearchHit,
   type CommunitySearchResult,
   type CommunityStatsResult,
@@ -291,6 +294,9 @@ import {
   type MarkdownExportResult,
   type PrincipalKeypair,
   type PrincipalRecord,
+  type PrewarmScopeOptions,
+  type PrewarmScopeResult,
+  type PrewarmScopesOptions,
   type PromoteAutoGraphOptions,
   type PromoteAutoGraphResult,
   type RebuildResult,
@@ -312,7 +318,8 @@ import {
   type TombstoneRecord,
   type V1ImportOptions,
   type V1ImportSummary,
-  type VerifyAuditResult,
+  type VerifyAuditOptions,
+  type VerifyAuditReport,
   type WatchDelta,
   type WatchRecord,
   type WhyNode,
@@ -1065,6 +1072,27 @@ const MAX_RERANK_SCORE_CACHE = 512;
 const MAX_SCOPE_MEMO_ENTRIES = 32;
 
 /**
+ * Default cold-start warm-up budgets (doc 22 §2.5).
+ *
+ * Warm-up is strictly bounded: at most this many scopes are materialized per
+ * daemon warm-up run and a scope larger than the row caps is skipped with a
+ * `skippedReason` instead of allocating hundred-thousand-row maps.
+ */
+const PREWARM_DEFAULT_MAX_SCOPES = 16;
+const PREWARM_DEFAULT_MAX_EVIDENCE_ROWS = 100_000;
+const PREWARM_DEFAULT_MAX_BELIEF_ROWS = 300_000;
+
+/** One cheap macrotask yield so a warm-up never starves `/health`. */
+function prewarmYieldToEventLoop(): Promise<void> {
+  return new Promise<void>((resolve) => {
+    const immediate = (globalThis as { setImmediate?: (callback: () => void) => unknown })
+      .setImmediate;
+    if (typeof immediate === "function") immediate(() => resolve());
+    else setTimeout(() => resolve(), 0);
+  });
+}
+
+/**
  * Wave 27 additive retrieval legs.
  *
  * Each weight mirrors the RRF scale the older legs use (`weight / (k + rank +
@@ -1202,6 +1230,28 @@ const TIER_B_HOP_WEIGHT = 0.24;
  * **non-CPU** reranker (`rerankerMode !== "cpu"`); a calibrated Tier C/D pass
  * never reaches this branch.
  */
+/**
+ * Resolve the reranker mode that post-rerank fusion trust may rely on.
+ *
+ * `effectiveMode` wins over the static `mode` so a reranker that degraded at
+ * runtime (e.g. ONNX falling back to the CPU heuristic) can never feed CPU
+ * heuristic scores into neural-calibrated fusion / abstention / pin-floor
+ * branches. Called both pre-rerank and again after the rerank call returns,
+ * because the very first call is what can trigger the fallback.
+ */
+function effectiveRerankerMode(
+  reranker: Reranker | undefined,
+  convexFusion: boolean | undefined,
+): RerankerMode {
+  if (convexFusion === false) return "cpu";
+  const advertised = reranker?.effectiveMode ?? reranker?.mode;
+  if (advertised === "cpu") return "cpu";
+  if (advertised === "onnx") return "onnx";
+  if (advertised === "gpu" || advertised === "http") return "gpu";
+  if (reranker && isCpuRerankerId(reranker.id)) return "cpu";
+  return "gpu";
+}
+
 export function tierBFusionProfile(input: {
   rerankerMode: RerankerMode;
   hasCalibratedEmbedder: boolean;
@@ -2253,6 +2303,12 @@ interface BeliefRow {
   seq: number;
   signed_invalid_at?: number | null;
   signed_invalid_at_set?: number;
+  /**
+   * Wave 47: the exact `integrity` the author signed into `payload_hash`.
+   * NULL on pre-existing legacy v2 rows (verified through the legacy preimage
+   * plus the equal-or-down parent-evidence invariant).
+   */
+  signed_integrity?: string | null;
   metadata_json: string | null;
 }
 
@@ -2348,6 +2404,100 @@ interface ResolvedParent {
   owner: string;
   root: string;
   content?: string;
+}
+
+/**
+ * Citation-conformance cause taxonomy (docs/v2/22 §3, docs/v2/04 §3.7).
+ * Each failed quote names exactly one cause so an agent can repair precisely.
+ */
+export type CitationUnresolvedCause =
+  | "quote_not_found"
+  | "quote_not_verbatim"
+  | "parent_missing"
+  | "parent_cross_scope"
+  | "parent_retracted"
+  | "parent_mismatch";
+
+/** A quote as accepted by the verifier: bare text or an evidence-pinned citation. */
+interface NormalizedQuoteCitation {
+  quote: string;
+  evidenceId?: string;
+}
+
+/** Unicode NFC + whitespace-collapsed verbatim comparison form (docs/v2/04 §6.3). */
+function nfcCollapsedWhitespace(value: string): string {
+  return value.normalize("NFC").replace(/\s+/gu, " ").trim();
+}
+
+const QUOTE_STOPWORDS = new Set([
+  "a",
+  "an",
+  "and",
+  "are",
+  "as",
+  "at",
+  "be",
+  "but",
+  "by",
+  "for",
+  "from",
+  "has",
+  "have",
+  "in",
+  "is",
+  "it",
+  "of",
+  "on",
+  "or",
+  "that",
+  "the",
+  "this",
+  "to",
+  "was",
+  "were",
+  "with",
+]);
+
+/**
+ * Share of the quote's significant tokens that appear anywhere in the cited
+ * content. Used only after exact and case/punctuation-normalized substring
+ * checks fail, to separate a paraphrase (`quote_not_verbatim`) from an
+ * invented quote absent from the evidence (`quote_not_found`).
+ */
+function paraphraseTokenCoverage(quote: string, content: string): number {
+  const quoteTokens = normalizeValueText(quote)
+    .split(" ")
+    .filter((token) => token.length >= 2 && !QUOTE_STOPWORDS.has(token));
+  if (quoteTokens.length < 3) return 0;
+  const contentTokens = new Set(normalizeValueText(content).split(" "));
+  let matched = 0;
+  for (const token of quoteTokens) {
+    if (contentTokens.has(token)) matched += 1;
+  }
+  return matched / quoteTokens.length;
+}
+
+type QuoteContentOutcome = "verified" | "quote_not_verbatim" | "quote_not_found";
+
+/** Classify one quote against one evidence payload (verbatim first, then near). */
+function classifyQuoteAgainstContent(
+  quote: string,
+  content: string | undefined,
+): QuoteContentOutcome {
+  if (typeof content !== "string") return "quote_not_found";
+  const normalizedQuote = nfcCollapsedWhitespace(quote);
+  if (normalizedQuote.length === 0) return "quote_not_found";
+  if (nfcCollapsedWhitespace(content).includes(normalizedQuote)) return "verified";
+  // Case / punctuation / Unicode-form mismatch: the words are there, the
+  // bytes are not verbatim.
+  const foldedQuote = normalizeValueText(quote);
+  if (foldedQuote.length > 0 && normalizeValueText(content).includes(foldedQuote)) {
+    return "quote_not_verbatim";
+  }
+  // High-overlap paraphrase: almost every significant token is present, but
+  // the quote is not a contiguous normalized substring.
+  if (paraphraseTokenCoverage(quote, content) >= 0.8) return "quote_not_verbatim";
+  return "quote_not_found";
 }
 
 /**
@@ -3084,6 +3234,12 @@ function beliefPayloadHash(input: {
   invalidAt?: number;
   builderModel?: string;
   builderEndpoint?: string;
+  /**
+   * Wave 47: bound into the signed preimage for every newly asserted belief.
+   * Omitted for legacy pre-migration rows so their existing hashes verify
+   * byte-for-byte (canonicalize drops undefined keys).
+   */
+  integrity?: IntegrityLevel;
 }): string {
   return sha256Hex(
     canonicalize({
@@ -3096,6 +3252,7 @@ function beliefPayloadHash(input: {
       invalidAt: input.invalidAt ?? null,
       builderModel: input.builderModel ?? null,
       builderEndpoint: input.builderEndpoint ?? null,
+      ...(input.integrity !== undefined ? { integrity: input.integrity } : {}),
     }),
   );
 }
@@ -3526,6 +3683,7 @@ export class CortexEngine {
     this.defaultConformalCalibration = options.conformalCalibration;
     this.writeGateway = new WriteGateway({ db: this.db, now: this.nowFn, vectorIndex: this.vectorIndex });
     this.writeGateway.initSchema();
+    this.ensureVerificationSchema();
     // Runs `ensureEnrichmentSchema()` and adds the additive enrichment tables.
     this.enrichmentStore = new EnrichmentStore(this.db, { now: this.nowFn });
     // Side-effect free: the additive vision tables are created by the first
@@ -3533,6 +3691,43 @@ export class CortexEngine {
     this.visionStore = new VisionStore(this.db, { now: this.nowFn });
     this.ensureDefaultScope();
     this.hydrateVectorIndex();
+  }
+
+  /**
+   * Additive verification schema (Wave 47), idempotent on every open:
+   *
+   * - `beliefs.signed_integrity`: the exact `integrity` that entered the
+   *   signed `payload_hash` preimage. NULL marks a legacy row written before
+   *   the binding existed (verified through the legacy preimage plus the
+   *   equal-or-down parent-evidence invariant).
+   * - `verify_checkpoints`: the last successful incremental verification
+   *   anchor `(audit_seq, entry_hash)`; one row (id = 1). It has no `seq`
+   *   column so it never competes with audited tables.
+   */
+  private ensureVerificationSchema(): void {
+    try {
+      const columns = this.db
+        .prepare("PRAGMA table_info(beliefs)")
+        .all<{ name: string }>();
+      if (!columns.some((column) => column.name === "signed_integrity")) {
+        this.db.exec("ALTER TABLE beliefs ADD COLUMN signed_integrity TEXT");
+      }
+    } catch {
+      // A read-only legacy handle can still verify; only new binds need it.
+    }
+    try {
+      this.db.exec(
+        `CREATE TABLE IF NOT EXISTS verify_checkpoints (
+           id INTEGER PRIMARY KEY CHECK (id = 1),
+           audit_seq INTEGER NOT NULL,
+           entry_hash TEXT NOT NULL,
+           audit_created_at INTEGER NOT NULL DEFAULT 0,
+           verified_at INTEGER NOT NULL
+         )`,
+      );
+    } catch {
+      // Same read-only tolerance as above.
+    }
   }
 
   now(): number {
@@ -5673,26 +5868,166 @@ export class CortexEngine {
     return parents;
   }
 
-  private verifyQuotes(quotes: string[], parents: ResolvedParent[]): void {
-    if (quotes.length === 0) return;
+  /**
+   * Accept both legacy bare-string quotes and structured citation objects
+   * (`{ evidence_id, quote }` on the wire, `{ evidenceId, quote }` in-process).
+   */
+  private normalizeQuoteCitations(rawQuotes: readonly unknown[]): NormalizedQuoteCitation[] {
+    const citations: NormalizedQuoteCitation[] = [];
+    for (const raw of rawQuotes) {
+      if (typeof raw === "string") {
+        citations.push({ quote: raw });
+        continue;
+      }
+      if (raw !== null && typeof raw === "object" && !Array.isArray(raw)) {
+        const entry = raw as { quote?: unknown; evidenceId?: unknown; evidence_id?: unknown };
+        const quote = typeof entry.quote === "string" ? entry.quote : "";
+        const rawEvidenceId =
+          typeof entry.evidenceId === "string"
+            ? entry.evidenceId
+            : typeof entry.evidence_id === "string"
+              ? entry.evidence_id
+              : undefined;
+        const evidenceId = rawEvidenceId?.trim();
+        citations.push({ quote, ...(evidenceId ? { evidenceId } : {}) });
+        continue;
+      }
+      citations.push({ quote: "" });
+    }
+    return citations;
+  }
+
+  private quoteTextsForInput(rawQuotes: readonly unknown[] | undefined): string[] {
+    if (!rawQuotes || rawQuotes.length === 0) return [];
+    return this.normalizeQuoteCitations(rawQuotes)
+      .map((citation) => citation.quote.trim())
+      .filter((quote) => quote.length > 0);
+  }
+
+  private citationError(
+    cause: CitationUnresolvedCause,
+    message: string,
+    details: Record<string, unknown>,
+  ): CortexError {
+    return new CortexError(cause, message, { cause, ...details });
+  }
+
+  /**
+   * Fail-closed verbatim quote verification (docs/v2/04 §3.7, §6.3).
+   *
+   *  - An explicit `evidence_id` pins the quote strictly to THAT evidence
+   *    record: a misattributed quote can never resolve against a sibling
+   *    parent. Non-parent, cross-scope, missing and retracted parents fail with
+   *    `parent_mismatch`, `parent_cross_scope`, `parent_missing` and
+   *    `parent_retracted`.
+   *  - A bare quote (legacy form with no evidence_id) keeps matching against
+   *    the `derived_from` evidence parents using Unicode NFC +
+   *    whitespace-collapsed exact comparison.
+   *  - Exact-match failure distinguishes `quote_not_verbatim` (case /
+   *    punctuation / high-overlap paraphrase present) from `quote_not_found`
+   *    (quote absent altogether).
+   *
+   * Returns the trimmed quote texts for metadata storage.
+   */
+  private verifyQuotes(
+    rawQuotes: readonly unknown[],
+    parents: ResolvedParent[],
+    scopeId: string,
+  ): string[] {
+    if (rawQuotes.length === 0) return [];
     const evidenceParents = parents.filter((parent) => parent.type === "evidence");
     if (evidenceParents.length === 0) {
       throw new CortexError("quote.no_evidence_parent", "quotes require cited evidence parents");
     }
-    for (const quote of quotes) {
-      const trimmed = quote.trim();
+    const parentById = new Map(evidenceParents.map((parent) => [parent.id, parent]));
+    const citations = this.normalizeQuoteCitations(rawQuotes);
+    const stored: string[] = [];
+    for (const citation of citations) {
+      const trimmed = citation.quote.trim();
       if (trimmed.length === 0) {
         throw new CortexError("quote.empty", "empty quote cannot be verified");
       }
-      const found = evidenceParents.some(
-        (parent) => typeof parent.content === "string" && parent.content.includes(trimmed),
-      );
-      if (!found) {
-        throw new CortexError("quote_not_found", "quote does not appear verbatim in cited evidence", {
-          quote: trimmed,
-        });
+      if (citation.evidenceId !== undefined) {
+        const pinnedParent = parentById.get(citation.evidenceId);
+        if (!pinnedParent) {
+          const evidence = this.getEvidenceRow(citation.evidenceId);
+          if (!evidence) {
+            throw this.citationError(
+              "parent_missing",
+              `quote cites evidence ${citation.evidenceId} which does not exist`,
+              { evidence_id: citation.evidenceId, quote: trimmed },
+            );
+          }
+          if (evidence.scope_id !== scopeId) {
+            throw this.citationError(
+              "parent_cross_scope",
+              `quote cites evidence ${citation.evidenceId} which lives in another scope`,
+              { evidence_id: citation.evidenceId, quote: trimmed },
+            );
+          }
+          if (!isEvidenceStatusAlive(evidence.status)) {
+            throw this.citationError(
+              "parent_retracted",
+              `quote cites evidence ${citation.evidenceId} which is retracted`,
+              { evidence_id: citation.evidenceId, quote: trimmed },
+            );
+          }
+          throw this.citationError(
+            "parent_mismatch",
+            `quote cites evidence ${citation.evidenceId} which is not a derivation parent`,
+            { evidence_id: citation.evidenceId, quote: trimmed },
+          );
+        }
+        const outcome = classifyQuoteAgainstContent(trimmed, pinnedParent.content);
+        if (outcome === "verified") {
+          stored.push(trimmed);
+          continue;
+        }
+        if (outcome === "quote_not_verbatim") {
+          throw this.citationError(
+            "quote_not_verbatim",
+            `quote is not verbatim in cited evidence ${citation.evidenceId}`,
+            { evidence_id: citation.evidenceId, quote: trimmed },
+          );
+        }
+        throw this.citationError(
+          "quote_not_found",
+          `quote does not appear verbatim in cited evidence ${citation.evidenceId}`,
+          { evidence_id: citation.evidenceId, quote: trimmed },
+        );
       }
+      let verified = false;
+      let nearMatch = false;
+      let nearEvidenceId: string | undefined;
+      for (const parent of evidenceParents) {
+        const outcome = classifyQuoteAgainstContent(trimmed, parent.content);
+        if (outcome === "verified") {
+          verified = true;
+          break;
+        }
+        if (outcome === "quote_not_verbatim") {
+          nearMatch = true;
+          nearEvidenceId = nearEvidenceId ?? parent.id;
+        }
+      }
+      if (verified) {
+        stored.push(trimmed);
+        continue;
+      }
+      if (nearMatch) {
+        throw this.citationError(
+          "quote_not_verbatim",
+          "quote is not verbatim in the cited evidence (normalized mismatch)",
+          { quote: trimmed, ...(nearEvidenceId ? { evidence_id: nearEvidenceId } : {}) },
+        );
+      }
+      throw this.citationError(
+        "quote_not_found",
+        "quote does not appear verbatim in cited evidence",
+        { quote: trimmed },
+      );
     }
+    return stored;
   }
 
   private collectBeliefSupport(
@@ -6044,8 +6379,7 @@ export class CortexEngine {
       throw new CortexError("belief.missing_derivation", "at least one evidence/belief parent is required");
     }
     const parents = this.resolveParents(scope.id, derivedFrom);
-    const quotes = input.quotes ?? [];
-    this.verifyQuotes(quotes, parents);
+    const quotes = this.verifyQuotes(input.quotes ?? [], parents, scope.id);
 
     const normalizedContent = normalizeValueText(content);
     const contentTombstone = this.writeGateway.tombstoneForValue(scope.id, content);
@@ -6192,6 +6526,8 @@ export class CortexEngine {
       ...(input.invalidAt !== undefined ? { invalidAt: input.invalidAt } : {}),
       ...(input.builderModel ? { builderModel: input.builderModel } : {}),
       ...(input.builderEndpoint ? { builderEndpoint: input.builderEndpoint } : {}),
+      // Wave 47: bind integrity into the signed preimage.
+      integrity,
     });
     const signature = signPayload(payloadHash, signer.privateKeyPem);
 
@@ -6326,6 +6662,11 @@ export class CortexEngine {
       const nextSeq = this.writeGateway.nextSeq("beliefs", scope.id);
       belief.seq = nextSeq;
       this.writeGateway.insertBelief(belief);
+      // Wave 47: record the exact integrity that entered the signed preimage.
+      this.writeGateway.run("UPDATE beliefs SET signed_integrity = ? WHERE id = ?", [
+        belief.integrity,
+        id,
+      ]);
       // Wave 28 L4: the explicit `supersedes` chain is persisted atomically with
       // the new row, so a reader never sees a replacement without its parent
       // pointer (or the reverse).
@@ -6489,9 +6830,7 @@ export class CortexEngine {
       implicitConflicts,
       groupStanding,
     } = prepared;
-    const quotes = (input.quotes ?? [])
-      .map((quote) => quote.trim())
-      .filter((quote) => quote.length > 0);
+    const quotes = this.quoteTextsForInput(input.quotes);
     /**
      * Every support parent this replay attaches, sorted and deduplicated.
      *
@@ -11964,6 +12303,243 @@ export class CortexEngine {
       .map((row) => ({ id: row.id, type: "belief" as const, score: row.score }));
   }
 
+  // ---- bounded cold-start warm-up (doc 22 §2.5) ----
+
+  /** Numeric change epoch for one scope across the four memoized tables. */
+  private prewarmScopeEpoch(scopeId: string): number {
+    const tables = ["evidence", "beliefs", "entities", "entity_aliases"] as const;
+    let epoch = 0;
+    for (const table of tables) {
+      try {
+        epoch = Math.max(epoch, this.scopeTableEpoch(scopeId, table));
+      } catch {
+        /* a legacy DB without the epoch table falls through to the counter */
+      }
+    }
+    return epoch;
+  }
+
+  /** Indexed COUNT(*) over one scope's table for the warm-up row budget. */
+  private prewarmRowCount(scopeId: string, table: "evidence" | "beliefs"): number {
+    try {
+      const row = this.writeGateway.get<{ n: number | bigint }>(
+        `SELECT COUNT(*) AS n FROM ${table} WHERE scope_id = ?`,
+        [scopeId],
+      );
+      return Number(row?.n ?? 0);
+    } catch {
+      return 0;
+    }
+  }
+
+  /** A skipped/aborted warm-up result that still reports the scope epoch. */
+  private prewarmSkippedResult(
+    scopeId: string,
+    reason: string,
+    startedAt: number,
+    evidenceRows = 0,
+    beliefRows = 0,
+    entityCount = 0,
+    phases: { visibilityMs: number; entityIndexMs: number } = {
+      visibilityMs: 0,
+      entityIndexMs: 0,
+    },
+  ): PrewarmScopeResult {
+    const roundMs = (value: number): number => Math.round(Math.max(0, value) * 100) / 100;
+    return {
+      scopeId,
+      warmed: false,
+      skippedReason: reason,
+      evidenceRows,
+      beliefRows,
+      entityCount,
+      epoch: this.prewarmScopeEpoch(scopeId),
+      elapsedMs: roundMs(performance.now() - startedAt),
+      phases,
+    };
+  }
+
+  /**
+   * Bounded, read-only cold-start warm-up for one scope.
+   *
+   * Materializes exactly the lazy epoch-stamped caches a default-live recall
+   * reads on its first call — `scopeLiveEvidenceMap`, `scopeLiveBeliefMap`,
+   * the known-entity dictionary and (unless `includeEntityIndex === false`)
+   * the in-RAM entity/alias search index. Zero LLM calls, zero embedder/network
+   * calls, zero writes: every cache stays keyed by the existing O(1) watermark,
+   * so a write after warm-up bumps `scope_change_epochs` and invalidates
+   * automatically.
+   *
+   * A scope over `maxEvidenceRows` / `maxBeliefRows`, an unknown scope or an
+   * already-aborted `signal` returns `warmed: false` with `skippedReason`
+   * rather than throwing or allocating past budget.
+   */
+  async prewarmScope(
+    scopeId: string,
+    opts: PrewarmScopeOptions = {},
+  ): Promise<PrewarmScopeResult> {
+    const startedAt = performance.now();
+    const roundMs = (value: number): number => Math.round(Math.max(0, value) * 100) / 100;
+    const phases = { visibilityMs: 0, entityIndexMs: 0 };
+    const signal = opts.signal;
+    if (signal?.aborted) {
+      return this.prewarmSkippedResult(scopeId, "aborted", startedAt);
+    }
+    if (!this.getScope(scopeId)) {
+      return this.prewarmSkippedResult(scopeId, "scope_not_found", startedAt);
+    }
+    const evidenceCount = this.prewarmRowCount(scopeId, "evidence");
+    const beliefCount = this.prewarmRowCount(scopeId, "beliefs");
+    const maxEvidenceRows = opts.maxEvidenceRows ?? PREWARM_DEFAULT_MAX_EVIDENCE_ROWS;
+    const maxBeliefRows = opts.maxBeliefRows ?? PREWARM_DEFAULT_MAX_BELIEF_ROWS;
+    if (Number.isFinite(maxEvidenceRows) && evidenceCount > maxEvidenceRows) {
+      return this.prewarmSkippedResult(
+        scopeId,
+        "max_evidence_rows",
+        startedAt,
+        evidenceCount,
+        beliefCount,
+      );
+    }
+    if (Number.isFinite(maxBeliefRows) && beliefCount > maxBeliefRows) {
+      return this.prewarmSkippedResult(
+        scopeId,
+        "max_belief_rows",
+        startedAt,
+        evidenceCount,
+        beliefCount,
+      );
+    }
+    // Cooperative first yield: a daemon that starts warm-up after listen keeps
+    // serving `/health` instead of blocking on a synchronous first scope.
+    await prewarmYieldToEventLoop();
+    if (signal?.aborted) {
+      return this.prewarmSkippedResult(scopeId, "aborted", startedAt);
+    }
+    const visibilityStartedAt = performance.now();
+    const evidenceMap = this.scopeLiveEvidenceMap(scopeId);
+    await prewarmYieldToEventLoop();
+    if (signal?.aborted) {
+      phases.visibilityMs = roundMs(performance.now() - visibilityStartedAt);
+      return this.prewarmSkippedResult(
+        scopeId,
+        "aborted",
+        startedAt,
+        evidenceMap.size,
+        0,
+        0,
+        phases,
+      );
+    }
+    const beliefMap = this.scopeLiveBeliefMap(scopeId);
+    phases.visibilityMs = roundMs(performance.now() - visibilityStartedAt);
+    await prewarmYieldToEventLoop();
+    if (signal?.aborted) {
+      return this.prewarmSkippedResult(
+        scopeId,
+        "aborted",
+        startedAt,
+        evidenceMap.size,
+        beliefMap.size,
+        0,
+        phases,
+      );
+    }
+    let entityCount = 0;
+    if (opts.includeEntityIndex !== false) {
+      const entityStartedAt = performance.now();
+      this.loadScopeKnownEntities(scopeId, false);
+      this.loadScopeKnownEntities(scopeId, true);
+      const index = this.scopeEntitySearchIndex(scopeId);
+      entityCount = index.entities.length;
+      phases.entityIndexMs = roundMs(performance.now() - entityStartedAt);
+    }
+    if (signal?.aborted) {
+      return this.prewarmSkippedResult(
+        scopeId,
+        "aborted",
+        startedAt,
+        evidenceMap.size,
+        beliefMap.size,
+        entityCount,
+        phases,
+      );
+    }
+    return {
+      scopeId,
+      warmed: true,
+      evidenceRows: evidenceMap.size,
+      beliefRows: beliefMap.size,
+      entityCount,
+      epoch: this.prewarmScopeEpoch(scopeId),
+      elapsedMs: roundMs(performance.now() - startedAt),
+      phases,
+    };
+  }
+
+  /**
+   * Warm multiple scopes under one bounded budget.
+   *
+   * When `scopeIds` is omitted the store's scopes are prioritized by size
+   * (evidence + belief rows) then recency, and only the first `maxScopes`
+   * (default 16) are materialized; the rest are returned as skipped
+   * `max_scopes` results. Yields to the event loop between scopes and honors
+   * `signal` so a daemon warm-up never blocks `/health`.
+   */
+  async prewarmScopes(
+    scopeIds?: string[],
+    opts: PrewarmScopesOptions = {},
+  ): Promise<PrewarmScopeResult[]> {
+    const startedAt = performance.now();
+    const signal = opts.signal;
+    const maxScopes = Math.max(
+      0,
+      Math.floor(opts.maxScopes ?? PREWARM_DEFAULT_MAX_SCOPES),
+    );
+    const results: PrewarmScopeResult[] = [];
+    const emit = (result: PrewarmScopeResult): void => {
+      results.push(result);
+      try {
+        opts.onScopeResult?.(result);
+      } catch {
+        /* a progress consumer must never break the warm-up */
+      }
+    };
+    let candidates: string[];
+    if (scopeIds !== undefined && scopeIds.length > 0) {
+      candidates = [...new Set(scopeIds)];
+    } else {
+      const sized = this.listScopes().map((scope) => ({
+        scope,
+        size:
+          this.prewarmRowCount(scope.id, "evidence") +
+          this.prewarmRowCount(scope.id, "beliefs"),
+      }));
+      sized.sort(
+        (a, b) =>
+          b.size - a.size ||
+          b.scope.createdAt - a.scope.createdAt ||
+          (a.scope.id < b.scope.id ? -1 : a.scope.id > b.scope.id ? 1 : 0),
+      );
+      candidates = sized.map((entry) => entry.scope.id);
+    }
+    for (let index = 0; index < candidates.length; index += 1) {
+      const scopeId = candidates[index] as string;
+      if (signal?.aborted) {
+        emit(this.prewarmSkippedResult(scopeId, "aborted", startedAt));
+        break;
+      }
+      if (index >= maxScopes) {
+        emit(this.prewarmSkippedResult(scopeId, "max_scopes", startedAt));
+        continue;
+      }
+      const result = await this.prewarmScope(scopeId, opts);
+      emit(result);
+      if (index + 1 < candidates.length) await prewarmYieldToEventLoop();
+    }
+    return results;
+  }
+
   /**
    * Multi-scope read entry (`cortex/multi-scope@1` §3.2).
    *
@@ -12247,14 +12823,18 @@ export class CortexEngine {
     signature = this.activeRecallSignature,
   ): Promise<Array<{ index: number; score: number }>> {
     const queryHash = sha256Hex(query).slice(0, 16);
-    const keys = documents.map((document, index) => {
-      const anchors = (quotes?.[index] ?? []).join("\u0001");
-      return [
+    const modeTag = (reranker.effectiveMode ?? reranker.mode ?? "cpu") as string;
+    const keyFor = (mode: string, document: string, anchors: string): string =>
+      [
         reranker.id,
+        mode,
         signature,
         queryHash,
         sha256Hex(`${document}\u0000${anchors}`).slice(0, 32),
       ].join("\u0000");
+    const keys = documents.map((document, index) => {
+      const anchors = (quotes?.[index] ?? []).join("\u0001");
+      return keyFor(modeTag, document, anchors);
     });
     const cachedScores = new Map<number, number>();
     const missing: number[] = [];
@@ -12279,12 +12859,15 @@ export class CortexEngine {
     const options: RerankCallOptions | undefined =
       quotes === undefined ? undefined : { quotes: missing.map((index) => quotes[index]) };
     const fresh = await reranker.rerank(query, subset, undefined, options);
+    const postModeTag = (reranker.effectiveMode ?? reranker.mode ?? "cpu") as string;
     const rows: Array<{ index: number; score: number }> = [];
     for (const row of fresh) {
       const index = missing[row.index];
       if (index === undefined) continue;
       rows.push({ index, score: row.score });
-      const key = keys[index] as string;
+      const document = documents[index] ?? "";
+      const anchors = (quotes?.[index] ?? []).join("\u0001");
+      const key = postModeTag === modeTag ? (keys[index] as string) : keyFor(postModeTag, document, anchors);
       this.rerankScoreCache.delete(key);
       this.rerankScoreCache.set(key, row.score);
       while (this.rerankScoreCache.size > MAX_RERANK_SCORE_CACHE) {
@@ -13702,14 +14285,10 @@ export class CortexEngine {
      * read this pass's window decides whether evidence below the embedder's own
      * calibrated floor may be admitted at all (Wave 40D).
      */
-    const rerankerMode: RerankerMode =
-      ablation.convexFusion === false
-        ? "cpu"
-        : this.reranker?.mode !== undefined
-          ? this.reranker.mode
-          : this.reranker && isCpuRerankerId(this.reranker.id)
-            ? "cpu"
-            : "gpu";
+    let rerankerMode: RerankerMode = effectiveRerankerMode(
+      this.reranker,
+      ablation.convexFusion,
+    );
     /** A neural cross-encoder will score this pass's window. */
     const neuralRerankerRuns =
       request.rerank === true && this.reranker !== undefined && rerankerMode !== "cpu";
@@ -17559,6 +18138,11 @@ export class CortexEngine {
         ]);
         phases.rerankHttpMs = roundMs(performance.now() - rerankHttpStartedAt);
         rerankCacheHits = rerankCacheCounter.hits;
+        // Re-check effective mode after the rerank call: a fallback triggered
+        // on this very call switched effectiveMode to "cpu". Downstream chain
+        // scoring, fusion, abstention and pin-floor branches must not trust
+        // CPU heuristic scores as neural-calibrated.
+        rerankerMode = effectiveRerankerMode(this.reranker, ablation.convexFusion);
         // Multi-hop sub-query cross-encoder max-pooling: a 2nd-hop bridge
         // passage often lacks the original question's surface terms, so scoring
         // the window in parallel against concrete IRCoT follow-up / sub-queries
@@ -17585,7 +18169,16 @@ export class CortexEngine {
         // Strict fallback admission. A fallback-only passage is returned only
         // when the cross-encoder assigns it a real probability, so a genuinely
         // out-of-domain query (every document < 0.10) still abstains honestly.
-        if (rerankFallbackIds.size > 0) {
+        if (rerankFallbackIds.size > 0 && rerankerMode === "cpu") {
+          // Issue #6 first-call guard: if the reranker fell back to CPU on this
+          // very call, do NOT admit below-floor fallback candidates via neural
+          // probability gates — drop them so first-call behavior matches CPU mode.
+          for (const id of rerankFallbackIds) droppedRerankFallbackIds.add(id);
+          scored = scored.filter((entry) => {
+            const candidate = window[entry.index];
+            return candidate === undefined || !droppedRerankFallbackIds.has(candidate.id);
+          });
+        } else if (rerankFallbackIds.size > 0) {
           const allScoresInUnitInterval = primaryScored.every(
             (entry) =>
               Number.isFinite(entry.score) && entry.score >= 0 && entry.score <= 1,
@@ -22254,6 +22847,245 @@ export class CortexEngine {
   }
 
   /**
+   * Zero-LLM, 100% read-only migration & community-summary diagnostic.
+   *
+   * A v1 migration can leave a Tier-D scope with 0 community summaries in
+   * several distinct ways: the archive carried no `communities.ndjson`, the
+   * `communities` checkpoint completed empty, the enrichment worker never ran
+   * with `mode: "communities"`, detected clusters are below the size floor, or
+   * the only evidence is `untrusted_external`. This method names which of
+   * those is true and returns the exact next command — without writing a row
+   * or calling a model.
+   */
+  diagnoseCommunities(
+    scopeId: string,
+    opts: CommunityDiagnosisOptions = {},
+  ): CommunityDiagnosis {
+    const scope = this.requireScope(scopeId);
+    const minCommunitySize = Math.max(
+      1,
+      Math.trunc(
+        Number.isFinite(opts.minCommunitySize)
+          ? (opts.minCommunitySize as number)
+          : COMMUNITY_SUMMARY_MIN_SIZE,
+      ),
+    );
+
+    // ---- stored summaries (v1-import vs worker) ----
+    let storedTotal = 0;
+    let storedFromV1 = 0;
+    try {
+      const rows = this.writeGateway.all<{ model_id: string }>(
+        "SELECT model_id FROM community_summaries WHERE scope_id = ?",
+        [scope.id],
+      );
+      storedTotal = rows.length;
+      storedFromV1 = rows.filter((row) => row.model_id === "v1-import").length;
+    } catch {
+      // A store without the enrichment tables has no stored summaries.
+    }
+    const storedFromWorker = Math.max(0, storedTotal - storedFromV1);
+    const lastEnrich = this.communityEnrichState(scope.id, storedFromWorker);
+
+    // ---- detected communities (same read-only partition as the public API) ----
+    const detected = this.detectCommunities(scope.id);
+    let ltMin = 0;
+    let eqOrGtMin = 0;
+    let maxSize = 0;
+    for (const community of detected) {
+      if (community.size >= minCommunitySize) eqOrGtMin += 1;
+      else ltMin += 1;
+      if (community.size > maxSize) maxSize = community.size;
+    }
+
+    // ---- eligibility counts ----
+    let activeEvidenceCount = 0;
+    let untrustedExternalCount = 0;
+    let nonCoOccursRelationsCount = 0;
+    try {
+      const active = this.writeGateway.get<{ n: number | null }>(
+        "SELECT COUNT(*) AS n FROM evidence WHERE scope_id = ? AND status = 'active'",
+        [scope.id],
+      );
+      activeEvidenceCount = Math.max(0, Number(active?.n ?? 0));
+      const untrusted = this.writeGateway.get<{ n: number | null }>(
+        `SELECT COUNT(*) AS n FROM evidence
+         WHERE scope_id = ? AND status = 'active' AND integrity = 'untrusted_external'`,
+        [scope.id],
+      );
+      untrustedExternalCount = Math.max(0, Number(untrusted?.n ?? 0));
+      const relations = this.writeGateway.get<{ n: number | null }>(
+        `SELECT COUNT(*) AS n FROM relations
+         WHERE scope_id = ? AND predicate <> 'co_occurs'`,
+        [scope.id],
+      );
+      nonCoOccursRelationsCount = Math.max(0, Number(relations?.n ?? 0));
+    } catch {
+      // Evidence/relations tables exist on every engine; keep 0 on a read error.
+    }
+    const eligibleEvidenceCount = Math.max(0, activeEvidenceCount - untrustedExternalCount);
+
+    // ---- v1 import checkpoints (missing table tolerated) ----
+    let tablePresent = false;
+    let checkpoints: CommunityDiagnosisCheckpoint[] = [];
+    try {
+      const table = this.writeGateway.get<{ name: string }>(
+        "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'import_checkpoints'",
+      );
+      if (table !== undefined) {
+        tablePresent = true;
+        const rows = this.writeGateway.all<{
+          import_id: string;
+          scope_id: string;
+          phase: string;
+          cursor: number;
+          rows_done: number;
+          completed: number;
+          updated_at: number;
+        }>(
+          `SELECT import_id, scope_id, phase, cursor, rows_done, completed, updated_at
+           FROM import_checkpoints
+           WHERE scope_id = ?
+           ORDER BY updated_at DESC, phase ASC`,
+          [scope.id],
+        );
+        checkpoints = rows.map((row) => ({
+          importId: row.import_id,
+          scopeId: row.scope_id,
+          phase: row.phase,
+          cursor: Math.max(0, Number(row.cursor ?? 0)),
+          rowsDone: Math.max(0, Number(row.rows_done ?? 0)),
+          completed: Number(row.completed ?? 0) === 1,
+          updatedAt: Number(row.updated_at ?? 0),
+        }));
+      }
+    } catch {
+      tablePresent = false;
+      checkpoints = [];
+    }
+    const completedPhases = [
+      ...new Set(checkpoints.filter((row) => row.completed).map((row) => row.phase)),
+    ];
+    const incompletePhases = [
+      ...new Set(checkpoints.filter((row) => !row.completed).map((row) => row.phase)),
+    ];
+    const skippedPhases = [
+      ...new Set(
+        checkpoints
+          .filter((row) => row.completed && row.rowsDone === 0)
+          .map((row) => row.phase),
+      ),
+    ];
+    const communitiesCheckpoint = checkpoints.find((row) => row.phase === "communities");
+
+    // ---- likely causes (deterministic, ordered) ----
+    const likelyCauses: string[] = [];
+    if (storedTotal > 0) likelyCauses.push("summaries_present");
+    if (untrustedExternalCount > 0) likelyCauses.push("untrusted_external_evidence_excluded");
+    if (activeEvidenceCount > 0 && eligibleEvidenceCount === 0) {
+      likelyCauses.push("no_eligible_evidence");
+    }
+    if (detected.length > 0 && eqOrGtMin === 0) {
+      likelyCauses.push("communities_below_min_size");
+    }
+    if (detected.length === 0) {
+      likelyCauses.push("no_detected_communities");
+    }
+    if (tablePresent) {
+      if (communitiesCheckpoint === undefined || communitiesCheckpoint.rowsDone === 0) {
+        likelyCauses.push("no_v1_communities_stream_or_empty");
+      } else if (!communitiesCheckpoint.completed) {
+        likelyCauses.push("v1_communities_phase_incomplete");
+      }
+    }
+    if (storedTotal === 0) {
+      if (tablePresent && communitiesCheckpoint !== undefined && communitiesCheckpoint.rowsDone > 0) {
+        // The v1 import had communities but no community_summaries row exists:
+        // either the phase did not finish or summaries were pruned later.
+        if (!communitiesCheckpoint.completed) {
+          if (!likelyCauses.includes("v1_communities_phase_incomplete")) {
+            likelyCauses.push("v1_communities_phase_incomplete");
+          }
+        } else {
+          likelyCauses.push("v1_communities_not_summarized");
+        }
+      } else {
+        likelyCauses.push("enrich_communities_not_run");
+      }
+    }
+
+    // ---- recommended next action ----
+    let recommendedAction: string;
+    const needsV1CommunityReimport =
+      tablePresent &&
+      (communitiesCheckpoint === undefined || communitiesCheckpoint.rowsDone === 0);
+    if (storedTotal > 0) {
+      recommendedAction = "none — community summaries are present";
+    } else if (needsV1CommunityReimport) {
+      recommendedAction = `cortex import-v1 <zip-or-dir> --scope ${scope.id} --reset-phase communities`;
+    } else if (tablePresent && communitiesCheckpoint !== undefined && !communitiesCheckpoint.completed) {
+      recommendedAction = `cortex import-v1 <zip-or-dir> --scope ${scope.id} --reset-phase communities`;
+    } else {
+      recommendedAction = `POST /v1/enrich { "scopeId": "${scope.id}", "mode": "communities" }`;
+    }
+
+    return {
+      scopeId: scope.id,
+      minCommunitySize,
+      storedSummaries: {
+        total: storedTotal,
+        fromV1Import: storedFromV1,
+        fromWorker: storedFromWorker,
+      },
+      detectedCommunities: {
+        total: detected.length,
+        eligibleCount: eqOrGtMin,
+        minCommunitySize,
+        sizeHistogram: { ltMin, eqOrGtMin, maxSize },
+      },
+      eligibility: {
+        activeEvidenceCount,
+        untrustedExternalCount,
+        eligibleEvidenceCount,
+        nonCoOccursRelationsCount,
+      },
+      v1ImportCheckpoints: {
+        tablePresent,
+        checkpoints,
+        completedPhases,
+        incompletePhases,
+        skippedPhases,
+        skippedCount: skippedPhases.length,
+      },
+      lastEnrich,
+      likelyCauses,
+      recommendedAction,
+    };
+  }
+
+  /** Read-only enrichment-state summary for the community diagnostic. */
+  private communityEnrichState(
+    scopeId: string,
+    workerSummaries: number,
+  ): CommunityDiagnosis["lastEnrich"] {
+    let enrichedEvidenceCount = 0;
+    let lastEnrichedAt: number | null = null;
+    try {
+      const row = this.writeGateway.get<{ n: number | null; last: number | null }>(
+        `SELECT COUNT(*) AS n, MAX(enriched_at) AS last
+         FROM enrichment_state WHERE scope_id = ?`,
+        [scopeId],
+      );
+      enrichedEvidenceCount = Math.max(0, Number(row?.n ?? 0));
+      const last = row?.last === null || row?.last === undefined ? null : Number(row.last);
+      lastEnrichedAt = last !== null && Number.isFinite(last) ? last : null;
+    } catch {
+      // The enrichment table is absent until the first enrichment write.
+    }
+    return { enrichedEvidenceCount, lastEnrichedAt, workerSummaries };
+  }
+
+  /**
    * Fast, indexed entity lookup for research agents and MCP callers.
    *
    * Unlike `graphInspect()`, which serializes the full scope graph, this runs
@@ -23344,13 +24176,92 @@ export class CortexEngine {
 
   // ---- audit verification ----
 
-  verifyAuditChain(): VerifyAuditResult {
+  verifyAuditChain(options: VerifyAuditOptions = {}): VerifyAuditReport {
+    const mode = options.mode === "incremental" ? "incremental" : "full";
+    const clockNow = (): number =>
+      typeof performance !== "undefined" && typeof performance.now === "function"
+        ? performance.now()
+        : Date.now();
+    const startedAt = clockNow();
+    const auditPhaseStart = startedAt;
+    const phases = { auditChainMs: 0, evidenceMs: 0, beliefsMs: 0, tombstonesMs: 0 };
     const failures: string[] = [];
     let previousHash = ZERO_HASH;
     let headHash = ZERO_HASH;
-    let auditEntries = 0;
-    const beliefRows = this.writeGateway.all<BeliefRow>("SELECT * FROM beliefs ORDER BY seq");
-    const beliefRowsById = new Map(beliefRows.map((row) => [row.id, row]));
+    let auditRowsChecked = 0;
+    let evidenceChecked = 0;
+    let beliefChecked = 0;
+    let tombstoneChecked = 0;
+
+    const allAuditEntries = this.writeGateway.auditEntries();
+    const auditEntries = allAuditEntries.length;
+    const latestAuditEntry =
+      allAuditEntries.length > 0 ? allAuditEntries[allAuditEntries.length - 1] : undefined;
+    const latestAuditSeq = latestAuditEntry ? Number(latestAuditEntry.seq) : 0;
+
+    // ---- incremental checkpoint resolution -------------------------------
+    type CheckpointRow = {
+      audit_seq: number;
+      entry_hash: string;
+      audit_created_at: number;
+      verified_at: number;
+    };
+    let checkpoint: CheckpointRow | undefined;
+    let sinceSeq = 0;
+    if (mode === "incremental") {
+      try {
+        checkpoint = this.writeGateway.get<CheckpointRow>(
+          "SELECT audit_seq, entry_hash, audit_created_at, verified_at FROM verify_checkpoints WHERE id = 1",
+        );
+      } catch {
+        checkpoint = undefined;
+      }
+      if (options.sinceSeq !== undefined && Number.isFinite(options.sinceSeq)) {
+        sinceSeq = Math.max(0, Math.trunc(options.sinceSeq));
+      } else {
+        sinceSeq = checkpoint ? Math.max(0, Math.trunc(Number(checkpoint.audit_seq))) : 0;
+      }
+    }
+
+    let rowsToVerify = allAuditEntries;
+    let anchorRow: (typeof allAuditEntries)[number] | undefined;
+    if (mode === "incremental" && sinceSeq > 0) {
+      anchorRow = allAuditEntries.find((entry) => entry.seq === sinceSeq);
+      if (!anchorRow) {
+        failures.push(
+          `incremental checkpoint_hash_mismatch: audit row at checkpoint seq ${sinceSeq} is missing`,
+        );
+      }
+      rowsToVerify = allAuditEntries.filter((entry) => entry.seq >= sinceSeq);
+      previousHash = anchorRow?.prevHash ?? ZERO_HASH;
+    } else {
+      rowsToVerify = allAuditEntries;
+      previousHash = ZERO_HASH;
+    }
+
+    if (mode === "incremental" && checkpoint) {
+      const cpSeq = Math.max(0, Math.trunc(Number(checkpoint.audit_seq)));
+      if (cpSeq > latestAuditSeq) {
+        failures.push(
+          `incremental checkpoint_hash_mismatch: checkpoint seq ${cpSeq} is beyond latest audit seq ${latestAuditSeq}`,
+        );
+      } else if (cpSeq > 0) {
+        const cpRow =
+          cpSeq === sinceSeq && anchorRow
+            ? anchorRow
+            : allAuditEntries.find((entry) => entry.seq === cpSeq);
+        if (!cpRow) {
+          failures.push(
+            `incremental checkpoint_hash_mismatch: audit row at checkpoint seq ${cpSeq} is missing`,
+          );
+        } else if (cpRow.entryHash !== checkpoint.entry_hash) {
+          failures.push(
+            `incremental checkpoint_hash_mismatch: audit row at checkpoint seq ${cpSeq} entry_hash does not match stored checkpoint`,
+          );
+        }
+      }
+    }
+
     /**
      * Signed replay evidence per re-asserted belief: how many `idempotent: true`
      * `belief.assert` entries exist, and (for entries written since the
@@ -23381,8 +24292,7 @@ export class CortexEngine {
     const syncImportedScopes = new Set<string>();
     /** Scopes whose `sync.import` entries predate the attached-edge binding. */
     const legacySyncScopes = new Set<string>();
-    for (const entry of this.writeGateway.auditEntries()) {
-      auditEntries += 1;
+    for (const entry of allAuditEntries) {
       const metadata = entry.metadata ?? {};
       if (entry.entryType === "belief.assert" && entry.targetId !== undefined) {
         locallyAssertedBeliefIds.add(entry.targetId);
@@ -23440,6 +24350,16 @@ export class CortexEngine {
           }
         }
         if (!hasBinding) legacySyncScopes.add(entry.scopeId);
+      }
+    }
+
+    // ---- audit chain phase ------------------------------------------------
+    for (const entry of rowsToVerify) {
+      auditRowsChecked += 1;
+      const metadata = entry.metadata ?? {};
+      if (entry.entryType === "sync.import") {
+        const hasBinding =
+          Array.isArray(metadata.importedBeliefIds) || Array.isArray(metadata.attachedDerivations);
         // Cryptographically bind the imported id sets: the entry payload hash
         // covers them, so a metadata-only tamper is detectable.
         if (hasBinding) {
@@ -23464,13 +24384,15 @@ export class CortexEngine {
         metadata.idempotent === true &&
         Array.isArray(metadata.attachedParentIds)
       ) {
-        const row = beliefRowsById.get(entry.targetId);
+        const row = this.getBeliefRow(entry.targetId);
         if (row) {
-          const attachedParentIds = [...new Set(
-            metadata.attachedParentIds.filter(
-              (parentId): parentId is string => typeof parentId === "string",
+          const attachedParentIds = [
+            ...new Set(
+              metadata.attachedParentIds.filter(
+                (parentId): parentId is string => typeof parentId === "string",
+              ),
             ),
-          )].sort();
+          ].sort();
           const expectedReplayPayload = sha256Hex(
             canonicalize({
               idempotent: true,
@@ -23496,22 +24418,165 @@ export class CortexEngine {
       };
       const expected = sha256Hex(canonicalize(body));
       if (entry.prevHash !== previousHash) {
-        failures.push(`audit ${entry.seq}: prev_hash mismatch`);
+        failures.push(`audit ${entry.seq}: prev_hash mismatch (audit_prev_hash_mismatch)`);
       }
       if (entry.entryHash !== expected) {
-        failures.push(`audit ${entry.seq}: entry_hash mismatch`);
+        failures.push(`audit ${entry.seq}: entry_hash mismatch (audit_entry_hash_mismatch)`);
       }
       if (!principal) {
         failures.push(`audit ${entry.seq}: signer ${entry.signedBy} missing`);
       } else if (!verifySignature(entry.entryHash, entry.signature, principal.publicKeyPem)) {
-        failures.push(`audit ${entry.seq}: signature invalid`);
+        failures.push(`audit ${entry.seq}: signature invalid (audit_signature_invalid)`);
       }
       previousHash = entry.entryHash;
       headHash = entry.entryHash;
     }
+    phases.auditChainMs = clockNow() - auditPhaseStart;
 
-    let evidenceChecked = 0;
-    for (const row of this.writeGateway.all<EvidenceRow>("SELECT * FROM evidence ORDER BY seq")) {
+    // ---- record selection (incremental scope) -----------------------------
+    const evidenceTargetIds = new Set<string>();
+    const beliefTargetIds = new Set<string>();
+    const forceScopeIds = new Set<string>();
+    if (mode === "incremental" && sinceSeq > 0) {
+      for (const entry of allAuditEntries) {
+        if (entry.seq <= sinceSeq) continue;
+        const meta = entry.metadata ?? {};
+        switch (entry.entryType) {
+          case "evidence.record":
+          case "evidence.supersede":
+          case "evidence.archive":
+          case "evidence.unarchive":
+            if (entry.targetId !== undefined) evidenceTargetIds.add(entry.targetId);
+            break;
+          case "belief.assert":
+          case "belief.approve":
+          case "belief.retract":
+            if (entry.targetId !== undefined) beliefTargetIds.add(entry.targetId);
+            break;
+          case "forget":
+          case "tombstone":
+            if (entry.targetId !== undefined) {
+              evidenceTargetIds.add(entry.targetId);
+              beliefTargetIds.add(entry.targetId);
+            }
+            break;
+          case "sync.import": {
+            forceScopeIds.add(entry.scopeId);
+            if (Array.isArray(meta.importedBeliefIds)) {
+              for (const beliefId of meta.importedBeliefIds) {
+                if (typeof beliefId === "string") beliefTargetIds.add(beliefId);
+              }
+            }
+            if (Array.isArray(meta.attachedDerivations)) {
+              for (const edge of meta.attachedDerivations) {
+                if (edge && typeof edge === "object") {
+                  const childId = (edge as { childId?: unknown }).childId;
+                  if (typeof childId === "string") beliefTargetIds.add(childId);
+                }
+              }
+            }
+            break;
+          }
+          default:
+            break;
+        }
+      }
+    }
+
+    const ID_CHUNK = 400;
+    const placeholdersFor = (count: number): string =>
+      Array.from({ length: count }, () => "?").join(", ");
+    const loadRowsByIds = <T extends { id: string; seq: number }>(
+      table: "evidence" | "beliefs",
+      ids: Set<string>,
+      scopes: Set<string>,
+    ): T[] => {
+      const byId = new Map<string, T>();
+      const idList = [...ids];
+      for (let offset = 0; offset < idList.length; offset += ID_CHUNK) {
+        const chunk = idList.slice(offset, offset + ID_CHUNK);
+        for (const row of this.writeGateway.all<T>(
+          `SELECT * FROM ${table} WHERE id IN (${placeholdersFor(chunk.length)}) ORDER BY seq`,
+          chunk,
+        )) {
+          byId.set(row.id, row);
+        }
+      }
+      for (const scopeId of scopes) {
+        for (const row of this.writeGateway.all<T>(
+          `SELECT * FROM ${table} WHERE scope_id = ? ORDER BY seq`,
+          [scopeId],
+        )) {
+          byId.set(row.id, row);
+        }
+      }
+      return [...byId.values()].sort((left, right) => left.seq - right.seq);
+    };
+
+    type TombstoneRow = {
+      id: string;
+      scope_id: string;
+      value_hash: string;
+      target_id: string | null;
+      reason: string;
+      signed_by: string;
+      signature: string;
+      created_at: number;
+      seq: number;
+    };
+
+    let evidenceRows: EvidenceRow[];
+    let beliefRows: BeliefRow[];
+    let tombstoneRows: TombstoneRow[];
+    if (mode === "full" || sinceSeq === 0) {
+      beliefRows = this.writeGateway.all<BeliefRow>("SELECT * FROM beliefs ORDER BY seq");
+      evidenceRows = this.writeGateway.all<EvidenceRow>("SELECT * FROM evidence ORDER BY seq");
+      tombstoneRows = this.writeGateway.all<TombstoneRow>(
+        "SELECT * FROM tombstones ORDER BY seq",
+      );
+    } else {
+      beliefRows = loadRowsByIds<BeliefRow>("beliefs", beliefTargetIds, forceScopeIds);
+      evidenceRows = loadRowsByIds<EvidenceRow>("evidence", evidenceTargetIds, forceScopeIds);
+      const tombstoneById = new Map<string, TombstoneRow>();
+      const tombstoneTargets = [...new Set([...evidenceTargetIds, ...beliefTargetIds])];
+      for (let offset = 0; offset < tombstoneTargets.length; offset += ID_CHUNK) {
+        const chunk = tombstoneTargets.slice(offset, offset + ID_CHUNK);
+        for (const row of this.writeGateway.all<TombstoneRow>(
+          `SELECT * FROM tombstones WHERE target_id IN (${placeholdersFor(chunk.length)}) ORDER BY seq`,
+          chunk,
+        )) {
+          tombstoneById.set(row.id, row);
+        }
+      }
+      if (anchorRow) {
+        for (const row of this.writeGateway.all<TombstoneRow>(
+          "SELECT * FROM tombstones WHERE created_at >= ? ORDER BY seq",
+          [anchorRow.createdAt],
+        )) {
+          tombstoneById.set(row.id, row);
+        }
+      }
+      for (const scopeId of forceScopeIds) {
+        for (const row of this.writeGateway.all<TombstoneRow>(
+          "SELECT * FROM tombstones WHERE scope_id = ? ORDER BY seq",
+          [scopeId],
+        )) {
+          tombstoneById.set(row.id, row);
+        }
+      }
+      tombstoneRows = [...tombstoneById.values()].sort((left, right) => left.seq - right.seq);
+    }
+
+    const evidenceRowsById = new Map(evidenceRows.map((row) => [row.id, row]));
+    const beliefRowsById = new Map(beliefRows.map((row) => [row.id, row]));
+    const resolveEvidenceRow = (id: string): EvidenceRow | undefined =>
+      evidenceRowsById.get(id) ?? this.getEvidenceRow(id);
+    const resolveBeliefRow = (id: string): BeliefRow | undefined =>
+      beliefRowsById.get(id) ?? this.getBeliefRow(id);
+
+    // ---- evidence phase ---------------------------------------------------
+    const evidencePhaseStart = clockNow();
+    for (const row of evidenceRows) {
       evidenceChecked += 1;
       const principal = this.writeGateway.getPrincipal(row.recorded_by);
       if (!principal) {
@@ -23519,12 +24584,40 @@ export class CortexEngine {
         continue;
       }
       const record = this.evidenceFromRow(row);
-      if (!verifySignature(canonicalize(evidenceSigningBody(record)), row.signature, principal.publicKeyPem)) {
-        failures.push(`evidence ${row.id}: signature invalid`);
+      if (record.content !== null) {
+        if (sha256Hex(record.content) !== row.content_hash) {
+          failures.push(
+            `evidence ${row.id}: content_hash mismatch (evidence_payload_hash_mismatch)`,
+          );
+        }
+      } else if (Number(row.crypto_shred ?? 0) === 1) {
+        // A live encryption key whose ciphertext no longer decrypts means the
+        // stored ciphertext was corrupted (a wiped/shredded row has no key).
+        const keyCount =
+          this.writeGateway.get<{ n: number }>(
+            "SELECT COUNT(*) AS n FROM encryption_keys WHERE evidence_id = ?",
+            [row.id],
+          )?.n ?? 0;
+        if (Number(keyCount) > 0) {
+          failures.push(
+            `evidence ${row.id}: content_hash mismatch (evidence_payload_hash_mismatch)`,
+          );
+        }
+      }
+      if (
+        !verifySignature(
+          canonicalize(evidenceSigningBody(record)),
+          row.signature,
+          principal.publicKeyPem,
+        )
+      ) {
+        failures.push(`evidence ${row.id}: signature invalid (evidence_signature_invalid)`);
       }
     }
+    phases.evidenceMs = clockNow() - evidencePhaseStart;
 
-    let beliefChecked = 0;
+    // ---- beliefs phase ----------------------------------------------------
+    const beliefsPhaseStart = clockNow();
     for (const row of beliefRows) {
       beliefChecked += 1;
       const principal = this.writeGateway.getPrincipal(row.author_principal_id);
@@ -23573,6 +24666,24 @@ export class CortexEngine {
           }
         }
       }
+
+      // Wave 47: newly written beliefs bind `integrity` into the signed
+      // preimage and mirror it in `signed_integrity`. A direct SQLite
+      // `UPDATE beliefs SET integrity = …` therefore fails either the live
+      // equality check or the payload hash. Legacy rows (signed_integrity IS
+      // NULL) keep the pre-migration preimage and are additionally guarded by
+      // the equal-or-down parent-evidence invariant below.
+      const signedIntegrityRaw = row.signed_integrity ?? null;
+      const signedIntegrity =
+        typeof signedIntegrityRaw === "string" && signedIntegrityRaw.length > 0
+          ? (signedIntegrityRaw as IntegrityLevel)
+          : undefined;
+      if (signedIntegrity !== undefined && row.integrity !== signedIntegrity) {
+        failures.push(
+          `belief ${row.id}: integrity tampered (belief_integrity_tampered): signed ${signedIntegrity}, found ${row.integrity}`,
+        );
+      }
+
       const hashFor = (parentIds: readonly string[], invalidAt: number | undefined): string =>
         beliefPayloadHash({
           scopeId: row.scope_id,
@@ -23584,6 +24695,7 @@ export class CortexEngine {
           ...(invalidAt !== undefined ? { invalidAt } : {}),
           ...(row.builder_model ? { builderModel: row.builder_model } : {}),
           ...(row.builder_endpoint ? { builderEndpoint: row.builder_endpoint } : {}),
+          ...(signedIntegrity !== undefined ? { integrity: signedIntegrity } : {}),
         });
 
       // The signed temporal boundary lives in `signed_invalid_at*`; a later
@@ -23660,25 +24772,53 @@ export class CortexEngine {
         );
       }
       if (!matches) {
-        failures.push(`belief ${row.id}: payload_hash mismatch`);
+        failures.push(`belief ${row.id}: payload_hash mismatch (belief_payload_hash_mismatch)`);
       }
       if (!verifySignature(row.payload_hash, row.signature, principal.publicKeyPem)) {
-        failures.push(`belief ${row.id}: signature invalid`);
+        failures.push(`belief ${row.id}: signature invalid (belief_signature_invalid)`);
+      }
+
+      // Equal-or-down integrity propagation invariant: a live belief may never
+      // claim a more-trusted integrity than the weakest live parent it derives
+      // from. This catches a raw `UPDATE beliefs SET integrity = 'trusted_human'`
+      // even on legacy rows that predate `signed_integrity`.
+      const beliefIsLive =
+        row.standing !== "retracted" && row.standing !== "superseded" && row.expired_at === null;
+      if (beliefIsLive) {
+        const parentRanks: number[] = [];
+        for (const edge of edges) {
+          if (edge.parent_type === "evidence") {
+            const parentEvidence = resolveEvidenceRow(edge.parent_id);
+            if (parentEvidence && isEvidenceStatusAlive(parentEvidence.status)) {
+              parentRanks.push(integrityRank(parentEvidence.integrity));
+            }
+          } else {
+            const parentBelief = resolveBeliefRow(edge.parent_id);
+            if (
+              parentBelief &&
+              parentBelief.standing !== "retracted" &&
+              parentBelief.standing !== "superseded" &&
+              parentBelief.expired_at === null
+            ) {
+              parentRanks.push(integrityRank(parentBelief.integrity));
+            }
+          }
+        }
+        if (parentRanks.length > 0) {
+          const weakestParentRank = Math.max(...parentRanks);
+          if (integrityRank(row.integrity) < weakestParentRank) {
+            failures.push(
+              `belief ${row.id}: integrity exceeds parent evidence (belief_integrity_exceeds_parent_evidence)`,
+            );
+          }
+        }
       }
     }
+    phases.beliefsMs = clockNow() - beliefsPhaseStart;
 
-    let tombstoneChecked = 0;
-    for (const row of this.writeGateway.all<{
-      id: string;
-      scope_id: string;
-      value_hash: string;
-      target_id: string | null;
-      reason: string;
-      signed_by: string;
-      signature: string;
-      created_at: number;
-      seq: number;
-    }>("SELECT * FROM tombstones ORDER BY seq")) {
+    // ---- tombstones phase -------------------------------------------------
+    const tombstonesPhaseStart = clockNow();
+    for (const row of tombstoneRows) {
       tombstoneChecked += 1;
       const principal = this.writeGateway.getPrincipal(row.signed_by);
       if (!principal) {
@@ -23696,22 +24836,63 @@ export class CortexEngine {
         createdAt: row.created_at,
         seq: row.seq,
       };
-      if (!verifySignature(canonicalize(tombstoneSigningBody(record)), row.signature, principal.publicKeyPem)) {
-        failures.push(`tombstone ${row.id}: signature invalid`);
+      if (
+        !verifySignature(
+          canonicalize(tombstoneSigningBody(record)),
+          row.signature,
+          principal.publicKeyPem,
+        )
+      ) {
+        failures.push(`tombstone ${row.id}: signature invalid (tombstone_signature_invalid)`);
       }
     }
+    phases.tombstonesMs = clockNow() - tombstonesPhaseStart;
 
+    if (headHash === ZERO_HASH && latestAuditEntry) headHash = latestAuditEntry.entryHash;
     if (failures.length > 0 && headHash === ZERO_HASH) {
       failures.push("audit chain empty");
     }
+    const ok = failures.length === 0;
+    if (mode === "incremental" && ok) {
+      const checkpointSeq = latestAuditEntry?.seq ?? 0;
+      const checkpointHash = latestAuditEntry?.entryHash ?? ZERO_HASH;
+      const checkpointCreatedAt = latestAuditEntry?.createdAt ?? 0;
+      try {
+        this.writeGateway.run(
+          `INSERT INTO verify_checkpoints (id, audit_seq, entry_hash, audit_created_at, verified_at)
+           VALUES (1, ?, ?, ?, ?)
+           ON CONFLICT(id) DO UPDATE SET
+             audit_seq = excluded.audit_seq,
+             entry_hash = excluded.entry_hash,
+             audit_created_at = excluded.audit_created_at,
+             verified_at = excluded.verified_at`,
+          [checkpointSeq, checkpointHash, checkpointCreatedAt, this.nowFn()],
+        );
+      } catch {
+        // Checkpoint persistence is operational; the verification result stands.
+      }
+    }
+    const elapsedMs = Math.max(0, clockNow() - startedAt);
     return {
-      ok: failures.length === 0,
+      ok,
       auditEntries,
       evidenceChecked,
       beliefChecked,
       tombstoneChecked,
       failures,
       headHash,
+      elapsedMs,
+      phases,
+      mode,
+      coverage: {
+        auditRowsChecked,
+        evidenceChecked,
+        beliefsChecked: beliefChecked,
+        tombstonesChecked: tombstoneChecked,
+        ...(mode === "incremental" ? { sinceAuditSeq: sinceSeq } : {}),
+        latestAuditSeq,
+        fullVerificationRequiredForHistoricalTamper: mode === "incremental",
+      },
     };
   }
 
@@ -24062,6 +25243,14 @@ export class CortexEngine {
         [scope.id, sinceSeq],
       )
       .map((row) => ({ beliefId: row.id, invalidAt: row.signed_invalid_at }));
+    const signedIntegrities = this.writeGateway
+      .all<{ id: string; signed_integrity: IntegrityLevel | null }>(
+        `SELECT id, signed_integrity FROM beliefs
+         WHERE scope_id = ? AND seq > ? AND signed_integrity IS NOT NULL
+         ORDER BY seq`,
+        [scope.id, sinceSeq],
+      )
+      .map((row) => ({ beliefId: row.id, integrity: row.signed_integrity as IntegrityLevel }));
     const entities = this.writeGateway
       .all<{
         id: string;
@@ -24118,6 +25307,7 @@ export class CortexEngine {
       relations,
       tombstones,
       ...(signedTemporalBoundaries.length > 0 ? { signedTemporalBoundaries } : {}),
+      ...(signedIntegrities.length > 0 ? { signedIntegrities } : {}),
     };
     if (signer) {
       bundle.signature = signPayload(canonicalize(bundle), signer.privateKeyPem);
@@ -24162,6 +25352,9 @@ export class CortexEngine {
     };
     const signedBoundaries = new Map(
       (bundle.signedTemporalBoundaries ?? []).map((entry) => [entry.beliefId, entry.invalidAt]),
+    );
+    const signedIntegrityByBelief = new Map(
+      (bundle.signedIntegrities ?? []).map((entry) => [entry.beliefId, entry.integrity]),
     );
     const importedBeliefIds: string[] = [];
     const importedAttachedDerivations: Array<{ childId: string; parentId: string }> = [];
@@ -24329,6 +25522,12 @@ export class CortexEngine {
       // into a fresh engine stays lexically recallable without a dense vector —
       // the same FTS-only contract the assert path enforces.
       this.writeGateway.insertBelief(imported);
+      if (signedIntegrityByBelief.has(record.id)) {
+        this.writeGateway.run("UPDATE beliefs SET signed_integrity = ? WHERE id = ?", [
+          signedIntegrityByBelief.get(record.id) ?? null,
+          record.id,
+        ]);
+      }
       const signedInvalidAt = signedBoundaries.get(record.id);
       if (signedBoundaries.has(record.id)) {
         this.writeGateway.run(

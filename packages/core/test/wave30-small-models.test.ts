@@ -102,22 +102,80 @@ function recordingEmbedderFactory(dim: number): {
   return { factory, loads, calls };
 }
 
-/** A single-label head: one `LABEL_0` row carrying a raw logit. */
+interface TokenizerCall {
+  texts: string[];
+  options: {
+    text_pair: string[];
+    padding: boolean;
+    truncation: boolean;
+    max_length?: number;
+  };
+}
+
+/** A real-shape `{ tokenizer, model }` pipeline returning a single-logit head. */
 function logitsRerankerFactory(logits: number[]): {
   factory: OnnxRerankerPipelineFactory;
   loads: Array<{ task: string; model: string; options: Record<string, unknown> }>;
+  tokenizerCalls: TokenizerCall[];
 } {
   const loads: Array<{ task: string; model: string; options: Record<string, unknown> }> = [];
+  const tokenizerCalls: TokenizerCall[] = [];
   const factory: OnnxRerankerPipelineFactory = async (task, model, options) => {
     loads.push({ task, model, options });
-    return async (pairs) =>
-      pairs.map((_pair, index) => [{ label: "LABEL_0", score: logits[index] ?? 0 }]);
+    let offset = 0;
+    return {
+      tokenizer(texts, tokenizerOptions) {
+        tokenizerCalls.push({ texts, options: tokenizerOptions });
+        const start = offset;
+        offset += texts.length;
+        return { start, count: texts.length };
+      },
+      async model(inputs) {
+        const { start, count } = inputs as { start: number; count: number };
+        const data = new Float32Array(count);
+        for (let index = 0; index < count; index += 1) {
+          data[index] = logits[start + index] ?? 0;
+        }
+        return { logits: { data, dims: [count, 1] } };
+      },
+    };
   };
-  return { factory, loads };
+  return { factory, loads, tokenizerCalls };
+}
+
+/** A real-shape `{ tokenizer, model }` pipeline returning two-class logits. */
+function twoClassRerankerFactory(rows: Array<[number, number]>): OnnxRerankerPipelineFactory {
+  return async () => {
+    let offset = 0;
+    return {
+      tokenizer(texts) {
+        const start = offset;
+        offset += texts.length;
+        return { start, count: texts.length };
+      },
+      async model(inputs) {
+        const { start, count } = inputs as { start: number; count: number };
+        const data = new Float32Array(count * 2);
+        for (let index = 0; index < count; index += 1) {
+          const row = rows[start + index] ?? [0, 0];
+          data[index * 2] = row[0];
+          data[index * 2 + 1] = row[1];
+        }
+        return { logits: { data, dims: [count, 2] } };
+      },
+    };
+  };
 }
 
 function expectedSigmoid(logit: number): number {
   return 1 / (1 + Math.exp(-logit));
+}
+
+function expectedSoftmaxP1(logit0: number, logit1: number): number {
+  const max = Math.max(logit0, logit1);
+  const e0 = Math.exp(logit0 - max);
+  const e1 = Math.exp(logit1 - max);
+  return e1 / (e0 + e1);
 }
 
 // ---------------------------------------------------------------------------
@@ -217,12 +275,26 @@ describe("Wave 30 hs-rerank-1 ONNX reranker preset", () => {
     });
     expect(reranker.id).toBe("onnx-rerank:hindsight-ai/hs-rerank-1");
 
-    await reranker.rerank("Welche Farbe hat das Auto?", ["Das Auto ist rot.", "Der Himmel ist blau."]);
+    const documents = ["Das Auto ist rot.", "Der Himmel ist blau."];
+    await reranker.rerank("Welche Farbe hat das Auto?", documents);
     expect(recorder.loads).toHaveLength(1);
     expect(recorder.loads[0]?.task).toBe("text-classification");
     expect(recorder.loads[0]?.model).toBe("hindsight-ai/hs-rerank-1");
     expect(recorder.loads[0]?.options).toEqual({ device: "cpu", dtype: "fp32" });
     expect(recorder.loads[0]?.options.dtype).not.toBe("q8");
+    // Real pair scoring: the query is repeated per document and `text_pair`
+    // carries the documents, with bounded padding/truncation and max_length.
+    expect(recorder.tokenizerCalls).toHaveLength(1);
+    expect(recorder.tokenizerCalls[0]?.texts).toEqual([
+      "Welche Farbe hat das Auto?",
+      "Welche Farbe hat das Auto?",
+    ]);
+    expect(recorder.tokenizerCalls[0]?.options).toEqual({
+      text_pair: documents,
+      padding: true,
+      truncation: true,
+      max_length: 2048,
+    });
   });
 
   test("converts raw logits into strictly ordered [0, 1] sigmoid scores", async () => {
@@ -258,42 +330,32 @@ describe("Wave 30 hs-rerank-1 ONNX reranker preset", () => {
     }
   });
 
-  test("two-class heads calibrate the winning class, never sigmoid(1 - logit)", async () => {
-    const positiveFactory: OnnxRerankerPipelineFactory = async () => async (pairs) =>
-      pairs.map(() => [
-        { label: "LABEL_0", score: -1.0 },
-        { label: "LABEL_1", score: 1.0 },
-      ]);
+  test("two-class heads use softmax P(class 1), not a raw single-logit sigmoid", async () => {
     const positive = new OnnxLocalReranker({
       preset: "hs-rerank-1",
-      pipelineFactory: positiveFactory,
+      pipelineFactory: twoClassRerankerFactory([[-1.0, 1.0]]),
       fallbackToCpu: false,
     });
     const [positiveResult] = await positive.rerank("query", ["document"]);
-    expect(positiveResult?.score).toBeCloseTo(expectedSigmoid(1.0), 6);
+    expect(positiveResult?.score).toBeCloseTo(expectedSoftmaxP1(-1.0, 1.0), 6);
+    // Not the historical single-logit reading `sigmoid(1.0)`.
+    expect(positiveResult?.score).not.toBeCloseTo(expectedSigmoid(1.0), 6);
 
-    const negativeFactory: OnnxRerankerPipelineFactory = async () => async (pairs) =>
-      pairs.map(() => [
-        { label: "NEGATIVE", score: -1.0 },
-        { label: "OTHER", score: 0.25 },
-      ]);
     const negative = new OnnxLocalReranker({
       preset: "hs-rerank-1",
-      pipelineFactory: negativeFactory,
+      pipelineFactory: twoClassRerankerFactory([[-1.0, 0.25]]),
       fallbackToCpu: false,
     });
     const [negativeResult] = await negative.rerank("query", ["document"]);
-    // Complement of the sigmoid: 1 - sigmoid(-1.0) = 0.7311.
-    expect(negativeResult?.score).toBeCloseTo(1 - expectedSigmoid(-1.0), 6);
-    // The wrong construction would have been sigmoid(1 - (-1.0)) = 0.8808.
-    expect(negativeResult?.score).not.toBeCloseTo(expectedSigmoid(1 - -1.0), 6);
+    expect(negativeResult?.score).toBeCloseTo(expectedSoftmaxP1(-1.0, 0.25), 6);
+    // The negative-class probability is the exact softmax complement.
+    expect(negativeResult?.score).toBeCloseTo(1 - expectedSoftmaxP1(0.25, -1.0), 6);
   });
 
-  test("positive control: without applySigmoid the same logits clamp flat", async () => {
-    // The historical two-class reading of a lone `LABEL_0` row treats it as the
-    // negative class and clamps: `-2.0 → 1`, `0.5 → 0.5`, `3.5 → 0`. Ordering
-    // reverses and the strong logit collapses to zero — exactly what the
-    // `hs-rerank-1` preset's `applySigmoid` fixes.
+  test("positive control: ms-marco-minilm single-logit head also sigmoids", async () => {
+    // Both shipped presets expose a single-logit head; the real pair-scoring
+    // path applies sigmoid to `logits.dims = [rows, 1]` regardless of the
+    // `applySigmoid` legacy flag, so scores are ordered and never all-zero.
     const recorder = logitsRerankerFactory([-2.0, 0.5, 3.5]);
     const reranker = new OnnxLocalReranker({
       preset: "ms-marco-minilm",
@@ -302,9 +364,13 @@ describe("Wave 30 hs-rerank-1 ONNX reranker preset", () => {
     });
     const results = await reranker.rerank("alpha beta", ["low", "mid", "high"]);
     const byIndex = new Map(results.map((result) => [result.index, result.score]));
-    expect(byIndex.get(0)).toBe(1); // 1 - (-2.0) clamped
-    expect(byIndex.get(1)).toBe(0.5); // 1 - 0.5, already a probability
-    expect(byIndex.get(2)).toBe(0); // 1 - 3.5 clamped
+    expect(byIndex.get(0)).toBeCloseTo(expectedSigmoid(-2.0), 6);
+    expect(byIndex.get(1)).toBeCloseTo(expectedSigmoid(0.5), 6);
+    expect(byIndex.get(2)).toBeCloseTo(expectedSigmoid(3.5), 6);
+    expect(byIndex.get(2)).toBeGreaterThan(byIndex.get(1) ?? 0);
+    expect(byIndex.get(1)).toBeGreaterThan(byIndex.get(0) ?? 0);
+    // ms-marco-minilm carries the 512-token BERT context bound.
+    expect(recorder.tokenizerCalls[0]?.options.max_length).toBe(512);
   });
 });
 
@@ -679,7 +745,7 @@ describe("Wave 30 CLI wiring through existing env vars", () => {
     expect(stack.reranker?.id).toBe("onnx-rerank:hindsight-ai/hs-rerank-1");
     expect(stack.summary.capabilities.reranker).toEqual({
       active: true,
-      mode: "cpu",
+      mode: "onnx",
       model: "onnx:hs-rerank-1",
     });
     expect(stack.summary.egressHosts).toEqual([]);

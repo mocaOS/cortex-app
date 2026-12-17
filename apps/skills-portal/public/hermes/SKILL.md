@@ -156,9 +156,11 @@ cortex uninstall hermes               # removes only Cortex-owned entries
 **Probe before you ask:**
 
 1. `GET <baseUrl>/health` — is a daemon serving, which `capabilities.tier`
-   (`basic` | `improved` | `embeddings` | `full`), and the three lights. Tier A is fully
-   usable: `prefetch`, `sync_turn` and the fail-closed checkpoint need zero keys and zero
-   sockets.
+   (`basic` | `improved` | `embeddings` | `full`), the three tier lights, and — when
+   configured — the additive **4th Vision light** (`capabilities.vision`: `active`, `mode`,
+   `model`, `reason`). `format_tier_advice()` surfaces vision as an extra light without
+   altering Tier A–D derivation. Tier A is fully usable: `prefetch`, `sync_turn` and the
+   fail-closed checkpoint need zero keys and zero sockets.
 2. `cortex_sources({ action: "catalog" })` (or `GET /v1/connectors`) — which connector
    plugins are installed and what their live `configSchema` requires.
 3. `hermes cortex status` (local config only, no network) and `hermes cortex verify`
@@ -558,12 +560,14 @@ cannot use.
 Before opening a catalog PR for the provider:
 
 - `plugin.yaml` carries `name`, `version`, `description`, `requires_hermes`, `hooks`,
-  and a `capabilities` block matching what actually registers (tools, hooks, env).
+  and a **list-typed `capabilities`** (`memory`, `tools`, `hooks`, `cli`, `network`,
+  `pre_compress_checkpoint_v2` capability ids) — current Hermes runtime validation
+  rejects a mapping with `manifest 'capabilities' must be a list, got dict — ignoring`.
 - `hermes plugins validate <path> --install-deps` passes.
 - No self-updater, one entry file (`__init__.py`), full 40-character commit SHA in the
   catalog entry.
-- `capabilities` lists exactly `cortex_recall`, `cortex_record`, `cortex_assert`,
-  `cortex_forget`, `cortex_watch` and the hooks above.
+- `provides_tools` lists exactly `cortex_recall`, `cortex_record`, `cortex_assert`,
+  `cortex_forget`, `cortex_watch`, and `provides_hooks` the hooks above.
 - `config_schema.py` writes `cortex.json` atomically with mode `0600` and never persists a
   secret; `is_available()` never touches the network.
 

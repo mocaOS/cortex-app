@@ -1,0 +1,160 @@
+---
+title: Self-hosting operations benchmark
+description: The protocol for measuring self-hosted Cortex at 10k, 60k and 250k evidence records — cold-start --warmup, RecallStats.phases breakdowns, audit-chain verify scaling, import-v1 and enrichment ETA accuracy, multi-scope concurrency, SIGKILL crash recovery and hot VACUUM INTO backup and restore.
+---
+
+The self-hosting operational lab measures what a real deployment feels like:
+ingest and enrichment throughput, cold and warm recall latency, memory and disk
+footprint, audit-chain verification cost, multi-scope concurrency, crash
+recovery and backup/restore. It is a **Cortex-authored synthetic workload**, not
+an external benchmark, and it never mixes with external benchmark tables.
+
+## Workloads
+
+The deterministic workload generator (`cortex/ops-scale-bench@1`) is a pure
+function of `(seed, preset, index)` with `seed = 42`: no wall clock, no global
+PRNG state, no network and no new `CORTEX_*` environment variable. It streams
+lazy evidence and belief batches so the 250k point never holds the full corpus
+in RAM.
+
+| Preset | Evidence records | Beliefs (approx.) | Scopes | Write batch |
+| --- | ---: | ---: | ---: | ---: |
+| `tiny` | 200 | 500 | 2 | 64 |
+| `small` | 10,000 | 25,000 | 4 | 256 |
+| `medium` | 60,000 | 160,000 | 8 | 256 |
+| `large` | 250,000 | 650,000 | 16 | 256 |
+
+The corpus spans eight domains (platform, security, reliability, data, product,
+finance, legal, people), four document kinds (engineering docs, meeting notes,
+policy records, incident reports), English and German content, temporal updates
+(old plus newer `validAt` rows), contested claims, cross-document clusters,
+entity/relation graph structures, bridge pairs and a retraction target. Every
+belief carries verbatim quotes that are exact substrings of its parent evidence.
+A bounded deterministic probe set covers single-hop, multi-hop, cross-scope
+negative, unknown out-of-domain and retracted targets.
+
+## Measurement protocol
+
+Run each scale in a clean sandbox with a pinned git commit, recorded hardware,
+runtime, OS, CPU count and memory. Serialize heavy runs on a shared host (for
+example under a file lock), bound every command with a timeout and reap the
+whole process group, and tear down the sandbox after the run. A run that
+outlives its bounded budget is a failure to investigate, not a job to leave
+spinning.
+
+### Cold start and `--warmup`
+
+- Boot the daemon without warm-up and record the first recall per scope; then
+  boot with the opt-in `cortex serve --warmup` flag (a flag, never a new
+  `CORTEX_*` environment variable) and record readiness telemetry
+  `warmup: { state, scopesWarmed, elapsedMs }`.
+- Warm-up calls `engine.prewarmScope(scopeId, opts)` with bounded scope and
+  memory budgets; it must not block `/health`, whose p95 during warm-up must stay
+  at or below 10 ms.
+- Report cold and warm recall latency p50 and p95 separately, with the exact
+  scope count warmed and the elapsed warm-up time.
+
+### Phase-level recall telemetry
+
+Every recall attaches additive `stats.phases` (`RecallPhaseStats`) consistently
+on both single-scope and multi-scope (`"*"` / `scopeIds`) recalls:
+
+`visibilityMs`, `embedMs`, `ftsMs`, `vectorMs`, `contextMs`, `tripleMs`,
+`pprMs`, `propositionLiftMs`, `fusionMs`, `rerankHttpMs`, `chainScoringMs`,
+`excerptMs`, `decryptMs`, `dbMs`, plus `embedCacheHit` and `rerankCacheHits`.
+
+Report the p50/p95 of the total and each dominant phase so a regression can be
+attributed to a leg (for example FTS, PPR, embed or rerank HTTP) rather than
+hidden inside one total. Time the workload's writes, reads and queries and
+capture peak RSS, database plus WAL bytes, bytes per record, DB-to-source size
+ratio and forbidden-hit rate.
+
+### Audit-chain verification scaling
+
+Run a full `verifyAuditChain()` at each scale and record `elapsedMs`, per-phase
+timing and the audit row count. Report the scaling curve for 10k / 60k / 250k.
+If incremental verification is used, run
+`verifyAuditChain({ mode: "incremental", sinceSeq })`, label it
+`coverage: "incremental"` and keep the full scan alongside it — incremental
+results never replace the full baseline and always report
+`fullVerificationRequiredForHistoricalTamper: true`.
+
+### `import-v1` and enrichment throughput / ETA accuracy
+
+- `import-v1` runs phases in order (`documents → chunks → entities →
+  relationships → communities → retired`) in bounded 500-row batches and writes
+  `import_checkpoints(import_id, scope_id, phase, cursor, rows_done,
+  updated_at)` atomically per batch. Measure throughput per phase and the
+  accuracy of the predicted remaining ETA: compare the ETA printed from
+  `rows_done` progress against the actual remaining wall time, reporting
+  absolute and relative error (never a bare throughput claim).
+- `import-v1` fails closed on an embedder mismatch
+  (`v1_import.embedder_mismatch`) when the archive or target scope declares a
+  non-hash embedder while the active embedder is the default hash fallback,
+  unless `--allow-default-embedder` is passed. Record `ingestMs` and
+  `embedTexts`.
+- Enrichment measures chunks per minute, LLM calls, input/output tokens, cached
+  input tokens, each enrichment phase (`extract`, `consolidate`, `vectorize`,
+  `claimAlgebra`, `joinKeys`, `semanticGain`, `communities`), skipped
+  low-signal chunks, failed chunks, dropped quotes and the ETA accuracy of
+  chunk progress against elapsed time. Record `enrichMs`, `llmCalls`, tokens
+  and provider errors.
+
+### Multi-scope concurrency
+
+Run concurrent writes and recalls across the workload's scopes (4 at 10k, 8 at
+60k, 16 at 250k), including explicit single-scope, subset and wildcard `"*"`
+queries. Report throughput and p50 / p95 / p99 latency per mode alongside a
+single-scope baseline, and assert scope isolation: zero cross-scope leaks, zero
+forbidden hits, and exact `scopesQueried` / `scopeFacets` projections. The
+9-check paired multi-scope conformance suite is a separate correctness gate and
+is not folded into the 41-check core total.
+
+### Crash recovery (`SIGKILL`)
+
+Kill the running process with `SIGKILL` (not a clean close) during active
+ingestion, enrichment and recall. Reopen the same database and verify:
+
+- SQLite WAL recovery succeeds and the database opens cleanly;
+- every acknowledged write is present and no partial or corrupt row appears;
+- `verifyAuditChain()` passes on the recovered database;
+- an interrupted `import-v1` resumes from the last completed checkpoint cursor
+  without repeating finished work;
+- re-running the same archive or workload is idempotent where the protocol
+  promises it.
+
+Report recovery time, recovered record counts and any lost-write count; a lost
+acknowledged write is a failure.
+
+### Hot `VACUUM INTO` backup and restore
+
+Take the backup while the engine keeps writing. Never copy an open WAL database
+file directly: `VACUUM INTO ?` produces a single committed snapshot in one
+consistent view. Around the snapshot, the backup archive preserves the local
+principal files (`identity.json`, `curator.json`, mode `0600`) and sync receipts,
+and records a `cortex/backup@2` manifest with a SHA-256 checksum for every
+archived file, the audit-chain head hash and record counts.
+
+Restore into a fresh path. The restore refuses to write a single byte unless
+the whole archive manifest verifies; then verify record counts, audit-chain head
+and a sample recall. Report backup wall time, archive size, restore wall time
+and whether the restored engine passes `verifyAuditChain()`.
+
+## Reporting contract and current status
+
+Publish the run as a `cortex/benchmark-manifest@1` receipt with
+`profile: "production"`, full `environment`, `accounting` (`wallMs`, `ingestMs`,
+`enrichMs`, `queryMs`, embed/rerank/LLM counts, tokens, provider errors, skipped
+and failed cases), `seeds` (`bootstrapSeed: 42`, `samplingSeed: 42`,
+`resamples: 2000`) and the public-safe leak scan. Latency, RSS and WAL figures
+are hardware-dependent: report CPU, RAM, disk, runtime and run-to-run spread
+beside every number, and mark `canonicalEligible: false` when the tree is dirty,
+a provider errored or a step was skipped.
+
+**Current status:** the deterministic synthetic workload generator is
+implemented under `evals/ops-scale-bench/` (with a hermetic `tiny` smoke test);
+the full 10k / 60k / 250k measurement receipts are pending publication. No
+operational latency or RSS number is claimed until a verified `production`
+manifest is published. Bounded local measurements already recorded by the
+conformance bench (1k / 10k / 25k records, generated `2026-12-12`) remain
+distinct from this multi-hour lab and are not a substitute for the 250k point.

@@ -75,6 +75,56 @@ export interface StreamingV1ImportProgressEvent {
   done: number;
   total?: number;
   skipped?: boolean;
+  /**
+   * Wave 46 (D-15) — wall-clock milliseconds elapsed since this import started,
+   * measured with `performance.now()`. Additive and optional so every existing
+   * progress consumer keeps working.
+   */
+  elapsedMs?: number;
+}
+
+/**
+ * Wave 46 (D-15) — `V1ImportSummary` plus per-phase operational timings.
+ *
+ * Purely additive over {@link V1ImportSummary}: every existing consumer that
+ * types a summary as `V1ImportSummary` keeps compiling and reading the exact
+ * same counters, while telemetry/benchmark callers can read:
+ *
+ *  - `phaseTimingsMs` — wall-clock milliseconds of every import phase
+ *    (`stat`, `setup`, `provenance`, and the six `STREAMING_IMPORT_PHASES`
+ *    keys; a phase that did not execute on a dry run is `0`),
+ *  - `totalElapsedMs` — wall-clock milliseconds from entry to return,
+ *  - `recordsPerSecond` — every record counted across the v1 streams divided
+ *    by `totalElapsedMs`.
+ */
+export interface StreamingV1ImportSummary extends V1ImportSummary {
+  phaseTimingsMs: Record<string, number>;
+  totalElapsedMs: number;
+  recordsPerSecond: number;
+}
+
+const PHASE_TIMING_DIGITS = 3;
+const RATE_DIGITS = 2;
+
+function roundTiming(value: number): number {
+  return Number(value.toFixed(PHASE_TIMING_DIGITS));
+}
+
+function roundRate(value: number): number {
+  return Number(value.toFixed(RATE_DIGITS));
+}
+
+async function timePhase<T>(
+  phaseTimingsMs: Record<string, number>,
+  name: string,
+  run: () => Promise<T> | T,
+): Promise<T> {
+  const startedAt = performance.now();
+  try {
+    return await run();
+  } finally {
+    phaseTimingsMs[name] = roundTiming(performance.now() - startedAt);
+  }
 }
 
 const DEFAULT_BATCH_SIZE = 500;
@@ -397,6 +447,29 @@ function reportError(summary: V1ImportSummary, message: string): void {
   summary.errors.push(message);
 }
 
+function noteSkip(summary: V1ImportSummary, reason: string, count = 1): void {
+  if (count <= 0) return;
+  const reasons = summary.skippedReasons;
+  reasons[reason] = (reasons[reason] ?? 0) + count;
+}
+
+function normalizeResetPhases(raw: readonly string[] | undefined): StreamingImportPhase[] {
+  if (!raw || raw.length === 0) return [];
+  const out = new Set<StreamingImportPhase>();
+  for (const entry of raw) {
+    const normalized = String(entry).trim().toLowerCase();
+    const mapped = normalized === "retired_entities" ? "retired" : normalized;
+    if (!(STREAMING_IMPORT_PHASES as readonly string[]).includes(mapped)) {
+      throw new CortexError(
+        "invalid_request",
+        `unknown import phase '${entry}' (expected ${STREAMING_IMPORT_PHASES.join(", ")})`,
+      );
+    }
+    out.add(mapped as StreamingImportPhase);
+  }
+  return [...out];
+}
+
 function resolveDerivedFrom(
   context: PhaseContext,
   row: Record<string, unknown>,
@@ -456,6 +529,8 @@ async function recordStreamProvenance(
   const result = await context.engine.recordEvidenceBatch(inputs, context.signer);
   context.summary.evidenceCreated += result.records.length;
   context.summary.skipped += result.blocked.length + result.duplicates.length;
+  noteSkip(context.summary, "blocked_tombstone", result.blocked.length);
+  noteSkip(context.summary, "duplicate", result.duplicates.length);
   const sectionByEvidence = new Map<string, V1StreamName>();
   for (const record of result.records) {
     context.summary.evidenceIds.push(record.id);
@@ -518,6 +593,7 @@ async function runEvidencePhase(
     return;
   }
   if (total === 0) {
+    noteSkip(context.summary, "stream_absent");
     context.engine.writeGateway.transaction(() => {
       writeCheckpoint(context.engine, context.importId, context.scopeId, phase, 0, 0, true, context.now());
     });
@@ -536,6 +612,8 @@ async function runEvidencePhase(
     const result = await context.engine.recordEvidenceBatch(inputs, context.signer);
     context.summary.evidenceCreated += result.records.length;
     context.summary.skipped += result.blocked.length + result.duplicates.length;
+    noteSkip(context.summary, "blocked_tombstone", result.blocked.length);
+    noteSkip(context.summary, "duplicate", result.duplicates.length);
     const mappings: Array<{ v1Id: string; v2Id: string }> = [];
     for (const record of result.records) {
       context.summary.evidenceIds.push(record.id);
@@ -577,6 +655,7 @@ async function runEvidencePhase(
     const built = build(row, index);
     if (!built) {
       context.summary.skipped += 1;
+      noteSkip(context.summary, "missing_fields");
     } else {
       batch.push(built.input);
     }
@@ -620,6 +699,7 @@ async function runBeliefPhase(
     return;
   }
   if (total === 0) {
+    noteSkip(context.summary, "stream_absent");
     context.engine.writeGateway.transaction(() => {
       writeCheckpoint(context.engine, context.importId, context.scopeId, phase, 0, 0, true, context.now());
     });
@@ -653,6 +733,7 @@ async function runBeliefPhase(
     }
     for (const failure of result.failed) {
       context.summary.skipped += 1;
+      noteSkip(context.summary, "belief_failed");
       reportError(context.summary, `v1 ${phase} ${failure.claimKey}: ${failure.error}`);
     }
     context.engine.writeGateway.transaction(() => {
@@ -673,9 +754,18 @@ async function runBeliefPhase(
   for await (const { row, index } of streamV1Section(context.sourcePath, section)) {
     if (index < startIndex) continue;
     const derivedFrom = resolveDerivedFrom(context, row, section);
+    if (derivedFrom.length === 0) {
+      context.summary.skipped += 1;
+      noteSkip(context.summary, "missing_provenance");
+      processed = index + 1;
+      cursor = index + 1;
+      if (batch.length >= context.batchSize) await flush();
+      continue;
+    }
     const input = build(row, derivedFrom);
     if (!input) {
       context.summary.skipped += 1;
+      noteSkip(context.summary, "missing_fields");
     } else {
       batch.push(input);
     }
@@ -709,6 +799,7 @@ async function runRetiredPhase(
   const section = PHASE_SECTION[phase];
   const total = stats.get(section)?.records ?? 0;
   if (total === 0) {
+    noteSkip(context.summary, "stream_absent");
     context.engine.writeGateway.transaction(() => {
       writeCheckpoint(context.engine, context.importId, context.scopeId, phase, 0, 0, true, context.now());
     });
@@ -731,6 +822,7 @@ async function runRetiredPhase(
     const name = stringField(row, ["name", "label", "canonical_name"]);
     if (!name) {
       context.summary.skipped += 1;
+      noteSkip(context.summary, "missing_fields");
     } else {
       context.engine.forget(
         {
@@ -812,7 +904,8 @@ export async function runStreamingV1Import(
   scopeId: string,
   signer: PrincipalKeypair,
   options: StreamingV1ImportOptions = {},
-): Promise<V1ImportSummary> {
+): Promise<StreamingV1ImportSummary> {
+  const startedAt = performance.now();
   const scope = engine.getScope(scopeId);
   if (!scope) {
     throw new CortexError("scope.not_found", `scope ${scopeId} does not exist`, { scopeId });
@@ -829,7 +922,7 @@ export async function runStreamingV1Import(
   const batchSize = clampBatchSize(options.batchSize);
   const resume = options.resume !== false;
 
-  const summary: V1ImportSummary = {
+  const summary: StreamingV1ImportSummary = {
     sourcePath: zipOrNdjsonDir,
     scopeId,
     dryRun,
@@ -845,11 +938,39 @@ export async function runStreamingV1Import(
     relationsCreated: 0,
     scopesCreated: 0,
     skipped: 0,
+    skippedReasons: {},
     embeddingCompatible: true,
     warnings: [],
     errors: [],
     evidenceIds: [],
     beliefIds: [],
+    phaseTimingsMs: {},
+    totalElapsedMs: 0,
+    recordsPerSecond: 0,
+  };
+
+  const userOnProgress = options.onProgress;
+  const onProgress =
+    userOnProgress !== undefined
+      ? (event: StreamingV1ImportProgressEvent): void => {
+          userOnProgress({ ...event, elapsedMs: roundTiming(performance.now() - startedAt) });
+        }
+      : undefined;
+
+  const stats = new Map<V1StreamName, V1SectionStat>();
+  const finalizeSummary = (): StreamingV1ImportSummary => {
+    const totalElapsedMs = roundTiming(performance.now() - startedAt);
+    summary.totalElapsedMs = totalElapsedMs;
+    let totalRecords = 0;
+    for (const name of V1_STREAMS) totalRecords += stats.get(name)?.records ?? 0;
+    summary.recordsPerSecond =
+      totalElapsedMs > 0 ? roundRate(totalRecords / (totalElapsedMs / 1000)) : 0;
+    for (const phase of STREAMING_IMPORT_PHASES) {
+      if (typeof summary.phaseTimingsMs[phase] !== "number") {
+        summary.phaseTimingsMs[phase] = 0;
+      }
+    }
+    return summary;
   };
 
   // ---- step 1: fail-closed embedder safety ----
@@ -864,10 +985,11 @@ export async function runStreamingV1Import(
   summary.warnings.push(...safety.warnings);
 
   // ---- step 2: streaming stat pass (dry-run counts + compact provenance) ----
-  const stats = new Map<V1StreamName, V1SectionStat>();
-  for (const name of V1_STREAMS) {
-    stats.set(name, await statV1Section(zipOrNdjsonDir, name));
-  }
+  await timePhase(summary.phaseTimingsMs, "stat", async () => {
+    for (const name of V1_STREAMS) {
+      stats.set(name, await statV1Section(zipOrNdjsonDir, name));
+    }
+  });
   summary.collections = stats.get("collections")?.records ?? 0;
   summary.documents = stats.get("documents")?.records ?? 0;
   summary.chunks = stats.get("chunks")?.records ?? 0;
@@ -886,13 +1008,32 @@ export async function runStreamingV1Import(
     summary.skipped = summary.retiredEntities;
     for (const phase of STREAMING_IMPORT_PHASES) {
       const total = stats.get(PHASE_SECTION[phase])?.records ?? 0;
-      options.onProgress?.({ phase, done: total, total, skipped: total === 0 ? true : undefined });
+      if (total === 0) noteSkip(summary, "stream_absent");
+      onProgress?.({ phase, done: total, total, skipped: total === 0 ? true : undefined });
     }
-    return summary;
+    return finalizeSummary();
   }
 
   // ---- step 3: additive checkpoint + id-map tables ----
-  ensureImportTables(engine);
+  await timePhase(summary.phaseTimingsMs, "setup", () => {
+    ensureImportTables(engine);
+    const resetPhases = normalizeResetPhases(options.resetPhases);
+    const phasesToReset =
+      options.forceReimport === true ? [...STREAMING_IMPORT_PHASES] : resetPhases;
+    if (phasesToReset.length > 0) {
+      // Only checkpoint rows are cleared: evidence, beliefs, tombstones (OB-09)
+      // and the v1→v2 id map stay exactly where they were.
+      engine.writeGateway.transaction(() => {
+        for (const phase of phasesToReset) {
+          engine.writeGateway.run(
+            `DELETE FROM import_checkpoints
+             WHERE import_id = ? AND scope_id = ? AND phase = ?`,
+            [importId, scopeId, phase],
+          );
+        }
+      });
+    }
+  });
   const context: PhaseContext = {
     engine,
     signer,
@@ -906,14 +1047,17 @@ export async function runStreamingV1Import(
     keepStreamAnchors: options.keepStreamAnchors === true,
     now: () => Date.now(),
     summary,
-    onProgress: options.onProgress,
+    onProgress,
     streamEvidence: new Map<V1StreamName, string>(),
   };
   // ---- step 4: compact stream provenance evidence ----
-  await recordStreamProvenance(context, stats);
+  await timePhase(summary.phaseTimingsMs, "provenance", () =>
+    recordStreamProvenance(context, stats),
+  );
 
   // ---- step 5: batched, checkpointed phases ----
-  await runEvidencePhase(context, "documents", stats, (row, index) => {
+  await timePhase(summary.phaseTimingsMs, "documents", () =>
+    runEvidencePhase(context, "documents", stats, (row, index) => {
     const documentId =
       stringField(row, ["id", "document_id", "doc_id", "slug"]) ?? `doc_${index}`;
     const content =
@@ -930,146 +1074,155 @@ export async function runStreamingV1Import(
       },
       v1Id: documentId,
     };
-  });
+    }),
+  );
 
-  await runEvidencePhase(context, "chunks", stats, (row, index) => {
-    // v1.0 writes chunk rows as `{ chunk: { id, content, ... }, document_id }`.
-    // Unwrap the nested object and lift the row-level document_id so real v1
-    // exports import without mirrored top-level fields. Flat rows still work.
-    const nested = row["chunk"];
-    const liftedDocumentId =
-      typeof row["document_id"] === "string" ? { document_id: row["document_id"] } : {};
-    const chunk: Record<string, unknown> =
-      typeof nested === "object" && nested !== null && !Array.isArray(nested)
-        ? { ...liftedDocumentId, ...(nested as Record<string, unknown>) }
-        : row;
-    const text = stringField(chunk, ["text", "content", "chunk", "body"]);
-    if (!text) return undefined;
-    const chunkId = stringField(chunk, ["id", "chunk_id"]) ?? `chunk_${index}`;
-    const documentId = stringField(chunk, ["document_id", "doc_id", "documentId"]);
-    const sourceUri =
-      stringField(chunk, ["uri", "url", "source_uri"]) ??
-      `v1://${context.sourceName}/chunks.ndjson#${chunkId}`;
-    return {
-      input: {
-        scopeId,
-        content: text,
-        sourceUri,
-        sourceClass: "v1_chunk",
-        assertedBy: context.assertedBy,
-        metadata: { v1ChunkId: chunkId, ...(documentId ? { documentId } : {}) },
-      },
-      v1Id: chunkId,
-    };
-  });
+  await timePhase(summary.phaseTimingsMs, "chunks", () =>
+    runEvidencePhase(context, "chunks", stats, (row, index) => {
+      // v1.0 writes chunk rows as `{ chunk: { id, content, ... }, document_id }`.
+      // Unwrap the nested object and lift the row-level document_id so real v1
+      // exports import without mirrored top-level fields. Flat rows still work.
+      const nested = row["chunk"];
+      const liftedDocumentId =
+        typeof row["document_id"] === "string" ? { document_id: row["document_id"] } : {};
+      const chunk: Record<string, unknown> =
+        typeof nested === "object" && nested !== null && !Array.isArray(nested)
+          ? { ...liftedDocumentId, ...(nested as Record<string, unknown>) }
+          : row;
+      const text = stringField(chunk, ["text", "content", "chunk", "body"]);
+      if (!text) return undefined;
+      const chunkId = stringField(chunk, ["id", "chunk_id"]) ?? `chunk_${index}`;
+      const documentId = stringField(chunk, ["document_id", "doc_id", "documentId"]);
+      const sourceUri =
+        stringField(chunk, ["uri", "url", "source_uri"]) ??
+        `v1://${context.sourceName}/chunks.ndjson#${chunkId}`;
+      return {
+        input: {
+          scopeId,
+          content: text,
+          sourceUri,
+          sourceClass: "v1_chunk",
+          assertedBy: context.assertedBy,
+          metadata: { v1ChunkId: chunkId, ...(documentId ? { documentId } : {}) },
+        },
+        v1Id: chunkId,
+      };
+    }),
+  );
 
-  await runBeliefPhase(context, "entities", stats, (row, derivedFrom) => {
-    if (derivedFrom.length === 0) return undefined;
-    const name = stringField(row, ["name", "label", "canonical_name", "title"]);
-    if (!name) return undefined;
-    const description = stringField(row, ["description", "summary", "text"]) ?? name;
-    const kind = stringField(row, ["type", "kind"]);
-    return {
-      scopeId,
-      kind: "entity",
-      claimKey: `entity:${normalizeValueText(name)}`,
-      content: description,
-      derivedFrom,
-      entities: [{ name, ...(kind ? { kind } : {}) }],
-      builderModel: "v1-import",
-      builderEndpoint: "cortex-v1",
-      metadata: { v1EntityId: stringField(row, ["id", "entity_id"]) ?? name },
-    };
-  });
-
-  await runBeliefPhase(
-    context,
-    "relationships",
-    stats,
-    (row, derivedFrom) => {
+  await timePhase(summary.phaseTimingsMs, "entities", () =>
+    runBeliefPhase(context, "entities", stats, (row, derivedFrom) => {
       if (derivedFrom.length === 0) return undefined;
-      const source = stringField(row, ["source", "from", "source_entity", "subject"]);
-      const target = stringField(row, ["target", "to", "target_entity", "object"]);
-      const predicate = stringField(row, [
-        "rel_type",
-        "type",
-        "predicate",
-        "relation",
-        "label",
-      ]);
-      if (!source || !target || !predicate) return undefined;
-      const content =
-        stringField(row, ["description", "summary", "text"]) ??
-        `${source} ${predicate} ${target}`;
+      const name = stringField(row, ["name", "label", "canonical_name", "title"]);
+      if (!name) return undefined;
+      const description = stringField(row, ["description", "summary", "text"]) ?? name;
+      const kind = stringField(row, ["type", "kind"]);
       return {
         scopeId,
-        kind: "relation",
-        claimKey: `relation:${normalizeValueText(source)}:${normalizeValueText(predicate)}:${normalizeValueText(target)}`,
-        content,
+        kind: "entity",
+        claimKey: `entity:${normalizeValueText(name)}`,
+        content: description,
         derivedFrom,
-        entities: [source, target],
-        relations: [{ from: source, predicate, to: target }],
+        entities: [{ name, ...(kind ? { kind } : {}) }],
         builderModel: "v1-import",
         builderEndpoint: "cortex-v1",
+        metadata: { v1EntityId: stringField(row, ["id", "entity_id"]) ?? name },
       };
-    },
-    (created) => {
-      summary.relationsCreated += created;
-    },
+    }),
+  );
+
+  await timePhase(summary.phaseTimingsMs, "relationships", () =>
+    runBeliefPhase(
+      context,
+      "relationships",
+      stats,
+      (row, derivedFrom) => {
+        if (derivedFrom.length === 0) return undefined;
+        const source = stringField(row, ["source", "from", "source_entity", "subject"]);
+        const target = stringField(row, ["target", "to", "target_entity", "object"]);
+        const predicate = stringField(row, [
+          "rel_type",
+          "type",
+          "predicate",
+          "relation",
+          "label",
+        ]);
+        if (!source || !target || !predicate) return undefined;
+        const content =
+          stringField(row, ["description", "summary", "text"]) ??
+          `${source} ${predicate} ${target}`;
+        return {
+          scopeId,
+          kind: "relation",
+          claimKey: `relation:${normalizeValueText(source)}:${normalizeValueText(predicate)}:${normalizeValueText(target)}`,
+          content,
+          derivedFrom,
+          entities: [source, target],
+          relations: [{ from: source, predicate, to: target }],
+          builderModel: "v1-import",
+          builderEndpoint: "cortex-v1",
+        };
+      },
+      (created) => {
+        summary.relationsCreated += created;
+      },
+    ),
   );
 
   const communityMeta = new Map<string, { name: string; entityNames: string[] }>();
-  await runBeliefPhase(
-    context,
-    "communities",
-    stats,
-    (row, derivedFrom) => {
-      if (derivedFrom.length === 0) return undefined;
-      const name =
-        stringField(row, ["name", "title", "id", "community_id"]) ?? "community";
-      const content =
-        stringField(row, ["summary", "description", "content", "text"]) ?? JSON.stringify(row);
-      const entityNames = stringArrayField(row, [
-        "entities",
-        "members",
-        "entity_names",
-        "entityNames",
-      ]);
-      const claimKey = `community:${normalizeValueText(name)}`;
-      communityMeta.set(`${claimKey}\u0000${content}`, { name, entityNames });
-      return {
-        scopeId,
-        kind: "community",
-        claimKey,
-        content,
-        derivedFrom,
-        builderModel: "v1-import",
-        builderEndpoint: "cortex-v1",
-      };
-    },
-    undefined,
-    (entries) => {
-      // `community_summaries` (and its FTS mirror) are populated immediately on
-      // import, so the review UI and `searchCommunitySummaries()` have content
-      // the moment the phase commits, and `pruneOrphanedCommunitySummaries()`
-      // keeps them because they carry the imported belief id.
-      for (const { input, belief } of entries) {
-        const meta = communityMeta.get(`${input.claimKey}\u0000${input.content}`);
-        const name = meta?.name ?? input.claimKey.replace(/^community:/u, "");
-        engine.enrichmentStore.upsertCommunitySummary({
+  await timePhase(summary.phaseTimingsMs, "communities", () =>
+    runBeliefPhase(
+      context,
+      "communities",
+      stats,
+      (row, derivedFrom) => {
+        if (derivedFrom.length === 0) return undefined;
+        const name =
+          stringField(row, ["name", "title", "id", "community_id"]) ?? "community";
+        const content =
+          stringField(row, ["summary", "description", "content", "text"]) ?? JSON.stringify(row);
+        const entityNames = stringArrayField(row, [
+          "entities",
+          "members",
+          "entity_names",
+          "entityNames",
+        ]);
+        const claimKey = `community:${normalizeValueText(name)}`;
+        communityMeta.set(`${claimKey}\u0000${content}`, { name, entityNames });
+        return {
           scopeId,
-          communityId: `v1:${normalizeValueText(name)}`,
-          title: name,
-          summary: input.content,
-          entityNames: meta?.entityNames ?? [],
-          evidenceIds: [...(input.derivedFrom ?? [])],
-          size: input.derivedFrom?.length ?? 0,
-          cohesion: 0,
-          beliefId: belief.id,
-          modelId: "v1-import",
-        });
-      }
-    },
+          kind: "community",
+          claimKey,
+          content,
+          derivedFrom,
+          builderModel: "v1-import",
+          builderEndpoint: "cortex-v1",
+        };
+      },
+      undefined,
+      (entries) => {
+        // `community_summaries` (and its FTS mirror) are populated immediately on
+        // import, so the review UI and `searchCommunitySummaries()` have content
+        // the moment the phase commits, and `pruneOrphanedCommunitySummaries()`
+        // keeps them because they carry the imported belief id.
+        for (const { input, belief } of entries) {
+          const meta = communityMeta.get(`${input.claimKey}\u0000${input.content}`);
+          const name = meta?.name ?? input.claimKey.replace(/^community:/u, "");
+          engine.enrichmentStore.upsertCommunitySummary({
+            scopeId,
+            communityId: `v1:${normalizeValueText(name)}`,
+            title: name,
+            summary: input.content,
+            entityNames: meta?.entityNames ?? [],
+            evidenceIds: [...(input.derivedFrom ?? [])],
+            size: input.derivedFrom?.length ?? 0,
+            cohesion: 0,
+            beliefId: belief.id,
+            modelId: "v1-import",
+          });
+        }
+      },
+    ),
   );
 
   // §2.3: incidence degrees are maintained incrementally by `insertRelation`;
@@ -1077,10 +1230,12 @@ export async function runStreamingV1Import(
   // also runs on a resumed run that skipped the phase but whose scope already
   // holds relations.
   if (summary.relationsCreated > 0 || summary.relationships > 0) {
-    engine.recomputeScopeDegrees(scopeId);
+    await timePhase(summary.phaseTimingsMs, "recomputeDegrees", () =>
+      engine.recomputeScopeDegrees(scopeId),
+    );
   }
 
-  await runRetiredPhase(context, stats);
+  await timePhase(summary.phaseTimingsMs, "retired", () => runRetiredPhase(context, stats));
 
-  return summary;
+  return finalizeSummary();
 }

@@ -1,0 +1,145 @@
+---
+title: Accountability and deletion
+description: 41/41 conformance checks with 41/41 positive controls, tamper detection across evidence and beliefs, crypto-shredding and offline Ed25519 deletion certificates, equal-or-down integrity propagation, citation and verbatim quote verification, and the documented limits of backups and unacknowledged offline replicas.
+---
+
+## Conformance: 41/41 with mandatory positive controls
+
+The conformance suite is a deterministic, judge-free, offline, account-free
+pass/fail matrix. It reports a matrix naming every check — never a blended
+percentage — and every refusal, absence or upper-bound assertion carries a
+mandatory positive control. A pass with an unfired control is an error.
+
+| Suite | Passed | Total | Positive controls |
+| --- | ---: | ---: | ---: |
+| deletion-13 | 13 | 13 | 13/13 |
+| acceptance-20 | 20 | 20 | 20/20 |
+| poisoning-8 | 8 | 8 | 8/8 |
+| **Frozen core total** | **41** | **41** | **41/41** |
+| multi-scope (reported separately) | 9 | 9 | 9/9 |
+
+The 9 paired multi-scope checks are reported separately so the frozen core
+total stays comparable. Highlights verified by the matrix:
+
+- **Deletion cascade:** `forget({ cryptoShred: true })` wipes the evidence
+  payload (`content = null`), zeroes its encryption keys, writes a tombstone and
+  an auditable `forget` entry; the target is unreachable from recall, FTS,
+  vectors, entity links, relations, exported markdown and sync bundles;
+  re-feeding the same source is rejected with `tombstone_blocked`.
+- **Tombstone hardening:** five-year TTL/prune survival, six look-alike key
+  normalization attacks (case, accents, Cyrillic and Greek homoglyphs, fullwidth
+  and punctuation variants) all blocked; re-extraction stays inactive.
+- **Acceptance and provenance:** a real verbatim quote resolves with
+  `quoteVerified = true`; a fabricated quote is refused with `quote_not_found`;
+  unregistered writers are refused; direct row tampering is detected by
+  `verifyAuditChain()`; a model cannot claim human approval authority; `k` is a
+  strict upper bound; recall context is a single data-only fence with
+  `instruction = false`.
+- **Poisoning resistance:** Sybil corroboration under one human owner stays
+  provisional; untrusted evidence keeps `untrusted_external` through belief and
+  summary; injected bridge weight is bounded below the verified bridge (at most
+  0.1×, excluded from community summaries and PPR); double-claimed work orders
+  and implicit cross-key contradictions are caught.
+
+## Tamper detection
+
+`verifyAuditChain()` verifies the hash-chained audit log together with signed
+evidence and belief payloads and returns `ok`, the exact violation and — as
+additive timing fields — `elapsedMs` plus per-phase timings. Negative tamper
+tests mutate evidence content, hashes and signatures; belief content,
+`integrity` and derivation links; partial rows; and audit-log links, and assert
+that every covered mutation is rejected with the exact named violation.
+
+Belief `integrity` is included in belief signing and payload verification. Rows
+written before integrity signing are detected with a clean
+backwards-compatible legacy path rather than silently treated as verified, and
+newly signed rows fail on any integrity mutation.
+
+### Incremental verification is explicitly labeled
+
+`verifyAuditChain({ mode: "incremental", sinceSeq })` verifies new audit rows,
+signatures and newly written records since a signed checkpoint. It always
+returns `coverage: "incremental"` and
+`fullVerificationRequiredForHistoricalTamper: true`, so an incremental pass can
+never masquerade as a full historical scan.
+
+## Crypto-shredding and offline deletion certificates
+
+A `forget()` leaves three durable, independently verifiable artefacts: a signed
+value-keyed tombstone, a hash-chained `forget` audit entry and a retracted/wiped
+evidence row. A signed deletion certificate (`cortex/deletion-certificate@1`)
+bundles them into one portable, content-free receipt for auditors and data
+protection officers:
+
+- `certificateId` (`dcert_` plus the first 16 hex of the payload hash),
+  `issuedAt`, `issuerPrincipalId`, `issuerPublicKeyPem`, `scopeId`,
+  `tombstoneId`, normalized SHA-256 `valueHash`, optional `targetId`, `reason`,
+  `tombstoneCreatedAt`, `tombstoneSignature`, `tombstoneSignedBy`,
+  `cryptoShredded`, `auditEntrySeq`, `auditEntryHash`, `auditPrevHash` and
+  `auditChainVerified`.
+- `payloadHash` is SHA-256 over the canonical JSON payload and `signature` is
+  the issuer's Ed25519 signature over that hash. No plaintext, ciphertext or key
+  material appears in the certificate.
+- `verifyDeletionCertificate()` is a pure offline function with zero database
+  access. It independently verifies the tombstone signature, the audit entry
+  hash and signature, the key-destruction attestation and the Ed25519
+  certificate signature, and covers belief-only retractions cleanly.
+- Negative tamper tests mutate each field, signature and hash and assert the
+  offline verifier rejects every mutation.
+
+## Equal-or-down integrity propagation
+
+Untrusted content must never be laundered into trust as it flows from evidence
+to belief to community summary:
+
+- An untrusted evidence row can only yield a belief at the same or lower
+  integrity (`untrusted_external` never upgrades to `trusted`).
+- Community summaries are built only from eligible evidence; ineligible or
+  untrusted evidence is excluded.
+- Injected external bridge edges are weighted at most 0.1× the verified bridge
+  (each gain and link edge bounded), excluded by `excludeUntrusted`, and PPR
+  ranking keeps the verified bridge above the poisoned one.
+- `untrusted_external` survives quote verification, summary generation and
+  export; a poisoned source cannot gain standing through Sybil corroboration
+  under a single human owner.
+
+## Citation and verbatim quote verification
+
+Every belief quote must appear **verbatim** as a substring of its parent
+evidence. Verification is `evidence_id`-scoped and reports an explicit cause
+when a citation cannot be resolved:
+
+- `quote_not_found` — the quote text is absent from the parent evidence;
+- `quote_not_verbatim` — the quote matches only after normalization or
+  paraphrasing, not byte-for-byte;
+- `parent_missing` — the cited evidence row does not exist;
+- `parent_cross_scope` — the cited evidence lives in another scope;
+- `parent_retracted` — the parent evidence was retracted or crypto-shredded;
+- `parent_mismatch` — the cited evidence id does not belong to the assertion.
+
+Each returned citation carries `quoteVerified`; extraction telemetry reports
+`quoteDropped / extracted` denominators alongside `citations_unresolved` cause
+counts. In the canonical Tier D run, enrichment processed 1,776 active evidence
+chunks: 1,762 were enriched, 13 were skipped as low-signal stubs and 1 failed (see
+[Known limitations](/benchmarks/known-limitations)), and **0 quotes were
+dropped**.
+
+## Documented limits
+
+- **Pre-deletion backups:** a backup taken before a deletion retains what it
+  held — including the evidence ciphertext and key state if the backup predates
+  key destruction. Tombstone sync and a restored-engine check do not retroactively
+  erase an old archive; retire or re-shred pre-deletion backups explicitly.
+- **Unacknowledged offline replicas:** deletion cascades to live resources and
+  to replicas that synchronize tombstones. A replica that has never
+  acknowledged tombstone sync — or an exported copy nobody reconnects — still
+  holds its local copy until it syncs or is destroyed. Cortex cannot remotely
+  erase a copy it does not control, and the public claim is scoped accordingly.
+- **Incremental verification coverage:** incremental verification covers rows
+  since a signed checkpoint only and says so in its result; historical tamper
+  requires a full `verifyAuditChain()` scan.
+- **Legacy belief rows:** rows written before belief-integrity signing are
+  detected as legacy and reported explicitly, not silently upgraded.
+- **Conformance scope:** the 41/41 matrix proves the listed invariants on its
+  deterministic scenarios; it is not a proof of every possible attack. The
+  9 multi-scope checks are reported separately and are not folded into 41/41.

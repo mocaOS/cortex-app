@@ -1,0 +1,1788 @@
+{
+  "schema": "cortex/reconciliation-receipt@1",
+  "generatedFor": "Wave 45-49 Group B-08 — Dec 11 vs Dec 17 reconciliation and causal forensics",
+  "executedAt": "2026-12-17T14:38:09.932Z",
+  "scale": "standard",
+  "mock": false,
+  "sourceArtifacts": {
+    "reconciliation": "paired per-query reconciliation of Dec 11 (2f7e6bd) vs Dec 17 (d2bcf9f) query dumps",
+    "snapshotCompatibility": "archived tier-ladder SQLite snapshot compatibility matrix (28 matched pairs)",
+    "crosslingualForensics": "crosslingual_semantic rank-inversion, stored-vector drift and git forensics",
+    "canonicalLadderReceipt": "evals/tier-ladder/results/tier-comparison.json"
+  },
+  "canonicalRun": {
+    "beforeCommit": "2f7e6bd",
+    "intermediateCommit": "9a21ead",
+    "canonicalCommit": "d2bcf9f",
+    "releaseTag": "v2.0.1",
+    "executedAt": "2026-12-17T14:38:09.932Z",
+    "scale": "standard",
+    "mock": false,
+    "canonical": "d2bcf9f",
+    "historicalReceipts": [
+      {
+        "commit": "2f7e6bd",
+        "date": "2026-12-11",
+        "role": "historical",
+        "note": "Dec 11 clean standard receipt preserved as a historical receipt (Tier D 5-core 93.86); not canonical."
+      },
+      {
+        "commit": "9a21ead",
+        "date": "2026-12-12",
+        "role": "historical",
+        "note": "Dec 12 intermediate ladder receipt preserved as a historical receipt; not canonical."
+      }
+    ]
+  },
+  "answer": {
+    "question": "Which ladder run is canonical, and is the Dec 11 to Dec 17 shift noise or a leg-separation/abstention trade-off?",
+    "canonicalRun": "d2bcf9f (release tag v2.0.1), executed 2026-12-17T14:38:09.932Z",
+    "shift": "noise at the composite level (all four tiers inconclusive; every 95% CI spans zero), with one causal non-noise change on crosslingual_semantic",
+    "tradeOff": "Not a leg-separation or abstention trade-off; all four cross-lingual flips are rank-1<->2 swaps with Recall@5 preserved at 100% and no abstentions",
+    "verdict": "inconclusive",
+    "verdictRationale": "Headline (Tier D, all suites): Bootstrap 95% CI spans zero (n=280, mean Δ +0.0010, 95% CI [-0.0109, 0.0129], sign-test p=0.3374, W/L/T 49/39/192)."
+  },
+  "queryDumpReconciliation": {
+    "bootstrap": {
+      "seed": 42,
+      "resamples": 2000
+    },
+    "records": {
+      "before": 1120,
+      "after": 1120,
+      "matched": 1120
+    },
+    "overall": {
+      "n": 1120,
+      "beforeMean": 0.769407,
+      "afterMean": 0.768138,
+      "meanDelta": -0.001269,
+      "wins": 141,
+      "losses": 122,
+      "ties": 857,
+      "signTestP": 0.266995772819,
+      "ci95Delta": [
+        -0.0057,
+        0.003309
+      ],
+      "verdict": "inconclusive"
+    },
+    "headlineVerdict": "inconclusive",
+    "tiers": [
+      {
+        "tier": "A",
+        "overall": {
+          "n": 280,
+          "beforeMean": 0.676262,
+          "afterMean": 0.677331,
+          "meanDelta": 0.001069,
+          "wins": 4,
+          "losses": 3,
+          "ties": 273,
+          "signTestP": 1,
+          "ci95Delta": [
+            -0.000938,
+            0.003765
+          ],
+          "verdict": "inconclusive"
+        },
+        "bySuite": [
+          {
+            "suite": "musique_2wiki",
+            "n": 40,
+            "beforeMean": 0.765048,
+            "afterMean": 0.76558,
+            "meanDelta": 0.000531,
+            "wins": 1,
+            "losses": 1,
+            "ties": 38,
+            "signTestP": 1,
+            "ci95Delta": [
+              -0.002479,
+              0.004604
+            ],
+            "verdict": "inconclusive"
+          },
+          {
+            "suite": "beir_scifact",
+            "n": 60,
+            "beforeMean": 0.73728,
+            "afterMean": 0.743254,
+            "meanDelta": 0.005973,
+            "wins": 2,
+            "losses": 0,
+            "ties": 58,
+            "signTestP": 0.5,
+            "ci95Delta": [
+              0,
+              0.017919
+            ],
+            "verdict": "inconclusive"
+          },
+          {
+            "suite": "longmemeval",
+            "n": 40,
+            "beforeMean": 0.764366,
+            "afterMean": 0.762359,
+            "meanDelta": -0.002007,
+            "wins": 1,
+            "losses": 2,
+            "ties": 37,
+            "signTestP": 1,
+            "ci95Delta": [
+              -0.008028,
+              0.004014
+            ],
+            "verdict": "inconclusive"
+          },
+          {
+            "suite": "crosslingual_semantic",
+            "n": 30,
+            "beforeMean": 0.427982,
+            "afterMean": 0.427982,
+            "meanDelta": 0,
+            "wins": 0,
+            "losses": 0,
+            "ties": 30,
+            "signTestP": 1,
+            "ci95Delta": [
+              0,
+              0
+            ],
+            "verdict": "inconclusive"
+          },
+          {
+            "suite": "graphrag_governance",
+            "n": 30,
+            "beforeMean": 0.643236,
+            "afterMean": 0.643236,
+            "meanDelta": 0,
+            "wins": 0,
+            "losses": 0,
+            "ties": 30,
+            "signTestP": 1,
+            "ci95Delta": [
+              0,
+              0
+            ],
+            "verdict": "inconclusive"
+          },
+          {
+            "suite": "multihop_hidden_bridge",
+            "n": 40,
+            "beforeMean": 0.503914,
+            "afterMean": 0.503914,
+            "meanDelta": 0,
+            "wins": 0,
+            "losses": 0,
+            "ties": 40,
+            "signTestP": 1,
+            "ci95Delta": [
+              0,
+              0
+            ],
+            "verdict": "inconclusive"
+          },
+          {
+            "suite": "crossdoc_synthesis",
+            "n": 40,
+            "beforeMean": 0.791172,
+            "afterMean": 0.791172,
+            "meanDelta": 0,
+            "wins": 0,
+            "losses": 0,
+            "ties": 40,
+            "signTestP": 1,
+            "ci95Delta": [
+              0,
+              0
+            ],
+            "verdict": "inconclusive"
+          }
+        ],
+        "blocks": {
+          "external": {
+            "suites": [
+              "musique_2wiki",
+              "beir_scifact",
+              "longmemeval"
+            ],
+            "beforeComposite": 0.755565,
+            "afterComposite": 0.757064,
+            "compositeDelta": 0.001499,
+            "paired": {
+              "n": 140,
+              "beforeMean": 0.752953,
+              "afterMean": 0.755091,
+              "meanDelta": 0.002138,
+              "wins": 4,
+              "losses": 3,
+              "ties": 133,
+              "signTestP": 1,
+              "ci95Delta": [
+                -0.00172,
+                0.007321
+              ],
+              "verdict": "inconclusive"
+            }
+          },
+          "cortexAuthored": {
+            "suites": [
+              "crosslingual_semantic",
+              "graphrag_governance",
+              "multihop_hidden_bridge",
+              "crossdoc_synthesis"
+            ],
+            "beforeComposite": 0.591576,
+            "afterComposite": 0.591576,
+            "compositeDelta": 0,
+            "paired": {
+              "n": 140,
+              "beforeMean": 0.599572,
+              "afterMean": 0.599572,
+              "meanDelta": 0,
+              "wins": 0,
+              "losses": 0,
+              "ties": 140,
+              "signTestP": 1,
+              "ci95Delta": [
+                0,
+                0
+              ],
+              "verdict": "inconclusive"
+            }
+          },
+          "core5": {
+            "suites": [
+              "musique_2wiki",
+              "beir_scifact",
+              "longmemeval",
+              "crosslingual_semantic",
+              "graphrag_governance"
+            ],
+            "beforeComposite": 0.667582,
+            "afterComposite": 0.668482,
+            "compositeDelta": 0.0009,
+            "paired": {
+              "n": 200,
+              "beforeMean": 0.68775,
+              "afterMean": 0.689247,
+              "meanDelta": 0.001497,
+              "wins": 4,
+              "losses": 3,
+              "ties": 193,
+              "signTestP": 1,
+              "ci95Delta": [
+                -0.001153,
+                0.005125
+              ],
+              "verdict": "inconclusive"
+            }
+          },
+          "all7": {
+            "suites": [
+              "musique_2wiki",
+              "beir_scifact",
+              "longmemeval",
+              "crosslingual_semantic",
+              "graphrag_governance",
+              "multihop_hidden_bridge",
+              "crossdoc_synthesis"
+            ],
+            "beforeComposite": 0.661857,
+            "afterComposite": 0.6625,
+            "compositeDelta": 0.000643,
+            "paired": {
+              "n": 280,
+              "beforeMean": 0.676262,
+              "afterMean": 0.677331,
+              "meanDelta": 0.001069,
+              "wins": 4,
+              "losses": 3,
+              "ties": 273,
+              "signTestP": 1,
+              "ci95Delta": [
+                -0.000938,
+                0.003765
+              ],
+              "verdict": "inconclusive"
+            }
+          },
+          "multihopBlock": {
+            "suites": [
+              "musique_2wiki",
+              "multihop_hidden_bridge",
+              "crossdoc_synthesis"
+            ],
+            "beforeComposite": 0.686711,
+            "afterComposite": 0.686889,
+            "compositeDelta": 0.000178,
+            "paired": {
+              "n": 120,
+              "beforeMean": 0.686712,
+              "afterMean": 0.686889,
+              "meanDelta": 0.000177,
+              "wins": 1,
+              "losses": 1,
+              "ties": 118,
+              "signTestP": 1,
+              "ci95Delta": [
+                -0.001003,
+                0.001535
+              ],
+              "verdict": "inconclusive"
+            }
+          }
+        }
+      },
+      {
+        "tier": "B",
+        "overall": {
+          "n": 280,
+          "beforeMean": 0.713079,
+          "afterMean": 0.71018,
+          "meanDelta": -0.002899,
+          "wins": 45,
+          "losses": 47,
+          "ties": 188,
+          "signTestP": 0.917040519652,
+          "ci95Delta": [
+            -0.015223,
+            0.008523
+          ],
+          "verdict": "inconclusive"
+        },
+        "bySuite": [
+          {
+            "suite": "musique_2wiki",
+            "n": 40,
+            "beforeMean": 0.775439,
+            "afterMean": 0.765549,
+            "meanDelta": -0.00989,
+            "wins": 5,
+            "losses": 5,
+            "ties": 30,
+            "signTestP": 1,
+            "ci95Delta": [
+              -0.030164,
+              0.005955
+            ],
+            "verdict": "inconclusive"
+          },
+          {
+            "suite": "beir_scifact",
+            "n": 60,
+            "beforeMean": 0.795711,
+            "afterMean": 0.766674,
+            "meanDelta": -0.029037,
+            "wins": 4,
+            "losses": 11,
+            "ties": 45,
+            "signTestP": 0.118469238281,
+            "ci95Delta": [
+              -0.060971,
+              -0.000292
+            ],
+            "verdict": "regressed"
+          },
+          {
+            "suite": "longmemeval",
+            "n": 40,
+            "beforeMean": 0.814424,
+            "afterMean": 0.830871,
+            "meanDelta": 0.016446,
+            "wins": 5,
+            "losses": 1,
+            "ties": 34,
+            "signTestP": 0.21875,
+            "ci95Delta": [
+              0.002304,
+              0.0356
+            ],
+            "verdict": "improved"
+          },
+          {
+            "suite": "crosslingual_semantic",
+            "n": 30,
+            "beforeMean": 0.531264,
+            "afterMean": 0.492744,
+            "meanDelta": -0.03852,
+            "wins": 4,
+            "losses": 5,
+            "ties": 21,
+            "signTestP": 1,
+            "ci95Delta": [
+              -0.099347,
+              0.014978
+            ],
+            "verdict": "inconclusive"
+          },
+          {
+            "suite": "graphrag_governance",
+            "n": 30,
+            "beforeMean": 0.656868,
+            "afterMean": 0.664762,
+            "meanDelta": 0.007894,
+            "wins": 6,
+            "losses": 4,
+            "ties": 20,
+            "signTestP": 0.75390625,
+            "ci95Delta": [
+              -0.009901,
+              0.029258
+            ],
+            "verdict": "inconclusive"
+          },
+          {
+            "suite": "multihop_hidden_bridge",
+            "n": 40,
+            "beforeMean": 0.567928,
+            "afterMean": 0.585014,
+            "meanDelta": 0.017086,
+            "wins": 13,
+            "losses": 7,
+            "ties": 20,
+            "signTestP": 0.263175964355,
+            "ci95Delta": [
+              -0.01608,
+              0.050636
+            ],
+            "verdict": "inconclusive"
+          },
+          {
+            "suite": "crossdoc_synthesis",
+            "n": 40,
+            "beforeMean": 0.749096,
+            "afterMean": 0.771682,
+            "meanDelta": 0.022586,
+            "wins": 8,
+            "losses": 14,
+            "ties": 18,
+            "signTestP": 0.28627872467,
+            "ci95Delta": [
+              -0.009843,
+              0.066808
+            ],
+            "verdict": "inconclusive"
+          }
+        ],
+        "blocks": {
+          "external": {
+            "suites": [
+              "musique_2wiki",
+              "beir_scifact",
+              "longmemeval"
+            ],
+            "beforeComposite": 0.795191,
+            "afterComposite": 0.787698,
+            "compositeDelta": -0.007493,
+            "paired": {
+              "n": 140,
+              "beforeMean": 0.795266,
+              "afterMean": 0.784695,
+              "meanDelta": -0.010571,
+              "wins": 14,
+              "losses": 17,
+              "ties": 109,
+              "signTestP": 0.720100131817,
+              "ci95Delta": [
+                -0.026062,
+                0.00466
+              ],
+              "verdict": "inconclusive"
+            }
+          },
+          "cortexAuthored": {
+            "suites": [
+              "crosslingual_semantic",
+              "graphrag_governance",
+              "multihop_hidden_bridge",
+              "crossdoc_synthesis"
+            ],
+            "beforeComposite": 0.626289,
+            "afterComposite": 0.628551,
+            "compositeDelta": 0.002262,
+            "paired": {
+              "n": 140,
+              "beforeMean": 0.630892,
+              "afterMean": 0.635665,
+              "meanDelta": 0.004772,
+              "wins": 31,
+              "losses": 30,
+              "ties": 79,
+              "signTestP": 1,
+              "ci95Delta": [
+                -0.013692,
+                0.025318
+              ],
+              "verdict": "inconclusive"
+            }
+          },
+          "core5": {
+            "suites": [
+              "musique_2wiki",
+              "beir_scifact",
+              "longmemeval",
+              "crosslingual_semantic",
+              "graphrag_governance"
+            ],
+            "beforeComposite": 0.714741,
+            "afterComposite": 0.70412,
+            "compositeDelta": -0.010621,
+            "paired": {
+              "n": 200,
+              "beforeMean": 0.734906,
+              "afterMean": 0.722912,
+              "meanDelta": -0.011994,
+              "wins": 24,
+              "losses": 26,
+              "ties": 150,
+              "signTestP": 0.887724827341,
+              "ci95Delta": [
+                -0.026075,
+                0.001792
+              ],
+              "verdict": "inconclusive"
+            }
+          },
+          "all7": {
+            "suites": [
+              "musique_2wiki",
+              "beir_scifact",
+              "longmemeval",
+              "crosslingual_semantic",
+              "graphrag_governance",
+              "multihop_hidden_bridge",
+              "crossdoc_synthesis"
+            ],
+            "beforeComposite": 0.698676,
+            "afterComposite": 0.696757,
+            "compositeDelta": -0.001919,
+            "paired": {
+              "n": 280,
+              "beforeMean": 0.713079,
+              "afterMean": 0.71018,
+              "meanDelta": -0.002899,
+              "wins": 45,
+              "losses": 47,
+              "ties": 188,
+              "signTestP": 0.917040519652,
+              "ci95Delta": [
+                -0.015223,
+                0.008523
+              ],
+              "verdict": "inconclusive"
+            }
+          },
+          "multihopBlock": {
+            "suites": [
+              "musique_2wiki",
+              "multihop_hidden_bridge",
+              "crossdoc_synthesis"
+            ],
+            "beforeComposite": 0.697488,
+            "afterComposite": 0.707415,
+            "compositeDelta": 0.009927,
+            "paired": {
+              "n": 120,
+              "beforeMean": 0.697488,
+              "afterMean": 0.707415,
+              "meanDelta": 0.009928,
+              "wins": 26,
+              "losses": 26,
+              "ties": 68,
+              "signTestP": 1,
+              "ci95Delta": [
+                -0.007796,
+                0.029644
+              ],
+              "verdict": "inconclusive"
+            }
+          }
+        }
+      },
+      {
+        "tier": "C",
+        "overall": {
+          "n": 280,
+          "beforeMean": 0.81266,
+          "afterMean": 0.808459,
+          "meanDelta": -0.004201,
+          "wins": 43,
+          "losses": 33,
+          "ties": 204,
+          "signTestP": 0.301872490487,
+          "ci95Delta": [
+            -0.011257,
+            0.002149
+          ],
+          "verdict": "inconclusive"
+        },
+        "bySuite": [
+          {
+            "suite": "musique_2wiki",
+            "n": 40,
+            "beforeMean": 0.818023,
+            "afterMean": 0.811713,
+            "meanDelta": -0.00631,
+            "wins": 4,
+            "losses": 8,
+            "ties": 28,
+            "signTestP": 0.3876953125,
+            "ci95Delta": [
+              -0.025295,
+              0.009866
+            ],
+            "verdict": "inconclusive"
+          },
+          {
+            "suite": "beir_scifact",
+            "n": 60,
+            "beforeMean": 0.85611,
+            "afterMean": 0.856678,
+            "meanDelta": 0.000568,
+            "wins": 2,
+            "losses": 2,
+            "ties": 56,
+            "signTestP": 1,
+            "ci95Delta": [
+              -0.001784,
+              0.004136
+            ],
+            "verdict": "inconclusive"
+          },
+          {
+            "suite": "longmemeval",
+            "n": 40,
+            "beforeMean": 0.897082,
+            "afterMean": 0.890197,
+            "meanDelta": -0.006885,
+            "wins": 3,
+            "losses": 1,
+            "ties": 36,
+            "signTestP": 0.625,
+            "ci95Delta": [
+              -0.026914,
+              0.004554
+            ],
+            "verdict": "inconclusive"
+          },
+          {
+            "suite": "crosslingual_semantic",
+            "n": 30,
+            "beforeMean": 0.975395,
+            "afterMean": 0.938488,
+            "meanDelta": -0.036907,
+            "wins": 0,
+            "losses": 3,
+            "ties": 27,
+            "signTestP": 0.25,
+            "ci95Delta": [
+              -0.073814,
+              0
+            ],
+            "verdict": "inconclusive"
+          },
+          {
+            "suite": "graphrag_governance",
+            "n": 30,
+            "beforeMean": 0.682492,
+            "afterMean": 0.683957,
+            "meanDelta": 0.001465,
+            "wins": 4,
+            "losses": 2,
+            "ties": 24,
+            "signTestP": 0.6875,
+            "ci95Delta": [
+              -0.007791,
+              0.009643
+            ],
+            "verdict": "inconclusive"
+          },
+          {
+            "suite": "multihop_hidden_bridge",
+            "n": 40,
+            "beforeMean": 0.611923,
+            "afterMean": 0.62478,
+            "meanDelta": 0.012857,
+            "wins": 20,
+            "losses": 7,
+            "ties": 13,
+            "signTestP": 0.0191572904587,
+            "ci95Delta": [
+              -0.008889,
+              0.034233
+            ],
+            "verdict": "inconclusive"
+          },
+          {
+            "suite": "crossdoc_synthesis",
+            "n": 40,
+            "beforeMean": 0.834011,
+            "afterMean": 0.830674,
+            "meanDelta": -0.003337,
+            "wins": 10,
+            "losses": 10,
+            "ties": 20,
+            "signTestP": 1,
+            "ci95Delta": [
+              -0.012956,
+              0.005053
+            ],
+            "verdict": "inconclusive"
+          }
+        ],
+        "blocks": {
+          "external": {
+            "suites": [
+              "musique_2wiki",
+              "beir_scifact",
+              "longmemeval"
+            ],
+            "beforeComposite": 0.857072,
+            "afterComposite": 0.852863,
+            "compositeDelta": -0.004209,
+            "paired": {
+              "n": 140,
+              "beforeMean": 0.856934,
+              "afterMean": 0.853408,
+              "meanDelta": -0.003527,
+              "wins": 9,
+              "losses": 11,
+              "ties": 120,
+              "signTestP": 0.823802947998,
+              "ci95Delta": [
+                -0.011342,
+                0.00302
+              ],
+              "verdict": "inconclusive"
+            }
+          },
+          "cortexAuthored": {
+            "suites": [
+              "crosslingual_semantic",
+              "graphrag_governance",
+              "multihop_hidden_bridge",
+              "crossdoc_synthesis"
+            ],
+            "beforeComposite": 0.775955,
+            "afterComposite": 0.769475,
+            "compositeDelta": -0.00648,
+            "paired": {
+              "n": 140,
+              "beforeMean": 0.768386,
+              "afterMean": 0.763511,
+              "meanDelta": -0.004875,
+              "wins": 34,
+              "losses": 22,
+              "ties": 84,
+              "signTestP": 0.140895423598,
+              "ci95Delta": [
+                -0.016843,
+                0.005536
+              ],
+              "verdict": "inconclusive"
+            }
+          },
+          "core5": {
+            "suites": [
+              "musique_2wiki",
+              "beir_scifact",
+              "longmemeval",
+              "crosslingual_semantic",
+              "graphrag_governance"
+            ],
+            "beforeComposite": 0.84582,
+            "afterComposite": 0.836207,
+            "compositeDelta": -0.009613,
+            "paired": {
+              "n": 200,
+              "beforeMean": 0.848537,
+              "afterMean": 0.840752,
+              "meanDelta": -0.007785,
+              "wins": 13,
+              "losses": 16,
+              "ties": 171,
+              "signTestP": 0.711071103811,
+              "ci95Delta": [
+                -0.016538,
+                -0.000417
+              ],
+              "verdict": "regressed"
+            }
+          },
+          "all7": {
+            "suites": [
+              "musique_2wiki",
+              "beir_scifact",
+              "longmemeval",
+              "crosslingual_semantic",
+              "graphrag_governance",
+              "multihop_hidden_bridge",
+              "crossdoc_synthesis"
+            ],
+            "beforeComposite": 0.810719,
+            "afterComposite": 0.805212,
+            "compositeDelta": -0.005507,
+            "paired": {
+              "n": 280,
+              "beforeMean": 0.81266,
+              "afterMean": 0.808459,
+              "meanDelta": -0.004201,
+              "wins": 43,
+              "losses": 33,
+              "ties": 204,
+              "signTestP": 0.301872490487,
+              "ci95Delta": [
+                -0.011257,
+                0.002149
+              ],
+              "verdict": "inconclusive"
+            }
+          },
+          "multihopBlock": {
+            "suites": [
+              "musique_2wiki",
+              "multihop_hidden_bridge",
+              "crossdoc_synthesis"
+            ],
+            "beforeComposite": 0.754652,
+            "afterComposite": 0.755722,
+            "compositeDelta": 0.00107,
+            "paired": {
+              "n": 120,
+              "beforeMean": 0.754653,
+              "afterMean": 0.755722,
+              "meanDelta": 0.00107,
+              "wins": 34,
+              "losses": 25,
+              "ties": 61,
+              "signTestP": 0.297595208284,
+              "ci95Delta": [
+                -0.00892,
+                0.010892
+              ],
+              "verdict": "inconclusive"
+            }
+          }
+        }
+      },
+      {
+        "tier": "D",
+        "overall": {
+          "n": 280,
+          "beforeMean": 0.875628,
+          "afterMean": 0.876582,
+          "meanDelta": 0.000954,
+          "wins": 49,
+          "losses": 39,
+          "ties": 192,
+          "signTestP": 0.337399036853,
+          "ci95Delta": [
+            -0.010904,
+            0.012938
+          ],
+          "verdict": "inconclusive"
+        },
+        "bySuite": [
+          {
+            "suite": "musique_2wiki",
+            "n": 40,
+            "beforeMean": 0.917383,
+            "afterMean": 0.93891,
+            "meanDelta": 0.021527,
+            "wins": 8,
+            "losses": 1,
+            "ties": 31,
+            "signTestP": 0.0390625,
+            "ci95Delta": [
+              0.003206,
+              0.048213
+            ],
+            "verdict": "improved"
+          },
+          {
+            "suite": "beir_scifact",
+            "n": 60,
+            "beforeMean": 0.918875,
+            "afterMean": 0.919543,
+            "meanDelta": 0.000669,
+            "wins": 5,
+            "losses": 4,
+            "ties": 51,
+            "signTestP": 1,
+            "ci95Delta": [
+              -0.033298,
+              0.032033
+            ],
+            "verdict": "inconclusive"
+          },
+          {
+            "suite": "longmemeval",
+            "n": 40,
+            "beforeMean": 0.912008,
+            "afterMean": 0.910554,
+            "meanDelta": -0.001454,
+            "wins": 1,
+            "losses": 3,
+            "ties": 36,
+            "signTestP": 0.625,
+            "ci95Delta": [
+              -0.010602,
+              0.008366
+            ],
+            "verdict": "inconclusive"
+          },
+          {
+            "suite": "crosslingual_semantic",
+            "n": 30,
+            "beforeMean": 0.975395,
+            "afterMean": 0.926186,
+            "meanDelta": -0.049209,
+            "wins": 0,
+            "losses": 4,
+            "ties": 26,
+            "signTestP": 0.125,
+            "ci95Delta": [
+              -0.098419,
+              -0.012302
+            ],
+            "verdict": "regressed"
+          },
+          {
+            "suite": "graphrag_governance",
+            "n": 30,
+            "beforeMean": 0.700737,
+            "afterMean": 0.702515,
+            "meanDelta": 0.001778,
+            "wins": 4,
+            "losses": 5,
+            "ties": 21,
+            "signTestP": 1,
+            "ci95Delta": [
+              -0.04277,
+              0.046694
+            ],
+            "verdict": "inconclusive"
+          },
+          {
+            "suite": "multihop_hidden_bridge",
+            "n": 40,
+            "beforeMean": 0.838894,
+            "afterMean": 0.852879,
+            "meanDelta": 0.013985,
+            "wins": 14,
+            "losses": 7,
+            "ties": 19,
+            "signTestP": 0.189247131348,
+            "ci95Delta": [
+              -0.014049,
+              0.042715
+            ],
+            "verdict": "inconclusive"
+          },
+          {
+            "suite": "crossdoc_synthesis",
+            "n": 40,
+            "beforeMean": 0.825702,
+            "afterMean": 0.832889,
+            "meanDelta": 0.007188,
+            "wins": 17,
+            "losses": 15,
+            "ties": 8,
+            "signTestP": 0.860050065909,
+            "ci95Delta": [
+              -0.019062,
+              0.035608
+            ],
+            "verdict": "inconclusive"
+          }
+        ],
+        "blocks": {
+          "external": {
+            "suites": [
+              "musique_2wiki",
+              "beir_scifact",
+              "longmemeval"
+            ],
+            "beforeComposite": 0.916089,
+            "afterComposite": 0.923002,
+            "compositeDelta": 0.006913,
+            "paired": {
+              "n": 140,
+              "beforeMean": 0.916486,
+              "afterMean": 0.922508,
+              "meanDelta": 0.006022,
+              "wins": 14,
+              "losses": 8,
+              "ties": 118,
+              "signTestP": 0.28627872467,
+              "ci95Delta": [
+                -0.009635,
+                0.022355
+              ],
+              "verdict": "inconclusive"
+            }
+          },
+          "cortexAuthored": {
+            "suites": [
+              "crosslingual_semantic",
+              "graphrag_governance",
+              "multihop_hidden_bridge",
+              "crossdoc_synthesis"
+            ],
+            "beforeComposite": 0.835182,
+            "afterComposite": 0.828617,
+            "compositeDelta": -0.006565,
+            "paired": {
+              "n": 140,
+              "beforeMean": 0.83477,
+              "afterMean": 0.830655,
+              "meanDelta": -0.004115,
+              "wins": 35,
+              "losses": 31,
+              "ties": 74,
+              "signTestP": 0.712230882637,
+              "ci95Delta": [
+                -0.022958,
+                0.014057
+              ],
+              "verdict": "inconclusive"
+            }
+          },
+          "core5": {
+            "suites": [
+              "musique_2wiki",
+              "beir_scifact",
+              "longmemeval",
+              "crosslingual_semantic",
+              "graphrag_governance"
+            ],
+            "beforeComposite": 0.88488,
+            "afterComposite": 0.879542,
+            "compositeDelta": -0.005338,
+            "paired": {
+              "n": 200,
+              "beforeMean": 0.89296,
+              "afterMean": 0.890061,
+              "meanDelta": -0.002899,
+              "wins": 18,
+              "losses": 17,
+              "ties": 165,
+              "signTestP": 1,
+              "ci95Delta": [
+                -0.017709,
+                0.011032
+              ],
+              "verdict": "inconclusive"
+            }
+          },
+          "all7": {
+            "suites": [
+              "musique_2wiki",
+              "beir_scifact",
+              "longmemeval",
+              "crosslingual_semantic",
+              "graphrag_governance",
+              "multihop_hidden_bridge",
+              "crossdoc_synthesis"
+            ],
+            "beforeComposite": 0.869856,
+            "afterComposite": 0.869068,
+            "compositeDelta": -0.000788,
+            "paired": {
+              "n": 280,
+              "beforeMean": 0.875628,
+              "afterMean": 0.876582,
+              "meanDelta": 0.000954,
+              "wins": 49,
+              "losses": 39,
+              "ties": 192,
+              "signTestP": 0.337399036853,
+              "ci95Delta": [
+                -0.010904,
+                0.012938
+              ],
+              "verdict": "inconclusive"
+            }
+          },
+          "multihopBlock": {
+            "suites": [
+              "musique_2wiki",
+              "multihop_hidden_bridge",
+              "crossdoc_synthesis"
+            ],
+            "beforeComposite": 0.86066,
+            "afterComposite": 0.874893,
+            "compositeDelta": 0.014233,
+            "paired": {
+              "n": 120,
+              "beforeMean": 0.860659,
+              "afterMean": 0.874893,
+              "meanDelta": 0.014233,
+              "wins": 39,
+              "losses": 23,
+              "ties": 58,
+              "signTestP": 0.0558972266997,
+              "ci95Delta": [
+                -0.000722,
+                0.03022
+              ],
+              "verdict": "inconclusive"
+            }
+          }
+        }
+      }
+    ]
+  },
+  "suiteClassification": {
+    "externalSuites": [
+      "musique_2wiki",
+      "beir_scifact",
+      "longmemeval"
+    ],
+    "cortexAuthoredSuites": [
+      "crosslingual_semantic",
+      "graphrag_governance",
+      "multihop_hidden_bridge",
+      "crossdoc_synthesis"
+    ],
+    "rule": "External = frozen cache-backed external slices; Cortex-authored = authored cross-lingual, GraphRAG governance and Wave 28 multi-hop/synthesis separation suites."
+  },
+  "splitHashes": {
+    "matched": 7,
+    "allMatch": true,
+    "suites": [
+      {
+        "suite": "musique_2wiki",
+        "before": "d63233a31b5fd609dd40de4c5fa34b0c0931961561fe1837fdc6e6425984c724",
+        "after": "d63233a31b5fd609dd40de4c5fa34b0c0931961561fe1837fdc6e6425984c724",
+        "match": true
+      },
+      {
+        "suite": "beir_scifact",
+        "before": "157bb2be791ab2c0d6c936390cea8a79a3443f53482c39d17f856fa59657ca2c",
+        "after": "157bb2be791ab2c0d6c936390cea8a79a3443f53482c39d17f856fa59657ca2c",
+        "match": true
+      },
+      {
+        "suite": "longmemeval",
+        "before": "7017bee83799ba75b820e54da8d90c771e46efae6b8bda045140c4db12f562ed",
+        "after": "7017bee83799ba75b820e54da8d90c771e46efae6b8bda045140c4db12f562ed",
+        "match": true
+      },
+      {
+        "suite": "crosslingual_semantic",
+        "before": "251b7a424b57fc43e97e3708685df3576d90d39aecfbe352949a6ab13a3fa1c4",
+        "after": "251b7a424b57fc43e97e3708685df3576d90d39aecfbe352949a6ab13a3fa1c4",
+        "match": true
+      },
+      {
+        "suite": "graphrag_governance",
+        "before": "25b2e9efe95bd2a92f558229065ec2649f3fc603d0af8e481c4b2bb4ab709175",
+        "after": "25b2e9efe95bd2a92f558229065ec2649f3fc603d0af8e481c4b2bb4ab709175",
+        "match": true
+      },
+      {
+        "suite": "multihop_hidden_bridge",
+        "before": "cf3fdbd8ba78e64cd764f003aca2131e80a2b035351f928e364b2817701b8bfe",
+        "after": "cf3fdbd8ba78e64cd764f003aca2131e80a2b035351f928e364b2817701b8bfe",
+        "match": true
+      },
+      {
+        "suite": "crossdoc_synthesis",
+        "before": "97ae5337b832623aefcaad45c4ca28834a9d68bcdb7e57c1572eeb809422c430",
+        "after": "97ae5337b832623aefcaad45c4ca28834a9d68bcdb7e57c1572eeb809422c430",
+        "match": true
+      }
+    ]
+  },
+  "canonicalLadderReceipt": {
+    "source": "evals/tier-ladder/results/tier-comparison.json",
+    "schema": "cortex-tier-ladder/1",
+    "executedAt": "2026-12-17T14:38:09.932Z",
+    "scale": "standard",
+    "mock": false,
+    "tiers": [
+      {
+        "tier": "A",
+        "id": "tier-a-basic",
+        "label": "Basic (CPU Rerank, Zero Keys)",
+        "macroComposite": 72.71,
+        "allSuitesComposite": 67.59,
+        "deltaVsTierA": 0,
+        "multihopBlock": {
+          "score": 62.05,
+          "deltaVsC": -5.16,
+          "ratioVsC": 0.923
+        },
+        "queryLatency": {
+          "p50Ms": 61.157,
+          "p95Ms": 387.539,
+          "count": 280
+        },
+        "forbiddenHits": 0,
+        "providerErrors": 0,
+        "suites": {
+          "musique_2wiki": 0.76558,
+          "beir_scifact": 0.743253,
+          "longmemeval": 0.762359,
+          "crosslingual_semantic": 0.427982,
+          "graphrag_governance": 0.936111,
+          "multihop_hidden_bridge": 0.251957,
+          "crossdoc_synthesis": 0.844097
+        },
+        "graph": {
+          "entities": 3393,
+          "relations": 5913,
+          "beliefs": 0,
+          "communitySummaries": 0,
+          "evidenceLinks": 0,
+          "claimFacets": 0
+        },
+        "enrichment": null
+      },
+      {
+        "tier": "B",
+        "id": "tier-b-improved",
+        "label": "Improved (+ Dedicated GPU Reranker)",
+        "macroComposite": 75.37,
+        "allSuitesComposite": 69.97,
+        "deltaVsTierA": 2.66,
+        "multihopBlock": {
+          "score": 63.16,
+          "deltaVsC": -4.05,
+          "ratioVsC": 0.94
+        },
+        "queryLatency": {
+          "p50Ms": 878.006,
+          "p95Ms": 2348.544,
+          "count": 280
+        },
+        "forbiddenHits": 0,
+        "providerErrors": 0,
+        "suites": {
+          "musique_2wiki": 0.765549,
+          "beir_scifact": 0.766674,
+          "longmemeval": 0.830871,
+          "crosslingual_semantic": 0.492744,
+          "graphrag_governance": 0.9125,
+          "multihop_hidden_bridge": 0.305007,
+          "crossdoc_synthesis": 0.824306
+        },
+        "graph": {
+          "entities": 3393,
+          "relations": 5913,
+          "beliefs": 0,
+          "communitySummaries": 0,
+          "evidenceLinks": 0,
+          "claimFacets": 0
+        },
+        "enrichment": null
+      },
+      {
+        "tier": "C",
+        "id": "tier-c-embeddings",
+        "label": "Embeddings (+ Dense Neural Vectors + GPU Reranker)",
+        "macroComposite": 88.66,
+        "allSuitesComposite": 80.54,
+        "deltaVsTierA": 15.95,
+        "multihopBlock": {
+          "score": 67.22,
+          "deltaVsC": 0,
+          "ratioVsC": 1
+        },
+        "queryLatency": {
+          "p50Ms": 675.998,
+          "p95Ms": 1636.05,
+          "count": 280
+        },
+        "forbiddenHits": 0,
+        "providerErrors": 0,
+        "suites": {
+          "musique_2wiki": 0.811713,
+          "beir_scifact": 0.856678,
+          "longmemeval": 0.890197,
+          "crosslingual_semantic": 0.938488,
+          "graphrag_governance": 0.936111,
+          "multihop_hidden_bridge": 0.36239,
+          "crossdoc_synthesis": 0.842361
+        },
+        "graph": {
+          "entities": 3393,
+          "relations": 5913,
+          "beliefs": 0,
+          "communitySummaries": 0,
+          "evidenceLinks": 0,
+          "claimFacets": 0
+        },
+        "enrichment": null
+      },
+      {
+        "tier": "D",
+        "id": "tier-d-full",
+        "label": "Full Stack (+ Parallel LLM Graph, Belief & Community Enrichment)",
+        "macroComposite": 93.29,
+        "allSuitesComposite": 88.63,
+        "deltaVsTierA": 20.58,
+        "multihopBlock": {
+          "score": 82.62,
+          "deltaVsC": 15.4,
+          "ratioVsC": 1.229
+        },
+        "queryLatency": {
+          "p50Ms": 1726.428,
+          "p95Ms": 10501.938,
+          "count": 280
+        },
+        "forbiddenHits": 0,
+        "providerErrors": 0,
+        "suites": {
+          "musique_2wiki": 0.93891,
+          "beir_scifact": 0.919543,
+          "longmemeval": 0.910554,
+          "crosslingual_semantic": 0.926186,
+          "graphrag_governance": 0.969444,
+          "multihop_hidden_bridge": 0.663939,
+          "crossdoc_synthesis": 0.875694
+        },
+        "graph": {
+          "entities": 9475,
+          "relations": 9901,
+          "beliefs": 8924,
+          "communitySummaries": 136,
+          "evidenceLinks": 12492,
+          "claimFacets": 8790
+        },
+        "enrichment": {
+          "totalChunks": 1776,
+          "processedChunks": 1763,
+          "skippedLowSignal": 13,
+          "failedChunks": 1,
+          "graphComplete": false,
+          "llmCalls": 1691,
+          "inputTokens": 2628707,
+          "outputTokens": 902226,
+          "chunksPerMinute": 108.3,
+          "outputTokensPerChunk": 511.8
+        }
+      }
+    ]
+  },
+  "snapshotCompatibility": {
+    "matchedPairs": 28,
+    "compatiblePairs": 28,
+    "incompatiblePairs": 0,
+    "identicalEvidenceCorpusPairs": 28,
+    "evidenceCorpusSha256Matches": "28/28",
+    "schemaIdenticalPairs": 0,
+    "additiveSchemaOnly": true,
+    "addedTables": [
+      "scope_change_epochs"
+    ],
+    "removedTables": [],
+    "addedColumns": [
+      {
+        "table": "beliefs",
+        "columns": [
+          "signed_invalid_at",
+          "signed_invalid_at_set"
+        ]
+      },
+      {
+        "table": "derivations",
+        "columns": [
+          "attached_after_sign"
+        ]
+      },
+      {
+        "table": "enrichment_state",
+        "columns": [
+          "prompt_hash"
+        ]
+      },
+      {
+        "table": "traversal_traces",
+        "columns": [
+          "beyond_reachability"
+        ]
+      }
+    ],
+    "removedColumns": [],
+    "columnTypeChanges": [],
+    "evidenceContentHashMismatches": 0,
+    "graphGrowth": {
+      "beliefs": {
+        "before": 6465,
+        "after": 8924,
+        "delta": 2459
+      },
+      "evidenceLinks": {
+        "before": 5514,
+        "after": 12492,
+        "delta": 6978
+      }
+    },
+    "crosslingual": {
+      "splitHash": "251b7a424b57",
+      "evidenceFingerprintBefore": "7620dfb3753df3ca6fa12d13992a23f3f4a88ec30ef8dfce5e555ead548cf778",
+      "evidenceFingerprintAfter": "7620dfb3753df3ca6fa12d13992a23f3f4a88ec30ef8dfce5e555ead548cf778",
+      "evidenceRows": 45,
+      "tierCSnapshot": {
+        "beliefs": 0,
+        "entities": 60,
+        "relations": 4
+      },
+      "tierDSnapshot": {
+        "beliefs": {
+          "before": 61,
+          "after": 51,
+          "delta": -10
+        },
+        "entities": {
+          "before": 65,
+          "after": 56,
+          "delta": -9
+        },
+        "relations": {
+          "before": 28,
+          "after": 22,
+          "delta": -6
+        },
+        "communitySummaries": {
+          "before": 13,
+          "after": 10,
+          "delta": -3
+        },
+        "claimFacets": {
+          "before": 48,
+          "after": 39,
+          "delta": -9
+        },
+        "evidenceLinks": {
+          "before": 126,
+          "after": 139,
+          "delta": 13
+        }
+      }
+    }
+  },
+  "vectorDrift": {
+    "suite": "crosslingual_semantic",
+    "tiers": [
+      "C",
+      "D"
+    ],
+    "evidenceRows": 45,
+    "commonVectors": 45,
+    "byteIdenticalRows": 38,
+    "driftedRows": 7,
+    "cosineRange": [
+      0.99988,
+      0.999925
+    ],
+    "minCosine": 0.99988,
+    "medianCosine": 1,
+    "meanCosine": 0.999985,
+    "maxCosineDrift": 0.00012,
+    "maxL2Distance": 0.015466,
+    "maxAbsDiff": 0.002104,
+    "evidenceContentHashMismatches": 0,
+    "driftedEvidenceIds": [
+      "xl:inflation:en",
+      "xl:preservation:en",
+      "xl:inflation:de",
+      "xl:coral:near",
+      "xl:inflation:near",
+      "xl:preservation:de",
+      "xl:cardiac:en"
+    ],
+    "classification": "amplifying noise, not the primary cause; dense-only ranking keeps the gold :en passage rank 1 on all four queries"
+  },
+  "causalAttribution": {
+    "classification": "one query-time code regression (balanced PPR weight restoration) plus amplifying embedding/reranker nondeterminism; not graph-only, not leg-separation, not abstention",
+    "primaryCommits": [
+      "07ad959",
+      "9a9f99e"
+    ],
+    "function": "shouldPreserveBalancedPprWeight",
+    "mechanism": "On cross-lingual fast passes (noDecomposer true, calibratedHeadCoverage 0 < 0.85, 21-36 PPR candidates with best mass 0.08-0.26), shouldPreserveBalancedPprWeight() returns true and restores the balanced PPR weight 0.16 (TIER_C_PPR_WEIGHT) instead of the collapsed 0.04 (TIER_C_SHARP_SIMPLE_PPR_WEIGHT) on the semantic profile. The PPR (co_occurs Auto-KG) leg ranks the same-topic :de distractor at PPR rank 0 for all four queries, letting it overtake the gold :en passage inside blendPostRerank().",
+    "commits": [
+      {
+        "commit": "07ad959",
+        "date": "2026-12-12",
+        "title": "feat(core): retrieval & abstention levers from the 4-model forensics",
+        "effect": "introduced shouldPreserveBalancedPprWeight() and wired the optional preservePprWeight override into tierCFusionWeights()"
+      },
+      {
+        "commit": "9a9f99e",
+        "date": "2026-12-12",
+        "title": "fix(core): review findings on the retrieval & abstention slice",
+        "effect": "refined pprCollapsed = pprTieBreaker || ((semantic || sharpDenseProfile === echo) && input.preservePprWeight !== true)"
+      }
+    ],
+    "pprWeight": {
+      "collapsed": 0.04,
+      "restored": 0.16,
+      "profile": "semantic"
+    },
+    "affectedQueries": [
+      "q:xl:antibiotic:de",
+      "q:xl:preservation:paraphrase",
+      "q:xl:retraction:de",
+      "q:xl:cardiac:de"
+    ],
+    "preserveDiagnostics": [
+      {
+        "queryId": "q:xl:antibiotic:de",
+        "profile": "semantic",
+        "preserve": true,
+        "headCoverage": 0,
+        "pprCandidates": 35,
+        "pprBest": 0.15815,
+        "denseTop1": 0.6937,
+        "denseTop2": 0.65713
+      },
+      {
+        "queryId": "q:xl:preservation:paraphrase",
+        "profile": "semantic",
+        "preserve": true,
+        "headCoverage": 0,
+        "pprCandidates": 36,
+        "pprBest": 0.08116,
+        "denseTop1": 0.70835,
+        "denseTop2": 0.64231
+      },
+      {
+        "queryId": "q:xl:retraction:de",
+        "profile": "semantic",
+        "preserve": true,
+        "headCoverage": 0,
+        "pprCandidates": 36,
+        "pprBest": 0.23655,
+        "denseTop1": 0.69213,
+        "denseTop2": 0.64783
+      },
+      {
+        "queryId": "q:xl:cardiac:de",
+        "profile": "semantic",
+        "preserve": true,
+        "headCoverage": 0,
+        "pprCandidates": 21,
+        "pprBest": 0.25953,
+        "denseTop1": 0.79272,
+        "denseTop2": 0.68772
+      }
+    ],
+    "crosslingualLosses": {
+      "tierC": {
+        "n": 30,
+        "beforeMean": 0.975395,
+        "afterMean": 0.938488,
+        "meanDelta": -0.036907,
+        "wins": 0,
+        "losses": 3,
+        "ties": 27,
+        "signTestP": 0.25,
+        "ci95Delta": [
+          -0.073814,
+          0
+        ],
+        "verdict": "inconclusive",
+        "queries": [
+          {
+            "queryId": "q:xl:antibiotic:de",
+            "beforeScore": 1,
+            "afterScore": 0.63093,
+            "delta": -0.36907,
+            "beforeTop1": "xl:antibiotic:en",
+            "beforeTop2": "xl:antibiotic:de",
+            "afterTop1": "xl:antibiotic:de",
+            "afterTop2": "xl:antibiotic:en",
+            "goldIds": [
+              "xl:antibiotic:en"
+            ],
+            "beforeRoute": null,
+            "afterRoute": null
+          },
+          {
+            "queryId": "q:xl:preservation:paraphrase",
+            "beforeScore": 1,
+            "afterScore": 0.63093,
+            "delta": -0.36907,
+            "beforeTop1": "xl:preservation:en",
+            "beforeTop2": "xl:preservation:de",
+            "afterTop1": "xl:preservation:de",
+            "afterTop2": "xl:preservation:en",
+            "goldIds": [
+              "xl:preservation:en"
+            ],
+            "beforeRoute": null,
+            "afterRoute": null
+          },
+          {
+            "queryId": "q:xl:retraction:de",
+            "beforeScore": 1,
+            "afterScore": 0.63093,
+            "delta": -0.36907,
+            "beforeTop1": "xl:retraction:en",
+            "beforeTop2": "xl:retraction:de",
+            "afterTop1": "xl:retraction:de",
+            "afterTop2": "xl:retraction:en",
+            "goldIds": [
+              "xl:retraction:en"
+            ],
+            "beforeRoute": null,
+            "afterRoute": null
+          }
+        ]
+      },
+      "tierD": {
+        "n": 30,
+        "beforeMean": 0.975395,
+        "afterMean": 0.926186,
+        "meanDelta": -0.049209,
+        "wins": 0,
+        "losses": 4,
+        "ties": 26,
+        "signTestP": 0.125,
+        "ci95Delta": [
+          -0.098419,
+          -0.012302
+        ],
+        "verdict": "regressed",
+        "queries": [
+          {
+            "queryId": "q:xl:antibiotic:de",
+            "beforeScore": 1,
+            "afterScore": 0.63093,
+            "delta": -0.36907,
+            "beforeTop1": "xl:antibiotic:en",
+            "beforeTop2": "xl:antibiotic:de",
+            "afterTop1": "xl:antibiotic:de",
+            "afterTop2": "xl:antibiotic:en",
+            "goldIds": [
+              "xl:antibiotic:en"
+            ],
+            "beforeRoute": "routed_fast",
+            "afterRoute": "routed_fast"
+          },
+          {
+            "queryId": "q:xl:cardiac:de",
+            "beforeScore": 1,
+            "afterScore": 0.63093,
+            "delta": -0.36907,
+            "beforeTop1": "xl:cardiac:en",
+            "beforeTop2": "xl:cardiac:de",
+            "afterTop1": "xl:cardiac:de",
+            "afterTop2": "xl:cardiac:en",
+            "goldIds": [
+              "xl:cardiac:en"
+            ],
+            "beforeRoute": "routed_fast",
+            "afterRoute": "routed_fast"
+          },
+          {
+            "queryId": "q:xl:preservation:paraphrase",
+            "beforeScore": 1,
+            "afterScore": 0.63093,
+            "delta": -0.36907,
+            "beforeTop1": "xl:preservation:en",
+            "beforeTop2": "xl:preservation:de",
+            "afterTop1": "xl:preservation:de",
+            "afterTop2": "xl:preservation:en",
+            "goldIds": [
+              "xl:preservation:en"
+            ],
+            "beforeRoute": "routed_fast",
+            "afterRoute": "routed_fast"
+          },
+          {
+            "queryId": "q:xl:retraction:de",
+            "beforeScore": 1,
+            "afterScore": 0.63093,
+            "delta": -0.36907,
+            "beforeTop1": "xl:retraction:en",
+            "beforeTop2": "xl:retraction:de",
+            "afterTop1": "xl:retraction:de",
+            "afterTop2": "xl:retraction:en",
+            "goldIds": [
+              "xl:retraction:en"
+            ],
+            "beforeRoute": "routed_fast",
+            "afterRoute": "routed_fast"
+          }
+        ]
+      }
+    },
+    "swapSignature": {
+      "kind": "exact rank-1<->2 swap",
+      "beforeScore": 1,
+      "afterScore": 0.63093,
+      "delta": -0.36907,
+      "recallAt5Before": 1,
+      "recallAt5After": 1,
+      "recallAt5Preserved": true,
+      "route": "routed_fast",
+      "abstention": false
+    },
+    "ruledOut": [
+      {
+        "id": "W42-A1",
+        "name": "leg separation (proposition-lift dense/FTS scale separation)",
+        "verifiedRankingNeutralOnTheseQueries": true,
+        "evidence": "Same-snapshot replay with preservePprWeight disabled reproduces the Dec 11 gold-#1 ordering; Tier C has 0 beliefs so proposition lift is empty."
+      },
+      {
+        "id": "W42-A2",
+        "name": "calibrated dense abstention gate",
+        "verifiedRankingNeutralOnTheseQueries": true,
+        "evidence": "No abstention fired; route stayed routed_fast on all four losses; Recall@5 stayed 100%."
+      }
+    ],
+    "graphContribution": "Tier C has zero beliefs and identical evidence/entities/relations, yet flips the same 3 queries as Tier D; Tier D graph drift contributes only to the D-only cardiac:de flip around a tiny margin. Graph enrichment drift is not the primary cause."
+  },
+  "knownLimitations": [
+    {
+      "id": "multihop_hidden_bridge",
+      "description": "Tier D multihop_hidden_bridge primary score remains 0.664",
+      "value": 0.663939,
+      "rounded": 0.664
+    },
+    {
+      "id": "multihop_4hop",
+      "description": "Tier D 4-hop score remains 0.557",
+      "value": 0.556752,
+      "rounded": 0.557
+    },
+    {
+      "id": "crosslingual_regression",
+      "description": "crosslingual_semantic dropped 0.975 -> 0.926 (Tier D) and 0.975 -> 0.938 (Tier C)",
+      "before": 0.975395,
+      "afterTierC": 0.938488,
+      "afterTierD": 0.926186
+    },
+    {
+      "id": "tier_d_p95_latency",
+      "description": "Tier D query p95 latency is 10.50 s",
+      "p95Ms": 10501.938,
+      "p95Seconds": 10.5
+    },
+    {
+      "id": "tier_d_failed_chunks",
+      "description": "1 failed chunk out of 1,776",
+      "failedChunks": 1,
+      "totalChunks": 1776,
+      "graphComplete": false
+    }
+  ],
+  "nextWaveAblation": {
+    "recommendation": "Revisit shouldPreserveBalancedPprWeight only after freezing the Wave 45 contracts. Do not change ranking constants before the Wave 45 contract set is frozen; the cross-lingual regression is isolated to this one weight restoration on these inputs and is reproduced deterministically in same-snapshot replay.",
+    "candidateAblation": "Gate shouldPreserveBalancedPprWeight off for cross-lingual semantic fast passes or raise its head-coverage / PPR-mass thresholds, then rerun paired Dec 11-vs-new crosslingual_semantic and multihop_hidden_bridge slices.",
+    "guardrails": [
+      "Freeze Wave 45 contracts first.",
+      "Measure componentwise: standard 4-tier A-D ladder, paired dec11-new query dumps, and same-snapshot replay.",
+      "Keep Recall@5 and abstention behavior unchanged; verify no multihop_hidden_bridge regression."
+    ]
+  }
+}

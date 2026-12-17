@@ -214,6 +214,7 @@ export function coerceSyncBundle(value: unknown): SyncBundle {
   const signedTemporalBoundaries = coerceSignedTemporalBoundaries(
     record["signedTemporalBoundaries"],
   );
+  const signedIntegrities = coerceSignedIntegrities(record["signedIntegrities"]);
   return {
     scopeId,
     sinceSeq: Math.max(0, Math.trunc(num(record["sinceSeq"], 0))),
@@ -227,8 +228,25 @@ export function coerceSyncBundle(value: unknown): SyncBundle {
     relations: rows(record["relations"]),
     tombstones: rows(record["tombstones"]),
     ...(signedTemporalBoundaries !== undefined ? { signedTemporalBoundaries } : {}),
+    ...(signedIntegrities !== undefined ? { signedIntegrities } : {}),
     ...(signature ? { signature } : {}),
   } as SyncBundle;
+}
+
+function coerceSignedIntegrities(
+  value: unknown,
+): Array<{ beliefId: string; integrity: string }> | undefined {
+  if (!Array.isArray(value)) return undefined;
+  const out: Array<{ beliefId: string; integrity: string }> = [];
+  for (const entry of value) {
+    if (typeof entry !== "object" || entry === null || Array.isArray(entry)) continue;
+    const record = entry as Record<string, unknown>;
+    const beliefId = record["beliefId"];
+    const integrity = record["integrity"];
+    if (typeof beliefId !== "string" || typeof integrity !== "string") continue;
+    out.push({ beliefId, integrity });
+  }
+  return out;
 }
 
 /**

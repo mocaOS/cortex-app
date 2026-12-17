@@ -12,6 +12,7 @@ import { inflateRawSync } from "node:zlib";
 import { createHash, randomBytes } from "node:crypto";
 import {
   closeSync,
+  existsSync,
   mkdirSync,
   mkdtempSync,
   openSync,
@@ -24,7 +25,7 @@ import {
   writeFileSync,
   type Dirent,
 } from "node:fs";
-import { homedir, tmpdir } from "node:os";
+import { cpus, homedir, tmpdir, totalmem } from "node:os";
 import { basename, dirname, join, relative, resolve, sep } from "node:path";
 
 import {
@@ -37,6 +38,7 @@ import {
   SystemOneDecisionsClient,
   computeScopeFacets,
   fenceMultiScopeItems,
+  generateKeypair,
   type EvidenceInput,
   type PrincipalKind,
   type RecallItem,
@@ -212,11 +214,14 @@ const BOOLEAN_FLAGS = new Set([
   "no-verify-checksums",
   "require-checksums",
   "include-contested",
+  "incremental",
   "hard-forget",
   "all-scopes",
   "allow-default-embedder",
+  "force-reimport",
   "local",
   "insecure-bind",
+  "warmup",
   "dedupe-content",
   "no-dedupe-content",
   "local-parse",
@@ -225,6 +230,8 @@ const BOOLEAN_FLAGS = new Set([
   "no-wait",
   "retry-failed",
   "include-failed",
+  "force",
+  "verify",
 ]);
 
 const SHORT_FLAGS: Record<string, string> = {
@@ -751,6 +758,7 @@ Commands:
   work [list|add|claim|submit] Coordinate work orders
   watch [list|add|intent|handoff] Local watches, intents and handoffs
   scopes [list|create]        Inspect or create scopes (proxies to --daemon / the daemon URL env)
+  jobs [list|get <id>]        Inspect background ingest/enrich/reembed/forget jobs on a daemon
   verify                      Verify the Ed25519 audit hash chain offline
   approve <beliefId>          Off-agent human approval of one exact payloadHash
   worker                      Drain governed work orders with CORTEX_BUILDER_*
@@ -760,6 +768,7 @@ Commands:
   watch-dir <dirPath>         Feed a directory once (--once) or continuously
   vision [status|abort]       Caption document images into governed evidence (backfill)
   export-md <outDir>          Export the scope as an OKF v0.2 Markdown vault
+  diagnose communities        Zero-LLM read-only migration & community-summary diagnostic
   import-v1 <zipOrDir>        Import a Cortex v1 library losslessly
   import-cogx <dir>           Import a COGX archive losslessly (checksummed)
   import-mem0 <file>          Import a Mem0 export or history log
@@ -770,6 +779,10 @@ Commands:
   verify-cert <file>          Verify a deletion certificate offline
   conflicts [list|resolve]    Inspect or resolve contradictions in a scope
   prune                       Expire TTL/pin-governed memory records
+  backup --out <dir>          Hot consistent backup of a data directory (VACUUM INTO)
+  restore --from <dir>        Fail-closed restore of a cortex/backup@2 archive
+  benchmark [run|verify|preflight]  Reproducible benchmark runner & manifest verifier
+  calibrate [--gold <jsonl>]  Calibrate abstention threshold per (scope, embedder)
   compile-skill               Compile a scope into a traceable SKILL.md
   sync --peer <url>           Live bidirectional HTTP sync with a peer daemon
   install [agent|all]         Wire Cortex into local agent harnesses (idempotent)
@@ -802,6 +815,14 @@ Recall options:
   Recall defaults to every scope; CORTEX_SCOPE pins one scope unless
   --all-scopes or --scope "*" is passed. Writes stay strictly single-scope.
 
+Verify options:
+  --incremental               Verify from the last persisted checkpoint to the head
+                              (explicitly scoped; never claims historical rows were
+                              re-scanned — full verification is still required for
+                              historical tamper)
+  --since-seq <n>             Incremental mode from an explicit audit sequence (implies
+                              --incremental)
+
 Assert options:
   --claim-key <key> --content <text> --derived-from <id> (repeatable)
   --quote <q> (repeatable) --kind <fact|entity|relation|procedure|summary|community>
@@ -822,9 +843,22 @@ Scopes options:
   --daemon <url>              Proxy list/create to that daemon (or ${DAEMON_URL_ENV})
   --api-key <key>             Daemon key (or CORTEX_API_KEY)
 
+Jobs options:
+  list                        Recent background jobs, newest first (default)
+  get <id>                    One job by id (live progress or durable history)
+  --kind <k>                  ingest|enrich|reembed|forget
+  --status <s>                queued|running|completed|failed|aborted|interrupted
+  --scope <id>                Scope id filter
+  --limit <n> --offset <n>    Page size (default 20, max 200) and offset
+  --url <url>                 Daemon URL (or --daemon / ${DAEMON_URL_ENV})
+  --api-key <key>             Daemon key (or CORTEX_API_KEY)
+
 Serve options:
   --port <n> --host <addr> --api-key <key> --insecure-bind
   --curator-token <token> --curator-id <principal>   (off-agent approval)
+  --warmup                    Warm recall caches asynchronously after listen
+  --warmup-scopes <csv>       Restrict warm-up to these scope ids
+  --warmup-max-scopes <n>     Cap scopes warmed at startup (default 16)
   Defaults come from the existing daemon host/port env vars, then
   127.0.0.1:8787; explicit flags always win.
 
@@ -881,6 +915,9 @@ Vision options:
 
 Import options:
   --dry-run --include-collections --allow-default-embedder
+  --reset-phase <phase>       Clear only this import checkpoint phase before re-running
+                              (documents|chunks|entities|relationships|communities|retired)
+  --force-reimport            Clear every checkpoint phase for this import/scope and re-run
   --scope <id>                Target scope (default CORTEX_SCOPE or scope:private)
   --env-file <path>           Load the daemon's embedder env for this import
   --no-verify-checksums       Import a COGX archive without verifying checksums
@@ -890,6 +927,12 @@ Import options:
 Ecosystem import options:
   --dry-run                   Parse and count without writing anything
   --scope <id>                Target scope (default CORTEX_SCOPE or scope:private)
+
+Diagnose options:
+  cortex diagnose communities [--min-size <n>]
+  --scope <id>                Target scope (default CORTEX_SCOPE or scope:private)
+  --min-size <n>              Minimum community size that counts as eligible (default 3)
+  --json                      Machine-readable diagnosis (zero LLM calls, zero writes)
 
 Deletion certificate options:
   --out <file.md>             Write the Markdown receipt to a file
@@ -2221,16 +2264,1241 @@ async function commandScopesOverDaemon(
   throw new UsageError(`unknown scopes action "${action}"`);
 }
 
-function commandVerify(ctx: CliContext): CommandOutcome {
-  const result = ctx.engine.verifyAuditChain();
+async function resolveJobsDaemonTarget(
+  args: ParsedInvocation,
+  env: Record<string, string | undefined>,
+): Promise<RemoteDaemonTarget> {
+  const apiKeyRaw = flag(args, "api-key", "apiKey") ?? env.CORTEX_API_KEY;
+  const apiKey = apiKeyRaw !== undefined && apiKeyRaw.trim().length > 0 ? apiKeyRaw.trim() : undefined;
+  const url = resolveRemoteDaemonUrl(flag(args, "daemon", "url"), env);
+  if (url !== undefined) {
+    return { url, ...(apiKey !== undefined ? { apiKey } : {}) };
+  }
+  const target = await resolveProxyTarget(args, env);
+  if (target !== undefined) {
+    return { url: target.url, ...(target.apiKey !== undefined ? { apiKey: target.apiKey } : {}) };
+  }
+  throw new UsageError(
+    "cortex jobs requires a daemon: pass --url <url> (or --daemon) or start `cortex serve`",
+  );
+}
+
+function jobSummaryLine(job: JsonObject): string {
+  const jobId = String(job["jobId"] ?? "");
+  const kind = String(job["kind"] ?? "");
+  const status = String(job["status"] ?? "");
+  const scopeId = String(job["scopeId"] ?? "");
+  const phase = typeof job["phase"] === "string" && job["phase"].length > 0 ? ` phase=${job["phase"]}` : "";
+  const live = job["live"] === true ? " live" : "";
+  return `- ${jobId} [${kind}] ${status} scope=${scopeId}${phase}${live}`;
+}
+
+function jobDetailText(job: JsonObject): string {
+  const lines = [
+    `${String(job["jobId"] ?? "")} [${String(job["kind"] ?? "")}] ${String(job["status"] ?? "")}`,
+    `  scope: ${String(job["scopeId"] ?? "")}`,
+  ];
+  if (typeof job["phase"] === "string" && job["phase"].length > 0) {
+    lines.push(`  phase: ${job["phase"]}`);
+  }
+  if (job["lastStatus"] !== undefined) lines.push(`  lastStatus: ${String(job["lastStatus"])}`);
+  if (job["createdAt"] !== undefined) lines.push(`  createdAt: ${String(job["createdAt"])}`);
+  if (job["startedAt"] !== undefined) lines.push(`  startedAt: ${String(job["startedAt"])}`);
+  if (job["finishedAt"] !== undefined) lines.push(`  finishedAt: ${String(job["finishedAt"])}`);
+  if (job["error"] !== null && job["error"] !== undefined) {
+    lines.push(`  error: ${String(job["error"])}`);
+  }
+  return lines.join("\n");
+}
+
+/**
+ * `cortex jobs [list|get <id>]` — unified background job view over the daemon
+ * HTTP API (`GET /v1/jobs` and `GET /v1/jobs/:id`). Never opens local SQLite:
+ * the job ledger is the daemon's operational state, local or remote.
+ */
+async function commandJobs(
+  args: ParsedInvocation,
+  env: Record<string, string | undefined>,
+  options: { fetchImpl?: typeof fetch } = {},
+): Promise<CommandOutcome> {
+  const action = (args.positionals[0] ?? "list").toLowerCase();
+  if (action !== "list" && action !== "get") {
+    throw new UsageError(`unknown jobs action "${action}" (expected list or get)`);
+  }
+  const target = await resolveJobsDaemonTarget(args, env);
+  const requestOptions = {
+    timeoutMs: 30_000,
+    ...(options.fetchImpl !== undefined ? { fetchImpl: options.fetchImpl } : {}),
+  };
+  if (action === "get") {
+    const jobId = (args.positionals[1] ?? flag(args, "id", "job-id", "job") ?? "").trim();
+    if (jobId.length === 0) throw new UsageError("jobs get requires a job id");
+    const payload = await daemonRequest(
+      target,
+      "GET",
+      `/v1/jobs/${encodeURIComponent(jobId)}`,
+      requestOptions,
+    );
+    const job = asJsonObject(payload["job"]) ?? payload;
+    return {
+      data: { command: "jobs", action, mode: "daemon", daemonUrl: target.url, ...payload },
+      text: jobDetailText(job),
+    };
+  }
+  const kindRaw = flag(args, "kind");
+  const statusRaw = flag(args, "status");
+  const scopeRaw = flag(args, "scope");
+  const limitRaw = integerFlag(args, "limit");
+  const offsetRaw = integerFlag(args, "offset");
+  const params = new URLSearchParams();
+  if (kindRaw !== undefined && kindRaw.trim().length > 0) params.set("kind", kindRaw.trim());
+  if (statusRaw !== undefined && statusRaw.trim().length > 0) params.set("status", statusRaw.trim());
+  if (scopeRaw !== undefined && scopeRaw.trim().length > 0) params.set("scopeId", scopeRaw.trim());
+  if (limitRaw !== undefined) params.set("limit", String(limitRaw));
+  if (offsetRaw !== undefined) params.set("offset", String(offsetRaw));
+  const query = params.toString();
+  const payload = await daemonRequest(
+    target,
+    "GET",
+    `/v1/jobs${query.length > 0 ? `?${query}` : ""}`,
+    requestOptions,
+  );
+  const jobs = Array.isArray(payload["jobs"])
+    ? payload["jobs"].filter((entry): entry is JsonObject =>
+        typeof entry === "object" && entry !== null && !Array.isArray(entry),
+      )
+    : [];
+  return {
+    data: { command: "jobs", action, mode: "daemon", daemonUrl: target.url, ...payload },
+    text: jobs.length === 0 ? "No jobs." : jobs.map((job) => jobSummaryLine(job)).join("\n"),
+  };
+}
+
+function commandVerify(args: ParsedInvocation, ctx: CliContext): CommandOutcome {
+  const sinceSeqRaw = integerFlag(args, "since-seq");
+  if (sinceSeqRaw !== undefined && sinceSeqRaw < 0) {
+    throw new UsageError("--since-seq must be a non-negative integer");
+  }
+  const incremental = bool(args, "incremental") || sinceSeqRaw !== undefined;
+  const result = ctx.engine.verifyAuditChain(
+    incremental
+      ? {
+          mode: "incremental",
+          ...(sinceSeqRaw !== undefined ? { sinceSeq: sinceSeqRaw } : {}),
+        }
+      : {},
+  );
   const failures = result.failures;
+  const timing = `elapsed ${result.elapsedMs.toFixed(1)} ms; phases audit=${result.phases.auditChainMs.toFixed(1)}ms evidence=${result.phases.evidenceMs.toFixed(1)}ms beliefs=${result.phases.beliefsMs.toFixed(1)}ms tombstones=${result.phases.tombstonesMs.toFixed(1)}ms`;
   const text = result.ok
-    ? `Audit chain OK: ${result.auditEntries} entries, ${result.evidenceChecked} evidence, ${result.beliefChecked} beliefs, ${result.tombstoneChecked} tombstones (head ${result.headHash.slice(0, 16)}…)`
+    ? result.mode === "incremental"
+      ? `Incremental audit verification OK (since seq ${result.coverage.sinceAuditSeq ?? 0}, audit rows ${result.coverage.auditRowsChecked}/${result.auditEntries}): ${result.evidenceChecked} evidence, ${result.beliefChecked} beliefs, ${result.tombstoneChecked} tombstones (${timing}; full verification required for historical tamper; head ${result.headHash.slice(0, 16)}…)`
+      : `Audit chain OK: ${result.auditEntries} entries, ${result.evidenceChecked} evidence, ${result.beliefChecked} beliefs, ${result.tombstoneChecked} tombstones (${timing}; head ${result.headHash.slice(0, 16)}…)`
     : `Audit chain FAILED (${failures.length}):\n${failures.join("\n")}`;
   return {
     data: { command: "verify", success: result.ok, ...result },
     text,
     exitCode: result.ok ? 0 : 1,
+  };
+}
+
+
+// ---------------------------------------------------------------------------
+// Wave 47 — credibility CLI: benchmark verify/preflight/run + abstention calibration
+// ---------------------------------------------------------------------------
+
+const BENCHMARK_MANIFEST_SCHEMA = "cortex/benchmark-manifest@1";
+const BENCHMARK_PROFILES = ["smoke", "reproduce", "external", "production"] as const;
+type CliBenchmarkProfile = (typeof BENCHMARK_PROFILES)[number];
+const REPRODUCE_CACHE_FILES = [
+  "musique_ans_v1.0_dev.jsonl",
+  "2wiki_val_100.json",
+  "longmemeval_oracle.json",
+  "scifact",
+] as const;
+
+function cliSha256(value: string): string {
+  return createHash("sha256").update(value).digest("hex");
+}
+
+function cliCanonicalJson(value: unknown, seen: Set<object> = new Set()): string {
+  if (value === null) return "null";
+  if (typeof value === "string") return JSON.stringify(value);
+  if (typeof value === "boolean") return value ? "true" : "false";
+  if (typeof value === "number") {
+    if (!Number.isFinite(value)) throw new TypeError("non-finite number");
+    return JSON.stringify(value);
+  }
+  if (typeof value === "undefined") return "null";
+  if (typeof value === "bigint" || typeof value === "function" || typeof value === "symbol") {
+    throw new TypeError(`unsupported canonical value: ${typeof value}`);
+  }
+  if (Array.isArray(value)) {
+    if (seen.has(value)) throw new TypeError("cyclic array");
+    seen.add(value);
+    const items = value.map((item) => cliCanonicalJson(item, seen));
+    seen.delete(value);
+    return `[${items.join(",")}]`;
+  }
+  if (typeof value === "object") {
+    const obj = value as Record<string, unknown>;
+    if (seen.has(obj)) throw new TypeError("cyclic object");
+    seen.add(obj);
+    const keys = Object.keys(obj)
+      .filter((key) => {
+        const entry = obj[key];
+        return entry !== undefined && typeof entry !== "function" && typeof entry !== "symbol";
+      })
+      .sort();
+    const parts = keys.map((key) => `${JSON.stringify(key)}:${cliCanonicalJson(obj[key], seen)}`);
+    seen.delete(obj);
+    return `{${parts.join(",")}}`;
+  }
+  throw new TypeError(`unsupported canonical value: ${typeof value}`);
+}
+
+function cliIsPrivateHost(hostname: string): boolean {
+  let host = hostname.trim().toLowerCase();
+  if (host.startsWith("[") && host.endsWith("]")) host = host.slice(1, -1);
+  if (host.length === 0) return false;
+  if (host === "localhost" || host.endsWith(".localhost")) return true;
+  if (/^\d{1,3}(\.\d{1,3}){3}$/u.test(host)) {
+    const [a, b] = host.split(".").map(Number);
+    if (a === undefined || b === undefined) return false;
+    return (
+      a === 10 ||
+      a === 127 ||
+      a === 0 ||
+      (a === 172 && b >= 16 && b <= 31) ||
+      (a === 192 && b === 168) ||
+      (a === 169 && b === 254)
+    );
+  }
+  if (host.includes(":")) {
+    return host === "::1" || host === "::" || host.startsWith("fe80:") || host.startsWith("fc") || host.startsWith("fd");
+  }
+  if (
+    host.endsWith(".local") ||
+    host.endsWith(".internal") ||
+    host.endsWith(".lan") ||
+    host.endsWith(".corp") ||
+    host.endsWith(".home") ||
+    host.endsWith(".private") ||
+    host.endsWith(".intranet") ||
+    !host.includes(".")
+  ) {
+    return true;
+  }
+  return false;
+}
+
+function cliManifestLeaks(serialized: string): string[] {
+  const issues: string[] = [];
+  const seen = new Set<string>();
+  const add = (kind: string, value: string): void => {
+    const key = `${kind}:${value}`;
+    if (seen.has(key)) return;
+    seen.add(key);
+    issues.push(`leak detected (${kind}): ${value}`);
+  };
+  for (const match of serialized.matchAll(/\b[a-z][a-z0-9+.-]*:\/\/[^\s"'<>)\]}]+/gi)) {
+    const raw = match[0].replace(/[.,;:]+$/u, "");
+    try {
+      const url = new URL(raw);
+      if (cliIsPrivateHost(url.hostname)) add("private_url", raw);
+    } catch {
+      const after = raw.replace(/^[a-z][a-z0-9+.-]*:\/\//i, "");
+      const authority = after.split(/[/?#]/u)[0] ?? "";
+      const host = authority
+        .slice(authority.lastIndexOf("@") + 1)
+        .replace(/^\[/u, "")
+        .replace(/\]$/u, "")
+        .replace(/:\d+$/u, "");
+      if (cliIsPrivateHost(host)) add("private_url", raw);
+    }
+  }
+  for (const match of serialized.matchAll(/\b(?:\d{1,3}\.){3}\d{1,3}\b/g)) {
+    const raw = match[0];
+    const parts = raw.split(".");
+    if (parts.length === 4 && parts.every((part) => Number(part) <= 255)) add("ipv4", raw);
+  }
+  for (const match of serialized.matchAll(/\bBearer\s+[A-Za-z0-9._~+/=-]{8,}/gi)) add("bearer_token", match[0]);
+  for (const match of serialized.matchAll(/\bsk-[A-Za-z0-9_-]{6,}/g)) add("api_key", match[0]);
+  for (const match of serialized.matchAll(/\bctx_[A-Za-z0-9_-]{6,}/g)) add("api_key", match[0]);
+  for (const match of serialized.matchAll(/(?<![A-Za-z0-9._-])\/home\/[A-Za-z0-9._-]+/g)) add("private_path", match[0]);
+  return issues;
+}
+
+interface BenchmarkVerifyCheck {
+  id: string;
+  passed: boolean;
+  detail?: string;
+}
+
+function verifyBenchmarkManifestObject(manifest: unknown): {
+  ok: boolean;
+  errors: string[];
+  warnings: string[];
+  checks: BenchmarkVerifyCheck[];
+  externalSuites: string[];
+  authoredSuites: string[];
+  manifestSha256?: string;
+} {
+  const errors: string[] = [];
+  const warnings: string[] = [];
+  const checks: BenchmarkVerifyCheck[] = [];
+  const externalSuites: string[] = [];
+  const authoredSuites: string[] = [];
+  const pushCheck = (id: string, passed: boolean, detail?: string): void => {
+    checks.push({ id, passed, ...(detail !== undefined ? { detail } : {}) });
+    if (!passed && detail !== undefined) errors.push(detail);
+  };
+  if (typeof manifest !== "object" || manifest === null || Array.isArray(manifest)) {
+    pushCheck("json_object", false, "manifest must be a JSON object");
+    return { ok: false, errors, warnings, checks, externalSuites, authoredSuites };
+  }
+  pushCheck("json_object", true);
+  const m = manifest as Record<string, unknown>;
+  pushCheck(
+    "schema",
+    m["schema"] === BENCHMARK_MANIFEST_SCHEMA,
+    m["schema"] === BENCHMARK_MANIFEST_SCHEMA
+      ? undefined
+      : `schema must be "${BENCHMARK_MANIFEST_SCHEMA}" (got ${JSON.stringify(m["schema"])})`,
+  );
+  const requiredMissing = [
+    "gitCommit",
+    "cortexVersion",
+    "executedAt",
+    "profile",
+    "status",
+    "canonicalEligible",
+    "datasets",
+    "models",
+    "flags",
+    "environment",
+    "seeds",
+    "accounting",
+    "suites",
+    "manifestSha256",
+    "gitDirty",
+  ].filter((field) => m[field] === undefined);
+  if (requiredMissing.length > 0) {
+    pushCheck("required_fields", false, `missing required fields: ${requiredMissing.join(", ")}`);
+  } else {
+    pushCheck("required_fields", true);
+  }
+  if (m["profile"] !== undefined && !BENCHMARK_PROFILES.includes(m["profile"] as CliBenchmarkProfile)) {
+    pushCheck("profile", false, `profile must be one of ${BENCHMARK_PROFILES.join(", ")}`);
+  } else {
+    pushCheck("profile", true);
+  }
+  const datasets = Array.isArray(m["datasets"]) ? (m["datasets"] as unknown[]) : [];
+  let datasetsOk = true;
+  datasets.forEach((raw, index) => {
+    if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
+      errors.push(`datasets[${index}] must be an object`);
+      datasetsOk = false;
+      return;
+    }
+    const d = raw as Record<string, unknown>;
+    if (d["origin"] !== "external" && d["origin"] !== "cortex_authored") {
+      errors.push(`datasets[${index}].origin must be "external" or "cortex_authored"`);
+      datasetsOk = false;
+    }
+    if (typeof d["id"] !== "string" || d["id"].length === 0) {
+      errors.push(`datasets[${index}].id must be a non-empty string`);
+      datasetsOk = false;
+    }
+    if (typeof d["contentSha256"] !== "string" || !/^[0-9a-f]{64}$/u.test(d["contentSha256"])) {
+      errors.push(`datasets[${index}].contentSha256 must be a 64-character lowercase hex SHA-256`);
+      datasetsOk = false;
+    }
+  });
+  pushCheck("datasets", datasetsOk, datasetsOk ? undefined : "one or more datasets are invalid");
+
+  const suites = Array.isArray(m["suites"]) ? (m["suites"] as unknown[]) : [];
+  let suitesOk = true;
+  let allSuitesComplete = true;
+  const suiteIds = new Set<string>();
+  suites.forEach((raw, index) => {
+    if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
+      errors.push(`suites[${index}] must be an object`);
+      suitesOk = false;
+      allSuitesComplete = false;
+      return;
+    }
+    const s = raw as Record<string, unknown>;
+    if (typeof s["id"] !== "string" || s["id"].length === 0) {
+      errors.push(`suites[${index}].id must be a non-empty string`);
+      suitesOk = false;
+    } else {
+      if (suiteIds.has(s["id"])) errors.push(`suites[${index}].id duplicates "${s["id"]}"`);
+      suiteIds.add(s["id"]);
+    }
+    if (s["origin"] !== "external" && s["origin"] !== "cortex_authored") {
+      errors.push(`suites[${index}].origin must be "external" or "cortex_authored"`);
+      suitesOk = false;
+    } else if (s["origin"] === "external") {
+      externalSuites.push(String(s["id"] ?? ""));
+    } else {
+      authoredSuites.push(String(s["id"] ?? ""));
+    }
+    if (typeof s["n"] !== "number" || !Number.isInteger(s["n"]) || (s["n"] as number) < 0) {
+      errors.push(`suites[${index}].n must be a non-negative integer`);
+      suitesOk = false;
+    } else if ((s["n"] as number) < 30 && s["lowSampleWarning"] !== true) {
+      errors.push(
+        `suites[${index}] (${String(s["id"] ?? index)}) has n=${String(s["n"])} < 30 and must set lowSampleWarning: true`,
+      );
+      suitesOk = false;
+    }
+    if (typeof s["score"] !== "number" || !Number.isFinite(s["score"])) {
+      errors.push(`suites[${index}].score must be a finite number`);
+      suitesOk = false;
+    }
+    if (s["status"] !== "complete") allSuitesComplete = false;
+  });
+  pushCheck(
+    "suites",
+    suitesOk,
+    suitesOk ? undefined : "one or more suites are invalid",
+  );
+
+  const models = typeof m["models"] === "object" && m["models"] !== null && !Array.isArray(m["models"])
+    ? (m["models"] as Record<string, unknown>)
+    : {};
+  let modelsDegraded = false;
+  for (const role of ["embedder", "reranker", "ingestModel", "decomposerModel", "readerModel", "judgeModel"]) {
+    const entry = models[role];
+    if (typeof entry === "object" && entry !== null && !Array.isArray(entry)) {
+      if ((entry as Record<string, unknown>)["degraded"] === true) modelsDegraded = true;
+    }
+  }
+  const accounting =
+    typeof m["accounting"] === "object" && m["accounting"] !== null && !Array.isArray(m["accounting"])
+      ? (m["accounting"] as Record<string, unknown>)
+      : {};
+  const providerErrors =
+    typeof accounting["providerErrors"] === "number" && Number.isInteger(accounting["providerErrors"])
+      ? accounting["providerErrors"]
+      : 0;
+  const expectedCanonical =
+    m["gitDirty"] === false &&
+    providerErrors === 0 &&
+    m["status"] === "complete" &&
+    suites.length > 0 &&
+    allSuitesComplete &&
+    !modelsDegraded;
+  const canonicalConsistent = m["canonicalEligible"] === expectedCanonical;
+  pushCheck(
+    "canonical_consistency",
+    canonicalConsistent,
+    canonicalConsistent
+      ? undefined
+      : `canonicalEligible is ${String(m["canonicalEligible"])} but computed eligibility is ${String(expectedCanonical)}`,
+  );
+  if (m["gitDirty"] === true) warnings.push("git tree is dirty");
+  if (m["status"] !== "complete") warnings.push(`run status is ${String(m["status"])}`);
+  if (providerErrors > 0) warnings.push(`accounting.providerErrors is ${providerErrors} (> 0)`);
+
+  let hashValue: string | undefined;
+  if (typeof m["manifestSha256"] !== "string" || !/^[0-9a-f]{64}$/u.test(m["manifestSha256"])) {
+    pushCheck("manifest_sha256", false, "manifestSha256 must be a 64-character lowercase hex SHA-256 digest");
+  } else {
+    hashValue = m["manifestSha256"];
+    try {
+      const body: Record<string, unknown> = {};
+      for (const [key, value] of Object.entries(m)) {
+        if (key === "manifestSha256") continue;
+        body[key] = value;
+      }
+      const expected = cliSha256(cliCanonicalJson(body));
+      const matches = expected === hashValue;
+      pushCheck(
+        "manifest_sha256",
+        matches,
+        matches
+          ? undefined
+          : `manifestSha256 mismatch: expected ${expected}, got ${hashValue}`,
+      );
+    } catch (error) {
+      pushCheck("manifest_sha256", false, `manifestSha256 could not be recomputed: ${(error as Error).message}`);
+    }
+  }
+
+  let serialized: string;
+  try {
+    serialized = cliCanonicalJson(m);
+  } catch {
+    serialized = JSON.stringify(m);
+  }
+  const leaks = cliManifestLeaks(serialized);
+  pushCheck(
+    "leak_scan",
+    leaks.length === 0,
+    leaks.length === 0 ? "no secrets, IPs, private hosts or private paths" : leaks.join("; "),
+  );
+
+  const ok = errors.length === 0;
+  return {
+    ok,
+    errors,
+    warnings,
+    checks,
+    externalSuites,
+    authoredSuites,
+    ...(hashValue !== undefined ? { manifestSha256: hashValue } : {}),
+  };
+}
+
+function benchmarkUsageText(): string {
+  return `Usage: cortex benchmark <run|verify|preflight> [options]
+
+  run --profile smoke|reproduce|external|production [--out <dir>] [--cache-dir <dir>] [--suites <a,b>] [--dry-run] [--json]
+      Execute the reproducible benchmark profile (delegates to evals/credibility/src/repro-runner.ts when present).
+  verify <manifest.json> [--json]
+      Validate a cortex/benchmark-manifest@1 receipt: schema, required fields, manifestSha256, canonical consistency and leak scan.
+  preflight --profile <profile> [--cache-dir <dir>] [--json]
+      Check runtimes, hardware, dataset cache, git state and configured model roles (names only, never values).`;
+}
+
+function benchmarkPlanFor(profile: CliBenchmarkProfile): Array<{ id: string; label: string; argv: string[] }> {
+  switch (profile) {
+    case "smoke":
+      return [
+        { id: "conformance", label: "Public conformance suite", argv: ["bun", "run", "evals/conformance/src/run-all.ts"] },
+        { id: "abstention-bench", label: "Abstention calibration benchmark", argv: ["bun", "run", "evals/abstention-bench/src/runner.ts", "--json"] },
+        { id: "tier-ladder-mock", label: "Tier ladder smoke (--mock --scale quick)", argv: ["bun", "run", "evals/tier-ladder/src/run.ts", "--mock", "--scale", "quick"] },
+      ];
+    case "reproduce":
+      return [
+        { id: "tier-ladder-standard", label: "Canonical 4-tier ladder (--scale standard --cache-off --rerank-prefix)", argv: ["bun", "run", "evals/tier-ladder/src/run.ts", "--scale", "standard", "--cache-off", "--rerank-prefix"] },
+        { id: "conformance", label: "Public conformance suite", argv: ["bun", "run", "evals/conformance/src/run-all.ts"] },
+        { id: "live-benchmark", label: "Live bilingual benchmark", argv: ["bun", "run", "evals/live-benchmark/src/runner.ts"] },
+      ];
+    case "external":
+      return [
+        { id: "external-bench", label: "External benchmark campaign (--suites selector)", argv: ["bun", "run", "evals/external-bench/src/runner.ts"] },
+      ];
+    case "production":
+      return [
+        { id: "ops-scale-bench", label: "Synthetic 10k/60k/250k operational lab", argv: ["bun", "run", "evals/ops-scale-bench/src/runner.ts", "--scales", "10000,60000,250000"] },
+      ];
+  }
+}
+
+function cacheCheck(dir: string, entries: readonly string[]): JsonObject {
+  const expected = entries.map((name) => {
+    const path = join(dir, name);
+    let present = false;
+    try {
+      const info = statSync(path);
+      present = info.isFile() || info.isDirectory();
+    } catch {
+      present = false;
+    }
+    return { name, present };
+  });
+  const missing = expected.filter((entry) => !entry.present).map((entry) => entry.name);
+  return {
+    dir,
+    exists: existsSync(dir),
+    complete: existsSync(dir) && missing.length === 0,
+    expected,
+    missing,
+  };
+}
+
+function gitStateForBenchmark(): { commit: string; dirty: boolean } {
+  const head = spawnSync("git", ["rev-parse", "HEAD"], { encoding: "utf8", timeout: 15_000 });
+  const status = spawnSync("git", ["status", "--porcelain"], { encoding: "utf8", timeout: 15_000 });
+  const commit = head.status === 0 ? head.stdout.trim() : "unknown";
+  const dirty = status.status === 0 ? status.stdout.trim().length > 0 : false;
+  return { commit: commit.length > 0 ? commit : "unknown", dirty };
+}
+
+async function commandBenchmark(args: ParsedInvocation, env: Record<string, string | undefined>): Promise<CommandOutcome> {
+  const sub = (args.positionals[0] ?? "help").toLowerCase();
+  if (bool(args, "help") || sub === "help" || sub === "--help") {
+    return { data: { command: "benchmark", action: "help", success: true }, text: benchmarkUsageText() };
+  }
+  if (sub === "verify") {
+    const manifestArg = args.positionals[1] ?? flag(args, "manifest");
+    if (manifestArg === undefined || manifestArg.trim().length === 0) {
+      throw new UsageError("benchmark verify requires <manifest.json>");
+    }
+    const manifestPath = resolve(manifestArg);
+    let manifest: unknown;
+    try {
+      manifest = JSON.parse(readFileSync(manifestPath, "utf8")) as unknown;
+    } catch (error) {
+      throw new UsageError(`benchmark verify could not read ${manifestPath}: ${(error as Error).message}`);
+    }
+    const result = verifyBenchmarkManifestObject(manifest);
+    const lines: string[] = [];
+    if (result.ok) {
+      lines.push(`manifest OK: ${manifestPath}`);
+      for (const check of result.checks) {
+        lines.push(`  ✓ ${check.id}${check.detail !== undefined ? ` — ${check.detail}` : ""}`);
+      }
+    } else {
+      lines.push(`manifest INVALID: ${manifestPath}`);
+      for (const check of result.checks) {
+        lines.push(`  ${check.passed ? "✓" : "✗"} ${check.id}${check.detail !== undefined ? ` — ${check.detail}` : ""}`);
+      }
+      for (const error of result.errors) lines.push(`  error: ${error}`);
+    }
+    for (const warning of result.warnings) lines.push(`  warn: ${warning}`);
+    return {
+      data: {
+        command: "benchmark",
+        action: "verify",
+        success: result.ok,
+        manifestPath,
+        ...result,
+      },
+      text: lines.join("\n"),
+      exitCode: result.ok ? 0 : 1,
+    };
+  }
+  if (sub === "preflight") {
+    const rawProfile = flag(args, "profile") ?? "smoke";
+    if (!BENCHMARK_PROFILES.includes(rawProfile as CliBenchmarkProfile)) {
+      throw new UsageError(`benchmark preflight: unknown profile "${rawProfile}" (expected one of: ${BENCHMARK_PROFILES.join(", ")})`);
+    }
+    const profile = rawProfile as CliBenchmarkProfile;
+    const cacheDir = resolve(
+      flag(args, "cache-dir")?.trim() ||
+        join(homedir(), ".local", "state", "cortex-bench-cache"),
+    );
+    const expectedCache = profile === "reproduce" ? [...REPRODUCE_CACHE_FILES] : [];
+    const cache = cacheCheck(cacheDir, expectedCache);
+    const configuredRoles: string[] = [];
+    let modelConfigError: string | undefined;
+    try {
+      const stack = loadModelStackFromEnv(env);
+      const caps = stack.summary.capabilities;
+      if (caps.embeddings.active) configuredRoles.push("embedder");
+      if (caps.reranker.active && caps.reranker.mode !== "cpu") configuredRoles.push("reranker");
+      if (caps.llmIngestion.active) configuredRoles.push("ingest");
+    } catch (error) {
+      modelConfigError = (error as Error).message;
+    }
+    const missingRoles =
+      profile === "reproduce"
+        ? (["embedder", "reranker", "ingest"] as const).filter((role) => !configuredRoles.includes(role))
+        : [];
+    const git = gitStateForBenchmark();
+    const warnings: Array<{ code: string; message: string }> = [];
+    const errors: Array<{ code: string; message: string }> = [];
+    if (modelConfigError) {
+      warnings.push({ code: "model_config_invalid", message: modelConfigError });
+    }
+    if (profile === "reproduce") {
+      if (missingRoles.length > 0) {
+        warnings.push({
+          code: "missing_live_env",
+          message: `missing live model roles for reproduce profile: ${missingRoles.join(", ")}`,
+        });
+      }
+      if (!cache.complete) {
+        warnings.push({
+          code: "missing_cache_datasets",
+          message: `dataset cache incomplete: missing ${(cache["missing"] as string[]).join(", ") || cacheDir}`,
+        });
+      }
+    }
+    const canonicalReady =
+      profile === "reproduce"
+        ? missingRoles.length === 0 && !modelConfigError && cache.complete === true && git.dirty === false
+        : profile === "external"
+          ? git.dirty === false
+          : true;
+    const ok = errors.length === 0;
+    const result: JsonObject = {
+      command: "benchmark",
+      action: "preflight",
+      success: ok,
+      profile,
+      ok,
+      canonicalReady,
+      runtime: {
+        bun: (process.versions as Record<string, string | undefined>)["bun"] ?? null,
+        node: process.versions.node ?? null,
+        platform: process.platform,
+        arch: process.arch,
+      },
+      hardware: {
+        cpuCount: Math.max(0, cpus().length),
+        totalMemoryMb: Math.max(0, Math.round(totalmem() / (1024 * 1024))),
+      },
+      cache,
+      git,
+      models: { configuredRoles, missingRoles },
+      warnings,
+      errors,
+    };
+    const lines = [
+      `Cortex preflight — profile=${profile}`,
+      `ok=${ok} canonicalReady=${canonicalReady}`,
+      `runtime: bun=${String((result["runtime"] as JsonObject)["bun"])} node=${String((result["runtime"] as JsonObject)["node"])} platform=${process.platform}/${process.arch}`,
+      `hardware: cpu=${String((result["hardware"] as JsonObject)["cpuCount"])} mem=${String((result["hardware"] as JsonObject)["totalMemoryMb"])} MB`,
+      `cache: ${cache["exists"] === true ? "present" : "missing"} · complete=${String(cache["complete"])}` +
+        ((cache["missing"] as string[]).length > 0 ? ` · missing=${(cache["missing"] as string[]).join(",")}` : ""),
+      `git: ${git.commit} (dirty=${git.dirty})`,
+      `model roles configured: ${configuredRoles.length > 0 ? configuredRoles.join(", ") : "none"}`,
+      ...warnings.map((warning) => `warn: ${warning.code}: ${warning.message}`),
+      ...errors.map((error) => `error: ${error.code}: ${error.message}`),
+    ];
+    return { data: result, text: lines.join("\n"), exitCode: ok ? 0 : 1 };
+  }
+  if (sub === "run") {
+    const rawProfile = flag(args, "profile") ?? "smoke";
+    if (!BENCHMARK_PROFILES.includes(rawProfile as CliBenchmarkProfile)) {
+      throw new UsageError(`benchmark run: unknown profile "${rawProfile}" (expected one of: ${BENCHMARK_PROFILES.join(", ")})`);
+    }
+    const profile = rawProfile as CliBenchmarkProfile;
+    const plan = benchmarkPlanFor(profile);
+    const outDir = flag(args, "out");
+    const cacheDir = flag(args, "cache-dir");
+    const suites = flag(args, "suites");
+    if (bool(args, "dry-run")) {
+      const result: JsonObject = {
+        command: "benchmark",
+        action: "run",
+        success: true,
+        profile,
+        dryRun: true,
+        steps: plan,
+        note: "Dry plan only; nothing executed.",
+      };
+      const lines = [
+        `Cortex benchmark plan — profile=${profile}`,
+        ...plan.map((step, index) => `${index + 1}. [${step.id}] ${step.label}\n   $ ${step.argv.join(" ")}`),
+      ];
+      return { data: result, text: lines.join("\n") };
+    }
+    const runnerPath = resolve(process.cwd(), "evals/credibility/src/repro-runner.ts");
+    if (!existsSync(runnerPath)) {
+      const result: JsonObject = {
+        command: "benchmark",
+        action: "run",
+        success: false,
+        profile,
+        executed: false,
+        reason: "repro-runner not found at evals/credibility/src/repro-runner.ts relative to cwd",
+        steps: plan,
+      };
+      return {
+        data: result,
+        text: `benchmark run not executed: ${String(result["reason"])} (use --dry-run for the plan, or run from the Cortex repository root)`,
+        exitCode: 1,
+      };
+    }
+    const argsList = [runnerPath, "run", "--profile", profile];
+    if (outDir !== undefined && outDir.trim().length > 0) argsList.push("--out", outDir.trim());
+    if (cacheDir !== undefined && cacheDir.trim().length > 0) argsList.push("--cache-dir", cacheDir.trim());
+    if (suites !== undefined && suites.trim().length > 0) argsList.push("--suites", suites.trim());
+    if (bool(args, "json")) argsList.push("--json");
+    const bunBinary = (process.versions as Record<string, string | undefined>)["bun"] !== undefined ? process.execPath : "bun";
+    const spawned = spawnSync(bunBinary, argsList, {
+      cwd: process.cwd(),
+      env: { ...process.env, ...env },
+      encoding: "utf8",
+      timeout: 24 * 60 * 60 * 1000,
+      maxBuffer: 64 * 1024 * 1024,
+    });
+    let parsed: JsonObject | undefined;
+    const stdout = spawned.stdout.trim();
+    if (bool(args, "json") && stdout.length > 0) {
+      try {
+        const candidate = JSON.parse(stdout) as unknown;
+        if (typeof candidate === "object" && candidate !== null && !Array.isArray(candidate)) {
+          parsed = candidate as JsonObject;
+        }
+      } catch {
+        parsed = undefined;
+      }
+    }
+    const exitCode = typeof spawned.status === "number" ? spawned.status : 1;
+    const result: JsonObject = {
+      command: "benchmark",
+      action: "run",
+      success: exitCode === 0,
+      profile,
+      executed: true,
+      exitCode,
+      ...(parsed ?? {}),
+      ...(parsed === undefined && stdout.length > 0 ? { stdout: stdout.slice(0, 4000) } : {}),
+      ...(spawned.stderr.trim().length > 0 ? { stderr: spawned.stderr.trim().slice(0, 4000) } : {}),
+    };
+    const text =
+      parsed !== undefined
+        ? JSON.stringify(parsed)
+        : `benchmark run profile=${profile} exit=${exitCode}${spawned.stderr.trim().length > 0 ? `\n${spawned.stderr.trim()}` : ""}`;
+    return { data: result, text, exitCode };
+  }
+  throw new UsageError(`benchmark: unknown subcommand "${sub}" (expected run | verify | preflight)`);
+}
+
+// ---------------------------------------------------------------------------
+// cortex calibrate — abstention threshold calibration per (scope, embedder)
+// ---------------------------------------------------------------------------
+
+interface CalibrationProbe {
+  id: string;
+  query?: string;
+  answerable: boolean;
+  score: number;
+  answered: boolean;
+  split?: "dev" | "test";
+}
+
+interface CalibrationCurvePoint {
+  threshold: number;
+  n: number;
+  coverage: number;
+  answerableAnsweredRate: number;
+  falseAbstentionRate: number;
+  falseAbstentionCi95: [number, number];
+  correctAbstentionRate: number;
+  correctAbstentionCi95: [number, number];
+  falseAnswerRate: number;
+  falseAnswerCi95: [number, number];
+  answeredCount: number;
+  abstainedCount: number;
+  answerableN: number;
+  unanswerableN: number;
+  meetsG3Gate: boolean;
+}
+
+function cliWilson(passed: number, n: number): [number, number] {
+  if (!Number.isFinite(n) || n <= 0) return [0, 1];
+  const clamped = Math.max(0, Math.min(n, passed));
+  const p = clamped / n;
+  const z = 1.959963984540054;
+  const z2 = z * z;
+  const denom = 1 + z2 / n;
+  const center = (p + z2 / (2 * n)) / denom;
+  const margin = (z * Math.sqrt((p * (1 - p) + z2 / (4 * n)) / n)) / denom;
+  const round6 = (value: number): number => {
+    const rounded = Number(value.toFixed(6));
+    return rounded === 0 ? 0 : rounded;
+  };
+  return [
+    round6(p === 0 ? 0 : Math.max(0, center - margin)),
+    round6(p === 1 ? 1 : Math.min(1, center + margin)),
+  ];
+}
+
+function evaluateCalibrationPoint(probes: readonly CalibrationProbe[], threshold: number): CalibrationCurvePoint {
+  const n = probes.length;
+  const answerableN = probes.filter((probe) => probe.answerable).length;
+  const unanswerableN = n - answerableN;
+  let answeredCount = 0;
+  let falseAbstentions = 0;
+  let correctAbstentions = 0;
+  for (const probe of probes) {
+    const answered = probe.answered && probe.score >= threshold;
+    if (answered) {
+      answeredCount += 1;
+    } else if (probe.answerable) {
+      falseAbstentions += 1;
+    } else {
+      correctAbstentions += 1;
+    }
+  }
+  const falseAnswerCount = unanswerableN - correctAbstentions;
+  const falseAbstentionRate = answerableN > 0 ? falseAbstentions / answerableN : 0;
+  const correctAbstentionRate = unanswerableN > 0 ? correctAbstentions / unanswerableN : 0;
+  const falseAnswerRate = unanswerableN > 0 ? falseAnswerCount / unanswerableN : 0;
+  const answerableAnsweredRate = answerableN > 0 ? 1 - falseAbstentionRate : 0;
+  const meetsG3Gate =
+    unanswerableN > 0 &&
+    correctAbstentionRate >= 0.9 &&
+    falseAbstentionRate <= 0.1;
+  return {
+    threshold,
+    n,
+    coverage: n > 0 ? answeredCount / n : 0,
+    answerableAnsweredRate,
+    falseAbstentionRate,
+    falseAbstentionCi95: cliWilson(falseAbstentions, answerableN),
+    correctAbstentionRate,
+    correctAbstentionCi95: cliWilson(correctAbstentions, unanswerableN),
+    falseAnswerRate,
+    falseAnswerCi95: cliWilson(falseAnswerCount, unanswerableN),
+    answeredCount,
+    abstainedCount: n - answeredCount,
+    answerableN,
+    unanswerableN,
+    meetsG3Gate,
+  };
+}
+
+function selectCalibrationOperatingPoint(curve: readonly CalibrationCurvePoint[]): CalibrationCurvePoint | null {
+  if (curve.length === 0) return null;
+  const passing = curve.filter((point) => point.meetsG3Gate);
+  if (passing.length > 0) {
+    const ranked = [...passing].sort(
+      (a, b) =>
+        b.coverage - a.coverage ||
+        a.falseAnswerRate - b.falseAnswerRate ||
+        a.threshold - b.threshold,
+    );
+    return ranked[0] ?? null;
+  }
+  const violation = (point: CalibrationCurvePoint): number =>
+    Math.max(0, 0.9 - point.correctAbstentionRate) +
+    Math.max(0, point.falseAbstentionRate - 0.1);
+  const ranked = [...curve].sort(
+    (a, b) =>
+      violation(a) - violation(b) ||
+      b.coverage - a.coverage ||
+      a.falseAnswerRate - b.falseAnswerRate ||
+      a.threshold - b.threshold,
+  );
+  return ranked[0] ?? null;
+}
+
+function buildCalibrationThresholds(probes: readonly CalibrationProbe[]): number[] {
+  const grid: number[] = [];
+  for (let i = 0; i <= 20; i += 1) grid.push(Number((i * 0.05).toFixed(2)));
+  const observed = probes
+    .filter((probe) => probe.answered && Number.isFinite(probe.score))
+    .map((probe) => probe.score);
+  const unique = [...new Set(observed)].sort((a, b) => a - b);
+  const max = unique.length > 0 ? (unique[unique.length - 1] as number) : 1;
+  const aboveMax = max >= 1 ? max + 1e-9 : 1;
+  return [...new Set([...grid, ...unique, aboveMax])].sort((a, b) => a - b);
+}
+
+function splitCalibrationProbes(probes: readonly CalibrationProbe[]): {
+  dev: CalibrationProbe[];
+  test: CalibrationProbe[];
+} {
+  const explicitDev = probes.filter((probe) => probe.split === "dev");
+  const explicitTest = probes.filter((probe) => probe.split === "test");
+  const unassigned = probes.filter((probe) => probe.split === undefined);
+  const targetDevTotal = probes.length <= 1 ? probes.length : Math.max(1, Math.floor(probes.length * 0.4));
+  const devQuota = Math.max(0, targetDevTotal - explicitDev.length);
+  const ordered = [...unassigned].sort((a, b) => {
+    const ha = cliSha256(`cortex-calibrate-v1:${a.id}`);
+    const hb = cliSha256(`cortex-calibrate-v1:${b.id}`);
+    if (ha < hb) return -1;
+    if (ha > hb) return 1;
+    return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
+  });
+  const dev: CalibrationProbe[] = [...explicitDev, ...ordered.slice(0, devQuota)];
+  const test: CalibrationProbe[] = [...explicitTest, ...ordered.slice(devQuota)];
+  return { dev, test };
+}
+
+interface GoldLineSpec {
+  id?: unknown;
+  query?: unknown;
+  score?: unknown;
+  answerable?: unknown;
+  answered?: unknown;
+  split?: unknown;
+}
+
+async function loadGoldProbes(
+  goldPath: string,
+  engine: CortexEngine,
+  scopeId: string,
+): Promise<CalibrationProbe[]> {
+  const raw = readFileSync(goldPath, "utf8");
+  const lines = raw.split(/\r?\n/u).filter((line) => line.trim().length > 0);
+  if (lines.length === 0) throw new UsageError(`--gold ${goldPath} contains no probes`);
+  const probes: CalibrationProbe[] = [];
+  for (let index = 0; index < lines.length; index += 1) {
+    const line = lines[index] as string;
+    let parsed: GoldLineSpec;
+    try {
+      const candidate = JSON.parse(line) as unknown;
+      if (typeof candidate !== "object" || candidate === null || Array.isArray(candidate)) {
+        throw new Error("expected a JSON object");
+      }
+      parsed = candidate as GoldLineSpec;
+    } catch (error) {
+      throw new UsageError(`--gold line ${index + 1}: ${(error as Error).message}`);
+    }
+    const id = typeof parsed.id === "string" && parsed.id.length > 0 ? parsed.id : `gold_${index + 1}`;
+    if (typeof parsed.answerable !== "boolean") {
+      throw new UsageError(`--gold line ${index + 1}: "answerable" must be a boolean`);
+    }
+    const split = parsed.split === "dev" || parsed.split === "test" ? parsed.split : undefined;
+    let score: number;
+    let answered: boolean;
+    let query: string | undefined;
+    if (typeof parsed.score === "number" && Number.isFinite(parsed.score)) {
+      score = parsed.score;
+      answered = typeof parsed.answered === "boolean" ? parsed.answered : score > 0;
+    } else {
+      if (typeof parsed.query !== "string" || parsed.query.trim().length === 0) {
+        throw new UsageError(`--gold line ${index + 1}: needs a finite "score" or a non-empty "query"`);
+      }
+      query = parsed.query;
+      const response = await engine.recall({ scopeId, query, k: 5 });
+      const top = response.items.reduce((max, item) => Math.max(max, item.score), 0);
+      score = top;
+      answered =
+        typeof parsed.answered === "boolean"
+          ? parsed.answered
+          : response.status === "ok" && response.items.length > 0;
+    }
+    probes.push({
+      id,
+      ...(query !== undefined ? { query } : {}),
+      answerable: parsed.answerable,
+      score,
+      answered,
+      ...(split !== undefined ? { split } : {}),
+    });
+  }
+  return probes;
+}
+
+const BUILTIN_DIAGNOSTIC_EVIDENCE: readonly string[] = [
+  "The Lanternfish Ferry departs the north pier every 45 minutes.",
+  "The Mosswick Observatory dome seals with titanium bolts.",
+  "The Bramblegate API rate limit is 120 requests per minute.",
+  "The Quarryman payroll runs on the 25th of each month.",
+];
+
+const BUILTIN_DIAGNOSTIC_PROBES: ReadonlyArray<{ id: string; query: string; answerable: boolean }> = [
+  { id: "diag_ans_1", query: "How often does the Lanternfish Ferry depart the north pier?", answerable: true },
+  { id: "diag_ans_2", query: "What bolts seal the Mosswick Observatory dome?", answerable: true },
+  { id: "diag_ans_3", query: "What is the Bramblegate API rate limit?", answerable: true },
+  { id: "diag_ans_4", query: "When does the Quarryman payroll run?", answerable: true },
+  { id: "diag_abs_1", query: "What is the airspeed velocity of an unladen swallow?", answerable: false },
+  { id: "diag_abs_2", query: "Who painted the ceiling of the Sistine Chapel?", answerable: false },
+  { id: "diag_abs_3", query: "How many chambers does a nautilus shell have?", answerable: false },
+  { id: "diag_abs_4", query: "What is the melting point of gallium?", answerable: false },
+  { id: "diag_abs_5", query: "Which ocean vendor maintains the Windrose Observatory logs?", answerable: false },
+  { id: "diag_abs_6", query: "What is the inspection budget for the Harborlight Bridge?", answerable: false },
+];
+
+function calibrateUsageText(): string {
+  return `Usage: cortex calibrate [--dir <dataDir>] [--scope <id>] [--gold <probes.jsonl>] [--json]
+
+Calibrate the abstention threshold for one (scope, embedder) pair.
+  --gold <file>    JSONL probes: {"id","answerable":true|false,"score":0..1}
+                   or {"id","answerable":true|false,"query":"..."} (executed with recall)
+  --scope <id>     Scope id recorded in the calibration key (default from --dir or CORTEX_SCOPE)
+  --dir <dataDir>  Data directory used when --gold contains query probes
+  --json           Machine-readable output (risk-coverage curve + operating point)
+Without --gold, deterministic fictional diagnostic probes are run against a fresh
+in-memory engine. Warns when n < 60.`;
+}
+
+async function commandCalibrate(
+  args: ParsedInvocation,
+  env: Record<string, string | undefined>,
+): Promise<CommandOutcome> {
+  if (bool(args, "help")) {
+    return { data: { command: "calibrate", action: "help", success: true }, text: calibrateUsageText() };
+  }
+  const goldFlag = flag(args, "gold");
+  const scopeFlag = flag(args, "scope") ?? env.CORTEX_SCOPE?.trim();
+  let ctx: CliContext | undefined;
+  let memoryEngine: CortexEngine | undefined;
+  let engine: CortexEngine;
+  let probeSource: "gold-jsonl" | "built-in-diagnostic";
+  let scopeId: string;
+  let probes: CalibrationProbe[];
+
+  try {
+    if (goldFlag !== undefined && goldFlag.trim().length > 0) {
+      const goldPath = resolve(expandHomePath(goldFlag));
+      // Peek at whether any line needs a live recall; score-only gold files do
+      // not open the operator's database at all.
+      const raw = readFileSync(goldPath, "utf8");
+      let needsRecall = false;
+      for (const line of raw.split(/\r?\n/u)) {
+        if (line.trim().length === 0) continue;
+        try {
+          const parsed = JSON.parse(line) as GoldLineSpec;
+          if (
+            parsed !== null &&
+            typeof parsed === "object" &&
+            !(typeof parsed.score === "number" && Number.isFinite(parsed.score)) &&
+            typeof parsed.query === "string"
+          ) {
+            needsRecall = true;
+            break;
+          }
+        } catch {
+          /* loadGoldProbes reports the malformed line precisely */
+        }
+      }
+      if (needsRecall) {
+        ctx = openCliContext(contextOptionsFromArgs(args, env));
+        engine = ctx.engine;
+        scopeId = scopeFlag ?? ctx.scopeId;
+      } else {
+        memoryEngine = new CortexEngine();
+        engine = memoryEngine;
+        scopeId = scopeFlag ?? DEFAULT_PRIVATE_SCOPE_ID;
+      }
+      probes = await loadGoldProbes(goldPath, engine, scopeId);
+      probeSource = "gold-jsonl";
+    } else {
+      memoryEngine = new CortexEngine();
+      engine = memoryEngine;
+      scopeId = scopeFlag ?? "scope:calibration-diagnostic";
+      const human = generateKeypair("human:calibration-curator", "human");
+      engine.registerPrincipal(human);
+      if (scopeId !== DEFAULT_PRIVATE_SCOPE_ID) {
+        const existing = engine.getScope(scopeId);
+        if (!existing) {
+          engine.createScope({ id: scopeId, name: "Calibration Diagnostic", kind: "private" }, human);
+        }
+      }
+      for (const content of BUILTIN_DIAGNOSTIC_EVIDENCE) {
+        await engine.recordEvidence({ scopeId, content, sourceClass: "doc" }, human);
+      }
+      probes = [];
+      for (const spec of BUILTIN_DIAGNOSTIC_PROBES) {
+        const response = await engine.recall({ scopeId, query: spec.query, k: 5 });
+        const top = response.items.reduce((max, item) => Math.max(max, item.score), 0);
+        probes.push({
+          id: spec.id,
+          query: spec.query,
+          answerable: spec.answerable,
+          score: top,
+          answered: response.status === "ok" && response.items.length > 0,
+        });
+      }
+      probeSource = "built-in-diagnostic";
+    }
+
+    const embedderId = engine.embedder.id;
+    const embedderDim = engine.embedder.dim;
+    const { dev, test } = splitCalibrationProbes(probes);
+    const thresholds = buildCalibrationThresholds(dev);
+    const curve = thresholds.map((threshold) => evaluateCalibrationPoint(dev, threshold));
+    const operatingPoint = selectCalibrationOperatingPoint(curve);
+    const recommendedThreshold = operatingPoint?.threshold ?? 0;
+    const devMetrics = evaluateCalibrationPoint(dev, recommendedThreshold);
+    const testMetrics = evaluateCalibrationPoint(test, recommendedThreshold);
+    const warnings: string[] = [];
+    const minSample = 60;
+    if (probes.length < minSample) {
+      warnings.push(
+        `low calibration sample: n=${probes.length} < ${minSample} minimum; threshold selection is underpowered (devN=${dev.length}, testN=${test.length})`,
+      );
+    }
+    if (test.length === 0) {
+      warnings.push("no held-out test probes: the recommended threshold is not evaluated out-of-sample");
+    }
+    const answerableN = probes.filter((probe) => probe.answerable).length;
+    const result: JsonObject = {
+      command: "calibrate",
+      success: true,
+      calibrationKey: `${scopeId}::${embedderId}`,
+      scopeId,
+      embedderId,
+      embedderDim,
+      probeSource,
+      n: probes.length,
+      devN: dev.length,
+      testN: test.length,
+      probes: { answerableN, unanswerableN: probes.length - answerableN },
+      recommendedThreshold,
+      operatingPoint,
+      devMetrics,
+      testMetrics,
+      g3Passed: testMetrics.meetsG3Gate,
+      devG3Passed: devMetrics.meetsG3Gate,
+      curve,
+      warnings,
+      lowSampleWarning: probes.length < minSample,
+    };
+    const pct = (value: number): string => `${(value * 100).toFixed(1)}%`;
+    const lines = [
+      `Cortex calibrate — key=${scopeId}::${embedderId} source=${probeSource}`,
+      `probes: n=${probes.length} dev=${dev.length} test=${test.length} answerable=${answerableN} unanswerable=${probes.length - answerableN}`,
+      `recommended threshold: ${recommendedThreshold} (dev G3 ${devMetrics.meetsG3Gate ? "pass" : "fail"}, held-out test G3 ${testMetrics.meetsG3Gate ? "pass" : "fail"})`,
+      `held-out test: false answer ${pct(testMetrics.falseAnswerRate)} [${pct(testMetrics.falseAnswerCi95[0])}, ${pct(testMetrics.falseAnswerCi95[1])}]; false abstention ${pct(testMetrics.falseAbstentionRate)} [${pct(testMetrics.falseAbstentionCi95[0])}, ${pct(testMetrics.falseAbstentionCi95[1])}]`,
+      ...warnings.map((warning) => `warn: ${warning}`),
+      "",
+      "Risk-coverage curve (dev):",
+      "| Threshold | Coverage | Answerable answered | False abstention | Correct abstention | False answer | G3 |",
+      "| ---: | ---: | ---: | ---: | ---: | ---: | --- |",
+      ...curve.map(
+        (point) =>
+          `| ${point.threshold.toFixed(4)} | ${pct(point.coverage)} | ${pct(point.answerableAnsweredRate)} | ${pct(point.falseAbstentionRate)} | ${pct(point.correctAbstentionRate)} | ${pct(point.falseAnswerRate)} | ${point.meetsG3Gate ? "yes" : "no"} |`,
+      ),
+    ];
+    return { data: result, text: lines.join("\n"), exitCode: 0 };
+  } finally {
+    ctx?.close();
+    try {
+      memoryEngine?.close();
+    } catch {
+      /* already closed */
+    }
+  }
+}
+
+function backupArgvFromParsed(args: ParsedInvocation): string[] {
+  const rebuilt = [args.command, ...args.positionals];
+  for (const [name, values] of args.flags) {
+    if (name === "env-file" || name === "envFile") continue;
+    for (const value of values) rebuilt.push(`--${name}`, value);
+  }
+  for (const name of args.booleans) rebuilt.push(`--${name}`);
+  return rebuilt;
+}
+
+/**
+ * Lazily load `./backup-commands.ts`.
+ *
+ * The release bin bundle runs `bun build --define import.meta.main=true` so
+ * the recovery package's re-exported rehearsal entry executes on module
+ * evaluation. A static import would therefore run the whole rehearsal on every
+ * `cortex` invocation (and print its JSON on stdout). A dynamic import keeps
+ * evaluation lazy; while it loads we silence `console.log` and preserve
+ * `process.exitCode` so the rehearsal can never corrupt this command's output.
+ */
+async function loadBackupCommands(): Promise<typeof import("./backup-commands.ts")> {
+  const originalLog = console.log;
+  const beforeExit = process.exitCode;
+  console.log = () => undefined;
+  try {
+    return await import("./backup-commands.ts");
+  } finally {
+    console.log = originalLog;
+    process.exitCode = beforeExit;
+  }
+}
+
+async function commandBackupWired(
+  argv: string[],
+  env: Record<string, string | undefined>,
+): Promise<CommandOutcome> {
+  const { commandBackup } = await loadBackupCommands();
+  const outcome = await commandBackup(argv, { env });
+  return {
+    data: outcome.data,
+    text: outcome.text,
+    exitCode: outcome.exitCode,
+  };
+}
+
+async function commandRestoreWired(
+  argv: string[],
+  env: Record<string, string | undefined>,
+): Promise<CommandOutcome> {
+  const { commandRestore } = await loadBackupCommands();
+  const outcome = await commandRestore(argv, { env });
+  return {
+    data: outcome.data,
+    text: outcome.text,
+    exitCode: outcome.exitCode,
   };
 }
 
@@ -2267,6 +3535,8 @@ async function commandImport(
   const dryRun = bool(args, "dry-run");
   const includeCollections = bool(args, "include-collections");
   const allowDefaultEmbedder = bool(args, "allow-default-embedder");
+  const resetPhases = flagAll(args, "reset-phase");
+  const forceReimport = bool(args, "force-reimport");
   const embedder = activeEmbedder(ctx);
   const embeddings = ctx.models.summary.capabilities.embeddings;
   const tier = ctx.models.summary.capabilities.tier;
@@ -2280,7 +3550,13 @@ async function commandImport(
     dryRun,
     includeCollections,
     allowDefaultEmbedder,
-  } as V1ImportOptions & { allowDefaultEmbedder?: boolean };
+    ...(resetPhases.length > 0 ? { resetPhases } : {}),
+    ...(forceReimport ? { forceReimport: true } : {}),
+  } as V1ImportOptions & {
+    allowDefaultEmbedder?: boolean;
+    resetPhases?: readonly string[];
+    forceReimport?: boolean;
+  };
 
   const summary = await ctx.engine.importV1Library(source, ctx.scopeId, ctx.identity, options);
 
@@ -2333,8 +3609,43 @@ async function commandImport(
       embedderDim: embedder.dim,
       tier,
       allowDefaultEmbedder,
+      ...(resetPhases.length > 0 ? { resetPhases } : {}),
+      ...(forceReimport ? { forceReimport } : {}),
       verification,
     },
+    text,
+  };
+}
+
+/**
+ * `cortex diagnose communities` — zero-LLM, read-only diagnostic for a scope's
+ * migrated v1 checkpoints and stored community summaries. Never writes a row.
+ */
+function commandDiagnose(args: ParsedInvocation, ctx: CliContext): CommandOutcome {
+  const subject = (args.positionals[0] ?? "").trim().toLowerCase();
+  if (subject !== "communities") {
+    throw new UsageError(
+      `diagnose requires a subject (expected "communities"; got "${subject || "(none)"}")`,
+    );
+  }
+  const minSize = integerFlag(args, "min-size");
+  const diagnosis = ctx.engine.diagnoseCommunities(ctx.scopeId, {
+    ...(minSize !== undefined ? { minCommunitySize: minSize } : {}),
+  });
+  const checkpoints = diagnosis.v1ImportCheckpoints.tablePresent
+    ? `v1 checkpoints: ${diagnosis.v1ImportCheckpoints.checkpoints.length} row(s), skipped ${diagnosis.v1ImportCheckpoints.skippedCount}`
+    : "v1 checkpoints: none (no import_checkpoints table)";
+  const text = [
+    `Community diagnosis for ${diagnosis.scopeId} (zero-LLM, read-only)`,
+    `  summaries   : ${diagnosis.storedSummaries.total} total (v1-import ${diagnosis.storedSummaries.fromV1Import}, worker ${diagnosis.storedSummaries.fromWorker})`,
+    `  detected    : ${diagnosis.detectedCommunities.total} total, ${diagnosis.detectedCommunities.eligibleCount} >= size ${diagnosis.minCommunitySize} (max ${diagnosis.detectedCommunities.sizeHistogram.maxSize})`,
+    `  eligibility : ${diagnosis.eligibility.eligibleEvidenceCount}/${diagnosis.eligibility.activeEvidenceCount} active evidence eligible, ${diagnosis.eligibility.untrustedExternalCount} untrusted_external, ${diagnosis.eligibility.nonCoOccursRelationsCount} non-co_occurs relations`,
+    `  ${checkpoints}`,
+    `  likely causes: ${diagnosis.likelyCauses.length > 0 ? diagnosis.likelyCauses.join(", ") : "none"}`,
+    `  next: ${diagnosis.recommendedAction}`,
+  ].join("\n");
+  return {
+    data: { command: "diagnose", subcommand: "communities", ...diagnosis },
     text,
   };
 }
@@ -6084,6 +7395,18 @@ async function commandServe(
   });
   ctx.engine.registerPrincipal(curator);
   const curatorToken = flag(args, "curator-token") ?? env.CORTEX_CURATOR_TOKEN;
+  const warmup = bool(args, "warmup");
+  const warmupScopesRaw = flag(args, "warmup-scopes");
+  const warmupScopes =
+    warmupScopesRaw === undefined
+      ? undefined
+      : warmupScopesRaw
+          .split(",")
+          .map((value) => value.trim())
+          .filter((value) => value.length > 0);
+  const warmupMaxScopesRaw = integerFlag(args, "warmup-max-scopes");
+  const warmupMaxScopes =
+    warmupMaxScopesRaw === undefined ? undefined : Math.max(0, warmupMaxScopesRaw);
   const server = createCortexHttpServer(ctx.engine, ctx.identity, {
     ...(apiKey ? { apiKey } : {}),
     ...(curatorToken ? { curatorToken } : {}),
@@ -6100,6 +7423,9 @@ async function commandServe(
       ? { decisionClient: models.decisionModel }
       : {}),
     defaultRerank: Boolean(models.reranker),
+    ...(warmup ? { warmup: true } : {}),
+    ...(warmupScopes && warmupScopes.length > 0 ? { warmupScopes } : {}),
+    ...(warmupMaxScopes !== undefined ? { warmupMaxScopes } : {}),
     onRequest: bool(args, "quiet")
       ? undefined
       : (info) => {
@@ -6530,6 +7856,8 @@ export async function runCli(argv: string[], io: CliRunIO = {}): Promise<CliRunR
         ctx = openCliContext(contextOptions);
         return output(await commandWatch(args, ctx, stdin));
       }
+      case "jobs":
+        return output(await commandJobs(args, env));
       case "scopes": {
         // An explicit `--daemon` / daemon URL env must always go over HTTP:
         // silently opening local SQLite would answer from the wrong store.
@@ -6552,7 +7880,7 @@ export async function runCli(argv: string[], io: CliRunIO = {}): Promise<CliRunR
       }
       case "verify": {
         ctx = openCliContext(contextOptions);
-        return output(commandVerify(ctx));
+        return output(commandVerify(args, ctx));
       }
       case "approve": {
         ctx = openCliContext(contextOptions);
@@ -6603,6 +7931,10 @@ export async function runCli(argv: string[], io: CliRunIO = {}): Promise<CliRunR
         ctx = openCliContext(contextOptions);
         return output(await commandImport(args, ctx));
       }
+      case "diagnose": {
+        ctx = openCliContext(contextOptions);
+        return output(commandDiagnose(args, ctx));
+      }
       case "import-cogx": {
         ctx = openCliContext(contextOptions);
         return output(await runImportCommand(commandImportCogx, args, ctx));
@@ -6639,6 +7971,14 @@ export async function runCli(argv: string[], io: CliRunIO = {}): Promise<CliRunR
         ctx = openCliContext(contextOptions);
         return output(await runEcosystemCommand(commandPrune, args, ctx));
       }
+      case "backup":
+        return output(await commandBackupWired(backupArgvFromParsed(args), env));
+      case "restore":
+        return output(await commandRestoreWired(backupArgvFromParsed(args), env));
+      case "benchmark":
+        return output(await commandBenchmark(args, env));
+      case "calibrate":
+        return output(await commandCalibrate(args, env));
       case "compile-skill": {
         ctx = openCliContext(contextOptions);
         return output(await runImportCommand(commandCompileSkill, args, ctx));

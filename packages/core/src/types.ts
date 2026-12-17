@@ -9,6 +9,25 @@
 import type { ScopeOntology } from "./ontology.ts";
 import type { EvidenceLocator } from "./evidence-locator.ts";
 
+/**
+ * Honest runtime state on the pluggable `Reranker` contract.
+ *
+ * Additive optional fields: a reranker may degrade at runtime (e.g.
+ * `OnnxLocalReranker` falling back to `CpuCrossFeatureReranker`) and advertise
+ * the effective mode so the engine never treats degraded CPU heuristic scores
+ * as neural-calibrated.
+ */
+declare module "./reranker.ts" {
+  interface Reranker {
+    /** Effective execution mode after runtime degradation, when it differs from `mode`. */
+    readonly effectiveMode?: "cpu" | "http" | "onnx";
+    /** True once the reranker has fallen back to a degraded path. */
+    readonly degraded?: boolean;
+    /** Concise, sanitized reason for the degraded state. */
+    readonly degradedReason?: string;
+  }
+}
+
 export type ScopeKind = "private" | "team" | "org";
 
 export interface ScopePolicy {
@@ -986,6 +1005,38 @@ export interface ApprovalResult {
   auditHash: string;
 }
 
+export type VerifyAuditMode = "full" | "incremental";
+
+export interface VerifyAuditOptions {
+  /**
+   * `"full"` (default) re-verifies the complete audit chain and every
+   * evidence, belief and tombstone row. `"incremental"` verifies the chain
+   * from a persisted checkpoint (or an explicit `sinceSeq`) through the
+   * latest audit row and only the records newly created/referenced after
+   * that checkpoint; it never claims historical untouched rows were scanned.
+   */
+  mode?: VerifyAuditMode;
+  /** Explicit starting audit sequence for incremental mode (default: checkpoint). */
+  sinceSeq?: number;
+}
+
+export interface VerifyAuditPhaseTimings {
+  auditChainMs: number;
+  evidenceMs: number;
+  beliefsMs: number;
+  tombstonesMs: number;
+}
+
+export interface VerifyAuditCoverage {
+  auditRowsChecked: number;
+  evidenceChecked: number;
+  beliefsChecked: number;
+  tombstonesChecked: number;
+  sinceAuditSeq?: number;
+  latestAuditSeq: number;
+  fullVerificationRequiredForHistoricalTamper: boolean;
+}
+
 export interface VerifyAuditResult {
   ok: boolean;
   auditEntries: number;
@@ -994,7 +1045,21 @@ export interface VerifyAuditResult {
   tombstoneChecked: number;
   failures: string[];
   headHash: string;
+  /**
+   * Wave 47 additive timing/mode/coverage telemetry. Optional on the shared
+   * interface so older/out-of-tree verifiers (e.g. the Postgres hub adapter)
+   * remain assignable; `CortexEngine.verifyAuditChain()` always returns the
+   * complete {@link VerifyAuditReport}.
+   */
+  elapsedMs?: number;
+  phases?: VerifyAuditPhaseTimings;
+  mode?: VerifyAuditMode;
+  coverage?: VerifyAuditCoverage;
 }
+
+/** Complete `VerifyAuditResult` produced by `CortexEngine.verifyAuditChain()`. */
+export type VerifyAuditReport = VerifyAuditResult &
+  Required<Pick<VerifyAuditResult, "elapsedMs" | "phases" | "mode" | "coverage">>;
 
 export interface RebuildResult {
   scopeId: string;
@@ -1050,6 +1115,14 @@ export interface SyncBundle {
    * `invalidAt` is what keeps `verifyAuditChain()` exact after a supersede.
    */
   signedTemporalBoundaries?: Array<{ beliefId: string; invalidAt: number | null }>;
+  /**
+   * The `integrity` each exported belief was signed with (Wave 47). New v2
+   * beliefs bind `integrity` into their `payload_hash` preimage and carry
+   * `signed_integrity` locally; a replica needs this stamp to reproduce the
+   * exact signed preimage. Absent on bundles exported by older builds, whose
+   * beliefs are verified through the legacy preimage + equal-or-down check.
+   */
+  signedIntegrities?: Array<{ beliefId: string; integrity: IntegrityLevel }>;
   signature?: string;
 }
 
@@ -1159,6 +1232,72 @@ export interface CommunityStatsResult {
   largest: Array<{ id: string; label: string; size: number; cohesion: number }>;
 }
 
+export interface CommunityDiagnosisOptions {
+  /** Minimum detected community size that counts as summary-eligible (default 3). */
+  minCommunitySize?: number;
+}
+
+export interface CommunityDiagnosisCheckpoint {
+  importId: string;
+  scopeId: string;
+  phase: string;
+  cursor: number;
+  rowsDone: number;
+  completed: boolean;
+  updatedAt: number;
+}
+
+/**
+ * Zero-LLM, read-only migration & community-summary diagnostic.
+ *
+ * Answers "why does my migrated scope show 0 community summaries?" without
+ * writing a single row or calling a model. Every field is derived from stored
+ * checkpoints, `community_summaries`, evidence/relation counts and one
+ * deterministic `detectCommunities()` pass.
+ */
+export interface CommunityDiagnosis {
+  scopeId: string;
+  minCommunitySize: number;
+  storedSummaries: {
+    total: number;
+    fromV1Import: number;
+    fromWorker: number;
+  };
+  detectedCommunities: {
+    total: number;
+    eligibleCount: number;
+    minCommunitySize: number;
+    sizeHistogram: {
+      ltMin: number;
+      eqOrGtMin: number;
+      maxSize: number;
+    };
+  };
+  eligibility: {
+    activeEvidenceCount: number;
+    untrustedExternalCount: number;
+    eligibleEvidenceCount: number;
+    nonCoOccursRelationsCount: number;
+  };
+  v1ImportCheckpoints: {
+    tablePresent: boolean;
+    checkpoints: CommunityDiagnosisCheckpoint[];
+    completedPhases: string[];
+    incompletePhases: string[];
+    skippedPhases: string[];
+    skippedCount: number;
+  };
+  lastEnrich: {
+    enrichedEvidenceCount: number;
+    lastEnrichedAt: number | null;
+    workerSummaries: number;
+  };
+  /** Human-clear diagnostic codes/reasons, never raw model prose. */
+  likelyCauses: string[];
+  /** Actionable next command for an operator. */
+  recommendedAction: string;
+}
+
 export interface EntityLookupNeighbor {
   id: string;
   name: string;
@@ -1241,6 +1380,17 @@ export interface V1ImportOptions {
   /** Resume from persisted `import_checkpoints` rows (default `true`). */
   resume?: boolean;
   /**
+   * Clear ONLY these persisted `import_checkpoints` phases before re-running
+   * (e.g. `["communities"]`). Tombstones, evidence and the id map are untouched,
+   * so `OB-02`/`OB-09` remain intact.
+   */
+  resetPhases?: readonly string[];
+  /**
+   * Clear every persisted `import_checkpoints` phase for this import/scope
+   * before re-running. Tombstones, evidence and the id map are untouched.
+   */
+  forceReimport?: boolean;
+  /**
    * Keep the per-stream `v1://…/<stream>.ndjson` provenance evidence rows in
    * the active recall pool. Default `false`: they are archived immediately
    * after creation, so they remain valid citation anchors for the imported
@@ -1272,6 +1422,12 @@ export interface V1ImportSummary {
   relationsCreated: number;
   scopesCreated: number;
   skipped: number;
+  /**
+   * Additive breakdown of `skipped` by reason (`missing_provenance`,
+   * `stream_absent`, `blocked_tombstone`, `duplicate`, `missing_fields`,
+   * `belief_failed`). Never changes existing counters.
+   */
+  skippedReasons: Record<string, number>;
   embeddingCompatible: boolean;
   warnings: string[];
   errors: string[];
@@ -1406,6 +1562,50 @@ export interface OperationalMetrics {
   totalWrites: number;
   /** `evidenceCount + beliefCount + tombstoneCount` — no extra store walk. */
   totalFacts: number;
+}
+
+/**
+ * Bounded, read-only cold-start warm-up options (`engine.prewarmScope`).
+ *
+ * Warm-up materializes the epoch-stamped lazy caches a default-live recall
+ * reads on its first call — the live evidence/belief visibility maps, the
+ * entity search index and the known-entity dictionary — without any LLM,
+ * embedder, network or write. `maxEvidenceRows` / `maxBeliefRows` bound the
+ * per-scope memory budget: a scope over budget is skipped with a
+ * `skippedReason` instead of being materialized.
+ */
+export interface PrewarmScopeOptions {
+  maxEvidenceRows?: number;
+  maxBeliefRows?: number;
+  includeEntityIndex?: boolean;
+  signal?: AbortSignal;
+}
+
+/**
+ * Per-scope warm-up result (`engine.prewarmScope`).
+ *
+ * `warmed` is true only when the visibility maps (and, unless disabled, the
+ * entity index) were materialized for the reported `epoch`. A skipped or
+ * aborted scope carries `skippedReason` and never throws.
+ */
+export interface PrewarmScopeResult {
+  scopeId: string;
+  warmed: boolean;
+  skippedReason?: string;
+  evidenceRows: number;
+  beliefRows: number;
+  entityCount: number;
+  epoch: number;
+  elapsedMs: number;
+  phases: { visibilityMs: number; entityIndexMs: number };
+}
+
+/** Multi-scope warm-up budget and progress hook (`engine.prewarmScopes`). */
+export interface PrewarmScopesOptions extends PrewarmScopeOptions {
+  /** Cap on scopes actually warmed (default 16); the rest are skipped. */
+  maxScopes?: number;
+  /** Optional per-scope completion hook so a daemon can publish live progress. */
+  onScopeResult?: (result: PrewarmScopeResult) => void;
 }
 
 /** Structured, machine-readable engine failure. */

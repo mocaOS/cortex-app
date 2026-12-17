@@ -81,9 +81,11 @@ import {
   type PrincipalKeypair,
   type PrincipalKind,
   type OperationalMetrics,
+  type PrewarmScopeResult,
   type RecallRequest,
   type RecallItem,
   type ReembedProgress,
+  type Reranker,
   type RelationEdge,
   type RelationInput,
   type ScopeKind,
@@ -179,6 +181,8 @@ import {
   type ReconcilePlan,
 } from "./ingest-reconcile.ts";
 import {
+  DAEMON_JOB_KINDS,
+  DAEMON_JOB_STATUSES,
   DaemonJobStore,
   type DaemonJobKind,
   type DaemonJobRecord,
@@ -349,6 +353,18 @@ export interface CortexHttpOptions {
    */
   allowLocalOcr?: boolean;
   /**
+   * Opt-in bounded cold-start warm-up (`cortex serve --warmup`). When `true`
+   * the daemon listens immediately and warms the lazy recall caches for up to
+   * the first `warmupMaxScopes` scopes asynchronously in the background.
+   * Telemetry is additive on `/health` (`warmup`) and `GET /v1/warmup/status`.
+   * Zero new env vars.
+   */
+  warmup?: boolean;
+  /** Restrict `--warmup` to these scope ids (default: auto-ranked scopes). */
+  warmupScopes?: string[];
+  /** Cap scopes warmed by `--warmup` (default engine bound 16). */
+  warmupMaxScopes?: number;
+  /**
    * Explicit vision role override (the dedicated-model env role's equivalent).
    * When absent the role falls back to the already-configured builder LLM, and
    * with neither the daemon stays text-only and reports `vision.mode: "off"`.
@@ -437,6 +453,84 @@ function authOptionsFor(ctx: CortexHttpContext): AuthOptions {
 const DEFAULT_MAX_BODY_BYTES = 8 * 1024 * 1024;
 const AUX_SCHEMA_READY = new WeakSet<CortexEngine>();
 const STARTED_AT = new WeakMap<CortexEngine, number>();
+
+// ---------------------------------------------------------------------------
+// Wave 46 — bounded, opt-in cold-start warm-up state (doc 22 §2.5)
+// ---------------------------------------------------------------------------
+
+export type WarmupState = "idle" | "warming" | "ready" | "aborted" | "failed";
+
+export interface WarmupSnapshot {
+  state: WarmupState;
+  scopesWarmed: number;
+  scopesSkipped: number;
+  totalElapsedMs: number;
+  results: PrewarmScopeResult[];
+  error?: string;
+}
+
+interface WarmupController {
+  snapshot(): WarmupSnapshot;
+  abort(): void;
+  done: Promise<void>;
+}
+
+const WARMUP_CONTROLLERS = new WeakMap<CortexHttpContext, WarmupController>();
+
+function idleWarmupSnapshot(): WarmupSnapshot {
+  return { state: "idle", scopesWarmed: 0, scopesSkipped: 0, totalElapsedMs: 0, results: [] };
+}
+
+function warmupSnapshotFor(ctx: CortexHttpContext): WarmupSnapshot {
+  return WARMUP_CONTROLLERS.get(ctx)?.snapshot() ?? idleWarmupSnapshot();
+}
+
+/** Additive read-only `/health` warm-up telemetry (no SQL, no syscalls). */
+function warmupHealthTelemetry(ctx: CortexHttpContext): JsonObject {
+  const snapshot = warmupSnapshotFor(ctx);
+  return {
+    warmup: {
+      state: snapshot.state,
+      scopesWarmed: snapshot.scopesWarmed,
+      scopesSkipped: snapshot.scopesSkipped,
+      elapsedMs: snapshot.totalElapsedMs,
+      ...(snapshot.error !== undefined ? { error: snapshot.error } : {}),
+    },
+  };
+}
+
+/** Push the event loop one turn so listen wins before warm-up DB reads. */
+function warmupYield(immediateFn: ((callback: () => void) => unknown) | undefined): Promise<void> {
+  return new Promise<void>((resolve) => {
+    if (typeof immediateFn === "function") immediateFn(() => resolve());
+    else setTimeout(() => resolve(), 0);
+  });
+}
+
+/**
+ * `GET /v1/warmup/status` — complete warm-up readiness telemetry, clipped to a
+ * scoped key's allowlist so a restricted key never learns another scope's result.
+ */
+function warmupStatusBody(ctx: CortexHttpContext, auth?: RequestAuth): JsonObject {
+  const snapshot = warmupSnapshotFor(ctx);
+  const allowed = new Set(
+    allowedScopesForAuth(
+      auth,
+      snapshot.results.map((result) => result.scopeId),
+    ),
+  );
+  const results = snapshot.results.filter((result) => allowed.has(result.scopeId));
+  const scopesWarmed = results.filter((result) => result.warmed).length;
+  return {
+    success: true,
+    state: snapshot.state,
+    scopesWarmed,
+    scopesSkipped: results.length - scopesWarmed,
+    totalElapsedMs: snapshot.totalElapsedMs,
+    results,
+    ...(snapshot.error !== undefined ? { error: snapshot.error } : {}),
+  };
+}
 
 // ---------------------------------------------------------------------------
 // payload coercion
@@ -3178,6 +3272,30 @@ export function analyzeCommunitiesFromPayload(
 }
 
 /**
+ * `GET /v1/graph/communities/diagnose` — zero-LLM, read-only migration &
+ * community-summary diagnostic. Strictly scope-clipped: an explicit scope
+ * outside a scoped key's allowlist is `403 scope_forbidden` before any data.
+ */
+export function diagnoseCommunitiesFromPayload(
+  payload: JsonObject,
+  ctx: CortexHttpContext,
+  auth?: RequestAuth,
+): JsonObject {
+  const engine = ctx.engine;
+  const rawScope = firstDefined(payload, ["scope", "scopeId", "scope_id"]);
+  if (typeof rawScope === "string" && rawScope.trim().length > 0) {
+    assertAuthAllowsScope(auth, rawScope.trim());
+  }
+  const scopeId = resolveScopeId(engine, rawScope, ctx.options?.defaultScopeId);
+  assertAuthAllowsScope(auth, scopeId);
+  const minRaw = pickNumber(payload, ["minCommunitySize", "min_community_size", "minSize"]);
+  const result = engine.diagnoseCommunities(scopeId, {
+    ...(minRaw !== undefined ? { minCommunitySize: minRaw } : {}),
+  });
+  return { success: true, scope: scopeId, ...result };
+}
+
+/**
  * Cheap community total for a live-corpus scope.
  *
  * `searchCommunities(scopeId, "", 1)` re-runs Louvain whenever the graph
@@ -4579,6 +4697,50 @@ function roleCapabilities(ctx: CortexHttpContext, always: boolean): RoleCapabili
 }
 
 /**
+ * Live reranker light derived from the engine's reranker instance.
+ *
+ * Reads honest runtime state (`effectiveMode`, `degraded`, `degradedReason`):
+ * an active ONNX reranker reports `mode: "onnx"`, and one that fell back to
+ * the CPU heuristic reports `mode: "cpu"`, `degraded: true` and its reason.
+ */
+function liveRerankerCapability(
+  reranker: Reranker | undefined,
+): StackCapabilities["reranker"] | undefined {
+  if (!reranker?.id) return undefined;
+  const id = reranker.id;
+  const advertised = reranker.effectiveMode ?? reranker.mode;
+  const onnx =
+    id.startsWith("onnx-rerank:") ||
+    id.startsWith("onnx:") ||
+    advertised === "onnx" ||
+    reranker.mode === "onnx";
+  const degraded = reranker.degraded === true || (onnx && advertised === "cpu");
+  if (degraded) {
+    return {
+      active: true,
+      mode: "cpu",
+      model: id,
+      degraded: true,
+      ...(reranker.degradedReason !== undefined
+        ? { degradedReason: reranker.degradedReason }
+        : {}),
+    };
+  }
+  if (onnx) {
+    return { active: true, mode: "onnx", model: id };
+  }
+  if (
+    reranker.mode === "cpu" ||
+    advertised === "cpu" ||
+    id === CPU_RERANKER_ID ||
+    isCpuRerankerId(id)
+  ) {
+    return { active: true, mode: "cpu", model: "cpu" };
+  }
+  return { active: true, mode: "gpu", model: id };
+}
+
+/**
  * 3-light capability view for one daemon instance.
  *
  * A caller that already built the stack (`cortex serve`) passes the exact
@@ -4602,7 +4764,26 @@ export function deriveCapabilities(
   if (ctx.options?.capabilities) {
     const provided = ctx.options.capabilities;
     const additive = roleCapabilities(ctx, false);
-    const withRoles = Object.keys(additive).length > 0 ? { ...provided, ...additive } : provided;
+    const liveReranker = liveRerankerCapability(ctx.engine.reranker);
+    // Keep the static summary intact unless the live reranker has honest
+    // state to add or correct (e.g. ONNX active, or ONNX degraded to CPU).
+    const overlayReranker =
+      liveReranker !== undefined &&
+      (liveReranker.degraded === true ||
+        liveReranker.mode === "onnx" ||
+        provided.reranker.mode === "onnx");
+    const withLiveReranker = overlayReranker
+      ? {
+          ...provided,
+          reranker: {
+            ...liveReranker,
+            // Preserve the operator-facing model label (e.g. `onnx:hs-rerank-1`).
+            model: provided.reranker.model ?? liveReranker.model,
+          },
+        }
+      : provided;
+    const withRoles =
+      Object.keys(additive).length > 0 ? { ...withLiveReranker, ...additive } : withLiveReranker;
     if (provided.lazyEnrich !== undefined || lazyView.enabled) {
       return { ...withRoles, lazyEnrich: { ...lazyView } };
     }
@@ -4625,29 +4806,12 @@ export function deriveCapabilities(
     embeddingsModel = embedderId;
   }
 
-  const reranker = ctx.engine.reranker;
-  const rerankerId = reranker?.id;
-  let rerankMode: StackCapabilities["reranker"]["mode"];
-  let rerankModel: string | null;
-  if (!rerankerId) {
-    rerankMode = "off";
-    rerankModel = null;
-  } else if (
-    reranker?.mode === "cpu" ||
-    rerankerId === CPU_RERANKER_ID ||
-    isCpuRerankerId(rerankerId)
-  ) {
-    rerankMode = "cpu";
-    rerankModel = "cpu";
-  } else {
-    rerankMode = "gpu";
-    rerankModel = rerankerId;
-  }
+  const rerankerLight = liveRerankerCapability(ctx.engine.reranker);
+  const rerankMode = rerankerLight?.mode ?? "off";
 
   const builderLlm = ctx.options?.builderLlm;
   const llmActive = Boolean(builderLlm || ctx.options?.compilerLlm);
   const embeddingsActive = embeddingsMode !== "hash";
-  const rerankerActive = rerankMode !== "off";
   const tier: StackCapabilities["tier"] = llmActive
     ? "full"
     : embeddingsActive
@@ -4659,7 +4823,7 @@ export function deriveCapabilities(
   return {
     tier,
     tierLabel: TIER_LABELS[tier],
-    reranker: { active: rerankerActive, mode: rerankMode, model: rerankModel },
+    reranker: rerankerLight ?? { active: false, mode: "off", model: null },
     embeddings: {
       active: embeddingsActive,
       mode: embeddingsMode,
@@ -5130,6 +5294,426 @@ function durableJobView(record: DaemonJobRecord): JsonObject {
   };
 }
 
+// ---------------------------------------------------------------------------
+// Wave 46 — unified jobs surface (`GET /v1/jobs`, `GET /v1/jobs/:id`)
+// ---------------------------------------------------------------------------
+
+const JOBS_API_DEFAULT_LIMIT = 20;
+const JOBS_API_MAX_LIMIT = 200;
+/** Durable rows scanned before merging; retention keeps the table bounded. */
+const JOBS_API_DURABLE_SCAN_LIMIT = 1_000;
+
+interface LiveJobFields {
+  id: string;
+  scopeId: string;
+  status: DaemonJobStatus;
+  lastStatus?: DaemonJobTerminalStatus;
+  phase?: string;
+  progress: unknown;
+  result: unknown;
+  error?: string;
+  createdAt: number;
+  startedAt?: number;
+  heartbeatAt?: number;
+  finishedAt?: number;
+}
+
+function isDaemonJobKind(value: string): value is DaemonJobKind {
+  return (DAEMON_JOB_KINDS as readonly string[]).includes(value);
+}
+
+function isDaemonJobStatus(value: string): value is DaemonJobStatus {
+  return (DAEMON_JOB_STATUSES as readonly string[]).includes(value);
+}
+
+function terminalJobStatusOf(status: DaemonJobStatus): DaemonJobTerminalStatus | undefined {
+  return status === "completed" ||
+    status === "failed" ||
+    status === "aborted" ||
+    status === "interrupted"
+    ? status
+    : undefined;
+}
+
+function pickJobsQueryString(url: URL, keys: readonly string[]): string | undefined {
+  for (const key of keys) {
+    const raw = url.searchParams.get(key);
+    if (raw !== null) {
+      const trimmed = raw.trim();
+      if (trimmed.length > 0) return trimmed;
+    }
+  }
+  return undefined;
+}
+
+function parseJobsIntQuery(url: URL, key: string, fallback: number): number {
+  const raw = url.searchParams.get(key);
+  if (raw === null || raw.trim().length === 0) return fallback;
+  const value = Number(raw);
+  if (!Number.isFinite(value)) return fallback;
+  return Math.trunc(value);
+}
+
+/**
+ * One live in-memory job as the unified job view. It shares the durable
+ * projection's field names, adds `live: true` and `durable` (whether a ledger
+ * row exists), and never carries raw requests or secrets.
+ */
+function unifiedLiveJobView(
+  kind: DaemonJobKind,
+  fields: LiveJobFields,
+  durable?: DaemonJobRecord,
+): JsonObject {
+  const phase = fields.phase ?? durable?.phase;
+  const startedAt = fields.startedAt ?? durable?.startedAt;
+  const heartbeatAt = fields.heartbeatAt ?? durable?.heartbeatAt;
+  const finishedAt = fields.finishedAt ?? durable?.finishedAt;
+  const progress =
+    fields.progress !== undefined && fields.progress !== null
+      ? fields.progress
+      : durable?.progress ?? null;
+  const result =
+    fields.result !== undefined && fields.result !== null
+      ? fields.result
+      : durable?.result ?? null;
+  const error = fields.error ?? durable?.error;
+  return {
+    jobId: fields.id,
+    scopeId: fields.scopeId,
+    kind,
+    status: fields.status,
+    ...(fields.lastStatus ? { lastStatus: fields.lastStatus } : {}),
+    ...(phase ? { phase } : {}),
+    progress,
+    result,
+    error: error ?? null,
+    createdAt: durable?.createdAt ?? fields.createdAt,
+    ...(startedAt !== undefined ? { startedAt } : {}),
+    ...(heartbeatAt !== undefined ? { heartbeatAt } : {}),
+    ...(finishedAt !== undefined ? { finishedAt } : {}),
+    durable: durable !== undefined,
+    live: true,
+  };
+}
+
+function forgetUnifiedLiveView(job: ForgetJob, durable?: DaemonJobRecord): JsonObject {
+  const status: DaemonJobStatus = job.status;
+  const terminal = terminalJobStatusOf(status);
+  return unifiedLiveJobView(
+    "forget",
+    {
+      id: job.id,
+      scopeId: job.scopeId,
+      status,
+      ...(job.lastStatus ?? terminal ? { lastStatus: job.lastStatus ?? terminal } : {}),
+      phase: job.phase,
+      progress: forgetJobProgress(job),
+      result: terminal ? { evidenceIds: [...job.retractedEvidenceIds] } : null,
+      ...(job.error ? { error: job.error } : {}),
+      createdAt: job.createdAt,
+      startedAt: job.startedAt,
+      ...(job.heartbeatAt !== undefined ? { heartbeatAt: job.heartbeatAt } : {}),
+      ...(job.finishedAt !== undefined ? { finishedAt: job.finishedAt } : {}),
+    },
+    durable,
+  );
+}
+
+function ingestUnifiedLiveView(job: IngestJob, durable?: DaemonJobRecord): JsonObject {
+  const status = ledgerStatus(job.status);
+  const terminal = terminalJobStatusOf(status);
+  const result = terminal
+    ? {
+        evidenceCount: job.evidenceCount,
+        duplicateFiles: job.duplicateFiles,
+        updatedFiles: job.updatedFiles,
+        mediaAttached: job.mediaAttached,
+        blockedFiles: job.blockedFiles,
+        warningFiles: job.warningFiles,
+        skippedFiles: job.skippedFiles,
+        ...(job.graphEntities !== undefined ? { graphEntities: job.graphEntities } : {}),
+        ...(job.graphRelations !== undefined ? { graphRelations: job.graphRelations } : {}),
+      }
+    : null;
+  const error = job.errors[0]?.message;
+  return unifiedLiveJobView(
+    "ingest",
+    {
+      id: job.id,
+      scopeId: job.scopeId,
+      status,
+      ...(terminal ? { lastStatus: terminal } : {}),
+      phase: job.kind,
+      progress: ingestJobProgress(job),
+      result,
+      ...(error ? { error } : {}),
+      createdAt: job.createdAt,
+      ...(job.startedAt !== undefined ? { startedAt: job.startedAt } : {}),
+      ...(job.finishedAt !== undefined ? { finishedAt: job.finishedAt } : {}),
+    },
+    durable,
+  );
+}
+
+function enrichUnifiedLiveView(job: EnrichJob, durable?: DaemonJobRecord): JsonObject {
+  const status = ledgerStatus(job.status);
+  const lastStatus =
+    job.lastStatus !== undefined ? ledgerLastStatus(job.lastStatus) : terminalJobStatusOf(status);
+  const phase = job.progress?.phase;
+  return unifiedLiveJobView(
+    "enrich",
+    {
+      id: job.id,
+      scopeId: job.scopeId,
+      status,
+      ...(lastStatus ? { lastStatus } : {}),
+      ...(phase ? { phase } : {}),
+      progress: job.progress ? enrichJobProgressRecord(job.progress) : null,
+      result: null,
+      ...(job.error ? { error: job.error } : {}),
+      createdAt: job.startedAt,
+      startedAt: job.startedAt,
+      ...(job.finishedAt !== undefined ? { finishedAt: job.finishedAt } : {}),
+    },
+    durable,
+  );
+}
+
+function visionUnifiedLiveView(job: VisionJob, durable?: DaemonJobRecord): JsonObject {
+  const status = ledgerStatus(job.status);
+  const lastStatus =
+    job.lastStatus !== undefined ? ledgerLastStatus(job.lastStatus) : terminalJobStatusOf(status);
+  return unifiedLiveJobView(
+    "enrich",
+    {
+      id: job.id,
+      scopeId: job.scopeId,
+      status,
+      ...(lastStatus ? { lastStatus } : {}),
+      phase: "vision",
+      progress: visionJobView(job),
+      result: null,
+      ...(job.error ? { error: job.error } : {}),
+      createdAt: job.startedAt,
+      startedAt: job.startedAt,
+      ...(job.finishedAt !== undefined ? { finishedAt: job.finishedAt } : {}),
+    },
+    durable,
+  );
+}
+
+function reembedUnifiedLiveView(job: ReembedJob, durable?: DaemonJobRecord): JsonObject {
+  const status = ledgerStatus(job.status);
+  const lastStatus =
+    job.lastStatus !== undefined ? ledgerLastStatus(job.lastStatus) : terminalJobStatusOf(status);
+  return unifiedLiveJobView(
+    "reembed",
+    {
+      id: job.id,
+      scopeId: job.scopeId,
+      status,
+      ...(lastStatus ? { lastStatus } : {}),
+      phase: "reembed",
+      progress: job.progress ?? null,
+      result: null,
+      ...(job.error ? { error: job.error } : {}),
+      createdAt: job.startedAt,
+      startedAt: job.startedAt,
+      ...(job.finishedAt !== undefined ? { finishedAt: job.finishedAt } : {}),
+    },
+    durable,
+  );
+}
+
+function liveDaemonJobViewById(
+  jobId: string,
+  durable?: DaemonJobRecord,
+): JsonObject | undefined {
+  const forget = FORGET_JOBS.get(jobId);
+  if (forget !== undefined) return forgetUnifiedLiveView(forget, durable);
+  const ingest = INGEST_JOBS.get(jobId);
+  if (ingest !== undefined) return ingestUnifiedLiveView(ingest, durable);
+  const enrich = ENRICH_JOBS.get(jobId);
+  if (enrich !== undefined) return enrichUnifiedLiveView(enrich, durable);
+  const vision = VISION_JOBS.get(jobId);
+  if (vision !== undefined) return visionUnifiedLiveView(vision, durable);
+  const reembed = REEMBED_JOBS.get(jobId);
+  if (reembed !== undefined) return reembedUnifiedLiveView(reembed, durable);
+  return undefined;
+}
+
+function collectLiveDaemonJobViews(
+  durableById: Map<string, DaemonJobRecord>,
+  activeIds: ReadonlySet<string>,
+): JsonObject[] {
+  // The job maps are module-global (one daemon per process in production), so
+  // only rows owned by *this* engine's ledger or active set are merged; a
+  // second engine sharing the module never sees another store's stale maps.
+  const owns = (id: string): boolean => activeIds.has(id) || durableById.has(id);
+  const views: JsonObject[] = [];
+  for (const job of FORGET_JOBS.values()) {
+    if (!owns(job.id)) continue;
+    views.push(forgetUnifiedLiveView(job, durableById.get(job.id)));
+  }
+  for (const job of INGEST_JOBS.values()) {
+    if (!owns(job.id)) continue;
+    views.push(ingestUnifiedLiveView(job, durableById.get(job.id)));
+  }
+  for (const job of ENRICH_JOBS.values()) {
+    if (!owns(job.id)) continue;
+    views.push(enrichUnifiedLiveView(job, durableById.get(job.id)));
+  }
+  for (const job of VISION_JOBS.values()) {
+    if (!owns(job.id)) continue;
+    views.push(visionUnifiedLiveView(job, durableById.get(job.id)));
+  }
+  for (const job of REEMBED_JOBS.values()) {
+    if (!owns(job.id)) continue;
+    views.push(reembedUnifiedLiveView(job, durableById.get(job.id)));
+  }
+  return views;
+}
+
+/** `GET /v1/jobs` — durable + live job history, strictly scope-clipped. */
+function jobsListBody(
+  url: URL,
+  ctx: CortexHttpContext,
+  auth?: RequestAuth,
+): JsonObject {
+  const kindRaw = pickJobsQueryString(url, ["kind"]);
+  let kind: DaemonJobKind | undefined;
+  if (kindRaw !== undefined) {
+    if (!isDaemonJobKind(kindRaw)) {
+      throw new CortexError(
+        "invalid_request",
+        `kind must be one of ${DAEMON_JOB_KINDS.join(", ")}`,
+      );
+    }
+    kind = kindRaw;
+  }
+  const statusRaw = pickJobsQueryString(url, ["status"]);
+  let status: DaemonJobStatus | undefined;
+  if (statusRaw !== undefined) {
+    if (!isDaemonJobStatus(statusRaw)) {
+      throw new CortexError(
+        "invalid_request",
+        `status must be one of ${DAEMON_JOB_STATUSES.join(", ")}`,
+      );
+    }
+    status = statusRaw;
+  }
+  const limit = Math.min(
+    JOBS_API_MAX_LIMIT,
+    Math.max(1, parseJobsIntQuery(url, "limit", JOBS_API_DEFAULT_LIMIT)),
+  );
+  const offset = Math.max(0, parseJobsIntQuery(url, "offset", 0));
+
+  const rawScope = pickJobsQueryString(url, ["scopeId", "scope_id", "scope"]);
+  let explicitScope: string | undefined;
+  if (rawScope !== undefined) {
+    // Authorization BEFORE existence: an unauthorized explicit scope is 403
+    // and never reveals whether the scope (or any job inside it) exists.
+    assertAuthAllowsScope(auth, rawScope);
+    explicitScope = resolveScopeId(ctx.engine, rawScope, ctx.options?.defaultScopeId);
+    assertAuthAllowsScope(auth, explicitScope);
+  }
+  const allowed = explicitScope === undefined ? callerScopeAllowlist(ctx, auth) : undefined;
+
+  const activity = daemonActivity(ctx);
+  let durableRecords: DaemonJobRecord[] = [];
+  try {
+    const store = activity.store;
+    if (store !== undefined) {
+      durableRecords = store.list({
+        ...(explicitScope !== undefined ? { scopeId: explicitScope } : {}),
+        ...(allowed !== undefined ? { scopeIds: allowed } : {}),
+        limit: JOBS_API_DURABLE_SCAN_LIMIT,
+      });
+    }
+  } catch {
+    /* a read-only/locked ledger still serves live jobs */
+    durableRecords = [];
+  }
+
+  const durableById = new Map<string, DaemonJobRecord>();
+  const merged = new Map<string, JsonObject>();
+  for (const record of durableRecords) {
+    durableById.set(record.id, record);
+    merged.set(record.id, { ...durableJobView(record), live: false });
+  }
+  const activeIds = new Set(activity.active.keys());
+  for (const view of collectLiveDaemonJobViews(durableById, activeIds)) {
+    const jobId = typeof view["jobId"] === "string" ? view["jobId"] : undefined;
+    if (jobId !== undefined) merged.set(jobId, view);
+  }
+
+  const allowedSet = allowed !== undefined ? new Set(allowed) : undefined;
+  const filtered = [...merged.values()].filter((job) => {
+    const scopeId = typeof job["scopeId"] === "string" ? job["scopeId"] : "";
+    if (explicitScope !== undefined && scopeId !== explicitScope) return false;
+    if (allowedSet !== undefined && !allowedSet.has(scopeId)) return false;
+    if (kind !== undefined && job["kind"] !== kind) return false;
+    if (status !== undefined && job["status"] !== status) return false;
+    return true;
+  });
+  filtered.sort((left, right) => {
+    const leftCreated = typeof left["createdAt"] === "number" ? left["createdAt"] : 0;
+    const rightCreated = typeof right["createdAt"] === "number" ? right["createdAt"] : 0;
+    if (rightCreated !== leftCreated) return rightCreated - leftCreated;
+    const leftId = typeof left["jobId"] === "string" ? left["jobId"] : "";
+    const rightId = typeof right["jobId"] === "string" ? right["jobId"] : "";
+    return rightId.localeCompare(leftId);
+  });
+  const total = filtered.length;
+  const page = filtered.slice(offset, offset + limit);
+  return {
+    success: true,
+    jobs: page,
+    total,
+    limit,
+    offset,
+    hasMore: offset + page.length < total,
+  };
+}
+
+/** `GET /v1/jobs/:id` — a live or durable job, 404 outside the caller's scope. */
+function jobsDetailBody(
+  ctx: CortexHttpContext,
+  jobId: string,
+  auth?: RequestAuth,
+): JsonObject {
+  let durable: DaemonJobRecord | undefined;
+  try {
+    durable = daemonActivity(ctx).store?.get(jobId);
+  } catch {
+    durable = undefined;
+  }
+  const activity = daemonActivity(ctx);
+  let liveView = liveDaemonJobViewById(jobId, durable);
+  if (liveView !== undefined && durable === undefined && !activity.active.has(jobId)) {
+    // A stale module-global map entry from another engine/store is not this
+    // daemon's job; treat it as missing rather than leaking it.
+    liveView = undefined;
+  }
+  if (liveView === undefined && durable === undefined) {
+    throw new CortexError("not_found", `unknown job ${jobId}`);
+  }
+  const scopeId =
+    liveView !== undefined && typeof liveView["scopeId"] === "string"
+      ? liveView["scopeId"]
+      : durable!.scopeId;
+  const authorized =
+    auth?.mode !== "scoped" || !auth.record
+      ? true
+      : keyAllowsScopeId(auth.record, scopeId);
+  if (!authorized) {
+    // Same 404 as a missing id: never reveal another scope's job existence.
+    throw new CortexError("not_found", `unknown job ${jobId}`);
+  }
+  if (liveView !== undefined) return { success: true, job: liveView };
+  return { success: true, job: { ...durableJobView(durable!), live: false } };
+}
+
 /** One durable job of `kind`, scope-checked, or `undefined`. */
 function durableJobOfKind(
   ctx: CortexHttpContext,
@@ -5338,6 +5922,9 @@ export function healthBody(ctx: CortexHttpContext, auth?: RequestAuth): JsonObje
     // allowlist. Served from the in-process liveness map plus the startup
     // snapshot, so it costs zero SQL on a warm probe.
     jobs: daemonJobsSummary(ctx, auth),
+    // Wave 46: bounded cold-start warm-up readiness telemetry, read from an
+    // in-process controller (zero SQL, zero syscalls).
+    ...warmupHealthTelemetry(ctx),
     // The store this daemon actually opened, so an operator (and the Inspector)
     // can cross-check `cortex serve`'s `--db` against `/health`. `:memory:`
     // normalizes to `null` — a RAM store has no path worth reporting.
@@ -7793,6 +8380,20 @@ export function coerceSyncBundle(value: unknown): SyncBundle {
                 typeof entry["invalidAt"] === "number" && Number.isFinite(entry["invalidAt"])
                   ? entry["invalidAt"]
                   : null,
+            })),
+        }
+      : {}),
+    ...(Array.isArray(record["signedIntegrities"])
+      ? {
+          signedIntegrities: (record["signedIntegrities"] as Array<Record<string, unknown>>)
+            .filter(
+              (entry) =>
+                typeof entry?.["beliefId"] === "string" &&
+                typeof entry?.["integrity"] === "string",
+            )
+            .map((entry) => ({
+              beliefId: entry["beliefId"] as string,
+              integrity: entry["integrity"] as IntegrityLevel,
             })),
         }
       : {}),
@@ -12890,6 +13491,7 @@ async function dispatch(
       driver: ctx.engine.db.driver,
       routes: [
         "GET /health",
+        "GET /v1/warmup/status",
         "GET /ui",
         "POST /v1/record",
         "POST /v1/recall",
@@ -12913,6 +13515,7 @@ async function dispatch(
         "POST /v1/graph/entity",
         "GET /v1/graph/communities/search",
         "POST /v1/graph/communities/search",
+        "GET /v1/graph/communities/diagnose",
         "POST /v1/graph/communities/analyze",
         "GET /v1/documents",
         "DELETE /v1/documents",
@@ -12971,6 +13574,8 @@ async function dispatch(
         "POST /v1/ingest/dir",
         "GET /v1/ingest/status",
         "GET /v1/ingest/jobs",
+        "GET /v1/jobs",
+        "GET /v1/jobs/:id",
         "POST /v1/ingest/abort",
         "POST /v1/enrich",
         "GET /v1/enrich/status",
@@ -13002,6 +13607,11 @@ async function dispatch(
   if (path === "/health") {
     if (method !== "GET") return methodNotAllowed(path, method);
     return jsonResponse(healthBody(ctx, requestAuth));
+  }
+
+  if (path === "/v1/warmup/status") {
+    if (method !== "GET" && method !== "HEAD") return methodNotAllowed(path, method);
+    return jsonResponse(warmupStatusBody(ctx, requestAuth));
   }
 
   if (path === "/mcp") {
@@ -13654,6 +14264,19 @@ async function dispatch(
     return jsonResponse(analyzeCommunitiesFromPayload(await readJsonBody(request, limit), ctx));
   }
 
+  if (path === "/v1/graph/communities/diagnose") {
+    if (method !== "GET") return methodNotAllowed(path, method);
+    const payload = queryPayload(url, [
+      "scope",
+      "scope_id",
+      "scopeId",
+      "minCommunitySize",
+      "min_community_size",
+      "minSize",
+    ]);
+    return jsonResponse(diagnoseCommunitiesFromPayload(payload, ctx, requestAuth));
+  }
+
   if (path === "/v1/graph") {
     if (method === "GET") {
       const query: JsonObject = {};
@@ -13921,6 +14544,26 @@ async function dispatch(
     );
   }
 
+  if (path === "/v1/jobs") {
+    if (method !== "GET" && method !== "HEAD") return methodNotAllowed(path, method);
+    return jsonResponse(jobsListBody(url, ctx, requestAuth));
+  }
+
+  const jobsDetailMatch = /^\/v1\/jobs\/([^/]+)$/u.exec(path);
+  if (jobsDetailMatch) {
+    if (method !== "GET" && method !== "HEAD") return methodNotAllowed(path, method);
+    let jobId: string;
+    try {
+      jobId = decodeURIComponent(jobsDetailMatch[1] as string);
+    } catch {
+      throw new CortexError("invalid_request", "malformed job id");
+    }
+    if (jobId.trim().length === 0) {
+      throw new CortexError("invalid_request", "malformed job id");
+    }
+    return jsonResponse(jobsDetailBody(ctx, jobId, requestAuth));
+  }
+
   if (path === "/v1/ingest/batch") {
     if (method !== "POST") return methodNotAllowed(path, method);
     assertCuratorTokenIfProvided(request, options);
@@ -14066,7 +14709,29 @@ async function dispatch(
 
   if (path === "/v1/verify") {
     if (method !== "POST") return methodNotAllowed(path, method);
-    const result = ctx.engine.verifyAuditChain();
+    const payload = await readJsonBody(request, limit);
+    const rawMode = firstDefined(payload, ["mode"]);
+    let mode: "full" | "incremental" | undefined;
+    if (rawMode !== undefined) {
+      if (rawMode !== "full" && rawMode !== "incremental") {
+        throw new CortexError("invalid_request", 'mode must be "full" or "incremental"');
+      }
+      mode = rawMode;
+    }
+    const rawSinceSeq = firstDefined(payload, ["sinceSeq", "since_seq"]);
+    let sinceSeq: number | undefined;
+    if (rawSinceSeq !== undefined) {
+      const parsed = typeof rawSinceSeq === "number" ? rawSinceSeq : Number(rawSinceSeq);
+      if (!Number.isFinite(parsed) || parsed < 0) {
+        throw new CortexError("invalid_request", "sinceSeq must be a non-negative number");
+      }
+      sinceSeq = Math.trunc(parsed);
+    }
+    const resolvedMode = mode ?? (sinceSeq !== undefined ? "incremental" : "full");
+    const result = ctx.engine.verifyAuditChain({
+      mode: resolvedMode,
+      ...(sinceSeq !== undefined ? { sinceSeq } : {}),
+    });
     return jsonResponse({ success: true, ...result });
   }
 
@@ -14241,6 +14906,96 @@ export function createCortexHttpServer(
     void handleNodeRequest(request, response, ctx);
   });
 
+  // Wave 46 — opt-in bounded cold-start warm-up (`cortex serve --warmup`).
+  // The controller is attached before the socket exists so `/health` and
+  // `GET /v1/warmup/status` always report telemetry; the actual work starts
+  // on a macrotask so `listen()` binds immediately and `/health` answers
+  // without waiting for Scope cache materialization. `close()` aborts it.
+  let warmupController: WarmupController | undefined;
+  if (options.warmup === true) {
+    const warmupAbort = new AbortController();
+    const results: PrewarmScopeResult[] = [];
+    let state: WarmupState = "idle";
+    let startedAt = 0;
+    let finishedElapsedMs = 0;
+    let errorMessage: string | undefined;
+    let resolveDone: (() => void) | undefined;
+    let doneResolved = false;
+    const done = new Promise<void>((resolve) => {
+      resolveDone = resolve;
+    });
+    const finish = (): void => {
+      if (doneResolved) return;
+      doneResolved = true;
+      resolveDone?.();
+    };
+    const controller: WarmupController = {
+      snapshot: () => {
+        const scopesWarmed = results.reduce((count, result) => count + (result.warmed ? 1 : 0), 0);
+        const runningElapsed =
+          state === "warming" && startedAt > 0 ? Math.max(0, Date.now() - startedAt) : 0;
+        return {
+          state,
+          scopesWarmed,
+          scopesSkipped: results.length - scopesWarmed,
+          totalElapsedMs:
+            state === "warming" ? runningElapsed : Math.max(0, finishedElapsedMs),
+          results: results.map((result) => ({ ...result, phases: { ...result.phases } })),
+          ...(errorMessage !== undefined ? { error: errorMessage } : {}),
+        };
+      },
+      abort: () => {
+        warmupAbort.abort();
+      },
+      done,
+    };
+    warmupController = controller;
+    WARMUP_CONTROLLERS.set(ctx, controller);
+    const immediateFn = (globalThis as { setImmediate?: (callback: () => void) => unknown })
+      .setImmediate;
+    const runWarmup = async (): Promise<void> => {
+      // Yield first so `listen()` binds and `/health` answers immediately.
+      await warmupYield(immediateFn);
+      if (warmupAbort.signal.aborted) {
+        state = "aborted";
+        finishedElapsedMs = 0;
+        finish();
+        return;
+      }
+      state = "warming";
+      startedAt = Date.now();
+      try {
+        const returned = await engine.prewarmScopes(options.warmupScopes, {
+          signal: warmupAbort.signal,
+          ...(options.warmupMaxScopes !== undefined
+            ? { maxScopes: options.warmupMaxScopes }
+            : {}),
+          onScopeResult: (result) => {
+            results.push(result);
+          },
+        });
+        if (returned.length > results.length) {
+          for (let index = results.length; index < returned.length; index += 1) {
+            const result = returned[index];
+            if (result !== undefined) results.push(result);
+          }
+        }
+        state = warmupAbort.signal.aborted ? "aborted" : "ready";
+      } catch (error) {
+        if (warmupAbort.signal.aborted) {
+          state = "aborted";
+        } else {
+          state = "failed";
+          errorMessage = error instanceof Error ? error.message : String(error);
+        }
+      } finally {
+        finishedElapsedMs = startedAt > 0 ? Date.now() - startedAt : 0;
+        finish();
+      }
+    };
+    void runWarmup();
+  }
+
   // Background repository + connector auto-sync. One lightweight tick per
   // minute; an in-flight guard means a slow clone or a slow upstream API can
   // never overlap itself, `nextSyncDue` honours the exponential backoff a
@@ -14337,15 +15092,18 @@ export function createCortexHttpServer(
       server.listen(port, host);
     });
 
-  const close = (): Promise<void> =>
-    new Promise((resolvePromise, reject) => {
-      clearInterval(autoSyncTimer);
+  const close = async (): Promise<void> => {
+    clearInterval(autoSyncTimer);
+    warmupController?.abort();
+    if (warmupController) await warmupController.done.catch(() => undefined);
+    await new Promise<void>((resolvePromise, reject) => {
       if (!server.listening) {
         resolvePromise();
         return;
       }
       server.close((error) => (error ? reject(error) : resolvePromise()));
     });
+  };
 
   return {
     server,

@@ -32,7 +32,7 @@ import {
   pruneExpiredRecords,
   renderDeletionCertificateMarkdown,
   resolveScopeConflict,
-  verifyDeletionCertificate,
+  verifyDeletionCertificateOffline,
   type ConflictResolutionAction,
   type SignedDeletionCertificate,
 } from "@mocaos/cortex-core";
@@ -284,23 +284,51 @@ export function commandVerifyCert(
     }
   }
   // Verification is pure: it needs no engine and no database at all.
-  const result = verifyDeletionCertificate(certificate, expectedPublicKeyPem);
-  const text_ = result.valid
-    ? `Certificate ${certificate.certificateId} is VALID (tombstone ${certificate.tombstoneId}).`
-    : `Certificate ${certificate.certificateId} is INVALID:\n${result.issues
-        .map((issue) => `  - ${issue}`)
-        .join("\n")}`;
+  const result = verifyDeletionCertificateOffline(
+    certificate,
+    expectedPublicKeyPem !== undefined && expectedPublicKeyPem.length > 0
+      ? { expectedPublicKeyPem }
+      : undefined,
+  );
+  const issues = result.errors.map((error) => `${error.code}: ${error.message}`);
+  const checkLines = [
+    `checks (proofLevel=${result.proofLevel}):`,
+    `  envelopeValid: ${result.checks.envelopeValid}`,
+    `  certificateSignatureValid: ${result.checks.certificateSignatureValid}`,
+    `  tombstoneSignatureValid: ${result.checks.tombstoneSignatureValid}`,
+    `  auditEntryHashValid: ${result.checks.auditEntryHashValid}`,
+    `  auditEntrySignatureValid: ${result.checks.auditEntrySignatureValid}`,
+    `  bindingConsistent: ${result.checks.bindingConsistent}`,
+    `  cryptoShredAttested: ${result.checks.cryptoShredAttested}`,
+  ];
+  const warningLines = result.warnings.map((warning) => `  warning: ${warning}`);
+  const text_ = result.ok
+    ? [
+        `Certificate ${certificate.certificateId} is VALID (tombstone ${certificate.tombstoneId}).`,
+        ...checkLines,
+        ...warningLines,
+      ].join("\n")
+    : [
+        `Certificate ${certificate.certificateId} is INVALID:`,
+        ...result.errors.map((error) => `  - ${error.code}: ${error.message}`),
+        ...checkLines,
+        ...warningLines,
+      ].join("\n");
   return {
     data: {
       command: "verify-cert",
       success: true,
       file: filePath,
       certificateId: certificate.certificateId,
-      valid: result.valid,
-      issues: result.issues,
+      valid: result.ok,
+      proofLevel: result.proofLevel,
+      checks: result.checks,
+      issues,
+      errors: result.errors,
+      warnings: result.warnings,
     },
     text: text_,
-    ...(result.valid ? {} : { exitCode: 1 }),
+    ...(result.ok ? {} : { exitCode: 1 }),
   };
 }
 

@@ -22,8 +22,9 @@ Four commands are registered, all speaking to Cortex **only** through
 ``hermes cortex sync``     recall-time deltas since a sequence, or record a note
 
 ``status``/``verify`` also render :func:`client.format_tier_advice`: the live
-3-light capability view plus what already works and which environment edit buys
-the next tier (no benchmark numbers, URLs or keys are baked in).
+3 tier lights plus the optional additive 4th Vision light, what already works
+and which environment edit buys the next tier (no benchmark numbers, URLs or
+keys are baked in).
 
 Every command exits ``0`` on success and ``1`` on failure, and prints JSON with
 ``--json`` (machine/agent friendly) or short human-readable lines otherwise.
@@ -304,8 +305,9 @@ def cmd_status(args: argparse.Namespace) -> int:
     """Local configuration probe — never touches the network unless ``--advice``.
 
     ``--advice`` opts into one ``/health`` probe so the operator sees the live
-    3-light tier, what already works and which environment edit buys the next
-    tier. Plain ``status`` stays offline and therefore stays safe in a panel.
+    tier, the three tier lights plus the optional 4th Vision light, what already
+    works and which environment edit buys the next tier. Plain ``status`` stays
+    offline and therefore stays safe in a panel.
     Both modes report the per-instance circuit breaker state (doc 21 §3).
 
     Config-only mode has not probed anything, so it says so: the human lines
@@ -557,7 +559,7 @@ def register_cli(subparser: Any) -> argparse.ArgumentParser:
     status.add_argument(
         "--advice",
         action="store_true",
-        help="probe /health once and print live 3-light tier advice (network)",
+        help="probe /health once and print live tier advice (network)",
     )
     status.set_defaults(handler=cmd_status, func=cmd_status, cortex_command="status")
 
