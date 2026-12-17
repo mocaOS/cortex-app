@@ -30,9 +30,10 @@ audit log, and a built-in deterministic embedder. Nothing leaves the machine.
 4. **Bun and Node 22+ are both first-class.** `bun:sqlite` on Bun, `node:sqlite` on
    Node 22+, chosen at runtime. No native npm addon is compiled.
 5. **There are not as many subcommands as the old docs claim.** `cortex status`, `doctor`,
-   `backup`, `restore`, `migrate`, `reindex`, `bench` and `models` do **not** exist. Use
-   `cortex health`, `cortex verify`, a stopped-daemon file copy, `cortex export-md` and
-   `cortex init` (idempotent) instead. `cortex --help` is the authority.
+   `migrate`, `reindex`, `bench` and `models` do **not** exist. Use `cortex health`,
+   `cortex verify`, `cortex export-md` and `cortex init` (idempotent) instead. `cortex backup`
+   and `cortex restore` wrap hot `VACUUM INTO` snapshots, and `cortex jobs` and
+   `cortex diagnose communities` inspect a running daemon. `cortex --help` is the authority.
 
 ## Install
 
@@ -133,7 +134,21 @@ with `core`, `neighborhood`, `entity`, `communities/search`, `build`,
 `/v1/conflicts` (+ `?limit=&offset=&claimKey=&query=` and `resolve`),
 `/v1/audit/deletion-certificate/:tombstoneId` (+ `verify`), `/v1/prune`, `/v1/scopes`,
 `/v1/verify`, `/mcp` (JSON-RPC bridge, protocol `2026-07-28`),
-`/v1/curator/pending`, `/v1/approve`, and the zero-build inspector at `GET /ui`.
+`/v1/curator/pending`, `/v1/approve`, `GET /v1/jobs` (+ `GET /v1/jobs/:id`),
+`GET /v1/graph/communities/diagnose`, `GET /v1/warmup/status`, and the zero-build inspector
+at `GET /ui`.
+
+**Jobs, diagnostics, warm-up and snapshots.** `GET /v1/jobs?kind=&status=&scopeId=&limit=&offset=`
+(and `GET /v1/jobs/:id`, CLI `cortex jobs [list|get]`) merges the durable job ledger with
+active in-memory `ingest`/`enrich`/`reembed`/`forget` jobs, clipped strictly to the caller's
+scope allowlist. `GET /v1/graph/communities/diagnose` (`cortex diagnose communities`) is a
+zero-LLM, read-only check of why a scope has no community summaries, with an actionable next
+command. `cortex serve --warmup` (plus `--warmup-scopes` / `--warmup-max-scopes`) warms recall
+caches asynchronously after listen while `/health` stays non-blocking and reports additive
+`warmup` telemetry; full results are on `GET /v1/warmup/status`. `cortex backup` / `cortex restore`
+wrap hot `VACUUM INTO` snapshots with checksum and audit verification, and
+`CORTEX_RERANK_MODEL=onnx:hs-rerank-1` (or `onnx:ms-marco-minilm`) runs real local ONNX pair
+scoring with honest degraded-fallback reporting when a model fails to load.
 
 Two write paths, one difference worth knowing: `POST /v1/record` takes one payload you chunk
 yourself and keeps your `sourceUri` verbatim, so external canonical URLs survive;
@@ -233,7 +248,9 @@ usable.
 1. **`npx @mocaos/cortex init`** — idempotent; no key, no socket.
 2. **`cortex serve`** — daemon on `http://127.0.0.1:8787`.
 3. **Probe `GET /health`.** Read `capabilities.tier`, `capabilities.tierLabel`, and the
-   three tier lights: `capabilities.reranker` (`mode: cpu | gpu | off`),
+   three tier lights: `capabilities.reranker` (`mode: cpu | gpu | onnx | off` — a real ONNX
+   pair reranker such as `onnx:hs-rerank-1` or `onnx:ms-marco-minilm` reports `onnx`, and a
+   degraded fallback reports `mode: "cpu"` with `degraded: true` and `degradedReason`),
    `capabilities.embeddings` (`mode: hash | remote | onnx`), `capabilities.llmIngestion`
    (`active`, `model`, `concurrency`, `autoEnrich`), plus the evidence-engineering telemetry
    counters (router state, `gainEdges`, `evidenceLinks`, `subjectMentions`, `claimFacets`,
@@ -546,7 +563,7 @@ error (`role_endpoint_missing`). Keys are read from env only and never echoed by
 | Variable | Purpose | Default |
 |---|---|---|
 | `CORTEX_LLM_BASE_URL` / `CORTEX_LLM_API_KEY` | shared provider pair inherited by every role | unset — all roles off |
-| `CORTEX_RERANK_MODEL` | `cpu` = built-in CPU reranker, `off`, or an HTTP model via `POST {base}/rerank` | `cpu` |
+| `CORTEX_RERANK_MODEL` | `cpu` = built-in CPU reranker, `off`, a local ONNX preset (`onnx:hs-rerank-1` / `onnx:ms-marco-minilm`, real query-document pair scoring), or an HTTP model via `POST {base}/rerank` | `cpu` |
 | `CORTEX_EMBEDDING_MODEL` (+ optional `CORTEX_EMBEDDING_DIM`) | dense / multimodal embeddings; the dimension is learned from the first embed unless pinned | unset — deterministic hash embedder |
 | `CORTEX_INGEST_MODEL` | LLM graph, belief, alias and community enrichment | unset — no LLM graph |
 | `CORTEX_INGEST_CONCURRENCY` | enrichment worker pool: `2..32`, default `2`; use `16`+ against a local vLLM/LiteLLM GPU server | `2` |
@@ -610,7 +627,10 @@ Rules:
   their claim sets, and the affected arm reports `skipped` with `embedding_unconfigured` or
   `ingest_unconfigured`, so a later re-upgrade is instant.
 - **Models fail open.** A reranker outage keeps the fused order and records a rerank fallback in
-  `stats`; a model may propose, and the `WriteGateway` still decides.
+  `stats`; a model may propose, and the `WriteGateway` still decides. A local ONNX reranker
+  encodes `(query, document)` pairs directly; when it degrades to the CPU heuristic, `/health`
+  reports `reranker.mode: "cpu"`, `degraded: true` and the real `degradedReason`, and degraded
+  scores never enter neural-calibrated fusion or abstention branches.
 - Full contract: `docs/v2/14-MODULAR-TIERS-AND-PARALLEL-ENRICHMENT.md`.
 
 ### Progressive setup & "optimize my Cortex config"

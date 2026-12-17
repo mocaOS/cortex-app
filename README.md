@@ -197,6 +197,51 @@ keyless Tier A running at **`61.2` ms p50 / `387.5` ms p95**. Method and per-sui
 [`tier-comparison.md`](evals/tier-ladder/results/tier-comparison.md),
 [`14-MODULAR-TIERS-AND-PARALLEL-ENRICHMENT.md`](docs/v2/14-MODULAR-TIERS-AND-PARALLEL-ENRICHMENT.md).
 
+#### Reproducibility, external benchmarks & known limitations
+
+Every number above is a machine-verifiable receipt with a commit, model ids, split hashes and
+intervals — never a blended headline. The suites are reported in two separate classes:
+
+- **External slices:** `musique_2wiki`, `beir_scifact`, `longmemeval` — frozen upstream slices
+  (public datasets are pretraining-contaminated, so only paired within-system deltas are
+  interpretable). Full-protocol adapters live in
+  [`evals/external-bench/`](evals/external-bench/).
+- **Cortex-authored suites:** `crosslingual_semantic`, `graphrag_governance`,
+  `multihop_hidden_bridge`, `crossdoc_synthesis` — authored cross-lingual, GraphRAG-governance
+  and multi-hop/synthesis separation suites, labelled as such wherever they appear.
+
+Reproduce and audit the claims yourself: the Dec 11 vs Dec 17 paired reconciliation and causal
+forensics are in
+[`reconciliation-2026-12-11-vs-17.md`](evals/tier-ladder/results/reconciliation-2026-12-11-vs-17.md);
+the profile-driven, leak-scanning reproduction runner in
+[`evals/credibility/README.md`](evals/credibility/README.md); the offline independent
+submission kit in [`evals/reproduce/README.md`](evals/reproduce/README.md); and the 10k / 60k /
+250k synthetic self-hosting laboratory in
+[`evals/ops-scale-bench/README.md`](evals/ops-scale-bench/README.md). The public benchmark
+center lives at [docs.cortex.eco/benchmarks/overview](https://docs.cortex.eco/benchmarks/overview),
+with the full honesty ledger at
+[docs.cortex.eco/benchmarks/known-limitations](https://docs.cortex.eco/benchmarks/known-limitations).
+
+**Known limitations (read before citing any number):**
+
+- `multihop_hidden_bridge` is not solved: Tier D reaches **0.664**, and the hardest 4-hop slice
+  drops to **0.557** (`31.3%` AllSupport@5).
+- The cross-lingual drop from **0.975 → 0.926** on Tier D is a proven query-time regression traced
+  to `shouldPreserveBalancedPprWeight()`, not noise or abstention; Recall@5 stayed at 100%.
+- Tier D query latency has a heavy escalated tail: p95 **10.50 s** (`10,501.9` ms) at a 59.6%
+  escalation rate, with the routed-fast path at `454.6` ms p50 (`1.035×` matched Tier C).
+- Tier 0 hard-negative abstention is honestly weak: `plausible_unsupported_premise` false answers
+  **100%** and `near_homonym_entity` **77.8%** on the held-out test split.
+- The first **third-party reproduction** is still pending — **0** independent submissions have
+  been verified so far; the call for the first is open.
+
+Shipped alongside the evidence work: the unified job history on `GET /v1/jobs` and
+`GET /v1/jobs/{id}`, bounded cold-start warm-up via `cortex serve --warmup` and
+`GET /v1/warmup/status`, hot `VACUUM INTO` snapshots through `cortex backup` / `cortex restore`,
+the Hermes adapter's **4th Vision light** with a **list-typed `plugin.yaml`** `capabilities`, and
+real ONNX pair reranking (`onnx:hs-rerank-1` / `onnx:ms-marco-minilm`) with honest
+degraded-fallback reporting on `/health`.
+
 <div align="center">
 <img src="apps/docs/public/threads/tweet6.jpg" alt="Strictly monotonic Cortex v2 standard 7-suite ladder from Tier A 72.71 to Tier D 93.29 with 41/41 offline conformance checks plus 41/41 positive controls, 0 forbidden hits, and 0 provider errors" width="100%">
 <sub><b>Standard 7-suite ladder &amp; offline verification.</b> Monotonic progression from Tier A (72.71) to Tier D (93.29 5-core / 88.63 all-suite) with 41/41 conformance checks + 41/41 positive controls, 0 forbidden hits, and 0 provider errors.</sub>

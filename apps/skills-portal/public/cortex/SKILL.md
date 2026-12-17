@@ -864,7 +864,11 @@ Cortex-authored multi-hop & synthesis separation suites.
 Δ is percentage points against Tier A. This is one uninterrupted 100% cold run — every suite
 ingested from scratch with no snapshot resumed — so the ingest and enrichment figures are
 direct measurements, not bounds. Receipts:
-`evals/tier-ladder/results/tier-comparison.md`.
+`evals/tier-ladder/results/tier-comparison.md`, the Dec 11 vs Dec 17 paired reconciliation
+`evals/tier-ladder/results/reconciliation-2026-12-11-vs-17.md`, and the public benchmark center
+at `https://docs.cortex.eco/benchmarks/overview` (honesty ledger:
+`https://docs.cortex.eco/benchmarks/known-limitations`; reproduction kit:
+`evals/reproduce/README.md`).
 
 | Tier | You add | 5-core | All suites | Δ vs A | Query p50 / p95 | Ingest cost |
 |---|---|---|---|---|---|---|
@@ -943,6 +947,16 @@ send it.
 
 Downgrading is unsetting a variable. Vectors stay under their `embedder_id`, enrichment keeps
 its claim sets, and the affected arm reports `skipped` — so a later re-upgrade is instant.
+
+**Read the known limitations before quoting a headline.** `multihop_hidden_bridge` is not solved
+(Tier D **0.664**; 4-hop **0.557** / `31.3%` AllSupport@5); the cross-lingual drop **0.975 →
+0.926** is a proven query-time regression traced to `shouldPreserveBalancedPprWeight()` (Recall@5
+stayed 100%); Tier D p95 is **10.50 s** (`10,501.9` ms) with a `59.6%` escalation rate; Tier 0
+hard-negative abstention is honestly weak (`plausible_unsupported_premise` 100% and
+`near_homonym_entity` 77.8% false answers on the held-out test split); and the first third-party
+reproduction is still pending (**0** independent submissions verified so far). The full ledger is
+at `https://docs.cortex.eco/benchmarks/known-limitations`; methodology and external-vs-authored
+separation at `https://docs.cortex.eco/benchmarks/overview`.
 
 ### Compared with v1
 
