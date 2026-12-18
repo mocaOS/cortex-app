@@ -26,7 +26,11 @@ node_modules
 # (their node_modules/dist/.next build outputs are excluded above).
 native
 evals
-ops
+# `ops/recovery` is bundled into the CLI (`cortex backup` / `cortex restore`)
+# and must stay in the Docker build context for `bun install` to link the
+# workspace package and `bun build` to resolve `@mocaos/cortex-recovery`.
+ops/*
+!ops/recovery
 scripts
 documentation
 design-system
