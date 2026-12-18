@@ -89,7 +89,7 @@ if needed):
 
 Compare against the published receipts:
 
-- canonical tier ladder `v2.1.0` / `d2bcf9f`
+- canonical tier ladder `v2.1.1` / `d2bcf9f`
   (`evals/tier-ladder/results/tier-comparison.json`)
 - 60-query bilingual report (`evals/live-benchmark/results/live-4model-report.json`)
 - 41-check conformance report (`evals/conformance/results/conformance-report.json`)
@@ -120,7 +120,7 @@ Replace every placeholder and write this exact object to
     "independent": true
   },
   "gitCommit": "<40-hex commit>",
-  "cortexVersion": "<e.g. 2.1.0>",
+  "cortexVersion": "<e.g. 2.1.1>",
   "profile": "reproduce",
   "command": "bun run evals/credibility/src/repro-runner.ts run --profile reproduce --out .cortex/runs/reproduce",
   "manifestPath": "manifest.json",

@@ -7,7 +7,21 @@ All notable changes to Cortex are documented here, organized by date.
 
 ---
 
-## December 18, 2026
+## December 18, 2026 (v2.1.1)
+
+**Release [`v2.1.1`](https://github.com/mocaOS/cortex-app/releases/tag/v2.1.1)** — patch release fixing Docker/Coolify source builds of `v2.1.0` and shipping the `main`-only follow-ups:
+
+### Docker & Coolify build fix
+
+- **Include `ops/recovery` in the Docker build context:** `.dockerignore` replaces the blanket `ops` exclusion with `ops/*` + `!ops/recovery` so `bun install` links and `bun build` resolves `@mocaos/cortex-recovery` imported by `cortex backup` / `cortex restore` (`Dockerfile.cortex` and compose-based deployments).
+- **Declare the recovery workspace dependency:** `packages/cli/package.json` declares `"@mocaos/cortex-recovery": "workspace:*"` and `bun.lock` is refreshed for consistent monorepo and staged release installs.
+
+### Follow-ups since `v2.1.0`
+
+- **Changelog structure enforced:** the `v2.1.0` entry now uses `###` subheadlines matching older releases for the docs sidebar outline; `CLAUDE.md` records the changelog-structure rule and `validate-docs.mjs` + tests enforce it.
+- **Release workflow reliability:** npm registry verification retries with bounded 15 s backoff (up to 16 attempts) to handle npm's post-publish propagation delay.
+
+## December 18, 2026 (v2.1.0)
 
 **Release [`v2.1.0`](https://github.com/mocaOS/cortex-app/releases/tag/v2.1.0)** — the broad credibility, trust and self-hosting leap over **v2.0.0**, packaging the complete Waves 45–49 campaign plus the GitHub Issue #6 ONNX reranker fix:
 

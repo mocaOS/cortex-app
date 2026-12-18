@@ -202,7 +202,7 @@ class _Handler(BaseHTTPRequestHandler):
                 {
                     "ok": True,
                     "mode": "http",
-                    "version": "2.1.0",
+                    "version": "2.1.1",
                     "capabilities": {
                         "tier": "basic",
                         "tierLabel": "Basic",

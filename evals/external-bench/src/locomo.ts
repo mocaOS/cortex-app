@@ -1355,7 +1355,7 @@ export function buildLocomoManifest(
   const manifest = buildBenchmarkManifest({
     gitCommit: options.gitCommit,
     gitDirty: options.gitDirty ?? false,
-    cortexVersion: options.cortexVersion ?? "2.1.0",
+    cortexVersion: options.cortexVersion ?? "2.1.1",
     executedAt: options.executedAt ?? run.executedAt,
     profile: "external",
     status,

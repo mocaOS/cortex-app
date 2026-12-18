@@ -3,7 +3,7 @@ name: release-packages
 # Distribution gate for the five publishable `@mocaos/*` npm packages and the
 # `mocaos-cortex` PyPI wheel.
 #
-# Triggered ONLY by a semver release tag (`v2.1.0`) or by a
+# Triggered ONLY by a semver release tag (`v2.1.1`) or by a
 # manual dispatch, which defaults to `dry_run: true`. A branch push must never
 # publish anything: the npm/PyPI artefact has to be traceable to an immutable
 # tag, and `main` still carries v1 while `v2` is promoted (see
@@ -447,6 +447,11 @@ jobs:
 
             - npm: [`@mocaos/cortex`](https://www.npmjs.com/package/@mocaos/cortex), `@mocaos/cortex-core`, `@mocaos/cortex-mcp`, `@mocaos/cortex-client`, `@mocaos/cortex-pi`
             - PyPI: [`mocaos-cortex`](https://pypi.org/project/mocaos-cortex/) (zero-dependency Python SDK)
+
+            ## Fixed in `v2.1.1`
+
+            - **Docker / Coolify builds from source fixed:** `.dockerignore` keeps `ops/recovery` in the build context (`ops/*` + `!ops/recovery`) and `packages/cli/package.json` declares `@mocaos/cortex-recovery` (`workspace:*`), so `bun install` + `bun build` resolve the bundled `cortex backup` / `cortex restore` dependency in `Dockerfile.cortex` and compose deployments.
+            - **Changelog structure & release-workflow follow-ups:** `###` subheadlines enforced for dated changelog entries, plus bounded retry/backoff for npm registry propagation verification.
 
             ## Highlights since `v2.0.1`
 

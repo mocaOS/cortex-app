@@ -82,7 +82,7 @@ jobs:
 
       - name: Attest build provenance
         id: attest
-        uses: actions/attest-build-provenance@7668571508540a607bdfd90a87a560489fe372eb # v2.1.0
+        uses: actions/attest-build-provenance@7668571508540a607bdfd90a87a560489fe372eb # v2.1.1
         with:
           subject-path: native/cortexd/dist/cortexd-${{ matrix.target }}
 
@@ -164,7 +164,7 @@ jobs:
           cargo cyclonedx --format json --spec-version 1.5
           cp ./*.cdx.json dist/sbom.cdx.json
       - name: Attest SBOM
-        uses: actions/attest-build-provenance@7668571508540a607bdfd90a87a560489fe372eb # v2.1.0
+        uses: actions/attest-build-provenance@7668571508540a607bdfd90a87a560489fe372eb # v2.1.1
         with:
           subject-path: native/cortexd/dist/sbom.cdx.json
       - name: Upload SBOM

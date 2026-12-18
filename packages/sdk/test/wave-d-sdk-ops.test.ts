@@ -97,7 +97,7 @@ const FORGET_JOB: ForgetBySourceJobResult = {
 /** Exactly the `GET /v1/stats` shape D4b emits. */
 const STATS_PAYLOAD = {
   success: true,
-  version: "2.1.0",
+  version: "2.1.1",
   uptimeMs: 1_234,
   scopesQueried: [SCOPE],
   store: {
