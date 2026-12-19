@@ -156,7 +156,9 @@ cortex_assert({
 
 - Required: `operation`, `kind`, `content`, `derived_from` (id or `{ id, edge_strength:
   "strict"|"weak" }`, 1–64 live same-scope). `quotes` canonical: `{ evidence_id, quote }`, max 32,
-  quote ≤ 2000 chars, verbatim; **daemon/Hermes `string[]` — objects silently stripped to `[]`!**
+  quote ≤ 2000 chars, verbatim. **Raw REST `/v1/assert` and daemon `/mcp` silently strip object
+  `quotes` entries to `[]`; the Hermes native `cortex_assert` validates locally and rejects
+  non-string `quotes` entries with `invalid_request`; daemon/Hermes take `string[]`.**
 - `claim_key` ≤ 400 chars, entity-scoped; conflict detection keys on it. Canonical derives
   `claim:<sha256(content)[0:16]>` when omitted; daemon/Hermes require it.
 - `corroborate` adds independent evidence (by root); `supersede` needs later `valid_at` else

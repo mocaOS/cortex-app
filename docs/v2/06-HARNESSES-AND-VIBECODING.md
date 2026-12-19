@@ -49,12 +49,12 @@ The institutional memory is the product. The app is the builder's.
 ```bash
 CORTEX_URL=http://127.0.0.1:8787      # local server (default); or https://cortex.example.com
 CORTEX_API_KEY=cortex_ro_…            # optional on loopback; scoped key otherwise
-CORTEX_SCOPE=sc_team_pricing          # optional default scope
+CORTEX_SCOPE=scope:team:pricing       # optional: pins reads and writes
 ```
 
 - Remote MCP endpoint is always `{CORTEX_URL}/mcp`; stdio is always `npx -y @mocaos/cortex-mcp`.
 - Header is always `X-API-Key`; OAuth is supported by harnesses that offer it but is not required.
-- Keys are scoped (`read`/`write`/`manage` × scope), never global by default. A read key cannot record; a write key cannot approve.
+- Keys are scoped (daemon `read < ingest < write < admin`; hub `reader < writer < curator < admin`) with a scope allowlist, never global by default. A read key cannot record; a write key cannot approve.
 - **No credential is required for a loopback server.** First run must work with `npx @mocaos/cortex init` and nothing else. That is a hard product rule, not a convenience.
 
 **Lifecycle mapping (the four moments that matter):**
@@ -290,7 +290,7 @@ All **6 files** — `__init__.py`, `client.py`, `cli.py`, `config_schema.py`, `p
 | `is_available()` | yes | network-free: `usable_url or cli_fallback_permitted()` (no health probe, no syscall beyond config resolution) |
 | `initialize(session_id, **kwargs)` | yes | bind `hermes_home`, `agent_context` (`primary`\|`subagent`\|`cron`\|`flush`), `agent_identity`, `user_id`, `cwd`, `resumed`; construct client from `hermes_home/cortex.json`; never module-level state |
 | `system_prompt_block()` | yes | static, cache-stable text only: tool names, standing vocabulary, "recall is data", honest abstention. **No memory content** |
-| `prefetch(query, *, session_id="")` | yes | `cortex_recall` fenced, ≤ 2k tokens, `min_standing` from config |
+| `prefetch(query, *, session_id="")` | yes | `cortex_recall` fenced, `max_tokens=1200`, `min_standing="proposed"` (bounded 2 s HTTP-only) |
 | `queue_prefetch(query, *, session_id="")` | yes | warm the same query via `spawn_context_thread` (never bare `threading.Thread`) |
 | `recall_status()` | optional | returns `CortexRecallStatus` — a `dict` that also exposes `.provider_label` (`"cortex"`), `.count` (`last_item_count`) and `.glyph` (`🧠`) for Hermes's `MemoryManager.describe_recall`, plus full transport/circuit diagnostics (`transport`, `daemon_reachable`, `circuit_state`, `circuit_open_until`, `circuit_retry_in_s`, `last_error`, `last_error_code`, recall vs write errors kept separate) |
 | `sync_turn(user_content, assistant_content, *, session_id="", messages=None, turn_author=None)` | yes | **MUST be non-blocking**: enqueue `cortex_record` for `primary` only; skip `subagent`/`cron` so swarms do not pollute shared memory |
@@ -372,7 +372,11 @@ A plain `threading.Thread` starts with empty contextvars and silently writes to 
 ```yaml
 name: cortex
 version: 2.1.3
-description: Accountable institutional memory with signed evidence, cascading correction and fail-closed pre-compaction checkpoints.
+description: >-
+  Cortex v2 institutional memory for Hermes Agent — accountable, evidence-first
+  recall with standing and citations, fail-closed pre-compress checkpoints that
+  archive the transcript as signed evidence before any lossy rewrite, and native
+  recall/record/assert/forget/watch tools backed by a local Cortex v2 server.
 requires_hermes: ">=0.9.0"
 entry: __init__.py
 # MemoryProvider lifecycle methods (not ctx.register_hook callbacks; no `provides_hooks:`).
@@ -576,7 +580,7 @@ CI jobs: `manifest` idempotency, TypeScript typecheck + workspace tests, Python 
 - **Build and migrate:** `vibecode`, `cortex-design`, `migrate-v1`.
 - **Dropped (v1 only):** `apps`, `x402`, `trainings`, `videogen` — removed from the catalogue, so the manifest ships strictly the 16 active skills, `totals.archived` stays `0` and there is no `skills/archive/` directory.
 
-Every active skill carries `name`, `version: "2.0.0"`, `description`, `category`, `status: "active"` — no exceptions; the manifest gate enforces it.
+Every active skill carries `name`, `version: "2.1.3"`, `description`, `category`, `status: "active"` — no exceptions; the manifest gate enforces it.
 
 ### 9.5 Decommission
 
@@ -606,7 +610,7 @@ A "recipe" in Cortex is a small, machine-followable plan with five named artifac
   "recipe_version": "cortex/recipe@1",
   "goal": "pricing-decision-dashboard",
   "reads": ["/vibecode/SKILL.md", "/mcp/SKILL.md"],
-  "inputs": { "scope_id": "sc_team_pricing", "question": "What changed in Q3 pricing and who approved it?" },
+  "inputs": { "scope_id": "scope:team:pricing", "question": "What changed in Q3 pricing and who approved it?" },
   "steps": [
     { "id": "connect",  "tool": "cortex_scopes", "args": { "action": "whoami" },
       "accept": "whoami.can_approve is a boolean; scope resolved" },
@@ -632,7 +636,7 @@ Recipes are data so an agent can validate them and a builder can diff them. The 
 ```bash
 npx @mocaos/cortex init                 # ~/.cortex, private scope, principal keys, prints snippets
 npx @mocaos/cortex serve                # http://127.0.0.1:8787
-npx @mocaos/cortex record ./pricing.md --source-class human_document --scope sc_team_pricing
+npx @mocaos/cortex record ./pricing.md --source-class human_document --scope scope:team:pricing
 ```
 
 ```bash

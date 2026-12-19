@@ -283,7 +283,7 @@ Fallback with no writer: `cp -a ~/.cortex ~/backups/cortex-$(date +%F)` (`cortex
 |---|---|
 | Install size | under 60 MB (no native addons, no default model download) |
 | Cold start / evidence write / write-to-readable | <300 ms / <5 ms / <10 ms |
-| Recall p95 | <50 ms at 100k–1M rows on a laptop |
+| Recall p95 | <50 ms local SQLite store at 100k–1M rows on a laptop (single-query floor); measured 7-suite Tier A query p95 `387.5 ms` (`61.2 ms` p50) — see `/cortex/SKILL.md#tiers-verified-benchmarks--progressive-setup` |
 
 Hub (`@mocaos/cortex-hub`) is the shared always-on instance:
 

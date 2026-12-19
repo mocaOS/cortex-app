@@ -17,7 +17,7 @@ evidence-first answers with citations.
 | You are about to… | Do this first |
 |---|---|
 | Call a tool | Inspect the live tool list. Native tools are `cortex_*`; MCP tools are `mcp__cortex__cortex_*` (double underscore). Bare `cortex_scopes` does not exist — it is `mcp__cortex__cortex_scopes`. Never guess names. |
-| Query graph, scopes or work orders | `mcp__cortex__cortex_graph`, `mcp__cortex__cortex_scopes`, `mcp__cortex__cortex_work` (canonical MCP required; not on the provider or daemon `/mcp`). |
+| Query graph, scopes or work orders | `mcp__cortex__cortex_graph`, `mcp__cortex__cortex_scopes`, `mcp__cortex__cortex_work`: canonical MCP has all three; daemon `/mcp` (23 tools) also has `cortex_graph` but lacks `cortex_scopes` and `cortex_work`. |
 | Check an existing provider | `hermes cortex status` (offline), then `hermes cortex verify` (`/health` + recall probe). |
 | Sidecar exists but plugin missing | Copy all six files into `$HERMES_HOME/plugins/cortex/`, then `hermes memory setup` (or `hermes config set memory.provider cortex`). |
 | Edit Hermes config | **Never** use `write_file`/`patch` on `$HERMES_HOME/config.yaml` — Hermes blocks it as security-sensitive. Use `hermes config set <key> <val>`, `manage_connections`, or ask the operator to edit the YAML. |
@@ -34,8 +34,8 @@ evidence-first answers with citations.
 4. **Background threads** use `spawn_context_thread`, not bare `threading.Thread`.
 5. **Compaction is fail-closed** when `checkpoint_required: true`; a missing `evidence_id` is
    not durable.
-6. **`CORTEX_SCOPE` pins writes, not reads** — reads span all authorized scopes.
-7. **`cortex_assert` quotes are strings** (`string[]`), not `{ evidence_id, quote }` objects.
+6. **`CORTEX_SCOPE` / sidecar `scope` pins BOTH reads and writes** to that single scope. Leave both unset so OB-17 multi-scope recall spans every authorized scope while writes still default to `scope:private`.
+7. **`cortex_assert` quotes are strings** (`string[]`), not `{ evidence_id, quote }` objects: raw REST `/v1/assert` strips object entries to `[]`; Hermes native `cortex_assert` rejects non-string items locally with `invalid_request`.
 8. **Never guess MCP tool names** — Hermes prefixes them `mcp__cortex__cortex_*`.
 9. **Never write `$HERMES_HOME/config.yaml`** with `write_file`/`patch`.
 10. **Skills, provider and MCP are separate tiers**; install all three for full coverage.
@@ -73,7 +73,7 @@ default `http://127.0.0.1:8787`) or point the provider at an existing one:
 
 ```bash
 export CORTEX_URL="http://127.0.0.1:8787"   # default
-export CORTEX_SCOPE="private"               # default; resolves to scope:private (writes)
+# export CORTEX_SCOPE="scope:team:platform"  # optional: pins BOTH reads and writes; omit for OB-17 multi-scope recall
 export CORTEX_API_KEY="cortex_rw_…"         # only if the server enforces auth
 ```
 
@@ -150,8 +150,10 @@ never claiming a `pending-id` is durable. In best-effort mode a failure returns 
 
 **Scope rules.** Unpinned recall/prefetch searches **all authorized scopes**; narrow with
 `scope_id`, `scope_ids`, or `"*"`. Every write tool accepts an optional concrete `scope` and
-rejects `"*"` or `scope_ids` locally (`invalid_request`, 0 HTTP calls). `CORTEX_SCOPE` pins
-writes, not reads. An unpinned by-id `cortex_forget` omits `scope` so the server resolves the
+rejects `"*"` or `scope_ids` locally (`invalid_request`, 0 HTTP calls). Setting `CORTEX_SCOPE`
+(or sidecar `scope`) pins **both reads and writes** to that single scope; leave both unset so
+OB-17 multi-scope recall spans every authorized scope while writes still default to
+`scope:private`. An unpinned by-id `cortex_forget` omits `scope` so the server resolves the
 owning scope. Keep automatic writes out of curated scopes (`scope:private`): `read_only: true`
 skips automatic archiving; `sync_turns: false` keeps ambient recall but stops per-turn writes.
 
@@ -168,8 +170,8 @@ Loopback CLI fallback uses a strict `ipaddress` loopback check — never remote 
 
 - `cortex_recall` — `query`, `k`, `max_tokens`, `min_standing`, optional `scope`/`scope_ids`, `use_decomposer` (omit for Tier D).
 - `cortex_record` — `content` required; optional `source_class`, `source_uri`, `scope`, `integrity_level`. Returns `evidence_id`, `content_hash`, `signature`, `seq`, `recorded_at`, `integrity`.
-- `cortex_assert` — `content`, `claim_key`, `derived_from: string[]` **all required**; `quotes: string[]` are bare strings, **not objects** (bare strings rejected on canonical MCP; objects stripped on REST). Optional `kind`, `operation`.
-- `cortex_forget` — `evidence_id` / `belief_id` / `value` + required `reason`.
+- `cortex_assert` — `content`, `claim_key`, `derived_from: string[]` **all required**; `quotes: string[]` are bare strings, **not objects**. Raw REST `/v1/assert` silently strips object entries to `[]`; Hermes native `cortex_assert` rejects non-string items locally with `invalid_request` (0 HTTP calls); canonical MCP rejects bare strings. Optional `kind`, `operation`.
+- `cortex_forget` — `evidence_id` / `belief_id` / `value` + required `reason`. `dry_run: true` fails closed with `unsupported_action` here — use canonical MCP `cortex_forget` for `dry_run`.
 - `cortex_watch` — deltas since `since_seq`.
 
 All tool failures return a JSON string, never an exception into the host:
@@ -187,7 +189,8 @@ All tool failures return a JSON string, never an exception into the host:
 | `scope_forbidden` | Key's allowlist excludes the scope; use an allowed scope. |
 | `insufficient_role` | Read-only key on a write route; mint `ingest`/`write`. |
 | `rate_limited` | Back off per `retry_after_s` / `Retry-After`. |
-| `invalid_request` | Rejected locally (e.g. `scope: "*"` or `scope_ids` on a write). |
+| `invalid_request` | Rejected locally (e.g. `scope: "*"` or `scope_ids` on a write, non-string `quotes` in `cortex_assert`). |
+| `unsupported_action` | `cortex_forget` given `dry_run: true` → use canonical MCP `cortex_forget` for dry runs. |
 | `unauthorized` / `invalid_api_key` | Missing/wrong `CORTEX_API_KEY` in `$HERMES_HOME/.env`. |
 
 ## Pairing with the canonical MCP server
@@ -213,9 +216,9 @@ Remote variant: `url: "https://cortex.example.org/mcp"`, `headers: { X-API-Key: 
 `enabled: true`, `timeout: 60` (`${CORTEX_API_KEY}` resolves from `$HERMES_HOME/.env`). The
 stdio `--db` must match the daemon's `cortex.db` or the two tiers will disagree. Runtime needs
 the Python MCP SDK: `pip install "mcp>=1.24,<2"` (or `hermes-agent[mcp]`). Pointing the same
-entry at the daemon's `/mcp` URL yields the 23-tool daemon bridge; the canonical
-`@mocaos/cortex-mcp` server gives all 8 canonical tools including the three the daemon bridge
-lacks (`cortex_scopes`, `cortex_graph`, `cortex_work`). Tool naming exists only as
+entry at the daemon's `/mcp` URL yields the 23-tool daemon bridge, which includes `cortex_graph`
+(7 modes); the canonical `@mocaos/cortex-mcp` server gives all 8 canonical tools including the
+two the daemon bridge lacks (`cortex_scopes`, `cortex_work`). Tool naming exists only as
 `mcp__cortex__<tool>`; inspect the live tool list before calling. Full contract:
 `/mcp/SKILL.md`.
 
@@ -227,8 +230,8 @@ writable researcher (`cortex_rw_*`); subagents do not auto-write; cron records o
 change. Scoped keys: `/auth/SKILL.md`.
 
 ```bash
-HERMES_HOME=~/.hermes-research hermes memory setup   # researcher: scope=team_research, read+write
-HERMES_HOME=~/.hermes-review   hermes memory setup   # reviewer:   scope=team_research, read-only key
+HERMES_HOME=~/.hermes-research hermes memory setup   # researcher: scope=scope:team:research, read+write
+HERMES_HOME=~/.hermes-review   hermes memory setup   # reviewer:   scope=scope:team:research, read-only key
 ```
 
 **Progressive setup.** The provider inherits the server's tier. Start on Tier A (zero keys,
@@ -267,4 +270,4 @@ correctly. `hermes cortex status --advice` surfaces the 3 tier lights + optional
 | Compaction blocked | `checkpoint_required: true` and write failed or `evidence_id` missing → fix URL/key, re-run. |
 | MCP tools missing | Python `mcp` SDK not installed, or wrong tool-name prefix (`mcp__cortex__*`, double underscore). |
 | MCP / provider disagree | `--db` points at a different database → match the daemon's `cortex.db`. |
-| Writes in surprising scope | `CORTEX_SCOPE` unset or sidecar `scope` defaulted → pin explicitly. |
+| Writes in surprising scope | `CORTEX_SCOPE` / sidecar `scope` unset → writes default to `scope:private`; set one to pin explicitly (also pins reads). |
