@@ -208,6 +208,20 @@ export interface DaemonJobListOptions {
   offset?: number;
 }
 
+/**
+ * Optional phase narrowing for {@link DaemonJobStore.latestForScope}.
+ *
+ * The ledger shares the `enrich` kind between graph enrichment and vision
+ * captioning (vision rows carry `phase: "vision"`), so a scoped latest lookup
+ * must be able to select or exclude one phase without a schema change.
+ */
+export interface DaemonJobLatestScopeOptions {
+  /** Only rows whose `phase` equals this value. */
+  phase?: string;
+  /** Skip rows whose `phase` equals this value (`NULL` counts as absent). */
+  excludePhase?: string;
+}
+
 /** Compact projection of one live job for the `/health` payload. */
 export interface DaemonJobSummaryItem {
   id: string;
@@ -389,6 +403,23 @@ function rowToRecord(row: DaemonJobRow): DaemonJobRecord {
   if (row.heartbeat_at !== null) record.heartbeatAt = Number(row.heartbeat_at);
   if (row.finished_at !== null) record.finishedAt = Number(row.finished_at);
   return record;
+}
+
+/**
+ * True for a durable vision-captioning run.
+ *
+ * Vision shares the frozen `enrich` job kind; its rows are identified by the
+ * `vision` phase (and, for rows written before the phase column was populated,
+ * the request's `vision: true` marker). Both status surfaces use this predicate
+ * so an enrich lookup never returns a vision run, and a vision lookup never
+ * returns a graph-enrichment run.
+ */
+export function isVisionDaemonJob(record: DaemonJobRecord): boolean {
+  if (record.kind !== "enrich") return false;
+  if (record.phase === "vision") return true;
+  const request = record.request;
+  if (typeof request !== "object" || request === null) return false;
+  return (request as Record<string, unknown>)["vision"] === true;
 }
 
 function rowToSummary(row: DaemonJobSummaryRow): DaemonJobSummaryItem {
@@ -611,14 +642,34 @@ export class DaemonJobStore {
     return row === undefined ? undefined : rowToRecord(row);
   }
 
-  /** Most recent job of `kind` in `scopeId`; the durable twin of the old Map. */
-  latestForScope(kind: DaemonJobKind, scopeId: string): DaemonJobRecord | undefined {
+  /**
+   * Most recent job of `kind` in `scopeId`; the durable twin of the old Map.
+   *
+   * `options.phase` / `options.excludePhase` filter the shared `enrich` kind so
+   * vision (`phase: "vision"`) and graph enrichment can never shadow each other
+   * in a scoped status answer.
+   */
+  latestForScope(
+    kind: DaemonJobKind,
+    scopeId: string,
+    options: DaemonJobLatestScopeOptions = {},
+  ): DaemonJobRecord | undefined {
+    const conditions = ["kind = ?", "scope_id = ?"];
+    const params: SqlValue[] = [requireKind(kind), scopeId];
+    if (options.phase !== undefined) {
+      conditions.push("phase = ?");
+      params.push(options.phase);
+    }
+    if (options.excludePhase !== undefined) {
+      conditions.push("COALESCE(phase, '') <> ?");
+      params.push(options.excludePhase);
+    }
     const row = this.getRow<DaemonJobRow>(
       `SELECT ${SELECT_COLUMNS} FROM daemon_jobs
-        WHERE kind = ? AND scope_id = ?
+        WHERE ${conditions.join(" AND ")}
         ORDER BY created_at DESC, id DESC
         LIMIT 1`,
-      [requireKind(kind), scopeId],
+      params,
     );
     return row === undefined ? undefined : rowToRecord(row);
   }

@@ -34,6 +34,7 @@ import {
   createKnowledgePage,
   DEFAULT_PRIVATE_SCOPE_ID,
   DEFAULT_ROUTER_TAU,
+  documentKeySql,
   getEntityTimeline,
   inspectPageFreshness,
   isCpuRerankerId,
@@ -184,6 +185,7 @@ import {
   DAEMON_JOB_KINDS,
   DAEMON_JOB_STATUSES,
   DaemonJobStore,
+  isVisionDaemonJob,
   type DaemonJobKind,
   type DaemonJobRecord,
   type DaemonJobStatus,
@@ -3382,7 +3384,8 @@ function communityCountForScope(
 ): number {
   try {
     const liveCorpus =
-      entityCount > CHEAP_COMMUNITY_COUNT_MIN_ENTITIES || activeEnrichJob(scopeId) !== undefined;
+      entityCount > CHEAP_COMMUNITY_COUNT_MIN_ENTITIES ||
+      activeEnrichJob(engine, scopeId) !== undefined;
     const cheap = liveCorpus ? cheapCommunityCount(engine, scopeId) : undefined;
     return cheap ?? engine.searchCommunities(scopeId, "", 1).totalCommunities;
   } catch {
@@ -5528,23 +5531,31 @@ function reembedUnifiedLiveView(job: ReembedJob, durable?: DaemonJobRecord): Jso
 function liveDaemonJobViewById(
   jobId: string,
   durable?: DaemonJobRecord,
+  engine?: CortexEngine,
 ): JsonObject | undefined {
   const forget = FORGET_JOBS.get(jobId);
   if (forget !== undefined) return forgetUnifiedLiveView(forget, durable);
   const ingest = INGEST_JOBS.get(jobId);
   if (ingest !== undefined) return ingestUnifiedLiveView(ingest, durable);
   const enrich = ENRICH_JOBS.get(jobId);
-  if (enrich !== undefined) return enrichUnifiedLiveView(enrich, durable);
+  if (enrich !== undefined && (engine === undefined || enrich.engine === engine)) {
+    return enrichUnifiedLiveView(enrich, durable);
+  }
   const vision = VISION_JOBS.get(jobId);
-  if (vision !== undefined) return visionUnifiedLiveView(vision, durable);
+  if (vision !== undefined && (engine === undefined || vision.engine === engine)) {
+    return visionUnifiedLiveView(vision, durable);
+  }
   const reembed = REEMBED_JOBS.get(jobId);
-  if (reembed !== undefined) return reembedUnifiedLiveView(reembed, durable);
+  if (reembed !== undefined && (engine === undefined || reembed.engine === engine)) {
+    return reembedUnifiedLiveView(reembed, durable);
+  }
   return undefined;
 }
 
 function collectLiveDaemonJobViews(
   durableById: Map<string, DaemonJobRecord>,
   activeIds: ReadonlySet<string>,
+  engine: CortexEngine,
 ): JsonObject[] {
   // The job maps are module-global (one daemon per process in production), so
   // only rows owned by *this* engine's ledger or active set are merged; a
@@ -5560,15 +5571,15 @@ function collectLiveDaemonJobViews(
     views.push(ingestUnifiedLiveView(job, durableById.get(job.id)));
   }
   for (const job of ENRICH_JOBS.values()) {
-    if (!owns(job.id)) continue;
+    if (job.engine !== engine || !owns(job.id)) continue;
     views.push(enrichUnifiedLiveView(job, durableById.get(job.id)));
   }
   for (const job of VISION_JOBS.values()) {
-    if (!owns(job.id)) continue;
+    if (job.engine !== engine || !owns(job.id)) continue;
     views.push(visionUnifiedLiveView(job, durableById.get(job.id)));
   }
   for (const job of REEMBED_JOBS.values()) {
-    if (!owns(job.id)) continue;
+    if (job.engine !== engine || !owns(job.id)) continue;
     views.push(reembedUnifiedLiveView(job, durableById.get(job.id)));
   }
   return views;
@@ -5642,7 +5653,7 @@ function jobsListBody(
     merged.set(record.id, { ...durableJobView(record), live: false });
   }
   const activeIds = new Set(activity.active.keys());
-  for (const view of collectLiveDaemonJobViews(durableById, activeIds)) {
+  for (const view of collectLiveDaemonJobViews(durableById, activeIds, ctx.engine)) {
     const jobId = typeof view["jobId"] === "string" ? view["jobId"] : undefined;
     if (jobId !== undefined) merged.set(jobId, view);
   }
@@ -5689,7 +5700,7 @@ function jobsDetailBody(
     durable = undefined;
   }
   const activity = daemonActivity(ctx);
-  let liveView = liveDaemonJobViewById(jobId, durable);
+  let liveView = liveDaemonJobViewById(jobId, durable, ctx.engine);
   if (liveView !== undefined && durable === undefined && !activity.active.has(jobId)) {
     // A stale module-global map entry from another engine/store is not this
     // daemon's job; treat it as missing rather than leaking it.
@@ -5720,6 +5731,7 @@ function durableJobOfKind(
   kind: DaemonJobKind,
   jobId: string,
   auth?: RequestAuth,
+  accept?: (record: DaemonJobRecord) => boolean,
 ): DaemonJobRecord | undefined {
   let record: DaemonJobRecord | undefined;
   try {
@@ -5728,6 +5740,7 @@ function durableJobOfKind(
     record = undefined;
   }
   if (!record || record.kind !== kind) return undefined;
+  if (accept !== undefined && !accept(record)) return undefined;
   assertAuthAllowsScope(auth, record.scopeId);
   return record;
 }
@@ -10635,12 +10648,24 @@ export type BackgroundJobLastStatus = "completed" | "failed" | "aborted" | "canc
 
 export interface EnrichJob {
   id: string;
+  /** Owning engine: job maps are module-global, engine identity is not. */
+  engine: CortexEngine;
   scopeId: string;
   status: BackgroundJobStatus;
   mode: "full" | "communities";
   concurrency: number;
   /** Targeted gap-closing request: only these documents were queued. */
   sourceUris?: string[];
+  /** Request constraints preserved for bounded automatic follow-up passes. */
+  maxChunks?: number;
+  includeSourcePrefixes?: string[];
+  excludeSourcePrefixes?: string[];
+  /** Depth of an automatic follow-up chain (undefined/0 for a primary run). */
+  autoFollowUpDepth?: number;
+  /** The bounded follow-up job scheduled from this run, when one was enqueued. */
+  followUpJobId?: string;
+  /** Why an automatic follow-up was halted (budget, pass cap, no progress). */
+  autoFollowUpHaltedReason?: string;
   progress?: GraphEnrichmentProgress;
   error?: string;
   /** Aborts the in-flight run; never serialized into a response body. */
@@ -10661,6 +10686,7 @@ export interface EnrichJob {
 
 export interface ReembedJob {
   id: string;
+  engine: CortexEngine;
   scopeId: string;
   status: BackgroundJobStatus;
   concurrency: number;
@@ -10733,23 +10759,383 @@ function clampInteger(
   return Math.max(min, Math.min(max, Math.trunc(value)));
 }
 
-function activeEnrichJob(scopeId: string): EnrichJob | undefined {
+function activeEnrichJob(engine: CortexEngine, scopeId: string): EnrichJob | undefined {
   for (const job of ENRICH_JOBS.values()) {
-    if (job.scopeId === scopeId && job.status === "running") return job;
+    if (job.engine === engine && job.scopeId === scopeId && job.status === "running") return job;
   }
   return undefined;
 }
 
-/**
- * Scopes whose auto-enrich trigger arrived while an enrichment job was already
- * running. Consumed once in the job's successful completion handler so trailing
- * ingest/vision batches are never silently left unenriched.
- */
-const AUTO_ENRICH_PENDING_RERUN = new WeakMap<CortexEngine, Set<string>>();
+/** Request constraints one automatic follow-up pass must preserve. */
+interface AutoEnrichConstraints {
+  sourceUris?: string[];
+  maxChunks?: number;
+  includeSourcePrefixes?: string[];
+  excludeSourcePrefixes?: string[];
+  concurrency: number;
+  mode: "full" | "communities";
+}
 
-function activeReembedJob(scopeId: string): ReembedJob | undefined {
+interface PendingAutoEnrich {
+  constraints: AutoEnrichConstraints;
+  /** A non-empty source filter whose intersection with a newer trigger is empty. */
+  emptySourceUris?: boolean;
+  /** Number of producer triggers coalesced into this pending request. */
+  coalescedTriggers: number;
+}
+
+/** At most one follow-up plus one final pass after a run closes a generation. */
+const MAX_AUTO_FOLLOW_UP_PASSES = 2;
+
+/**
+ * Per-(engine, scope) auto-enrich trigger coalescing. The constraints of the
+ * run that was active when the trigger arrived are captured so a follow-up can
+ * never widen a targeted `sourceUris`, `maxChunks`, prefix, concurrency or mode
+ * contract.
+ */
+const AUTO_ENRICH_PENDING_RERUN = new WeakMap<CortexEngine, Map<string, PendingAutoEnrich>>();
+
+function constraintsFromEnrichJob(job: EnrichJob): AutoEnrichConstraints {
+  return {
+    ...(job.sourceUris && job.sourceUris.length > 0 ? { sourceUris: [...job.sourceUris] } : {}),
+    ...(job.maxChunks !== undefined ? { maxChunks: job.maxChunks } : {}),
+    ...(job.includeSourcePrefixes && job.includeSourcePrefixes.length > 0
+      ? { includeSourcePrefixes: [...job.includeSourcePrefixes] }
+      : {}),
+    ...(job.excludeSourcePrefixes && job.excludeSourcePrefixes.length > 0
+      ? { excludeSourcePrefixes: [...job.excludeSourcePrefixes] }
+      : {}),
+    concurrency: job.concurrency,
+    mode: job.mode,
+  };
+}
+
+function intersectOptionalStringLists(
+  left: readonly string[] | undefined,
+  right: readonly string[] | undefined,
+): string[] | undefined {
+  if (left === undefined && right === undefined) return undefined;
+  if (left === undefined) return [...(right ?? [])];
+  if (right === undefined) return [...left];
+  const allowed = new Set(right);
+  return left.filter((entry) => allowed.has(entry));
+}
+
+function mergeAutoEnrichConstraints(
+  active: EnrichJob,
+  existing: PendingAutoEnrich | undefined,
+  triggerSourceUris: readonly string[] | undefined,
+): { constraints: AutoEnrichConstraints; emptySourceUris: boolean } {
+  const activeConstraints = constraintsFromEnrichJob(active);
+  const prior = existing?.constraints;
+  const sourceCap = intersectOptionalStringLists(
+    intersectOptionalStringLists(activeConstraints.sourceUris, prior?.sourceUris),
+    triggerSourceUris !== undefined && triggerSourceUris.length > 0
+      ? [...triggerSourceUris]
+      : undefined,
+  );
+  const maxCandidates = [activeConstraints.maxChunks, prior?.maxChunks].filter(
+    (value): value is number => typeof value === "number" && Number.isFinite(value),
+  );
+  const maxChunks =
+    maxCandidates.length > 0 ? Math.min(...maxCandidates) : undefined;
+  const includeSourcePrefixes =
+    activeConstraints.includeSourcePrefixes ?? prior?.includeSourcePrefixes;
+  const excludeSet = new Set([
+    ...(activeConstraints.excludeSourcePrefixes ?? []),
+    ...(prior?.excludeSourcePrefixes ?? []),
+  ]);
+  const constraints: AutoEnrichConstraints = {
+    ...(sourceCap !== undefined ? { sourceUris: sourceCap } : {}),
+    ...(maxChunks !== undefined ? { maxChunks } : {}),
+    ...(includeSourcePrefixes !== undefined
+      ? { includeSourcePrefixes: [...includeSourcePrefixes] }
+      : {}),
+    ...(excludeSet.size > 0 ? { excludeSourcePrefixes: [...excludeSet] } : {}),
+    concurrency: activeConstraints.concurrency,
+    mode: activeConstraints.mode,
+  };
+  const emptySourceUris =
+    existing?.emptySourceUris === true ||
+    (constraints.sourceUris !== undefined && constraints.sourceUris.length === 0);
+  return { constraints, emptySourceUris };
+}
+
+function recordPendingAutoEnrich(
+  engine: CortexEngine,
+  scopeId: string,
+  active: EnrichJob,
+  triggerSourceUris?: readonly string[],
+): PendingAutoEnrich {
+  let byScope = AUTO_ENRICH_PENDING_RERUN.get(engine);
+  if (byScope === undefined) {
+    byScope = new Map();
+    AUTO_ENRICH_PENDING_RERUN.set(engine, byScope);
+  }
+  const existing = byScope.get(scopeId);
+  const merged = mergeAutoEnrichConstraints(active, existing, triggerSourceUris);
+  const pending: PendingAutoEnrich = {
+    constraints: merged.constraints,
+    ...(merged.emptySourceUris ? { emptySourceUris: true } : {}),
+    coalescedTriggers: (existing?.coalescedTriggers ?? 0) + 1,
+  };
+  byScope.set(scopeId, pending);
+  return pending;
+}
+
+function clearPendingAutoEnrich(engine: CortexEngine, scopeId: string): void {
+  AUTO_ENRICH_PENDING_RERUN.get(engine)?.delete(scopeId);
+}
+
+function escapeSqlLike(value: string): string {
+  return value.replace(/[\\%_]/g, (match) => `\\${match}`);
+}
+
+function sourcePrefixSqlCondition(
+  column: string,
+  prefix: string,
+): { sql: string; params: string[] } {
+  const escaped = escapeSqlLike(prefix);
+  if (prefix.includes("://")) {
+    if (prefix.endsWith("/")) {
+      return { sql: `${column} LIKE ? ESCAPE '\\'`, params: [`${escaped}%`] };
+    }
+    return {
+      sql: `(${column} = ? OR ${column} LIKE ? ESCAPE '\\')`,
+      params: [prefix, `${escaped}/%`],
+    };
+  }
+  if (prefix.endsWith("/")) {
+    return { sql: `${column} LIKE ? ESCAPE '\\'`, params: [`%${escaped}%`] };
+  }
+  return { sql: `${column} LIKE ? ESCAPE '\\'`, params: [`%${escaped}%`] };
+}
+
+/**
+ * Bounded indexed existence read for the next automatic follow-up pass.
+ *
+ * Mirrors the worker's eligibility predicate (active, non-expired, stale or
+ * missing `enrichment_state` at the current content hash) plus the preserved
+ * constraints. A targeted `sourceUris` also matches derived vision captions
+ * whose canonical document key folds under that parent. LIMIT 1: the answer is
+ * "is there work", never a corpus count.
+ */
+function hasUnenrichedEvidenceForConstraints(
+  engine: CortexEngine,
+  scopeId: string,
+  constraints: AutoEnrichConstraints,
+): boolean {
+  const conditions = ["e.scope_id = ?", "e.status = 'active'", "e.expired_at IS NULL"];
+  const params: Array<string | number> = [scopeId];
+  conditions.push("(s.evidence_id IS NULL OR s.content_hash <> e.content_hash)");
+  const sourceUris = constraints.sourceUris;
+  if (sourceUris !== undefined && sourceUris.length > 0) {
+    const marks = sourceUris.map(() => "?").join(", ");
+    const sourceExpr = "COALESCE(NULLIF(e.source_uri, ''), 'evidence://' || e.id)";
+    conditions.push(
+      `(${sourceExpr} IN (${marks}) OR e.source_uri IN (${marks}) OR (e.source_uri LIKE 'vision://%' AND ${documentKeySql("e")} IN (${marks})))`,
+    );
+    params.push(...sourceUris, ...sourceUris, ...sourceUris);
+  }
+  const sourceExpr = "COALESCE(NULLIF(e.source_uri, ''), 'evidence://' || e.id)";
+  const includes = constraints.includeSourcePrefixes;
+  if (includes !== undefined && includes.length > 0) {
+    const parts: string[] = [];
+    for (const prefix of includes) {
+      const condition = sourcePrefixSqlCondition(sourceExpr, prefix);
+      params.push(...condition.params);
+      parts.push(condition.sql);
+    }
+    conditions.push(`(${parts.join(" OR ")})`);
+  }
+  for (const prefix of constraints.excludeSourcePrefixes ?? []) {
+    const condition = sourcePrefixSqlCondition(sourceExpr, prefix);
+    params.push(...condition.params);
+    conditions.push(`NOT (${condition.sql})`);
+  }
+  try {
+    const row = engine.db
+      .prepare(
+        `SELECT 1 AS n FROM evidence e
+           LEFT JOIN enrichment_state s ON s.evidence_id = e.id
+          WHERE ${conditions.join(" AND ")}
+          LIMIT 1`,
+      )
+      .get<{ n: number }>(...params);
+    return row !== undefined;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Add unenriched derived `vision://<parent>#<sha>` caption URIs folded under
+ * the preserved targeted parents, so a targeted follow-up actually reaches
+ * them. The original source list is never widened to a different document.
+ */
+function expandAutoEnrichSourceUris(
+  engine: CortexEngine,
+  scopeId: string,
+  sourceUris: readonly string[],
+): string[] {
+  const expanded = [...sourceUris];
+  const seen = new Set(expanded);
+  if (expanded.length >= MAX_ENRICH_TARGET_SOURCES) return expanded;
+  try {
+    const marks = sourceUris.map(() => "?").join(", ");
+    const rows = engine.db
+      .prepare(
+        `SELECT DISTINCT e.source_uri AS uri
+           FROM evidence e
+           LEFT JOIN enrichment_state s ON s.evidence_id = e.id
+          WHERE e.scope_id = ? AND e.status = 'active' AND e.expired_at IS NULL
+            AND e.source_uri LIKE 'vision://%'
+            AND ${documentKeySql("e")} IN (${marks})
+            AND (s.evidence_id IS NULL OR s.content_hash <> e.content_hash)
+          ORDER BY e.source_uri ASC
+          LIMIT ?`,
+      )
+      .all<{ uri: string }>(
+        scopeId,
+        ...sourceUris,
+        Math.max(1, MAX_ENRICH_TARGET_SOURCES - expanded.length),
+      );
+    for (const row of rows) {
+      const uri = typeof row.uri === "string" ? row.uri : "";
+      if (uri.length === 0 || seen.has(uri)) continue;
+      seen.add(uri);
+      expanded.push(uri);
+    }
+  } catch {
+    /* existence/expansion is best-effort; never break completion */
+  }
+  return expanded;
+}
+
+/**
+ * Consume one pending auto-enrich trigger for a cleanly completed run and
+ * schedule at most one bounded follow-up pass. Aborted/failed runs clear the
+ * pending state and schedule nothing.
+ */
+function scheduleAutoEnrichFollowUp(ctx: CortexHttpContext, job: EnrichJob): void {
+  const engine = ctx.engine;
+  const scopeId = job.scopeId;
+  const byScope = AUTO_ENRICH_PENDING_RERUN.get(engine);
+  const pending = byScope?.get(scopeId);
+  if (pending === undefined) return;
+  byScope?.delete(scopeId);
+  if (job.status !== "completed" || job.abortRequested === true) return;
+
+  const depth = job.autoFollowUpDepth ?? 0;
+  if (depth >= MAX_AUTO_FOLLOW_UP_PASSES) {
+    job.autoFollowUpHaltedReason = "pass_cap";
+    return;
+  }
+  if (depth >= 1) {
+    const processed = job.progress?.processedChunks ?? 0;
+    const failed = job.progress?.failedChunks ?? 0;
+    const skippedLowSignal = job.progress?.skippedLowSignal ?? 0;
+    if (processed <= 0 && failed <= 0 && skippedLowSignal <= 0) {
+      job.autoFollowUpHaltedReason = "no_progress";
+      return;
+    }
+  }
+
+  try {
+    if (deriveCapabilities(ctx).llmIngestion.autoEnrich !== true) return;
+    if (!enrichmentLlm(ctx)) return;
+  } catch {
+    return;
+  }
+
+  const constraints: AutoEnrichConstraints = {
+    ...pending.constraints,
+    ...(pending.constraints.sourceUris !== undefined
+      ? { sourceUris: [...pending.constraints.sourceUris] }
+      : {}),
+  };
+  if (
+    pending.emptySourceUris === true ||
+    (constraints.sourceUris !== undefined && constraints.sourceUris.length === 0)
+  ) {
+    job.autoFollowUpHaltedReason = "constraint_intersection_empty";
+    return;
+  }
+  if (constraints.maxChunks !== undefined) {
+    const processed = job.progress?.processedChunks ?? 0;
+    const remaining = Math.max(0, constraints.maxChunks - processed);
+    if (remaining <= 0) {
+      job.autoFollowUpHaltedReason = "budget_exhausted";
+      return;
+    }
+    constraints.maxChunks = remaining;
+  }
+  if (!hasUnenrichedEvidenceForConstraints(engine, scopeId, constraints)) return;
+
+  const requestSourceUris =
+    constraints.sourceUris !== undefined
+      ? expandAutoEnrichSourceUris(engine, scopeId, constraints.sourceUris)
+      : undefined;
+  if (requestSourceUris !== undefined && requestSourceUris.length === 0) {
+    job.autoFollowUpHaltedReason = "no_eligible_source";
+    return;
+  }
+
+  const run = (): void => {
+    try {
+      const active = activeEnrichJob(engine, scopeId);
+      if (active !== undefined) {
+        // Another run already owns the scope: hand the trigger to its
+        // completion handler instead of dropping it.
+        recordPendingAutoEnrich(
+          engine,
+          scopeId,
+          active,
+          constraints.sourceUris,
+        );
+        return;
+      }
+      const payload: JsonObject = {
+        scope: scopeId,
+        concurrency: constraints.concurrency,
+        ...(constraints.mode === "communities" ? { mode: "communities" } : {}),
+        ...(requestSourceUris !== undefined ? { sourceUris: requestSourceUris } : {}),
+        ...(constraints.maxChunks !== undefined ? { maxChunks: constraints.maxChunks } : {}),
+        ...(constraints.includeSourcePrefixes !== undefined
+          ? { includeSourcePrefixes: constraints.includeSourcePrefixes }
+          : {}),
+        ...(constraints.excludeSourcePrefixes !== undefined
+          ? { excludeSourcePrefixes: constraints.excludeSourcePrefixes }
+          : {}),
+      };
+      const started = startEnrichment(payload, ctx, undefined, {
+        autoFollowUpDepth: depth + 1,
+      });
+      if (started.status === 202 && typeof started.body.jobId === "string") {
+        if (started.body.alreadyRunning === true) {
+          const running = activeEnrichJob(engine, scopeId);
+          if (running !== undefined) {
+            recordPendingAutoEnrich(engine, scopeId, running, constraints.sourceUris);
+          }
+        } else {
+          job.followUpJobId = started.body.jobId;
+        }
+      }
+    } catch {
+      /* derived follow-up work must never break the completed job */
+    }
+  };
+  const schedule = (globalThis as { setImmediate?: (callback: () => void) => unknown })
+    .setImmediate;
+  if (typeof schedule === "function") schedule(run);
+  else queueMicrotask(run);
+}
+
+function activeReembedJob(engine: CortexEngine, scopeId: string): ReembedJob | undefined {
   for (const job of REEMBED_JOBS.values()) {
-    if (job.scopeId === scopeId && job.status === "running") return job;
+    if (job.engine === engine && job.scopeId === scopeId && job.status === "running") {
+      return job;
+    }
   }
   return undefined;
 }
@@ -10800,7 +11186,18 @@ interface StartedJobBody {
  * counters, the Wave D2 integrity verdict and the Wave 36 community digests),
  * never prompt text or model output.
  */
+function copyNumericEntries(value: unknown): JsonObject | undefined {
+  if (typeof value !== "object" || value === null) return undefined;
+  const out: JsonObject = {};
+  for (const [key, entry] of Object.entries(value as Record<string, unknown>)) {
+    if (typeof entry === "number" && Number.isFinite(entry)) out[key] = entry;
+  }
+  return out;
+}
+
 function enrichJobProgressRecord(progress: GraphEnrichmentProgress): JsonObject {
+  const phaseWallMs = copyNumericEntries(progress.phaseWallMs);
+  const phaseCalls = copyNumericEntries(progress.phaseCalls);
   return {
     phase: progress.phase,
     totalChunks: progress.totalChunks,
@@ -10813,6 +11210,8 @@ function enrichJobProgressRecord(progress: GraphEnrichmentProgress): JsonObject 
     communitiesSummarized: progress.communitiesSummarized,
     communitySummariesReused: progress.communitySummariesReused,
     communitySummariesGenerated: progress.communitySummariesGenerated,
+    ...(phaseWallMs !== undefined ? { phaseWallMs } : {}),
+    ...(phaseCalls !== undefined ? { phaseCalls } : {}),
     ...(progress.batchIndexReached !== undefined
       ? { batchIndexReached: progress.batchIndexReached }
       : {}),
@@ -10831,6 +11230,7 @@ function startEnrichment(
   payload: JsonObject,
   ctx: CortexHttpContext,
   auth?: RequestAuth,
+  internal: { autoFollowUpDepth?: number } = {},
 ): StartedJobBody {
   rejectPluralScopeOnWrite(payload);
   const scopeId = resolveScopeId(
@@ -10901,7 +11301,7 @@ function startEnrichment(
       },
     };
   }
-  const running = activeEnrichJob(scopeId);
+  const running = activeEnrichJob(ctx.engine, scopeId);
   if (running) {
     return {
       status: 202,
@@ -10940,13 +11340,22 @@ function startEnrichment(
   const extractBeliefs = pickBoolean(payload, ["extractBeliefs", "extract_beliefs"]);
   const decisionClient = enrichmentDecisionClient(ctx);
 
+  const normalizedMaxChunks =
+    maxChunks !== undefined ? Math.max(0, Math.trunc(maxChunks)) : undefined;
   const job: EnrichJob = {
     id: newBackgroundJobId("enrich"),
+    engine: ctx.engine,
     scopeId,
     status: "running",
     mode,
     concurrency,
     ...(sourceUris.length > 0 ? { sourceUris } : {}),
+    ...(normalizedMaxChunks !== undefined ? { maxChunks: normalizedMaxChunks } : {}),
+    ...(includeSourcePrefixes.length > 0 ? { includeSourcePrefixes } : {}),
+    ...(excludeSourcePrefixes.length > 0 ? { excludeSourcePrefixes } : {}),
+    ...(internal.autoFollowUpDepth !== undefined
+      ? { autoFollowUpDepth: internal.autoFollowUpDepth }
+      : {}),
     controller: new AbortController(),
     startedAt: Date.now(),
   };
@@ -11069,34 +11478,13 @@ function startEnrichment(
         });
         daemonUntrackActiveJob(ctx, job.id);
         // A trigger that arrived while this job was already running must not
-        // be dropped: on a clean completion, one follow-up pass picks up the
-        // trailing batch(es). Aborted/failed jobs never schedule a rerun.
-        if (job.status === "completed") {
-          const pending = AUTO_ENRICH_PENDING_RERUN.get(ctx.engine);
-          if (pending?.delete(scopeId) === true) {
-            let hasUnenriched = false;
-            try {
-              hasUnenriched =
-                ctx.engine.enrichmentStore.listUnenrichedEvidenceIds(scopeId, { limit: 1 }).length >
-                0;
-            } catch {
-              hasUnenriched = false;
-            }
-            if (hasUnenriched) {
-              const schedule = (
-                globalThis as { setImmediate?: (callback: () => void) => unknown }
-              ).setImmediate;
-              if (typeof schedule === "function") {
-                schedule(() => maybeAutoEnrich(ctx, scopeId));
-              } else {
-                queueMicrotask(() => maybeAutoEnrich(ctx, scopeId));
-              }
-            }
-          }
+        // be dropped: on a clean completion, one bounded follow-up pass picks
+        // up trailing chunks within the same constraints. Aborted/failed jobs
+        // never schedule a rerun and clear any stale pending request.
+        if (job.status === "completed" && job.abortRequested !== true) {
+          scheduleAutoEnrichFollowUp(ctx, job);
         } else {
-          // Aborted/failed runs never carry a stale pending-rerun flag into a
-          // later unrelated enrichment run.
-          AUTO_ENRICH_PENDING_RERUN.get(ctx.engine)?.delete(scopeId);
+          clearPendingAutoEnrich(ctx.engine, scopeId);
         }
       });
   }, 0);
@@ -11180,7 +11568,7 @@ const ENRICHMENT_COUNTS_CACHE = new WeakMap<
 >();
 
 function memoizedEnrichmentCounts(engine: CortexEngine, scopeId: string): JsonObject {
-  const active = activeEnrichJob(scopeId) !== undefined;
+  const active = activeEnrichJob(engine, scopeId) !== undefined;
   let cache = ENRICHMENT_COUNTS_CACHE.get(engine);
   if (!active) {
     // No live run → bypass AND invalidate: nothing stale survives a finish.
@@ -11256,7 +11644,7 @@ function enrichmentCounts(engine: CortexEngine, scopeId: string): JsonObject {
   };
 }
 
-function jobFromQuery<T extends { scopeId: string; startedAt: number }>(
+function jobFromQuery<T extends { scopeId: string; startedAt: number; engine: CortexEngine }>(
   url: URL,
   jobs: Map<string, T>,
   ctx: CortexHttpContext,
@@ -11265,7 +11653,9 @@ function jobFromQuery<T extends { scopeId: string; startedAt: number }>(
   const jobId = url.searchParams.get("jobId") ?? url.searchParams.get("job_id");
   if (jobId) {
     const job = jobs.get(jobId);
-    if (!job) throw new CortexError("not_found", `unknown ${label} job ${jobId}`);
+    if (!job || job.engine !== ctx.engine) {
+      throw new CortexError("not_found", `unknown ${label} job ${jobId}`);
+    }
     return job;
   }
   const rawScope = url.searchParams.get("scope") ?? url.searchParams.get("scope_id");
@@ -11273,7 +11663,10 @@ function jobFromQuery<T extends { scopeId: string; startedAt: number }>(
     ? resolveScopeId(ctx.engine, rawScope, ctx.options?.defaultScopeId)
     : undefined;
   const latest = [...jobs.values()]
-    .filter((job) => scopeId === undefined || job.scopeId === scopeId)
+    .filter(
+      (job) =>
+        job.engine === ctx.engine && (scopeId === undefined || job.scopeId === scopeId),
+    )
     .sort((left, right) => right.startedAt - left.startedAt)[0];
   if (!latest) {
     throw new CortexError(
@@ -11301,7 +11694,13 @@ function enrichStatusBody(
     // answering 404, consult the durable ledger — a job from a previous boot is
     // still queryable after a restart.
     if (requestedJobId) {
-      const durable = durableJobOfKind(ctx, "enrich", requestedJobId, auth);
+      const durable = durableJobOfKind(
+        ctx,
+        "enrich",
+        requestedJobId,
+        auth,
+        (record) => !isVisionDaemonJob(record),
+      );
       if (durable) return durableEnrichStatusBody(ctx, durable);
       throw error;
     }
@@ -11321,7 +11720,9 @@ function enrichStatusBody(
     if (!active) {
       let durable: DaemonJobRecord | undefined;
       try {
-        durable = daemonActivity(ctx).store?.latestForScope("enrich", scopeId);
+        durable = daemonActivity(ctx).store?.latestForScope("enrich", scopeId, {
+          excludePhase: "vision",
+        });
       } catch {
         durable = undefined;
       }
@@ -11343,12 +11744,24 @@ function enrichStatusBody(
   }
   assertAuthAllowsScope(auth, job.scopeId);
   const counters = lazyEnrichCounters(ctx.engine, job.scopeId, enabled);
+  const counts = memoizedEnrichmentCounts(ctx.engine, job.scopeId);
+  let autoEnrichOff = false;
+  try {
+    autoEnrichOff = deriveCapabilities(ctx).llmIngestion.autoEnrich !== true;
+  } catch {
+    autoEnrichOff = false;
+  }
+  const terminalJob = job.status !== "running";
   return {
     success: true,
     jobId: job.id,
     scopeId: job.scopeId,
     status: job.status,
     ...(job.lastStatus ? { lastStatus: job.lastStatus } : {}),
+    ...(job.followUpJobId ? { followUpJobId: job.followUpJobId } : {}),
+    ...(job.autoFollowUpHaltedReason
+      ? { autoFollowUpHaltedReason: job.autoFollowUpHaltedReason }
+      : {}),
     ...(job.batchIndexReached !== undefined
       ? { batchIndexReached: job.batchIndexReached }
       : {}),
@@ -11369,7 +11782,10 @@ function enrichStatusBody(
       : {}),
     progress: job.progress ?? null,
     error: job.error ?? null,
-    counts: memoizedEnrichmentCounts(ctx.engine, job.scopeId),
+    counts,
+    ...(autoEnrichOff && terminalJob
+      ? { postJobUnenrichedEvidence: Number(counts["unenrichedEvidence"] ?? 0) }
+      : {}),
     // Doc 18 §1.3: the lazy counters ride on every enrich status answer, even
     // when the latest job for the scope was a manual one.
     ...counters,
@@ -11379,6 +11795,10 @@ function enrichStatusBody(
       scopeId: job.scopeId,
       status: job.status,
       ...(job.lastStatus ? { lastStatus: job.lastStatus } : {}),
+      ...(job.followUpJobId ? { followUpJobId: job.followUpJobId } : {}),
+      ...(job.autoFollowUpHaltedReason
+        ? { autoFollowUpHaltedReason: job.autoFollowUpHaltedReason }
+        : {}),
       mode: job.mode,
       concurrency: job.concurrency,
       ...(job.sourceUris && job.sourceUris.length > 0 ? { sourceUris: job.sourceUris } : {}),
@@ -11408,6 +11828,14 @@ function durableEnrichStatusBody(ctx: CortexHttpContext, record: DaemonJobRecord
     typeof record.progress === "object" && record.progress !== null
       ? (record.progress as JsonObject)
       : undefined;
+  const counts = enrichmentCounts(ctx.engine, record.scopeId);
+  let autoEnrichOff = false;
+  try {
+    autoEnrichOff = deriveCapabilities(ctx).llmIngestion.autoEnrich !== true;
+  } catch {
+    autoEnrichOff = false;
+  }
+  const terminalJob = record.status !== "running" && record.status !== "queued";
   return {
     success: true,
     jobId: record.id,
@@ -11422,7 +11850,10 @@ function durableEnrichStatusBody(ctx: CortexHttpContext, record: DaemonJobRecord
       : {}),
     progress: progress ?? null,
     error: record.error ?? null,
-    counts: enrichmentCounts(ctx.engine, record.scopeId),
+    counts,
+    ...(autoEnrichOff && terminalJob
+      ? { postJobUnenrichedEvidence: Number(counts["unenrichedEvidence"] ?? 0) }
+      : {}),
     lazy: lazyEnrichCounters(ctx.engine, record.scopeId, lazyEnrichEnabled(ctx)),
     job: durableJobView(record),
     durable: true,
@@ -11449,6 +11880,9 @@ function cancelEnrichJob(job: EnrichJob, ctx: CortexHttpContext): EnrichJob | un
   job.batchIndexReached = job.progress?.batchIndexReached ?? 0;
   job.batchesCompleted = job.progress?.batchesCompleted ?? 0;
   job.finishedAt = Date.now();
+  // An aborted run must never fire its coalesced follow-up once the worker
+  // settles; clear the pending trigger immediately as well.
+  clearPendingAutoEnrich(ctx.engine, job.scopeId);
   daemonMirrorUpdate(ctx, job.id, {
     status: "aborted",
     lastStatus: "aborted",
@@ -11483,13 +11917,13 @@ function cancelReembedJob(job: ReembedJob, ctx: CortexHttpContext): ReembedJob |
  * against the resolved `scopeId` when no job is running (so a key can never
  * probe another scope's job registry through this route).
  */
-function backgroundJobFromRequest<T extends { id: string; scopeId: string }>(
+function backgroundJobFromRequest<T extends { id: string; scopeId: string; engine: CortexEngine }>(
   url: URL,
   payload: JsonObject,
   jobs: Map<string, T>,
   ctx: CortexHttpContext,
   label: string,
-  active: (scopeId: string) => T | undefined,
+  active: (engine: CortexEngine, scopeId: string) => T | undefined,
   auth: RequestAuth | undefined,
 ): T | undefined {
   const jobId =
@@ -11499,7 +11933,9 @@ function backgroundJobFromRequest<T extends { id: string; scopeId: string }>(
     undefined;
   if (jobId) {
     const job = jobs.get(jobId);
-    if (!job) throw new CortexError("not_found", `unknown ${label} job ${jobId}`);
+    if (!job || job.engine !== ctx.engine) {
+      throw new CortexError("not_found", `unknown ${label} job ${jobId}`);
+    }
     assertAuthAllowsScope(auth, job.scopeId);
     return job;
   }
@@ -11514,7 +11950,7 @@ function backgroundJobFromRequest<T extends { id: string; scopeId: string }>(
   const scopeId = resolveScopeId(ctx.engine, rawScope, ctx.options?.defaultScopeId);
   // Scope isolation even when there is no running job to report.
   assertAuthAllowsScope(auth, scopeId);
-  return active(scopeId);
+  return active(ctx.engine, scopeId);
 }
 
 function enrichJobView(job: EnrichJob): JsonObject {
@@ -11523,6 +11959,10 @@ function enrichJobView(job: EnrichJob): JsonObject {
     scopeId: job.scopeId,
     status: job.status,
     ...(job.lastStatus ? { lastStatus: job.lastStatus } : {}),
+    ...(job.followUpJobId ? { followUpJobId: job.followUpJobId } : {}),
+    ...(job.autoFollowUpHaltedReason
+      ? { autoFollowUpHaltedReason: job.autoFollowUpHaltedReason }
+      : {}),
     mode: job.mode,
     concurrency: job.concurrency,
     ...(job.sourceUris && job.sourceUris.length > 0 ? { sourceUris: job.sourceUris } : {}),
@@ -11633,6 +12073,7 @@ const VISION_JOBS = new Map<string, VisionJob>();
 /** The fields one vision backfill exposes, live and after it settles. */
 export interface VisionJob {
   id: string;
+  engine: CortexEngine;
   scopeId: string;
   model: string;
   status: BackgroundJobStatus;
@@ -11714,9 +12155,11 @@ function resolveVisionRole(ctx: CortexHttpContext): VisionRoleConfig {
   );
 }
 
-function activeVisionJob(scopeId: string): VisionJob | undefined {
+function activeVisionJob(engine: CortexEngine, scopeId: string): VisionJob | undefined {
   for (const job of VISION_JOBS.values()) {
-    if (job.scopeId === scopeId && job.status === "running") return job;
+    if (job.engine === engine && job.scopeId === scopeId && job.status === "running") {
+      return job;
+    }
   }
   return undefined;
 }
@@ -11911,8 +12354,25 @@ async function startVision(
     }
   }
 
-  const running = activeVisionJob(scopeId);
+  const running = activeVisionJob(ctx.engine, scopeId);
   if (running) {
+    // A single-image repair names exactly one image; it must never be silently
+    // folded into a different running bulk (or other-target) vision job.
+    if (retryImageId !== undefined && running.retryImageId !== retryImageId) {
+      return {
+        status: 409,
+        body: {
+          success: false,
+          code: "vision_busy",
+          error:
+            "a vision job is already running for this scope and does not target retryImageId",
+          jobId: running.id,
+          scopeId,
+          status: running.status,
+          alreadyRunning: true,
+        },
+      };
+    }
     return {
       status: 202,
       body: {
@@ -11936,6 +12396,7 @@ async function startVision(
     maxImages !== undefined ? Math.min(initialRemaining, maxImages) : initialRemaining;
   const job: VisionJob = {
     id: newBackgroundJobId("vision"),
+    engine: ctx.engine,
     scopeId,
     model: client.model,
     status: "running",
@@ -12095,19 +12556,120 @@ async function startVision(
  * The coverage block is what makes the answer actionable: `imagesPending` and
  * `visionComplete` say whether another run would do anything at all.
  */
+function visionDurableProgressFields(progress: JsonObject | undefined): JsonObject {
+  if (progress === undefined) return {};
+  const out: JsonObject = {};
+  const keys = [
+    "model",
+    "concurrency",
+    "sourceUri",
+    "imagesTotal",
+    "imagesRemaining",
+    "imagesCaptioned",
+    "imagesSkippedLowSignal",
+    "imagesFailed",
+    "processed",
+    "formatRetries",
+    "salvagedFromProse",
+    "salvagedFromTruncatedJson",
+    "retryFailed",
+    "retryImageId",
+    "cacheHits",
+    "modelCalls",
+    "inputTokens",
+    "outputTokens",
+    "elapsedMs",
+    "errors",
+    "startedAt",
+    "finishedAt",
+    "abortRequested",
+  ];
+  for (const key of keys) {
+    if (progress[key] !== undefined) out[key] = progress[key];
+  }
+  return out;
+}
+
+/**
+ * One durable vision-captioning run, shaped like {@link visionStatusBody}'s
+ * live answer. The ledger spells vision `kind: "enrich"`, `phase: "vision"`;
+ * coverage, failed-image diagnostics and capability are fresh scoped reads
+ * against the reopened database.
+ */
+function durableVisionStatusBody(ctx: CortexHttpContext, record: DaemonJobRecord): JsonObject {
+  const progress =
+    typeof record.progress === "object" && record.progress !== null
+      ? (record.progress as JsonObject)
+      : undefined;
+  const capability = visionCapability(ctx);
+  const coverage = ctx.engine.visionStore.getScopeVisionCoverage(record.scopeId);
+  const failedImages = ctx.engine.visionStore.listFailedImages(record.scopeId, { limit: 20 });
+  const progressFields = visionDurableProgressFields(progress);
+  return {
+    success: true,
+    scopeId: record.scopeId,
+    durable: true,
+    jobId: record.id,
+    status: record.status,
+    ...(record.lastStatus ? { lastStatus: record.lastStatus } : {}),
+    ...progressFields,
+    error: record.error ?? null,
+    visionCoverage: coverage,
+    failedImages,
+    capability,
+    // The envelope's `job` view keeps the unified ledger fields *and* the
+    // vision progress/coverage the SDK unwraps from a nested job object.
+    job: {
+      ...durableJobView(record),
+      ...progressFields,
+      visionCoverage: coverage,
+      failedImages,
+      capability,
+    },
+  };
+}
+
 function visionStatusBody(url: URL, ctx: CortexHttpContext, auth?: RequestAuth): JsonObject {
   const requestedJobId = url.searchParams.get("jobId") ?? url.searchParams.get("job_id");
   const requestedScope = url.searchParams.get("scope") ?? url.searchParams.get("scope_id");
   let job: VisionJob | undefined;
   if (requestedJobId) {
-    job = VISION_JOBS.get(requestedJobId);
-    if (!job) throw new CortexError("vision.job_not_found", `unknown vision job ${requestedJobId}`);
+    const live = VISION_JOBS.get(requestedJobId);
+    if (live !== undefined && live.engine === ctx.engine) {
+      job = live;
+    } else {
+      let durable: DaemonJobRecord | undefined;
+      try {
+        durable = daemonActivity(ctx).store?.get(requestedJobId);
+      } catch {
+        durable = undefined;
+      }
+      if (durable !== undefined && isVisionDaemonJob(durable)) {
+        assertAuthAllowsScope(auth, durable.scopeId);
+        return durableVisionStatusBody(ctx, durable);
+      }
+      throw new CortexError("vision.job_not_found", `unknown vision job ${requestedJobId}`);
+    }
   } else {
     const scopeId = resolveScopeId(ctx.engine, requestedScope, ctx.options?.defaultScopeId);
     assertAuthAllowsScope(auth, scopeId);
     job = [...VISION_JOBS.values()]
-      .filter((entry) => entry.scopeId === scopeId)
+      .filter((entry) => entry.engine === ctx.engine && entry.scopeId === scopeId)
       .sort((left, right) => right.startedAt - left.startedAt)[0];
+    if (job === undefined) {
+      let durable: DaemonJobRecord | undefined;
+      try {
+        durable = daemonActivity(ctx).store?.latestForScope("enrich", scopeId, {
+          phase: "vision",
+        });
+      } catch {
+        durable = undefined;
+      }
+      if (durable !== undefined) {
+        assertAuthAllowsScope(auth, durable.scopeId);
+        return durableVisionStatusBody(ctx, durable);
+      }
+    }
   }
   const scopeId = job?.scopeId ?? resolveScopeId(ctx.engine, requestedScope, ctx.options?.defaultScopeId);
   assertAuthAllowsScope(auth, scopeId);
@@ -12174,7 +12736,7 @@ function startReembed(
     ctx.options?.defaultScopeId,
   );
   assertAuthAllowsScope(auth, scopeId);
-  const running = activeReembedJob(scopeId);
+  const running = activeReembedJob(ctx.engine, scopeId);
   if (running) {
     return {
       status: 202,
@@ -12203,6 +12765,7 @@ function startReembed(
 
   const job: ReembedJob = {
     id: newBackgroundJobId("reembed"),
+    engine: ctx.engine,
     scopeId,
     status: "running",
     concurrency,
@@ -12385,13 +12948,17 @@ function maybeAutoEnrich(
     const capabilities = deriveCapabilities(ctx);
     if (capabilities.llmIngestion.autoEnrich !== true) return;
     if (!enrichmentLlm(ctx)) return;
-    if (activeEnrichJob(scopeId)) {
-      let pending = AUTO_ENRICH_PENDING_RERUN.get(ctx.engine);
-      if (pending === undefined) {
-        pending = new Set<string>();
-        AUTO_ENRICH_PENDING_RERUN.set(ctx.engine, pending);
-      }
-      pending.add(scopeId);
+    const active = activeEnrichJob(ctx.engine, scopeId);
+    if (active !== undefined) {
+      // Capture the active run's constraints plus this trigger's source cap;
+      // one pending request is coalesced per (engine, scope).
+      const triggerTargeted =
+        sourceUris !== undefined &&
+        sourceUris.length > 0 &&
+        sourceUris.length <= MAX_SCOPED_AUTO_ENRICH_URIS
+          ? sourceUris
+          : undefined;
+      recordPendingAutoEnrich(ctx.engine, scopeId, active, triggerTargeted);
       return;
     }
     const targeted =
@@ -12650,7 +13217,7 @@ async function pumpLazyEnrichQueue(ctx: CortexHttpContext, scopeId: string): Pro
     for (;;) {
       const batch = state.queue.shift();
       if (batch === undefined) return;
-      if (activeEnrichJob(scopeId)) {
+      if (activeEnrichJob(ctx.engine, scopeId)) {
         state.lazySkipped += batch.length;
         continue;
       }
@@ -12661,6 +13228,7 @@ async function pumpLazyEnrichQueue(ctx: CortexHttpContext, scopeId: string): Pro
       }
       const job: EnrichJob = {
         id: newBackgroundJobId("enrich"),
+        engine: ctx.engine,
         scopeId,
         status: "running",
         mode: "full",
