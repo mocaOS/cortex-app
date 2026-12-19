@@ -61,7 +61,7 @@ function manifestFor(overrides: Record<string, unknown> = {}): BenchmarkManifest
     schema: BENCHMARK_MANIFEST_SCHEMA,
     gitCommit: CLEAN_GIT.commit,
     gitDirty: false,
-    cortexVersion: "2.1.2",
+    cortexVersion: "2.1.3",
     executedAt: "2026-12-17T12:00:00.000Z",
     profile: "smoke",
     status: "complete",

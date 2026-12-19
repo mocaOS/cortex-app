@@ -1,6 +1,6 @@
 {
   "name": "@mocaos/demo-zero-key-onnx",
-  "version": "2.1.2",
+  "version": "2.1.3",
   "private": true,
   "type": "module",
   "description": "Zero-key, zero-router, CPU-only ONNX German↔English cross-lingual recall demo",

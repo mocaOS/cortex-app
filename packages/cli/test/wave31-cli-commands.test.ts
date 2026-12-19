@@ -534,7 +534,7 @@ describe("cortex compile-skill", () => {
     const outcome = await commandCompileSkill(
       fixture.ctx,
       [],
-      reader({ name: "Wave 31 Out Skill", out: outPath, category: "features", version: "2.1.2" }),
+      reader({ name: "Wave 31 Out Skill", out: outPath, category: "features", version: "2.1.3" }),
     );
 
     const artifact = outcome.data["artifact"] as { markdown: string };
@@ -544,7 +544,7 @@ describe("cortex compile-skill", () => {
     const written = readFileSync(outPath, "utf8");
     expect(written).toBe(artifact.markdown);
     expect(written).toContain("name: Wave 31 Out Skill");
-    expect(written).toContain("version: 2.1.2");
+    expect(written).toContain("version: 2.1.3");
     expect(written).toContain("category: features");
     expect(outcome.exitCode).toBeUndefined();
   });

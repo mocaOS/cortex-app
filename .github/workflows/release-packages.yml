@@ -3,7 +3,7 @@ name: release-packages
 # Distribution gate for the five publishable `@mocaos/*` npm packages and the
 # `mocaos-cortex` PyPI wheel.
 #
-# Triggered ONLY by a semver release tag (`v2.1.2`) or by a
+# Triggered ONLY by a semver release tag (`v2.1.3`) or by a
 # manual dispatch, which defaults to `dry_run: true`. A branch push must never
 # publish anything: the npm/PyPI artefact has to be traceable to an immutable
 # tag, and `main` still carries v1 while `v2` is promoted (see
@@ -448,11 +448,11 @@ jobs:
             - npm: [`@mocaos/cortex`](https://www.npmjs.com/package/@mocaos/cortex), `@mocaos/cortex-core`, `@mocaos/cortex-mcp`, `@mocaos/cortex-client`, `@mocaos/cortex-pi`
             - PyPI: [`mocaos-cortex`](https://pypi.org/project/mocaos-cortex/) (zero-dependency Python SDK)
 
-            ## Highlights in `v2.1.2`
+            ## Highlights in `v2.1.3` (including `v2.1.2`)
 
-            - **Vision error handling, local JPEG recovery & settled coverage:** `OpenAICompatibleVisionClient` classifies structured `provider_specific_fields.code = "invalid_image"` rejections with redacted diagnostics (no raw bodies, URLs, or secrets); `VisionBackfillWorker` adds one bounded offline pure-TypeScript baseline JPEG-to-PNG recovery pass (preserving original blobs, hashes, signed media, and strict parent derivations); `vision_images` lazily tracks `failure_code`/`failure_class` so bulk retries skip known permanent failures, `POST /v1/vision` / `cortex vision` support explicit single-image `retryImageId` / `--retry-image-id`, and status/Inspector distinguish retryable failures from items needing repair (`visionSettled` alongside strict `visionComplete`).
+            - **Vision error handling, local JPEG recovery (incl. bounded partial decode) & settled coverage:** `OpenAICompatibleVisionClient` classifies structured `provider_specific_fields.code = "invalid_image"` rejections with redacted diagnostics (no raw bodies, URLs, or secrets); `VisionBackfillWorker` adds one bounded offline pure-TypeScript baseline JPEG-to-PNG recovery pass (preserving original blobs, hashes, signed media, and strict parent derivations; streams decoding ≥ 80% of MCUs cleanly are recovered with neutral tail fill and explicit `visionRescuePartial` / `visionRescueMcuCoverage` metadata, while heavily truncated or unsupported streams remain fail-closed); `vision_images` lazily tracks `failure_code`/`failure_class` so bulk retries skip known permanent failures, `POST /v1/vision` / `cortex vision` support explicit single-image `retryImageId` / `--retry-image-id`, and status/Inspector distinguish retryable failures from items needing repair (`visionSettled` alongside strict `visionComplete`).
             - **Job coordination & durable vision status:** live `enrich`/`vision`/`reembed` job state is isolated per engine instance, `CORTEX_AUTO_ENRICH` catch-up passes preserve `sourceUri(s)` and `maxChunks` constraints within a bounded pass cap (0 auto-runs when disabled), `GET /v1/vision/status` falls back to `daemon_jobs` after restart isolated by phase/marker from `/v1/enrich/status`, and durable progress preserves `phaseWallMs` and `phaseCalls`.
-            - **Large-corpus read latency & Graph-first Inspector boot:** transactional `scope_change_epochs` triggers and unified O(1)-validated document/coverage/status snapshots eliminate repeated corpus scans; file-backed WAL daemons offload cold and post-write aggregations to a bounded read-only SQLite worker with deletion guards so `/health` and `/v1/scopes` stay responsive under load; `/ui` boots directly from `/health`, `/v1/scopes`, and `/v1/graph/core`, loads Documents in a single request on activation, guards stale replies across scope/auth/filter switches, and pages Conflicts with bounded Curator fallback.
+            - **Large-corpus read latency, HTTP gzip & Graph-first Inspector boot:** transactional `scope_change_epochs` triggers and unified O(1)-validated document/coverage/status/conflict snapshots eliminate repeated corpus scans; `GET /v1/conflicts` pushes grouping/paging into SQL and hydrates only the requested page; `graphInspect` queries `standing = 'contested'` via index; file-backed WAL daemons offload cold/post-write reads and full `/v1/graph` JSON assembly to a bounded read-only SQLite worker with deletion guards so `/health` and `/v1/scopes` stay responsive under load; the HTTP server adds async `Accept-Encoding: gzip` (`Vary: Accept-Encoding`) for responses ≥ 4 KiB; `/ui` boots directly from `/health`, `/v1/scopes`, and `/v1/graph/core`, loads Documents in one request, guards stale replies across scope/auth/filter switches, and pages Conflicts with bounded Curator fallback.
 
             ## Fixed in `v2.1.1`
 
