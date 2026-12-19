@@ -1,6 +1,6 @@
 ---
 name: cortex-skills
-version: "2.0.0"
+version: "2.1.3"
 description: Root skill — the entry point for AI agents building on Cortex, with the capability map, the eight core MCP tools, self-service harness wiring (cortex install plus auto-detection), the complete connectable-sources catalogue, the verified 4-tier ladder (A→D) with its v1 comparison, and the index of every sub-skill.
 category: core
 status: active
@@ -77,11 +77,12 @@ cortex assert --claim-key pricing_page#layout \
 ```
 
 The local daemon (`cortex serve`) listens on `http://127.0.0.1:8787` by default and serves
-the REST surface plus a JSON-RPC bridge at `/mcp` with **21** tools (12 legacy core plus 9
-operator/read). The canonical
-**8-tool** server is `@mocaos/cortex-mcp` over stdio or its own Streamable HTTP listener;
-point it at the same database file with `--db`. Every harness below can use either — pick
-one surface per client and stay on it.
+the REST surface plus a JSON-RPC bridge at `/mcp` with **23** tools (14 legacy/core plus 9
+operator/read) — `cortex_archive` and `cortex_stats` sit in the 14 legacy/core daemon tools
+alongside the 9 operator/read tools, while the canonical standalone `@mocaos/cortex-mcp`
+keeps the **8** canonical tools over stdio or its own Streamable HTTP listener; point it at
+the same database file with `--db`. Every harness below can use either — pick one surface
+per client and stay on it.
 
 ## The core MCP tools
 
@@ -111,10 +112,10 @@ repo, `scope_ids: ["scope:repo-a", "scope:repo-b"]` for a subset. On the `cortex
 `cortex_assert`, `cortex_forget`, `cortex_watch` and `cortex_work` writes, the scope is single —
 `"*"` or an array is rejected. Full scope rules: `/mcp/SKILL.md` and `/collections/SKILL.md`.
 
-`cortex_health`, `cortex_graph_core`, `cortex_entity_lookup`, `cortex_community_search`,
-`cortex_graph_build` and `cortex_enrich` are **not** on the canonical surface; they exist
-only on the daemon's `/mcp` bridge (12 core tools plus 9 operator/read tools) or behind
-curator-only REST routes. Full
+`cortex_health`, `cortex_archive`, `cortex_stats`, `cortex_graph_core`,
+`cortex_entity_lookup`, `cortex_community_search`, `cortex_graph_build` and `cortex_enrich`
+are **not** on the canonical surface; they exist only on the daemon's `/mcp` bridge (14
+legacy/core tools plus 9 operator/read tools) or behind curator-only REST routes. Full
 schemas, transports, scoped `X-API-Key` headers, and per-harness configs:
 `cortexskills.org/mcp/SKILL.md`.
 
@@ -221,7 +222,7 @@ winning **all 6 of 6** head-to-head suites at the largest shared scale (the raw 
 sub-slice stays printed at `76.77` vs `78.77` for transparency: 3 ties and 1 rank on 1 query). On the
 60-query bilingual institutional benchmark the pass rate goes naive **48.3%** → v1 **55.0%** →
 full **95.0%**, and the accountability slices are the step change: implicit contradiction
-0/10 → 10/10, poisoning 0/10 → 10/10, correct abstentions 0/5 → 5/5. Receipts: `evals/v1-comparison/`;
+0/10 → 10/10, poisoning 0/10 → Tier 0 10/10, full 9/10, correct abstentions 0/5 → 5/5. Receipts: `evals/v1-comparison/`;
 the published page is `/v1-vs-v2` on the docs site.
 
 ## Wire yourself up — self-service installation
@@ -246,9 +247,11 @@ cortex_sources({ "action": "catalog" })
   plus the additive `capabilities.docling` block and the optional fourth **Vision** light:
   `capabilities.vision` reports
   `{ active, mode: "dedicated" | "fallback" | "off", model, concurrency, reason }` —
-  `CORTEX_VISION_MODEL`, or a vision-capable `CORTEX_INGEST_MODEL` as fallback. Both blocks
-  are optional and omitted when unconfigured, so absent reads as "no Docling" / "vision off".
-  Tier A already works: CPU rerank, zero keys, zero sockets. Do not stop to configure a model
+  `CORTEX_VISION_MODEL`, or a vision-capable `CORTEX_INGEST_MODEL` as fallback. Static
+  `cortex serve` omits both blocks when unconfigured, while derived `/health` emits
+  `capabilities.vision` as `{active: false, mode: "off", reason: "vision_unconfigured"}` and
+  `capabilities.docling` as `{configured: false}` — either absent or `active: false` /
+  `configured: false` reads as off. Tier A already works: CPU rerank, zero keys, zero sockets. Do not stop to configure a model
   before the first upload.
 - `cortex_sources({ action: "catalog" })` (or `GET /v1/connectors`) returns every installed
   connector plugin with its `id`, `label`, `description` and live `configSchema` — the
@@ -271,7 +274,7 @@ npx @mocaos/cortex uninstall opencode      # remove only Cortex-owned entries
 | `opencode` | `<project>/opencode.json` — `mcp.servers.cortex` + `cortex-local` with `codemode: false` | `/opencode/SKILL.md` |
 | `openclaw` | `~/.openclaw/openclaw.json` — `mcp.servers` + the `skills.entries.cortex` env block | `/openclaw/SKILL.md` |
 | `pi` | `<project>/.pi/settings.json` (extension) + `<project>/.pi/mcp.json` (`"exposure": "direct"`) | `/pi/SKILL.md` |
-| `hermes` | `$HERMES_HOME/cortex.json` sidecar + provider status file; provider files under `$HERMES_HOME/plugins/cortex/`, then `hermes memory setup` | `/hermes/SKILL.md` |
+| `hermes` | `$HERMES_HOME/cortex.json` sidecar (`url`; `scope` only when `--scope` is passed, keeping OB-17 multi-scope recall unpinned) + `plugins/cortex/status.json`; copy the 6 provider files into `$HERMES_HOME/plugins/cortex/`, then `hermes memory setup` | `/hermes/SKILL.md` |
 
 `all` wires every harness detected on the machine and skips the rest with a reason. The
 installer deep-merges beside your existing providers and servers, backs a rewritten file up

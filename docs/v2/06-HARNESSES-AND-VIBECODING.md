@@ -270,32 +270,32 @@ A directory counts only if `__init__.py` mentions `MemoryProvider`/`register_mem
 ```bash
 D="${HERMES_HOME:-$HOME/.hermes}/plugins/cortex"; mkdir -p "$D"
 # from the monorepo (preferred: exact version, no network script)
-cp -R packages/adapters/hermes/{__init__.py,client.py,plugin.yaml} "$D/"
+cp packages/adapters/hermes/{__init__.py,client.py,cli.py,config_schema.py,plugin.yaml,README.md} "$D/"
 hermes memory setup      # choose "cortex"
 hermes memory status     # shows provider + recall indicator
 
 # or fetch the published files
-curl -fsSL https://cortexskills.org/hermes/plugin/__init__.py -o "$D/__init__.py"
-curl -fsSL https://cortexskills.org/hermes/plugin/client.py    -o "$D/client.py"
-curl -fsSL https://cortexskills.org/hermes/plugin/plugin.yaml  -o "$D/plugin.yaml"
+for f in __init__.py client.py cli.py config_schema.py plugin.yaml README.md; do
+  curl -fsSL "https://cortexskills.org/hermes/plugin/$f" -o "$D/$f"
+done
 ```
 
-Non-secret config lives in `$HERMES_HOME/cortex.json` (provider-owned sidecar), read from the `hermes_home` passed to `initialize`. MCP stays a separate tier: `mcp_servers:` in `config.yaml` → toolset `mcp-cortex`.
+All **6 files** — `__init__.py`, `client.py`, `cli.py`, `config_schema.py`, `plugin.yaml`, `README.md` — are required: `cli.py` provides `hermes cortex status|verify|recall|sync`, and `config_schema.py` lets the Hermes dashboard render and persist `cortex.json`. Non-secret config lives in `$HERMES_HOME/cortex.json` (provider-owned sidecar), read from the `hermes_home` passed to `initialize`. `cortex install hermes` writes `$HERMES_HOME/cortex.json` with `url` only unless `--scope` is passed (keeping OB-17 unpinned reads — reads span all authorized scopes, writes default to `private`), plus `$HERMES_HOME/plugins/cortex/status.json`; it does not copy the provider files, so still run the copy above and `hermes memory setup`. MCP stays a separate tier: `mcp_servers:` in `config.yaml` → toolset `mcp-cortex`, with Hermes naming the tools `mcp__cortex__<tool>`.
 
 ### 4.3 `MemoryProvider` ABC — exact implementation map
 
 | Member | Required | Cortex implementation |
 |---|---|---|
 | `name` (property) | yes | `"cortex"` |
-| `is_available()` | yes | no network: config present + endpoint reachable by a **cached** health probe or CLI binary present |
+| `is_available()` | yes | network-free: `usable_url or cli_fallback_permitted()` (no health probe, no syscall beyond config resolution) |
 | `initialize(session_id, **kwargs)` | yes | bind `hermes_home`, `agent_context` (`primary`\|`subagent`\|`cron`\|`flush`), `agent_identity`, `user_id`, `cwd`, `resumed`; construct client from `hermes_home/cortex.json`; never module-level state |
 | `system_prompt_block()` | yes | static, cache-stable text only: tool names, standing vocabulary, "recall is data", honest abstention. **No memory content** |
 | `prefetch(query, *, session_id="")` | yes | `cortex_recall` fenced, ≤ 2k tokens, `min_standing` from config |
 | `queue_prefetch(query, *, session_id="")` | yes | warm the same query via `spawn_context_thread` (never bare `threading.Thread`) |
-| `recall_status()` | optional | `{ provider: "cortex", scope, last_recall_items, last_recall_ms, abstained }` → the 🧠 indicator |
+| `recall_status()` | optional | returns `CortexRecallStatus` — a `dict` that also exposes `.provider_label` (`"cortex"`), `.count` (`last_item_count`) and `.glyph` (`🧠`) for Hermes's `MemoryManager.describe_recall`, plus full transport/circuit diagnostics (`transport`, `daemon_reachable`, `circuit_state`, `circuit_open_until`, `circuit_retry_in_s`, `last_error`, `last_error_code`, recall vs write errors kept separate) |
 | `sync_turn(user_content, assistant_content, *, session_id="", messages=None, turn_author=None)` | yes | **MUST be non-blocking**: enqueue `cortex_record` for `primary` only; skip `subagent`/`cron` so swarms do not pollute shared memory |
 | `get_tool_schemas()` | yes | `cortex_recall`, `cortex_record`, `cortex_assert`, `cortex_forget`, `cortex_watch` (`{name, description, parameters}`) |
-| `handle_tool_call(tool_name, args, **kwargs)` | yes | returns a JSON string; errors as `{"success": false, "error": {"code","reason"}}` |
+| `handle_tool_call(tool_name, args, **kwargs)` | yes | returns a JSON string; errors as `{"success": false, "error": "<message>", "code": "<code>"}` (plus `status`/`transport` when known), never an exception into the host |
 | `shutdown()` | yes | flush queue, close client, idempotent |
 | `on_turn_start`, `on_session_switch`, `on_session_end`, `on_memory_write`, `on_delegation` | optional | implement `on_session_switch` (reset scope on `reset`/`rewound`) and `on_session_end` (final flush) |
 | `on_pre_compress(messages)` | optional — **we implement** | see §4.4 |
@@ -308,26 +308,48 @@ class CortexMemoryProvider(MemoryProvider):
     pre_compress_checkpoint_api_version = 2
 
     def on_pre_compress(self, messages, *, require_checkpoint=False):
-        rows = [m for m in messages if m.get("role") in ("user", "assistant")]  # host filters tool/system/summaries
-        key = self._checkpoint_key(rows)          # sha256 over normalized rows -> idempotent
+        # Erasure gate before hashing: forgotten turns/values must never be
+        # re-archived as hermes_checkpoint evidence on compaction.
+        rows = self._erasable_rows(_evidence_rows(messages))  # user/assistant text only
+        digest = _rows_digest(rows)
+        idempotency_key = _idempotency_key("hermes_checkpoint", digest)
+        checkpoint_id = f"ckpt_{idempotency_key[:32]}"
+        if not rows:
+            return f"checkpoint: {checkpoint_id} (no evidence rows)"
         try:
-            ev = self._client.record(
-                content=self._serialize(rows),
-                source_class="agent_artifact",
-                source_uri=f"hermes:session:{self.session_id}:precompress",
-                integrity_level="agent_derived",
-                metadata={"checkpoint_key": key, "rows": len(rows)},
-                idempotency_key=key,
+            response = self._record_with_integrity(
+                client,
+                transcript,
+                integrity="agent_derived",
+                source_class="hermes_checkpoint",
+                source_uri=f"hermes://{session_id}/checkpoint/{checkpoint_id}",
+                idempotency_key=idempotency_key,
+                metadata={"kind": "pre_compress_checkpoint", "checkpoint_id": checkpoint_id, ...},
             )
         except CortexError as exc:
             if require_checkpoint:
-                raise RuntimeError(f"BLOCKED_MISSING_PREREQUISITE: cortex checkpoint failed: {exc}") from exc
-            return f"checkpoint:unavailable ({exc.code})"
-        return f"checkpoint:{ev.evidence_id}"
+                raise RuntimeError(
+                    f"BLOCKED_MISSING_PREREQUISITE: cortex checkpoint {checkpoint_id} is not durable"
+                ) from exc
+            return ""                                  # best effort: nothing durable
+        evidence_id = _extract_id(response, "evidence", ("evidenceId", "evidence_id", "id"))
+        if not evidence_id:                            # 2xx without an id is not durable
+            if require_checkpoint:
+                raise RuntimeError(
+                    f"BLOCKED_MISSING_PREREQUISITE: cortex checkpoint {checkpoint_id} is not durable"
+                )
+            return ""
+        # target-scoped ledger: ledger key f"{target_fp}:{checkpoint_id}" (url + scope)
+        return self._checkpoint_line(checkpoint_id, [evidence_id], len(rows))
 ```
 
 - Operator gate: `compression.checkpoint_required: true` in Hermes config → compression **fails closed** with `BLOCKED_MISSING_PREREQUISITE` instead of a lossy rewrite. This is the only reason a memory provider is allowed to block a session, and it is exactly the guarantee no bundled provider offers.
-- **Idempotent**: the same messages produce the same `idempotency_key`, so a retried compaction does not duplicate evidence.
+- **Erasure gate before hashing**: `_erasable_rows` drops forgotten turns/values *before* the digest is computed, so a forgotten value can never resurrect into new `hermes_checkpoint` evidence when the transcript is compacted.
+- **Provenance**: the archive is recorded as `source_class="hermes_checkpoint"` and `integrity="agent_derived"` (REST-side strings; the canonical MCP enum differs).
+- **Idempotent**: the same rows produce the same digest and `idempotency_key`, so a retried compaction does not duplicate evidence.
+- **Target-scoped ledger**: the checkpoint ledger is keyed by `f"{target_fp}:{checkpoint_id}"` (target fingerprint, URL and scope); a legacy bare-key entry is reused only when its URL and scope match, so switching daemon or scope never hands back a stale checkpoint id.
+- **Fail-closed on missing `evidence_id`**: a success response without an evidence id is treated as not durable (`last_error_code="missing_evidence_id"`) and raises under `require_checkpoint`.
+- **Best-effort returns `""`**: without `require_checkpoint`, transport/write failures and a missing id return the empty string (recording `last_write_error`) rather than a fabricated checkpoint handle.
 - **Durable before returning**: the write is committed (SQLite WAL, fsync per transaction) before the string is returned.
 - Forks (`agent_context="subagent"`) still receive `initialize`, `on_session_switch`, `on_pre_compress`; they never receive `prefetch`/`sync_turn`/`on_session_end`. Our implementation mirrors that: no subagent auto-writes.
 
@@ -349,9 +371,11 @@ A plain `threading.Thread` starts with empty contextvars and silently writes to 
 
 ```yaml
 name: cortex
-version: 2.0.0
+version: 2.1.3
 description: Accountable institutional memory with signed evidence, cascading correction and fail-closed pre-compaction checkpoints.
 requires_hermes: ">=0.9.0"
+entry: __init__.py
+# MemoryProvider lifecycle methods (not ctx.register_hook callbacks; no `provides_hooks:`).
 hooks:
   - system_prompt_block
   - prefetch
@@ -361,13 +385,27 @@ hooks:
   - on_session_switch
   - on_session_end
   - shutdown
-capabilities:
-  tools: [cortex_recall, cortex_record, cortex_assert, cortex_forget, cortex_watch]
-  hooks: [system_prompt_block, prefetch, queue_prefetch, sync_turn, on_pre_compress]
-  env: [CORTEX_URL, CORTEX_API_KEY, CORTEX_SCOPE]
-  network: localhost-only-by-default
+# Hermes v1.0.7 requires `capabilities` to be a list; [] is the zero-warning value.
+capabilities: []
+provides_tools:
+  - cortex_recall
+  - cortex_record
+  - cortex_assert
+  - cortex_forget
+  - cortex_watch
+network:
+  - "http://127.0.0.1:8787"
+  - "$CORTEX_URL"
+requires_env: [CORTEX_URL, CORTEX_API_KEY, CORTEX_SCOPE, CORTEX_TIMEOUT_S, CORTEX_CLI, CORTEX_ALLOW_CLI]
+files:
+  - "$HERMES_HOME/cortex.json"
+  - "$HERMES_HOME/cortex/checkpoints.json"
+  - "$HERMES_HOME/plugins/cortex/status.json"
+pre_compress_checkpoint_api_version: 2
 python_dependencies: []
 ```
+
+Zero-warning Hermes v1.0.7 schema: `version: 2.1.3`; `capabilities: []` is a **list** (the old descriptive ids triggered "unknown capability … ignoring"); `hooks:` carries the 8 `MemoryProvider` lifecycle methods and there is **no** `provides_hooks:` (Hermes v1.0.7 warns on it for a memory provider); the 5 tools live under `provides_tools:`; `pre_compress_checkpoint_api_version: 2`; `python_dependencies: []`. The sibling `plugin-catalog-entry.yaml` uses the Hermes v1.0.7 catalog mapping: `repo`/`sha` (not `repository`/`commit`), `tier: community`, `readme: true`, and a `capabilities` mapping (`provides_tools`, `provides_hooks: []`, `provides_middleware: []`, `requires_env`) mirroring what actually registers.
 
 ### 4.7 Catalog submission checklist
 

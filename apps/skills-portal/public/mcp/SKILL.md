@@ -1,7 +1,7 @@
 ---
 name: mcp
-version: "2.0.0"
-description: Use this skill when connecting any MCP client to Cortex v2 — the canonical eight-tool server over stdio or stateless Streamable HTTP (protocol 2026-07-28), the daemon's convenience /mcp endpoint with its 21 tools (12 core plus 9 operator/read: source, page, compiled-skill, ontology, conflict, timeline, evidence, deletion-certificate and prune), exact input/output schemas, scoped X-API-Key headers, the full connectable-sources catalogue (git forges, thirteen zero-dependency built-in connectors, files, imports, knowledge outputs, signed webhooks), and verified configs for Pi, Hermes, OpenClaw, OpenCode, Claude Code and generic clients.
+version: "2.1.3"
+description: Use this skill when connecting any MCP client to Cortex v2 — the canonical eight-tool server over stdio or stateless Streamable HTTP (protocol 2026-07-28), the daemon's convenience /mcp endpoint with its 23 tools (14 legacy/core plus 9 operator/read: source, page, compiled-skill, ontology, conflict, timeline, evidence, deletion-certificate and prune), exact input/output schemas, scoped X-API-Key headers, the full connectable-sources catalogue (git forges, thirteen zero-dependency built-in connectors, files, imports, knowledge outputs, signed webhooks), and verified configs for Pi, Hermes, OpenClaw, OpenCode, Claude Code and generic clients.
 category: core
 status: active
 license: Apache-2.0
@@ -18,7 +18,7 @@ cold-start failure:
 |---|---|---|---|
 | **Canonical** `@mocaos/cortex-mcp` | `cortex-mcp --transport stdio --db <path>` (or `--transport http --port <port>`) | the **8** tools below, alphabetical | `2026-07-28` primary; `2025-11-25` / `2025-06-18` handshake fallback |
 | **Hub** `@mocaos/cortex-hub` | `POST https://<hub>/mcp` with `X-API-Key` | the same **8** tools | same `2026-07-28` contract |
-| **Daemon convenience** `cortex serve` | `POST http://127.0.0.1:8787/mcp` | **21** tools: the **12** legacy core tools plus **9** operator/read tools — `cortex_sources`, `cortex_pages`, `cortex_compile_skill`, `cortex_scope_ontology`, `cortex_conflicts`, `cortex_entity_timeline`, `cortex_evidence`, `cortex_deletion_cert`, `cortex_prune` | legacy JSON-RPC `initialize` → `tools/list` → `tools/call`, text content only |
+| **Daemon convenience** `cortex serve` | `POST http://127.0.0.1:8787/mcp` | **23** tools: the **14** legacy/core tools (including `cortex_archive` and `cortex_stats`) plus **9** operator/read tools — `cortex_sources`, `cortex_pages`, `cortex_compile_skill`, `cortex_scope_ontology`, `cortex_conflicts`, `cortex_entity_timeline`, `cortex_evidence`, `cortex_deletion_cert`, `cortex_prune` | legacy JSON-RPC `initialize` → `tools/list` → `tools/call`, text content only |
 
 The canonical server embeds the engine: it opens the SQLite database itself, so there is no
 HTTP hop, no `CORTEX_URL` and no API key. The daemon endpoint is the zero-install bridge in
@@ -236,7 +236,7 @@ a mismatch between header and body is rejected as `header_body_mismatch`. Use th
 `initialize` → `tools/list` → `tools/call` with `content[].text` only — no `server/discover`,
 no `outputSchema`, no `structuredContent`, no resources, prompts or subscriptions. It reports
 `protocolVersion: "2026-07-28"` in `initialize`, but the transport is the handshake style, not
-the stateless revision. Its twelve tools:
+the stateless revision. Its 14 legacy/core tools:
 
 | Daemon tool | Argument spelling | Maps to canonical |
 |---|---|---|
@@ -245,6 +245,8 @@ the stateless revision. Its twelve tools:
 | `cortex_recall` | `query` **required**, `scope`/`scope_id` (`"*"` allowed), `scopes`/`scope_ids` (`string[] \| "*"`), `k`, `max_tokens`, `min_standing`, `include_history`, `as_of`, `as_of_valid`, `as_of_recorded`, `include_evidence`, `include_beliefs`, `rerank`, `use_decomposer`, `sourcePrefix` (`source_prefix`), `includeSourcePrefixes` (`include_source_prefixes`), `excludeSourcePrefixes` (`exclude_source_prefixes`) | `cortex_recall` |
 | `cortex_assert` | `content`, `claim_key`, `derived_from` **all required**; `quotes` is `string[]` | `cortex_assert` |
 | `cortex_forget` | `reason` **required**, `evidence_id`, `belief_id`, `value`, `scope`, `crypto_shred` | `cortex_forget` |
+| `cortex_archive` | `action` (`archive` \| `unarchive`), exactly one of `evidenceId`/`evidence_id` or `sourcePrefix`/`source_prefix`, `reason`, `limit`, `scope`/`scope_id`/`scopeId` | `POST /v1/archive/by-source`, `POST /v1/unarchive` |
+| `cortex_stats` | `scope`/`scope_id`/`scopeId`, `scopes`/`scope_ids`/`scopeIds` (`"*"` or omitted for every authorized scope) | `GET /v1/stats` |
 | `cortex_watch` | `scope`, `since_seq` | `cortex_watch` |
 | `cortex_graph` | `mode` (`why` \| `neighborhood` \| `entity` \| `contested` \| `stats` \| `audit` \| `full`), `scope`/`scope_id` (`"*"` for `entity`/`stats`), `scopes`/`scope_ids`, `entity`, `belief_id`, `depth`, `limit` (default 50, max 200), `offset` | `cortex_graph` |
 | `cortex_graph_build` | `scope`, `max_entities`, `max_relations`, `min_cooccurrence` | graph promotion (no canonical tool) |
@@ -254,11 +256,12 @@ the stateless revision. Its twelve tools:
 | `cortex_enrich` | `scope`, `mode` (`full`/`communities`), `concurrency` | background `POST /v1/enrich` |
 
 The daemon's read tools follow the same scope rule as the canonical server. `cortex_recall`,
-`cortex_graph_core`, `cortex_entity_lookup`, `cortex_community_search` and `cortex_graph`
-(`mode: "entity"` / `"stats"`) accept `scope_id: "*"` or omit the scope to search **every
-authorized scope**, or narrow with `scope`/`scopes`; the answer reports `scopesQueried` and
-(recall) `scopeFacets`. Mutation tools — `cortex_record`, `cortex_assert`, `cortex_forget`,
-`cortex_watch`, `cortex_graph_build`, `cortex_enrich` — stay strictly single-scope.
+`cortex_stats`, `cortex_graph_core`, `cortex_entity_lookup`, `cortex_community_search` and
+`cortex_graph` (`mode: "entity"` / `"stats"`) accept `scope_id: "*"` or omit the scope to
+search **every authorized scope**, or narrow with `scope`/`scopes`; the answer reports
+`scopesQueried` and (recall) `scopeFacets`. Mutation tools — `cortex_record`, `cortex_assert`,
+`cortex_forget`, `cortex_archive`, `cortex_watch`, `cortex_graph_build`, `cortex_enrich` — stay
+strictly single-scope.
 
 `cortex_recall` keeps two read shapes on the daemon. Passing `include_evidence: false` or
 `include_beliefs: false` rebuilds `fencedContext` from only the remaining item types and
@@ -363,9 +366,9 @@ Pick one surface per client and stay on it.
 ## Connectable sources over MCP
 
 "Can I connect X?" is answered by probing, not by guessing. Current daemons add nine
-operator/read tools beside the legacy twelve — `cortex_sources`, `cortex_pages`,
+operator/read tools beside the 14 legacy/core tools — `cortex_sources`, `cortex_pages`,
 `cortex_compile_skill`, `cortex_scope_ontology`, `cortex_conflicts`, `cortex_entity_timeline`,
-`cortex_evidence`, `cortex_deletion_cert`, `cortex_prune` — for 21 in total. A daemon that
+`cortex_evidence`, `cortex_deletion_cert`, `cortex_prune` — for 23 in total. A daemon that
 predates them answers `unsupported_action` or "unknown tool": the same operations are on
 `/v1/*` routes, so use those and leave your MCP client on the canonical eight.
 
@@ -534,7 +537,7 @@ fresh (`autoSyncMinutes` or one-shot), and that an upstream deletion retracts do
 | Variable / header | Used by | Notes |
 |---|---|---|
 | `CORTEX_DB` | canonical stdio/HTTP, CLI | SQLite path; `--db` wins |
-| `CORTEX_SCOPE` | canonical server, Hermes provider, CLI | default scope; canonical server default `scope:private`, `--scope` wins |
+| `CORTEX_SCOPE` | canonical server, Hermes provider, CLI | default/write binding; canonical server default `scope:private`, `--scope` wins; unpinned reads span all authorized scopes |
 | `--scope` | canonical server | default scope binding (`scope:private`) |
 | `CORTEX_URL` | Hermes provider, SDK, CLI | daemon base URL, default `http://127.0.0.1:8787` |
 | `CORTEX_API_KEY` | hub `/mcp`, daemon `/mcp`, REST | optional on a loopback daemon |
@@ -655,9 +658,11 @@ hermes mcp list
 `X-API-Key`. For non-interactive setup, write the `mcp_servers:` YAML block above with
 `X-API-Key: "${CORTEX_API_KEY}"`.
 
-The native MemoryProvider (ambient prefetch, fail-closed checkpoints, five brain tools) is a
-separate tier and pairs with either block; point both at the same database and scope. See
-`/hermes/SKILL.md`.
+`cortex install hermes` writes `$HERMES_HOME/cortex.json` with `url` only by default (leaving
+OB-17 multi-scope recall unpinned; pass `--scope` to pin), plus `plugins/cortex/status.json`.
+Hermes names the MCP tools `mcp__cortex__<tool>`. The native MemoryProvider (ambient prefetch,
+fail-closed checkpoints, five brain tools) is a separate tier and pairs with either block;
+point both at the same database and scope. See `/hermes/SKILL.md`.
 
 ## OpenClaw
 
