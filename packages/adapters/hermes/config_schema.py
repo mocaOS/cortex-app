@@ -4,6 +4,12 @@ Hermes loads this file next to ``__init__.py`` to render the memory-provider
 settings panel. It is standard-library only, has no import-time side effects
 and never touches the network.
 
+Hermes ``v1.0.7`` declares provider panels as a frozen
+:class:`ProviderConfigSchema` (from ``plugins.memory.config_schema``) so the
+plugin host can encode it as a record across the isolation boundary. The same
+``CONFIG_SCHEMA`` also stays iterable/indexable as the legacy panel descriptor
+list (one dict per field) for direct consumers and existing tests.
+
 Storage contract (matches :class:`client.CortexConfig` and the provider's
 ``save_config``):
 
@@ -13,22 +19,27 @@ Storage contract (matches :class:`client.CortexConfig` and the provider's
   through Hermes' secret scope. **No secret is ever written to the sidecar.**
 """
 
-from __future__ import annotations
-
 import json
+import math
 import os
+import tempfile
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Dict, Mapping
+from typing import Any, Dict, List, Mapping
 
 __all__ = [
+    "PANEL_SCHEMA",
     "CONFIG_SCHEMA",
     "SECRET_KEYS",
     "CONFIG_KEYS",
+    "BOOLEAN_KEYS",
     "DEFAULT_URL",
     "DEFAULT_SCOPE",
     "DEFAULT_TIMEOUT_S",
     "DEFAULT_READ_ONLY",
     "DEFAULT_SYNC_TURNS",
+    "resolve_hermes_home",
+    "coerce_value",
     "config_path",
     "load_config",
     "save_config",
@@ -40,10 +51,10 @@ DEFAULT_TIMEOUT_S = 5
 DEFAULT_READ_ONLY = False
 DEFAULT_SYNC_TURNS = True
 
-#: Panel descriptor. Field vocabulary is the one Hermes documents for
-#: ``get_config_schema()``: key, description, secret, required, env_var, url,
-#: default, choices, type, minimum/maximum/step.
-CONFIG_SCHEMA = [
+#: Single authoritative panel descriptor. Field vocabulary is the one Hermes
+#: documents for ``get_config_schema()``: key, description, secret, required,
+#: env_var, url, default, choices, type, minimum/maximum/step.
+PANEL_SCHEMA: List[Dict[str, Any]] = [
     {
         "key": "url",
         "description": "Local Cortex v2 server URL",
@@ -115,18 +126,191 @@ CONFIG_SCHEMA = [
     },
 ]
 
+# -- Hermes v1.0.7 ProviderConfigSchema compatibility -------------------------
+
+try:
+    from plugins.memory.config_schema import (  # type: ignore[import-not-found]
+        KIND_BOOL,
+        KIND_NUMBER,
+        KIND_SECRET,
+        KIND_SELECT,
+        KIND_TEXT,
+        STORAGE_PROVIDER,
+        ProviderConfigSchema,
+        ProviderField,
+        ProviderFieldOption,
+    )
+except ImportError:  # standalone / non-Hermes install: same pure-data shapes
+    STORAGE_PROVIDER = "provider"
+    KIND_TEXT = "text"
+    KIND_SELECT = "select"
+    KIND_SECRET = "secret"
+    KIND_BOOL = "bool"
+    KIND_NUMBER = "number"
+
+    @dataclass(frozen=True)
+    class ProviderFieldOption:  # type: ignore[no-redef]
+        """A single choice for a ``select`` field."""
+
+        value: str
+        label: str
+        description: str = ""
+
+    @dataclass(frozen=True)
+    class ProviderField:  # type: ignore[no-redef]
+        """One configurable field (mirror of Hermes' pure-data class)."""
+
+        key: str
+        label: str
+        kind: str = KIND_TEXT
+        default: str = ""
+        description: str = ""
+        placeholder: str = ""
+        options: tuple = ()
+        env_key: Any = None
+        aliases: tuple = ()
+        env_fallbacks: tuple = ()
+        inline: bool = False
+        group: str = ""
+        info: str = ""
+        scope: str = "host"
+
+        @property
+        def is_secret(self) -> bool:
+            return self.kind == KIND_SECRET
+
+        def allowed_values(self) -> set:
+            return {opt.value for opt in self.options}
+
+    @dataclass(frozen=True)
+    class ProviderConfigSchema:  # type: ignore[no-redef]
+        """A provider plugin's declared config surface (Hermes-compatible)."""
+
+        name: str
+        label: str
+        storage: str = STORAGE_PROVIDER
+        docs_url: str = ""
+        fields: tuple = ()
+
+        def inline_fields(self) -> tuple:
+            return tuple(f for f in self.fields if f.inline)
+
+
+_FIELD_KINDS = {
+    "url": KIND_TEXT,
+    "scope": KIND_SELECT,
+    "cli": KIND_TEXT,
+    "timeout_s": KIND_NUMBER,
+    "read_only": KIND_BOOL,
+    "sync_turns": KIND_BOOL,
+    "api_key": KIND_SECRET,
+}
+
+_FIELD_LABELS = {
+    "url": "Cortex server URL",
+    "scope": "Default scope",
+    "cli": "Cortex CLI path",
+    "timeout_s": "Timeout (seconds)",
+    "read_only": "Read-only role",
+    "sync_turns": "Sync turns",
+    "api_key": "API key",
+}
+
+_INLINE_KEYS = frozenset({"url", "scope", "read_only", "api_key"})
+
+
+def _default_as_text(value: Any) -> str:
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if value is None:
+        return ""
+    return str(value)
+
+
+def _build_provider_fields() -> tuple:
+    fields = []
+    for panel_field in PANEL_SCHEMA:
+        key = str(panel_field["key"])
+        options = ()
+        choices = panel_field.get("choices")
+        if choices:
+            options = tuple(
+                ProviderFieldOption(value=str(choice), label=str(choice).capitalize())
+                for choice in choices
+            )
+        fields.append(
+            ProviderField(
+                key=key,
+                label=_FIELD_LABELS.get(key, key.replace("_", " ").title()),
+                kind=_FIELD_KINDS.get(key, KIND_TEXT),
+                default=_default_as_text(panel_field.get("default", "")),
+                description=str(panel_field.get("description", "")),
+                options=options,
+                env_key=panel_field.get("env_var") or None,
+                inline=key in _INLINE_KEYS,
+            )
+        )
+    return tuple(fields)
+
+
+@dataclass(frozen=True)
+class CortexProviderConfigSchema(ProviderConfigSchema):
+    """``ProviderConfigSchema`` record that still iterates like the panel list.
+
+    ``dataclasses.is_dataclass(CONFIG_SCHEMA)`` is ``True`` so Hermes' plugin
+    host wire codec encodes it as a ``ProviderConfigSchema`` record, while
+    ``for field in CONFIG_SCHEMA: field["key"]`` and
+    ``[f["key"] for f in CONFIG_SCHEMA]`` keep working exactly like the
+    original list-of-dicts descriptor.
+    """
+
+    def __iter__(self):
+        return iter(PANEL_SCHEMA)
+
+    def __len__(self) -> int:
+        return len(PANEL_SCHEMA)
+
+    def __getitem__(self, index: Any) -> Any:
+        if isinstance(index, str):
+            for field in PANEL_SCHEMA:
+                if field.get("key") == index:
+                    return field
+            raise KeyError(index)
+        return PANEL_SCHEMA[index]
+
+    def __contains__(self, item: Any) -> bool:
+        if isinstance(item, str):
+            return any(field.get("key") == item for field in PANEL_SCHEMA)
+        return item in PANEL_SCHEMA
+
+
+CONFIG_SCHEMA = CortexProviderConfigSchema(
+    name="cortex",
+    label="Cortex v2",
+    storage=STORAGE_PROVIDER,
+    docs_url="https://cortexskills.org/hermes/SKILL.md",
+    fields=_build_provider_fields(),
+)
+
 #: Field names that must never be serialized into ``cortex.json``.
-SECRET_KEYS = frozenset({"api_key", "token", "secret", "password"})
+SECRET_KEYS = frozenset(
+    {"api_key", "token", "secret", "password", "authorization", "bearer"}
+)
 
 #: Non-secret keys the sidecar may hold (everything the panel can persist).
 CONFIG_KEYS = frozenset(
-    field["key"] for field in CONFIG_SCHEMA if field["key"] not in SECRET_KEYS
+    field["key"] for field in PANEL_SCHEMA if field["key"] not in SECRET_KEYS
 )
 
 #: Keys stored as JSON booleans, coerced so a panel string never lands raw.
 BOOLEAN_KEYS = frozenset(
-    field["key"] for field in CONFIG_SCHEMA if field.get("type") == "boolean"
+    field["key"] for field in PANEL_SCHEMA if field.get("type") == "boolean"
 )
+
+#: Numeric keys validated/coerced on save (e.g. timeout_s bounds).
+_NUMERIC_FIELDS = {
+    field["key"]: field for field in PANEL_SCHEMA if field.get("type") == "number"
+}
 
 _TRUE_WORDS = frozenset({"1", "true", "yes", "on"})
 _FALSE_WORDS = frozenset({"0", "false", "no", "off"})
@@ -137,37 +321,78 @@ def _is_blank(value: Any) -> bool:
     return isinstance(value, str) and not value.strip()
 
 
-def _coerce_value(name: str, value: Any) -> Any:
-    """Normalize a panel value for one sidecar key (booleans stay booleans).
+def coerce_value(name: str, value: Any) -> Any:
+    """Normalize a panel value for one sidecar key.
 
-    A blank string never becomes ``False``: ``save_config`` drops the stored
-    key so the field falls back to its default, matching
-    ``client._sidecar_bool("", default)``.
+    Booleans stay booleans; ``timeout_s`` is validated as a finite number
+    within its declared ``[1, 120]`` bounds (raising ``ValueError`` on
+    non-numeric or out-of-range input). A blank string never becomes ``False``
+    (or ``0``): ``save_config`` drops the stored key so the field falls back to
+    its default, matching ``client._sidecar_bool("", default)``.
     """
-    if name not in BOOLEAN_KEYS:
-        return value
-    if isinstance(value, bool):
-        return value
-    if isinstance(value, (int, float)):
-        return bool(value)
-    if _is_blank(value):
-        return value
-    raw = str(value).strip().lower()
-    if raw in _TRUE_WORDS:
-        return True
-    if raw in _FALSE_WORDS:
-        return False
-    return bool(raw)
+    key = str(name)
+    if key in BOOLEAN_KEYS:
+        if isinstance(value, bool):
+            return value
+        if isinstance(value, (int, float)):
+            return bool(value)
+        if _is_blank(value):
+            return value
+        raw = str(value).strip().lower()
+        if raw in _TRUE_WORDS:
+            return True
+        if raw in _FALSE_WORDS:
+            return False
+        return bool(raw)
+    field = _NUMERIC_FIELDS.get(key)
+    if field is not None:
+        if _is_blank(value):
+            return value
+        minimum = field.get("minimum", 1)
+        maximum = field.get("maximum", 120)
+        message = f"Invalid value for '{key}': expected a number between {minimum} and {maximum}"
+        if isinstance(value, bool):
+            raise ValueError(message)
+        if isinstance(value, (int, float)):
+            number = float(value)
+        elif isinstance(value, str):
+            try:
+                number = float(value.strip())
+            except (TypeError, ValueError) as exc:
+                raise ValueError(message) from exc
+        else:
+            raise ValueError(message)
+        if not math.isfinite(number) or number < minimum or number > maximum:
+            raise ValueError(message)
+        return int(number) if number.is_integer() else number
+    return value
 
 
-def _home(hermes_home: str = "") -> Path:
-    home = str(hermes_home or "").strip() or os.environ.get("HERMES_HOME", "").strip()
-    return Path(home).expanduser() if home else Path.home() / ".hermes"
+# Backward-compatible private aliases.
+_coerce_value = coerce_value
+
+
+def resolve_hermes_home(hermes_home: str = "") -> Path:
+    """Resolve the active Hermes home directory.
+
+    Honors an explicit ``hermes_home`` first, then ``$HERMES_HOME``, else
+    ``~/.hermes``. Always applies ``~`` expansion.
+    """
+    explicit = str(hermes_home or "").strip()
+    env = os.environ.get("HERMES_HOME", "").strip()
+    raw = explicit or env
+    if raw:
+        return Path(raw).expanduser()
+    return (Path.home() / ".hermes").expanduser()
+
+
+# Backward-compatible private alias.
+_home = resolve_hermes_home
 
 
 def config_path(hermes_home: str = "") -> Path:
     """Return ``$HERMES_HOME/cortex.json`` for the given (or active) profile."""
-    return _home(hermes_home) / "cortex.json"
+    return resolve_hermes_home(hermes_home) / "cortex.json"
 
 
 def load_config(hermes_home: str = "") -> Dict[str, Any]:
@@ -196,27 +421,55 @@ def load_config(hermes_home: str = "") -> Dict[str, Any]:
 def save_config(values: Mapping[str, Any], hermes_home: str = "") -> Path:
     """Merge non-secret ``values`` into ``cortex.json`` atomically with mode 0600.
 
-    Secret keys (and ``None`` values) are skipped without touching them; the
-    existing file is preserved for keys the panel did not send. A blank string
-    for a boolean key means "use the default", so any stored override of that
-    key is dropped instead of being persisted as ``False``.
+    Secret keys, unknown keys (including any pre-existing ones in the file),
+    and ``None`` values are skipped without touching them; the existing file is
+    preserved for keys the panel did not send. A blank string for a boolean or
+    numeric key means "use the default", so any stored override of that key is
+    dropped instead of being persisted as ``False``/``0``.
+
+    The write goes to a unique ``mkstemp`` file in the same directory, chmodded
+    ``0600`` before any content is written, fsynced, then atomically replaced;
+    the temp file is cleaned up on any failure (no fixed ``.json.tmp`` race and
+    no world-readable umask window).
     """
     path = config_path(hermes_home)
-    existing: Dict[str, Any] = dict(load_config(hermes_home))
+    existing: Dict[str, Any] = {
+        key: value
+        for key, value in load_config(hermes_home).items()
+        if key in CONFIG_KEYS and key not in SECRET_KEYS
+    }
     for key, value in (values or {}).items():
         name = str(key)
         if name in SECRET_KEYS or name not in CONFIG_KEYS or value is None:
             continue
-        if name in BOOLEAN_KEYS and _is_blank(value):
+        if (name in BOOLEAN_KEYS or name in _NUMERIC_FIELDS) and _is_blank(value):
             existing.pop(name, None)
             continue
-        existing[name] = _coerce_value(name, value)
+        existing[name] = coerce_value(name, value)
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(".json.tmp")
-    tmp.write_text(json.dumps(existing, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-    os.replace(tmp, path)
+    payload = json.dumps(existing, indent=2, sort_keys=True) + "\n"
+    fd, tmp_name = tempfile.mkstemp(
+        prefix=".cortex.json.", suffix=".tmp", dir=str(path.parent)
+    )
+    tmp_path = Path(tmp_name)
+    fd_owned_by_handle = False
     try:
-        os.chmod(path, 0o600)
-    except OSError:  # pragma: no cover - exotic filesystems
-        pass
+        os.chmod(tmp_path, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            fd_owned_by_handle = True
+            handle.write(payload)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_path, path)
+    except BaseException:
+        if not fd_owned_by_handle:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        try:
+            tmp_path.unlink()
+        except OSError:
+            pass
+        raise
     return path
