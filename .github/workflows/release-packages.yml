@@ -240,14 +240,18 @@ jobs:
             resolved=""
             # npm reports "Your package is being processed and may take a few
             # minutes to become available" right after publish; retry the
-            # registry read with bounded backoff instead of false-failing at 1s.
-            for attempt in $(seq 1 16); do
-              resolved="$(npm view "$name@$dist_tag" version 2>/dev/null || true)"
+            # registry read with --prefer-online and an empty per-attempt cache
+            # so Step 9's pre-publish packument never shadows the fresh release.
+            for attempt in $(seq 1 24); do
+              verify_cache="$RUNNER_TEMP/npm-verify-${attempt}"
+              rm -rf "$verify_cache"
+              resolved="$(npm view "$name@$dist_tag" version --prefer-online --cache "$verify_cache" 2>/dev/null || true)"
+              rm -rf "$verify_cache"
               if [ "$resolved" = "$version" ]; then
                 break
               fi
-              if [ "$attempt" -lt 16 ]; then
-                echo "$name@$dist_tag -> ${resolved:-unavailable} (attempt $attempt/16; waiting for registry propagation)"
+              if [ "$attempt" -lt 24 ]; then
+                echo "$name@$dist_tag -> ${resolved:-unavailable} (attempt $attempt/24; waiting for registry propagation)"
                 sleep 15
               fi
             done
