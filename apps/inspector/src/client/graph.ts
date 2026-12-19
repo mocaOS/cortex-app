@@ -38,6 +38,24 @@ export const CLIENT_GRAPH = `
   var graphSearchTimer = 0;
   var graphSearchSeq = 0;
   var graphLoadSeq = 0;
+
+  function graphGeneration() {
+    return typeof currentClientGeneration === 'function' ? currentClientGeneration() : 0;
+  }
+
+  function graphCancelClientTimers() {
+    if (graphSearchTimer) { window.clearTimeout(graphSearchTimer); graphSearchTimer = 0; }
+    if (graphRebuildTimer) { window.clearInterval(graphRebuildTimer); graphRebuildTimer = 0; }
+  }
+
+  function graphResetClientState() {
+    graphLoadSeq += 1;
+    graphStatsSeq += 1;
+    graphSearchSeq += 1;
+    graphNeighborBusy = {};
+    graphDocPending = {};
+    graphCancelClientTimers();
+  }
   var graphSearchMatches = [];
   var graphDocCache = {};
   var graphDocPending = {};
@@ -1685,6 +1703,14 @@ export const CLIENT_GRAPH = `
       var pop = $(row[2]);
       if (pop) pop.textContent = text;
     });
+    var relationInline = $('stat-relations');
+    if (relationInline && relationInline.setAttribute) {
+      relationInline.setAttribute('title', 'Total relations in this graph (including co-occurrences)');
+    }
+    var relationPop = $('stat-pop-relations');
+    if (relationPop && relationPop.setAttribute) {
+      relationPop.setAttribute('title', 'Total relations in this graph (including co-occurrences)');
+    }
     graphUpdateTierPill(source);
     graphUpdateStatsTier(source);
     return source;
@@ -1693,9 +1719,10 @@ export const CLIENT_GRAPH = `
   /** Quietly refresh the counters without touching the canvas (other views). */
   function refreshGraphStatsSummary() {
     var seq = ++graphStatsSeq;
+    var gen = graphGeneration();
     var path = '/v1/graph/core?scope=' + enc(scopeValue()) + '&limit=1&connectedOnly=true';
     settle(path).then(function (result) {
-      if (seq !== graphStatsSeq || !result.ok) return;
+      if (seq !== graphStatsSeq || gen !== graphGeneration() || !result.ok) return;
       var data = result.data || {};
       // /v1/graph/core reports communities as a top-level counter next to
       // stats; merge it the same way graphApplyCore does so the More popover
@@ -1924,17 +1951,18 @@ export const CLIENT_GRAPH = `
     var limit = graphLimitValue();
     var connected = graphConnectedOnlyValue();
     var seq = ++graphLoadSeq;
+    var gen = graphGeneration();
     var hint = $('graph-hint');
     if (hint) hint.textContent = 'Loading ' + scopeLabel(scope) + ' — top ' + graphCountLabel(limit) + (connected ? ' connected' : '') + ' entities...';
     var path = '/v1/graph/core?scope=' + enc(scope) +
       '&limit=' + enc(limit) +
       '&connectedOnly=' + (connected ? 'true' : 'false');
     request(path).then(function (data) {
-      if (seq !== graphLoadSeq) return;
+      if (seq !== graphLoadSeq || gen !== graphGeneration()) return;
       graphApplyCore(data);
       if (focusQuery) graphFocusQuery(focusQuery);
     }).catch(function (error) {
-      if (seq !== graphLoadSeq) return;
+      if (seq !== graphLoadSeq || gen !== graphGeneration()) return;
       graphApplyLoadError(error);
     });
   }

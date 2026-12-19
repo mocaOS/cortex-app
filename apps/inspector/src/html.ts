@@ -189,9 +189,9 @@ export function renderInspectorHtml(options: InspectorOptions = {}): string {
       <span class="stat__label">Entities</span>
       <span class="stat__value" id="stat-entities">—</span>
     </span>
-    <span class="stat-compact" data-stat="relations">
+    <span class="stat-compact" data-stat="relations" title="Total relations in this graph (including co-occurrences)">
       <span class="stat__label">Relations</span>
-      <span class="stat__value" id="stat-relations">—</span>
+      <span class="stat__value" id="stat-relations" title="Total relations in this graph (including co-occurrences)">—</span>
     </span>
     <button class="stats-more" type="button" id="graph-stats-more-btn" aria-expanded="false" aria-controls="graph-stats-popover" aria-haspopup="true">More <span aria-hidden="true">▾</span></button>
     <div class="stats-popover" id="graph-stats-popover" role="dialog" aria-label="Graph counter detail" hidden>
@@ -200,7 +200,7 @@ export function renderInspectorHtml(options: InspectorOptions = {}): string {
         <div class="stat"><div class="stat__label">Evidence</div><div class="stat__value" id="stat-pop-evidence">—</div></div>
         <div class="stat"><div class="stat__label">Beliefs</div><div class="stat__value" id="stat-pop-beliefs">—</div></div>
         <div class="stat"><div class="stat__label">Entities</div><div class="stat__value" id="stat-pop-entities">—</div></div>
-        <div class="stat"><div class="stat__label">Relations</div><div class="stat__value" id="stat-pop-relations">—</div></div>
+        <div class="stat" title="Total relations in this graph (including co-occurrences)"><div class="stat__label">Relations</div><div class="stat__value" id="stat-pop-relations" title="Total relations in this graph (including co-occurrences)">—</div></div>
         <div class="stat"><div class="stat__label">Connected entities</div><div class="stat__value" id="stat-pop-connected">—</div></div>
         <div class="stat"><div class="stat__label">Communities</div><div class="stat__value" id="stat-pop-communities">—</div></div>
       </div>
@@ -251,7 +251,7 @@ export function renderInspectorHtml(options: InspectorOptions = {}): string {
     <dl class="global-job-details__grid">
       <div class="global-job-details__row"><dt>Chunks</dt><dd id="global-job-detail-chunks">—</dd></div>
       <div class="global-job-details__row"><dt>Entities</dt><dd id="global-job-detail-entities">—</dd></div>
-      <div class="global-job-details__row"><dt>Relations</dt><dd id="global-job-detail-relations">—</dd></div>
+      <div class="global-job-details__row"><dt title="Enrichment relation count excluding co-occurrences">Relations excluding co-occurrences</dt><dd id="global-job-detail-relations" title="Relations counted by enrichment, excluding co-occurrences">—</dd></div>
       <div class="global-job-details__row"><dt>Beliefs</dt><dd id="global-job-detail-beliefs">—</dd></div>
       <div class="global-job-details__row"><dt>Skipped</dt><dd id="global-job-detail-skipped">none</dd></div>
       <div class="global-job-details__row"><dt>Errors</dt><dd id="global-job-detail-errors">0</dd></div>

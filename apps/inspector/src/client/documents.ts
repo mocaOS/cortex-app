@@ -41,6 +41,40 @@ export const CLIENT_DOCUMENTS = `
   var docVisionRunning = false;
   var docVisionPollTimer = 0;
   var docVisionJobId = '';
+  var docTableSeq = 0;
+  var docConnectorPluginsLoaded = false;
+  var docConnectorPluginsLoading = false;
+
+  function docGeneration() {
+    return typeof currentClientGeneration === 'function' ? currentClientGeneration() : 0;
+  }
+
+  function docsCoverageKnown() {
+    return docCoverage !== null && docCoverage !== undefined;
+  }
+
+  function docCancelAllPolling() {
+    if (docSearchTimer) { window.clearTimeout(docSearchTimer); docSearchTimer = 0; }
+    if (typeof docClearJobPollTimer === 'function') docClearJobPollTimer();
+    if (typeof docStopVisionPolling === 'function') docStopVisionPolling();
+    docVisionRunning = false;
+    docVisionJobId = '';
+  }
+
+  function docResetClientState() {
+    docTableSeq += 1;
+    if (typeof docTableInFlight !== 'undefined') docTableInFlight = null;
+    docCancelAllPolling();
+    docCoverage = null;
+    docOffset = 0;
+    docTotal = 0;
+    var host = $('docs-table-host');
+    if (host) clear(host);
+    var count = $('docs-count');
+    if (count) count.textContent = '';
+    var banner = $('docs-coverage-banner');
+    if (banner) banner.setAttribute('data-state', 'loading');
+  }
 
   function docSafeName(name) {
     var value = String(name === undefined || name === null ? '' : name);
@@ -353,7 +387,6 @@ export const CLIENT_DOCUMENTS = `
     state.graph = null;
     docSetProgress(100, 'COMPLETE · REFRESHING DOCUMENTS');
     loadDocuments(0);
-    loadDocsCoverage();
     if (typeof refreshGraphStatsSummary === 'function') refreshGraphStatsSummary();
   }
 
@@ -1256,9 +1289,11 @@ export const CLIENT_DOCUMENTS = `
   function loadGitConnections() {
     var host = $('gh-list');
     if (!host) return;
+    var gen = docGeneration();
     clear(host);
     host.appendChild(loading('LOADING REPOSITORIES'));
     settle('/v1/sources/git?scope=' + enc(writeScopeValue())).then(function (result) {
+      if (gen !== docGeneration()) return;
       if (result.ok) {
         docRenderGitConnections(result.data);
         return;
@@ -1267,6 +1302,7 @@ export const CLIENT_DOCUMENTS = `
       // Older daemons only expose the backwards-compatible GitHub alias.
       if (status === 404 || status === 405 || status === 400) {
         settle('/v1/sources/github?scope=' + enc(writeScopeValue())).then(function (legacy) {
+          if (gen !== docGeneration()) return;
           docRenderGitConnections(legacy.ok ? legacy.data : null, legacy.ok ? null : legacy.error);
         });
         return;
@@ -1596,7 +1632,13 @@ export const CLIENT_DOCUMENTS = `
     var connect = $('conn-connect-btn');
     var verify = $('conn-verify-btn');
     if (!select) return;
+    if (docConnectorPluginsLoaded || docConnectorPluginsLoading) return;
+    docConnectorPluginsLoading = true;
+    var gen = docGeneration();
     settle('/v1/connectors').then(function (result) {
+      docConnectorPluginsLoading = false;
+      if (gen !== docGeneration()) return;
+      docConnectorPluginsLoaded = true;
       connPlugins = result.ok && result.data && Array.isArray(result.data.plugins) ? result.data.plugins : [];
       clear(select);
       if (!connPlugins.length) {
@@ -1629,9 +1671,11 @@ export const CLIENT_DOCUMENTS = `
   function loadConnectorSources() {
     var host = $('conn-list');
     if (!host) return;
+    var gen = docGeneration();
     clear(host);
     host.appendChild(loading('LOADING CONNECTORS'));
     settle('/v1/sources/connectors?scope=' + enc(writeScopeValue())).then(function (result) {
+      if (gen !== docGeneration()) return;
       clear(host);
       if (!result.ok) {
         // Older daemons: stay quiet instead of painting a red error panel.
@@ -1968,7 +2012,7 @@ export const CLIENT_DOCUMENTS = `
       ? Math.max(0, docTierCount(source.imagesPending))
       : Math.max(0, total - captioned - skipped);
     var failed = Math.max(0, docTierCount(source.imagesFailed));
-    // Wave V3: distinguish retryable failures from permanent ones. A legacy
+    // Distinguish retryable failures from permanent ones. A legacy
     // daemon omitting both fields treats every failure as retryable, so the
     // Retry action and copy stay byte-identical to v2.1.1.
     var retryable = source.imagesFailedRetryable !== undefined
@@ -2124,15 +2168,33 @@ export const CLIENT_DOCUMENTS = `
     docVisionPollTimer = 0;
   }
 
+  /** Resume polling a vision job indicated by /health.jobs. */
+  function docResumeVisionJob(jobId, scopeId) {
+    var scope = concreteScope(scopeId) || writeScopeValue();
+    docVisionJobId = String(jobId || '');
+    docVisionRunning = true;
+    docApplyActionGates();
+    docPollVision(scope);
+  }
+
   /** Live progress: imagesCaptioned / imagesTotal, cache hits, Stop. */
   function docPollVision(scopeId) {
     docStopVisionPolling();
     var attempts = 0;
+    var gen = docGeneration();
     // The daemon reads 'scope' (or 'scope_id') — never 'scopeId' — on status.
     var path = '/v1/vision/status?scope=' + enc(scopeId) + (docVisionJobId ? '&jobId=' + enc(docVisionJobId) : '');
     var tick = function () {
+      if (gen !== docGeneration()) {
+        docStopVisionPolling();
+        return;
+      }
       attempts += 1;
       settle(path).then(function (result) {
+        if (gen !== docGeneration()) {
+          docStopVisionPolling();
+          return;
+        }
         if (!result.ok) {
           docStopVisionPolling();
           docVisionRunning = false;
@@ -2170,7 +2232,6 @@ export const CLIENT_DOCUMENTS = `
           else if (status === 'aborted' || status === 'cancelled' || status === 'canceled') notify('info', 'IMAGE CAPTIONING STOPPED · captioned images kept');
           else if (status === 'vision_unavailable' || data.visionUnavailable === true) notify('info', 'VISION UNAVAILABLE · ' + docVisionReason());
           else notify('ok', 'IMAGE CAPTIONING COMPLETE · coverage refreshed');
-          if (typeof loadDocsCoverage === 'function') loadDocsCoverage();
           if (typeof loadDocuments === 'function') loadDocuments(docOffset);
           return;
         }
@@ -2255,7 +2316,6 @@ export const CLIENT_DOCUMENTS = `
       var data = result.data || {};
       notify(data.aborted === false ? 'info' : 'ok',
         data.aborted === false ? 'IMAGE CAPTIONING ALREADY FINISHED' : 'IMAGE CAPTIONING STOPPED · captioned images kept');
-      if (typeof loadDocsCoverage === 'function') loadDocsCoverage();
       if (typeof loadDocuments === 'function') loadDocuments(docOffset);
     });
   }
@@ -2269,7 +2329,9 @@ export const CLIENT_DOCUMENTS = `
     var banner = $('docs-coverage-banner');
     if (!banner) return;
     if (docTableInFlight) return docTableInFlight;
+    var gen = docGeneration();
     return settle('/v1/documents?scope=' + enc(scopeValue()) + '&limit=1&offset=0').then(function (result) {
+      if (gen !== docGeneration()) return;
       if (!result.ok) {
         renderDocsCoverage(null, result.error);
         return;
@@ -2382,7 +2444,8 @@ export const CLIENT_DOCUMENTS = `
       if (!yes) return;
       request('/v1/documents', { method: 'DELETE', body: { scopeId: docWriteScope(doc), sourceUri: sourceUri, reason: 'deleted from UI' } }).then(function () {
         notify('ok', 'DOCUMENT DELETED · ' + name);
-        state.coreGraph = null;
+        if (typeof invalidateGraphCaches === 'function') invalidateGraphCaches();
+        else { state.coreGraph = null; state.graph = null; }
         loadDocuments(docOffset);
       }).catch(function (error) {
         notify('error', 'DELETE FAILED · ' + (error && error.message ? error.message : 'daemon did not answer'));
@@ -2409,8 +2472,8 @@ export const CLIENT_DOCUMENTS = `
         body: { scope: docWriteScope(doc), sourcePrefix: sourceUri, reason: 'archived from UI' }
       }).then(function () {
         notify('ok', 'DOCUMENT ARCHIVED · ' + name + ' · still a citation anchor');
-        state.coreGraph = null;
-        if (typeof loadDocsCoverage === 'function') loadDocsCoverage();
+        if (typeof invalidateGraphCaches === 'function') invalidateGraphCaches();
+        else { state.coreGraph = null; state.graph = null; }
         loadDocuments(docOffset);
       }).catch(function (error) {
         notify('error', 'ARCHIVE FAILED · ' + (error && error.message ? error.message : 'daemon did not answer'));
@@ -2439,6 +2502,8 @@ export const CLIENT_DOCUMENTS = `
   function loadDocuments(offset) {
     var host = $('docs-table-host');
     if (!host) return;
+    var seq = ++docTableSeq;
+    var gen = docGeneration();
     docOffset = offset === undefined || offset === null ? docOffset || 0 : Number(offset) || 0;
     if (docOffset < 0) docOffset = 0;
     var search = $('docs-search');
@@ -2457,8 +2522,10 @@ export const CLIENT_DOCUMENTS = `
     path += '&limit=' + docLimit + '&offset=' + docOffset;
     clear(host);
     host.appendChild(loading('LOADING DOCUMENTS'));
-    var tableRequest = settle(path).then(function (result) {
-      docTableInFlight = null;
+    var tableRequest;
+    tableRequest = settle(path).then(function (result) {
+      if (seq !== docTableSeq || gen !== docGeneration()) return;
+      if (docTableInFlight === tableRequest) docTableInFlight = null;
       clear(host);
       if (!result.ok) {
         host.appendChild(errorPanel('DOCUMENTS UNAVAILABLE', result.error));
@@ -2756,7 +2823,6 @@ export const CLIENT_DOCUMENTS = `
     });
     if (refresh) refresh.addEventListener('click', function () {
       loadDocuments(docOffset);
-      loadDocsCoverage();
       loadGitConnections();
       loadConnectorSources();
     });
@@ -2767,10 +2833,5 @@ export const CLIENT_DOCUMENTS = `
     docSelectedLabel();
     docSyncGitVendorUi();
     docBindSourcesPanel();
-    loadDocuments(0);
-    loadDocsCoverage();
-    loadGitConnections();
-    loadConnectorPlugins();
-    loadConnectorSources();
   }
 `;

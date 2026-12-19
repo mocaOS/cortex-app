@@ -49,6 +49,10 @@ export const CLIENT_CORE = `
   var pendingConfirm = null;
   var confirmResolver = null;
   var toastTimer = 0;
+  var clientGeneration = 0;
+
+  /** Monotonic session generation, advanced on scope, key and sign-out changes. */
+  function currentClientGeneration() { return clientGeneration; }
 
   function readConfig() {
     var node = document.getElementById('cortex-inspector-config');
@@ -1050,8 +1054,8 @@ export const CLIENT_CORE = `
     });
     if (name === 'documents') {
       if (typeof loadDocuments === 'function') loadDocuments(0);
-      if (typeof loadDocsCoverage === 'function') loadDocsCoverage();
       if (typeof loadGitConnections === 'function') loadGitConnections();
+      if (typeof loadConnectorPlugins === 'function') loadConnectorPlugins();
       if (typeof loadConnectorSources === 'function') loadConnectorSources();
     } else if (name === 'graph') {
       if (typeof loadGraph !== 'function') return;
@@ -1084,6 +1088,7 @@ export const CLIENT_CORE = `
       if (typeof loadCurator === 'function') loadCurator();
     } else if (target === 'audit') {
       if (!state.auditRan && typeof runAudit === 'function') runAudit();
+      if (typeof governanceLoadWebhooks === 'function' && $('webhooks-list')) governanceLoadWebhooks();
     }
   }
 
@@ -1094,11 +1099,54 @@ export const CLIENT_CORE = `
     state.recall = null;
     state.pending = null;
     state.auditRan = false;
+    state.auditProof = null;
+  }
+
+  /** Clear both graph caches after any mutation that can change graph contents. */
+  function invalidateGraphCaches() {
+    state.coreGraph = null;
+    state.graph = null;
+    state.selected = null;
+    state.pending = null;
+  }
+
+  function stackStopAllPolling() {
+    stackStopPolling('enrich');
+    stackStopPolling('reembed');
+    stackStopPolling('forget');
+    stackJobs.enrich.id = '';
+    stackJobs.reembed.id = '';
+    stackJobs.forget.id = '';
+  }
+
+  function cancelAllActivePolls() {
+    stackStopAllPolling();
+    if (typeof docCancelAllPolling === 'function') docCancelAllPolling();
+    if (typeof ingestCancelAllPolling === 'function') ingestCancelAllPolling();
+    if (typeof graphCancelClientTimers === 'function') graphCancelClientTimers();
+    if (governanceReloadTimer) {
+      window.clearTimeout(governanceReloadTimer);
+      governanceReloadTimer = 0;
+    }
+  }
+
+  /**
+   * Advance the session generation and drop every cache, in-flight read and
+   * active poll so a late reply from the previous scope/auth session can never
+   * paint into the new view.
+   */
+  function resetClientSessionState() {
+    clientGeneration += 1;
+    cancelAllActivePolls();
+    resetScopeCaches();
+    if (typeof docResetClientState === 'function') docResetClientState();
+    if (typeof curatorResetClientState === 'function') curatorResetClientState();
+    if (typeof graphResetClientState === 'function') graphResetClientState();
+    if (typeof keysResetClientState === 'function') keysResetClientState();
   }
 
   function refreshIngestedGraph() {
-    state.coreGraph = null;
-    state.graph = null;
+    invalidateGraphCaches();
     activateView('graph');
   }
 
@@ -1115,14 +1163,13 @@ export const CLIENT_CORE = `
       refreshScopeIndicator();
       input.addEventListener('change', function () {
         state.scope = scopeValue();
-        resetScopeCaches();
+        resetClientSessionState();
         loadScopes();
         refreshScopeIndicator();
         refreshTargetScopes();
         setTargetScopes(state.scope);
         if (typeof resetRecallScopeSubset === 'function') resetRecallScopeSubset();
         activateView(state.view);
-        if (typeof loadDocsCoverage === 'function') loadDocsCoverage();
         if (typeof refreshGraphStatsSummary === 'function') refreshGraphStatsSummary();
         if (typeof stackResumeEnrichment === 'function') stackResumeEnrichment();
       });
@@ -1150,7 +1197,7 @@ export const CLIENT_CORE = `
       var input = $('scope-input');
       if (input) input.value = id;
       state.scope = scopeValue();
-      resetScopeCaches();
+      resetClientSessionState();
       refreshScopeIndicator();
       loadScopes();
       refreshTargetScopes();
@@ -1198,8 +1245,13 @@ export const CLIENT_CORE = `
     if (apiKey) {
       var savedKey = storageGet('cortex.apiKey');
       if (savedKey) apiKey.value = savedKey;
+      var previousKey = apiKey.value.trim();
       var persistKey = function () {
-        storageSet('cortex.apiKey', apiKey.value.trim());
+        var nextKey = apiKey.value.trim();
+        var changed = nextKey !== previousKey;
+        previousKey = nextKey;
+        storageSet('cortex.apiKey', nextKey);
+        if (changed) resetClientSessionState();
         // The capability gate follows the key the operator actually holds.
         applyWriteCapability();
         // A key change invalidates every governance read: a boot-time 401/403
@@ -1213,10 +1265,15 @@ export const CLIENT_CORE = `
     if (curator) {
       var savedToken = storageGet('cortex.curatorToken') || cfg.curatorToken || '';
       if (savedToken) curator.value = savedToken;
+      var previousToken = curator.value.trim();
       var persistToken = function () {
-        storageSet('cortex.curatorToken', curator.value.trim());
+        var nextToken = curator.value.trim();
+        var changedToken = nextToken !== previousToken;
+        previousToken = nextToken;
+        storageSet('cortex.curatorToken', nextToken);
+        if (changedToken) resetClientSessionState();
         var legacy = $('curator-token');
-        if (legacy) legacy.value = curator.value.trim();
+        if (legacy) legacy.value = nextToken;
       };
       curator.addEventListener('change', persistToken);
       curator.addEventListener('input', persistToken);
@@ -1878,6 +1935,12 @@ export const CLIENT_CORE = `
       if (!row) continue;
       seen[row[0]] = true;
       globalJobText(row[0], row[1]);
+      if (row[0] === 'global-job-detail-relations') {
+        var relationNode = $(row[0]);
+        if (relationNode && relationNode.setAttribute) {
+          relationNode.title = 'Relations excluding co-occurrences (typed enrichment count)';
+        }
+      }
     }
     var ids = [
       'global-job-detail-chunks',
@@ -2037,7 +2100,7 @@ export const CLIENT_CORE = `
     setJobStopButtons('');
     hideGlobalJobBar();
     if (typeof graphSetEnrichRunning === 'function') graphSetEnrichRunning(false);
-    if (typeof loadDocsCoverage === 'function') loadDocsCoverage();
+    if (state.view === 'documents' && typeof loadDocsCoverage === 'function') loadDocsCoverage();
     if (state.view === 'graph' && typeof loadGraph === 'function') {
       loadGraph();
       return;
@@ -2199,8 +2262,10 @@ export const CLIENT_CORE = `
     var job = stackJobs[kind];
     if (!job) return;
     stackStopPolling(kind);
+    var gen = currentClientGeneration();
     job.timer = window.setTimeout(function () {
       job.timer = 0;
+      if (gen !== currentClientGeneration()) return;
       if (kind === 'reembed') stackPollReembed(job.id);
       else if (kind === 'forget') stackPollForget(job.id);
       else stackPollEnrich(job.id);
@@ -2208,10 +2273,12 @@ export const CLIENT_CORE = `
   }
 
   function stackPollReembed(jobId) {
+    var gen = currentClientGeneration();
     var path = jobId
       ? '/v1/reembed/status?jobId=' + enc(jobId)
       : '/v1/reembed/status?scope=' + enc(writeScopeValue());
     request(path).then(function (data) {
+      if (gen !== currentClientGeneration()) return;
       publishReembedProgress(data);
       if (stackJobFinished(data)) {
         stackStopPolling('reembed');
@@ -2230,6 +2297,7 @@ export const CLIENT_CORE = `
       }
       stackSchedulePoll('reembed');
     }).catch(function (error) {
+      if (gen !== currentClientGeneration()) return;
       stackStopPolling('reembed');
       stackJobs.reembed.id = '';
       setJobStopButtons('');
@@ -2240,8 +2308,10 @@ export const CLIENT_CORE = `
   }
 
   function stackPollEnrich(jobId) {
+    var gen = currentClientGeneration();
     var path = '/v1/enrich/status?jobId=' + enc(jobId || '');
     request(path).then(function (data) {
+      if (gen !== currentClientGeneration()) return;
       publishEnrichmentProgress(data);
       if (stackJobFinished(data)) {
         stackStopPolling('enrich');
@@ -2259,6 +2329,7 @@ export const CLIENT_CORE = `
       }
       stackSchedulePoll('enrich');
     }).catch(function (error) {
+      if (gen !== currentClientGeneration()) return;
       stackStopPolling('enrich');
       stackJobs.enrich.id = '';
       setJobStopButtons('');
@@ -2275,10 +2346,12 @@ export const CLIENT_CORE = `
    * daemon's real counters, not a guess.
    */
   function stackPollForget(jobId) {
+    var gen = currentClientGeneration();
     var path = jobId
       ? '/v1/forget/status?jobId=' + enc(jobId)
       : '/v1/forget/status?scope=' + enc(writeScopeValue());
     request(path).then(function (data) {
+      if (gen !== currentClientGeneration()) return;
       var job = forgetJobPayload(data);
       publishForgetProgress(data);
       if (stackJobFinished(job)) {
@@ -2307,6 +2380,7 @@ export const CLIENT_CORE = `
       }
       stackSchedulePoll('forget');
     }).catch(function (error) {
+      if (gen !== currentClientGeneration()) return;
       stackStopPolling('forget');
       stackJobs.forget.id = '';
       setJobStopButtons('');
@@ -2353,9 +2427,11 @@ export const CLIENT_CORE = `
    * named the job).
    */
   function stackResumeForget(report) {
+    var gen = currentClientGeneration();
     var busy = jobsBusy(report);
     var activeCount = jobsActiveCount(report);
     settle('/v1/forget/status?scope=' + enc(writeScopeValue())).then(function (result) {
+      if (gen !== currentClientGeneration()) return;
       if (!result.ok) {
         if (busy && !globalJobKind) showAnonymousBusyJob(activeCount);
         return;
@@ -2465,10 +2541,113 @@ export const CLIENT_CORE = `
     });
   }
 
+  function jobIdField(job) {
+    if (!job || typeof job !== 'object') return '';
+    return String(job.id || job.jobId || job.job_id || '').trim();
+  }
+
+  function jobScopeField(job) {
+    if (!job || typeof job !== 'object') return '';
+    return String(job.scopeId || job.scope_id || job.scope || '').trim();
+  }
+
+  function jobKindField(job) {
+    if (!job || typeof job !== 'object') return '';
+    return String(job.kind || job.jobKind || job.job_type || '').trim().toLowerCase();
+  }
+
+  function jobPhaseField(job) {
+    if (!job || typeof job !== 'object') return '';
+    return String(job.phase || job.stage || '').trim().toLowerCase();
+  }
+
+  /** Resume polling one named enrichment job indicated by /health.jobs. */
+  function stackResumeEnrichJob(jobId, scopeId) {
+    var gen = currentClientGeneration();
+    var path = jobId
+      ? '/v1/enrich/status?jobId=' + enc(jobId)
+      : '/v1/enrich/status?scope=' + enc(concreteScope(scopeId) || writeScopeValue());
+    settle(path).then(function (result) {
+      if (gen !== currentClientGeneration() || !result.ok) return;
+      var data = result.data || {};
+      var running = Boolean(data.state || data.phase || data.jobId || data.done !== undefined);
+      if (!running || stackJobFinished(data)) return;
+      stackJobs.enrich = { id: String(data.jobId || data.id || jobId || ''), timer: 0 };
+      publishEnrichmentProgress(data);
+      stackPollEnrich(stackJobs.enrich.id);
+    });
+  }
+
+  /** Resume polling one named embedding-backfill job indicated by /health.jobs. */
+  function stackResumeReembedJob(jobId, scopeId) {
+    var gen = currentClientGeneration();
+    var path = jobId
+      ? '/v1/reembed/status?jobId=' + enc(jobId)
+      : '/v1/reembed/status?scope=' + enc(concreteScope(scopeId) || writeScopeValue());
+    settle(path).then(function (result) {
+      if (gen !== currentClientGeneration() || !result.ok) return;
+      var data = result.data || {};
+      var running = Boolean(data.state || data.phase || data.jobId || data.done !== undefined || data.running === true);
+      if (!running || stackJobFinished(data)) return;
+      stackJobs.reembed = { id: String(data.jobId || data.id || jobId || ''), timer: 0 };
+      publishReembedProgress(data);
+      stackPollReembed(stackJobs.reembed.id);
+    });
+  }
+
+  /**
+   * Resume only the background jobs /health says are actually running.
+   * An idle report (busy:false, no running entries) costs zero status reads;
+   * an old daemon omitting jobs keeps the legacy scope-wide probes.
+   */
+  function resumeJobsFromHealth(jobs) {
+    if (jobs === undefined || jobs === null) {
+      stackResumeEnrichment();
+      stackResumeForget(undefined);
+      return;
+    }
+    var running = Array.isArray(jobs.running) ? jobs.running : [];
+    var named = { enrich: null, vision: null, reembed: null, forget: null };
+    var unnamed = 0;
+    for (var i = 0; i < running.length; i += 1) {
+      var job = running[i];
+      if (!job || typeof job !== 'object') continue;
+      var kind = jobKindField(job);
+      var phase = jobPhaseField(job);
+      if (!kind) { unnamed += 1; continue; }
+      if (kind === 'vision' || (kind === 'enrich' && phase === 'vision')) {
+        if (!named.vision) named.vision = job;
+      } else if (kind === 'enrich') {
+        if (!named.enrich) named.enrich = job;
+      } else if (kind === 'reembed' || kind === 'embed' || kind === 'embedding' || kind === 'embeddings') {
+        if (!named.reembed) named.reembed = job;
+      } else if (kind === 'forget') {
+        if (!named.forget) named.forget = job;
+      } else {
+        unnamed += 1;
+      }
+    }
+    if (named.enrich) stackResumeEnrichJob(jobIdField(named.enrich), jobScopeField(named.enrich));
+    if (named.reembed) stackResumeReembedJob(jobIdField(named.reembed), jobScopeField(named.reembed));
+    if (named.vision) {
+      if (typeof docResumeVisionJob === 'function') {
+        docResumeVisionJob(jobIdField(named.vision), jobScopeField(named.vision));
+      }
+    }
+    if (named.forget) stackResumeForget(jobs);
+    if (unnamed > 0 && jobsBusy(jobs) && !named.enrich && !named.reembed && !named.vision && !named.forget) {
+      stackResumeEnrichment();
+      stackResumeForget(jobs);
+    } else if (jobsBusy(jobs) && running.length === 0 && !named.enrich && !named.reembed && !named.vision && !named.forget) {
+      showAnonymousBusyJob(jobsActiveCount(jobs));
+    }
+  }
+
   /** Re-attach to a background enrichment job already running on the server. */
   function stackResumeEnrichment() {
+    var gen = currentClientGeneration();
     settle('/v1/enrich/status?scope=' + enc(writeScopeValue())).then(function (result) {
-      if (!result.ok) return;
+      if (gen !== currentClientGeneration() || !result.ok) return;
       var data = result.data || {};
       var running = Boolean(data.state || data.phase || data.jobId || data.done !== undefined);
       if (!running || stackJobFinished(data)) return;
@@ -2479,7 +2658,7 @@ export const CLIENT_CORE = `
     // A reload during a Tier C backfill must re-attach too, not silently drop
     // the progress bar the operator was watching.
     settle('/v1/reembed/status?scope=' + enc(writeScopeValue())).then(function (result) {
-      if (!result.ok) return;
+      if (gen !== currentClientGeneration() || !result.ok) return;
       var data = result.data || {};
       var running = Boolean(data.state || data.phase || data.jobId || data.done !== undefined || data.running === true);
       if (!running || stackJobFinished(data)) return;
@@ -2535,6 +2714,7 @@ export const CLIENT_CORE = `
     button.addEventListener('click', function (event) {
       if (event && event.preventDefault) event.preventDefault();
       clearStaleKeys();
+      resetClientSessionState();
       request('/ui/logout', { method: 'POST' }).then(function () {
         window.location.reload();
       }, function () {
@@ -2562,6 +2742,7 @@ export const CLIENT_CORE = `
   }
 
   function pingHealth() {
+    var healthGen = currentClientGeneration();
     request('/health').then(function (data) {
       state.health = data || null;
       setStatus('online', 'CONNECTED · ' + (data.version || 'cortex') + ' · ' + (data.driver || 'sqlite'));
@@ -2574,7 +2755,13 @@ export const CLIENT_CORE = `
       if (caps.embeddings && caps.embeddings.backfillRunning) {
         stackSetJobStatus('Embedding evidence · backfill running');
       }
-      if (typeof loadDocsCoverage === 'function') loadDocsCoverage();
+      // The graph view derives readiness from /v1/graph/core; only an active
+      // Documents view (with no coverage banner yet) joins a coverage read.
+      if (state.view === 'documents' &&
+          typeof loadDocsCoverage === 'function' &&
+          (typeof docsCoverageKnown !== 'function' || !docsCoverageKnown())) {
+        loadDocsCoverage();
+      }
       if (typeof graphUpdateTierPill === 'function' && state.coreGraph && state.coreGraph.stats) {
         graphUpdateTierPill(state.coreGraph.stats);
       }
@@ -2582,8 +2769,10 @@ export const CLIENT_CORE = `
       // the gate is re-applied before any governance panel is trusted.
       refreshSignOut();
       applyWriteCapability();
-      stackResumeEnrichment();
-      stackResumeForget(data.jobs);
+      if (healthGen !== currentClientGeneration()) return;
+      var payload = data || {};
+      var jobs = Object.prototype.hasOwnProperty.call(payload, 'jobs') ? payload.jobs : undefined;
+      resumeJobsFromHealth(jobs);
     }).catch(function (error) {
       setStatus('offline', error && error.status ? 'HTTP ' + error.status : 'OFFLINE');
       // A reconnect must clear the strip on its own.

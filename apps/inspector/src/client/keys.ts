@@ -10,6 +10,12 @@ export const CLIENT_KEYS = `
   var keySnippetKind = 'mcp';
   var keyMintedSecret = '';
   var keyListBusy = false;
+  var keyListSeq = 0;
+
+  function keysResetClientState() {
+    keyListSeq += 1;
+    keyListBusy = false;
+  }
 
   function keySetText(node, text) {
     if (!node) return;
@@ -421,9 +427,12 @@ export const CLIENT_KEYS = `
     if (!host) return Promise.resolve();
     if (keyListBusy) return Promise.resolve();
     keyListBusy = true;
+    var seq = ++keyListSeq;
+    var gen = typeof currentClientGeneration === 'function' ? currentClientGeneration() : 0;
     clear(host);
     host.appendChild(loading('LOADING KEYS'));
     return settle('/v1/keys').then(function (result) {
+      if (seq !== keyListSeq || gen !== (typeof currentClientGeneration === 'function' ? currentClientGeneration() : 0)) return;
       keyListBusy = false;
       if (!result.ok) {
         clear(host);
@@ -432,6 +441,7 @@ export const CLIENT_KEYS = `
       }
       renderKeys(keyListFrom(result.data));
     }, function (error) {
+      if (seq !== keyListSeq || gen !== (typeof currentClientGeneration === 'function' ? currentClientGeneration() : 0)) return;
       keyListBusy = false;
       clear(host);
       host.appendChild(errorPanel('KEYS UNAVAILABLE', error));
@@ -512,6 +522,5 @@ export const CLIENT_KEYS = `
 
     bindSnippetTabs();
     renderSnippet();
-    loadKeys();
   }
 `;

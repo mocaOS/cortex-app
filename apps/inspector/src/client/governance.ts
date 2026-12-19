@@ -60,7 +60,6 @@ export const CLIENT_GOVERNANCE = `
     if (scopeInput) scopeInput.addEventListener('change', function () { governanceResetPrune(); });
 
     applyGovernanceGates();
-    governanceLoadWebhooks();
     governanceRememberTombstones([]);
   }
 
@@ -350,12 +349,14 @@ export const CLIENT_GOVERNANCE = `
     var host = $('webhooks-list');
     var note = $('webhooks-note');
     if (!host) return Promise.resolve();
+    var gen = typeof currentClientGeneration === 'function' ? currentClientGeneration() : 0;
     clear(host);
     var label = scopeLabel(scopeValue());
     host.appendChild(loading('LOADING WATCH WEBHOOKS · ' + label));
     var path = '/v1/webhooks';
     if (!isAllScopes(scopeValue())) path += '?scope=' + enc(scopeValue());
     return settle(path).then(function (result) {
+      if (gen !== (typeof currentClientGeneration === 'function' ? currentClientGeneration() : 0)) return;
       clear(host);
       if (!result.ok) {
         if (note) {

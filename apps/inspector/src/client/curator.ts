@@ -1,6 +1,21 @@
 /** Client runtime, part 4: human curator governance queue. */
 
 export const CLIENT_CURATOR = `
+  var curatorLoadSeq = 0;
+  var conflictOffset = 0;
+  var conflictLimit = 50;
+  var conflictSeq = 0;
+
+  function curatorGeneration() {
+    return typeof currentClientGeneration === 'function' ? currentClientGeneration() : 0;
+  }
+
+  function curatorResetClientState() {
+    curatorLoadSeq += 1;
+    conflictSeq += 1;
+    conflictOffset = 0;
+  }
+
   function beliefsFromPayload(payload) {
     if (!payload) return [];
     if (Array.isArray(payload)) return payload;
@@ -198,19 +213,23 @@ export const CLIENT_CURATOR = `
     var refresh = $('curator-refresh');
     if (refresh) refresh.addEventListener('click', function () { state.pending = null; loadCurator(); });
     var conflicts = $('conflicts-refresh');
-    if (conflicts) conflicts.addEventListener('click', function () { loadConflicts(); });
+    if (conflicts) conflicts.addEventListener('click', function () { loadConflicts(conflictOffset); });
   }
 
   function loadCurator() {
     var host = $('curator-groups');
     if (!host) return;
+    var seq = ++curatorLoadSeq;
+    var gen = curatorGeneration();
     clear(host);
     var scope = writeScopeValue();
     host.appendChild(loading('LOADING CURATOR QUEUE · ' + scopeLabel(scope)));
-    loadConflicts();
+    loadConflicts(conflictOffset);
     request('/v1/curator/pending').then(function (data) {
+      if (seq !== curatorLoadSeq || gen !== curatorGeneration()) return;
       renderCuratorGroups(curatedGroups(beliefsFromPayload(data)), 'SOURCE · GET /v1/curator/pending · all scopes');
     }).catch(function (error) {
+      if (seq !== curatorLoadSeq || gen !== curatorGeneration()) return;
       if (error.status !== 404 && error.status !== 405 && error.status !== 501) {
         clear(host);
         host.appendChild(errorPanel('CURATOR QUEUE UNAVAILABLE', error));
@@ -218,24 +237,37 @@ export const CLIENT_CURATOR = `
       }
       Promise.all([
         settle('/v1/recall', { body: { scope: scope, query: '', k: 100, maxTokens: 8000, includeHistory: true, minStanding: 'proposed' } }),
-        settle('/v1/graph?scope=' + enc(scope))
+        settle('/v1/graph?scope=' + enc(scope) + '&mode=contested&limit=50')
       ]).then(function (results) {
+        if (seq !== curatorLoadSeq || gen !== curatorGeneration()) return;
         var beliefs = [];
+        var seenIds = {};
+        function pushBelief(entry) {
+          if (!entry) return;
+          var id = entry.id !== undefined && entry.id !== null ? String(entry.id) : '';
+          if (id) {
+            if (seenIds[id]) return;
+            seenIds[id] = true;
+          }
+          beliefs.push(entry);
+        }
         var reviewable = { proposed: true, corroborated: true, contested: true };
         if (results[0].ok && results[0].data && results[0].data.items) {
           results[0].data.items.forEach(function (item) {
-            if (item && item.type === 'belief' && reviewable[String(item.standing)]) beliefs.push(item);
+            if (item && item.type === 'belief' && reviewable[String(item.standing)]) pushBelief(item);
           });
         }
         if (results[1].ok && results[1].data && results[1].data.contested) {
-          results[1].data.contested.forEach(function (belief) { if (belief && belief.id) beliefs.push(belief); });
+          results[1].data.contested.forEach(function (belief) {
+            if (belief && belief.id) pushBelief(belief);
+          });
         }
         if (!results[0].ok && !results[1].ok) {
           clear(host);
           host.appendChild(errorPanel('CURATOR QUEUE UNAVAILABLE', results[0].error));
           return;
         }
-        renderCuratorGroups(curatedGroups(beliefs), 'SOURCE · FALLBACK /v1/recall + /v1/graph (daemon has no /v1/curator/pending) · scope-limited');
+        renderCuratorGroups(curatedGroups(beliefs), 'SOURCE · FALLBACK /v1/recall + /v1/graph?mode=contested&limit=50 (daemon has no /v1/curator/pending) · scope-limited');
       });
     });
   }
@@ -250,10 +282,15 @@ export const CLIENT_CURATOR = `
    * conflicts". Resolution is a signed curator act — accept one side or retract
    * both — and the resulting receipt stays visible above the refreshed list.
    */
-  function loadConflicts() {
+  function loadConflicts(offset) {
     var host = $('conflicts-list');
     var note = $('conflicts-note');
     if (!host) return Promise.resolve();
+    conflictOffset = offset === undefined || offset === null
+      ? Math.max(0, Number(conflictOffset) || 0)
+      : Math.max(0, Number(offset) || 0);
+    var seq = ++conflictSeq;
+    var gen = curatorGeneration();
     clear(host);
     var scope = writeScopeValue();
     var label = scopeLabel(scope);
@@ -263,7 +300,9 @@ export const CLIENT_CURATOR = `
       note.hidden = true;
       note.setAttribute('hidden', 'hidden');
     }
-    return settle('/v1/conflicts?scope=' + enc(scope)).then(function (result) {
+    var path = '/v1/conflicts?scope=' + enc(scope) + '&limit=' + conflictLimit + '&offset=' + conflictOffset;
+    return settle(path).then(function (result) {
+      if (seq !== conflictSeq || gen !== curatorGeneration()) return;
       clear(host);
       if (!result.ok) {
         if (note) {
@@ -276,11 +315,19 @@ export const CLIENT_CURATOR = `
         return;
       }
       if (note) note.setAttribute('data-state', 'ok');
-      var groups = (result.data && result.data.conflicts) || [];
+      var data = result.data || {};
+      var groups = data.conflicts || [];
       if (!Array.isArray(groups)) groups = [];
+      var offsetValue = Number(data.offset);
+      if (!isFinite(offsetValue) || offsetValue < 0) offsetValue = conflictOffset;
+      var limitValue = Number(data.limit);
+      if (!isFinite(limitValue) || limitValue <= 0) limitValue = conflictLimit;
+      var hasTotal = data.totalGroups !== undefined && data.totalGroups !== null && isFinite(Number(data.totalGroups));
+      var total = hasTotal ? Math.max(0, Number(data.totalGroups)) : offsetValue + groups.length;
+      var hasMore = data.hasMore === true || (offsetValue + groups.length < total);
       renderConflictReceipts(host);
       var summary = el('div', 'stats-strip');
-      [['OPEN CONFLICTS', groups.length], ['SCOPE', label], ['ACTION MODEL', 'SIGNED ACT']].forEach(function (row) {
+      [['OPEN CONFLICTS', total], ['SCOPE', label], ['ACTION MODEL', 'SIGNED ACT']].forEach(function (row) {
         var stat = el('div', 'stat');
         stat.appendChild(el('div', 'stat__label', row[0]));
         stat.appendChild(el('div', 'stat__value', row[1]));
@@ -289,14 +336,41 @@ export const CLIENT_CURATOR = `
       host.appendChild(summary);
       if (!groups.length) {
         host.appendChild(el('div', 'empty', 'NO OPEN CONTRADICTIONS IN ' + label.toUpperCase()));
+        if (offsetValue > 0) {
+          var back = el('div', 'actions');
+          back.appendChild(button('Prev', '', function () {
+            loadConflicts(Math.max(0, offsetValue - limitValue));
+          }));
+          host.appendChild(back);
+        }
         return;
       }
-      if (note) note.textContent = 'SOURCE · GET /v1/conflicts?scope=' + label + ' · resolution is signed into the audit chain';
+      if (note) note.textContent = 'SOURCE · GET /v1/conflicts?scope=' + label +
+        '&limit=' + limitValue + '&offset=' + offsetValue + ' · resolution is signed into the audit chain';
       if (note) {
         note.hidden = false;
         note.removeAttribute('hidden');
       }
       groups.forEach(function (group) { host.appendChild(renderConflictGroup(group)); });
+      if (hasMore || offsetValue > 0 || total > groups.length) {
+        var from = offsetValue + 1;
+        var to = offsetValue + groups.length;
+        var paging = el('div', 'actions');
+        paging.appendChild(el('span', 'small muted',
+          'SHOWING ' + from + '–' + to + ' OF ' + total + ' CONFLICT GROUP' + (total === 1 ? '' : 'S')));
+        var prev = button('Prev', '', function () {
+          loadConflicts(Math.max(0, offsetValue - limitValue));
+        });
+        prev.disabled = offsetValue <= 0;
+        paging.appendChild(prev);
+        if (hasMore) {
+          var next = button('Next', '', function () {
+            loadConflicts(offsetValue + limitValue);
+          });
+          paging.appendChild(next);
+        }
+        host.appendChild(paging);
+      }
       applyWriteCapability();
     });
   }
@@ -436,7 +510,9 @@ export const CLIENT_CURATOR = `
           });
           if (state.conflictReceipts.length > 6) state.conflictReceipts.length = 6;
           notify('ok', 'CONFLICT ' + (isWinner ? 'RESOLVED · WINNER ACCEPTED' : 'RESOLVED · BOTH RETRACTED'));
-          loadConflicts();
+          if (typeof invalidateGraphCaches === 'function') invalidateGraphCaches();
+          else { state.coreGraph = null; state.graph = null; state.pending = null; }
+          loadConflicts(conflictOffset);
         });
       }
     });
@@ -494,6 +570,8 @@ export const CLIENT_CURATOR = `
           var approved = data && data.approvedBy ? data.approvedBy : 'curator';
           notify('ok', 'APPROVED · ' + shortId(belief.id) + ' by ' + approved);
           state.pending = null;
+          if (typeof invalidateGraphCaches === 'function') invalidateGraphCaches();
+          else { state.coreGraph = null; state.graph = null; state.pending = null; }
           loadCurator();
         }).catch(function (error) {
           if (error.status === 404 || error.status === 405) {
@@ -525,6 +603,8 @@ export const CLIENT_CURATOR = `
           if (typeof governanceRememberTombstones === 'function') governanceRememberTombstones(tombstones);
           notify('ok', 'RETRACTED · ' + retracted.length + ' beliefs · tombstone ' + shortId(tombstones[0] || ''));
           state.pending = null;
+          if (typeof invalidateGraphCaches === 'function') invalidateGraphCaches();
+          else { state.coreGraph = null; state.graph = null; state.pending = null; }
           loadCurator();
         }).catch(function (error) { notify('error', 'RETRACTION FAILED · ' + error.message); });
       }

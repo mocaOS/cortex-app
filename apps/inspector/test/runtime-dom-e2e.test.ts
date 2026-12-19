@@ -1588,10 +1588,19 @@ describe("client boot against the live daemon", () => {
     expect(rows["CLAIM FACETS"]).toBe("2");
     expect(rows["ABSTENTIONS"]).toBe("1");
 
-    // --- the documents view booted its real listing ---
+    // --- the Documents listing loads on first Documents activation (graph-first boot) ---
+    // Boot stays on the Graph view and defers the document read; visiting the
+    // Documents tab issues exactly one table read that also carries coverage.
+    expect(harness.text("docs-count")).toBe("—");
+    expect(harness.byId("docs-table-host").textContent).toBe("");
+    harness.byId("tab-documents").click();
+    await harness.settle(8, 15);
     expect(harness.text("docs-count")).toContain("2 documents");
     expect(harness.byId("docs-table-host").querySelector("table")).not.toBeNull();
     expect(harness.text("docs-table-host")).not.toContain("LOADING DOCUMENTS");
+    // Return to the default Graph view so following suites start where they expect.
+    harness.byId("tab-graph").click();
+    await harness.settle(4, 12);
 
     // --- the hidden legacy auth islands are seeded with the curator token ---
     expect(harness.byId("curator-token-input").value).toBe(CURATOR_TOKEN);

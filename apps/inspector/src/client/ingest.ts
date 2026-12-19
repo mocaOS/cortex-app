@@ -11,6 +11,12 @@ export const CLIENT_INGEST = `
   var ingestFiles = [];
   var ingestPollTimer = 0;
   var ingestActiveJob = '';
+
+  function ingestCancelAllPolling() {
+    if (ingestPollTimer) window.clearInterval(ingestPollTimer);
+    ingestPollTimer = 0;
+    ingestActiveJob = '';
+  }
   var INGEST_MAX_FILES = 2000;
   var INGEST_BATCH_FILES = 100;
   var INGEST_BATCH_BYTES = 6 * 1024 * 1024;
