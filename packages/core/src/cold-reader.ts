@@ -502,27 +502,41 @@ function resultMapFor(
  */
 function readScopeDeletionMarker(db: DatabaseHandle, scopeId: string): string {
   const invGen = getScopeInvalidationGeneration(db, scopeId);
-  let retracted = 0;
-  let tombstones = 0;
+  let retractedEvidence = 0;
+  let retractedBeliefs = 0;
+  let tombstoneCount = 0;
+  let tombstoneMaxSeq = 0;
   try {
-    retracted = Number(
+    retractedEvidence = Number(
       db
         .prepare("SELECT COUNT(*) AS n FROM evidence WHERE scope_id = ? AND status <> 'active'")
         .get<{ n: number }>(scopeId)?.n ?? 0,
     );
   } catch {
-    retracted = -1;
+    retractedEvidence = -1;
   }
   try {
-    tombstones = Number(
+    retractedBeliefs = Number(
       db
-        .prepare("SELECT COUNT(*) AS n FROM tombstones WHERE scope_id = ?")
+        .prepare(
+          "SELECT COUNT(*) AS n FROM beliefs WHERE scope_id = ? AND standing IN ('retracted', 'superseded')",
+        )
         .get<{ n: number }>(scopeId)?.n ?? 0,
     );
   } catch {
-    tombstones = 0;
+    retractedBeliefs = -1;
   }
-  return `${invGen}:${retracted}:${tombstones}`;
+  try {
+    const row = db
+      .prepare("SELECT COUNT(*) AS n, COALESCE(MAX(seq), 0) AS m FROM tombstones WHERE scope_id = ?")
+      .get<{ n: number; m: number }>(scopeId);
+    tombstoneCount = Number(row?.n ?? 0);
+    tombstoneMaxSeq = Number(row?.m ?? 0);
+  } catch {
+    tombstoneCount = 0;
+    tombstoneMaxSeq = 0;
+  }
+  return `${invGen}:${retractedEvidence}:${retractedBeliefs}:${tombstoneCount}:${tombstoneMaxSeq}`;
 }
 
 async function loadScopeDocumentsSnapshotOffThread(

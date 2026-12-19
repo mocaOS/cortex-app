@@ -15512,8 +15512,9 @@ function acceptsGzipEncoding(header: string | string[] | undefined): boolean {
     let q = 1;
     for (let index = 1; index < segments.length; index += 1) {
       const param = segments[index]?.trim() ?? "";
-      if (!param.startsWith("q=")) continue;
-      const parsed = Number(param.slice(2));
+      const match = /^q\s*=\s*(.+)$/u.exec(param);
+      if (!match) continue;
+      const parsed = Number(match[1]?.trim());
       if (Number.isFinite(parsed)) q = parsed;
     }
     if (name === "gzip" || name === "x-gzip") gzipQ = Math.max(gzipQ, q);
@@ -15581,7 +15582,7 @@ async function handleNodeRequest(
       outHeaders[key] = value;
     });
     let outPayload: Buffer = payload;
-    if (
+    const compressibleCandidate =
       method !== "HEAD" &&
       webResponse.status >= 200 &&
       webResponse.status <= 299 &&
@@ -15589,16 +15590,17 @@ async function handleNodeRequest(
       webResponse.status !== 304 &&
       !outHeaders["content-encoding"] &&
       payload.length >= GZIP_MIN_BYTES &&
-      isCompressibleContentType(outHeaders["content-type"]) &&
-      acceptsGzipEncoding(request.headers["accept-encoding"])
-    ) {
+      isCompressibleContentType(outHeaders["content-type"]);
+    if (compressibleCandidate) {
+      outHeaders["vary"] = appendVary(outHeaders["vary"], "Accept-Encoding");
+    }
+    if (compressibleCandidate && acceptsGzipEncoding(request.headers["accept-encoding"])) {
       try {
         const compressed = await gzipAsync(payload, GZIP_LEVEL);
         if (compressed.byteLength < payload.length) {
           outPayload = compressed;
           outHeaders["content-encoding"] = "gzip";
           outHeaders["content-length"] = String(compressed.byteLength);
-          outHeaders["vary"] = appendVary(outHeaders["vary"], "Accept-Encoding");
         }
       } catch {
         /* compression is best-effort; serve the raw payload */

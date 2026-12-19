@@ -873,10 +873,16 @@ function hydrateConflictGroups(
   }
 
   // Hydrate ONLY the page's claim keys — never the whole scope.
+  // Re-verify the conflict predicate on hydrated rows so a mid-flight resolution
+  // or retraction can never surface a single non-contested survivor as a dispute.
   const byClaim = loadLiveBeliefsByClaimKeys(engine, scopeId, pageKeys);
-  const presentKeys = pageKeys.filter(
-    (claimKey) => (byClaim.get(claimKey)?.length ?? 0) > 0,
-  );
+  const presentKeys = pageKeys.filter((claimKey) => {
+    const members = byClaim.get(claimKey);
+    if (!members || members.length === 0) return false;
+    if (members.some((belief) => belief.standing === "contested")) return true;
+    const distinct = new Set(members.map((belief) => belief.normalizedContent));
+    return distinct.size >= 2;
+  });
   if (presentKeys.length === 0) {
     return { scopeId, totalGroups, offset, limit, hasMore, conflicts: [] };
   }
