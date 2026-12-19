@@ -223,6 +223,8 @@ interface ResolvedConfig {
   baseUrl: string;
   mcpUrl: string;
   scopeId: string;
+  /** True only when the operator passed a non-empty `--scope` / `scopeId`. */
+  scopeExplicit: boolean;
   apiKey?: string;
   dryRun: boolean;
 }
@@ -305,10 +307,12 @@ function resolveConfig(options: HarnessInstallOptions): ResolvedConfig {
   if (!/^https?:\/\/[^\s]+$/u.test(baseUrl)) {
     throw new Error(`cortexUrl must be an http(s) URL, got "${raw}"`);
   }
+  const explicitScope = options.scopeId?.trim();
   return {
     baseUrl,
     mcpUrl: `${baseUrl}/mcp`,
-    scopeId: options.scopeId?.trim() || CORTEX_DEFAULT_SCOPE,
+    scopeId: explicitScope && explicitScope.length > 0 ? explicitScope : CORTEX_DEFAULT_SCOPE,
+    scopeExplicit: Boolean(explicitScope && explicitScope.length > 0),
     ...(options.apiKey !== undefined ? { apiKey: options.apiKey } : {}),
     dryRun: options.dryRun ?? false,
   };
@@ -584,16 +588,20 @@ function installPi(paths: HarnessPaths, config: ResolvedConfig): HarnessFilePlan
 
 function installHermes(paths: HarnessPaths, config: ResolvedConfig): HarnessFilePlan[] {
   const sidecar = readJson(paths.hermesSidecar);
-  const sidecarNext = mergeJson(sidecar, {
-    url: config.baseUrl,
-    scope: config.scopeId,
-  });
+  // Hermes's `CortexConfig.resolve` treats ANY `scope` key in `cortex.json` as
+  // an explicit operator pin. Only write `scope` when the operator actually
+  // passed one, so a fresh install stays unpinned (OB-17: reads default to all
+  // authorized scopes, writes default to `private`) and an existing custom
+  // scope is never clobbered back to `private`.
+  const sidecarPatch: JsonObject = { url: config.baseUrl };
+  if (config.scopeExplicit) sidecarPatch.scope = config.scopeId;
+  const sidecarNext = mergeJson(sidecar, sidecarPatch);
   const statusPath = join(paths.hermesPluginDir, "status.json");
-  const status = {
+  const status: JsonObject = {
     provider: "cortex",
     version: "2.1.3",
     url: config.baseUrl,
-    scope: config.scopeId,
+    ...(config.scopeExplicit ? { scope: config.scopeId } : {}),
     entry: "__init__.py",
   };
   return [

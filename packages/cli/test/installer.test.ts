@@ -370,9 +370,21 @@ describe("install hermes", () => {
     const config = readJson(sidecar);
     expect(config.cli).toBe("/usr/local/bin/cortex");
     expect(config.url).toBe("http://127.0.0.1:8787");
-    expect(config.scope).toBe("private");
+    // No --scope: Hermes must stay unpinned so reads default to all authorized
+    // scopes (OB-17). Any `scope` key in cortex.json pins recall.
+    expect("scope" in config).toBe(false);
+    expect(config.scope).toBeUndefined();
     const status = readJson(join(home, ".hermes", "plugins", "cortex", "status.json"));
     expect(status.provider).toBe("cortex");
+    expect("scope" in status).toBe(false);
+
+    const firstSidecar = readFileSync(sidecar, "utf8");
+    const firstStatus = readFileSync(join(home, ".hermes", "plugins", "cortex", "status.json"), "utf8");
+    installHarness("hermes", { homeDir: home, projectDir: project });
+    expect(readFileSync(sidecar, "utf8")).toBe(firstSidecar);
+    expect(readFileSync(join(home, ".hermes", "plugins", "cortex", "status.json"), "utf8")).toBe(
+      firstStatus,
+    );
 
     uninstallHarness("hermes", { homeDir: home, projectDir: project });
     const after = readJson(sidecar);
@@ -380,6 +392,59 @@ describe("install hermes", () => {
     expect(after.scope).toBeUndefined();
     expect(after.cli).toBe("/usr/local/bin/cortex");
     expect(existsSync(join(home, ".hermes", "plugins", "cortex", "status.json"))).toBe(false);
+  });
+
+  test("preserves an existing custom scope and user keys when --scope is omitted", () => {
+    const home = tempDir("cortex-install-hermes-keep-home-");
+    const project = tempDir("cortex-install-hermes-keep-project-");
+    mkdirSync(join(home, ".hermes", "plugins", "cortex"), { recursive: true });
+    const sidecar = join(home, ".hermes", "cortex.json");
+    writeJson(sidecar, { scope: "scope:team:existing", timeout_s: 12 });
+
+    installHarness("hermes", { homeDir: home, projectDir: project });
+    const config = readJson(sidecar);
+    expect(config.scope).toBe("scope:team:existing");
+    expect(config.timeout_s).toBe(12);
+    expect(config.url).toBe("http://127.0.0.1:8787");
+  });
+
+  test("writes an explicit --scope to cortex.json and status.json, and uninstall cleans up", () => {
+    const home = tempDir("cortex-install-hermes-pin-home-");
+    const project = tempDir("cortex-install-hermes-pin-project-");
+    mkdirSync(join(home, ".hermes", "plugins", "cortex"), { recursive: true });
+    const sidecar = join(home, ".hermes", "cortex.json");
+    const statusPath = join(home, ".hermes", "plugins", "cortex", "status.json");
+    writeJson(sidecar, { cli: "/usr/local/bin/cortex", timeout_s: 12 });
+
+    installHarness("hermes", {
+      homeDir: home,
+      projectDir: project,
+      scopeId: "scope:team:platform",
+    });
+    const config = readJson(sidecar);
+    expect(config.url).toBe("http://127.0.0.1:8787");
+    expect(config.scope).toBe("scope:team:platform");
+    expect(config.cli).toBe("/usr/local/bin/cortex");
+    expect(config.timeout_s).toBe(12);
+    const status = readJson(statusPath);
+    expect(status.provider).toBe("cortex");
+    expect(status.scope).toBe("scope:team:platform");
+
+    const firstSidecar = readFileSync(sidecar, "utf8");
+    installHarness("hermes", {
+      homeDir: home,
+      projectDir: project,
+      scopeId: "scope:team:platform",
+    });
+    expect(readFileSync(sidecar, "utf8")).toBe(firstSidecar);
+
+    uninstallHarness("hermes", { homeDir: home, projectDir: project });
+    const after = readJson(sidecar);
+    expect(after.url).toBeUndefined();
+    expect(after.scope).toBeUndefined();
+    expect(after.cli).toBe("/usr/local/bin/cortex");
+    expect(after.timeout_s).toBe(12);
+    expect(existsSync(statusPath)).toBe(false);
   });
 });
 
