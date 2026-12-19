@@ -20,6 +20,7 @@ import { sha256Hex, type PrincipalKeypair } from "@mocaos/cortex-core";
 import { CompilerLlmError, type CompilerFetch } from "../src/llm.ts";
 import {
   JPEG_RESCUE_CODEC,
+  JPEG_RESCUE_MIN_PARTIAL_MCU_COVERAGE,
   JPEG_RESCUE_TRANSFORM,
   JpegRescueError,
   rescueJpegToPng,
@@ -28,6 +29,7 @@ import {
   OpenAICompatibleVisionClient,
   VISION_PROMPT_HASH,
   VISION_RESCUE_CODEC,
+  VISION_RESCUE_PARTIAL_TRANSFORM,
   VISION_RESCUE_TRANSFORM,
   VisionBackfillWorker,
   rescuePromptHash,
@@ -250,6 +252,8 @@ interface CodecFixtures {
   malformedInScan0x99: Uint8Array;
   malformedAfterScan0x99: Uint8Array;
   prematureEnd: Uint8Array;
+  slightlyTruncatedWith0x99: Uint8Array;
+  heavilyTruncated: Uint8Array;
 }
 
 function buildCodecFixtures(): CodecFixtures {
@@ -273,12 +277,25 @@ function buildCodecFixtures(): CodecFixtures {
     cleanWithIcc.subarray(eoiStart),
   );
   const prematureEnd = cleanWithIcc.subarray(0, cleanWithIcc.byteLength - 256);
+  // ~6% tail truncated with an in-scan 0x99, like the corrupt EPUB JPEG:
+  // decodes well above the 0.80 MCU coverage floor.
+  const slightlyTruncatedWith0x99 = malformedInScan0x99.subarray(
+    0,
+    Math.floor(malformedInScan0x99.byteLength * 0.94),
+  );
+  // Truncated at 40%: far below the 0.80 floor, must still fail closed.
+  const heavilyTruncated = cleanWithIcc.subarray(
+    0,
+    Math.floor(cleanWithIcc.byteLength * 0.4),
+  );
   return {
     cleanWithIcc,
     malformedHeader0x99,
     malformedInScan0x99,
     malformedAfterScan0x99,
     prematureEnd,
+    slightlyTruncatedWith0x99,
+    heavilyTruncated,
   };
 }
 
@@ -427,6 +444,56 @@ function expectQuadrantsMatch(rgb: Uint8Array, width: number, height: number): v
       expect(Math.abs(actual - expected)).toBeLessThanOrEqual(3);
     }
   }
+}
+
+function regionMean(
+  rgb: Uint8Array,
+  width: number,
+  x0: number,
+  x1: number,
+  y0: number,
+  y1: number,
+): [number, number, number] {
+  const sums = [0, 0, 0];
+  let count = 0;
+  for (let y = y0; y < y1; y += 1) {
+    for (let x = x0; x < x1; x += 1) {
+      const index = (y * width + x) * 3;
+      for (let channel = 0; channel < 3; channel += 1) {
+        sums[channel] = (sums[channel] as number) + (rgb[index + channel] as number);
+      }
+      count += 1;
+    }
+  }
+  return [
+    Math.round((sums[0] as number) / count),
+    Math.round((sums[1] as number) / count),
+    Math.round((sums[2] as number) / count),
+  ];
+}
+
+/** Asserts the undecoded bottom tail is neutral mid-gray, never bright green. */
+function expectNeutralGrayTail(rgb: Uint8Array, width: number, height: number): void {
+  for (let y = height - 8; y < height; y += 1) {
+    for (let x = 0; x < width; x += 1) {
+      const index = (y * width + x) * 3;
+      expect(Math.abs((rgb[index] as number) - 128)).toBeLessThanOrEqual(1);
+      expect(Math.abs((rgb[index + 1] as number) - 128)).toBeLessThanOrEqual(1);
+      expect(Math.abs((rgb[index + 2] as number) - 128)).toBeLessThanOrEqual(1);
+    }
+  }
+  // No bright-green YCbCr(0,0,0) artifact in the undecoded tail region.
+  let brightGreen = 0;
+  for (let y = height - 8; y < height; y += 1) {
+    for (let x = 0; x < width; x += 1) {
+      const index = (y * width + x) * 3;
+      const r = rgb[index] as number;
+      const g = rgb[index + 1] as number;
+      const b = rgb[index + 2] as number;
+      if (g > 100 && r < 30 && b < 30) brightGreen += 1;
+    }
+  }
+  expect(brightGreen).toBe(0);
 }
 
 /* --------------------------------------------------------------- provider */
@@ -813,6 +880,8 @@ describe("V2 — pure-TS JPEG→PNG rescue codec", () => {
       expect({ label, codec: result.codec }).toEqual({ label, codec: JPEG_RESCUE_CODEC });
       expect(result.width).toBe(128);
       expect(result.height).toBe(128);
+      expect(result.partial).toBe(false);
+      expect(result.mcuCoverage).toBe(1);
       expect(result.pngSha256).toBe(sha256Bytes(result.pngBytes));
       expect(Buffer.from(result.pngBase64, "base64").equals(Buffer.from(result.pngBytes))).toBe(
         true,
@@ -823,11 +892,57 @@ describe("V2 — pure-TS JPEG→PNG rescue codec", () => {
     }
   });
 
-  test("rejects truncated/incomplete and progressive SOF2 inputs (fail closed, no blank pixels)", async () => {
-    expect(FIXTURES.prematureEnd.byteLength).toBeLessThan(FIXTURES.cleanWithIcc.byteLength);
-    expect(await rescueErrorCode(rescueJpegToPng(FIXTURES.prematureEnd))).toBe("jpeg.incomplete");
+  test("rejects heavily truncated, strict opt-out truncated and progressive SOF2 inputs (fail closed, no blank pixels)", async () => {
+    expect(JPEG_RESCUE_MIN_PARTIAL_MCU_COVERAGE).toBe(0.8);
+    expect(FIXTURES.heavilyTruncated.byteLength).toBeLessThan(FIXTURES.cleanWithIcc.byteLength);
+    // Heavily truncated (~40% kept) is far below the 0.80 coverage floor.
+    expect(await rescueErrorCode(rescueJpegToPng(FIXTURES.heavilyTruncated))).toBe(
+      "jpeg.incomplete",
+    );
+    // Strict opt-out: even a ~95%-decoded truncated JPEG fails closed.
+    expect(
+      await rescueErrorCode(rescueJpegToPng(FIXTURES.prematureEnd, { allowPartial: false })),
+    ).toBe("jpeg.incomplete");
+    expect(
+      await rescueErrorCode(
+        rescueJpegToPng(FIXTURES.slightlyTruncatedWith0x99, { allowPartial: false }),
+      ),
+    ).toBe("jpeg.incomplete");
+    // Raising the coverage floor above the decoded ratio also fails closed.
+    expect(
+      await rescueErrorCode(
+        rescueJpegToPng(FIXTURES.slightlyTruncatedWith0x99, { minPartialMcuCoverage: 0.99 }),
+      ),
+    ).toBe("jpeg.incomplete");
     const progressive = toProgressiveSof2(FIXTURES.cleanWithIcc);
     expect(await rescueErrorCode(rescueJpegToPng(progressive))).toBe("jpeg.unsupported");
+  });
+
+  test("accepts slightly truncated 0x99 JPEG under the partial policy with neutral gray tail (no green bars)", async () => {
+    expect(FIXTURES.slightlyTruncatedWith0x99.byteLength).toBeLessThan(
+      FIXTURES.malformedInScan0x99.byteLength,
+    );
+    const result = await rescueJpegToPng(FIXTURES.slightlyTruncatedWith0x99);
+    expect(result.partial).toBe(true);
+    expect(result.mcuCoverage).toBeGreaterThanOrEqual(
+      JPEG_RESCUE_MIN_PARTIAL_MCU_COVERAGE,
+    );
+    expect(result.mcuCoverage).toBeGreaterThanOrEqual(0.85);
+    expect(result.mcuCoverage).toBeLessThan(1);
+    expect(result.skippedMarkers).toBeGreaterThanOrEqual(1);
+    expect(result.width).toBe(128);
+    expect(result.height).toBe(128);
+    expect(result.pngSha256).toBe(sha256Bytes(result.pngBytes));
+    const decoded = decodeRgbPng(result.pngBytes);
+    // Intact upper quadrants decode cleanly to their expected colors.
+    const topLeft = regionMean(decoded.rgb, decoded.width, 0, 64, 0, 64);
+    const topRight = regionMean(decoded.rgb, decoded.width, 64, 128, 0, 64);
+    for (let channel = 0; channel < 3; channel += 1) {
+      expect(Math.abs((topLeft[channel] as number) - (EXPECTED_QUADRANT_MEANS[0] as number[])[channel]!)).toBeLessThanOrEqual(3);
+      expect(Math.abs((topRight[channel] as number) - (EXPECTED_QUADRANT_MEANS[1] as number[])[channel]!)).toBeLessThanOrEqual(3);
+    }
+    // Undecoded tail is neutral gray, never the (0,135,0) green artifact.
+    expectNeutralGrayTail(decoded.rgb, decoded.width, decoded.height);
   });
 
   test("enforces input, pixel, output, abort and deadline bounds", async () => {
@@ -961,6 +1076,8 @@ describe("V2 — worker rescues rejected JPEG and replays from the rescue cache"
         visionRescueSentSha256: sentPngSha,
         visionRescueSentMimeType: "image/png",
       });
+      expect(evidence.metadata.visionRescuePartial).toBeUndefined();
+      expect(evidence.metadata.visionRescueMcuCoverage).toBeUndefined();
       expect(engine.derivations).toEqual([
         {
           scopeId: SCOPE,
@@ -1006,9 +1123,131 @@ describe("V2 — worker rescues rejected JPEG and replays from the rescue cache"
         visionRescueSentSha256: sentPngSha,
         visionRescueSentMimeType: "image/png",
       });
+      expect(replayMeta.visionRescuePartial).toBeUndefined();
       expect(store.blobs.get(row.imageSha256)?.dataBase64).toBe(originalBase64);
     });
   }
+
+  test("partial rescue: truncated 0x99 JPEG → PNG retry with partial metadata, distinct cache namespace, replay 0 calls", async () => {
+    const fixture = FIXTURES.slightlyTruncatedWith0x99;
+    const store = new RescueFakeStore();
+    const row = store.seed({ id: "vi_rescue_partial", bytes: fixture });
+    const provider = rescueProvider();
+    const { engine, worker } = workerFor(store, provider.fetchImpl);
+
+    const report = await worker.run({ scopeId: SCOPE, concurrency: 1 });
+    expect(report.imagesCaptioned).toBe(1);
+    expect(report.imagesFailed).toBe(0);
+    expect(report.modelCalls).toBe(2);
+    expect(report.cacheHits).toBe(0);
+
+    expect(provider.calls).toHaveLength(2);
+    const firstCall = provider.calls[0] as ProviderCall;
+    const secondCall = provider.calls[1] as ProviderCall;
+    expect(firstCall.mimeType).toBe("image/jpeg");
+    expect(secondCall.mimeType).toBe("image/png");
+    const sentPng = new Uint8Array(Buffer.from(secondCall.base64, "base64"));
+    const sentPngSha = sha256Bytes(sentPng);
+    const sentDecoded = decodeRgbPng(sentPng);
+    const topLeft = regionMean(sentDecoded.rgb, sentDecoded.width, 0, 64, 0, 64);
+    const topRight = regionMean(sentDecoded.rgb, sentDecoded.width, 64, 128, 0, 64);
+    for (let channel = 0; channel < 3; channel += 1) {
+      expect(Math.abs((topLeft[channel] as number) - (EXPECTED_QUADRANT_MEANS[0] as number[])[channel]!)).toBeLessThanOrEqual(3);
+      expect(Math.abs((topRight[channel] as number) - (EXPECTED_QUADRANT_MEANS[1] as number[])[channel]!)).toBeLessThanOrEqual(3);
+    }
+    expectNeutralGrayTail(sentDecoded.rgb, sentDecoded.width, sentDecoded.height);
+
+    // Original blob bytes / MIME / SHA stay untouched.
+    const originalBase64 = Buffer.from(fixture).toString("base64");
+    const blob = store.blobs.get(row.imageSha256);
+    expect(blob?.mimeType).toBe("image/jpeg");
+    expect(blob?.dataBase64).toBe(originalBase64);
+    expect(row.status).toBe("captioned");
+
+    // Derived evidence carries original media + partial rescue provenance.
+    expect(engine.evidence).toHaveLength(1);
+    const evidence = engine.evidence[0]?.input as Record<string, any>;
+    expect(evidence.media).toMatchObject({
+      mimeType: "image/jpeg",
+      dataBase64: originalBase64,
+      sha256: row.imageSha256,
+    });
+    expect(evidence.metadata).toMatchObject({
+      visionRescueTransform: VISION_RESCUE_TRANSFORM,
+      visionRescueCodec: VISION_RESCUE_CODEC,
+      visionRescueSentSha256: sentPngSha,
+      visionRescueSentMimeType: "image/png",
+      visionRescuePartial: true,
+    });
+    expect(typeof evidence.metadata.visionRescueMcuCoverage).toBe("number");
+    expect(evidence.metadata.visionRescueMcuCoverage).toBeGreaterThanOrEqual(0.8);
+    expect(evidence.metadata.visionRescueMcuCoverage).toBeLessThanOrEqual(1);
+    expect(engine.derivations).toEqual([
+      {
+        scopeId: SCOPE,
+        childEvidenceId: engine.evidence[0]?.id ?? "",
+        parentEvidenceId: "ev_parent",
+        strength: "strict",
+      },
+    ]);
+
+    // Distinct cache namespace: never confused with a full rescue or plain caption.
+    const partialHash = rescuePromptHash(
+      VISION_PROMPT_HASH,
+      VISION_RESCUE_PARTIAL_TRANSFORM,
+    );
+    const fullRescueHash = rescuePromptHash(VISION_PROMPT_HASH);
+    expect(partialHash).not.toBe(fullRescueHash);
+    expect(store.putEntries).toHaveLength(1);
+    expect(store.putEntries[0]?.promptHash).toBe(partialHash);
+    expect(
+      store.getCachedCaption(SCOPE, row.imageSha256, "rescue-vision", VISION_PROMPT_HASH),
+    ).toBeUndefined();
+    expect(
+      store.getCachedCaption(SCOPE, row.imageSha256, "rescue-vision", fullRescueHash),
+    ).toBeUndefined();
+    const cachedRecord = store.getCachedCaption(
+      SCOPE,
+      row.imageSha256,
+      "rescue-vision",
+      partialHash,
+    );
+    expect(cachedRecord).toBeDefined();
+    expect(JSON.parse(cachedRecord?.captionJson ?? "{}")).toMatchObject({
+      visionRescuePartial: true,
+      visionRescueTransform: VISION_RESCUE_TRANSFORM,
+      visionRescueSentSha256: sentPngSha,
+    });
+
+    // Replay a second row with the same image SHA: partial rescue cache hit, 0 calls.
+    const replayRow = store.seed({
+      id: "vi_rescue_partial_replay",
+      bytes: fixture,
+      sha: row.imageSha256,
+      parentSourceUri: "upload://other-doc.pdf",
+      parentEvidenceId: "ev_parent_other",
+    });
+    const replayReport = await worker.run({ scopeId: SCOPE, concurrency: 1 });
+    expect(replayReport.modelCalls).toBe(0);
+    expect(replayReport.cacheHits).toBe(1);
+    expect(replayReport.imagesCaptioned).toBe(1);
+    expect(provider.calls).toHaveLength(2);
+    expect(replayRow.status).toBe("captioned");
+    expect(engine.evidence).toHaveLength(2);
+    const replayMeta = (engine.evidence[1]?.input as Record<string, any>)?.metadata as Record<
+      string,
+      unknown
+    >;
+    expect(replayMeta).toMatchObject({
+      visionRescueTransform: VISION_RESCUE_TRANSFORM,
+      visionRescueCodec: VISION_RESCUE_CODEC,
+      visionRescueSentSha256: sentPngSha,
+      visionRescueSentMimeType: "image/png",
+      visionRescuePartial: true,
+    });
+    expect(typeof replayMeta.visionRescueMcuCoverage).toBe("number");
+    expect(store.blobs.get(row.imageSha256)?.dataBase64).toBe(originalBase64);
+  });
 
   test("duplicate image_sha256 rows share ONE rescue decode and ONE PNG retry", async () => {
     const store = new RescueFakeStore();
@@ -1047,9 +1286,9 @@ describe("V2 — worker rescues rejected JPEG and replays from the rescue cache"
     }
   });
 
-  test("prematureEnd and progressive SOF2 JPEGs fail closed permanently with 1 call only", async () => {
+  test("heavily truncated and progressive SOF2 JPEGs fail closed permanently with 1 call only", async () => {
     const cases: Array<[string, Uint8Array]> = [
-      ["prematureEnd", FIXTURES.prematureEnd],
+      ["heavilyTruncated", FIXTURES.heavilyTruncated],
       ["progressiveSof2", toProgressiveSof2(FIXTURES.cleanWithIcc)],
     ];
     for (const [label, fixture] of cases) {

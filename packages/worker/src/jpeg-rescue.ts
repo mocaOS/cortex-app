@@ -21,7 +21,12 @@
  *  - baseline sequential 8-bit SOF0 with 1 (gray) or 3 (YCbCr) components
  *    only; progressive SOF2, arithmetic, 12/16-bit, CMYK/4-component and
  *    non-interleaved multi-scan baseline fail closed;
- *  - truncated/incomplete scans are rejected (`jpeg.incomplete`), never filled.
+ *  - truncated/incomplete scans are accepted only when an explicit conservative
+ *    partial-decode policy is satisfied (`allowPartial`, default `true`, and
+ *    decoded MCU coverage >= `JPEG_RESCUE_MIN_PARTIAL_MCU_COVERAGE`, default
+ *    `0.80`); otherwise the decode fails closed with `jpeg.incomplete`.
+ *    Undecoded trailing MCUs are pre-filled with neutral mid-gray (128) so
+ *    YCbCr→RGB turns them into `(128, 128, 128)`, never bright green.
  *
  * The decoder is a port of the v-codec feasibility prototype
  * (`packages/parsers/test/support/jpeg-baseline-prototype.ts`), made async and
@@ -39,6 +44,8 @@ export const JPEG_RESCUE_DEFAULT_MAX_OUTPUT_BYTES = 10_485_760;
 export const JPEG_RESCUE_DEFAULT_MAX_PIXELS = 16_777_216;
 export const JPEG_RESCUE_DEFAULT_DEADLINE_MS = 5_000;
 export const JPEG_RESCUE_YIELD_MCU_ROWS = 8;
+/** Minimum decoded MCU ratio required to accept a truncated/incomplete scan. */
+export const JPEG_RESCUE_MIN_PARTIAL_MCU_COVERAGE = 0.8;
 
 export type JpegRescueErrorCode =
   | "jpeg.invalid_input"
@@ -69,6 +76,14 @@ export interface JpegRescueOptions {
   maxOutputBytes?: number;
   maxPixels?: number;
   deadlineMs?: number;
+  /**
+   * Accept a truncated/incomplete scan when decoded MCU coverage is at least
+   * `minPartialMcuCoverage`. Default `true` for rescue; `false` preserves
+   * strict fail-closed behavior.
+   */
+  allowPartial?: boolean;
+  /** Minimum decoded MCU ratio required for a partial decode, clamped to `(0, 1]`. */
+  minPartialMcuCoverage?: number;
 }
 
 export interface JpegRescueResult {
@@ -78,6 +93,10 @@ export interface JpegRescueResult {
   width: number;
   height: number;
   skippedMarkers: number;
+  /** True when the scan was truncated and decoded under the partial policy. */
+  partial: boolean;
+  /** Decoded MCU ratio (1 for complete images, 4-decimal rounded when partial). */
+  mcuCoverage: number;
   transform: typeof JPEG_RESCUE_TRANSFORM;
   codec: typeof JPEG_RESCUE_CODEC;
 }
@@ -199,9 +218,10 @@ class BitReader {
         this.pendingMarker = next;
         return false;
       }
-      if (next === 0x99) {
-        // Tolerant extension: stray unsupported marker injected inside scan
-        // data; skip the two marker bytes and continue reading entropy data.
+      if (next >= 0x02 && next <= 0xbf) {
+        // Tolerant extension: stray reserved/unsupported marker (e.g. 0x99)
+        // injected inside scan data; skip the two marker bytes and continue
+        // reading entropy data. Structural markers are >= 0xC0.
         this.pos = nextPos + 1;
         this.skippedUnknown += 1;
         continue;
@@ -274,7 +294,7 @@ class BitReader {
       }
       this.pos = markerPos + 1;
       if (marker >= 0xd0 && marker <= 0xd7) return marker;
-      if (marker === 0x99) {
+      if (marker >= 0x02 && marker <= 0xbf) {
         this.skippedUnknown += 1;
         continue;
       }
@@ -368,9 +388,9 @@ class MarkerParser {
       const payloadStart = m + 3;
       const payloadEnd = m + 1 + length;
       if (payloadEnd > buf.length) {
-        if (marker === 0x99) {
-          // Unsupported marker without a usable segment length: skip only the
-          // two marker bytes and resume parsing at the next marker boundary.
+        if (marker >= 0x02 && marker <= 0xbf) {
+          // Reserved/unsupported marker without a usable segment length: skip
+          // only the two marker bytes and resume at the next marker boundary.
           this.pos = m + 1;
           return { marker, payloadStart: m + 1, payloadEnd: m + 1, next: m + 1 };
         }
@@ -418,12 +438,20 @@ interface DecodeResult {
   /** RGB triples, 3 * width * height */
   rgb: Uint8Array;
   skippedMarkers: number;
+  partial: boolean;
+  mcuCoverage: number;
+}
+
+interface PartialDecodePolicy {
+  allowPartial: boolean;
+  minPartialMcuCoverage: number;
 }
 
 async function decodeBaselineJpegAsync(
   input: Uint8Array,
   maxPixels: number,
   runtime: DecodeRuntime,
+  partialPolicy: PartialDecodePolicy,
 ): Promise<DecodeResult> {
   if (input.byteLength < 4 || input[0] !== 0xff || input[1] !== 0xd8) {
     throw new JpegRescueError("jpeg.invalid_input", "not a JPEG (missing SOI)");
@@ -458,8 +486,9 @@ async function decodeBaselineJpegAsync(
     }
     if (marker === 0xd8) continue;
     if (marker === 0x01 || (marker >= 0xd0 && marker <= 0xd7)) continue;
-    if (marker === 0x99) {
-      // Unsupported marker in header: skip its stated segment length if sane.
+    if (marker >= 0x02 && marker <= 0xbf) {
+      // Reserved/unsupported marker in header (e.g. 0x99): skip its stated
+      // segment length when sane, or just the marker bytes when it overshoots.
       skippedMarkers += 1;
       continue;
     }
@@ -634,7 +663,9 @@ async function decodeBaselineJpegAsync(
         comp.blocksPerCol = mcuRows * comp.v;
         comp.planeWidth = comp.blocksPerLine * 8;
         comp.planeHeight = comp.blocksPerCol * 8;
-        comp.plane = new Int16Array(comp.planeWidth * comp.planeHeight);
+        // Neutral mid-gray: Y=128, Cb=128, Cr=128 → RGB (128,128,128), so any
+        // undecoded trailing MCU renders cleanly gray, never bright green.
+        comp.plane = new Int16Array(comp.planeWidth * comp.planeHeight).fill(128);
       }
       const reader = new BitReader(input, seg.next, input.length);
       const dcPred = new Map<ComponentSpec, number>();
@@ -647,6 +678,8 @@ async function decodeBaselineJpegAsync(
           ? mcuCols * maxH // grayscale single component: h=v=1 typically
           : mcuCols;
       const rows = scanComps.length === 1 && components.length === 1 ? mcuRows * maxV : mcuRows;
+      const totalMcus = rows * mcusPerRow;
+      let decodedMcus = 0;
       let mcuIndex = 0;
       let incomplete = false;
       let sinceRestart = 0;
@@ -754,15 +787,28 @@ async function decodeBaselineJpegAsync(
             }
           }
           mcuIndex += 1;
+          decodedMcus += 1;
           sinceRestart += 1;
         }
       }
-      // If incomplete, reject (no silent blank/gray substitution)
+      // Conservative partial-decode policy: an incomplete scan is rejected
+      // unless explicitly allowed AND enough MCUs decoded cleanly.
+      let partial = false;
+      let mcuCoverage = 1;
       if (incomplete) {
-        throw new JpegRescueError(
-          "jpeg.incomplete",
-          "scan ended before all MCUs decoded (incomplete)",
-        );
+        const ratio = totalMcus > 0 ? decodedMcus / totalMcus : 0;
+        if (
+          !partialPolicy.allowPartial ||
+          decodedMcus === 0 ||
+          ratio < partialPolicy.minPartialMcuCoverage
+        ) {
+          throw new JpegRescueError(
+            "jpeg.incomplete",
+            `scan ended before all MCUs decoded (incomplete: ${decodedMcus}/${totalMcus} MCUs, coverage ${ratio.toFixed(4)})`,
+          );
+        }
+        partial = true;
+        mcuCoverage = Number(ratio.toFixed(4));
       }
       // Build RGB
       const rgb = new Uint8Array(width * height * 3);
@@ -829,7 +875,7 @@ async function decodeBaselineJpegAsync(
         }
       }
       skippedMarkers += reader.skippedUnknown;
-      return { width, height, rgb, skippedMarkers };
+      return { width, height, rgb, skippedMarkers, partial, mcuCoverage };
     }
     // APPn / COM / DRI unknown: skip via segment length (parser already advanced)
   }
@@ -970,6 +1016,13 @@ export async function rescueJpegToPng(
   );
   const maxPixels = resolveLimit(options.maxPixels, JPEG_RESCUE_DEFAULT_MAX_PIXELS);
   const deadlineMs = resolveLimit(options.deadlineMs, JPEG_RESCUE_DEFAULT_DEADLINE_MS);
+  const allowPartial = options.allowPartial !== false;
+  const minPartialMcuCoverage =
+    typeof options.minPartialMcuCoverage === "number" &&
+    Number.isFinite(options.minPartialMcuCoverage) &&
+    options.minPartialMcuCoverage > 0
+      ? Math.min(1, options.minPartialMcuCoverage)
+      : JPEG_RESCUE_MIN_PARTIAL_MCU_COVERAGE;
   const signal = options.signal;
 
   if (signal?.aborted) {
@@ -992,7 +1045,10 @@ export async function rescueJpegToPng(
       deadlineMs,
     };
     checkRuntime(runtime);
-    const decoded = await decodeBaselineJpegAsync(jpegBytes, maxPixels, runtime);
+    const decoded = await decodeBaselineJpegAsync(jpegBytes, maxPixels, runtime, {
+      allowPartial,
+      minPartialMcuCoverage,
+    });
     const pngBytes = await encodeRgbPngAsync(
       decoded.width,
       decoded.height,
@@ -1015,6 +1071,8 @@ export async function rescueJpegToPng(
       width: decoded.width,
       height: decoded.height,
       skippedMarkers: decoded.skippedMarkers,
+      partial: decoded.partial,
+      mcuCoverage: decoded.mcuCoverage,
       transform: JPEG_RESCUE_TRANSFORM,
       codec: JPEG_RESCUE_CODEC,
     };

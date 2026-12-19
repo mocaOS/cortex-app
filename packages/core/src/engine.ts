@@ -47,11 +47,12 @@ import {
   queryFtsWithInlineContent,
 } from "./fts-fast.ts";
 import {
-  countCanonicalScopeDocuments,
+  documentKeySql,
   listScopeDocuments,
   promoteAutoGraphUncapped,
   queryGraphCore,
   queryGraphNeighborhood,
+  type ColdQuerySpec,
   type GraphCoreOptions,
   type GraphCoreResult,
   type GraphNeighborhoodOptions,
@@ -239,7 +240,7 @@ import {
   type DecisionPolicy,
 } from "./decision.ts";
 import type { RerankCallOptions, Reranker } from "./reranker.ts";
-import { openDatabase, type DatabaseHandle } from "./sqlite.ts";
+import { bindParams, openDatabase, type DatabaseHandle } from "./sqlite.ts";
 import { InMemoryVectorIndex } from "./vector-index.ts";
 import {
   ALL_SCOPES_WILDCARD,
@@ -2310,6 +2311,199 @@ interface BeliefRow {
    */
   signed_integrity?: string | null;
   metadata_json: string | null;
+}
+
+/**
+ * Raw-row contract for the full `graphInspect()` read (`GET /v1/graph?scope=`).
+ *
+ * The five read-only SQL statements below are shared verbatim by the
+ * synchronous `graphInspect()` path and the off-thread cold-reader plan, so the
+ * worker and the main thread can never drift:
+ *
+ *  - `entities` — the scope's ranked entity nodes;
+ *  - `contested` — ONLY the contested belief rows, seeking
+ *    `idx_beliefs_scope_status (scope_id, standing)` instead of materializing
+ *    every live belief (173,950 rows → 5,927 on the production corpus).
+ *    `standing = 'contested'` already implies `NOT IN ('retracted',
+ *    'superseded')`, and `ORDER BY seq` matches `listBeliefs(scope.id)`;
+ *  - `stats_counts` — the plain per-table scope counts in one statement;
+ *  - `stats_documents` — the exact canonical document count
+ *    (`countCanonicalScopeDocuments` SQL: active rows with non-empty
+ *    `source_uri`, `vision://` captions folded under their parent). This is
+ *    deliberately NOT `readScopeDocumentsCoverage().totalDocuments`, which
+ *    folds NULL/empty `source_uri` to `evidence://<id>` and filters
+ *    `expired_at IS NULL`, so the two disagree on those edge rows;
+ *  - `stats_auto_entities` — distinct auto-extracted normalized names.
+ */
+export type GraphInspectBeliefRow = BeliefRow;
+
+export interface GraphInspectEntityRow {
+  id: string;
+  scope_id: string;
+  name: string;
+  normalized_name: string;
+  kind: string | null;
+  created_at: number;
+  created_by: string;
+}
+
+export interface GraphInspectStatsCountsRow {
+  evidence: number;
+  beliefs: number;
+  entities: number;
+  relations: number;
+  auto_entity_links: number;
+  tombstones: number;
+  derivations: number;
+}
+
+export interface GraphInspectRawRows {
+  entities: GraphInspectEntityRow[];
+  contested: GraphInspectBeliefRow[];
+  stats: {
+    counts: GraphInspectStatsCountsRow;
+    documents: number;
+    autoEntities: number;
+  };
+}
+
+/**
+ * Community slice shared between `planFullGraphInspect`, the materializer and
+ * the worker-side response builder. `communitiesCount` is reported as
+ * `stats.communities`; `communities` is omitted when the scope has none, so
+ * `GraphInspectResult` keeps its exact historic shape.
+ */
+export interface GraphInspectCommunitiesInfo {
+  communitiesCount: number;
+  communities?: NonNullable<GraphInspectResult["communities"]>;
+}
+
+/** Read-only worker plan for a full `graphInspect(scopeId)` response. */
+export interface FullGraphInspectPlan extends GraphInspectCommunitiesInfo {
+  scopeId: string;
+  queries: ColdQuerySpec[];
+}
+
+/** `{ success: true, ...result }` payload built from raw SQL rows. */
+export interface GraphInspectSuccessResponse extends GraphInspectResult {
+  success: true;
+}
+
+const FULL_GRAPH_INSPECT_ENTITIES_SQL = `SELECT e.*
+ FROM entities e
+ LEFT JOIN auto_entity_stats s
+   ON s.scope_id = e.scope_id AND s.normalized_name = e.normalized_name
+ WHERE e.scope_id = ?
+ ORDER BY CASE WHEN e.created_by = 'system:auto-kg' THEN 1 ELSE 0 END ASC,
+          COALESCE(s.doc_freq, 0) DESC,
+          e.normalized_name ASC`;
+
+const FULL_GRAPH_INSPECT_CONTESTED_SQL = `WITH contested AS MATERIALIZED (
+   SELECT * FROM beliefs WHERE scope_id = ? AND standing = 'contested'
+ ) SELECT * FROM contested ORDER BY seq`;
+
+/**
+ * The plain scope counters in one statement. A single SQL statement reads one
+ * consistent snapshot and gives the cold-reader worker one query id for all of
+ * them; every subquery is the exact `COUNT(*) WHERE scope_id = ?` the legacy
+ * `count(table)` helper issued.
+ */
+const FULL_GRAPH_INSPECT_STATS_COUNTS_SQL = `SELECT
+ (SELECT COUNT(*) FROM evidence WHERE scope_id = ?) AS evidence,
+ (SELECT COUNT(*) FROM beliefs WHERE scope_id = ?) AS beliefs,
+ (SELECT COUNT(*) FROM entities WHERE scope_id = ?) AS entities,
+ (SELECT COUNT(*) FROM relations WHERE scope_id = ?) AS relations,
+ (SELECT COUNT(*) FROM auto_entity_links WHERE scope_id = ?) AS auto_entity_links,
+ (SELECT COUNT(*) FROM tombstones WHERE scope_id = ?) AS tombstones,
+ (SELECT COUNT(*) FROM derivations WHERE scope_id = ?) AS derivations`;
+
+/**
+ * Canonical active-document count — byte-identical predicate to
+ * `countCanonicalScopeDocuments()` in `graph-queries.ts` (which is still what
+ * `/v1/graph?mode=stats` calls). Kept exact rather than reusing the document
+ * coverage snapshot because the two intentionally differ on NULL/empty
+ * `source_uri` and `expired_at` rows.
+ */
+const FULL_GRAPH_INSPECT_STATS_DOCUMENTS_SQL = `SELECT COUNT(DISTINCT ${documentKeySql("e")}) AS n
+ FROM evidence e
+ WHERE e.scope_id = ? AND e.status = 'active'
+   AND e.source_uri IS NOT NULL AND e.source_uri <> ''`;
+
+const FULL_GRAPH_INSPECT_STATS_AUTO_ENTITIES_SQL = `SELECT COUNT(DISTINCT normalized_name) AS n FROM auto_entity_links WHERE scope_id = ?`;
+
+/**
+ * Pure `{ entities, contested, stats, communities }` materializer shared by
+ * the synchronous `graphInspect()` path, `materializeFullGraphInspect()` and
+ * the cold-reader worker thread.
+ *
+ * Self-contained on purpose: it references no module-level helper, cache or
+ * engine state (only parameters, locals, and `JSON.parse`), so its source can
+ * be evaluated inside the inline worker and serialize the full
+ * `{ success: true, ...result }` payload off the HTTP event loop. Every field
+ * order mirrors `beliefFromRow()` / `graphInspect()` so the JSON is
+ * byte-for-byte identical.
+ */
+export function buildGraphInspectResponseFromRawRows(
+  scopeId: string,
+  rows: GraphInspectRawRows,
+  communitiesInfo?: GraphInspectCommunitiesInfo,
+): GraphInspectSuccessResponse {
+  const entities: EntityNode[] = rows.entities.map((row) => ({
+    id: row.id,
+    scopeId: row.scope_id,
+    name: row.name,
+    normalizedName: row.normalized_name,
+    ...(row.kind ? { kind: row.kind } : {}),
+    createdAt: row.created_at,
+    createdBy: row.created_by,
+  }));
+  const contested = rows.contested.map((row) => ({
+    id: row.id,
+    scopeId: row.scope_id,
+    kind: row.kind,
+    claimKey: row.claim_key,
+    content: row.content,
+    contentHash: row.content_hash,
+    normalizedContent: row.normalized_content,
+    normalizedClaim: row.normalized_claim,
+    integrity: row.integrity,
+    standing: row.standing,
+    authorPrincipalId: row.author_principal_id,
+    ownerPrincipalId: row.owner_principal_id,
+    ...(row.builder_model ? { builderModel: row.builder_model } : {}),
+    ...(row.builder_endpoint ? { builderEndpoint: row.builder_endpoint } : {}),
+    ...(row.valid_at !== null ? { validAt: row.valid_at } : {}),
+    ...(row.invalid_at !== null ? { invalidAt: row.invalid_at } : {}),
+    recordedAt: row.recorded_at,
+    ...(row.expired_at !== null ? { expiredAt: row.expired_at } : {}),
+    ...(row.superseded_by ? { supersededBy: row.superseded_by } : {}),
+    ...(row.supersedes_belief_id ? { supersedesBeliefId: row.supersedes_belief_id } : {}),
+    payloadHash: row.payload_hash,
+    signature: row.signature,
+    seq: row.seq,
+    ...(row.metadata_json ? { metadata: JSON.parse(row.metadata_json) as Record<string, unknown> } : {}),
+  })) as BeliefRecord[];
+  const counts = rows.stats.counts;
+  const communities = communitiesInfo?.communities;
+  const result: GraphInspectResult = {
+    scopeId,
+    entities,
+    contested,
+    stats: {
+      evidence: counts.evidence,
+      documents: rows.stats.documents,
+      beliefs: counts.beliefs,
+      entities: counts.entities,
+      relations: counts.relations,
+      autoEntities: rows.stats.autoEntities,
+      autoEntityLinks: counts.auto_entity_links,
+      tombstones: counts.tombstones,
+      derivations: counts.derivations,
+      communities: communitiesInfo ? communitiesInfo.communitiesCount : 0,
+    },
+    ...(communities && communities.length > 0 ? { communities } : {}),
+  };
+  return { success: true, ...result };
 }
 
 /**
@@ -24007,72 +24201,69 @@ export class CortexEngine {
     return mergeCommunitySearchesAcrossScopes(perScope, query, limit);
   }
 
-  graphInspect(scopeId: string, query?: string | GraphInspectQuery): GraphInspectResult {
-    const scope = this.requireScope(scopeId);
-    const entities = this.writeGateway
-      .all<{
-        id: string;
-        scope_id: string;
-        name: string;
-        normalized_name: string;
-        kind: string | null;
-        created_at: number;
-        created_by: string;
-      }>(
-        `SELECT e.*
-         FROM entities e
-         LEFT JOIN auto_entity_stats s
-           ON s.scope_id = e.scope_id AND s.normalized_name = e.normalized_name
-         WHERE e.scope_id = ?
-         ORDER BY CASE WHEN e.created_by = 'system:auto-kg' THEN 1 ELSE 0 END ASC,
-                  COALESCE(s.doc_freq, 0) DESC,
-                  e.normalized_name ASC`,
-        [scope.id],
-      )
-      .map((row) => ({
-        id: row.id,
-        scopeId: row.scope_id,
-        name: row.name,
-        normalizedName: row.normalized_name,
-        ...(row.kind ? { kind: row.kind } : {}),
-        createdAt: row.created_at,
-        createdBy: row.created_by,
-      }));
-    const count = (table: string): number =>
-      this.writeGateway.get<{ n: number }>(`SELECT COUNT(*) AS n FROM ${table} WHERE scope_id = ?`, [
-        scope.id,
-      ])?.n ?? 0;
-
-    const result: GraphInspectResult = {
-      scopeId: scope.id,
+  /**
+   * All raw rows a full `graphInspect(scopeId)` needs, read exactly once.
+   *
+   * The stats SQL deliberately stays exact (see the module-level SQL contract):
+   * `stats.documents` must not reuse document-coverage `totalDocuments` and
+   * `stats.relations` must not trust a hand-edited `entity_degrees` fixture;
+   * the cold-reader plan offloads these exact statements when needed.
+   */
+  private readFullGraphInspectRawRows(scopeId: string): GraphInspectRawRows {
+    const entities = this.writeGateway.all<GraphInspectEntityRow>(
+      FULL_GRAPH_INSPECT_ENTITIES_SQL,
+      [scopeId],
+    );
+    const contested = this.writeGateway.all<GraphInspectBeliefRow>(
+      FULL_GRAPH_INSPECT_CONTESTED_SQL,
+      [scopeId],
+    );
+    const counts = this.writeGateway.get<GraphInspectStatsCountsRow>(
+      FULL_GRAPH_INSPECT_STATS_COUNTS_SQL,
+      [scopeId, scopeId, scopeId, scopeId, scopeId, scopeId, scopeId],
+    );
+    const documents =
+      this.writeGateway.get<{ n: number | null }>(FULL_GRAPH_INSPECT_STATS_DOCUMENTS_SQL, [scopeId])
+        ?.n ?? 0;
+    const autoEntities =
+      this.writeGateway.get<{ n: number | null }>(
+        FULL_GRAPH_INSPECT_STATS_AUTO_ENTITIES_SQL,
+        [scopeId],
+      )?.n ?? 0;
+    return {
       entities,
-      contested: this.listBeliefs(scope.id).filter((belief) => belief.standing === "contested"),
+      contested,
       stats: {
-        evidence: count("evidence"),
-        documents: countCanonicalScopeDocuments(this.db, scope.id),
-        beliefs: count("beliefs"),
-        entities: count("entities"),
-        relations: count("relations"),
-        autoEntities:
-          this.writeGateway.get<{ n: number }>(
-            "SELECT COUNT(DISTINCT normalized_name) AS n FROM auto_entity_links WHERE scope_id = ?",
-            [scope.id],
-          )?.n ?? 0,
-        autoEntityLinks: count("auto_entity_links"),
-        tombstones: count("tombstones"),
-        derivations: count("derivations"),
-        communities: 0,
+        counts: {
+          evidence: counts?.evidence ?? 0,
+          beliefs: counts?.beliefs ?? 0,
+          entities: counts?.entities ?? 0,
+          relations: counts?.relations ?? 0,
+          auto_entity_links: counts?.auto_entity_links ?? 0,
+          tombstones: counts?.tombstones ?? 0,
+          derivations: counts?.derivations ?? 0,
+        },
+        documents: Number(documents),
+        autoEntities: Number(autoEntities),
       },
     };
-    // Real graph communities, so the `/ui` Inspector's Community Clusters view
-    // renders detected themes instead of an empty placeholder. Detection is
-    // memoized by graph signature; the full count is reported even though the
-    // inspector only receives the largest INSPECT_COMMUNITY_LIMIT summaries.
+  }
+
+  /**
+   * Real graph communities for the `/ui` Inspector's Community Clusters view.
+   * Detection is memoized by graph signature; the full count is reported even
+   * though the inspector only receives the largest INSPECT_COMMUNITY_LIMIT
+   * summaries. Stored title/summary prose is overlaid without mutating the
+   * memoized cache entries. A detection failure is an optional view signal
+   * lost, never a failed graph read.
+   */
+  private graphInspectCommunities(scopeId: string): GraphInspectCommunitiesInfo {
+    let communitiesCount = 0;
     try {
-      const signature = this.communitySignature(scope.id);
-      let view = this.communityViewCache.get(scope.id);
+      const signature = this.communitySignature(scopeId);
+      let view = this.communityViewCache.get(scopeId);
       if (!view || view.signature !== signature) {
-        const detected = detectCommunities(this.buildCommunityGraph(scope.id), {
+        const detected = detectCommunities(this.buildCommunityGraph(scopeId), {
           maxIterations: COMMUNITY_MAX_LABEL_PROPAGATION,
           maxCommunities: COMMUNITY_DETECT_LIMIT,
         });
@@ -24081,15 +24272,13 @@ export class CortexEngine {
           total: detected.length,
           summaries: summarizeCommunities(detected, 8, 6),
         };
-        this.communityViewCache.set(scope.id, view);
+        this.communityViewCache.set(scopeId, view);
       }
-      result.stats.communities = view.total;
+      communitiesCount = view.total;
       const communities = view.summaries.slice(0, INSPECT_COMMUNITY_LIMIT);
       if (communities.length > 0) {
-        // Overlay stored human-readable title/summary prose onto the detected
-        // clusters without mutating the memoized cache entries.
-        const overlay = this.communitySummaryOverlay(scope.id, communities);
-        result.communities = communities.map((community) => {
+        const overlay = this.communitySummaryOverlay(scopeId, communities);
+        const overlaid = communities.map((community) => {
           const stored = overlay.byCommunityId.get(community.id);
           if (!stored) return { ...community };
           const title = stored.title.trim();
@@ -24100,10 +24289,87 @@ export class CortexEngine {
             ...(summary.length > 0 ? { summary } : {}),
           };
         });
+        return { communitiesCount, communities: overlaid };
       }
     } catch {
       // Community detection is an optional view signal; the graph still renders.
     }
+    return { communitiesCount };
+  }
+
+  /**
+   * Read-only worker plan for a full `GET /v1/graph?scope=` response.
+   *
+   * Validates the scope and returns the exact SQL specs (`entities`,
+   * `contested`, `stats_counts`, `stats_documents`, `stats_auto_entities`) with
+   * bound `[scope.id]` params, plus the community slice (`communitiesCount`
+   * and, when present, the overlaid top `communities`, already built from the
+   * memoized view + stored summaries). The cold-reader worker executes the
+   * queries off the event loop and either materializes with
+   * `materializeFullGraphInspect()` on the main thread or calls the pure
+   * `buildGraphInspectResponseFromRawRows()` inside the worker so even the
+   * 44.8 MB `JSON.stringify` runs off-thread.
+   */
+  planFullGraphInspect(scopeId: string): FullGraphInspectPlan {
+    const scope = this.requireScope(scopeId);
+    const communitiesInfo = this.graphInspectCommunities(scope.id);
+    const params = bindParams([scope.id]);
+    const countParams = bindParams([
+      scope.id,
+      scope.id,
+      scope.id,
+      scope.id,
+      scope.id,
+      scope.id,
+      scope.id,
+    ]);
+    const queries: ColdQuerySpec[] = [
+      { id: "entities", sql: FULL_GRAPH_INSPECT_ENTITIES_SQL, params: [...params] },
+      { id: "contested", sql: FULL_GRAPH_INSPECT_CONTESTED_SQL, params: [...params] },
+      { id: "stats_counts", sql: FULL_GRAPH_INSPECT_STATS_COUNTS_SQL, params: countParams },
+      { id: "stats_documents", sql: FULL_GRAPH_INSPECT_STATS_DOCUMENTS_SQL, params: [...params] },
+      {
+        id: "stats_auto_entities",
+        sql: FULL_GRAPH_INSPECT_STATS_AUTO_ENTITIES_SQL,
+        params: [...params],
+      },
+    ];
+    return {
+      scopeId: scope.id,
+      queries,
+      communitiesCount: communitiesInfo.communitiesCount,
+      ...(communitiesInfo.communities ? { communities: communitiesInfo.communities } : {}),
+    };
+  }
+
+  /**
+   * Construct the exact `GraphInspectResult` from the raw rows `plan` returned,
+   * byte-for-byte identical to `graphInspect(scopeId)` (minus the optional
+   * query-derived `neighborhood` / `why` fields, which need the synchronous
+   * query path).
+   */
+  materializeFullGraphInspect(
+    scopeId: string,
+    rows: GraphInspectRawRows,
+    communitiesInfo?: GraphInspectCommunitiesInfo,
+  ): GraphInspectResult {
+    const { success: _success, ...result } = buildGraphInspectResponseFromRawRows(
+      scopeId,
+      rows,
+      communitiesInfo,
+    );
+    return result;
+  }
+
+  graphInspect(scopeId: string, query?: string | GraphInspectQuery): GraphInspectResult {
+    const scope = this.requireScope(scopeId);
+    const rows = this.readFullGraphInspectRawRows(scope.id);
+    const result = this.materializeFullGraphInspect(
+      scope.id,
+      rows,
+      this.graphInspectCommunities(scope.id),
+    );
+    const entities = result.entities;
 
     const normalizedQuery = normalizeValueText(typeof query === "string" ? query : (query?.entity ?? ""));
     if (normalizedQuery.length > 0) {

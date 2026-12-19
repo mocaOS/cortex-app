@@ -33,10 +33,16 @@
 import { normalizeValueText } from "./crypto.ts";
 import type { CortexEngine } from "./engine.ts";
 import {
+  readScopeEpochTuple,
+  registerScopeProjectionInvalidator,
+} from "./scope-epochs.ts";
+import { bindParams, type DatabaseHandle } from "./sqlite.ts";
+import {
   CortexError,
   isEvidenceStatusAlive,
   type BeliefKind,
   type BeliefRecord,
+  type IntegrityLevel,
   type PrincipalKeypair,
   type Standing,
 } from "./types.ts";
@@ -444,6 +450,493 @@ export function listScopeConflicts(engine: CortexEngine, scopeId: string): Scope
     ),
     detectedAt,
   }));
+}
+
+
+// ---------------------------------------------------------------------------
+// Conflicts — paged, epoch-validated read path (v2.1.3)
+// ---------------------------------------------------------------------------
+
+export interface ListScopeConflictsOptions {
+  claimKey?: string;
+  query?: string;
+  limit?: number;
+  offset?: number;
+}
+
+export interface PagedScopeConflictsResult {
+  scopeId: string;
+  totalGroups: number;
+  offset: number;
+  limit: number;
+  hasMore: boolean;
+  conflicts: ScopeConflictGroup[];
+}
+
+interface ConflictBeliefRow {
+  id: string;
+  scope_id: string;
+  kind: BeliefKind;
+  claim_key: string;
+  content: string;
+  content_hash: string;
+  normalized_content: string;
+  normalized_claim: string;
+  integrity: IntegrityLevel;
+  standing: Standing;
+  author_principal_id: string;
+  owner_principal_id: string;
+  builder_model: string | null;
+  builder_endpoint: string | null;
+  valid_at: number | null;
+  invalid_at: number | null;
+  recorded_at: number;
+  expired_at: number | null;
+  superseded_by: string | null;
+  supersedes_belief_id?: string | null;
+  payload_hash: string;
+  signature: string;
+  seq: number;
+  metadata_json: string | null;
+}
+
+/** Exact twin of `CortexEngine.beliefFromRow` for paged hydration. */
+function beliefRecordFromRow(row: ConflictBeliefRow): BeliefRecord {
+  return {
+    id: row.id,
+    scopeId: row.scope_id,
+    kind: row.kind,
+    claimKey: row.claim_key,
+    content: row.content,
+    contentHash: row.content_hash,
+    normalizedContent: row.normalized_content,
+    normalizedClaim: row.normalized_claim,
+    integrity: row.integrity,
+    standing: row.standing,
+    authorPrincipalId: row.author_principal_id,
+    ownerPrincipalId: row.owner_principal_id,
+    ...(row.builder_model ? { builderModel: row.builder_model } : {}),
+    ...(row.builder_endpoint ? { builderEndpoint: row.builder_endpoint } : {}),
+    ...(row.valid_at !== null ? { validAt: row.valid_at } : {}),
+    ...(row.invalid_at !== null ? { invalidAt: row.invalid_at } : {}),
+    recordedAt: row.recorded_at,
+    ...(row.expired_at !== null ? { expiredAt: row.expired_at } : {}),
+    ...(row.superseded_by ? { supersededBy: row.superseded_by } : {}),
+    ...(row.supersedes_belief_id ? { supersedesBeliefId: row.supersedes_belief_id } : {}),
+    payloadHash: row.payload_hash,
+    signature: row.signature,
+    seq: row.seq,
+    ...(row.metadata_json
+      ? { metadata: JSON.parse(row.metadata_json) as Record<string, unknown> }
+      : {}),
+  };
+}
+
+/** Live beliefs predicate of one scope — identical to `engine.listBeliefs()`. */
+const LIVE_BELIEF_STANDING_SQL = "standing NOT IN ('retracted', 'superseded')";
+
+/**
+ * Conflict condition shared by the cached key query and the old JS grouping:
+ * contested if any live member is `contested`, or >= 2 distinct normalized
+ * contents. Returns the conflicting `claim_key`s in deterministic order.
+ */
+const CONFLICT_KEYS_SQL = `SELECT claim_key
+  FROM beliefs
+ WHERE scope_id = ? AND ${LIVE_BELIEF_STANDING_SQL}
+ GROUP BY claim_key
+HAVING (MAX(CASE WHEN standing = 'contested' THEN 1 ELSE 0 END) = 1
+        OR COUNT(DISTINCT normalized_content) >= 2)
+ ORDER BY claim_key COLLATE BINARY ASC`;
+
+/**
+ * ASCII fast path for the REST `query` filter: conflict keys whose claim key or
+ * any live member content matches the escaped LIKE pattern.
+ */
+const CONFLICT_KEYS_QUERY_SQL = `SELECT claim_key
+  FROM beliefs
+ WHERE scope_id = ? AND ${LIVE_BELIEF_STANDING_SQL}
+ GROUP BY claim_key
+HAVING (MAX(CASE WHEN standing = 'contested' THEN 1 ELSE 0 END) = 1
+        OR COUNT(DISTINCT normalized_content) >= 2)
+   AND MAX(CASE WHEN claim_key LIKE ? ESCAPE '\\' OR content LIKE ? ESCAPE '\\' THEN 1 ELSE 0 END) = 1
+ ORDER BY claim_key COLLATE BINARY ASC`;
+
+interface ConflictKeysCacheEntry {
+  epochKey: string;
+  claimKeys: string[];
+}
+
+const CONFLICT_KEYS_CACHE = new WeakMap<
+  DatabaseHandle,
+  Map<string, ConflictKeysCacheEntry>
+>();
+const CONFLICT_KEYS_MAX_SCOPES = 64;
+const PINNED_CONFLICT_KEYS = new WeakMap<DatabaseHandle, Map<string, string[]>>();
+
+function normalizeClaimKeys(keys: Iterable<string>): string[] {
+  const collected = new Set<string>();
+  for (const key of keys) {
+    if (typeof key === "string") collected.add(key);
+  }
+  return [...collected].sort(compareStrings);
+}
+
+function conflictKeysCacheFor(
+  db: DatabaseHandle,
+): Map<string, ConflictKeysCacheEntry> {
+  let cache = CONFLICT_KEYS_CACHE.get(db);
+  if (!cache) {
+    cache = new Map();
+    CONFLICT_KEYS_CACHE.set(db, cache);
+    const owned = cache;
+    registerScopeProjectionInvalidator(db, (scopeId) => {
+      if (scopeId === undefined) owned.clear();
+      else owned.delete(scopeId);
+    });
+  }
+  return cache;
+}
+
+function lookupConflictKeys(
+  db: DatabaseHandle,
+  scopeId: string,
+  epochKey: string,
+): string[] | undefined {
+  const cache = CONFLICT_KEYS_CACHE.get(db);
+  const entry = cache?.get(scopeId);
+  if (!cache || !entry || entry.epochKey !== epochKey) return undefined;
+  // Touch for LRU eviction order.
+  cache.delete(scopeId);
+  cache.set(scopeId, entry);
+  return entry.claimKeys;
+}
+
+function storeConflictKeysInternal(
+  db: DatabaseHandle,
+  scopeId: string,
+  epochKey: string,
+  claimKeys: string[],
+): string[] {
+  const cache = conflictKeysCacheFor(db);
+  if (cache.has(scopeId)) cache.delete(scopeId);
+  while (cache.size >= CONFLICT_KEYS_MAX_SCOPES) {
+    const oldest = cache.keys().next();
+    if (oldest.done) break;
+    cache.delete(oldest.value);
+  }
+  cache.set(scopeId, { epochKey, claimKeys });
+  return claimKeys;
+}
+
+function pinnedConflictKeysFor(
+  db: DatabaseHandle,
+  scopeId: string,
+): string[] | undefined {
+  return PINNED_CONFLICT_KEYS.get(db)?.get(scopeId);
+}
+
+/** Re-sample the belief epoch tuple for the conflict-keys projection. */
+export function readScopeConflictKeysEpochKey(
+  db: DatabaseHandle,
+  scopeId: string,
+): string | null {
+  return readScopeEpochTuple(db, scopeId, ["beliefs"]);
+}
+
+export type ScopeConflictKeysPlanState =
+  | { state: "warm"; claimKeys: string[] }
+  | { state: "legacy" }
+  | {
+      state: "cold";
+      key: string;
+      query: { id: "conflict_keys"; sql: string; params: unknown[] };
+    };
+
+/**
+ * Wave P4-style planning hook for the cold-reader worker: on an epoch-tracked
+ * database a warm key list is O(1); otherwise the exact grouped SQL is handed
+ * to the off-thread read-only connection. Returns `legacy` when the `beliefs`
+ * epoch triggers are incomplete (caller falls back to authoritative SQL).
+ */
+export function planScopeConflictKeys(
+  db: DatabaseHandle,
+  scopeId: string,
+): ScopeConflictKeysPlanState {
+  const key = readScopeConflictKeysEpochKey(db, scopeId);
+  if (key === null) return { state: "legacy" };
+  const warm = lookupConflictKeys(db, scopeId, key);
+  if (warm) return { state: "warm", claimKeys: warm };
+  return {
+    state: "cold",
+    key,
+    query: {
+      id: "conflict_keys",
+      sql: CONFLICT_KEYS_SQL,
+      params: bindParams([scopeId]),
+    },
+  };
+}
+
+/** Publish an off-thread `conflict_keys` row set into the bounded warm cache. */
+export function storeScopeConflictKeys(
+  db: DatabaseHandle,
+  scopeId: string,
+  epochKey: string,
+  rows: ReadonlyArray<{ claim_key: string }>,
+): string[] {
+  const claimKeys = normalizeClaimKeys(rows.map((row) => row.claim_key));
+  return storeConflictKeysInternal(db, scopeId, epochKey, claimKeys);
+}
+
+/**
+ * Pins an off-thread conflict-key list for the duration of one synchronous
+ * paged projection, so a concurrent write landing during the worker read never
+ * forces a second blocking key query.
+ */
+export function withPinnedScopeConflictKeys<T>(
+  db: DatabaseHandle,
+  scopeId: string,
+  claimKeys: readonly string[],
+  fn: () => T,
+): T {
+  let pins = PINNED_CONFLICT_KEYS.get(db);
+  if (!pins) {
+    pins = new Map();
+    PINNED_CONFLICT_KEYS.set(db, pins);
+  }
+  const previous = pins.get(scopeId);
+  pins.set(scopeId, normalizeClaimKeys(claimKeys));
+  try {
+    return fn();
+  } finally {
+    if (previous === undefined) pins.delete(scopeId);
+    else pins.set(scopeId, previous);
+    if (pins.size === 0) PINNED_CONFLICT_KEYS.delete(db);
+  }
+}
+
+function requireConflictScope(engine: CortexEngine, scopeId: string) {
+  const scope = engine.getScope(scopeId);
+  if (!scope) {
+    throw new CortexError("scope.not_found", `scope ${scopeId} does not exist`, { scopeId });
+  }
+  return scope;
+}
+
+function hasNonAscii(value: string): boolean {
+  for (let index = 0; index < value.length; index += 1) {
+    if (value.charCodeAt(index) > 0x7f) return true;
+  }
+  return false;
+}
+
+function claimKeyIsConflict(engine: CortexEngine, scopeId: string, claimKey: string): boolean {
+  const rows = engine.writeGateway.all<{ standing: string; normalized_content: string }>(
+    `SELECT standing, normalized_content FROM beliefs
+      WHERE scope_id = ? AND claim_key = ? AND ${LIVE_BELIEF_STANDING_SQL}`,
+    [scopeId, claimKey],
+  );
+  if (rows.length === 0) return false;
+  if (rows.some((row) => row.standing === "contested")) return true;
+  return new Set(rows.map((row) => row.normalized_content)).size >= 2;
+}
+
+function resolveScopeConflictKeys(
+  engine: CortexEngine,
+  scopeId: string,
+  options: ListScopeConflictsOptions,
+): string[] {
+  const pinned = pinnedConflictKeysFor(engine.db, scopeId);
+  if (pinned) return pinned;
+  const claimKey = options.claimKey?.trim();
+  if (claimKey) {
+    return claimKeyIsConflict(engine, scopeId, claimKey) ? [claimKey] : [];
+  }
+  const epochKey = readScopeConflictKeysEpochKey(engine.db, scopeId);
+  if (epochKey !== null) {
+    const warm = lookupConflictKeys(engine.db, scopeId, epochKey);
+    if (warm) return warm;
+  }
+  const claimKeys = normalizeClaimKeys(
+    engine.writeGateway
+      .all<{ claim_key: string }>(CONFLICT_KEYS_SQL, [scopeId])
+      .map((row) => row.claim_key),
+  );
+  if (epochKey !== null) {
+    return storeConflictKeysInternal(engine.db, scopeId, epochKey, claimKeys);
+  }
+  return claimKeys;
+}
+
+function filterConflictClaimKeys(
+  engine: CortexEngine,
+  scopeId: string,
+  claimKeys: readonly string[],
+  options: ListScopeConflictsOptions,
+): string[] {
+  let keys = [...claimKeys];
+  const claimKey = options.claimKey?.trim();
+  if (claimKey) keys = keys.filter((key) => key === claimKey);
+  if (keys.length === 0) return keys;
+  const needle = options.query?.trim().toLowerCase();
+  if (!needle) return keys;
+  // ASCII fast path: SQLite LIKE over the grouped conflict keys. Small key
+  // sets (e.g. claimKey+query) use the exact JS check directly.
+  if (!hasNonAscii(needle) && keys.length > 64) {
+    const pattern = `%${escapeLike(needle)}%`;
+    const matchedRows = engine.writeGateway.all<{ claim_key: string }>(
+      CONFLICT_KEYS_QUERY_SQL,
+      [scopeId, pattern, pattern],
+    );
+    const matched = new Set(matchedRows.map((row) => row.claim_key));
+    return keys.filter((key) => matched.has(key));
+  }
+  // Exact Unicode-safe JS check over the conflicting claim keys only.
+  const matched = new Set<string>();
+  for (const key of keys) {
+    if (key.toLowerCase().includes(needle)) matched.add(key);
+  }
+  const unmatched = keys.filter((key) => !matched.has(key));
+  for (const part of chunked(unmatched)) {
+    if (part.length === 0) continue;
+    const rows = engine.writeGateway.all<{ claim_key: string; content: string }>(
+      `SELECT claim_key, content FROM beliefs
+        WHERE scope_id = ? AND ${LIVE_BELIEF_STANDING_SQL}
+          AND claim_key IN (${placeholders(part.length)})`,
+      [scopeId, ...part],
+    );
+    for (const row of rows) {
+      if (typeof row.content === "string" && row.content.toLowerCase().includes(needle)) {
+        matched.add(row.claim_key);
+      }
+    }
+  }
+  return keys.filter((key) => matched.has(key));
+}
+
+function normalizeConflictOffset(offset: number | undefined): number {
+  if (offset === undefined || !Number.isFinite(offset)) return 0;
+  return Math.max(0, Math.trunc(offset));
+}
+
+function normalizeConflictLimit(
+  limit: number | undefined,
+  totalGroups: number,
+): number {
+  if (limit === undefined || !Number.isFinite(limit)) return totalGroups;
+  return Math.max(0, Math.trunc(limit));
+}
+
+function loadLiveBeliefsByClaimKeys(
+  engine: CortexEngine,
+  scopeId: string,
+  claimKeys: readonly string[],
+): Map<string, BeliefRecord[]> {
+  const byClaim = new Map<string, BeliefRecord[]>();
+  for (const part of chunked(claimKeys)) {
+    if (part.length === 0) continue;
+    const rows = engine.writeGateway.all<ConflictBeliefRow>(
+      `SELECT * FROM beliefs
+        WHERE scope_id = ? AND ${LIVE_BELIEF_STANDING_SQL}
+          AND claim_key IN (${placeholders(part.length)})`,
+      [scopeId, ...part],
+    );
+    for (const row of rows) {
+      const belief = beliefRecordFromRow(row);
+      const members = byClaim.get(belief.claimKey);
+      if (members) members.push(belief);
+      else byClaim.set(belief.claimKey, [belief]);
+    }
+  }
+  return byClaim;
+}
+
+function hydrateConflictGroups(
+  engine: CortexEngine,
+  scopeId: string,
+  allClaimKeys: readonly string[],
+  options: ListScopeConflictsOptions,
+): PagedScopeConflictsResult {
+  const keys = filterConflictClaimKeys(
+    engine,
+    scopeId,
+    normalizeClaimKeys(allClaimKeys),
+    options,
+  );
+  const totalGroups = keys.length;
+  const offset = normalizeConflictOffset(options.offset);
+  const limit = normalizeConflictLimit(options.limit, totalGroups);
+  const pageKeys = limit === 0 ? [] : keys.slice(offset, offset + limit);
+  const hasMore = offset + pageKeys.length < totalGroups;
+  if (pageKeys.length === 0) {
+    return { scopeId, totalGroups, offset, limit, hasMore, conflicts: [] };
+  }
+
+  // Hydrate ONLY the page's claim keys — never the whole scope.
+  const byClaim = loadLiveBeliefsByClaimKeys(engine, scopeId, pageKeys);
+  const presentKeys = pageKeys.filter(
+    (claimKey) => (byClaim.get(claimKey)?.length ?? 0) > 0,
+  );
+  if (presentKeys.length === 0) {
+    return { scopeId, totalGroups, offset, limit, hasMore, conflicts: [] };
+  }
+  const parents = derivationParents(
+    engine,
+    presentKeys.flatMap((claimKey) =>
+      (byClaim.get(claimKey) ?? []).map((belief) => belief.id),
+    ),
+  );
+  const detectedAt = engine.now();
+  const conflicts: ScopeConflictGroup[] = [];
+  for (const claimKey of presentKeys) {
+    const members = [...(byClaim.get(claimKey) ?? [])].sort(compareCandidates);
+    conflicts.push({
+      scopeId,
+      claimKey,
+      candidates: members.map((belief) =>
+        conflictCandidate(
+          engine,
+          belief,
+          parents.get(belief.id) ?? { evidence: [], beliefs: [] },
+        ),
+      ),
+      detectedAt,
+    });
+  }
+  return { scopeId, totalGroups, offset, limit, hasMore, conflicts };
+}
+
+/**
+ * Paged, filtered conflict listing with exact parity to `listScopeConflicts`
+ * plus the REST filter/pagination semantics.
+ *
+ * The conflicting `claim_key` list is cached per `(db, scope)` behind the
+ * `beliefs` change-epoch tuple, and only the requested page's claim keys are
+ * hydrated (belief rows, derivations, quote verification). Unfiltered requests
+ * on a 174k-belief scope therefore touch 50 groups instead of all 5,927.
+ */
+export function listScopeConflictsPaged(
+  engine: CortexEngine,
+  scopeId: string,
+  options: ListScopeConflictsOptions = {},
+): PagedScopeConflictsResult {
+  const scope = requireConflictScope(engine, scopeId);
+  const keys = resolveScopeConflictKeys(engine, scope.id, options);
+  return hydrateConflictGroups(engine, scope.id, keys, options);
+}
+
+/**
+ * Hydrate paged conflict groups from an explicit conflict-key list (for
+ * example one computed off-thread by the cold-reader worker).
+ */
+export function hydrateConflictGroupsFromClaimKeys(
+  engine: CortexEngine,
+  scopeId: string,
+  allClaimKeys: readonly string[],
+  options: ListScopeConflictsOptions = {},
+): PagedScopeConflictsResult {
+  const scope = requireConflictScope(engine, scopeId);
+  return hydrateConflictGroups(engine, scope.id, allClaimKeys, options);
 }
 
 function normalizedReason(reason: string): string {

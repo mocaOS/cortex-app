@@ -146,6 +146,9 @@ export const VISION_PROMPT_HASH = sha256Hex(VISION_CAPTION_SYSTEM_PROMPT);
 /** Wave V2 — transform version recorded on rescued derived evidence. */
 export const VISION_RESCUE_TRANSFORM = JPEG_RESCUE_TRANSFORM;
 
+/** Wave V2.1.3 — distinct cache transform for a partial (truncated) rescue. */
+export const VISION_RESCUE_PARTIAL_TRANSFORM = "jpeg_to_png_partial_v1" as const;
+
 /** Wave V2 — codec version recorded on rescued derived evidence. */
 export const VISION_RESCUE_CODEC = JPEG_RESCUE_CODEC;
 
@@ -153,11 +156,14 @@ export const VISION_RESCUE_CODEC = JPEG_RESCUE_CODEC;
  * Deterministic cache namespace for a rescued JPEG caption: a distinct
  * `prompt_hash` so a rescued (PNG-retried) caption never collides with the
  * original JPEG caption attempt, while replaying it costs zero provider calls.
+ * Partial rescues use {@link VISION_RESCUE_PARTIAL_TRANSFORM} so a partial
+ * rescue is never confused with a full rescue.
  */
-export function rescuePromptHash(basePromptHash: string): string {
-  return sha256Hex(
-    `${basePromptHash}:rescue:${VISION_RESCUE_TRANSFORM}:${VISION_RESCUE_CODEC}`,
-  );
+export function rescuePromptHash(
+  basePromptHash: string,
+  transform: string = VISION_RESCUE_TRANSFORM,
+): string {
+  return sha256Hex(`${basePromptHash}:rescue:${transform}:${VISION_RESCUE_CODEC}`);
 }
 
 /** Letting a decorative image into the graph is worse than skipping a caption. */
@@ -2169,6 +2175,10 @@ interface VisionRescueProvenance {
   codec: string;
   sentSha256: string;
   sentMimeType: "image/png";
+  /** True when the rescue accepted a truncated scan under the partial policy. */
+  partial?: boolean;
+  /** Decoded MCU coverage recorded for a partial rescue. */
+  mcuCoverage?: number;
 }
 
 interface VisionCaptionAttemptResult {
@@ -2666,56 +2676,76 @@ export class VisionBackfillWorker {
     image: VisionPendingImage,
     context: { scopeId: string; promptHash: string },
   ): Promise<{ payload: VisionCaptionPayload; provenance: VisionRescueProvenance } | undefined> {
-    const rescueHash = rescuePromptHash(context.promptHash);
-    let record: VisionCaptionCacheRecord | undefined;
-    try {
-      record =
-        (await this.store.getCachedCaption(
-          context.scopeId,
-          image.imageSha256,
-          this.client.model,
-          rescueHash,
-        )) ?? undefined;
-    } catch {
-      return undefined;
+    // Full rescues and partial rescues live in distinct cache namespaces; probe
+    // both so a replay of either costs zero provider calls.
+    const candidateHashes = [
+      rescuePromptHash(context.promptHash),
+      rescuePromptHash(context.promptHash, VISION_RESCUE_PARTIAL_TRANSFORM),
+    ];
+    for (const rescueHash of candidateHashes) {
+      let record: VisionCaptionCacheRecord | undefined;
+      try {
+        record =
+          (await this.store.getCachedCaption(
+            context.scopeId,
+            image.imageSha256,
+            this.client.model,
+            rescueHash,
+          )) ?? undefined;
+      } catch {
+        continue;
+      }
+      if (record === undefined || typeof record.captionJson !== "string") continue;
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(record.captionJson) as unknown;
+      } catch {
+        continue;
+      }
+      const raw = asRecord(parsed);
+      if (raw === undefined) continue;
+      let payload: VisionCaptionPayload;
+      try {
+        payload = parseVisionCaptionPayload(parsed);
+      } catch {
+        continue;
+      }
+      const sentSha256 =
+        typeof raw.visionRescueSentSha256 === "string" && raw.visionRescueSentSha256.length > 0
+          ? raw.visionRescueSentSha256
+          : undefined;
+      if (sentSha256 === undefined) continue;
+      const transform =
+        typeof raw.visionRescueTransform === "string" && raw.visionRescueTransform.length > 0
+          ? raw.visionRescueTransform
+          : VISION_RESCUE_TRANSFORM;
+      const codec =
+        typeof raw.visionRescueCodec === "string" && raw.visionRescueCodec.length > 0
+          ? raw.visionRescueCodec
+          : VISION_RESCUE_CODEC;
+      const partial = raw.visionRescuePartial === true;
+      const mcuCoverageRaw = raw.visionRescueMcuCoverage;
+      const mcuCoverage =
+        typeof mcuCoverageRaw === "number" && Number.isFinite(mcuCoverageRaw)
+          ? mcuCoverageRaw
+          : undefined;
+      return {
+        payload,
+        provenance: {
+          transform,
+          codec,
+          sentSha256,
+          sentMimeType: "image/png",
+          ...(partial
+            ? {
+                partial: true,
+                ...(mcuCoverage !== undefined ? { mcuCoverage } : {}),
+              }
+            : {}),
+        },
+      };
     }
-    if (record === undefined || typeof record.captionJson !== "string") return undefined;
-    let parsed: unknown;
-    try {
-      parsed = JSON.parse(record.captionJson) as unknown;
-    } catch {
-      return undefined;
-    }
-    const raw = asRecord(parsed);
-    if (raw === undefined) return undefined;
-    let payload: VisionCaptionPayload;
-    try {
-      payload = parseVisionCaptionPayload(parsed);
-    } catch {
-      return undefined;
-    }
-    const sentSha256 =
-      typeof raw.visionRescueSentSha256 === "string" && raw.visionRescueSentSha256.length > 0
-        ? raw.visionRescueSentSha256
-        : undefined;
-    if (sentSha256 === undefined) return undefined;
-    const transform =
-      typeof raw.visionRescueTransform === "string" && raw.visionRescueTransform.length > 0
-        ? raw.visionRescueTransform
-        : VISION_RESCUE_TRANSFORM;
-    const codec =
-      typeof raw.visionRescueCodec === "string" && raw.visionRescueCodec.length > 0
-        ? raw.visionRescueCodec
-        : VISION_RESCUE_CODEC;
-    return {
-      payload,
-      provenance: {
-        transform,
-        codec,
-        sentSha256,
-        sentMimeType: "image/png",
-      },
-    };
+    return undefined;
   }
 
   /**
@@ -2846,6 +2876,14 @@ export class VisionBackfillWorker {
                   visionRescueCodec: rescueMeta.codec,
                   visionRescueSentSha256: rescueMeta.sentSha256,
                   visionRescueSentMimeType: rescueMeta.sentMimeType,
+                  ...(rescueMeta.partial === true
+                    ? {
+                        visionRescuePartial: true,
+                        ...(rescueMeta.mcuCoverage !== undefined
+                          ? { visionRescueMcuCoverage: rescueMeta.mcuCoverage }
+                          : {}),
+                      }
+                    : {}),
                 }
               : {}),
           },
@@ -2915,6 +2953,10 @@ export class VisionBackfillWorker {
       },
     };
     const rescueCacheHash = rescuePromptHash(context.promptHash);
+    const partialRescueCacheHash = rescuePromptHash(
+      context.promptHash,
+      VISION_RESCUE_PARTIAL_TRANSFORM,
+    );
 
     // Counted before the request so a provider that answers 500 still shows up
     // as a spent call in the report.
@@ -2965,6 +3007,9 @@ export class VisionBackfillWorker {
           codec: rescued.codec,
           sentSha256: rescued.pngSha256,
           sentMimeType: "image/png",
+          ...(rescued.partial
+            ? { partial: true, mcuCoverage: rescued.mcuCoverage }
+            : {}),
         };
       }
 
@@ -2999,7 +3044,12 @@ export class VisionBackfillWorker {
           scopeId: context.scopeId,
           imageSha256: key,
           modelId: this.client.model,
-          promptHash: rescue !== undefined ? rescueCacheHash : context.promptHash,
+          promptHash:
+            rescue !== undefined
+              ? rescue.partial === true
+                ? partialRescueCacheHash
+                : rescueCacheHash
+              : context.promptHash,
           captionJson:
             rescue !== undefined
               ? JSON.stringify({
@@ -3008,6 +3058,14 @@ export class VisionBackfillWorker {
                   visionRescueCodec: rescue.codec,
                   visionRescueSentSha256: rescue.sentSha256,
                   visionRescueSentMimeType: rescue.sentMimeType,
+                  ...(rescue.partial === true
+                    ? {
+                        visionRescuePartial: true,
+                        ...(rescue.mcuCoverage !== undefined
+                          ? { visionRescueMcuCoverage: rescue.mcuCoverage }
+                          : {}),
+                      }
+                    : {}),
                 })
               : JSON.stringify(completion.payload),
           inputTokens,
