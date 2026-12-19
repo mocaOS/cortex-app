@@ -37,6 +37,8 @@ import importlib.util
 import json
 import os
 import sys
+import urllib.parse
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, TextIO
 
@@ -208,13 +210,66 @@ def _circuit_summary(client: Any) -> Dict[str, Any]:
     }
 
 
+_SECRET_QUERY_HINTS = (
+    "key",
+    "token",
+    "secret",
+    "password",
+    "passwd",
+    "sig",
+    "auth",
+    "credential",
+)
+
+
+def _sanitize_url(url: str) -> str:
+    """Strip userinfo and secret-looking query parameters from a URL.
+
+    Uses ``client.sanitize_url`` when the client exports one; otherwise an
+    inline ``urlsplit`` fallback keeps credentials out of ``status``/``verify``
+    human output and ``--json`` payloads (or a ``.env``-fed URL leaking into a
+    log line).
+    """
+    sanitizer = getattr(_client_module, "sanitize_url", None)
+    if callable(sanitizer):
+        try:
+            return str(sanitizer(url))
+        except Exception:
+            pass
+    raw = str(url or "")
+    if not raw:
+        return raw
+    try:
+        parts = urllib.parse.urlsplit(raw)
+        host = parts.hostname or ""
+        port = parts.port
+    except Exception:
+        # Unparseable URL: blindly scrub anything that looks like userinfo.
+        return str(raw).replace("@", "%40")
+    if not parts.scheme and not parts.netloc:
+        return raw
+    if host and ":" in host and not host.startswith("["):
+        host = f"[{host}]"
+    netloc = f"{host}:{port}" if (host and port is not None) else host
+    query = ""
+    if parts.query:
+        kept: List[tuple] = []
+        for key, value in urllib.parse.parse_qsl(parts.query, keep_blank_values=True):
+            lowered = key.lower()
+            if any(hint in lowered for hint in _SECRET_QUERY_HINTS):
+                continue
+            kept.append((key, value))
+        query = urllib.parse.urlencode(kept)
+    return urllib.parse.urlunsplit((parts.scheme, netloc, parts.path, query, parts.fragment))
+
+
 def _config_summary(client: Any) -> Dict[str, Any]:
     config = client.config
     permitted = bool(config.cli_fallback_permitted())
     summary: Dict[str, Any] = {
         "provider": "cortex",
         "available": bool(client.available()),
-        "url": config.url,
+        "url": _sanitize_url(config.url),
         "scope": config.scope,
         "scope_pinned": bool(config.scope_pinned),
         "timeout_s": config.timeout_s,
@@ -223,6 +278,8 @@ def _config_summary(client: Any) -> Dict[str, Any]:
         "allow_cli_fallback": bool(config.allow_cli_fallback),
         "cli_fallback_forced": bool(config.allow_cli_forced),
         "cli_fallback_permitted": permitted,
+        "read_only": bool(config.read_only),
+        "sync_turns": bool(config.sync_turns),
         "url_is_loopback": bool(config.loopback),
         "configured_transport": "http+cli" if permitted else "http",
         "version": CLI_VERSION,
@@ -231,17 +288,279 @@ def _config_summary(client: Any) -> Dict[str, Any]:
     return summary
 
 
+_sibling_helpers_cache: Optional[tuple] = None
+
+
+def _sibling_helpers() -> tuple:
+    """Load ``__init__._format_citation`` / ``_format_locator`` when available.
+
+    Shared rendering keeps the CLI human output byte-for-byte aligned with the
+    fenced recall context. Loaded lazily, cached once, and every failure falls
+    back to the inline stdlib-only formatters below.
+    """
+    global _sibling_helpers_cache
+    if _sibling_helpers_cache is not None:
+        return _sibling_helpers_cache
+    module = None
+    try:
+        from . import __init__ as module  # type: ignore
+    except Exception:
+        module = None
+    if module is None:
+        target = PLUGIN_DIR / "__init__.py"
+        for candidate in list(sys.modules.values()):
+            path = getattr(candidate, "__file__", "") or ""
+            if not path:
+                continue
+            try:
+                if Path(path).resolve() == target:
+                    module = candidate
+                    break
+            except Exception:
+                continue
+    if module is None:
+        path = PLUGIN_DIR / "__init__.py"
+        if path.is_file():
+            try:
+                spec = importlib.util.spec_from_file_location(
+                    "cortex_hermes_plugin_sibling", path
+                )
+                if spec is not None and spec.loader is not None:
+                    loaded = importlib.util.module_from_spec(spec)
+                    sys.modules.setdefault(spec.name, loaded)
+                    spec.loader.exec_module(loaded)
+                    module = loaded
+            except Exception:
+                module = None
+    fmt_cite = getattr(module, "_format_citation", None) if module is not None else None
+    fmt_loc = getattr(module, "_format_locator", None) if module is not None else None
+    _sibling_helpers_cache = (
+        fmt_cite if callable(fmt_cite) else None,
+        fmt_loc if callable(fmt_loc) else None,
+    )
+    return _sibling_helpers_cache
+
+
+def _format_citation(cite: Any) -> str:
+    """Render one citation cleanly; never leak a Python dict repr."""
+    if isinstance(cite, Mapping):
+        fmt = _sibling_helpers()[0]
+        if fmt is not None:
+            try:
+                rendered = str(fmt(cite)).strip()
+                if rendered and not rendered.startswith("{"):
+                    return rendered
+            except Exception:
+                pass
+        evidence_id = str(
+            cite.get("evidenceId")
+            or cite.get("evidence_id")
+            or cite.get("id")
+            or ""
+        ).strip()
+        source_uri = str(
+            cite.get("sourceUri")
+            or cite.get("source_uri")
+            or cite.get("uri")
+            or ""
+        ).strip()
+        if source_uri and evidence_id:
+            return f"{source_uri} ({evidence_id})"
+        if evidence_id:
+            return evidence_id
+        if source_uri:
+            return source_uri
+        try:
+            return json.dumps(dict(cite), sort_keys=True, default=str)
+        except Exception:
+            return "citation"
+    return str(cite)
+
+
+def _citation_items(raw: Any) -> List[Any]:
+    """Normalize a citations value (list, single dict, string, or junk)."""
+    if raw is None:
+        return []
+    if isinstance(raw, Mapping):
+        return [raw]
+    if isinstance(raw, str):
+        return [raw] if raw.strip() else []
+    if isinstance(raw, (list, tuple)):
+        return list(raw)
+    try:
+        return list(raw)
+    except TypeError:
+        return [raw]
+
+
+def _locator_sanitize(value: Any) -> str:
+    return " ".join(str(value if value is not None else "").split())
+
+
+def _normalize_locator(locator: Mapping[str, Any]) -> Dict[str, Any]:
+    """Accept snake_case locator keys alongside the v2 camelCase contract."""
+    out: Dict[str, Any] = dict(locator)
+    aliases = {
+        "source_uri": "sourceUri",
+        "parent_source_uri": "parentSourceUri",
+        "heading_path": "headingPath",
+        "page_end": "pageEnd",
+        "derived_caption": "derivedCaption",
+        "cell_range": "cellRange",
+        "xml_path": "xmlPath",
+        "start_line": "startLine",
+        "end_line": "endLine",
+    }
+    for snake, camel in aliases.items():
+        if camel not in out and snake in out:
+            out[camel] = out[snake]
+    return out
+
+
+def _format_locator_fallback(locator: Mapping[str, Any]) -> str:
+    """Clean inline locator label used when the sibling formatter is absent."""
+    parts: List[str] = []
+    source = (
+        locator.get("parentSourceUri")
+        if str(locator.get("kind") or "") == "image"
+        else None
+    ) or locator.get("sourceUri") or ""
+    if isinstance(source, str) and source.strip():
+        clean = source.strip().split("?", 1)[0].split("#", 1)[0].rstrip("/")
+        last = clean.rsplit("/", 1)[-1]
+        if last:
+            parts.append(_locator_sanitize(last))
+    page = locator.get("page")
+    page_end = locator.get("pageEnd")
+    if page not in (None, ""):
+        if page_end not in (None, "") and page_end != page:
+            parts.append(f"pp. {page}-{page_end}")
+        else:
+            parts.append(f"p. {page}")
+    heading = locator.get("headingPath") or locator.get("section")
+    if isinstance(heading, list):
+        segments = [_locator_sanitize(seg) for seg in heading if isinstance(seg, str)]
+        heading = " > ".join(seg for seg in segments if seg)
+    if isinstance(heading, str) and heading.strip():
+        parts.append(_locator_sanitize(heading))
+    sheet = locator.get("sheet")
+    if isinstance(sheet, str) and sheet.strip():
+        parts.append(_locator_sanitize(sheet))
+    cell = locator.get("cellRange") or ""
+    if not cell and locator.get("row") not in (None, ""):
+        column = str(locator.get("column") or "").strip()
+        cell = f"{column.upper() if column else ''}{locator.get('row')}"
+    if isinstance(cell, str) and cell.strip():
+        parts.append(_locator_sanitize(cell).upper())
+    xml_path = locator.get("xmlPath")
+    if isinstance(xml_path, str) and xml_path.strip():
+        parts.append(_locator_sanitize(xml_path))
+    start = locator.get("startLine")
+    end = locator.get("endLine")
+    if start not in (None, ""):
+        parts.append(
+            f"L{start}" if end in (None, "", start) else f"L{start}-L{end}"
+        )
+    elif end not in (None, ""):
+        parts.append(f"L{end}")
+    return " · ".join(parts) if parts else "document"
+
+
+def _locator_label(item: Mapping[str, Any]) -> str:
+    raw_label = item.get("locator_label")
+    if not isinstance(raw_label, str) or not raw_label.strip():
+        raw_label = item.get("locatorLabel")
+    if isinstance(raw_label, str) and raw_label.strip():
+        return _locator_sanitize(raw_label)
+    raw_locator = item.get("locator")
+    if isinstance(raw_locator, Mapping) and raw_locator:
+        locator = _normalize_locator(raw_locator)
+        fmt_loc = _sibling_helpers()[1]
+        if fmt_loc is not None:
+            try:
+                rendered = str(fmt_loc(locator)).strip()
+                if rendered:
+                    return rendered
+            except Exception:
+                pass
+        return _format_locator_fallback(locator)
+    return ""
+
+
+def _contested_alternatives(item: Mapping[str, Any]) -> List[Any]:
+    raw = item.get("contestedAlternatives")
+    if raw is None:
+        raw = item.get("contested_alternatives")
+    if raw is None:
+        return []
+    if isinstance(raw, Mapping):
+        return [raw]
+    if isinstance(raw, str):
+        return [raw] if raw.strip() else []
+    if isinstance(raw, (list, tuple)):
+        return list(raw)
+    return []
+
+
 def _render_item(item: Dict[str, Any]) -> List[str]:
     label = str(item.get("type") or item.get("kind") or "evidence")
     ident = str(item.get("id") or item.get("evidence_id") or item.get("belief_id") or "?")
     standing = str(item.get("standing") or "")
-    head = f"- [{label} {ident}]"
+    scope_id = str(
+        item.get("scopeId") or item.get("scope_id") or item.get("scope") or ""
+    ).strip()
+    head_parts = [label, ident]
     if standing:
-        head = f"- [{label} {ident} standing={standing}]"
+        head_parts.append(f"standing={standing}")
+    if scope_id:
+        head_parts.append(f"scope={scope_id}")
+    head = f"- [{' '.join(head_parts)}]"
     lines = [f'{head} "{item.get("text") or item.get("content") or ""}"']
-    citations = item.get("citations") or item.get("derived_from") or []
-    if citations:
-        lines.append(f"  cites: {', '.join(str(cite) for cite in citations[:6])}")
+    source_uri = str(item.get("sourceUri") or item.get("source_uri") or "").strip()
+    if source_uri:
+        lines.append(f"  source: {source_uri}")
+    location = _locator_label(item)
+    if location:
+        lines.append(f"  location: {location}")
+    raw_citations = item.get("citations")
+    if raw_citations is None:
+        raw_citations = item.get("derived_from")
+    if raw_citations is None:
+        raw_citations = item.get("derivedFrom")
+    formatted = [
+        formatted_cite
+        for formatted_cite in (_format_citation(cite) for cite in _citation_items(raw_citations))
+        if formatted_cite
+    ]
+    if formatted:
+        lines.append(f"  cites: {', '.join(formatted[:6])}")
+    valid_at = str(item.get("valid_at") or item.get("validAt") or "").strip()
+    if valid_at:
+        lines.append(f"  valid_at: {valid_at}")
+    for alternative in _contested_alternatives(item):
+        suffix = ""
+        if isinstance(alternative, Mapping):
+            text = str(
+                alternative.get("content") or alternative.get("text") or ""
+            ).strip()
+            belief_id = str(
+                alternative.get("beliefId")
+                or alternative.get("belief_id")
+                or alternative.get("id")
+                or ""
+            ).strip()
+            alt_standing = str(alternative.get("standing") or "").strip()
+            meta = []
+            if belief_id:
+                meta.append(f"belief_id={belief_id}")
+            if alt_standing:
+                meta.append(f"standing={alt_standing}")
+            if meta:
+                suffix = f" ({', '.join(meta)})"
+        else:
+            text = str(alternative or "").strip()
+        if text:
+            lines.append(f'  contested alternative: "{text[:240]}"{suffix}')
     return lines
 
 
@@ -410,9 +729,13 @@ def _recall_scope_selection(args: argparse.Namespace) -> tuple:
     if bool(getattr(args, "all_scopes", False)):
         return {"scope_ids": ALL_SCOPES_WILDCARD}, ALL_SCOPES_WILDCARD
     if raw_scopes is not None:
-        names = [part.strip() for part in str(raw_scopes).split(",") if part.strip()]
-        if not names:
-            raise ValueError("--scopes needs at least one scope id")
+        parts = str(raw_scopes).split(",")
+        if any(not part.strip() for part in parts):
+            raise ValueError(
+                "--scopes must be a comma-separated list of non-empty scope ids "
+                "(empty items like 'a,,b' or a trailing comma are rejected)"
+            )
+        names = [part.strip() for part in parts]
         if ALL_SCOPES_WILDCARD in names:
             if len(names) > 1:
                 raise ValueError("--scopes '*' cannot be combined with concrete scope ids")
@@ -440,12 +763,12 @@ def cmd_recall(args: argparse.Namespace) -> int:
         _emit(payload, as_json=bool(getattr(args, "json", False)),
               lines=[f"cortex: recall FAILED — {payload['error']}"])
         return 1
-    client = _client(args)
-    if not scope_label:
-        # No explicit selection: report the effective scope the client applies
-        # (the pinned profile scope, or "*" for every authorized scope).
-        scope_label = client.scope if client.scope_pinned else ALL_SCOPES_WILDCARD
     try:
+        client = _client(args)
+        if not scope_label:
+            # No explicit selection: report the effective scope the client applies
+            # (the pinned profile scope, or "*" for every authorized scope).
+            scope_label = client.scope if client.scope_pinned else ALL_SCOPES_WILDCARD
         response = client.recall(
             query,
             k=int(getattr(args, "k", 8)),
@@ -455,6 +778,16 @@ def cmd_recall(args: argparse.Namespace) -> int:
         )
     except CortexError as exc:
         payload.update(_failure(exc))
+        _emit(payload, as_json=bool(getattr(args, "json", False)),
+              lines=[f"cortex: recall FAILED — {payload['error']}"])
+        return 1
+    except Exception as exc:
+        payload.update(
+            {
+                "error": str(exc) or exc.__class__.__name__,
+                "code": "error",
+            }
+        )
         _emit(payload, as_json=bool(getattr(args, "json", False)),
               lines=[f"cortex: recall FAILED — {payload['error']}"])
         return 1
@@ -473,6 +806,18 @@ def cmd_recall(args: argparse.Namespace) -> int:
         scopes_queried = response.get("scopes_queried")
     if scopes_queried is not None:
         payload["scopes_queried"] = list(scopes_queried)
+    scope_facets = response.get("scopeFacets")
+    if scope_facets is None:
+        scope_facets = response.get("scope_facets")
+    if scope_facets is not None:
+        payload["scope_facets"] = (
+            list(scope_facets) if isinstance(scope_facets, (list, tuple)) else scope_facets
+        )
+    abstention_reason = response.get("abstentionReason")
+    if abstention_reason is None:
+        abstention_reason = response.get("abstention_reason")
+    if abstention_reason is not None:
+        payload["abstention_reason"] = abstention_reason
     lines: List[str] = [
         f"cortex: recall {payload['status']} ({payload['count']} item(s), "
         f"scope={scope_label})"
@@ -484,12 +829,46 @@ def cmd_recall(args: argparse.Namespace) -> int:
     return 0
 
 
+def _effective_write_scope(client: Any, response: Any = None) -> str:
+    """The concrete single scope a write actually landed in (never ``"*"``)."""
+    if isinstance(response, Mapping):
+        scope = response.get("scope")
+        if isinstance(scope, str) and scope.strip():
+            return scope.strip()
+    getter = getattr(client, "effective_write_scope", None)
+    if callable(getter):
+        try:
+            value = getter()
+            if isinstance(value, str) and value.strip():
+                return value.strip()
+        except Exception:
+            pass
+    scope = str(getattr(client, "scope", "") or "").strip()
+    if not scope or scope == ALL_SCOPES_WILDCARD:
+        return "private"
+    return scope
+
+
 def cmd_sync(args: argparse.Namespace) -> int:
     """Show deltas since a sequence, or record a note as durable evidence."""
-    client = _client(args)
     content = str(getattr(args, "content", "") or "").strip()
+    since = getattr(args, "since_seq", None)
     payload: Dict[str, Any] = {"success": False, "provider": "cortex"}
+    if content and since is not None:
+        payload.update(
+            {
+                "error": "pass either a note to record or --since-seq, not both",
+                "code": "invalid_request",
+            }
+        )
+        _emit(
+            payload,
+            as_json=bool(getattr(args, "json", False)),
+            lines=[f"cortex: sync FAILED — {payload['error']}"],
+        )
+        return 1
     try:
+        client = _client(args)
         if content:
             response = client.record(
                 content,
@@ -497,10 +876,12 @@ def cmd_sync(args: argparse.Namespace) -> int:
                 source_uri="hermes://cli/sync",
                 recorded_by="hermes-cli",
             )
-            payload.update({"success": True, "mode": "record", "response": response})
-            lines = [f"cortex: recorded evidence in scope {client.scope}"]
+            scope = _effective_write_scope(client, response)
+            payload.update(
+                {"success": True, "mode": "record", "scope": scope, "response": response}
+            )
+            lines = [f"cortex: recorded evidence in scope {scope}"]
         else:
-            since = getattr(args, "since_seq", None)
             response = client.watch(since_seq=since)
             deltas = (
                 response.get("deltas")
@@ -508,21 +889,33 @@ def cmd_sync(args: argparse.Namespace) -> int:
                 or response.get("items")
                 or []
             )
+            scope = _effective_write_scope(client)
             payload.update(
                 {
                     "success": True,
                     "mode": "watch",
+                    "scope": scope,
                     "count": len(deltas),
                     "deltas": deltas,
                     "next_seq": response.get("next_seq", response.get("nextSeq")),
                 }
             )
             lines = [
-                f"cortex: {len(deltas)} delta(s) in scope {client.scope} "
+                f"cortex: {len(deltas)} delta(s) in scope {scope} "
                 f"(next_seq={payload['next_seq']})"
             ]
     except CortexError as exc:
         payload.update(_failure(exc))
+        lines = [f"cortex: sync FAILED — {payload['error']}"]
+        _emit(payload, as_json=bool(getattr(args, "json", False)), lines=lines)
+        return 1
+    except Exception as exc:
+        payload.update(
+            {
+                "error": str(exc) or exc.__class__.__name__,
+                "code": "error",
+            }
+        )
         lines = [f"cortex: sync FAILED — {payload['error']}"]
         _emit(payload, as_json=bool(getattr(args, "json", False)), lines=lines)
         return 1
@@ -555,6 +948,11 @@ def register_cli(subparser: Any) -> argparse.ArgumentParser:
     )
 
     status = commands.add_parser("status", help="show local configuration/availability")
+    status.add_argument(
+        "--hermes-home",
+        default=argparse.SUPPRESS,
+        help="Hermes profile home (default: $HERMES_HOME or ~/.hermes; overrides the parent flag)",
+    )
     status.add_argument("--json", action="store_true", help="machine-readable output")
     status.add_argument(
         "--advice",
@@ -565,6 +963,11 @@ def register_cli(subparser: Any) -> argparse.ArgumentParser:
 
     verify = commands.add_parser("verify", help="probe server health and the read path")
     verify.add_argument("--query", default="cortex verify", help="recall probe query")
+    verify.add_argument(
+        "--hermes-home",
+        default=argparse.SUPPRESS,
+        help="Hermes profile home (default: $HERMES_HOME or ~/.hermes; overrides the parent flag)",
+    )
     verify.add_argument("--json", action="store_true", help="machine-readable output")
     verify.set_defaults(handler=cmd_verify, func=cmd_verify, cortex_command="verify")
 
@@ -604,6 +1007,11 @@ def register_cli(subparser: Any) -> argparse.ArgumentParser:
             "(the default when no scope flag is given and nothing is pinned)"
         ),
     )
+    recall.add_argument(
+        "--hermes-home",
+        default=argparse.SUPPRESS,
+        help="Hermes profile home (default: $HERMES_HOME or ~/.hermes; overrides the parent flag)",
+    )
     recall.add_argument("--json", action="store_true", help="machine-readable output")
     recall.set_defaults(handler=cmd_recall, func=cmd_recall, cortex_command="recall")
 
@@ -611,6 +1019,11 @@ def register_cli(subparser: Any) -> argparse.ArgumentParser:
     sync.add_argument("content", nargs="?", default="", help="note to record as evidence")
     sync.add_argument(
         "--since-seq", type=_non_negative_int, default=None, help="last seen change sequence"
+    )
+    sync.add_argument(
+        "--hermes-home",
+        default=argparse.SUPPRESS,
+        help="Hermes profile home (default: $HERMES_HOME or ~/.hermes; overrides the parent flag)",
     )
     sync.add_argument("--json", action="store_true", help="machine-readable output")
     sync.set_defaults(handler=cmd_sync, func=cmd_sync, cortex_command="sync")

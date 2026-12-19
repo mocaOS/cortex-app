@@ -7,6 +7,10 @@ description: >-
   recall/record/assert/forget/watch tools backed by a local Cortex v2 server.
 requires_hermes: ">=0.9.0"
 entry: __init__.py
+# MemoryProvider lifecycle methods implemented on CortexMemoryProvider. These
+# are NOT ctx.register_hook(...) callbacks: Hermes v1.0.7's validator warns on
+# `provides_hooks` for a memory provider because the probe registers no
+# register_hook() callback, so the list lives only here.
 hooks:
   - system_prompt_block
   - prefetch
@@ -16,31 +20,20 @@ hooks:
   - on_session_switch
   - on_session_end
   - shutdown
-# Hermes runtime validation requires `capabilities` to be a list of capability
-# IDs (a YAML mapping triggers: "manifest 'capabilities' must be a list, got
-# dict — ignoring"). Detailed metadata lives in the sibling top-level keys.
-capabilities:
-  - memory
-  - tools
-  - hooks
-  - cli
-  - network
-  - pre_compress_checkpoint_v2
+# Hermes v1.0.7 requires `capabilities` to be a list. Its runtime capability
+# registry (hermes_cli/plugin_capabilities.py) only knows consent-gated ids such
+# as `tools.override` / `llm.provider_override`; an empty list is the documented
+# zero-warning value for a memory provider that declares none of those gates.
+# (The old descriptive ids `memory`/`tools`/`hooks`/... triggered
+# "unknown capability ... ignoring" at runtime.) Detailed metadata lives in the
+# sibling top-level keys below.
+capabilities: []
 provides_tools:
   - cortex_recall
   - cortex_record
   - cortex_assert
   - cortex_forget
   - cortex_watch
-provides_hooks:
-  - system_prompt_block
-  - prefetch
-  - queue_prefetch
-  - sync_turn
-  - on_pre_compress
-  - on_session_switch
-  - on_session_end
-  - shutdown
 # Egress is exactly two things: the loopback Cortex v2 daemon that ships with
 # the engine, and the single hub the operator configures in CORTEX_URL (or the
 # sidecar `url`). Nothing else is contacted — no telemetry, no model download,
@@ -63,5 +56,6 @@ requires_env:
 files:
   - "$HERMES_HOME/cortex.json"
   - "$HERMES_HOME/cortex/checkpoints.json"
+  - "$HERMES_HOME/plugins/cortex/status.json"
 pre_compress_checkpoint_api_version: 2
 python_dependencies: []

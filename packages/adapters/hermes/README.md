@@ -73,6 +73,11 @@ Non-secret settings can also live in the provider-owned sidecar
 `sync_turns`). Secrets stay in `~/.hermes/.env`; the two write-policy flags are
 sidecar-only and read no new environment variable.
 
+`cortex install hermes` writes `url` to the sidecar and **omits `scope` unless
+`--scope` is passed**, keeping reads unpinned across every authorized scope by
+default (OB-17). Pass `--scope <id>` to deliberately pin reads and writes to one
+concrete scope.
+
 ### Scopes: multi-scope recall, single-scope writes
 
 Cortex v2 keeps one boundary concept — the **scope** — and this provider follows
@@ -193,6 +198,8 @@ background write never clobbers a healthy recall status.
   `recall` 20 s (an explicit Tier D recall escalates through up to three
   decomposition rounds and takes 6–20 s on large corpora), `watch` 5 s,
   `health` 5 s (the 2 s health floor never shortens the configured default).
+  The circuit breaker's half-open recovery probe is a separate, shorter
+  `1.5 s` `GET /health`.
 
 `config_schema.py` is the dashboard panel descriptor Hermes reads next to
 `__init__.py`. Its `load_config()` / `save_config()` helpers read and atomically
@@ -217,9 +224,14 @@ With the gate armed:
 - A durable write failure raises
   `RuntimeError("BLOCKED_MISSING_PREREQUISITE: …")`; Hermes keeps the
   uncompressed transcript and the compaction can be retried.
-- Checkpoints are **idempotent**: the idempotency key is a SHA-256 digest over
-  the normalized user/assistant rows, so a retry (or a slightly grown
-  transcript) upserts instead of duplicating archives.
+- Checkpoints are **idempotent** within the exact normalized transcript
+  digest: the idempotency key is a SHA-256 digest over the normalized
+  user/assistant rows, so retried compaction on the same messages dedupes
+  cleanly; a growing transcript (any added/changed row) produces a new digest
+  and a new archive. The key is target-scoped across URL/scope/key, the
+  checkpoint fails closed when the server returns no `evidence_id`, and
+  erasure turns are excluded so a retraction is never re-archived as fresh
+  evidence (erasure-safe).
 - Forks (`agent_context="subagent"`) still checkpoint. They never write turns
   automatically and never pollute recall with swarm chatter.
 
@@ -303,6 +315,10 @@ know"* instead of inventing an answer.
 | `cortex_forget` | Retract with a value-keyed tombstone (survives rebuild/sync) |
 | `cortex_watch` | What changed in scope since a sequence number |
 
+In Hermes the provider tools are exposed through the MCP bridge as
+`mcp__cortex__<tool>` (for example `mcp__cortex__cortex_recall`); inside the
+provider's own tool schema they keep the short names above.
+
 `cortex_assert` takes three required fields, so a cold start never hits an
 HTTP 400:
 
@@ -383,11 +399,11 @@ automatically; `register_cli(subparser)` is the entry point):
 
 | Command | What it does | Network |
 |---|---|---|
-| `hermes cortex status` | Local config/availability probe (URL, scope, CLI, transport); reports `not probed` until `--advice`/`verify` runs | none |
+| `hermes cortex status` | Local config/availability probe (URL, scope, CLI, transport, `read_only`, `sync_turns`); sanitized URL (userinfo and secret query params stripped); reports `not probed` until `--advice`/`verify` runs | none |
 | `hermes cortex status --advice` | the same, plus one `/health` probe and live tier advice | yes |
 | `hermes cortex verify` | `/health` + one-item recall probe + tier advice | yes |
-| `hermes cortex recall <query>` | Evidence-first recall; all authorized scopes unless `CORTEX_SCOPE` pins one (`--scope ID`, `--scopes A,B`, `--all-scopes` overrides a pin) | yes |
-| `hermes cortex sync [note]` | Deltas since `--since-seq`, or record `note` as evidence | yes |
+| `hermes cortex recall <query>` | Evidence-first recall; all authorized scopes unless `CORTEX_SCOPE` pins one (`--scope ID`, `--scopes A,B`, `--all-scopes` overrides a pin). Renders `scope=…`, `source: …`, `location: …` (locator label or formatted structured locator), clean citations (`<sourceUri> (<evidenceId>)` / `<evidenceId>`, never a Python dict repr), and `contested alternative:` lines; `--json` forwards `scope_facets` and `abstention_reason` when present | yes |
+| `hermes cortex sync [note]` | Deltas since `--since-seq`, or record `note` as evidence (rejects passing both with `invalid_request`; reports the effective single write scope, never `*`) | yes |
 
 ```bash
 hermes cortex status
@@ -399,31 +415,42 @@ hermes cortex recall "release train" --scope scope:repo-auth
 hermes cortex recall "release train" --scopes scope:repo-auth,scope:repo-billing
 hermes cortex sync --since-seq 42
 hermes cortex sync "Deploys go out on Tuesdays."   # record a durable note
+hermes cortex recall "release train" --hermes-home "$HERMES_HOME"  # flag works after the subcommand too
 ```
 
-Every command exits `0` on success and `1` on failure. `--json` prints one
-machine-readable object (handy for agents/scripts); `--hermes-home` overrides
-`$HERMES_HOME`. All traffic goes through `CortexClient`, so the same
-environment variables, sidecar and CLI fallback apply.
+Every command exits `0` on success and `1` on failure, and unexpected errors
+are reported as exit-1 JSON (`{"success": false, "error": …, "code": "error"}`)
+instead of a raw traceback. `--json` prints one machine-readable object (handy
+for agents/scripts). `--hermes-home` is accepted both before and after the
+subcommand (the subcommand value wins when both are supplied). Empty items in
+`--scopes a,,b` fail closed with `invalid_request`. `status`/`verify` report
+`read_only` and `sync_turns` and sanitize the URL so credentials in userinfo or
+secret query parameters never print. All traffic goes through `CortexClient`, so
+the same environment variables, sidecar and CLI fallback apply.
 
 ## Plugin catalog submission
 
 The ready-to-submit manifest is `plugin-catalog-entry.yaml`. Exact steps for a
 `NousResearch/hermes-agent` PR:
 
-1. **Pin the commit.** In `plugin-catalog-entry.yaml`, set `commit` to the full
-   40-character SHA of the merge commit containing this directory (no branch,
-   no tag, no self-updater). Keep `subdir: packages/adapters/hermes`.
+1. **Pin the commit.** `plugin-catalog-entry.yaml` follows the Hermes v1.0.7
+   `hermes_cli/plugin_catalog.py:entry_from_mapping()` schema (`repo`, `sha`,
+   `maintainer`, `tier`, `category`, `readme`, `platforms`, and a
+   `capabilities` mapping). Set `sha` to the full 40-character SHA of the merge
+   commit containing this directory (no branch, no tag, no self-updater). Keep
+   `subdir: packages/adapters/hermes`.
 2. **Validate locally.** From a `hermes-agent` checkout:
    `hermes plugins validate <path-to-packages/adapters/hermes> --install-deps`
-   must pass with no warnings.
+   must pass with **zero warnings**. That contract requires `capabilities: []`
+   in `plugin.yaml` (a list; Hermes v1.0.7 only knows consent-gated ids and
+   warns on unknown ones) and **no `provides_hooks`** (MemoryProvider lifecycle
+   methods are not `ctx.register_hook(...)` callbacks, so declaring them there
+   triggers a warning).
 3. **Copy the entry.** `cp plugin-catalog-entry.yaml
    <hermes-agent>/plugin-catalog/cortex.yaml`, then confirm `capabilities`
-   remains a flat list of capability IDs (Hermes logs
-   `"manifest 'capabilities' must be a list, got dict — ignoring"` for a
-   mapping) and that `provides_tools`, `provides_hooks` and `requires_env`
-   still match what registers — the test suite asserts them against the
-   provider, so rerun it first.
+   stays a mapping with `provides_tools`, `provides_hooks: []`,
+   `provides_middleware: []` and `requires_env` matching what registers — the
+   test suite asserts them against the provider, so rerun it first.
 4. **Attest.** `attestation_policy` states the plugin is pure Python,
    standard-library only, ships zero compiled binaries (ELF/Mach-O/PE/WASM) and
    no self-updater; credentials come only from Hermes' secret scope. Nothing
@@ -438,14 +465,18 @@ Before opening a catalog PR:
 - [ ] One entry file (`__init__.py`) and `register(ctx)` constructs a **new**
       provider instance — no module-level singleton or mutable state.
 - [ ] `plugin.yaml` carries `name`, `version`, `description`, `requires_hermes`,
-      `hooks`, a list-typed `capabilities` (`memory`, `tools`, `hooks`, `cli`,
-      `network`, `pre_compress_checkpoint_v2` — never a YAML mapping), and
-      `provides_tools` / `provides_hooks` / `requires_env` matching what
+      `hooks` (the 8 MemoryProvider lifecycle methods), an explicit list-typed
+      `capabilities: []` (never a mapping and no unknown capability ids), **no
+      `provides_hooks`**, and `provides_tools` / `requires_env` matching what
       actually registers (`python3 -m unittest discover -s tests` asserts this).
+- [ ] `plugin-catalog-entry.yaml` matches the Hermes v1.0.7
+      `entry_from_mapping()` schema (`repo`, 40-hex `sha`, `maintainer`,
+      `tier`, `category`, `readme`, `platforms`, `capabilities` mapping).
 - [ ] `plugin.yaml`'s `network` states the real egress: the loopback daemon
       (`http://127.0.0.1:8787`) plus the single operator-configured
       `$CORTEX_URL` hub — nothing else.
-- [ ] `hermes plugins validate <path> --install-deps` passes.
+- [ ] `hermes plugins validate <path> --install-deps` passes with zero warnings
+      (Hermes v1.0.7).
 - [ ] Install path documented as `$HERMES_HOME/plugins/cortex/` with the exact
       six files.
 - [ ] No bare `threading.Thread`: prefetch, sync and writer work go through

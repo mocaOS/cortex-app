@@ -1,47 +1,47 @@
 # Ready-to-submit entry for NousResearch/hermes-agent `plugin-catalog/cortex.yaml`.
 #
-# Copy this file to `plugin-catalog/cortex.yaml` in a Hermes Agent PR, then bump
-# `commit` to the full 40-character SHA of the merge commit that contains the
-# submitted `packages/adapters/hermes/` tree (no branch, no tag, no self-updater).
+# Schema: Hermes v1.0.7 `hermes_cli/plugin_catalog.py:entry_from_mapping()`.
+# Key names are `repo` / `sha` (not `repository` / `commit`) and capabilities
+# is a mapping. Before opening the catalog PR, bump `sha` to the full
+# 40-character SHA of the final merge commit that contains the submitted
+# `packages/adapters/hermes/` tree (no branch, no tag, no self-updater).
 name: cortex
-version: 2.1.3
+version: "2.1.3"
 category: memory
 description: >-
   Cortex v2 institutional memory — accountable, evidence-first recall with
   standing and citations, fail-closed pre-compress checkpoints that archive the
   transcript as signed evidence before any lossy rewrite, and native
   recall/record/assert/forget/watch tools backed by a local Cortex v2 server.
-repository: https://github.com/mocaOS/cortex-app
+repo: https://github.com/mocaOS/cortex-app
 subdir: packages/adapters/hermes
 entry: __init__.py
 license: Apache-2.0
-commit: d86477324308fd2e0b7d3cb674fa9281342bfea7
+# Initial pin: the current repo HEAD; replace with the final merge commit
+# SHA before opening the Hermes catalog PR.
+sha: 65db001d6e0bb495f3e811de151b04a19a3f6791
+maintainer: mocaOS
+tier: community
 requires_hermes: ">=0.9.0"
-
-# Hermes expects `capabilities` to be a flat list of capability IDs (a mapping
-# logs "manifest 'capabilities' must be a list, got dict — ignoring").
+readme: true
+platforms: []
 capabilities:
-  - memory
-  - tools
-  - hooks
-  - cli
-  - network
-  - pre_compress_checkpoint_v2
-provides_tools:
-  - cortex_recall
-  - cortex_record
-  - cortex_assert
-  - cortex_forget
-  - cortex_watch
-provides_hooks:
-  - system_prompt_block
-  - prefetch
-  - queue_prefetch
-  - sync_turn
-  - on_pre_compress
-  - on_session_switch
-  - on_session_end
-  - shutdown
+  provides_tools:
+    - cortex_recall
+    - cortex_record
+    - cortex_assert
+    - cortex_forget
+    - cortex_watch
+  # MemoryProvider lifecycle methods are not ctx.register_hook() callbacks.
+  provides_hooks: []
+  provides_middleware: []
+  requires_env:
+    - CORTEX_URL
+    - CORTEX_API_KEY
+    - CORTEX_SCOPE
+    - CORTEX_TIMEOUT_S
+    - CORTEX_CLI
+    - CORTEX_ALLOW_CLI
 network:
   - "http://127.0.0.1:8787"
   - "$CORTEX_URL"
@@ -50,16 +50,10 @@ network_notes:
   - "Optional: one operator-configured CORTEX_URL hub, http:// or https://."
   - "The local cortex CLI fallback is a subprocess and is used only for loopback URLs unless CORTEX_ALLOW_CLI=1 explicitly forces it."
   - "No third-party host is contacted implicitly: no telemetry, no model download, no self-updater."
-requires_env:
-  - CORTEX_URL
-  - CORTEX_API_KEY
-  - CORTEX_SCOPE
-  - CORTEX_TIMEOUT_S
-  - CORTEX_CLI
-  - CORTEX_ALLOW_CLI
 files:
   - "$HERMES_HOME/cortex.json"
   - "$HERMES_HOME/cortex/checkpoints.json"
+  - "$HERMES_HOME/plugins/cortex/status.json"
 pre_compress_checkpoint_api_version: 2
 python_dependencies: []
 
