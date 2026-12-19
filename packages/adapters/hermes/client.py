@@ -93,8 +93,11 @@ an unambiguous signal that the durable write did *not* happen.
 
 from __future__ import annotations
 
+import email.utils
+import ipaddress
 import json
 import os
+import re
 import shutil
 import socket
 import subprocess
@@ -103,7 +106,8 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Tuple
 
@@ -118,6 +122,8 @@ __all__ = [
     "CIRCUIT_BACKOFF_S",
     "CIRCUIT_PROBE_TIMEOUT_S",
     "is_loopback_url",
+    "sanitize_url",
+    "redact_secrets",
     "format_tier_advice",
 ]
 
@@ -151,8 +157,99 @@ _OP_TIMEOUTS = {
     "recall": 20.0,
     "forget": 15.0,
     "watch": 5.0,
-    "health": 2.0,
+    "health": 5.0,
 }
+
+#: Query parameter names whose values are treated as credentials.
+_SECRET_QUERY_KEYS = frozenset(
+    {
+        "token",
+        "key",
+        "api_key",
+        "apikey",
+        "secret",
+        "password",
+        "auth",
+        "access_token",
+    }
+)
+
+#: ``localhost:<port>`` or ``<ip>:<port>`` — never a model-space id.
+_HOST_PORT_RE = re.compile(
+    r"(?:localhost|(?:\d{1,3}\.){3}\d{1,3}|\[[0-9a-fA-F:]+\]):\d+",
+    re.IGNORECASE,
+)
+
+#: URLs embedded in free-form error text.
+_URL_IN_TEXT_RE = re.compile(r"https?://[^\s'\"<>)\]]+", re.IGNORECASE)
+
+
+def sanitize_url(url: str) -> str:
+    """Return ``url`` with userinfo stripped and secret query values redacted."""
+    text = str(url or "")
+    if not text:
+        return ""
+    try:
+        parts = urllib.parse.urlsplit(text)
+    except ValueError:
+        return redact_secrets(text)
+    if not parts.scheme and not parts.netloc:
+        return redact_secrets(text)
+    netloc = parts.netloc
+    if "@" in netloc:
+        # Drop ``user:pass@`` (the last ``@`` separates userinfo from the host).
+        netloc = netloc.rsplit("@", 1)[1]
+    query = parts.query
+    if query:
+        segments: List[str] = []
+        for segment in query.split("&"):
+            if "=" in segment:
+                raw_key, _raw_value = segment.split("=", 1)
+                try:
+                    decoded_key = urllib.parse.unquote_plus(raw_key).strip().lower()
+                except Exception:  # pragma: no cover - defensive
+                    decoded_key = raw_key.strip().lower()
+                if decoded_key in _SECRET_QUERY_KEYS:
+                    segments.append(f"{raw_key}=[REDACTED]")
+                    continue
+            segments.append(segment)
+        query = "&".join(segments)
+    try:
+        return urllib.parse.urlunsplit(
+            (parts.scheme, netloc, parts.path, query, parts.fragment)
+        )
+    except ValueError:  # pragma: no cover - defensive
+        return redact_secrets(text)
+
+
+def redact_secrets(text: str, api_key: str = "") -> str:
+    """Redact Cortex API keys, bearer tokens and URL userinfo from ``text``."""
+    result = str(text if text is not None else "")
+    key = str(api_key or "")
+    if len(key) >= 4:
+        result = result.replace(key, "[REDACTED]")
+    result = re.sub(
+        r"cortex_(?:rw|ro|in|ad)_[A-Za-z0-9._-]+", "[REDACTED]", result
+    )
+    result = re.sub(
+        r"(Bearer\s+)[A-Za-z0-9._-]+", r"\1[REDACTED]", result, flags=re.IGNORECASE
+    )
+    result = re.sub(r"sk-[A-Za-z0-9._-]+", "[REDACTED]", result)
+    result = re.sub(r"://[^/@\s]+@", "://[REDACTED]@", result)
+    return result
+
+
+def _redact_text(text: str, api_key: str = "") -> str:
+    """Sanitize any embedded URLs, then redact secrets from free-form text."""
+
+    def _sanitize_match(match: "re.Match[str]") -> str:
+        return sanitize_url(match.group(0))
+
+    raw = str(text if text is not None else "")
+    if not raw:
+        return ""
+    cleaned = _URL_IN_TEXT_RE.sub(_sanitize_match, raw)
+    return redact_secrets(cleaned, api_key)
 
 
 def is_loopback_url(url: str) -> bool:
@@ -160,14 +257,47 @@ def is_loopback_url(url: str) -> bool:
 
     Only loopback URLs may use the CLI fallback without an explicit override:
     reading a local database behind a failed remote hub is a split brain.
+    The host is validated as an actual loopback address, so lookalikes such as
+    ``127.evil.com`` or ``127.0.0.1@evil.com`` are rejected.
     """
     try:
-        host = (urllib.parse.urlparse(str(url or "")).hostname or "").strip().lower()
+        host = (urllib.parse.urlsplit(str(url or "")).hostname or "").strip().lower()
     except ValueError:  # pragma: no cover - exotic urls
         return False
     if not host:
         return False
-    return host in LOOPBACK_HOSTS or host.startswith("127.")
+    if host == "localhost":
+        return True
+    try:
+        address = ipaddress.ip_address(host)
+    except ValueError:
+        return False
+    if address.is_loopback:
+        return True
+    mapped = getattr(address, "ipv4_mapped", None)
+    return bool(mapped is not None and mapped.is_loopback)
+
+
+def _parse_retry_after(raw: Any) -> Optional[float]:
+    """Parse a ``Retry-After`` header (seconds or HTTP-date), clamped >= 0."""
+    if raw is None:
+        return None
+    text = str(raw).strip()
+    if not text:
+        return None
+    try:
+        value = float(text)
+    except (TypeError, ValueError):
+        try:
+            parsed = email.utils.parsedate_to_datetime(text)
+        except (TypeError, ValueError, OverflowError):
+            return None
+        if parsed is None:
+            return None
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=timezone.utc)
+        value = (parsed - datetime.now(timezone.utc)).total_seconds()
+    return max(0.0, float(value))
 
 
 class CortexError(RuntimeError):
@@ -186,6 +316,7 @@ class CortexError(RuntimeError):
         detail: str = "",
         transport: str = "http",
         timeout: bool = False,
+        retry_after_s: Optional[float] = None,
     ) -> None:
         super().__init__(message)
         self.status = status
@@ -198,6 +329,8 @@ class CortexError(RuntimeError):
         #: accepted and the daemon simply did not answer in time. A refused
         #: connection / DNS failure / reset pipe is not a timeout.
         self.timeout = bool(timeout)
+        #: Parsed ``Retry-After`` delay in seconds (HTTP 429 and friends).
+        self.retry_after_s = retry_after_s
 
     def __str__(self) -> str:  # keep messages single-line for logs
         base = super().__str__()
@@ -225,7 +358,12 @@ def _is_timeout_exc(exc: BaseException) -> bool:
 
 
 def _transport_error(
-    url: str, method: str, path: str, timeout: float, exc: BaseException
+    url: str,
+    method: str,
+    path: str,
+    timeout: float,
+    exc: BaseException,
+    api_key: str = "",
 ) -> "CortexError":
     """Wrap a transport exception, flagging a *pure read timeout*.
 
@@ -235,14 +373,18 @@ def _transport_error(
     shared circuit breaker should open.
     """
     is_timeout = _is_timeout_exc(exc)
+    safe_url = redact_secrets(sanitize_url(url), api_key)
+    safe_path = redact_secrets(str(path or ""), api_key)
+    safe_exc = _redact_text(str(exc), api_key)
     if is_timeout:
         return CortexError(
-            f"cortex timed out at {url} after {timeout:g}s ({method} {path}): {exc}",
+            f"cortex timed out at {safe_url} after {timeout:g}s "
+            f"({method} {safe_path}): {safe_exc}",
             code="unreachable",
             timeout=True,
         )
     return CortexError(
-        f"cortex unreachable at {url} ({method} {path}): {exc}",
+        f"cortex unreachable at {safe_url} ({method} {safe_path}): {safe_exc}",
         code="unreachable",
     )
 
@@ -328,7 +470,11 @@ def _structured_error(body: str) -> Tuple[str, str]:
 
 def _read_sidecar(hermes_home: str) -> Dict[str, Any]:
     """Read ``$HERMES_HOME/cortex.json`` (non-secret provider config)."""
-    home = Path(hermes_home).expanduser() if hermes_home else Path.home() / ".hermes"
+    raw_home = _clean(hermes_home) or _clean(os.environ.get("HERMES_HOME"))
+    if raw_home:
+        home = Path(raw_home).expanduser()
+    else:
+        home = Path.home().expanduser() / ".hermes"
     try:
         raw = (home / "cortex.json").read_text(encoding="utf-8")
     except OSError:
@@ -367,7 +513,7 @@ class CortexConfig:
     """Resolved, immutable client configuration (one per provider instance)."""
 
     url: str = DEFAULT_URL
-    api_key: str = ""
+    api_key: str = field(default="", repr=False)
     scope: str = DEFAULT_SCOPE
     #: True when the operator explicitly pinned ``scope`` (override, env or
     #: sidecar) to a non-wildcard value. Unpinned reads search every authorized
@@ -586,7 +732,7 @@ class CortexClient:
             "circuit_open_until": open_until_iso,
             "circuit_retry_in_s": retry_in_s,
             "consecutive_failures": int(failures),
-            "last_error": self.last_error,
+            "last_error": _redact_text(self.last_error, self._config.api_key),
             "last_error_code": self.last_error_code,
         }
 
@@ -642,7 +788,9 @@ class CortexClient:
             except Exception as exc:  # pragma: no cover - defensive
                 self._record_transport_failure(
                     CortexError(
-                        f"cortex health probe failed: {exc}", code="unreachable"
+                        "cortex health probe failed: "
+                        + _redact_text(str(exc), self._config.api_key),
+                        code="unreachable",
                     )
                 )
                 return False
@@ -689,7 +837,7 @@ class CortexClient:
         # Name the cause: an operator who sees "circuit open" needs to know
         # whether the socket was refused or the daemon merely missed a tight
         # ambient budget. Truncated so the message stays one readable line.
-        reason = _clean(self.last_error)[:120]
+        reason = _redact_text(_clean(self.last_error), self._config.api_key)[:120]
         suffix = f"; last error: {reason}" if reason else ""
         return CortexError(
             f"Cortex daemon circuit open (retry in {retry_in_s}s{suffix})",
@@ -756,9 +904,15 @@ class CortexClient:
 
     def available(self) -> bool:
         """Local configuration check only — never touches the network."""
-        return self._config.usable_url or bool(self._config.cli)
+        return bool(
+            self._config.usable_url or self._config.cli_fallback_permitted()
+        )
 
     # -- scope resolution ----------------------------------------------------
+
+    def effective_write_scope(self, scope: Optional[str] = None) -> str:
+        """Public view of the single concrete scope a write resolves to."""
+        return self._write_scope(scope)
 
     def _write_scope(self, scope: Any) -> str:
         """Resolve the single concrete scope for a mutation.
@@ -799,6 +953,7 @@ class CortexClient:
         idempotency_key: str = "",
         metadata: Optional[Mapping[str, Any]] = None,
         valid_at: str = "",
+        integrity: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Record immutable evidence. ``idempotency_key`` makes retries upsert."""
         payload: Dict[str, Any] = {
@@ -814,6 +969,8 @@ class CortexClient:
             payload["metadata"] = dict(metadata)
         if valid_at:
             payload["valid_at"] = valid_at
+        if isinstance(integrity, str) and integrity.strip():
+            payload["integrity"] = integrity.strip()
         return self._call("record", "POST", self.ROUTE_RECORD, payload)
 
     def recall(
@@ -942,9 +1099,17 @@ class CortexClient:
             raise CortexError("forget requires evidence_id, belief_id or value", code="invalid_request")
         payload: Dict[str, Any] = {
             "reason": reason,
-            "scope": self._write_scope(scope),
             "crypto_shred": bool(crypto_shred),
         }
+        has_id_target = bool(evidence_id or belief_id)
+        if scope is not None:
+            payload["scope"] = self._write_scope(scope)
+        elif has_id_target and not self._config.scope_pinned:
+            # Let the server resolve the target record's owning scope when the
+            # caller forgot by id and the profile is not pinned to one scope.
+            pass
+        else:
+            payload["scope"] = self._write_scope(None)
         if evidence_id:
             payload["evidence_id"] = evidence_id
         if belief_id:
@@ -955,11 +1120,14 @@ class CortexClient:
 
     def watch(self, *, since_seq: Optional[int] = None, scope: Optional[str] = None) -> Dict[str, Any]:
         # Watch is recall-time *governance* deltas: strictly single-scope.
-        query: Dict[str, str] = {"scope": self._write_scope(scope)}
+        resolved_scope = self._write_scope(scope)
+        payload: Dict[str, Any] = {"scope": resolved_scope}
+        query: Dict[str, str] = {"scope": resolved_scope}
         if since_seq is not None:
+            payload["since_seq"] = int(since_seq)
             query["since_seq"] = str(int(since_seq))
         path = f"{self.ROUTE_WATCH}?{urllib.parse.urlencode(query)}"
-        return self._call("watch", "GET", path, None)
+        return self._call("watch", "GET", path, payload)
 
     def health(self) -> Dict[str, Any]:
         return self._call("health", "GET", self.ROUTE_HEALTH, None)
@@ -1007,7 +1175,12 @@ class CortexClient:
                 # transport or a stdlib timeout raised between reads):
                 # classify it exactly like ``_http`` would have.
                 raise _transport_error(
-                    self._config.url, method, path, timeout, exc
+                    self._config.url,
+                    method,
+                    path,
+                    timeout,
+                    exc,
+                    self._config.api_key,
                 ) from exc
         except CortexError as error:
             if error.status is not None:
@@ -1016,6 +1189,11 @@ class CortexClient:
                 # the breaker and a CLI cannot improve on the answer.
                 with self._circuit_lock:
                     self._daemon_reachable = True
+                    self._circuit_state = "closed"
+                    self._consecutive_failures = 0
+                    self._circuit_open_until = 0.0
+                    self._circuit_open_until_wall = 0.0
+                    self._circuit_probe_inflight = False
                 self.last_error = str(error)
                 self.last_error_code = error.code
                 raise
@@ -1058,14 +1236,17 @@ class CortexClient:
         config = self._config
         if not (config.cli and config.allow_cli_fallback) or config.allow_cli_forced:
             return error
+        safe_url = redact_secrets(sanitize_url(config.url), config.api_key)
         return CortexError(
-            f"{error} (cortex CLI fallback skipped: {config.url} is not loopback; "
+            f"{_redact_text(str(error), config.api_key)} "
+            f"(cortex CLI fallback skipped: {safe_url} is not loopback; "
             "set CORTEX_ALLOW_CLI=1 to force it)",
             status=error.status,
             code=error.code,
-            detail=error.detail,
+            detail=_redact_text(error.detail, config.api_key),
             transport=error.transport,
             timeout=error.timeout,
+            retry_after_s=error.retry_after_s,
         )
 
     def _http(
@@ -1075,9 +1256,11 @@ class CortexClient:
         body: Optional[Dict[str, Any]],
         timeout: float,
     ) -> Dict[str, Any]:
+        api_key = self._config.api_key
         if not self._config.usable_url:
+            invalid_url = redact_secrets(sanitize_url(self._config.url), api_key)
             raise CortexError(
-                f"invalid Cortex URL: {self._config.url!r}",
+                f"invalid Cortex URL: {invalid_url!r}",
                 code="invalid_url",
             )
         url = f"{self._config.url}{path}"
@@ -1086,11 +1269,11 @@ class CortexClient:
             "User-Agent": f"cortex-hermes/{CLIENT_VERSION}",
         }
         data: Optional[bytes] = None
-        if body is not None:
+        if body is not None and method.upper() != "GET":
             headers["Content-Type"] = "application/json"
             data = json.dumps(body, ensure_ascii=False).encode("utf-8")
-        if self._config.api_key:
-            headers["X-API-Key"] = self._config.api_key
+        if api_key:
+            headers["X-API-Key"] = api_key
         request = urllib.request.Request(url, data=data, headers=headers, method=method)
         try:
             with urllib.request.urlopen(request, timeout=timeout) as response:
@@ -1104,19 +1287,29 @@ class CortexClient:
             # Preserve the structured Cortex code (tombstone_blocked, …) so a
             # caller branches on the contract instead of on prose.
             code, message = _structured_error(body_text)
+            safe_path = redact_secrets(str(path or ""), api_key)
+            safe_message = _redact_text(message, api_key)
+            safe_body = _redact_text(body_text, api_key)
+            safe_reason = _redact_text(str(exc.reason or ""), api_key)
+            retry_header = None
+            try:
+                retry_header = exc.headers.get("Retry-After")
+            except Exception:  # pragma: no cover - defensive
+                retry_header = None
             raise CortexError(
-                f"cortex HTTP {exc.code} on {method} {path}: "
-                f"{message or body_text or exc.reason}",
+                f"cortex HTTP {exc.code} on {method} {safe_path}: "
+                f"{safe_message or safe_body or safe_reason}",
                 status=int(exc.code),
                 code=code or "http_error",
-                detail=body_text[:400],
+                detail=_redact_text(body_text[:400], api_key),
+                retry_after_s=_parse_retry_after(retry_header),
             ) from exc
         except (urllib.error.URLError, TimeoutError, OSError) as exc:
             # A pure read timeout is flagged on the error (``error.timeout``)
             # so ``_call`` can keep the shared breaker closed when only a tight
             # ambient budget was missed; the ``code`` stays ``unreachable``.
             raise _transport_error(
-                self._config.url, method, path, timeout, exc
+                self._config.url, method, path, timeout, exc, api_key
             ) from exc
 
         if not raw.strip():
@@ -1125,35 +1318,106 @@ class CortexClient:
             parsed = json.loads(raw)
         except ValueError as exc:
             raise CortexError(
-                f"cortex returned non-JSON on {method} {path}",
+                f"cortex returned non-JSON on {method} "
+                f"{redact_secrets(str(path or ''), api_key)}",
                 code="invalid_json",
-                detail=raw[:300],
+                detail=_redact_text(raw[:300], api_key),
             ) from exc
         return parsed if isinstance(parsed, dict) else {"result": parsed}
 
     def _cli(self, op: str, body: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+        api_key = self._config.api_key
+        payload: Dict[str, Any] = dict(body) if isinstance(body, Mapping) else {}
         command = [self._config.cli, op, "--json"]
+        write_op = op in {"record", "assert", "forget", "watch"}
+        if op == "recall":
+            scope_ids = payload.get("scopeIds", payload.get("scope_ids"))
+            if scope_ids == ALL_SCOPES_WILDCARD:
+                command.append("--all-scopes")
+            elif isinstance(scope_ids, str):
+                value = scope_ids.strip()
+                if value == ALL_SCOPES_WILDCARD:
+                    command.append("--all-scopes")
+                elif value:
+                    if "," in value:
+                        command.extend(["--scopes", value])
+                    else:
+                        command.extend(["--scope", value])
+            elif isinstance(scope_ids, (list, tuple)):
+                cleaned_scopes = [
+                    str(part).strip() for part in scope_ids if str(part).strip()
+                ]
+                if cleaned_scopes == [ALL_SCOPES_WILDCARD]:
+                    command.append("--all-scopes")
+                elif cleaned_scopes:
+                    command.extend(["--scopes", ",".join(cleaned_scopes)])
+            elif payload.get("scope"):
+                scope_value = str(payload.get("scope")).strip()
+                if scope_value == ALL_SCOPES_WILDCARD:
+                    command.append("--all-scopes")
+                elif scope_value:
+                    command.extend(["--scope", scope_value])
+        elif op == "watch":
+            scope_value = str(payload.get("scope") or "").strip()
+            if scope_value:
+                command.extend(["--scope", scope_value])
+            since_seq = payload.get("since_seq", payload.get("sinceSeq"))
+            if since_seq is not None:
+                command.extend(["--since-seq", str(since_seq)])
+
+        env = dict(os.environ)
+        env["CORTEX_URL"] = self._config.url
+        if api_key:
+            env["CORTEX_API_KEY"] = api_key
+        else:
+            env.pop("CORTEX_API_KEY", None)
+        scope_env = ""
+        if self._config.scope_pinned or write_op:
+            body_scope = payload.get("scope")
+            if isinstance(body_scope, str) and body_scope.strip():
+                scope_env = body_scope.strip()
+            elif self._config.scope_pinned:
+                scope_env = self._config.scope
+            elif write_op:
+                scope_env = self._write_scope(None)
+        if scope_env:
+            env["CORTEX_SCOPE"] = scope_env
+        else:
+            env.pop("CORTEX_SCOPE", None)
+
+        # An explicitly configured timeout wins; only an unconfigured timeout
+        # gets process-start headroom for index/DB opens.
+        cli_base_timeout = max(float(self._config.timeout_s), MIN_TIMEOUT_S)
+        cli_timeout = (
+            cli_base_timeout
+            if self._config.timeout_explicit
+            else cli_base_timeout + 30.0
+        )
+        safe_cli = redact_secrets(str(self._config.cli or ""), api_key)
+        safe_url = redact_secrets(sanitize_url(self._config.url), api_key)
         try:
             completed = subprocess.run(
                 command,
-                input=json.dumps(body or {}, ensure_ascii=False),
+                input=json.dumps(payload, ensure_ascii=False),
                 text=True,
                 capture_output=True,
-                # A CLI may build an index / open a DB; it gets process-start
-                # headroom on top of the configured request timeout.
-                timeout=max(float(self._config.timeout_s), MIN_TIMEOUT_S) + 30.0,
+                timeout=cli_timeout,
                 check=False,
+                env=env,
             )
         except (OSError, subprocess.SubprocessError) as exc:
             raise CortexError(
-                f"cortex CLI fallback failed ({self._config.cli} {op}): {exc}",
+                f"cortex CLI fallback failed ({safe_cli} {op} at {safe_url}): "
+                f"{_redact_text(str(exc), api_key)}",
                 code="cli_failed",
                 transport="cli",
             ) from exc
         if completed.returncode != 0:
+            stderr_text = _redact_text(
+                (completed.stderr or completed.stdout or "").strip()[:300], api_key
+            )
             raise CortexError(
-                f"cortex CLI {op} exited {completed.returncode}: "
-                f"{(completed.stderr or completed.stdout or '').strip()[:300]}",
+                f"cortex CLI {op} exited {completed.returncode}: {stderr_text}",
                 code="cli_failed",
                 transport="cli",
             )
@@ -1166,7 +1430,7 @@ class CortexClient:
             raise CortexError(
                 f"cortex CLI {op} returned non-JSON output",
                 code="invalid_json",
-                detail=stdout[:300],
+                detail=_redact_text(stdout[:300], api_key),
                 transport="cli",
             ) from exc
         return parsed if isinstance(parsed, dict) else {"result": parsed}
@@ -1243,9 +1507,25 @@ def _safe_model_value(value: Any) -> Optional[str]:
     if not text:
         return None
     lowered = text.lower()
-    if "://" in lowered or lowered.startswith(("sk-", "cortex_rw_", "bearer ")):
+    if "://" in lowered:
         return None
-    if any(marker in lowered for marker in ("api_key", "apikey", "token=", "secret")):
+    if any(
+        marker in lowered
+        for marker in (
+            "cortex_rw_",
+            "cortex_ro_",
+            "cortex_in_",
+            "cortex_ad_",
+            "sk-",
+            "bearer ",
+            "api_key",
+            "apikey",
+            "token=",
+            "secret",
+        )
+    ):
+        return None
+    if _HOST_PORT_RE.search(text):
         return None
     return text
 
