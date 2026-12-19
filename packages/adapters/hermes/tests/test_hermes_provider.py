@@ -13,6 +13,7 @@ import io
 import json
 import os
 import re
+import socket
 import stat
 import sys
 import threading
@@ -100,6 +101,8 @@ class _State:
         self.counter = 0
         self.recall_response = json.loads(json.dumps(DEFAULT_RECALL))
         self.health_response = json.loads(json.dumps(DEFAULT_HEALTH))
+        #: Optional override for POST /v1/record (None keeps the default mock).
+        self.record_response: object = None
 
     def note(self, method: str, path: str, body: object) -> int:
         with self.lock:
@@ -139,7 +142,10 @@ class _Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(data)))
         self.end_headers()
-        self.wfile.write(data)
+        try:
+            self.wfile.write(data)
+        except (BrokenPipeError, ConnectionResetError):  # client closed early
+            return
 
     def _handle(self, method: str) -> None:
         route = self.path.split("?")[0]
@@ -159,6 +165,9 @@ class _Handler(BaseHTTPRequestHandler):
             self._send(200, {"deltas": [{"id": "w_1", "value": "release-day", "reason": "correction"}],
                              "next_seq": 7})
         elif method == "POST" and route == "/v1/record":
+            if self.state.record_response is not None:
+                self._send(200, self.state.record_response)
+                return
             evidence_id = f"ev_{seq:04d}"
             self._send(200, {"evidence": {"evidence_id": evidence_id,
                                           "content_hash": "sha256:mock"}})
@@ -867,10 +876,28 @@ class TestPrefetchAndStatus(ProviderTestBase):
         self.assertEqual(0, len(self.state.ops("/v1/recall")))
 
     def test_prefetch_degrades_when_store_unreachable(self) -> None:
+        # HTTP 500 proves the server answered: that is a server_error, not an
+        # unreachable transport.
         provider = self.provider()
         self.state.fail = True
         self.assertEqual("", provider.prefetch("when do releases train leave?"))
-        self.assertEqual("unreachable", provider.recall_status()["state"])
+        self.assertEqual("server_error", provider.recall_status()["state"])
+
+    def test_prefetch_reports_unreachable_on_transport_failure(self) -> None:
+        # A closed loopback port (connection refused) is a true transport
+        # failure: recall_status must report "unreachable".
+        probe = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        probe.bind(("127.0.0.1", 0))
+        closed_port = probe.getsockname()[1]
+        probe.close()
+        closed_url = f"http://127.0.0.1:{closed_port}"
+        (self.home / "cortex.json").write_text(
+            json.dumps({"url": closed_url, "scope": "private"})
+        )
+        with mock.patch.dict(os.environ, {"CORTEX_URL": closed_url}):
+            provider = self.provider()
+            self.assertEqual("", provider.prefetch("when do releases train leave?"))
+            self.assertEqual("unreachable", provider.recall_status()["state"])
 
     def test_queue_prefetch_uses_spawn_context_thread_and_warms_cache(self) -> None:
         provider = self.provider()
@@ -1750,19 +1777,25 @@ class TestPluginYaml(unittest.TestCase):
         for hook in hooks:
             self.assertTrue(callable(getattr(provider, hook, None)), f"missing hook {hook}")
 
-    def test_capabilities_is_a_list_of_non_empty_capability_ids(self) -> None:
-        capabilities = _yaml_block_items(self.text, "capabilities")
-        self.assertTrue(capabilities, "capabilities list must not be empty")
-        for capability in capabilities:
-            self.assertIsInstance(capability, str)
-            self.assertTrue(capability.strip())
-        for expected in ("memory", "tools", "hooks", "cli", "network"):
-            self.assertIn(expected, capabilities)
-        # Hermes logs "manifest 'capabilities' must be a list, got dict —
-        # ignoring" for a mapping; assert the block is never a mapping.
+    def test_capabilities_is_an_empty_yaml_list(self) -> None:
+        # Hermes v1.0.7 requires `capabilities` to be a list, and its runtime
+        # registry only knows consent-gated ids like `tools.override`; an empty
+        # list is the documented zero-warning value for a memory provider.
+        self.assertEqual("[]", self.top.get("capabilities"))
+        self.assertRegex(self.text, r"(?m)^capabilities:\s*\[\]\s*$")
+        # Never a mapping and never unrecognized capability ids.
+        self.assertNotRegex(self.text, r"(?m)^capabilities:\s*$")
         block = _yaml_block_text(self.text, "capabilities")
+        self.assertEqual("", block)
         self.assertNotIn(":", block)
-        self.assertNotIn("\t", block)
+        self.assertEqual([], _yaml_block_items(self.text, "capabilities"))
+
+    def test_provides_hooks_is_absent_for_hermes_v107(self) -> None:
+        # Hermes v1.0.7 warns when `provides_hooks` declares methods that are
+        # not registered via ctx.register_hook(): for a memory provider the
+        # lifecycle methods live only under `hooks`.
+        self.assertNotIn("provides_hooks", self.top)
+        self.assertNotRegex(self.text, r"(?m)^provides_hooks:")
 
     def test_capabilities_match_registered_tools(self) -> None:
         tools = _yaml_block_items(self.text, "provides_tools")
@@ -1770,19 +1803,26 @@ class TestPluginYaml(unittest.TestCase):
         registered = sorted(schema["name"] for schema in provider.get_tool_schemas())
         self.assertEqual(registered, sorted(tools))
 
-        provides_hooks = _yaml_block_items(self.text, "provides_hooks")
-        self.assertEqual(_yaml_block_items(self.text, "hooks"), provides_hooks)
-        for expected in (
-            "system_prompt_block",
-            "prefetch",
-            "queue_prefetch",
-            "sync_turn",
-            "on_pre_compress",
-            "on_session_switch",
-            "on_session_end",
-            "shutdown",
-        ):
-            self.assertIn(expected, provides_hooks)
+        # All 8 MemoryProvider lifecycle methods are listed under `hooks` and
+        # each is callable on the provider class.
+        hooks = _yaml_block_items(self.text, "hooks")
+        self.assertEqual(
+            sorted(
+                [
+                    "system_prompt_block",
+                    "prefetch",
+                    "queue_prefetch",
+                    "sync_turn",
+                    "on_pre_compress",
+                    "on_session_switch",
+                    "on_session_end",
+                    "shutdown",
+                ]
+            ),
+            sorted(hooks),
+        )
+        for hook in hooks:
+            self.assertTrue(callable(getattr(provider, hook, None)), f"missing hook {hook}")
 
         env = _yaml_block_items(self.text, "requires_env")
         for expected in ("CORTEX_URL", "CORTEX_API_KEY", "CORTEX_SCOPE"):
@@ -2264,50 +2304,52 @@ class TestPluginCatalogEntry(unittest.TestCase):
         cls.top = _yaml_top_level(cls.text)
 
     def test_required_catalog_metadata(self) -> None:
+        # Hermes v1.0.7 ``entry_from_mapping()`` schema: repo/subdir/sha/tier.
         self.assertEqual("cortex", self.top.get("name"))
         self.assertEqual("memory", self.top.get("category"))
+        self.assertEqual("community", self.top.get("tier"))
         self.assertEqual(
-            "https://github.com/mocaOS/cortex-app", self.top.get("repository")
+            "https://github.com/mocaOS/cortex-app", self.top.get("repo")
         )
         self.assertEqual("packages/adapters/hermes", self.top.get("subdir"))
         self.assertEqual("__init__.py", self.top.get("entry"))
+        self.assertEqual("mocaOS", self.top.get("maintainer"))
         self.assertTrue(self.top.get("description"))
         self.assertTrue(self.top.get("requires_hermes"))
+        self.assertNotIn("repository", self.top)
+        self.assertNotIn("commit", self.top)
 
-    def test_commit_is_pinned_to_a_full_sha(self) -> None:
-        self.assertRegex(self.top.get("commit", ""), r"^[0-9a-f]{40}$")
+    def test_sha_is_pinned_to_a_full_40_char_hex(self) -> None:
+        self.assertRegex(self.top.get("sha", ""), r"^[0-9a-f]{40}$")
         self.assertNotRegex(self.text, r"^\s*(branch|tag|ref):", re.MULTILINE)
 
-    def test_capabilities_is_a_list_of_non_empty_capability_ids(self) -> None:
-        capabilities = _yaml_block_items(self.text, "capabilities")
-        self.assertTrue(capabilities, "capabilities list must not be empty")
-        for capability in capabilities:
-            self.assertIsInstance(capability, str)
-            self.assertTrue(capability.strip())
+    def test_capabilities_is_a_mapping_with_expected_keys(self) -> None:
         block = _yaml_block_text(self.text, "capabilities")
-        self.assertNotIn(":", block)
+        self.assertTrue(block, "capabilities mapping must not be empty")
+        self.assertIn("provides_tools:", block)
+        self.assertIn("provides_hooks: []", block)
+        self.assertIn("provides_middleware: []", block)
+        self.assertIn("requires_env:", block)
 
     def test_capabilities_match_registered_surface(self) -> None:
         provider = plugin.CortexMemoryProvider()
-        tools = _yaml_block_items(self.text, "provides_tools")
+        tools = _yaml_block_items(self.text, "capabilities", nested="provides_tools")
         registered = sorted(schema["name"] for schema in provider.get_tool_schemas())
         self.assertEqual(registered, sorted(tools))
 
-        hooks = _yaml_block_items(self.text, "provides_hooks")
-        for expected in (
-            "system_prompt_block",
-            "prefetch",
-            "queue_prefetch",
-            "sync_turn",
-            "on_pre_compress",
-            "on_session_switch",
-            "on_session_end",
-            "shutdown",
-        ):
-            self.assertIn(expected, hooks)
-            self.assertTrue(callable(getattr(provider, expected, None)))
+        # MemoryProvider lifecycle methods are not ctx.register_hook()
+        # callbacks, so the catalog declares both lists empty.
+        capabilities = _yaml_block_text(self.text, "capabilities")
+        self.assertIn("provides_hooks: []", capabilities)
+        self.assertIn("provides_middleware: []", capabilities)
+        self.assertEqual(
+            [], _yaml_block_items(self.text, "capabilities", nested="provides_hooks")
+        )
+        self.assertEqual(
+            [], _yaml_block_items(self.text, "capabilities", nested="provides_middleware")
+        )
 
-        env = _yaml_block_items(self.text, "requires_env")
+        env = _yaml_block_items(self.text, "capabilities", nested="requires_env")
         for expected in ("CORTEX_URL", "CORTEX_API_KEY", "CORTEX_SCOPE"):
             self.assertIn(expected, env)
 
