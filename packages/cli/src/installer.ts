@@ -21,6 +21,7 @@
  */
 
 import {
+  chmodSync,
   existsSync,
   mkdirSync,
   readFileSync,
@@ -605,7 +606,7 @@ function installHermes(paths: HarnessPaths, config: ResolvedConfig): HarnessFile
     entry: "__init__.py",
   };
   return [
-    commitJson(paths.hermesSidecar, sidecarNext, config.dryRun),
+    commitJson(paths.hermesSidecar, sidecarNext, config.dryRun, 0o600),
     commitJson(statusPath, status, config.dryRun, 0o600),
   ];
 }
@@ -850,6 +851,7 @@ function commitJson(
   mkdirSync(dirname(path), { recursive: true });
   if (existed) writeBackup(backupPath, previous);
   writeFileSync(path, nextText, mode !== undefined ? { mode } : undefined);
+  if (mode !== undefined) chmodSync(path, mode);
   return existed ? { path, action, backupPath, diff } : { path, action, diff };
 }
 

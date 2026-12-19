@@ -10,6 +10,7 @@
 
 import { afterEach, describe, expect, test } from "bun:test";
 import {
+  chmodSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -406,6 +407,30 @@ describe("install hermes", () => {
     expect(config.scope).toBe("scope:team:existing");
     expect(config.timeout_s).toBe(12);
     expect(config.url).toBe("http://127.0.0.1:8787");
+  });
+
+  test("writes cortex.json and status.json with 0600 permissions, tightening pre-existing 0644 files", () => {
+    // Fresh install: both files must be created 0600.
+    const freshHome = tempDir("cortex-install-hermes-mode-fresh-");
+    const freshProject = tempDir("cortex-install-hermes-mode-fresh-project-");
+    installHarness("hermes", { homeDir: freshHome, projectDir: freshProject });
+    const freshSidecar = join(freshHome, ".hermes", "cortex.json");
+    const freshStatus = join(freshHome, ".hermes", "plugins", "cortex", "status.json");
+    expect(statSync(freshSidecar).mode & 0o777).toBe(0o600);
+    expect(statSync(freshStatus).mode & 0o777).toBe(0o600);
+
+    // Pre-existing 0644 files rewritten by install: must be tightened to 0600.
+    const home = tempDir("cortex-install-hermes-mode-home-");
+    const project = tempDir("cortex-install-hermes-mode-project-");
+    const sidecar = join(home, ".hermes", "cortex.json");
+    const statusPath = join(home, ".hermes", "plugins", "cortex", "status.json");
+    writeJson(sidecar, { cli: "/usr/local/bin/cortex", timeout_s: 5 });
+    writeJson(statusPath, { provider: "cortex", entry: "__init__.py" });
+    chmodSync(sidecar, 0o644);
+    chmodSync(statusPath, 0o644);
+    installHarness("hermes", { homeDir: home, projectDir: project });
+    expect(statSync(sidecar).mode & 0o777).toBe(0o600);
+    expect(statSync(statusPath).mode & 0o777).toBe(0o600);
   });
 
   test("writes an explicit --scope to cortex.json and status.json, and uninstall cleans up", () => {
