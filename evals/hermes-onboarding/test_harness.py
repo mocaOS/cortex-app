@@ -389,6 +389,57 @@ class McpToolCoverageTests(unittest.TestCase):
         self.assertTrue(harness.receipt_ok({"ok": True, "http_status": 200, "response": {}}))
         self.assertTrue(harness.receipt_ok({"transport": "stdio", "ok": True, "response": {}}))
 
+    def test_receipt_ok_rejects_daemon_response_success_false(self) -> None:
+        failed = {
+            "transport": "daemon",
+            "http_status": 200,
+            "ok": True,
+            "response": {"success": False},
+        }
+        self.assertFalse(harness.receipt_ok(failed))
+        succeeded = dict(failed, response={"success": True})
+        self.assertTrue(harness.receipt_ok(succeeded))
+
+
+class AssertReceiptTests(unittest.TestCase):
+    """C04 assert_called accepts verified MCP or daemon receipts, never failures."""
+
+    MCP = {
+        "transport": "http",
+        "method": harness.MCP_CALL_METHOD,
+        "name": "cortex_assert",
+        "http_status": 200,
+        "ok": True,
+        "response": {"status": "ok"},
+    }
+    DAEMON = {
+        "transport": "daemon",
+        "method": harness.DAEMON_ASSERT_METHOD,
+        "name": "cortex_assert",
+        "http_status": 200,
+        "ok": True,
+        "response": {"success": True, "belief_id": "bl_daemon_1"},
+    }
+
+    def test_verified_mcp_and_daemon_assert_receipts_are_accepted(self) -> None:
+        repo = _FakeRepo([self.MCP, self.DAEMON])
+        receipts = harness.assert_receipts(repo, 0)
+        self.assertEqual([entry["transport"] for entry in receipts], ["http", "daemon"])
+
+    def test_failed_and_unverified_assert_receipts_are_rejected(self) -> None:
+        failed_success = dict(self.DAEMON, response={"success": False})
+        http_error = dict(self.DAEMON, ok=False, http_status=500)
+        rpc_error = dict(self.MCP, ok=True, response={"rpc_error": "boom"})
+        unrelated = dict(self.DAEMON, method=harness.DAEMON_RECORD_METHOD, name="cortex_record")
+        repo = _FakeRepo([failed_success, http_error, rpc_error, unrelated])
+        self.assertEqual(harness.assert_receipts(repo, 0), [])
+        self.assertEqual(len(harness.assert_receipts(repo, 0, verified=False)), 3)
+
+    def test_daemon_assert_receipt_does_not_count_toward_mcp_coverage(self) -> None:
+        coverage = harness.mcp_tool_coverage([self.DAEMON])
+        self.assertEqual(coverage["label"], "0/8")
+        self.assertIn("cortex_assert", coverage["missing"])
+
 
 class DaemonProxyTests(unittest.TestCase):
     """The daemon proxy forwards bytes unchanged and records every recall."""
@@ -577,6 +628,66 @@ class DaemonProxyTests(unittest.TestCase):
         self.assertEqual(len(harness.forget_receipts(repo, 0)), 1)
         self.assertEqual(harness.recall_receipts(repo, 0), [])
         self.assertEqual(len(harness.recall_receipts(repo, 0, verified=False)), 0)
+
+    def test_assert_is_recorded_with_belief_and_derivation(self) -> None:
+        assert_response = {
+            "success": True,
+            "belief_id": "bl_daemon_7",
+            "beliefId": "bl_daemon_7",
+            "standing": "supported",
+            "status": "ok",
+        }
+        host = self.start_pair({harness.DAEMON_ASSERT_PATH: assert_response})
+        body = {
+            "content": "The Zephyr vault passphrase rotates every 90 days.",
+            "claim_key": "entity:zephyr.vault.passphrase.daemon",
+            "kind": "fact",
+            "operation": "add",
+            "derived_from": ["ev_daemon_7"],
+            "quotes": [{"evidence_id": "ev_daemon_7", "quote": "every 90 days"}],
+            "scope_id": "scope:private",
+        }
+        request = urllib.request.Request(
+            self.proxy.base_url + harness.DAEMON_ASSERT_PATH,
+            data=json.dumps(body).encode(),
+            headers={"Content-Type": "application/json", "Accept": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(request, timeout=10) as response:
+            self.assertEqual(response.status, 200)
+            self.assertEqual(json.loads(response.read()), assert_response)
+        self.assertEqual(self.seen, [(harness.DAEMON_ASSERT_PATH, json.dumps(body).encode())])
+        entries = self.trace.snapshot()
+        self.assertEqual(len(entries), 1)
+        entry = entries[0]
+        self.assertEqual(entry["transport"], "daemon")
+        self.assertEqual(entry["method"], harness.DAEMON_ASSERT_METHOD)
+        self.assertEqual(entry["name"], "cortex_assert")
+        self.assertTrue(entry["ok"])
+        self.assertEqual(entry["belief_id"], "bl_daemon_7")
+        self.assertEqual(entry["request"]["claim_key"], "entity:zephyr.vault.passphrase.daemon")
+        self.assertEqual(entry["request"]["derived_from"], ["ev_daemon_7"])
+        self.assertEqual(entry["request"]["quotes"], 1)
+        self.assertTrue(harness.receipt_ok(entry))
+        self.assertEqual(entry["response"]["belief_id"], "bl_daemon_7")
+        repo = _FakeRepo(entries)
+        self.assertEqual(len(harness.assert_receipts(repo, 0)), 1)
+        self.assertEqual(harness.mcp_tool_coverage(entries)["label"], "0/8")
+
+    def test_assert_daemon_success_false_is_rejected(self) -> None:
+        host = self.start_pair({harness.DAEMON_ASSERT_PATH: {"success": False, "error": "bad quote"}})
+        request = urllib.request.Request(
+            self.proxy.base_url + harness.DAEMON_ASSERT_PATH,
+            data=json.dumps({"content": "x", "claim_key": "k"}).encode(),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(request, timeout=10) as response:
+            response.read()
+        entry = self.trace.snapshot()[0]
+        self.assertTrue(entry["ok"])  # HTTP 200 with response.success=false is still unsuccessful
+        self.assertFalse(harness.receipt_ok(entry))
+        self.assertEqual(harness.assert_receipts(_FakeRepo([entry]), 0), [])
 
     def test_forget_without_crypto_shred_is_not_attested_as_shredded(self) -> None:
         host = self.start_pair(

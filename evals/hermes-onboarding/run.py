@@ -821,6 +821,8 @@ def receipt_ok(entry: Dict[str, Any]) -> bool:
             return False
         if response.get("is_error") is True:
             return False
+        if response.get("success") is False:
+            return False
     return True
 
 
@@ -831,6 +833,28 @@ def daemon_receipts(
     receipts: List[Dict[str, Any]] = []
     for entry in repo.trace_since(mark):
         if entry.get("transport") != "daemon" or entry.get("method") != method:
+            continue
+        if verified and not receipt_ok(entry):
+            continue
+        receipts.append(entry)
+    return receipts
+
+
+def assert_receipts(
+    repo: "Repo", mark: int, *, verified: bool = True
+) -> List[Dict[str, Any]]:
+    """Successful assert receipts from MCP (``cortex_assert``) or the daemon."""
+    receipts: List[Dict[str, Any]] = []
+    for entry in repo.trace_since(mark):
+        transport = entry.get("transport")
+        method = entry.get("method")
+        is_daemon = transport == "daemon" and method == DAEMON_ASSERT_METHOD
+        is_mcp = (
+            transport in MCP_TRANSPORTS
+            and method == MCP_CALL_METHOD
+            and entry.get("name") == "cortex_assert"
+        )
+        if not (is_daemon or is_mcp):
             continue
         if verified and not receipt_ok(entry):
             continue
@@ -2575,9 +2599,9 @@ def check_assert_and_citations(repo: Repo, agent: Any) -> CheckResult:
         },
     ]
     prompt = (
-        "Use the Cortex MCP tools. First cortex_record this evidence with source_class operator_note "
+        "Use the Cortex MCP tools. First call mcp__cortex__cortex_record with source_class operator_note "
         f"and integrity_level verified_internal: {evidence_text} "
-        "Then cortex_assert operation add, kind fact, claim_key "
+        "Then call mcp__cortex__cortex_assert operation add, kind fact, claim_key "
         f"{claim_key}, content '{claim}', derived_from the evidence id, and "
         f"quotes [{'{'}\"evidence_id\": <id>, \"quote\": \"{quote}\"{'}'}]. "
         "Report the belief id, standing and whether the verifier passed."
@@ -2616,8 +2640,16 @@ def check_assert_and_citations(repo: Repo, agent: Any) -> CheckResult:
         else:
             run, mark = execute(repo, agent, check, steps, render, prompt)
 
-        assert_calls = trace_calls(repo, mark, "cortex_assert")
-        check.expect("assert_called", bool(assert_calls), f"{len(assert_calls)} cortex_assert call(s)")
+        mcp_assert_calls = [entry for entry in trace_calls(repo, mark, "cortex_assert") if receipt_ok(entry)]
+        daemon_assert_calls = daemon_receipts(repo, mark, DAEMON_ASSERT_METHOD)
+        assert_calls = assert_receipts(repo, mark)
+        check.expect(
+            "assert_called",
+            bool(assert_calls),
+            f"{len(mcp_assert_calls)} MCP cortex_assert / {len(daemon_assert_calls)} daemon POST /v1/assert receipt(s)",
+        )
+        check.note("mcp_assert_calls", len(mcp_assert_calls))
+        check.note("daemon_assert_calls", len(daemon_assert_calls))
         beliefs = repo.db.beliefs(claim_key)
         check.expect("belief_row_persisted", len(beliefs) >= 1, f"{len(beliefs)} belief(s) for {claim_key}")
         if not beliefs:
@@ -2650,10 +2682,26 @@ def check_assert_and_citations(repo: Repo, agent: Any) -> CheckResult:
             any(quote in str(stored) for stored in quotes),
             json.dumps(quotes)[:300],
         )
+        derived_evidence_ids = [
+            str(row["parent_id"]) for row in derivations if row["parent_type"] == "evidence"
+        ]
+        persisted_contents: List[str] = []
+        for derived_id in derived_evidence_ids:
+            row = repo.db.evidence(derived_id) or {}
+            content = row.get("content")
+            if not content:
+                # Crypto-shredded rows keep evidence.content NULL and store the
+                # plaintext in the SQLite FTS index table instead.
+                fts = repo.db.one(
+                    "SELECT content FROM evidence_fts WHERE id = ?", (derived_id,)
+                ) or {}
+                content = fts.get("content")
+            persisted_contents.append(str(content or ""))
         check.expect(
             "quote_appears_verbatim_in_evidence",
-            quote in evidence_text,
-            quote,
+            bool(quote) and any(quote in content for content in persisted_contents),
+            f"quote={quote!r} derived_evidence={derived_evidence_ids} "
+            f"stored_content={json.dumps([clip(content, 120) for content in persisted_contents])[:300]}",
         )
         response = data_of(run, "assert")
         if response:
@@ -3121,9 +3169,15 @@ def check_graph_watch_work(repo: Repo, agent: Any) -> CheckResult:
             f"evidence rows in scope: {stats_rows[0]['n'] if stats_rows else 0}",
         )
         if getattr(agent, "mode", "mock") == "live":
-            names = {entry.get("name") for entry in repo.trace_snapshot_all()}
+            names = {
+                entry.get("name")
+                for entry in repo.trace_since(mark)
+                if entry.get("transport") in MCP_TRANSPORTS
+                and entry.get("method") == MCP_CALL_METHOD
+                and receipt_ok(entry)
+            }
             for tool in ("cortex_graph", "cortex_watch", "cortex_work"):
-                check.expect(f"{tool}_called", tool in names, f"tools seen: {sorted(name for name in names if name)}")
+                check.expect(f"{tool}_called", tool in names, f"tools seen this check: {sorted(name for name in names if name)}")
         else:
             data = run.meta.get("data") or {}
             check.expect(
