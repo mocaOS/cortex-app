@@ -30,8 +30,8 @@ export const skills: Skill[] = [
   {
     slug: "cortex",
     name: "cortex",
-    description: "Use this skill for everyday work against a Cortex instance — recording evidence, asserting and corroborating beliefs, recalling with citations, forgetting with tombstones, reading standing honestly, wiring your harness with cortex install, and connecting git, connector, file and memory sources.",
-    version: "2.0.0",
+    description: "Use this skill for everyday work against a Cortex v2.1.3 instance — recording evidence, asserting and corroborating beliefs, recalling with citations, forgetting with tombstones, reading standing honestly, wiring your harness with cortex install, and connecting git, connector, file and memory sources.",
+    version: "2.1.3",
     category: "core",
     status: "active",
     entry: "/cortex/SKILL.md",
@@ -40,8 +40,8 @@ export const skills: Skill[] = [
   {
     slug: "mcp",
     name: "mcp",
-    description: "Use this skill when connecting any MCP client to Cortex v2 — the canonical eight-tool server over stdio or stateless Streamable HTTP (protocol 2026-07-28), the daemon's convenience /mcp endpoint with its 21 tools (12 core plus 9 operator/read: source, page, compiled-skill, ontology, conflict, timeline, evidence, deletion-certificate and prune), exact input/output schemas, scoped X-API-Key headers, the full connectable-sources catalogue (git forges, thirteen zero-dependency built-in connectors, files, imports, knowledge outputs, signed webhooks), and verified configs for Pi, Hermes, OpenClaw, OpenCode, Claude Code and generic clients.",
-    version: "2.0.0",
+    description: "Use this skill when connecting any MCP client to Cortex v2 — the canonical eight-tool server over stdio or stateless Streamable HTTP (protocol 2026-07-28), the daemon's convenience /mcp endpoint with its 23 tools (14 legacy/core plus 9 operator/read: source, page, compiled-skill, ontology, conflict, timeline, evidence, deletion-certificate and prune), exact input/output schemas, scoped X-API-Key headers, the full connectable-sources catalogue (git forges, thirteen zero-dependency built-in connectors, files, imports, knowledge outputs, signed webhooks), and verified configs for Pi, Hermes, OpenClaw, OpenCode, Claude Code and generic clients.",
+    version: "2.1.3",
     category: "core",
     status: "active",
     entry: "/mcp/SKILL.md",
@@ -50,8 +50,8 @@ export const skills: Skill[] = [
   {
     slug: "setup",
     name: "setup",
-    description: "Use this skill to install Cortex in one minute without Docker — npx @mocaos/cortex init, embedded SQLite and FTS5, the zero-key Tier A engine (CPU rerank, zero sockets), self-service harness wiring through cortex install plus auto-detection, the cortex service install|status|uninstall systemd user unit with CORTEX_HOST/CORTEX_PORT and the single-writer offline-import rule, the complete connectable-sources catalogue (GitHub/GitLab/Gitea, thirteen zero-dependency built-in connectors, files, memory imports, MCP/SDK bridges, knowledge outputs, signed webhooks), one shared CORTEX_LLM_* provider pair inherited by the four-rung ladder (GPU rerank → embeddings → unified Tier D LLM graph with wire-level enrichment abort), the three /health capability lights, non-destructive /v1/reembed and /v1/enrich upgrades, curator approval, delta feeders, plus optional hub mode and export.",
-    version: "2.0.0",
+    description: "Install and operate Cortex v2.1.3 locally — npx init, health/verify and incremental audit, scoped recall, Linux systemd and macOS launchd services, harness wiring, sources, the four-rung ladder with three tier lights and optional Vision, Vision triage, durable jobs, backup/restore, hub mode and troubleshooting.",
+    version: "2.1.3",
     category: "core",
     status: "active",
     entry: "/setup/SKILL.md",
@@ -110,8 +110,8 @@ export const skills: Skill[] = [
   {
     slug: "hermes",
     name: "hermes",
-    description: "Use this skill to install and operate the Cortex native MemoryProvider for Hermes — one-command `cortex install hermes` that honours `$HERMES_HOME`, correct plugin path and all six files, the `hermes cortex status|verify|recall|sync` CLI with structured transport/circuit diagnostics, fail-closed pre-compress checkpoint, HTTP-only bounded ambient prefetch with single-flight queueing, a per-instance 30s→60s→120s circuit breaker, a 20 s Tier D recall timeout, read-only key latching and curated-scope hygiene, five brain tools, connectable sources, and the canonical eight-tool MCP server alongside it over stdio or remote Streamable HTTP.",
-    version: "2.0.0",
+    description: "Install and operate Cortex for Hermes Agent v1.0.7 — the native five-tool MemoryProvider, the cortex install self-service path, the hermes cortex CLI, multi-scope recall with citations, fail-closed checkpoints, and pairing with the canonical MCP server.",
+    version: "2.1.3",
     category: "harnesses",
     status: "active",
     entry: "/hermes/SKILL.md",
@@ -171,10 +171,10 @@ export const skills: Skill[] = [
 
 export const catalogueMeta = {
   manifestVersion: MANIFEST_VERSION,
-  rootVersion: "2.0.0",
+  rootVersion: "2.1.3",
   active: 16,
   files: 17,
-  bytes: 379340,
+  bytes: 309633,
 } as const;
 
 export const skillCounts = {
