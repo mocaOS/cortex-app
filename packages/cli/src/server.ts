@@ -37,6 +37,7 @@ import {
   documentKeySql,
   getEntityTimeline,
   inspectPageFreshness,
+  invalidateScopeProjectionCaches,
   isCpuRerankerId,
   issueDeletionCertificate,
   listKnowledgePages,
@@ -44,6 +45,7 @@ import {
   loadKnowledgePage,
   parseSourceFilter,
   pruneExpiredRecords,
+  readScopeEnrichmentCounts,
   recallItemMatchesSourceFilter,
   reembedScopeVectors,
   renderDeletionCertificateMarkdown,
@@ -1649,6 +1651,7 @@ export function forgetFromPayload(
     ...(cryptoShred !== undefined ? { cryptoShred } : {}),
   };
   const result = engine.forget(input, ctx.signer);
+  invalidateScopeProjectionCaches(engine.db, result.scopeId);
   return {
     success: true,
     ...result,
@@ -1847,6 +1850,7 @@ async function runForgetJob(job: ForgetJob, ctx: CortexHttpContext): Promise<voi
       ...(job.error ? { error: job.error } : {}),
     });
     daemonUntrackActiveJob(ctx, job.id);
+    invalidateScopeProjectionCaches(ctx.engine.db, job.scopeId);
   }
 }
 
@@ -1964,6 +1968,7 @@ export function forgetBySourceFromPayload(
     ...(limit !== undefined ? { limit } : {}),
     ...(cryptoShred !== undefined ? { cryptoShred } : {}),
   });
+  invalidateScopeProjectionCaches(engine.db, scopeId);
   return { success: true, ...result };
 }
 
@@ -2091,6 +2096,7 @@ function abortForget(
           finishedAt: job.finishedAt,
         });
         daemonUntrackActiveJob(ctx, job.id);
+        invalidateScopeProjectionCaches(ctx.engine.db, job.scopeId);
       }
       return {
         success: true,
@@ -2143,6 +2149,7 @@ function abortForget(
     finishedAt: running.finishedAt,
   });
   daemonUntrackActiveJob(ctx, running.id);
+  invalidateScopeProjectionCaches(ctx.engine.db, running.scopeId);
   return {
     success: true,
     jobId: running.id,
@@ -11477,6 +11484,7 @@ function startEnrichment(
           ...(job.error ? { error: job.error } : {}),
         });
         daemonUntrackActiveJob(ctx, job.id);
+        invalidateScopeProjectionCaches(ctx.engine.db, scopeId);
         // A trigger that arrived while this job was already running must not
         // be dropped: on a clean completion, one bounded follow-up pass picks
         // up trailing chunks within the same constraints. Aborted/failed jobs
@@ -11550,98 +11558,50 @@ function normalizeTargetSourceUris(payload: JsonObject): string[] {
 }
 
 /**
- * Wave 33 (live-corpus hot path): `/v1/enrich/status` is polled every ~1.5 s
- * while a run is in flight, and the ten `COUNT(*)`s behind {@link
- * enrichmentCounts} cost ~350 ms each on a 68k-chunk / 92k-entity scope.
+ * Wave P3 (live-corpus hot path): `/v1/enrich/status` counters come from the
+ * core's epoch-validated scope aggregate instead of ten `COUNT(*)` scans plus a
+ * discarded `enrichmentProgress()` walk and a second wall-clock cache.
  *
- * The cache is **only** consulted while an enrich job for the scope is
- * actually running: the moment the job finishes (or aborts, or the scope never
- * had one) the entry is dropped, so every post-run read and every test that
- * reads counts after completion is 100% fresh. While a run is live the counts
- * are at most {@link ENRICHMENT_COUNTS_TTL_MS} stale — a poll interval's worth
- * of progress, never an inconsistent view.
+ * While an enrich job for the scope is actually running, the snapshot may be up
+ * to {@link ENRICHMENT_COUNTS_TTL_MS} stale — a poll interval's worth of
+ * progress, so an unchanged live scope stays O(1). With no live run (completed,
+ * cancelled, failed, lazy-idle or durable post-restart) the bound is `0`: the
+ * same epoch check still serves an unchanged scope warm, and any mutation,
+ * completion, cancellation or forget refreshes immediately.
  */
 const ENRICHMENT_COUNTS_TTL_MS = 2_000;
-const ENRICHMENT_COUNTS_CACHE = new WeakMap<
-  CortexEngine,
-  Map<string, { at: number; counts: JsonObject }>
->();
-
-function memoizedEnrichmentCounts(engine: CortexEngine, scopeId: string): JsonObject {
-  const active = activeEnrichJob(engine, scopeId) !== undefined;
-  let cache = ENRICHMENT_COUNTS_CACHE.get(engine);
-  if (!active) {
-    // No live run → bypass AND invalidate: nothing stale survives a finish.
-    cache?.delete(scopeId);
-    return enrichmentCounts(engine, scopeId);
-  }
-  const hit = cache?.get(scopeId);
-  if (hit && Date.now() - hit.at < ENRICHMENT_COUNTS_TTL_MS) return hit.counts;
-  const counts = enrichmentCounts(engine, scopeId);
-  if (cache === undefined) {
-    cache = new Map();
-    ENRICHMENT_COUNTS_CACHE.set(engine, cache);
-  }
-  cache.set(scopeId, { at: Date.now(), counts });
-  return counts;
-}
 
 /** Current SQLite counts that tell an operator how far enrichment got. */
 function enrichmentCounts(engine: CortexEngine, scopeId: string): JsonObject {
-  const count = (sql: string): number => {
-    try {
-      return engine.db.prepare(sql).get<{ n: number }>(scopeId)?.n ?? 0;
-    } catch {
-      return 0;
-    }
-  };
-  // The denominator is counted straight off `evidence` — the same predicate
-  // `enrichmentProgress()` uses — so a legacy database without the additive
-  // `enrichment_state` table still reports an honest active/unenriched count.
-  const activeEvidence = count(
-    "SELECT COUNT(*) AS n FROM evidence WHERE scope_id = ? AND status = 'active' AND expired_at IS NULL",
-  );
-  let enrichedEvidence = 0;
-  let skippedLowSignalEvidence = 0;
-  try {
-    const progress = engine.enrichmentStore.enrichmentProgress(scopeId);
-    enrichedEvidence = Math.max(0, Number(progress.enrichedEvidence ?? 0));
-    skippedLowSignalEvidence = Math.max(0, Number(progress.skippedLowSignalEvidence ?? 0));
-  } catch {
-    // A database without the enrichment tables reports zeros, never throws.
-  }
-  enrichedEvidence = Math.min(activeEvidence, enrichedEvidence);
-  skippedLowSignalEvidence = Math.min(
-    Math.max(0, activeEvidence - enrichedEvidence),
-    skippedLowSignalEvidence,
-  );
+  const counts = readScopeEnrichmentCounts(engine.db, scopeId, {
+    allowStaleMs:
+      activeEnrichJob(engine, scopeId) !== undefined ? ENRICHMENT_COUNTS_TTL_MS : 0,
+  });
   return {
-    entities: count(
-      "SELECT COUNT(*) AS n FROM entities WHERE scope_id = ? AND kind IS NOT NULL AND kind <> ''",
-    ),
-    relations: count(
-      "SELECT COUNT(*) AS n FROM relations WHERE scope_id = ? AND predicate <> 'co_occurs'",
-    ),
-    communitySummaries: count(
-      "SELECT COUNT(*) AS n FROM community_summaries WHERE scope_id = ?",
-    ),
+    entities: counts.entities,
+    relations: counts.relations,
+    totalRelations: counts.totalRelations,
+    typedRelations: counts.typedRelations,
+    communitySummaries: counts.communitySummaries,
     // Wave 27 derived indices: present only after a build, hence the 0 fallback.
-    evidenceContexts: count(
-      "SELECT COUNT(*) AS n FROM evidence_context WHERE scope_id = ?",
-    ),
-    tripleVectors: count("SELECT COUNT(*) AS n FROM triple_vectors WHERE scope_id = ?"),
-    synonymEdges: count("SELECT COUNT(*) AS n FROM synonym_edges WHERE scope_id = ?"),
-    // Tier D coverage: how much of the scope the LLM layer has actually seen.
+    evidenceContexts: counts.evidenceContexts,
+    tripleVectors: counts.tripleVectors,
+    synonymEdges: counts.synonymEdges,
+    // Tier D coverage: how much of the scope the LLM layer has actually seen,
+    // from the same validated coverage the documents and graph core use.
     // `enrichedEvidence` is real enrichment only; a `skipped_low_signal` stub is
     // terminal but is never reported as enriched. Together they are what makes
     // `graphComplete` honest instead of permanently false on a noisy corpus.
-    activeEvidence,
-    enrichedEvidence,
-    skippedLowSignalEvidence,
-    unenrichedEvidence: Math.max(0, activeEvidence - enrichedEvidence - skippedLowSignalEvidence),
-    graphComplete:
-      activeEvidence > 0 && enrichedEvidence + skippedLowSignalEvidence >= activeEvidence,
+    activeEvidence: counts.activeEvidence,
+    enrichedEvidence: counts.enrichedEvidence,
+    skippedLowSignalEvidence: counts.skippedLowSignalEvidence,
+    unenrichedEvidence: counts.unenrichedEvidence,
+    graphComplete: counts.graphComplete,
   };
+}
+
+function memoizedEnrichmentCounts(engine: CortexEngine, scopeId: string): JsonObject {
+  return enrichmentCounts(engine, scopeId);
 }
 
 function jobFromQuery<T extends { scopeId: string; startedAt: number; engine: CortexEngine }>(
@@ -11890,6 +11850,7 @@ function cancelEnrichJob(job: EnrichJob, ctx: CortexHttpContext): EnrichJob | un
     finishedAt: job.finishedAt,
   });
   daemonUntrackActiveJob(ctx, job.id);
+  invalidateScopeProjectionCaches(ctx.engine.db, job.scopeId);
   return job;
 }
 
@@ -13273,6 +13234,7 @@ async function pumpLazyEnrichQueue(ctx: CortexHttpContext, scopeId: string): Pro
         job.error = error instanceof Error ? error.message : String(error);
       } finally {
         job.finishedAt = Date.now();
+        invalidateScopeProjectionCaches(ctx.engine.db, scopeId);
       }
     }
   } finally {

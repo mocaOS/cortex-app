@@ -12680,7 +12680,13 @@ components:
         `GET /v1/vision/status` — one job's progress, plus the scope's image
         coverage and the current capability verdict. `visionCoverage` is what
         makes the answer actionable: `imagesPending` and `visionComplete` say
-        whether another run would do anything at all.
+        whether another run would do anything at all. After a restart the
+        durable ledger (`kind: "enrich"`, `phase: "vision"`) answers the same
+        shape with `durable: true`; a run orphaned by the crash reports
+        `status: "interrupted"` with its preserved `jobId`, truthful
+        `visionCoverage`, failed-image diagnostics and a nested unified `job`
+        view. An explicit new `POST /v1/vision` with the original filters and
+        remaining budget starts the backfill again.
       required: [success, scopeId, status, visionCoverage, capability]
       properties:
         success:
@@ -12693,8 +12699,11 @@ components:
           description: The job read, or `null` when the scope has never run one.
         status:
           type: string
-          enum: [running, completed, failed, cancelled, idle]
-          description: "`idle` when this scope has no vision job yet."
+          enum: [queued, running, completed, failed, aborted, cancelled, interrupted, idle]
+          description: "`idle` when this scope has no vision job yet; `interrupted` for a durable job orphaned by a restart."
+        durable:
+          type: boolean
+          description: True when the answer came from the durable `daemon_jobs` ledger after a restart.
         lastStatus:
           type: string
         model:
@@ -12761,6 +12770,9 @@ components:
           type: integer
         error:
           type: string
+        retryFailed:
+          type: boolean
+          description: True when the run was scoped to retry previously failed images.
         retryImageId:
           type: string
           description: Explicit single-image repair target when this job was scoped to one failed image.
@@ -12776,6 +12788,13 @@ components:
             $ref: "#/components/schemas/VisionFailedImageDiagnostic"
         capability:
           $ref: "#/components/schemas/VisionCapability"
+        job:
+          type: object
+          additionalProperties: true
+          description: |
+            Durable unified job view returned on post-restart answers
+            (`durable: true`): the ledger fields plus the vision progress,
+            coverage, failed-image sample and capability verdict.
       additionalProperties: false
     VisionCapability:
       type: object
@@ -13226,7 +13245,10 @@ components:
         describes a job, and the lazy-only one is emitted when the resolved
         scope has opt-in lazy Tier D activity but no job of its own yet —
         `status: "idle"`, `jobId: null`, `job: null`, and the scope's live
-        `counts` next to the lazy counters.
+        `counts` next to the lazy counters. After a restart the durable ledger
+        answers the same shape with `durable: true`; a job interrupted by the
+        crash reports `status: "interrupted"` with its preserved `jobId` and
+        last committed `progress`.
       required: [success, jobId, scopeId, status, progress, error, counts, job]
       properties:
         success:
@@ -13240,8 +13262,11 @@ components:
           description: The scope the answer is about — always the resolved scope, never another scope's counters.
         status:
           type: string
-          enum: [running, completed, failed, cancelled, idle]
-          description: The job's coarse lifecycle; `idle` on the lazy-only answer (lazy counters, no job).
+          enum: [queued, running, completed, failed, aborted, cancelled, interrupted, idle]
+          description: The job's coarse lifecycle; `idle` on the lazy-only answer (lazy counters, no job), `interrupted` for a durable job orphaned by a restart.
+        durable:
+          type: boolean
+          description: True when the answer came from the durable `daemon_jobs` ledger after a restart.
         progress:
           type: [object, "null"]
           description: Latest progress snapshot, or `null` before the first batch lands.
@@ -13306,10 +13331,28 @@ components:
               type: integer
               minimum: 0
               description: Extraction batches that finished before the run ended.
+            phaseWallMs:
+              type: object
+              additionalProperties:
+                type: number
+              description: Per-phase wall milliseconds (`extract`, `consolidate`, `communities`), preserved in durable progress.
+            phaseCalls:
+              type: object
+              additionalProperties:
+                type: number
+              description: Per-phase provider call counts, preserved in durable progress.
+            communitySummariesReused:
+              type: integer
+              minimum: 0
+              description: Existing community summaries reused instead of regenerated (delta enrichment).
+            communitySummariesGenerated:
+              type: integer
+              minimum: 0
+              description: Community summaries newly generated during this run.
           additionalProperties: false
         lastStatus:
           type: string
-          enum: [completed, failed, aborted, cancelled]
+          enum: [completed, failed, aborted, cancelled, interrupted]
           description: |
             How the run actually ended. `aborted` is the wire-level abort
             outcome: `POST /v1/enrich/abort` tore the in-flight socket down, so
@@ -13325,6 +13368,31 @@ components:
           type: integer
           minimum: 0
           description: Extraction batches that finished (committed, or booked failed) before the run ended. Batches already committed stay committed after an abort — evidence-first, no rollback.
+        followUpJobId:
+          type: string
+          description: The bounded automatic follow-up job scheduled from this run, when one was enqueued.
+        autoFollowUpHaltedReason:
+          type: string
+          description: Why an automatic follow-up was halted (`pass_cap`, `no_progress`, `budget_exhausted`, `constraint_intersection_empty`, `no_eligible_source`).
+        postJobUnenrichedEvidence:
+          type: integer
+          minimum: 0
+          description: |
+            Remaining unenriched active evidence after a terminal run when
+            auto-enrich is off, so an operator can see the gap without starting
+            extra model work.
+        phaseWallMs:
+          type: object
+          additionalProperties:
+            type: number
+          description: |
+            Per-phase wall milliseconds (`extract`, `consolidate`,
+            `communities`), mirrored from the status progress snapshot.
+        phaseCalls:
+          type: object
+          additionalProperties:
+            type: number
+          description: Per-phase provider call counts, mirrored from the status progress snapshot.
         error:
           type: [string, "null"]
           description: Failure message when `status` is `failed`; `null` otherwise.
@@ -13369,23 +13437,38 @@ components:
           additionalProperties: false
         counts:
           type: object
-          description: Current stored counts for the scope (not the job's own totals). Every field is always emitted, so a caller never has to guess whether a counter is unsupported.
-          required: [entities, relations, communitySummaries, evidenceContexts, tripleVectors, synonymEdges, activeEvidence, enrichedEvidence, skippedLowSignalEvidence, unenrichedEvidence, graphComplete]
+          description: Current stored counts for the scope (not the job's own totals). Every field is always emitted, so a caller never has to guess whether a counter is unsupported. Warm reads are epoch-validated in O(1); a live job may serve a snapshot up to 2 s stale, while completed, cancelled, durable and lazy-idle reads refresh immediately after any mutation.
+          required: [entities, relations, totalRelations, typedRelations, communitySummaries, evidenceContexts, tripleVectors, synonymEdges, activeEvidence, enrichedEvidence, skippedLowSignalEvidence, unenrichedEvidence, graphComplete]
           properties:
             entities:
               type: integer
               description: Entities with a non-empty `kind` in this scope.
             relations:
               type: integer
-              description: Relations other than `co_occurs`.
+              description: Typed/non-`co_occurs` relations in this scope (the historic `counts.relations` key, unchanged).
+            totalRelations:
+              type: integer
+              description: |
+                Every relation in the scope, including `co_occurs`
+                scaffolding. Additive (Wave P3): `relations` excludes
+                `co_occurs`, so the difference is the co-occurrence count at a
+                common snapshot.
+            typedRelations:
+              type: integer
+              description: |
+                Relations whose id carries the internal `rel_llm_%` prefix.
+                Additive (Wave P3): a different predicate from `relations` and
+                kept separate so the internal prefix never leaks into the
+                operator-facing count.
             communitySummaries:
               type: integer
               description: Stored community digests for this scope.
             evidenceContexts:
               type: integer
               description: |
-                Stored contextual-retrieval chunks (`evidence_context`) for this
-                scope. Derived index: `0` until a build has run.
+                Optional contextual headers written during extraction
+                (`evidence_context`) for this scope; `0` when none were
+                emitted or before a build has run.
             tripleVectors:
               type: integer
               description: Stored embedded graph triples (`triple_vectors`) for this scope. `0` until a build has run.
@@ -13432,9 +13515,12 @@ components:
               type: string
             scopeId:
               type: string
+            kind:
+              type: string
+              description: Durable ledger kind (`enrich`), present on a durable job view.
             status:
               type: string
-              enum: [running, completed, failed, cancelled]
+              enum: [queued, running, completed, failed, aborted, cancelled, interrupted]
             mode:
               type: string
               enum: [full, communities]
@@ -13449,6 +13535,10 @@ components:
               type: object
               additionalProperties: true
               description: Same snapshot as the top-level `progress`, present once the first batch lands.
+            result:
+              type: [object, "null"]
+              additionalProperties: true
+              description: Durable result payload from the ledger, when any.
             error:
               type: string
             abortRequested:
@@ -13456,8 +13546,14 @@ components:
               description: Present (`true`) once `POST /v1/enrich/abort` cancelled the run; omitted otherwise.
             lastStatus:
               type: string
-              enum: [completed, failed, aborted, cancelled]
+              enum: [completed, failed, aborted, cancelled, interrupted]
               description: How the run ended — `aborted` after a wire-level abort.
+            followUpJobId:
+              type: string
+              description: The bounded automatic follow-up job scheduled from this run, when one was enqueued.
+            autoFollowUpHaltedReason:
+              type: string
+              description: Why an automatic follow-up was halted.
             batchIndexReached:
               type: integer
               minimum: 0
@@ -13469,6 +13565,18 @@ components:
             lazy:
               type: boolean
               description: Present (`true`) when this run was queued by opt-in lazy Tier D rather than by a manual `POST /v1/enrich`.
+            phase:
+              type: string
+              description: Durable ledger phase (`extract`, `vision`, …), present on a durable job view.
+            createdAt:
+              type: integer
+              description: Durable ledger creation timestamp.
+            heartbeatAt:
+              type: integer
+              description: Durable ledger last heartbeat timestamp.
+            durable:
+              type: boolean
+              description: True when this nested job view came from the durable `daemon_jobs` ledger.
             startedAt:
               type: integer
             finishedAt:

@@ -822,6 +822,10 @@ export interface VisionStatusResponse {
   failedImages?: VisionFailedImageDiagnostic[];
   /** The daemon's vision verdict (`dedicated` / `fallback` / `off`). */
   capability?: VisionCapability;
+  /** True when the answer came from the durable job ledger after a restart. */
+  durable?: boolean;
+  /** The nested durable-unified job view, when the answer is post-restart. */
+  job?: Record<string, unknown>;
 }
 
 /** Options for `abortVision()`. */
@@ -1694,6 +1698,16 @@ export interface EnrichProgress {
   inputTokens: number;
   outputTokens: number;
   elapsedMs: number;
+  /** Per-phase wall milliseconds (extract / consolidate / communities). */
+  phaseWallMs?: Record<string, number>;
+  /** Per-phase provider call counts, preserved across restarts. */
+  phaseCalls?: Record<string, number>;
+  /** Chunks skipped as low-signal and terminally stamped. */
+  skippedLowSignal?: number;
+  /** Chunks skipped because the current content hash was already enriched. */
+  skippedAlreadyEnriched?: number;
+  batchIndexReached?: number;
+  batchesCompleted?: number;
 }
 
 /** `POST /v1/enrich` — the job started (or already running) for a scope. */
@@ -1723,6 +1737,7 @@ export interface EnrichJobSnapshot {
   jobId: string;
   scopeId: string;
   status: BackgroundJobStatus;
+  lastStatus?: string;
   mode?: EnrichMode;
   /** Absent for a scope-wide run; present for a targeted gap-closing run. */
   sourceUris?: string[];
@@ -1730,17 +1745,35 @@ export interface EnrichJobSnapshot {
   error?: string;
   startedAt?: number;
   finishedAt?: number;
+  abortRequested?: boolean;
+  batchIndexReached?: number;
+  batchesCompleted?: number;
+  lazy?: boolean;
+  /** The bounded automatic follow-up job scheduled from this run, if any. */
+  followUpJobId?: string;
+  autoFollowUpHaltedReason?: string;
 }
 
 /** Current enrichment artifacts in a scope (typed entities, relations, summaries). */
 export interface EnrichScopeCounts {
   entities: number;
+  /** Typed/non-`co_occurs` relations (the historic `counts.relations` key). */
   relations: number;
+  /** All relations in the scope, including `co_occurs` (Wave P3 additive). */
+  totalRelations?: number;
+  /** Relations whose id carries the internal `rel_llm_%` prefix (additive). */
+  typedRelations?: number;
   communitySummaries: number;
+  /** Optional contextual headers written during extraction; 0 when none. */
+  evidenceContexts?: number;
+  tripleVectors?: number;
+  synonymEdges?: number;
   /** Active, non-expired evidence chunks in the scope (the Tier D denominator). */
   activeEvidence?: number;
   /** Active chunks already enriched at the current content hash. */
   enrichedEvidence?: number;
+  /** Active chunks terminally skipped as low-signal. */
+  skippedLowSignalEvidence?: number;
   /** Active chunks still awaiting Tier D enrichment. */
   unenrichedEvidence?: number;
   /** True when every active chunk of the scope is enriched. */
@@ -1750,11 +1783,26 @@ export interface EnrichScopeCounts {
 /** `GET /v1/enrich/status` — job state plus live artifact counts. */
 export interface EnrichStatusResponse {
   success: boolean;
+  jobId?: string | null;
   scopeId?: string;
-  job?: EnrichJobSnapshot;
+  status?: BackgroundJobStatus | "idle" | "interrupted" | (string & {});
+  lastStatus?: string;
+  progress?: EnrichProgress | null;
+  job?: EnrichJobSnapshot | null;
   counts?: EnrichScopeCounts;
+  /** True when the answer came from the durable job ledger after a restart. */
+  durable?: boolean;
+  /** Remaining unenriched evidence after a terminal run with auto-enrich off. */
+  postJobUnenrichedEvidence?: number;
+  /** The bounded automatic follow-up job scheduled from this run, if any. */
+  followUpJobId?: string;
+  autoFollowUpHaltedReason?: string;
+  /** Per-phase wall milliseconds (extract / consolidate / communities). */
+  phaseWallMs?: Record<string, number>;
+  /** Per-phase provider call counts. */
+  phaseCalls?: Record<string, number>;
+  error?: string | null;
   code?: string;
-  error?: string;
 }
 
 /** `POST /v1/reembed` — the vector backfill job started (or already running). */

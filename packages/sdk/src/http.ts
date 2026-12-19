@@ -861,7 +861,16 @@ function visionStartFrom(payload: unknown, scopeId: string): VisionStartResponse
 
 /** `GET /v1/vision/status` — job progress plus the scope's vision coverage. */
 function visionStatusFrom(payload: unknown): VisionStatusResponse {
-  const obj = asObject(unwrapOne<unknown>(payload, ["vision", "job", "result"]));
+  const envelope = asObject(payload);
+  const unwrapped = asObject(unwrapOne<unknown>(payload, ["vision", "job", "result"]));
+  // A durable answer carries both top-level status/durable/coverage and a
+  // nested `job` view; merge so a minimal nested job cannot shadow the rest.
+  const obj =
+    unwrapped === undefined
+      ? envelope
+      : envelope === undefined || unwrapped === envelope
+        ? unwrapped
+        : { ...envelope, ...unwrapped };
   if (obj === undefined) {
     throw new CortexError("invalid_response", "GET /v1/vision/status returned no object");
   }
@@ -979,6 +988,8 @@ function visionStatusFrom(payload: unknown): VisionStatusResponse {
   }
   const capability = visionCapabilityFrom(obj.capability);
   if (capability !== undefined) status.capability = capability;
+  if (typeof obj.durable === "boolean") status.durable = obj.durable;
+  if (asObject(obj.job) !== undefined) status.job = obj.job as Record<string, unknown>;
   return status;
 }
 

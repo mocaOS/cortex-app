@@ -995,7 +995,12 @@ the answer is `503 vision_unconfigured`; when the provider refuses image input i
 is `503 vision_unavailable` (latched in `capabilities.vision.reason` after the
 one-time probe). `capabilities.vision.mode` is `dedicated` when
 `CORTEX_VISION_MODEL` resolved, `fallback` when the builder role is reused, and
-`off` with an honest reason when neither is configured. See
+`off` with an honest reason when neither is configured. After a daemon restart
+the durable ledger answers the same status shape with `durable: true`; a run
+orphaned by the crash reports `status: "interrupted"` with its preserved
+`jobId`, truthful `visionCoverage` and failed-image sample. An explicit new
+`POST /v1/vision` with the original filters and remaining budget starts the
+backfill again. See
 [configuration](/reference/configuration#vision-image-captioning).
 
 ## Enrichment and re-embedding
@@ -1100,11 +1105,18 @@ a scope that already has a running job re-attaches and returns
 no job of its own yet), a separate `lastStatus` (an aborted run is `aborted`
 there while `status` stays `cancelled`), the latest `progress` snapshot,
 `error` when failed and the job record. The enrichment status also carries live
-`counts` (`entities`, `relations`, `communitySummaries`, plus the coverage
-counters `activeEvidence`, `enrichedEvidence`, `skippedLowSignalEvidence`,
-`unenrichedEvidence` and `graphComplete`) and the lazy-Tier-D counters
-`lazyEnqueued`, `lazySkipped` and `lazyFailed`, so a caller can watch the graph
-fill up without conflating "enriched" with "terminally skipped". `job.sourceUris`
+`counts` (`entities`, `relations` [typed relations excluding `co_occurs`],
+`totalRelations` [every relation including `co_occurs`], `communitySummaries`,
+plus the coverage counters `activeEvidence`, `enrichedEvidence`,
+`skippedLowSignalEvidence`, `unenrichedEvidence` and `graphComplete`) and the
+lazy-Tier-D counters `lazyEnqueued`, `lazySkipped` and `lazyFailed`, so a caller
+can watch the graph fill up without conflating "enriched" with "terminally
+skipped". Counts are epoch-validated: warm reads are O(1), a live run may serve
+a snapshot up to 2 s stale, and completed, cancelled, durable and lazy-idle
+reads refresh immediately after any mutation. After a restart the durable
+ledger answers with `durable: true`; an orphaned run reports
+`status: "interrupted"` with its preserved `jobId`, and a terminal run with
+auto-enrich off surfaces `postJobUnenrichedEvidence`. `job.sourceUris`
 echoes the target list of a targeted run, and a re-attach response for a targeted
 job reports it too.
 
