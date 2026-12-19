@@ -20,6 +20,7 @@ import {
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { tmpdir } from "node:os";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { gzip } from "node:zlib";
 
 import {
   ALL_SCOPES_WILDCARD,
@@ -39,9 +40,10 @@ import {
   inspectPageFreshness,
   invalidateScopeProjectionCaches,
   isCpuRerankerId,
+  graphInspectFullJsonAsync,
   issueDeletionCertificate,
   listKnowledgePages,
-  listScopeConflicts,
+  listScopeConflictsPagedAsync,
   listScopeDocumentsAcrossScopesAsync,
   listScopeDocumentsAsync,
   loadKnowledgePage,
@@ -3224,6 +3226,25 @@ function countContested(engine: CortexEngine, scopeId: string): number {
       .get<{ n: number }>(scopeId)?.n ?? 0
   );
 }
+
+/**
+ * Query parameters that opt `GET /v1/graph` out of the exact unbounded
+ * single-scope full-graph read (and its off-thread JSON assembly). Any one of
+ * them present routes through the synchronous `graphRequestBody` switch.
+ */
+const FULL_GRAPH_EXCLUDED_QUERY_PARAMS = [
+  "mode",
+  "limit",
+  "offset",
+  "entity",
+  "query",
+  "belief_id",
+  "beliefId",
+  "why",
+  "scopes",
+  "scopeIds",
+  "scope_ids",
+] as const;
 
 /**
  * REST `/v1/graph` compatibility switch.
@@ -8168,7 +8189,7 @@ async function callMcpTool(
           {
             type: "text",
             text: JSON.stringify(
-              conflictsForScope(
+              await conflictsForScope(
                 pickString(args, ["scope", "scopeId", "scope_id"]),
                 ctx,
                 auth,
@@ -13596,49 +13617,36 @@ const CONFLICTS_MAX_LIMIT = 500;
  * case-insensitive substring of the claim key or any candidate content) and the
  * page is reported with honest `totalGroups`/`hasMore`.
  */
-function conflictsForScope(
+async function conflictsForScope(
   rawScope: string | undefined,
   ctx: CortexHttpContext,
   auth: RequestAuth | undefined,
   filter: ConflictsQuery = {},
-): JsonObject {
+): Promise<JsonObject> {
   const scopeId = resolveScopeId(ctx.engine, rawScope, ctx.options?.defaultScopeId);
   assertAuthAllowsScope(auth, scopeId);
-  let groups = listScopeConflicts(ctx.engine, scopeId);
   const claimKey = filter.claimKey?.trim();
-  if (claimKey) groups = groups.filter((group) => group.claimKey === claimKey);
-  const needle = filter.query?.trim().toLowerCase();
-  if (needle) {
-    groups = groups.filter(
-      (group) =>
-        group.claimKey.toLowerCase().includes(needle) ||
-        group.candidates.some((candidate) => candidate.content.toLowerCase().includes(needle)),
-    );
-  }
-  const totalGroups = groups.length;
-  const offset = clampOffset(filter.offset);
+  const query = filter.query?.trim();
   // An absent limit means "every matching group" (the REST default that keeps
   // `/ui` and older clients exact); MCP always supplies its own 50.
   const limit =
-    filter.limit === undefined ? totalGroups : clampPageSize(filter.limit, 1, CONFLICTS_MAX_LIMIT);
-  const page = groups.slice(offset, offset + limit);
-  return {
-    success: true,
-    scopeId,
-    totalGroups,
+    filter.limit === undefined ? undefined : clampPageSize(filter.limit, 1, CONFLICTS_MAX_LIMIT);
+  const offset = clampOffset(filter.offset);
+  const result = await listScopeConflictsPagedAsync(ctx.engine, scopeId, {
+    ...(claimKey ? { claimKey } : {}),
+    ...(query ? { query } : {}),
+    ...(limit !== undefined ? { limit } : {}),
     offset,
-    limit,
-    hasMore: offset + page.length < totalGroups,
-    conflicts: page,
-  };
+  });
+  return { success: true, ...result };
 }
 
 /** `GET /v1/conflicts?scope=` — every open contradiction in one scope. */
-function conflictsBody(
+async function conflictsBody(
   url: URL,
   ctx: CortexHttpContext,
   auth: RequestAuth | undefined,
-): JsonObject {
+): Promise<JsonObject> {
   const numberParam = (key: string): number | undefined => {
     const raw = url.searchParams.get(key);
     if (raw === null || raw.trim().length === 0) return undefined;
@@ -14946,6 +14954,29 @@ async function dispatch(
         const value = url.searchParams.get(key);
         if (value !== null && value.trim().length > 0) query[key] = value;
       }
+      // Exact unbounded single-scope full-graph read: assemble + serialize
+      // the multi-megabyte response JSON off-thread so the HTTP event loop
+      // does zero SQL and zero `JSON.stringify` for it. Scope + auth are
+      // enforced BEFORE the worker is touched; `:memory:`/legacy handles (or
+      // a scope deleted mid-flight) fall back to the synchronous answer.
+      const fullGraphRead = !FULL_GRAPH_EXCLUDED_QUERY_PARAMS.some((key) =>
+        url.searchParams.has(key),
+      );
+      if (fullGraphRead) {
+        const scopeId = resolveScopeId(
+          ctx.engine,
+          url.searchParams.get("scope") ?? url.searchParams.get("scope_id") ?? undefined,
+          ctx.options?.defaultScopeId,
+        );
+        assertAuthAllowsScope(requestAuth, scopeId);
+        const rawJson = await graphInspectFullJsonAsync(ctx.engine, scopeId);
+        if (rawJson) {
+          return new Response(rawJson, {
+            status: 200,
+            headers: corsHeaders({ "content-type": "application/json; charset=utf-8" }),
+          });
+        }
+      }
       return jsonResponse(graphRequestBody(query, ctx, requestAuth));
     }
     if (method === "POST") {
@@ -15310,7 +15341,7 @@ async function dispatch(
   // -------------------------------------------------------------------------
   if (path === "/v1/conflicts") {
     if (method !== "GET" && method !== "HEAD") return methodNotAllowed(path, method);
-    return jsonResponse(conflictsBody(url, ctx, requestAuth));
+    return jsonResponse(await conflictsBody(url, ctx, requestAuth));
   }
 
   if (path === "/v1/conflicts/resolve") {
@@ -15444,6 +15475,71 @@ function readNodeBody(request: IncomingMessage, limit: number): Promise<Buffer> 
   });
 }
 
+/** Minimum payload size worth gzip CPU (tiny `/health` / `/v1/scopes` stay raw). */
+const GZIP_MIN_BYTES = 4096;
+const GZIP_LEVEL = 6;
+const GZIP_COMPRESSIBLE_CONTENT_TYPES = new Set([
+  "application/json",
+  "text/html",
+  "text/plain",
+  "text/css",
+  "application/javascript",
+  "text/javascript",
+  "image/svg+xml",
+  "application/xml",
+]);
+
+/** Async gzip on libuv's threadpool — never blocks the event loop. */
+function gzipAsync(input: Uint8Array, level: number): Promise<Buffer> {
+  return new Promise((resolvePromise, reject) => {
+    gzip(input, { level }, (error, result) => {
+      if (error) reject(error);
+      else resolvePromise(result);
+    });
+  });
+}
+
+/** Token parser for `Accept-Encoding`, honoring `gzip;q=0` as opted out. */
+function acceptsGzipEncoding(header: string | string[] | undefined): boolean {
+  const raw = Array.isArray(header) ? header.join(",") : header;
+  if (!raw) return false;
+  let gzipQ = -1;
+  let wildcardQ = -1;
+  for (const part of raw.split(",")) {
+    const segments = part.trim().toLowerCase().split(";");
+    const name = (segments[0] ?? "").trim();
+    if (!name) continue;
+    let q = 1;
+    for (let index = 1; index < segments.length; index += 1) {
+      const param = segments[index]?.trim() ?? "";
+      if (!param.startsWith("q=")) continue;
+      const parsed = Number(param.slice(2));
+      if (Number.isFinite(parsed)) q = parsed;
+    }
+    if (name === "gzip" || name === "x-gzip") gzipQ = Math.max(gzipQ, q);
+    else if (name === "*") wildcardQ = Math.max(wildcardQ, q);
+  }
+  if (gzipQ >= 0) return gzipQ > 0;
+  return wildcardQ > 0;
+}
+
+function isCompressibleContentType(contentType: string | undefined): boolean {
+  if (!contentType) return false;
+  const mediaType = (contentType.split(";")[0] ?? "").trim().toLowerCase();
+  return GZIP_COMPRESSIBLE_CONTENT_TYPES.has(mediaType);
+}
+
+/** Append a token to `Vary` without duplicating an existing value. */
+function appendVary(existing: string | undefined, token: string): string {
+  if (!existing || existing.trim().length === 0) return token;
+  const parts = existing
+    .split(",")
+    .map((part) => part.trim())
+    .filter((part) => part.length > 0);
+  if (parts.some((part) => part.toLowerCase() === token.toLowerCase())) return existing;
+  return `${existing}, ${token}`;
+}
+
 async function handleNodeRequest(
   request: IncomingMessage,
   response: ServerResponse,
@@ -15484,9 +15580,33 @@ async function handleNodeRequest(
     webResponse.headers.forEach((value, key) => {
       outHeaders[key] = value;
     });
+    let outPayload: Buffer = payload;
+    if (
+      method !== "HEAD" &&
+      webResponse.status >= 200 &&
+      webResponse.status <= 299 &&
+      webResponse.status !== 204 &&
+      webResponse.status !== 304 &&
+      !outHeaders["content-encoding"] &&
+      payload.length >= GZIP_MIN_BYTES &&
+      isCompressibleContentType(outHeaders["content-type"]) &&
+      acceptsGzipEncoding(request.headers["accept-encoding"])
+    ) {
+      try {
+        const compressed = await gzipAsync(payload, GZIP_LEVEL);
+        if (compressed.byteLength < payload.length) {
+          outPayload = compressed;
+          outHeaders["content-encoding"] = "gzip";
+          outHeaders["content-length"] = String(compressed.byteLength);
+          outHeaders["vary"] = appendVary(outHeaders["vary"], "Accept-Encoding");
+        }
+      } catch {
+        /* compression is best-effort; serve the raw payload */
+      }
+    }
     response.writeHead(webResponse.status, outHeaders);
-    if (method === "HEAD" || payload.length === 0) response.end();
-    else response.end(payload);
+    if (method === "HEAD" || outPayload.length === 0) response.end();
+    else response.end(outPayload);
   } catch (error) {
     if (!response.headersSent) {
       const envelope = toErrorEnvelope(error);

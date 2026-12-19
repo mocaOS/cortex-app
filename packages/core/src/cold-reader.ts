@@ -69,10 +69,23 @@ import {
 } from "./multi-scope-queries.ts";
 import type { GraphCoreOptions, GraphCoreResult } from "./graph-queries.ts";
 import { onDatabaseClose, type DatabaseHandle } from "./sqlite.ts";
+import { buildGraphInspectResponseFromRawRows, type CortexEngine } from "./engine.ts";
+import {
+  listScopeConflictsPaged,
+  planScopeConflictKeys,
+  readScopeConflictKeysEpochKey,
+  storeScopeConflictKeys,
+  withPinnedScopeConflictKeys,
+  type ListScopeConflictsOptions,
+  type PagedScopeConflictsResult,
+} from "./conflicts-timeline.ts";
 
 /** Bounded worker queue and per-job timeout. */
 const COLD_READER_MAX_PENDING = 64;
 const COLD_READER_TIMEOUT_MS = 15_000;
+/** A full `graphInspect` export (44.8 MB JSON on the 13.76 GB corpus) may
+ * legitimately take 5–15 s off-thread; give it a generous budget. */
+const GRAPH_INSPECT_FULL_JSON_TIMEOUT_MS = 60_000;
 const COLD_READER_MAX_ATTEMPTS = 2;
 
 /**
@@ -185,12 +198,63 @@ if (parentPort) {
     if (!message || typeof message !== "object") return;
     const id = message.id;
     try {
-      if (message.type !== "documents_snapshot" && message.type !== "enrichment_counts") {
+      if (
+        message.type !== "documents_snapshot" &&
+        message.type !== "enrichment_counts" &&
+        message.type !== "conflict_keys" &&
+        message.type !== "graph_inspect_full_json"
+      ) {
         parentPort.postMessage({ id: id, ok: false, error: "unknown cold-reader job type" });
         return;
       }
       const queries = Array.isArray(message.queries) ? message.queries : [];
       const results = executeQueries(queries);
+      if (message.type === "graph_inspect_full_json") {
+        const byId = {};
+        for (let index = 0; index < results.length; index += 1) {
+          const result = results[index];
+          if (!result || result.ok === false) {
+            throw new Error(
+              (result && result.error) || "graph_inspect_full_json query failed",
+            );
+          }
+          byId[result.id] = result;
+        }
+        const rowsOf = function (key) {
+          const entry = byId[key];
+          return entry && Array.isArray(entry.rows) ? entry.rows : [];
+        };
+        const countsRaw = rowsOf("stats_counts")[0] || {};
+        const documentRow = rowsOf("stats_documents")[0] || {};
+        const autoRow = rowsOf("stats_auto_entities")[0] || {};
+        const rows = {
+          entities: rowsOf("entities"),
+          contested: rowsOf("contested"),
+          stats: {
+            counts: {
+              evidence: Number(countsRaw.evidence || 0),
+              beliefs: Number(countsRaw.beliefs || 0),
+              entities: Number(countsRaw.entities || 0),
+              relations: Number(countsRaw.relations || 0),
+              auto_entity_links: Number(countsRaw.auto_entity_links || 0),
+              tombstones: Number(countsRaw.tombstones || 0),
+              derivations: Number(countsRaw.derivations || 0),
+            },
+            documents: Number(documentRow.n || 0),
+            autoEntities: Number(autoRow.n || 0),
+          },
+        };
+        if (typeof message.builderSource !== "string" || message.builderSource.length === 0) {
+          throw new Error("graph_inspect_full_json requires builderSource");
+        }
+        const build = new Function("return (" + message.builderSource + ");")();
+        const communitiesInfo = message.communitiesInfo || { communitiesCount: 0 };
+        const payload = build(message.scopeId, rows, communitiesInfo);
+        const json = JSON.stringify(payload);
+        const bytes = new TextEncoder().encode(json);
+        parentPort.postMessage({ id: id, ok: true, jsonBytes: bytes });
+        return;
+      }
       parentPort.postMessage({ id: id, ok: true, results: results });
     } catch (error) {
       parentPort.postMessage({
@@ -215,7 +279,14 @@ interface WorkerResponse {
   ok?: boolean;
   error?: string;
   results?: WorkerQueryResult[];
+  jsonBytes?: Uint8Array | ArrayBuffer | ArrayBufferView;
 }
+
+type ColdReaderJobType =
+  | "documents_snapshot"
+  | "enrichment_counts"
+  | "conflict_keys"
+  | "graph_inspect_full_json";
 
 interface PendingWorkerJob {
   resolve: (response: WorkerResponse) => void;
@@ -351,8 +422,9 @@ function ensureWorker(state: ColdReaderState): Worker | null {
 
 function postWorkerJob(
   state: ColdReaderState,
-  type: "documents_snapshot" | "enrichment_counts",
+  type: ColdReaderJobType,
   queries: readonly ColdQuerySpec[],
+  options: { timeoutMs?: number; extra?: Record<string, unknown> } = {},
 ): Promise<WorkerResponse> {
   if (state.closed) return Promise.reject(new Error("cold-reader closed"));
   const worker = ensureWorker(state);
@@ -362,18 +434,20 @@ function postWorkerJob(
   }
   const id = ++state.nextId;
   state.jobsPosted += 1;
+  const timeoutMs = options.timeoutMs ?? COLD_READER_TIMEOUT_MS;
   return new Promise<WorkerResponse>((resolve, reject) => {
     const timer = setTimeout(() => {
       const entry = state.pending.get(id);
       if (!entry) return;
       state.pending.delete(id);
       reject(new Error("cold-reader job timed out"));
-    }, COLD_READER_TIMEOUT_MS);
+    }, timeoutMs);
     const maybeUnref = (timer as { unref?: () => void }).unref;
     if (typeof maybeUnref === "function") maybeUnref.call(timer);
     state.pending.set(id, { resolve, reject, timer });
     try {
       worker.postMessage({
+        ...(options.extra ?? {}),
         id,
         type,
         queries: queries.map((query) => ({
@@ -774,6 +848,185 @@ export async function readScopeEnrichmentCountsAsync(
   }
   if (!counts) return readScopeEnrichmentCounts(db, scopeId, options);
   return counts;
+}
+
+function normalizeOffThreadClaimKeys(rows: ReadonlyArray<{ claim_key?: unknown }>): string[] {
+  const collected = new Set<string>();
+  for (const row of rows) {
+    if (row && typeof row.claim_key === "string") collected.add(row.claim_key);
+  }
+  return [...collected].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+}
+
+async function loadScopeConflictKeysOffThread(
+  db: DatabaseHandle,
+  scopeId: string,
+): Promise<string[] | null> {
+  if (!isFileBackedDb(db)) return null;
+  const planState = planScopeConflictKeys(db, scopeId);
+  if (planState.state === "legacy") return null;
+  if (planState.state === "warm") return planState.claimKeys;
+
+  const state = coldStateFor(db);
+  if (state.closed) return null;
+  const flightKey = `conflicts\u0000${scopeId}\u0000${planState.key}`;
+  const existing = state.inflight.get(flightKey);
+  if (existing) return existing as Promise<string[] | null>;
+
+  let plan = planState;
+  const promise = (async (): Promise<string[] | null> => {
+    let lastKeys: string[] | null = null;
+    for (let attempt = 0; attempt < COLD_READER_MAX_ATTEMPTS; attempt += 1) {
+      if (state.closed) return null;
+      const deletionBefore = readScopeDeletionMarker(db, scopeId);
+      const querySpec: ColdQuerySpec = {
+        id: plan.query.id,
+        sql: plan.query.sql,
+        params: plan.query.params as ColdQuerySpec["params"],
+      };
+      let response: WorkerResponse;
+      try {
+        response = await postWorkerJob(state, "conflict_keys", [querySpec]);
+      } catch {
+        return null;
+      }
+      if (state.closed) return null;
+      if (response.ok === false) return null;
+      const byId = resultMapFor([querySpec], response);
+      const result = byId.get("conflict_keys");
+      if (!result || result.ok === false) return null;
+      const rows = (result.rows ?? []) as ReadonlyArray<{ claim_key?: unknown }>;
+      const epochAfter = readScopeConflictKeysEpochKey(db, scopeId);
+      const deletionAfter = readScopeDeletionMarker(db, scopeId);
+      if (epochAfter !== null && epochAfter === plan.key && deletionAfter === deletionBefore) {
+        try {
+          lastKeys = storeScopeConflictKeys(
+            db,
+            scopeId,
+            plan.key,
+            rows as ReadonlyArray<{ claim_key: string }>,
+          );
+        } catch {
+          lastKeys = normalizeOffThreadClaimKeys(rows);
+        }
+        return lastKeys;
+      }
+      if (attempt + 1 < COLD_READER_MAX_ATTEMPTS) {
+        const nextState = planScopeConflictKeys(db, scopeId);
+        if (nextState.state === "warm") return nextState.claimKeys;
+        if (nextState.state === "legacy") return null;
+        plan = nextState;
+      } else if (deletionAfter !== deletionBefore) {
+        // A forget/retraction/invalidation landed during the read: discard the
+        // pre-forget key list so deleted data can never leak to the caller.
+        return null;
+      } else {
+        // Pure additive write: answer from the consistent point-in-time WAL
+        // snapshot without caching it so the warm cache never goes stale.
+        lastKeys = normalizeOffThreadClaimKeys(rows);
+      }
+    }
+    return lastKeys;
+  })()
+    .catch(() => null)
+    .finally(() => {
+      if (state.inflight.get(flightKey) === promise) state.inflight.delete(flightKey);
+    });
+  state.inflight.set(flightKey, promise);
+  return promise;
+}
+
+/**
+ * Off-thread paginated conflict listing.
+ *
+ * On a file-backed WAL store an unfiltered paged read (`GET /v1/conflicts?
+ * scope=...&limit=50`) computes the conflicting `claim_key` list in the
+ * read-only worker thread (single-flight coalesced per epoch) and hydrates ONLY
+ * the requested page's claim keys over the warm cache. A warm epoch answers
+ * synchronously with 0 worker IPC. Filtered reads (`claimKey`/`query`) and
+ * `:memory:`/legacy handles delegate straight to the SQL-pushed synchronous
+ * `listScopeConflictsPaged`.
+ */
+export async function listScopeConflictsPagedAsync(
+  engine: CortexEngine,
+  scopeId: string,
+  options: ListScopeConflictsOptions = {},
+): Promise<PagedScopeConflictsResult> {
+  if (options.claimKey || options.query || !isFileBackedDb(engine.db)) {
+    return listScopeConflictsPaged(engine, scopeId, options);
+  }
+  if (!engine.getScope(scopeId)) {
+    // Preserve the authoritative `scope.not_found` error from the sync path.
+    return listScopeConflictsPaged(engine, scopeId, options);
+  }
+  const planState = planScopeConflictKeys(engine.db, scopeId);
+  if (planState.state !== "cold") {
+    return listScopeConflictsPaged(engine, scopeId, options);
+  }
+  let claimKeys: string[] | null = null;
+  try {
+    claimKeys = await loadScopeConflictKeysOffThread(engine.db, scopeId);
+  } catch {
+    claimKeys = null;
+  }
+  if (!claimKeys) return listScopeConflictsPaged(engine, scopeId, options);
+  return withPinnedScopeConflictKeys(engine.db, scopeId, claimKeys, () =>
+    listScopeConflictsPaged(engine, scopeId, options),
+  );
+}
+
+/**
+ * Full unbounded `GET /v1/graph?scope=` JSON assembled off-thread.
+ *
+ * Executes the five exact SQL queries inside ONE read transaction on the
+ * read-only worker connection, builds the `{ success: true, ...result }`
+ * payload with the pure `buildGraphInspectResponseFromRawRows` helper, runs
+ * `JSON.stringify` AND UTF-8 encoding inside the worker thread, and returns the
+ * serialized bytes — so the main HTTP event loop performs ZERO SQL and ZERO
+ * multi-megabyte serialization for a full-graph export.
+ *
+ * Returns `null` for `:memory:` / legacy / closed handles (caller falls back to
+ * the synchronous `graphRequestBody`), or when a `forget()` / retraction moved
+ * the scope deletion marker mid-flight so deleted data can never leak.
+ */
+export async function graphInspectFullJsonAsync(
+  engine: CortexEngine,
+  scopeId: string,
+): Promise<Uint8Array | null> {
+  const db = engine.db;
+  if (!isFileBackedDb(db)) return null;
+  const plan = engine.planFullGraphInspect(scopeId);
+  const state = coldStateFor(db);
+  if (state.closed) return null;
+  const deletionBefore = readScopeDeletionMarker(db, plan.scopeId);
+  let response: WorkerResponse;
+  try {
+    response = await postWorkerJob(state, "graph_inspect_full_json", plan.queries, {
+      timeoutMs: GRAPH_INSPECT_FULL_JSON_TIMEOUT_MS,
+      extra: {
+        scopeId: plan.scopeId,
+        communitiesInfo: {
+          communitiesCount: plan.communitiesCount,
+          ...(plan.communities ? { communities: plan.communities } : {}),
+        },
+        builderSource: buildGraphInspectResponseFromRawRows.toString(),
+      },
+    });
+  } catch {
+    return null;
+  }
+  if (state.closed) return null;
+  if (response.ok === false) return null;
+  const rawBytes = response.jsonBytes;
+  if (!rawBytes) return null;
+  const deletionAfter = readScopeDeletionMarker(db, plan.scopeId);
+  if (deletionAfter !== deletionBefore) return null;
+  if (rawBytes instanceof Uint8Array) return rawBytes;
+  if (rawBytes instanceof ArrayBuffer) return new Uint8Array(rawBytes);
+  if (ArrayBuffer.isView(rawBytes)) {
+    return new Uint8Array(rawBytes.buffer, rawBytes.byteOffset, rawBytes.byteLength);
+  }
+  return null;
 }
 
 /**
