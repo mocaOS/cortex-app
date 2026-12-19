@@ -177,11 +177,24 @@ def _emit(
             out.write(line + "\n")
 
 
-def _failure(exc: BaseException) -> Dict[str, Any]:
+def _redact_error_text(text: str, client: Any = None) -> str:
+    api_key = ""
+    if client is not None:
+        try:
+            api_key = str(getattr(getattr(client, "config", None), "api_key", "") or "")
+        except Exception:
+            api_key = ""
+    redactor = getattr(_client_module, "redact_secrets", None)
+    if callable(redactor):
+        return str(redactor(text, api_key))
+    return text
+
+
+def _failure(exc: BaseException, client: Any = None) -> Dict[str, Any]:
     code = getattr(exc, "code", "") or "error"
     payload: Dict[str, Any] = {
         "success": False,
-        "error": str(exc),
+        "error": _redact_error_text(str(exc), client),
         "code": code,
     }
     status = getattr(exc, "status", None)
@@ -650,7 +663,7 @@ def cmd_status(args: argparse.Namespace) -> int:
             advice = format_tier_advice(client.health())
         except CortexError as exc:
             failed = True
-            summary["tier_advice"] = {"ok": False, "error": str(exc),
+            summary["tier_advice"] = {"ok": False, "error": _redact_error_text(str(exc), client),
                                       "code": exc.code}
             advice = None
         else:
@@ -699,9 +712,9 @@ def cmd_verify(args: argparse.Namespace) -> int:
             }
         )
     except CortexError as exc:
-        payload.update(_failure(exc))
+        payload.update(_failure(exc, client))
     except Exception as exc:  # defensive: a CLI must always answer with JSON
-        payload.update({"success": False, "ok": False, "error": str(exc), "code": "error"})
+        payload.update({"success": False, "ok": False, "error": _redact_error_text(str(exc), client), "code": "error"})
 
     lines = [
         (
@@ -783,14 +796,14 @@ def cmd_recall(args: argparse.Namespace) -> int:
             **scope_kwargs,
         )
     except CortexError as exc:
-        payload.update(_failure(exc))
+        payload.update(_failure(exc, client))
         _emit(payload, as_json=bool(getattr(args, "json", False)),
               lines=[f"cortex: recall FAILED — {payload['error']}"])
         return 1
     except Exception as exc:
         payload.update(
             {
-                "error": str(exc) or exc.__class__.__name__,
+                "error": _redact_error_text(str(exc) or exc.__class__.__name__, client),
                 "code": "error",
             }
         )
@@ -911,14 +924,14 @@ def cmd_sync(args: argparse.Namespace) -> int:
                 f"(next_seq={payload['next_seq']})"
             ]
     except CortexError as exc:
-        payload.update(_failure(exc))
+        payload.update(_failure(exc, client))
         lines = [f"cortex: sync FAILED — {payload['error']}"]
         _emit(payload, as_json=bool(getattr(args, "json", False)), lines=lines)
         return 1
     except Exception as exc:
         payload.update(
             {
-                "error": str(exc) or exc.__class__.__name__,
+                "error": _redact_error_text(str(exc) or exc.__class__.__name__, client),
                 "code": "error",
             }
         )

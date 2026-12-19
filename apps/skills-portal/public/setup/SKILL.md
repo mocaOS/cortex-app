@@ -59,7 +59,7 @@ cortex recall "q" --all-scopes                      # every scope (or --scope "*
 ```
 
 - `cortex_recall`, `/v1/recall`, `/v1/documents`, `/v1/graph/core`, `/v1/graph/entity` default to every authorized scope, clipped to key allowlist; explicit out-of-allowlist → `403 scope_forbidden`.
-- **`CORTEX_SCOPE` pins CLI recall to one scope** unless `--all-scopes` or `--scope "*"` is passed (concrete `--scope` wins).
+- **`CORTEX_SCOPE` pins both CLI recall and default writes to one scope** unless `--all-scopes` or `--scope "*"` is passed on recall (concrete `--scope` wins).
 - `--all-scopes` is mutually exclusive with `--scopes` and concrete `--scope` (`400 invalid_request`); both are read selectors.
 - Writes (`record`/`assert`/`forget`, approvals, watches, edges) are strictly single-scope; `"*"`/array mutation → `400 invalid_request`.
 
@@ -195,7 +195,7 @@ Shipped **Tier A (Basic)**: zero keys, zero sockets, zero model files. Higher ru
 | `CORTEX_RERANK_MODEL` | `cpu`, `off`, ONNX preset (`onnx:hs-rerank-1`/`onnx:ms-marco-minilm`), or HTTP `POST {base}/rerank` | `cpu` |
 | `CORTEX_EMBEDDING_MODEL` (+ `_DIM`) | dense/multimodal embeddings; dim learned unless pinned | unset — hash embedder |
 | `CORTEX_INGEST_MODEL` | LLM graph/belief/alias/community enrichment | unset — no graph |
-| `CORTEX_INGEST_CONCURRENCY` | worker pool `2..32` (`16`+ local GPU) | `2` |
+| `CORTEX_INGEST_CONCURRENCY` | worker pool `1..64` (`16`+ local GPU) | `2` |
 | `CORTEX_AUTO_ENRICH` | bounded `enrich` after writes commit | off |
 
 ### The four rungs
@@ -248,7 +248,7 @@ cortex vision --dry-run                # plan only: no probe, no model call, no 
 cortex vision --retry-failed           # include retryable failed images
 cortex vision --retry-image-id <id>    # retry exactly one failed image, even permanent
 cortex vision --scope <id> --source <uri> --max-images <n> --concurrency <n>
-cortex vision --daemon http://127.0.0.1:8787 --job <id>   # status/abort via daemon
+cortex vision status --daemon http://127.0.0.1:8787 --job <id>   # or: cortex vision abort --daemon ... --job <id>
 ```
 
 `POST /v1/vision` → `202` + `jobId` (or `alreadyRunning:true`); `409 vision_busy` if another vision job runs for the scope (single-image `retryImageId` never folds into another target). `GET /v1/vision/status` is durable after restart (ledger `kind:"enrich"`, `phase:"vision"`), returning progress, `visionCoverage`, `failedImages` (bounded 20), verdict. `imagesFailedRetryable` (transient/unknown; `--retry-failed`) vs `imagesFailedPermanent` (`vision.invalid_image`, missing blob; only `--retry-image-id`). `visionSettled` = no pending and no retryable failure remains (permanents may remain); strict `visionComplete` = every image captioned or `skipped_low_signal`, separate from `graphComplete`. JPEG rejected as `vision.invalid_image` gets one automatic **JPEG rescue** re-encode to PNG (fail-closed if unsupported/oversized); text-only model latches `vision_unavailable`. `abort` stops; `vision status` reads diagnostics.
@@ -303,7 +303,7 @@ Flags win over `CORTEX_HUB_*` env. Hub identity is an Ed25519 keypair at `--iden
 | Recall `nothing_known` | Scope/db mismatch → compare `cortex health`; align `--scope`/`--dir`/`--all-scopes` |
 | `scope.not_found`/`scope_unknown` | Missing scope → `cortex scopes list`; `cortex scopes create <name> --kind team --id scope:team:x` |
 | `embedder_mismatch` | Other embedder vectors → `POST /v1/reembed` for scope |
-| `checkpoint_hash_mismatch` | Checkpoint missing/changed → full `cortex verify`; resets on clean full verify |
+| `checkpoint_hash_mismatch` | Checkpoint missing/changed → run full `cortex verify` to audit history (then inspect/repair checkpoint state) |
 | `401` after enabling auth | No/wrong key → issue scoped key (`/auth/SKILL.md`) |
 | `403 scope_forbidden`/`scope_violation` | Key allowlist excludes scope → allowed scope or wider key |
 | `EADDRINUSE` | Port occupied → `cortex serve --port 8788` or `CORTEX_PORT` |

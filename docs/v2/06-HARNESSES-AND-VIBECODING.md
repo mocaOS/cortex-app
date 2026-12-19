@@ -49,7 +49,7 @@ The institutional memory is the product. The app is the builder's.
 ```bash
 CORTEX_URL=http://127.0.0.1:8787      # local server (default); or https://cortex.example.com
 CORTEX_API_KEY=cortex_ro_…            # optional on loopback; scoped key otherwise
-CORTEX_SCOPE=scope:team:pricing       # optional: pins reads and writes
+CORTEX_SCOPE=scope:team:pricing       # optional: write default on canonical MCP; pins reads+writes on Hermes/CLI
 ```
 
 - Remote MCP endpoint is always `{CORTEX_URL}/mcp`; stdio is always `npx -y @mocaos/cortex-mcp`.
@@ -347,7 +347,7 @@ class CortexMemoryProvider(MemoryProvider):
 - **Erasure gate before hashing**: `_erasable_rows` drops forgotten turns/values *before* the digest is computed, so a forgotten value can never resurrect into new `hermes_checkpoint` evidence when the transcript is compacted.
 - **Provenance**: the archive is recorded as `source_class="hermes_checkpoint"` and `integrity="agent_derived"` (REST-side strings; the canonical MCP enum differs).
 - **Idempotent**: the same rows produce the same digest and `idempotency_key`, so a retried compaction does not duplicate evidence.
-- **Target-scoped ledger**: the checkpoint ledger is keyed by `f"{target_fp}:{checkpoint_id}"` (target fingerprint, URL and scope); a legacy bare-key entry is reused only when its URL and scope match, so switching daemon or scope never hands back a stale checkpoint id.
+- **Target-scoped ledger**: the checkpoint ledger is keyed by `f"{target_fp}:{checkpoint_id}"` (target fingerprint over sanitized URL + scope + API-key SHA-256 prefix); a legacy bare-key entry is reused only when its URL and scope match, so switching daemon or scope never hands back a stale checkpoint id.
 - **Fail-closed on missing `evidence_id`**: a success response without an evidence id is treated as not durable (`last_error_code="missing_evidence_id"`) and raises under `require_checkpoint`.
 - **Best-effort returns `""`**: without `require_checkpoint`, transport/write failures and a missing id return the empty string (recording `last_write_error`) rather than a fabricated checkpoint handle.
 - **Durable before returning**: the write is committed (SQLite WAL, fsync per transaction) before the string is returned.
@@ -580,7 +580,7 @@ CI jobs: `manifest` idempotency, TypeScript typecheck + workspace tests, Python 
 - **Build and migrate:** `vibecode`, `cortex-design`, `migrate-v1`.
 - **Dropped (v1 only):** `apps`, `x402`, `trainings`, `videogen` — removed from the catalogue, so the manifest ships strictly the 16 active skills, `totals.archived` stays `0` and there is no `skills/archive/` directory.
 
-Every active skill carries `name`, `version: "2.1.3"`, `description`, `category`, `status: "active"` — no exceptions; the manifest gate enforces it.
+Every active skill carries `name`, a semver `version` (e.g. `"2.1.3"` on the core/Hermes skills), `description`, `category`, `status: "active"` — no exceptions; the manifest gate enforces it.
 
 ### 9.5 Decommission
 

@@ -1311,6 +1311,72 @@ class MockEndToEndTests(unittest.TestCase):
         self.assertEqual(payload["summary"]["failed"], 0)
         self.assertIn("STRICT:", completed.stderr)
 
+    def test_strict_mock_clean_run_exits_zero(self) -> None:
+        self.require_bootable_tree()
+        out = self.temp / "out-mock-strict"
+        completed = self._run(["--mock", "--strict", "--out", str(out)], {})
+        self.assertEqual(completed.returncode, 0, completed.stderr[-1500:])
+        payload = json.loads((out / "results.json").read_text(encoding="utf-8"))
+        self.assertEqual(payload["summary"]["passed"], 10)
+        self.assertEqual(payload["summary"]["blocked"], 0)
+
+
+class C04AndC08RedProofTests(unittest.TestCase):
+    def test_c04_quote_in_persisted_evidence_red_and_positive(self) -> None:
+        class _FakeDb:
+            def __init__(self, rows: dict, fts: dict | None = None) -> None:
+                self._rows = rows
+                self._fts = fts or {}
+
+            def evidence(self, eid: str):
+                return self._rows.get(eid)
+
+            def one(self, _sql: str, params=()):
+                return self._fts.get(params[0]) if params else None
+
+        derivations = [{"parent_type": "evidence", "parent_id": "ev_1"}]
+        # Red proof: persisted SQLite row lacks the quote (tampered / mismatch) -> fails!
+        bad_db = _FakeDb({"ev_1": {"id": "ev_1", "content": "Unrelated evidence text."}})
+        ok_bad, ids_bad, _ = harness.c04_quote_in_persisted_evidence(
+            bad_db, derivations, "ORBIT-LANTERN-1234"
+        )
+        self.assertFalse(ok_bad)
+        self.assertEqual(["ev_1"], ids_bad)
+
+        # Positive control: persisted SQLite row contains the verbatim quote -> passes!
+        good_db = _FakeDb(
+            {"ev_1": {"id": "ev_1", "content": "Passphrase is ORBIT-LANTERN-1234 per runbook."}}
+        )
+        ok_good, _, _ = harness.c04_quote_in_persisted_evidence(
+            good_db, derivations, "ORBIT-LANTERN-1234"
+        )
+        self.assertTrue(ok_good)
+
+    def test_c08_live_window_tools_rejects_pre_mark_and_failed_calls(self) -> None:
+        entries = [
+            # Index 0: C07 pre-mark cortex_graph call (must NOT satisfy C08!)
+            {"transport": "http", "method": "tools/call", "name": "cortex_graph", "http_status": 200, "ok": True},
+            # Index 1: in-window failed cortex_graph call (must NOT satisfy C08!)
+            {"transport": "http", "method": "tools/call", "name": "cortex_graph", "http_status": 200, "ok": False, "response": {"is_error": True}},
+            # Index 2: in-window successful cortex_watch
+            {"transport": "http", "method": "tools/call", "name": "cortex_watch", "http_status": 200, "ok": True},
+            # Index 3: in-window successful cortex_work
+            {"transport": "http", "method": "tools/call", "name": "cortex_work", "http_status": 200, "ok": True},
+        ]
+        repo = _FakeRepo(entries)
+        # Red proof: starting at mark=1 excludes C07's cortex_graph and failed cortex_graph!
+        seen_red = harness.c08_live_window_tools(repo, mark=1)
+        self.assertNotIn("cortex_graph", seen_red)
+        self.assertIn("cortex_watch", seen_red)
+        self.assertIn("cortex_work", seen_red)
+
+        # Positive control: in-window successful cortex_graph satisfies all three.
+        entries.append(
+            {"transport": "http", "method": "tools/call", "name": "cortex_graph", "http_status": 200, "ok": True}
+        )
+        seen_pos = harness.c08_live_window_tools(_FakeRepo(entries), mark=1)
+        self.assertEqual({"cortex_graph", "cortex_watch", "cortex_work"}, seen_pos)
+
 
 if __name__ == "__main__":
     unittest.main()

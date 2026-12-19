@@ -168,7 +168,7 @@ Loopback CLI fallback uses a strict `ipaddress` loopback check — never remote 
 
 ## Five native tools & error codes
 
-- `cortex_recall` — `query`, `k`, `max_tokens`, `min_standing`, optional `scope`/`scope_ids`, `use_decomposer` (omit for Tier D).
+- `cortex_recall` — `query`, `k`, `max_tokens`, `min_standing`, optional `scope_id`/`scope_ids` (`scope` accepted as alias), `use_decomposer` (omit for Tier D).
 - `cortex_record` — `content` required; optional `source_class`, `source_uri`, `scope`, `integrity_level`. Returns `evidence_id`, `content_hash`, `signature`, `seq`, `recorded_at`, `integrity`.
 - `cortex_assert` — `content`, `claim_key`, `derived_from: string[]` **all required**; `quotes: string[]` are bare strings, **not objects**. Raw REST `/v1/assert` silently strips object entries to `[]`; Hermes native `cortex_assert` rejects non-string items locally with `invalid_request` (0 HTTP calls); canonical MCP rejects bare strings. Optional `kind`, `operation`.
 - `cortex_forget` — `evidence_id` / `belief_id` / `value` + required `reason`. `dry_run: true` fails closed with `unsupported_action` here — use canonical MCP `cortex_forget` for `dry_run`.

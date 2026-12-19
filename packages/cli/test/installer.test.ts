@@ -431,6 +431,14 @@ describe("install hermes", () => {
     installHarness("hermes", { homeDir: home, projectDir: project });
     expect(statSync(sidecar).mode & 0o777).toBe(0o600);
     expect(statSync(statusPath).mode & 0o777).toBe(0o600);
+
+    // Unchanged content with loose 0644 permissions must ALSO be tightened to 0600.
+    chmodSync(sidecar, 0o644);
+    chmodSync(statusPath, 0o644);
+    const unchanged = installHarness("hermes", { homeDir: home, projectDir: project });
+    expect(unchanged[0]?.files.map((f) => f.action)).toEqual(["unchanged", "unchanged"]);
+    expect(statSync(sidecar).mode & 0o777).toBe(0o600);
+    expect(statSync(statusPath).mode & 0o777).toBe(0o600);
   });
 
   test("writes an explicit --scope to cortex.json and status.json, and uninstall cleans up", () => {

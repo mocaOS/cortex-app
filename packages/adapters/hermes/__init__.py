@@ -1007,8 +1007,14 @@ def _is_erasure_text(text: str) -> bool:
     return bool(_ERASURE_VERB_ID_RE.search(text))
 
 
+_ERASURE_VALUE_RE = re.compile(
+    r"""(?:\bvalue\s*=\s*|["']value["']\s*:\s*)(?P<q>['"])(?P<val>[^'"]{3,200})(?P=q)""",
+    re.IGNORECASE,
+)
+
+
 def _erasure_tokens(*texts: str) -> set:
-    """Ids named in an erasure context — forgotten subjects that must not return."""
+    """Ids and quoted forgotten values named in an erasure context."""
     tokens: set = set()
     for text in texts:
         if not text:
@@ -1017,6 +1023,10 @@ def _erasure_tokens(*texts: str) -> set:
             continue
         for match in _ERASURE_ID_RE.finditer(text):
             tokens.add(match.group(0))
+        for match in _ERASURE_VALUE_RE.finditer(text):
+            val = match.group("val").strip()
+            if val:
+                tokens.add(val)
     return tokens
 
 
@@ -1776,13 +1786,14 @@ class CortexMemoryProvider(MemoryProvider):
                 else:
                     cached = None
         if cached:
-            self._status["last_checkpoint_id"] = checkpoint_id
             cached_ids = [
-                str(item)
+                str(item).strip()
                 for item in (cached.get("evidence_ids") or [])
                 if str(item).strip()
             ]
-            return self._checkpoint_line(checkpoint_id, cached_ids, len(rows))
+            if cached_ids:
+                self._status["last_checkpoint_id"] = checkpoint_id
+                return self._checkpoint_line(checkpoint_id, cached_ids, len(rows))
 
         transcript = "\n".join(f"{role}: {text}" for role, text in rows)
         try:
@@ -2542,7 +2553,11 @@ class CortexMemoryProvider(MemoryProvider):
         ]
 
     def read_config_fields(self, hermes_home: str = "") -> Dict[str, Any]:
-        """Read persisted non-secret panel fields (delegates to config_schema)."""
+        """Read persisted non-secret panel fields in Hermes v1.0.7 STORAGE_PROVIDER shape.
+
+        Returns ``{"values": <non-secret dict>, "placeholders": {}}`` as
+        consumed by ``hermes_cli/web_routers/memory_providers.py``.
+        """
         home = _resolve_hermes_home(str(hermes_home or self._hermes_home or ""))
         schema_module = _config_schema_module
         if schema_module is not None:
@@ -2551,67 +2566,110 @@ class CortexMemoryProvider(MemoryProvider):
                 try:
                     loaded = loader(home)
                     if isinstance(loaded, Mapping):
-                        return dict(loaded)
+                        return {"values": dict(loaded), "placeholders": {}}
                 except Exception:
                     pass
         path = Path(home) / "cortex.json"
         try:
             data = json.loads(path.read_text(encoding="utf-8"))
         except (OSError, ValueError):
-            return {}
+            return {"values": {}, "placeholders": {}}
         if not isinstance(data, Mapping):
-            return {}
-        secret_keys = {"api_key", "token", "secret", "password"}
+            return {"values": {}, "placeholders": {}}
+        secret_keys = {"api_key", "token", "secret", "password", "authorization", "bearer"}
         allowed = {
             field.get("key")
             for field in self.get_config_schema()
             if isinstance(field, Mapping)
         } - secret_keys
-        return {
+        filtered = {
             str(key): value
             for key, value in data.items()
             if str(key) in allowed and str(key) not in secret_keys
         }
+        return {"values": filtered, "placeholders": {}}
 
-    def write_config_fields(self, values: Mapping[str, Any], hermes_home: str = "") -> None:
-        """Persist non-secret panel fields (delegates to config_schema)."""
+    def _save_config_impl(
+        self,
+        values: Mapping[str, Any],
+        hermes_home: str = "",
+        *,
+        clear_none: bool = False,
+    ) -> None:
         home = _resolve_hermes_home(str(hermes_home or self._hermes_home or ""))
         schema_module = _config_schema_module
         if schema_module is not None:
             saver = getattr(schema_module, "save_config", None)
             if callable(saver):
-                saver(values, home)
+                try:
+                    saver(values, home, clear_none=clear_none)
+                except TypeError:
+                    saver(values, home)
                 return
         path = Path(home) / "cortex.json"
-        existing: Dict[str, Any] = {}
-        try:
-            loaded = json.loads(path.read_text(encoding="utf-8"))
-            if isinstance(loaded, dict):
-                existing = loaded
-        except (OSError, ValueError):
-            existing = {}
-        secret_keys = {"api_key", "token", "secret", "password"}
+        secret_keys = {"api_key", "token", "secret", "password", "authorization", "bearer"}
         allowed = {
             field.get("key")
             for field in self.get_config_schema()
             if isinstance(field, Mapping)
         } - secret_keys
+        existing: Dict[str, Any] = {}
+        try:
+            loaded = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(loaded, Mapping):
+                existing = {
+                    str(k): v
+                    for k, v in loaded.items()
+                    if str(k) in allowed and str(k) not in secret_keys
+                }
+        except (OSError, ValueError):
+            existing = {}
         for key, value in (values or {}).items():
             name = str(key)
-            if name in secret_keys or name not in allowed or value is None:
+            if name in secret_keys or name not in allowed:
+                continue
+            if value is None:
+                if clear_none:
+                    existing.pop(name, None)
                 continue
             if name in _BOOLEAN_CONFIG_KEYS and isinstance(value, str) and not value.strip():
                 existing.pop(name, None)
                 continue
             existing[name] = _coerce_config_bool(name, value)
         path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = path.with_suffix(".json.tmp")
-        tmp.write_text(json.dumps(existing, indent=2) + "\n", encoding="utf-8")
-        os.replace(tmp, path)
+        payload = json.dumps(existing, indent=2, sort_keys=True) + "\n"
+        fd, tmp_name = tempfile.mkstemp(
+            prefix=".cortex.json.", suffix=".tmp", dir=str(path.parent)
+        )
+        tmp_path = Path(tmp_name)
+        fd_closed = False
         try:
-            os.chmod(path, 0o600)
-        except OSError:  # pragma: no cover - exotic filesystems
-            pass
+            os.chmod(tmp_path, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                fd_closed = True
+                handle.write(payload)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(tmp_path, path)
+            try:
+                os.chmod(path, 0o600)
+            except OSError:  # pragma: no cover - exotic filesystems
+                pass
+        except Exception:
+            if not fd_closed:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
+            raise
+
+    def write_config_fields(self, values: Mapping[str, Any], hermes_home: str = "") -> None:
+        """Persist non-secret panel fields; ``None`` clears a stored key (Hermes v1.0.7)."""
+        self._save_config_impl(values, hermes_home, clear_none=True)
 
     def save_config(self, values: dict, hermes_home: str) -> None:
         """Persist non-secret config to ``$HERMES_HOME/cortex.json`` only.
@@ -2620,7 +2678,7 @@ class CortexMemoryProvider(MemoryProvider):
         storage vocabulary never diverge; boolean fields stay booleans and a
         blank string ("use the default") drops any stored override.
         """
-        self.write_config_fields(values, hermes_home)
+        self._save_config_impl(values, hermes_home, clear_none=False)
 
     # -- rendering ------------------------------------------------------------
 

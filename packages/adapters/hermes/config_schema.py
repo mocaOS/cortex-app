@@ -418,10 +418,17 @@ def load_config(hermes_home: str = "") -> Dict[str, Any]:
     }
 
 
-def save_config(values: Mapping[str, Any], hermes_home: str = "") -> Path:
+def save_config(
+    values: Mapping[str, Any],
+    hermes_home: str = "",
+    *,
+    clear_none: bool = False,
+) -> Path:
     """Merge non-secret ``values`` into ``cortex.json`` atomically with mode 0600.
 
-    Secret keys, unknown keys and ``None`` values in ``values`` are skipped.
+    Secret keys and unknown keys in ``values`` are skipped. When
+    ``clear_none=True`` (used by Hermes v1.0.7 ``write_config_fields``),
+    ``None`` values remove the stored key; otherwise ``None`` values are skipped.
     Because the existing file is re-read through :func:`load_config` (which
     filters to known non-secret keys), any pre-existing secret or unknown keys
     in the sidecar are **stripped** when the file is rewritten; known
@@ -442,7 +449,11 @@ def save_config(values: Mapping[str, Any], hermes_home: str = "") -> Path:
     }
     for key, value in (values or {}).items():
         name = str(key)
-        if name in SECRET_KEYS or name not in CONFIG_KEYS or value is None:
+        if name in SECRET_KEYS or name not in CONFIG_KEYS:
+            continue
+        if value is None:
+            if clear_none:
+                existing.pop(name, None)
             continue
         if (name in BOOLEAN_KEYS or name in _NUMERIC_FIELDS) and _is_blank(value):
             existing.pop(name, None)

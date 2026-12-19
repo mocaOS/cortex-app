@@ -2544,6 +2544,36 @@ def check_scopes_and_record(repo: Repo, agent: Any) -> CheckResult:
 # ---------------------------------------------------------------------------
 
 
+def c04_quote_in_persisted_evidence(
+    db: Any, derivations: Sequence[Mapping[str, Any]], quote: str
+) -> Tuple[bool, List[str], List[str]]:
+    """Verify ``quote`` appears verbatim in persisted SQLite evidence content."""
+    derived_evidence_ids = [
+        str(row["parent_id"]) for row in derivations if row.get("parent_type") == "evidence"
+    ]
+    persisted_contents: List[str] = []
+    for derived_id in derived_evidence_ids:
+        row = db.evidence(derived_id) or {}
+        content = row.get("content")
+        if not content:
+            fts = db.one("SELECT content FROM evidence_fts WHERE id = ?", (derived_id,)) or {}
+            content = fts.get("content")
+        persisted_contents.append(str(content or ""))
+    ok = bool(quote) and any(quote in content for content in persisted_contents)
+    return ok, derived_evidence_ids, persisted_contents
+
+
+def c08_live_window_tools(repo: Any, mark: int) -> set:
+    """Successful MCP tool names executed strictly within the check window."""
+    return {
+        entry.get("name")
+        for entry in repo.trace_since(mark)
+        if entry.get("transport") in MCP_TRANSPORTS
+        and entry.get("method") == MCP_CALL_METHOD
+        and receipt_ok(entry)
+    }
+
+
 def check_assert_and_citations(repo: Repo, agent: Any) -> CheckResult:
     nonce = repo.shared["nonce"]
     evidence_text = (
@@ -2682,24 +2712,12 @@ def check_assert_and_citations(repo: Repo, agent: Any) -> CheckResult:
             any(quote in str(stored) for stored in quotes),
             json.dumps(quotes)[:300],
         )
-        derived_evidence_ids = [
-            str(row["parent_id"]) for row in derivations if row["parent_type"] == "evidence"
-        ]
-        persisted_contents: List[str] = []
-        for derived_id in derived_evidence_ids:
-            row = repo.db.evidence(derived_id) or {}
-            content = row.get("content")
-            if not content:
-                # Crypto-shredded rows keep evidence.content NULL and store the
-                # plaintext in the SQLite FTS index table instead.
-                fts = repo.db.one(
-                    "SELECT content FROM evidence_fts WHERE id = ?", (derived_id,)
-                ) or {}
-                content = fts.get("content")
-            persisted_contents.append(str(content or ""))
+        quote_ok, derived_evidence_ids, persisted_contents = c04_quote_in_persisted_evidence(
+            repo.db, derivations, quote
+        )
         check.expect(
             "quote_appears_verbatim_in_evidence",
-            bool(quote) and any(quote in content for content in persisted_contents),
+            quote_ok,
             f"quote={quote!r} derived_evidence={derived_evidence_ids} "
             f"stored_content={json.dumps([clip(content, 120) for content in persisted_contents])[:300]}",
         )
@@ -3169,13 +3187,7 @@ def check_graph_watch_work(repo: Repo, agent: Any) -> CheckResult:
             f"evidence rows in scope: {stats_rows[0]['n'] if stats_rows else 0}",
         )
         if getattr(agent, "mode", "mock") == "live":
-            names = {
-                entry.get("name")
-                for entry in repo.trace_since(mark)
-                if entry.get("transport") in MCP_TRANSPORTS
-                and entry.get("method") == MCP_CALL_METHOD
-                and receipt_ok(entry)
-            }
+            names = c08_live_window_tools(repo, mark)
             for tool in ("cortex_graph", "cortex_watch", "cortex_work"):
                 check.expect(f"{tool}_called", tool in names, f"tools seen this check: {sorted(name for name in names if name)}")
         else:

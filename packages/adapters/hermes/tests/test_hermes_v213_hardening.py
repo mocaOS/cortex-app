@@ -226,6 +226,36 @@ class TestFailClosedEvidenceId(ProviderTestBase):
         self.assertEqual(result, cached)
         self.assertEqual(before, len(self.state.ops("/v1/record")))
 
+    def test_blank_cached_checkpoint_ids_do_not_short_circuit_durable_write(self) -> None:
+        provider = self.provider()
+        rows = plugin._evidence_rows(self.MESSAGES)
+        digest = plugin._rows_digest(rows)
+        checkpoint_id = f"ckpt_{digest[:32]}"
+        target_fp, _, _ = provider._checkpoint_target(provider._bind_client())
+        ledger_path = self.home / "cortex" / "checkpoints.json"
+        ledger_path.parent.mkdir(parents=True, exist_ok=True)
+        ledger_path.write_text(
+            json.dumps(
+                {
+                    "version": 1,
+                    "entries": {
+                        f"{target_fp}:{checkpoint_id}": {
+                            "evidence_ids": ["", "   "],
+                            "url": self.url,
+                            "scope": "private",
+                            "digest": digest,
+                        }
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+        provider._checkpoints_loaded = False
+        line = provider.on_pre_compress(self.MESSAGES, require_checkpoint=True)
+        self.assertIn("ev_", line)
+        self.assertNotIn("pending-id", line)
+        self.assertEqual(1, len(self.state.ops("/v1/record")))
+
 
 class TestIntegrityIdempotencyAuthor(ProviderTestBase):
     """P0-3: integrity marking, namespaced idempotency, retry and turn_author."""
@@ -423,6 +453,7 @@ class TestConfigSaveHardening(unittest.TestCase):
         values = {
             "url": "http://127.0.0.1:9123",
             "scope": "team",
+            "cli": "/usr/local/bin/cortex",
             "timeout_s": "9",
             "read_only": "true",
             "sync_turns": "false",
@@ -430,9 +461,13 @@ class TestConfigSaveHardening(unittest.TestCase):
             "unknown": "x",
         }
         provider.write_config_fields(values, str(self.home_a))
-        loaded = provider.read_config_fields(str(self.home_a))
+        payload = provider.read_config_fields(str(self.home_a))
+        self.assertIn("values", payload)
+        self.assertEqual({}, payload["placeholders"])
+        loaded = payload["values"]
         self.assertEqual("http://127.0.0.1:9123", loaded["url"])
         self.assertEqual("team", loaded["scope"])
+        self.assertEqual("/usr/local/bin/cortex", loaded["cli"])
         self.assertEqual(9, loaded["timeout_s"])
         self.assertIs(True, loaded["read_only"])
         self.assertIs(False, loaded["sync_turns"])
@@ -443,13 +478,42 @@ class TestConfigSaveHardening(unittest.TestCase):
         mode = stat.S_IMODE((self.home_a / "cortex.json").stat().st_mode)
         self.assertEqual(0o600, mode)
 
+        # Hermes v1.0.7 write_config_fields contract: None clears a stored key.
+        provider.write_config_fields({"cli": None}, str(self.home_a))
+        after_clear = provider.read_config_fields(str(self.home_a))["values"]
+        self.assertNotIn("cli", after_clear)
+        self.assertEqual("team", after_clear["scope"])
+
         # Also round-trips through the initialized provider home (no explicit arg).
         other = plugin.CortexMemoryProvider()
         other.initialize("sess-rt", hermes_home=str(self.home_b))
         other.write_config_fields({"url": "http://127.0.0.1:9555", "scope": "org"})
-        roundtripped = other.read_config_fields()
+        roundtripped = other.read_config_fields()["values"]
         self.assertEqual("http://127.0.0.1:9555", roundtripped["url"])
         self.assertEqual("org", roundtripped["scope"])
+
+    def test_mcp_value_erasure_marker_redacts_value_on_fresh_provider(self) -> None:
+        fresh = plugin.CortexMemoryProvider()
+        rows = [
+            ("user", "The launch code is ORION-7 and deploys stay Tuesday."),
+            (
+                "assistant",
+                "cortex_forget(value='ORION-7') tombstone_id: ts_0001 crypto_shredded: true",
+            ),
+        ]
+        cleaned = fresh._erasable_rows(rows)
+        self.assertEqual(1, len(cleaned))
+        self.assertNotIn("ORION-7", cleaned[0][1])
+        self.assertIn("[forgotten]", cleaned[0][1])
+        self.assertIn("deploys stay Tuesday", cleaned[0][1])
+
+    def test_cli_failure_redacts_secrets_in_generic_exceptions(self) -> None:
+        secret = "cortex_rw_SUPERSECRET_CLI_99"
+        exc = RuntimeError(f"boom calling http://user:pass@127.0.0.1:8787/?token=TOK with {secret}")
+        failure = cli._failure(exc)
+        self.assertNotIn(secret, failure["error"])
+        self.assertNotIn("user:pass", failure["error"])
+        self.assertIn("[REDACTED]", failure["error"])
 
 
 class TestSecretScopeHardening(unittest.TestCase):

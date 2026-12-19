@@ -22,7 +22,7 @@ forget; habit: report `nothing_known`; plus inspection, delta, coordination and 
 | `claim_key` | optional; omitted derives `claim:<sha256(content)[0:16]>` | **REQUIRED** (`belief.empty_claim_key`) | **REQUIRED** |
 | Errors | closed 17-code `{ code, reason, retryable, details }` (`isError: true`) | `{ success: false, error, code }` | `{ success: false, error, code }` |
 | Case | snake_case: `scopes_queried`, `scope_facets`, `scope_id` | camelCase + aliases: `scopesQueried`, `scopeFacets`, `scope`/`scopeId`/`scope_id` | `scope`/`scope_ids` |
-| Recall | `k` default **10** (1–50); `max_tokens` default **4000** | `k` default **8** (max 100); `max_tokens` default **2000** | server defaults |
+| Recall | `k` default **10** (1–50); `max_tokens` default **4000** | `k` default **8** (max 100); `max_tokens` default **2000** | `k` default **6**; `max_tokens` default **1600** |
 | Graph | 6 modes: `entity`, `neighborhood`, `why`, `contested`, `stats`, `audit` (limit max 500) | 7: those + `full` (default limit 50, max 200) | n/a |
 
 
@@ -109,8 +109,8 @@ narrows with globally comparable ranking (never with concrete `scope_id`); unaut
 scope fails closed `403 scope_forbidden`. Writes (record/assert/forget/watch/work/scopes) stay
 single-scope; cross-scope `derived_from` is `cross_scope_parent`.
 
-CLI mirrors reads: `--scope`, `--scopes a,b`, `--all-scopes`; **`CORTEX_SCOPE` pins one scope on
-recall unless `--all-scopes` or `--scope "*"`**, writes keep single `--scope`. Default write scope
+CLI mirrors reads: `--scope`, `--scopes a,b`, `--all-scopes`; **`CORTEX_SCOPE` pins both reads and
+writes on CLI/Hermes unless `--all-scopes` or `--scope "*"`**, while writes always target one scope. Default write scope
 `private`; read policy via `cortex_scopes({ action: "get", id })`.
 
 ## Record

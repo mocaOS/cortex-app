@@ -843,6 +843,9 @@ function commitJson(
 
   const backupPath = `${path}${CORTEX_BACKUP_SUFFIX}`;
   if (action === "unchanged" || dryRun) {
+    if (action === "unchanged" && !dryRun && mode !== undefined && existed) {
+      chmodSync(path, mode);
+    }
     return existed && action === "update"
       ? { path, action, backupPath, diff }
       : { path, action, diff };

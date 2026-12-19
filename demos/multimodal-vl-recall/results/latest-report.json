@@ -1,7 +1,7 @@
 {
   "suite_version": "cortex/multimodal-vl-recall-demo@1",
-  "run_id": "2026-12-09T07:45:19.074Z-7a449cd",
-  "generated_at": "2026-12-09T07:45:19.074Z",
+  "run_id": "2026-12-19T18:48:58.417Z-177d4ad",
+  "generated_at": "2026-12-19T18:48:58.417Z",
   "live": false,
   "environment": {
     "runtime": "bun 1.2.22",
@@ -108,7 +108,7 @@
           {
             "id": "ev_c41887e771e802a94c96df59",
             "type": "evidence",
-            "score": 0.045726
+            "score": 0.045591
           },
           {
             "id": "ev_d3e990e9998d1a85e624168b",
@@ -129,9 +129,9 @@
             "score": 0.032813
           },
           {
-            "id": "bl_6ab27ee9b7239e3f201f0d51",
+            "id": "bl_ca3356d1395416bff946621a",
             "type": "belief",
-            "score": 0.046093
+            "score": 0.046227
           }
         ]
       },
@@ -168,12 +168,12 @@
           {
             "id": "ev_c41887e771e802a94c96df59",
             "type": "evidence",
-            "score": 0.045726
+            "score": 0.045591
           },
           {
             "id": "ev_d23c261750d541669b954295",
             "type": "evidence",
-            "score": 0.04412
+            "score": 0.043998
           },
           {
             "id": "ev_d3e990e9998d1a85e624168b",
@@ -189,9 +189,9 @@
             }
           },
           {
-            "id": "bl_6ab27ee9b7239e3f201f0d51",
+            "id": "bl_ca3356d1395416bff946621a",
             "type": "belief",
-            "score": 0.046093
+            "score": 0.046227
           }
         ]
       },
@@ -215,7 +215,7 @@
           {
             "id": "ev_6ff1544ba04e77adc8cfa794",
             "type": "evidence",
-            "score": 0.046475,
+            "score": 0.067131,
             "label": "Frankfurt Failover Runbook Card",
             "media": {
               "mimeType": "image/png",
@@ -228,7 +228,7 @@
           {
             "id": "ev_86e833883008e1a0d3005f39",
             "type": "evidence",
-            "score": 0.045726
+            "score": 0.065914
           },
           {
             "id": "ev_f9be79693b6e99076143a0f4",
@@ -257,9 +257,9 @@
             }
           },
           {
-            "id": "bl_c64cbe76fbf33a594c75e975",
+            "id": "bl_aa15b80aff7f12b21a025174",
             "type": "belief",
-            "score": 0.046093
+            "score": 0.046227
           }
         ]
       },
@@ -283,7 +283,7 @@
           {
             "id": "ev_6ff1544ba04e77adc8cfa794",
             "type": "evidence",
-            "score": 0.046475,
+            "score": 0.067131,
             "label": "Frankfurt Failover Runbook Card",
             "media": {
               "mimeType": "image/png",
@@ -296,7 +296,7 @@
           {
             "id": "ev_86e833883008e1a0d3005f39",
             "type": "evidence",
-            "score": 0.045672
+            "score": 0.06586
           },
           {
             "id": "ev_f9be79693b6e99076143a0f4",
@@ -325,9 +325,9 @@
             }
           },
           {
-            "id": "bl_c64cbe76fbf33a594c75e975",
+            "id": "bl_aa15b80aff7f12b21a025174",
             "type": "belief",
-            "score": 0.046147
+            "score": 0.046281
           }
         ]
       },
@@ -385,7 +385,7 @@
             "score": 0.037204
           },
           {
-            "id": "bl_c04d87cb8195b3707668e909",
+            "id": "bl_103c9c340b7b1eebf3ab61e6",
             "type": "belief",
             "score": 0.046147
           }
@@ -442,7 +442,7 @@
           {
             "id": "ev_6ff1544ba04e77adc8cfa794",
             "type": "evidence",
-            "score": 0.02738,
+            "score": 0.026991,
             "label": "Frankfurt Failover Runbook Card",
             "media": {
               "mimeType": "image/png",
@@ -453,7 +453,7 @@
             }
           },
           {
-            "id": "bl_c04d87cb8195b3707668e909",
+            "id": "bl_103c9c340b7b1eebf3ab61e6",
             "type": "belief",
             "score": 0.046147
           }
@@ -490,7 +490,7 @@
           {
             "id": "ev_c41887e771e802a94c96df59",
             "type": "evidence",
-            "score": 0.045726
+            "score": 0.045591
           },
           {
             "id": "ev_d23c261750d541669b954295",
@@ -511,9 +511,9 @@
             }
           },
           {
-            "id": "bl_6ab27ee9b7239e3f201f0d51",
+            "id": "bl_ca3356d1395416bff946621a",
             "type": "belief",
-            "score": 0.046093
+            "score": 0.046227
           }
         ]
       },
@@ -546,7 +546,7 @@
           {
             "id": "ev_c41887e771e802a94c96df59",
             "type": "evidence",
-            "score": 0.045726
+            "score": 0.045591
           },
           {
             "id": "ev_d23c261750d541669b954295",
@@ -567,9 +567,9 @@
             }
           },
           {
-            "id": "bl_6ab27ee9b7239e3f201f0d51",
+            "id": "bl_ca3356d1395416bff946621a",
             "type": "belief",
-            "score": 0.046093
+            "score": 0.046227
           }
         ]
       },
@@ -589,7 +589,7 @@
           {
             "id": "ev_6ff1544ba04e77adc8cfa794",
             "type": "evidence",
-            "score": 0.046475,
+            "score": 0.067131,
             "label": "Frankfurt Failover Runbook Card",
             "media": {
               "mimeType": "image/png",
@@ -602,7 +602,7 @@
           {
             "id": "ev_86e833883008e1a0d3005f39",
             "type": "evidence",
-            "score": 0.045726
+            "score": 0.065914
           },
           {
             "id": "ev_f9be79693b6e99076143a0f4",
@@ -618,9 +618,9 @@
             }
           },
           {
-            "id": "bl_c64cbe76fbf33a594c75e975",
+            "id": "bl_aa15b80aff7f12b21a025174",
             "type": "belief",
-            "score": 0.046093
+            "score": 0.046227
           }
         ]
       },
@@ -640,7 +640,7 @@
           {
             "id": "ev_6ff1544ba04e77adc8cfa794",
             "type": "evidence",
-            "score": 0.046475,
+            "score": 0.067131,
             "label": "Frankfurt Failover Runbook Card",
             "media": {
               "mimeType": "image/png",
@@ -653,7 +653,7 @@
           {
             "id": "ev_86e833883008e1a0d3005f39",
             "type": "evidence",
-            "score": 0.045672
+            "score": 0.06586
           },
           {
             "id": "ev_f9be79693b6e99076143a0f4",
@@ -669,9 +669,9 @@
             }
           },
           {
-            "id": "bl_c64cbe76fbf33a594c75e975",
+            "id": "bl_aa15b80aff7f12b21a025174",
             "type": "belief",
-            "score": 0.046147
+            "score": 0.046281
           }
         ]
       },
@@ -691,12 +691,12 @@
           {
             "id": "ev_d23c261750d541669b954295",
             "type": "evidence",
-            "score": 0.046337
+            "score": 0.070046
           },
           {
             "id": "ev_f9be79693b6e99076143a0f4",
             "type": "evidence",
-            "score": 0.045865,
+            "score": 0.069963,
             "label": "Aurora Payment Architecture Diagram",
             "media": {
               "mimeType": "image/png",
@@ -742,7 +742,7 @@
           {
             "id": "ev_f9be79693b6e99076143a0f4",
             "type": "evidence",
-            "score": 0.04592,
+            "score": 0.06963,
             "label": "Aurora Payment Architecture Diagram",
             "media": {
               "mimeType": "image/png",
@@ -755,7 +755,7 @@
           {
             "id": "ev_d23c261750d541669b954295",
             "type": "evidence",
-            "score": 0.034426
+            "score": 0.058525
           },
           {
             "id": "ev_6ff1544ba04e77adc8cfa794",
@@ -790,7 +790,7 @@
     "otherDiagramsIntact": true,
     "database": {
       "path": "multimodal-demo.sqlite",
-      "fileBytes": 368640,
+      "fileBytes": 794624,
       "contentNull": true,
       "mediaJsonNull": false,
       "mediaPayloadWiped": true,
@@ -798,7 +798,7 @@
       "encryptionKeysForEvidence": 0,
       "ciphertextRawOccurrencesBefore": 1,
       "ciphertextRawOccurrencesAfter": 0,
-      "secretRawOccurrencesBefore": 1,
+      "secretRawOccurrencesBefore": 8,
       "secretRawOccurrencesAfter": 0,
       "base64RawOccurrencesBefore": 0,
       "base64RawOccurrencesAfter": 0
@@ -810,7 +810,7 @@
       "beliefChecked": 3,
       "tombstoneChecked": 1,
       "failures": [],
-      "headHash": "575f8e7b0a41b6197432147af6f9ee243c3a1a4229183a3921950f3264a44be8"
+      "headHash": "3df5bb90352f7b4848129154449774961303f68e0ac5e07720cde783ad023d80"
     }
   },
   "gates": [
@@ -853,7 +853,7 @@
       "id": "shred.raw-bytes",
       "name": "Raw SQLite bytes hold no plaintext, payload, ciphertext or key",
       "threshold": "payload/ciphertext 0 after, >0 before, key 0",
-      "observed": "secret 1->0, ciphertext 1->0, png 0->0, keys 0",
+      "observed": "secret 8->0, ciphertext 1->0, png 0->0, keys 0",
       "pass": true
     },
     {
@@ -869,7 +869,7 @@
     "failures": []
   },
   "performance": {
-    "recallMs": 85.94,
-    "elapsedMs": 143.68
+    "recallMs": 56.73,
+    "elapsedMs": 263.2
   }
 }

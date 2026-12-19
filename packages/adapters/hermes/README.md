@@ -315,9 +315,10 @@ know"* instead of inventing an answer.
 | `cortex_forget` | Retract with a value-keyed tombstone (survives rebuild/sync) |
 | `cortex_watch` | What changed in scope since a sequence number |
 
-In Hermes the provider tools are exposed through the MCP bridge as
-`mcp__cortex__<tool>` (for example `mcp__cortex__cortex_recall`); inside the
-provider's own tool schema they keep the short names above.
+The native provider registers the five short tool names above directly in
+Hermes. When you also configure a Cortex MCP server under `mcp_servers.cortex:`
+in `config.yaml`, Hermes prefixes tools from that separate MCP server as
+`mcp__cortex__<tool>` (for example `mcp__cortex__cortex_scopes`).
 
 `cortex_assert` takes three required fields, so a cold start never hits an
 HTTP 400:

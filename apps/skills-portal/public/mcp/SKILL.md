@@ -537,7 +537,7 @@ fresh (`autoSyncMinutes` or one-shot), and that an upstream deletion retracts do
 | Variable / header | Used by | Notes |
 |---|---|---|
 | `CORTEX_DB` | canonical stdio/HTTP, CLI | SQLite path; `--db` wins |
-| `CORTEX_SCOPE` | canonical server, Hermes provider, CLI | default/write binding; canonical server default `scope:private`, `--scope` wins; unpinned reads span all authorized scopes |
+| `CORTEX_SCOPE` | canonical server, Hermes provider, CLI | canonical MCP: default write binding (`scope:private`, `--scope` wins; reads still span all authorized scopes); Hermes provider & CLI: pins **both reads and writes** when set (leave unset for OB-17 multi-scope recall; CLI `--all-scopes` / `--scope "*"` overrides) |
 | `--scope` | canonical server | default scope binding (`scope:private`) |
 | `CORTEX_URL` | Hermes provider, SDK, CLI | daemon base URL, default `http://127.0.0.1:8787` |
 | `CORTEX_API_KEY` | hub `/mcp`, daemon `/mcp`, REST | optional on a loopback daemon |
