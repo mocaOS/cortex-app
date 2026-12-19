@@ -12562,7 +12562,7 @@ components:
           type: [string, "null"]
           description: Stable failure code (e.g. `vision.invalid_image`), or `null` for legacy failures.
         failureClass:
-          type: string
+          type: [string, "null"]
           enum: [permanent, transient, null]
           description: Failure classification; `null` (legacy unknown) is treated as retryable.
         error:
