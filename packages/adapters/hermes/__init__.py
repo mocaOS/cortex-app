@@ -13,10 +13,12 @@ Install as a directory provider (the verified loader layout — *not*
 
 Design contract (verified against ``agent/memory_provider.py`` at HEAD):
 
-* ``register(ctx)`` constructs a **fresh** ``CortexMemoryProvider`` per agent —
-  no singleton, no module-level mutable state. Everything agent-specific is
-  bound from ``initialize(session_id, **kwargs)`` (the multiplexed-gateway
-  isolation rule).
+* ``register(ctx)`` constructs a **fresh** ``CortexMemoryProvider`` per agent
+  and passes it to ``ctx.register_memory_provider(provider)`` — no singleton,
+  no module-level mutable state. Everything agent-specific is bound from
+  ``initialize(session_id, **kwargs)`` (the multiplexed-gateway isolation
+  rule). ``MemoryProvider`` and ``register_memory_provider`` stay visible in
+  the first 8 KB of this file for Hermes discovery.
 * ``pre_compress_checkpoint_api_version = 2`` with a fail-closed, idempotent
   ``on_pre_compress``: the transcript is archived as signed Cortex evidence
   *before* the confirmation string is returned, keyed by a SHA-256 digest of
@@ -73,15 +75,19 @@ from __future__ import annotations
 
 import hashlib
 import importlib.util
+import inspect
 import json
 import logging
+import math
 import os
 import re
 import sys
+import tempfile
 import threading
 import time
 import unicodedata
 import urllib.parse
+from collections import OrderedDict
 from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Sequence
 
@@ -143,10 +149,23 @@ _PLAIN = re.compile(r"\s+")
 # never be re-archived as fresh evidence, or the erased secret comes back.
 _ERASURE_TOOL_RE = re.compile(r"cortex[_\s-]?forget", re.IGNORECASE)
 _ERASURE_FORGET_RE = re.compile(r"\bforget(?:ting)?\b", re.IGNORECASE)
-_ERASURE_SHRED_RE = re.compile(r"crypto[_\s-]?shred", re.IGNORECASE)
+#: Explicit erasure markers only: bare camelCase ``cryptoShred`` in evidence
+#: or record metadata is not a retraction report.
+_ERASURE_SHRED_MARKER_RE = re.compile(
+    r"crypto[_-]shred(?:ded)?[\"']?\s*[:=]\s*[\"']?true\b", re.IGNORECASE
+)
 _ERASURE_TOMBSTONE_RE = re.compile(r"tombstone[_\s-]?id", re.IGNORECASE)
-_ERASURE_TOMBSTONE_ID_RE = re.compile(r"\bts_[0-9A-Za-z]+")
+_ERASURE_TOMBSTONE_ID_RE = re.compile(r"\bts_[0-9a-f]{4,}\b", re.IGNORECASE)
 _ERASURE_ID_RE = re.compile(r"\b(?:ts|ev|bf)_[0-9A-Za-z]+")
+#: An erasure verb must act on the id itself — an unrelated ``ev_...`` id
+#: elsewhere in a conversational message is not an erasure.
+_ERASURE_VERB_ID_RE = re.compile(
+    r"\b(?:forget|forgetting|retract|retracted|retracting|erase|erased|erasing|"
+    r"shred|shredded|shredding)\s+(?:(?:the|this|that|all|any)\s+)?"
+    r"(?:evidence|belief|record|claim|value|id|entry|item)?\s*"
+    r"(?:ev|bf|ts)_[0-9A-Za-z]+",
+    re.IGNORECASE,
+)
 _ERASURE_MARKER_RE = re.compile(
     r"cortex[_\s-]?forget|\bforget(?:ting)?\b|crypto[_\s-]?shred|retract|tombstone",
     re.IGNORECASE,
@@ -269,6 +288,121 @@ CortexConfig = _client_module.CortexConfig
 CortexError = _client_module.CortexError
 format_tier_advice = _client_module.format_tier_advice
 is_loopback_url = _client_module.is_loopback_url
+
+
+def _load_config_schema() -> Any:
+    """Load ``config_schema.py`` both as a package sibling and flat plugin file."""
+    try:
+        from . import config_schema as schema_module  # type: ignore
+
+        return schema_module
+    except Exception:  # pragma: no cover - Hermes flat-module load path
+        path = PLUGIN_DIR / "config_schema.py"
+        if not path.exists():
+            return None
+        try:
+            spec = importlib.util.spec_from_file_location(
+                "cortex_hermes_config_schema", path
+            )
+            if spec is None or spec.loader is None:
+                return None
+            module = importlib.util.module_from_spec(spec)
+            sys.modules.setdefault(spec.name, module)
+            spec.loader.exec_module(module)
+            return module
+        except Exception:
+            return None
+
+
+_config_schema_module = _load_config_schema()
+
+
+def _resolve_hermes_home(explicit: str = "") -> str:
+    """Resolve ``$HERMES_HOME`` consistently (explicit arg wins, then env)."""
+    raw = str(explicit or "").strip()
+    if not raw:
+        raw = os.environ.get("HERMES_HOME", "").strip()
+    if not raw:
+        raw = "~/.hermes"
+    try:
+        return str(Path(raw).expanduser())
+    except Exception:  # pragma: no cover - defensive
+        return raw
+
+
+def _sanitize_url_text(url: Any) -> str:
+    """Credential-free URL for ledger fingerprints / error strings."""
+    raw = str(url or "").strip()
+    sanitizer = getattr(_client_module, "sanitize_url", None)
+    if callable(sanitizer):
+        try:
+            value = sanitizer(raw)
+            if isinstance(value, str):
+                return value
+        except Exception:
+            pass
+    if not raw:
+        return ""
+    try:
+        parts = urllib.parse.urlsplit(raw)
+        netloc = parts.netloc
+        if "@" in netloc:
+            netloc = netloc.rsplit("@", 1)[1]
+        cleaned = urllib.parse.urlunsplit(
+            (parts.scheme, netloc, parts.path, "", "")
+        )
+        return cleaned.rstrip("/")
+    except Exception:
+        return raw.split("?", 1)[0].split("#", 1)[0].rstrip("/")
+
+
+def _redact_secret_text(text: Any, api_key: str = "") -> str:
+    """Remove credentials/keys from an error string before it is stored/returned."""
+    raw = str(text or "")
+    if not raw:
+        return ""
+    redactor = getattr(_client_module, "redact_secrets", None)
+    if callable(redactor):
+        try:
+            value = redactor(raw, api_key=api_key)
+            if isinstance(value, str):
+                return value
+        except TypeError:
+            try:
+                value = redactor(raw, api_key)
+                if isinstance(value, str):
+                    return value
+            except Exception:
+                pass
+        except Exception:
+            pass
+    redacted = raw
+    key = str(api_key or "")
+    if len(key) >= 4:
+        redacted = redacted.replace(key, "[redacted]")
+    redacted = re.sub(
+        r"(?i)([a-z][a-z0-9+.-]*://)[^/\s@]+@", r"\1[redacted]@", redacted
+    )
+    redacted = re.sub(
+        r"(?i)\b(api[_-]?key|token|secret|password)\b\s*([=:])\s*[\"']?([^\s,;\"'}]+)",
+        r"\1\2[redacted]",
+        redacted,
+    )
+    redacted = re.sub(
+        r"(?i)\bbearer\s+[A-Za-z0-9._~+/=-]{4,}", "Bearer [redacted]", redacted
+    )
+    redacted = re.sub(r"\bsk-[A-Za-z0-9_-]{6,}\b", "[redacted]", redacted)
+    redacted = re.sub(
+        r"\bcortex_[a-z]+_[A-Za-z0-9_-]{4,}\b", "[redacted]", redacted
+    )
+    return redacted
+
+
+def _idempotency_key(source_class: str, digest: str) -> str:
+    """Namespace an idempotency key by source class so classes never dedupe."""
+    return hashlib.sha256(
+        f"{source_class}\x1f{digest}".encode("utf-8")
+    ).hexdigest()
 
 
 # ---------------------------------------------------------------------------
@@ -558,6 +692,28 @@ def _extract_id(payload: Mapping[str, Any], nested: str, keys: Sequence[str]) ->
     return ""
 
 
+_MISSING = object()
+
+
+def _extract_field(
+    payload: Mapping[str, Any], nested: str, keys: Sequence[str]
+) -> Any:
+    """First present non-``None`` field, top-level first then nested record."""
+    for key in keys:
+        if key in payload:
+            value = payload.get(key)
+            if value is not None:
+                return value
+    inner = payload.get(nested)
+    if isinstance(inner, Mapping):
+        for key in keys:
+            if key in inner:
+                value = inner.get(key)
+                if value is not None:
+                    return value
+    return _MISSING
+
+
 def _iso_now() -> str:
     return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
 
@@ -598,7 +754,9 @@ _LOCATOR_MATRIX_SESSION_RE = re.compile(
     r"^(?:jsessionid|sessionid|phpsessid|sid)\b", re.IGNORECASE
 )
 _LOCATOR_USERINFO_RE = re.compile(r"^[^@/\s]+:[^@/\s]*@")
-_LOCATOR_ANSI_RE = re.compile(r"\u001b\[[0-9;?]*[ -/]*[@-~]")
+_LOCATOR_ANSI_RE = re.compile(
+    r"(?:\u001b\[|\u009b)[0-9;?]*[ -/]*[@-~]"
+)
 _LOCATOR_CONTROL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]+")
 
 
@@ -610,14 +768,52 @@ def _locator_sanitize(value: Any) -> str:
 
 
 def _locator_int(value: Any) -> Optional[int]:
+    """Mirror JS ``Number.isInteger(v) && v > 0`` — no strings, no bools."""
     if isinstance(value, bool):
         return None
     if isinstance(value, int):
-        return value if value >= 1 else None
-    if isinstance(value, str) and value.strip().isdigit():
-        parsed = int(value.strip())
-        return parsed if parsed >= 1 else None
+        return value if value > 0 else None
+    if isinstance(value, float):
+        if math.isfinite(value) and value.is_integer() and value > 0:
+            return int(value)
     return None
+
+
+def _locator_decode_uri_component(value: str) -> str:
+    """Strict ``decodeURIComponent`` parity: never emit U+FFFD or partial decodes."""
+    if "%" not in value:
+        return value
+    hexdigits = "0123456789abcdefABCDEF"
+    index = 0
+    length = len(value)
+    while index < length:
+        char = value[index]
+        if char == "%":
+            if (
+                index + 2 >= length
+                or value[index + 1] not in hexdigits
+                or value[index + 2] not in hexdigits
+            ):
+                return value
+            index += 3
+        else:
+            index += 1
+    parts: List[str] = []
+    index = 0
+    while index < length:
+        if value[index] == "%":
+            chunk = bytearray()
+            while index < length and value[index] == "%":
+                chunk.append(int(value[index + 1 : index + 3], 16))
+                index += 3
+            try:
+                parts.append(bytes(chunk).decode("utf-8", errors="strict"))
+            except UnicodeDecodeError:
+                return value
+        else:
+            parts.append(value[index])
+            index += 1
+    return "".join(parts)
 
 
 def _locator_file_name(uri: Any) -> str:
@@ -651,10 +847,7 @@ def _locator_file_name(uri: Any) -> str:
                 last = last[:index]
                 break
     last = _LOCATOR_USERINFO_RE.sub("", last)
-    try:
-        last = urllib.parse.unquote(last)
-    except Exception:
-        pass
+    last = _locator_decode_uri_component(last)
     return _locator_sanitize(last)
 
 
@@ -701,14 +894,23 @@ def _format_locator(locator: Mapping[str, Any]) -> str:
     kind = str(locator.get("kind") or "document")
     raw_source = locator.get("sourceUri")
     raw_parent = locator.get("parentSourceUri")
-    source_uri = raw_source if isinstance(raw_source, str) else ""
-    parent_uri = raw_parent if isinstance(raw_parent, str) else ""
-    name_source = (
-        parent_uri if kind == "image" and parent_uri else (source_uri or parent_uri)
+    if kind == "image" and raw_parent is not None:
+        name_source: Any = raw_parent
+    elif raw_source is not None:
+        name_source = raw_source
+    elif raw_parent is not None:
+        name_source = raw_parent
+    else:
+        name_source = None
+    file_name = (
+        _locator_file_name(name_source) if isinstance(name_source, str) else ""
     )
-    file_name = _locator_file_name(name_source)
-    if not file_name and source_uri and source_uri != name_source:
-        file_name = _locator_file_name(source_uri)
+    if (
+        not file_name
+        and isinstance(raw_source, str)
+        and raw_source != name_source
+    ):
+        file_name = _locator_file_name(raw_source)
     if file_name:
         parts.append(file_name)
 
@@ -732,13 +934,10 @@ def _format_locator(locator: Mapping[str, Any]) -> str:
             else:
                 parts.append(f"p. {page}")
         section_source = locator.get("section")
-        if not isinstance(section_source, str) or not section_source.strip():
+        if section_source is None:
             path = locator.get("headingPath")
             if isinstance(path, list) and path:
-                for segment in reversed(path):
-                    if isinstance(segment, str) and segment.strip():
-                        section_source = segment
-                        break
+                section_source = path[-1]
         if isinstance(section_source, str):
             clean = _locator_sanitize(section_source)
             if clean:
@@ -756,7 +955,7 @@ def _format_locator(locator: Mapping[str, Any]) -> str:
             parts.append(cell)
     elif kind == "xml_path":
         xml_path = locator.get("xmlPath")
-        if isinstance(xml_path, str) and xml_path.strip():
+        if isinstance(xml_path, str):
             clean = _locator_sanitize(xml_path)
             if clean:
                 parts.append(clean)
@@ -789,20 +988,22 @@ def _is_erasure_text(text: str) -> bool:
 
     Covers both the plugin tool (``cortex_forget``) and an MCP-driven retraction
     reported back in the assistant message (``tombstone_id: ts_...``,
-    ``crypto_shredded: true``).
+    ``crypto_shredded: true``). Conversational mentions of "forget" alongside
+    an unrelated ``ev_...`` id do not count, and camelCase ``cryptoShred``
+    metadata is not treated as an erasure report.
     """
     if not text:
         return False
     if _ERASURE_TOOL_RE.search(text):
         return True
-    if _ERASURE_SHRED_RE.search(text):
+    if _ERASURE_SHRED_MARKER_RE.search(text):
         return True
     if _ERASURE_TOMBSTONE_RE.search(text):
         return True
     if _ERASURE_TOMBSTONE_ID_RE.search(text):
         return True
-    # "Forget evidence ev_..." / "forget the value" naming a concrete subject.
-    return bool(_ERASURE_FORGET_RE.search(text) and _ERASURE_ID_RE.search(text))
+    # "Forget evidence ev_..." — the erasure verb must act on the id.
+    return bool(_ERASURE_VERB_ID_RE.search(text))
 
 
 def _erasure_tokens(*texts: str) -> set:
@@ -852,6 +1053,37 @@ def _coerce_config_bool(name: str, value: Any) -> Any:
     if raw in _FALSE_WORDS:
         return False
     return bool(raw)
+
+
+def _is_unscoped_secret_error(exc: BaseException) -> bool:
+    """True for Hermes' ``UnscopedSecretError`` (never swallow it)."""
+    for cls in type(exc).__mro__:
+        name = getattr(cls, "__name__", "")
+        if name == "UnscopedSecretError" or "UnscopedSecret" in name:
+            return True
+    code = str(getattr(exc, "code", "") or "").strip().lower()
+    return code in {"unscoped_secret", "unscoped_secret_error"}
+
+
+class CortexRecallStatus(dict):
+    """Host-compatible recall status: dict access plus v1.0.7 properties."""
+
+    __slots__ = ()
+
+    @property
+    def provider_label(self) -> str:
+        return "cortex"
+
+    @property
+    def count(self) -> int:
+        try:
+            return int(self.get("last_item_count") or 0)
+        except (TypeError, ValueError):
+            return 0
+
+    @property
+    def glyph(self) -> str:
+        return str(self.get("indicator") or "🧠")
 
 
 def _is_insufficient_role(exc: BaseException) -> bool:
@@ -913,7 +1145,8 @@ class CortexMemoryProvider(MemoryProvider):
         self._last_write_error_code: str = ""
         self._checkpoints: Dict[str, Dict[str, Any]] = {}
         self._checkpoints_loaded = False
-        self._turns_seen: set = set()
+        #: FIFO of recently scheduled/orphaned turn digests (bounded, evicts oldest).
+        self._turns_seen: "OrderedDict[str, bool]" = OrderedDict()
         # Erasure state: a forget in this session must not be re-archived.
         self._forget_called_in_turn = False
         self._forgotten_tokens: set = set()
@@ -940,16 +1173,23 @@ class CortexMemoryProvider(MemoryProvider):
         except Exception as exc:  # pragma: no cover - defensive
             logger.warning("cortex config resolution failed: %s", exc)
             return False
-        return bool(config.usable_url or config.cli)
+        return bool(config.usable_url or config.cli_fallback_permitted())
 
     def _secret(self, name: str) -> str:
         if _hermes_get_secret is not None:
+            # Inside Hermes the secret scope is authoritative: an unscoped
+            # access must raise (never be swallowed), and a miss must never
+            # fall back to an unscoped process environment variable.
             try:
                 value = _hermes_get_secret(name)
-                if value:
-                    return str(value).strip()
-            except Exception as exc:  # pragma: no cover - Hermes-internal
+            except Exception as exc:
+                if _is_unscoped_secret_error(exc):
+                    raise
                 logger.debug("get_secret(%s) failed: %s", name, exc)
+                return ""
+            if value is None:
+                return ""
+            return str(value).strip()
         return os.environ.get(name, "").strip()
 
     def _config(self) -> CortexConfig:
@@ -962,6 +1202,84 @@ class CortexMemoryProvider(MemoryProvider):
         if self._client is None:
             self._client = CortexClient(self._config())
         return self._client
+
+    def _redact(self, text: Any) -> str:
+        api_key = ""
+        try:
+            config = self._client.config if self._client is not None else self._config()
+            api_key = str(getattr(config, "api_key", "") or "")
+        except Exception:
+            api_key = ""
+        return _redact_secret_text(text, api_key)
+
+    def _record_with_integrity(
+        self,
+        client: Any,
+        content: str,
+        *,
+        integrity: Optional[str] = None,
+        **kwargs: Any,
+    ) -> Dict[str, Any]:
+        """Call ``client.record`` with ``integrity`` only when it accepts it."""
+        method = client.record
+        accepts_integrity = False
+        if integrity is not None:
+            try:
+                params = inspect.signature(method).parameters
+                accepts_integrity = "integrity" in params or any(
+                    param.kind == inspect.Parameter.VAR_KEYWORD
+                    for param in params.values()
+                )
+            except (TypeError, ValueError):
+                accepts_integrity = False
+        if accepts_integrity:
+            try:
+                return method(content, integrity=integrity, **kwargs)
+            except TypeError as exc:
+                if "integrity" not in str(exc):
+                    raise
+        return method(content, **kwargs)
+
+    def _effective_write_scope(self, client: Any, scope: Optional[str] = None) -> str:
+        method = getattr(client, "effective_write_scope", None)
+        if callable(method):
+            try:
+                value = method(scope)
+                if isinstance(value, str) and value.strip():
+                    return value.strip()
+            except Exception:
+                pass
+        if isinstance(scope, str) and scope.strip() and scope.strip() != "*":
+            return scope.strip()
+        try:
+            config = getattr(client, "config", None) or self._config()
+            configured = str(getattr(config, "scope", "") or "").strip()
+        except Exception:
+            configured = ""
+        if not configured or configured == "*":
+            return "private"
+        return configured
+
+    def _checkpoint_target(self, client: Any) -> tuple:
+        """(fingerprint, sanitized url, resolved write scope) — never the raw key."""
+        try:
+            config = getattr(client, "config", None) or self._config()
+            raw_url = str(getattr(config, "url", "") or "")
+            raw_key = str(getattr(config, "api_key", "") or "")
+        except Exception:
+            raw_url = ""
+            raw_key = ""
+        url = _sanitize_url_text(raw_url)
+        scope = self._effective_write_scope(client)
+        key_prefix = (
+            hashlib.sha256(raw_key.encode("utf-8")).hexdigest()[:16]
+            if raw_key
+            else ""
+        )
+        target_fp = hashlib.sha256(
+            f"{url}\x1f{scope}\x1f{key_prefix}".encode("utf-8")
+        ).hexdigest()[:16]
+        return target_fp, url, scope
 
     # -- read-only / auto-sync policy ---------------------------------------
 
@@ -1005,20 +1323,18 @@ class CortexMemoryProvider(MemoryProvider):
         The write error lands in its own field: ``recall_status()`` keeps the
         last recall error intact instead of reporting a background write.
         """
+        message = self._redact(str(exc))
         with self._lock:
-            self._last_write_error = str(exc)
+            self._last_write_error = message
             self._last_write_error_code = str(getattr(exc, "code", "") or "")
-        self._status["last_error"] = str(exc)
+        self._status["last_error"] = message
         self._note_write_refusal(exc)
 
     # -- lifecycle ------------------------------------------------------------
 
     def initialize(self, session_id: str, **kwargs: Any) -> None:
         self._session_id = str(session_id or "")
-        self._hermes_home = (
-            str(kwargs.get("hermes_home") or "").strip()
-            or os.path.expanduser("~/.hermes")
-        )
+        self._hermes_home = _resolve_hermes_home(str(kwargs.get("hermes_home") or "").strip())
         self._agent_context = str(kwargs.get("agent_context") or "primary").strip() or "primary"
         self._agent_identity = str(kwargs.get("agent_identity") or "").strip()
         self._user_id = str(kwargs.get("user_id") or "").strip()
@@ -1070,6 +1386,19 @@ class CortexMemoryProvider(MemoryProvider):
         with self._lock:
             tokens = set(self._forgotten_tokens)
             had_forget = self._session_had_forget
+        discovered: set = set()
+        erasure_seen = False
+        for _role, text in rows:
+            if _is_erasure_text(text):
+                erasure_seen = True
+                discovered |= _erasure_tokens(text)
+        if discovered or (erasure_seen and not had_forget):
+            with self._lock:
+                self._forgotten_tokens |= discovered
+                if erasure_seen:
+                    self._session_had_forget = True
+        tokens |= discovered
+        had_forget = had_forget or erasure_seen
         kept: List[tuple] = []
         for role, text in rows:
             if _is_erasure_text(text):
@@ -1153,10 +1482,11 @@ class CortexMemoryProvider(MemoryProvider):
         # P2 fix: profile/secret-scoped thread, never a bare threading.Thread.
         try:
             self._spawn(_warm, name="cortex-prefetch")
-        except Exception:  # pragma: no cover - defensive thread-start failure
+        except Exception as exc:  # pragma: no cover - defensive thread-start failure
             with self._lock:
                 self._prefetch_inflight.discard(key)
-            raise
+            logger.warning("cortex prefetch spawn failed: %s", exc)
+            return
 
     def recall_status(self) -> Optional[Any]:
         with self._lock:
@@ -1176,6 +1506,9 @@ class CortexMemoryProvider(MemoryProvider):
                     client_status = self._client.circuit_status()
                 except Exception:  # pragma: no cover - defensive
                     client_status = {}
+        recall_error = self._redact(recall_error)
+        write_error = self._redact(write_error)
+        client_error = self._redact(client_status.get("last_error", ""))
         payload = {
             "provider": "cortex",
             "indicator": "🧠",
@@ -1212,9 +1545,9 @@ class CortexMemoryProvider(MemoryProvider):
             payload["last_error"] = write_error
             payload["last_error_code"] = write_error_code
         else:
-            payload["last_error"] = client_status.get("last_error", "")
+            payload["last_error"] = client_error
             payload["last_error_code"] = client_status.get("last_error_code", "")
-        return self._coerce_recall_status(payload)
+        return CortexRecallStatus(payload)
 
     def recall(self, query: str, *, k: int = 6, max_tokens: int = 1600,
                min_standing: str = "proposed", scope: Optional[str] = None,
@@ -1276,15 +1609,20 @@ class CortexMemoryProvider(MemoryProvider):
         with self._lock:
             if digest in self._turns_seen:
                 return
-            self._turns_seen.add(digest)
-            if len(self._turns_seen) > 4096:
-                self._turns_seen.clear()
-                self._turns_seen.add(digest)
+            self._turns_seen[digest] = True
+            while len(self._turns_seen) > 4096:
+                self._turns_seen.popitem(last=False)
 
         transcript = _normalize_text(f"user: {user_text}\nassistant: {assistant_text}")
         author = ""
         if isinstance(turn_author, Mapping):
-            author = str(turn_author.get("author_id") or turn_author.get("author_name") or "")
+            author = str(
+                turn_author.get("id")
+                or turn_author.get("name")
+                or turn_author.get("author_id")
+                or turn_author.get("author_name")
+                or ""
+            )
         metadata = {
             "kind": "hermes_turn",
             "session_id": sid,
@@ -1295,26 +1633,36 @@ class CortexMemoryProvider(MemoryProvider):
             "resumed": self._resumed,
         }
         recorded_by = self._recorded_by()
+        idempotency_key = _idempotency_key("hermes_turn", digest)
 
         def _sync() -> None:
             try:
-                self._bind_client().record(
+                client = self._bind_client()
+                self._record_with_integrity(
+                    client,
                     transcript,
+                    integrity="agent_derived",
                     source_class="hermes_turn",
                     source_uri=f"hermes://{sid or 'session'}/turn/{digest[:16]}",
                     recorded_by=recorded_by,
-                    idempotency_key=digest,
+                    idempotency_key=idempotency_key,
                     metadata=metadata,
                 )
             except CortexError as exc:
                 self._record_write_error(exc)
-                logger.debug("cortex sync_turn failed: %s", exc)
-            except Exception as exc:
                 with self._lock:
-                    self._last_write_error = str(exc)
+                    if not self._read_only_latched:
+                        self._turns_seen.pop(digest, None)
+                logger.debug("cortex sync_turn failed: %s", self._redact(str(exc)))
+            except Exception as exc:
+                error_text = self._redact(str(exc))
+                with self._lock:
+                    self._last_write_error = error_text
                     self._last_write_error_code = ""
-                self._status["last_error"] = str(exc)
-                logger.debug("cortex sync_turn failed: %s", exc)
+                    if not self._read_only_latched:
+                        self._turns_seen.pop(digest, None)
+                self._status["last_error"] = error_text
+                logger.debug("cortex sync_turn failed: %s", error_text)
 
         self._spawn(_sync, name="cortex-sync")
 
@@ -1330,14 +1678,18 @@ class CortexMemoryProvider(MemoryProvider):
         rows = self._erasable_rows(rows)
         if rows:
             digest = _rows_digest(rows)
+            idempotency_key = _idempotency_key("hermes_transcript", digest)
             transcript = "\n".join(f"{role}: {text}" for role, text in rows)
             try:
-                self._bind_client().record(
+                client = self._bind_client()
+                self._record_with_integrity(
+                    client,
                     transcript,
+                    integrity="agent_derived",
                     source_class="hermes_transcript",
                     source_uri=f"hermes://{self._session_id or 'session'}/session-end/{digest[:16]}",
                     recorded_by=self._recorded_by(),
-                    idempotency_key=digest,
+                    idempotency_key=idempotency_key,
                     metadata={
                         "kind": "session_end",
                         "session_id": self._session_id,
@@ -1348,13 +1700,16 @@ class CortexMemoryProvider(MemoryProvider):
                 )
             except CortexError as exc:
                 self._record_write_error(exc)
-                logger.warning("cortex on_session_end archive failed: %s", exc)
+                logger.warning(
+                    "cortex on_session_end archive failed: %s", self._redact(str(exc))
+                )
             except Exception as exc:
+                error_text = self._redact(str(exc))
                 with self._lock:
-                    self._last_write_error = str(exc)
+                    self._last_write_error = error_text
                     self._last_write_error_code = ""
-                self._status["last_error"] = str(exc)
-                logger.warning("cortex on_session_end archive failed: %s", exc)
+                self._status["last_error"] = error_text
+                logger.warning("cortex on_session_end archive failed: %s", error_text)
         self._drain_threads(timeout=2.0)
 
     # -- fail-closed pre-compress checkpoint (API v2) -------------------------
@@ -1366,28 +1721,76 @@ class CortexMemoryProvider(MemoryProvider):
         any failure raises ``BLOCKED_MISSING_PREREQUISITE`` so Hermes keeps the
         uncompressed transcript instead of performing a lossy rewrite.
         """
-        rows = _evidence_rows(messages)
+        # Erasure gate before digest / empty check: forgotten turns and values
+        # must never be re-archived into hermes_checkpoint evidence.
+        rows = self._erasable_rows(_evidence_rows(messages))
         digest = _rows_digest(rows)
-        checkpoint_id = f"ckpt_{digest[:32]}"
+        idempotency_key = _idempotency_key("hermes_checkpoint", digest)
+        checkpoint_id = f"ckpt_{idempotency_key[:32]}"
         if not rows:
             return f"checkpoint: {checkpoint_id} (no evidence rows)"
 
         self._load_checkpoints()
+        try:
+            client = self._bind_client()
+        except Exception as exc:
+            error_text = self._redact(str(exc))
+            with self._lock:
+                self._last_write_error = error_text
+                self._last_write_error_code = str(getattr(exc, "code", "") or "")
+            self._status["last_error"] = error_text
+            if require_checkpoint:
+                raise RuntimeError(
+                    f"BLOCKED_MISSING_PREREQUISITE: cortex checkpoint {checkpoint_id} "
+                    f"is not durable ({error_text})"
+                ) from exc
+            logger.warning(
+                "cortex checkpoint %s failed (best effort): %s",
+                checkpoint_id,
+                error_text,
+            )
+            return ""
+
+        target_fp, target_url, target_scope = self._checkpoint_target(client)
+        ledger_key = f"{target_fp}:{checkpoint_id}"
         with self._lock:
-            cached = self._checkpoints.get(checkpoint_id)
+            cached = self._checkpoints.get(ledger_key)
+            if not isinstance(cached, dict):
+                legacy = self._checkpoints.get(checkpoint_id)
+                if isinstance(legacy, dict):
+                    legacy_ids = legacy.get("evidence_ids")
+                    legacy_url = _sanitize_url_text(legacy.get("url", ""))
+                    legacy_scope = str(legacy.get("scope", "") or "")
+                    if (
+                        isinstance(legacy_ids, list)
+                        and len(legacy_ids) > 0
+                        and legacy_url == target_url
+                        and legacy_scope == target_scope
+                    ):
+                        cached = legacy
+                    else:
+                        cached = None
+                else:
+                    cached = None
         if cached:
             self._status["last_checkpoint_id"] = checkpoint_id
-            return self._checkpoint_line(checkpoint_id, cached.get("evidence_ids") or [], len(rows))
+            cached_ids = [
+                str(item)
+                for item in (cached.get("evidence_ids") or [])
+                if str(item).strip()
+            ]
+            return self._checkpoint_line(checkpoint_id, cached_ids, len(rows))
 
         transcript = "\n".join(f"{role}: {text}" for role, text in rows)
         try:
-            client = self._bind_client()
-            response = client.record(
+            response = self._record_with_integrity(
+                client,
                 transcript,
+                integrity="agent_derived",
                 source_class="hermes_checkpoint",
                 source_uri=f"hermes://{self._session_id or 'session'}/checkpoint/{checkpoint_id}",
                 recorded_by=self._recorded_by(),
-                idempotency_key=digest,
+                idempotency_key=idempotency_key,
                 metadata={
                     "kind": "pre_compress_checkpoint",
                     "checkpoint_id": checkpoint_id,
@@ -1400,24 +1803,53 @@ class CortexMemoryProvider(MemoryProvider):
                 },
             )
         except Exception as exc:
-            self._status["last_error"] = str(exc)
+            error_text = self._redact(str(exc))
+            with self._lock:
+                self._last_write_error = error_text
+                self._last_write_error_code = str(getattr(exc, "code", "") or "")
+            self._status["last_error"] = error_text
             if require_checkpoint:
                 raise RuntimeError(
                     f"BLOCKED_MISSING_PREREQUISITE: cortex checkpoint {checkpoint_id} "
-                    f"is not durable ({exc})"
+                    f"is not durable ({error_text})"
                 ) from exc
-            logger.warning("cortex checkpoint %s failed (best effort): %s", checkpoint_id, exc)
+            logger.warning(
+                "cortex checkpoint %s failed (best effort): %s",
+                checkpoint_id,
+                error_text,
+            )
             return ""
 
+        if not isinstance(response, Mapping):
+            response = {}
         evidence_id = _extract_id(response, "evidence", ("evidenceId", "evidence_id", "id"))
-        evidence_ids = [evidence_id] if evidence_id else []
+        if not evidence_id:
+            error_text = "cortex returned no evidence id"
+            with self._lock:
+                self._last_write_error = error_text
+                self._last_write_error_code = "missing_evidence_id"
+            self._status["last_error"] = error_text
+            if require_checkpoint:
+                raise RuntimeError(
+                    f"BLOCKED_MISSING_PREREQUISITE: cortex checkpoint {checkpoint_id} "
+                    f"is not durable ({error_text})"
+                )
+            logger.warning(
+                "cortex checkpoint %s failed (best effort): %s",
+                checkpoint_id,
+                error_text,
+            )
+            return ""
+        evidence_ids = [evidence_id]
         entry = {
             "archived_at": _iso_now(),
             "evidence_ids": evidence_ids,
             "message_count": len(rows),
             "digest": digest,
+            "url": target_url,
+            "scope": target_scope,
         }
-        self._checkpoint_put(checkpoint_id, entry)
+        self._checkpoint_put(ledger_key, entry)
         self._status["last_checkpoint_id"] = checkpoint_id
         return self._checkpoint_line(checkpoint_id, evidence_ids, len(rows))
 
@@ -1490,6 +1922,20 @@ class CortexMemoryProvider(MemoryProvider):
                         "content": {"type": "string", "description": "Evidence text"},
                         "source_class": {"type": "string", "description": "Provenance class", "default": "hermes_note"},
                         "source_uri": {"type": "string", "description": "Where the fact came from"},
+                        "scope": {
+                            "type": "string",
+                            "description": (
+                                "Single concrete scope for this write (omit for the configured "
+                                "scope; '*' and scope lists are rejected locally)"
+                            ),
+                        },
+                        "integrity_level": {
+                            "type": "string",
+                            "description": (
+                                "Optional integrity level for the recorded evidence "
+                                "(e.g. agent_derived, trusted_document)"
+                            ),
+                        },
                     },
                     "required": ["content"],
                 },
@@ -1554,6 +2000,13 @@ class CortexMemoryProvider(MemoryProvider):
                             ),
                             "examples": [["Deploys go out on Tuesdays after 14:00 UTC."]],
                         },
+                        "scope": {
+                            "type": "string",
+                            "description": (
+                                "Single concrete scope for this write (omit for the configured "
+                                "scope; '*' and scope lists are rejected locally)"
+                            ),
+                        },
                     },
                     "required": ["content", "claim_key", "derived_from"],
                 },
@@ -1572,6 +2025,13 @@ class CortexMemoryProvider(MemoryProvider):
                         "value": {"type": "string", "description": "Value-keyed tombstone target"},
                         "reason": {"type": "string", "description": "Why it is being retracted"},
                         "crypto_shred": {"type": "boolean", "default": True},
+                        "scope": {
+                            "type": "string",
+                            "description": (
+                                "Single concrete scope for this write (omit for the configured "
+                                "scope; '*' and scope lists are rejected locally)"
+                            ),
+                        },
                     },
                     "required": ["reason"],
                 },
@@ -1583,7 +2043,13 @@ class CortexMemoryProvider(MemoryProvider):
                     "type": "object",
                     "properties": {
                         "since_seq": {"type": "integer", "description": "Last seen change sequence"},
-                        "scope": {"type": "string", "description": "Override the configured scope"},
+                        "scope": {
+                            "type": "string",
+                            "description": (
+                                "Single concrete scope override (omit for the configured scope; "
+                                "'*' and scope lists are rejected locally)"
+                            ),
+                        },
                     },
                     "required": [],
                 },
@@ -1608,9 +2074,10 @@ class CortexMemoryProvider(MemoryProvider):
                 # An explicit write still surfaces the structured error; it also
                 # teaches the instance to stop attempting automatic writes.
                 self._note_write_refusal(exc)
+            error_text = self._redact(str(exc))
             envelope: Dict[str, Any] = {
                 "success": False,
-                "error": str(exc),
+                "error": error_text,
                 "code": exc.code,
             }
             if exc.status is not None:
@@ -1619,8 +2086,9 @@ class CortexMemoryProvider(MemoryProvider):
                 envelope["transport"] = exc.transport
             return json.dumps(envelope)
         except Exception as exc:  # defensive: the host only needs a JSON string
-            logger.warning("cortex tool %s failed: %s", tool_name, exc)
-            return json.dumps({"success": False, "error": str(exc)})
+            error_text = self._redact(str(exc))
+            logger.warning("cortex tool %s failed: %s", tool_name, error_text)
+            return json.dumps({"success": False, "error": error_text})
         return json.dumps({"success": False, "error": f"unknown tool {tool_name}"})
 
     def _tool_recall(self, args: Mapping[str, Any]) -> Dict[str, Any]:
@@ -1673,6 +2141,11 @@ class CortexMemoryProvider(MemoryProvider):
             scope_facets = response.get("scope_facets")
         if scope_facets is not None:
             result["scope_facets"] = list(scope_facets)
+        abstention_reason = response.get("abstentionReason")
+        if abstention_reason is None:
+            abstention_reason = response.get("abstention_reason")
+        if abstention_reason is not None:
+            result["abstention_reason"] = abstention_reason
         return result
 
     @staticmethod
@@ -1682,47 +2155,132 @@ class CortexMemoryProvider(MemoryProvider):
         ``scope_id`` (alias ``scope``) narrows to one scope; ``scope_ids``
         narrows to a subset or ``"*"``. Both default to ``None`` via the client,
         which omits the scope field so the server returns every authorized
-        scope (or honours an explicitly pinned profile).
+        scope (or honours an explicitly pinned profile). Non-string singular
+        scope values are preserved so the client rejects them fail-closed
+        instead of coercing a list into a string scope name.
         """
-        scope_id = _normalize_text(args.get("scope_id", ""))
-        if not scope_id:
-            scope_id = _normalize_text(args.get("scope", ""))
+        scope_raw = args.get("scope_id")
+        if scope_raw is None or (
+            isinstance(scope_raw, str) and not _normalize_text(scope_raw)
+        ):
+            scope_raw = args.get("scope")
+        if isinstance(scope_raw, str):
+            scope_id: Any = _normalize_text(scope_raw) or None
+        else:
+            scope_id = scope_raw
         scope_ids = args.get("scope_ids")
         if isinstance(scope_ids, Sequence) and not isinstance(scope_ids, (str, bytes, bytearray)):
             # Keep element types intact: the client rejects non-string ids with
             # invalid_request instead of coercing them into a scope name.
             scope_ids = list(scope_ids)
-        return (scope_id or None), scope_ids
+        return scope_id, scope_ids
+
+    @staticmethod
+    def _write_scope_from_args(args: Mapping[str, Any]) -> tuple:
+        """Single concrete write scope, or a local ``invalid_request`` envelope."""
+        if "scope_ids" in args:
+            return None, {
+                "success": False,
+                "code": "invalid_request",
+                "error": (
+                    "writes take exactly one concrete scope; scope_ids is read-only "
+                    "(pass scope instead)"
+                ),
+            }
+        raw: Any = None
+        found = False
+        for key in ("scope", "scope_id"):
+            if key in args and args.get(key) is not None:
+                raw = args.get(key)
+                found = True
+                break
+        if not found:
+            return None, None
+        if not isinstance(raw, str):
+            return None, {
+                "success": False,
+                "code": "invalid_request",
+                "error": (
+                    'writes take exactly one concrete scope; "*" and scope lists are read-only'
+                ),
+            }
+        cleaned = _normalize_text(raw)
+        if not cleaned:
+            return None, None
+        if cleaned == "*":
+            return None, {
+                "success": False,
+                "code": "invalid_request",
+                "error": 'writes require one concrete scope; "*" is a read-only wildcard',
+            }
+        return cleaned, None
 
     def _tool_record(self, args: Mapping[str, Any]) -> Dict[str, Any]:
+        scope, scope_error = self._write_scope_from_args(args)
+        if scope_error is not None:
+            return scope_error
         content = _normalize_text(args.get("content", ""))
         if not content:
             return {"success": False, "error": "content is required"}
+        integrity_level: Optional[str] = None
+        raw_integrity = args.get("integrity_level")
+        if raw_integrity is not None:
+            if not isinstance(raw_integrity, str):
+                return {
+                    "success": False,
+                    "code": "invalid_request",
+                    "error": "integrity_level must be a string",
+                }
+            integrity_level = _normalize_text(raw_integrity) or None
         source_class = _normalize_text(args.get("source_class", "hermes_note")) or "hermes_note"
         source_uri = _normalize_text(args.get("source_uri", "")) or "hermes://tool/cortex_record"
         digest = hashlib.sha256(
             f"{source_class}\x1f{source_uri}\x1f{content}".encode("utf-8")
         ).hexdigest()
+        idempotency_key = _idempotency_key(source_class, digest)
         response = self._client_call(
             "record",
-            lambda client: client.record(
+            lambda client: self._record_with_integrity(
+                client,
                 content,
+                integrity=integrity_level,
                 source_class=source_class,
                 source_uri=source_uri,
                 recorded_by=self._recorded_by(),
-                idempotency_key=digest,
+                scope=scope,
+                idempotency_key=idempotency_key,
                 metadata={"kind": "tool_record", "session_id": self._session_id},
             ),
         )
+        if not isinstance(response, Mapping):
+            response = {}
         evidence_id = _extract_id(response, "evidence", ("evidenceId", "evidence_id", "id"))
         if not evidence_id:
             return {"success": False, "error": "cortex returned no evidence id", "raw": response}
         with self._lock:
             self._prefetch_cache.clear()
-        return {"success": True, "evidence_id": evidence_id, "scope": response.get("scope", ""),
-                "receipt": f"Recorded evidence {evidence_id} in scope {self._scope()}."}
+        result: Dict[str, Any] = {
+            "success": True,
+            "evidence_id": evidence_id,
+            "scope": response.get("scope", ""),
+            "receipt": f"Recorded evidence {evidence_id} in scope {self._scope()}.",
+        }
+        for out_key, keys in (
+            ("content_hash", ("contentHash", "content_hash")),
+            ("signature", ("signature",)),
+            ("seq", ("seq",)),
+            ("recorded_at", ("recordedAt", "recorded_at")),
+            ("integrity", ("integrity",)),
+        ):
+            value = _extract_field(response, "evidence", keys)
+            if value is not _MISSING:
+                result[out_key] = value
+        return result
 
     def _tool_assert(self, args: Mapping[str, Any]) -> Dict[str, Any]:
+        scope, scope_error = self._write_scope_from_args(args)
+        if scope_error is not None:
+            return scope_error
         content = _normalize_text(args.get("content", ""))
         if not content:
             return {"success": False, "error": "content is required",
@@ -1739,11 +2297,25 @@ class CortexMemoryProvider(MemoryProvider):
                     '(e.g. "release-train#departure-day")'
                 ),
             }
-        derived_from = [
-            str(item).strip()
-            for item in (args.get("derived_from") or [])
-            if str(item).strip()
-        ]
+        raw_derived = args.get("derived_from")
+        if raw_derived is None:
+            raw_derived = []
+        if (
+            isinstance(raw_derived, (str, bytes, bytearray))
+            or not isinstance(raw_derived, Sequence)
+        ):
+            return {
+                "success": False,
+                "code": "invalid_request",
+                "error": "derived_from must be an array of evidence or belief id strings",
+            }
+        if any(not isinstance(item, str) for item in raw_derived):
+            return {
+                "success": False,
+                "code": "invalid_request",
+                "error": "derived_from must contain only strings",
+            }
+        derived_from = [item.strip() for item in raw_derived if item.strip()]
         if not derived_from:
             return {
                 "success": False,
@@ -1753,7 +2325,25 @@ class CortexMemoryProvider(MemoryProvider):
                     "(bf_...) this claim rests on — copy it from a recall or cortex_record result"
                 ),
             }
-        quotes = [str(item) for item in (args.get("quotes") or [])]
+        raw_quotes = args.get("quotes")
+        if raw_quotes is None:
+            raw_quotes = []
+        if (
+            isinstance(raw_quotes, (str, bytes, bytearray))
+            or not isinstance(raw_quotes, Sequence)
+        ):
+            return {
+                "success": False,
+                "code": "invalid_request",
+                "error": "quotes must be an array of verbatim strings",
+            }
+        if any(not isinstance(item, str) for item in raw_quotes):
+            return {
+                "success": False,
+                "code": "invalid_request",
+                "error": "quotes must contain only strings",
+            }
+        quotes = list(raw_quotes)
         response = self._client_call(
             "assert",
             lambda client: client.assert_belief(
@@ -1763,8 +2353,11 @@ class CortexMemoryProvider(MemoryProvider):
                 operation=str(args.get("operation") or "add"),
                 derived_from=derived_from,
                 quotes=quotes,
+                scope=scope,
             ),
         )
+        if not isinstance(response, Mapping):
+            response = {}
         belief_id = _extract_id(response, "belief", ("beliefId", "belief_id", "id"))
         if not belief_id:
             return {"success": False, "error": "cortex returned no belief id", "raw": response}
@@ -1778,6 +2371,9 @@ class CortexMemoryProvider(MemoryProvider):
         }
 
     def _tool_forget(self, args: Mapping[str, Any]) -> Dict[str, Any]:
+        scope, scope_error = self._write_scope_from_args(args)
+        if scope_error is not None:
+            return scope_error
         reason = _normalize_text(args.get("reason", ""))
         if not reason:
             return {"success": False, "error": "reason is required"}
@@ -1793,9 +2389,12 @@ class CortexMemoryProvider(MemoryProvider):
                 evidence_id=evidence_id,
                 belief_id=belief_id,
                 value=value,
+                scope=scope,
                 crypto_shred=bool(args.get("crypto_shred", True)),
             ),
         )
+        if not isinstance(response, Mapping):
+            response = {}
         with self._lock:
             self._prefetch_cache.clear()
         tombstone_id = _extract_id(response, "tombstone", ("tombstoneId", "tombstone_id", "id"))
@@ -1835,13 +2434,17 @@ class CortexMemoryProvider(MemoryProvider):
         }
 
     def _tool_watch(self, args: Mapping[str, Any]) -> Dict[str, Any]:
+        scope, scope_error = self._write_scope_from_args(args)
+        if scope_error is not None:
+            return scope_error
         since = args.get("since_seq")
         since_seq = int(since) if since not in (None, "") else None
-        scope = _normalize_text(args.get("scope", "")) or None
         response = self._client_call(
             "watch",
             lambda client: client.watch(since_seq=since_seq, scope=scope),
         )
+        if not isinstance(response, Mapping):
+            response = {}
         deltas = response.get("deltas") or response.get("watchDeltas") or response.get("items") or []
         return {"success": True, "count": len(deltas), "deltas": deltas,
                 "next_seq": response.get("next_seq", response.get("nextSeq"))}
@@ -1849,6 +2452,13 @@ class CortexMemoryProvider(MemoryProvider):
     # -- config ---------------------------------------------------------------
 
     def get_config_schema(self) -> List[dict]:
+        schema_module = _config_schema_module
+        if schema_module is not None:
+            schema = getattr(schema_module, "PANEL_SCHEMA", None)
+            if schema is None:
+                schema = getattr(schema_module, "CONFIG_SCHEMA", None)
+            if isinstance(schema, Sequence) and not isinstance(schema, (str, bytes)):
+                return [dict(field) if isinstance(field, Mapping) else field for field in schema]
         return [
             {
                 "key": "url",
@@ -1912,13 +2522,48 @@ class CortexMemoryProvider(MemoryProvider):
             },
         ]
 
-    def save_config(self, values: dict, hermes_home: str) -> None:
-        """Persist non-secret config to ``$HERMES_HOME/cortex.json`` only.
+    def read_config_fields(self, hermes_home: str = "") -> Dict[str, Any]:
+        """Read persisted non-secret panel fields (delegates to config_schema)."""
+        home = _resolve_hermes_home(str(hermes_home or self._hermes_home or ""))
+        schema_module = _config_schema_module
+        if schema_module is not None:
+            loader = getattr(schema_module, "load_config", None)
+            if callable(loader):
+                try:
+                    loaded = loader(home)
+                    if isinstance(loaded, Mapping):
+                        return dict(loaded)
+                except Exception:
+                    pass
+        path = Path(home) / "cortex.json"
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return {}
+        if not isinstance(data, Mapping):
+            return {}
+        secret_keys = {"api_key", "token", "secret", "password"}
+        allowed = {
+            field.get("key")
+            for field in self.get_config_schema()
+            if isinstance(field, Mapping)
+        } - secret_keys
+        return {
+            str(key): value
+            for key, value in data.items()
+            if str(key) in allowed and str(key) not in secret_keys
+        }
 
-        Boolean fields are stored as JSON booleans. A blank string ("use the
-        default") drops any stored override instead of persisting ``False``.
-        """
-        path = Path(hermes_home or self._hermes_home or os.path.expanduser("~/.hermes")) / "cortex.json"
+    def write_config_fields(self, values: Mapping[str, Any], hermes_home: str = "") -> None:
+        """Persist non-secret panel fields (delegates to config_schema)."""
+        home = _resolve_hermes_home(str(hermes_home or self._hermes_home or ""))
+        schema_module = _config_schema_module
+        if schema_module is not None:
+            saver = getattr(schema_module, "save_config", None)
+            if callable(saver):
+                saver(values, home)
+                return
+        path = Path(home) / "cortex.json"
         existing: Dict[str, Any] = {}
         try:
             loaded = json.loads(path.read_text(encoding="utf-8"))
@@ -1926,10 +2571,15 @@ class CortexMemoryProvider(MemoryProvider):
                 existing = loaded
         except (OSError, ValueError):
             existing = {}
-        secret_keys = {"api_key", "token", "secret"}
+        secret_keys = {"api_key", "token", "secret", "password"}
+        allowed = {
+            field.get("key")
+            for field in self.get_config_schema()
+            if isinstance(field, Mapping)
+        } - secret_keys
         for key, value in (values or {}).items():
             name = str(key)
-            if name in secret_keys or value is None:
+            if name in secret_keys or name not in allowed or value is None:
                 continue
             if name in _BOOLEAN_CONFIG_KEYS and isinstance(value, str) and not value.strip():
                 existing.pop(name, None)
@@ -1943,6 +2593,15 @@ class CortexMemoryProvider(MemoryProvider):
             os.chmod(path, 0o600)
         except OSError:  # pragma: no cover - exotic filesystems
             pass
+
+    def save_config(self, values: dict, hermes_home: str) -> None:
+        """Persist non-secret config to ``$HERMES_HOME/cortex.json`` only.
+
+        Delegates to ``config_schema`` so the dashboard panel and provider
+        storage vocabulary never diverge; boolean fields stay booleans and a
+        blank string ("use the default") drops any stored override.
+        """
+        self.write_config_fields(values, hermes_home)
 
     # -- rendering ------------------------------------------------------------
 
@@ -1975,10 +2634,22 @@ class CortexMemoryProvider(MemoryProvider):
             )
         except Exception as exc:
             code = str(getattr(exc, "code", "") or "")
+            retry_after = getattr(exc, "retry_after_s", None)
+            cooldown = PREFETCH_FAILURE_TTL_S
+            if retry_after is not None:
+                try:
+                    retry_value = float(retry_after)
+                    if math.isfinite(retry_value):
+                        cooldown = min(
+                            max(retry_value, PREFETCH_FAILURE_TTL_S), 300.0
+                        )
+                except (TypeError, ValueError):
+                    cooldown = PREFETCH_FAILURE_TTL_S
+            error_text = self._redact(str(exc))
             with self._lock:
                 if cache_key:
                     self._prefetch_fail_until[cache_key] = (
-                        time.monotonic() + PREFETCH_FAILURE_TTL_S
+                        time.monotonic() + cooldown
                     )
                     if len(self._prefetch_fail_until) > 64:
                         now = time.monotonic()
@@ -1988,16 +2659,13 @@ class CortexMemoryProvider(MemoryProvider):
                             if until > now
                         }
                 self._prefetch_failures += 1
-                self._last_recall_error = str(exc)
+                self._last_recall_error = error_text
                 self._last_recall_error_code = code
-            self._status["last_error"] = str(exc)
-            # Honest state: a tight-budget read timeout is not a dead daemon
-            # (the circuit breaker stays closed and explicit recall keeps the
-            # full 20 s budget), so it must not report ``unreachable``.
-            self._status["state"] = {
-                "circuit_open": "circuit_open",
-                "timeout": "timeout",
-            }.get(code, "unreachable")
+            self._status["last_error"] = error_text
+            # Honest state: HTTP status answers are classified by status (not
+            # mislabeled "unreachable"), and a tight-budget read timeout is not
+            # a dead daemon either.
+            self._status["state"] = self._recall_error_state(exc, code)
             return ""
         elapsed_ms = (time.monotonic() - started) * 1000.0
         items, status = self._normalize_items(response)
@@ -2047,7 +2715,14 @@ class CortexMemoryProvider(MemoryProvider):
                 locator_label = _format_locator(locator)
             item = {
                 "type": kind,
-                "id": str(raw.get("id") or raw.get("evidence_id") or raw.get("belief_id") or ""),
+                "id": str(
+                    raw.get("id")
+                    or raw.get("evidenceId")
+                    or raw.get("evidence_id")
+                    or raw.get("beliefId")
+                    or raw.get("belief_id")
+                    or ""
+                ),
                 "text": text,
                 "standing": str(raw.get("standing") or ""),
                 "scope_id": str(raw.get("scopeId") or raw.get("scope_id") or raw.get("scope") or ""),
@@ -2119,11 +2794,32 @@ class CortexMemoryProvider(MemoryProvider):
             if item.get("valid_at"):
                 lines.append(f"  valid_at: {item['valid_at']}")
             for alternative in item.get("contested_alternatives") or []:
-                alt = _normalize_text(
-                    alternative.get("text") if isinstance(alternative, Mapping) else alternative
-                )
-                if alt:
-                    lines.append(f'  contested alternative: "{alt[:240]}"')
+                if isinstance(alternative, Mapping):
+                    alt = _normalize_text(
+                        alternative.get("content")
+                        or alternative.get("text")
+                        or ""
+                    )
+                    alt_belief = str(
+                        alternative.get("beliefId")
+                        or alternative.get("belief_id")
+                        or alternative.get("id")
+                        or ""
+                    ).strip()
+                    alt_standing = str(alternative.get("standing") or "").strip()
+                else:
+                    alt = _normalize_text(alternative)
+                    alt_belief = ""
+                    alt_standing = ""
+                if not alt:
+                    continue
+                meta_parts: List[str] = []
+                if alt_belief:
+                    meta_parts.append(f"belief={alt_belief}")
+                if alt_standing:
+                    meta_parts.append(f"standing={alt_standing}")
+                suffix = f" [{' '.join(meta_parts)}]" if meta_parts else ""
+                lines.append(f'  contested alternative{suffix}: "{alt[:240]}"')
         return "\n".join(lines)
 
     @staticmethod
@@ -2138,28 +2834,34 @@ class CortexMemoryProvider(MemoryProvider):
     # -- checkpoint ledger ----------------------------------------------------
 
     def _ledger_path(self) -> Path:
-        home = Path(self._hermes_home or os.path.expanduser("~/.hermes"))
+        home = Path(_resolve_hermes_home(self._hermes_home))
         return home / "cortex" / LEDGER_FILENAME
 
     def _load_checkpoints(self) -> None:
         with self._lock:
             if self._checkpoints_loaded:
                 return
-            self._checkpoints_loaded = True
+            path = self._ledger_path()
             try:
-                raw = self._ledger_path().read_text(encoding="utf-8")
-            except OSError:
+                raw = path.read_text(encoding="utf-8")
+            except FileNotFoundError:
+                self._checkpoints_loaded = True
+                return
+            except OSError as exc:
+                logger.warning("cortex checkpoint ledger unreadable: %s", exc)
                 return
             try:
                 data = json.loads(raw)
             except ValueError:
                 logger.warning("cortex checkpoint ledger unreadable; starting fresh")
+                self._checkpoints_loaded = True
                 return
             entries = data.get("entries") if isinstance(data, dict) else None
             if isinstance(entries, dict):
                 self._checkpoints = {
                     str(key): value for key, value in entries.items() if isinstance(value, dict)
                 }
+            self._checkpoints_loaded = True
 
     def _checkpoint_put(self, checkpoint_id: str, entry: Dict[str, Any]) -> None:
         with self._lock:
@@ -2173,29 +2875,45 @@ class CortexMemoryProvider(MemoryProvider):
                 for stale, _ in ordered[: len(ordered) - LEDGER_MAX_ENTRIES]:
                     self._checkpoints.pop(stale, None)
             path = self._ledger_path()
+            tmp_name = ""
             try:
                 path.parent.mkdir(parents=True, exist_ok=True)
-                tmp = path.with_suffix(".json.tmp")
-                tmp.write_text(
-                    json.dumps({"version": 1, "entries": self._checkpoints}, indent=2) + "\n",
-                    encoding="utf-8",
+                fd, tmp_name = tempfile.mkstemp(
+                    prefix=".checkpoints.", suffix=".tmp", dir=str(path.parent)
                 )
-                os.replace(tmp, path)
+                with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                    handle.write(
+                        json.dumps({"version": 1, "entries": self._checkpoints}, indent=2)
+                        + "\n"
+                    )
                 try:
-                    os.chmod(path, 0o600)
+                    os.chmod(tmp_name, 0o600)
                 except OSError:  # pragma: no cover - exotic filesystems
                     pass
+                os.replace(tmp_name, path)
+                tmp_name = ""
             except OSError as exc:
                 # Evidence is already durable; the ledger only avoids a retry
                 # round-trip. The server still dedupes by idempotency key.
                 logger.warning("cortex checkpoint ledger write failed: %s", exc)
+            finally:
+                if tmp_name:
+                    try:
+                        os.unlink(tmp_name)
+                    except OSError:
+                        pass
 
     @staticmethod
     def _checkpoint_line(checkpoint_id: str, evidence_ids: Sequence[str], message_count: int) -> str:
-        cited = ", ".join(evidence_ids) if evidence_ids else "pending-id"
+        if evidence_ids:
+            cited = ", ".join(evidence_ids)
+            return (
+                f"checkpoint: {checkpoint_id} "
+                f"(evidence: {cited}; messages: {message_count}; durable: cortex v2)"
+            )
         return (
             f"checkpoint: {checkpoint_id} "
-            f"(evidence: {cited}; messages: {message_count}; durable: cortex v2)"
+            f"(evidence: pending-id; messages: {message_count}; not durable)"
         )
 
     # -- threading ------------------------------------------------------------
@@ -2246,11 +2964,33 @@ class CortexMemoryProvider(MemoryProvider):
         try:
             result = call(client)
         except CortexError as exc:
-            self._status["last_error"] = str(exc)
-            self._status["state"] = "unreachable" if exc.code == "unreachable" else "error"
+            self._status["last_error"] = self._redact(str(exc))
+            self._status["state"] = self._recall_error_state(
+                exc, str(exc.code or "")
+            )
             raise
         self._status["state"] = "ok"
         return result
+
+    @staticmethod
+    def _recall_error_state(exc: BaseException, code: str) -> str:
+        status = getattr(exc, "status", None)
+        if status is None:
+            status = getattr(exc, "http_status", None)
+        if isinstance(status, int) and not isinstance(status, bool):
+            if status == 401:
+                return "unauthorized"
+            if status == 403:
+                return "forbidden"
+            if status == 429:
+                return "rate_limited"
+            if 500 <= status <= 599:
+                return "server_error"
+            return "error"
+        return {
+            "circuit_open": "circuit_open",
+            "timeout": "timeout",
+        }.get(code, "unreachable")
 
     def _mark_recall(self, status: str, count: int) -> None:
         self._status["last_recall_at"] = _iso_now()
@@ -2259,16 +2999,8 @@ class CortexMemoryProvider(MemoryProvider):
 
     @staticmethod
     def _coerce_recall_status(payload: Dict[str, Any]) -> Any:
-        """Return a host ``RecallStatus`` when available, else the dict."""
-        try:  # pragma: no cover - only inside a real Hermes install
-            from agent.memory_provider import RecallStatus  # type: ignore
-
-            fields = getattr(RecallStatus, "__dataclass_fields__", None)
-            if fields is not None:
-                return RecallStatus(**{k: v for k, v in payload.items() if k in fields})
-            return RecallStatus(**payload)
-        except Exception:
-            return payload
+        """Return the dict-compatible host status object."""
+        return CortexRecallStatus(payload)
 
 
 def register(ctx: Any) -> None:
