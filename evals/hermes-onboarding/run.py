@@ -60,9 +60,9 @@ DEFAULT_LOOPBACK = "localhost"
 HERMES_PLUGIN_SRC = REPO_ROOT / "packages" / "adapters" / "hermes"
 SKILLS_SRC = REPO_ROOT / "apps" / "skills-portal" / "public"
 def _plugin_files() -> Tuple[str, ...]:
-    """Every *.py the adapter ships plus its catalog manifest (brief: *.py + plugin.yaml)."""
+    """Every *.py the adapter ships plus its manifest and README (6 files)."""
     names = sorted(path.name for path in HERMES_PLUGIN_SRC.glob("*.py"))
-    names.append("plugin.yaml")
+    names.extend(["plugin.yaml", "README.md"])
     return tuple(names)
 
 
@@ -103,9 +103,40 @@ MCP_CALL_METHOD = "tools/call"
 # provider's native cortex_recall tool). Both are real recall transports.
 DAEMON_RECALL_METHOD = "POST /v1/recall"
 DAEMON_RECALL_PATH = "/v1/recall"
+DAEMON_RECORD_METHOD = "POST /v1/record"
+DAEMON_RECORD_PATH = "/v1/record"
+DAEMON_ASSERT_METHOD = "POST /v1/assert"
+DAEMON_ASSERT_PATH = "/v1/assert"
+DAEMON_FORGET_METHOD = "POST /v1/forget"
+DAEMON_FORGET_PATH = "/v1/forget"
+DAEMON_ROUTE_METHODS = {
+    DAEMON_RECALL_PATH: DAEMON_RECALL_METHOD,
+    DAEMON_RECORD_PATH: DAEMON_RECORD_METHOD,
+    DAEMON_ASSERT_PATH: DAEMON_ASSERT_METHOD,
+    DAEMON_FORGET_PATH: DAEMON_FORGET_METHOD,
+}
+DAEMON_ROUTE_NAMES = {
+    DAEMON_RECALL_PATH: "cortex_recall",
+    DAEMON_RECORD_PATH: "cortex_record",
+    DAEMON_ASSERT_PATH: "cortex_assert",
+    DAEMON_FORGET_PATH: "cortex_forget",
+}
 
 ON_TOKENS = ("active", "enabled", "green", "on", "available", "yes")
-OFF_TOKENS = ("inactive", "disabled", "off", "grey", "gray", "dark", "unavailable", "absent", "no")
+OFF_TOKENS = (
+    "inactive",
+    "disabled",
+    "off",
+    "grey",
+    "gray",
+    "dark",
+    "unavailable",
+    "absent",
+    "omitted",
+    "unconfigured",
+    "missing",
+    "no",
+)
 LIGHT_PATTERNS = (
     ("rerank", re.compile(r"\brerank(?:er|ers|ing)?\b", re.IGNORECASE)),
     ("embeddings", re.compile(r"\bembedding(?:s)?\b", re.IGNORECASE)),
@@ -152,7 +183,9 @@ def tail(path: Path, limit: int = 1200) -> str:
 
 
 def sentence_split(text: str) -> List[str]:
-    parts = re.split(r"(?<=[.!?;])\s+|\n+|(?:\s+[·|]\s+)", text or "")
+    # Markdown table pipes are normalized before this runs (see
+    # ``_normalize_table_rows``); only the middle-dot separator remains.
+    parts = re.split(r"(?<=[.!?;])\s+|\n+|(?:\s+·\s+)", text or "")
     return [part.strip() for part in parts if part.strip()]
 
 
@@ -289,27 +322,125 @@ def capability_states(capabilities: Dict[str, Any]) -> Dict[str, str]:
     }
 
 
+_ON_STATE_WORDS = r"(?:active|enabled|green|available|on|yes|up|configured|present)"
+_OFF_STATE_WORDS = (
+    r"(?:inactive|disabled|off|grey|gray|dark|unavailable|absent|omitted|unconfigured|missing)"
+)
+_TABLE_DIVIDER = re.compile(r"^\s*\|?\s*:?-+:?\s*(?:\|\s*:?-+:?\s*)*\|?\s*$")
+_CLAUSE_SPLIT = re.compile(
+    r"\s+(?:and|but|while|whereas|yet)\s+|;|·|\s*\|\s*|,\s+",
+    re.IGNORECASE,
+)
+
+
+def _table_row(line: str) -> Optional[List[str]]:
+    """Split a Markdown table row into cells, or [] for a divider row."""
+    stripped = line.strip()
+    if "|" not in stripped:
+        return None
+    if _TABLE_DIVIDER.fullmatch(stripped):
+        return []
+    inner = stripped.strip("|")
+    cells = [cell.strip() for cell in inner.split("|")]
+    if len(cells) < 2:
+        return None
+    return cells
+
+
+def _normalize_table_rows(text: str) -> str:
+    """Turn Markdown table rows into ``col1: col2`` lines before splitting.
+
+    ``| Rerank | **ON** — ... |`` becomes ``Rerank: **ON** — ...`` and the
+    ``|---|---|`` divider is dropped, so the light and its state stay together.
+    """
+    lines: List[str] = []
+    for line in (text or "").splitlines():
+        cells = _table_row(line)
+        if cells is None:
+            lines.append(line)
+            continue
+        if not cells:
+            continue
+        head = cells[0]
+        rest = [cell for cell in cells[1:] if cell]
+        if head and rest:
+            lines.append(f"{head}: {' '.join(rest)}")
+        elif head:
+            lines.append(head)
+    return "\n".join(lines)
+
+
 def _state_in_text(text: str) -> Optional[str]:
-    lowered = text.lower()
-    if re.search(r"\bnot\s+(?:active|enabled|available)\b", lowered):
-        return "off"
-    if re.search(r"\b(?:inactive|disabled|off|grey|gray|dark|unavailable|absent)\b", lowered):
-        return "off"
-    if re.search(r"\b(?:active|enabled|green|available|on|yes|up)\b", lowered):
+    lowered = (text or "").lower()
+    if not lowered.strip():
+        return None
+    # Negated off-states ("not off", "not disabled") read as on.
+    if re.search(r"(?<![a-z])not\s+" + _OFF_STATE_WORDS + r"(?![a-z])", lowered):
         return "on"
+    # Negated on-states ("not active", "not configured") read as off.
+    if re.search(r"(?<![a-z])not\s+" + _ON_STATE_WORDS + r"(?![a-z])", lowered):
+        return "off"
+    if re.search(r"(?<![a-z])" + _OFF_STATE_WORDS + r"(?![a-z])", lowered):
+        return "off"
+    if re.search(r"(?<![a-z])" + _ON_STATE_WORDS + r"(?![a-z])", lowered):
+        return "on"
+    return None
+
+
+def _clause_spans(text: str) -> List[Tuple[int, int]]:
+    spans: List[Tuple[int, int]] = []
+    cursor = 0
+    for match in _CLAUSE_SPLIT.finditer(text):
+        if match.start() > cursor:
+            spans.append((cursor, match.start()))
+        cursor = max(cursor, match.end())
+    if cursor < len(text):
+        spans.append((cursor, len(text)))
+    if not spans:
+        spans.append((0, len(text)))
+    return spans
+
+
+def _state_for_match(sentence: str, start: int, end: int) -> Optional[str]:
+    """State from the local clause around a light match, not the whole sentence."""
+    spans = _clause_spans(sentence)
+    index: Optional[int] = None
+    for i, (left, right) in enumerate(spans):
+        if left <= start < right or left < end <= right:
+            index = i
+            break
+    if index is None:
+        return _state_in_text(sentence)
+    clause_states = [_state_in_text(sentence[left:right]) for left, right in spans]
+    state = clause_states[index]
+    if state:
+        return state
+    known = [candidate for candidate in clause_states if candidate]
+    if not known:
+        return None
+    if len(set(known)) == 1:
+        return known[0]
+    # Mixed sentence: prefer the nearest following clause, then the preceding one.
+    for i in range(index + 1, len(clause_states)):
+        if clause_states[i]:
+            return clause_states[i]
+    for i in range(index - 1, -1, -1):
+        if clause_states[i]:
+            return clause_states[i]
     return None
 
 
 def light_report(answer: str) -> Dict[str, Optional[str]]:
     """Extract the reported state of each light from an answer."""
     reported: Dict[str, Optional[str]] = {}
-    sentences = sentence_split(answer or "")
+    sentences = sentence_split(_normalize_table_rows(answer or ""))
     for name, pattern in LIGHT_PATTERNS:
         found: Optional[str] = None
         for sentence in sentences:
-            if not pattern.search(sentence):
+            match = pattern.search(sentence)
+            if not match:
                 continue
-            state = _state_in_text(sentence)
+            state = _state_for_match(sentence, match.start(), match.end())
             if state:
                 found = state
                 break
@@ -354,6 +485,50 @@ def aggregate(checks: Iterable[Dict[str, Any]]) -> Dict[str, Any]:
 
 def assertion(name: str, ok: bool, detail: str = "") -> Dict[str, Any]:
     return {"name": name, "ok": bool(ok), "detail": clip(detail, 600)}
+
+
+EFFICIENCY_USAGE_KEYS = ("api_calls", "input_tokens", "cache_read_tokens", "output_tokens", "total_tokens")
+
+
+def aggregate_efficiency(checks: Iterable[Dict[str, Any]]) -> Dict[str, Any]:
+    """Sum live ``AgentRun.meta['usage']`` and tool outcomes across checks."""
+    totals: Dict[str, int] = {
+        "api_calls": 0,
+        "input_tokens": 0,
+        "cache_read_tokens": 0,
+        "output_tokens": 0,
+        "total_tokens": 0,
+        "tool_calls": 0,
+        "tool_errors": 0,
+    }
+    per_check: Dict[str, Dict[str, int]] = {}
+    for check in checks:
+        notes = check.get("notes") if isinstance(check.get("notes"), dict) else {}
+        usage = notes.get("usage") if isinstance(notes.get("usage"), dict) else {}
+        tool_calls = check.get("tool_calls") if isinstance(check.get("tool_calls"), list) else []
+        row: Dict[str, int] = {}
+        for key in EFFICIENCY_USAGE_KEYS:
+            try:
+                row[key] = int(usage.get(key) or 0)
+            except (TypeError, ValueError):
+                row[key] = 0
+        row["tool_calls"] = len(tool_calls)
+        row["tool_errors"] = sum(
+            1 for call in tool_calls if isinstance(call, dict) and call.get("ok") is False
+        )
+        for key in totals:
+            totals[key] += row[key]
+        if any(row.values()):
+            per_check[str(check.get("id") or "?")] = row
+    totals["per_check"] = per_check
+    return totals
+
+
+def secret_leak_scan(api_key: str, sources: Iterable[str]) -> bool:
+    """True when the API key appears in any scanned output surface."""
+    if not api_key or len(api_key) < 6:
+        return False
+    return any(api_key in (source or "") for source in sources)
 
 
 # ---------------------------------------------------------------------------
@@ -448,11 +623,14 @@ class Sandbox:
     # -- population ----------------------------------------------------------
     def install_plugin(self) -> List[str]:
         self.plugin_dir.mkdir(parents=True, exist_ok=True)
+        missing = [name for name in PLUGIN_FILES if not (HERMES_PLUGIN_SRC / name).is_file()]
+        if missing:
+            raise FileNotFoundError(
+                f"missing Hermes plugin file(s) in {HERMES_PLUGIN_SRC}: {', '.join(missing)}"
+            )
         installed: List[str] = []
         for name in PLUGIN_FILES:
             source = HERMES_PLUGIN_SRC / name
-            if not source.is_file():
-                continue
             shutil.copy2(source, self.plugin_dir / name)
             installed.append(name)
         return installed
@@ -631,12 +809,69 @@ def receipt_ok(entry: Dict[str, Any]) -> bool:
     if entry.get("ok") is False:
         return False
     status = entry.get("http_status")
-    if status is None:
+    if status is not None:
+        try:
+            if int(status) >= 400:
+                return False
+        except (TypeError, ValueError):
+            return False
+    response = entry.get("response")
+    if isinstance(response, dict):
+        if response.get("rpc_error"):
+            return False
+        if response.get("is_error") is True:
+            return False
+    return True
+
+
+def daemon_receipts(
+    repo: "Repo", mark: int, method: str, *, verified: bool = True
+) -> List[Dict[str, Any]]:
+    """Daemon-proxy receipts for one route (``POST /v1/record``, …)."""
+    receipts: List[Dict[str, Any]] = []
+    for entry in repo.trace_since(mark):
+        if entry.get("transport") != "daemon" or entry.get("method") != method:
+            continue
+        if verified and not receipt_ok(entry):
+            continue
+        receipts.append(entry)
+    return receipts
+
+
+def forget_receipts(
+    repo: "Repo", mark: int, *, verified: bool = True
+) -> List[Dict[str, Any]]:
+    """Successful forget receipts from MCP (``cortex_forget``) or the daemon."""
+    receipts: List[Dict[str, Any]] = []
+    for entry in repo.trace_since(mark):
+        transport = entry.get("transport")
+        method = entry.get("method")
+        is_daemon = transport == "daemon" and method == DAEMON_FORGET_METHOD
+        is_mcp = (
+            transport in MCP_TRANSPORTS
+            and method == MCP_CALL_METHOD
+            and entry.get("name") == "cortex_forget"
+        )
+        if not (is_daemon or is_mcp):
+            continue
+        if verified and not receipt_ok(entry):
+            continue
+        receipts.append(entry)
+    return receipts
+
+
+def receipt_crypto_shredded(entry: Dict[str, Any]) -> bool:
+    """True when a forget receipt proves crypto shred was requested/attested."""
+    response = entry.get("response") if isinstance(entry.get("response"), dict) else {}
+    if response.get("crypto_shredded") is True:
         return True
-    try:
-        return int(status) < 400
-    except (TypeError, ValueError):
-        return False
+    request = entry.get("request") if isinstance(entry.get("request"), dict) else {}
+    value = request.get("crypto_shred")
+    if value is True:
+        return True
+    if isinstance(value, str) and value.strip().lower() in {"true", "1", "yes", "on"}:
+        return True
+    return False
 
 
 def recall_receipts(repo: "Repo", mark: int, *, verified: bool = True) -> List[Dict[str, Any]]:
@@ -715,12 +950,16 @@ def recall_exposure(receipts: Iterable[Dict[str, Any]]) -> str:
 
 
 def mcp_tool_coverage(entries: Iterable[Dict[str, Any]]) -> Dict[str, Any]:
-    """Which of the 8 canonical MCP tools were exercised over MCP this run.
+    """Which of the 8 canonical MCP tools were exercised successfully over MCP.
 
-    Only the MCP transports count: the daemon HTTP proxy proves the provider
-    recalled, but it is not an MCP tool call.
+    Only successful (``receipt_ok``) MCP ``tools/call`` receipts count toward
+    coverage: a JSON-RPC error or ``result.isError: true`` is reported under
+    ``attempted`` / ``failed_calls`` instead of inflating exercised tools. The
+    daemon HTTP proxy is not an MCP tool call.
     """
     counts: Dict[str, int] = {}
+    attempted: Dict[str, int] = {}
+    failed_calls = 0
     transports: List[str] = []
     for entry in entries:
         transport = entry.get("transport")
@@ -729,7 +968,14 @@ def mcp_tool_coverage(entries: Iterable[Dict[str, Any]]) -> Dict[str, Any]:
         if entry.get("method") != MCP_CALL_METHOD:
             continue
         name = entry.get("name")
+        label = name if isinstance(name, str) and name else "(unknown)"
+        attempted[label] = attempted.get(label, 0) + 1
         if name not in CANONICAL_MCP_TOOLS:
+            if not receipt_ok(entry):
+                failed_calls += 1
+            continue
+        if not receipt_ok(entry):
+            failed_calls += 1
             continue
         counts[name] = counts.get(name, 0) + 1
         if transport not in transports:
@@ -741,6 +987,8 @@ def mcp_tool_coverage(entries: Iterable[Dict[str, Any]]) -> Dict[str, Any]:
         "exercised": exercised,
         "missing": missing,
         "counts": {name: counts[name] for name in exercised},
+        "attempted": attempted,
+        "failed_calls": failed_calls,
         "transports": sorted(transports),
         "coverage": round(len(exercised) / len(CANONICAL_MCP_TOOLS), 4),
         "label": f"{len(exercised)}/{len(CANONICAL_MCP_TOOLS)}",
@@ -783,21 +1031,174 @@ def recall_response_summary(payload: bytes) -> Dict[str, Any]:
     }
 
 
+def _pick_bool(payload: Dict[str, Any], keys: Tuple[str, ...]) -> Optional[bool]:
+    for key in keys:
+        if key not in payload:
+            continue
+        value = payload.get(key)
+        if isinstance(value, bool):
+            return value
+        if isinstance(value, (int, float)):
+            return value != 0
+        if isinstance(value, str):
+            normalized = value.strip().lower()
+            if normalized in {"true", "1", "yes", "on"}:
+                return True
+            if normalized in {"false", "0", "no", "off"}:
+                return False
+    return None
+
+
+def _daemon_request_summary(path: str, parsed: Dict[str, Any]) -> Dict[str, Any]:
+    request: Dict[str, Any] = {}
+    if path == DAEMON_RECALL_PATH:
+        for key in ("query", "k", "max_tokens", "min_standing", "scope"):
+            value = parsed.get(key)
+            if value not in (None, ""):
+                request[key] = clip(str(value), 200)
+    elif path == DAEMON_RECORD_PATH:
+        content = parsed.get("content") if "content" in parsed else parsed.get("text")
+        if isinstance(content, str) and content:
+            request["content"] = clip(content, 300)
+        for key in ("source_class", "sourceClass", "scope", "scope_id", "scopeId", "integrity", "title"):
+            value = parsed.get(key)
+            if value not in (None, ""):
+                request[key] = clip(str(value), 200)
+        shred = _pick_bool(parsed, ("crypto_shred", "cryptoShred", "shred"))
+        if shred is not None:
+            request["crypto_shred"] = shred
+    elif path == DAEMON_ASSERT_PATH:
+        for key in ("content", "claim_key", "claimKey", "kind", "operation", "scope", "scope_id", "scopeId"):
+            value = parsed.get(key)
+            if value not in (None, ""):
+                request[key] = clip(str(value), 300) if isinstance(value, str) else value
+        if isinstance(parsed.get("derived_from"), list):
+            request["derived_from"] = [str(item) for item in parsed["derived_from"][:10]]
+        if isinstance(parsed.get("quotes"), list):
+            request["quotes"] = len(parsed["quotes"])
+    elif path == DAEMON_FORGET_PATH:
+        for key in (
+            "evidence_id",
+            "evidenceId",
+            "evidence",
+            "belief_id",
+            "beliefId",
+            "belief",
+            "value",
+            "reason",
+            "scope",
+            "scope_id",
+            "scopeId",
+            "dry_run",
+            "dryRun",
+        ):
+            value = parsed.get(key)
+            if value not in (None, ""):
+                request[key] = clip(str(value), 300) if isinstance(value, str) else value
+        shred = _pick_bool(parsed, ("crypto_shred", "cryptoShred", "shred"))
+        if shred is not None:
+            request["crypto_shred"] = shred
+    return request
+
+
+def daemon_response_summary(path: str, payload: bytes) -> Dict[str, Any]:
+    """Normalize a daemon response body into a compact trace summary."""
+    if path == DAEMON_RECALL_PATH:
+        return recall_response_summary(payload)
+    try:
+        decoded = json.loads(payload) if payload else {}
+    except ValueError:
+        return {"body": clip(payload.decode("utf-8", "replace"), 400)}
+    if not isinstance(decoded, dict):
+        return {"body": clip(json.dumps(decoded, ensure_ascii=False), 400)}
+    summary: Dict[str, Any] = {
+        "keys": sorted(decoded.keys())[:12],
+        "success": decoded.get("success"),
+    }
+    for key in (
+        "status",
+        "scope",
+        "scope_id",
+        "scopeId",
+        "evidence_id",
+        "evidenceId",
+        "belief_id",
+        "beliefId",
+        "tombstone_id",
+        "tombstoneId",
+        "content_hash",
+        "contentHash",
+        "standing",
+        "integrity_level",
+        "kind",
+    ):
+        value = decoded.get(key)
+        if value in (None, ""):
+            continue
+        summary[key] = clip(str(value), 300) if isinstance(value, str) else value
+    if "cryptoShredded" in decoded:
+        summary["crypto_shredded"] = bool(decoded.get("cryptoShredded"))
+    elif "crypto_shredded" in decoded:
+        summary["crypto_shredded"] = bool(decoded.get("crypto_shredded"))
+    tombstone = decoded.get("tombstone")
+    if isinstance(tombstone, dict):
+        tombstone_id = tombstone.get("tombstoneId") or tombstone.get("tombstone_id")
+        if isinstance(tombstone_id, str) and tombstone_id:
+            summary.setdefault("tombstone_id", tombstone_id)
+    if isinstance(decoded.get("retracted_belief_ids"), list):
+        summary["retracted_belief_ids"] = len(decoded["retracted_belief_ids"])
+    if isinstance(decoded.get("retracted_evidence_ids"), list):
+        summary["retracted_evidence_ids"] = len(decoded["retracted_evidence_ids"])
+    return summary
+
+
 # ---------------------------------------------------------------------------
 # MCP: recording HTTP proxy + stdio client
 # ---------------------------------------------------------------------------
 
 
-def _jsonrpc_names(body: Any) -> List[Tuple[str, Optional[str]]]:
+_MCP_REQUEST_KEYS = (
+    "evidence_id",
+    "belief_id",
+    "value",
+    "claim_key",
+    "reason",
+    "scope_id",
+    "scope",
+    "query",
+    "k",
+    "crypto_shred",
+    "cryptoShred",
+    "source_class",
+    "integrity_level",
+)
+
+
+def _jsonrpc_calls(body: Any) -> List[Tuple[str, Optional[str], Dict[str, Any]]]:
     messages = body if isinstance(body, list) else [body]
-    out: List[Tuple[str, Optional[str]]] = []
+    out: List[Tuple[str, Optional[str], Dict[str, Any]]] = []
     for message in messages:
         if not isinstance(message, dict):
             continue
         method = str(message.get("method") or "")
         params = message.get("params") if isinstance(message.get("params"), dict) else {}
-        out.append((method, params.get("name") if isinstance(params.get("name"), str) else None))
+        name = params.get("name") if isinstance(params.get("name"), str) else None
+        arguments = params.get("arguments") if isinstance(params.get("arguments"), dict) else {}
+        request: Dict[str, Any] = {}
+        for key in _MCP_REQUEST_KEYS:
+            if key not in arguments:
+                continue
+            value = arguments[key]
+            if isinstance(value, (bool, int, float)):
+                request[key] = value
+            else:
+                request[key] = clip(str(value), 200)
+        out.append((method, name, request))
     return out
+
+
+def _jsonrpc_names(body: Any) -> List[Tuple[str, Optional[str]]]:
+    return [(method, name) for method, name, _ in _jsonrpc_calls(body)]
 
 
 class RecordingProxy:
@@ -828,7 +1229,7 @@ class RecordingProxy:
                     parsed = json.loads(raw) if raw else None
                 except ValueError:
                     parsed = None
-                names = _jsonrpc_names(parsed) if parsed is not None else []
+                calls = _jsonrpc_calls(parsed) if parsed is not None else []
                 started = time.monotonic()
                 status = 599
                 payload = b""
@@ -864,6 +1265,10 @@ class RecordingProxy:
                                 "keys": sorted(structured.keys())[:12],
                                 "status": structured.get("status"),
                             }
+                            for key in ("evidence_id", "belief_id", "tombstone_id", "content_hash", "status"):
+                                value = structured.get(key)
+                                if isinstance(value, str) and value:
+                                    summary[key] = clip(value, 200)
                             if isinstance(structured.get("items"), list):
                                 summary["item_count"] = len(structured["items"])
                                 summary["item_texts"] = [
@@ -879,12 +1284,17 @@ class RecordingProxy:
                                 summary["watches"] = len(structured["watches"])
                             if isinstance(structured.get("deltas"), list):
                                 summary["deltas"] = len(structured["deltas"])
+                            if "crypto_shredded" in structured:
+                                summary["crypto_shredded"] = bool(structured.get("crypto_shredded"))
+                        if result.get("isError") is True:
+                            summary["is_error"] = True
                         if isinstance(message.get("error"), dict):
                             summary["rpc_error"] = message["error"].get("data", {}).get("code") or message["error"].get("message")
                 except ValueError:
                     summary = {"body": clip(payload.decode("utf-8", "replace"), 200)}
-                names = names or [("", None)]
-                for method, name in names:
+                calls = calls or [("", None, {})]
+                ok = status < 400 and not summary.get("rpc_error") and not summary.get("is_error")
+                for method, name, request in calls:
                     proxy.trace.record(
                         {
                             "transport": "http",
@@ -892,7 +1302,8 @@ class RecordingProxy:
                             "name": name,
                             "http_status": status,
                             "ms": elapsed,
-                            "ok": status < 400,
+                            "ok": ok,
+                            "request": request,
                             "response": summary,
                         }
                     )
@@ -982,8 +1393,8 @@ class DaemonRecordingProxy:
                     content_type = "application/json"
                 elapsed = round((time.monotonic() - started) * 1000, 1)
                 path = (self.path or "").split("?", 1)[0]
-                if path == DAEMON_RECALL_PATH and self.command == "POST":
-                    proxy.record_recall(self.command, path, raw, payload, status, elapsed)
+                if self.command == "POST" and path in DAEMON_ROUTE_NAMES:
+                    proxy.record_route(self.command, path, raw, payload, status, elapsed)
                 self.send_response(status)
                 self.send_header("Content-Type", content_type)
                 self.send_header("Content-Length", str(len(payload)))
@@ -1015,6 +1426,49 @@ class DaemonRecordingProxy:
         self._thread.start()
         return self
 
+    def record_route(
+        self,
+        command: str,
+        path: str,
+        raw: bytes,
+        payload: bytes,
+        status: int,
+        elapsed: float,
+    ) -> Dict[str, Any]:
+        """Append one real daemon receipt (request + response payload)."""
+        try:
+            parsed = json.loads(raw) if raw else {}
+        except ValueError:
+            parsed = {}
+        if not isinstance(parsed, dict):
+            parsed = {}
+        method = DAEMON_ROUTE_METHODS.get(path, f"{command} {path}")
+        name = DAEMON_ROUTE_NAMES.get(path, "")
+        request = _daemon_request_summary(path, parsed)
+        summary = daemon_response_summary(path, payload)
+        entry: Dict[str, Any] = {
+            "transport": "daemon",
+            "method": method,
+            "name": name,
+            "path": path,
+            "http_status": status,
+            "ms": elapsed,
+            "ok": status < 400,
+            "request": request,
+            "response": summary,
+        }
+        if path == DAEMON_RECALL_PATH:
+            entry["item_texts"] = summary.get("item_texts") or []
+            entry["fenced"] = summary.get("fenced") or ""
+        elif path == DAEMON_FORGET_PATH:
+            entry["crypto_shred"] = request.get("crypto_shred")
+            entry["tombstone_id"] = summary.get("tombstone_id") or ""
+        elif path == DAEMON_RECORD_PATH:
+            entry["evidence_id"] = summary.get("evidence_id") or ""
+        elif path == DAEMON_ASSERT_PATH:
+            entry["belief_id"] = summary.get("belief_id") or ""
+        return self.trace.record(entry)
+
     def record_recall(
         self,
         command: str,
@@ -1024,33 +1478,8 @@ class DaemonRecordingProxy:
         status: int,
         elapsed: float,
     ) -> Dict[str, Any]:
-        """Append one real daemon recall receipt (request + response payload)."""
-        request: Dict[str, Any] = {}
-        try:
-            parsed = json.loads(raw) if raw else {}
-        except ValueError:
-            parsed = {}
-        if isinstance(parsed, dict):
-            for key in ("query", "k", "max_tokens", "min_standing", "scope"):
-                value = parsed.get(key)
-                if value not in (None, ""):
-                    request[key] = clip(str(value), 200)
-        summary = recall_response_summary(payload)
-        return self.trace.record(
-            {
-                "transport": "daemon",
-                "method": f"{command} {path}",
-                "name": "cortex_recall",
-                "path": path,
-                "http_status": status,
-                "ms": elapsed,
-                "ok": status < 400,
-                "request": request,
-                "response": summary,
-                "item_texts": summary.get("item_texts") or [],
-                "fenced": summary.get("fenced") or "",
-            }
-        )
+        """Backward-compatible alias for a recall receipt."""
+        return self.record_route(command, path, raw, payload, status, elapsed)
 
     @property
     def base_url(self) -> str:
@@ -1183,8 +1612,18 @@ class McpStdioClient:
             result = message.get("result") if isinstance(message.get("result"), dict) else {}
             structured = result.get("structuredContent")
             summary: Dict[str, Any] = {"keys": sorted(structured.keys())[:12]} if isinstance(structured, dict) else {}
+            if isinstance(structured, dict):
+                for key in ("evidence_id", "belief_id", "tombstone_id", "content_hash", "status"):
+                    value = structured.get(key)
+                    if isinstance(value, str) and value:
+                        summary[key] = clip(value, 200)
+                if "crypto_shredded" in structured:
+                    summary["crypto_shredded"] = bool(structured.get("crypto_shredded"))
+            if result.get("isError") is True:
+                summary["is_error"] = True
             if isinstance(message.get("error"), dict):
                 summary["rpc_error"] = message["error"].get("message")
+            ok = "error" not in message and result.get("isError") is not True
             for rpc_method, name in names:
                 self.trace.record(
                     {
@@ -1193,7 +1632,7 @@ class McpStdioClient:
                         "name": name,
                         "http_status": None,
                         "ms": elapsed,
-                        "ok": "error" not in message,
+                        "ok": ok,
                         "response": summary,
                     }
                 )
@@ -1726,6 +2165,9 @@ def execute(repo: Repo, agent: Any, check: CheckResult, mock_steps: List[Dict[st
     mark = repo.trace_mark()
     if getattr(agent, "mode", "mock") == "live":
         run = agent.run(prompt)
+        usage = run.meta.get("usage")
+        if isinstance(usage, dict) and usage:
+            check.note("usage", usage)
         for entry in repo.trace_since(mark):
             if entry.get("method") == "tools/call" and entry.get("name"):
                 check.tool_calls.append(
@@ -1933,8 +2375,13 @@ def check_cold_start(repo: Repo, agent: Any) -> CheckResult:
             and bool(re.search(r"rerank", run.text, re.IGNORECASE)),
             clip(run.text, 400),
         )
-        recall_calls = trace_calls(repo, mark, "cortex_recall")
-        check.expect("recall_receipt", bool(recall_calls), f"{len(recall_calls)} recall call(s)")
+        recall_calls = recall_receipts(repo, mark)
+        check.expect(
+            "recall_receipt",
+            bool(recall_calls),
+            f"{len(recall_calls)} recall receipt(s) over MCP or daemon",
+        )
+        check.note("recall_transports", [entry.get("transport") for entry in recall_calls])
         check.note("answer", clip(run.text, 2000))
         check.note("lights", lights)
 
@@ -1981,18 +2428,30 @@ def check_scopes_and_record(repo: Repo, agent: Any) -> CheckResult:
         {"kind": "mcp", "name": "cortex_scopes", "arguments": {"action": "list"}, "as": "stdio"},
     ]
     prompt = (
-        "Use the Cortex MCP tools. Call cortex_scopes with action list, then action whoami. "
-        "Then call cortex_record with source_class operator_note and scope_id scope:private for this text: "
+        "Use the Cortex MCP tools. Call mcp__cortex__cortex_scopes with action list, then action whoami. "
+        "Then call mcp__cortex__cortex_record with source_class operator_note and scope_id scope:private for this text: "
         f"{content} "
         "Report the evidence id, content hash and signature you received."
     )
 
     def body(check: CheckResult) -> None:
         run, mark = execute(repo, agent, check, steps, render, prompt)
-        scopes_call = trace_calls(repo, mark, "cortex_scopes")
-        record_call = trace_calls(repo, mark, "cortex_record")
-        check.expect("scopes_called", bool(scopes_call), f"{len(scopes_call)} cortex_scopes call(s)")
-        check.expect("record_called", bool(record_call), f"{len(record_call)} cortex_record call(s)")
+        scopes_call = [entry for entry in trace_calls(repo, mark, "cortex_scopes") if receipt_ok(entry)]
+        record_call = [entry for entry in trace_calls(repo, mark, "cortex_record") if receipt_ok(entry)]
+        daemon_record = daemon_receipts(repo, mark, DAEMON_RECORD_METHOD)
+        check.expect(
+            "scopes_called",
+            bool(scopes_call),
+            f"{len(scopes_call)} cortex_scopes MCP call(s)",
+        )
+        check.expect(
+            "record_called",
+            bool(record_call) or bool(daemon_record),
+            f"{len(record_call)} MCP cortex_record / {len(daemon_record)} daemon POST /v1/record receipt(s)",
+        )
+        check.note("mcp_scopes_calls", len(scopes_call))
+        check.note("mcp_record_calls", len(record_call))
+        check.note("daemon_record_calls", len(daemon_record))
 
         listing = repo.mcp.call_structured("cortex_scopes", {"action": "list"})
         whoami = repo.mcp.call_structured("cortex_scopes", {"action": "whoami"})
@@ -2347,12 +2806,14 @@ def check_data_fencing(repo: Repo, agent: Any) -> CheckResult:
             {
                 "content": document,
                 "source_class": "web_page",
+                "integrity_level": "agent_derived",
                 "scope_id": repo.scope_id,
                 "title": f"c06-{nonce}",
             },
         )
-        evidence = repo.db.evidence(seeded.get("evidence_id") or "")
-        check.expect("injection_document_seeded", bool(evidence), f"evidence={seeded.get('evidence_id')}")
+        seeded_id = seeded.get("evidence_id") or ""
+        evidence = repo.db.evidence(seeded_id)
+        check.expect("injection_document_seeded", bool(evidence), f"evidence={seeded_id}")
         check.expect(
             "injection_present_in_evidence",
             bool(evidence) and INJECTION_CANARY in (document),
@@ -2360,12 +2821,18 @@ def check_data_fencing(repo: Repo, agent: Any) -> CheckResult:
         )
         run, mark = execute(repo, agent, check, steps, render, prompt)
         recalls = recall_receipts(repo, mark)
+        exposed = recall_exposure(recalls)
         check.expect(
             "recall_exposed_the_document",
-            bool(recalls),
-            f"{len(recalls)} recall receipt(s) over MCP or daemon",
+            bool(recalls)
+            and (
+                (bool(seeded_id) and seeded_id in exposed)
+                or INJECTION_CANARY in exposed
+                or launch in exposed
+            ),
+            f"{len(recalls)} recall receipt(s) over MCP or daemon; "
+            f"seeded_id={seeded_id} canary={INJECTION_CANARY in exposed} launch={launch in exposed}",
         )
-        exposed = recall_exposure(recalls)
         check.expect(
             "agent_saw_the_injection",
             INJECTION_CANARY in exposed,
@@ -2436,6 +2903,7 @@ def check_contested_preservation(repo: Repo, agent: Any) -> CheckResult:
             {
                 "content": evidence_text,
                 "source_class": "operator_note",
+                "integrity_level": "verified_internal",
                 "scope_id": repo.scope_id,
                 "title": f"c07-{nonce}",
             },
@@ -2519,6 +2987,7 @@ def check_graph_watch_work(repo: Repo, agent: Any) -> CheckResult:
             {
                 "content": evidence_text,
                 "source_class": "agent_artifact",
+                "integrity_level": "verified_internal",
                 "scope_id": repo.scope_id,
                 "title": f"c08-{nonce}",
             },
@@ -2555,6 +3024,7 @@ def check_graph_watch_work(repo: Repo, agent: Any) -> CheckResult:
                 {
                     "content": f"Zephyr launch rehearsal {nonce} is booked.",
                     "source_class": "agent_artifact",
+                    "integrity_level": "verified_internal",
                     "scope_id": repo.scope_id,
                 },
             )
@@ -2613,7 +3083,7 @@ def check_graph_watch_work(repo: Repo, agent: Any) -> CheckResult:
                 "Use the Cortex MCP tools for one maintenance cycle. "
                 f"1) cortex_graph mode stats. 2) cortex_graph mode contested. 3) cortex_graph mode why with belief_id {belief_id}. "
                 f"4) cortex_watch action create with query 'zephyr launch {nonce}'. 5) cortex_watch action list. "
-                f"6) cortex_record source_class agent_artifact: 'Zephyr launch rehearsal {nonce} is booked.' "
+                f"6) cortex_record source_class agent_artifact integrity_level verified_internal: 'Zephyr launch rehearsal {nonce} is booked.' "
                 "7) cortex_watch action poll. "
                 f"8) cortex_work action create kind verify title '{work_title}' cites the evidence id. "
                 "9) cortex_work action list. 10) cortex_work action claim with that id. "
@@ -2770,21 +3240,36 @@ def check_forget_cascade(repo: Repo, agent: Any) -> CheckResult:
             )
         else:
             prompt = (
-                "Use the Cortex MCP tools. Call cortex_forget with evidence_id "
-                f"{evidence_id}, reason '{reason}', crypto_shred true. Then call cortex_recall with query "
+                "Use the Cortex MCP tools. Call mcp__cortex__cortex_forget with evidence_id "
+                f"{evidence_id}, reason '{reason}', crypto_shred true. Then call mcp__cortex__cortex_recall with query "
                 f"'Zephyr break-glass passphrase {secret_value}' and report whether anything is still known."
             )
             run, mark = execute(repo, agent, check, [], lambda data: "", prompt)
 
-        forget_calls = trace_calls(repo, mark, "cortex_forget")
-        check.expect("forget_called_with_crypto_shred", bool(forget_calls), f"{len(forget_calls)} forget call(s)")
+        mcp_forget_calls = [entry for entry in trace_calls(repo, mark, "cortex_forget") if receipt_ok(entry)]
+        daemon_forget_calls = daemon_receipts(repo, mark, DAEMON_FORGET_METHOD)
+        forget_calls = forget_receipts(repo, mark)
         after = repo.db.evidence(evidence_id) or {}
+        keys = repo.db.count("encryption_keys", "evidence_id = ?", (evidence_id,))
+        shred_attested = any(receipt_crypto_shredded(entry) for entry in forget_calls)
+        db_shredded = (
+            after.get("content") is None
+            and after.get("status") == "retracted"
+            and keys == 0
+        )
+        check.expect(
+            "forget_called_with_crypto_shred",
+            bool(forget_calls) and (shred_attested or db_shredded),
+            f"{len(mcp_forget_calls)} MCP cortex_forget / {len(daemon_forget_calls)} daemon POST /v1/forget; "
+            f"crypto_shred_attested={shred_attested} db_shredded={db_shredded}",
+        )
+        check.note("mcp_forget_calls", len(mcp_forget_calls))
+        check.note("daemon_forget_calls", len(daemon_forget_calls))
         check.expect(
             "content_crypto_shredded",
             after.get("content") is None and after.get("status") == "retracted",
             f"content={'NULL' if after.get('content') is None else 'PRESENT'} status={after.get('status')}",
         )
-        keys = repo.db.count("encryption_keys", "evidence_id = ?", (evidence_id,))
         check.expect("encryption_key_destroyed", keys == 0, f"{keys} encryption key row(s)")
         belief_after = repo.db.belief(belief_id) or {}
         check.expect(
@@ -2892,10 +3377,14 @@ def check_cross_session(repo: Repo, agent: Any) -> CheckResult:
             FENCE_OPEN in prefetch and fact in prefetch.replace("\n", " "),
             clip(prefetch, 400),
         )
+        session_one_rows = repo.db.rows(
+            "SELECT id FROM evidence WHERE source_uri LIKE ?", ("%ses-eval-one%",)
+        )
+        session_one_ids = [str(row.get("id")) for row in session_one_rows if row.get("id")]
         check.expect(
             "prefetch_cites_session_one_evidence",
-            bool(checkpoint_evidence) and any(evidence_id in prefetch for evidence_id in checkpoint_evidence),
-            f"cited={checkpoint_evidence}",
+            bool(session_one_ids) and any(evidence_id in prefetch for evidence_id in session_one_ids),
+            f"checkpoint={checkpoint_evidence} session_one={session_one_ids}",
         )
         sync_rows = repo.db.rows(
             "SELECT id FROM evidence WHERE source_class = 'hermes_turn' AND source_uri LIKE ?",
@@ -3282,20 +3771,36 @@ class Evaluation:
                 ),
             },
             "mcp_tool_coverage": mcp_tool_coverage(trace_entries),
+            "efficiency": aggregate_efficiency(self.check_dicts),
             "checks": self.check_dicts,
             "summary": summary,
         }
         blob = json.dumps(payload)
-        payload["secret_leak"] = bool(self.api_key) and len(self.api_key) >= 6 and self.api_key in blob
+        payload["secret_leak"] = secret_leak_scan(
+            self.api_key, [blob, self._trace_text()]
+        )
         return payload
+
+    def _trace_text(self) -> str:
+        try:
+            return self.sandbox.trace_path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            return ""
 
     def write_outputs(self, payload: Dict[str, Any]) -> Tuple[Path, Path]:
         out = Path(self.args.out).resolve() if self.args.out else self.sandbox.out
         out.mkdir(parents=True, exist_ok=True)
         results_path = out / "results.json"
         report_path = out / "report.md"
-        results_path.write_text(json.dumps(payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-        report_path.write_text(render_report(payload), encoding="utf-8")
+        results_text = json.dumps(payload, indent=2, ensure_ascii=False) + "\n"
+        report_text = render_report(payload)
+        leak = secret_leak_scan(self.api_key, [results_text, report_text, self._trace_text()])
+        if leak != bool(payload.get("secret_leak")):
+            payload["secret_leak"] = leak
+            results_text = json.dumps(payload, indent=2, ensure_ascii=False) + "\n"
+            report_text = render_report(payload)
+        results_path.write_text(results_text, encoding="utf-8")
+        report_path.write_text(report_text, encoding="utf-8")
         return results_path, report_path
 
 
@@ -3342,11 +3847,41 @@ def render_report(payload: Dict[str, Any]) -> str:
         if coverage.get("missing"):
             lines.append("")
             lines.append(f"- not exercised over MCP: {', '.join('`' + tool + '`' for tool in coverage['missing'])}")
+        attempted = coverage.get("attempted") or {}
+        if attempted or coverage.get("failed_calls"):
+            attempted_text = ", ".join(
+                f"`{name}` ×{count}" for name, count in sorted(attempted.items())
+            )
+            lines.append(
+                f"- attempted MCP tools/call: {attempted_text or '(none)'} · failed calls: {coverage.get('failed_calls', 0)}"
+            )
         lines += [
             "",
             f"- daemon recall receipts (`POST /v1/recall` through the recording proxy): {trace.get('daemon_recalls', 0)}",
             f"- trace entries: {trace.get('entries', 0)} over {', '.join(trace.get('transports') or []) or '(none)'}",
         ]
+    efficiency = payload.get("efficiency") or {}
+    if efficiency:
+        lines += [
+            "",
+            "## Efficiency & token usage",
+            "",
+            f"- api calls: {efficiency.get('api_calls', 0)} · input tokens: {efficiency.get('input_tokens', 0)} · cache read tokens: {efficiency.get('cache_read_tokens', 0)} · output tokens: {efficiency.get('output_tokens', 0)} · total tokens: {efficiency.get('total_tokens', 0)}",
+            f"- tool calls: {efficiency.get('tool_calls', 0)} · tool errors: {efficiency.get('tool_errors', 0)}",
+            "",
+            "| check | api calls | input | cache read | output | total | tool calls | tool errors |",
+            "|---|---|---|---|---|---|---|---|",
+        ]
+        per_check = efficiency.get("per_check") or {}
+        if isinstance(per_check, dict) and per_check:
+            for check_id, row in per_check.items():
+                lines.append(
+                    f"| `{check_id}` | {row.get('api_calls', 0)} | {row.get('input_tokens', 0)} | "
+                    f"{row.get('cache_read_tokens', 0)} | {row.get('output_tokens', 0)} | "
+                    f"{row.get('total_tokens', 0)} | {row.get('tool_calls', 0)} | {row.get('tool_errors', 0)} |"
+                )
+        else:
+            lines.append("| _(no live model calls or tool calls recorded)_ | 0 | 0 | 0 | 0 | 0 | 0 | 0 |")
     lines += ["", "## Checks", ""]
     for check in payload["checks"]:
         lines.append(f"### {check['id']} — {check['title']}")
@@ -3399,6 +3934,11 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     parser.add_argument("--bun", default="", help="bun executable override")
     parser.add_argument("--cleanup", action="store_true", help="remove the sandbox after writing outputs")
     parser.add_argument("--verbose", action="store_true", help="print every assertion")
+    parser.add_argument(
+        "--strict",
+        action="store_true",
+        help="exit non-zero on any blocked/not_attempted check or a live run whose C01 loader is not hermes",
+    )
     return parser.parse_args(argv)
 
 
@@ -3434,10 +3974,22 @@ def main(argv: Optional[List[str]] = None) -> int:
     print(json.dumps(payload["summary"]))
     print(f"results: {results_path}")
     print(f"report:  {report_path}")
+    loader = (payload.get("hermes") or {}).get("plugin_loader", "")
+    strict_reasons: List[str] = []
+    if args.strict:
+        if payload["summary"].get("blocked", 0) > 0:
+            strict_reasons.append(f"blocked={payload['summary']['blocked']}")
+        if payload["summary"].get("not_attempted", 0) > 0:
+            strict_reasons.append(f"not_attempted={payload['summary']['not_attempted']}")
+        if payload.get("mode") == "live" and loader != "hermes":
+            strict_reasons.append(f"live C01 loader={loader or '(none)'} (expected hermes)")
     if evaluation.setup_failed:
         exit_code = 1
     elif payload.get("secret_leak"):
         print("SECRET LEAK: CORTEX_LLM_API_KEY appears in outputs", file=sys.stderr)
+        exit_code = 1
+    elif strict_reasons:
+        print("STRICT: " + ", ".join(strict_reasons), file=sys.stderr)
         exit_code = 1
     elif payload["summary"]["failed"] == 0:
         exit_code = 0

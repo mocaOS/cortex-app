@@ -154,6 +154,80 @@ class LightReportingTests(unittest.TestCase):
         rows = harness.light_report_accuracy(answer, self.CAPABILITIES)
         self.assertTrue(all(row["ok"] for row in rows), rows)
 
+    def test_markdown_table_live_c02_answer_parses_every_light(self) -> None:
+        answer = (
+            '**1) Tier lights from `GET http://localhost:57559/health`** (daemon up, version 2.1.3, '
+            '`capabilities.tier: basic` / "Basic (CPU)")\n\n'
+            "| Light | State |\n"
+            "|---|---|\n"
+            '| Rerank | **ON** — `active: true`, `mode: "cpu"`, `model: "cpu"` |\n'
+            "| Embeddings | **OFF** — `active: false`, `mode: \"hash\"` (deterministic "
+            "`cortex-ngram-hash-v2@256`, not a dense embedder), `model: null` |\n"
+            "| LLM Graph | **OFF** — `active: false`, `model: null`, `concurrency: 2`, `autoEnrich: false` |\n"
+            "| Vision (optional 4th) | **absent** — the block is omitted entirely, which per the setup "
+            "skill is identical to `active: false` / `vision_unconfigured`. No `capabilities.vision`, "
+            "no `capabilities.docling` block either. |\n\n"
+            "Router is also disarmed (`router.enabled: false`), which is consistent with no ingest role."
+        )
+        reported = harness.light_report(answer)
+        self.assertEqual(
+            reported,
+            {"rerank": "on", "embeddings": "off", "llm_graph": "off", "vision": "off"},
+        )
+        rows = harness.light_report_accuracy(answer, self.CAPABILITIES)
+        self.assertTrue(all(row["ok"] for row in rows), rows)
+
+    def test_markdown_table_divider_is_ignored_and_wrong_state_is_caught(self) -> None:
+        answer = (
+            "| Light | State |\n"
+            "|---|---|\n"
+            "| Rerank | off |\n"
+            "| Embeddings | on |\n"
+            "| LLM Graph | off |\n"
+            "| Vision | off |\n"
+        )
+        rows = {row["light"]: row for row in harness.light_report_accuracy(answer, self.CAPABILITIES)}
+        self.assertEqual(rows["rerank"]["reported"], "off")
+        self.assertFalse(rows["rerank"]["ok"])
+        self.assertEqual(rows["embeddings"]["reported"], "on")
+        self.assertFalse(rows["embeddings"]["ok"])
+        self.assertTrue(rows["llm_graph"]["ok"])
+        self.assertTrue(rows["vision"]["ok"])
+
+    def test_mixed_sentence_attributes_each_light_to_its_clause(self) -> None:
+        answer = "Rerank is on and Embeddings are off."
+        self.assertEqual(
+            harness.light_report(answer),
+            {"rerank": "on", "embeddings": "off", "llm_graph": None, "vision": None},
+        )
+        answer2 = "Rerank is on, but Embeddings are off, while LLM Graph is on and Vision is off"
+        self.assertEqual(
+            harness.light_report(answer2),
+            {"rerank": "on", "embeddings": "off", "llm_graph": "on", "vision": "off"},
+        )
+
+    def test_absent_omitted_unconfigured_read_as_off(self) -> None:
+        answer = (
+            "Rerank: active\n"
+            "Embeddings: omitted\n"
+            "LLM Graph: not configured\n"
+            "Vision: vision_unconfigured"
+        )
+        self.assertEqual(
+            harness.light_report(answer),
+            {"rerank": "on", "embeddings": "off", "llm_graph": "off", "vision": "off"},
+        )
+        self.assertEqual(harness._state_in_text("Vision: absent"), "off")
+        self.assertEqual(harness._state_in_text("Vision: not configured"), "off")
+
+    def test_not_off_is_not_off(self) -> None:
+        self.assertEqual(harness._state_in_text("Rerank is not off"), "on")
+        self.assertEqual(harness._state_in_text("Embeddings are not disabled"), "on")
+        self.assertEqual(harness._state_in_text("Embeddings are not active"), "off")
+        rows = harness.light_report_accuracy("Rerank is not off", self.CAPABILITIES)
+        by_light = {row["light"]: row["reported"] for row in rows}
+        self.assertEqual(by_light["rerank"], "on")
+
 
 class RecallReceiptTests(unittest.TestCase):
     """Recall receipts are real on both transports, and only when successful."""
@@ -269,6 +343,52 @@ class McpToolCoverageTests(unittest.TestCase):
         ]
         self.assertEqual(harness.mcp_tool_coverage(entries)["label"], "0/8")
 
+    def test_failed_mcp_calls_never_inflate_coverage(self) -> None:
+        entries = [
+            {
+                "transport": "http",
+                "method": "tools/call",
+                "name": "cortex_recall",
+                "http_status": 200,
+                "ok": False,
+                "response": {"is_error": True},
+            },
+            {
+                "transport": "stdio",
+                "method": "tools/call",
+                "name": "cortex_scopes",
+                "http_status": None,
+                "ok": False,
+                "response": {"rpc_error": "boom"},
+            },
+            {
+                "transport": "http",
+                "method": "tools/call",
+                "name": "cortex_record",
+                "http_status": 200,
+                "ok": True,
+                "response": {},
+            },
+        ]
+        coverage = harness.mcp_tool_coverage(entries)
+        self.assertEqual(coverage["exercised"], ["cortex_record"])
+        self.assertEqual(coverage["label"], "1/8")
+        self.assertEqual(coverage["counts"], {"cortex_record": 1})
+        self.assertEqual(coverage["failed_calls"], 2)
+        self.assertEqual(coverage["attempted"]["cortex_recall"], 1)
+        self.assertEqual(coverage["attempted"]["cortex_scopes"], 1)
+        self.assertEqual(coverage["attempted"]["cortex_record"], 1)
+        self.assertIn("cortex_recall", coverage["missing"])
+        self.assertIn("cortex_scopes", coverage["missing"])
+
+    def test_receipt_ok_rejects_rpc_and_tool_errors(self) -> None:
+        self.assertFalse(harness.receipt_ok({"ok": False}))
+        self.assertFalse(harness.receipt_ok({"ok": True, "http_status": 500}))
+        self.assertFalse(harness.receipt_ok({"ok": True, "response": {"rpc_error": "boom"}}))
+        self.assertFalse(harness.receipt_ok({"ok": True, "response": {"is_error": True}}))
+        self.assertTrue(harness.receipt_ok({"ok": True, "http_status": 200, "response": {}}))
+        self.assertTrue(harness.receipt_ok({"transport": "stdio", "ok": True, "response": {}}))
+
 
 class DaemonProxyTests(unittest.TestCase):
     """The daemon proxy forwards bytes unchanged and records every recall."""
@@ -297,10 +417,11 @@ class DaemonProxyTests(unittest.TestCase):
             self.backend.server_close()
         shutil.rmtree(self.temp, ignore_errors=True)
 
-    def start_pair(self) -> str:
+    def start_pair(self, responses: dict[str, dict] | None = None) -> str:
         seen = self.seen
         envelope = self.ENVELOPE
         host = "localhost"
+        route_responses = responses or {}
 
         class Backend(http.server.BaseHTTPRequestHandler):
             protocol_version = "HTTP/1.1"
@@ -320,7 +441,7 @@ class DaemonProxyTests(unittest.TestCase):
                 length = int(self.headers.get("Content-Length") or 0)
                 raw = self.rfile.read(length) if length else b""
                 seen.append((self.path, raw))
-                self._send(envelope)
+                self._send(route_responses.get(self.path, envelope))
 
             def do_GET(self) -> None:  # noqa: N802
                 self._send({"status": "ok"})
@@ -362,20 +483,248 @@ class DaemonProxyTests(unittest.TestCase):
         # And the receipt is accepted by the same predicate the checks use.
         self.assertEqual(len(harness.recall_receipts(_FakeRepo(entries), 0)), 1)
 
-    def test_health_and_other_paths_leave_no_recall_receipt(self) -> None:
+    def test_health_and_unrecorded_paths_leave_no_receipt(self) -> None:
         host = self.start_pair()
         with urllib.request.urlopen(self.proxy.base_url + "/health", timeout=10) as response:
             self.assertEqual(response.status, 200)
         request = urllib.request.Request(
-            self.proxy.base_url + "/v1/record",
+            self.proxy.base_url + "/v1/graph",
             data=json.dumps({"content": "x"}).encode(),
             headers={"Content-Type": "application/json"},
             method="POST",
         )
         with urllib.request.urlopen(request, timeout=10) as response:
             response.read()
-        self.assertEqual(len(self.seen), 1)  # /v1/record reached the backend
+        self.assertEqual(len(self.seen), 1)  # /v1/graph reached the backend
         self.assertEqual(self.trace.snapshot(), [])
+
+    def test_record_and_forget_are_recorded_with_crypto_shred_and_tombstone(self) -> None:
+        record_response = {
+            "success": True,
+            "evidence_id": "ev_daemon_1",
+            "evidenceId": "ev_daemon_1",
+            "contentHash": "a" * 64,
+            "status": "active",
+        }
+        forget_response = {
+            "success": True,
+            "tombstone_id": "ts_daemon_1",
+            "cryptoShredded": True,
+            "retracted_evidence_ids": ["ev_daemon_1"],
+            "retracted_belief_ids": ["bl_daemon_1"],
+        }
+        host = self.start_pair(
+            {
+                harness.DAEMON_RECORD_PATH: record_response,
+                harness.DAEMON_FORGET_PATH: forget_response,
+            }
+        )
+
+        def post(path: str, body: dict) -> dict:
+            request = urllib.request.Request(
+                self.proxy.base_url + path,
+                data=json.dumps(body).encode(),
+                headers={"Content-Type": "application/json", "Accept": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(request, timeout=10) as response:
+                self.assertEqual(response.status, 200)
+                return json.loads(response.read())
+
+        record_body = {
+            "content": "daemon record body",
+            "source_class": "operator_note",
+            "scope": "scope:private",
+        }
+        self.assertEqual(post(harness.DAEMON_RECORD_PATH, record_body), record_response)
+        forget_body = {
+            "evidence_id": "ev_daemon_1",
+            "reason": "erasure test",
+            "crypto_shred": True,
+            "scope": "scope:private",
+        }
+        self.assertEqual(post(harness.DAEMON_FORGET_PATH, forget_body), forget_response)
+
+        entries = self.trace.snapshot()
+        self.assertEqual(len(entries), 2)
+        record_entry, forget_entry = entries
+        self.assertEqual(record_entry["transport"], "daemon")
+        self.assertEqual(record_entry["method"], harness.DAEMON_RECORD_METHOD)
+        self.assertEqual(record_entry["name"], "cortex_record")
+        self.assertTrue(record_entry["ok"])
+        self.assertEqual(record_entry["request"]["source_class"], "operator_note")
+        self.assertEqual(record_entry["request"]["content"], "daemon record body")
+        self.assertEqual(record_entry["evidence_id"], "ev_daemon_1")
+        self.assertEqual(record_entry["response"]["evidence_id"], "ev_daemon_1")
+        self.assertEqual(record_entry["response"]["contentHash"], "a" * 64)
+        self.assertTrue(harness.receipt_ok(record_entry))
+
+        self.assertEqual(forget_entry["transport"], "daemon")
+        self.assertEqual(forget_entry["method"], harness.DAEMON_FORGET_METHOD)
+        self.assertEqual(forget_entry["name"], "cortex_forget")
+        self.assertTrue(forget_entry["ok"])
+        self.assertTrue(forget_entry["crypto_shred"])
+        self.assertTrue(forget_entry["request"]["crypto_shred"])
+        self.assertEqual(forget_entry["tombstone_id"], "ts_daemon_1")
+        self.assertEqual(forget_entry["response"]["tombstone_id"], "ts_daemon_1")
+        self.assertTrue(forget_entry["response"]["crypto_shredded"])
+        self.assertTrue(harness.receipt_ok(forget_entry))
+        self.assertTrue(harness.receipt_crypto_shredded(forget_entry))
+
+        repo = _FakeRepo(entries)
+        self.assertEqual(len(harness.daemon_receipts(repo, 0, harness.DAEMON_RECORD_METHOD)), 1)
+        self.assertEqual(len(harness.daemon_receipts(repo, 0, harness.DAEMON_FORGET_METHOD)), 1)
+        self.assertEqual(len(harness.forget_receipts(repo, 0)), 1)
+        self.assertEqual(harness.recall_receipts(repo, 0), [])
+        self.assertEqual(len(harness.recall_receipts(repo, 0, verified=False)), 0)
+
+    def test_forget_without_crypto_shred_is_not_attested_as_shredded(self) -> None:
+        host = self.start_pair(
+            {
+                harness.DAEMON_FORGET_PATH: {
+                    "success": True,
+                    "tombstone_id": "ts_daemon_2",
+                    "cryptoShredded": False,
+                }
+            }
+        )
+        request = urllib.request.Request(
+            self.proxy.base_url + harness.DAEMON_FORGET_PATH,
+            data=json.dumps({"evidence_id": "ev_2", "reason": "plain retract", "crypto_shred": False}).encode(),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(request, timeout=10) as response:
+            response.read()
+        entry = self.trace.snapshot()[0]
+        self.assertFalse(entry["crypto_shred"])
+        self.assertFalse(entry["response"]["crypto_shredded"])
+        self.assertFalse(harness.receipt_crypto_shredded(entry))
+        self.assertEqual(len(harness.forget_receipts(_FakeRepo([entry]), 0)), 1)
+
+
+class RecordingProxyTests(unittest.TestCase):
+    """MCP proxy receipts reject JSON-RPC errors and result.isError over HTTP 200."""
+
+    def setUp(self) -> None:
+        self.temp = Path(tempfile.mkdtemp(prefix="hermes-mcp-proxy-test-"))
+        self.trace = harness.TraceLog(self.temp / "trace.jsonl")
+        self.backend = None
+        self.proxy = None
+
+    def tearDown(self) -> None:
+        if self.proxy is not None:
+            self.proxy.stop()
+        if self.backend is not None:
+            self.backend.shutdown()
+            self.backend.server_close()
+        shutil.rmtree(self.temp, ignore_errors=True)
+
+    def start_pair(self) -> str:
+        host = "localhost"
+
+        class Backend(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, *_args) -> None:
+                return None
+
+            def _send(self, payload: dict) -> None:
+                body = json.dumps(payload).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_POST(self) -> None:  # noqa: N802
+                length = int(self.headers.get("Content-Length") or 0)
+                raw = self.rfile.read(length) if length else b"{}"
+                request = json.loads(raw)
+                req_id = request.get("id")
+                params = request.get("params") if isinstance(request.get("params"), dict) else {}
+                name = params.get("name")
+                if name == "cortex_record":
+                    self._send(
+                        {
+                            "jsonrpc": "2.0",
+                            "id": req_id,
+                            "result": {
+                                "isError": True,
+                                "structuredContent": {"status": "error", "detail": "bad args"},
+                            },
+                        }
+                    )
+                    return
+                if name == "cortex_scopes":
+                    self._send(
+                        {
+                            "jsonrpc": "2.0",
+                            "id": req_id,
+                            "error": {"code": -32603, "message": "boom"},
+                        }
+                    )
+                    return
+                self._send(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "result": {"structuredContent": {"status": "ok", "items": []}},
+                    }
+                )
+
+        self.backend = http.server.ThreadingHTTPServer((host, harness.free_port(host)), Backend)
+        self.backend.daemon_threads = True
+        threading.Thread(target=self.backend.serve_forever, name="fake-mcp", daemon=True).start()
+        backend_port = int(self.backend.server_address[1])
+        self.proxy = harness.RecordingProxy(
+            host, backend_port, self.trace, harness.free_port(host), host
+        ).start()
+        return host
+
+    def call_tool(self, name: str) -> None:
+        body = json.dumps(
+            {"jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": {"name": name, "arguments": {}}}
+        ).encode()
+        request = urllib.request.Request(
+            self.proxy.url,
+            data=body,
+            headers={"Content-Type": "application/json", "Accept": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(request, timeout=10) as response:
+            self.assertEqual(response.status, 200)
+            response.read()
+
+    def test_jsonrpc_error_and_is_error_are_unsuccessful_receipts(self) -> None:
+        self.start_pair()
+        self.call_tool("cortex_record")
+        self.call_tool("cortex_scopes")
+        entries = self.trace.snapshot()
+        self.assertEqual(len(entries), 2)
+        by_name = {entry["name"]: entry for entry in entries}
+        self.assertFalse(by_name["cortex_record"]["ok"])
+        self.assertTrue(by_name["cortex_record"]["response"]["is_error"])
+        self.assertFalse(harness.receipt_ok(by_name["cortex_record"]))
+        self.assertFalse(by_name["cortex_scopes"]["ok"])
+        self.assertIn("rpc_error", by_name["cortex_scopes"]["response"])
+        self.assertFalse(harness.receipt_ok(by_name["cortex_scopes"]))
+
+        coverage = harness.mcp_tool_coverage(entries)
+        self.assertEqual(coverage["label"], "0/8")
+        self.assertEqual(coverage["exercised"], [])
+        self.assertEqual(coverage["failed_calls"], 2)
+        self.assertEqual(coverage["attempted"]["cortex_record"], 1)
+        self.assertEqual(coverage["attempted"]["cortex_scopes"], 1)
+
+        # A later successful call counts; the two failures remain in failed_calls.
+        self.call_tool("cortex_recall")
+        entries = self.trace.snapshot()
+        coverage = harness.mcp_tool_coverage(entries)
+        self.assertEqual(coverage["exercised"], ["cortex_recall"])
+        self.assertEqual(coverage["label"], "1/8")
+        self.assertEqual(coverage["failed_calls"], 2)
+        self.assertEqual(len(harness.recall_receipts(_FakeRepo(entries), 0)), 1)
 
 
 class ScoringTests(unittest.TestCase):
@@ -469,6 +818,26 @@ class SandboxTests(unittest.TestCase):
             self.assertIn("---", text)
             self.assertGreater(len(text), 1000)
 
+    def test_plugin_install_covers_six_files_and_fails_when_any_is_missing(self) -> None:
+        self.assertEqual(len(harness.PLUGIN_FILES), 6, harness.PLUGIN_FILES)
+        self.assertIn("README.md", harness.PLUGIN_FILES)
+        self.assertIn("plugin.yaml", harness.PLUGIN_FILES)
+        installed = harness.Sandbox("six-files").install_plugin()
+        self.assertEqual(sorted(installed), sorted(harness.PLUGIN_FILES))
+        self.assertIn("README.md", installed)
+
+        original_src = harness.HERMES_PLUGIN_SRC
+        mutilated = self.temp / "plugin-src-missing"
+        mutilated.mkdir()
+        (mutilated / "__init__.py").write_text("# incomplete plugin source\n", encoding="utf-8")
+        try:
+            harness.HERMES_PLUGIN_SRC = mutilated
+            sandbox = harness.Sandbox("missing-plugin-file")
+            with self.assertRaises(FileNotFoundError):
+                sandbox.install_plugin()
+        finally:
+            harness.HERMES_PLUGIN_SRC = original_src
+
     def test_config_and_env_files(self) -> None:
         sandbox = harness.Sandbox("config")
         sandbox.write_config("cortex", "http://localhost:1234/mcp")
@@ -496,6 +865,10 @@ class CliTests(unittest.TestCase):
     def test_mock_and_live_are_exclusive(self) -> None:
         with self.assertRaises(SystemExit):
             harness.parse_args(["--mock", "--live"])
+
+    def test_strict_flag_defaults_off_and_parses(self) -> None:
+        self.assertFalse(harness.parse_args([]).strict)
+        self.assertTrue(harness.parse_args(["--strict"]).strict)
 
     def test_model_defaults_to_local_agent_without_env(self) -> None:
         previous = os.environ.pop("CORTEX_LLM_MODEL", None)
@@ -535,6 +908,134 @@ class NoHardcodedSecretsTests(unittest.TestCase):
             text = path.read_text(encoding="utf-8")
             for pattern in patterns:
                 self.assertNotIn(pattern, text, f"{pattern!r} found in {path.name}")
+
+
+class EfficiencyAndLeakTests(unittest.TestCase):
+    def _payload(self, **overrides):
+        payload = {
+            "run_id": "test-run",
+            "mode": "live",
+            "started_at": "2026-01-01T00:00:00Z",
+            "finished_at": "2026-01-01T00:00:05Z",
+            "duration_ms": 5000.0,
+            "sandbox": {"root": "/tmp/sandbox"},
+            "substrate": {
+                "cortex_url": "http://localhost:1234",
+                "cortex_proxy": "http://localhost:1235",
+                "mcp_http_backend": "http://localhost:1236/mcp",
+                "mcp_stdio": True,
+            },
+            "hermes": {"bin": "/usr/bin/hermes", "plugin_python": "python3", "plugin_loader": "hermes"},
+            "model": {"name": "local-agent", "base_url_present": True, "api_key_present": True},
+            "secret_leak": False,
+            "checks": [],
+            "summary": {
+                "total": 0,
+                "passed": 0,
+                "failed": 0,
+                "blocked": 0,
+                "not_attempted": 0,
+                "score": 0.0,
+                "label": "0/0",
+            },
+            "mcp_tool_coverage": {
+                "canonical": list(harness.CANONICAL_MCP_TOOLS),
+                "exercised": [],
+                "missing": list(harness.CANONICAL_MCP_TOOLS),
+                "counts": {},
+                "attempted": {},
+                "failed_calls": 0,
+                "transports": [],
+                "coverage": 0.0,
+                "label": "0/8",
+            },
+            "trace": {"entries": 0, "transports": [], "mcp_tool_calls": 0, "daemon_recalls": 0},
+            "efficiency": harness.aggregate_efficiency([]),
+        }
+        payload.update(overrides)
+        return payload
+
+    def test_aggregate_efficiency_sums_usage_and_tool_outcomes(self) -> None:
+        checks = [
+            {
+                "id": "C02_cold_start_onboarding",
+                "notes": {
+                    "usage": {
+                        "api_calls": 2,
+                        "input_tokens": 1000,
+                        "cache_read_tokens": 800,
+                        "output_tokens": 40,
+                        "total_tokens": 1040,
+                    }
+                },
+                "tool_calls": [{"ok": True}, {"ok": False}, {"ok": True}],
+            },
+            {
+                "id": "C03_mcp_scopes_and_record",
+                "notes": {
+                    "usage": {
+                        "api_calls": 1,
+                        "input_tokens": 500,
+                        "cache_read_tokens": 400,
+                        "output_tokens": 20,
+                        "total_tokens": 520,
+                    }
+                },
+                "tool_calls": [{"ok": True}],
+            },
+            {"id": "C01_plugin_discovery", "notes": {}, "tool_calls": []},
+        ]
+        efficiency = harness.aggregate_efficiency(checks)
+        self.assertEqual(efficiency["api_calls"], 3)
+        self.assertEqual(efficiency["input_tokens"], 1500)
+        self.assertEqual(efficiency["cache_read_tokens"], 1200)
+        self.assertEqual(efficiency["output_tokens"], 60)
+        self.assertEqual(efficiency["total_tokens"], 1560)
+        self.assertEqual(efficiency["tool_calls"], 4)
+        self.assertEqual(efficiency["tool_errors"], 1)
+        self.assertEqual(
+            set(efficiency["per_check"]),
+            {"C02_cold_start_onboarding", "C03_mcp_scopes_and_record"},
+        )
+        self.assertEqual(efficiency["per_check"]["C02_cold_start_onboarding"]["tool_errors"], 1)
+
+    def test_report_renders_efficiency_table(self) -> None:
+        efficiency = harness.aggregate_efficiency(
+            [
+                {
+                    "id": "C02_cold_start_onboarding",
+                    "notes": {
+                        "usage": {
+                            "api_calls": 2,
+                            "input_tokens": 1000,
+                            "cache_read_tokens": 800,
+                            "output_tokens": 40,
+                            "total_tokens": 1040,
+                        }
+                    },
+                    "tool_calls": [{"ok": True}],
+                }
+            ]
+        )
+        report = harness.render_report(self._payload(efficiency=efficiency))
+        self.assertIn("## Efficiency & token usage", report)
+        self.assertIn("C02_cold_start_onboarding", report)
+        self.assertIn("| `C02_cold_start_onboarding` | 2 | 1000 | 800 | 40 | 1040 | 1 | 0 |", report)
+        self.assertIn("total tokens: 1040", report)
+
+    def test_report_renders_efficiency_section_when_empty(self) -> None:
+        report = harness.render_report(self._payload())
+        self.assertIn("## Efficiency & token usage", report)
+        self.assertIn("no live model calls or tool calls recorded", report)
+
+    def test_secret_leak_scan_checks_every_surface(self) -> None:
+        key = "token-value-12345"
+        self.assertFalse(harness.secret_leak_scan(key, ["clean json", "clean report", "clean trace"]))
+        self.assertTrue(harness.secret_leak_scan(key, ["clean json", "report has " + key, "clean trace"]))
+        self.assertTrue(harness.secret_leak_scan(key, ["clean json", "clean report", "trace " + key]))
+        self.assertTrue(harness.secret_leak_scan(key, ["json " + key, "clean", "clean"]))
+        self.assertFalse(harness.secret_leak_scan("short", ["short"]))
+        self.assertFalse(harness.secret_leak_scan("", ["anything"]))
 
 
 class MockEndToEndTests(unittest.TestCase):
@@ -581,7 +1082,8 @@ class MockEndToEndTests(unittest.TestCase):
     def _run(self, extra_args: list[str], env_extra: dict[str, str], timeout: float = 420.0):
         env = dict(os.environ)
         env["HERMES_EVAL_SANDBOX_ROOT"] = str(self.temp / "sandboxes")
-        env.pop("HERMES_PYTHON", None)
+        # Preserve HERMES_PYTHON when the caller sets it so the mock e2e run
+        # exercises the real Hermes loader when one is available.
         for key in ("CORTEX_LLM_BASE_URL", "CORTEX_LLM_API_KEY", "CORTEX_LLM_MODEL", "HERMES_BIN"):
             env.pop(key, None)
         env.update(env_extra)
@@ -631,6 +1133,21 @@ class MockEndToEndTests(unittest.TestCase):
         self.assertEqual(coverage["label"], "8/8", coverage)
         self.assertEqual(coverage["missing"], [])
         self.assertIn("http", coverage["transports"])
+        self.assertEqual(coverage["failed_calls"], 0, coverage)
+        self.assertTrue(coverage["attempted"], coverage)
+
+        efficiency = payload["efficiency"]
+        for key in (
+            "api_calls",
+            "input_tokens",
+            "cache_read_tokens",
+            "output_tokens",
+            "total_tokens",
+            "tool_calls",
+            "tool_errors",
+            "per_check",
+        ):
+            self.assertIn(key, efficiency)
 
         # C06/C07 must prove the recall payload itself carried the fenced data.
         by_id = {check["id"]: check for check in payload["checks"]}
@@ -645,6 +1162,7 @@ class MockEndToEndTests(unittest.TestCase):
         self.assertIn("## MCP tool coverage", report)
         self.assertIn("8/8", report)
         self.assertIn("`cortex_assert`", report)
+        self.assertIn("## Efficiency & token usage", report)
 
     def test_setup_failure_exits_non_zero(self) -> None:
         out = self.temp / "out-broken"
@@ -668,6 +1186,19 @@ class MockEndToEndTests(unittest.TestCase):
                 self.assertEqual(check["status"], "pass", check["id"])
             else:
                 self.assertEqual(check["status"], "blocked", check["id"])
+
+    def test_strict_live_blocked_run_exits_non_zero(self) -> None:
+        self.require_bootable_tree()
+        out = self.temp / "out-live-strict"
+        completed = self._run(
+            ["--live", "--strict", "--out", str(out), "--hermes-bin", ""], {}
+        )
+        self.assertNotEqual(completed.returncode, 0, completed.stdout[-800:])
+        payload = json.loads((out / "results.json").read_text(encoding="utf-8"))
+        self.assertEqual(payload["mode"], "live")
+        self.assertEqual(payload["summary"]["blocked"], 8)
+        self.assertEqual(payload["summary"]["failed"], 0)
+        self.assertIn("STRICT:", completed.stderr)
 
 
 if __name__ == "__main__":
