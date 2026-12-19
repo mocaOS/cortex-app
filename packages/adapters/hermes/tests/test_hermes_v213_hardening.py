@@ -784,5 +784,311 @@ class TestCliParity(ProviderTestBase):
         self.assertIs(False, flagged["sync_turns"])
 
 
+class TestForgetDryRunFailClosed(ProviderTestBase):
+    """P1-2: cortex_forget(dry_run=True) fails closed with zero HTTP calls."""
+
+    def test_dry_run_true_refuses_deletion_with_zero_http_calls(self) -> None:
+        provider = self.provider()
+        before = len(self.state.requests)
+        payload = json.loads(
+            provider.handle_tool_call(
+                "cortex_forget",
+                {
+                    "evidence_id": "ev_0001",
+                    "reason": "user asked to forget",
+                    "dry_run": True,
+                },
+            )
+        )
+        self.assertFalse(payload["success"])
+        self.assertEqual("unsupported_action", payload["code"])
+        self.assertIn("dry_run is not supported", payload["error"])
+        self.assertIn("refusing destructive deletion", payload["error"])
+        self.assertEqual(before, len(self.state.requests))
+        self.assertEqual(0, len(self.state.ops("/v1/forget")))
+        self.assertFalse(provider._session_had_forget)
+
+    def test_dry_run_false_or_absent_still_executes_forget(self) -> None:
+        provider = self.provider()
+        payload = json.loads(
+            provider.handle_tool_call(
+                "cortex_forget",
+                {
+                    "evidence_id": "ev_0001",
+                    "reason": "retracted",
+                    "dry_run": False,
+                },
+            )
+        )
+        self.assertTrue(payload["success"], payload)
+        self.assertEqual("ts_0001", payload["tombstone_id"])
+        self.assertEqual(1, len(self.state.ops("/v1/forget")))
+        self.assertTrue(provider._session_had_forget)
+
+
+class TestRetryAfterExposure(ProviderTestBase):
+    """P1-3: retry_after_s is exposed in client, tool envelope, status and CLI."""
+
+    @staticmethod
+    def _raise_429(method, path, body, timeout):
+        raise CortexError(
+            "cortex HTTP 429 on POST /v1/recall: slow down",
+            status=429,
+            code="rate_limited",
+            retry_after_s=45.0,
+        )
+
+    def test_client_circuit_status_exposes_retry_after_and_clears_on_success(self) -> None:
+        client = CortexClient(
+            CortexConfig(url=self.url, timeout_s=0.5, allow_cli_fallback=False)
+        )
+        client._http = self._raise_429  # type: ignore[assignment]
+        with self.assertRaises(CortexError) as caught:
+            client.recall("release train")
+        self.assertEqual(45.0, caught.exception.retry_after_s)
+        status = client.circuit_status()
+        self.assertEqual(45.0, status["retry_after_s"])
+
+        client._http = lambda method, path, body, timeout: {  # type: ignore
+            "status": "ok",
+            "items": [],
+        }
+        client.recall("release train")
+        self.assertNotIn("retry_after_s", client.circuit_status())
+
+    def test_tool_error_envelope_and_non_retry_error(self) -> None:
+        provider = self.provider()
+        client = provider._bind_client()
+        client._http = self._raise_429  # type: ignore[assignment]
+        payload = json.loads(
+            provider.handle_tool_call("cortex_recall", {"query": "anything"})
+        )
+        self.assertFalse(payload["success"])
+        self.assertEqual(429, payload["status"])
+        self.assertEqual("rate_limited", payload["code"])
+        self.assertEqual(45.0, payload["retry_after_s"])
+
+        def raise_500(method, path, body, timeout):
+            raise CortexError("store offline", status=500, code="unavailable")
+
+        client._http = raise_500  # type: ignore[assignment]
+        plain = json.loads(
+            provider.handle_tool_call("cortex_recall", {"query": "anything"})
+        )
+        self.assertFalse(plain["success"])
+        self.assertNotIn("retry_after_s", plain)
+
+    def test_recall_status_exposes_retry_after_when_present(self) -> None:
+        provider = self.provider()
+        client = provider._bind_client()
+        client._http = self._raise_429  # type: ignore[assignment]
+        with self.assertRaises(CortexError):
+            provider.recall("release train")
+        status = provider.recall_status()
+        self.assertEqual(45.0, status["retry_after_s"])
+
+        client._http = lambda method, path, body, timeout: {  # type: ignore
+            "status": "ok",
+            "items": [],
+        }
+        provider.recall("release train")
+        self.assertNotIn("retry_after_s", provider.recall_status())
+
+    def test_cli_failure_includes_retry_after_when_present(self) -> None:
+        exc = CortexError(
+            "slow down", status=429, code="rate_limited", retry_after_s=45.0
+        )
+        payload = cli._failure(exc)
+        self.assertEqual(45.0, payload["retry_after_s"])
+
+        zero = cli._failure(
+            CortexError(
+                "slow down", status=429, code="rate_limited", retry_after_s=0.0
+            )
+        )
+        self.assertEqual(0.0, zero["retry_after_s"])
+
+        plain = cli._failure(
+            CortexError("store offline", status=500, code="unavailable")
+        )
+        self.assertNotIn("retry_after_s", plain)
+
+    def test_cli_circuit_summary_includes_retry_after_when_present(self) -> None:
+        class _Stub:
+            def __init__(self, with_retry: bool) -> None:
+                self._with_retry = with_retry
+
+            def circuit_status(self):
+                status = {
+                    "transport": "http",
+                    "daemon_reachable": True,
+                    "circuit_state": "closed",
+                    "last_error": "slow down",
+                    "last_error_code": "rate_limited",
+                }
+                if self._with_retry:
+                    status["retry_after_s"] = 45.0
+                return status
+
+        summary = cli._circuit_summary(_Stub(True))
+        self.assertEqual(45.0, summary["retry_after_s"])
+        self.assertNotIn("retry_after_s", cli._circuit_summary(_Stub(False)))
+
+
+class TestRecordReceiptScope(ProviderTestBase):
+    """P2-6: cortex_record receipt and scope reflect the effective scope."""
+
+    def test_receipt_uses_server_effective_scope(self) -> None:
+        provider = self.provider()
+        self.state.record_response = {
+            "evidence": {"evidence_id": "ev_srv"},
+            "scope": "scope:server-resolved",
+        }
+        payload = json.loads(
+            provider.handle_tool_call(
+                "cortex_record", {"content": "note", "scope": "team"}
+            )
+        )
+        self.assertTrue(payload["success"], payload)
+        self.assertEqual("scope:server-resolved", payload["scope"])
+        self.assertIn(
+            "Recorded evidence ev_srv in scope scope:server-resolved.",
+            payload["receipt"],
+        )
+
+    def test_receipt_falls_back_to_argument_then_configured_scope(self) -> None:
+        provider = self.provider()
+        self.state.record_response = {"evidence": {"evidence_id": "ev_srv"}}
+        with_arg = json.loads(
+            provider.handle_tool_call(
+                "cortex_record", {"content": "note", "scope": "team"}
+            )
+        )
+        self.assertTrue(with_arg["success"], with_arg)
+        self.assertEqual("team", with_arg["scope"])
+        self.assertIn("Recorded evidence ev_srv in scope team.", with_arg["receipt"])
+
+        configured = json.loads(
+            provider.handle_tool_call("cortex_record", {"content": "note 2"})
+        )
+        self.assertTrue(configured["success"], configured)
+        self.assertEqual("private", configured["scope"])
+        self.assertIn(
+            "Recorded evidence ev_srv in scope private.", configured["receipt"]
+        )
+
+
+class TestCliFallbackForgetScope(unittest.TestCase):
+    """P2-7: unpinned by-id forget never forces CORTEX_SCOPE=private on CLI."""
+
+    class _Done:
+        returncode = 0
+        stdout = '{"tombstone": {"tombstone_id": "ts_1"}}'
+        stderr = ""
+
+    def _client(self, **overrides):
+        config_kwargs = {
+            "url": "http://127.0.0.1:8787",
+            "scope": "private",
+            "cli": "/bin/fake-cortex",
+            "allow_cli_fallback": True,
+        }
+        config_kwargs.update(overrides)
+        return CortexClient(CortexConfig(**config_kwargs))
+
+    def _capture(self, client, op, body):
+        captured = {}
+
+        def fake_run(command, **kwargs):
+            captured["command"] = command
+            captured["env"] = kwargs.get("env")
+            captured["input"] = kwargs.get("input")
+            return self._Done()
+
+        with mock.patch.object(client_module.subprocess, "run", side_effect=fake_run):
+            client._cli(op, body)
+        return captured
+
+    def test_unpinned_by_id_forget_does_not_force_scope_env(self) -> None:
+        client = self._client()
+        captured_call = {}
+
+        def fake_call(op, method, path, body, **kwargs):
+            captured_call.update(
+                {"op": op, "method": method, "path": path, "body": body}
+            )
+            return {}
+
+        client._call = fake_call  # type: ignore[assignment]
+        client.forget(evidence_id="ev_1", reason="retracted")
+        self.assertEqual("forget", captured_call["op"])
+        self.assertNotIn("scope", captured_call["body"])
+
+        captured = self._capture(client, "forget", captured_call["body"])
+        self.assertIsNone(captured["env"].get("CORTEX_SCOPE"))
+        self.assertNotIn("scope", json.loads(captured["input"]))
+
+    def test_explicit_scope_forget_and_other_writes_keep_scope_env(self) -> None:
+        client = self._client()
+        captured = self._capture(
+            client, "forget", {"reason": "retracted", "scope": "team"}
+        )
+        self.assertEqual("team", captured["env"].get("CORTEX_SCOPE"))
+
+        # Positive control: a record write still feeds the concrete default.
+        record = self._capture(client, "record", {"content": "note"})
+        self.assertEqual("private", record["env"].get("CORTEX_SCOPE"))
+
+    def test_pinned_profile_forget_still_honors_pin(self) -> None:
+        client = self._client(scope="team", scope_pinned=True)
+        captured = self._capture(client, "forget", {"reason": "retracted"})
+        self.assertEqual("team", captured["env"].get("CORTEX_SCOPE"))
+
+
+class TestTimeoutNonFiniteGuard(unittest.TestCase):
+    """P2-10: non-finite CORTEX_TIMEOUT_S falls back to default, not explicit."""
+
+    def test_non_finite_timeout_falls_back_to_default(self) -> None:
+        for raw in ("nan", "NaN", "inf", "+inf", "-inf", "Infinity", "-Infinity"):
+            with self.subTest(raw=raw):
+                config = CortexConfig.resolve(
+                    env={"CORTEX_TIMEOUT_S": raw}, sidecar={}
+                )
+                self.assertEqual(client_module.DEFAULT_TIMEOUT_S, config.timeout_s)
+                self.assertIs(False, config.timeout_explicit)
+                self.assertEqual(20.0, config.timeout_for("recall"))
+                self.assertEqual(15.0, config.timeout_for("forget"))
+
+        sidecar_config = CortexConfig.resolve(
+            env={}, sidecar={"timeout_s": "nan"}
+        )
+        self.assertEqual(client_module.DEFAULT_TIMEOUT_S, sidecar_config.timeout_s)
+        self.assertIs(False, sidecar_config.timeout_explicit)
+
+    def test_finite_positive_timeout_still_explicit(self) -> None:
+        config = CortexConfig.resolve(env={"CORTEX_TIMEOUT_S": "2.5"}, sidecar={})
+        self.assertEqual(2.5, config.timeout_s)
+        self.assertIs(True, config.timeout_explicit)
+        self.assertEqual(2.5, config.timeout_for("recall"))
+
+        for raw in ("0", "-1", "-inf", "abc"):
+            with self.subTest(raw=raw):
+                bad = CortexConfig.resolve(
+                    env={"CORTEX_TIMEOUT_S": raw}, sidecar={}
+                )
+                self.assertEqual(client_module.DEFAULT_TIMEOUT_S, bad.timeout_s)
+                self.assertIs(False, bad.timeout_explicit)
+
+
+class TestModuleExports(unittest.TestCase):
+    """P2-16: CortexRecallStatus is exported in __all__ and resolvable."""
+
+    def test_cortex_recall_status_in_all(self) -> None:
+        self.assertIn("CortexRecallStatus", plugin.__all__)
+        for name in plugin.__all__:
+            self.assertTrue(hasattr(plugin, name), name)
+        self.assertTrue(issubclass(plugin.CortexRecallStatus, dict))
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

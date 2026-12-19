@@ -421,11 +421,13 @@ def load_config(hermes_home: str = "") -> Dict[str, Any]:
 def save_config(values: Mapping[str, Any], hermes_home: str = "") -> Path:
     """Merge non-secret ``values`` into ``cortex.json`` atomically with mode 0600.
 
-    Secret keys, unknown keys (including any pre-existing ones in the file),
-    and ``None`` values are skipped without touching them; the existing file is
-    preserved for keys the panel did not send. A blank string for a boolean or
-    numeric key means "use the default", so any stored override of that key is
-    dropped instead of being persisted as ``False``/``0``.
+    Secret keys, unknown keys and ``None`` values in ``values`` are skipped.
+    Because the existing file is re-read through :func:`load_config` (which
+    filters to known non-secret keys), any pre-existing secret or unknown keys
+    in the sidecar are **stripped** when the file is rewritten; known
+    non-secret keys the panel did not send are preserved. A blank string for a
+    boolean or numeric key means "use the default", so any stored override of
+    that key is dropped instead of being persisted as ``False``/``0``.
 
     The write goes to a unique ``mkstemp`` file in the same directory, chmodded
     ``0600`` before any content is written, fsynced, then atomically replaced;

@@ -96,6 +96,7 @@ from __future__ import annotations
 import email.utils
 import ipaddress
 import json
+import math
 import os
 import re
 import shutil
@@ -580,10 +581,11 @@ class CortexConfig:
             except ValueError:
                 timeout_s = DEFAULT_TIMEOUT_S
             else:
-                timeout_explicit = timeout_s > 0
-            if timeout_s <= 0:
-                timeout_s = DEFAULT_TIMEOUT_S
-                timeout_explicit = False
+                if not math.isfinite(timeout_s) or timeout_s <= 0:
+                    timeout_s = DEFAULT_TIMEOUT_S
+                    timeout_explicit = False
+                else:
+                    timeout_explicit = True
 
         cli_path = _clean(cli) if cli is not None else (
             _clean(environ.get("CORTEX_CLI")) or _clean(side.get("cli"))
@@ -691,6 +693,8 @@ class CortexClient:
         self.last_transport = ""
         self.last_error = ""
         self.last_error_code = ""
+        #: Last parsed HTTP ``Retry-After`` delay (seconds), cleared on success.
+        self.last_retry_after_s: Optional[float] = None
 
     # -- circuit breaker (doc 21 §3) ----------------------------------------
 
@@ -725,7 +729,7 @@ class CortexClient:
                 open_until_iso = time.strftime(
                     "%Y-%m-%dT%H:%M:%SZ", time.gmtime(open_until_wall)
                 )
-        return {
+        status: Dict[str, Any] = {
             "transport": self.last_transport or "none",
             "daemon_reachable": self._daemon_reachable,
             "circuit_state": state,
@@ -735,6 +739,9 @@ class CortexClient:
             "last_error": _redact_text(self.last_error, self._config.api_key),
             "last_error_code": self.last_error_code,
         }
+        if self.last_retry_after_s is not None:
+            status["retry_after_s"] = self.last_retry_after_s
+        return status
 
     def _circuit_gate(self) -> str:
         """Classify what the next call may do, atomically.
@@ -829,6 +836,7 @@ class CortexClient:
             self._daemon_reachable = True
         self.last_error = ""
         self.last_error_code = ""
+        self.last_retry_after_s = None
 
     def _circuit_open_error(self) -> CortexError:
         with self._circuit_lock:
@@ -1196,6 +1204,7 @@ class CortexClient:
                     self._circuit_probe_inflight = False
                 self.last_error = str(error)
                 self.last_error_code = error.code
+                self.last_retry_after_s = error.retry_after_s
                 raise
             if error.timeout and ceiling_applied:
                 # Healthy-but-slow daemon on a tight ambient budget: record the
@@ -1379,7 +1388,14 @@ class CortexClient:
             elif self._config.scope_pinned:
                 scope_env = self._config.scope
             elif write_op:
-                scope_env = self._write_scope(None)
+                if op == "forget" and "scope" not in payload:
+                    # Unpinned by-id forget: the HTTP path deliberately omits
+                    # ``scope`` so the server resolves the target record's
+                    # owning scope. Do not force ``CORTEX_SCOPE=private`` into
+                    # the CLI child env either.
+                    scope_env = ""
+                else:
+                    scope_env = self._write_scope(None)
         if scope_env:
             env["CORTEX_SCOPE"] = scope_env
         else:

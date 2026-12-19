@@ -190,6 +190,9 @@ def _failure(exc: BaseException) -> Dict[str, Any]:
     transport = getattr(exc, "transport", "")
     if transport:
         payload["transport"] = transport
+    retry_after = getattr(exc, "retry_after_s", None)
+    if retry_after is not None:
+        payload["retry_after_s"] = retry_after
     return payload
 
 
@@ -199,7 +202,7 @@ def _circuit_summary(client: Any) -> Dict[str, Any]:
         status = client.circuit_status()
     except Exception:  # pragma: no cover - defensive
         status = {}
-    return {
+    summary: Dict[str, Any] = {
         "transport": status.get("transport", "none"),
         "daemon_reachable": status.get("daemon_reachable"),
         "circuit_state": status.get("circuit_state", "closed"),
@@ -208,6 +211,9 @@ def _circuit_summary(client: Any) -> Dict[str, Any]:
         "last_error": status.get("last_error", ""),
         "last_error_code": status.get("last_error_code", ""),
     }
+    if status.get("retry_after_s") is not None:
+        summary["retry_after_s"] = status.get("retry_after_s")
+    return summary
 
 
 _SECRET_QUERY_HINTS = (

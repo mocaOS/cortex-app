@@ -96,6 +96,7 @@ logger = logging.getLogger(__name__)
 __version__ = "2.1.3"
 __all__ = [
     "CortexMemoryProvider",
+    "CortexRecallStatus",
     "MemoryProvider",
     "register",
     "HERMES_RUNTIME",
@@ -1547,6 +1548,8 @@ class CortexMemoryProvider(MemoryProvider):
         else:
             payload["last_error"] = client_error
             payload["last_error_code"] = client_status.get("last_error_code", "")
+        if client_status.get("retry_after_s") is not None:
+            payload["retry_after_s"] = client_status.get("retry_after_s")
         return CortexRecallStatus(payload)
 
     def recall(self, query: str, *, k: int = 6, max_tokens: int = 1600,
@@ -2084,6 +2087,8 @@ class CortexMemoryProvider(MemoryProvider):
                 envelope["status"] = int(exc.status)
             if exc.transport:
                 envelope["transport"] = exc.transport
+            if exc.retry_after_s is not None:
+                envelope["retry_after_s"] = exc.retry_after_s
             return json.dumps(envelope)
         except Exception as exc:  # defensive: the host only needs a JSON string
             error_text = self._redact(str(exc))
@@ -2259,11 +2264,12 @@ class CortexMemoryProvider(MemoryProvider):
             return {"success": False, "error": "cortex returned no evidence id", "raw": response}
         with self._lock:
             self._prefetch_cache.clear()
+        effective_scope = response.get("scope") or scope or self._scope()
         result: Dict[str, Any] = {
             "success": True,
             "evidence_id": evidence_id,
-            "scope": response.get("scope", ""),
-            "receipt": f"Recorded evidence {evidence_id} in scope {self._scope()}.",
+            "scope": effective_scope,
+            "receipt": f"Recorded evidence {evidence_id} in scope {effective_scope}.",
         }
         for out_key, keys in (
             ("content_hash", ("contentHash", "content_hash")),
@@ -2371,6 +2377,19 @@ class CortexMemoryProvider(MemoryProvider):
         }
 
     def _tool_forget(self, args: Mapping[str, Any]) -> Dict[str, Any]:
+        if bool(args.get("dry_run")):
+            # The Hermes REST forget path has no dry-run mode: fail closed
+            # before any HTTP call instead of silently executing a real
+            # destructive deletion when the caller asked for a dry run.
+            return {
+                "success": False,
+                "code": "unsupported_action",
+                "error": (
+                    "dry_run is not supported on the Hermes REST forget tool "
+                    "(use canonical MCP cortex_forget for dry_run); "
+                    "refusing destructive deletion"
+                ),
+            }
         scope, scope_error = self._write_scope_from_args(args)
         if scope_error is not None:
             return scope_error
