@@ -9,13 +9,16 @@ when the CLI fallback was (or was not) used.
 
 from __future__ import annotations
 
+import email.utils
 import importlib
 import json
 import os
 import socket
+import threading
 import time
 import unittest
 import urllib.error
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -442,6 +445,226 @@ class TestHttpErrorsDoNotTripTheBreaker(ProviderTestBase):
         self.assertEqual("http", status["transport"])
 
 
+class _ErrorStatusServer:
+    """Minimal loopback HTTP server answering with a fixed error + headers."""
+
+    def __init__(self) -> None:
+        self.status = 429
+        self.payload = {
+            "success": False,
+            "error": "rate limited",
+            "code": "rate_limited",
+        }
+        self.headers: dict = {}
+        self.hits: list = []
+        owner = self
+
+        class _Handler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, *args: object) -> None:
+                return
+
+            def _respond(self) -> None:
+                length = int(self.headers.get("Content-Length") or 0)
+                if length:
+                    self.rfile.read(length)
+                owner.hits.append(self.path)
+                data = json.dumps(owner.payload).encode("utf-8")
+                self.send_response(owner.status)
+                for name, value in owner.headers.items():
+                    self.send_header(name, value)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+            do_GET = _respond
+            do_POST = _respond
+
+        self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+        self.httpd.daemon_threads = True
+        self.thread = threading.Thread(
+            target=self.httpd.serve_forever,
+            kwargs={"poll_interval": 0.02},
+            daemon=True,
+        )
+        self.url = f"http://127.0.0.1:{self.httpd.server_address[1]}"
+
+    def start(self) -> "_ErrorStatusServer":
+        self.thread.start()
+        return self
+
+    def stop(self) -> None:
+        self.httpd.shutdown()
+        self.httpd.server_close()
+
+
+class TestHttpErrorStatusClassification(unittest.TestCase):
+    """HTTP status answers are reachable, classified, and never trip the breaker."""
+
+    def setUp(self) -> None:
+        self.server = _ErrorStatusServer().start()
+        self.addCleanup(self.server.stop)
+
+    def _configure(
+        self,
+        status: int,
+        code: str,
+        *,
+        error: str = "request failed",
+        headers: dict = None,
+    ) -> None:
+        self.server.status = status
+        self.server.payload = {"success": False, "error": error, "code": code}
+        self.server.headers = dict(headers or {})
+
+    def _client(self, *, timeout_s: float = 0.5) -> "CortexClient":
+        return CortexClient(
+            CortexConfig(
+                url=self.server.url,
+                timeout_s=timeout_s,
+                timeout_explicit=True,
+                allow_cli_fallback=False,
+            )
+        )
+
+    @staticmethod
+    def _provider_with_client(client: "CortexClient"):
+        provider = plugin.CortexMemoryProvider()
+        provider._client = client
+        return provider
+
+    def test_http_401_unauthorized_state_keeps_breaker_closed(self) -> None:
+        self._configure(401, "unauthorized", error="invalid api key")
+        client = self._client()
+        with self.assertRaises(CortexError) as caught:
+            client.recall("release train")
+        self.assertEqual(401, caught.exception.status)
+        self.assertEqual("unauthorized", caught.exception.code)
+        status = client.circuit_status()
+        self.assertEqual("closed", status["circuit_state"])
+        self.assertIs(True, status["daemon_reachable"])
+        self.assertEqual(0, status["consecutive_failures"])
+
+        provider = self._provider_with_client(self._client())
+        self.assertEqual("", provider.prefetch("when do releases train leave?"))
+        recalled = provider.recall_status()
+        self.assertEqual("unauthorized", recalled["state"])
+        self.assertEqual("closed", recalled["circuit_state"])
+        self.assertIs(True, recalled["daemon_reachable"])
+
+    def test_http_403_forbidden_state_keeps_breaker_closed(self) -> None:
+        self._configure(403, "scope_forbidden", error="scope not readable")
+        client = self._client()
+        with self.assertRaises(CortexError) as caught:
+            client.recall("release train")
+        self.assertEqual(403, caught.exception.status)
+        self.assertEqual("scope_forbidden", caught.exception.code)
+        status = client.circuit_status()
+        self.assertEqual("closed", status["circuit_state"])
+        self.assertIs(True, status["daemon_reachable"])
+        self.assertEqual(0, status["consecutive_failures"])
+
+        provider = self._provider_with_client(self._client())
+        self.assertEqual("", provider.prefetch("when do releases train leave?"))
+        recalled = provider.recall_status()
+        self.assertEqual("forbidden", recalled["state"])
+        self.assertEqual("closed", recalled["circuit_state"])
+        self.assertIs(True, recalled["daemon_reachable"])
+
+    def test_http_429_retry_after_seconds_is_parsed_and_bounded(self) -> None:
+        self._configure(
+            429,
+            "rate_limited",
+            error="slow down",
+            headers={"Retry-After": "45"},
+        )
+        client = self._client()
+        with self.assertRaises(CortexError) as caught:
+            client.recall("release train")
+        error = caught.exception
+        self.assertEqual(429, error.status)
+        self.assertEqual("rate_limited", error.code)
+        self.assertEqual(45.0, error.retry_after_s)
+        status = client.circuit_status()
+        self.assertEqual("closed", status["circuit_state"])
+        self.assertIs(True, status["daemon_reachable"])
+        self.assertEqual(0, status["consecutive_failures"])
+
+        provider = self._provider_with_client(self._client())
+        query = "when do releases train leave?"
+        self.assertEqual("", provider.prefetch(query))
+        recalled = provider.recall_status()
+        self.assertEqual("rate_limited", recalled["state"])
+        self.assertEqual("closed", recalled["circuit_state"])
+        self.assertIs(True, recalled["daemon_reachable"])
+        key = provider._cache_key(query, "")
+        with provider._lock:
+            fail_until = provider._prefetch_fail_until[key]
+        remaining = fail_until - time.monotonic()
+        self.assertGreater(remaining, 40.0)
+        self.assertLessEqual(remaining, 46.0)
+        hits_before = len(self.server.hits)
+        self.assertEqual("", provider.prefetch(query))
+        self.assertEqual(hits_before, len(self.server.hits))
+
+    def test_retry_after_cooldown_is_bounded_by_ttl_floor_and_cap(self) -> None:
+        for header, low, high in (("1", 10.0, 17.0), ("9999", 250.0, 300.0)):
+            with self.subTest(retry_after=header):
+                self._configure(
+                    429,
+                    "rate_limited",
+                    error="slow down",
+                    headers={"Retry-After": header},
+                )
+                provider = self._provider_with_client(self._client())
+                query = f"when do releases train leave? {header}"
+                self.assertEqual("", provider.prefetch(query))
+                key = provider._cache_key(query, "")
+                with provider._lock:
+                    fail_until = provider._prefetch_fail_until[key]
+                remaining = fail_until - time.monotonic()
+                self.assertGreater(remaining, low)
+                self.assertLessEqual(remaining, high)
+
+    def test_http_429_retry_after_http_date_is_parsed(self) -> None:
+        header = email.utils.formatdate(time.time() + 90.0, usegmt=True)
+        self._configure(
+            429,
+            "rate_limited",
+            error="slow down",
+            headers={"Retry-After": header},
+        )
+        client = self._client()
+        with self.assertRaises(CortexError) as caught:
+            client.recall("release train")
+        error = caught.exception
+        self.assertEqual(429, error.status)
+        self.assertIsNotNone(error.retry_after_s)
+        self.assertGreaterEqual(error.retry_after_s, 60.0)
+        self.assertLessEqual(error.retry_after_s, 95.0)
+        status = client.circuit_status()
+        self.assertEqual("closed", status["circuit_state"])
+        self.assertIs(True, status["daemon_reachable"])
+        self.assertEqual(0, status["consecutive_failures"])
+
+    def test_parse_retry_after_clamps_and_ignores_garbage(self) -> None:
+        self.assertEqual(45.0, client_module._parse_retry_after("45"))
+        self.assertEqual(0.0, client_module._parse_retry_after("-5"))
+        self.assertIsNone(client_module._parse_retry_after("not a date"))
+        self.assertIsNone(client_module._parse_retry_after(""))
+
+
+class TestOperationTimeoutDefaults(unittest.TestCase):
+    def test_health_timeout_is_five_seconds_on_default_config(self) -> None:
+        self.assertEqual(5.0, client_module._OP_TIMEOUTS["health"])
+        self.assertEqual(5.0, CortexConfig().timeout_for("health"))
+        self.assertEqual(
+            5.0, CortexConfig.resolve(env={}, sidecar={}).timeout_for("health")
+        )
+
+
 class TestStatusReachabilityClarity(ProviderTestBase):
     """`hermes cortex status` says *not probed*, never ``none``/``unknown``.
 
@@ -706,6 +929,57 @@ class TestSingleFlightQueuePrefetch(ProviderTestBase):
         self.assertEqual(0, len(targets), "a doomed prefetch thread was spawned")
         with provider._lock:
             self.assertEqual(set(), provider._prefetch_inflight)
+
+    def test_spawn_failure_logs_without_crashing_and_releases_inflight(self) -> None:
+        provider = self.provider()
+
+        def exploding_spawn(target, *, name=None):
+            raise RuntimeError("thread factory exploded")
+
+        provider._spawn = exploding_spawn
+        with self.assertLogs(plugin.logger, level="WARNING") as logs:
+            provider.queue_prefetch("when do releases train leave?")
+        self.assertTrue(
+            any("spawn failed" in line for line in logs.output),
+            f"expected a spawn-failed log line, got {logs.output}",
+        )
+        with provider._lock:
+            self.assertEqual(set(), provider._prefetch_inflight)
+        self.assertEqual(0, provider.recall_status()["prefetch"]["inflight"])
+
+    def test_queue_prefetch_negative_cache_expires_and_retries(self) -> None:
+        provider = self.provider()
+        spawn, targets = self._fake_spawn()
+        self._patch_spawn(spawn)
+        query = "release train question after cooldown"
+        key = provider._cache_key(query, "")
+        self.state.fail = True
+
+        provider.queue_prefetch(query)
+        self.assertEqual(1, len(targets))
+        with provider._lock:
+            self.assertIn(key, provider._prefetch_inflight)
+
+        # Run the warm: the 500 failure negatively caches the query.
+        _name, target = targets[0]
+        target()
+        with provider._lock:
+            self.assertEqual(set(), provider._prefetch_inflight)
+            fail_until = provider._prefetch_fail_until[key]
+        self.assertGreater(fail_until, time.monotonic())
+
+        # Inside the cooldown: no second thread is spawned.
+        provider.queue_prefetch(query)
+        self.assertEqual(1, len(targets))
+
+        # After the cooldown expires the query retries.
+        with provider._lock:
+            provider._prefetch_fail_until[key] = time.monotonic() - 0.001
+        provider.queue_prefetch(query)
+        self.assertEqual(2, len(targets))
+        with provider._lock:
+            self.assertIn(key, provider._prefetch_inflight)
+        self.state.fail = False
 
 
 if __name__ == "__main__":  # pragma: no cover - manual invocation

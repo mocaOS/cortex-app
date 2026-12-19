@@ -22,7 +22,13 @@ import importlib
 import io
 import json
 import os
+import socket
+import sys
+import time
 import unittest
+import urllib.parse
+from pathlib import Path
+from tempfile import TemporaryDirectory
 
 try:  # discovery from the tests directory (the frozen gate command)
     from test_hermes_provider import (  # type: ignore
@@ -188,12 +194,50 @@ class TestScopeSelectionOnTheClient(unittest.TestCase):
         client, seen = _capturing_client()
         client.record("evidence")
         self.assertEqual("private", seen[-1]["body"]["scope"])
+        self.assertNotIn("scopeIds", seen[-1]["body"])
         client.assert_belief("claim")
         self.assertEqual("private", seen[-1]["body"]["scope"])
+        self.assertNotIn("scopeIds", seen[-1]["body"])
+        # Unpinned by-id forget omits "scope" so the server resolves the
+        # target record's owning scope (no false 403 against "private").
         client.forget(evidence_id="ev_1", reason="retracted")
-        self.assertEqual("private", seen[-1]["body"]["scope"])
+        body = seen[-1]["body"]
+        self.assertNotIn("scope", body)
+        self.assertNotIn("scopeIds", body)
+        client.forget(belief_id="bf_1", reason="retracted")
+        body = seen[-1]["body"]
+        self.assertNotIn("scope", body)
+        self.assertNotIn("scopeIds", body)
         client.watch()
         self.assertIn("scope=private", seen[-1]["path"])
+        self.assertNotIn("scopeIds", seen[-1]["path"])
+
+    def test_forget_scope_variants_send_one_concrete_scope(self) -> None:
+        client, seen = _capturing_client()
+        # Value-target forget keeps the concrete single-scope default.
+        client.forget(value="secret value", reason="retracted")
+        body = seen[-1]["body"]
+        self.assertEqual("private", body["scope"])
+        self.assertNotIn("scopeIds", body)
+        # An explicit scope is forwarded and stays single-scope.
+        client.forget(evidence_id="ev_1", reason="retracted", scope="scope:repo-auth")
+        body = seen[-1]["body"]
+        self.assertEqual("scope:repo-auth", body["scope"])
+        self.assertNotIn("scopeIds", body)
+        # A pinned profile keeps the pin on by-id and value forget.
+        pinned, pinned_seen = _capturing_client(scope="scope:repo-auth", pinned=True)
+        pinned.forget(evidence_id="ev_1", reason="retracted")
+        body = pinned_seen[-1]["body"]
+        self.assertEqual("scope:repo-auth", body["scope"])
+        self.assertNotIn("scopeIds", body)
+        pinned.forget(belief_id="bf_1", reason="retracted")
+        body = pinned_seen[-1]["body"]
+        self.assertEqual("scope:repo-auth", body["scope"])
+        self.assertNotIn("scopeIds", body)
+        pinned.forget(value="secret value", reason="retracted")
+        body = pinned_seen[-1]["body"]
+        self.assertEqual("scope:repo-auth", body["scope"])
+        self.assertNotIn("scopeIds", body)
 
     def test_writes_use_an_explicitly_pinned_scope(self) -> None:
         client, seen = _capturing_client(scope="scope:repo-auth", pinned=True)
@@ -481,10 +525,247 @@ class TestProviderMultiScope(ProviderTestBase):
         assert_body = self.state.ops("/v1/assert")[0]["body"]
         self.assertEqual("private", assert_body["scope"])
         forget_body = self.state.ops("/v1/forget")[0]["body"]
-        self.assertEqual("private", forget_body["scope"])
+        # Unpinned by-id forget omits "scope" so the server resolves the
+        # target record's owning scope.
+        self.assertNotIn("scope", forget_body)
+        self.assertNotIn("scopeIds", forget_body)
         watch_path = self.state.ops("/v1/watch")[0]["path"]
         self.assertIn("scope=private", watch_path)
         self.assertNotIn("scopeIds", watch_path)
+
+    def test_write_tools_reject_non_concrete_scopes_with_zero_http(self) -> None:
+        self._unpin()
+        provider = self.provider()
+        base_args = {
+            "cortex_record": {"content": "Deploys are Tuesdays."},
+            "cortex_assert": {
+                "content": "Release trains leave on Tuesdays.",
+                "claim_key": "release-train#departure-day",
+                "derived_from": ["ev_0001"],
+            },
+            "cortex_forget": {"evidence_id": "ev_0001", "reason": "retracted"},
+            "cortex_watch": {"since_seq": 3},
+        }
+        invalid_scopes = (
+            {"scope": "*"},
+            {"scope": ["scope:a", "scope:b"]},
+            {"scope_id": "*"},
+            {"scope_ids": ["scope:a"]},
+        )
+        before = len(self.state.requests)
+        for tool, args in base_args.items():
+            for scope_args in invalid_scopes:
+                with self.subTest(tool=tool, scope_args=scope_args):
+                    payload = json.loads(
+                        provider.handle_tool_call(tool, {**args, **scope_args})
+                    )
+                    self.assertIs(False, payload["success"])
+                    self.assertEqual("invalid_request", payload["code"])
+        self.assertEqual(
+            before,
+            len(self.state.requests),
+            "an invalid write scope must never reach the transport",
+        )
+
+    def test_write_tools_forward_a_concrete_scope(self) -> None:
+        self._unpin()
+        provider = self.provider()
+        concrete = "scope:repo-auth"
+
+        record_payload = json.loads(
+            provider.handle_tool_call(
+                "cortex_record", {"content": "Deploys are Tuesdays.", "scope": concrete}
+            )
+        )
+        self.assertTrue(record_payload["success"])
+        record_body = self.state.ops("/v1/record")[0]["body"]
+        self.assertEqual(concrete, record_body["scope"])
+        self.assertNotIn("scopeIds", record_body)
+
+        assert_payload = json.loads(
+            provider.handle_tool_call(
+                "cortex_assert",
+                {
+                    "content": "Release trains leave on Tuesdays.",
+                    "claim_key": "release-train#departure-day",
+                    "derived_from": ["ev_0001"],
+                    "scope": concrete,
+                },
+            )
+        )
+        self.assertTrue(assert_payload["success"])
+        assert_body = self.state.ops("/v1/assert")[0]["body"]
+        self.assertEqual(concrete, assert_body["scope"])
+        self.assertNotIn("scopeIds", assert_body)
+
+        forget_payload = json.loads(
+            provider.handle_tool_call(
+                "cortex_forget",
+                {"evidence_id": "ev_0001", "reason": "retracted", "scope": concrete},
+            )
+        )
+        self.assertTrue(forget_payload["success"])
+        forget_body = self.state.ops("/v1/forget")[0]["body"]
+        self.assertEqual(concrete, forget_body["scope"])
+        self.assertNotIn("scopeIds", forget_body)
+
+        watch_payload = json.loads(
+            provider.handle_tool_call(
+                "cortex_watch", {"since_seq": 3, "scope": concrete}
+            )
+        )
+        self.assertTrue(watch_payload["success"])
+        watch_path = self.state.ops("/v1/watch")[0]["path"]
+        query = urllib.parse.parse_qs(urllib.parse.urlsplit(watch_path).query)
+        self.assertEqual([concrete], query.get("scope"))
+        self.assertNotIn("scopeIds", watch_path)
+
+    def test_forget_tool_by_id_scope_resolution(self) -> None:
+        self._unpin()
+        provider = self.provider()
+        for target in ({"evidence_id": "ev_0001"}, {"belief_id": "bf_0001"}):
+            with self.subTest(target=target):
+                self.state.requests.clear()
+                payload = json.loads(
+                    provider.handle_tool_call(
+                        "cortex_forget", {**target, "reason": "retracted"}
+                    )
+                )
+                self.assertTrue(payload["success"])
+                body = self.state.ops("/v1/forget")[0]["body"]
+                self.assertNotIn("scope", body)
+                self.assertNotIn("scopeIds", body)
+
+        self.state.requests.clear()
+        provider.handle_tool_call(
+            "cortex_forget", {"value": "secret", "reason": "retracted"}
+        )
+        body = self.state.ops("/v1/forget")[0]["body"]
+        self.assertEqual("private", body["scope"])
+        self.assertNotIn("scopeIds", body)
+
+        self.state.requests.clear()
+        provider.handle_tool_call(
+            "cortex_forget",
+            {
+                "evidence_id": "ev_0001",
+                "reason": "retracted",
+                "scope": "scope:repo-auth",
+            },
+        )
+        body = self.state.ops("/v1/forget")[0]["body"]
+        self.assertEqual("scope:repo-auth", body["scope"])
+        self.assertNotIn("scopeIds", body)
+
+        os.environ["CORTEX_SCOPE"] = "scope:repo-auth"
+        (self.home / "cortex.json").write_text(
+            json.dumps({"url": self.url, "scope": "scope:repo-auth"}),
+            encoding="utf-8",
+        )
+        pinned = self.provider()
+        self.state.requests.clear()
+        pinned.handle_tool_call(
+            "cortex_forget", {"evidence_id": "ev_0001", "reason": "retracted"}
+        )
+        body = self.state.ops("/v1/forget")[0]["body"]
+        self.assertEqual("scope:repo-auth", body["scope"])
+        self.assertNotIn("scopeIds", body)
+
+    def test_recall_tool_rejects_non_string_scope_id(self) -> None:
+        self._unpin()
+        provider = self.provider()
+        for key in ("scope_id", "scope"):
+            with self.subTest(key=key):
+                payload = json.loads(
+                    provider.handle_tool_call(
+                        "cortex_recall",
+                        {"query": "release train", key: ["a", "b"]},
+                    )
+                )
+                self.assertIs(False, payload["success"])
+                self.assertEqual("invalid_request", payload["code"])
+                self.assertNotIn("['a', 'b']", json.dumps(payload))
+        self.assertEqual([], self.state.ops("/v1/recall"))
+
+    def test_assert_tool_rejects_bare_string_derived_from_and_quotes(self) -> None:
+        provider = self.provider()
+        base = {
+            "content": "Release trains leave on Tuesdays.",
+            "claim_key": "release-train#departure-day",
+        }
+        for extra, field in (
+            ({"derived_from": "ev_0001"}, "derived_from"),
+            ({"derived_from": ["ev_0001"], "quotes": "verbatim"}, "quotes"),
+        ):
+            with self.subTest(field=field):
+                payload = json.loads(
+                    provider.handle_tool_call("cortex_assert", {**base, **extra})
+                )
+                self.assertIs(False, payload["success"])
+                self.assertEqual("invalid_request", payload["code"])
+                self.assertIn(field, payload["error"])
+        self.assertEqual([], self.state.ops("/v1/assert"))
+
+    def test_record_tool_returns_integrity_receipt_fields(self) -> None:
+        provider = self.provider()
+        client = provider._bind_client()
+        seen: list = []
+
+        def fake_http(method, path, body, timeout):
+            seen.append({"method": method, "path": path, "body": dict(body or {})})
+            return {
+                "evidence": {
+                    "evidence_id": "ev_0042",
+                    "contentHash": "sha256:abc123",
+                    "signature": "sig-xyz",
+                    "seq": 7,
+                    "recordedAt": "2026-12-19T00:00:00Z",
+                    "integrity": "agent_verified",
+                }
+            }
+
+        client._http = fake_http  # type: ignore[assignment]
+        payload = json.loads(
+            provider.handle_tool_call(
+                "cortex_record",
+                {
+                    "content": "Deploys are Tuesdays.",
+                    "integrity_level": "agent_verified",
+                },
+            )
+        )
+        self.assertTrue(payload["success"])
+        self.assertEqual("ev_0042", payload["evidence_id"])
+        self.assertEqual("sha256:abc123", payload["content_hash"])
+        self.assertEqual("sig-xyz", payload["signature"])
+        self.assertEqual(7, payload["seq"])
+        self.assertEqual("2026-12-19T00:00:00Z", payload["recorded_at"])
+        self.assertEqual("agent_verified", payload["integrity"])
+        self.assertEqual(client.ROUTE_RECORD, seen[-1]["path"])
+        self.assertEqual("agent_verified", seen[-1]["body"]["integrity"])
+
+    def test_recall_tool_forwards_abstention_reason(self) -> None:
+        provider = self.provider()
+        for response_shape, expected in (
+            (
+                {"abstentionReason": "scope_empty", "abstention_reason": "ignored"},
+                "scope_empty",
+            ),
+            ({"abstention_reason": "below_floor"}, "below_floor"),
+        ):
+            with self.subTest(expected=expected):
+                self.state.recall_response = {
+                    "status": "nothing_known",
+                    "items": [],
+                    **response_shape,
+                }
+                payload = json.loads(
+                    provider.handle_tool_call(
+                        "cortex_recall", {"query": "unknown thing"}
+                    )
+                )
+                self.assertTrue(payload["success"])
+                self.assertEqual(expected, payload["abstention_reason"])
 
     def test_watch_tool_rejects_a_wildcard_scope(self) -> None:
         provider = self.provider()
@@ -518,6 +799,110 @@ class TestProviderMultiScope(ProviderTestBase):
         self._unpin()
         provider = self.provider()
         self.assertFalse(provider.recall_status()["scope_pinned"])
+
+
+def _closed_port() -> int:
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        sock.bind(("127.0.0.1", 0))
+        return int(sock.getsockname()[1])
+    finally:
+        sock.close()
+
+
+class TestCliFallbackParity(unittest.TestCase):
+    """CLI fallback preserves scope/timeout semantics (fake Python CLI)."""
+
+    def setUp(self) -> None:
+        self.tmp = TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.log = Path(self.tmp.name) / "cli-log.json"
+        self.sleep_flag = Path(self.tmp.name) / "sleep"
+        self.script = Path(self.tmp.name) / "fake-cortex"
+        self.script.write_text(
+            f"#!{sys.executable}\n"
+            "import json, os, sys, time\n"
+            "stdin_text = sys.stdin.read()\n"
+            f"log_path = {str(self.log)!r}\n"
+            f"sleep_flag = {str(self.sleep_flag)!r}\n"
+            "entry = {\n"
+            "    'argv': sys.argv[1:],\n"
+            "    'stdin': stdin_text,\n"
+            "    'env': {\n"
+            "        k: os.environ.get(k)\n"
+            "        for k in ('CORTEX_SCOPE', 'CORTEX_URL', 'CORTEX_ALLOW_CLI')\n"
+            "    },\n"
+            "}\n"
+            "with open(log_path, 'w', encoding='utf-8') as fh:\n"
+            "    json.dump(entry, fh)\n"
+            "if os.path.exists(sleep_flag):\n"
+            "    time.sleep(5)\n"
+            "print(json.dumps({\n"
+            "    'status': 'ok',\n"
+            "    'items': [],\n"
+            "    'deltas': [],\n"
+            "    'next_seq': 7,\n"
+            "}))\n",
+            encoding="utf-8",
+        )
+        self.script.chmod(0o755)
+        self.url = f"http://127.0.0.1:{_closed_port()}"
+
+    def _client(
+        self, *, timeout_s: float = 2.0, timeout_explicit: bool = True
+    ) -> "CortexClient":
+        return CortexClient(
+            CortexConfig(
+                url=self.url,
+                scope="private",
+                timeout_s=timeout_s,
+                timeout_explicit=timeout_explicit,
+                cli=str(self.script),
+                allow_cli_fallback=True,
+            )
+        )
+
+    def _logged(self) -> dict:
+        return json.loads(self.log.read_text(encoding="utf-8"))
+
+    def test_watch_cli_fallback_forwards_scope_and_since_seq(self) -> None:
+        result = self._client().watch(scope="scope:team", since_seq=5)
+        self.assertEqual("ok", result["status"])
+        entry = self._logged()
+        self.assertEqual(
+            ["watch", "--json", "--scope", "scope:team", "--since-seq", "5"],
+            entry["argv"],
+        )
+        body = json.loads(entry["stdin"])
+        self.assertEqual("scope:team", body["scope"])
+        self.assertEqual(5, body["since_seq"])
+        self.assertEqual("scope:team", entry["env"]["CORTEX_SCOPE"])
+
+    def test_recall_cli_fallback_forwards_scope_subset_without_widening(self) -> None:
+        self._client().recall("x", scope_ids=["scope:a", "scope:b"])
+        entry = self._logged()
+        argv = entry["argv"]
+        self.assertEqual(
+            ["recall", "--json", "--scopes", "scope:a,scope:b"], argv
+        )
+        self.assertNotIn("--all-scopes", argv)
+        self.assertFalse(any("*" in part for part in argv))
+        body = json.loads(entry["stdin"])
+        self.assertEqual(["scope:a", "scope:b"], body["scopeIds"])
+        self.assertNotIn("scope", body)
+        self.assertIsNone(entry["env"]["CORTEX_SCOPE"])
+
+    def test_explicit_timeout_bounds_cli_fallback_without_headroom(self) -> None:
+        self.sleep_flag.write_text("sleep", encoding="utf-8")
+        client = self._client(timeout_s=0.5, timeout_explicit=True)
+        started = time.monotonic()
+        with self.assertRaises(CortexError) as caught:
+            client.record("slow durable note")
+        elapsed = time.monotonic() - started
+        self.assertEqual("cli_failed", caught.exception.code)
+        self.assertEqual("cli", caught.exception.transport)
+        # The CLI timeout is the explicit 0.5 s budget, not 0.5 + 30 s.
+        self.assertLess(elapsed, 4.0)
 
 
 class TestCliMultiScope(ProviderTestBase):
