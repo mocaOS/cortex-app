@@ -38,7 +38,7 @@ function baseManifestInput(
   const base: BuildBenchmarkManifestInput = {
     gitCommit: "d2bcf9f0123456789abcdef0123456789abcdef0",
     gitDirty: false,
-    cortexVersion: "2.1.1",
+    cortexVersion: "2.1.2",
     executedAt: "2026-12-17T12:34:56.789Z",
     profile: "reproduce",
     status: "complete",

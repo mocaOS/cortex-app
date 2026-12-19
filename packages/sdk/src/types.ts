@@ -199,7 +199,7 @@ import type { DatabaseHandle } from "@mocaos/cortex-core";
 import { ALL_SCOPES_WILDCARD, CortexError } from "@mocaos/cortex-core";
 
 /** Version reported by `health()` on both clients. */
-export const SDK_VERSION = "2.1.1";
+export const SDK_VERSION = "2.1.2";
 
 /**
  * Options for the zero-server, in-process client.

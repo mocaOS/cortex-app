@@ -726,7 +726,7 @@ describe("cortex service CLI", () => {
 
     const version = await runCli(["--version", "--env-file", missing], { env: baseEnv() });
     expect(version.exitCode).toBe(0);
-    expect(version.stdout).toContain("cortex 2.1.1");
+    expect(version.stdout).toContain("cortex 2.1.2");
     expect(version.stderr).toBe("");
   });
 });

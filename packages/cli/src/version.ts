@@ -1,6 +1,6 @@
 /** Single source of truth for the local daemon version and defaults. */
 
-export const CORTEX_VERSION = "2.1.1";
+export const CORTEX_VERSION = "2.1.2";
 
 export const DEFAULT_HOST = "127.0.0.1";
 export const DEFAULT_PORT = 8787;
