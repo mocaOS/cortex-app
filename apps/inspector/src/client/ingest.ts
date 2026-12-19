@@ -384,7 +384,9 @@ export const CLIENT_INGEST = `
   function loadIngestJobs() {
     var host = $('ingest-jobs');
     if (!host) return;
+    var reqGen = typeof currentClientGeneration === 'function' ? currentClientGeneration() : 0;
     settle('/v1/ingest/jobs?limit=10').then(function (result) {
+      if (typeof currentClientGeneration === 'function' && reqGen !== currentClientGeneration()) return;
       clear(host);
       if (!result.ok) {
         host.appendChild(errorPanel('JOB HISTORY UNAVAILABLE', result.error));

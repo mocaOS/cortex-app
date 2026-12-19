@@ -3583,6 +3583,7 @@ export function deleteDocumentFromPayload(
   if (!sourceUri) throw new CortexError("invalid_request", "sourceUri is required");
   const reason = pickString(payload, ["reason"]) ?? `document deleted: ${sourceUri}`;
   const result = engine.forgetBySourcePrefix(scopeId, sourceUri, ctx.signer, { reason });
+  invalidateScopeProjectionCaches(engine.db, scopeId);
   return { success: true, ...result };
 }
 

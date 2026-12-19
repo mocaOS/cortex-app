@@ -47,8 +47,6 @@ export interface BrowserBootTraceArgs {
 }
 
 const DEFAULT_CHROMIUM_CANDIDATES = [
-  "/home/clippy/.cache/ms-playwright/chromium-1208/chrome-linux64/chrome",
-  "/home/clippy/.cache/ms-playwright/chromium_headless_shell-1208/chrome-headless-shell-linux64/chrome-headless-shell",
   "/usr/bin/chromium",
   "/usr/bin/chromium-browser",
   "/usr/bin/google-chrome",
@@ -59,7 +57,7 @@ const DEFAULT_CHROMIUM_CANDIDATES = [
 function scanPlaywrightCache(): string[] {
   const roots = [
     join(homedir(), ".cache", "ms-playwright"),
-    "/home/clippy/.cache/ms-playwright",
+    ...(process.env.PLAYWRIGHT_BROWSERS_PATH ? [process.env.PLAYWRIGHT_BROWSERS_PATH] : []),
   ];
   const found: string[] = [];
   for (const root of roots) {

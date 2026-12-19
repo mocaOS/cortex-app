@@ -32,6 +32,7 @@
  * `:memory:` databases where no worker path exists.
  */
 
+import { getScopeInvalidationGeneration } from "./scope-epochs.ts";
 import { existsSync } from "node:fs";
 import { Worker } from "node:worker_threads";
 
@@ -415,6 +416,41 @@ function resultMapFor(
  * Returns `null` when the handle is `:memory:`/legacy, the worker failed, or
  * the database closed; callers then use the synchronous authoritative path.
  */
+/**
+ * O(1) deletion/retraction/invalidation marker for one `(db, scopeId)`.
+ *
+ * When a concurrent write commits while a cold-reader job is in flight, pure
+ * additive inserts are safe to answer with the point-in-time WAL snapshot from
+ * before the insert (never cached), avoiding event-loop blocking under write
+ * bursts. Any `forget()`, retraction, tombstone or explicit cache invalidation
+ * moves this marker — forcing the cold-reader to discard the stale candidate
+ * (`null`) so deleted records can NEVER surface in an awaited reply (OB-08/09).
+ */
+function readScopeDeletionMarker(db: DatabaseHandle, scopeId: string): string {
+  const invGen = getScopeInvalidationGeneration(db, scopeId);
+  let retracted = 0;
+  let tombstones = 0;
+  try {
+    retracted = Number(
+      db
+        .prepare("SELECT COUNT(*) AS n FROM evidence WHERE scope_id = ? AND status <> 'active'")
+        .get<{ n: number }>(scopeId)?.n ?? 0,
+    );
+  } catch {
+    retracted = -1;
+  }
+  try {
+    tombstones = Number(
+      db
+        .prepare("SELECT COUNT(*) AS n FROM tombstones WHERE scope_id = ?")
+        .get<{ n: number }>(scopeId)?.n ?? 0,
+    );
+  } catch {
+    tombstones = 0;
+  }
+  return `${invGen}:${retracted}:${tombstones}`;
+}
+
 async function loadScopeDocumentsSnapshotOffThread(
   db: DatabaseHandle,
   scopeId: string,
@@ -433,19 +469,21 @@ async function loadScopeDocumentsSnapshotOffThread(
   let plan: ScopeDocumentsSnapshotPlan = planState.plan;
   const promise = (async (): Promise<ScopeDocumentsSnapshot | null> => {
     let snapshot: ScopeDocumentsSnapshot | null = null;
+    let deletionBefore = readScopeDeletionMarker(db, scopeId);
     for (let attempt = 0; attempt < COLD_READER_MAX_ATTEMPTS; attempt += 1) {
-      if (state.closed) return snapshot;
+      if (state.closed) return null;
+      deletionBefore = readScopeDeletionMarker(db, scopeId);
       let response: WorkerResponse;
       try {
         response = await postWorkerJob(state, "documents_snapshot", plan.queries);
       } catch {
-        return snapshot;
+        return null;
       }
-      if (state.closed) return snapshot;
-      if (response.ok === false) return snapshot;
+      if (state.closed) return null;
+      if (response.ok === false) return null;
       const byId = resultMapFor(plan.queries, response);
       const documentsResult = byId.get("documents");
-      if (!documentsResult || documentsResult.ok === false) return snapshot;
+      if (!documentsResult || documentsResult.ok === false) return null;
       const visionResult = byId.get("vision");
       const candidate = materializeScopeDocumentsSnapshot(
         plan,
@@ -455,7 +493,8 @@ async function loadScopeDocumentsSnapshotOffThread(
       );
       snapshot = candidate;
       const epochAfter = readPlannedScopeDocumentsEpochKey(db, scopeId, plan);
-      if (epochAfter !== null && epochAfter === plan.cacheKey) {
+      const deletionAfter = readScopeDeletionMarker(db, scopeId);
+      if (epochAfter !== null && epochAfter === plan.cacheKey && deletionAfter === deletionBefore) {
         try {
           storeScopeDocumentsSnapshot(db, scopeId, candidate);
         } catch {
@@ -466,11 +505,16 @@ async function loadScopeDocumentsSnapshotOffThread(
       if (attempt + 1 < COLD_READER_MAX_ATTEMPTS) {
         const nextState = planScopeDocumentsSnapshot(db, scopeId);
         if (nextState.state === "warm") return nextState.snapshot;
-        if (nextState.state === "legacy") return candidate;
+        if (nextState.state === "legacy") return null;
         plan = nextState.plan;
+      } else if (deletionAfter !== deletionBefore) {
+        // A forget/retraction/invalidation landed during the read: discard the
+        // pre-forget snapshot so deleted data can never leak to the caller.
+        return null;
       }
     }
-    // Still moving: return the latest consistent WAL snapshot without caching.
+    // Pure additive writes only: return the consistent point-in-time WAL snapshot
+    // without caching it so the warm cache never goes stale.
     return snapshot;
   })()
     .catch(() => null)
@@ -624,8 +668,10 @@ async function loadScopeEnrichmentCountsOffThread(
   let plan = planState;
   const promise = (async (): Promise<ScopeEnrichmentCounts | null> => {
     let lastCounts: ScopeEnrichmentCounts | null = null;
+    let deletionBefore = readScopeDeletionMarker(db, scopeId);
     for (let attempt = 0; attempt < COLD_READER_MAX_ATTEMPTS; attempt += 1) {
-      if (state.closed) return lastCounts;
+      if (state.closed) return null;
+      deletionBefore = readScopeDeletionMarker(db, scopeId);
       // Coverage comes from the shared single-flight document snapshot loader:
       // a concurrent GET /v1/documents and GET /v1/enrich/status pay for ONE
       // cold grouped pass, not two.
@@ -637,18 +683,18 @@ async function loadScopeEnrichmentCountsOffThread(
         coverage = docPlan.snapshot.coverage;
       } else {
         const snapshot = await loadScopeDocumentsSnapshotOffThread(db, scopeId);
-        if (!snapshot) return lastCounts;
+        if (!snapshot) return null;
         coverage = snapshot.coverage;
       }
-      if (state.closed) return lastCounts;
+      if (state.closed) return null;
       let response: WorkerResponse;
       try {
         response = await postWorkerJob(state, "enrichment_counts", plan.queries);
       } catch {
-        return lastCounts;
+        return null;
       }
-      if (state.closed) return lastCounts;
-      if (response.ok === false) return lastCounts;
+      if (state.closed) return null;
+      if (response.ok === false) return null;
       const byId = resultMapFor(plan.queries, response);
       const results = new Map<string, readonly Record<string, unknown>[] | null>();
       for (const query of plan.queries) {
@@ -659,7 +705,8 @@ async function loadScopeEnrichmentCountsOffThread(
       const counts = computeScopeEnrichmentCountsFromQueryResults(coverage, results);
       lastCounts = counts;
       const epochAfter = readScopeEnrichmentCountsEpochKey(db, scopeId);
-      if (epochAfter !== null && epochAfter === plan.key) {
+      const deletionAfter = readScopeDeletionMarker(db, scopeId);
+      if (epochAfter !== null && epochAfter === plan.key && deletionAfter === deletionBefore) {
         try {
           storeScopeEnrichmentCounts(db, scopeId, plan.key, counts);
         } catch {
@@ -670,8 +717,10 @@ async function loadScopeEnrichmentCountsOffThread(
       if (attempt + 1 < COLD_READER_MAX_ATTEMPTS) {
         const nextPlan = planScopeEnrichmentCounts(db, scopeId, options);
         if (nextPlan.state === "warm") return nextPlan.counts;
-        if (nextPlan.state === "legacy") return counts;
+        if (nextPlan.state === "legacy") return null;
         plan = nextPlan;
+      } else if (deletionAfter !== deletionBefore) {
+        return null;
       }
     }
     return lastCounts;

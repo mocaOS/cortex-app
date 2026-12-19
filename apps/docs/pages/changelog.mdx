@@ -7,6 +7,29 @@ All notable changes to Cortex are documented here, organized by date.
 
 ---
 
+## December 19, 2026
+
+Large-corpus stability, vision error handling, and Inspector load-time improvements:
+
+### Vision error classification, local JPEG recovery & settled coverage
+
+- **Structured provider error handling & sanitized diagnostics:** `OpenAICompatibleVisionClient` parses structured provider error codes (including nested `provider_specific_fields.code = "invalid_image"`), classifies corrupt-image rejections as per-image `vision.invalid_image` rather than generic HTTP 400 or model-level `vision_unavailable`, and stores concise, redacted diagnostics without raw provider bodies, URLs, or credentials.
+- **Bounded offline JPEG-to-PNG recovery:** when a vision provider rejects a baseline JPEG with `invalid_image`, `VisionBackfillWorker` performs one bounded pure-TypeScript decode/re-encode pass to PNG (`10 MiB` input/output cap, `16 MP` dimension guard, concurrency 1, event-loop yielding, fail-closed on truncated or unsupported streams) while leaving original blobs, hashes, signed media, and parent derivations untouched and recording transform provenance in derived metadata.
+- **Permanent vs. retryable failure accounting & explicit single-image retry:** `vision_images` lazily adds nullable `failure_code` and `failure_class` columns on write (read-only compatible on older databases). Bulk `retryFailed` skips known permanent failures; `POST /v1/vision` and `cortex vision` accept `retryImageId` / `--retry-image-id` for targeted repair; `GET /v1/vision/status` exposes bounded `failedImages`, `imagesFailedRetryable`, `imagesFailedPermanent`, and `visionSettled` while keeping `visionComplete` strict; Inspector renders permanently blocked items as “needs repair” and stops retry loops.
+
+### Job coordination, durable vision status & phase timing visibility
+
+- **Engine-scoped job isolation & bounded vision-to-enrichment catch-up:** live `enrich`, `vision`, and `reembed` job tracking is isolated per engine instance, and `CORTEX_AUTO_ENRICH` follow-up passes preserve `sourceUri(s)` and `maxChunks` constraints within a bounded pass cap while leaving automatic follow-ups off when `CORTEX_AUTO_ENRICH` is disabled.
+- **Durable vision status & phase separation:** `GET /v1/vision/status` falls back to `daemon_jobs` after daemon restart (reporting `interrupted` jobs with preserved IDs, coverage, and `failedImages`), isolated by phase/request marker from `GET /v1/enrich/status`. Live and durable enrichment progress retain `phaseWallMs`, `phaseCalls`, and community summary reuse counts.
+
+### Large-corpus read latency & Graph-first Inspector boot
+
+- **Transactional scope epochs & unified document/status snapshots:** `scope_change_epochs` triggers extend across coverage and status tables (including both sides of `scope_id` updates), backing bounded per-scope document/coverage and enrichment-count snapshots with O(1) warm validation and clear `relations` (excluding `co_occurs`) vs. `totalRelations` accounting.
+- **Non-blocking read-only SQLite worker for cold and post-write reads:** file-backed WAL daemons offload cold and invalidated document, graph-core coverage, and enrichment-status aggregations to a bounded read-only `worker_threads` SQLite connection with epoch revalidation and deletion guards, keeping `/health` and `/v1/scopes` responsive under concurrent read/write load.
+- **Graph-first Inspector startup & bounded views:** `/ui` boots directly from `/health`, `/v1/scopes`, and `/v1/graph/core` without eager `/v1/documents`, connector, webhook, or idle status requests; opening Documents issues a single table+coverage request; session generation guards discard stale replies on scope/auth/filter switches; Curator fallback uses bounded `mode=contested`, and Conflicts paginates with explicit `limit`/`offset`.
+
+---
+
 ## December 18, 2026 (v2.1.1)
 
 **Release [`v2.1.1`](https://github.com/mocaOS/cortex-app/releases/tag/v2.1.1)** — patch release fixing Docker/Coolify source builds of `v2.1.0` and shipping the `main`-only follow-ups:

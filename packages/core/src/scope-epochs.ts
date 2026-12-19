@@ -275,6 +275,17 @@ export function readScopeEpochTuple(
 type ProjectionInvalidator = (scopeId?: string) => void;
 
 const PROJECTION_INVALIDATORS = new WeakMap<DatabaseHandle, Set<ProjectionInvalidator>>();
+const INVALIDATION_GENERATIONS = new WeakMap<
+  DatabaseHandle,
+  { global: number; byScope: Map<string, number> }
+>();
+
+/** Monotonic in-process invalidation counter for `(db, scopeId)`. */
+export function getScopeInvalidationGeneration(db: DatabaseHandle, scopeId: string): number {
+  const entry = INVALIDATION_GENERATIONS.get(db);
+  if (!entry) return 0;
+  return entry.global + (entry.byScope.get(scopeId) ?? 0);
+}
 
 /** Registers a cache-clearing callback for one database handle. */
 export function registerScopeProjectionInvalidator(
@@ -295,6 +306,14 @@ export function registerScopeProjectionInvalidator(
  * forget/close hooks and tests.
  */
 export function invalidateScopeProjectionCaches(db: DatabaseHandle, scopeId?: string): void {
+  let gen = INVALIDATION_GENERATIONS.get(db);
+  if (!gen) {
+    gen = { global: 0, byScope: new Map() };
+    INVALIDATION_GENERATIONS.set(db, gen);
+  }
+  if (scopeId === undefined) gen.global += 1;
+  else gen.byScope.set(scopeId, (gen.byScope.get(scopeId) ?? 0) + 1);
+
   const set = PROJECTION_INVALIDATORS.get(db);
   if (!set) return;
   for (const invalidator of [...set]) {

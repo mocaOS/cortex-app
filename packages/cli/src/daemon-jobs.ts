@@ -657,12 +657,24 @@ export class DaemonJobStore {
     const conditions = ["kind = ?", "scope_id = ?"];
     const params: SqlValue[] = [requireKind(kind), scopeId];
     if (options.phase !== undefined) {
-      conditions.push("phase = ?");
-      params.push(options.phase);
+      if (options.phase === "vision") {
+        conditions.push(
+          "(COALESCE(phase, '') = 'vision' OR (request_json IS NOT NULL AND json_valid(request_json) AND COALESCE(json_extract(request_json, '$.vision'), 0) = 1))",
+        );
+      } else {
+        conditions.push("phase = ?");
+        params.push(options.phase);
+      }
     }
     if (options.excludePhase !== undefined) {
-      conditions.push("COALESCE(phase, '') <> ?");
-      params.push(options.excludePhase);
+      if (options.excludePhase === "vision") {
+        conditions.push(
+          "(COALESCE(phase, '') <> 'vision' AND NOT (request_json IS NOT NULL AND json_valid(request_json) AND COALESCE(json_extract(request_json, '$.vision'), 0) = 1))",
+        );
+      } else {
+        conditions.push("COALESCE(phase, '') <> ?");
+        params.push(options.excludePhase);
+      }
     }
     const row = this.getRow<DaemonJobRow>(
       `SELECT ${SELECT_COLUMNS} FROM daemon_jobs

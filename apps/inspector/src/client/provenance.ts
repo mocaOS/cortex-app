@@ -130,7 +130,9 @@ export const CLIENT_PROVENANCE = `
 
   function loadWhy(node, host) {
     var scope = (node && node.scopeId) || writeScopeValue();
+    var reqGen = typeof currentClientGeneration === 'function' ? currentClientGeneration() : 0;
     request('/v1/graph?scope=' + enc(scope) + '&belief_id=' + enc(node.id) + '&depth=4').then(function (data) {
+      if (typeof currentClientGeneration === 'function' && reqGen !== currentClientGeneration()) return;
       if (!state.selected || state.selected.id !== node.id) return;
       clear(host);
       if (!data || !data.why) {

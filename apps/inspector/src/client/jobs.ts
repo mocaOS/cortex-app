@@ -147,9 +147,13 @@ export const CLIENT_JOBS = `
     var list = $('global-jobs-list');
     if (!list) return Promise.resolve({ ok: false, reason: 'no host' });
     var note = $('global-jobs-note');
+    var reqGen = typeof currentClientGeneration === 'function' ? currentClientGeneration() : 0;
     clear(list);
     list.appendChild(el('div', 'empty', 'LOADING JOB HISTORY…'));
     return settle('/v1/jobs?limit=' + JOBS_HISTORY_LIMIT).then(function (result) {
+      if (typeof currentClientGeneration === 'function' && reqGen !== currentClientGeneration()) {
+        return { ok: false, stale: true };
+      }
       clear(list);
       if (!result.ok) {
         var err = result.error || {};

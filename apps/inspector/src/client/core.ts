@@ -1205,17 +1205,23 @@ export const CLIENT_CORE = `
     });
   }
 
+  var scopesReqSeq = 0;
+
   function loadScopes() {
     var input = $('scope-input');
     if (!input) return;
+    var reqGen = currentClientGeneration();
+    var reqSeq = ++scopesReqSeq;
     var current = input.value || scopeValue();
     var promise = request('/v1/scopes').then(function (data) {
+      if (reqGen !== currentClientGeneration() || reqSeq !== scopesReqSeq) return;
       var scopes = (data && data.scopes) || [];
       if (!Array.isArray(scopes)) scopes = [];
       state.scopes = scopes;
       var ids = [];
       var fallback = cfg.defaultScope || 'scope:private';
-      if (current && !isAllScopes(current) && ids.indexOf(current) === -1) ids.push(current);
+      var liveCurrent = input.value || current;
+      if (liveCurrent && !isAllScopes(liveCurrent) && ids.indexOf(liveCurrent) === -1) ids.push(liveCurrent);
       if (fallback && !isAllScopes(fallback) && ids.indexOf(fallback) === -1) ids.push(fallback);
       scopes.forEach(function (scope) {
         if (!scope) return;
@@ -1231,7 +1237,7 @@ export const CLIENT_CORE = `
         option.value = id;
         input.appendChild(option);
       });
-      input.value = current === '*' ? '*' : (current && ids.indexOf(current) !== -1 ? current : ids[0]);
+      input.value = liveCurrent === '*' ? '*' : (liveCurrent && ids.indexOf(liveCurrent) !== -1 ? liveCurrent : ids[0]);
       state.scope = scopeValue();
       refreshScopeIndicator();
       refreshTargetScopes();
@@ -2741,9 +2747,13 @@ export const CLIENT_CORE = `
     return active;
   }
 
+  var healthReqSeq = 0;
+
   function pingHealth() {
     var healthGen = currentClientGeneration();
+    var reqSeq = ++healthReqSeq;
     request('/health').then(function (data) {
+      if (healthGen !== currentClientGeneration() || reqSeq !== healthReqSeq) return;
       state.health = data || null;
       setStatus('online', 'CONNECTED · ' + (data.version || 'cortex') + ' · ' + (data.driver || 'sqlite'));
       renderModelTier(data && data.models);
@@ -2769,14 +2779,17 @@ export const CLIENT_CORE = `
       // the gate is re-applied before any governance panel is trusted.
       refreshSignOut();
       applyWriteCapability();
-      if (healthGen !== currentClientGeneration()) return;
       var payload = data || {};
       var jobs = Object.prototype.hasOwnProperty.call(payload, 'jobs') ? payload.jobs : undefined;
       resumeJobsFromHealth(jobs);
     }).catch(function (error) {
+      if (healthGen !== currentClientGeneration() || reqSeq !== healthReqSeq) return;
       setStatus('offline', error && error.status ? 'HTTP ' + error.status : 'OFFLINE');
       // A reconnect must clear the strip on its own.
-      window.setTimeout(function () { pingHealth(); }, 15000);
+      window.setTimeout(function () {
+        if (healthGen !== currentClientGeneration() || reqSeq !== healthReqSeq) return;
+        pingHealth();
+      }, 15000);
     });
   }
 `;
