@@ -1967,13 +1967,31 @@ export const CLIENT_DOCUMENTS = `
     var pending = source.imagesPending !== undefined
       ? Math.max(0, docTierCount(source.imagesPending))
       : Math.max(0, total - captioned - skipped);
+    var failed = Math.max(0, docTierCount(source.imagesFailed));
+    // Wave V3: distinguish retryable failures from permanent ones. A legacy
+    // daemon omitting both fields treats every failure as retryable, so the
+    // Retry action and copy stay byte-identical to v2.1.1.
+    var retryable = source.imagesFailedRetryable !== undefined
+      ? Math.max(0, docTierCount(source.imagesFailedRetryable))
+      : failed;
+    var permanent = source.imagesFailedPermanent !== undefined
+      ? Math.max(0, docTierCount(source.imagesFailedPermanent))
+      : 0;
+    var settled = (source.visionSettled === true || source.visionSettled === false)
+      ? source.visionSettled === true
+      : (total > 0 && pending === 0 && retryable === 0);
     return {
       documents: Math.max(0, docTierCount(source.documentsWithImages)),
       total: total,
       captioned: captioned,
       skipped: skipped,
-      failed: Math.max(0, docTierCount(source.imagesFailed)),
+      failed: failed,
       pending: pending,
+      retryable: retryable,
+      permanent: permanent,
+      settled: settled,
+      hasBreakdown: source.imagesFailedRetryable !== undefined ||
+        source.imagesFailedPermanent !== undefined,
       complete: source.visionComplete === true
     };
   }
@@ -2009,31 +2027,55 @@ export const CLIENT_DOCUMENTS = `
       return;
     }
     docVisionVisible = true;
-    docVisionFailedCount = n.failed;
-    var hasGaps = n.pending > 0 || n.failed > 0;
+    // Only retryable failures can be healed by the bulk Retry action; permanent
+    // ones ("needs repair") settle the scope instead of looping the UI.
+    docVisionFailedCount = n.retryable;
+    var hasRetryable = n.retryable > 0;
+    var hasPermanent = n.permanent > 0;
+    var settledPermanent = !n.complete && n.pending === 0 && !hasRetryable && hasPermanent;
+    var hasGaps = n.pending > 0 || hasRetryable || (hasPermanent && !settledPermanent);
     if (host) {
       host.hidden = false;
       host.removeAttribute('hidden');
-      host.setAttribute('data-state', hasGaps ? 'gaps' : 'complete');
+      host.setAttribute('data-state', settledPermanent ? 'settled' : (hasGaps ? 'gaps' : 'complete'));
     }
     var done = n.captioned + n.skipped;
     var percent = Math.max(0, Math.min(100, Math.round((done / n.total) * 100)));
     if (title) {
       var titlePrefix = 'Images: ' + docCountLabel(n.captioned) + '/' + docCountLabel(n.total) + ' captioned · ';
       if (n.complete) title.textContent = titlePrefix + 'vision complete';
-      else if (n.pending === 0 && n.failed > 0) title.textContent = titlePrefix + docCountLabel(n.failed) + ' failed';
-      else title.textContent = titlePrefix + docCountLabel(n.pending) + ' pending' +
+      else if (n.pending === 0 && n.retryable === 0 && n.permanent > 0) {
+        title.textContent = titlePrefix + docCountLabel(n.permanent) + ' needs repair';
+      } else if (n.pending === 0 && n.failed > 0) {
+        if (n.hasBreakdown && n.retryable > 0 && n.permanent > 0) {
+          title.textContent = titlePrefix + docCountLabel(n.retryable) + ' retryable · ' +
+            docCountLabel(n.permanent) + ' needs repair';
+        } else if (n.hasBreakdown && n.retryable === 0 && n.permanent > 0) {
+          title.textContent = titlePrefix + docCountLabel(n.permanent) + ' needs repair';
+        } else {
+          title.textContent = titlePrefix + docCountLabel(n.failed) + ' failed';
+        }
+      } else title.textContent = titlePrefix + docCountLabel(n.pending) + ' pending' +
         (n.failed > 0 ? ' · ' + docCountLabel(n.failed) + ' failed' : '');
     }
     if (percentNode) {
       percentNode.textContent = percent + '%';
-      percentNode.setAttribute('data-state', hasGaps ? 'gaps' : 'complete');
+      percentNode.setAttribute('data-state', settledPermanent ? 'settled' : (hasGaps ? 'gaps' : 'complete'));
     }
     if (hint) {
       var textComplete = coverage.graphComplete === true;
+      var failedDetail = '';
+      if (n.hasBreakdown && n.permanent > 0) {
+        failedDetail = n.retryable > 0
+          ? ' · ' + docCountLabel(n.failed) + ' failed (' + docCountLabel(n.retryable) + ' retryable · ' +
+            docCountLabel(n.permanent) + ' needs repair)'
+          : ' · ' + docCountLabel(n.permanent) + ' needs repair';
+      } else if (n.failed > 0) {
+        failedDetail = ' · ' + docCountLabel(n.failed) + ' failed';
+      }
       hint.textContent = docCountLabel(n.documents) + ' document' + (n.documents === 1 ? '' : 's') + ' with images' +
         (n.skipped > 0 ? ' · ' + docCountLabel(n.skipped) + ' low-signal skipped' : '') +
-        (n.failed > 0 ? ' · ' + docCountLabel(n.failed) + ' failed' : '') +
+        failedDetail +
         ' · image coverage is separate from text Tier D (' + (textComplete ? 'text complete' : 'text gaps') + ')';
     }
     if (action) {
@@ -2041,13 +2083,15 @@ export const CLIENT_DOCUMENTS = `
       action.title = docVisionActive()
         ? (n.complete
             ? 'Recaption every pending or previously failed image in this scope.'
-            : 'Caption the ' + docCountLabel(n.pending || n.total) + ' image' + ((n.pending || n.total) === 1 ? '' : 's') + ' still waiting in this scope.')
+            : (n.pending === 0 && n.permanent > 0
+                ? 'No retryable images remain; ' + docCountLabel(n.permanent) + ' image(s) need repair after a permanent failure.'
+                : 'Caption the ' + docCountLabel(n.pending || n.total) + ' image' + ((n.pending || n.total) === 1 ? '' : 's') + ' still waiting in this scope.'))
         : 'Vision is off (' + docVisionReason() + ') — configure a vision-capable model to caption images.';
     }
     if (retry) {
-      retry.textContent = n.failed > 0 ? 'Retry ' + docCountLabel(n.failed) + ' failed' : 'Retry failed';
-      retry.title = n.failed > 0
-        ? 'Retry the ' + docCountLabel(n.failed) + ' failed image(s) in this scope without re-captioning completed ones.'
+      retry.textContent = n.retryable > 0 ? 'Retry ' + docCountLabel(n.retryable) + ' failed' : 'Retry failed';
+      retry.title = n.retryable > 0
+        ? 'Retry the ' + docCountLabel(n.retryable) + ' failed image(s) in this scope without re-captioning completed ones.'
         : '';
     }
     docApplyActionGates();

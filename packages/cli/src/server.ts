@@ -11650,6 +11650,8 @@ export interface VisionJob {
   salvagedFromProse: number;
   salvagedFromTruncatedJson: number;
   retryFailed?: boolean;
+  /** Explicit single-image repair target (Wave V3). */
+  retryImageId?: string;
   cacheHits: number;
   modelCalls: number;
   inputTokens: number;
@@ -11760,6 +11762,7 @@ function visionJobView(job: VisionJob): JsonObject {
     salvagedFromProse: job.salvagedFromProse,
     salvagedFromTruncatedJson: job.salvagedFromTruncatedJson,
     ...(job.retryFailed ? { retryFailed: true } : {}),
+    ...(job.retryImageId !== undefined ? { retryImageId: job.retryImageId } : {}),
     cacheHits: job.cacheHits,
     modelCalls: job.modelCalls,
     inputTokens: job.inputTokens,
@@ -11825,6 +11828,25 @@ async function startVision(
   const retryFailed =
     pickBoolean(payload, ["retryFailed", "retry_failed", "includeFailed", "include_failed"]) ===
     true;
+  // Wave V3 — explicit single-image repair. Present with a non-string or blank
+  // value is a caller error, never a silent fallback to the whole queue.
+  const hasRetryImageId =
+    Object.prototype.hasOwnProperty.call(payload, "retryImageId") ||
+    Object.prototype.hasOwnProperty.call(payload, "retry_image_id");
+  let retryImageId: string | undefined;
+  if (hasRetryImageId) {
+    const rawRetryImageId =
+      Object.prototype.hasOwnProperty.call(payload, "retryImageId")
+        ? payload["retryImageId"]
+        : payload["retry_image_id"];
+    if (typeof rawRetryImageId !== "string" || rawRetryImageId.trim().length === 0) {
+      throw new CortexError(
+        "invalid_request",
+        "retryImageId must be a non-empty string",
+      );
+    }
+    retryImageId = rawRetryImageId.trim();
+  }
   const storeMedia = pickBoolean(payload, ["storeMedia", "store_media"]) !== false;
   const concurrency = clampInteger(
     pickNumber(payload, ["concurrency"]),
@@ -11851,6 +11873,7 @@ async function startVision(
       ...(sourceUri !== undefined ? { sourceUri } : {}),
       dryRun: true,
       ...(retryFailed ? { retryFailed: true } : {}),
+      ...(retryImageId !== undefined ? { retryImageId } : {}),
       concurrency,
       ...(maxImages !== undefined ? { maxImages } : {}),
     });
@@ -11906,6 +11929,7 @@ async function startVision(
   const pendingBeforeRun = ctx.engine.visionStore.countPendingImages(scopeId, {
     ...(sourceUri !== undefined ? { sourceUri } : {}),
     ...(retryFailed ? { includeFailed: true } : {}),
+    ...(retryImageId !== undefined ? { retryImageId } : {}),
   });
   const initialRemaining = Math.max(0, Math.floor(pendingBeforeRun));
   const initialTotal =
@@ -11920,6 +11944,7 @@ async function startVision(
     ...(sourceUri !== undefined ? { sourceUri } : {}),
     ...(maxImages !== undefined ? { maxImages } : {}),
     ...(retryFailed ? { retryFailed: true } : {}),
+    ...(retryImageId !== undefined ? { retryImageId } : {}),
     processed: 0,
     imagesTotal: initialTotal,
     imagesRemaining: initialRemaining,
@@ -11955,6 +11980,7 @@ async function startVision(
       ...(sourceUri !== undefined ? { sourceUri } : {}),
       ...(maxImages !== undefined ? { maxImages } : {}),
       ...(retryFailed ? { retryFailed: true } : {}),
+      ...(retryImageId !== undefined ? { retryImageId } : {}),
     },
     startedAt: job.startedAt,
     heartbeatAt: job.startedAt,
@@ -11980,6 +12006,7 @@ async function startVision(
         storeMedia,
         ...(maxImages !== undefined ? { maxImages } : {}),
         ...(retryFailed ? { retryFailed: true } : {}),
+        ...(retryImageId !== undefined ? { retryImageId } : {}),
         signal: job.controller.signal,
         onProgress: (progress) => {
           job.processed = progress.processed;
@@ -12055,6 +12082,7 @@ async function startVision(
       ...(sourceUri !== undefined ? { sourceUri } : {}),
       ...(maxImages !== undefined ? { maxImages } : {}),
       ...(retryFailed ? { retryFailed: true } : {}),
+      ...(retryImageId !== undefined ? { retryImageId } : {}),
       startedAt: job.startedAt,
     },
   };
@@ -12102,6 +12130,7 @@ function visionStatusBody(url: URL, ctx: CortexHttpContext, auth?: RequestAuth):
           errors: [],
         }),
     visionCoverage: coverage,
+    failedImages: ctx.engine.visionStore.listFailedImages(scopeId, { limit: 20 }),
     capability,
   };
 }

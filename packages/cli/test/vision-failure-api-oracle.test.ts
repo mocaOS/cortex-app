@@ -635,7 +635,10 @@ describe("V3 — live HTTP daemon status, documents, retry and repair", () => {
         runtime.url,
         "GET",
         `/v1/vision/status?scope=${encodeURIComponent(PRIVATE)}`,
+        undefined,
+        withKey(adminKey),
       );
+      expect(finalStatus.status).toBe(200);
       const finalCoverage = finalStatus.json.visionCoverage as Json;
       expect(finalCoverage.imagesTotal).toBe(2);
       expect(finalCoverage.imagesCaptioned).toBe(2);

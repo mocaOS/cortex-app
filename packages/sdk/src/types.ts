@@ -139,7 +139,14 @@ export type { DatabaseHandle } from "@mocaos/cortex-core";
 export type { Embedder } from "@mocaos/cortex-core";
 /** Scope-wide image coverage (`coverage.vision`) — the same shape core emits. */
 export type { VisionCoverageSummary } from "@mocaos/cortex-core";
-import type { VisionCoverageSummary } from "@mocaos/cortex-core";
+/** Failure classification for one failed image (`permanent` / `transient`). */
+export type { VisionFailureClass } from "@mocaos/cortex-core";
+/** One bounded, sanitized diagnostic for a failed image (`failedImages`). */
+export type { VisionFailedImageDiagnostic } from "@mocaos/cortex-core";
+import type {
+  VisionCoverageSummary,
+  VisionFailedImageDiagnostic,
+} from "@mocaos/cortex-core";
 
 import type {
   ApprovalResult,
@@ -722,7 +729,15 @@ export interface VisionJobOptions {
    * skipping already-captioned ones.
    */
   retryFailed?: boolean;
+  /**
+   * Retry exactly one failed image by id — even a permanent failure. Never
+   * widens to the rest of the queue when the id is unknown or out of scope.
+   */
+  retryImageId?: string;
 }
+
+/** Alias for {@link VisionJobOptions} (the `startVision()` request body). */
+export type VisionStartOptions = VisionJobOptions;
 
 /** `POST /v1/vision` — a dry-run plan (`200`) or a started job (`202`). */
 export interface VisionStartResponse {
@@ -735,6 +750,8 @@ export interface VisionStartResponse {
   status?: string;
   dryRun?: boolean;
   alreadyRunning?: boolean;
+  /** Echo of the explicit single-image repair target, when one was named. */
+  retryImageId?: string;
   /** Plan counters (dry run) — also present on the first status poll. */
   imagesTotal?: number;
   /** Pending images still left after this plan/run. */
@@ -801,6 +818,8 @@ export interface VisionStatusResponse {
   error?: string;
   /** Scope-wide image coverage: the honest answer to "is vision complete?". */
   visionCoverage?: VisionCoverageSummary;
+  /** Bounded, sanitized sample of failed images (newest first). */
+  failedImages?: VisionFailedImageDiagnostic[];
   /** The daemon's vision verdict (`dedicated` / `fallback` / `off`). */
   capability?: VisionCapability;
 }

@@ -11118,6 +11118,14 @@ components:
           type: integer
           minimum: 0
           description: Images whose caption call failed terminally. A retry pass can pick them up.
+        imagesFailedRetryable:
+          type: integer
+          minimum: 0
+          description: Failed images still retryable (`failure_class` is null or not `permanent`). Absent only on older daemons.
+        imagesFailedPermanent:
+          type: integer
+          minimum: 0
+          description: Failed images classified `permanent` — "needs repair". Absent only on older daemons.
       additionalProperties: false
     ScopeDocumentsCoverage:
       type: object
@@ -11222,6 +11230,14 @@ components:
           type: integer
           minimum: 0
           description: Images whose caption call failed terminally.
+        imagesFailedRetryable:
+          type: integer
+          minimum: 0
+          description: Failed images still retryable (`failure_class` is null or not `permanent`). Absent only on older daemons.
+        imagesFailedPermanent:
+          type: integer
+          minimum: 0
+          description: Failed images classified `permanent` (e.g. provider `invalid_image`) — "needs repair". Absent only on older daemons.
         imagesPending:
           type: integer
           minimum: 0
@@ -11233,6 +11249,14 @@ components:
             terminal (`imagesCaptioned + imagesSkippedLowSignal >=
             imagesTotal`). `false` for a scope with no images, so a fresh scope
             never claims completion.
+        visionSettled:
+          type: boolean
+          description: |
+            True when the scope registered at least one image, has no pending
+            images and no retryable failures (`imagesTotal > 0 &&
+            imagesPending === 0 && imagesFailedRetryable === 0`). Permanent
+            failures may remain and need repair; a settled scope is not
+            automatically `visionComplete`. Absent only on older daemons.
       additionalProperties: false
     DocumentsResult:
       type: object
@@ -12362,7 +12386,7 @@ components:
       description: |
         Body for `POST /v1/vision`. Every field is optional. The snake_case
         aliases (`scope_id`, `source_uri`, `dry_run`, `max_images`,
-        `store_media`, `retry_failed`) are accepted too.
+        `store_media`, `retry_failed`, `retry_image_id`) are accepted too.
       properties:
         scopeId:
           type: string
@@ -12377,7 +12401,15 @@ components:
         retryFailed:
           type: boolean
           default: false
-          description: Retry images previously marked `failed` alongside pending ones, without re-running already-captioned or skipped low-signal images. Also accepted as `retry_failed`, `includeFailed`, or `include_failed`.
+          description: Retry images previously marked `failed` alongside pending ones, without re-running already-captioned or skipped low-signal images. Also accepted as `retry_failed`, `includeFailed`, or `include_failed`. Skips `permanent` failures unless `retryImageId` names one.
+        retryImageId:
+          type: string
+          minLength: 1
+          description: Retry exactly one failed image by id, even a permanent failure. Never widens to the rest of the queue when the id is unknown or belongs to another scope. A non-string or blank value answers `400 invalid_request`.
+        retry_image_id:
+          type: string
+          minLength: 1
+          description: snake_case alias of `retryImageId`.
         concurrency:
           type: integer
           minimum: 1
@@ -12500,11 +12532,45 @@ components:
           type: string
         maxImages:
           type: integer
+        retryImageId:
+          type: string
+          description: Echo of the explicit single-image repair target, when one was named.
         startedAt:
           type: integer
         alreadyRunning:
           type: boolean
           description: True when a second start re-attached to the scope's running job instead of opening a parallel one.
+      additionalProperties: false
+    VisionFailedImageDiagnostic:
+      type: object
+      description: |
+        One bounded, sanitized diagnostic for a failed image, newest first.
+        Never contains the provider's raw response body, URLs, keys or base64
+        payloads.
+      required: [imageId, parentSourceUri, mimeType, status, failureCode, failureClass, error, updatedAt]
+      properties:
+        imageId:
+          type: string
+        parentSourceUri:
+          type: string
+        mimeType:
+          type: string
+        status:
+          type: string
+          const: failed
+        failureCode:
+          type: [string, "null"]
+          description: Stable failure code (e.g. `vision.invalid_image`), or `null` for legacy failures.
+        failureClass:
+          type: string
+          enum: [permanent, transient, null]
+          description: Failure classification; `null` (legacy unknown) is treated as retryable.
+        error:
+          type: [string, "null"]
+          description: Sanitized one-line error message, or `null` when absent.
+        updatedAt:
+          type: integer
+          description: Epoch milliseconds of the last failure update.
       additionalProperties: false
     VisionJobError:
       type: object
@@ -12601,6 +12667,9 @@ components:
           type: integer
         error:
           type: string
+        retryImageId:
+          type: string
+          description: Explicit single-image repair target when this run was scoped to one failed image.
         abortRequested:
           type: boolean
           description: True once `POST /v1/vision/abort` tripped the job's signal; the run then settles `cancelled`.
@@ -12692,10 +12761,19 @@ components:
           type: integer
         error:
           type: string
+        retryImageId:
+          type: string
+          description: Explicit single-image repair target when this job was scoped to one failed image.
         abortRequested:
           type: boolean
         visionCoverage:
           $ref: "#/components/schemas/VisionCoverage"
+        failedImages:
+          type: array
+          maxItems: 20
+          description: Bounded, sanitized sample of failed image diagnostics (newest first); survives a daemon/database restart.
+          items:
+            $ref: "#/components/schemas/VisionFailedImageDiagnostic"
         capability:
           $ref: "#/components/schemas/VisionCapability"
       additionalProperties: false

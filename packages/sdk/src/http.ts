@@ -143,6 +143,8 @@ import {
   type UpdateWebhookInput,
   type VisionJobOptions,
   type VisionCapability,
+  type VisionCoverageSummary,
+  type VisionFailedImageDiagnostic,
   type VisionJobError,
   type VisionStartResponse,
   type VisionStatusOptions,
@@ -833,6 +835,8 @@ function visionStartFrom(payload: unknown, scopeId: string): VisionStartResponse
   if (status !== undefined) response.status = status;
   if (typeof obj.dryRun === "boolean") response.dryRun = obj.dryRun;
   if (typeof obj.alreadyRunning === "boolean") response.alreadyRunning = obj.alreadyRunning;
+  const retryImageId = firstString(obj.retryImageId, obj.retry_image_id);
+  if (retryImageId !== undefined) response.retryImageId = retryImageId;
   for (const key of [
     "imagesTotal",
     "imagesRemaining",
@@ -918,7 +922,7 @@ function visionStatusFrom(payload: unknown): VisionStatusResponse {
   if (error !== undefined) status.error = error;
   const coverage = asObject(obj.visionCoverage ?? obj.coverage);
   if (coverage !== undefined) {
-    status.visionCoverage = {
+    const parsedCoverage: VisionCoverageSummary = {
       documentsWithImages: numberField(coverage.documentsWithImages) ?? 0,
       imagesTotal: numberField(coverage.imagesTotal) ?? 0,
       imagesCaptioned: numberField(coverage.imagesCaptioned) ?? 0,
@@ -927,6 +931,51 @@ function visionStatusFrom(payload: unknown): VisionStatusResponse {
       imagesPending: numberField(coverage.imagesPending) ?? 0,
       visionComplete: coverage.visionComplete === true,
     };
+    // Wave V3 additive fields: preserved only when the daemon sent them, so an
+    // older response stays byte-shaped exactly as before.
+    const failedRetryable = numberField(coverage.imagesFailedRetryable);
+    if (failedRetryable !== undefined) parsedCoverage.imagesFailedRetryable = failedRetryable;
+    const failedPermanent = numberField(coverage.imagesFailedPermanent);
+    if (failedPermanent !== undefined) parsedCoverage.imagesFailedPermanent = failedPermanent;
+    if (typeof coverage.visionSettled === "boolean") {
+      parsedCoverage.visionSettled = coverage.visionSettled;
+    }
+    status.visionCoverage = parsedCoverage;
+  }
+  if (Array.isArray(obj.failedImages)) {
+    const failedImages: VisionFailedImageDiagnostic[] = [];
+    for (const entry of obj.failedImages) {
+      if (failedImages.length >= 100) break;
+      const record = asObject(entry);
+      if (record === undefined) continue;
+      const imageId = firstString(record.imageId, record.image_id, record.id);
+      if (imageId === undefined) continue;
+      const failureCode = firstString(record.failureCode, record.failure_code);
+      const rawFailureClass = firstString(record.failureClass, record.failure_class);
+      const failureClass =
+        rawFailureClass === "permanent" || rawFailureClass === "transient"
+          ? rawFailureClass
+          : null;
+      const error = firstString(record.error, record.message, record.failureMessage);
+      const parentSourceUri = firstString(
+        record.parentSourceUri,
+        record.parent_source_uri,
+        record.sourceUri,
+        record.source_uri,
+      );
+      const mimeType = firstString(record.mimeType, record.mime_type);
+      failedImages.push({
+        imageId,
+        parentSourceUri: parentSourceUri ?? "",
+        mimeType: mimeType ?? "",
+        status: "failed",
+        failureCode: failureCode ?? null,
+        failureClass,
+        error: error ?? null,
+        updatedAt: numberField(record.updatedAt ?? record.updated_at) ?? 0,
+      });
+    }
+    status.failedImages = failedImages;
   }
   const capability = visionCapabilityFrom(obj.capability);
   if (capability !== undefined) status.capability = capability;
@@ -1673,6 +1722,7 @@ export class CortexHttpClient implements CortexClientInterface {
         maxImages: options.maxImages,
         storeMedia: options.storeMedia,
         retryFailed: options.retryFailed,
+        retryImageId: options.retryImageId,
       }),
     );
     return visionStartFrom(payload, scopeId);

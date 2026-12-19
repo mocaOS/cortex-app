@@ -906,6 +906,7 @@ Vision options:
   --scope <id> --source <uri> Restrict the caption backfill to one scope / document
   --dry-run                   Plan only: no probe, no model call, no write
   --retry-failed              Also retry previously failed images
+  --retry-image-id <id>       Retry exactly one failed image (even a permanent one)
   --concurrency <n> --max-images <n> --model <m>
   --daemon <url>              Run the backfill on that daemon (or ${DAEMON_URL_ENV})
   --api-key <key> --job <id>  Daemon key and job selector for status/abort
@@ -6897,6 +6898,47 @@ function visionOptionFrom(args: ParsedInvocation): VisionConfigOption {
   return option;
 }
 
+function visionFailureCount(value: unknown): number {
+  return typeof value === "number" && Number.isFinite(value) ? Math.max(0, Math.trunc(value)) : 0;
+}
+
+/** Retryable vs permanent failure counts, when the source carries them. */
+function visionFailureBreakdown(
+  source: JsonObject | undefined,
+): { retryable: number; permanent: number } | undefined {
+  if (!source) return undefined;
+  const candidates: JsonObject[] = [source];
+  const coverage = asJsonObject(source["visionCoverage"]);
+  if (coverage) candidates.push(coverage);
+  for (const candidate of candidates) {
+    const hasRetryable =
+      typeof candidate["imagesFailedRetryable"] === "number" &&
+      Number.isFinite(candidate["imagesFailedRetryable"]);
+    const hasPermanent =
+      typeof candidate["imagesFailedPermanent"] === "number" &&
+      Number.isFinite(candidate["imagesFailedPermanent"]);
+    if (hasRetryable || hasPermanent) {
+      return {
+        retryable: hasRetryable ? visionFailureCount(candidate["imagesFailedRetryable"]) : 0,
+        permanent: hasPermanent ? visionFailureCount(candidate["imagesFailedPermanent"]) : 0,
+      };
+    }
+  }
+  return undefined;
+}
+
+function visionFailureBreakdownLine(
+  source: JsonObject | undefined,
+): string | undefined {
+  const breakdown = visionFailureBreakdown(source);
+  if (!breakdown) return undefined;
+  if (breakdown.retryable === 0 && breakdown.permanent === 0) return undefined;
+  return (
+    `  failures: ${breakdown.retryable} retryable, ${breakdown.permanent} permanent` +
+    (breakdown.permanent > 0 ? " (needs repair)" : "")
+  );
+}
+
 /** Human summary shared by the local and daemon paths. */
 function visionSummaryText(label: string, report: JsonObject): string {
   const read = (key: string): number => {
@@ -6905,14 +6947,17 @@ function visionSummaryText(label: string, report: JsonObject): string {
   };
   const model = textFrom(report["model"]) ?? "vision";
   const dryRun = report["dryRun"] === true;
-  return [
+  const lines = [
     `${label}: ${dryRun ? "plan" : "caption backfill"} with ${model}`,
     `  images: ${read("imagesCaptioned")} captioned, ${read("imagesSkippedLowSignal")} low-signal, ` +
       `${read("imagesFailed")} failed, ${read("imagesUnprocessed")} unprocessed, ` +
       `${read("imagesRemaining")} remaining (${read("imagesTotal")} selected)`,
     `  ${read("modelCalls")} model call(s), ${read("cacheHits")} cache hit(s), ` +
       `${read("inputTokens")}/${read("outputTokens")} tokens, ${read("elapsedMs")}ms`,
-  ].join("\n");
+  ];
+  const breakdownLine = visionFailureBreakdownLine(report);
+  if (breakdownLine !== undefined) lines.push(breakdownLine);
+  return lines.join("\n");
 }
 
 function visionCapabilityText(scopeId: string, capability: JsonObject): string {
@@ -6946,6 +6991,8 @@ function visionLocalStatus(
       `${coverage.imagesFailed} failed, ${coverage.imagesPending} pending ` +
       `(${coverage.imagesTotal} in ${coverage.documentsWithImages} document(s))`,
   ];
+  const breakdownLine = visionFailureBreakdownLine(coverage as unknown as JsonObject);
+  if (breakdownLine !== undefined) lines.push(breakdownLine);
   return { data, text: lines.join("\n") };
 }
 
@@ -7035,10 +7082,16 @@ export async function commandVision(
   const sourceUri = flag(args, "source", "source-uri");
   const maxImages = integerFlag(args, "max-images");
   const retryFailed = bool(args, "retry-failed", "include-failed");
+  const retryImageIdRaw = flag(args, "retry-image-id", "retry_image_id");
+  const retryImageId =
+    retryImageIdRaw !== undefined && retryImageIdRaw.trim().length > 0
+      ? retryImageIdRaw.trim()
+      : undefined;
   const report = await worker.run({
     scopeId: ctx.scopeId,
     dryRun,
     ...(retryFailed ? { retryFailed: true } : {}),
+    ...(retryImageId !== undefined ? { retryImageId } : {}),
     concurrency: config.concurrency,
     ...(sourceUri !== undefined && sourceUri.trim().length > 0 ? { sourceUri: sourceUri.trim() } : {}),
     ...(maxImages !== undefined ? { maxImages } : {}),
@@ -7050,9 +7103,14 @@ export async function commandVision(
     mode: "local",
     status: report.visionUnavailable ? "unavailable" : report.aborted ? "aborted" : "completed",
     vision: capability,
+    ...(retryImageId !== undefined ? { retryImageId } : {}),
     ...reportData,
   };
-  const text = visionSummaryText(`Vision for ${ctx.scopeId}`, reportData);
+  const summarySource: JsonObject = {
+    ...reportData,
+    visionCoverage: ctx.engine.visionStore.getScopeVisionCoverage(ctx.scopeId) as unknown as JsonObject,
+  };
+  const text = visionSummaryText(`Vision for ${ctx.scopeId}`, summarySource);
   if (report.visionUnavailable) {
     return {
       data,
@@ -7128,12 +7186,18 @@ async function visionRemote(
   const maxImages = integerFlag(args, "max-images");
   const model = flag(args, "model");
   const retryFailed = bool(args, "retry-failed", "include-failed");
+  const retryImageIdRaw = flag(args, "retry-image-id", "retry_image_id");
+  const retryImageId =
+    retryImageIdRaw !== undefined && retryImageIdRaw.trim().length > 0
+      ? retryImageIdRaw.trim()
+      : undefined;
   let payload = await daemonRequest(target, "POST", "/v1/vision", {
     json: {
       scopeId,
       ...(sourceUri !== undefined && sourceUri.trim().length > 0 ? { sourceUri: sourceUri.trim() } : {}),
       ...(dryRun ? { dryRun: true } : {}),
       ...(retryFailed ? { retryFailed: true } : {}),
+      ...(retryImageId !== undefined ? { retryImageId } : {}),
       ...(concurrency !== undefined ? { concurrency } : {}),
       ...(maxImages !== undefined ? { maxImages } : {}),
       ...(model !== undefined && model.trim().length > 0 ? { model: model.trim() } : {}),
@@ -7194,7 +7258,23 @@ function visionStatusText(payload: JsonObject): string {
   const status = textFrom(job["status"]) ?? "unknown";
   const scope = textFrom(job["scopeId"]) ?? "";
   const jobId = textFrom(job["jobId"]) ?? textFrom(job["id"]);
-  return `Vision job${jobId !== undefined ? ` ${jobId}` : ""}${scope.length > 0 ? ` in ${scope}` : ""}: ${status}`;
+  const lines = [
+    `Vision job${jobId !== undefined ? ` ${jobId}` : ""}${scope.length > 0 ? ` in ${scope}` : ""}: ${status}`,
+  ];
+  const coverage =
+    asJsonObject(payload["visionCoverage"]) ?? asJsonObject(job["visionCoverage"]);
+  if (coverage) {
+    lines.push(
+      `  images: ${visionFailureCount(coverage["imagesCaptioned"])} captioned, ` +
+        `${visionFailureCount(coverage["imagesSkippedLowSignal"])} low-signal, ` +
+        `${visionFailureCount(coverage["imagesFailed"])} failed, ` +
+        `${visionFailureCount(coverage["imagesPending"])} pending ` +
+        `(${visionFailureCount(coverage["imagesTotal"])} in ${visionFailureCount(coverage["documentsWithImages"])} document(s))`,
+    );
+    const breakdownLine = visionFailureBreakdownLine(coverage);
+    if (breakdownLine !== undefined) lines.push(breakdownLine);
+  }
+  return lines.join("\n");
 }
 
 /** Dispatcher entry for the daemon path: never opens SQLite. */
