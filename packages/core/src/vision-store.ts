@@ -40,6 +40,31 @@ import { bindParams, type DatabaseHandle } from "./sqlite.ts";
 /** Lifecycle of one registered image. */
 export type VisionImageStatus = "pending" | "captioned" | "skipped_low_signal" | "failed";
 
+/**
+ * Failure classification for a `failed` image. `null` (legacy unknown) is
+ * always treated as retryable and is never inferred from error prose.
+ */
+export type VisionFailureClass = "permanent" | "transient";
+
+/** Options for {@link VisionStore.markFailed}. */
+export interface MarkVisionFailedOptions {
+  failureCode?: string | null;
+  failureClass?: VisionFailureClass | null;
+  now?: number;
+}
+
+/** One bounded, sanitized diagnostic for a failed image. */
+export interface VisionFailedImageDiagnostic {
+  imageId: string;
+  parentSourceUri: string;
+  mimeType: string;
+  status: "failed";
+  failureCode: string | null;
+  failureClass: VisionFailureClass | null;
+  error: string | null;
+  updatedAt: number;
+}
+
 export interface VisionImageInput {
   scopeId: string;
   /** Evidence row this image was extracted from (the parent chunk). */
@@ -84,6 +109,8 @@ export interface VisionImageRecord {
   status: VisionImageStatus;
   derivedEvidenceId?: string;
   error?: string;
+  failureCode?: string | null;
+  failureClass?: VisionFailureClass | null;
   mediaKeyId?: string;
   createdAt: number;
   updatedAt: number;
@@ -128,8 +155,18 @@ export interface VisionCoverageSummary {
   imagesCaptioned: number;
   imagesSkippedLowSignal: number;
   imagesFailed: number;
+  /**
+   * `failed` rows that are retryable (`failure_class` null or not permanent).
+   * Always populated by this store; optional only so older external literals
+   * (e.g. the SDK parser) remain source-compatible.
+   */
+  imagesFailedRetryable?: number;
+  /** `failed` rows explicitly classified permanent (always populated here). */
+  imagesFailedPermanent?: number;
   imagesPending: number;
   visionComplete: boolean;
+  /** No pending and no retryable failure remains (permanent failures may). */
+  visionSettled?: boolean;
 }
 
 /** Per-document vision counters attached to one `GET /v1/documents` row. */
@@ -138,14 +175,20 @@ export interface VisionDocumentCounts {
   imagesCaptioned: number;
   imagesSkippedLowSignal: number;
   imagesFailed: number;
+  imagesFailedRetryable: number;
+  imagesFailedPermanent: number;
 }
 
 export interface ListPendingVisionImagesOptions {
   /** Restrict to one source document (`parent_source_uri`). */
   sourceUri?: string;
   limit?: number;
-  /** Also return `failed` rows so a retry pass can pick them up. */
+  /** Also return retryable `failed` rows so a retry pass can pick them up. */
   includeFailed?: boolean;
+  /** Select exactly one `failed` row by image id (never widens to pending rows). */
+  retryImageId?: string;
+  /** With `includeFailed`, also include `permanent` failures (default excludes them). */
+  includePermanentFailed?: boolean;
   /** Skip this many rows in the deterministic `(created_at, id)` order. */
   offset?: number;
   /**
@@ -187,6 +230,8 @@ CREATE TABLE IF NOT EXISTS vision_images (
   status TEXT NOT NULL DEFAULT 'pending',
   derived_evidence_id TEXT,
   error TEXT,
+  failure_code TEXT,
+  failure_class TEXT,
   media_key_id TEXT,
   created_at INTEGER NOT NULL,
   updated_at INTEGER NOT NULL
@@ -237,6 +282,14 @@ CREATE TABLE IF NOT EXISTS vision_captions (
  */
 const VISION_SCHEMA_READY = new WeakSet<DatabaseHandle>();
 
+/**
+ * Handles on which both failure columns (`failure_code`, `failure_class`) are
+ * known to exist. Positive-only for the same reason as {@link VISION_SCHEMA_READY}:
+ * a legacy handle must probe (read-only) instead of trusting a stale `false`,
+ * and readers must never run DDL.
+ */
+const VISION_FAILURE_COLUMNS_READY = new WeakSet<DatabaseHandle>();
+
 interface VisionImageRow {
   id: string;
   scope_id: string;
@@ -252,6 +305,8 @@ interface VisionImageRow {
   status: string;
   derived_evidence_id: string | null;
   error: string | null;
+  failure_code?: string | null;
+  failure_class?: string | null;
   media_key_id: string | null;
   created_at: number;
   updated_at: number;
@@ -300,12 +355,51 @@ function visionTablesPresent(db: DatabaseHandle): boolean {
  * Creates the additive vision tables when they are missing. Idempotent, never
  * touches an existing row and never changes a core table or the schema version.
  */
+/**
+ * True when this handle's `vision_images` table carries both additive failure
+ * columns (`failure_code`, `failure_class`). Read-only probe; only a positive
+ * answer is memoized so a legacy handle never caches a stale `false`.
+ */
+export function visionFailureColumnsPresent(db: DatabaseHandle): boolean {
+  if (VISION_FAILURE_COLUMNS_READY.has(db)) return true;
+  if (!visionTablesPresent(db)) return false;
+  let present = false;
+  try {
+    const columns = db
+      .prepare("PRAGMA table_info(vision_images)")
+      .all<{ name: string }>()
+      .map((row) => row.name);
+    present = columns.includes("failure_code") && columns.includes("failure_class");
+  } catch {
+    present = false;
+  }
+  if (present) VISION_FAILURE_COLUMNS_READY.add(db);
+  return present;
+}
+
 export function ensureVisionSchema(db: DatabaseHandle): void {
-  if (visionTablesPresent(db)) return;
-  // A read-only handle cannot create the tables; it throws and nothing is
-  // memoized, so every reader keeps probing (and answering zeros) instead.
-  db.exec(VISION_SCHEMA_SQL);
-  VISION_SCHEMA_READY.add(db);
+  if (!visionTablesPresent(db)) {
+    // A read-only handle cannot create the tables; it throws and nothing is
+    // memoized, so every reader keeps probing (and answering zeros) instead.
+    db.exec(VISION_SCHEMA_SQL);
+    VISION_SCHEMA_READY.add(db);
+  }
+  if (visionFailureColumnsPresent(db)) return;
+  // Lazy additive migration for a pre-V `vision_images` table: existing rows
+  // keep `failure_code = NULL, failure_class = NULL` (legacy unknown = retryable).
+  const columns = new Set(
+    db
+      .prepare("PRAGMA table_info(vision_images)")
+      .all<{ name: string }>()
+      .map((row) => row.name),
+  );
+  if (!columns.has("failure_code")) {
+    db.exec("ALTER TABLE vision_images ADD COLUMN failure_code TEXT");
+  }
+  if (!columns.has("failure_class")) {
+    db.exec("ALTER TABLE vision_images ADD COLUMN failure_class TEXT");
+  }
+  VISION_FAILURE_COLUMNS_READY.add(db);
 }
 
 /**
@@ -349,6 +443,74 @@ function chunked<T>(items: readonly T[], size: number): T[][] {
   return chunks;
 }
 
+function normalizeFailureClass(value: unknown): VisionFailureClass | null {
+  return value === "permanent" || value === "transient" ? value : null;
+}
+
+function normalizeFailureCode(value: unknown): string | null {
+  return typeof value === "string" && value.length > 0 ? value : null;
+}
+
+/** Defensive bound + secret stripping for stored failure prose. */
+function sanitizeFailureError(value: unknown): string | null {
+  if (value === null || value === undefined) return null;
+  let text = String(value);
+  text = text.replace(/https?:\/\/[^\s"'<>]+/gi, "[url]");
+  text = text.replace(/\bsk-[A-Za-z0-9_-]{4,}\b/g, "[redacted]");
+  text = text.replace(/\bBearer\s+[A-Za-z0-9._~+/=-]+/gi, "Bearer [redacted]");
+  text = text.replace(/\braw=\S+/gi, "raw=[redacted]");
+  text = text.replace(/[A-Za-z0-9+/]{40,}={0,2}/g, "[redacted]");
+  text = text.replace(/provider_specific_fields/g, "[redacted]");
+  text = text.replace(/\s+/g, " ").trim();
+  if (text.length === 0) return null;
+  return text.length <= 500 ? text : `${text.slice(0, 497)}...`;
+}
+
+interface PendingWhereOptions {
+  sourceUri?: string;
+  includeFailed?: boolean;
+  retryImageId?: string;
+  includePermanentFailed?: boolean;
+}
+
+/**
+ * Single selection predicate shared by `listPendingImages` and
+ * `countPendingImages` so the two readers can never disagree. Read-only (no
+ * DDL); on a legacy schema without failure columns every `failed` row counts
+ * as retryable.
+ */
+function pendingWhereClause(
+  db: DatabaseHandle,
+  scopeId: string,
+  options: PendingWhereOptions,
+): { conditions: string[]; params: unknown[] } {
+  const conditions = ["scope_id = ?"];
+  const params: unknown[] = [scopeId];
+  const retryImageId = typeof options.retryImageId === "string" ? options.retryImageId.trim() : "";
+  if (retryImageId.length > 0) {
+    // Explicit single-row retry: must be a failed row in this scope; never
+    // widens to pending rows, other scopes or unknown ids.
+    conditions.push("id = ?", "status = 'failed'");
+    params.push(retryImageId);
+  } else if (options.includeFailed) {
+    if (options.includePermanentFailed || !visionFailureColumnsPresent(db)) {
+      conditions.push("status IN ('pending', 'failed')");
+    } else {
+      conditions.push(
+        "(status = 'pending' OR (status = 'failed' AND (failure_class IS NULL OR failure_class <> 'permanent')))",
+      );
+    }
+  } else {
+    conditions.push("status = 'pending'");
+  }
+  const sourceUri = typeof options.sourceUri === "string" ? options.sourceUri.trim() : "";
+  if (sourceUri.length > 0) {
+    conditions.push("parent_source_uri = ?");
+    params.push(sourceUri);
+  }
+  return { conditions, params };
+}
+
 function mapImageRow(row: VisionImageRow): VisionImageRecord {
   const status: VisionImageStatus =
     row.status === "captioned" ||
@@ -371,6 +533,8 @@ function mapImageRow(row: VisionImageRow): VisionImageRecord {
     status,
     ...(row.derived_evidence_id !== null ? { derivedEvidenceId: row.derived_evidence_id } : {}),
     ...(row.error !== null ? { error: row.error } : {}),
+    failureCode: row.failure_code ?? null,
+    failureClass: normalizeFailureClass(row.failure_class),
     ...(row.media_key_id !== null ? { mediaKeyId: row.media_key_id } : {}),
     createdAt: Number(row.created_at ?? 0),
     updatedAt: Number(row.updated_at ?? 0),
@@ -385,8 +549,11 @@ export function emptyVisionCoverage(): VisionCoverageSummary {
     imagesCaptioned: 0,
     imagesSkippedLowSignal: 0,
     imagesFailed: 0,
+    imagesFailedRetryable: 0,
+    imagesFailedPermanent: 0,
     imagesPending: 0,
     visionComplete: false,
+    visionSettled: false,
   };
 }
 
@@ -396,6 +563,7 @@ export function emptyVisionCoverage(): VisionCoverageSummary {
  */
 export function readVisionCoverage(db: DatabaseHandle, scopeId: string): VisionCoverageSummary {
   if (!visionTablesPresent(db)) return emptyVisionCoverage();
+  const hasFailureColumns = visionFailureColumnsPresent(db);
   let row:
     | {
         documents: number | null;
@@ -403,6 +571,7 @@ export function readVisionCoverage(db: DatabaseHandle, scopeId: string): VisionC
         captioned: number | null;
         skipped: number | null;
         failed: number | null;
+        failed_permanent: number | null;
         pending: number | null;
       }
     | undefined;
@@ -414,6 +583,12 @@ export function readVisionCoverage(db: DatabaseHandle, scopeId: string): VisionC
                 COALESCE(SUM(CASE WHEN status = 'captioned' THEN 1 ELSE 0 END), 0) AS captioned,
                 COALESCE(SUM(CASE WHEN status = 'skipped_low_signal' THEN 1 ELSE 0 END), 0) AS skipped,
                 COALESCE(SUM(CASE WHEN status = 'failed' THEN 1 ELSE 0 END), 0) AS failed,
+                ${
+                  hasFailureColumns
+                    ? `COALESCE(SUM(CASE WHEN status = 'failed' AND failure_class = 'permanent'
+                                    THEN 1 ELSE 0 END), 0)`
+                    : "0"
+                } AS failed_permanent,
                 COALESCE(SUM(CASE WHEN status = 'pending' THEN 1 ELSE 0 END), 0) AS pending
            FROM vision_images
           WHERE scope_id = ?`,
@@ -424,6 +599,7 @@ export function readVisionCoverage(db: DatabaseHandle, scopeId: string): VisionC
         captioned: number | null;
         skipped: number | null;
         failed: number | null;
+        failed_permanent: number | null;
         pending: number | null;
       }>(scopeId);
   } catch {
@@ -433,15 +609,25 @@ export function readVisionCoverage(db: DatabaseHandle, scopeId: string): VisionC
   const imagesTotal = Math.max(0, Number(row.total ?? 0));
   const imagesCaptioned = Math.max(0, Number(row.captioned ?? 0));
   const imagesSkippedLowSignal = Math.max(0, Number(row.skipped ?? 0));
+  const imagesFailed = Math.max(0, Number(row.failed ?? 0));
+  const imagesFailedPermanent = Math.min(
+    imagesFailed,
+    Math.max(0, Number(row.failed_permanent ?? 0)),
+  );
+  const imagesFailedRetryable = Math.max(0, imagesFailed - imagesFailedPermanent);
+  const imagesPending = Math.max(0, Number(row.pending ?? 0));
   return {
     documentsWithImages: Math.max(0, Number(row.documents ?? 0)),
     imagesTotal,
     imagesCaptioned,
     imagesSkippedLowSignal,
-    imagesFailed: Math.max(0, Number(row.failed ?? 0)),
-    imagesPending: Math.max(0, Number(row.pending ?? 0)),
+    imagesFailed,
+    imagesFailedRetryable,
+    imagesFailedPermanent,
+    imagesPending,
     visionComplete:
       imagesTotal > 0 && imagesCaptioned + imagesSkippedLowSignal >= imagesTotal,
+    visionSettled: imagesTotal > 0 && imagesPending === 0 && imagesFailedRetryable === 0,
   };
 }
 
@@ -459,6 +645,7 @@ export function readVisionDocumentCounts(
   const counts = new Map<string, VisionDocumentCounts>();
   const wanted = [...new Set(sourceUris.filter((uri) => typeof uri === "string" && uri.length > 0))];
   if (wanted.length === 0 || !visionTablesPresent(db)) return counts;
+  const hasFailureColumns = visionFailureColumnsPresent(db);
   for (const chunk of chunked(wanted, SCRUB_CHUNK)) {
     let rows: Array<{
       parent_source_uri: string;
@@ -466,6 +653,7 @@ export function readVisionDocumentCounts(
       captioned: number | null;
       skipped: number | null;
       failed: number | null;
+      failed_permanent: number | null;
     }> = [];
     try {
       rows = db
@@ -475,7 +663,13 @@ export function readVisionDocumentCounts(
                   COALESCE(SUM(CASE WHEN status = 'captioned' THEN 1 ELSE 0 END), 0) AS captioned,
                   COALESCE(SUM(CASE WHEN status = 'skipped_low_signal' THEN 1 ELSE 0 END), 0)
                     AS skipped,
-                  COALESCE(SUM(CASE WHEN status = 'failed' THEN 1 ELSE 0 END), 0) AS failed
+                  COALESCE(SUM(CASE WHEN status = 'failed' THEN 1 ELSE 0 END), 0) AS failed,
+                  ${
+                    hasFailureColumns
+                      ? `COALESCE(SUM(CASE WHEN status = 'failed' AND failure_class = 'permanent'
+                                      THEN 1 ELSE 0 END), 0)`
+                      : "0"
+                  } AS failed_permanent
              FROM vision_images
             WHERE scope_id = ? AND parent_source_uri IN (${placeholders(chunk.length)})
             GROUP BY parent_source_uri`,
@@ -486,6 +680,7 @@ export function readVisionDocumentCounts(
           captioned: number | null;
           skipped: number | null;
           failed: number | null;
+          failed_permanent: number | null;
         }>(scopeId, ...chunk);
     } catch {
       return counts;
@@ -493,11 +688,18 @@ export function readVisionDocumentCounts(
     for (const row of rows) {
       const imagesTotal = Math.max(0, Number(row.total ?? 0));
       if (imagesTotal === 0) continue;
+      const imagesFailed = Math.max(0, Number(row.failed ?? 0));
+      const imagesFailedPermanent = Math.min(
+        imagesFailed,
+        Math.max(0, Number(row.failed_permanent ?? 0)),
+      );
       counts.set(row.parent_source_uri, {
         imagesTotal,
         imagesCaptioned: Math.max(0, Number(row.captioned ?? 0)),
         imagesSkippedLowSignal: Math.max(0, Number(row.skipped ?? 0)),
-        imagesFailed: Math.max(0, Number(row.failed ?? 0)),
+        imagesFailed,
+        imagesFailedRetryable: Math.max(0, imagesFailed - imagesFailedPermanent),
+        imagesFailedPermanent,
       });
     }
   }
@@ -591,12 +793,17 @@ export class VisionStore {
           ? input.derivedEvidenceId
           : (existing?.derived_evidence_id ?? null);
       const error = input.error !== undefined ? input.error : (existing?.error ?? null);
+      // Keeping a row `failed` preserves its classification; moving back to a
+      // non-failed status clears the stale failure columns.
+      const failureCode = status === "failed" ? (existing?.failure_code ?? null) : null;
+      const failureClass =
+        status === "failed" ? normalizeFailureClass(existing?.failure_class) : null;
       this.run(
         `INSERT INTO vision_images
            (id, scope_id, parent_evidence_id, parent_source_uri, image_sha256, mime_type,
             width, height, page_number, media_name, byte_length, status, derived_evidence_id,
-            error, media_key_id, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            error, failure_code, failure_class, media_key_id, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(id) DO UPDATE SET
            parent_evidence_id = excluded.parent_evidence_id,
            parent_source_uri = excluded.parent_source_uri,
@@ -610,6 +817,8 @@ export class VisionStore {
            status = excluded.status,
            derived_evidence_id = excluded.derived_evidence_id,
            error = excluded.error,
+           failure_code = excluded.failure_code,
+           failure_class = excluded.failure_class,
            media_key_id = COALESCE(excluded.media_key_id, vision_images.media_key_id),
            updated_at = excluded.updated_at`,
         [
@@ -627,6 +836,8 @@ export class VisionStore {
           status,
           derivedEvidenceId,
           error,
+          failureCode,
+          failureClass,
           input.mediaKeyId ?? null,
           existing?.created_at ?? now,
           now,
@@ -670,16 +881,7 @@ export class VisionStore {
   ): VisionImageRecord[] {
     if (!visionTablesPresent(this.db)) return [];
     const limit = clampLimit(options.limit, DEFAULT_PENDING_LIMIT, MAX_PENDING_LIMIT);
-    const statuses = options.includeFailed
-      ? ["pending", "failed"]
-      : ["pending"];
-    const conditions = ["scope_id = ?", `status IN (${placeholders(statuses.length)})`];
-    const params: unknown[] = [scopeId, ...statuses];
-    const sourceUri = typeof options.sourceUri === "string" ? options.sourceUri.trim() : "";
-    if (sourceUri.length > 0) {
-      conditions.push("parent_source_uri = ?");
-      params.push(sourceUri);
-    }
+    const { conditions, params } = pendingWhereClause(this.db, scopeId, options);
     const afterId = typeof options.afterId === "string" ? options.afterId.trim() : "";
     if (afterId.length > 0) {
       const anchor = this.get<{ created_at: number }>(
@@ -715,17 +917,15 @@ export class VisionStore {
    */
   countPendingImages(
     scopeId: string,
-    options: { sourceUri?: string; includeFailed?: boolean } = {},
+    options: {
+      sourceUri?: string;
+      includeFailed?: boolean;
+      retryImageId?: string;
+      includePermanentFailed?: boolean;
+    } = {},
   ): number {
     if (!visionTablesPresent(this.db)) return 0;
-    const statuses = options.includeFailed ? ["pending", "failed"] : ["pending"];
-    const conditions = ["scope_id = ?", `status IN (${placeholders(statuses.length)})`];
-    const params: unknown[] = [scopeId, ...statuses];
-    const sourceUri = typeof options.sourceUri === "string" ? options.sourceUri.trim() : "";
-    if (sourceUri.length > 0) {
-      conditions.push("parent_source_uri = ?");
-      params.push(sourceUri);
-    }
+    const { conditions, params } = pendingWhereClause(this.db, scopeId, options);
     try {
       const row = this.get<{ n: number | null }>(
         `SELECT COUNT(*) AS n FROM vision_images WHERE ${conditions.join(" AND ")}`,
@@ -734,6 +934,72 @@ export class VisionStore {
       return Math.max(0, Number(row?.n ?? 0));
     } catch {
       return 0;
+    }
+  }
+
+  // ---- failed diagnostics ----
+
+  /**
+   * Bounded, sanitized, scope-isolated sample of failed image diagnostics,
+   * newest first. Read-only; a legacy handle answers `[]` without running DDL.
+   */
+  listFailedImages(
+    scopeId: string,
+    options: { limit?: number; failureClass?: VisionFailureClass } = {},
+  ): VisionFailedImageDiagnostic[] {
+    if (!visionTablesPresent(this.db)) return [];
+    const limit =
+      typeof options.limit === "number" && Number.isFinite(options.limit)
+        ? Math.max(1, Math.min(100, Math.floor(options.limit)))
+        : 20;
+    const hasFailureColumns = visionFailureColumnsPresent(this.db);
+    const conditions = ["scope_id = ?", "status = 'failed'"];
+    const params: unknown[] = [scopeId];
+    const wantedClass =
+      options.failureClass === "permanent" || options.failureClass === "transient"
+        ? options.failureClass
+        : null;
+    if (wantedClass === "permanent") {
+      if (!hasFailureColumns) return [];
+      conditions.push("failure_class = 'permanent'");
+    } else if (wantedClass === "transient" && hasFailureColumns) {
+      conditions.push("(failure_class IS NULL OR failure_class <> 'permanent')");
+    }
+    try {
+      const rows = this.all<{
+        id: string;
+        parent_source_uri: string;
+        mime_type: string;
+        error: string | null;
+        failure_code?: string | null;
+        failure_class?: string | null;
+        updated_at: number;
+      }>(
+        `SELECT id, parent_source_uri, mime_type, error,
+                ${
+                  hasFailureColumns
+                    ? "failure_code, failure_class"
+                    : "NULL AS failure_code, NULL AS failure_class"
+                },
+                updated_at
+           FROM vision_images
+          WHERE ${conditions.join(" AND ")}
+          ORDER BY updated_at DESC, id ASC
+          LIMIT ?`,
+        [...params, limit],
+      );
+      return rows.map((row) => ({
+        imageId: row.id,
+        parentSourceUri: row.parent_source_uri,
+        mimeType: row.mime_type,
+        status: "failed" as const,
+        failureCode: normalizeFailureCode(row.failure_code),
+        failureClass: normalizeFailureClass(row.failure_class),
+        error: sanitizeFailureError(row.error),
+        updatedAt: Number(row.updated_at ?? 0),
+      }));
+    } catch {
+      return [];
     }
   }
 
@@ -833,6 +1099,8 @@ export class VisionStore {
   private setStatus(id: string, status: VisionImageStatus, patch: {
     derivedEvidenceId?: string | null;
     error?: string | null;
+    failureCode?: string | null;
+    failureClass?: VisionFailureClass | null;
     now?: number;
   } = {}): void {
     ensureVisionSchema(this.db);
@@ -841,12 +1109,16 @@ export class VisionStore {
           SET status = ?,
               derived_evidence_id = ?,
               error = ?,
+              failure_code = ?,
+              failure_class = ?,
               updated_at = ?
         WHERE id = ?`,
       [
         status,
         patch.derivedEvidenceId ?? null,
         patch.error ?? null,
+        normalizeFailureCode(patch.failureCode),
+        normalizeFailureClass(patch.failureClass),
         this.now(patch.now),
         String(id),
       ],
@@ -855,17 +1127,45 @@ export class VisionStore {
 
   /** Marks one image `captioned` and records the evidence row the caption became. */
   markCaptioned(id: string, derivedEvidenceId: string, now?: number): void {
-    this.setStatus(id, "captioned", { derivedEvidenceId, error: null, now });
+    this.setStatus(id, "captioned", {
+      derivedEvidenceId,
+      error: null,
+      failureCode: null,
+      failureClass: null,
+      now,
+    });
   }
 
   /** Marks one image terminally low-signal (no model call is worth making). */
   markSkippedLowSignal(id: string, reason?: string, now?: number): void {
-    this.setStatus(id, "skipped_low_signal", { derivedEvidenceId: null, error: reason ?? null, now });
+    this.setStatus(id, "skipped_low_signal", {
+      derivedEvidenceId: null,
+      error: reason ?? null,
+      failureCode: null,
+      failureClass: null,
+      now,
+    });
   }
 
   /** Marks one image `failed` with the error that stopped the caption pass. */
-  markFailed(id: string, error: string, now?: number): void {
-    this.setStatus(id, "failed", { derivedEvidenceId: null, error, now });
+  markFailed(id: string, error: string, nowOrOptions?: number | MarkVisionFailedOptions): void {
+    let failureCode: string | null = null;
+    let failureClass: VisionFailureClass | null = null;
+    let now: number | undefined;
+    if (typeof nowOrOptions === "number") {
+      now = nowOrOptions;
+    } else if (nowOrOptions && typeof nowOrOptions === "object") {
+      failureCode = normalizeFailureCode(nowOrOptions.failureCode);
+      failureClass = normalizeFailureClass(nowOrOptions.failureClass);
+      now = nowOrOptions.now;
+    }
+    this.setStatus(id, "failed", {
+      derivedEvidenceId: null,
+      error,
+      failureCode,
+      failureClass,
+      now,
+    });
   }
 
   // ---- coverage ----

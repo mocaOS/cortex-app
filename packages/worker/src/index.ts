@@ -131,6 +131,8 @@ export {
   VISION_MAX_CONCURRENCY,
   VISION_PROMPT_HASH,
   VISION_RASTER_MIME_TYPES,
+  VISION_RESCUE_CODEC,
+  VISION_RESCUE_TRANSFORM,
   VisionBackfillWorker,
   assertLocalVisionImage,
   buildVisionCaptionUserPrompt,
@@ -144,6 +146,7 @@ export {
   normalizeVisionBase64,
   normalizeVisionMimeType,
   parseVisionCaptionPayload,
+  rescuePromptHash,
   type OpenAICompatibleVisionClientOptions,
   type VisionBackfillError,
   type VisionBackfillOptions,
@@ -161,11 +164,32 @@ export {
   type VisionDerivationMode,
   type VisionEnginePort,
   type VisionEvidenceMeta,
+  type VisionFailureClass,
   type VisionImageBlob,
   type VisionImageInput,
   type VisionImageStatus,
   type VisionLlmClient,
+  type VisionMarkFailedOptions,
   type VisionPendingImage,
   type VisionRasterMimeType,
   type VisionStorePort,
 } from "./vision.ts";
+
+/**
+ * Wave V2 — pure-TypeScript baseline JPEG → PNG rescue codec (zero external
+ * packages; `node:zlib` + `node:crypto` only).
+ */
+export {
+  JPEG_RESCUE_CODEC,
+  JPEG_RESCUE_DEFAULT_DEADLINE_MS,
+  JPEG_RESCUE_DEFAULT_MAX_INPUT_BYTES,
+  JPEG_RESCUE_DEFAULT_MAX_OUTPUT_BYTES,
+  JPEG_RESCUE_DEFAULT_MAX_PIXELS,
+  JPEG_RESCUE_TRANSFORM,
+  JPEG_RESCUE_YIELD_MCU_ROWS,
+  JpegRescueError,
+  rescueJpegToPng,
+  type JpegRescueErrorCode,
+  type JpegRescueOptions,
+  type JpegRescueResult,
+} from "./jpeg-rescue.ts";

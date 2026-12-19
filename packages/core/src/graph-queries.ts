@@ -1691,6 +1691,12 @@ function coverageWatermark(
                 || ':' || COALESCE(SUM(CASE WHEN status = 'skipped_low_signal' THEN 1 ELSE 0 END), 0)
                 || ':' || COALESCE(SUM(CASE WHEN status = 'failed' THEN 1 ELSE 0 END), 0)
                 || ':' || COALESCE(SUM(CASE WHEN status = 'pending' THEN 1 ELSE 0 END), 0)
+                ${
+                  tableHasColumn(db, "vision_images", "failure_class")
+                    ? `|| ':' || COALESCE(SUM(CASE WHEN status = 'failed' AND failure_class = 'permanent'
+                                                    THEN 1 ELSE 0 END), 0)`
+                    : ""
+                }
                 FROM vision_images WHERE scope_id = ?) AS vision`
            : "NULL AS vision"
        }`,
@@ -1715,9 +1721,11 @@ function coverageWatermark(
     Number(row.skipped ?? 0),
     Number(row.dense ?? 0),
     // Registering or captioning an image moves this fingerprint: the row count
-    // changes on registration, `updated_at` on any transition, and the per-status
+    // changes on registration, `updated_at` on any transition, the per-status
     // counters catch a `pending` -> `captioned` / `failed` flip even under a
-    // frozen test clock where two transitions share one timestamp.
+    // frozen test clock where two transitions share one timestamp, and (when
+    // present) the permanent-failure count catches a failure-class flip that
+    // leaves status and `updated_at` untouched.
     row.vision ?? "-",
     hasVectors ? 1 : 0,
     hasEnrichmentState ? 1 : 0,

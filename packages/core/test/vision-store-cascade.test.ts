@@ -142,8 +142,11 @@ describe("vision store", () => {
       imagesCaptioned: 0,
       imagesSkippedLowSignal: 0,
       imagesFailed: 0,
+      imagesFailedRetryable: 0,
+      imagesFailedPermanent: 0,
       imagesPending: 0,
       visionComplete: false,
+      visionSettled: false,
     });
     expect(engine.visionStore.listPendingImages(scopeId)).toEqual([]);
     expect(engine.visionStore.getImageBlob(scopeId, imageSha("a"))).toBeUndefined();
@@ -342,9 +345,12 @@ describe("vision store", () => {
       imagesCaptioned: 1,
       imagesSkippedLowSignal: 1,
       imagesFailed: 1,
+      imagesFailedRetryable: 1,
+      imagesFailedPermanent: 0,
       imagesPending: 0,
       // a `failed` image is NOT terminal, so the scope is not vision-complete
       visionComplete: false,
+      visionSettled: false,
     });
 
     // A retry that succeeds makes the scope vision-complete.
@@ -1017,12 +1023,16 @@ describe("document vision coverage", () => {
       imagesCaptioned: 0,
       imagesSkippedLowSignal: 0,
       imagesFailed: 0,
+      imagesFailedRetryable: 0,
+      imagesFailedPermanent: 0,
     });
     expect(docRowB?.vision).toEqual({
       imagesTotal: 1,
       imagesCaptioned: 0,
       imagesSkippedLowSignal: 0,
       imagesFailed: 0,
+      imagesFailedRetryable: 0,
+      imagesFailedPermanent: 0,
     });
     expect(listing.coverage.vision).toEqual({
       documentsWithImages: 2,
@@ -1030,8 +1040,11 @@ describe("document vision coverage", () => {
       imagesCaptioned: 0,
       imagesSkippedLowSignal: 0,
       imagesFailed: 0,
+      imagesFailedRetryable: 0,
+      imagesFailedPermanent: 0,
       imagesPending: 3,
       visionComplete: false,
+      visionSettled: false,
     });
     expect(listing.coverage.graphComplete).toBe(false);
     // A document without images never grows a `vision` field.
@@ -1059,6 +1072,8 @@ describe("document vision coverage", () => {
       imagesCaptioned: 1,
       imagesSkippedLowSignal: 1,
       imagesFailed: 0,
+      imagesFailedRetryable: 0,
+      imagesFailedPermanent: 0,
     });
 
     // ---- text Tier D completes: graphComplete flips, vision stays complete ----
@@ -1093,8 +1108,11 @@ describe("document vision coverage", () => {
       imagesCaptioned: 1,
       imagesSkippedLowSignal: 0,
       imagesFailed: 0,
+      imagesFailedRetryable: 0,
+      imagesFailedPermanent: 0,
       imagesPending: 0,
       visionComplete: true,
+      visionSettled: true,
     });
     // The text half is unaffected by the vision scrub and stays complete for the
     // documents that remain.
@@ -1242,6 +1260,8 @@ describe("vision caption document grouping (B6)", () => {
       imagesCaptioned: 3,
       imagesSkippedLowSignal: 0,
       imagesFailed: 0,
+      imagesFailedRetryable: 0,
+      imagesFailedPermanent: 0,
     });
     expect(listing.coverage.totalChunks).toBe(5);
     expect(listing.coverage.vision).toEqual({
@@ -1250,8 +1270,11 @@ describe("vision caption document grouping (B6)", () => {
       imagesCaptioned: 3,
       imagesSkippedLowSignal: 0,
       imagesFailed: 0,
+      imagesFailedRetryable: 0,
+      imagesFailedPermanent: 0,
       imagesPending: 0,
       visionComplete: true,
+      visionSettled: true,
     });
 
     // Search and source-type filters still resolve the single parent document.

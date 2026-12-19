@@ -61,6 +61,12 @@ import {
   type CompilerFetch,
   type CompilerLlmUsage,
 } from "./llm.ts";
+import {
+  JPEG_RESCUE_CODEC,
+  JPEG_RESCUE_TRANSFORM,
+  rescueJpegToPng,
+  type JpegRescueResult,
+} from "./jpeg-rescue.ts";
 
 /* ------------------------------------------------------------------ contract */
 
@@ -136,6 +142,23 @@ export const VISION_CAPTION_SYSTEM_PROMPT = [
 
 /** SHA-256 of {@link VISION_CAPTION_SYSTEM_PROMPT}: the prompt half of the cache key. */
 export const VISION_PROMPT_HASH = sha256Hex(VISION_CAPTION_SYSTEM_PROMPT);
+
+/** Wave V2 — transform version recorded on rescued derived evidence. */
+export const VISION_RESCUE_TRANSFORM = JPEG_RESCUE_TRANSFORM;
+
+/** Wave V2 — codec version recorded on rescued derived evidence. */
+export const VISION_RESCUE_CODEC = JPEG_RESCUE_CODEC;
+
+/**
+ * Deterministic cache namespace for a rescued JPEG caption: a distinct
+ * `prompt_hash` so a rescued (PNG-retried) caption never collides with the
+ * original JPEG caption attempt, while replaying it costs zero provider calls.
+ */
+export function rescuePromptHash(basePromptHash: string): string {
+  return sha256Hex(
+    `${basePromptHash}:rescue:${VISION_RESCUE_TRANSFORM}:${VISION_RESCUE_CODEC}`,
+  );
+}
 
 /** Letting a decorative image into the graph is worse than skipping a caption. */
 export const VISION_DEFAULT_LOW_SIGNAL_CONFIDENCE_THRESHOLD = 0.15;
@@ -1185,8 +1208,109 @@ const VISION_UNSUPPORTED_NOISE = new RegExp(
     "too many requests",
     "billing",
     "credits",
+    // Wave V1 — a corrupt/malformed image is a per-image failure, never a
+    // text-only model: it must never stop the whole backfill as unavailable.
+    "invalid_image",
+    "turbojpeg",
+    "corrupt jpeg",
+    "unsupported marker",
+    "premature end of data segment",
   ].join("|"),
 );
+
+/** Upper bound for safely ingesting one provider error body as JSON. */
+const VISION_ERROR_BODY_MAX_BYTES = 64 * 1024;
+
+/** Parses a bounded JSON provider error body; malformed/non-object -> undefined. */
+function parseBoundedVisionErrorBody(text: string): Record<string, unknown> | undefined {
+  if (typeof text !== "string" || text.trim().length === 0) return undefined;
+  try {
+    return asRecord(JSON.parse(text.slice(0, VISION_ERROR_BODY_MAX_BYTES)) as unknown);
+  } catch {
+    return undefined;
+  }
+}
+
+/** Normalizes one provider error code candidate; exact comparison is done by caller. */
+function normalizeVisionProviderCode(value: unknown): string | undefined {
+  if (typeof value === "string") {
+    const normalized = value.trim().toLowerCase();
+    return normalized.length > 0 ? normalized : undefined;
+  }
+  if (typeof value === "number" && Number.isFinite(value)) return String(value);
+  return undefined;
+}
+
+/** True when both lookup paths (`provider_specific_fields.code`, `error.code`) say invalid_image. */
+function isVisionInvalidImageEnvelope(
+  parsed: Record<string, unknown> | undefined,
+): boolean {
+  const error = asRecord(parsed?.error);
+  if (error === undefined) return false;
+  const providerFields = asRecord(error.provider_specific_fields);
+  if (normalizeVisionProviderCode(providerFields?.code) === "invalid_image") return true;
+  return normalizeVisionProviderCode(error.code) === "invalid_image";
+}
+
+/**
+ * Extracts ONLY allowlisted diagnostic hints from a provider error message.
+ * Never echoes raw body text, URLs, secrets, prompts or base64.
+ */
+function extractVisionInvalidImageHints(message: unknown): {
+  diagnostic?: string;
+  marker?: string;
+} {
+  if (typeof message !== "string" || message.length === 0) return {};
+  const markerMatch = /unsupported\s+marker\s+type\s+0x([0-9a-f]{2})/i.exec(message);
+  if (markerMatch !== null) {
+    const hex = (markerMatch[1] ?? "").toUpperCase();
+    if (hex.length === 2) {
+      const marker = `0x${hex}`;
+      return { diagnostic: `Unsupported marker type ${marker}`, marker };
+    }
+  }
+  const lower = message.toLowerCase();
+  const hints: string[] = [];
+  const add = (needle: string, label: string): void => {
+    if (lower.includes(needle) && !hints.includes(label)) hints.push(label);
+  };
+  add("premature end of data segment", "premature end of data segment");
+  add("invalid jpeg", "invalid JPEG");
+  add("invalid png", "invalid PNG");
+  add("invalid webp", "invalid WebP");
+  add("corrupt jpeg", "corrupt JPEG");
+  add("image too large", "image too large");
+  add("exceeds maximum dimensions", "exceeds maximum dimensions");
+  if (hints.length === 0) return {};
+  return { diagnostic: hints.slice(0, 3).join("; ") };
+}
+
+/** Controlled sanitized message for a provider `invalid_image` rejection. */
+function buildVisionInvalidImageMessage(status: number, diagnostic?: string): string {
+  const base = `provider rejected image (HTTP ${status}, invalid_image)`;
+  return diagnostic !== undefined && diagnostic.length > 0 ? `${base} — ${diagnostic}` : base;
+}
+
+/** Optional safe alphanumeric provider code (never numeric, never raw prose). */
+function safeVisionProviderCode(value: unknown): string | undefined {
+  const normalized = normalizeVisionProviderCode(value);
+  if (normalized === undefined) return undefined;
+  if (/^[0-9]+$/.test(normalized)) return undefined;
+  if (!/^[a-z][a-z0-9_.-]{0,47}$/i.test(normalized)) return undefined;
+  return normalized;
+}
+
+/** Removes URLs, secrets, raw body field names and base64 blobs from persisted errors. */
+function sanitizeVisionFailureMessage(error: unknown): string {
+  let text = errorMessage(error);
+  text = text.replace(/https?:\/\/[^\s"'<>]+/giu, "[url]");
+  text = text.replace(/\bBearer\s+[A-Za-z0-9._~+/-]+=*/giu, "Bearer [redacted]");
+  text = text.replace(/\bsk-[A-Za-z0-9_-]{3,}/giu, "[redacted]");
+  text = text.replace(/provider_specific_fields/giu, "provider_fields");
+  text = text.replace(/[A-Za-z0-9+/]{200,}={0,2}/gu, "[blob]");
+  text = text.replace(/\s+/gu, " ").trim();
+  return text.slice(0, 500);
+}
 
 /**
  * Model/modality-level statements only: the endpoint is alive, authorized and
@@ -1517,6 +1641,30 @@ export class OpenAICompatibleVisionClient implements VisionLlmClient {
         }
 
         if (status < 200 || status >= 300) {
+          /**
+           * Wave V1 — a structured `invalid_image` envelope (checked before the
+           * thinking/response_format fallbacks and never confused with a
+           * text-only model) is a permanent per-image failure with a controlled,
+           * leak-free diagnostic. The body is parsed safely and bounded.
+           */
+          const errorBody = parseBoundedVisionErrorBody(text);
+          const errorRecord = asRecord(errorBody?.error);
+          if (
+            (status === 400 || status === 422) &&
+            isVisionInvalidImageEnvelope(errorBody)
+          ) {
+            const hints = extractVisionInvalidImageHints(errorRecord?.message);
+            throw new CompilerLlmError(
+              "vision.invalid_image",
+              buildVisionInvalidImageMessage(status, hints.diagnostic),
+              {
+                status,
+                providerCode: "invalid_image",
+                permanent: true,
+                ...(hints.marker !== undefined ? { marker: hints.marker } : {}),
+              },
+            );
+          }
           if (
             includeThinkingFlag &&
             !thinkingFallbackUsed &&
@@ -1546,13 +1694,17 @@ export class OpenAICompatibleVisionClient implements VisionLlmClient {
             throw new CompilerLlmError(
               "vision.unsupported",
               `vision endpoint rejected image input with HTTP ${status}`,
-              { status, body: text.slice(0, 500), endpoint: this.endpointLabel, model: this.model },
+              { status, endpoint: this.endpointLabel, model: this.model },
             );
           }
+          const providerSpecific = asRecord(errorRecord?.provider_specific_fields);
+          const providerCode =
+            safeVisionProviderCode(providerSpecific?.code) ??
+            safeVisionProviderCode(errorRecord?.code);
           throw new CompilerLlmError(
             "llm.http_error",
             `vision endpoint answered HTTP ${status}`,
-            { status, body: text.slice(0, 500) },
+            { status, ...(providerCode !== undefined ? { providerCode } : {}) },
           );
         }
         if (includeThinkingFlag) this.thinkingFlagAccepted = true;
@@ -1774,6 +1926,16 @@ export function parseCachedVisionCaptionJson(
 
 export type VisionImageStatus = "pending" | "captioned" | "skipped_low_signal" | "failed";
 
+/** Wave V3 — whether a failed image may be retried by a bulk retry pass. */
+export type VisionFailureClass = "permanent" | "transient";
+
+/** Options accepted by `VisionStorePort.markFailed` (also allows a legacy `now` number). */
+export interface VisionMarkFailedOptions {
+  failureCode?: string | null;
+  failureClass?: VisionFailureClass | null;
+  now?: number;
+}
+
 /** One pending image row, already scoped to its parent governed evidence. */
 export interface VisionPendingImage {
   /** Row id in `vision_images`. */
@@ -1791,6 +1953,10 @@ export interface VisionPendingImage {
   status?: VisionImageStatus;
   mediaName?: string;
   pageNumber?: number;
+  /** Wave V3 — machine failure code from the last failed attempt. */
+  failureCode?: string | null;
+  /** Wave V3 — failure class; `null` legacy failures are retryable. */
+  failureClass?: VisionFailureClass | null;
 }
 
 /** Local bytes of one pending image, as the store hands them back. */
@@ -1814,6 +1980,8 @@ export interface VisionStorePort {
       sourceUri?: string;
       limit?: number;
       includeFailed?: boolean;
+      retryImageId?: string;
+      includePermanentFailed?: boolean;
       offset?: number;
       afterId?: string;
     },
@@ -1825,7 +1993,12 @@ export interface VisionStorePort {
    */
   countPendingImages?(
     scopeId: string,
-    options?: { sourceUri?: string; includeFailed?: boolean },
+    options?: {
+      sourceUri?: string;
+      includeFailed?: boolean;
+      retryImageId?: string;
+      includePermanentFailed?: boolean;
+    },
   ): number | Promise<number>;
   getImageBlob(
     scopeId: string,
@@ -1855,7 +2028,11 @@ export interface VisionStorePort {
   }): unknown;
   markCaptioned(id: string, derivedEvidenceId: string, now?: number): void | Promise<void>;
   markSkippedLowSignal(id: string, reason?: string, now?: number): void | Promise<void>;
-  markFailed(id: string, error: string, now?: number): void | Promise<void>;
+  markFailed(
+    id: string,
+    error: string,
+    nowOrOptions?: number | VisionMarkFailedOptions,
+  ): void | Promise<void>;
 }
 
 /**
@@ -1908,6 +2085,11 @@ export interface VisionBackfillOptions {
   retryFailed?: boolean;
   /** Alias for {@link retryFailed}; also selects previously `failed` images. */
   includeFailed?: boolean;
+  /**
+   * Wave V3 — retry exactly one failed image row, even a permanent failure.
+   * Never falls back to other rows when the id is unknown or out of scope.
+   */
+  retryImageId?: string;
   /** Bounded `1..32`, default {@link VISION_DEFAULT_CONCURRENCY}. */
   concurrency?: number;
   /** Upper bound on images selected for this run. */
@@ -1981,6 +2163,19 @@ type VisionImageOutcome =
   | { kind: "aborted" }
   | { kind: "vision_unavailable" };
 
+/** Wave V2 — provenance for a caption obtained after a local JPEG→PNG rescue. */
+interface VisionRescueProvenance {
+  transform: string;
+  codec: string;
+  sentSha256: string;
+  sentMimeType: "image/png";
+}
+
+interface VisionCaptionAttemptResult {
+  completion: VisionCaptionCompletion;
+  rescue?: VisionRescueProvenance;
+}
+
 /** Everything one image needs from the run it belongs to. */
 interface VisionImageContext {
   scopeId: string;
@@ -1995,7 +2190,7 @@ interface VisionImageContext {
    * `image_sha256` at `concurrency >= 2` await ONE provider promise instead of
    * paying twice.
    */
-  inFlight: Map<string, Promise<VisionCaptionCompletion>>;
+  inFlight: Map<string, Promise<VisionCaptionAttemptResult>>;
 }
 
 function errorMessage(error: unknown): string {
@@ -2102,6 +2297,10 @@ export class VisionBackfillWorker {
         ? options.sourceUri.trim()
         : undefined;
     const includeFailed = options.retryFailed === true || options.includeFailed === true;
+    const retryImageId =
+      typeof options.retryImageId === "string" && options.retryImageId.trim().length > 0
+        ? options.retryImageId.trim()
+        : undefined;
 
     /** Filters the store's answer both by shape and by the caller's scope filter. */
     const normalizeRows = (raw: unknown): VisionPendingImage[] => {
@@ -2120,10 +2319,18 @@ export class VisionBackfillWorker {
         ) {
           return false;
         }
-        const status = (image as VisionPendingImage).status;
+        const record = image as VisionPendingImage;
+        if (retryImageId !== undefined) {
+          // Explicit single-image repair: ONLY that failed row, never fall back.
+          return record.id === retryImageId && record.status === "failed";
+        }
+        const status = record.status;
+        if (includeFailed) {
+          if (status === undefined || status === "pending") return true;
+          return status === "failed" && record.failureClass !== "permanent";
+        }
         // Missing status (legacy/test mocks) behaves like `pending`.
-        if (status === undefined || status === "pending") return true;
-        return includeFailed && status === "failed";
+        return status === undefined || status === "pending";
       });
     };
 
@@ -2135,6 +2342,7 @@ export class VisionBackfillWorker {
         const raw = await this.store.listPendingImages(scopeId, {
           ...(sourceUri !== undefined ? { sourceUri } : {}),
           includeFailed,
+          ...(retryImageId !== undefined ? { retryImageId } : {}),
           limit,
           ...(page.offset !== undefined ? { offset: page.offset } : {}),
           ...(page.afterId !== undefined ? { afterId: page.afterId } : {}),
@@ -2151,6 +2359,7 @@ export class VisionBackfillWorker {
         const count = await this.store.countPendingImages(scopeId, {
           ...(sourceUri !== undefined ? { sourceUri } : {}),
           includeFailed,
+          ...(retryImageId !== undefined ? { retryImageId } : {}),
         });
         if (typeof count === "number" && Number.isFinite(count)) {
           return Math.max(0, Math.floor(count));
@@ -2225,7 +2434,14 @@ export class VisionBackfillWorker {
       for (const image of planned) {
         // A cache read/parse failure is a miss, never a crashed plan.
         const cached = await this.readCachedCaption(image, { scopeId, promptHash });
-        if (cached !== undefined) report.cacheHits += 1;
+        if (cached !== undefined) {
+          report.cacheHits += 1;
+          continue;
+        }
+        if (normalizeVisionMimeType(image.mimeType) === "image/jpeg") {
+          const rescued = await this.readRescueCachedCaption(image, { scopeId, promptHash });
+          if (rescued !== undefined) report.cacheHits += 1;
+        }
       }
       report.modelCalls = Math.max(0, report.imagesTotal - report.cacheHits);
       report.imagesRemaining = Math.max(
@@ -2241,7 +2457,7 @@ export class VisionBackfillWorker {
     const threshold = resolveThreshold(options.lowSignalConfidenceThreshold);
     const signal = options.signal;
     const stopped = { aborted: false, visionUnavailable: false };
-    const inFlight = new Map<string, Promise<VisionCaptionCompletion>>();
+    const inFlight = new Map<string, Promise<VisionCaptionAttemptResult>>();
     const attemptedIds = new Set<string>();
     let processed = 0;
     let cursorId: string | undefined;
@@ -2390,6 +2606,7 @@ export class VisionBackfillWorker {
         const remaining = await this.store.countPendingImages(scopeId, {
           ...(sourceUri !== undefined ? { sourceUri } : {}),
           includeFailed,
+          ...(retryImageId !== undefined ? { retryImageId } : {}),
         });
         if (typeof remaining === "number" && Number.isFinite(remaining)) {
           report.imagesRemaining = Math.max(0, Math.floor(remaining));
@@ -2441,6 +2658,67 @@ export class VisionBackfillWorker {
   }
 
   /**
+   * Reads one cached caption from the Wave V2 rescue namespace
+   * (`rescuePromptHash(basePromptHash)`), recovering the rescue provenance the
+   * worker stored alongside the caption. A malformed entry is a cache miss.
+   */
+  private async readRescueCachedCaption(
+    image: VisionPendingImage,
+    context: { scopeId: string; promptHash: string },
+  ): Promise<{ payload: VisionCaptionPayload; provenance: VisionRescueProvenance } | undefined> {
+    const rescueHash = rescuePromptHash(context.promptHash);
+    let record: VisionCaptionCacheRecord | undefined;
+    try {
+      record =
+        (await this.store.getCachedCaption(
+          context.scopeId,
+          image.imageSha256,
+          this.client.model,
+          rescueHash,
+        )) ?? undefined;
+    } catch {
+      return undefined;
+    }
+    if (record === undefined || typeof record.captionJson !== "string") return undefined;
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(record.captionJson) as unknown;
+    } catch {
+      return undefined;
+    }
+    const raw = asRecord(parsed);
+    if (raw === undefined) return undefined;
+    let payload: VisionCaptionPayload;
+    try {
+      payload = parseVisionCaptionPayload(parsed);
+    } catch {
+      return undefined;
+    }
+    const sentSha256 =
+      typeof raw.visionRescueSentSha256 === "string" && raw.visionRescueSentSha256.length > 0
+        ? raw.visionRescueSentSha256
+        : undefined;
+    if (sentSha256 === undefined) return undefined;
+    const transform =
+      typeof raw.visionRescueTransform === "string" && raw.visionRescueTransform.length > 0
+        ? raw.visionRescueTransform
+        : VISION_RESCUE_TRANSFORM;
+    const codec =
+      typeof raw.visionRescueCodec === "string" && raw.visionRescueCodec.length > 0
+        ? raw.visionRescueCodec
+        : VISION_RESCUE_CODEC;
+    return {
+      payload,
+      provenance: {
+        transform,
+        codec,
+        sentSha256,
+        sentMimeType: "image/png",
+      },
+    };
+  }
+
+  /**
    * Captions (or serves from cache) one image and records its derived
    * evidence. Never throws: the ENTIRE body — payload handling, low-signal
    * classification, Markdown rendering, media construction, `recordEvidence`,
@@ -2458,6 +2736,7 @@ export class VisionBackfillWorker {
       let blob: VisionImageBlob | undefined;
       let payload: VisionCaptionPayload;
       let fromCache: boolean;
+      let rescueMeta: VisionRescueProvenance | undefined;
 
       const cachedPayload = await this.readCachedCaption(image, context);
       if (cachedPayload !== undefined) {
@@ -2472,15 +2751,35 @@ export class VisionBackfillWorker {
           blob = undefined;
         }
       } else {
-        blob = (await this.store.getImageBlob(context.scopeId, image.imageSha256)) ?? undefined;
-        if (blob === undefined) {
-          throw new Error("image bytes are not available in the local store");
+        const rescueCached =
+          normalizeVisionMimeType(image.mimeType) === "image/jpeg"
+            ? await this.readRescueCachedCaption(image, context)
+            : undefined;
+        if (rescueCached !== undefined) {
+          report.cacheHits += 1;
+          payload = rescueCached.payload;
+          rescueMeta = rescueCached.provenance;
+          fromCache = true;
+          try {
+            blob = (await this.store.getImageBlob(context.scopeId, image.imageSha256)) ?? undefined;
+          } catch {
+            blob = undefined;
+          }
+        } else {
+          blob = (await this.store.getImageBlob(context.scopeId, image.imageSha256)) ?? undefined;
+          if (blob === undefined) {
+            throw new CompilerLlmError(
+              "vision.missing_blob",
+              "image bytes are not available in the local store",
+            );
+          }
+          if (context.signal?.aborted) return { kind: "aborted" };
+          // Coalesced rows count as cache hits: exactly one provider call is paid.
+          const captioned = await this.captionWithDeduplication(image, blob, context);
+          payload = captioned.payload;
+          rescueMeta = captioned.rescue;
+          fromCache = captioned.deduped;
         }
-        if (context.signal?.aborted) return { kind: "aborted" };
-        // Coalesced rows count as cache hits: exactly one provider call is paid.
-        const captioned = await this.captionWithDeduplication(image, blob, context);
-        payload = captioned.payload;
-        fromCache = captioned.deduped;
       }
 
       if (isLowSignalVisionPayload(payload, context.threshold)) {
@@ -2541,6 +2840,14 @@ export class VisionBackfillWorker {
             hasMedia: media !== undefined,
             visionConfidence: payload.confidence,
             visionTitle: payload.title,
+            ...(rescueMeta !== undefined
+              ? {
+                  visionRescueTransform: rescueMeta.transform,
+                  visionRescueCodec: rescueMeta.codec,
+                  visionRescueSentSha256: rescueMeta.sentSha256,
+                  visionRescueSentMimeType: rescueMeta.sentMimeType,
+                }
+              : {}),
           },
           ...(media !== undefined ? { media } : {}),
         },
@@ -2578,37 +2885,89 @@ export class VisionBackfillWorker {
     image: VisionPendingImage,
     blob: VisionImageBlob,
     context: VisionImageContext,
-  ): Promise<{ payload: VisionCaptionPayload; deduped: boolean }> {
+  ): Promise<{
+    payload: VisionCaptionPayload;
+    deduped: boolean;
+    rescue?: VisionRescueProvenance;
+  }> {
     const key = image.imageSha256;
     const existing = context.inFlight.get(key);
     if (existing !== undefined) {
       context.report.cacheHits += 1;
-      const completion = await existing;
-      return { payload: completion.payload, deduped: true };
+      const result = await existing;
+      return {
+        payload: result.completion.payload,
+        deduped: true,
+        ...(result.rescue !== undefined ? { rescue: result.rescue } : {}),
+      };
     }
 
     const mimeType =
       normalizeVisionMimeType(image.mimeType) ??
       normalizeVisionMimeType(blob.mimeType) ??
       image.mimeType;
+    const requestOptions = {
+      ...(context.signal !== undefined ? { signal: context.signal } : {}),
+      meta: {
+        parentSourceUri: image.parentSourceUri,
+        ...(image.mediaName !== undefined ? { mediaName: image.mediaName } : {}),
+        ...(image.pageNumber !== undefined ? { pageNumber: image.pageNumber } : {}),
+      },
+    };
+    const rescueCacheHash = rescuePromptHash(context.promptHash);
 
     // Counted before the request so a provider that answers 500 still shows up
     // as a spent call in the report.
     context.report.modelCalls += 1;
-    const pending = this.client.captionImage(
-      { dataBase64: blob.dataBase64, mimeType, imageSha256: key },
-      {
-        ...(context.signal !== undefined ? { signal: context.signal } : {}),
-        meta: {
-          parentSourceUri: image.parentSourceUri,
-          ...(image.mediaName !== undefined ? { mediaName: image.mediaName } : {}),
-          ...(image.pageNumber !== undefined ? { pageNumber: image.pageNumber } : {}),
-        },
-      },
-    );
-    context.inFlight.set(key, pending);
-    try {
-      const completion = await pending;
+    const pending = (async (): Promise<VisionCaptionAttemptResult> => {
+      let completion: VisionCaptionCompletion;
+      let rescue: VisionRescueProvenance | undefined;
+      try {
+        completion = await this.client.captionImage(
+          { dataBase64: blob.dataBase64, mimeType, imageSha256: key },
+          requestOptions,
+        );
+      } catch (error) {
+        const invalidImage = errorCode(error) === "vision.invalid_image";
+        if (!invalidImage || mimeType !== "image/jpeg" || context.signal?.aborted) {
+          throw error;
+        }
+        let rescued: JpegRescueResult;
+        try {
+          const jpegBytes = Buffer.from(blob.dataBase64, "base64");
+          rescued = await rescueJpegToPng(jpegBytes, {
+            ...(context.signal !== undefined ? { signal: context.signal } : {}),
+          });
+        } catch (rescueError) {
+          if (context.signal?.aborted || errorCode(rescueError) === "jpeg.aborted") {
+            throw new CompilerLlmError("llm.aborted", "vision request aborted", {
+              endpoint: this.client.endpointLabel,
+              model: this.client.model,
+            });
+          }
+          // Fail closed: rethrow the original sanitized vision.invalid_image.
+          throw error;
+        }
+        if (context.signal?.aborted) {
+          throw new CompilerLlmError("llm.aborted", "vision request aborted", {
+            endpoint: this.client.endpointLabel,
+            model: this.client.model,
+          });
+        }
+        // Exactly one PNG retry; counted before sending so failures still bill.
+        context.report.modelCalls += 1;
+        completion = await this.client.captionImage(
+          { dataBase64: rescued.pngBase64, mimeType: "image/png", imageSha256: key },
+          requestOptions,
+        );
+        rescue = {
+          transform: rescued.transform,
+          codec: rescued.codec,
+          sentSha256: rescued.pngSha256,
+          sentMimeType: "image/png",
+        };
+      }
+
       const inputTokens = Math.max(0, Math.round(completion.usage.inputTokens));
       const outputTokens = Math.max(0, Math.round(completion.usage.outputTokens));
       context.report.inputTokens += inputTokens;
@@ -2640,15 +2999,36 @@ export class VisionBackfillWorker {
           scopeId: context.scopeId,
           imageSha256: key,
           modelId: this.client.model,
-          promptHash: context.promptHash,
-          captionJson: JSON.stringify(completion.payload),
+          promptHash: rescue !== undefined ? rescueCacheHash : context.promptHash,
+          captionJson:
+            rescue !== undefined
+              ? JSON.stringify({
+                  ...completion.payload,
+                  visionRescueTransform: rescue.transform,
+                  visionRescueCodec: rescue.codec,
+                  visionRescueSentSha256: rescue.sentSha256,
+                  visionRescueSentMimeType: rescue.sentMimeType,
+                })
+              : JSON.stringify(completion.payload),
           inputTokens,
           outputTokens,
         });
       } catch {
         // Cache write failure is a cost, not an image failure.
       }
-      return { payload: completion.payload, deduped: false };
+      return {
+        completion,
+        ...(rescue !== undefined ? { rescue } : {}),
+      };
+    })();
+    context.inFlight.set(key, pending);
+    try {
+      const result = await pending;
+      return {
+        payload: result.completion.payload,
+        deduped: false,
+        ...(result.rescue !== undefined ? { rescue: result.rescue } : {}),
+      };
     } finally {
       context.inFlight.delete(key);
     }
@@ -2678,9 +3058,20 @@ export class VisionBackfillWorker {
       return { kind: "vision_unavailable" };
     }
 
-    const message = errorMessage(error).slice(0, 500);
+    const rawMessage = errorMessage(error);
+    const missingBlob =
+      /image bytes are not available/i.test(rawMessage) ||
+      /missing image blob/i.test(rawMessage);
+    const failureClass: VisionFailureClass =
+      code === "vision.invalid_image" ||
+      code === "vision.missing_blob" ||
+      missingBlob
+        ? "permanent"
+        : "transient";
+    const failureCode = code ?? "vision.error";
+    const message = sanitizeVisionFailureMessage(error);
     try {
-      await this.store.markFailed(image.id, message);
+      await this.store.markFailed(image.id, message, { failureCode, failureClass });
     } catch {
       // A store that cannot record the failure must not abort the batch.
     }
