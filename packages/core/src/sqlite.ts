@@ -81,6 +81,26 @@ type DatabaseCtor = new (path: string) => {
 const requireFromHere = createRequire(import.meta.url);
 
 /**
+ * Cleanup callbacks bound to one database handle (Wave P4).
+ *
+ * The read-only cold-reader worker registers here so `db.close()` always
+ * terminates its worker thread and rejects in-flight reads instead of leaving
+ * a thread or file descriptor behind. Hooks run once, before the SQLite handle
+ * closes, and a throwing hook can never prevent the handle from closing.
+ */
+const DATABASE_CLOSE_HOOKS = new WeakMap<DatabaseHandle, Set<() => void>>();
+
+export function onDatabaseClose(db: DatabaseHandle, hook: () => void): void {
+  if (!db || typeof db !== "object") return;
+  let hooks = DATABASE_CLOSE_HOOKS.get(db);
+  if (!hooks) {
+    hooks = new Set();
+    DATABASE_CLOSE_HOOKS.set(db, hooks);
+  }
+  hooks.add(hook);
+}
+
+/**
  * Keywords whose statement can contend for the write lock: DML, DDL, VACUUM and
  * transaction control. A leading `SELECT` (or a read-only `PRAGMA`) never
  * enters the H2 write denominator.
@@ -381,6 +401,17 @@ class UniversalDatabase implements DatabaseHandle {
   close(): void {
     if (this.closed) return;
     this.closed = true;
+    const hooks = DATABASE_CLOSE_HOOKS.get(this);
+    if (hooks) {
+      DATABASE_CLOSE_HOOKS.delete(this);
+      for (const hook of [...hooks]) {
+        try {
+          hook();
+        } catch {
+          /* cleanup hooks must never stop the handle from closing */
+        }
+      }
+    }
     for (const stmt of this.cache.values()) stmt.finalize();
     this.cache.clear();
     this.directChangesStmt?.finalize?.();

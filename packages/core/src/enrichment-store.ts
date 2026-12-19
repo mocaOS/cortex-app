@@ -53,7 +53,11 @@ import {
   readScopeEpochTuple,
   registerScopeProjectionInvalidator,
 } from "./scope-epochs.ts";
-import { readScopeDocumentsCoverage } from "./graph-queries.ts";
+import {
+  readScopeDocumentsCoverage,
+  type ColdQuerySpec,
+  type ScopeDocumentsCoverage,
+} from "./graph-queries.ts";
 import { isRetrievalStopword } from "./stopwords.ts";
 
 const ENTITY_DESCRIPTION_LIMIT = 600;
@@ -729,43 +733,98 @@ function copyScopeEnrichmentCounts(counts: ScopeEnrichmentCounts): ScopeEnrichme
   return { ...counts };
 }
 
-function computeScopeEnrichmentCounts(
-  db: DatabaseHandle,
-  scopeId: string,
-): ScopeEnrichmentCounts {
-  const coverage = readScopeDocumentsCoverage(db, scopeId);
-  const countWhere = (table: string, extra: string): number => {
-    try {
-      const row = db
-        .prepare(`SELECT COUNT(*) AS n FROM ${table} WHERE scope_id = ?${extra}`)
-        .get<{ n: number | null }>(scopeId);
-      return Math.max(0, Number(row?.n ?? 0));
-    } catch {
-      return 0;
-    }
-  };
-  const entities = countWhere("entities", " AND kind IS NOT NULL AND kind <> ''");
-  const relations = countWhere("relations", " AND predicate <> 'co_occurs'");
-  const typedRelations = countWhere("relations", " AND id LIKE 'rel_llm_%'");
-  let totalRelations: number | undefined;
-  try {
-    const degrees = db
-      .prepare(
-        `SELECT COUNT(*) AS cached, COALESCE(SUM(degree), 0) AS total
+/**
+ * Authoritative enrichment-count SQL (Wave P4). Shared by the synchronous
+ * aggregate and the cold-reader worker plan so both execute byte-identical
+ * query text and read failures map to the same `0` / fallback semantics.
+ */
+const SCOPE_ENRICHMENT_COUNT_QUERIES: ReadonlyArray<{ id: string; sql: string }> = [
+  {
+    id: "entities",
+    sql: "SELECT COUNT(*) AS n FROM entities WHERE scope_id = ? AND kind IS NOT NULL AND kind <> ''",
+  },
+  {
+    id: "relations",
+    sql: "SELECT COUNT(*) AS n FROM relations WHERE scope_id = ? AND predicate <> 'co_occurs'",
+  },
+  {
+    id: "typedRelations",
+    sql: "SELECT COUNT(*) AS n FROM relations WHERE scope_id = ? AND id LIKE 'rel_llm_%'",
+  },
+  {
+    id: "degrees",
+    sql: `SELECT COUNT(*) AS cached, COALESCE(SUM(degree), 0) AS total
            FROM entity_degrees WHERE scope_id = ?`,
-      )
-      .get<{ cached: number | null; total: number | null }>(scopeId);
-    if (Number(degrees?.cached ?? 0) > 0) {
-      totalRelations = Math.max(0, Math.floor(Number(degrees?.total ?? 0) / 2));
+  },
+  {
+    id: "totalRelations",
+    sql: "SELECT COUNT(*) AS n FROM relations WHERE scope_id = ?",
+  },
+  {
+    id: "communitySummaries",
+    sql: "SELECT COUNT(*) AS n FROM community_summaries WHERE scope_id = ?",
+  },
+  {
+    id: "evidenceContexts",
+    sql: "SELECT COUNT(*) AS n FROM evidence_context WHERE scope_id = ?",
+  },
+  {
+    id: "tripleVectors",
+    sql: "SELECT COUNT(*) AS n FROM triple_vectors WHERE scope_id = ?",
+  },
+  {
+    id: "synonymEdges",
+    sql: "SELECT COUNT(*) AS n FROM synonym_edges WHERE scope_id = ?",
+  },
+];
+
+type ScopeEnrichmentQueryResultMap = ReadonlyMap<
+  string,
+  readonly Record<string, unknown>[] | null
+>;
+
+function scopeEnrichmentCountQuerySpecs(scopeId: string): ColdQuerySpec[] {
+  return SCOPE_ENRICHMENT_COUNT_QUERIES.map((query) => ({
+    id: query.id,
+    sql: query.sql,
+    params: bindParams([scopeId]),
+  }));
+}
+
+/**
+ * Compute the exact scope aggregate from a coverage snapshot and raw query
+ * rows (or `null` for a query that threw, matching the sync `0` fallback).
+ */
+export function computeScopeEnrichmentCountsFromQueryResults(
+  coverage: ScopeDocumentsCoverage,
+  results: ScopeEnrichmentQueryResultMap,
+): ScopeEnrichmentCounts {
+  const countFrom = (id: string): number | null => {
+    const rows = results.get(id);
+    if (rows === undefined || rows === null) return null;
+    const row = rows[0] as Record<string, unknown> | undefined;
+    if (!row) return 0;
+    const value = Number(row["n"] ?? 0);
+    return Number.isFinite(value) ? Math.max(0, value) : 0;
+  };
+  const entities = countFrom("entities") ?? 0;
+  const relations = countFrom("relations") ?? 0;
+  const typedRelations = countFrom("typedRelations") ?? 0;
+  let totalRelations: number | undefined;
+  const degreeRows = results.get("degrees");
+  if (degreeRows !== undefined && degreeRows !== null) {
+    const row = degreeRows[0] as Record<string, unknown> | undefined;
+    const cached = Number(row?.["cached"] ?? 0);
+    const total = Number(row?.["total"] ?? 0);
+    if (Number.isFinite(cached) && cached > 0) {
+      totalRelations = Math.max(0, Math.floor((Number.isFinite(total) ? total : 0) / 2));
     }
-  } catch {
-    /* no degree cache on a legacy database */
   }
-  if (totalRelations === undefined) totalRelations = countWhere("relations", "");
-  const communitySummaries = countWhere("community_summaries", "");
-  const evidenceContexts = countWhere("evidence_context", "");
-  const tripleVectors = countWhere("triple_vectors", "");
-  const synonymEdges = countWhere("synonym_edges", "");
+  if (totalRelations === undefined) totalRelations = countFrom("totalRelations") ?? 0;
+  const communitySummaries = countFrom("communitySummaries") ?? 0;
+  const evidenceContexts = countFrom("evidenceContexts") ?? 0;
+  const tripleVectors = countFrom("tripleVectors") ?? 0;
+  const synonymEdges = countFrom("synonymEdges") ?? 0;
 
   const activeEvidence = coverage.totalChunks;
   const enrichedEvidence = Math.min(activeEvidence, Math.max(0, coverage.enrichedChunks));
@@ -795,6 +854,91 @@ function computeScopeEnrichmentCounts(
   };
 }
 
+function computeScopeEnrichmentCounts(
+  db: DatabaseHandle,
+  scopeId: string,
+): ScopeEnrichmentCounts {
+  const coverage = readScopeDocumentsCoverage(db, scopeId);
+  const results = new Map<string, readonly Record<string, unknown>[] | null>();
+  for (const query of SCOPE_ENRICHMENT_COUNT_QUERIES) {
+    try {
+      const rows = db
+        .prepare(query.sql)
+        .all<Record<string, unknown>>(...bindParams([scopeId]));
+      results.set(query.id, rows);
+    } catch {
+      results.set(query.id, null);
+    }
+  }
+  return computeScopeEnrichmentCountsFromQueryResults(coverage, results);
+}
+
+export type ScopeEnrichmentCountsPlanState =
+  | { state: "warm"; counts: ScopeEnrichmentCounts }
+  | { state: "legacy" }
+  | { state: "miss"; key: string; queries: ColdQuerySpec[] };
+
+/** Cheap snapshot-state inspection for the cold-reader (Wave P4). */
+export function planScopeEnrichmentCounts(
+  db: DatabaseHandle,
+  scopeId: string,
+  options: ReadScopeEnrichmentCountsOptions = {},
+): ScopeEnrichmentCountsPlanState {
+  const allowStaleMs =
+    typeof options.allowStaleMs === "number" &&
+    Number.isFinite(options.allowStaleMs) &&
+    options.allowStaleMs > 0
+      ? options.allowStaleMs
+      : 0;
+  const cache = scopeEnrichmentCountsCacheFor(db);
+  const now = Date.now();
+  const existing = cache.get(scopeId);
+  if (allowStaleMs > 0 && existing && now - existing.computedAt < allowStaleMs) {
+    return { state: "warm", counts: copyScopeEnrichmentCounts(existing.value) };
+  }
+  const key = readScopeEpochTuple(db, scopeId, ENRICHMENT_COUNT_EPOCH_TABLES, "");
+  if (key === null) return { state: "legacy" };
+  if (existing && existing.key === key) {
+    cache.delete(scopeId);
+    cache.set(scopeId, existing);
+    return { state: "warm", counts: copyScopeEnrichmentCounts(existing.value) };
+  }
+  return {
+    state: "miss",
+    key,
+    queries: scopeEnrichmentCountQuerySpecs(scopeId),
+  };
+}
+
+/** Re-sample the enrichment-counts epoch tuple after an off-thread read. */
+export function readScopeEnrichmentCountsEpochKey(
+  db: DatabaseHandle,
+  scopeId: string,
+): string | null {
+  return readScopeEpochTuple(db, scopeId, ENRICHMENT_COUNT_EPOCH_TABLES, "");
+}
+
+/** Publish a validated aggregate into the handle's bounded cache. */
+export function storeScopeEnrichmentCounts(
+  db: DatabaseHandle,
+  scopeId: string,
+  key: string,
+  value: ScopeEnrichmentCounts,
+  computedAt = Date.now(),
+): void {
+  const cache = scopeEnrichmentCountsCacheFor(db);
+  if (!cache.has(scopeId) && cache.size >= SCOPE_ENRICHMENT_COUNTS_MAX_SCOPES) {
+    const oldest = cache.keys().next();
+    if (!oldest.done) cache.delete(oldest.value);
+  }
+  cache.delete(scopeId);
+  cache.set(scopeId, {
+    key,
+    computedAt,
+    value: copyScopeEnrichmentCounts(value),
+  });
+}
+
 /**
  * Validated, epoch-cached scope enrichment counts (Wave P3).
  *
@@ -807,32 +951,11 @@ export function readScopeEnrichmentCounts(
   scopeId: string,
   options: ReadScopeEnrichmentCountsOptions = {},
 ): ScopeEnrichmentCounts {
-  const allowStaleMs =
-    typeof options.allowStaleMs === "number" &&
-    Number.isFinite(options.allowStaleMs) &&
-    options.allowStaleMs > 0
-      ? options.allowStaleMs
-      : 0;
-  const cache = scopeEnrichmentCountsCacheFor(db);
-  const now = Date.now();
-  const existing = cache.get(scopeId);
-  if (allowStaleMs > 0 && existing && now - existing.computedAt < allowStaleMs) {
-    return copyScopeEnrichmentCounts(existing.value);
-  }
-  const key = readScopeEpochTuple(db, scopeId, ENRICHMENT_COUNT_EPOCH_TABLES, "");
-  if (key !== null && existing && existing.key === key) {
-    cache.delete(scopeId);
-    cache.set(scopeId, existing);
-    return copyScopeEnrichmentCounts(existing.value);
-  }
+  const state = planScopeEnrichmentCounts(db, scopeId, options);
+  if (state.state === "warm") return state.counts;
   const value = computeScopeEnrichmentCounts(db, scopeId);
-  if (key !== null) {
-    if (!cache.has(scopeId) && cache.size >= SCOPE_ENRICHMENT_COUNTS_MAX_SCOPES) {
-      const oldest = cache.keys().next();
-      if (!oldest.done) cache.delete(oldest.value);
-    }
-    cache.delete(scopeId);
-    cache.set(scopeId, { key, computedAt: now, value });
+  if (state.state === "miss") {
+    storeScopeEnrichmentCounts(db, scopeId, state.key, value);
   }
   return copyScopeEnrichmentCounts(value);
 }

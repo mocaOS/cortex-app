@@ -29,6 +29,7 @@ export * from "./reembed.ts";
 export * from "./enrichment-store.ts";
 export * from "./vision-store.ts";
 export * from "./scope-epochs.ts";
+export * from "./cold-reader.ts";
 export * from "./ppr.ts";
 export * from "./gateway.ts";
 export * from "./auto-graph.ts";

@@ -16,7 +16,7 @@
 import { isNoiseAutoEntity } from "./auto-graph.ts";
 import { normalizeValueText, sha256Hex } from "./crypto.ts";
 import type { WriteGateway } from "./gateway.ts";
-import { bindParams, type DatabaseHandle } from "./sqlite.ts";
+import { bindParams, type DatabaseHandle, type SqlValue } from "./sqlite.ts";
 import {
   DOCUMENT_EPOCH_TABLES,
   readScopeEpochTuple,
@@ -402,7 +402,19 @@ interface EvidenceDocRow {
   recorded_at: number;
 }
 
-interface DocumentGroupRow {
+/**
+ * One SQL statement + bound parameters handed to the cold-reader worker
+ * (Wave P4). The SQL is built by the authoritative helpers in this module and
+ * `enrichment-store.ts`, so the worker executes exactly the same query text the
+ * synchronous path runs.
+ */
+export interface ColdQuerySpec {
+  id: string;
+  sql: string;
+  params: SqlValue[];
+}
+
+export interface DocumentGroupRow {
   doc_key: string;
   /** `COUNT(*) OVER ()` of the filtered grouped rows; page-size independent. */
   _filtered_total?: number | null;
@@ -1518,6 +1530,25 @@ function documentsCteSql(
 }
 
 /**
+ * The one grouped document snapshot query (rows for every active document in a
+ * scope). Shared by the synchronous snapshot builder and the cold-reader plan
+ * so the worker and the main thread execute byte-identical SQL.
+ */
+function documentsSnapshotRowsSql(
+  hasVectors: boolean,
+  hasEnrichmentState: boolean,
+  hasEnrichmentStatus: boolean,
+): string {
+  const grouped = documentsCteSql(hasVectors, hasEnrichmentState, hasEnrichmentStatus);
+  return `WITH docs AS (${grouped})
+       SELECT doc_key, chunk_count, total_bytes, recorded_at, source_class, metadata_json, source_uri,
+              embedded_chunks, enriched_chunks, skipped_low_signal_chunks,
+              last_enriched_at, enrichment_model
+       FROM docs
+       ORDER BY recorded_at DESC, doc_key ASC`;
+}
+
+/**
  * Tier A–D status from the per-document counters.
  *
  * `skippedLowSignalChunks` is terminal-but-not-enriched. The statuses are
@@ -1620,7 +1651,7 @@ function emptyCoverage(): ScopeDocumentsCoverage {
  * Entries and bytes are bounded per handle, defensive copies are returned on
  * every read, and entries are dropped when the handle is invalidated.
  */
-interface SnapshotSchemaFlags {
+export interface SnapshotSchemaFlags {
   hasVectors: boolean;
   hasEnrichmentState: boolean;
   hasEnrichmentStatus: boolean;
@@ -1628,14 +1659,14 @@ interface SnapshotSchemaFlags {
   hasVisionFailureCols: boolean;
 }
 
-interface SnapshotDocument {
+export interface SnapshotDocument {
   docKeyLower: string;
   metadataJsonLower: string;
   filterSourceType: string;
   summary: ScopeDocumentSummary;
 }
 
-interface ScopeDocumentsSnapshot {
+export interface ScopeDocumentsSnapshot {
   cacheKey: string;
   /** `null` when the scope exceeds the per-scope row bound (coverage only). */
   documents: SnapshotDocument[] | null;
@@ -1643,6 +1674,20 @@ interface ScopeDocumentsSnapshot {
   rowCost: number;
   byteCost: number;
 }
+
+/** SQL plan for one cold, epoch-tracked scope snapshot (Wave P4). */
+export interface ScopeDocumentsSnapshotPlan {
+  cacheKey: string;
+  schemaFlags: string;
+  flags: SnapshotSchemaFlags;
+  visionTablesPresent: boolean;
+  queries: ColdQuerySpec[];
+}
+
+export type ScopeDocumentsSnapshotPlanState =
+  | { state: "legacy" }
+  | { state: "warm"; snapshot: ScopeDocumentsSnapshot }
+  | { state: "miss"; plan: ScopeDocumentsSnapshotPlan };
 
 interface ScopeDocumentsSnapshotCache {
   entries: Map<string, ScopeDocumentsSnapshot>;
@@ -1924,30 +1969,19 @@ function coverageFromGroupedRows(rows: readonly DocumentGroupRow[]): ScopeDocume
   };
 }
 
-function readVisionSnapshot(
-  db: DatabaseHandle,
-  scopeId: string,
-  hasFailureCols: boolean,
-): { coverage: VisionCoverageSummary; counts: Map<string, VisionDocumentCounts> } {
-  const counts = new Map<string, VisionDocumentCounts>();
-  // Mirror `readVisionCoverage` / `readVisionDocumentCounts`: all three
-  // additive tables must exist, otherwise the layer answers zeros.
-  if (!tableExists(db, "vision_blobs") || !tableExists(db, "vision_captions")) {
-    return { coverage: emptyVisionCoverage(), counts };
-  }
-  let rows: Array<{
-    parent_source_uri: string;
-    total: number | null;
-    captioned: number | null;
-    skipped: number | null;
-    failed: number | null;
-    failed_permanent: number | null;
-    pending: number | null;
-  }>;
-  try {
-    rows = queryAll(
-      db,
-      `SELECT parent_source_uri,
+interface VisionSnapshotRow {
+  parent_source_uri: string;
+  total: number | null;
+  captioned: number | null;
+  skipped: number | null;
+  failed: number | null;
+  failed_permanent: number | null;
+  pending: number | null;
+}
+
+/** Exact vision snapshot SQL, shared by the sync reader and cold-reader plan. */
+function visionSnapshotQuerySql(hasFailureCols: boolean): string {
+  return `SELECT parent_source_uri,
               COUNT(*) AS total,
               COALESCE(SUM(CASE WHEN status = 'captioned' THEN 1 ELSE 0 END), 0) AS captioned,
               COALESCE(SUM(CASE WHEN status = 'skipped_low_signal' THEN 1 ELSE 0 END), 0)
@@ -1962,12 +1996,20 @@ function readVisionSnapshot(
               COALESCE(SUM(CASE WHEN status = 'pending' THEN 1 ELSE 0 END), 0) AS pending
          FROM vision_images
         WHERE scope_id = ?
-        GROUP BY parent_source_uri`,
-      [scopeId],
-    );
-  } catch {
-    return { coverage: emptyVisionCoverage(), counts };
-  }
+        GROUP BY parent_source_uri`;
+}
+
+function emptyVisionSnapshot(): {
+  coverage: VisionCoverageSummary;
+  counts: Map<string, VisionDocumentCounts>;
+} {
+  return { coverage: emptyVisionCoverage(), counts: new Map() };
+}
+
+function visionSnapshotFromRows(
+  rows: readonly VisionSnapshotRow[],
+): { coverage: VisionCoverageSummary; counts: Map<string, VisionDocumentCounts> } {
+  const counts = new Map<string, VisionDocumentCounts>();
   let documentsWithImages = 0;
   let imagesTotal = 0;
   let imagesCaptioned = 0;
@@ -2016,46 +2058,38 @@ function readVisionSnapshot(
   return { coverage, counts };
 }
 
-interface LoadedScopeSnapshot {
-  snapshot: ScopeDocumentsSnapshot;
-  /** Snapshot documents for this call (cold local array even if evicted). */
-  documents: SnapshotDocument[] | null;
-}
-
-function loadScopeSnapshot(
+function readVisionSnapshot(
   db: DatabaseHandle,
   scopeId: string,
-  cacheKey: string,
-  flags: SnapshotSchemaFlags,
-): LoadedScopeSnapshot | undefined {
-  const hit = lookupScopeSnapshot(db, scopeId, cacheKey);
-  if (hit) return { snapshot: hit, documents: hit.documents };
-
-  let rows: DocumentGroupRow[];
+  hasFailureCols: boolean,
+): { coverage: VisionCoverageSummary; counts: Map<string, VisionDocumentCounts> } {
+  // Mirror `readVisionCoverage` / `readVisionDocumentCounts`: all three
+  // additive tables must exist, otherwise the layer answers zeros.
+  if (!tableExists(db, "vision_blobs") || !tableExists(db, "vision_captions")) {
+    return emptyVisionSnapshot();
+  }
   try {
-    const grouped = documentsCteSql(
-      flags.hasVectors,
-      flags.hasEnrichmentState,
-      flags.hasEnrichmentStatus,
-    );
-    rows = queryAll<DocumentGroupRow>(
+    const rows = queryAll<VisionSnapshotRow>(
       db,
-      `WITH docs AS (${grouped})
-       SELECT doc_key, chunk_count, total_bytes, recorded_at, source_class, metadata_json, source_uri,
-              embedded_chunks, enriched_chunks, skipped_low_signal_chunks,
-              last_enriched_at, enrichment_model
-       FROM docs
-       ORDER BY recorded_at DESC, doc_key ASC`,
+      visionSnapshotQuerySql(hasFailureCols),
       [scopeId],
     );
+    return visionSnapshotFromRows(rows);
   } catch {
-    return undefined;
+    return emptyVisionSnapshot();
   }
+}
 
+/** Build a snapshot from already-fetched grouped rows (+ optional vision rows). */
+function buildScopeDocumentsSnapshot(
+  flags: SnapshotSchemaFlags,
+  cacheKey: string,
+  rows: readonly DocumentGroupRow[],
+  vision: { coverage: VisionCoverageSummary; counts: Map<string, VisionDocumentCounts> } | undefined,
+): ScopeDocumentsSnapshot {
   const coverage = coverageFromGroupedRows(rows);
   let visionCounts: Map<string, VisionDocumentCounts> | undefined;
-  if (flags.hasVision) {
-    const vision = readVisionSnapshot(db, scopeId, flags.hasVisionFailureCols);
+  if (flags.hasVision && vision) {
     coverage.vision = vision.coverage;
     visionCounts = vision.counts;
   }
@@ -2085,14 +2119,187 @@ function loadScopeSnapshot(
     documents = built;
   }
 
-  const stored = storeScopeSnapshot(db, scopeId, {
-    cacheKey,
-    documents,
-    coverage,
-    rowCost,
-    byteCost,
-  });
-  return { snapshot: stored, documents };
+  return { cacheKey, documents, coverage, rowCost, byteCost };
+}
+
+interface LoadedScopeSnapshot {
+  snapshot: ScopeDocumentsSnapshot;
+  /** Snapshot documents for this call (cold local array even if evicted). */
+  documents: SnapshotDocument[] | null;
+}
+
+/**
+ * Request-scoped pinned snapshots (Wave P4). An async caller that obtained a
+ * consistent off-thread snapshot pins it while running the synchronous
+ * projection, so a concurrent write that landed during the worker read never
+ * forces a blocking main-thread rebuild for that request.
+ */
+const PINNED_SNAPSHOTS = new WeakMap<DatabaseHandle, Map<string, ScopeDocumentsSnapshot>>();
+
+function pinnedSnapshotFor(
+  db: DatabaseHandle,
+  scopeId: string,
+): ScopeDocumentsSnapshot | undefined {
+  return PINNED_SNAPSHOTS.get(db)?.get(scopeId);
+}
+
+/** Pins snapshots for the duration of one synchronous projection call. */
+export function withPinnedScopeDocumentsSnapshots<T>(
+  db: DatabaseHandle,
+  snapshots: ReadonlyMap<string, ScopeDocumentsSnapshot>,
+  fn: () => T,
+): T {
+  let pins = PINNED_SNAPSHOTS.get(db);
+  if (!pins) {
+    pins = new Map();
+    PINNED_SNAPSHOTS.set(db, pins);
+  }
+  const previous = new Map<string, ScopeDocumentsSnapshot | undefined>();
+  for (const [scopeId, snapshot] of snapshots) {
+    previous.set(scopeId, pins.get(scopeId));
+    pins.set(scopeId, snapshot);
+  }
+  try {
+    return fn();
+  } finally {
+    for (const [scopeId, prev] of previous) {
+      if (prev === undefined) pins.delete(scopeId);
+      else pins.set(scopeId, prev);
+    }
+    if (pins.size === 0) PINNED_SNAPSHOTS.delete(db);
+  }
+}
+
+function loadScopeSnapshot(
+  db: DatabaseHandle,
+  scopeId: string,
+  cacheKey: string,
+  flags: SnapshotSchemaFlags,
+): LoadedScopeSnapshot | undefined {
+  const hit = lookupScopeSnapshot(db, scopeId, cacheKey);
+  if (hit) return { snapshot: hit, documents: hit.documents };
+  const pinned = pinnedSnapshotFor(db, scopeId);
+  if (pinned) return { snapshot: pinned, documents: pinned.documents };
+
+  let rows: DocumentGroupRow[];
+  try {
+    rows = queryAll<DocumentGroupRow>(
+      db,
+      documentsSnapshotRowsSql(
+        flags.hasVectors,
+        flags.hasEnrichmentState,
+        flags.hasEnrichmentStatus,
+      ),
+      [scopeId],
+    );
+  } catch {
+    return undefined;
+  }
+
+  const vision = flags.hasVision
+    ? readVisionSnapshot(db, scopeId, flags.hasVisionFailureCols)
+    : undefined;
+  const built = buildScopeDocumentsSnapshot(flags, cacheKey, rows, vision);
+  const stored = storeScopeSnapshot(db, scopeId, built);
+  return { snapshot: stored, documents: built.documents };
+}
+
+/**
+ * Wave P4: inspect one `(db, scope)` snapshot state cheaply.
+ *
+ * Returns `legacy` when the database lacks complete epoch triggers (caller must
+ * use authoritative uncached SQL), `warm` when the current epoch is cached, or
+ * `miss` with the exact SQL queries the cold-reader worker should execute.
+ */
+export function planScopeDocumentsSnapshot(
+  db: DatabaseHandle,
+  scopeId: string,
+): ScopeDocumentsSnapshotPlanState {
+  const hasVectors = tableExists(db, "vectors");
+  const hasEnrichmentState = tableExists(db, "enrichment_state");
+  const hasEnrichmentStatus =
+    hasEnrichmentState && tableHasColumn(db, "enrichment_state", "status");
+  const hasVision = tableExists(db, "vision_images");
+  const flags = snapshotFlagsFor(
+    db,
+    hasVectors,
+    hasEnrichmentState,
+    hasEnrichmentStatus,
+    hasVision,
+  );
+  const cacheKey = documentEpochKey(db, scopeId, flags);
+  if (cacheKey === null) return { state: "legacy" };
+  const warm = lookupScopeSnapshot(db, scopeId, cacheKey);
+  if (warm) return { state: "warm", snapshot: warm };
+  const queries: ColdQuerySpec[] = [
+    {
+      id: "documents",
+      sql: documentsSnapshotRowsSql(hasVectors, hasEnrichmentState, hasEnrichmentStatus),
+      params: bindParams([scopeId]),
+    },
+  ];
+  const visionTablesPresent =
+    hasVision &&
+    tableExists(db, "vision_blobs") &&
+    tableExists(db, "vision_captions");
+  if (flags.hasVision && visionTablesPresent) {
+    queries.push({
+      id: "vision",
+      sql: visionSnapshotQuerySql(flags.hasVisionFailureCols),
+      params: bindParams([scopeId]),
+    });
+  }
+  return {
+    state: "miss",
+    plan: {
+      cacheKey,
+      schemaFlags: snapshotSchemaFlagsString(flags),
+      flags,
+      visionTablesPresent,
+      queries,
+    },
+  };
+}
+
+/** Re-sample the document snapshot epoch tuple after an off-thread read. */
+export function readPlannedScopeDocumentsEpochKey(
+  db: DatabaseHandle,
+  scopeId: string,
+  plan: ScopeDocumentsSnapshotPlan,
+): string | null {
+  return readScopeEpochTuple(db, scopeId, DOCUMENT_EPOCH_TABLES, plan.schemaFlags);
+}
+
+/** Materialize raw worker rows with the exact synchronous snapshot logic. */
+export function materializeScopeDocumentsSnapshot(
+  plan: ScopeDocumentsSnapshotPlan,
+  groupedRows: readonly DocumentGroupRow[],
+  visionRows: readonly unknown[] | undefined,
+  visionErrored = false,
+): ScopeDocumentsSnapshot {
+  let vision: { coverage: VisionCoverageSummary; counts: Map<string, VisionDocumentCounts> } | undefined;
+  if (plan.flags.hasVision) {
+    if (!plan.visionTablesPresent || visionErrored || visionRows === undefined) {
+      vision = emptyVisionSnapshot();
+    } else {
+      vision = visionSnapshotFromRows(visionRows as readonly VisionSnapshotRow[]);
+    }
+  }
+  return buildScopeDocumentsSnapshot(plan.flags, plan.cacheKey, groupedRows, vision);
+}
+
+/** Publish one materialized snapshot into the handle's bounded cache. */
+export function storeScopeDocumentsSnapshot(
+  db: DatabaseHandle,
+  scopeId: string,
+  snapshot: ScopeDocumentsSnapshot,
+): ScopeDocumentsSnapshot {
+  return storeScopeSnapshot(db, scopeId, snapshot);
+}
+
+/** True when a file-backed database is a real file path the worker can open. */
+export function hasColdQueryablePath(path: string): boolean {
+  return path !== "" && path !== ":memory:" && !path.startsWith("file:");
 }
 
 /**
@@ -2121,6 +2328,8 @@ function scopeDocumentsCoverage(
     const loaded = loadScopeSnapshot(db, scopeId, cacheKey, flags);
     if (loaded) return copyCoverage(loaded.snapshot.coverage);
   }
+  const pinned = pinnedSnapshotFor(db, scopeId);
+  if (pinned) return copyCoverage(pinned.coverage);
   return copyCoverage(
     computeScopeDocumentsCoverage(
       db,

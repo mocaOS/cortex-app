@@ -42,10 +42,14 @@ import {
   issueDeletionCertificate,
   listKnowledgePages,
   listScopeConflicts,
+  listScopeDocumentsAcrossScopesAsync,
+  listScopeDocumentsAsync,
   loadKnowledgePage,
   parseSourceFilter,
   pruneExpiredRecords,
-  readScopeEnrichmentCounts,
+  queryGraphCoreAcrossScopesAsync,
+  queryGraphCoreAsync,
+  readScopeEnrichmentCountsAsync,
   recallItemMatchesSourceFilter,
   reembedScopeVectors,
   renderDeletionCertificateMarkdown,
@@ -53,6 +57,7 @@ import {
   resolveScopeConflict,
   roleSatisfies,
   sha256Hex,
+  shutdownColdReader,
   SystemOneDecisionsClient,
   verifyDeletionCertificate,
   verifySignature,
@@ -3383,6 +3388,43 @@ export function graphCoreFromPayload(
   return { success: true, ...result, communities };
 }
 
+/**
+ * Wave P4 async twin of {@link graphCoreFromPayload}: resolves authorization
+ * first, then pre-warms the cold document/coverage snapshot off-thread so the
+ * core graph is computed without blocking concurrent `/health` and `/v1/scopes`
+ * probes. Response shape is identical to the synchronous function.
+ */
+export async function graphCoreFromPayloadAsync(
+  payload: JsonObject,
+  ctx: CortexHttpContext,
+  auth?: RequestAuth,
+): Promise<JsonObject> {
+  const engine = ctx.engine;
+  const { scopeIds, wasExplicitSingle } = resolveReadableScopesForCaller(engine, auth, payload);
+  const limit = pickNumber(payload, ["limit"]);
+  const connectedOnly = pickBoolean(payload, ["connectedOnly", "connected_only"]);
+  const options = {
+    ...(limit !== undefined ? { limit } : {}),
+    ...(connectedOnly !== undefined ? { connectedOnly } : {}),
+  };
+  const result = wasExplicitSingle
+    ? await queryGraphCoreAsync(engine.db, scopeIds[0]!, options)
+    : await queryGraphCoreAcrossScopesAsync(engine.db, scopeIds, options);
+  let communities = 0;
+  if (wasExplicitSingle) {
+    communities = communityCountForScope(
+      engine,
+      scopeIds[0]!,
+      Number(result.stats?.entities ?? 0),
+    );
+  } else {
+    for (const scopeId of scopeIds) {
+      communities += communityCountForScope(engine, scopeId, Number(result.stats?.entities ?? 0));
+    }
+  }
+  return { success: true, ...result, communities };
+}
+
 /** Per-scope detected-community total, cheap when the scope is large/active. */
 function communityCountForScope(
   engine: CortexEngine,
@@ -3490,6 +3532,36 @@ export function listDocumentsFromPayload(
   const result = wasExplicitSingle
     ? engine.listDocuments(scopeIds[0]!, options)
     : engine.listDocumentsAcrossScopes(scopeIds, options);
+  return { success: true, ...result };
+}
+
+/**
+ * Wave P4 async twin of {@link listDocumentsFromPayload}: scope authorization
+ * and existence checks run first, then any cold snapshot is built on the
+ * read-only worker before the unchanged synchronous projection pages it.
+ */
+export async function listDocumentsFromPayloadAsync(
+  payload: JsonObject,
+  ctx: CortexHttpContext,
+  auth?: RequestAuth,
+): Promise<JsonObject> {
+  const engine = ctx.engine;
+  const { scopeIds, wasExplicitSingle } = resolveReadableScopesForCaller(engine, auth, payload);
+  const query = pickString(payload, ["query", "q"]);
+  const sourceType = pickString(payload, ["sourceType", "source_type"]);
+  const enrichment = pickString(payload, ["enrichment", "tier"]);
+  const limit = pickNumber(payload, ["limit"]);
+  const offset = pickNumber(payload, ["offset"]);
+  const options = {
+    ...(query ? { query } : {}),
+    ...(sourceType ? { sourceType } : {}),
+    ...(enrichment ? { enrichment } : {}),
+    ...(limit !== undefined ? { limit } : {}),
+    ...(offset !== undefined ? { offset } : {}),
+  };
+  const result = wasExplicitSingle
+    ? await listScopeDocumentsAsync(engine.db, scopeIds[0]!, options)
+    : await listScopeDocumentsAcrossScopesAsync(engine.db, scopeIds, options);
   return { success: true, ...result };
 }
 
@@ -11571,9 +11643,13 @@ function normalizeTargetSourceUris(payload: JsonObject): string[] {
  */
 const ENRICHMENT_COUNTS_TTL_MS = 2_000;
 
-/** Current SQLite counts that tell an operator how far enrichment got. */
-function enrichmentCounts(engine: CortexEngine, scopeId: string): JsonObject {
-  const counts = readScopeEnrichmentCounts(engine.db, scopeId, {
+/**
+ * Current SQLite counts that tell an operator how far enrichment got.
+ * Wave P4: on a file-backed WAL store a cold aggregate is rebuilt off-thread
+ * via the read-only cold-reader, so a changing scope never stalls `/health`.
+ */
+async function enrichmentCounts(engine: CortexEngine, scopeId: string): Promise<JsonObject> {
+  const counts = await readScopeEnrichmentCountsAsync(engine.db, scopeId, {
     allowStaleMs:
       activeEnrichJob(engine, scopeId) !== undefined ? ENRICHMENT_COUNTS_TTL_MS : 0,
   });
@@ -11600,7 +11676,10 @@ function enrichmentCounts(engine: CortexEngine, scopeId: string): JsonObject {
   };
 }
 
-function memoizedEnrichmentCounts(engine: CortexEngine, scopeId: string): JsonObject {
+function memoizedEnrichmentCounts(
+  engine: CortexEngine,
+  scopeId: string,
+): Promise<JsonObject> {
   return enrichmentCounts(engine, scopeId);
 }
 
@@ -11637,11 +11716,11 @@ function jobFromQuery<T extends { scopeId: string; startedAt: number; engine: Co
   return latest;
 }
 
-function enrichStatusBody(
+async function enrichStatusBody(
   url: URL,
   ctx: CortexHttpContext,
   auth?: RequestAuth,
-): JsonObject {
+): Promise<JsonObject> {
   const enabled = lazyEnrichEnabled(ctx);
   const requestedJobId = url.searchParams.get("jobId") ?? url.searchParams.get("job_id");
   const requestedScope = url.searchParams.get("scope") ?? url.searchParams.get("scope_id");
@@ -11661,7 +11740,7 @@ function enrichStatusBody(
         auth,
         (record) => !isVisionDaemonJob(record),
       );
-      if (durable) return durableEnrichStatusBody(ctx, durable);
+      if (durable) return await durableEnrichStatusBody(ctx, durable);
       throw error;
     }
     // Resolve the *same* scope the 404 was about, so one scope's lazy counters
@@ -11686,7 +11765,7 @@ function enrichStatusBody(
       } catch {
         durable = undefined;
       }
-      if (durable) return durableEnrichStatusBody(ctx, durable);
+      if (durable) return await durableEnrichStatusBody(ctx, durable);
       throw error;
     }
     return {
@@ -11696,7 +11775,7 @@ function enrichStatusBody(
       status: "idle",
       progress: null,
       error: null,
-      counts: enrichmentCounts(ctx.engine, scopeId),
+      counts: await enrichmentCounts(ctx.engine, scopeId),
       ...counters,
       lazy: counters,
       job: null,
@@ -11704,7 +11783,7 @@ function enrichStatusBody(
   }
   assertAuthAllowsScope(auth, job.scopeId);
   const counters = lazyEnrichCounters(ctx.engine, job.scopeId, enabled);
-  const counts = memoizedEnrichmentCounts(ctx.engine, job.scopeId);
+  const counts = await memoizedEnrichmentCounts(ctx.engine, job.scopeId);
   let autoEnrichOff = false;
   try {
     autoEnrichOff = deriveCapabilities(ctx).llmIngestion.autoEnrich !== true;
@@ -11783,12 +11862,15 @@ function enrichStatusBody(
  * so a restart changes provenance, never the schema. `counts` is a fresh scoped
  * read (there is no live run to memoize against).
  */
-function durableEnrichStatusBody(ctx: CortexHttpContext, record: DaemonJobRecord): JsonObject {
+async function durableEnrichStatusBody(
+  ctx: CortexHttpContext,
+  record: DaemonJobRecord,
+): Promise<JsonObject> {
   const progress =
     typeof record.progress === "object" && record.progress !== null
       ? (record.progress as JsonObject)
       : undefined;
-  const counts = enrichmentCounts(ctx.engine, record.scopeId);
+  const counts = await enrichmentCounts(ctx.engine, record.scopeId);
   let autoEnrichOff = false;
   try {
     autoEnrichOff = deriveCapabilities(ctx).llmIngestion.autoEnrich !== true;
@@ -14714,7 +14796,7 @@ async function dispatch(
   if (path === "/v1/graph/core") {
     if (method !== "GET") return methodNotAllowed(path, method);
     return jsonResponse(
-      graphCoreFromPayload(
+      await graphCoreFromPayloadAsync(
         queryPayload(url, [
           "scope",
           "scope_id",
@@ -15020,7 +15102,7 @@ async function dispatch(
   if (path === "/v1/documents") {
     if (method === "GET") {
       return jsonResponse(
-        listDocumentsFromPayload(
+        await listDocumentsFromPayloadAsync(
           queryPayload(url, [
             "scope",
             "scope_id",
@@ -15160,7 +15242,7 @@ async function dispatch(
 
   if (path === "/v1/enrich/status") {
     if (method !== "GET" && method !== "HEAD") return methodNotAllowed(path, method);
-    return jsonResponse(enrichStatusBody(url, ctx, requestAuth));
+    return jsonResponse(await enrichStatusBody(url, ctx, requestAuth));
   }
 
   if (path === "/v1/reembed") {
@@ -15654,6 +15736,9 @@ export function createCortexHttpServer(
   const close = async (): Promise<void> => {
     clearInterval(autoSyncTimer);
     warmupController?.abort();
+    // Wave P4: terminate the read-only cold-reader worker with the server so a
+    // closed daemon never leaves a worker thread or WAL reader behind.
+    shutdownColdReader(ctx.engine.db);
     if (warmupController) await warmupController.done.catch(() => undefined);
     await new Promise<void>((resolvePromise, reject) => {
       if (!server.listening) {
