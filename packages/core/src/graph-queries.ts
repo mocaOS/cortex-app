@@ -18,6 +18,12 @@ import { normalizeValueText, sha256Hex } from "./crypto.ts";
 import type { WriteGateway } from "./gateway.ts";
 import { bindParams, type DatabaseHandle } from "./sqlite.ts";
 import {
+  DOCUMENT_EPOCH_TABLES,
+  readScopeEpochTuple,
+  registerScopeProjectionInvalidator,
+} from "./scope-epochs.ts";
+import {
+  emptyVisionCoverage,
   readVisionCoverage,
   readVisionDocumentCounts,
   type VisionCoverageSummary,
@@ -1590,150 +1596,511 @@ function emptyCoverage(): ScopeDocumentsCoverage {
 }
 
 /**
- * Full-scope Tier A–D coverage: one grouped pass over the scope's active
- * evidence, never narrowed by search, paging or the enrichment filter.
+ * Wave P2 — unified per-`(db, scope)` document + coverage snapshot.
  *
- * The grouped pass is the most expensive read on a live scope (68,863 chunks
- * across 1,615 documents is ~200 ms), and `/v1/graph/core` asks for it on every
- * call — so the answer is memoized per `(connection, scope)` behind a
- * {@link coverageWatermark}: a hit costs one cheap index-only fingerprint
- * (< 1 ms of work plus ~8 ms of counting at 68,863 chunks) instead of the full
- * regroup, and ANY evidence, enrichment or embedding change moves the
- * watermark immediately, so the cached object can never be stale.
+ * `listScopeDocuments` used to spend ~94% of warm time re-running
+ * `WITH docs AS (documentsCteSql…) GROUP BY doc_key` on EVERY request (even
+ * `limit=1`), and `scopeStats` / coverage re-ran it a second time on cold
+ * misses. The snapshot is built from ONE grouped pass per scope/version and
+ * stores:
+ *
+ *  - every grouped document row (pre-converted to its public summary, with
+ *    lowercased search keys and the SQL-identical source-type value so warm
+ *    filtering/sorting/paging runs in JS);
+ *  - the full-scope Tier A–D coverage computed from that same grouped pass;
+ *  - per-document vision counters and scope `coverage.vision` from ONE grouped
+ *    vision query.
+ *
+ * Freshness is validated by {@link readScopeEpochTuple} over
+ * {@link DOCUMENT_EPOCH_TABLES} (plus schema capability flags): two indexed
+ * pragmas and one primary-key lookup, zero corpus scans. A legacy database
+ * without complete epoch triggers answers `null` and falls back to the
+ * authoritative uncached SQL path (never a stale cached value).
+ *
+ * Entries and bytes are bounded per handle, defensive copies are returned on
+ * every read, and entries are dropped when the handle is invalidated.
  */
-const COVERAGE_MEMO = new WeakMap<DatabaseHandle, Map<string, CoverageMemoEntry>>();
-/** Bounded per connection; scopes are few, but a long-lived process must not grow forever. */
-const COVERAGE_MEMO_MAX_SCOPES = 256;
-
-interface CoverageMemoEntry {
-  watermark: string;
-  value: ScopeDocumentsCoverage;
+interface SnapshotSchemaFlags {
+  hasVectors: boolean;
+  hasEnrichmentState: boolean;
+  hasEnrichmentStatus: boolean;
+  hasVision: boolean;
+  hasVisionFailureCols: boolean;
 }
 
-function coverageMemoFor(db: DatabaseHandle): Map<string, CoverageMemoEntry> {
-  let memo = COVERAGE_MEMO.get(db);
-  if (!memo) {
-    memo = new Map();
-    COVERAGE_MEMO.set(db, memo);
+interface SnapshotDocument {
+  docKeyLower: string;
+  metadataJsonLower: string;
+  filterSourceType: string;
+  summary: ScopeDocumentSummary;
+}
+
+interface ScopeDocumentsSnapshot {
+  cacheKey: string;
+  /** `null` when the scope exceeds the per-scope row bound (coverage only). */
+  documents: SnapshotDocument[] | null;
+  coverage: ScopeDocumentsCoverage;
+  rowCost: number;
+  byteCost: number;
+}
+
+interface ScopeDocumentsSnapshotCache {
+  entries: Map<string, ScopeDocumentsSnapshot>;
+  totalRows: number;
+  totalBytes: number;
+}
+
+const SNAPSHOT_CACHE = new WeakMap<DatabaseHandle, ScopeDocumentsSnapshotCache>();
+const SNAPSHOT_MAX_SCOPES = 64;
+const SNAPSHOT_MAX_DOCUMENTS_PER_SCOPE = 50_000;
+const SNAPSHOT_MAX_ROWS_PER_HANDLE = 100_000;
+const SNAPSHOT_MAX_BYTES_PER_HANDLE = 64 * 1024 * 1024;
+
+function snapshotCacheFor(db: DatabaseHandle): ScopeDocumentsSnapshotCache {
+  let cache = SNAPSHOT_CACHE.get(db);
+  if (!cache) {
+    cache = { entries: new Map(), totalRows: 0, totalBytes: 0 };
+    SNAPSHOT_CACHE.set(db, cache);
+    const owned = cache;
+    registerScopeProjectionInvalidator(db, (scopeId) => {
+      if (scopeId === undefined) {
+        owned.entries.clear();
+        owned.totalRows = 0;
+        owned.totalBytes = 0;
+        return;
+      }
+      const entry = owned.entries.get(scopeId);
+      if (!entry) return;
+      owned.entries.delete(scopeId);
+      owned.totalRows -= entry.rowCost;
+      owned.totalBytes -= entry.byteCost;
+    });
   }
-  return memo;
+  return cache;
 }
 
-/**
- * The exact inputs of the coverage value, as one cheap fingerprint.
- *
- * Every component is an index-only scan (or an O(1) seek) on an existing
- * per-scope index, so the fingerprint costs ~8 ms at 68,863 chunks instead of
- * the ~200 ms regroup it validates:
- *
- *  - `max_seq` — the scope's monotonic sequence (`MAX(seq)`, a single index
- *    seek): every append to the scope moves it. Evidence is append-only
- *    (nothing in the engine issues `DELETE FROM evidence`; `forget()` retracts),
- *    so an append can never hide behind an unchanged watermark.
- *  - `retracted` — `COUNT(*) … status = 'retracted'` (an index seek on the
- *    `(scope_id, status)` index, so it reads only the retracted rows, not all
- *    68,863): a retraction or un-retraction changes it immediately. `active`
- *    is `total - retracted`, and the row count only changes through appends —
- *    which move `max_seq` — so the active/inactive counts of the brief are
- *    covered by this O(1) pair. (A payload wipe always retracts in the same
- *    transaction, so the unindexed `expired_at` column never needs a scan.)
- *  - `enrichment` / `enriched_at` — `enrichment_state` rows and their latest
- *    timestamp: Tier D enrichment added, removed or re-run.
- *  - `dense` — vectors that count as Tier C by the exact
- *    {@link DENSE_VECTOR_PREDICATE} the coverage query uses: an embedding
- *    added, deleted, or replaced hash → dense.
- *
- * A `null` return means "cannot fingerprint this handle" (legacy schema), and
- * the caller then always recomputes instead of trusting a memo.
- */
-function coverageWatermark(
+function evictOldestSnapshot(cache: ScopeDocumentsSnapshotCache): boolean {
+  const oldest = cache.entries.keys().next();
+  if (oldest.done) return false;
+  const entry = cache.entries.get(oldest.value);
+  cache.entries.delete(oldest.value);
+  if (entry) {
+    cache.totalRows -= entry.rowCost;
+    cache.totalBytes -= entry.byteCost;
+  }
+  return true;
+}
+
+function storeScopeSnapshot(
   db: DatabaseHandle,
   scopeId: string,
+  snapshot: ScopeDocumentsSnapshot,
+): ScopeDocumentsSnapshot {
+  const cache = snapshotCacheFor(db);
+  const previous = cache.entries.get(scopeId);
+  if (previous) {
+    cache.entries.delete(scopeId);
+    cache.totalRows -= previous.rowCost;
+    cache.totalBytes -= previous.byteCost;
+  }
+  let entry = snapshot;
+  if (
+    entry.rowCost > SNAPSHOT_MAX_ROWS_PER_HANDLE ||
+    entry.byteCost > SNAPSHOT_MAX_BYTES_PER_HANDLE
+  ) {
+    // Too large for the handle budget: keep coverage only and let pages use
+    // SQL. No scope can evict every other scope just by being huge.
+    entry = {
+      ...snapshot,
+      documents: null,
+      rowCost: 0,
+      byteCost: Math.min(snapshot.byteCost, 4096),
+    };
+  }
+  while (
+    cache.entries.size >= SNAPSHOT_MAX_SCOPES ||
+    cache.totalRows + entry.rowCost > SNAPSHOT_MAX_ROWS_PER_HANDLE ||
+    cache.totalBytes + entry.byteCost > SNAPSHOT_MAX_BYTES_PER_HANDLE
+  ) {
+    if (!evictOldestSnapshot(cache)) break;
+  }
+  cache.entries.set(scopeId, entry);
+  cache.totalRows += entry.rowCost;
+  cache.totalBytes += entry.byteCost;
+  return entry;
+}
+
+function lookupScopeSnapshot(
+  db: DatabaseHandle,
+  scopeId: string,
+  cacheKey: string,
+): ScopeDocumentsSnapshot | undefined {
+  const cache = SNAPSHOT_CACHE.get(db);
+  const entry = cache?.entries.get(scopeId);
+  if (!cache || !entry || entry.cacheKey !== cacheKey) return undefined;
+  // Touch for LRU eviction order.
+  cache.entries.delete(scopeId);
+  cache.entries.set(scopeId, entry);
+  return entry;
+}
+
+function snapshotFlagsFor(
+  db: DatabaseHandle,
   hasVectors: boolean,
   hasEnrichmentState: boolean,
   hasEnrichmentStatus: boolean,
   hasVision: boolean,
-): string | null {
-  const row = queryOne<{
-    max_seq: number | null;
-    retracted: number | null;
-    enrichment: string | null;
-    skipped: number | null;
-    dense: number | null;
-    vision: string | null;
-  }>(
-    db,
-    `SELECT
-       (SELECT COALESCE(MAX(seq), 0) FROM evidence WHERE scope_id = ?) AS max_seq,
-       (SELECT COUNT(*) FROM evidence WHERE scope_id = ? AND status = 'retracted') AS retracted,
-       ${
-         hasEnrichmentState
-           ? `(SELECT COUNT(*) || ':' || COALESCE(MAX(enriched_at), 0)
-                FROM enrichment_state WHERE scope_id = ?) AS enrichment`
-           : "NULL AS enrichment"
-       },
-       ${
-         hasEnrichmentState && hasEnrichmentStatus
-           ? `(SELECT COUNT(*) FROM enrichment_state
-                WHERE scope_id = ? AND status = 'skipped_low_signal') AS skipped`
-           : "0 AS skipped"
-       },
-       ${
-         hasVectors
-           ? `(SELECT COUNT(*) FROM vectors WHERE scope_id = ?
-                 AND ${denseEmbedderPredicate("")}) AS dense`
-           : "0 AS dense"
-       },
-       ${
-         hasVision
-           ? `(SELECT COUNT(*) || ':' || COALESCE(MAX(updated_at), 0)
-                || ':' || COALESCE(SUM(CASE WHEN status = 'captioned' THEN 1 ELSE 0 END), 0)
-                || ':' || COALESCE(SUM(CASE WHEN status = 'skipped_low_signal' THEN 1 ELSE 0 END), 0)
-                || ':' || COALESCE(SUM(CASE WHEN status = 'failed' THEN 1 ELSE 0 END), 0)
-                || ':' || COALESCE(SUM(CASE WHEN status = 'pending' THEN 1 ELSE 0 END), 0)
-                ${
-                  tableHasColumn(db, "vision_images", "failure_class")
-                    ? `|| ':' || COALESCE(SUM(CASE WHEN status = 'failed' AND failure_class = 'permanent'
-                                                    THEN 1 ELSE 0 END), 0)`
-                    : ""
-                }
-                FROM vision_images WHERE scope_id = ?) AS vision`
-           : "NULL AS vision"
-       }`,
-    [
-      scopeId,
-      scopeId,
-      ...(hasEnrichmentState ? [scopeId] : []),
-      ...(hasEnrichmentState && hasEnrichmentStatus ? [scopeId] : []),
-      ...(hasVectors ? [scopeId] : []),
-      ...(hasVision ? [scopeId] : []),
-    ],
-  );
-  if (!row) return null;
-  return [
-    Number(row.max_seq ?? 0),
-    Number(row.retracted ?? 0),
-    row.enrichment ?? "-",
-    // A chunk flipping `skipped_low_signal` -> `enriched` keeps the row count
-    // and the row set unchanged, so the skipped count must take part in the
-    // fingerprint or the memo would serve a stale coverage value. The count is
-    // an index-only seek on `idx_enrichment_state_status`.
-    Number(row.skipped ?? 0),
-    Number(row.dense ?? 0),
-    // Registering or captioning an image moves this fingerprint: the row count
-    // changes on registration, `updated_at` on any transition, the per-status
-    // counters catch a `pending` -> `captioned` / `failed` flip even under a
-    // frozen test clock where two transitions share one timestamp, and (when
-    // present) the permanent-failure count catches a failure-class flip that
-    // leaves status and `updated_at` untouched.
-    row.vision ?? "-",
-    hasVectors ? 1 : 0,
-    hasEnrichmentState ? 1 : 0,
-    hasEnrichmentStatus ? 1 : 0,
-    hasVision ? 1 : 0,
-  ].join(":");
+): SnapshotSchemaFlags {
+  return {
+    hasVectors,
+    hasEnrichmentState,
+    hasEnrichmentStatus,
+    hasVision,
+    hasVisionFailureCols: hasVision && tableHasColumn(db, "vision_images", "failure_class"),
+  };
 }
 
+function snapshotSchemaFlagsString(flags: SnapshotSchemaFlags): string {
+  return [
+    flags.hasVectors ? 1 : 0,
+    flags.hasEnrichmentState ? 1 : 0,
+    flags.hasEnrichmentStatus ? 1 : 0,
+    flags.hasVision ? 1 : 0,
+    flags.hasVisionFailureCols ? 1 : 0,
+  ].join("");
+}
+
+function documentEpochKey(
+  db: DatabaseHandle,
+  scopeId: string,
+  flags: SnapshotSchemaFlags,
+): string | null {
+  return readScopeEpochTuple(
+    db,
+    scopeId,
+    DOCUMENT_EPOCH_TABLES,
+    snapshotSchemaFlagsString(flags),
+  );
+}
+
+/** SQLite `LOWER()` folds ASCII only; mirror that exactly in JS. */
+function sqliteLowerText(value: string): string {
+  return value.replace(/[A-Z]/g, (ch) => ch.toLowerCase());
+}
+
+/** SQLite `TRIM()` strips spaces only; mirror that exactly in JS. */
+function sqliteTrimText(value: string): string {
+  return value.replace(/^ +| +$/g, "");
+}
+
+/** JS twin of `sourceTypeCaseSql()`, evaluated over one grouped document. */
+function sqliteSourceTypeClass(docKey: string, sourceClass: string): string {
+  const uri = sqliteLowerText(docKey);
+  const sourceTypeClass = sqliteLowerText(sqliteTrimText(sourceClass));
+  if (uri.startsWith("gitlab://") || sourceTypeClass === "gitlab") return "gitlab";
+  if (uri.startsWith("gitea://") || sourceTypeClass === "gitea") return "gitea";
+  if (uri.startsWith("github://") || sourceTypeClass === "github") return "github";
+  if (uri.startsWith("paperless://") || sourceTypeClass === "paperless-ngx") return "paperless-ngx";
+  if (
+    uri.startsWith("upload://") ||
+    uri.startsWith("file://") ||
+    uri.startsWith("dir://") ||
+    sourceTypeClass === BULK_UPLOAD_CLASS
+  ) {
+    return "upload";
+  }
+  if (GENERIC_SOURCE_CLASSES.has(sourceTypeClass)) return "api";
+  return sourceTypeClass;
+}
+
+function buildScopeDocumentSummary(row: DocumentGroupRow): ScopeDocumentSummary {
+  const metadata = parseMetadata(row.metadata_json);
+  const sourceUri = row.doc_key;
+  const filename = filenameFromSource(
+    row.source_uri && row.source_uri.length > 0 ? row.source_uri : sourceUri,
+  );
+  const metaTitle = typeof metadata.title === "string" ? metadata.title.trim() : "";
+  const title = metaTitle.length > 0 ? metaTitle : filename;
+  const metaFormat = typeof metadata.format === "string" ? metadata.format.trim().toLowerCase() : "";
+  const format = metaFormat.length > 0 ? metaFormat : extensionOf(filename) || "unknown";
+  const byteLength =
+    typeof metadata.byteLength === "number" &&
+    Number.isFinite(metadata.byteLength) &&
+    metadata.byteLength >= 0
+      ? Math.trunc(metadata.byteLength)
+      : 0;
+  const totalBytes = byteLength > 0 ? byteLength : Math.max(0, row.total_bytes ?? 0);
+  const chunkCount = row.chunk_count;
+  const embeddedChunks = Math.max(0, Number(row.embedded_chunks ?? 0));
+  const enrichedChunks = Math.max(0, Number(row.enriched_chunks ?? 0));
+  const skippedLowSignalChunks = Math.max(0, Number(row.skipped_low_signal_chunks ?? 0));
+  const lastEnrichedAt =
+    typeof row.last_enriched_at === "number" && Number.isFinite(row.last_enriched_at)
+      ? row.last_enriched_at
+      : undefined;
+  const enrichmentModel =
+    typeof row.enrichment_model === "string" && row.enrichment_model.trim().length > 0
+      ? row.enrichment_model
+      : undefined;
+  return {
+    sourceUri,
+    filename,
+    title,
+    sourceType: inferSourceType(sourceUri, row.source_class ?? ""),
+    format,
+    chunkCount,
+    totalBytes,
+    recordedAt: row.recorded_at,
+    embeddedChunks,
+    enrichedChunks,
+    skippedLowSignalChunks,
+    enrichmentStatus: enrichmentStatusOf(
+      chunkCount,
+      embeddedChunks,
+      enrichedChunks,
+      skippedLowSignalChunks,
+    ),
+    ...(lastEnrichedAt !== undefined ? { lastEnrichedAt } : {}),
+    ...(enrichmentModel !== undefined ? { enrichmentModel } : {}),
+  };
+}
+
+function copyDocumentSummary(summary: ScopeDocumentSummary): ScopeDocumentSummary {
+  const copy: ScopeDocumentSummary = { ...summary };
+  if (summary.vision) copy.vision = { ...summary.vision };
+  return copy;
+}
+
+/** Exact JS aggregate of the SQL coverage query, from the grouped rows. */
+function coverageFromGroupedRows(rows: readonly DocumentGroupRow[]): ScopeDocumentsCoverage {
+  let totalDocuments = 0;
+  let tierDDocuments = 0;
+  let partialDocuments = 0;
+  let embeddedDocuments = 0;
+  let basicDocuments = 0;
+  let skippedLowSignalDocuments = 0;
+  let unenrichedDocuments = 0;
+  let totalChunks = 0;
+  let embeddedChunks = 0;
+  let enrichedChunks = 0;
+  let skippedLowSignalChunks = 0;
+  for (const row of rows) {
+    const chunkCount = Number(row.chunk_count ?? 0);
+    const embedded = Number(row.embedded_chunks ?? 0);
+    const enriched = Number(row.enriched_chunks ?? 0);
+    const skipped = Number(row.skipped_low_signal_chunks ?? 0);
+    const terminal = enriched + skipped;
+    totalDocuments += 1;
+    if (chunkCount > 0 && enriched > 0 && terminal >= chunkCount) tierDDocuments += 1;
+    if (enriched > 0 && terminal < chunkCount) partialDocuments += 1;
+    if (enriched === 0 && chunkCount > 0 && terminal < chunkCount && embedded >= chunkCount) {
+      embeddedDocuments += 1;
+    }
+    if (enriched === 0 && terminal < chunkCount && embedded < chunkCount) basicDocuments += 1;
+    if (chunkCount > 0 && enriched === 0 && skipped >= chunkCount) {
+      skippedLowSignalDocuments += 1;
+    }
+    if (terminal < chunkCount) unenrichedDocuments += 1;
+    totalChunks += chunkCount;
+    embeddedChunks += embedded;
+    enrichedChunks += enriched;
+    skippedLowSignalChunks += skipped;
+  }
+  const terminalChunks = enrichedChunks + skippedLowSignalChunks;
+  return {
+    totalDocuments,
+    tierDDocuments,
+    partialDocuments,
+    embeddedDocuments,
+    basicDocuments,
+    skippedLowSignalDocuments,
+    unenrichedDocuments: Math.max(0, unenrichedDocuments),
+    totalChunks,
+    embeddedChunks,
+    enrichedChunks,
+    skippedLowSignalChunks,
+    unenrichedChunks: Math.max(0, totalChunks - terminalChunks),
+    graphComplete: totalChunks > 0 && terminalChunks >= totalChunks,
+  };
+}
+
+function readVisionSnapshot(
+  db: DatabaseHandle,
+  scopeId: string,
+  hasFailureCols: boolean,
+): { coverage: VisionCoverageSummary; counts: Map<string, VisionDocumentCounts> } {
+  const counts = new Map<string, VisionDocumentCounts>();
+  // Mirror `readVisionCoverage` / `readVisionDocumentCounts`: all three
+  // additive tables must exist, otherwise the layer answers zeros.
+  if (!tableExists(db, "vision_blobs") || !tableExists(db, "vision_captions")) {
+    return { coverage: emptyVisionCoverage(), counts };
+  }
+  let rows: Array<{
+    parent_source_uri: string;
+    total: number | null;
+    captioned: number | null;
+    skipped: number | null;
+    failed: number | null;
+    failed_permanent: number | null;
+    pending: number | null;
+  }>;
+  try {
+    rows = queryAll(
+      db,
+      `SELECT parent_source_uri,
+              COUNT(*) AS total,
+              COALESCE(SUM(CASE WHEN status = 'captioned' THEN 1 ELSE 0 END), 0) AS captioned,
+              COALESCE(SUM(CASE WHEN status = 'skipped_low_signal' THEN 1 ELSE 0 END), 0)
+                AS skipped,
+              COALESCE(SUM(CASE WHEN status = 'failed' THEN 1 ELSE 0 END), 0) AS failed,
+              ${
+                hasFailureCols
+                  ? `COALESCE(SUM(CASE WHEN status = 'failed' AND failure_class = 'permanent'
+                                  THEN 1 ELSE 0 END), 0)`
+                  : "0"
+              } AS failed_permanent,
+              COALESCE(SUM(CASE WHEN status = 'pending' THEN 1 ELSE 0 END), 0) AS pending
+         FROM vision_images
+        WHERE scope_id = ?
+        GROUP BY parent_source_uri`,
+      [scopeId],
+    );
+  } catch {
+    return { coverage: emptyVisionCoverage(), counts };
+  }
+  let documentsWithImages = 0;
+  let imagesTotal = 0;
+  let imagesCaptioned = 0;
+  let imagesSkippedLowSignal = 0;
+  let imagesFailed = 0;
+  let imagesFailedPermanent = 0;
+  let imagesPending = 0;
+  for (const row of rows) {
+    const total = Math.max(0, Number(row.total ?? 0));
+    if (total === 0) continue;
+    const captioned = Math.max(0, Number(row.captioned ?? 0));
+    const skipped = Math.max(0, Number(row.skipped ?? 0));
+    const failed = Math.max(0, Number(row.failed ?? 0));
+    const failedPermanent = Math.min(failed, Math.max(0, Number(row.failed_permanent ?? 0)));
+    const pending = Math.max(0, Number(row.pending ?? 0));
+    documentsWithImages += 1;
+    imagesTotal += total;
+    imagesCaptioned += captioned;
+    imagesSkippedLowSignal += skipped;
+    imagesFailed += failed;
+    imagesFailedPermanent += failedPermanent;
+    imagesPending += pending;
+    counts.set(row.parent_source_uri, {
+      imagesTotal: total,
+      imagesCaptioned: captioned,
+      imagesSkippedLowSignal: skipped,
+      imagesFailed: failed,
+      imagesFailedRetryable: Math.max(0, failed - failedPermanent),
+      imagesFailedPermanent: failedPermanent,
+    });
+  }
+  const clampedPermanent = Math.min(imagesFailed, imagesFailedPermanent);
+  const imagesFailedRetryable = Math.max(0, imagesFailed - clampedPermanent);
+  const coverage: VisionCoverageSummary = {
+    documentsWithImages,
+    imagesTotal,
+    imagesCaptioned,
+    imagesSkippedLowSignal,
+    imagesFailed,
+    imagesFailedRetryable,
+    imagesFailedPermanent: clampedPermanent,
+    imagesPending,
+    visionComplete: imagesTotal > 0 && imagesCaptioned + imagesSkippedLowSignal >= imagesTotal,
+    visionSettled: imagesTotal > 0 && imagesPending === 0 && imagesFailedRetryable === 0,
+  };
+  return { coverage, counts };
+}
+
+interface LoadedScopeSnapshot {
+  snapshot: ScopeDocumentsSnapshot;
+  /** Snapshot documents for this call (cold local array even if evicted). */
+  documents: SnapshotDocument[] | null;
+}
+
+function loadScopeSnapshot(
+  db: DatabaseHandle,
+  scopeId: string,
+  cacheKey: string,
+  flags: SnapshotSchemaFlags,
+): LoadedScopeSnapshot | undefined {
+  const hit = lookupScopeSnapshot(db, scopeId, cacheKey);
+  if (hit) return { snapshot: hit, documents: hit.documents };
+
+  let rows: DocumentGroupRow[];
+  try {
+    const grouped = documentsCteSql(
+      flags.hasVectors,
+      flags.hasEnrichmentState,
+      flags.hasEnrichmentStatus,
+    );
+    rows = queryAll<DocumentGroupRow>(
+      db,
+      `WITH docs AS (${grouped})
+       SELECT doc_key, chunk_count, total_bytes, recorded_at, source_class, metadata_json, source_uri,
+              embedded_chunks, enriched_chunks, skipped_low_signal_chunks,
+              last_enriched_at, enrichment_model
+       FROM docs
+       ORDER BY recorded_at DESC, doc_key ASC`,
+      [scopeId],
+    );
+  } catch {
+    return undefined;
+  }
+
+  const coverage = coverageFromGroupedRows(rows);
+  let visionCounts: Map<string, VisionDocumentCounts> | undefined;
+  if (flags.hasVision) {
+    const vision = readVisionSnapshot(db, scopeId, flags.hasVisionFailureCols);
+    coverage.vision = vision.coverage;
+    visionCounts = vision.counts;
+  }
+
+  let documents: SnapshotDocument[] | null = null;
+  let rowCost = 0;
+  let byteCost = 512;
+  if (rows.length <= SNAPSHOT_MAX_DOCUMENTS_PER_SCOPE) {
+    const built: SnapshotDocument[] = [];
+    for (const row of rows) {
+      const summary = buildScopeDocumentSummary(row);
+      if (visionCounts) {
+        const counts = visionCounts.get(summary.sourceUri);
+        if (counts && counts.imagesTotal > 0) summary.vision = counts;
+      }
+      const docKey = row.doc_key;
+      const metadataJson = row.metadata_json ?? "";
+      built.push({
+        docKeyLower: sqliteLowerText(docKey),
+        metadataJsonLower: sqliteLowerText(metadataJson),
+        filterSourceType: sqliteSourceTypeClass(docKey, row.source_class ?? ""),
+        summary,
+      });
+      rowCost += 1;
+      byteCost += 256 + docKey.length * 2 + metadataJson.length * 2 + (summary.vision ? 64 : 0);
+    }
+    documents = built;
+  }
+
+  const stored = storeScopeSnapshot(db, scopeId, {
+    cacheKey,
+    documents,
+    coverage,
+    rowCost,
+    byteCost,
+  });
+  return { snapshot: stored, documents };
+}
+
+/**
+ * Validated full-scope Tier A–D coverage. On an epoch-tracked database a warm
+ * hit is O(1) (zero corpus groupings, zero count scans); a cold miss builds
+ * the unified snapshot once. A legacy database (epoch tuple `null`) always
+ * answers from authoritative uncached SQL.
+ */
 function scopeDocumentsCoverage(
   db: DatabaseHandle,
   scopeId: string,
@@ -1742,41 +2109,28 @@ function scopeDocumentsCoverage(
   hasEnrichmentStatus: boolean,
   hasVision: boolean,
 ): ScopeDocumentsCoverage {
-  let watermark: string | null = null;
-  try {
-    watermark = coverageWatermark(
+  const flags = snapshotFlagsFor(
+    db,
+    hasVectors,
+    hasEnrichmentState,
+    hasEnrichmentStatus,
+    hasVision,
+  );
+  const cacheKey = documentEpochKey(db, scopeId, flags);
+  if (cacheKey !== null) {
+    const loaded = loadScopeSnapshot(db, scopeId, cacheKey, flags);
+    if (loaded) return copyCoverage(loaded.snapshot.coverage);
+  }
+  return copyCoverage(
+    computeScopeDocumentsCoverage(
       db,
       scopeId,
       hasVectors,
       hasEnrichmentState,
       hasEnrichmentStatus,
       hasVision,
-    );
-  } catch {
-    // A handle that cannot answer the fingerprint always recomputes.
-    watermark = null;
-  }
-  const memo = watermark === null ? undefined : coverageMemoFor(db);
-  if (memo && watermark !== null) {
-    const cached = memo.get(scopeId);
-    // The value is copied out, so a caller mutating its result can never
-    // corrupt the memo (and two callers never share one object). The nested
-    // `vision` block is copied too, for the same reason.
-    if (cached && cached.watermark === watermark) return copyCoverage(cached.value);
-  }
-  const value = computeScopeDocumentsCoverage(
-    db,
-    scopeId,
-    hasVectors,
-    hasEnrichmentState,
-    hasEnrichmentStatus,
-    hasVision,
+    ),
   );
-  if (memo && watermark !== null) {
-    if (memo.size >= COVERAGE_MEMO_MAX_SCOPES && !memo.has(scopeId)) memo.clear();
-    memo.set(scopeId, { watermark, value });
-  }
-  return copyCoverage(value);
 }
 
 /** Shallow copy plus a copy of the nested `vision` block. */
@@ -1784,6 +2138,29 @@ function copyCoverage(coverage: ScopeDocumentsCoverage): ScopeDocumentsCoverage 
   const copy: ScopeDocumentsCoverage = { ...coverage };
   if (coverage.vision) copy.vision = { ...coverage.vision };
   return copy;
+}
+
+/**
+ * Public helper (Wave P3): validated scope coverage for callers that need the
+ * active/enriched/skipped totals without paging documents.
+ */
+export function readScopeDocumentsCoverage(
+  db: DatabaseHandle,
+  scopeId: string,
+): ScopeDocumentsCoverage {
+  const hasVectors = tableExists(db, "vectors");
+  const hasEnrichmentState = tableExists(db, "enrichment_state");
+  const hasEnrichmentStatus =
+    hasEnrichmentState && tableHasColumn(db, "enrichment_state", "status");
+  const hasVision = tableExists(db, "vision_images");
+  return scopeDocumentsCoverage(
+    db,
+    scopeId,
+    hasVectors,
+    hasEnrichmentState,
+    hasEnrichmentStatus,
+    hasVision,
+  );
 }
 
 function computeScopeDocumentsCoverage(
@@ -1862,48 +2239,76 @@ function computeScopeDocumentsCoverage(
   return coverage;
 }
 
+function normalizeEnrichmentFilterName(filter: string | undefined): string {
+  return typeof filter === "string" ? filter.trim().toLowerCase() : "";
+}
+
+/** JS twin of {@link enrichmentFilterSql} over one grouped summary. */
+function matchesEnrichmentFilter(summary: ScopeDocumentSummary, normalized: string): boolean {
+  const chunkCount = summary.chunkCount;
+  const embeddedChunks = summary.embeddedChunks;
+  const enrichedChunks = summary.enrichedChunks;
+  const skippedLowSignalChunks = summary.skippedLowSignalChunks;
+  const terminal = enrichedChunks + skippedLowSignalChunks;
+  switch (normalized) {
+    case "skipped_low_signal":
+      return chunkCount > 0 && enrichedChunks === 0 && skippedLowSignalChunks >= chunkCount;
+    case "tier_d":
+    case "tier-d":
+    case "tierd":
+    case "enriched":
+      return chunkCount > 0 && enrichedChunks > 0 && terminal >= chunkCount;
+    case "unenriched":
+    case "gaps":
+      return terminal < chunkCount;
+    case "partial":
+      return enrichedChunks > 0 && terminal < chunkCount;
+    case "embedded":
+      return (
+        enrichedChunks === 0 &&
+        terminal < chunkCount &&
+        embeddedChunks >= chunkCount &&
+        chunkCount > 0
+      );
+    case "basic":
+      return enrichedChunks === 0 && terminal < chunkCount && embeddedChunks < chunkCount;
+    default:
+      // "", "all", "any" and unknown values mean "no filter".
+      return true;
+  }
+}
+
+function snapshotDocumentMatches(
+  doc: SnapshotDocument,
+  queryLower: string,
+  sourceType: string | undefined,
+  enrichmentNormalized: string,
+): boolean {
+  if (queryLower.length > 0) {
+    if (!doc.docKeyLower.includes(queryLower) && !doc.metadataJsonLower.includes(queryLower)) {
+      return false;
+    }
+  }
+  if (sourceType !== undefined && doc.filterSourceType !== sourceType) return false;
+  return matchesEnrichmentFilter(doc.summary, enrichmentNormalized);
+}
+
 /**
- * One entry per source document (not per chunk), inferred from active evidence.
- *
- * Documents are grouped by `source_uri`; evidence without a source URI falls
- * back to `evidence://<id>` so it is still addressable. Search, source-type and
- * enrichment filters run in SQL over the grouped rows, so only the requested
- * page crosses into JS. The returned `coverage` is always scope-wide.
- *
- * Source type is classified by {@link inferSourceType} (URI scheme, then the
- * connector `source_class`, then the ingest-method classes) and filtered with
- * the identical SQL expression, so any requested type — `github`, `gitlab`,
- * `gitea`, `paperless-ngx`, `upload`, `api` or a connector plugin id — both
- * reports and filters consistently.
+ * The authoritative SQL page path (used on legacy databases without complete
+ * epoch triggers, and for scopes too large to hold a document snapshot).
+ * Exactly the historic query: one grouped pass for the page plus the scope-wide
+ * coverage computed separately by the caller.
  */
-export function listScopeDocuments(
+function queryDocumentPageSql(
   db: DatabaseHandle,
   scopeId: string,
-  options: ScopeDocumentsOptions = {},
-): ScopeDocumentsResult {
-  const limit = clampInt(options.limit, DOCUMENTS_DEFAULT_LIMIT, 1, DOCUMENTS_MAX_LIMIT);
-  const offset = clampInt(options.offset, 0, 0, 1_000_000_000);
-  const query = typeof options.query === "string" ? options.query.trim() : "";
-  // Any non-empty source type is honoured: the historic three, the multi-forge
-  // schemes (`gitlab`, `gitea`, `paperless-ngx`) and connector plugin ids.
-  // `all` / `*` (case-insensitive) and the empty string mean "no filter", exactly
-  // like `enrichment: "all"` — `/ui` sends `sourceType=all` for its unfiltered
-  // Documents tab, and binding that literal would filter on `sourceType = 'all'`
-  // and return zero documents.
-  const rawSourceType =
-    typeof options.sourceType === "string" ? options.sourceType.trim().toLowerCase() : "";
-  const sourceType =
-    rawSourceType.length > 0 && rawSourceType !== "all" && rawSourceType !== "*"
-      ? rawSourceType
-      : undefined;
-  const hasVectors = tableExists(db, "vectors");
-  const hasEnrichmentState = tableExists(db, "enrichment_state");
-  const hasEnrichmentStatus = hasEnrichmentState && tableHasColumn(db, "enrichment_state", "status");
-  // Purely additive read: on a database that predates the vision layer the
-  // tables are absent, no document gains a `vision` field and no coverage key
-  // is invented — and nothing here creates a table.
-  const hasVision = tableExists(db, "vision_images");
-
+  flags: SnapshotSchemaFlags,
+  query: string,
+  sourceType: string | undefined,
+  enrichmentNormalized: string,
+  limit: number,
+  offset: number,
+): { total: number; documents: ScopeDocumentSummary[] } {
   const filters: string[] = [];
   const filterParams: unknown[] = [];
   if (query.length > 0) {
@@ -1918,16 +2323,16 @@ export function listScopeDocuments(
     filters.push(filter.sql);
     filterParams.push(...filter.params);
   }
-  const enrichmentFilter = enrichmentFilterSql(options.enrichment);
+  const enrichmentFilter = enrichmentFilterSql(enrichmentNormalized);
   if (enrichmentFilter) filters.push(enrichmentFilter);
   const where = filters.length > 0 ? `WHERE ${filters.join(" AND ")}` : "";
 
-  const grouped = documentsCteSql(hasVectors, hasEnrichmentState, hasEnrichmentStatus);
+  const grouped = documentsCteSql(
+    flags.hasVectors,
+    flags.hasEnrichmentState,
+    flags.hasEnrichmentStatus,
+  );
 
-  // The filtered total rides along on the page query (`COUNT(*) OVER ()`), so a
-  // document list costs one grouped pass for the page plus one for the
-  // scope-wide coverage. The extra `COUNT(*)` query only runs when the page is
-  // empty at a non-zero offset, where `COUNT(*) OVER ()` has no row to report.
   const rows = queryAll<DocumentGroupRow>(
     db,
     `WITH docs AS (${grouped})
@@ -1951,59 +2356,8 @@ export function listScopeDocuments(
       )?.total ?? 0;
   }
 
-  const documents = rows.map((row): ScopeDocumentSummary => {
-    const metadata = parseMetadata(row.metadata_json);
-    const sourceUri = row.doc_key;
-    const filename = filenameFromSource(row.source_uri && row.source_uri.length > 0 ? row.source_uri : sourceUri);
-    const metaTitle = typeof metadata.title === "string" ? metadata.title.trim() : "";
-    const title = metaTitle.length > 0 ? metaTitle : filename;
-    const metaFormat = typeof metadata.format === "string" ? metadata.format.trim().toLowerCase() : "";
-    const format = metaFormat.length > 0 ? metaFormat : extensionOf(filename) || "unknown";
-    const byteLength =
-      typeof metadata.byteLength === "number" && Number.isFinite(metadata.byteLength) && metadata.byteLength >= 0
-        ? Math.trunc(metadata.byteLength)
-        : 0;
-    const totalBytes = byteLength > 0 ? byteLength : Math.max(0, row.total_bytes ?? 0);
-    const chunkCount = row.chunk_count;
-    const embeddedChunks = Math.max(0, Number(row.embedded_chunks ?? 0));
-    const enrichedChunks = Math.max(0, Number(row.enriched_chunks ?? 0));
-    const skippedLowSignalChunks = Math.max(0, Number(row.skipped_low_signal_chunks ?? 0));
-    const lastEnrichedAt =
-      typeof row.last_enriched_at === "number" && Number.isFinite(row.last_enriched_at)
-        ? row.last_enriched_at
-        : undefined;
-    const enrichmentModel =
-      typeof row.enrichment_model === "string" && row.enrichment_model.trim().length > 0
-        ? row.enrichment_model
-        : undefined;
-    return {
-      sourceUri,
-      filename,
-      title,
-      sourceType: inferSourceType(sourceUri, row.source_class ?? ""),
-      format,
-      chunkCount,
-      totalBytes,
-      recordedAt: row.recorded_at,
-      embeddedChunks,
-      enrichedChunks,
-      skippedLowSignalChunks,
-      enrichmentStatus: enrichmentStatusOf(
-        chunkCount,
-        embeddedChunks,
-        enrichedChunks,
-        skippedLowSignalChunks,
-      ),
-      ...(lastEnrichedAt !== undefined ? { lastEnrichedAt } : {}),
-      ...(enrichmentModel !== undefined ? { enrichmentModel } : {}),
-    };
-  });
-
-  // Vision counters for exactly this page of documents, only where the
-  // document actually registered images (and only when the additive table
-  // exists). A document with no images keeps no `vision` field at all, so a
-  // reader can never mistake "no images" for "zero captioned".
-  if (hasVision && documents.length > 0) {
+  const documents = rows.map(buildScopeDocumentSummary);
+  if (flags.hasVision && documents.length > 0) {
     const visionCounts = readVisionDocumentCounts(
       db,
       scopeId,
@@ -2016,22 +2370,156 @@ export function listScopeDocuments(
       }
     }
   }
+  return { total, documents };
+}
 
+/**
+ * One entry per source document (not per chunk), inferred from active evidence.
+ *
+ * On an epoch-tracked database the scope's grouped rows are cached per
+ * `(db, scope)` version, so a warm read validates with O(1) seeks and answers
+ * search, source-type, enrichment filtering, sorting and paging from the
+ * snapshot in JS — zero `GROUP BY doc_key` scans, zero count scans. A cold
+ * version builds the snapshot from ONE grouped pass (page + coverage + vision
+ * together). Legacy databases without complete epoch triggers always answer
+ * from the authoritative SQL path.
+ *
+ * Source type is classified by {@link inferSourceType} (URI scheme, then the
+ * connector `source_class`, then the ingest-method classes) and filtered with
+ * the identical SQL expression, so any requested type — `github`, `gitlab`,
+ * `gitea`, `paperless-ngx`, `upload`, `api` or a connector plugin id — both
+ * reports and filters consistently.
+ */
+function listScopeDocumentsInternal(
+  db: DatabaseHandle,
+  scopeId: string,
+  options: ScopeDocumentsOptions,
+  includeCoverage: boolean,
+): ScopeDocumentsResult {
+  const limit = clampInt(options.limit, DOCUMENTS_DEFAULT_LIMIT, 1, DOCUMENTS_MAX_LIMIT);
+  const offset = clampInt(options.offset, 0, 0, 1_000_000_000);
+  const query = typeof options.query === "string" ? options.query.trim() : "";
+  const queryLower = query.toLowerCase();
+  // Any non-empty source type is honoured: the historic three, the multi-forge
+  // schemes (`gitlab`, `gitea`, `paperless-ngx`) and connector plugin ids.
+  // `all` / `*` (case-insensitive) and the empty string mean "no filter", exactly
+  // like `enrichment: "all"` — `/ui` sends `sourceType=all` for its unfiltered
+  // Documents tab, and binding that literal would filter on `sourceType = 'all'`
+  // and return zero documents.
+  const rawSourceType =
+    typeof options.sourceType === "string" ? options.sourceType.trim().toLowerCase() : "";
+  const sourceType =
+    rawSourceType.length > 0 && rawSourceType !== "all" && rawSourceType !== "*"
+      ? rawSourceType
+      : undefined;
+  const hasVectors = tableExists(db, "vectors");
+  const hasEnrichmentState = tableExists(db, "enrichment_state");
+  const hasEnrichmentStatus = hasEnrichmentState && tableHasColumn(db, "enrichment_state", "status");
+  // Purely additive read: on a database that predates the vision layer the
+  // tables are absent, no document gains a `vision` field and no coverage key
+  // is invented — and nothing here creates a table.
+  const hasVision = tableExists(db, "vision_images");
+  const flags = snapshotFlagsFor(
+    db,
+    hasVectors,
+    hasEnrichmentState,
+    hasEnrichmentStatus,
+    hasVision,
+  );
+  const enrichmentNormalized = normalizeEnrichmentFilterName(options.enrichment);
+
+  const cacheKey = documentEpochKey(db, scopeId, flags);
+  if (cacheKey !== null) {
+    const loaded = loadScopeSnapshot(db, scopeId, cacheKey, flags);
+    if (loaded) {
+      let documents: ScopeDocumentSummary[];
+      let total: number;
+      if (loaded.documents !== null) {
+        const filtered = loaded.documents.filter((doc) =>
+          snapshotDocumentMatches(doc, queryLower, sourceType, enrichmentNormalized),
+        );
+        total = filtered.length;
+        documents = filtered
+          .slice(offset, offset + limit)
+          .map((doc) => copyDocumentSummary(doc.summary));
+      } else {
+        // Coverage-only snapshot (huge scope): page from SQL, reuse coverage.
+        const page = queryDocumentPageSql(
+          db,
+          scopeId,
+          flags,
+          query,
+          sourceType,
+          enrichmentNormalized,
+          limit,
+          offset,
+        );
+        total = page.total;
+        documents = page.documents;
+      }
+      return {
+        scopeId,
+        total,
+        offset,
+        limit,
+        documents,
+        coverage: includeCoverage ? copyCoverage(loaded.snapshot.coverage) : emptyCoverage(),
+      };
+    }
+  }
+
+  // Legacy / incomplete-trigger database (or a failed snapshot build): answer
+  // from authoritative uncached SQL and never trust a stale cached value.
+  const page = queryDocumentPageSql(
+    db,
+    scopeId,
+    flags,
+    query,
+    sourceType,
+    enrichmentNormalized,
+    limit,
+    offset,
+  );
+  const coverage = includeCoverage
+    ? computeScopeDocumentsCoverage(
+        db,
+        scopeId,
+        hasVectors,
+        hasEnrichmentState,
+        hasEnrichmentStatus,
+        hasVision,
+      )
+    : emptyCoverage();
   return {
     scopeId,
-    total,
+    total: page.total,
     offset,
     limit,
-    documents,
-    coverage: scopeDocumentsCoverage(
-      db,
-      scopeId,
-      hasVectors,
-      hasEnrichmentState,
-      hasEnrichmentStatus,
-      hasVision,
-    ),
+    documents: page.documents,
+    coverage,
   };
+}
+
+/**
+ * Internal page reader for the multi-scope merge: `includeCoverage: false`
+ * skips the per-page coverage copy so a scope's coverage is aggregated exactly
+ * once (from its first page). Not re-exported from the package index.
+ */
+export function listScopeDocumentsForMerge(
+  db: DatabaseHandle,
+  scopeId: string,
+  options: ScopeDocumentsOptions,
+  includeCoverage: boolean,
+): ScopeDocumentsResult {
+  return listScopeDocumentsInternal(db, scopeId, options, includeCoverage);
+}
+
+export function listScopeDocuments(
+  db: DatabaseHandle,
+  scopeId: string,
+  options: ScopeDocumentsOptions = {},
+): ScopeDocumentsResult {
+  return listScopeDocumentsInternal(db, scopeId, options, true);
 }
 
 /**

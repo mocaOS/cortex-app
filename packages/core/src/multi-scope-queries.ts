@@ -26,6 +26,7 @@
 
 import {
   listScopeDocuments,
+  listScopeDocumentsForMerge,
   queryGraphCore,
   type GraphCoreEdge,
   type GraphCoreNode,
@@ -197,6 +198,34 @@ function addCoverage(total: ScopeDocumentsCoverage, coverage: ScopeDocumentsCove
   total.enrichedChunks += coverage.enrichedChunks;
   total.skippedLowSignalChunks += coverage.skippedLowSignalChunks;
   total.unenrichedChunks += coverage.unenrichedChunks;
+  if (coverage.vision) {
+    if (!total.vision) {
+      total.vision = {
+        documentsWithImages: 0,
+        imagesTotal: 0,
+        imagesCaptioned: 0,
+        imagesSkippedLowSignal: 0,
+        imagesFailed: 0,
+        imagesFailedRetryable: 0,
+        imagesFailedPermanent: 0,
+        imagesPending: 0,
+        visionComplete: false,
+        visionSettled: false,
+      };
+    }
+    const vision = total.vision;
+    const part = coverage.vision;
+    vision.documentsWithImages += part.documentsWithImages;
+    vision.imagesTotal += part.imagesTotal;
+    vision.imagesCaptioned += part.imagesCaptioned;
+    vision.imagesSkippedLowSignal += part.imagesSkippedLowSignal;
+    vision.imagesFailed += part.imagesFailed;
+    vision.imagesFailedRetryable =
+      (vision.imagesFailedRetryable ?? 0) + (part.imagesFailedRetryable ?? 0);
+    vision.imagesFailedPermanent =
+      (vision.imagesFailedPermanent ?? 0) + (part.imagesFailedPermanent ?? 0);
+    vision.imagesPending += part.imagesPending;
+  }
 }
 
 function stampNode(scopeId: string, node: GraphCoreNode): GraphCoreNode {
@@ -412,11 +441,18 @@ export function listScopeDocumentsAcrossScopes(
     let firstPage = true;
     while (collected < scopeTarget) {
       const pageSize = Math.min(DOCUMENTS_PAGE_SIZE, scopeTarget - collected);
-      const page = listScopeDocuments(db, scopeId, {
-        ...options,
-        limit: pageSize,
-        offset: pageOffset,
-      });
+      // Coverage is requested once per deduplicated scope (its first page); the
+      // warm snapshot cache makes subsequent pages' coverage copy unnecessary.
+      const page = listScopeDocumentsForMerge(
+        db,
+        scopeId,
+        {
+          ...options,
+          limit: pageSize,
+          offset: pageOffset,
+        },
+        firstPage,
+      );
       if (firstPage) {
         total += page.total;
         addCoverage(coverage, page.coverage);
@@ -432,6 +468,16 @@ export function listScopeDocumentsAcrossScopes(
     }
   }
   coverage.graphComplete = coverage.totalChunks > 0 && coverage.unenrichedChunks === 0;
+  if (coverage.vision) {
+    const vision = coverage.vision;
+    vision.visionComplete =
+      vision.imagesTotal > 0 &&
+      vision.imagesCaptioned + vision.imagesSkippedLowSignal >= vision.imagesTotal;
+    vision.visionSettled =
+      vision.imagesTotal > 0 &&
+      vision.imagesPending === 0 &&
+      vision.imagesFailedRetryable === 0;
+  }
 
   merged.sort((a, b) => {
     if (a.recordedAt !== b.recordedAt) return b.recordedAt - a.recordedAt;

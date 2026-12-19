@@ -47,6 +47,13 @@ import { normalizeValueText, sha256Hex } from "./crypto.ts";
 import { ensureCoreOpsIndexes, WriteGateway } from "./gateway.ts";
 import { bindParams, type DatabaseHandle } from "./sqlite.ts";
 import { VisionStore } from "./vision-store.ts";
+import {
+  ENRICHMENT_COUNT_EPOCH_TABLES,
+  ensureScopeEpochTriggers,
+  readScopeEpochTuple,
+  registerScopeProjectionInvalidator,
+} from "./scope-epochs.ts";
+import { readScopeDocumentsCoverage } from "./graph-queries.ts";
 import { isRetrievalStopword } from "./stopwords.ts";
 
 const ENTITY_DESCRIPTION_LIMIT = 600;
@@ -220,31 +227,15 @@ export function ensureEnrichmentSchema(db: DatabaseHandle): void {
     -- an alias write must bump this scope's table epoch (the table itself is
     -- created here, after the gateway schema, so the triggers live here).
     -- The epoch table is created here too so a bare enrichment-only database
-    -- (tests, tooling) can still install the triggers.
+    -- (tests, tooling) can still install the triggers. Wave P1 installs the
+    -- unified epoch triggers (including the scope-move-safe _upd_old) at the
+    -- end of this function via ensureScopeEpochTriggers.
     CREATE TABLE IF NOT EXISTS scope_change_epochs (
       scope_id TEXT NOT NULL,
       table_name TEXT NOT NULL,
       epoch INTEGER NOT NULL DEFAULT 0,
       PRIMARY KEY (scope_id, table_name)
     );
-    CREATE TRIGGER IF NOT EXISTS trg_scope_epoch_aliases_ins
-    AFTER INSERT ON entity_aliases BEGIN
-      INSERT INTO scope_change_epochs (scope_id, table_name, epoch)
-      VALUES (NEW.scope_id, 'entity_aliases', 1)
-      ON CONFLICT(scope_id, table_name) DO UPDATE SET epoch = epoch + 1;
-    END;
-    CREATE TRIGGER IF NOT EXISTS trg_scope_epoch_aliases_upd
-    AFTER UPDATE ON entity_aliases BEGIN
-      INSERT INTO scope_change_epochs (scope_id, table_name, epoch)
-      VALUES (NEW.scope_id, 'entity_aliases', 1)
-      ON CONFLICT(scope_id, table_name) DO UPDATE SET epoch = epoch + 1;
-    END;
-    CREATE TRIGGER IF NOT EXISTS trg_scope_epoch_aliases_del
-    AFTER DELETE ON entity_aliases BEGIN
-      INSERT INTO scope_change_epochs (scope_id, table_name, epoch)
-      VALUES (OLD.scope_id, 'entity_aliases', 1)
-      ON CONFLICT(scope_id, table_name) DO UPDATE SET epoch = epoch + 1;
-    END;
 
     CREATE TABLE IF NOT EXISTS enrichment_state (
       evidence_id TEXT PRIMARY KEY,
@@ -583,6 +574,25 @@ export function ensureEnrichmentSchema(db: DatabaseHandle): void {
        UPDATE traversal_traces SET beyond_reachability = 1 WHERE id = NEW.id;
      END;`,
   );
+
+  // Wave P1: per-(scope, table) change epochs for every enrichment-owned
+  // table so the document/coverage and status projections stay
+  // transactionally fresh (including the old side of any scope move). The
+  // legacy Wave 5 alias trigger names are replaced by the canonical set so an
+  // alias mutation bumps its epoch exactly once.
+  db.exec(
+    `DROP TRIGGER IF EXISTS trg_scope_epoch_aliases_ins;
+     DROP TRIGGER IF EXISTS trg_scope_epoch_aliases_upd;
+     DROP TRIGGER IF EXISTS trg_scope_epoch_aliases_del;`,
+  );
+  ensureScopeEpochTriggers(db, [
+    "entity_aliases",
+    "enrichment_state",
+    "community_summaries",
+    "evidence_context",
+    "triple_vectors",
+    "synonym_edges",
+  ]);
 }
 
 // ---------------------------------------------------------------------------
@@ -648,6 +658,183 @@ export interface EnrichmentProgress {
   typedRelations: number;
   communitySummaries: number;
   lastEnrichedAt?: number;
+}
+
+/**
+ * Wave P3 — unified scope enrichment status aggregate.
+ *
+ * The evidence counters (`activeEvidence`, `enrichedEvidence`,
+ * `skippedLowSignalEvidence`, `unenrichedEvidence`, `graphComplete`) come from
+ * the SAME validated scope coverage the documents and graph core use, so the
+ * three surfaces can never disagree. The graph/index counters are cached by
+ * their own per-table epochs.
+ */
+export interface ScopeEnrichmentCounts {
+  entities: number;
+  /** Relations excluding `co_occurs` (the historic `counts.relations` key). */
+  relations: number;
+  /** Every relation in the scope (from the degree cache when populated). */
+  totalRelations: number;
+  /** Relations with the LLM id prefix (`rel_llm_%`), kept for status parity. */
+  typedRelations: number;
+  communitySummaries: number;
+  evidenceContexts: number;
+  tripleVectors: number;
+  synonymEdges: number;
+  activeEvidence: number;
+  enrichedEvidence: number;
+  skippedLowSignalEvidence: number;
+  unenrichedEvidence: number;
+  graphComplete: boolean;
+}
+
+export interface ReadScopeEnrichmentCountsOptions {
+  /**
+   * Live-job tolerance: while an enrich job is running, return the cached
+   * snapshot when it is younger than this many milliseconds (the daemon passes
+   * <= 2,000). Omitted or `0` always validates freshness immediately.
+   */
+  allowStaleMs?: number;
+}
+
+interface ScopeEnrichmentCountsCacheEntry {
+  key: string;
+  computedAt: number;
+  value: ScopeEnrichmentCounts;
+}
+
+const SCOPE_ENRICHMENT_COUNTS_CACHE = new WeakMap<
+  DatabaseHandle,
+  Map<string, ScopeEnrichmentCountsCacheEntry>
+>();
+const SCOPE_ENRICHMENT_COUNTS_MAX_SCOPES = 256;
+
+function scopeEnrichmentCountsCacheFor(
+  db: DatabaseHandle,
+): Map<string, ScopeEnrichmentCountsCacheEntry> {
+  let cache = SCOPE_ENRICHMENT_COUNTS_CACHE.get(db);
+  if (!cache) {
+    cache = new Map();
+    SCOPE_ENRICHMENT_COUNTS_CACHE.set(db, cache);
+    const owned = cache;
+    registerScopeProjectionInvalidator(db, (scopeId) => {
+      if (scopeId === undefined) owned.clear();
+      else owned.delete(scopeId);
+    });
+  }
+  return cache;
+}
+
+function copyScopeEnrichmentCounts(counts: ScopeEnrichmentCounts): ScopeEnrichmentCounts {
+  return { ...counts };
+}
+
+function computeScopeEnrichmentCounts(
+  db: DatabaseHandle,
+  scopeId: string,
+): ScopeEnrichmentCounts {
+  const coverage = readScopeDocumentsCoverage(db, scopeId);
+  const countWhere = (table: string, extra: string): number => {
+    try {
+      const row = db
+        .prepare(`SELECT COUNT(*) AS n FROM ${table} WHERE scope_id = ?${extra}`)
+        .get<{ n: number | null }>(scopeId);
+      return Math.max(0, Number(row?.n ?? 0));
+    } catch {
+      return 0;
+    }
+  };
+  const entities = countWhere("entities", " AND kind IS NOT NULL AND kind <> ''");
+  const relations = countWhere("relations", " AND predicate <> 'co_occurs'");
+  const typedRelations = countWhere("relations", " AND id LIKE 'rel_llm_%'");
+  let totalRelations: number | undefined;
+  try {
+    const degrees = db
+      .prepare(
+        `SELECT COUNT(*) AS cached, COALESCE(SUM(degree), 0) AS total
+           FROM entity_degrees WHERE scope_id = ?`,
+      )
+      .get<{ cached: number | null; total: number | null }>(scopeId);
+    if (Number(degrees?.cached ?? 0) > 0) {
+      totalRelations = Math.max(0, Math.floor(Number(degrees?.total ?? 0) / 2));
+    }
+  } catch {
+    /* no degree cache on a legacy database */
+  }
+  if (totalRelations === undefined) totalRelations = countWhere("relations", "");
+  const communitySummaries = countWhere("community_summaries", "");
+  const evidenceContexts = countWhere("evidence_context", "");
+  const tripleVectors = countWhere("triple_vectors", "");
+  const synonymEdges = countWhere("synonym_edges", "");
+
+  const activeEvidence = coverage.totalChunks;
+  const enrichedEvidence = Math.min(activeEvidence, Math.max(0, coverage.enrichedChunks));
+  const skippedLowSignalEvidence = Math.min(
+    Math.max(0, activeEvidence - enrichedEvidence),
+    Math.max(0, coverage.skippedLowSignalChunks),
+  );
+  const unenrichedEvidence = Math.max(
+    0,
+    activeEvidence - enrichedEvidence - skippedLowSignalEvidence,
+  );
+  return {
+    entities,
+    relations,
+    totalRelations,
+    typedRelations,
+    communitySummaries,
+    evidenceContexts,
+    tripleVectors,
+    synonymEdges,
+    activeEvidence,
+    enrichedEvidence,
+    skippedLowSignalEvidence,
+    unenrichedEvidence,
+    graphComplete:
+      activeEvidence > 0 && enrichedEvidence + skippedLowSignalEvidence >= activeEvidence,
+  };
+}
+
+/**
+ * Validated, epoch-cached scope enrichment counts (Wave P3).
+ *
+ * Warm reads validate with a fixed number of indexed seeks (no corpus
+ * grouping, no count scans). `allowStaleMs` bounds staleness only while a live
+ * job polls; without it every changed epoch refreshes immediately.
+ */
+export function readScopeEnrichmentCounts(
+  db: DatabaseHandle,
+  scopeId: string,
+  options: ReadScopeEnrichmentCountsOptions = {},
+): ScopeEnrichmentCounts {
+  const allowStaleMs =
+    typeof options.allowStaleMs === "number" &&
+    Number.isFinite(options.allowStaleMs) &&
+    options.allowStaleMs > 0
+      ? options.allowStaleMs
+      : 0;
+  const cache = scopeEnrichmentCountsCacheFor(db);
+  const now = Date.now();
+  const existing = cache.get(scopeId);
+  if (allowStaleMs > 0 && existing && now - existing.computedAt < allowStaleMs) {
+    return copyScopeEnrichmentCounts(existing.value);
+  }
+  const key = readScopeEpochTuple(db, scopeId, ENRICHMENT_COUNT_EPOCH_TABLES, "");
+  if (key !== null && existing && existing.key === key) {
+    cache.delete(scopeId);
+    cache.set(scopeId, existing);
+    return copyScopeEnrichmentCounts(existing.value);
+  }
+  const value = computeScopeEnrichmentCounts(db, scopeId);
+  if (key !== null) {
+    if (!cache.has(scopeId) && cache.size >= SCOPE_ENRICHMENT_COUNTS_MAX_SCOPES) {
+      const oldest = cache.keys().next();
+      if (!oldest.done) cache.delete(oldest.value);
+    }
+    cache.delete(scopeId);
+    cache.set(scopeId, { key, computedAt: now, value });
+  }
+  return copyScopeEnrichmentCounts(value);
 }
 
 export interface UpsertEnrichedEntityInput {
@@ -1586,22 +1773,68 @@ export class EnrichmentStore {
     // `enrichedEvidence` counts real enrichment only: a `skipped_low_signal`
     // row must never be reported as enriched. The skipped count is reported
     // separately and is what closes `graphComplete` honestly.
-    const enriched = this.get<{ n: number }>(
-      `SELECT COUNT(*) AS n FROM evidence e
-       JOIN enrichment_state s ON s.evidence_id = e.id
-       WHERE e.scope_id = ? AND e.status = 'active' AND e.expired_at IS NULL
-         AND s.content_hash = e.content_hash
-         AND COALESCE(s.status, 'enriched') = 'enriched'`,
-      [scopeId],
-    );
-    const skippedLowSignal = this.get<{ n: number }>(
-      `SELECT COUNT(*) AS n FROM evidence e
-       JOIN enrichment_state s ON s.evidence_id = e.id
-       WHERE e.scope_id = ? AND e.status = 'active' AND e.expired_at IS NULL
-         AND s.content_hash = e.content_hash
-         AND s.status = 'skipped_low_signal'`,
-      [scopeId],
-    );
+    //
+    // The `enrichment_state.status` column is `NOT NULL DEFAULT 'enriched'` on
+    // every schema this store creates; using `s.status = 'enriched'` directly
+    // lets SQLite keep index statistics instead of wrapping the column in
+    // COALESCE. A legacy nullable/missing column falls back to the honest
+    // COALESCE / "every row enriched" variants.
+    let hasStatusColumn = false;
+    let statusNotNull = false;
+    try {
+      if (tableExists(this.db, "enrichment_state")) {
+        const columns = this.db
+          .prepare("PRAGMA table_info(enrichment_state)")
+          .all<{ name: string; notnull: number }>();
+        const statusColumn = columns.find((column) => column.name === "status");
+        hasStatusColumn = statusColumn !== undefined;
+        statusNotNull = statusColumn !== undefined && Number(statusColumn.notnull ?? 0) !== 0;
+      }
+    } catch {
+      hasStatusColumn = false;
+      statusNotNull = false;
+    }
+    const enrichedPredicate = !hasStatusColumn
+      ? "s.evidence_id IS NOT NULL"
+      : statusNotNull
+        ? "s.status = 'enriched'"
+        : "COALESCE(s.status, 'enriched') = 'enriched'";
+    let enrichedCount = 0;
+    let skippedCount = 0;
+    let lastAt: number | undefined;
+    if (tableExists(this.db, "enrichment_state")) {
+      const enriched = this.get<{ n: number }>(
+        `SELECT COUNT(*) AS n FROM evidence e
+         JOIN enrichment_state s ON s.evidence_id = e.id
+         WHERE e.scope_id = ? AND e.status = 'active' AND e.expired_at IS NULL
+           AND s.content_hash = e.content_hash
+           AND ${enrichedPredicate}`,
+        [scopeId],
+      );
+      enrichedCount = Number(enriched?.n ?? 0);
+      if (hasStatusColumn) {
+        const skippedLowSignal = this.get<{ n: number }>(
+          `SELECT COUNT(*) AS n FROM evidence e
+           JOIN enrichment_state s ON s.evidence_id = e.id
+           WHERE e.scope_id = ? AND e.status = 'active' AND e.expired_at IS NULL
+             AND s.content_hash = e.content_hash
+             AND s.status = 'skipped_low_signal'`,
+          [scopeId],
+        );
+        skippedCount = Number(skippedLowSignal?.n ?? 0);
+      }
+      const lastFilter = !hasStatusColumn
+        ? ""
+        : statusNotNull
+          ? " AND status = 'enriched'"
+          : " AND COALESCE(status, 'enriched') = 'enriched'";
+      const last = this.get<{ at: number | null }>(
+        `SELECT MAX(enriched_at) AS at FROM enrichment_state
+          WHERE scope_id = ?${lastFilter}`,
+        [scopeId],
+      );
+      if (typeof last?.at === "number") lastAt = Number(last.at);
+    }
     const entities = this.get<{ n: number }>(
       "SELECT COUNT(*) AS n FROM entities WHERE scope_id = ? AND created_by LIKE 'llm:%'",
       [scopeId],
@@ -1614,19 +1847,14 @@ export class EnrichmentStore {
       "SELECT COUNT(*) AS n FROM community_summaries WHERE scope_id = ?",
       [scopeId],
     );
-    const last = this.get<{ at: number | null }>(
-      `SELECT MAX(enriched_at) AS at FROM enrichment_state
-        WHERE scope_id = ? AND COALESCE(status, 'enriched') = 'enriched'`,
-      [scopeId],
-    );
     return {
       activeEvidence: Number(active?.n ?? 0),
-      enrichedEvidence: Number(enriched?.n ?? 0),
-      skippedLowSignalEvidence: Number(skippedLowSignal?.n ?? 0),
+      enrichedEvidence: enrichedCount,
+      skippedLowSignalEvidence: skippedCount,
       enrichedEntities: Number(entities?.n ?? 0),
       typedRelations: Number(relations?.n ?? 0),
       communitySummaries: Number(summaries?.n ?? 0),
-      ...(typeof last?.at === "number" ? { lastEnrichedAt: Number(last.at) } : {}),
+      ...(lastAt !== undefined ? { lastEnrichedAt: lastAt } : {}),
     };
   }
 

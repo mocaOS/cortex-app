@@ -574,14 +574,18 @@ function refVisionCoverage(
   scopeId: string,
   schema: SchemaInfo,
 ): NonNullable<ScopeDocumentsCoverage["vision"]> {
+  const hasFailureCols = refTableHasColumn(db, "vision_images", "failure_class");
   const zero = {
     documentsWithImages: 0,
     imagesTotal: 0,
     imagesCaptioned: 0,
     imagesSkippedLowSignal: 0,
     imagesFailed: 0,
+    imagesFailedRetryable: 0,
+    imagesFailedPermanent: 0,
     imagesPending: 0,
     visionComplete: false,
+    visionSettled: false,
   };
   if (!schema.hasVisionTables) return zero;
   let row:
@@ -591,6 +595,7 @@ function refVisionCoverage(
         captioned: number | null;
         skipped: number | null;
         failed: number | null;
+        failed_permanent: number | null;
         pending: number | null;
       }
     | undefined;
@@ -602,6 +607,12 @@ function refVisionCoverage(
               COALESCE(SUM(CASE WHEN status = 'captioned' THEN 1 ELSE 0 END), 0) AS captioned,
               COALESCE(SUM(CASE WHEN status = 'skipped_low_signal' THEN 1 ELSE 0 END), 0) AS skipped,
               COALESCE(SUM(CASE WHEN status = 'failed' THEN 1 ELSE 0 END), 0) AS failed,
+              ${
+                hasFailureCols
+                  ? `COALESCE(SUM(CASE WHEN status = 'failed' AND failure_class = 'permanent'
+                                  THEN 1 ELSE 0 END), 0)`
+                  : "0"
+              } AS failed_permanent,
               COALESCE(SUM(CASE WHEN status = 'pending' THEN 1 ELSE 0 END), 0) AS pending
          FROM vision_images
         WHERE scope_id = ?`,
@@ -614,14 +625,24 @@ function refVisionCoverage(
   const imagesTotal = Math.max(0, Number(row.total ?? 0));
   const imagesCaptioned = Math.max(0, Number(row.captioned ?? 0));
   const imagesSkippedLowSignal = Math.max(0, Number(row.skipped ?? 0));
+  const imagesFailed = Math.max(0, Number(row.failed ?? 0));
+  const imagesFailedPermanent = Math.min(
+    imagesFailed,
+    Math.max(0, Number(row.failed_permanent ?? 0)),
+  );
+  const imagesFailedRetryable = Math.max(0, imagesFailed - imagesFailedPermanent);
+  const imagesPending = Math.max(0, Number(row.pending ?? 0));
   return {
     documentsWithImages: Math.max(0, Number(row.documents ?? 0)),
     imagesTotal,
     imagesCaptioned,
     imagesSkippedLowSignal,
-    imagesFailed: Math.max(0, Number(row.failed ?? 0)),
-    imagesPending: Math.max(0, Number(row.pending ?? 0)),
+    imagesFailed,
+    imagesFailedRetryable,
+    imagesFailedPermanent,
+    imagesPending,
     visionComplete: imagesTotal > 0 && imagesCaptioned + imagesSkippedLowSignal >= imagesTotal,
+    visionSettled: imagesTotal > 0 && imagesPending === 0 && imagesFailedRetryable === 0,
   };
 }
 
@@ -825,19 +846,27 @@ function refListDocuments(
     const uris = [...new Set(documents.map((doc) => doc.sourceUri))];
     if (uris.length > 0) {
       const placeholders = new Array(uris.length).fill("?").join(", ");
+      const hasFailureCols = refTableHasColumn(db, "vision_images", "failure_class");
       const visionRows = sqlAll<{
         parent_source_uri: string;
         total: number | null;
         captioned: number | null;
         skipped: number | null;
         failed: number | null;
+        failed_permanent: number | null;
       }>(
         db,
         `SELECT parent_source_uri,
                 COUNT(*) AS total,
                 COALESCE(SUM(CASE WHEN status = 'captioned' THEN 1 ELSE 0 END), 0) AS captioned,
                 COALESCE(SUM(CASE WHEN status = 'skipped_low_signal' THEN 1 ELSE 0 END), 0) AS skipped,
-                COALESCE(SUM(CASE WHEN status = 'failed' THEN 1 ELSE 0 END), 0) AS failed
+                COALESCE(SUM(CASE WHEN status = 'failed' THEN 1 ELSE 0 END), 0) AS failed,
+                ${
+                  hasFailureCols
+                    ? `COALESCE(SUM(CASE WHEN status = 'failed' AND failure_class = 'permanent'
+                                    THEN 1 ELSE 0 END), 0)`
+                    : "0"
+                } AS failed_permanent
            FROM vision_images
           WHERE scope_id = ? AND parent_source_uri IN (${placeholders})
           GROUP BY parent_source_uri`,
@@ -850,16 +879,25 @@ function refListDocuments(
           imagesCaptioned: number;
           imagesSkippedLowSignal: number;
           imagesFailed: number;
+          imagesFailedRetryable: number;
+          imagesFailedPermanent: number;
         }
       >();
       for (const row of visionRows) {
         const imagesTotal = Math.max(0, Number(row.total ?? 0));
         if (imagesTotal === 0) continue;
+        const imagesFailed = Math.max(0, Number(row.failed ?? 0));
+        const imagesFailedPermanent = Math.min(
+          imagesFailed,
+          Math.max(0, Number(row.failed_permanent ?? 0)),
+        );
         counts.set(row.parent_source_uri, {
           imagesTotal,
           imagesCaptioned: Math.max(0, Number(row.captioned ?? 0)),
           imagesSkippedLowSignal: Math.max(0, Number(row.skipped ?? 0)),
-          imagesFailed: Math.max(0, Number(row.failed ?? 0)),
+          imagesFailed,
+          imagesFailedRetryable: Math.max(0, imagesFailed - imagesFailedPermanent),
+          imagesFailedPermanent,
         });
       }
       for (const doc of documents) {
@@ -910,6 +948,34 @@ function refAddCoverage(total: ScopeDocumentsCoverage, coverage: ScopeDocumentsC
   total.enrichedChunks += coverage.enrichedChunks;
   total.skippedLowSignalChunks += coverage.skippedLowSignalChunks;
   total.unenrichedChunks += coverage.unenrichedChunks;
+  if (coverage.vision) {
+    if (!total.vision) {
+      total.vision = {
+        documentsWithImages: 0,
+        imagesTotal: 0,
+        imagesCaptioned: 0,
+        imagesSkippedLowSignal: 0,
+        imagesFailed: 0,
+        imagesFailedRetryable: 0,
+        imagesFailedPermanent: 0,
+        imagesPending: 0,
+        visionComplete: false,
+        visionSettled: false,
+      };
+    }
+    const vision = total.vision;
+    const part = coverage.vision;
+    vision.documentsWithImages += part.documentsWithImages;
+    vision.imagesTotal += part.imagesTotal;
+    vision.imagesCaptioned += part.imagesCaptioned;
+    vision.imagesSkippedLowSignal += part.imagesSkippedLowSignal;
+    vision.imagesFailed += part.imagesFailed;
+    vision.imagesFailedRetryable =
+      (vision.imagesFailedRetryable ?? 0) + (part.imagesFailedRetryable ?? 0);
+    vision.imagesFailedPermanent =
+      (vision.imagesFailedPermanent ?? 0) + (part.imagesFailedPermanent ?? 0);
+    vision.imagesPending += part.imagesPending;
+  }
 }
 
 function refListAcrossScopes(
@@ -983,6 +1049,16 @@ function refListAcrossScopes(
     }
   }
   coverage.graphComplete = coverage.totalChunks > 0 && coverage.unenrichedChunks === 0;
+  if (coverage.vision) {
+    const vision = coverage.vision;
+    vision.visionComplete =
+      vision.imagesTotal > 0 &&
+      vision.imagesCaptioned + vision.imagesSkippedLowSignal >= vision.imagesTotal;
+    vision.visionSettled =
+      vision.imagesTotal > 0 &&
+      vision.imagesPending === 0 &&
+      vision.imagesFailedRetryable === 0;
+  }
   merged.sort((a, b) => {
     if (a.recordedAt !== b.recordedAt) return b.recordedAt - a.recordedAt;
     const scopeOrder = a.scopeId.localeCompare(b.scopeId);

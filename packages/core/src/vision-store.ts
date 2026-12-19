@@ -36,6 +36,7 @@
 
 import { sha256Hex } from "./crypto.ts";
 import { bindParams, type DatabaseHandle } from "./sqlite.ts";
+import { ensureScopeEpochTriggers } from "./scope-epochs.ts";
 
 /** Lifecycle of one registered image. */
 export type VisionImageStatus = "pending" | "captioned" | "skipped_low_signal" | "failed";
@@ -384,6 +385,10 @@ export function ensureVisionSchema(db: DatabaseHandle): void {
     db.exec(VISION_SCHEMA_SQL);
     VISION_SCHEMA_READY.add(db);
   }
+  // Wave P1: track vision_images changes (and include the scope_change_epochs
+  // table in VISION_SCHEMA-ready writes so a vision-only database still has a
+  // working epoch table). Write-path only; reads never install DDL.
+  ensureScopeEpochTriggers(db, ["vision_images"]);
   if (visionFailureColumnsPresent(db)) return;
   // Lazy additive migration for a pre-V `vision_images` table: existing rows
   // keep `failure_code = NULL, failure_class = NULL` (legacy unknown = retryable).

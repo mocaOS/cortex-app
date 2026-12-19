@@ -9,6 +9,7 @@ import { canonicalize, normalizeValueKey, sha256Hex, signPayload } from "./crypt
 import type { AutoEntityMention } from "./auto-graph.ts";
 import { bytesToUint32 } from "./embedder.ts";
 import type { InMemoryVectorIndex } from "./vector-index.ts";
+import { ensureScopeEpochTriggers } from "./scope-epochs.ts";
 import {
   type AuditEntry,
   type AuditEntryType,
@@ -688,6 +689,16 @@ export class WriteGateway {
   initSchema(): void {
     if (this.schemaReady) return;
     this.db.exec(SCHEMA);
+    // Wave P1: extend the transactional per-(scope, table) epochs to every
+    // table this schema owns (including the scope-move-safe `_upd_old`
+    // triggers for pre-existing `_upd` triggers).
+    ensureScopeEpochTriggers(this.db, [
+      "evidence",
+      "beliefs",
+      "entities",
+      "vectors",
+      "relations",
+    ]);
     // Additive, migration-safe columns for databases created before v2.
     this.ensureColumn("evidence", "media_json", "TEXT");
     // Wave D: the signed payload preimage columns. `attached_after_sign` marks

@@ -326,7 +326,7 @@ describe("scope-wide coverage and enrichment filters", () => {
     expect(unknown.total).toBe(5);
   });
 
-  test("paged lists keep the filtered total and scan the grouped CTE twice", async () => {
+  test("paged lists keep the filtered total and build the grouped snapshot once", async () => {
     const { engine } = await seedLadder();
     const first = listScopeDocuments(engine.db, DEFAULT_PRIVATE_SCOPE_ID, { limit: 2 });
     expect(first.documents).toHaveLength(2);
@@ -352,8 +352,9 @@ describe("scope-wide coverage and enrichment filters", () => {
     expect(filtered.documents).toHaveLength(1);
     expect(filtered.total).toBe(4);
 
-    // One grouped pass for the page (total included) plus the scope-wide
-    // coverage pass — never a separate `COUNT(*)` scan per request.
+    // One grouped pass builds the unified snapshot (page + filtered total +
+    // scope-wide coverage together); a warm read on the same handle performs
+    // zero grouped scans.
     let groupedScans = 0;
     const counting: DatabaseHandle = {
       driver: engine.db.driver,
@@ -368,7 +369,10 @@ describe("scope-wide coverage and enrichment filters", () => {
     };
     const page = listScopeDocuments(counting, DEFAULT_PRIVATE_SCOPE_ID, { limit: 2 });
     expect(page.total).toBe(5);
-    expect(groupedScans).toBe(2);
+    expect(groupedScans).toBe(1);
+    const warmPage = listScopeDocuments(counting, DEFAULT_PRIVATE_SCOPE_ID, { limit: 2 });
+    expect(warmPage.total).toBe(5);
+    expect(groupedScans).toBe(1);
   });
 
   test("graphCore reports the same enrichment totals", async () => {
