@@ -1,6 +1,6 @@
 ---
 name: mcp
-version: "2.1.3"
+version: "2.1.4"
 description: Use this skill when connecting any MCP client to Cortex v2 — the canonical eight-tool server over stdio or stateless Streamable HTTP (protocol 2026-07-28), the daemon's convenience /mcp endpoint with its 23 tools (14 legacy/core plus 9 operator/read: source, page, compiled-skill, ontology, conflict, timeline, evidence, deletion-certificate and prune), exact input/output schemas, scoped X-API-Key headers, the full connectable-sources catalogue (git forges, thirteen zero-dependency built-in connectors, files, imports, knowledge outputs, signed webhooks), and verified configs for Pi, Hermes, OpenClaw, OpenCode, Claude Code and generic clients.
 category: core
 status: active

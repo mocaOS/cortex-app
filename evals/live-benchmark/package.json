@@ -1,6 +1,6 @@
 {
   "name": "@mocaos/cortex-live-benchmark",
-  "version": "2.1.3",
+  "version": "2.1.4",
   "private": true,
   "type": "module",
   "description": "60-query bilingual (EN+DE) institutional swarm benchmark: naive flat memory vs Cortex v2 Tier 0 vs Cortex v2 full four-model stack.",

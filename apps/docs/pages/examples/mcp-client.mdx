@@ -31,10 +31,10 @@ curl -s "$MCP" | jq '.protocolVersion, .tools'
  "cortex_prune"]
 ```
 
-The daemon lists every tool it registers — 12 core plus 11 operator/read/lifecycle
-tools. The stdio package lists the eight canonical tools only, because the eleven
-daemon-only tools (four self-configuration and seven governance/read/lifecycle) need a
-live daemon.
+The daemon lists every tool it registers — **23 tools** (14 legacy/core plus 9
+operator/read). The standalone `@mocaos/cortex-mcp` package lists the eight canonical
+tools only (including `cortex_scopes` and `cortex_work`, which are canonical-only),
+because the daemon operator/read/lifecycle tools need a live daemon.
 
 With a keyed daemon, add `-H "X-API-Key: $CORTEX_KEY"` to every request.
 

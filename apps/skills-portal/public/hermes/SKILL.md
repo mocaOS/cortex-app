@@ -1,6 +1,6 @@
 ---
 name: hermes
-version: "2.1.3"
+version: "2.1.4"
 description: Install and operate Cortex for Hermes Agent v1.0.7 — the native five-tool MemoryProvider, the cortex install self-service path, the hermes cortex CLI, multi-scope recall with citations, fail-closed checkpoints, and pairing with the canonical MCP server.
 category: harnesses
 status: active

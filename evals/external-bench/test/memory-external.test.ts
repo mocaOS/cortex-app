@@ -503,7 +503,7 @@ describe("LongMemEval protocol separation and metrics", () => {
     const { manifest, verification } = buildLongMemEvalManifest(lmeSResult, {
       gitCommit: "a".repeat(40),
       gitDirty: false,
-      cortexVersion: "2.1.3",
+      cortexVersion: "2.1.4",
       executedAt: "2026-12-17T12:00:00.000Z",
       environment: { runtime: "bun test", os: "linux", arch: "x64", cpuCount: 4, totalMemoryMb: 8192 },
     });
@@ -824,7 +824,7 @@ describe("LoCoMo metrics, cluster bootstrap and caveats", () => {
     const { manifest, verification } = buildLocomoManifest(locomoResult, {
       gitCommit: "b".repeat(40),
       gitDirty: false,
-      cortexVersion: "2.1.3",
+      cortexVersion: "2.1.4",
       executedAt: "2026-12-17T12:00:00.000Z",
       environment: { runtime: "bun test", os: "linux", arch: "x64", cpuCount: 4, totalMemoryMb: 8192 },
     });

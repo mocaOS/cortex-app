@@ -6,7 +6,7 @@
 # 40-character SHA of the final merge commit that contains the submitted
 # `packages/adapters/hermes/` tree (no branch, no tag, no self-updater).
 name: cortex
-version: "2.1.3"
+version: "2.1.4"
 category: memory
 description: >-
   Cortex v2 institutional memory — accountable, evidence-first recall with
@@ -19,7 +19,7 @@ entry: __init__.py
 license: Apache-2.0
 # Initial pin: the current repo HEAD; replace with the final merge commit
 # SHA before opening the Hermes catalog PR.
-sha: 65db001d6e0bb495f3e811de151b04a19a3f6791
+sha: 0c6e89bfd1a44ae48d8ac5479872076368707349
 maintainer: mocaOS
 tier: community
 requires_hermes: ">=0.9.0"

@@ -86,7 +86,7 @@ function manifestConfig(
   return {
     gitCommit: "0123456789abcdef0123456789abcdef01234567",
     gitDirty: false,
-    cortexVersion: "2.1.3",
+    cortexVersion: "2.1.4",
     executedAt: "2026-12-17T12:00:00.000Z",
     models,
     flags: { synthetic: true, adapter: "external-bench" },

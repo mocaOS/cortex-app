@@ -418,14 +418,14 @@ rather than blended with an older run. `--cache-off` disables the
 durable **disk L2** cache, so no vectors survive from one run to the next; repeated texts
 inside a single run are still answered from that run's in-memory **L1**, which is shared
 across tiers within the invocation and remains counted as in-run dedupe — the run's shared
-embedding cache reports `18,756` unique vectors, `18,773` embedded texts and `2,218` in-run
-cache hits (`7` in Tier C, `2,211` in Tier D). What is reported is therefore the run's
+embedding cache reports `24,519` unique vectors, `24,538` embedded texts and `2,277` in-run
+cache hits (`7` in Tier C, `2,270` in Tier D). What is reported is therefore the run's
 own embedding work plus its in-run dedupe — never reuse inherited from an earlier run.
 This was one clean, uninterrupted cold run: all seven suites ran end-to-end from scratch
 with zero provider errors and zero forbidden hits, and none resumed from a saved snapshot,
 so the latency and enrichment figures are the receipt itself, not an estimate;
-the routed fast path measured `399.4` ms p50 against matched Tier C `393.2` ms —
-**`1.016×`**.
+the routed fast path measured `454.6` ms p50 against matched Tier C `439.4` ms —
+**`1.035×`**.
 
 For the same-model comparison against the frozen v1 build — including the BEIR `quick` slice
 where v1's plain search still leads, and its `standard` closure where v2 wins by `+3.54` to
@@ -641,14 +641,14 @@ spends nothing.
 | Tier | Routed fast | Escalated | Escalation rate | Fast p50 | Matched C p50 | Fast / C | Escalated p50 | Escalated p95 | Abstentions |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | **A** | 0 | 0 | 0.0% | — | — | — | — | — | 4 |
-| **D** | 117 | 163 | 58.2% | 399.4 ms | 393.2 ms | 1.016 | 3365.1 ms | 6277.9 ms | 0 |
+| **D** | 113 | 167 | 59.6% | 454.6 ms | 439.4 ms | 1.035 | 4053.0 ms | 12195.3 ms | 0 |
 
-Tier D spent `463` Heavy Mode model calls across `163` escalated queries (the cap
-is 3 per escalated query) and only `5` SG²RAG LLM adjudication calls (`6,478`
+Tier D spent `467` Heavy Mode model calls across `167` escalated queries (the cap
+is 3 per escalated query) and only `5` SG²RAG LLM adjudication calls (`6,473`
 deterministic zero-socket semantic-gain pairs), which is offline enrichment
-work, never read-path work. Of the 280 queries, `117` stayed on the fast path
-and `163` escalated (`58.2%`). Routed-fast Tier D at p50 `399.4 ms` is **`1.016×`**
-matched Tier C `393.2 ms` — the fast path is not a different answer, it is the
+work, never read-path work. Of the 280 queries, `113` stayed on the fast path
+and `167` escalated (`59.6%`). Routed-fast Tier D at p50 `454.6 ms` is **`1.035×`**
+matched Tier C `439.4 ms` — the fast path is not a different answer, it is the
 same answer with the graph switched off — and `0` abstentions (with `0`
 beyond-reachability abstentions) mean the router never abandoned an answerable
 query.

@@ -349,7 +349,7 @@ A gain of < 0.3 percentage points stops the wave.
 const FIXTURE_HEALTH_SERVER = `export function healthBody(ctx: unknown) {
   return {
     status: "ok",
-    version: "2.1.3",
+    version: "2.1.4",
     evidenceCount: 3,
     gainEdges: 3,
     router: {
@@ -845,13 +845,15 @@ test("GitHub icon is placed once per viewport and never in the mobile sub-bar", 
 test("tier ladder caveat quotes the committed receipt, not the stale run", () => {
   const { text } = grepFile("pages/guides/models-and-tiers.mdx", /L1 hits/u);
 
-  assert.match(text, /`2,218` in-run\s+cache hits \(`7` in Tier C, `2,211` in Tier D\)/u);
+  assert.match(text, /`2,277` in-run\s+cache hits \(`7` in Tier C, `2,270` in Tier D\)/u);
   assert.match(text, /none resumed from a saved snapshot/u);
-  assert.match(text, /`399\.4` ms p50 against matched Tier C `393\.2` ms/u);
-  assert.match(text, /`1\.016×`/u);
+  assert.match(text, /`454\.6` ms p50 against matched Tier C `439\.4` ms/u);
+  assert.match(text, /`1\.035×`/u);
 
   // The superseded numbers must not survive anywhere in the page.
   assert.doesNotMatch(text, /1,764/u);
+  assert.doesNotMatch(text, /2,218/u);
   assert.doesNotMatch(text, /0\.964×/u);
+  assert.doesNotMatch(text, /1\.016×/u);
   assert.doesNotMatch(text, /upper bound/u);
 });

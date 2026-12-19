@@ -65,7 +65,7 @@ const FIXED_ENVIRONMENT: RunEnvironmentReceipt = {
 const STARK_METADATA: StarkRunMetadata = {
   gitCommit: "a27a27a27a27a27a27a27a27a27a27a27a27a27a27",
   gitDirty: false,
-  cortexVersion: "2.1.3",
+  cortexVersion: "2.1.4",
   executedAt: "2026-12-17T12:00:00.000Z",
   environment: FIXED_ENVIRONMENT,
   bootstrapSeed: 42,
@@ -76,7 +76,7 @@ const STARK_METADATA: StarkRunMetadata = {
 const GRAPHRAG_METADATA: GraphRagBenchRunMetadata = {
   gitCommit: "a27a27a27a27a27a27a27a27a27a27a27a27a27a27",
   gitDirty: false,
-  cortexVersion: "2.1.3",
+  cortexVersion: "2.1.4",
   executedAt: "2026-12-17T12:00:00.000Z",
   environment: FIXED_ENVIRONMENT,
   bootstrapSeed: 42,

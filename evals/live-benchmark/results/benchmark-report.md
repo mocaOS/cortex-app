@@ -1,6 +1,6 @@
 # Bilingual institutional swarm benchmark (60 queries, EN + DE)
 
-Generated 2026-12-19T18:48:11.166Z · mode `offline` · k=5 · 49 documents (10 external) · 32 claims · 60 queries in 6 slices.
+Generated 2026-12-17T14:51:33.943Z · mode `offline` · k=5 · 49 documents (10 external) · 32 claims · 60 queries in 6 slices.
 
 Same corpus, same 60 queries, same scoring for every arm. Pass/fail, Recall@5, MRR@5 and NDCG@5 are computed by `evals/cli.py` (`retrieval`, `slice`, `compare --seed 42`), not re-implemented here.
 
@@ -54,8 +54,8 @@ Same corpus, same 60 queries, same scoring for every arm. Pass/fail, Recall@5, M
 
 | Arm | write p50 | write p95 | recall p50 | recall p95 | writes | recalls |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Arm A — naive flat memory | 0.00 ms | 0.02 ms | 0.04 ms | 0.09 ms | 81 | 60 |
-| Arm B — Cortex v2 Tier 0 (local) | 0.65 ms | 1.59 ms | 4.91 ms | 9.88 ms | 81 | 60 |
+| Arm A — naive flat memory | 0.00 ms | 0.02 ms | 0.06 ms | 0.13 ms | 81 | 60 |
+| Arm B — Cortex v2 Tier 0 (local) | 0.90 ms | 2.87 ms | 5.83 ms | 13.21 ms | 81 | 60 |
 
 ## Reproduction
 

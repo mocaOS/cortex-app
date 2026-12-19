@@ -91,8 +91,11 @@ Lifecycle: `session_start` registers the principal and records a signed `pi_sess
 Hermes is the P0 wedge: a native Python `MemoryProvider` with a **fail-closed** pre-compression checkpoint. Zero Python dependencies — stdlib `urllib` only.
 
 `cortex install hermes` targets the profile the way Hermes does: an explicit `--home`, then
-`$HERMES_HOME` when set (a leading `~` is expanded), then `~/.hermes`. Copy all six provider
-files — the CLI subcommands live in `cli.py` and the dashboard form in `config_schema.py`:
+`$HERMES_HOME` when set (a leading `~` is expanded), then `~/.hermes`. It writes
+`$HERMES_HOME/cortex.json` (`url` only by default so OB-17 multi-scope recall stays unpinned;
+pass `--scope <id>` to pin both reads and writes) and `$HERMES_HOME/plugins/cortex/status.json`
+with mode `0600`. Copy all six provider files — the CLI subcommands live in `cli.py` and the
+Hermes `v1.0.7` `ProviderConfigSchema` dashboard descriptor in `config_schema.py`:
 
 ```bash
 D="${HERMES_HOME:-$HOME/.hermes}/plugins/cortex"
@@ -115,23 +118,24 @@ compression:
   checkpoint_required: true    # arms fail-closed checkpoints (default: false)
 ```
 
-With the gate armed, `on_pre_compress` (`pre_compress_checkpoint_api_version = 2`) either commits the transcript to Cortex or raises `BLOCKED_MISSING_PREREQUISITE: …` — Hermes then keeps the uncompressed transcript and the compaction is retried. Checkpoints are idempotent: the idempotency key is a SHA-256 digest over normalized user/assistant rows, so a retry upserts instead of duplicating.
+With the gate armed, `on_pre_compress` (`pre_compress_checkpoint_api_version = 2`) filters out forgotten turns/values before hashing, records `integrity="agent_derived"` evidence, validates a non-empty `evidence_id`, and either commits the transcript to Cortex (in a target-scoped ledger keyed by URL + scope + API-key hash) or raises `BLOCKED_MISSING_PREREQUISITE: …` — Hermes then keeps the uncompressed transcript and compaction is retried.
 
 ```bash
 export CORTEX_URL="http://127.0.0.1:8787"
-export CORTEX_SCOPE="private"
-export CORTEX_API_KEY="cortex_rw_…"   # only if the server enforces auth
+# export CORTEX_SCOPE="scope:team:platform"  # optional: pins BOTH reads and writes; omit for OB-17 multi-scope recall
+export CORTEX_API_KEY="cortex_rw_…"          # only if the server enforces auth
 ```
 
-Non-secret settings may live in the provider sidecar `$HERMES_HOME/cortex.json` (`url`, `scope`, `cli`, `timeout_s`, `read_only`, `sync_turns`); secrets stay in `$HERMES_HOME/.env`. When the HTTP server is unreachable the provider falls back to the local `cortex` CLI; disable with `CORTEX_ALLOW_CLI=0`.
+Non-secret settings may live in the provider sidecar `$HERMES_HOME/cortex.json` (`url`, optional `scope`, `cli`, `timeout_s`, `read_only`, `sync_turns`, mode `0600`); secrets stay in `$HERMES_HOME/.env` via Hermes's fail-closed `agent.secret_scope.get_secret`. When the HTTP server is unreachable on a loopback URL (strict `ipaddress` check), explicit tools and writes can fall back to the local `cortex` CLI; disable with `CORTEX_ALLOW_CLI=0`.
 
-Ambient `prefetch`/`queue_prefetch` send `use_decomposer: false`, so the pre-turn recall never blocks on multi-round escalation; an explicit `cortex_recall` tool call keeps full escalation with a `20 s` default timeout. A read-only key that hits `403 insufficient_role` on a record write latches read-only mode for the session instead of retrying background writes, and `read_only: true` / `sync_turns: false` in the sidecar disable automatic turn capture without any new environment variable. On a read-only profile also set `compression.checkpoint_required: false`.
+Ambient `prefetch`/`queue_prefetch` stay strictly HTTP-only (`allow_cli=False`, 2 s ceiling) and send `use_decomposer: false`, so pre-turn recall never blocks on multi-round escalation; an explicit `cortex_recall` tool call keeps full escalation with a `20 s` default timeout. A read-only key that hits `403 insufficient_role` on a record write latches read-only mode for the session instead of retrying background writes, HTTP 429 parses and exposes `retry_after_s`, and `read_only: true` / `sync_turns: false` in the sidecar disable automatic turn capture without any new environment variable. On a read-only profile also set `compression.checkpoint_required: false`.
 
 To add a server beside the provider, use stdio against the same database (the canonical 8
 tools), the canonical `@mocaos/cortex-mcp --transport http` listener or a hub `/mcp` (also the
-8 canonical tools), or a `cortex serve` `/mcp` URL (the 21-tool daemon surface: 12 core plus 9
-operator/read). Register it through the CLI rather than editing `config.yaml` — Hermes's agent
-file-write guardrail blocks a direct `write_file` edit:
+8 canonical tools), or a `cortex serve` `/mcp` URL (the **23-tool** daemon surface: 14 legacy/core plus 9
+operator/read — excluding `cortex_scopes` and `cortex_work`). Hermes prefixes tools from any
+configured `mcp_servers.cortex:` entry as `mcp__cortex__<tool>`. Register it through the CLI rather
+than editing `config.yaml` — Hermes's agent file-write guardrail blocks a direct `write_file`/`patch` edit:
 
 ```bash
 hermes mcp add cortex --url https://cortex.example.org/mcp --auth header
