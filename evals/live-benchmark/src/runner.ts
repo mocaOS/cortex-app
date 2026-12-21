@@ -1021,9 +1021,11 @@ export interface BenchmarkRun {
 export interface RunBenchmarkOptions {
   /** When false the run is pure computation (used by the hermetic test). */
   writeReports?: boolean;
+  /** Output directory for benchmark-report / live-4model-report files. Defaults to results/. */
+  outDir?: string;
   /** Override the live configuration instead of reading env. */
   live?: LiveModelConfig;
-  /** Scratch directory for evals/cli.py inputs. Defaults to results/raw. */
+  /** Scratch directory for evals/cli.py inputs. Defaults to <outDir>/raw. */
   workDir?: string;
   generatedAt?: string;
 }
@@ -1034,8 +1036,9 @@ export async function runBenchmark(options: RunBenchmarkOptions = {}): Promise<B
     throw new Error(`corpus integrity failed: ${issues.map((issue) => `${issue.id}: ${issue.problem}`).join("; ")}`);
   }
   const writeReports = options.writeReports ?? true;
+  const outputDir = options.outDir ? resolve(options.outDir) : RESULTS_DIR;
   const ownsWorkDir = options.workDir === undefined;
-  const workDir = options.workDir ?? (writeReports ? join(RESULTS_DIR, "raw") : mkdtempSync(join(tmpdir(), "cortex-live-bench-")));
+  const workDir = options.workDir ?? (writeReports ? join(outputDir, "raw") : mkdtempSync(join(tmpdir(), "cortex-live-bench-")));
   mkdirSync(workDir, { recursive: true });
   const generatedAt = options.generatedAt ?? new Date().toISOString();
   const written: string[] = [];
@@ -1056,7 +1059,7 @@ export async function runBenchmark(options: RunBenchmarkOptions = {}): Promise<B
     cliVersion: "evals/cli.py (stdlib)",
   });
   if (writeReports) {
-    const paths = writeReport(RESULTS_DIR, "benchmark-report", offlineReport);
+    const paths = writeReport(outputDir, "benchmark-report", offlineReport);
     written.push(paths.json, paths.md);
   }
 
@@ -1084,7 +1087,7 @@ export async function runBenchmark(options: RunBenchmarkOptions = {}): Promise<B
       cliVersion: "evals/cli.py (stdlib)",
     });
     if (writeReports) {
-      const paths = writeReport(RESULTS_DIR, "live-4model-report", liveReport);
+      const paths = writeReport(outputDir, "live-4model-report", liveReport);
       written.push(paths.json, paths.md);
     }
   }
@@ -1099,9 +1102,32 @@ export async function runBenchmark(options: RunBenchmarkOptions = {}): Promise<B
   };
 }
 
+function parseLiveBenchmarkCliArgs(argv: readonly string[]): { outDir?: string } {
+  let outDir: string | undefined;
+  for (let index = 0; index < argv.length; index += 1) {
+    const token = argv[index];
+    if (token === "--out") {
+      const value = argv[index + 1];
+      if (!value || value.trim().length === 0) {
+        throw new Error("--out requires a directory");
+      }
+      outDir = value.trim();
+      index += 1;
+    } else if (token?.startsWith("--out=")) {
+      const value = token.slice("--out=".length).trim();
+      if (value.length === 0) {
+        throw new Error("--out requires a directory");
+      }
+      outDir = value;
+    }
+  }
+  return outDir !== undefined ? { outDir } : {};
+}
+
 /** Convenience for `bun run evals/live-benchmark/src/runner.ts` and the test. */
-export async function main(): Promise<void> {
-  const run = await runBenchmark();
+export async function main(argv: readonly string[] = process.argv.slice(2)): Promise<void> {
+  const cli = parseLiveBenchmarkCliArgs(argv);
+  const run = await runBenchmark(cli.outDir !== undefined ? { outDir: cli.outDir } : {});
   for (const arm of run.report.arms) {
     const forbidden = arm.safety.forbiddenHitRate;
     console.log(
