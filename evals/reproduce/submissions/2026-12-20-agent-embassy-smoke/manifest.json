@@ -1,0 +1,114 @@
+{
+  "schema": "cortex/benchmark-manifest@1",
+  "gitCommit": "d6c5bfdb01858fa8f29d87b732ba550aa1ad6484",
+  "gitDirty": true,
+  "cortexVersion": "2.1.4",
+  "executedAt": "2026-12-20T19:52:44.007Z",
+  "profile": "smoke",
+  "status": "complete",
+  "canonicalEligible": false,
+  "datasets": [],
+  "models": {
+    "embedder": null,
+    "embedderDim": 256,
+    "reranker": null,
+    "ingestModel": null,
+    "decomposerModel": null,
+    "readerModel": null,
+    "judgeModel": null
+  },
+  "flags": {
+    "queryPrefix": true,
+    "rerankPrefix": false,
+    "noDecomposer": false,
+    "cacheOff": false,
+    "ablation": null,
+    "mock": true,
+    "scale": "quick",
+    "suites": null
+  },
+  "environment": {
+    "runtime": "bun 1.4.4",
+    "os": "linux",
+    "arch": "x64",
+    "cpuCount": 4,
+    "totalMemoryMb": 7998
+  },
+  "seeds": {
+    "bootstrapSeed": 42,
+    "samplingSeed": 42,
+    "resamples": 2000
+  },
+  "accounting": {
+    "wallMs": 11895,
+    "ingestMs": 0,
+    "enrichMs": 0,
+    "queryMs": 0,
+    "embedTexts": 0,
+    "rerankCalls": 0,
+    "llmCalls": 0,
+    "inputTokens": 0,
+    "outputTokens": 0,
+    "providerErrors": 0,
+    "skippedCases": 0,
+    "failedCases": 0
+  },
+  "warnings": [],
+  "steps": [
+    {
+      "id": "conformance",
+      "label": "Conformance suite (41 core checks + paired multi-scope)",
+      "argv": [
+        "bun",
+        "run",
+        "evals/conformance/src/run-all.ts"
+      ],
+      "origin": "cortex_authored",
+      "requiresLiveModels": false,
+      "status": "passed",
+      "exitCode": 0,
+      "timedOut": false,
+      "durationMs": 2988,
+      "timeoutSec": 100,
+      "warnings": []
+    },
+    {
+      "id": "abstention-bench",
+      "label": "Abstention & evidence-sufficiency benchmark",
+      "argv": [
+        "bun",
+        "run",
+        "evals/abstention-bench/src/runner.ts"
+      ],
+      "origin": "cortex_authored",
+      "requiresLiveModels": false,
+      "status": "passed",
+      "exitCode": 0,
+      "timedOut": false,
+      "durationMs": 3342,
+      "timeoutSec": 100,
+      "warnings": []
+    },
+    {
+      "id": "tier-ladder",
+      "label": "Tier-ladder hermetic mock (quick, zero-key)",
+      "argv": [
+        "bun",
+        "run",
+        "evals/tier-ladder/src/run.ts",
+        "--mock",
+        "--scale",
+        "quick"
+      ],
+      "origin": "cortex_authored",
+      "requiresLiveModels": false,
+      "status": "passed",
+      "exitCode": 0,
+      "timedOut": false,
+      "durationMs": 5439,
+      "timeoutSec": 100,
+      "warnings": []
+    }
+  ],
+  "manifestSha256": "25df67396f0e514d5295d87ef13325117f619aec5708bb4090588464d9b8d8c3"
+}

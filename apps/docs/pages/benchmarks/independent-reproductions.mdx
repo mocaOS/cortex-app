@@ -1,23 +1,29 @@
 ---
 title: Independent reproductions
-description: Public ledger for third-party community and researcher reproductions of Cortex benchmarks — currently 0 independent submissions verified so far with the call for the first independent reproduction open — plus the required submission bundle, acceptance criteria and non-cherry-picking rules that publish failed and divergent runs alongside matching runs.
+description: Public ledger for third-party community and researcher reproductions of Cortex benchmarks — currently 1 independent zero-key smoke submission archived (divergent on verifier bug D1 at d6c5bfd, since fixed) and 0 canonical live reproduce submissions verified so far — plus the required submission bundle, acceptance criteria and non-cherry-picking rules that publish failed and divergent runs alongside matching runs.
 ---
 
 ## Current status
 
-**0 independent submissions verified so far; call for the first independent
-reproduction open.**
+**1 independent zero-key smoke submission archived (divergent on kit bug D1 at
+`d6c5bfd`, fixed after submission); 0 canonical live `reproduce` submissions
+verified so far — call for the first verified canonical reproduction remains
+open.**
 
-Every published Cortex benchmark number is currently first-party evidence. The
-public ledger below starts empty and will list every verified independent
-submission — matching, divergent and failed runs alike.
+Every published live Cortex benchmark number is currently first-party evidence.
+The public ledger below records every independent submission verbatim —
+matching, divergent and failed runs alike.
 
 | Submitted | Submitter / affiliation | Commit | Profile | Hardware | Manifest SHA-256 | Outcome | Discrepancies | Artifacts |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| _No verified independent submissions yet — awaiting the first submission._ | | | | | | | | |
+| 2026-12-20 | Agent Embassy (`1OF1 Research`, `@1OF1Research`) | `d6c5bfd` (`v2.1.4`) | `smoke` (zero-key) | Linux x64, 4 vCPU, 7,998 MB RAM, Bun 1.4.4 | `25df67396f0e…` | 3/3 steps passed (11.9 s, exit 0); divergent on `verify-submission.ts` (`ok: false`, 7 `manifest_invalid` errors) while `repro-runner.ts verify` returned `ok: true` | **D1 (major):** at `d6c5bfd`, `repro-runner.ts` emitted `null` model roles and `steps[]` without `suites[]`, and `tier-ladder` overwrote tracked result files (`gitDirty: true`). Both bugs were fixed after submission; raw bundle archived unedited. | [`evals/reproduce/submissions/2026-12-20-agent-embassy-smoke/`](https://github.com/mocaOS/cortex-app/tree/main/evals/reproduce/submissions/2026-12-20-agent-embassy-smoke) · [PR #7](https://github.com/mocaOS/cortex-app/pull/7) |
 
-To submit, run the [reproduce profile](/benchmarks/reproduce), verify your
-bundle offline, and follow the submission template at
+Full digest for the 2026-12-20 Agent Embassy submission:
+`25df67396f0e514d5295d87ef13325117f619aec5708bb4090588464d9b8d8c3`.
+
+To submit, run the [reproduce profile](/benchmarks/reproduce), place your
+bundle under `evals/reproduce/submissions/<YYYY-MM-DD>-<submitter>-<profile>/`,
+verify it offline, and follow the submission template at
 `evals/reproduce/REPRODUCTION-SUBMISSION.md`. The self-contained kit lives
 under `evals/reproduce/` (`README.md`, `REPRODUCTION-SUBMISSION.md` and the
 offline verifier `verify-submission.ts`).

@@ -1,8 +1,9 @@
 # Cortex Independent Reproduction Submission
 
-Copy this file into your submission directory, fill in every field, and save the
-machine-readable block as `submission.json` beside your run's `manifest.json`.
-Then run:
+Copy this file into a dedicated submission directory under
+`evals/reproduce/submissions/<YYYY-MM-DD>-<submitter>-<profile>/`, fill in every
+field, and save the machine-readable block as `submission.json` beside your
+run's `manifest.json`. Then run:
 
 ```bash
 timeout 60 bun run evals/reproduce/verify-submission.ts <submission-dir> --json

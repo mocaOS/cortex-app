@@ -232,8 +232,10 @@ with the full honesty ledger at
   escalation rate, with the routed-fast path at `454.6` ms p50 (`1.035×` matched Tier C).
 - Tier 0 hard-negative abstention is honestly weak: `plausible_unsupported_premise` false answers
   **100%** and `near_homonym_entity` **77.8%** on the held-out test split.
-- The first **third-party reproduction** is still pending — **0** independent submissions have
-  been verified so far; the call for the first is open.
+- The first **canonical third-party live reproduction** is still pending — **0** canonical live
+  reproductions have been verified so far (1 independent zero-key `smoke` submission is archived in
+  the [independent reproductions ledger](https://docs.cortex.eco/benchmarks/independent-reproductions));
+  the call for the first live reproduction is open.
 
 Shipped alongside the evidence work: the unified job history on `GET /v1/jobs` and
 `GET /v1/jobs/{id}`, bounded cold-start warm-up via `cortex serve --warmup` and

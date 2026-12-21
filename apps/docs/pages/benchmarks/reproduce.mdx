@@ -85,14 +85,17 @@ The canonical profile runs, with bounded per-step timeouts:
    `bun run evals/tier-ladder/src/run.ts --scale standard --cache-off --rerank-prefix`
    with `--cache-dir` when provided. `standard` is 1,776 documents / 280 queries
    across 7 frozen suites (3 external slices and 4 Cortex-authored suites),
-   embedding cache off and query/rerank prefixes applied. It writes
-   `evals/tier-ladder/results/tier-comparison.json` and `.md`.
+   embedding cache off and query/rerank prefixes applied. When invoked through
+   `repro-runner.ts`, reports are written under `<out>/steps/tier-ladder/` so
+   tracked files in `evals/tier-ladder/results/` are not dirtied.
 2. **Conformance** (180-second budget):
    `bun run evals/conformance/src/run-all.ts` — 41/41 core checks plus 9/9
    paired multi-scope checks.
 3. **Live 60-query bilingual benchmark** (600-second budget):
    `bun run evals/live-benchmark/src/runner.ts` — naive, Tier 0 and four-model
-   arms on the same 60 queries; writes `evals/live-benchmark/results/`.
+   arms on the same 60 queries; when invoked through `repro-runner.ts`, reports
+   are written under `<out>/steps/live-benchmark/` so tracked files in
+   `evals/live-benchmark/results/` are not dirtied.
 
 The runner writes `manifest.json` (`cortex/benchmark-manifest@1` with
 `manifestSha256`) and `summary.md` to `--out` (default

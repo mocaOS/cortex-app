@@ -18,7 +18,7 @@ description: The unflattering, prominent Known Limitations ledger that must be r
 | Tier 0 hard-negative false answers | `plausible_unsupported_premise` **100%** (test 10/10, CI 72.2%–100%); `near_homonym_entity` **77.8%** (test 7/9, CI 45.3%–93.7%) | The default zero-key Tier 0 embedder answers unsupported-premise and near-homonym hard negatives instead of abstaining; AURC(dev) 0.3582 and the held-out test G3 gate fails. |
 | Small live abstention sample | Live 60-query suite: 5/5 correct abstentions; Wilson 95% CI **56.6%–100%** | A perfect-looking 100% rate on five items is a wide interval; every per-slice n=10 slice is flagged low-n. |
 | Failed enrichment chunk | **1** failed chunk out of **1,776** active evidence chunks; `graphComplete: false` | The canonical Tier D graph is not complete: 1,762 chunks were enriched, 13 skipped as low-signal stubs and 1 failed; 0 dropped quotes. |
-| Independent reproduction | **0 independent submissions verified so far** | All public numbers are currently first-party. The call for the first independent reproduction is open; see [Independent reproductions](/benchmarks/independent-reproductions). |
+| Independent reproduction | **0 canonical live reproductions verified so far** (1 zero-key smoke submission archived) | All published live benchmark numbers are currently first-party. One independent zero-key smoke submission (`PR #7`, Agent Embassy / 1OF1 Research) is archived as divergent on a kit verifier bug since fixed; see [Independent reproductions](/benchmarks/independent-reproductions). |
 
 ## Detailed notes
 
@@ -128,9 +128,11 @@ In particular:
 
 ### Third-party reproduction is still pending
 
-**0 independent submissions verified so far; the call for the first independent
-reproduction is open.** Until an external team reproduces a receipt, every
-number on this site is first-party evidence. Failed and divergent runs are
-published alongside matching runs when submitted; see
+**0 canonical live `reproduce` submissions verified so far** (1 independent
+zero-key `smoke` submission from Agent Embassy / 1OF1 Research is archived as
+divergent on a runner/verifier schema mismatch at `d6c5bfd`, since fixed).
+Until an external team reproduces the live canonical profile, every live
+benchmark number on this site remains first-party evidence. Failed and
+divergent runs are published alongside matching runs when submitted; see
 [Independent reproductions](/benchmarks/independent-reproductions) and
 [Reproduce](/benchmarks/reproduce).

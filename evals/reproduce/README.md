@@ -53,7 +53,8 @@ The smoke profile runs, in order:
 Each step is bounded by a 100-second timeout and its process group is reaped on
 expiry. `smoke` is always `canonicalEligible: false` because it is a zero-key
 mock profile. Outputs land in `--out` (default `.cortex/runs/repro-smoke`):
-`manifest.json` and `summary.md`.
+`manifest.json`, `summary.md`, and per-step reports under `steps/<step>/` (so
+tracked `evals/*/results/` files in the checkout are not modified).
 
 ## 2. Canonical reproduce profile (under 60 minutes on the reference box)
 
@@ -143,21 +144,26 @@ paths). No network and no keys are needed.
 
 ## 4. Submit an independent reproduction
 
-1. Copy the template: `cp evals/reproduce/REPRODUCTION-SUBMISSION.md ./reproduction/` and fill it in.
-2. Create a submission directory containing:
+1. Create a per-submission directory under `evals/reproduce/submissions/` named
+   `<YYYY-MM-DD>-<submitter>-<profile>` (for example
+   `evals/reproduce/submissions/2026-12-20-acme-lab-reproduce/`) and copy the
+   template into it:
+   `cp evals/reproduce/REPRODUCTION-SUBMISSION.md evals/reproduce/submissions/<YYYY-MM-DD>-<submitter>-<profile>/`.
+2. Place the following files inside that directory:
    - `submission.json` (`cortex/reproduction-submission@1`) matching the template;
    - `manifest.json` (`cortex/benchmark-manifest@1`) from your run;
    - optional raw logs or notes (public-safe only).
 3. Verify the bundle locally:
 
 ```bash
-timeout 60 bun run evals/reproduce/verify-submission.ts ./reproduction --json
+timeout 60 bun run evals/reproduce/verify-submission.ts \
+  evals/reproduce/submissions/<YYYY-MM-DD>-<submitter>-<profile> --json
 ```
 
-4. Publish the bundle (for example as a pull request to the repository) with the
-   exact command, hardware, OS, model IDs, runtime, discrepancies and failure
-   log. Failed and divergent runs are welcome and published alongside matching
-   runs; do not hide failed suites or earlier attempts.
+4. Publish the bundle as a pull request to the repository with the exact
+   command, hardware, OS, model IDs, runtime, discrepancies and failure log.
+   Failed and divergent runs are welcome and published alongside matching runs;
+   do not hide failed suites or earlier attempts.
 
 ### Programmatic verification
 
