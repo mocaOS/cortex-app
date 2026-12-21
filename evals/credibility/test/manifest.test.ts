@@ -397,6 +397,22 @@ describe("canonicalEligible gating", () => {
     }
   });
 
+  test("is always false for the zero-key smoke profile", () => {
+    const manifest = validManifest({ profile: "smoke" });
+    expect(manifest.canonicalEligible).toBe(false);
+    const result = verifyBenchmarkManifest(manifest);
+    expect(result.ok).toBe(true);
+    expect(result.canonicalEligible).toBe(false);
+
+    const forged = cloneManifest(manifest);
+    forged.canonicalEligible = true;
+    const forgedResult = verifyBenchmarkManifest(resign(forged));
+    expect(forgedResult.ok).toBe(false);
+    expect(
+      forgedResult.errors.some((e) => e.includes("canonicalEligible")),
+    ).toBe(true);
+  });
+
   test("is true only when every gate passes", () => {
     const manifest = validManifest();
     expect(manifest.canonicalEligible).toBe(true);

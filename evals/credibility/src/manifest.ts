@@ -425,12 +425,14 @@ function hasDegradedModelRole(models: BenchmarkModelsReceipt): boolean {
 }
 
 function deriveCanonicalEligible(params: {
+  profile: BenchmarkProfile;
   gitDirty: boolean;
   runStatus: BenchmarkRunStatus;
   providerErrors: number;
   suites: readonly SuiteResultReceipt[];
   models: BenchmarkModelsReceipt;
 }): boolean {
+  if (params.profile === "smoke") return false;
   if (params.gitDirty) return false;
   if (params.providerErrors > 0) return false;
   if (params.runStatus !== "complete") return false;
@@ -461,6 +463,7 @@ export function buildBenchmarkManifest(
     normalizeSuite(suite),
   );
   const canonicalEligible = deriveCanonicalEligible({
+    profile: input.profile,
     gitDirty: input.gitDirty,
     runStatus: input.status,
     providerErrors: accounting.providerErrors,
@@ -1079,6 +1082,7 @@ export function verifyBenchmarkManifest(
   );
 
   const expectedCanonicalEligible =
+    m.profile !== "smoke" &&
     gitDirty === false &&
     providerErrors === 0 &&
     runStatus === "complete" &&

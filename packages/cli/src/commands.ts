@@ -2685,6 +2685,7 @@ function verifyBenchmarkManifestObject(manifest: unknown): {
       ? accounting["providerErrors"]
       : 0;
   const expectedCanonical =
+    m["profile"] !== "smoke" &&
     m["gitDirty"] === false &&
     providerErrors === 0 &&
     m["status"] === "complete" &&

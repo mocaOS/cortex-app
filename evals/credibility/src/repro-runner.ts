@@ -27,7 +27,18 @@ import { spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import * as os from "node:os";
-import { join, resolve } from "node:path";
+import { isAbsolute, join, relative, resolve } from "node:path";
+
+import {
+  LOW_SAMPLE_N_THRESHOLD,
+  MODEL_ROLE_NAMES as MANIFEST_MODEL_ROLE_NAMES,
+  verifyBenchmarkManifest,
+  type BenchmarkFlagValue,
+  type BenchmarkModelsReceipt,
+  type ModelRoleReceipt,
+  type SuiteResultReceipt,
+  type SuiteStatus,
+} from "./manifest.ts";
 
 /* ------------------------------------------------------------------ schema */
 
@@ -1367,21 +1378,25 @@ export interface BenchmarkManifestDataset {
   upstreamRef: string;
   license: string;
   accessStatus: string;
-  contentSha256: string | null;
-  splitHash: string | null;
+  contentSha256: string;
+  splitHash: string;
   splitRule: string;
   nDocuments: number;
   nQueries: number;
 }
 
-export interface BenchmarkManifestModels {
-  embedder: string | null;
-  embedderDim: number;
-  reranker: string | null;
-  ingestModel: string | null;
-  decomposerModel: string | null;
-  readerModel: string | null;
-  judgeModel: string | null;
+export type BenchmarkManifestModels = BenchmarkModelsReceipt;
+
+export type ManifestModelRoleOverride = string | ModelRoleReceipt | null;
+
+export interface ManifestModelsOverride {
+  embedder?: ManifestModelRoleOverride;
+  embedderDim?: number;
+  reranker?: ManifestModelRoleOverride;
+  ingestModel?: ManifestModelRoleOverride;
+  decomposerModel?: ManifestModelRoleOverride;
+  readerModel?: ManifestModelRoleOverride;
+  judgeModel?: ManifestModelRoleOverride;
 }
 
 export interface BenchmarkManifestEnvironment {
@@ -1440,10 +1455,11 @@ export interface BenchmarkManifestV1 {
   canonicalEligible: boolean;
   datasets: BenchmarkManifestDataset[];
   models: BenchmarkManifestModels;
-  flags: Record<string, unknown>;
+  flags: Record<string, BenchmarkFlagValue>;
   environment: BenchmarkManifestEnvironment;
   seeds: BenchmarkManifestSeeds;
   accounting: BenchmarkManifestAccounting;
+  suites: SuiteResultReceipt[];
   warnings?: string[];
   steps?: ReproStepResult[];
   manifestSha256?: string;
@@ -1515,10 +1531,11 @@ export interface ExecuteReproOptions {
   preflight?: PreflightResult;
   suites?: readonly string[];
   datasets?: BenchmarkManifestDataset[];
-  models?: Partial<BenchmarkManifestModels>;
+  models?: ManifestModelsOverride;
   accounting?: Partial<BenchmarkManifestAccounting>;
   seeds?: Partial<BenchmarkManifestSeeds>;
   environment?: Partial<BenchmarkManifestEnvironment>;
+  suiteReceipts?: SuiteResultReceipt[];
   write?: boolean;
   dryRun?: boolean;
 }
@@ -1545,42 +1562,66 @@ function parseEmbedderDim(env: ReproEnv): number {
   return 256;
 }
 
+function toModelRoleReceipt(
+  override: ManifestModelRoleOverride | undefined,
+  fallback: string | null | undefined,
+  alsoFallback?: string | null | undefined,
+): ModelRoleReceipt {
+  if (override !== undefined && override !== null && typeof override === "object") {
+    const model = sanitizeModelLabel(override.model) ?? "none";
+    const degraded = override.degraded === true;
+    const receipt: ModelRoleReceipt = { model, degraded };
+    if (typeof override.revision === "string" && override.revision.trim().length > 0) {
+      receipt.revision = sanitizePublicText(override.revision.trim()).slice(0, 80);
+    }
+    if (
+      degraded &&
+      typeof override.degradedReason === "string" &&
+      override.degradedReason.trim().length > 0
+    ) {
+      receipt.degradedReason = sanitizePublicText(override.degradedReason.trim()).slice(0, 160);
+    }
+    return receipt;
+  }
+  const raw = override !== undefined ? override : (fallback ?? alsoFallback ?? null);
+  return {
+    model: sanitizeModelLabel(raw) ?? "none",
+    degraded: false,
+  };
+}
+
 function buildManifestModels(
   env: ReproEnv,
   roles: ModelRoleMap,
-  overrides: Partial<BenchmarkManifestModels> | undefined,
+  overrides: ManifestModelsOverride | undefined,
 ): BenchmarkManifestModels {
-  const pick = (
-    override: string | null | undefined,
-    fallback: string | null | undefined,
-    alsoFallback?: string | null | undefined,
-  ): string | null => {
-    if (override !== undefined) return sanitizeModelLabel(override);
-    return sanitizeModelLabel(fallback ?? alsoFallback ?? null);
-  };
   const dim =
     overrides?.embedderDim !== undefined && Number.isFinite(overrides.embedderDim) && overrides.embedderDim > 0
       ? Math.trunc(overrides.embedderDim)
       : parseEmbedderDim(env);
   return {
-    embedder: pick(overrides?.embedder, roles.embedder.model),
+    embedder: toModelRoleReceipt(overrides?.embedder, roles.embedder.model),
     embedderDim: dim,
-    reranker: pick(overrides?.reranker, roles.reranker.model),
-    ingestModel: pick(overrides?.ingestModel, roles.ingest.model),
-    decomposerModel: pick(
+    reranker: toModelRoleReceipt(overrides?.reranker, roles.reranker.model),
+    ingestModel: toModelRoleReceipt(overrides?.ingestModel, roles.ingest.model),
+    decomposerModel: toModelRoleReceipt(
       overrides?.decomposerModel,
       roles.decomposer.model,
       roles.ingest.model,
     ),
-    readerModel: pick(overrides?.readerModel, roles.reader.model),
-    judgeModel: pick(overrides?.judgeModel, roles.judge.model),
+    readerModel: toModelRoleReceipt(overrides?.readerModel, roles.reader.model),
+    judgeModel: toModelRoleReceipt(overrides?.judgeModel, roles.judge.model),
   };
+}
+
+function hasDegradedModelRole(models: BenchmarkManifestModels): boolean {
+  return MANIFEST_MODEL_ROLE_NAMES.some((role) => models[role].degraded === true);
 }
 
 function buildManifestFlags(
   profile: ReproProfileId,
   options: ExecuteReproOptions,
-): Record<string, unknown> {
+): Record<string, BenchmarkFlagValue> {
   const suites = normalizeSuiteSelector(options.suites);
   return {
     queryPrefix: true,
@@ -1597,12 +1638,169 @@ function buildManifestFlags(
           : profile === "external"
             ? "external"
             : "synthetic-10k-60k-250k",
-    suites: suites.length > 0 ? suites : null,
+    suites: suites.length > 0 ? suites.join(",") : null,
   };
+}
+
+const STEP_IDS_WITH_OUT_FLAG: ReadonlySet<string> = new Set([
+  "tier-ladder",
+  "live-benchmark",
+  "ops-scale-bench",
+]);
+
+function publicPathLabel(target: string, cwd: string): string {
+  if (isAbsolute(target)) {
+    const rel = relative(resolve(cwd), resolve(target));
+    if (rel.length > 0 && !rel.startsWith("..") && !isAbsolute(rel)) {
+      return sanitizePublicText(rel.replaceAll("\\", "/"));
+    }
+    return sanitizePublicText(target);
+  }
+  return sanitizePublicText(target.replaceAll("\\", "/"));
+}
+
+function sanitizeArgvForManifest(argv: readonly string[], cwd: string): string[] {
+  return argv.map((token) => {
+    if (token.startsWith("--out=")) {
+      return `--out=${publicPathLabel(token.slice("--out=".length), cwd)}`;
+    }
+    if (token.startsWith("--cache-dir=")) {
+      return `--cache-dir=${publicPathLabel(token.slice("--cache-dir=".length), cwd)}`;
+    }
+    if (isAbsolute(token)) {
+      return publicPathLabel(token, cwd);
+    }
+    return sanitizePublicText(token);
+  });
+}
+
+function stepStatusToSuiteStatus(status: ReproStepStatus): SuiteStatus {
+  if (status === "passed") return "complete";
+  if (status === "degraded") return "degraded";
+  if (status === "planned") return "skipped";
+  return "failed";
+}
+
+function round4(value: number): number {
+  return Math.round(value * 10_000) / 10_000;
+}
+
+function extractSuiteReceiptFromStep(
+  step: ReproStepResult,
+  outcome: ReproExecResult | undefined,
+  stepOutDir: string | undefined,
+): SuiteResultReceipt {
+  const status = stepStatusToSuiteStatus(step.status);
+  const makeReceipt = (n: number, primaryMetric: string, score: number): SuiteResultReceipt => ({
+    id: step.id,
+    origin: step.origin,
+    n,
+    primaryMetric,
+    score: Number.isFinite(score) ? round4(score) : 0,
+    ...(n < LOW_SAMPLE_N_THRESHOLD ? { lowSampleWarning: true } : {}),
+    status,
+  });
+
+  const stdout = outcome?.stdout ?? "";
+
+  if (step.id === "conformance" && stdout.length > 0) {
+    const coreMatch = /\|\s*\*\*total\*\*\s*\|\s*\*\*(\d+)\*\*\s*\|\s*\*\*(\d+)\*\*\s*\|/u.exec(stdout);
+    const msMatch = /(\d+)\/(\d+)\s+paired multi-scope checks/u.exec(stdout);
+    if (coreMatch) {
+      const corePassed = Number(coreMatch[1]);
+      const coreTotal = Number(coreMatch[2]);
+      const msPassed = msMatch ? Number(msMatch[1]) : 0;
+      const msTotal = msMatch ? Number(msMatch[2]) : 0;
+      const total = coreTotal + msTotal;
+      const passed = corePassed + msPassed;
+      if (Number.isInteger(total) && total > 0 && Number.isInteger(passed) && passed >= 0) {
+        return makeReceipt(total, "pass_rate", passed / total);
+      }
+    }
+  }
+
+  if (step.id === "abstention-bench" && stdout.length > 0) {
+    const queriesMatch = /Corpus:\s*(\d+)\s*queries/u.exec(stdout);
+    const recallMatch = /-\s*answerable recall@5:\s*([\d.]+)%/u.exec(stdout);
+    if (queriesMatch && recallMatch) {
+      const n = Number(queriesMatch[1]);
+      const pctValue = Number(recallMatch[1]);
+      if (Number.isInteger(n) && n > 0 && Number.isFinite(pctValue)) {
+        return makeReceipt(n, "answerable_recall5", pctValue / 100);
+      }
+    }
+  }
+
+  if (step.id === "tier-ladder" && stepOutDir) {
+    const comparisonPath = join(stepOutDir, "tier-comparison.json");
+    if (existsSync(comparisonPath)) {
+      try {
+        const parsed = JSON.parse(readFileSync(comparisonPath, "utf8")) as {
+          suites?: Array<{ queries?: number }>;
+          tiers?: Array<{
+            tier?: string;
+            macroComposite?: number;
+            queryLatency?: { count?: number };
+          }>;
+        };
+        const tiers = Array.isArray(parsed.tiers) ? parsed.tiers : [];
+        const headlineTier = tiers.find((t) => t.tier === "D") ?? tiers.at(-1);
+        const queryCountFromLatency = headlineTier?.queryLatency?.count;
+        const queryCountFromSuites = Array.isArray(parsed.suites)
+          ? parsed.suites.reduce(
+              (sum, entry) => sum + (typeof entry.queries === "number" && Number.isInteger(entry.queries) ? entry.queries : 0),
+              0,
+            )
+          : 0;
+        const n =
+          typeof queryCountFromLatency === "number" && Number.isInteger(queryCountFromLatency) && queryCountFromLatency > 0
+            ? queryCountFromLatency
+            : queryCountFromSuites;
+        const score = headlineTier?.macroComposite;
+        if (n > 0 && typeof score === "number" && Number.isFinite(score)) {
+          return makeReceipt(n, "macro_composite", score);
+        }
+      } catch {
+        // fall through to generic step receipt
+      }
+    }
+  }
+
+  if (step.id === "live-benchmark" && stepOutDir) {
+    for (const filename of ["live-4model-report.json", "benchmark-report.json"]) {
+      const reportPath = join(stepOutDir, filename);
+      if (!existsSync(reportPath)) continue;
+      try {
+        const parsed = JSON.parse(readFileSync(reportPath, "utf8")) as {
+          arms?: Array<{ total?: number; passRate?: number }>;
+        };
+        const headlineArm = Array.isArray(parsed.arms) ? parsed.arms.at(-1) : undefined;
+        if (
+          headlineArm &&
+          typeof headlineArm.total === "number" &&
+          Number.isInteger(headlineArm.total) &&
+          headlineArm.total > 0 &&
+          typeof headlineArm.passRate === "number" &&
+          Number.isFinite(headlineArm.passRate)
+        ) {
+          return makeReceipt(headlineArm.total, "pass_rate", headlineArm.passRate);
+        }
+      } catch {
+        // fall through to generic step receipt
+      }
+    }
+  }
+
+  return makeReceipt(1, "step_pass_rate", step.status === "passed" ? 1 : 0);
 }
 
 function escapeMarkdownCell(value: string): string {
   return value.replaceAll("|", "\\|").replaceAll("\n", " ");
+}
+
+function formatRoleLabel(role: ModelRoleReceipt): string {
+  const base = role.model || "none";
+  return role.degraded ? `${base} (degraded)` : base;
 }
 
 export function renderReproSummaryMarkdown(
@@ -1623,7 +1821,7 @@ export function renderReproSummaryMarkdown(
   lines.push(`- **Git commit:** \`${manifest.gitCommit}\` (dirty: \`${manifest.gitDirty}\`)`);
   lines.push(`- **Cortex version:** \`${manifest.cortexVersion}\``);
   lines.push(`- **Manifest SHA-256:** \`${manifest.manifestSha256 ?? "—"}\``);
-  lines.push(`- **Output:** \`${outDir}\``);
+  lines.push(`- **Output:** \`${sanitizePublicText(outDir)}\``);
   lines.push("");
   lines.push(`> ${def.runtimeNote}`);
   lines.push("");
@@ -1647,6 +1845,17 @@ export function renderReproSummaryMarkdown(
     );
   }
   lines.push("");
+  lines.push("## Suites");
+  lines.push("");
+  lines.push("| Suite | Origin | n | Primary Metric | Score | Status |");
+  lines.push("| --- | --- | ---: | --- | ---: | --- |");
+  for (const suite of manifest.suites) {
+    lines.push(
+      `| ${escapeMarkdownCell(suite.id)} | ${suite.origin} | ${suite.n} | ` +
+        `${escapeMarkdownCell(suite.primaryMetric)} | ${suite.score} | ${suite.status} |`,
+    );
+  }
+  lines.push("");
   lines.push("## Environment");
   lines.push("");
   lines.push(
@@ -1654,10 +1863,10 @@ export function renderReproSummaryMarkdown(
       `cpu: ${manifest.environment.cpuCount} · memory: ${manifest.environment.totalMemoryMb} MB`,
   );
   lines.push(
-    `- models: embedder=\`${manifest.models.embedder ?? "none"}\` (dim ${manifest.models.embedderDim}) · ` +
-      `reranker=\`${manifest.models.reranker ?? "none"}\` · ingest=\`${manifest.models.ingestModel ?? "none"}\` · ` +
-      `decomposer=\`${manifest.models.decomposerModel ?? "none"}\` · reader=\`${manifest.models.readerModel ?? "none"}\` · ` +
-      `judge=\`${manifest.models.judgeModel ?? "none"}\``,
+    `- models: embedder=\`${formatRoleLabel(manifest.models.embedder)}\` (dim ${manifest.models.embedderDim}) · ` +
+      `reranker=\`${formatRoleLabel(manifest.models.reranker)}\` · ingest=\`${formatRoleLabel(manifest.models.ingestModel)}\` · ` +
+      `decomposer=\`${formatRoleLabel(manifest.models.decomposerModel)}\` · reader=\`${formatRoleLabel(manifest.models.readerModel)}\` · ` +
+      `judge=\`${formatRoleLabel(manifest.models.judgeModel)}\``,
   );
   lines.push(`- seeds: bootstrap=${manifest.seeds.bootstrapSeed}, sampling=${manifest.seeds.samplingSeed}, resamples=${manifest.seeds.resamples}`);
   lines.push(`- accounting: wall=${manifest.accounting.wallMs} ms, failedCases=${manifest.accounting.failedCases}, providerErrors=${manifest.accounting.providerErrors}`);
@@ -1688,6 +1897,18 @@ export async function executeReproPlan(
   const exec = options.exec ?? spawnReproExecutor;
   const dryRun = options.dryRun === true;
 
+  // Probe git cleanliness BEFORE running any step so `gitDirty` reflects the
+  // checkout under reproduction rather than any scratch artifact created during
+  // the run.
+  const git: { commit: string; dirty: boolean } =
+    options.gitInfo ??
+    (options.preflight
+      ? { commit: options.preflight.git.commit, dirty: options.preflight.git.dirty }
+      : (() => {
+          const probed = probeGitInfo(cwd);
+          return { commit: probed.commit, dirty: probed.dirty };
+        })());
+
   const gaps = def.enforcePrerequisites
     ? evaluateProfileRequirements(profile, {
         env: options.env ?? process.env,
@@ -1698,6 +1919,7 @@ export async function executeReproPlan(
   const profileWarnings = gaps?.warnings ?? [];
 
   const steps: ReproStepResult[] = [];
+  const suites: SuiteResultReceipt[] = [];
   const allWarnings: string[] = [...profileWarnings];
   let providerErrors = options.accounting?.providerErrors ?? 0;
 
@@ -1710,12 +1932,20 @@ export async function executeReproPlan(
       }
     }
 
+    const hasExplicitOutFlag = step.argv.some((token) => token === "--out" || token.startsWith("--out="));
+    const stepOutDir =
+      !dryRun && options.write !== false && STEP_IDS_WITH_OUT_FLAG.has(step.id) && !hasExplicitOutFlag
+        ? join(outDir, "steps", step.id)
+        : undefined;
+    const execArgv = stepOutDir ? [...step.argv, "--out", stepOutDir] : [...step.argv];
+    const recordedArgv = sanitizeArgvForManifest(execArgv, cwd);
+
     if (dryRun) {
       const plannedWarnings = prereqWarnings.map((warning) => sanitizePublicText(warning));
-      steps.push({
+      const plannedStep: ReproStepResult = {
         id: step.id,
         label: step.label,
-        argv: [...step.argv],
+        argv: recordedArgv,
         origin: step.origin,
         requiresLiveModels: step.requiresLiveModels,
         status: "planned",
@@ -1724,15 +1954,21 @@ export async function executeReproPlan(
         durationMs: 0,
         timeoutSec: step.timeoutSec,
         warnings: plannedWarnings,
-      });
+      };
+      steps.push(plannedStep);
+      suites.push(extractSuiteReceiptFromStep(plannedStep, undefined, undefined));
       for (const warning of plannedWarnings) allWarnings.push(warning);
       continue;
+    }
+
+    if (stepOutDir) {
+      mkdirSync(stepOutDir, { recursive: true });
     }
 
     const request: ReproExecRequest = {
       id: step.id,
       label: step.label,
-      argv: [...step.argv],
+      argv: execArgv,
       cwd,
       env,
       timeoutSec: step.timeoutSec,
@@ -1765,10 +2001,10 @@ export async function executeReproPlan(
       status = "passed";
     }
 
-    steps.push({
+    const stepResult: ReproStepResult = {
       id: step.id,
       label: step.label,
-      argv: [...step.argv],
+      argv: recordedArgv,
       origin: step.origin,
       requiresLiveModels: step.requiresLiveModels,
       status,
@@ -1777,7 +2013,9 @@ export async function executeReproPlan(
       durationMs,
       timeoutSec: step.timeoutSec,
       warnings: stepWarnings,
-    });
+    };
+    steps.push(stepResult);
+    suites.push(extractSuiteReceiptFromStep(stepResult, outcome, stepOutDir));
     for (const warning of stepWarnings) allWarnings.push(warning);
   }
 
@@ -1796,16 +2034,9 @@ export async function executeReproPlan(
     status = "complete";
   }
 
-  const git: { commit: string; dirty: boolean } =
-    options.gitInfo ??
-    (options.preflight
-      ? { commit: options.preflight.git.commit, dirty: options.preflight.git.dirty }
-      : (() => {
-          const probed = probeGitInfo(cwd);
-          return { commit: probed.commit, dirty: probed.dirty };
-        })());
   const roles = readModelRoles(options.env ?? process.env);
   const models = buildManifestModels(options.env ?? process.env, roles, options.models);
+  const finalSuites = options.suiteReceipts ?? suites;
   const hardwareDefaults = defaultHardwareProbe();
   const hardwareOverride = options.preflight?.hardware;
   const environment: BenchmarkManifestEnvironment = {
@@ -1849,6 +2080,9 @@ export async function executeReproPlan(
     uniqueWarnings.length === 0 &&
     accounting.providerErrors === 0 &&
     steps.length > 0 &&
+    finalSuites.length > 0 &&
+    finalSuites.every((suite) => suite.status === "complete") &&
+    !hasDegradedModelRole(models) &&
     !steps.some((step) => step.status === "degraded");
 
   const manifestBase: BenchmarkManifestV1 = {
@@ -1866,6 +2100,7 @@ export async function executeReproPlan(
     environment,
     seeds,
     accounting,
+    suites: finalSuites,
     warnings: uniqueWarnings,
     steps,
   };
@@ -1881,7 +2116,11 @@ export async function executeReproPlan(
     manifestPath = join(outDir, "manifest.json");
     summaryPath = join(outDir, "summary.md");
     writeFileSync(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`, "utf8");
-    writeFileSync(summaryPath, renderReproSummaryMarkdown(manifest, steps, uniqueWarnings, outDir), "utf8");
+    writeFileSync(
+      summaryPath,
+      renderReproSummaryMarkdown(manifest, steps, uniqueWarnings, publicPathLabel(outDir, cwd)),
+      "utf8",
+    );
   }
 
   return {
@@ -2023,16 +2262,76 @@ function validateManifestStructure(manifest: Record<string, unknown>): string[] 
     for (const key of REQUIRED_MODEL_KEYS) {
       if (!(key in models)) errors.push(`missing_field:models.${key}`);
       else if (key === "embedderDim") {
-        if (typeof models[key] !== "number" || !Number.isFinite(models[key] as number)) {
+        if (
+          typeof models[key] !== "number" ||
+          !Number.isInteger(models[key] as number) ||
+          (models[key] as number) < 0
+        ) {
           errors.push("invalid_field:models.embedderDim");
         }
-      } else if (models[key] !== null && typeof models[key] !== "string") {
-        errors.push(`invalid_field:models.${key}`);
+      } else {
+        const roleRec = models[key];
+        if (
+          !isPlainObject(roleRec) ||
+          typeof roleRec.model !== "string" ||
+          roleRec.model.trim().length === 0
+        ) {
+          errors.push(`invalid_field:models.${key}`);
+        }
       }
     }
   }
 
   requirePlainObject("flags");
+
+  if (!Array.isArray(manifest.suites)) {
+    errors.push(
+      "suites" in manifest ? "invalid_field:suites" : "missing_field:suites",
+    );
+  } else {
+    const seenSuiteIds = new Set<string>();
+    manifest.suites.forEach((entry: unknown, index: number) => {
+      if (!isPlainObject(entry)) {
+        errors.push(`invalid_field:suites[${index}]`);
+        return;
+      }
+      if (typeof entry.id !== "string" || entry.id.trim().length === 0) {
+        errors.push(`invalid_field:suites[${index}].id`);
+      } else {
+        if (seenSuiteIds.has(entry.id)) {
+          errors.push(`duplicate_suite_id:${entry.id}`);
+        }
+        seenSuiteIds.add(entry.id);
+      }
+      if (entry.origin !== "external" && entry.origin !== "cortex_authored") {
+        errors.push(`invalid_field:suites[${index}].origin`);
+      }
+      if (
+        typeof entry.n !== "number" ||
+        !Number.isInteger(entry.n) ||
+        entry.n < 0
+      ) {
+        errors.push(`invalid_field:suites[${index}].n`);
+      } else if (entry.n < LOW_SAMPLE_N_THRESHOLD && entry.lowSampleWarning !== true) {
+        errors.push(`invalid_field:suites[${index}].lowSampleWarning`);
+      }
+      if (typeof entry.primaryMetric !== "string" || entry.primaryMetric.trim().length === 0) {
+        errors.push(`invalid_field:suites[${index}].primaryMetric`);
+      }
+      if (typeof entry.score !== "number" || !Number.isFinite(entry.score)) {
+        errors.push(`invalid_field:suites[${index}].score`);
+      }
+      if (
+        entry.status !== "complete" &&
+        entry.status !== "partial" &&
+        entry.status !== "degraded" &&
+        entry.status !== "failed" &&
+        entry.status !== "skipped"
+      ) {
+        errors.push(`invalid_field:suites[${index}].status`);
+      }
+    });
+  }
 
   const environment = requirePlainObject("environment");
   if (environment) {
@@ -2085,6 +2384,7 @@ function validateManifestStructure(manifest: Record<string, unknown>): string[] 
     "environment",
     "seeds",
     "accounting",
+    "suites",
   ]) {
     if (!(key in manifest)) errors.push(`missing_field:${key}`);
   }
@@ -2183,6 +2483,9 @@ export function verifyManifestFile(path: string): ManifestVerificationResult {
   }
 
   const consistencyErrors: string[] = [];
+  if (parsed.profile === "smoke" && parsed.canonicalEligible === true) {
+    consistencyErrors.push("canonical_eligible_true_for_smoke_profile");
+  }
   if (parsed.gitDirty === true && parsed.canonicalEligible === true) {
     consistencyErrors.push("canonical_eligible_true_while_git_dirty");
   }
@@ -2216,6 +2519,27 @@ export function verifyManifestFile(path: string): ManifestVerificationResult {
       foundLeaks.length === 0
         ? "no secrets, IPs, private hosts or private paths"
         : [...new Set(foundLeaks.map((leak) => `${leak.class}@${leak.path}`))].join(", "),
+  });
+
+  // Cross-check against the canonical manifest validator (`manifest.ts`) so
+  // `repro-runner.ts verify` and `verify-submission.ts` cannot disagree on the
+  // `cortex/benchmark-manifest@1` schema.
+  const manifestForCanonicalCheck = hashPresent
+    ? parsed
+    : { ...parsed, manifestSha256: computeManifestSha256(parsed) };
+  const canonicalResult = verifyBenchmarkManifest(manifestForCanonicalCheck);
+  for (const warning of canonicalResult.warnings) {
+    if (!warnings.includes(warning)) warnings.push(warning);
+  }
+  if (!canonicalResult.ok) {
+    for (const error of canonicalResult.errors) {
+      if (!errors.includes(error)) errors.push(error);
+    }
+  }
+  checks.push({
+    id: "canonical_manifest_schema",
+    passed: canonicalResult.ok,
+    ...(canonicalResult.ok ? {} : { detail: canonicalResult.errors.join("; ") }),
   });
 
   return { ...base(), manifest: parsed };

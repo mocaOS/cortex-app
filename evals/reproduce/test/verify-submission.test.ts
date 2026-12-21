@@ -9,6 +9,11 @@ import {
   type BuildBenchmarkManifestInput,
 } from "../../credibility/src/manifest.ts";
 import {
+  executeReproPlan,
+  planProfileSteps,
+  verifyManifestFile,
+} from "../../credibility/src/repro-runner.ts";
+import {
   REPRODUCTION_SUBMISSION_SCHEMA,
   parseVerifySubmissionCliArgs,
   runVerifySubmissionCli,
@@ -544,5 +549,69 @@ describe("verify-submission CLI", () => {
     });
     expect(usageCode).toBe(2);
     expect(usageErrors.join("\n")).toContain("verify-submission requires");
+  });
+
+  test("accepts an unedited zero-key smoke manifest emitted by repro-runner", async () => {
+    const outDir = tempDir("cortex-repro-smoke-e2e-");
+    const run = await executeReproPlan(planProfileSteps("smoke"), {
+      profile: "smoke",
+      outDir,
+      env: {},
+      gitInfo: { commit: "d6c5bfdb01858fa8f29d87b732ba550aa1ad6484", dirty: false },
+      exec: () => ({ exitCode: 0 }),
+      now: () => new Date("2026-12-20T20:00:00.000Z"),
+    });
+    expect(run.manifest.canonicalEligible).toBe(false);
+    expect(verifyManifestFile(run.manifestPath ?? "").ok).toBe(true);
+
+    writeFileSync(
+      join(outDir, "submission.json"),
+      JSON.stringify(
+        {
+          schema: REPRODUCTION_SUBMISSION_SCHEMA,
+          submitter: {
+            name: "Independent Smoke Runner",
+            affiliation: "External Research Lab",
+            independent: true,
+          },
+          gitCommit: run.manifest.gitCommit,
+          cortexVersion: run.manifest.cortexVersion,
+          profile: "smoke",
+          command: "bun run evals/credibility/src/repro-runner.ts run --profile smoke --out .cortex/runs/smoke",
+          manifestPath: "manifest.json",
+          manifestSha256: run.manifest.manifestSha256,
+          hardware: {
+            os: run.manifest.environment.os,
+            arch: run.manifest.environment.arch,
+            cpuCount: run.manifest.environment.cpuCount,
+            totalMemoryMb: run.manifest.environment.totalMemoryMb,
+          },
+          runtime: {
+            runtime: run.manifest.environment.runtime,
+            wallSeconds: 12,
+            executedAt: run.manifest.executedAt,
+            liveModels: false,
+          },
+          discrepancies: [],
+          discrepancyAccounting: {
+            reviewed: true,
+            matchingSuites: run.manifest.suites.length,
+            divergentSuites: 0,
+            failedSuites: 0,
+          },
+          failureLog: "",
+        },
+        null,
+        2,
+      ),
+      "utf8",
+    );
+
+    const verified = verifySubmissionDirectory(outDir);
+    expect(verified.ok).toBe(true);
+    expect(verified.exitCode).toBe(0);
+    expect(verified.errors).toEqual([]);
+    expect(verified.leaks).toEqual([]);
+    expect(verified.summary?.suites.total).toBe(3);
   });
 });

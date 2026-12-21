@@ -3,6 +3,8 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 
+import { verifyBenchmarkManifest } from "../src/manifest.ts";
+import { verifySubmissionObjects } from "../../reproduce/verify-submission.ts";
 import {
   BENCHMARK_MANIFEST_SCHEMA,
   REPRO_PROFILE_IDS,
@@ -68,13 +70,13 @@ function manifestFor(overrides: Record<string, unknown> = {}): BenchmarkManifest
     canonicalEligible: false,
     datasets: [],
     models: {
-      embedder: "embed-model-v1",
+      embedder: { model: "embed-model-v1", degraded: false },
       embedderDim: 256,
-      reranker: "rerank-model-v1",
-      ingestModel: "ingest-model-v1",
-      decomposerModel: "ingest-model-v1",
-      readerModel: null,
-      judgeModel: null,
+      reranker: { model: "rerank-model-v1", degraded: false },
+      ingestModel: { model: "ingest-model-v1", degraded: false },
+      decomposerModel: { model: "ingest-model-v1", degraded: false },
+      readerModel: { model: "none", degraded: false },
+      judgeModel: { model: "none", degraded: false },
     },
     flags: {
       queryPrefix: true,
@@ -108,6 +110,16 @@ function manifestFor(overrides: Record<string, unknown> = {}): BenchmarkManifest
       skippedCases: 0,
       failedCases: 0,
     },
+    suites: [
+      {
+        id: "conformance",
+        origin: "cortex_authored",
+        n: 50,
+        primaryMetric: "pass_rate",
+        score: 1,
+        status: "complete",
+      },
+    ],
     ...overrides,
   };
   const withHash = {
@@ -478,7 +490,8 @@ describe("executeReproPlan", () => {
       expect(result.manifest.profile).toBe(profile);
       expect(result.manifest.executedAt).toBe("2026-12-17T12:00:00.000Z");
       expect(result.manifest.seeds).toEqual({ bootstrapSeed: 42, samplingSeed: 42, resamples: 2000 });
-      expect(result.manifest.models.embedder).toBe("embed-model-v1");
+      expect(result.manifest.models.embedder).toEqual({ model: "embed-model-v1", degraded: false });
+      expect(result.manifest.suites).toHaveLength(plan.length);
       expect(result.manifest.accounting.wallMs).toBeGreaterThanOrEqual(0);
       expect(result.manifestPath).toBe(join(outDir, "manifest.json"));
       expect(result.summaryPath).toBe(join(outDir, "summary.md"));
@@ -499,6 +512,44 @@ describe("executeReproPlan", () => {
       const verification = verifyManifestFile(result.manifestPath ?? "");
       expect(verification.ok).toBe(true);
       expect(verification.errors).toEqual([]);
+      const canonicalVerification = verifyBenchmarkManifest(result.manifest);
+      expect(canonicalVerification.ok).toBe(true);
+      expect(canonicalVerification.errors).toEqual([]);
+      const submissionCheck = verifySubmissionObjects(
+        {
+          schema: "cortex/reproduction-submission@1",
+          submitter: { name: "External Verifier", affiliation: "Independent Lab", independent: true },
+          gitCommit: result.manifest.gitCommit,
+          cortexVersion: result.manifest.cortexVersion,
+          profile: result.manifest.profile,
+          command: `bun run evals/credibility/src/repro-runner.ts run --profile ${profile}`,
+          manifestPath: "manifest.json",
+          manifestSha256: result.manifest.manifestSha256,
+          hardware: {
+            os: result.manifest.environment.os,
+            arch: result.manifest.environment.arch,
+            cpuCount: result.manifest.environment.cpuCount,
+            totalMemoryMb: result.manifest.environment.totalMemoryMb,
+          },
+          runtime: {
+            runtime: result.manifest.environment.runtime,
+            wallSeconds: 1,
+            executedAt: result.manifest.executedAt,
+            liveModels: profile !== "smoke",
+          },
+          discrepancies: [],
+          discrepancyAccounting: {
+            reviewed: true,
+            matchingSuites: result.manifest.suites.length,
+            divergentSuites: 0,
+            failedSuites: 0,
+          },
+          failureLog: "",
+        },
+        result.manifest,
+      );
+      expect(submissionCheck.ok).toBe(true);
+      expect(submissionCheck.errors).toEqual([]);
     }
   });
 
@@ -629,6 +680,31 @@ describe("executeReproPlan", () => {
     expect(ladder?.status).toBe("degraded");
     expect(ladder?.warnings.join("\n")).toContain("Arm C skipped");
     expect(result.manifest.warnings?.join("\n")).toContain("Arm C skipped");
+  });
+
+  test("isolates tier-ladder/live-benchmark outputs under outDir and sanitizes private paths in manifest argv", async () => {
+    const outDir = tempDir("cortex-repro-isolated-");
+    const observedArgv: Record<string, string[]> = {};
+    const exec: ReproExec = (request) => {
+      observedArgv[request.id] = [...request.argv];
+      return { exitCode: 0 };
+    };
+    const plan = planProfileSteps("smoke", { cacheDir: "/home/alice/.local/state/cortex-bench-cache" });
+    const result = await executeReproPlan(plan, {
+      profile: "smoke",
+      outDir,
+      cacheDir: "/home/alice/.local/state/cortex-bench-cache",
+      env: {},
+      gitInfo: CLEAN_GIT,
+      exec,
+      now: () => new Date("2026-12-20T20:00:00.000Z"),
+    });
+    expect(observedArgv["tier-ladder"]).toContain("--out");
+    expect(observedArgv["tier-ladder"]).toContain(join(outDir, "steps", "tier-ladder"));
+    const manifestJson = JSON.stringify(result.manifest);
+    expect(manifestJson).not.toContain("/home/alice");
+    expect(verifyManifestFile(result.manifestPath ?? "").ok).toBe(true);
+    expect(verifyBenchmarkManifest(result.manifest).ok).toBe(true);
   });
 
   test("does not execute or write files on a dry-run CLI invocation", async () => {
@@ -767,8 +843,8 @@ describe("verifyManifestFile", () => {
       upstreamRef: "https://example.org/datasets/scifact.zip",
       license: "CC0",
       accessStatus: "public",
-      contentSha256: null,
-      splitHash: null,
+      contentSha256: "a".repeat(64),
+      splitHash: "b".repeat(64),
       splitRule: "deterministicSplit-40-60",
       nDocuments: 5183,
       nQueries: 300,
@@ -781,6 +857,29 @@ describe("verifyManifestFile", () => {
     const badManifest = manifestFor({ datasets: [privateDataset] });
     const badPath = writeManifest(dir, badManifest, "bad.json");
     expect(verifyManifestFile(badPath).errors.some((error) => error.startsWith("leak:ipv4@datasets[0]"))).toBe(true);
+  });
+
+  test("rejects legacy null model roles and missing suites so both verifiers agree", () => {
+    const dir = tempDir("cortex-repro-verify-legacy-");
+    const broken = manifestFor() as unknown as Record<string, unknown>;
+    broken.models = {
+      embedder: null,
+      embedderDim: 256,
+      reranker: null,
+      ingestModel: null,
+      decomposerModel: null,
+      readerModel: null,
+      judgeModel: null,
+    };
+    delete broken.suites;
+    broken.manifestSha256 = computeManifestSha256(broken);
+    const path = writeManifest(dir, broken, "legacy.json");
+    const runnerResult = verifyManifestFile(path);
+    const canonicalResult = verifyBenchmarkManifest(broken);
+    expect(runnerResult.ok).toBe(false);
+    expect(canonicalResult.ok).toBe(false);
+    expect(runnerResult.errors.join("\n")).toContain("suites");
+    expect(runnerResult.errors.join("\n")).toContain("models.embedder");
   });
 
   test("rejects canonicalEligible true while git is dirty or providerErrors > 0", () => {
