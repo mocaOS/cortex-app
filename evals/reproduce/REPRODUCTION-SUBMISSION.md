@@ -121,7 +121,7 @@ Replace every placeholder and write this exact object to
     "independent": true
   },
   "gitCommit": "<40-hex commit>",
-  "cortexVersion": "<e.g. 2.1.4>",
+  "cortexVersion": "<e.g. 2.1.5>",
   "profile": "reproduce",
   "command": "bun run evals/credibility/src/repro-runner.ts run --profile reproduce --out .cortex/runs/reproduce",
   "manifestPath": "manifest.json",

@@ -93,7 +93,7 @@ from typing import Any, Dict, List, Mapping, Optional, Sequence
 
 logger = logging.getLogger(__name__)
 
-__version__ = "2.1.4"
+__version__ = "2.1.5"
 __all__ = [
     "CortexMemoryProvider",
     "CortexRecallStatus",

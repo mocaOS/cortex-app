@@ -1,6 +1,6 @@
 ---
 name: cortex-skills
-version: "2.1.4"
+version: "2.1.5"
 description: Root skill — the entry point for AI agents building on Cortex, with the capability map, the eight core MCP tools, self-service harness wiring (cortex install plus auto-detection), the complete connectable-sources catalogue, the verified 4-tier ladder (A→D) with its v1 comparison, and the index of every sub-skill.
 category: core
 status: active

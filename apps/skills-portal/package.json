@@ -1,6 +1,6 @@
 {
   "name": "@mocaos/cortex-skills-portal",
-  "version": "2.1.4",
+  "version": "2.1.5",
   "private": true,
   "description": "cortexskills.org — the skill portal and machine-readable manifest for Cortex v2",
   "license": "Apache-2.0",

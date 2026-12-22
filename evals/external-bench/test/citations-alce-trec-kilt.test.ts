@@ -76,7 +76,7 @@ const TEST_ENV = {
 const RUN_METADATA = {
   gitCommit: "e912c6600000000000000000000000000000000000",
   gitDirty: false,
-  cortexVersion: "2.1.4",
+  cortexVersion: "2.1.5",
   executedAt: "2026-12-17T12:00:00.000Z",
   environment: TEST_ENV,
   bootstrapSeed: 42,

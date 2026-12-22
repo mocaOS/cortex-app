@@ -1,7 +1,7 @@
 ---
 name: cortex
-version: "2.1.4"
-description: Use this skill for everyday work against a Cortex v2.1.4 instance — recording evidence, asserting and corroborating beliefs, recalling with citations, forgetting with tombstones, reading standing honestly, wiring your harness with cortex install, and connecting git, connector, file and memory sources.
+version: "2.1.5"
+description: Use this skill for everyday work against a Cortex v2.1.5 instance — recording evidence, asserting and corroborating beliefs, recalling with citations, forgetting with tombstones, reading standing honestly, wiring your harness with cortex install, and connecting git, connector, file and memory sources.
 category: core
 status: active
 license: Apache-2.0
