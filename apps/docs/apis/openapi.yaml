@@ -204,6 +204,13 @@ paths:
                     autoEnrich: false
                   docling:
                     configured: false
+                  ocr:
+                    configured: false
+                    model: null
+                    profile: null
+                    concurrency: 0
+                    dpi: 150
+                    maxPages: 200
                   vision:
                     active: false
                     mode: off
@@ -12303,6 +12310,48 @@ components:
           type: integer
         sourcePath:
           type: string
+        ocr:
+          type: object
+          description: |
+            Per-job OCR telemetry, emitted only when at least one PDF page or
+            standalone image ran OCR during this job. Non-OCR jobs omit this block.
+          required:
+            [
+              pagesRequested,
+              pagesCompleted,
+              pagesFailed,
+              pagesLocalFallback,
+              modelCalls,
+              inputTokens,
+              outputTokens,
+              elapsedMs,
+            ]
+          properties:
+            pagesRequested:
+              type: integer
+              minimum: 0
+            pagesCompleted:
+              type: integer
+              minimum: 0
+            pagesFailed:
+              type: integer
+              minimum: 0
+            pagesLocalFallback:
+              type: integer
+              minimum: 0
+            modelCalls:
+              type: integer
+              minimum: 0
+            inputTokens:
+              type: integer
+              minimum: 0
+            outputTokens:
+              type: integer
+              minimum: 0
+            elapsedMs:
+              type: integer
+              minimum: 0
+          additionalProperties: false
         errors:
           type: array
           description: |
@@ -13001,6 +13050,44 @@ components:
             configured:
               type: boolean
               description: True when `DOCLING_SERVICE_URL` is set and non-empty.
+          additionalProperties: false
+        ocr:
+          type: object
+          description: |
+            Optional external OpenAI-compatible OCR role (`CORTEX_OCR_MODEL` +
+            `CORTEX_OCR_BASE_URL`). Additive, O(1), zero-network and secret-free:
+            never exposes URLs, credentials or custom prompts.
+          required: [configured, model, profile, concurrency, dpi, maxPages]
+          properties:
+            configured:
+              type: boolean
+              description: True when `CORTEX_OCR_MODEL` and `CORTEX_OCR_BASE_URL` resolved cleanly.
+            model:
+              type: [string, "null"]
+              description: Configured OCR model identifier, or `null` when off.
+            profile:
+              type: [string, "null"]
+              enum: [nemotron-parse, generic-markdown, null]
+              description: Active request/response normalization profile, or `null` when off.
+            concurrency:
+              type: integer
+              minimum: 0
+              maximum: 32
+              description: Instance-wide OCR page concurrency cap (`0` when unconfigured).
+            dpi:
+              type: integer
+              minimum: 72
+              maximum: 400
+              description: Render resolution passed to `pdftoppm -r`.
+            maxPages:
+              type: integer
+              minimum: 1
+              maximum: 1000
+              description: Maximum PDF pages sent to external OCR per document.
+            reason:
+              type: [string, "null"]
+              enum: [ocr_unconfigured, ocr_config_error, ocr_unavailable, null]
+              description: Present when external OCR configuration failed (e.g. `ocr_config_error`).
           additionalProperties: false
       additionalProperties: false
     EnrichRequest:

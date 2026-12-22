@@ -45,7 +45,20 @@ services:
       - CORTEX_VISION_BASE_URL=${CORTEX_VISION_BASE_URL:-}
       - CORTEX_VISION_API_KEY=${CORTEX_VISION_API_KEY:-}
       - CORTEX_VISION_CONCURRENCY=${CORTEX_VISION_CONCURRENCY:-}
-      - DOCLING_SERVICE_URL=${DOCLING_SERVICE_URL:-http://docling:5001/v1/convert/file}
+      # Optional external OCR role (dedicated endpoint — never falls back to
+      # CORTEX_LLM_BASE_URL). Empty means off and no OCR call is attempted.
+      - CORTEX_OCR_MODEL=${CORTEX_OCR_MODEL:-}
+      - CORTEX_OCR_BASE_URL=${CORTEX_OCR_BASE_URL:-}
+      - CORTEX_OCR_API_KEY=${CORTEX_OCR_API_KEY:-}
+      - CORTEX_OCR_PROFILE=${CORTEX_OCR_PROFILE:-}
+      - CORTEX_OCR_CONCURRENCY=${CORTEX_OCR_CONCURRENCY:-}
+      - CORTEX_OCR_DPI=${CORTEX_OCR_DPI:-}
+      - CORTEX_OCR_MAX_PAGES=${CORTEX_OCR_MAX_PAGES:-}
+      - CORTEX_OCR_TIMEOUT_MS=${CORTEX_OCR_TIMEOUT_MS:-}
+      - CORTEX_OCR_PROMPT=${CORTEX_OCR_PROMPT:-}
+      # Unset keeps the bundled Docling sidecar; DOCLING_SERVICE_URL= (empty)
+      # disables Docling so scanned/mixed PDFs use native extraction + external OCR.
+      - DOCLING_SERVICE_URL=${DOCLING_SERVICE_URL-http://docling:5001/v1/convert/file}
     healthcheck:
       test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:8787/health || exit 1"]
       interval: 10s

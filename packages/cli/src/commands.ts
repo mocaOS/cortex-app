@@ -14,18 +14,16 @@ import {
   closeSync,
   existsSync,
   mkdirSync,
-  mkdtempSync,
   openSync,
   readdirSync,
   readFileSync,
   readSync,
   renameSync,
-  rmSync,
   statSync,
   writeFileSync,
   type Dirent,
 } from "node:fs";
-import { cpus, homedir, tmpdir, totalmem } from "node:os";
+import { cpus, homedir, totalmem } from "node:os";
 import { basename, dirname, join, relative, resolve, sep } from "node:path";
 
 import {
@@ -112,6 +110,13 @@ import {
   visionUnconfiguredMessage,
   type VisionConfigOption,
 } from "./vision-config.ts";
+import {
+  createCliIngestOcrRunner,
+  pickSafePdfOcrMetadata,
+  resolveOcrConfig,
+  type CliIngestOcrRunner,
+  type OcrRoleConfig,
+} from "./ocr-config.ts";
 import {
   archiveBySourceFromPayload,
   archiveFromPayload,
@@ -647,8 +652,30 @@ function httpContext(ctx: CliContext, options: CortexHttpOptions = {}): CortexHt
   return {
     engine: ctx.engine,
     signer: ctx.identity,
-    options: { defaultScopeId: ctx.scopeId, ...options },
+    options: { defaultScopeId: ctx.scopeId, env: ctx.env, ...options },
   };
+}
+
+/** Resolve the optional external OCR role from the invocation env, or fail cleanly. */
+function resolveOcrRoleForCli(
+  env: Record<string, string | undefined>,
+  wanted: boolean,
+): OcrRoleConfig | undefined {
+  if (!wanted) return undefined;
+  try {
+    return resolveOcrConfig(env);
+  } catch (error) {
+    throw new UsageError(error instanceof Error ? error.message : String(error));
+  }
+}
+
+/** Default ingest-dir OCR runner, failing cleanly on an operator config error. */
+function defaultCliOcrRunner(env: Record<string, string | undefined>): CliIngestOcrRunner {
+  try {
+    return createCliIngestOcrRunner({ env });
+  } catch (error) {
+    throw new UsageError(error instanceof Error ? error.message : String(error));
+  }
 }
 
 type LosslessImportHandler = (
@@ -895,7 +922,8 @@ Ingest-dir options:
   --daemon <url>              Upload to that daemon (or ${DAEMON_URL_ENV}); never opens SQLite
   --api-key <key>             Daemon key (or CORTEX_API_KEY)
   --local-parse               Parse locally and upload clean Markdown instead of raw files
-  --ocr                       OCR scanned PDFs (pdftoppm + tesseract); without
+  --ocr                       OCR scanned PDFs via a configured external OCR
+                              endpoint or local pdftoppm + tesseract; without
                               --local-parse the daemon runs its own bounded OCR
   --batch-files <n>           Files per daemon batch (default 20)
   --batch-bytes <n>           Bytes per daemon batch (default 10000000)
@@ -971,6 +999,8 @@ Sync options:
 Ingest-file options:
   --chunk                     Force structural chunking (auto above 2000 chars)
   --work-orders               Enqueue extract_graph work orders per chunk
+  --ocr                       OCR scanned PDFs via a configured external OCR
+                              endpoint or local pdftoppm + tesseract
 
 Ingest-dir options:
   --chunk                     Force structural chunking (auto above 2000 chars)
@@ -4327,6 +4357,10 @@ const INGEST_FILE_CHUNK_THRESHOLD = 2000;
  * PPTX, EPUB, PDF, JSON/YAML, Markdown, plain text). `DOCLING_SERVICE_URL`
  * opts scanned PDFs into the Docling sidecar; everything else is local.
  */
+function resolvedDoclingUrl(env: Record<string, string | undefined>): string {
+  return (env.DOCLING_SERVICE_URL ?? "").trim();
+}
+
 async function commandIngestFile(
   args: ParsedInvocation,
   ctx: CliContext,
@@ -4344,8 +4378,14 @@ async function commandIngestFile(
     );
   }
   const filename = basename(filePath);
+  const wantOcr = bool(args, "ocr");
+  const ocrConfig = resolveOcrRoleForCli(ctx.env, wantOcr);
+  const doclingUrl = resolvedDoclingUrl(ctx.env);
   const parsed = await parseDocument(bytes, filename, {
-    ...(ctx.env.DOCLING_SERVICE_URL ? { doclingUrl: ctx.env.DOCLING_SERVICE_URL } : {}),
+    doclingUrl,
+    ...(wantOcr
+      ? { allowLocalOcr: true, ocrConfig: ocrConfig ?? false }
+      : { ocrConfig: false }),
   });
   const sourceUri = `file://${filePath}`;
   const chunked = bool(args, "chunk") || parsed.markdown.length > INGEST_FILE_CHUNK_THRESHOLD;
@@ -4357,6 +4397,7 @@ async function commandIngestFile(
     byteLength: parsed.byteLength,
     sha256: parsed.sha256,
     warnings: parsed.warnings,
+    ...(parsed.format === "pdf" ? pickSafePdfOcrMetadata(parsed.metadata) : {}),
   };
   const chunks = chunked
     ? chunkMarkdown(sourceUri, parsed.markdown, { maxChars: INGEST_FILE_CHUNK_THRESHOLD })
@@ -4433,6 +4474,7 @@ async function commandIngestFile(
       embedBatches: batch.embedBatches,
       workOrdersCreated,
       warnings: parsed.warnings,
+      ...(parsed.format === "pdf" ? pickSafePdfOcrMetadata(parsed.metadata) : {}),
     },
     text: lines.join("\n"),
   };
@@ -5602,12 +5644,6 @@ interface RemoteIngestBatch {
   bytes: number;
 }
 
-/** Injected (or real) local OCR for `--local-parse --ocr`. */
-interface IngestOcrRunner {
-  available(): boolean;
-  run(pdfBytes: Uint8Array): string | Promise<string>;
-}
-
 /**
  * Text a text-layer extraction only pretends to have: empty, or dominated by
  * replacement characters / control bytes (a scanned PDF decoded as garbage).
@@ -5624,93 +5660,10 @@ function looksGarbledText(value: string): boolean {
   return suspicious / trimmed.length > 0.3;
 }
 
-function binaryOnPath(name: string): boolean {
-  const pathValue = process.env.PATH ?? "";
-  for (const directory of pathValue.split(":")) {
-    if (directory.length === 0) continue;
-    try {
-      statSync(join(directory, name));
-      return true;
-    } catch {
-      /* keep looking */
-    }
-  }
-  return false;
-}
-
-/** Upper bound on rendered pages one OCR pass will read. */
-const INGEST_OCR_MAX_PAGES = 500;
-
-/** Whole-pass budget: a 500-page scan must still terminate. */
-const INGEST_OCR_PASS_TIMEOUT_MS = 15 * 60_000;
-
-/**
- * Default OCR: render page images with `pdftoppm -png -r 200`, then let
- * `tesseract` read **every** page (`-l deu+eng`), emitting one `## Page N`
- * section per page so a 149-page scanned PDF becomes citable Markdown instead
- * of a single page of text. Both binaries are optional; a missing one is a
- * warning, never a failed import.
- */
-const defaultIngestOcrRunner: IngestOcrRunner = {
-  available: () => binaryOnPath("pdftoppm") && binaryOnPath("tesseract"),
-  run: (pdfBytes: Uint8Array): string => {
-    const workDirectory = mkdtempSync(join(tmpdir(), "cortex-ocr-"));
-    const deadline = Date.now() + INGEST_OCR_PASS_TIMEOUT_MS;
-    try {
-      const pdfPath = join(workDirectory, "input.pdf");
-      writeFileSync(pdfPath, pdfBytes);
-      const prefix = join(workDirectory, "page");
-      // `-l` bounds the render itself; the loop below re-checks the cap.
-      const rendered = spawnSync(
-        "pdftoppm",
-        ["-png", "-r", "200", "-l", String(INGEST_OCR_MAX_PAGES), pdfPath, prefix],
-        {
-          encoding: "utf8",
-          timeout: 300_000,
-          maxBuffer: 8 * 1024 * 1024,
-          // Spawn with the CLI's current environment so a PATH set by the
-          // caller (a wrapper, a test) is the PATH the renderer sees.
-          env: { ...process.env },
-        },
-      );
-      if (rendered.status !== 0) return "";
-      const pages = readdirSync(workDirectory)
-        .map((name) => ({ name, match: /^page-(\d+)\.png$/iu.exec(name) }))
-        .filter((entry): entry is { name: string; match: RegExpExecArray } => entry.match !== null)
-        .map((entry) => ({ name: entry.name, page: Number(entry.match[1]) }))
-        .sort((left, right) => left.page - right.page)
-        .slice(0, INGEST_OCR_MAX_PAGES);
-      const sections: string[] = [];
-      for (const page of pages) {
-        if (Date.now() >= deadline) break;
-        const recognized = spawnSync(
-          "tesseract",
-          [join(workDirectory, page.name), "stdout", "-l", "deu+eng"],
-          {
-            encoding: "utf8",
-            timeout: 120_000,
-            maxBuffer: 32 * 1024 * 1024,
-            env: { ...process.env },
-          },
-        );
-        if (recognized.status !== 0) continue;
-        const text = typeof recognized.stdout === "string" ? recognized.stdout.trim() : "";
-        if (text.length === 0) continue;
-        sections.push(`## Page ${page.page}\n\n${text}`);
-      }
-      return sections.join("\n\n");
-    } catch {
-      return "";
-    } finally {
-      rmSync(workDirectory, { recursive: true, force: true });
-    }
-  },
-};
-
 /** Injectable seams (`fetch`, OCR) so tests stay hermetic. */
 export interface IngestDirOptions {
   fetchImpl?: typeof fetch;
-  ocr?: IngestOcrRunner;
+  ocr?: CliIngestOcrRunner;
 }
 
 /**
@@ -5754,6 +5707,9 @@ export async function commandIngestDir(
   const dirPath = source.dirPath;
   const forceChunk = bool(args, "chunk");
   const wantWorkOrders = bool(args, "work-orders");
+  const wantOcr = bool(args, "ocr");
+  const ocrConfig = resolveOcrRoleForCli(ctx.env, wantOcr);
+  const doclingUrl = resolvedDoclingUrl(ctx.env);
   const dedupeContent =
     bool(args, "no-dedupe-content")
       ? false
@@ -5992,7 +5948,10 @@ export async function commandIngestDir(
     }
     try {
       const parsed = await parseDocument(bytes, file.filename, {
-        ...(ctx.env.DOCLING_SERVICE_URL ? { doclingUrl: ctx.env.DOCLING_SERVICE_URL } : {}),
+        doclingUrl,
+        ...(wantOcr
+          ? { allowLocalOcr: true, ocrConfig: ocrConfig ?? false }
+          : { ocrConfig: false }),
       });
       collectParseWarnings(parseWarnings, file.relativePath, parsed.warnings);
       if (parsed.markdown.trim().length === 0) {
@@ -6106,6 +6065,7 @@ export async function commandIngestDir(
         sha256: parsed.sha256,
         warnings: parsed.warnings,
         ...mediaMetadata,
+        ...(parsed.format === "pdf" ? pickSafePdfOcrMetadata(parsed.metadata) : {}),
         ...(source.zipPath !== undefined ? { archivePath: source.zipPath, archiveEntry: file.relativePath } : {}),
       };
       const chunked = forceChunk || parsed.markdown.length > INGEST_FILE_CHUNK_THRESHOLD;
@@ -6242,6 +6202,7 @@ export async function commandIngestDir(
       evidenceIds,
       // Additive fields (the pre-existing envelope above is unchanged).
       mode: "local",
+      ocr: wantOcr,
       ...(source.zipPath !== undefined ? { zipPath: source.zipPath } : {}),
       skippedCheckpoint,
       contentDuplicates,
@@ -6305,7 +6266,12 @@ async function ingestDirRemote(
   const maxFiles = Math.max(1, integerFlag(args, "batch-files") ?? INGEST_DIR_REMOTE_BATCH_FILES);
   const maxBytes = Math.max(1, integerFlag(args, "batch-bytes") ?? INGEST_DIR_REMOTE_BATCH_BYTES);
   const jobTimeoutMs = resolveRemoteJobTimeoutMs(args);
-  const ocrRunner = options.ocr ?? defaultIngestOcrRunner;
+  const doclingUrl = resolvedDoclingUrl(env);
+  const ocrRunner: CliIngestOcrRunner =
+    options.ocr ??
+    (wantOcr && localParse
+      ? defaultCliOcrRunner(env)
+      : { available: () => false, run: () => "" });
   const ocrAvailable = wantOcr && (localParse ? ocrRunner.available() : false);
 
   const failures: IngestDirFailure[] = [];
@@ -6330,7 +6296,8 @@ async function ingestDirRemote(
 
   if (wantOcr && !ocrAvailable && localParse) {
     warnings.push(
-      "OCR requested but pdftoppm/tesseract are not both on PATH; scanned PDFs will be uploaded as parsed text",
+      ocrRunner.unavailableHint ??
+        "OCR requested but pdftoppm/tesseract are not both on PATH; scanned PDFs will be uploaded as parsed text",
     );
   }
 
@@ -6553,7 +6520,8 @@ async function ingestDirRemote(
     }
     try {
       const parsed = await parseDocument(bytes, file.filename, {
-        ...(env.DOCLING_SERVICE_URL ? { doclingUrl: env.DOCLING_SERVICE_URL } : {}),
+        doclingUrl,
+        ocrConfig: false,
       });
       collectParseWarnings(parseWarnings, file.relativePath, parsed.warnings);
       let markdown = parsed.markdown;
@@ -7496,6 +7464,7 @@ async function commandServe(
     dataDir: ctx.dataDir,
     port,
     host,
+    env,
     capabilities: models.summary.capabilities,
     ...(models.builderLlm ? { builderLlm: models.builderLlm } : {}),
     // Only the typed System One client can triage entity pairs inside the
@@ -7543,6 +7512,7 @@ async function commandServe(
     models: ctx.models.summary,
     health: healthBody(
       httpContext(ctx, {
+        env,
         capabilities: models.summary.capabilities,
         ...(models.builderLlm ? { builderLlm: models.builderLlm } : {}),
         defaultRerank: Boolean(models.reranker),

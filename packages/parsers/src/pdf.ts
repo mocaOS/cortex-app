@@ -33,6 +33,16 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { inflateRawSync, inflateSync } from "node:zlib";
 
+import { createOcrClient, type OcrClient } from "./ocr-client.ts";
+import { resolveOcrConfig } from "./ocr-config.ts";
+import {
+  createEmptyOcrStats,
+  hasEmbeddedImageObject,
+  runExternalPdfOcr,
+  runLocalPdfOcrPages,
+  type OcrRunStats,
+  type PdfPageRenderer,
+} from "./ocr-render.ts";
 import type { ParseOptions } from "./types.ts";
 
 export interface PdfResult {
@@ -62,6 +72,13 @@ export interface PdfParseOptions extends ParseOptions {
   pdfToTextRunner?: PdfToTextRunner;
   /** Injectable local OCR runner (tests, custom sandboxes). */
   pdfOcrRunner?: PdfOcrRunner;
+  /** Injectable page renderer for external/local page OCR (hermetic tests). */
+  pdfPageRenderer?: PdfPageRenderer;
+  /**
+   * Set to `false` to disable the page-level mixed-PDF OCR rescue. Defaults
+   * to enabled whenever `allowLocalOcr === true`.
+   */
+  allowMixedPageOcr?: boolean;
 }
 
 /** Pluggable local text extractor; must never be required for parsing to work. */
@@ -182,8 +199,8 @@ const CID_DOUBLETON_RE = /[ÞþÐð\u00AD]{2,}/;
 const ASCII_ALNUM_RE = /[A-Za-z0-9]/;
 /** ASCII digits and punctuation/symbols (`a7ÞÞ`, `a*ÞÞ`). */
 const ASCII_DIGIT_OR_SYMBOL_RE = /[0-9\x21-\x2f\x3a-\x40\x5b-\x60\x7b-\x7e]/;
-/** A pure number token: `1001`, `19,90`, `1.234,80`, `12.5%`. */
-const NUMERIC_TOKEN_RE = /^\d+(?:[.,:/'-]\d+)*%?$/;
+/** A pure number token: `1001`, `19,90`, `1.234,80`, `12.5%`, `€19,90`. */
+const NUMERIC_TOKEN_RE = /^(?:CHF)?[€$£¥]?\d+(?:[.,:/'-]\d+)*[%€$£¥]?$/;
 /** Trailing punctuation that does not disqualify a clean prose word. */
 const TRAILING_PUNCTUATION_RE = /[.,;:!?)"'\]]+$/;
 const LETTER_RE = /\p{L}/gu;
@@ -278,9 +295,7 @@ export function assessPdfTextQuality(text: string): PdfTextQuality {
   const compact = text.replace(/\s+/g, "");
   const length = compact.length;
   const letters = compact.match(LETTER_RE)?.length ?? 0;
-  const digits = compact.match(NUMBER_RE)?.length ?? 0;
   const letterRatio = length === 0 ? 0 : letters / length;
-  const alnumRatio = length === 0 ? 0 : (letters + digits) / length;
 
   const lines = text
     .split("\n")
@@ -322,17 +337,46 @@ export function assessPdfTextQuality(text: string): PdfTextQuality {
 
   // A clean invoice/price/spec table is letters+digits and real numbers, not
   // punctuation soup: `Artikel Menge … 1001 12 19,90` must never be "garbled".
-  const numericTokens = tokens.filter((token) => NUMERIC_TOKEN_RE.test(token)).length;
-  const tableLike = alnumRatio >= 0.55 && (cleanWordChars >= 12 || numericTokens >= 3);
+  // LaTeX tabular rasters carry structural directives (`\begin{tabular}{ll}`,
+  // `\hline`, `\\`, `&`) that are not prose: clean them ONLY for the table
+  // shape checks, never for glyph/CID checks.
+  const tableMetricsText = text.includes("\\begin{tabular}")
+    ? text
+        .replace(/\\begin\{tabular\}\{[^}]*\}/g, " ")
+        .replace(/\\end\{tabular\}/g, " ")
+        .replace(/\\cline\{[^}]*\}/g, " ")
+        .replace(/\\(?:hline|toprule|midrule|bottomrule)\b/g, " ")
+        .replace(/\\\\/g, " ")
+        .replace(/&/g, " ")
+    : text;
+  const tableCompact = tableMetricsText.replace(/\s+/g, "");
+  const tableLength = tableCompact.length;
+  const tableLetters = tableCompact.match(LETTER_RE)?.length ?? 0;
+  const tableDigits = tableCompact.match(NUMBER_RE)?.length ?? 0;
+  const tableLetterRatio = tableLength === 0 ? 0 : tableLetters / tableLength;
+  const tableAlnumRatio = tableLength === 0 ? 0 : (tableLetters + tableDigits) / tableLength;
+  const tableLines = tableMetricsText
+    .split("\n")
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0);
+  const tableShortLines = tableLines.filter((line) => line.length <= 4).length;
+  const tableShortLineRatio = tableLines.length === 0 ? 0 : tableShortLines / tableLines.length;
+  const tableCleanWordChars = countCleanWordChars(tableMetricsText);
+  const tableWordCharRatio =
+    tableLength === 0 ? 0 : Math.min(1, tableCleanWordChars / tableLength);
+  const tableTokens = tableMetricsText.split(/\s+/).filter((token) => token.length > 0);
+  const tableNumericTokens = tableTokens.filter((token) => NUMERIC_TOKEN_RE.test(token)).length;
+  const tableLike =
+    tableAlnumRatio >= 0.55 && (tableCleanWordChars >= 12 || tableNumericTokens >= 3);
 
   const entropyBits = shannonEntropy(compact);
 
   const reasons: string[] = [];
   if (length >= MIN_QUALITY_LENGTH) {
-    if (letterRatio < 0.35 && !tableLike) reasons.push("low_letter_ratio");
+    if (tableLetterRatio < 0.35 && !tableLike) reasons.push("low_letter_ratio");
     if (suspiciousGlyphRatio >= 0.08) reasons.push("suspicious_glyphs");
     if (tokens.length >= 6 && mixedTokenRatio >= 0.1) reasons.push("mixed_glyph_tokens");
-    if (lines.length >= 8 && shortLineRatio >= 0.65 && wordCharRatio < 0.4) {
+    if (tableLines.length >= 8 && tableShortLineRatio >= 0.65 && tableWordCharRatio < 0.4) {
       reasons.push("fragmented_short_lines");
     }
     if (length >= 80 && wordCharRatio < 0.25 && letterRatio >= 0.35 && !tableLike) {
@@ -1442,17 +1486,199 @@ export const defaultPdfOcrRunner: PdfOcrRunner = async (bytes, options) => {
   }
 };
 
-async function runPdfOcr(bytes: Uint8Array, options: PdfParseOptions): Promise<string | null> {
+async function runPdfOcr(
+  bytes: Uint8Array,
+  options: PdfParseOptions,
+): Promise<{ text: string | null; stats: OcrRunStats }> {
   const runner = options.pdfOcrRunner ?? defaultPdfOcrRunner;
+  const started = Date.now();
+  const stats = createEmptyOcrStats();
+  let text: string | null = null;
   try {
-    return await runner(bytes, {
+    text = await runner(bytes, {
       timeoutMs: DEFAULT_OCR_TIMEOUT_MS,
       ...(options.signal !== undefined ? { signal: options.signal } : {}),
     });
   } catch (error) {
     if (isAborted(options.signal)) throw error;
-    return null;
+    text = null;
   }
+  stats.elapsedMs = Date.now() - started;
+  const trimmed = text?.trim() ?? "";
+  if (trimmed.length > 0) {
+    const pageCount = trimmed.match(/^##\s+Page\s+\d+/gm)?.length ?? 0;
+    const pages = Math.max(1, pageCount);
+    stats.pagesRequested = pages;
+    stats.pagesCompleted = pages;
+  } else {
+    stats.pagesRequested = 1;
+    stats.pagesFailed = 1;
+  }
+  return { text, stats };
+}
+
+/**
+ * Resolve the effective external OCR client for a PDF parse.
+ *
+ * Lazy by design: callers invoke this only when OCR is actually needed, so a
+ * native-text PDF never resolves `CORTEX_OCR_*` and never opens a socket.
+ */
+function resolveEffectiveOcrClient(
+  options: PdfParseOptions,
+  warnings: string[],
+): OcrClient | undefined {
+  if (options.ocrConfig === false) return undefined;
+  if (options.ocrClient !== undefined) return options.ocrClient;
+  if (options.ocrConfig !== undefined) {
+    return createOcrClient({ config: options.ocrConfig });
+  }
+  try {
+    const resolved = resolveOcrConfig(process.env);
+    return resolved === undefined ? undefined : createOcrClient({ config: resolved });
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    const warning = `External OCR configuration invalid: ${message}; continuing without external OCR`;
+    if (!warnings.includes(warning)) warnings.push(warning);
+    return undefined;
+  }
+}
+
+/** Split `pdftotext -layout` output into raw page texts on form feeds. */
+function splitPdfTextPages(text: string): string[] {
+  const pages = text.split("\f");
+  if (pages.length > 1 && /\f\s*$/u.test(text)) pages.pop();
+  return pages;
+}
+
+/**
+ * Mixed-PDF page-aware OCR rescue: when a document has both readable native
+ * text pages and weak pages (blank or garbled), OCR only the weak pages and
+ * merge every page back in strict ascending order.
+ */
+async function attemptMixedPdfOcr(
+  bytes: Uint8Array,
+  rawPages: string[],
+  options: PdfParseOptions,
+  warnings: string[],
+  baseName: string,
+): Promise<{ result: PdfResult | null; attempted: boolean }> {
+  const readablePages = new Set<number>();
+  const weakPageNumbers: number[] = [];
+  for (let index = 0; index < rawPages.length; index += 1) {
+    const pageNumber = index + 1;
+    const trimmed = (rawPages[index] ?? "").trim();
+    const pageQuality = assessPdfTextQuality(trimmed);
+    const needsOcr =
+      trimmed.length === 0 ||
+      pageQuality.garbled ||
+      (trimmed.replace(/\s/g, "").length < MIN_TEXT_LENGTH && !hasPlausibleWord(trimmed));
+    if (needsOcr) weakPageNumbers.push(pageNumber);
+    else readablePages.add(pageNumber);
+  }
+  if (readablePages.size === 0 || weakPageNumbers.length === 0) {
+    return { result: null, attempted: false };
+  }
+
+  const ocrClient = resolveEffectiveOcrClient(options, warnings);
+  const ocrTextByPage = new Map<number, string>();
+  let ocrSource: string;
+
+  if (ocrClient !== undefined) {
+    const result = await runExternalPdfOcr(bytes, ocrClient, {
+      pageNumbers: weakPageNumbers,
+      dpi: ocrClient.config.dpi,
+      maxPages: ocrClient.config.maxPages,
+      timeoutMs: DEFAULT_OCR_TIMEOUT_MS,
+      signal: options.signal,
+      pageRenderer: options.pdfPageRenderer,
+      allowLocalFallback: true,
+      qualityCheck: assessPdfTextQuality,
+    });
+    if (isAborted(options.signal)) throw abortError();
+    if (result.stats.pagesRequested > 0) options.onOcrStats?.(result.stats);
+    warnings.push(...result.warnings);
+    for (const outcome of result.pages) {
+      if (outcome.source === "failed") continue;
+      const text = outcome.markdown.trim();
+      if (text.length === 0) continue;
+      const quality = assessPdfTextQuality(text);
+      if (quality.readable && !quality.garbled) ocrTextByPage.set(outcome.pageNumber, text);
+    }
+    ocrSource = result.ocrSource === "none" ? "endpoint" : result.ocrSource;
+  } else {
+    const localResult = await runLocalPdfOcrPages(bytes, {
+      pageNumbers: weakPageNumbers,
+      dpi: 200,
+      maxPages: DEFAULT_OCR_MAX_PAGES,
+      timeoutMs: DEFAULT_OCR_TIMEOUT_MS,
+      signal: options.signal,
+      pageRenderer: options.pdfPageRenderer,
+    });
+    if (isAborted(options.signal)) throw abortError();
+    if (localResult.stats.pagesRequested > 0) options.onOcrStats?.(localResult.stats);
+    for (const page of localResult.pages) {
+      const text = page.text.trim();
+      if (text.length === 0) continue;
+      const quality = assessPdfTextQuality(text);
+      if (quality.readable && !quality.garbled) ocrTextByPage.set(page.pageNumber, text);
+    }
+    ocrSource = "local";
+    if (localResult.missingBinary) {
+      warnings.push("Local OCR unavailable for mixed-PDF rescue (missing pdftoppm or tesseract)");
+    } else {
+      for (const pageNumber of weakPageNumbers) {
+        if (!ocrTextByPage.has(pageNumber)) {
+          warnings.push(`Local OCR produced no usable text for page ${pageNumber}`);
+        }
+      }
+    }
+  }
+
+  const rescuedCount = weakPageNumbers.filter((pageNumber) => ocrTextByPage.has(pageNumber)).length;
+  if (rescuedCount === 0) return { result: null, attempted: true };
+
+  const sections: string[] = [];
+  for (let index = 0; index < rawPages.length; index += 1) {
+    const pageNumber = index + 1;
+    const content = readablePages.has(pageNumber)
+      ? (rawPages[index] ?? "").trim()
+      : ocrTextByPage.get(pageNumber);
+    if (content !== undefined && content.length > 0) {
+      sections.push(`## Page ${pageNumber}\n\n${content}`);
+    }
+  }
+  const mergedBody = sections.join("\n\n");
+  if (mergedBody.length === 0) return { result: null, attempted: true };
+
+  const { pages, metadataTitle } = pdfStructureInfo(bytes, true);
+  const title = metadataTitle || firstContentLine(mergedBody) || baseName;
+  return {
+    attempted: true,
+    result: {
+      title,
+      markdown: `# ${title}\n\n${mergedBody}`.trim(),
+      warnings,
+      metadata: {
+        pages: Math.max(pages, rawPages.length),
+        scanned: false,
+        mixed: true,
+        docling: false,
+        pdftotext: true,
+        ocr: true,
+        ocrSource,
+        ...(ocrClient !== undefined
+          ? {
+              ocrModel: ocrClient.config.model,
+              ocrProfile: ocrClient.config.profile,
+              ocrDpi: ocrClient.config.dpi,
+            }
+          : { ocrDpi: 200 }),
+        ocrPages: rescuedCount,
+        nativeTextPages: readablePages.size,
+        streams: 0,
+      },
+    },
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -1553,13 +1779,49 @@ export async function pdfToMarkdown(
   //    copy. On a >2 MiB PDF this also skips ~180 MB of string allocation.
   let pdftotextOutcome: PdfToTextOutcome | undefined;
   let pdftotextCandidate = "";
+  let mixedOcrAttempted = false;
   if (options.allowLocalPdfToText !== false) {
     pdftotextOutcome = await runPdfToText(bytes, options);
     if (isAborted(signal)) throw abortError();
+    const rawText = pdftotextOutcome.text ?? "";
+    const rawPages = splitPdfTextPages(rawText);
+    if (
+      rawPages.length >= 2 &&
+      options.allowLocalOcr === true &&
+      options.allowMixedPageOcr !== false &&
+      hasEmbeddedImageObject(bytes)
+    ) {
+      const mixed = await attemptMixedPdfOcr(bytes, rawPages, options, warnings, baseName);
+      if (isAborted(signal)) throw abortError();
+      mixedOcrAttempted = mixed.attempted;
+      if (mixed.result !== null) return mixed.result;
+    }
     const candidate = pdftotextOutcome.text?.trim() ?? "";
     if (candidate.length > 0) {
       const candidateQuality = assessPdfTextQuality(candidate);
       if (candidateQuality.garbled) {
+        if (mixedOcrAttempted) {
+          // Weak pages could not be rescued, but readable native pages must
+          // still survive without a second whole-document OCR pass.
+          const nativeOnly = rawPages
+            .map((page) => page.trim())
+            .filter((page) => page.length > 0 && !assessPdfTextQuality(page).garbled)
+            .join("\n\n")
+            .trim();
+          if (
+            nativeOnly.length > 0 &&
+            nativeOnly.replace(/\s/g, "").length >= MIN_TEXT_LENGTH
+          ) {
+            const { pages, metadataTitle } = pdfStructureInfo(bytes, true);
+            const title = metadataTitle || firstLineOfText(nativeOnly) || baseName;
+            return {
+              title,
+              markdown: `# ${title}\n\n${nativeOnly}`.trim(),
+              warnings,
+              metadata: { pages, scanned: false, docling: false, pdftotext: true, streams: 0 },
+            };
+          }
+        }
         // A corrupt text layer is never indexed, not even from poppler.
         warnings.push(PDFTOTEXT_GARBLED_HINT);
       } else if (candidate.replace(/\s/g, "").length >= MIN_TEXT_LENGTH) {
@@ -1625,23 +1887,89 @@ export async function pdfToMarkdown(
     };
   }
 
-  // 4. Optional bounded local OCR — opt-in only, never a silent CPU sink.
-  if (options.allowLocalOcr === true) {
-    const ocrText = (await runPdfOcr(bytes, options))?.trim() ?? "";
-    if (isAborted(signal)) throw abortError();
-    if (ocrText.length > 0) {
-      const ocrQuality = assessPdfTextQuality(ocrText);
-      if (ocrQuality.garbled) {
-        warnings.push(GARBLED_HINT);
-      } else if (ocrText.replace(/\s/g, "").length >= MIN_TEXT_LENGTH) {
-        const body = /^##\s+Page\s+\d+/m.test(ocrText) ? ocrText : `## Page 1\n\n${ocrText}`;
-        const title = metadataTitle || firstContentLine(ocrText) || baseName;
-        return {
-          title,
-          markdown: `# ${title}\n\n${body}`.trim(),
-          warnings,
-          metadata: { pages, scanned: true, docling: false, ocr: true, streams: streams.length },
-        };
+  // 4. Optional bounded OCR — opt-in only, never a silent CPU sink. An
+  //    external OcrClient (explicit or env-configured) is preferred; local
+  //    `pdfOcrRunner` / `pdftoppm` + `tesseract` stays the deterministic fallback.
+  if (options.allowLocalOcr === true && !mixedOcrAttempted) {
+    const ocrClient = resolveEffectiveOcrClient(options, warnings);
+    let runLocalFallback = true;
+    if (ocrClient !== undefined) {
+      const ext = await runExternalPdfOcr(bytes, ocrClient, {
+        dpi: ocrClient.config.dpi,
+        maxPages: ocrClient.config.maxPages,
+        timeoutMs: DEFAULT_OCR_TIMEOUT_MS,
+        signal,
+        pageRenderer: options.pdfPageRenderer,
+        // When a caller injects `pdfOcrRunner`, let the whole-document fallback
+        // below invoke it instead of spawning per-page tesseract here.
+        allowLocalFallback: options.pdfOcrRunner === undefined,
+        qualityCheck: assessPdfTextQuality,
+      });
+      if (isAborted(signal)) throw abortError();
+      if (ext.stats.pagesRequested > 0) options.onOcrStats?.(ext.stats);
+      warnings.push(...ext.warnings);
+      const extText = ext.markdown.trim();
+      if (extText.length > 0) {
+        const extQuality = assessPdfTextQuality(extText);
+        if (!extQuality.garbled && extText.replace(/\s/g, "").length >= MIN_TEXT_LENGTH) {
+          const title = metadataTitle || firstContentLine(extText) || baseName;
+          return {
+            title,
+            markdown: `# ${title}\n\n${extText}`.trim(),
+            warnings,
+            metadata: {
+              pages: Math.max(pages, ext.pages.length),
+              scanned: true,
+              docling: false,
+              ocr: true,
+              ocrSource: ext.ocrSource === "none" ? "endpoint" : ext.ocrSource,
+              ocrModel: ocrClient.config.model,
+              ocrProfile: ocrClient.config.profile,
+              ocrDpi: ocrClient.config.dpi,
+              ocrPages: ext.stats.pagesCompleted,
+              nativeTextPages: 0,
+              streams: streams.length,
+            },
+          };
+        }
+        if (extQuality.garbled) warnings.push(GARBLED_HINT);
+      }
+      // Avoid running `pdftoppm` + `tesseract` a second time when the external
+      // orchestrator already tried local fallback on every rendered page.
+      runLocalFallback =
+        ext.ocrSource === "none" &&
+        (options.pdfOcrRunner !== undefined || ext.pages.length === 0);
+    }
+    if (runLocalFallback) {
+      const localOcr = await runPdfOcr(bytes, options);
+      if (isAborted(signal)) throw abortError();
+      if (localOcr.stats.pagesRequested > 0) options.onOcrStats?.(localOcr.stats);
+      const ocrText = localOcr.text?.trim() ?? "";
+      if (ocrText.length > 0) {
+        const ocrQuality = assessPdfTextQuality(ocrText);
+        if (ocrQuality.garbled) {
+          warnings.push(GARBLED_HINT);
+        } else if (ocrText.replace(/\s/g, "").length >= MIN_TEXT_LENGTH) {
+          const body = /^##\s+Page\s+\d+/m.test(ocrText) ? ocrText : `## Page 1\n\n${ocrText}`;
+          const ocrPages = body.match(/^##\s+Page\s+\d+/gm)?.length ?? 0;
+          const title = metadataTitle || firstContentLine(ocrText) || baseName;
+          return {
+            title,
+            markdown: `# ${title}\n\n${body}`.trim(),
+            warnings,
+            metadata: {
+              pages,
+              scanned: true,
+              docling: false,
+              ocr: true,
+              ocrSource: "local",
+              ocrDpi: 200,
+              ocrPages,
+              nativeTextPages: 0,
+              streams: streams.length,
+            },
+          };
+        }
       }
     }
   }
@@ -1672,13 +2000,16 @@ function firstLineOfText(text: string): string {
   return (text.split("\n").find((line) => line.trim().length > 0) ?? "").trim().slice(0, 120);
 }
 
-/** First prose line: skips empty lines and `## Page N` heading markers. */
+/**
+ * First prose line: skips empty lines and `## Page N` heading markers, and
+ * strips Markdown heading hashes so `### Rechnung 2026-0042` becomes the title.
+ */
 function firstContentLine(text: string): string {
   for (const line of text.split("\n")) {
     const trimmed = line.trim();
     if (trimmed.length === 0) continue;
-    if (/^#{1,6}\s/.test(trimmed)) continue;
-    return trimmed.slice(0, 120);
+    if (/^##\s+Page\s+\d+\b/i.test(trimmed)) continue;
+    return trimmed.replace(/^#{1,6}\s+/, "").slice(0, 120);
   }
   return "";
 }

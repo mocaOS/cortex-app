@@ -29,7 +29,7 @@ performs HTTP.
 | PPTX | `.pptx` | one section per slide in numeric slide order |
 | XLSX | `.xlsx` | one section per sheet, sparse cell references decoded to exact columns, shared strings, Excel 1900/1904 dates as ISO strings, chunked tables with repeated headers; `maxXlsxCells` budget |
 | EPUB | `.epub` | OPF spine reading order |
-| PDF | `.pdf` | exact order: `Docling → pdftotext -layout → pure-JS (FlateDecode + ToUnicode CMap) → opt-in OCR`; every layer quality-gated and fail-closed |
+| PDF | `.pdf` | exact order: `Docling → pdftotext -layout (with page-aware OCR rescue for scanned/unusable pages in mixed PDFs) → pure-JS (FlateDecode + ToUnicode CMap) → opt-in OCR (external endpoint, then local pdftoppm + tesseract, then fail-closed)`; every layer quality-gated and fail-closed |
 | JSON / JSONL | `.json`, `.jsonl`, `.ndjson` | structured, searchable sections |
 | YAML / OpenAPI | `.yaml`, `.yml` | block maps/sequences, `\|`/`>` scalars |
 | Images | `.png`, `.jpg`, `.jpeg`, `.webp`, `.gif` | raster metadata stripped before hashing |
@@ -154,16 +154,24 @@ judged by the same multi-signal oracle:
    any pure-JS stream inflation, because it is both faster and more faithful on
    real CID fonts: a 1 MB CID-font PDF yields ~52 KB of clean text instead of
    hundreds of chunks of `a\n\na\n\nÞÞ\n\na7ÞÞ` noise. Missing poppler
-   (`ENOENT`) is silent; `allowLocalPdfToText: false` disables the step.
+   (`ENOENT`) is silent; `allowLocalPdfToText: false` disables the step. In a
+   mixed PDF that carries embedded images, scanned or otherwise unusable pages
+   are rescued by page-aware OCR rescue while readable native-text pages keep
+   their extracted text — a native-text PDF with readable pages triggers zero
+   OCR calls.
 3. **Pure-JS `FlateDecode` + `ToUnicode` CMap fallback** — for environments
    without poppler: content streams are inflated (bounded to 32 MiB per stream /
    128 MiB per document) and CID-encoded fonts (Office, LaTeX, German umlauts)
    are decoded through the PDF's own `ToUnicode` tables, bounded to 65,536
    entries and 65,536 `bfchar`/`bfrange` iterations per document.
-4. **Optional bounded local OCR** — `allowLocalOcr: true` (default `false`)
-   renders at most 200 pages with `pdftoppm -png -r 200` and reads each with
-   `tesseract -l deu+eng`. The whole run shares one deadline, so a long scan can
-   never exceed it; missing binaries return `null` instead of an error.
+4. **Opt-in OCR** — when the external OCR role is configured
+   (`CORTEX_OCR_MODEL` + `CORTEX_OCR_BASE_URL`), page images go to that
+   dedicated OpenAI-compatible endpoint; otherwise `allowLocalOcr: true`
+   (default `false`) renders at most 200 pages with `pdftoppm -png -r 200` and
+   reads each with `tesseract -l deu+eng`. The external role falls back
+   deterministically to local `pdftoppm` + `tesseract` when the endpoint fails,
+   then fails closed. The whole local run shares one deadline, so a long scan
+   can never exceed it; missing binaries return `null` instead of an error.
 
 ### `assessPdfTextQuality()` — the multi-signal oracle
 
@@ -217,12 +225,47 @@ A PDF with nothing readable returns an empty `markdown` — never a
 Timeouts and non-2xx Docling responses surface as `warnings`; a missing OCR
 service never turns a text PDF into an error. Glyph gibberish is never indexed.
 
+### Optional external OCR role
+
+External OCR is an optional, env-only role: unset `CORTEX_OCR_MODEL` means
+OFF — zero sockets and zero fallback to the builder or LLM role. Naming a model
+also requires a dedicated `CORTEX_OCR_BASE_URL` (the shared `CORTEX_LLM_*`
+pair is never inherited), so document page images are never accidentally sent
+to a general-purpose LLM provider.
+
+| Variable | Default | Range / meaning |
+| --- | --- | --- |
+| `CORTEX_OCR_MODEL` | unset | Enables external OpenAI-compatible OCR (`POST {base}/chat/completions`) |
+| `CORTEX_OCR_BASE_URL` | unset | Dedicated endpoint base URL; required when `CORTEX_OCR_MODEL` is set |
+| `CORTEX_OCR_API_KEY` | unset | Optional Bearer token, never logged, stored or echoed; omitted if blank |
+| `CORTEX_OCR_PROFILE` | auto | `nemotron-parse` for models matching `/nemotron.*parse/i`, else `generic-markdown` |
+| `CORTEX_OCR_CONCURRENCY` | `4` | `1..32`; instance-wide concurrent page request cap |
+| `CORTEX_OCR_DPI` | `150` | `72..400`; `pdftoppm` render DPI for external OCR |
+| `CORTEX_OCR_MAX_PAGES` | `200` | `1..1000`; max PDF pages sent to external OCR per document |
+| `CORTEX_OCR_TIMEOUT_MS` | `60000` | `1000..600000`; per-page HTTP request timeout |
+| `CORTEX_OCR_PROMPT` | profile prompt | Optional prompt override for custom OpenAI-compatible OCR models |
+
+The `nemotron-parse` profile sends the image data URI first and the exact
+Nemotron prompt second (`</s><s><predict_bbox><predict_classes><output_markdown><predict_no_text_in_pic>`)
+with `max_tokens: 4096` and `temperature: 0.01`. It strips layout tags
+(`<x_...>`, `<y_...>`, `<class_...>`) into clean Markdown headings and text
+while preserving LaTeX tables (`\begin{tabular}...`) and `## Page N` markers
+for `EvidenceLocator` citations.
+
+OCR provenance metadata is origin- or model-only — never URLs or keys:
+`ocr: true`, `ocrSource: "endpoint" | "local" | "mixed"`, `ocrModel`,
+`ocrProfile`, `ocrDpi`, `pages`, `ocrPages` and `nativeTextPages`.
+
+Standalone PNG/JPEG OCR runs **only** on an explicit `ocr: true` in raw ingest,
+after EXIF/metadata stripping (`cleanBytes`). It preserves media identity and
+bytes, and fails soft with a warning if OCR fails.
+
 ## Guarantees
 
 - Pure TypeScript + Node `node:zlib` / `node:crypto`: no native modules or
-  external binaries. Docling, `pdftotext`, `pdftoppm` and `tesseract` are
-  strictly optional; when they are absent the parsers still work and only the
-  fidelity of scanned PDFs changes.
+  external binaries. Docling, the external `CORTEX_OCR_*` endpoint,
+  `pdftotext`, `pdftoppm` and `tesseract` are strictly optional; when they are
+  absent the parsers still work and only the fidelity of scanned PDFs changes.
 - ZIP entries are normalized, so `../` path traversal cannot escape the
   archive; oversized entries and archives are skipped with warnings.
 - Every result carries a SHA-256 of the original bytes and the original

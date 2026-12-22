@@ -63,6 +63,8 @@ const cliContexts: CliContext[] = [];
 const originalPath = process.env.PATH;
 const originalDoclingUrl = process.env.DOCLING_SERVICE_URL;
 const originalAutoEnrich = process.env.CORTEX_AUTO_ENRICH;
+const originalOcrModel = process.env.CORTEX_OCR_MODEL;
+const originalOcrBaseUrl = process.env.CORTEX_OCR_BASE_URL;
 
 afterEach(async () => {
   if (originalPath !== undefined) process.env.PATH = originalPath;
@@ -71,6 +73,10 @@ afterEach(async () => {
   else delete process.env.DOCLING_SERVICE_URL;
   if (originalAutoEnrich !== undefined) process.env.CORTEX_AUTO_ENRICH = originalAutoEnrich;
   else delete process.env.CORTEX_AUTO_ENRICH;
+  if (originalOcrModel !== undefined) process.env.CORTEX_OCR_MODEL = originalOcrModel;
+  else delete process.env.CORTEX_OCR_MODEL;
+  if (originalOcrBaseUrl !== undefined) process.env.CORTEX_OCR_BASE_URL = originalOcrBaseUrl;
+  else delete process.env.CORTEX_OCR_BASE_URL;
   for (const server of servers.splice(0)) {
     server.server.closeAllConnections?.();
     await server.close().catch(() => undefined);
@@ -1512,13 +1518,15 @@ describe("AT6 — scanned PDF", () => {
   test(
     "without Docling/OCR the file fails typed with pdf.no_extractable_text and 0 chunks",
     async () => {
-      const runtime = await startServer();
       delete process.env.DOCLING_SERVICE_URL;
-      const accepted = await uploadMultipart(runtime.url, [
-        { name: "scan.pdf", bytes: buildScannedPdfWithImage(), type: "application/pdf" },
-      ]);
-      expect(accepted.status).toBe(202);
-      const job = await waitForJob(runtime.url, String(accepted.json.jobId));
+      const runtime = await startServer({ allowLocalOcr: false });
+      const job = await withoutExternalBinaries(async () => {
+        const accepted = await uploadMultipart(runtime.url, [
+          { name: "scan.pdf", bytes: buildScannedPdfWithImage(), type: "application/pdf" },
+        ]);
+        expect(accepted.status).toBe(202);
+        return waitForJob(runtime.url, String(accepted.json.jobId));
+      });
       expect(job.status).toBe("completed");
       expect(job.failedFiles).toBe(1);
       expect(job.evidenceCount).toBe(0);

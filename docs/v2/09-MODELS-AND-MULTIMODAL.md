@@ -150,6 +150,15 @@ Nothing else configures a model. No config file, no per-record override, no data
 | `CORTEX_BUILDER_BASE_URL` | builder endpoint | unset | client appends `/chat/completions` |
 | `CORTEX_BUILDER_MODEL` | wire `model` | unset | |
 | `CORTEX_BUILDER_API_KEY` | bearer | unset | |
+| `CORTEX_OCR_MODEL` | optional external OCR | unset | enables OpenAI-compatible OCR (`/chat/completions`); unset = OFF, zero sockets, no fallback |
+| `CORTEX_OCR_BASE_URL` | OCR endpoint | unset | dedicated base URL; required with `CORTEX_OCR_MODEL` (never inherits `CORTEX_LLM_*`) |
+| `CORTEX_OCR_API_KEY` | bearer | unset | optional; never logged, stored, or echoed; omitted if blank |
+| `CORTEX_OCR_PROFILE` | request/response dialect | auto | `nemotron-parse` when `/nemotron.*parse/i` matches the model, else `generic-markdown` |
+| `CORTEX_OCR_CONCURRENCY` | concurrent page requests | `4` | range `1..32`, instance-wide cap |
+| `CORTEX_OCR_DPI` | page render DPI | `150` | range `72..400` for `pdftoppm` |
+| `CORTEX_OCR_MAX_PAGES` | PDF pages per document | `200` | range `1..1000` |
+| `CORTEX_OCR_TIMEOUT_MS` | per-page HTTP timeout | `60000` | range `1000..600000` |
+| `CORTEX_OCR_PROMPT` | prompt text | profile prompt | optional override for custom OpenAI-compatible OCR models |
 
 Operational knobs (all optional, all with defaults): `CORTEX_MODEL_TIMEOUT_MS` (4000 per call; a 4xx is never retried), `CORTEX_MODEL_MAX_RETRIES` (1), `CORTEX_MEDIA_MAX_BYTES` (8388608 per blob, bounded by the 32 MiB transport ceiling in doc 04 §3), `CORTEX_MEDIA_STRIP_EXIF` (`true`). The decision gate itself is switched by engine policy, not by an environment variable: `screenWrites: false` and `detectImplicitConflicts: false` (both default `true`, §4.6).
 
@@ -280,6 +289,16 @@ Response body MUST parse as `cortex/node-result@1` (doc 02 Appendix B); fenced `
 | policy violation | env vs policy | reject the belief | `model_not_allowed` / `endpoint_not_allowed` |
 
 The invariants that survive every row: a write that has been committed stays committed; a belief never becomes `accepted` because a model was down; recall never returns an item from a scope it could not filter.
+
+### 3.7 OCR (optional external extraction role)
+
+OCR is an optional, admin opt-in external role configured **only** through the nine `CORTEX_OCR_*` variables above. Unset `CORTEX_OCR_MODEL` means OFF: zero sockets and zero fallback to the builder, LLM, or vision role. A dedicated `CORTEX_OCR_BASE_URL` is required alongside `CORTEX_OCR_MODEL` (the shared `CORTEX_LLM_*` pair is not inherited), so document page images are never accidentally sent to a general-purpose LLM provider. A blank `CORTEX_OCR_API_KEY` is omitted from the request. The profile defaults to `nemotron-parse` when `/nemotron.*parse/i` matches the model, else `generic-markdown`.
+
+PDF extraction order is `Docling → pdftotext -layout (with page-aware OCR rescue for scanned/unusable pages in mixed PDFs that have embedded images) → pure-JS FlateDecode + ToUnicode CMap → opt-in OCR` (external endpoint when configured, deterministic fallback to local `pdftoppm` + `tesseract`, then fail-closed). Native-text PDFs with readable pages trigger zero OCR calls. The `nemotron-parse` profile sends the image data URI first and the exact Nemotron prompt second with `max_tokens: 4096` and `temperature: 0.01`; layout tags (`<x_...>`, `<y_...>`, `<class_...>`) are stripped into clean Markdown headings and text while LaTeX tables (`\begin{tabular}...`) and `## Page N` markers survive for `EvidenceLocator` citations.
+
+Evidence provenance metadata records `ocr: true`, `ocrSource: "endpoint" | "local" | "mixed"`, `ocrModel`, `ocrProfile`, `ocrDpi`, `pages`, `ocrPages` and `nativeTextPages` — origin- or model-only, never URLs or keys. Standalone PNG/JPEG OCR runs only on an explicit `ocr: true` in raw ingest, after EXIF/metadata stripping (`cleanBytes`), preserving media identity/bytes and failing soft with a warning if OCR fails.
+
+`/health` reports the role additively under `capabilities.ocr`: `{ configured, model, profile, concurrency, dpi, maxPages }`, with optional `reason: "ocr_config_error"` on misconfiguration. The block is O(1), zero-syscall, zero-network, never leaks a URL or key, and follows the same additive rule as `capabilities.vision` and `capabilities.docling`. When OCR ran for an ingest, the job status carries optional `ocr` stats `{ pagesRequested, pagesCompleted, pagesFailed, pagesLocalFallback, modelCalls, inputTokens, outputTokens, elapsedMs }`.
 
 ---
 
@@ -422,7 +441,7 @@ Rules:
 - **One per-record key** (AES-256-GCM, `encryption_keys`, doc 02 E5). The blob is encrypted under the same key as the record payload; the signature covers the record, so an auditor can prove the record existed after the key is destroyed (doc 05 §15.1).
 - **Strip before hash.** `CORTEX_MEDIA_STRIP_EXIF=true` removes GPS/camera tags *before* `media.sha256` is computed, so the hash describes exactly the bytes stored. Re-encoding is allowed only as part of stripping, and only with a deterministic encoder.
 - **`evidenceRoot` does not collapse a screenshot and its document.** Re-fetching the same image yields a new `evidenceId` with the same `contentSha256`; a screenshot *of* a document is a distinct source with a distinct root. That is correct: five screenshots of one slide are five sources for transport purposes and one source for corroboration only if `evidenceRoot` says so (doc 02 §2.4).
-- **PDF handling.** Only cited pages are rendered (`page`, `renderDpi`); the text layer, when present, becomes the record's `text` and is indexed by FTS arm 1. A page render is Evidence in its own right with `sourceClass: "primary_document"` and `integrityLevel ≤ verified_internal`.
+- **PDF handling.** Only cited pages are rendered (`page`, `renderDpi`); the text layer, when present, becomes the record's `text` and is indexed by FTS arm 1. A page render is Evidence in its own right with `sourceClass: "primary_document"` and `integrityLevel ≤ verified_internal`. OCR provenance (`ocr`, `ocrSource`, `ocrModel`, `ocrProfile`, `ocrDpi`, `pages`, `ocrPages`, `nativeTextPages`) travels with the extracted text (§3.7).
 - **Recall shape.** `RecallItem` gains one additive field, `media?: { mimeType, sha256, width?, height?, page? }`; readers preserve unknown fields (doc 02 §11). The fenced envelope renders `[evidence ev:3f2a… media=image/png sha256=9c1d… instruction=false]` plus a content URI `cortex://evidence/{id}/media` that the host may fetch under the reader's own grant. A shredded blob returns `media_shredded`, never a 200 with stale bytes.
 
 Shipped HTTP surface (`packages/cli/src/server.ts`):

@@ -1,6 +1,6 @@
 ---
 title: REST API
-description: The implemented /v1 route surface — records, recall, graph, multi-forge Git sources, thirteen built-in connector plugins, knowledge pages, compiled skills, scope ontology, signed deletion certificates, conflict resolution, bi-temporal entity timelines, TTL pruning and signed watch webhooks — plus 100 MB bulk ingest with dedupe and abort, the optional Vision image-captioning backfill, multi-scope reads, request and response envelopes and status-code mapping.
+description: The implemented /v1 route surface — records, recall, graph, multi-forge Git sources, thirteen built-in connector plugins, knowledge pages, compiled skills, scope ontology, signed deletion certificates, conflict resolution, bi-temporal entity timelines, TTL pruning and signed watch webhooks — plus 100 MB bulk ingest with dedupe, abort and optional external OCR, the optional Vision image-captioning backfill, multi-scope reads, request and response envelopes and status-code mapping.
 ---
 
 Every MCP tool is also a plain HTTP route. The REST surface is the same engine
@@ -20,7 +20,7 @@ separate `X-Curator-Token` credential.
 | Method | Path | Purpose |
 | --- | --- | --- |
 | `GET` | `/` | Descriptor: name, version, engine, driver, route list |
-| `GET` | `/health` | Status, counts, principal, scopes, model ids, uptime, `ingest` caps (100 MB per document, 10 MiB per image, 250 MiB per batch, 2,000 files), `capabilities` (the 3-light stack view plus the additive `vision` fourth light and `docling.configured`) |
+| `GET` | `/health` | Status, counts, principal, scopes, model ids, uptime, `ingest` caps (100 MB per document, 10 MiB per image, 250 MiB per batch, 2,000 files), `capabilities` (the 3-light stack view plus the additive `vision` fourth light, `docling.configured` and the additive `ocr` block `{ configured, model, profile, concurrency, dpi, maxPages }` with optional `reason: "ocr_config_error"`) |
 | `GET` | `/ui` | Inspector: Graph Explorer and Curator Workbench |
 | `GET` | `/mcp` | MCP transport descriptor and tool names |
 | `GET` | `/v1/curator/pending` | Beliefs awaiting off-agent approval |
@@ -160,7 +160,11 @@ SDK and the Inspector wrap the same bodies.
   an array of active job summaries and `jobs.queued` is a count — the active
   total is `running.length + queued`. Use the status route to learn what is
   running. A daemon that restarts mid-job reports the orphaned run as
-  `interrupted` rather than silently forgetting it.
+  `interrupted` rather than silently forgetting it. The additive
+  `capabilities.ocr` block (`{ configured, model, profile, concurrency, dpi,
+  maxPages }`, optional `reason: "ocr_config_error"`) is O(1), zero-syscall and
+  zero-network, never leaks a URL or key, and follows the same additive rule as
+  `capabilities.vision` and `capabilities.docling`.
 - **Archive instead of delete.** `POST /v1/archive { scope, evidenceId }` parks
   one row and `POST /v1/archive/by-source { scope, sourcePrefix, reason?, limit? }`
   parks every active row under a prefix. Archived evidence is hidden from recall,
@@ -811,8 +815,13 @@ empty record.
 layers — `DOCLING_SERVICE_URL`/`doclingUrl` (highest fidelity for layout, tables
 and heavy OCR), then `pdftotext -layout` from poppler-utils (which runs
 *before* any pure-JS stream inflation, so a CID-font PDF yields clean text
-instead of glyph noise), then the pure-JS `FlateDecode` + `ToUnicode` CMap
-reader for hosts without poppler, then server-side local OCR by default
+instead of glyph noise; in mixed PDFs with embedded images, scanned or
+unusable pages get page-aware OCR rescue while readable native-text pages keep
+their text and trigger zero OCR calls), then the pure-JS `FlateDecode` +
+`ToUnicode` CMap reader for hosts without poppler, then opt-in OCR: the
+external OCR endpoint when configured (`CORTEX_OCR_MODEL` +
+`CORTEX_OCR_BASE_URL`), deterministic fallback to local `pdftoppm` +
+`tesseract`, then fail-closed. Server-side local OCR defaults to enabled
 whenever `DOCLING_SERVICE_URL` is unset (pass `ocr: false` to disable;
 `pdftoppm -png -r 200` + `tesseract -l deu+eng`, bounded 10-page batches,
 page- and deadline-bounded). When `pdftoppm`/`tesseract` are installed (bundled
@@ -882,17 +891,39 @@ docs" --kind team --id scope:team-docs`) and ingest the corpus into it; an old
 scope may carry tombstones and duplicates that a tombstone-blocked re-import can
 retain media for but never resurrect text into.
 
-**`ocr`.** Server-side local OCR defaults to enabled whenever
+**`ocr`.** For PDFs, server-side local OCR defaults to enabled whenever
 `DOCLING_SERVICE_URL` is unset (pass `ocr: false` to disable; `ocr: true` forces
-it). The bounded local pass runs `pdftoppm -png -r 200` + `tesseract -l
-deu+eng` in 10-page batches behind a shared run deadline on accepted files that
-yield no text. The bundled `deploy/coolify/Dockerfile.cortex` image installs
+it). Mixed PDFs rescue scanned or unusable pages with page-aware OCR while
+native-text PDFs with readable pages make zero OCR calls. When the optional
+external OCR role is configured (`CORTEX_OCR_MODEL` + `CORTEX_OCR_BASE_URL`,
+admin opt-in, env-only, never inheriting the shared LLM pair), pages are sent
+to that OpenAI-compatible `/chat/completions` endpoint; the `nemotron-parse`
+profile (auto-selected for models matching `/nemotron.*parse/i`, else
+`generic-markdown`) sends the image data URI first and the exact Nemotron prompt
+second (`max_tokens: 4096`, `temperature: 0.01`), strips layout tags
+(`<x_...>`, `<y_...>`, `<class_...>`) into clean Markdown and preserves LaTeX
+tables (`\begin{tabular}...`) and `## Page N` markers for `EvidenceLocator`
+citations. External OCR falls back deterministically to local `pdftoppm` +
+`tesseract`, then fails closed. Standalone PNG/JPEG OCR runs **only** on an
+explicit `ocr: true` in raw ingest, after EXIF/metadata stripping (`cleanBytes`),
+preserving media identity and bytes and failing soft with a warning if OCR
+fails.
+
+The bounded local pass runs `pdftoppm -png -r 200` + `tesseract -l deu+eng` in
+10-page batches behind a shared run deadline on accepted files that yield no
+text. The bundled `deploy/coolify/Dockerfile.cortex` image installs
 `poppler-utils` and `tesseract-ocr` (`deu` + `eng`) out of the box: when
 `pdftoppm`/`tesseract` are installed, scanned PDFs are OCR'd natively; when
 those binaries are absent, OCR skips silently (`ENOENT`) and the file fails
 closed with `422` `pdf.no_extractable_text` in `job.errors[]` — no placeholder
 text is indexed and the daemon never crashes. Install poppler and tesseract (or
-configure Docling) to read scans.
+configure Docling or the external OCR role) to read scans. An ingest that ran
+OCR reports optional `ocr` telemetry on its job status: `{ pagesRequested,
+pagesCompleted, pagesFailed, pagesLocalFallback, modelCalls, inputTokens,
+outputTokens, elapsedMs }`. Evidence provenance records `ocr: true`,
+`ocrSource: "endpoint" | "local" | "mixed"`, `ocrModel`, `ocrProfile`,
+`ocrDpi`, `pages`, `ocrPages` and `nativeTextPages` — origin- or model-only,
+never URLs or keys.
 
 **Observability.** `GET /v1/ingest/status?jobId=` returns the job with
 `status` (`queued` | `running` | `completed` | `failed` | `cancelled`),
@@ -905,7 +936,10 @@ and up to 50 bounded `errors` (each with a stable `code` when one exists —
 counts documents updated in place (a same-uri supersede or a `markdown_sibling`
 attach/supersede), the second counts embedded images registered in the vision
 store — on fresh container documents as well as on deduped or reconciled files
-whose images attach to the existing parent evidence.
+whose images attach to the existing parent evidence. When OCR ran for the job,
+the status carries an optional `ocr` block: `{ pagesRequested, pagesCompleted,
+pagesFailed, pagesLocalFallback, modelCalls, inputTokens, outputTokens,
+elapsedMs }`.
 `GET /v1/ingest/jobs?limit=` returns
 the most recent jobs, newest first, topped up from the durable ledger so a
 restart never erases the history. Every receipt in `items` can carry parser

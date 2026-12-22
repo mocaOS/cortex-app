@@ -13,4 +13,5 @@ export * from "./daemon-client.ts";
 export * from "./server.ts";
 export * from "./showcase.ts";
 export * from "./vision-config.ts";
+export * from "./ocr-config.ts";
 export * from "./commands.ts";

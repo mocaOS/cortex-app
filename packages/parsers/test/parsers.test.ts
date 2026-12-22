@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { deflateRawSync } from "node:zlib";
 
 import {
@@ -28,8 +28,20 @@ const decode = (value: string | Uint8Array): string =>
   typeof value === "string" ? value : new TextDecoder().decode(value);
 
 const originalFetch = globalThis.fetch;
+const originalDoclingUrl = process.env.DOCLING_SERVICE_URL;
+const originalOcrModel = process.env.CORTEX_OCR_MODEL;
+
+beforeEach(() => {
+  delete process.env.DOCLING_SERVICE_URL;
+  delete process.env.CORTEX_OCR_MODEL;
+});
+
 afterEach(() => {
   globalThis.fetch = originalFetch;
+  if (originalDoclingUrl !== undefined) process.env.DOCLING_SERVICE_URL = originalDoclingUrl;
+  else delete process.env.DOCLING_SERVICE_URL;
+  if (originalOcrModel !== undefined) process.env.CORTEX_OCR_MODEL = originalOcrModel;
+  else delete process.env.CORTEX_OCR_MODEL;
 });
 
 // ---------------------------------------------------------------------------
@@ -386,7 +398,9 @@ describe("pdf", () => {
   });
 
   test("extracts a plain text PDF through the router", async () => {
-    const parsed = await parseDocument(pdfFixture(PDF_TEXT), "report.pdf");
+    const parsed = await parseDocument(pdfFixture(PDF_TEXT), "report.pdf", {
+      allowLocalPdfToText: false,
+    });
     expect(parsed.format).toBe("pdf");
     expect(parsed.title).toContain("Cortex Quartalsbericht");
     expect(parsed.markdown).toContain("Umsatz steigt um 12 Prozent.");
@@ -395,7 +409,9 @@ describe("pdf", () => {
   });
 
   test("inflates FlateDecode content streams", async () => {
-    const parsed = await parseDocument(pdfFixture(PDF_TEXT, true), "compressed.pdf");
+    const parsed = await parseDocument(pdfFixture(PDF_TEXT, true), "compressed.pdf", {
+      allowLocalPdfToText: false,
+    });
     expect(parsed.markdown).toContain("Cortex Quartalsbericht");
     expect(parsed.markdown).toContain("Umsatz steigt um 12 Prozent.");
   });
@@ -417,6 +433,7 @@ describe("pdf", () => {
     const parsed = await parseDocument(scanned, "scan.pdf", {
       doclingUrl: "http://docling.test/parse",
       doclingTimeoutMs: 5_000,
+      allowLocalPdfToText: false,
     });
     expect(calls).toBe(1);
     expect(parsed.markdown).toContain("OCR-Text aus Docling");
@@ -425,7 +442,9 @@ describe("pdf", () => {
   });
 
   test("warns when a scanned PDF has no Docling configured", async () => {
-    const parsed = await parseDocument(pdfFixture("BT /F1 12 Tf ET"), "scan.pdf");
+    const parsed = await parseDocument(pdfFixture("BT /F1 12 Tf ET"), "scan.pdf", {
+      allowLocalPdfToText: false,
+    });
     expect(parsed.warnings.some((warning) => warning.includes("DOCLING_SERVICE_URL"))).toBe(true);
   });
 });

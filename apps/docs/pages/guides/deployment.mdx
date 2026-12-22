@@ -238,6 +238,7 @@ top row of this table is enabled by installing it.
 | Baseline (Tier A) | one Bun/Node process, one embedded SQLite file, built-in CPU rerank and hash embedder | — |
 | Tier B / C / D model roles | one configured endpoint per role: rerank hop, dense embeddings, or parallel LLM enrichment | zero: the role stays OFF, the process opens no socket |
 | Vision role (optional, fourth light) | one caption call per new image, bounded by `CORTEX_VISION_CONCURRENCY` (default 4) | zero: no role, no socket, no call |
+| External OCR role (optional) | one page request per scanned/mixed PDF page, bounded by `CORTEX_OCR_CONCURRENCY` (default 4) | zero: unset `CORTEX_OCR_MODEL` means no role, no socket, no call |
 | Git connections | one shallow clone under `<dataDir>/repos/<id>` and a `git_connections` row | zero: no clone, no scheduler entry |
 | Any of thirteen built-in connectors (Paperless-ngx, web crawl, WebDAV, Nextcloud, Dropbox, Google Drive, OneDrive, SharePoint, YouTube, Notion, Slack, S3/MinIO/R2, Linear) | one `connector_sources` row and that plugin's own fetch loop | zero bytes of RAM, zero startup ms — all thirteen ship built in and none is loaded until a source references it |
 | Background enrichment / re-embed jobs | one in-flight job you start, stop or retry | zero: no job, no scheduler entry, no billing |
@@ -254,21 +255,35 @@ shape decides it. The bundled `deploy/coolify/Dockerfile.cortex` image installs
 both `poppler-utils` (`pdftotext`, `pdfimages`, `pdftoppm`) and `tesseract-ocr`
 (`eng` + `deu`), so a standalone deployment reads text-native, CID-encoded and
 scanned PDFs out of the box. Extraction is Poppler-first (`Docling → pdftotext
--layout → pure-JS → bounded local OCR`), and the OCR pass runs `pdftoppm -png
--r 200` + `tesseract -l deu+eng` in bounded 10-page batches behind a shared
-deadline. Server-side local OCR defaults to enabled whenever
+-layout (with page-aware OCR rescue for scanned/unusable pages in mixed PDFs) →
+pure-JS FlateDecode + ToUnicode CMap → opt-in OCR (external endpoint, then
+local pdftoppm + tesseract, then fail-closed)`), and the local OCR pass runs
+`pdftoppm -png -r 200` + `tesseract -l deu+eng` in bounded 10-page batches
+behind a shared deadline. Native-text PDFs with readable pages trigger zero OCR
+calls. Server-side local OCR defaults to enabled whenever
 `DOCLING_SERVICE_URL` is unset (pass `ocr: false` to disable a job); when
 `pdftoppm`/`tesseract` are installed (bundled in `Dockerfile.cortex`), scanned
 PDFs are OCR'd natively, and when those binaries are absent OCR skips silently
-(`ENOENT`) and the file fails closed with `422 pdf.no_extractable_text`. Docling
-remains the optional high-fidelity path for layout, tables and heavy OCR:
+(`ENOENT`) and the file fails closed with `422 pdf.no_extractable_text`.
+Docling remains the optional high-fidelity path for layout, tables and heavy
+OCR:
 
 - deploy with `docker-compose.coolify.yml`, which runs the `docling-serve-cpu`
   sidecar on the compose network and points `DOCLING_SERVICE_URL` at it;
 - point `DOCLING_SERVICE_URL` at an external Docling service you already operate;
+- configure the optional env-only external OCR role with `CORTEX_OCR_MODEL` +
+  `CORTEX_OCR_BASE_URL` (plus `CORTEX_OCR_API_KEY` if the endpoint needs one);
+  both `docker-compose.coolify.yml` and
+  `deploy/coolify/docker-compose.tailscale.yml` pass all `CORTEX_OCR_*` values
+  through (empty by default, so OCR stays off until you set a model);
 - or leave Docling off and rely on the bundled local OCR, or parse off-box with
   `cortex ingest-dir <dir|zip> --daemon <url> --local-parse --ocr` on a machine
   that has its own OCR stack.
+
+To use native extraction + external OCR without the default Docling sidecar,
+set `DOCLING_SERVICE_URL=` (explicit empty) in either compose file: unset keeps
+the bundled `docling` sidecar, while an explicit empty value disables its
+default and lets the external OCR role handle scans.
 
 Every extraction layer is judged by one multi-signal quality oracle, so glyph
 gibberish is never indexed. A PDF with nothing readable fails cleanly as
@@ -281,11 +296,17 @@ faked and the daemon never crashes; the parser's own warning names the missing
 tooling (`set doclingUrl or DOCLING_SERVICE_URL for OCR`), so the operator sees
 the fix, not just the failure.
 
-`docker-compose.coolify.yml` passes every model role through as an optional
-environment value, including the fourth: `CORTEX_VISION_MODEL`,
-`CORTEX_VISION_BASE_URL`, `CORTEX_VISION_API_KEY` and `CORTEX_VISION_CONCURRENCY`
-default to empty, so the container boots with vision off and no vision request
-is attempted until you set a model.
+`docker-compose.coolify.yml` and `deploy/coolify/docker-compose.tailscale.yml`
+pass every model role through as an optional environment value, including the
+fourth: `CORTEX_VISION_MODEL`, `CORTEX_VISION_BASE_URL`,
+`CORTEX_VISION_API_KEY` and `CORTEX_VISION_CONCURRENCY` default to empty, so
+the container boots with vision off and no vision request is attempted until
+you set a model. Both compose files also pass all nine `CORTEX_OCR_*` values
+(`CORTEX_OCR_MODEL`, `CORTEX_OCR_BASE_URL`, `CORTEX_OCR_API_KEY`,
+`CORTEX_OCR_PROFILE`, `CORTEX_OCR_CONCURRENCY`, `CORTEX_OCR_DPI`,
+`CORTEX_OCR_MAX_PAGES`, `CORTEX_OCR_TIMEOUT_MS`, `CORTEX_OCR_PROMPT`) empty by
+default, so external OCR opens zero sockets until `CORTEX_OCR_MODEL` and
+`CORTEX_OCR_BASE_URL` are set.
 
 ## Replication between replicas
 
@@ -369,7 +390,9 @@ before anything else is claimed.
 
 ## Definition of done for a deployment
 
-- `cortex health --json` reports the expected scope and model ids.
+- `cortex health --json` reports the expected scope and model ids, including
+`capabilities.ocr` when external OCR is configured (or its `ocr_config_error`
+reason when misconfigured).
 - `cortex verify` passes on every scope that serves traffic.
 - A keyed daemon rejects an unkeyed request with `401`.
 - An agent principal cannot approve its own belief.

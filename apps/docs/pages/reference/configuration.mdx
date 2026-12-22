@@ -1,6 +1,6 @@
 ---
 title: Configuration
-description: Every CORTEX_* environment variable Cortex reads — identity, access, CLI daemon target, ingest (100 MB per-file cap), shared provider, embedder, reranker, LLM graph enrichment, builder, the optional vision role, decision model and retrieval knobs — plus the strict environment budget and the query-adaptive options that live on typed objects instead of variables.
+description: Every CORTEX_* environment variable Cortex reads — identity, access, CLI daemon target, ingest (100 MB per-file cap), shared provider, embedder, reranker, LLM graph enrichment, builder, the optional vision and external OCR roles, decision model and retrieval knobs — plus the strict environment budget and the query-adaptive options that live on typed objects instead of variables.
 ---
 
 Cortex is configured by environment and flags, never by a config file or a
@@ -266,6 +266,54 @@ Programmatic deployments use `CortexHttpOptions.vision`
 (`{ model?, baseUrl?, apiKey?, concurrency? }`), which overrides the environment
 per process and adds zero variables.
 
+## OCR (external page extraction)
+
+OCR is an optional, env-only admin opt-in role for scanned and mixed PDFs plus
+explicit standalone-image OCR. Unset `CORTEX_OCR_MODEL` means **OFF**: zero
+sockets and zero fallback to the builder, LLM or vision role. A dedicated
+`CORTEX_OCR_BASE_URL` is required alongside `CORTEX_OCR_MODEL` (the shared
+`CORTEX_LLM_*` pair is never inherited), so document page images are never
+accidentally sent to a general-purpose LLM provider.
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `CORTEX_OCR_MODEL` | unset | Enables external OpenAI-compatible OCR (`POST {base}/chat/completions`) |
+| `CORTEX_OCR_BASE_URL` | unset | Dedicated endpoint base URL; required when `CORTEX_OCR_MODEL` is set |
+| `CORTEX_OCR_API_KEY` | unset | Optional Bearer token; never logged, stored or echoed; omitted if blank |
+| `CORTEX_OCR_PROFILE` | auto | Request/response profile: `nemotron-parse` for models matching `/nemotron.*parse/i`, else `generic-markdown` |
+| `CORTEX_OCR_CONCURRENCY` | `4` | Instance-wide concurrent page request cap, range `1`–`32` |
+| `CORTEX_OCR_DPI` | `150` | `pdftoppm` render DPI for external OCR, range `72`–`400` |
+| `CORTEX_OCR_MAX_PAGES` | `200` | Max PDF pages sent to external OCR per document, range `1`–`1000` |
+| `CORTEX_OCR_TIMEOUT_MS` | `60000` | Per-page HTTP request timeout, range `1000`–`600000` |
+| `CORTEX_OCR_PROMPT` | profile prompt | Optional prompt override for custom OpenAI-compatible OCR models |
+
+PDF extraction order is `Docling → pdftotext -layout (with page-aware OCR rescue
+for scanned/unusable pages in mixed PDFs that have embedded images) → pure-JS
+FlateDecode + ToUnicode CMap → opt-in OCR (external endpoint when configured,
+deterministic fallback to local pdftoppm + tesseract, then fail-closed)`.
+Native-text PDFs with readable pages trigger zero OCR calls. The
+`nemotron-parse` profile sends the image data URI first and the exact Nemotron
+prompt second (`max_tokens: 4096`, `temperature: 0.01`), strips layout tags
+(`<x_...>`, `<y_...>`, `<class_...>`) into clean Markdown headings and text,
+and preserves LaTeX tables (`\begin{tabular}...`) and `## Page N` markers for
+`EvidenceLocator` citations.
+
+Evidence provenance carries `ocr: true`, `ocrSource: "endpoint" | "local" | "mixed"`,
+`ocrModel`, `ocrProfile`, `ocrDpi`, `pages`, `ocrPages` and `nativeTextPages` —
+origin-only or model-only, never URLs or keys. Standalone PNG/JPEG OCR runs
+only on an explicit `ocr: true` in raw ingest, after EXIF/metadata stripping
+(`cleanBytes`), preserving media identity and bytes, and fails soft with a
+warning if OCR fails.
+
+`/health` reports the role additively under `capabilities.ocr`:
+`{ configured, model, profile, concurrency, dpi, maxPages }`, with optional
+`reason: "ocr_config_error"` on misconfiguration. The block is O(1),
+zero-syscall and zero-network, never leaks a URL or key, and follows the same
+additive rule as `capabilities.vision` and `capabilities.docling`. When OCR ran
+for an ingest, the job status carries optional `ocr` stats `{ pagesRequested,
+pagesCompleted, pagesFailed, pagesLocalFallback, modelCalls, inputTokens,
+outputTokens, elapsedMs }`.
+
 ## Decision model
 
 | Variable | Default | Meaning |
@@ -344,6 +392,15 @@ four names — `CORTEX_VISION_MODEL`, `CORTEX_VISION_BASE_URL`,
 `CORTEX_VISION_API_KEY`, `CORTEX_VISION_CONCURRENCY` — and nothing else. The
 three core lights and the query-adaptive release keep their existing budget, and
 a stack that never captions an image reads none of the four.
+
+The optional external OCR role is independently budgeted the same way: it adds
+exactly nine names — `CORTEX_OCR_MODEL`, `CORTEX_OCR_BASE_URL`,
+`CORTEX_OCR_API_KEY`, `CORTEX_OCR_PROFILE`, `CORTEX_OCR_CONCURRENCY`,
+`CORTEX_OCR_DPI`, `CORTEX_OCR_MAX_PAGES`, `CORTEX_OCR_TIMEOUT_MS` and
+`CORTEX_OCR_PROMPT` — and nothing else. The core 24-variable budget, the three
+core lights, the query-adaptive release and the vision budget keep their
+existing budget unchanged, and a stack with `CORTEX_OCR_MODEL` unset reads none
+of the nine and opens zero sockets.
 
 `/health` surfaces the release additively — every field below is new and nothing
 existing changed shape: `router` (`{ enabled, defaultTau }`, where `enabled`
