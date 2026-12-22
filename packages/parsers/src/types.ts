@@ -6,6 +6,10 @@
  * v2's structural chunker, `recordEvidence()` and Auto-KG extraction.
  */
 
+import type { OcrClient } from "./ocr-client.ts";
+import type { OcrRoleConfig } from "./ocr-config.ts";
+import type { OcrRunStats, PdfPageRenderer } from "./ocr-render.ts";
+
 export type DocumentFormat =
   | "markdown"
   | "text"
@@ -175,6 +179,23 @@ export interface ParseOptions {
    * opt in explicitly.
    */
   allowLocalOcr?: boolean;
+  /**
+   * Explicit external OCR configuration, or `false` to forbid external OCR
+   * even when `CORTEX_OCR_MODEL` is present in `process.env`. When omitted,
+   * the OCR role is resolved lazily from the environment only if OCR is needed.
+   */
+  ocrConfig?: OcrRoleConfig | false;
+  /**
+   * Optional pre-built external OCR client (shares an instance concurrency
+   * limiter, or acts as a mock in hermetic tests).
+   */
+  ocrClient?: OcrClient;
+  /** Optional telemetry callback invoked whenever OCR executes. */
+  onOcrStats?: (stats: OcrRunStats) => void;
+  /** Injectable PDF page renderer (hermetic tests, custom sandboxes). */
+  pdfPageRenderer?: PdfPageRenderer;
+  /** Set to `false` to disable page-level mixed-PDF OCR rescue (default on with `allowLocalOcr`). */
+  allowMixedPageOcr?: boolean;
   /** Maximum XML element nesting depth before parsing stops (default 64). */
   maxXmlDepth?: number;
   /** Maximum number of XML elements before parsing stops (default 50_000). */

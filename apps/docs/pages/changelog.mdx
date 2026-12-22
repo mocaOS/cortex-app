@@ -7,6 +7,22 @@ All notable changes to Cortex are documented here, organized by date.
 
 ---
 
+## December 22, 2026
+
+### External OCR role, Nemotron Parse profile & mixed-PDF page-aware rescue
+
+- **Dedicated opt-in external OCR role (`CORTEX_OCR_*`):** added an independent, environment-only OCR capability (`CORTEX_OCR_MODEL`, dedicated `CORTEX_OCR_BASE_URL`, optional `CORTEX_OCR_API_KEY`, `CORTEX_OCR_PROFILE`, `CORTEX_OCR_CONCURRENCY`, `CORTEX_OCR_DPI`, `CORTEX_OCR_MAX_PAGES`, `CORTEX_OCR_TIMEOUT_MS`, `CORTEX_OCR_PROMPT`) in `@mocaos/cortex-parsers` and `@mocaos/cortex`. When `CORTEX_OCR_MODEL` is unset, Cortex opens zero OCR sockets and preserves existing behavior; it never falls back to `CORTEX_LLM_BASE_URL` or general-purpose LLM providers so document page images cannot leak unintentionally.
+- **Nemotron Parse & generic Markdown profiles with bounded transport:** `OpenAICompatibleOcrClient` implements the OpenAI `/chat/completions` multimodal contract (`image_url` data URI first, prompt second, `max_tokens: 4096`, `temperature: 0.01`), strips `<x_…>`, `<y_…>`, and `<class_…>` layout tokens into clean headings and lists while preserving LaTeX `\begin{tabular}` tables and `## Page N` citation markers, bounds headers + body reads (4 MiB cap) under per-page `CORTEX_OCR_TIMEOUT_MS` and a shared whole-document deadline, shares one `OcrConcurrencyLimiter` per engine (releasing slots during retry backoff), honours numeric and HTTP-date `Retry-After` on 429/5xx, and never retries non-429 4xx responses.
+- **Mixed-PDF page-aware OCR & deterministic local fallback:** multi-page PDFs combining native text pages with scanned/garbled image pages now render and OCR only the unreadable pages (gated by `/Subtype /Image` detection so image-free PDFs with blank pages trigger zero OCR calls), merging native and rescued pages in strict ascending order with `## Page N` `EvidenceLocator` citations. Full-scan and mixed-page external OCR fall back deterministically to bounded local `pdftoppm` + `tesseract` and fail closed on garbled output while keeping `assessPdfTextQuality()` compatible with numeric-heavy LaTeX currency tables.
+
+### Standalone image OCR, `/health` capability, CLI parity & benchmark suite
+
+- **Explicit standalone PNG/JPEG OCR & provenance:** `POST /v1/ingest/batch` and `POST /v1/ingest/dir` run bounded OCR on standalone PNG/JPEG uploads only when explicit `ocr: true` is passed, operating strictly on EXIF-stripped `cleanBytes` (L1.5), preserving media bytes, hashes, and replay `evidenceId`, and failing soft with warnings if OCR fails. PDF and image evidence stamp non-secret provenance (`ocr`, `ocrSource`, `ocrModel`, `ocrProfile`, `ocrDpi`, `ocrPages`, `nativeTextPages`).
+- **Observability, CLI & deployment parity:** `GET /health` exposes an additive, zero-syscall, secret-free `capabilities.ocr` block; ingest jobs report per-job `ocr` telemetry (`pagesRequested`, `pagesCompleted`, `pagesFailed`, `pagesLocalFallback`, `modelCalls`, `inputTokens`, `outputTokens`, `elapsedMs`) only when OCR ran; `cortex ingest-file --ocr`, local and remote `cortex ingest-dir --ocr`, and `cortex serve --env-file` share one consolidated OCR pipeline; both Coolify Docker Compose templates pass `CORTEX_OCR_*` and switch `DOCLING_SERVICE_URL` to `${DOCLING_SERVICE_URL-…}` so explicit empty `DOCLING_SERVICE_URL=` cleanly disables Docling in favor of native extraction + external OCR.
+- **36-document OCR benchmark suite (`evals/ocr-benchmark`):** added a deterministic synthetic 8-category corpus, CER/WER/critical-field/table-cell/tag-contamination/downstream-retrieval metrics, and offline CI + opt-in `--live` paired runner. Verified live against `Nemotron-3.5-Parse` at 150 DPI (`C=4`): **0.0412 vs 0.1338** mean CER (`−69.2%`), **100% vs 89.2%** critical fields, **100% vs 75.0%** table cells, **261.0 vs 46.7** pages/min (**5.6×** throughput), **0** layout tags, **0** OCR calls on native controls, and **`+4.2 pp`** complete grounded context on downstream Cortex recall (`paired-scores` `p = 3e-06`).
+
+---
+
 ## December 19, 2026 (v2.1.4)
 
 **Release [`v2.1.4`](https://github.com/mocaOS/cortex-app/releases/tag/v2.1.4)** — bundles today's `v2.1.2` → `v2.1.4` Hermes Agent v1.0.7 hardening, OB-17 multi-scope install, Cortex skills overhaul, large-corpus stability, vision recovery, read-latency, and Inspector load-time improvements:

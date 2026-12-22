@@ -49,6 +49,10 @@ image-only PDFs, pick what fits the deployment:
   `cortex ingest-dir <dir|zip> --daemon <url> --local-parse --ocr` on a machine that has its own
   OCR stack. The `--local-parse` flag keeps parsing on the ingest client and `--ocr` enables it for
   rasters.
+- **(d) Use the optional external OCR role** via `CORTEX_OCR_MODEL` + `CORTEX_OCR_BASE_URL` (and
+  `CORTEX_OCR_API_KEY` if needed). In Compose, also set `DOCLING_SERVICE_URL=` (explicit empty) to
+  disable the bundled Docling sidecar so scanned/mixed PDFs go through native extraction + external
+  OCR.
 
 Text-native extraction keeps working in every shape, so a text PDF never needs Docling; Docling is
 only for layout/tables and heavy OCR.
@@ -76,9 +80,11 @@ The compose file starts a second service, `docling`
 (`quay.io/docling-project/docling-serve-cpu:latest`) — the official Docling conversion server for OCR
 and layout analysis of scanned or complex PDFs. Cortex calls it over the compose network at
 `DOCLING_SERVICE_URL`, which this compose file defaults to
-`http://docling:5001/v1/convert/file`. Remove the `docling` service and its `DOCLING_SERVICE_URL`
-line to run daemon-only: text-native extraction still works, and scanned PDFs fall back to the
-image's bundled bounded local OCR (`pdftoppm` + `tesseract -l deu+eng`).
+`http://docling:5001/v1/convert/file`. Setting `DOCLING_SERVICE_URL=` (explicit empty) disables
+Docling without editing the compose file: scanned and mixed PDFs then use native extraction plus the
+external OCR role (`CORTEX_OCR_*`) when configured. Remove the `docling` service and its
+`DOCLING_SERVICE_URL` line to run daemon-only: text-native extraction still works, and scanned PDFs
+fall back to the image's bundled bounded local OCR (`pdftoppm` + `tesseract -l deu+eng`).
 
 - **Model cache persists.** Docling downloads its layout/OCR weights into `/root/.cache`, mounted as
   the named `docling-models` volume, so a redeploy reuses them instead of downloading again.
@@ -159,6 +165,35 @@ hosts:
 | Rerank | `CORTEX_RERANK_BASE_URL`, `CORTEX_RERANK_API_KEY` |
 | Ingest (LLM graph) | `CORTEX_INGEST_BASE_URL`, `CORTEX_INGEST_API_KEY` |
 | Decision | `CORTEX_DECISION_BASE_URL`, `CORTEX_DECISION_API_KEY` |
+| Vision (image captions) | `CORTEX_VISION_BASE_URL`, `CORTEX_VISION_API_KEY`, `CORTEX_VISION_CONCURRENCY` |
+
+Optional per-role blocks, all commented out in `.env.example` and forwarded empty by both compose
+files (empty = off, zero network):
+
+```bash
+# Vision role — image captions (falls back to a vision-capable CORTEX_INGEST_MODEL when unset)
+CORTEX_VISION_MODEL=your-vision-model
+CORTEX_VISION_BASE_URL=https://your-vision-endpoint/v1   # optional; inherits shared pair when unset
+CORTEX_VISION_API_KEY=your-vision-key
+CORTEX_VISION_CONCURRENCY=4
+
+# External OCR role — scanned/mixed PDFs. Requires its own CORTEX_OCR_BASE_URL;
+# it never falls back to CORTEX_LLM_BASE_URL.
+CORTEX_OCR_MODEL=Nemotron-3.5-Parse
+CORTEX_OCR_BASE_URL=http://your-ocr-endpoint:8000/v1
+CORTEX_OCR_API_KEY=                       # optional
+CORTEX_OCR_PROFILE=nemotron-parse         # nemotron-parse | generic-markdown (auto-detected from model name when unset)
+CORTEX_OCR_CONCURRENCY=4
+CORTEX_OCR_DPI=150
+CORTEX_OCR_MAX_PAGES=200
+CORTEX_OCR_TIMEOUT_MS=60000
+CORTEX_OCR_PROMPT=                        # optional custom prompt override
+```
+
+To route scans to the external OCR role instead of the bundled Docling sidecar in Compose, set
+`DOCLING_SERVICE_URL=` to the explicit empty value: unset keeps the default
+`http://docling:5001/v1/convert/file`, while explicit empty disables Docling and sends scanned or
+mixed PDFs through native extraction + external OCR.
 
 Setting a remote model with no resolvable base URL fails fast at startup instead of silently
 dropping back to Tier A. `CORTEX_RERANK`, `CORTEX_BUILDER_*` and `CORTEX_ENRICH_CONCURRENCY` remain

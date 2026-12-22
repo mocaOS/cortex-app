@@ -32,7 +32,7 @@
  *    deleting the parent document scrubs the derived image evidence.
  */
 
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
 import {
   mkdirSync,
@@ -69,7 +69,23 @@ const dirs: string[] = [];
 const engines: CortexEngine[] = [];
 const servers: CortexHttpServer[] = [];
 
+const originalDoclingUrl = process.env.DOCLING_SERVICE_URL;
+const originalOcrModel = process.env.CORTEX_OCR_MODEL;
+const originalOcrBaseUrl = process.env.CORTEX_OCR_BASE_URL;
+
+beforeEach(() => {
+  delete process.env.DOCLING_SERVICE_URL;
+  delete process.env.CORTEX_OCR_MODEL;
+  delete process.env.CORTEX_OCR_BASE_URL;
+});
+
 afterEach(async () => {
+  if (originalDoclingUrl !== undefined) process.env.DOCLING_SERVICE_URL = originalDoclingUrl;
+  else delete process.env.DOCLING_SERVICE_URL;
+  if (originalOcrModel !== undefined) process.env.CORTEX_OCR_MODEL = originalOcrModel;
+  else delete process.env.CORTEX_OCR_MODEL;
+  if (originalOcrBaseUrl !== undefined) process.env.CORTEX_OCR_BASE_URL = originalOcrBaseUrl;
+  else delete process.env.CORTEX_OCR_BASE_URL;
   for (const server of servers.splice(0)) {
     server.server.closeAllConnections?.();
     await server.close().catch(() => undefined);
@@ -549,7 +565,7 @@ describe("unknown binary and scanned-document refusals", () => {
   });
 
   test("a scanned PDF fails honestly instead of indexing a placeholder", async () => {
-    const runtime = await startServer();
+    const runtime = await startServer({ allowLocalOcr: false });
     const accepted = await uploadForm(runtime.url, [
       { name: "scan.pdf", bytes: buildScannedPdf(), type: "application/pdf" },
     ]);

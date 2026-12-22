@@ -142,6 +142,7 @@ import {
   type ConnectorSourceRecord,
 } from "@mocaos/cortex-connectors";
 import {
+  assessPdfTextQuality,
   createDefaultLoaderRegistry,
   DEFAULT_MAX_BYTES,
   detectCodeLanguage,
@@ -234,6 +235,22 @@ import {
   type VisionConfigOption,
   type VisionRoleConfig,
 } from "./vision-config.ts";
+import {
+  createEmptyOcrStats,
+  createOcrClient,
+  mergeOcrStats,
+  ocrCapabilityStatus,
+  pickSafePdfOcrMetadata,
+  resolveOcrConfig,
+  runImageOcr,
+  type OcrCapabilityStatus,
+  type OcrClient,
+  type OcrConfigOption,
+  type OcrEnv,
+  type OcrRoleConfig,
+  type OcrRunStats,
+  type PdfPageRenderer,
+} from "./ocr-config.ts";
 
 type JsonObject = Record<string, unknown>;
 
@@ -392,6 +409,19 @@ export interface CortexHttpOptions {
    * tests point it at a scripted endpoint instead of a real provider.
    */
   visionFetchImpl?: typeof fetch;
+  /**
+   * Merged operator environment (e.g. from `cortex serve --env-file`). Defaults
+   * to `process.env` when omitted.
+   */
+  env?: OcrEnv;
+  /** Explicit external OCR override; `false` disables external OCR from env. */
+  ocr?: OcrConfigOption | false;
+  /** Injected external OCR client (hermetic tests / shared limiter). */
+  ocrClient?: OcrClient;
+  /** Injected fetch for the external OCR client (hermetic tests). */
+  ocrFetchImpl?: typeof fetch;
+  /** Injected PDF page renderer for external OCR (hermetic tests). */
+  ocrPageRenderer?: PdfPageRenderer;
 }
 
 export interface CortexHttpContext {
@@ -4770,14 +4800,75 @@ function envFlag(name: string): boolean {
 }
 
 /**
+ * The external OCR role resolved once per engine.
+ *
+ * One `OcrClient` (and therefore one concurrency limiter) is shared by every
+ * simultaneous ingest job on that engine. Resolution is O(1) and in-memory; a
+ * configuration error is captured so `/health` stays honest and never throws.
+ */
+interface OcrRuntime {
+  config?: OcrRoleConfig;
+  client?: OcrClient;
+  configError?: string;
+}
+
+const OCR_RUNTIMES = new WeakMap<CortexEngine, OcrRuntime>();
+
+function ocrRuntime(ctx: CortexHttpContext): OcrRuntime {
+  const cached = OCR_RUNTIMES.get(ctx.engine);
+  if (cached) return cached;
+  const runtime: OcrRuntime = {};
+  const injected = ctx.options?.ocrClient;
+  if (injected !== undefined) {
+    runtime.config = injected.config;
+    runtime.client = injected;
+  } else if (ctx.options?.ocr !== false) {
+    try {
+      const config = resolveOcrConfig(ctx.options?.env ?? process.env, ctx.options?.ocr);
+      if (config !== undefined) {
+        runtime.config = config;
+        runtime.client = createOcrClient({
+          config,
+          ...(ctx.options?.ocrFetchImpl !== undefined
+            ? { fetchImpl: ctx.options.ocrFetchImpl }
+            : {}),
+        });
+      }
+    } catch (error) {
+      runtime.configError = error instanceof Error ? error.message : String(error);
+    }
+  }
+  OCR_RUNTIMES.set(ctx.engine, runtime);
+  return runtime;
+}
+
+function ocrCapability(ctx: CortexHttpContext): OcrCapabilityStatus {
+  const runtime = ocrRuntime(ctx);
+  if (runtime.configError !== undefined) {
+    return ocrCapabilityStatus(undefined, "ocr_config_error");
+  }
+  return ocrCapabilityStatus(runtime.config);
+}
+
+function configuredDoclingUrl(ctx: CortexHttpContext): string | undefined {
+  const raw =
+    ctx.options?.env !== undefined && "DOCLING_SERVICE_URL" in ctx.options.env
+      ? (ctx.options.env.DOCLING_SERVICE_URL ?? "").trim()
+      : process.env.DOCLING_SERVICE_URL?.trim();
+  return raw !== undefined && raw.length > 0 ? raw : undefined;
+}
+
+/**
  * Additive role blocks reported next to the three lights.
  *
- * Both are O(1) and syscall-free: `docling.configured` reads one environment
- * string, and the vision verdict is the registry's cached one (never a probe).
+ * All are O(1) and syscall-free: `docling.configured` reads one environment
+ * string, the vision verdict is the registry's cached one (never a probe), and
+ * the OCR verdict maps the engine's resolved role without any network hop.
  */
 interface RoleCapabilities {
   vision?: VisionCapabilityStatus;
   docling?: { configured: boolean };
+  ocr?: OcrCapabilityStatus;
 }
 
 function roleCapabilities(ctx: CortexHttpContext, always: boolean): RoleCapabilities {
@@ -4795,8 +4886,10 @@ function roleCapabilities(ctx: CortexHttpContext, always: boolean): RoleCapabili
   ) {
     out.vision = vision;
   }
-  const docling = { configured: Boolean(process.env.DOCLING_SERVICE_URL?.trim()) };
+  const docling = { configured: configuredDoclingUrl(ctx) !== undefined };
   if (always || docling.configured) out.docling = docling;
+  const ocr = ocrCapability(ctx);
+  if (always || ocr.configured || ocr.reason === "ocr_config_error") out.ocr = ocr;
   return out;
 }
 
@@ -5537,6 +5630,7 @@ function ingestUnifiedLiveView(job: IngestJob, durable?: DaemonJobRecord): JsonO
         skippedFiles: job.skippedFiles,
         ...(job.graphEntities !== undefined ? { graphEntities: job.graphEntities } : {}),
         ...(job.graphRelations !== undefined ? { graphRelations: job.graphRelations } : {}),
+        ...(job.ocr !== undefined ? { ocr: { ...job.ocr } } : {}),
       }
     : null;
   const error = job.errors[0]?.message;
@@ -8814,6 +8908,14 @@ export interface IngestJob {
   graphBuildElapsedMs?: number;
   /** Set when graph promotion failed; the evidence itself is still committed. */
   graphBuildError?: string;
+  /** Aggregate OCR telemetry for this job; absent when no OCR executed. */
+  ocr?: OcrRunStats;
+}
+
+function recordJobOcrStats(job: IngestJob, stats: OcrRunStats): void {
+  if (stats.pagesRequested <= 0) return;
+  if (job.ocr === undefined) job.ocr = createEmptyOcrStats();
+  mergeOcrStats(job.ocr, stats);
 }
 
 interface IngestUploadFile {
@@ -9149,13 +9251,14 @@ interface PreparedIngestEvidence {
  * embedded as base64 in the encrypted payload. `cryptoShred: true` means
  * `forget(cryptoShred: true)` destroys the media key with the text.
  */
-function preparedImageInput(
+async function preparedImageInput(
   name: string,
   bytes: Uint8Array,
   mimeType: SupportedImageMimeType,
   scopeId: string,
   sourceUri: string,
-): PreparedIngestEvidence {
+  options: IngestParseOptions = { maxFileBytes: INGEST_MAX_FILE_BYTES },
+): Promise<PreparedIngestEvidence> {
   assertImageUploadSize(name, bytes, mimeType);
   const parsed = parseImageMedia(bytes, name, {
     mimeType,
@@ -9183,6 +9286,37 @@ function preparedImageInput(
     ...(parsed.height !== undefined ? { height: parsed.height } : {}),
     strippedSegments: parsed.strippedSegments,
   };
+  let content = caption;
+  const warnings: string[] = [];
+  const imageOcrMime =
+    mimeType === "image/png" || mimeType === "image/jpeg" ? mimeType : undefined;
+  if (options.explicitOcr === true && imageOcrMime !== undefined) {
+    const ocrResult = await runImageOcr(parsed.cleanBytes, imageOcrMime, {
+      ...(options.ocrClient !== undefined ? { client: options.ocrClient } : {}),
+      allowLocalFallback: true,
+      ...(options.signal !== undefined ? { signal: options.signal } : {}),
+      qualityCheck: assessPdfTextQuality,
+    });
+    if (ocrResult.stats.pagesRequested > 0) options.onOcrStats?.(ocrResult.stats);
+    if (ocrResult.markdown.trim().length > 0 && ocrResult.source !== "none") {
+      content = `${caption}\n\n${ocrResult.markdown}`;
+      metadata.ocr = true;
+      metadata.ocrSource = ocrResult.source;
+      if (ocrResult.source === "endpoint" && options.ocrClient !== undefined) {
+        metadata.ocrModel = options.ocrClient.config.model;
+        metadata.ocrProfile = options.ocrClient.config.profile;
+      }
+    }
+    for (const warning of ocrResult.warnings) {
+      if (typeof warning === "string" && warning.length > 0) warnings.push(warning);
+    }
+    if (warnings.length > 0) {
+      const existing = Array.isArray(metadata.warnings)
+        ? (metadata.warnings as string[]).filter((entry) => typeof entry === "string")
+        : [];
+      metadata.warnings = [...existing, ...warnings];
+    }
+  }
   // Media-aware identity. The caption alone collides for two different images
   // with the same filename and dimensions; the stripped media hash makes them
   // distinct while a byte-identical re-upload stays idempotent.
@@ -9199,8 +9333,8 @@ function preparedImageInput(
       scopeId,
       evidenceId,
       // Caption/title is the text stand-in a text-only embedder sees; a VL
-      // embedder sees the image plus this caption.
-      content: caption,
+      // embedder sees the image plus this caption and any OCR transcription.
+      content,
       sourceClass: "bulk_upload",
       sourceUri,
       metadata,
@@ -9219,6 +9353,7 @@ function preparedImageInput(
       ...(parsed.height !== undefined ? { height: parsed.height } : {}),
       caption,
       strippedSegments: parsed.strippedSegments,
+      ...(warnings.length > 0 ? { warnings } : {}),
     },
   };
 }
@@ -9229,6 +9364,18 @@ interface IngestParseOptions {
   maxFileBytes: number;
   /** Opt-in bounded local OCR for scanned PDFs (`ocr: true` / daemon default). */
   allowLocalOcr?: boolean;
+  /** Resolved Docling endpoint (merged operator env, already trimmed). */
+  doclingUrl?: string;
+  /** True only when the caller explicitly asked for OCR (`ocr: true`). */
+  explicitOcr?: boolean;
+  /** Shared external OCR client for this engine (one limiter per engine). */
+  ocrClient?: OcrClient;
+  /** Explicit OCR config, or `false` to forbid env resolution. */
+  ocrConfig?: OcrRoleConfig | false;
+  /** Injectable PDF page renderer (hermetic tests). */
+  ocrPageRenderer?: PdfPageRenderer;
+  /** Telemetry sink for the owning ingest job. */
+  onOcrStats?: (stats: OcrRunStats) => void;
 }
 
 /**
@@ -9302,9 +9449,9 @@ async function evidenceInputsForFile(
 ): Promise<PreparedIngestEvidence[]> {
   const imageMime = uploadImageMimeType(name, mimeType);
   if (imageMime !== undefined) {
-    return [preparedImageInput(name, bytes, imageMime, scopeId, sourceUri)];
+    return [await preparedImageInput(name, bytes, imageMime, scopeId, sourceUri, options)];
   }
-  const doclingUrl = process.env.DOCLING_SERVICE_URL;
+  const doclingUrl = options.doclingUrl?.trim() ?? "";
   // Tracked code files route through the deterministic Code-as-Graph loader so
   // an upload carries symbols, imports and call edges as structured metadata.
   const codeLanguage = detectCodeLanguage(name);
@@ -9315,8 +9462,14 @@ async function evidenceInputsForFile(
         ? await parseDocument(bytes, name, {
             maxBytes: options.maxFileBytes,
             ...(options.signal !== undefined ? { signal: options.signal } : {}),
-            ...(doclingUrl ? { doclingUrl } : {}),
+            doclingUrl,
             ...(options.allowLocalOcr === true ? { allowLocalOcr: true } : {}),
+            ...(options.ocrClient !== undefined ? { ocrClient: options.ocrClient } : {}),
+            ...(options.ocrConfig !== undefined ? { ocrConfig: options.ocrConfig } : {}),
+            ...(options.ocrPageRenderer !== undefined
+              ? { pdfPageRenderer: options.ocrPageRenderer }
+              : {}),
+            ...(options.onOcrStats !== undefined ? { onOcrStats: options.onOcrStats } : {}),
           })
         : await createDefaultLoaderRegistry().parse({
             input: bytes,
@@ -9357,6 +9510,7 @@ async function evidenceInputsForFile(
     format: parsed.format,
     title: parsed.title,
     sha256: parsed.sha256,
+    ...(parsed.format === "pdf" ? pickSafePdfOcrMetadata(parsed.metadata) : {}),
     ...(codeLanguage !== "unknown" ? parsed.metadata : {}),
     ...(warnings.length > 0 ? { warnings } : {}),
   };
@@ -9906,6 +10060,9 @@ async function runIngestJob(
       mimeType?: string,
     ): Promise<void> => {
       const sourceUri = spec.sourceUri(name);
+      const doclingUrl = configuredDoclingUrl(ctx);
+      const enablePdfOcr = spec.ocr ?? ctx.options?.allowLocalOcr ?? (doclingUrl ? false : true);
+      const ocrRt = ocrRuntime(ctx);
       const inputs = await evidenceInputsForFile(
         name,
         bytes,
@@ -9916,11 +10073,15 @@ async function runIngestJob(
         {
           signal,
           maxFileBytes: spec.maxFileBytes,
-          ...((spec.ocr ??
-            ctx.options?.allowLocalOcr ??
-            (process.env.DOCLING_SERVICE_URL ? false : true))
-            ? { allowLocalOcr: true }
+          doclingUrl: doclingUrl ?? "",
+          allowLocalOcr: enablePdfOcr,
+          explicitOcr: spec.ocr === true,
+          ...(ocrRt.client !== undefined ? { ocrClient: ocrRt.client } : {}),
+          ocrConfig: ocrRt.client !== undefined ? ocrRt.client.config : false,
+          ...(ctx.options?.ocrPageRenderer !== undefined
+            ? { ocrPageRenderer: ctx.options.ocrPageRenderer }
             : {}),
+          onOcrStats: (stats) => recordJobOcrStats(job, stats),
         },
       );
       // Exact positional mapping (upload/directory order == job.items order),
@@ -10282,6 +10443,7 @@ async function runIngestJob(
         skippedFiles: job.skippedFiles,
         ...(job.graphEntities !== undefined ? { graphEntities: job.graphEntities } : {}),
         ...(job.graphRelations !== undefined ? { graphRelations: job.graphRelations } : {}),
+        ...(job.ocr !== undefined ? { ocr: { ...job.ocr } } : {}),
       },
       heartbeatAt: job.finishedAt,
       finishedAt: job.finishedAt,
@@ -10314,6 +10476,7 @@ function ingestJobProgress(job: IngestJob): JsonObject {
     ...(job.currentFile !== undefined ? { currentFile: job.currentFile } : {}),
     ...(elapsedMs !== undefined ? { elapsedMs } : {}),
     ...(ingestEtaMs(job, elapsedMs) !== undefined ? { etaMs: ingestEtaMs(job, elapsedMs) } : {}),
+    ...(job.ocr !== undefined ? { ocr: { ...job.ocr } } : {}),
   };
 }
 
@@ -10617,6 +10780,12 @@ function durableIngestJobBody(record: DaemonJobRecord): JsonObject {
     typeof record.result === "object" && record.result !== null
       ? (record.result as JsonObject)
       : {};
+  const ocr =
+    typeof progress["ocr"] === "object" && progress["ocr"] !== null
+      ? progress["ocr"]
+      : typeof result["ocr"] === "object" && result["ocr"] !== null
+        ? result["ocr"]
+        : undefined;
   const count = (key: string): number => {
     const value = progress[key] ?? result[key] ?? 0;
     return typeof value === "number" ? value : 0;
@@ -10646,6 +10815,7 @@ function durableIngestJobBody(record: DaemonJobRecord): JsonObject {
     ...(record.heartbeatAt !== undefined ? { heartbeatAt: record.heartbeatAt } : {}),
     ...(record.finishedAt !== undefined ? { finishedAt: record.finishedAt } : {}),
     progress,
+    ...(ocr !== undefined ? { ocr } : {}),
     ...(record.error ? { error: record.error } : {}),
     durable: true,
   };
@@ -12181,7 +12351,7 @@ function visionRuntime(ctx: CortexHttpContext): VisionRuntime {
   const runtime: VisionRuntime = { registry };
   try {
     const config = resolveVisionConfig(
-      process.env,
+      ctx.options?.env ?? process.env,
       ctx.options?.builderLlm,
       ctx.options?.vision ?? {},
     );

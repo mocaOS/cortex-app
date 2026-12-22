@@ -374,6 +374,7 @@ describe("docling-first short-circuit", () => {
     const parsed = await pdfToMarkdown(singlePagePdf(PDF_TEXT), "report.pdf", {
       doclingUrl: "http://docling:5001",
       doclingTimeoutMs: 10,
+      allowLocalPdfToText: false,
     });
 
     expect(parsed.warnings.some((warning) => warning.includes("timed out after 10ms"))).toBe(true);
