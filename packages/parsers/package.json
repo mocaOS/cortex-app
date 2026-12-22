@@ -1,6 +1,6 @@
 {
   "name": "@mocaos/cortex-parsers",
-  "version": "2.1.4",
+  "version": "2.1.5",
   "type": "module",
   "description": "Cortex v2 zero-native-dependency document parsers — institutional files to clean structured Markdown in milliseconds",
   "license": "Apache-2.0",

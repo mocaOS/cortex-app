@@ -836,7 +836,7 @@ export function buildClashEvalManifest(
   const manifest = buildBenchmarkManifest({
     gitCommit: options.gitCommit,
     gitDirty: options.gitDirty ?? false,
-    cortexVersion: options.cortexVersion ?? "2.1.4",
+    cortexVersion: options.cortexVersion ?? "2.1.5",
     executedAt: options.executedAt ?? evaluation.executedAt,
     profile: options.profile ?? "external",
     status,

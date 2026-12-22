@@ -3,7 +3,7 @@ name: release-packages
 # Distribution gate for the five publishable `@mocaos/*` npm packages and the
 # `mocaos-cortex` PyPI wheel.
 #
-# Triggered ONLY by a semver release tag (`v2.1.4`) or by a
+# Triggered ONLY by a semver release tag (`v2.1.5`) or by a
 # manual dispatch, which defaults to `dry_run: true`. A branch push must never
 # publish anything: the npm/PyPI artefact has to be traceable to an immutable
 # tag, and `main` still carries v1 while `v2` is promoted (see
@@ -451,6 +451,13 @@ jobs:
 
             - npm: [`@mocaos/cortex`](https://www.npmjs.com/package/@mocaos/cortex), `@mocaos/cortex-core`, `@mocaos/cortex-mcp`, `@mocaos/cortex-client`, `@mocaos/cortex-pi`
             - PyPI: [`mocaos-cortex`](https://pypi.org/project/mocaos-cortex/) (zero-dependency Python SDK)
+
+            ## Highlights in `v2.1.5` — External OCR Role, Nemotron Parse Profile & Mixed-PDF Rescue
+
+            - **Dedicated opt-in OCR role (`CORTEX_OCR_*`) & Nemotron Parse profile:** Configure any OpenAI-compatible multimodal OCR endpoint (`CORTEX_OCR_MODEL`, dedicated `CORTEX_OCR_BASE_URL`, optional `CORTEX_OCR_API_KEY`, `CORTEX_OCR_PROFILE`, `CORTEX_OCR_CONCURRENCY`, `CORTEX_OCR_DPI`, `CORTEX_OCR_MAX_PAGES`, `CORTEX_OCR_TIMEOUT_MS`, `CORTEX_OCR_PROMPT`). Leaving `CORTEX_OCR_MODEL` unset keeps zero external OCR network calls and never falls back to `CORTEX_LLM_BASE_URL` or general-purpose LLM roles. Built-in `nemotron-parse` and `generic-markdown` profiles send the verified image-first `/chat/completions` payload (`max_tokens: 4096`, `temperature: 0.01`), strip `<x_…>`, `<y_…>`, and `<class_…>` layout tags into clean headings and lists, and preserve LaTeX `\begin{tabular}` tables and `## Page N` citation markers. Bounded transport uses a shared per-engine `OcrConcurrencyLimiter` (releasing slots during retry backoff), 4 MiB response body cap, per-page `CORTEX_OCR_TIMEOUT_MS` bounded by a shared document deadline, numeric + HTTP-date `Retry-After` on 429/5xx, strict non-retry on non-429 4xx, and deterministic fallback to local `pdftoppm` + `tesseract`.
+            - **Mixed-PDF page-aware rescue & explicit standalone image OCR:** Multi-page PDFs with both native text and scanned/garbled pages now OCR only the unreadable pages (gated on `/Subtype /Image` so blank pages in text-only PDFs trigger zero OCR calls) and merge all pages in strict ascending order for `EvidenceLocator` citations. Passing `ocr: true` on standalone PNG/JPEG ingest runs OCR strictly on EXIF-stripped `cleanBytes` (L1.5), preserves stored media bytes, hashes, and idempotent replay identity, and fails soft with warnings on OCR errors. Adds secret-free `capabilities.ocr` on `GET /health`, conditional `job.ocr` telemetry, `cortex ingest-file --ocr`, consolidated local/remote `cortex ingest-dir --ocr`, `--env-file` propagation, and `${DOCLING_SERVICE_URL-…}` explicit-empty Docling disable support in both Coolify Compose templates.
+            - **Verified OCR benchmark (`evals/ocr-benchmark`):** Added a deterministic 36-document bilingual DE/EN benchmark suite (8 categories, offline CI mode + opt-in `--live` paired runner). Live paired run (`Nemotron-3.5-Parse` @ 150 DPI, concurrency 4 vs local CPU Tesseract): mean CER **0.0412 vs 0.1338** (−69.2%), mean WER **0.0475 vs 0.1850** (−74.3%), critical fields **100.0% vs 89.2%**, table cells **100.0% vs 75.0%**, throughput **261.0 vs 46.7 pages/min** (**5.6×**), paired bootstrap `p = 3e-06` (`improved`), complete grounded context **87.5% vs 83.3%** (+4.2 pp), **0** layout tags, **0** OCR calls on native controls.
+            - **Also included since `v2.1.4`:** Aligned `repro-runner` manifests with `verify-submission` and isolated step outputs (`b590e370`), and archived PR #7's independent reproduction smoke submission while updating the reproductions ledger (`b65b479e`).
 
             ## Highlights in `v2.1.4` (including `v2.1.2`–`v2.1.3`)
 

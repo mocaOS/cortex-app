@@ -7,7 +7,9 @@ All notable changes to Cortex are documented here, organized by date.
 
 ---
 
-## December 22, 2026
+## December 22, 2026 (v2.1.5)
+
+**Release [`v2.1.5`](https://github.com/mocaOS/cortex-app/releases/tag/v2.1.5)** — opt-in external OCR role (`CORTEX_OCR_*`), Nemotron Parse profile, mixed-PDF page-aware rescue, explicit standalone image OCR, 36-document OCR benchmark suite, and independent reproduction kit alignment:
 
 ### External OCR role, Nemotron Parse profile & mixed-PDF page-aware rescue
 
@@ -20,6 +22,11 @@ All notable changes to Cortex are documented here, organized by date.
 - **Explicit standalone PNG/JPEG OCR & provenance:** `POST /v1/ingest/batch` and `POST /v1/ingest/dir` run bounded OCR on standalone PNG/JPEG uploads only when explicit `ocr: true` is passed, operating strictly on EXIF-stripped `cleanBytes` (L1.5), preserving media bytes, hashes, and replay `evidenceId`, and failing soft with warnings if OCR fails. PDF and image evidence stamp non-secret provenance (`ocr`, `ocrSource`, `ocrModel`, `ocrProfile`, `ocrDpi`, `ocrPages`, `nativeTextPages`).
 - **Observability, CLI & deployment parity:** `GET /health` exposes an additive, zero-syscall, secret-free `capabilities.ocr` block; ingest jobs report per-job `ocr` telemetry (`pagesRequested`, `pagesCompleted`, `pagesFailed`, `pagesLocalFallback`, `modelCalls`, `inputTokens`, `outputTokens`, `elapsedMs`) only when OCR ran; `cortex ingest-file --ocr`, local and remote `cortex ingest-dir --ocr`, and `cortex serve --env-file` share one consolidated OCR pipeline; both Coolify Docker Compose templates pass `CORTEX_OCR_*` and switch `DOCLING_SERVICE_URL` to `${DOCLING_SERVICE_URL-…}` so explicit empty `DOCLING_SERVICE_URL=` cleanly disables Docling in favor of native extraction + external OCR.
 - **36-document OCR benchmark suite (`evals/ocr-benchmark`):** added a deterministic synthetic 8-category corpus, CER/WER/critical-field/table-cell/tag-contamination/downstream-retrieval metrics, and offline CI + opt-in `--live` paired runner. Verified live against `Nemotron-3.5-Parse` at 150 DPI (`C=4`): **0.0412 vs 0.1338** mean CER (`−69.2%`), **100% vs 89.2%** critical fields, **100% vs 75.0%** table cells, **261.0 vs 46.7** pages/min (**5.6×** throughput), **0** layout tags, **0** OCR calls on native controls, and **`+4.2 pp`** complete grounded context on downstream Cortex recall (`paired-scores` `p = 3e-06`).
+
+### Independent reproduction kit & submission archive
+
+- **Reproduction manifest alignment & isolated step outputs (`b590e370`):** aligned `evals/credibility/src/repro-runner.ts` manifests with `evals/reproduce/verify-submission.ts` and isolated step outputs so zero-key smoke runs no longer dirty tracked result files.
+- **Archived PR #7 smoke submission (`b65b479e`):** archived the unedited Agent Embassy (`1OF1 Research`) independent reproduction smoke bundle under `evals/reproduce/submissions/2026-12-20-agent-embassy-smoke/` and updated the independent reproductions ledger (`apps/docs/pages/benchmarks/independent-reproductions.mdx`).
 
 ---
 

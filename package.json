@@ -1,6 +1,6 @@
 {
   "name": "cortex-v2",
-  "version": "2.1.4",
+  "version": "2.1.5",
   "private": true,
   "description": "Cortex v2 — Accountable Institutional Knowledge Graph for Agent Swarms",
   "license": "Apache-2.0",
