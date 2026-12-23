@@ -1,6 +1,33 @@
-# Cortex v2 — Wave 28 & Wave 29 Checkpoint
+# Cortex v2 — Wave 50 · Executable baseline
 
-**2026-12-23 · Planning only:** [Waves 50–55](../plans/2026-12-23-trustworthy-answers.md) are ready for a fresh implementation session. Begin at `preflight` on the current checkout; the branch and release instructions below are historical.
+**2026-12-23 · Local implementation.** The current session ends at Wave 50 by
+user request. Continue with **Wave 51** in a fresh session on this machine.
+Local commits only. [Specification](../docs/v2/23-TRUSTWORTHY-ANSWERS-AND-AGENT-CONTINUITY.md)
+· [plan](../plans/2026-12-23-trustworthy-answers.md) · [graph](../plans/2026-12-23-trustworthy-answers.graph.json).
+
+- Planning base `5d260a8f188c2b31bfa108280d47186e30a8938b`, product 2.1.5.
+  Run-local evidence: `.cortex/runs/w5055-2043/` (ignored on purpose). Read
+  `checkpoint.md`, `run.json`, `w50.json`, `freeze.json`, `gates.json` and
+  `continuation-inventory.json` there. The reviewed evaluation patch is pinned
+  separately from this checkpoint. Prior failed checks and review are retained.
+- **Result and scope:** the independent review cleared the local evaluation
+  harness after repair. Installed `--observe` reproduces the unrelated answer
+  on Node 22 and Bun with both URIs. The positive question returns the cited
+  policy. `--require` must turn green in Wave 51. Authored fixture receipts
+  are noncanonical; no live external protocols or sealed qualification ran.
+- **Regression baseline:** the unchanged 64/96 split measured 30/63 correct
+  abstentions, 1/13 false abstentions and 17/19 hard-negative false answers
+  at its calibrated point. Original prompts and embedded defaults measured
+  16/63 correct abstentions separately. For the 120 development questions,
+  ordinary recall retained 110/119 sufficient record sets and 109/119 visible
+  span sets. Candidate-pool and decision state were unavailable.
+- **Next action:** verify the local commit, run receipts and frozen hashes. Reuse
+  the six isolated Wave 51 inputs after validation, replay their test-only deltas
+  against the reviewed parent, then follow `inputs51 → a07 → check51 → a08 →
+  seal51`. Keep later work provisional. The remaining text below records past
+  sessions and is not a branch, release or deployment instruction.
+
+## Historical checkpoint — Wave 28 & Wave 29
 
 One current entry; predecessors are linked by commit, not appended. Wave 27 closed at
 `9f2eb6f`; the v2 Foundation closed at `4531992` → `d7a1544`. Machine state lives in

@@ -431,12 +431,14 @@ function deriveCanonicalEligible(params: {
   providerErrors: number;
   suites: readonly SuiteResultReceipt[];
   models: BenchmarkModelsReceipt;
+  flags?: Readonly<Record<string, BenchmarkFlagValue>>;
 }): boolean {
   if (params.profile === "smoke") return false;
+  if (params.flags?.fixture === true) return false;
   if (params.gitDirty) return false;
   if (params.providerErrors > 0) return false;
   if (params.runStatus !== "complete") return false;
-  if (params.suites.some((suite) => suite.status !== "complete")) return false;
+  if (!params.suites.length || params.suites.some((suite) => suite.status !== "complete")) return false;
   if (hasDegradedModelRole(params.models)) return false;
   return true;
 }
@@ -469,6 +471,7 @@ export function buildBenchmarkManifest(
     providerErrors: accounting.providerErrors,
     suites,
     models,
+    flags,
   });
   const body: Omit<BenchmarkManifest, "manifestSha256"> = {
     schema: BENCHMARK_MANIFEST_SCHEMA,
@@ -557,6 +560,9 @@ function isPrivateHost(hostname: string): boolean {
 
 function isPrivateUrl(raw: string): boolean {
   const trimmed = raw.replace(/[.,;:]+$/, "");
+  // `cortex://` is the registry's public-safe provenance scheme for
+  // Cortex-authored artifacts; its first path segment is not a hostname.
+  if (/^cortex:\/\/evals\//.test(trimmed)) return false;
   try {
     return isPrivateHost(new URL(trimmed).hostname);
   } catch {
@@ -1081,12 +1087,25 @@ export function verifyBenchmarkManifest(
     authoredSuites,
   );
 
+  const fixtureFlag =
+    isRecordValue(m.flags) && m.flags.fixture === true;
+  if (
+    fixtureFlag &&
+    ((Array.isArray(m.datasets) &&
+      m.datasets.some((entry) => isRecordValue(entry) && entry.origin === "external")) ||
+      (Array.isArray(m.suites) &&
+        m.suites.some((entry) => isRecordValue(entry) && entry.origin === "external")))
+  ) {
+    errors.push("fixture manifests must not contain external-origin datasets or suites");
+  }
   const expectedCanonicalEligible =
     m.profile !== "smoke" &&
+    !fixtureFlag &&
     gitDirty === false &&
     providerErrors === 0 &&
     runStatus === "complete" &&
     suitesState.present &&
+    Array.isArray(m.suites) && m.suites.length > 0 &&
     suitesState.allComplete &&
     modelsState.valid &&
     !modelsState.degraded;

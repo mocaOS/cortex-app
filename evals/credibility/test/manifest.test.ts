@@ -572,6 +572,8 @@ describe("leak detection", () => {
   test("detects private URLs, IPv4 literals, tokens, API keys, and local paths", () => {
     const cases: Array<{ text: string; kind: ManifestLeakKind }> = [
       { text: "http://localhost:8080/v1", kind: "private_url" },
+      { text: "cortex://localhost/private", kind: "private_url" },
+      { text: "cortex://cortex-db/record", kind: "private_url" },
       { text: "https://cortex-db:9000/api", kind: "private_url" },
       { text: "https://cortex.internal/health", kind: "private_url" },
       { text: "https://worker.local/status", kind: "private_url" },

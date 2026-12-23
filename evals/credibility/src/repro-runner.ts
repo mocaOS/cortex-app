@@ -39,6 +39,7 @@ import {
   type SuiteResultReceipt,
   type SuiteStatus,
 } from "./manifest.ts";
+import { BENCHMARK_REGISTRY, getBenchmarkEntry } from "./registry.ts";
 
 /* ------------------------------------------------------------------ schema */
 
@@ -155,7 +156,7 @@ export const REPRO_PROFILES: Record<ReproProfileId, ReproProfileDefinition> = {
     requiresLiveModels: true,
     requiresCacheDatasets: true,
     canonicalCapable: true,
-    enforcePrerequisites: false,
+    enforcePrerequisites: true,
     cacheDatasets: [],
     requiredEnvVars: [
       "CORTEX_LLM_BASE_URL",
@@ -194,6 +195,7 @@ export interface ReproRunCliOptions {
   outDir?: string;
   cacheDir?: string;
   suites?: string[];
+  fixture: boolean;
   dryRun: boolean;
   json: boolean;
 }
@@ -232,6 +234,7 @@ export function reproUsageText(): string {
     "      --out <dir>          output directory for manifest.json + summary.md",
     "      --cache-dir <dir>    benchmark dataset cache directory",
     "      --suites <a,b>       comma-separated suite selector (external / tier-ladder)",
+    "      --fixture            external profile only: run real adapters/scorers on tiny local inputs",
     "      --dry-run            print the deterministic step plan and exit",
     "      --json               machine-readable output",
     "",
@@ -258,14 +261,17 @@ function asProfileId(value: string): ReproProfileId {
 }
 
 function parseSuites(value: string): string[] {
-  const parts = value
-    .split(",")
-    .map((entry) => entry.trim())
-    .filter((entry) => entry.length > 0);
-  if (parts.length === 0) {
-    throw new Error("--suites requires a non-empty comma-separated list");
+  const rawParts = value.split(",").map((entry) => entry.trim());
+  if (
+    rawParts.length === 0 ||
+    rawParts.every((entry) => entry.length === 0) ||
+    rawParts.some((entry) => entry.length === 0)
+  ) {
+    throw new Error(
+      "--suites requires a non-empty comma-separated list without empty entries",
+    );
   }
-  return [...new Set(parts)];
+  return rawParts;
 }
 
 function takeValue(argv: readonly string[], index: number, flag: string): { value: string; next: number } {
@@ -307,6 +313,7 @@ export function parseReproCliArgs(argv: readonly string[]): ReproCliOptions {
     let outDir: string | undefined;
     let cacheDir: string | undefined;
     let suites: string[] | undefined;
+    let fixture = false;
     let dryRun = false;
     let json = false;
     for (let index = 1; index < argv.length; index += 1) {
@@ -329,7 +336,14 @@ export function parseReproCliArgs(argv: readonly string[]): ReproCliOptions {
         if (flag === "--profile") profile = asProfileId(value.trim());
         else if (flag === "--out") outDir = value.trim();
         else if (flag === "--cache-dir") cacheDir = value.trim();
-        else suites = parseSuites(value);
+        else {
+          if (suites !== undefined) throw new Error("--suites may be supplied only once");
+          suites = parseSuites(value);
+        }
+        continue;
+      }
+      if (token === "--fixture") {
+        fixture = true;
         continue;
       }
       if (token === "--dry-run") {
@@ -343,12 +357,25 @@ export function parseReproCliArgs(argv: readonly string[]): ReproCliOptions {
       throw new Error(`unknown flag for run: ${token}`);
     }
     if (profile === undefined) throw new Error("run requires --profile <smoke|reproduce|external|production>");
+    // The profile can follow --suites. Validate the external protocol before
+    // applying the older ladder's set normalization.
+    if (suites) {
+      const unique = new Set(suites);
+      if (profile === "external" && unique.size !== suites.length) {
+        throw new Error("duplicate suite selector in --suites");
+      }
+      suites = [...unique];
+    }
+    if (fixture && profile !== "external") {
+      throw new Error("--fixture is only supported with --profile external");
+    }
     return {
       command: "run",
       profile,
       ...(outDir !== undefined ? { outDir } : {}),
       ...(cacheDir !== undefined ? { cacheDir } : {}),
       ...(suites !== undefined ? { suites } : {}),
+      fixture,
       dryRun,
       json,
     };
@@ -1059,6 +1086,7 @@ export interface PlanProfileOptions {
   outDir?: string;
   cacheDir?: string;
   suites?: readonly string[];
+  fixture?: boolean;
 }
 
 function normalizeSuiteSelector(suites: readonly string[] | undefined): string[] {
@@ -1173,11 +1201,14 @@ export function planProfileSteps(
   }
 
   if (profile === "external") {
+    const fixture = options.fixture === true;
     const selector = suites.length > 0 ? suites.join(",") : "all";
     return [
       {
         id: "external-bench",
-        label: "Full external benchmark campaign (selected suites, hours-to-days)",
+        label: fixture
+          ? "External benchmark runner fixture (real adapters/scorers, tiny local inputs)"
+          : "Full external benchmark campaign (selected suites, hours-to-days)",
         argv: appendCacheArg(
           [
             "bun",
@@ -1185,12 +1216,13 @@ export function planProfileSteps(
             "evals/external-bench/src/runner.ts",
             "--suites",
             selector,
+            ...(fixture ? ["--fixture"] : []),
           ],
           options.cacheDir,
         ),
-        timeoutSec: 172800,
-        origin: "external",
-        requiresLiveModels: true,
+        timeoutSec: fixture ? 120 : 172800,
+        origin: fixture ? "cortex_authored" : "external",
+        requiresLiveModels: !fixture,
       },
     ];
   }
@@ -1538,6 +1570,7 @@ export interface ExecuteReproOptions {
   suiteReceipts?: SuiteResultReceipt[];
   write?: boolean;
   dryRun?: boolean;
+  fixture?: boolean;
 }
 
 export interface ReproExecutionResult {
@@ -1639,13 +1672,15 @@ function buildManifestFlags(
             ? "external"
             : "synthetic-10k-60k-250k",
     suites: suites.length > 0 ? suites.join(",") : null,
+    fixture: options.fixture === true,
   };
 }
 
-const STEP_IDS_WITH_OUT_FLAG: ReadonlySet<string> = new Set([
+export const STEP_IDS_WITH_OUT_FLAG: ReadonlySet<string> = new Set([
   "tier-ladder",
   "live-benchmark",
   "ops-scale-bench",
+  "external-bench",
 ]);
 
 function publicPathLabel(target: string, cwd: string): string {
@@ -1683,6 +1718,130 @@ function stepStatusToSuiteStatus(status: ReproStepStatus): SuiteStatus {
 
 function round4(value: number): number {
   return Math.round(value * 10_000) / 10_000;
+}
+
+interface ForwardedExternalReceipt {
+  datasets: BenchmarkManifestDataset[];
+  suites: SuiteResultReceipt[];
+  accounting?: Partial<BenchmarkManifestAccounting>;
+  canonicalEligible: boolean;
+  status: ReproManifestStatus;
+  warnings: string[];
+  valid: boolean;
+}
+
+function childManifestVersion(dir: string | undefined): string | undefined {
+  if (!dir) return undefined;
+  const stat = statSync(join(dir, "manifest.json"), { bigint: true, throwIfNoEntry: false });
+  return stat?.isFile() ? `${stat.dev}:${stat.ino}:${stat.ctimeNs}` : undefined;
+}
+
+function readForwardedExternalReceipt(
+  stepOutDir: string | undefined,
+  fixtureMode: boolean,
+  argv: readonly string[],
+  previousVersion: string | undefined,
+): ForwardedExternalReceipt | undefined {
+  const version = childManifestVersion(stepOutDir);
+  if (!stepOutDir || !version || version === previousVersion) return undefined;
+  const manifestPath = join(stepOutDir, "manifest.json");
+  const verification = verifyManifestFile(manifestPath);
+  if (!verification.ok || !isPlainObject(verification.manifest)) {
+    return {
+      datasets: [],
+      suites: [],
+      canonicalEligible: false,
+      status: "partial",
+      warnings: [
+        `external-bench forwarded manifest invalid: ${sanitizePublicText(verification.errors.join(", ") || "invalid manifest")}`,
+      ],
+      valid: false,
+    };
+  }
+  const manifest = verification.manifest;
+  const flags = isPlainObject(manifest.flags) ? manifest.flags : {};
+  const warnings: string[] = [];
+  let valid = true;
+  if (fixtureMode) {
+    if (flags.fixture !== true) {
+      warnings.push("fixture run received a forwarded manifest without flags.fixture=true");
+      valid = false;
+    }
+    const entries = [
+      ...(Array.isArray(manifest.datasets) ? manifest.datasets : []),
+      ...(Array.isArray(manifest.suites) ? manifest.suites : []),
+    ];
+    if (
+      entries.some(
+        (entry) => !isPlainObject(entry) || entry.origin !== "cortex_authored",
+      )
+    ) {
+      warnings.push(
+        "fixture run forwarded external-origin receipts; fixture receipts must be cortex_authored",
+      );
+      valid = false;
+    }
+  } else if (flags.fixture === true) {
+    warnings.push("live run received a forwarded fixture manifest (flags.fixture=true)");
+    valid = false;
+  }
+  if (!valid) {
+    return {
+      datasets: [],
+      suites: [],
+      canonicalEligible: false,
+      status: "partial",
+      warnings,
+      valid: false,
+    };
+  }
+  const datasets = (Array.isArray(manifest.datasets) ? manifest.datasets : []).filter(
+    (entry): entry is BenchmarkManifestDataset => isPlainObject(entry) && typeof entry.id === "string",
+  );
+  const suites = (Array.isArray(manifest.suites) ? manifest.suites : []).filter(
+    (entry): entry is SuiteResultReceipt => isPlainObject(entry) && typeof entry.id === "string",
+  );
+  // The command, not the child manifest, determines the required set.
+  const flag = argv.findIndex((arg) => arg === "--suites" || arg.startsWith("--suites="));
+  const requested = flag < 0 ? "all" : argv[flag] === "--suites"
+    ? argv[flag + 1] : argv[flag]?.slice("--suites=".length);
+  const ids = requested === "all"
+    ? BENCHMARK_REGISTRY.filter((entry) => entry.origin === "external").map((entry) => entry.id)
+    : (requested ?? "").split(",").map((entry) => entry.trim());
+  const expectedOrigin = fixtureMode ? "cortex_authored" : "external";
+  if (manifest.profile !== "external" || !ids.length || !ids.every(Boolean) ||
+      new Set(ids).size !== ids.length || suites.length !== ids.length ||
+      ids.some((id) => {
+        const key = fixtureMode ? `fixture.${id}` : id;
+        const suite = suites.find((s) => s.id === key || (s.status === "skipped" && s.id === id));
+        return !suite || suite.origin !== expectedOrigin || (suite.status !== "skipped" &&
+          !datasets.some((dataset) => dataset.id === key && dataset.origin === expectedOrigin));
+      })) {
+    return { datasets: [], suites: [], canonicalEligible: false, status: "partial", valid: false,
+      warnings: ["external-bench manifest does not account for the requested suites"] };
+  }
+  const status =
+    typeof manifest.status === "string" && STATUS_SET.has(manifest.status)
+      ? (manifest.status as ReproManifestStatus)
+      : "partial";
+  const accounting = isPlainObject(manifest.accounting)
+    ? (manifest.accounting as unknown as Partial<BenchmarkManifestAccounting>)
+    : undefined;
+  if (status !== "complete") {
+    warnings.push(`external-bench forwarded status: ${status}`);
+  }
+  if (manifest.canonicalEligible !== true && !fixtureMode) {
+    warnings.push("external-bench forwarded manifest is not canonicalEligible");
+  }
+  return {
+    datasets,
+    suites,
+    ...(accounting !== undefined ? { accounting } : {}),
+    canonicalEligible: manifest.canonicalEligible === true,
+    status,
+    warnings,
+    valid: true,
+  };
 }
 
 function extractSuiteReceiptFromStep(
@@ -1896,6 +2055,7 @@ export async function executeReproPlan(
   );
   const exec = options.exec ?? spawnReproExecutor;
   const dryRun = options.dryRun === true;
+  const fixtureMode = options.fixture === true;
 
   // Probe git cleanliness BEFORE running any step so `gitDirty` reflects the
   // checkout under reproduction rather than any scratch artifact created during
@@ -1909,7 +2069,7 @@ export async function executeReproPlan(
           return { commit: probed.commit, dirty: probed.dirty };
         })());
 
-  const gaps = def.enforcePrerequisites
+  const gaps = def.enforcePrerequisites && !fixtureMode
     ? evaluateProfileRequirements(profile, {
         env: options.env ?? process.env,
         ...(options.cacheDir !== undefined ? { cacheDir: options.cacheDir } : {}),
@@ -1922,6 +2082,10 @@ export async function executeReproPlan(
   const suites: SuiteResultReceipt[] = [];
   const allWarnings: string[] = [...profileWarnings];
   let providerErrors = options.accounting?.providerErrors ?? 0;
+  let forwardedDatasets: BenchmarkManifestDataset[] | undefined;
+  let forwardedSuites: SuiteResultReceipt[] | undefined;
+  let forwardedAccounting: Partial<BenchmarkManifestAccounting> | undefined;
+  let forwardedCanonical: boolean | undefined;
 
   for (const step of plan) {
     const prereqWarnings: string[] = [];
@@ -1937,7 +2101,11 @@ export async function executeReproPlan(
       !dryRun && options.write !== false && STEP_IDS_WITH_OUT_FLAG.has(step.id) && !hasExplicitOutFlag
         ? join(outDir, "steps", step.id)
         : undefined;
-    const execArgv = stepOutDir ? [...step.argv, "--out", stepOutDir] : [...step.argv];
+    const stepArgvWithFixture =
+      fixtureMode && step.id === "external-bench" && !step.argv.includes("--fixture")
+        ? [...step.argv, "--fixture"]
+        : [...step.argv];
+    const execArgv = stepOutDir ? [...stepArgvWithFixture, "--out", stepOutDir] : stepArgvWithFixture;
     const recordedArgv = sanitizeArgvForManifest(execArgv, cwd);
 
     if (dryRun) {
@@ -1975,6 +2143,7 @@ export async function executeReproPlan(
       outDir,
       ...(options.cacheDir !== undefined ? { cacheDir: options.cacheDir } : {}),
     };
+    const previousVersion = step.id === "external-bench" ? childManifestVersion(stepOutDir) : undefined;
     const stepStarted = Date.now();
     const outcome = await runWithTimeout(step, exec, request);
     const durationMs =
@@ -1990,10 +2159,37 @@ export async function executeReproPlan(
     const timedOut = outcome.timedOut === true;
     const rawExit = outcome.exitCode;
     const exitCode = timedOut ? null : rawExit === undefined ? 0 : rawExit;
+    let forwardFailed = false;
+    if (step.id === "external-bench") {
+      const forwarded = readForwardedExternalReceipt(stepOutDir, fixtureMode, execArgv, previousVersion);
+      if (!forwarded) {
+        forwardFailed = true;
+        stepWarnings.push("external-bench did not write a new manifest");
+      } else {
+        for (const warning of forwarded.warnings) {
+          if (!stepWarnings.includes(warning)) stepWarnings.push(warning);
+        }
+        if (!forwarded.valid) {
+          forwardFailed = true;
+        } else {
+          if (forwarded.datasets.length > 0) forwardedDatasets = forwarded.datasets;
+          if (forwarded.suites.length > 0) forwardedSuites = forwarded.suites;
+          if (forwarded.accounting) forwardedAccounting = forwarded.accounting;
+          if (fixtureMode) {
+            forwardedCanonical = false;
+          } else {
+            forwardedCanonical = forwarded.canonicalEligible;
+          }
+          if (forwarded.accounting?.providerErrors !== undefined && Number.isFinite(forwarded.accounting.providerErrors)) {
+            providerErrors += Math.max(0, Math.trunc(forwarded.accounting.providerErrors));
+          }
+        }
+      }
+    }
     let status: ReproStepStatus;
     if (timedOut || exitCode === null) {
       status = "timed_out";
-    } else if (exitCode !== 0) {
+    } else if (exitCode !== 0 || forwardFailed) {
       status = "failed";
     } else if (stepWarnings.length > 0 || outcome.degraded === true) {
       status = "degraded";
@@ -2015,15 +2211,18 @@ export async function executeReproPlan(
       warnings: stepWarnings,
     };
     steps.push(stepResult);
-    suites.push(extractSuiteReceiptFromStep(stepResult, outcome, stepOutDir));
+    if (step.id !== "external-bench") suites.push(extractSuiteReceiptFromStep(stepResult, outcome, stepOutDir));
     for (const warning of stepWarnings) allWarnings.push(warning);
   }
 
+  if (fixtureMode) {
+    allWarnings.push("fixture mode: cortex-authored local inputs (canonicalEligible=false)");
+  }
   const total = steps.length;
   const hardFailures = steps.filter((step) => step.status === "failed" || step.status === "timed_out");
   let status: ReproManifestStatus;
   if (dryRun) {
-    status = profileWarnings.length > 0 ? "degraded" : "complete";
+    status = profileWarnings.length > 0 || fixtureMode ? "degraded" : "complete";
   } else if (total === 0 || hardFailures.length === total) {
     status = "failed";
   } else if (hardFailures.length > 0) {
@@ -2036,7 +2235,9 @@ export async function executeReproPlan(
 
   const roles = readModelRoles(options.env ?? process.env);
   const models = buildManifestModels(options.env ?? process.env, roles, options.models);
-  const finalSuites = options.suiteReceipts ?? suites;
+  const requireForwarding = profile === "external" && !dryRun;
+  const finalSuites = requireForwarding ? forwardedSuites ?? [] : options.suiteReceipts ?? suites;
+  const finalDatasets = requireForwarding ? forwardedDatasets ?? [] : options.datasets ?? [];
   const hardwareDefaults = defaultHardwareProbe();
   const hardwareOverride = options.preflight?.hardware;
   const environment: BenchmarkManifestEnvironment = {
@@ -2057,24 +2258,26 @@ export async function executeReproPlan(
   };
   const wallMs = Math.max(0, Date.now() - startedAt);
   const accountingOverrides = options.accounting ?? {};
+  const forwardedAcc = forwardedAccounting;
   const accounting: BenchmarkManifestAccounting = {
-    wallMs: accountingOverrides.wallMs ?? wallMs,
-    ingestMs: accountingOverrides.ingestMs ?? phases.ingestMs,
-    enrichMs: accountingOverrides.enrichMs ?? phases.enrichMs,
-    queryMs: accountingOverrides.queryMs ?? phases.queryMs,
-    embedTexts: accountingOverrides.embedTexts ?? 0,
-    rerankCalls: accountingOverrides.rerankCalls ?? 0,
-    llmCalls: accountingOverrides.llmCalls ?? 0,
-    inputTokens: accountingOverrides.inputTokens ?? 0,
-    outputTokens: accountingOverrides.outputTokens ?? 0,
+    wallMs: accountingOverrides.wallMs ?? Math.max(wallMs, forwardedAcc?.wallMs ?? 0),
+    ingestMs: accountingOverrides.ingestMs ?? phases.ingestMs + (forwardedAcc?.ingestMs ?? 0),
+    enrichMs: accountingOverrides.enrichMs ?? phases.enrichMs + (forwardedAcc?.enrichMs ?? 0),
+    queryMs: accountingOverrides.queryMs ?? phases.queryMs + (forwardedAcc?.queryMs ?? 0),
+    embedTexts: accountingOverrides.embedTexts ?? forwardedAcc?.embedTexts ?? 0,
+    rerankCalls: accountingOverrides.rerankCalls ?? forwardedAcc?.rerankCalls ?? 0,
+    llmCalls: accountingOverrides.llmCalls ?? forwardedAcc?.llmCalls ?? 0,
+    inputTokens: accountingOverrides.inputTokens ?? forwardedAcc?.inputTokens ?? 0,
+    outputTokens: accountingOverrides.outputTokens ?? forwardedAcc?.outputTokens ?? 0,
     providerErrors: accountingOverrides.providerErrors ?? providerErrors,
-    skippedCases: accountingOverrides.skippedCases ?? 0,
-    failedCases: accountingOverrides.failedCases ?? hardFailures.length,
+    skippedCases: accountingOverrides.skippedCases ?? forwardedAcc?.skippedCases ?? 0,
+    failedCases: accountingOverrides.failedCases ?? Math.max(hardFailures.length, forwardedAcc?.failedCases ?? 0),
   };
 
   const uniqueWarnings = [...new Set(allWarnings.map((warning) => sanitizePublicText(warning)))];
   const canonicalEligible =
     def.canonicalCapable &&
+    !fixtureMode &&
     status === "complete" &&
     !git.dirty &&
     uniqueWarnings.length === 0 &&
@@ -2083,7 +2286,8 @@ export async function executeReproPlan(
     finalSuites.length > 0 &&
     finalSuites.every((suite) => suite.status === "complete") &&
     !hasDegradedModelRole(models) &&
-    !steps.some((step) => step.status === "degraded");
+    !steps.some((step) => step.status === "degraded") &&
+    (profile !== "external" || forwardedCanonical === true);
 
   const manifestBase: BenchmarkManifestV1 = {
     schema: BENCHMARK_MANIFEST_SCHEMA,
@@ -2094,7 +2298,7 @@ export async function executeReproPlan(
     profile,
     status,
     canonicalEligible,
-    datasets: options.datasets ?? [],
+    datasets: finalDatasets,
     models,
     flags: buildManifestFlags(profile, options),
     environment,
@@ -2500,6 +2704,13 @@ export function verifyManifestFile(path: string): ManifestVerificationResult {
   if (typeof parsed.status === "string" && parsed.status !== "complete" && parsed.canonicalEligible === true) {
     consistencyErrors.push("canonical_eligible_true_for_non_complete_status");
   }
+  if (
+    isPlainObject(parsed.flags) &&
+    parsed.flags.fixture === true &&
+    parsed.canonicalEligible === true
+  ) {
+    consistencyErrors.push("canonical_eligible_true_for_fixture");
+  }
   for (const error of consistencyErrors) errors.push(error);
   checks.push({
     id: "canonical_consistency",
@@ -2598,6 +2809,27 @@ export async function runReproCli(
   let parsed: ReproCliOptions;
   try {
     parsed = parseReproCliArgs(argv);
+    if (
+      parsed.command === "run" &&
+      parsed.profile === "external" &&
+      parsed.suites !== undefined
+    ) {
+      if (parsed.suites.includes("all") && parsed.suites.length > 1) {
+        throw new Error("'all' must be the only value of --suites");
+      }
+      for (const suiteId of parsed.suites) {
+        if (suiteId === "all") continue;
+        const entry = getBenchmarkEntry(suiteId);
+        if (entry === undefined) {
+          throw new Error(`unknown external suite selector "${suiteId}"`);
+        }
+        if (entry.origin !== "external") {
+          throw new Error(
+            `suite selector "${suiteId}" is not an external benchmark (origin=${entry.origin})`,
+          );
+        }
+      }
+    }
   } catch (error) {
     err(`error: ${error instanceof Error ? error.message : String(error)}`);
     err(reproUsageText());
@@ -2641,6 +2873,7 @@ export async function runReproCli(
     ...(parsed.outDir !== undefined ? { outDir: parsed.outDir } : {}),
     ...(parsed.cacheDir !== undefined ? { cacheDir: parsed.cacheDir } : {}),
     ...(parsed.suites !== undefined ? { suites: parsed.suites } : {}),
+    ...(parsed.fixture ? { fixture: true } : {}),
   });
   if (parsed.dryRun) {
     if (parsed.json) {
@@ -2666,6 +2899,7 @@ export async function runReproCli(
     ...(parsed.outDir !== undefined ? { outDir: parsed.outDir } : {}),
     ...(parsed.cacheDir !== undefined ? { cacheDir: parsed.cacheDir } : {}),
     ...(parsed.suites !== undefined ? { suites: parsed.suites } : {}),
+    ...(parsed.fixture ? { fixture: true } : {}),
     ...(io.exec !== undefined ? { exec: io.exec } : {}),
     ...(io.env !== undefined ? { env: io.env } : {}),
     ...(io.cwd !== undefined ? { cwd: io.cwd } : {}),

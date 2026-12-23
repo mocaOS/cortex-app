@@ -470,9 +470,21 @@ describe("executeReproPlan", () => {
       const calls: string[] = [];
       const exec: ReproExec = (request) => {
         calls.push(request.id);
+        if (request.id === "external-bench") {
+          // A successful child supplies actual per-suite receipts. Exit 0 alone
+          // is covered separately as a failed external run.
+          const id = "beir_scifact_full";
+          writeManifest(join(outDir, "steps", request.id), manifestFor({
+            profile: "external", canonicalEligible: true, flags: { fixture: false },
+            datasets: [{ id, origin: "external", upstreamRef: "https://example.org/scifact",
+              license: "CC BY-SA 4.0", accessStatus: "public", contentSha256: "a".repeat(64),
+              splitHash: "b".repeat(64), splitRule: "official test", nDocuments: 5183, nQueries: 300 }],
+            suites: [{ id, origin: "external", n: 300, primaryMetric: "ndcg_cut_10", score: 0.5, status: "complete" }],
+          }));
+        }
         return { exitCode: 0 };
       };
-      const plan = planProfileSteps(profile, profile === "external" ? { suites: ["beir_scifact"] } : {});
+      const plan = planProfileSteps(profile, profile === "external" ? { suites: ["beir_scifact_full"] } : {});
       const result = await executeReproPlan(plan, {
         profile,
         outDir,

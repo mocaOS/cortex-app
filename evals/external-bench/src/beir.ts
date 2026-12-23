@@ -2818,15 +2818,17 @@ export async function runBeirEvaluation(
     manifestOptions.status ??
     (totalAccounting.failedCases > 0 ? "partial" : "complete");
 
+  const fixture = manifestOptions.flags?.fixture === true || options.flags?.fixture === true;
+  const origin = fixture ? "cortex_authored" : "external";
   const datasetReceipt: DatasetReceipt = {
     id: loaded.datasetId,
-    origin: "external",
-    upstreamRef: upstreamRefForDataset(loaded),
+    origin,
+    upstreamRef: fixture ? "cortex://evals/external-bench/src/runner.ts#fixture-beir" : upstreamRefForDataset(loaded),
     license: loaded.metadata?.license ?? "local-fixture",
     accessStatus: loaded.metadata?.accessStatus ?? "local_fixture",
     contentSha256: loaded.contentSha256,
     splitHash: loaded.splitHash,
-    splitRule: loaded.isCqadupstack
+    splitRule: fixture ? "Cortex-authored local fixture; not an official BEIR split" : loaded.isCqadupstack
       ? `official BEIR qrels/${loaded.split}.tsv; all judged queries over entire corpus; 12 subforums equally averaged into one CQADupStack score`
       : `official BEIR qrels/${loaded.split}.tsv; all judged queries over entire corpus; zero query/document slicing`,
     nDocuments: loaded.nDocuments,
@@ -2838,7 +2840,7 @@ export async function runBeirEvaluation(
     if (!armResult) {
       return {
         id: `beir/${loaded.datasetId}/${arm}`,
-        origin: "external" as const,
+        origin,
         n: loaded.nQueries,
         primaryMetric: "ndcg_cut_10",
         score: 0,
@@ -2848,7 +2850,7 @@ export async function runBeirEvaluation(
     const comparison = comparisonByArm.get(arm);
     const suite: SuiteResultReceipt = {
       id: `beir/${loaded.datasetId}/${arm}`,
-      origin: "external",
+      origin,
       n: armResult.metrics.n,
       primaryMetric: "ndcg_cut_10",
       score: armResult.metrics.ndcg_cut_10,
@@ -2880,6 +2882,7 @@ export async function runBeirEvaluation(
     cqadupstackSubforums: loaded.isCqadupstack ? CQADUPSTACK_SUBFORUMS.length : 0,
     ...(manifestOptions.flags ?? {}),
     ...(options.flags ?? {}),
+    ...(fixture ? { fixture: true } : {}),
   };
 
   const manifest = buildBenchmarkManifest({
