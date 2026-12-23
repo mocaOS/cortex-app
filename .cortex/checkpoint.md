@@ -1,5 +1,7 @@
 # Cortex v2 — Wave 28 & Wave 29 Checkpoint
 
+**2026-12-23 · Planning only:** [Waves 50–55](../plans/2026-12-23-trustworthy-answers.md) are ready for a fresh implementation session. Begin at `preflight` on the current checkout; the branch and release instructions below are historical.
+
 One current entry; predecessors are linked by commit, not appended. Wave 27 closed at
 `9f2eb6f`; the v2 Foundation closed at `4531992` → `d7a1544`. Machine state lives in
 `.cortex/runs/<run>/run.json`. Any resumed session reconciles the actual tree against the
