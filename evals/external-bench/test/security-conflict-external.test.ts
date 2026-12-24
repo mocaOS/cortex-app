@@ -58,7 +58,7 @@ const TEST_ENV = {
 const BASE_MANIFEST_META = {
   gitCommit: "a".repeat(40),
   gitDirty: false,
-  cortexVersion: "2.1.5",
+  cortexVersion: "2.2.0",
   executedAt: "2026-12-17T12:00:00.000Z",
   environment: TEST_ENV,
   bootstrapSeed: 42,

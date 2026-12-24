@@ -75,7 +75,7 @@ describe("manifest", () => {
 
   test("is a born-native ESM adapter package", () => {
     expect(manifest.name).toBe("@mocaos/cortex-claude-code");
-    expect(manifest.version).toBe("2.1.5");
+    expect(manifest.version).toBe("2.2.0");
     expect(manifest.type).toBe("module");
     expect(manifest.license).toBe("Apache-2.0");
     expect(manifest.exports).toEqual({ ".": "./src/index.ts" });

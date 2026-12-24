@@ -30,8 +30,8 @@ export const skills: Skill[] = [
   {
     slug: "cortex",
     name: "cortex",
-    description: "Use this skill for everyday work against a Cortex v2.1.5 instance — recording evidence, asserting and corroborating beliefs, recalling with citations, forgetting with tombstones, reading standing honestly, wiring your harness with cortex install, and connecting git, connector, file and memory sources.",
-    version: "2.1.5",
+    description: "Use this skill for everyday work against a Cortex v2.2.0 instance — recording evidence, asserting and corroborating beliefs, recalling with citations, forgetting with tombstones, reading standing honestly, wiring your harness with cortex install, and connecting git, connector, file and memory sources.",
+    version: "2.2.0",
     category: "core",
     status: "active",
     entry: "/cortex/SKILL.md",
@@ -41,7 +41,7 @@ export const skills: Skill[] = [
     slug: "mcp",
     name: "mcp",
     description: "Use this skill when connecting any MCP client to Cortex v2 — the canonical eight-tool server over stdio or stateless Streamable HTTP (protocol 2026-07-28), the daemon's convenience /mcp endpoint with its 23 tools (14 legacy/core plus 9 operator/read: source, page, compiled-skill, ontology, conflict, timeline, evidence, deletion-certificate and prune), exact input/output schemas, scoped X-API-Key headers, the full connectable-sources catalogue (git forges, thirteen zero-dependency built-in connectors, files, imports, knowledge outputs, signed webhooks), and verified configs for Pi, Hermes, OpenClaw, OpenCode, Claude Code and generic clients.",
-    version: "2.1.5",
+    version: "2.2.0",
     category: "core",
     status: "active",
     entry: "/mcp/SKILL.md",
@@ -50,8 +50,8 @@ export const skills: Skill[] = [
   {
     slug: "setup",
     name: "setup",
-    description: "Install and operate Cortex v2.1.5 locally — npx init, health/verify and incremental audit, scoped recall, Linux systemd and macOS launchd services, harness wiring, sources, the four-rung ladder with three tier lights and optional Vision, Vision triage, durable jobs, backup/restore, hub mode and troubleshooting.",
-    version: "2.1.5",
+    description: "Install and operate Cortex v2.2.0 locally — npx init, health/verify and incremental audit, scoped recall, Linux systemd and macOS launchd services, harness wiring, sources, the four-rung ladder with three tier lights and optional Vision, Vision triage, durable jobs, backup/restore, hub mode and troubleshooting.",
+    version: "2.2.0",
     category: "core",
     status: "active",
     entry: "/setup/SKILL.md",
@@ -111,7 +111,7 @@ export const skills: Skill[] = [
     slug: "hermes",
     name: "hermes",
     description: "Install and operate Cortex for Hermes Agent v1.0.7 — the native five-tool MemoryProvider, the cortex install self-service path, the hermes cortex CLI, multi-scope recall with citations, fail-closed checkpoints, and pairing with the canonical MCP server.",
-    version: "2.1.5",
+    version: "2.2.0",
     category: "harnesses",
     status: "active",
     entry: "/hermes/SKILL.md",
@@ -171,7 +171,7 @@ export const skills: Skill[] = [
 
 export const catalogueMeta = {
   manifestVersion: MANIFEST_VERSION,
-  rootVersion: "2.1.5",
+  rootVersion: "2.2.0",
   active: 16,
   files: 17,
   bytes: 311333,

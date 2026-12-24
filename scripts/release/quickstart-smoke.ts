@@ -13,7 +13,7 @@
  *   --require   additionally fail on an incorrect refusal, missing citation,
  *               wrong scope, wrong resolved path or non-isolated identity
  *
- * No product repair lives here: on the 2.1.5 baseline the unrelated
+ * No product repair lives here: on the 2.2.0 baseline the unrelated
  * parental-leave query returns release evidence, which --observe reports and
  * --require rejects until Wave 51 fixes recall.
  */

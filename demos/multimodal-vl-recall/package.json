@@ -1,6 +1,6 @@
 {
   "name": "@mocaos/demo-multimodal-vl",
-  "version": "2.1.5",
+  "version": "2.2.0",
   "private": true,
   "type": "module",
   "description": "Live multimodal image/diagram recall and crypto-shredding showcase on Cortex v2",

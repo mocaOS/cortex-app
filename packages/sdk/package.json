@@ -1,6 +1,6 @@
 {
   "name": "@mocaos/cortex-client",
-  "version": "2.1.5",
+  "version": "2.2.0",
   "type": "module",
   "description": "Cortex v2 TypeScript SDK — one client, embedded or remote, for accountable agent memory",
   "license": "Apache-2.0",

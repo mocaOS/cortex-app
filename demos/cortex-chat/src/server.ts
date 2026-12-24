@@ -57,7 +57,7 @@ export type { SourceDocAssembly, SourceDocChunk } from "./source-doc.ts";
 // Preserve the helpers' original import surface for downstream demo consumers.
 export { assembleSourceDoc, chunkOrdinal, verbatimSlice } from "./source-doc.ts";
 
-export const CHAT_VERSION = "2.1.5";
+export const CHAT_VERSION = "2.2.0";
 export const DEFAULT_PORT = 3030;
 
 const JSON_HEADERS = {

@@ -349,7 +349,7 @@ A gain of < 0.3 percentage points stops the wave.
 const FIXTURE_HEALTH_SERVER = `export function healthBody(ctx: unknown) {
   return {
     status: "ok",
-    version: "2.1.5",
+    version: "2.2.0",
     evidenceCount: 3,
     gainEdges: 3,
     router: {

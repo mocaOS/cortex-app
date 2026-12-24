@@ -11,7 +11,7 @@ three concrete problems, not a language preference (docs/v2/11 §6.1):
 3. the vector and PPR kernels, where a runtime without `popcnt` leaves
    measurable performance on the table.
 
-> **Status: retrieval-parity beta (`2.1.5`).** The engine boundary, schema,
+> **Status: retrieval-parity beta (`2.2.0`).** The engine boundary, schema,
 > crypto, deterministic embedder, vector and PPR kernels, the five-arm RRF
 > recall pipeline, bi-temporal `as_of` filtering, multi-scope reads and every
 > `cortex_graph` inspection mode are ported. `cortexd verify --self-check`

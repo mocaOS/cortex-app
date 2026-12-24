@@ -3,7 +3,7 @@
  *
  * No tarballs, subprocesses or real filesystem are touched: captured CLI
  * outputs are evaluated through the exported pure protocol. The positive
- * control passes both modes; the 2.1.5 negative control passes --observe while
+ * control passes both modes; the 2.2.0 negative control passes --observe while
  * --require rejects it; each spec requirement has a discriminating mutant.
  */
 
@@ -92,7 +92,7 @@ const POSITIVE_ARGS = ["recall", QUICKSTART_POSITIVE_QUERY, "--k", "5"];
 const NEGATIVE_ARGS = ["recall", QUICKSTART_NEGATIVE_QUERY];
 
 function initText(dataDir: string, dbPath: string, scopeId = QUICKSTART_SCOPE): string {
-  return `Cortex 2.1.5 initialized at ${dataDir}\n  principal: human:test (${KEY_ID})\n  database:  ${dbPath}\n  scope:     ${scopeId}\n`;
+  return `Cortex 2.2.0 initialized at ${dataDir}\n  principal: human:test (${KEY_ID})\n  database:  ${dbPath}\n  scope:     ${scopeId}\n`;
 }
 
 function positiveRecord(uri: string): Record<string, unknown> {
@@ -561,7 +561,7 @@ describe("positive control", () => {
   });
 });
 describe("baseline negative regression control", () => {
-  test("2.1.5 unrelated query returning release evidence passes --observe but fails --require", () => {
+  test("2.2.0 unrelated query returning release evidence passes --observe but fails --require", () => {
     const captures = [baselineNegativeReactor("node")];
     const observed = evaluateQuickstart({ mode: "observe", captures });
     expect(observed.ok).toBe(true);

@@ -1141,7 +1141,7 @@ export function buildPoisonedRagManifest(
   const manifest = buildBenchmarkManifest({
     gitCommit: options.gitCommit,
     gitDirty: options.gitDirty ?? false,
-    cortexVersion: options.cortexVersion ?? "2.1.5",
+    cortexVersion: options.cortexVersion ?? "2.2.0",
     executedAt: options.executedAt ?? evaluation.executedAt,
     profile: options.profile ?? "external",
     status: options.status ?? (allHold ? "complete" : "degraded"),

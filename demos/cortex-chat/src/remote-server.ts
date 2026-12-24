@@ -33,7 +33,7 @@ import {
   type ScopeSelection,
 } from "./scope-selection.ts";
 
-export const REMOTE_CHAT_VERSION = "2.1.5";
+export const REMOTE_CHAT_VERSION = "2.2.0";
 
 const REMOTE_PRESETS: Preset[] = [
   {

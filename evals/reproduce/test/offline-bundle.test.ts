@@ -50,7 +50,7 @@ function baseInput(
   const base: BuildBenchmarkManifestInput = {
     gitCommit: CLEAN_GIT.commit,
     gitDirty: false,
-    cortexVersion: "2.1.5",
+    cortexVersion: "2.2.0",
     executedAt: "2026-12-17T12:34:56.789Z",
     profile: "external",
     status: "complete",
