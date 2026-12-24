@@ -29,6 +29,7 @@ export const ERROR_CODES = [
   "cross_scope_parent",
   "scope_unknown",
   "scope_violation",
+  "scope_forbidden",
   "authority_violation",
   "integrity_downgrade_refused",
   "claim_conflict",

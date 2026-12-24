@@ -38,6 +38,8 @@ import {
   fenceMultiScopeItems,
   generateKeypair,
   parseSourceFilter,
+  RESOLUTION_SCHEMA,
+  resolutionUnsupported,
   type EvidenceInput,
   type PrincipalKind,
   type RecallItem,
@@ -535,6 +537,12 @@ export interface CliContextOptions extends CliEnvironment {
    * default CPU reranker). Defaults to the strict CLI stack from env.
    */
   models?: ModelStack;
+  /**
+   * When true, defer explicit scope existence validation to the command
+   * handler (used by resolution recall so nonexistent scopes fail closed with
+   * generic `scope_forbidden` instead of `scope.not_found`).
+   */
+  deferScopeCheck?: boolean;
 }
 
 export interface CliContext {
@@ -587,11 +595,19 @@ export function openCliContext(options: CliContextOptions = {}): CliContext {
    * guard (not `scope.not_found`) decide what happens next.
    */
   const requestedScope = options.scopeId ?? env.CORTEX_SCOPE;
-  const scopeId = resolveScopeId(
-    engine,
-    requestedScope?.trim() === ALL_SCOPES_WILDCARD ? undefined : requestedScope,
-    DEFAULT_PRIVATE_SCOPE_ID,
-  );
+  let scopeId: string;
+  if (options.deferScopeCheck) {
+    scopeId =
+      requestedScope?.trim() && requestedScope.trim() !== ALL_SCOPES_WILDCARD
+        ? requestedScope.trim()
+        : (engine.listScopes()[0]?.id ?? DEFAULT_PRIVATE_SCOPE_ID);
+  } else {
+    scopeId = resolveScopeId(
+      engine,
+      requestedScope?.trim() === ALL_SCOPES_WILDCARD ? undefined : requestedScope,
+      DEFAULT_PRIVATE_SCOPE_ID,
+    );
+  }
   return {
     dataDir,
     dbPath,
@@ -838,6 +854,9 @@ Recall options:
   --k <n> --max-tokens <n> --min-standing <standing>
   --as-of <iso|ms> --as-of-recorded <iso|ms> --source-prefix <uri>
   --include-history --explain
+  --resolve-subject <id> --resolve-setting <key>  Opt-in cortex/resolution@1
+  --resolve-ablation <json> --resolve-project-id <id>
+  --resolve-deadline-at <iso|ms> --resolve-ambiguous-subject
   --scope <id>                Search exactly one concrete scope
   --scopes <a,b>              Search a comma-separated list (alias "private" ok)
   --all-scopes                Search every scope in the store
@@ -1134,7 +1153,11 @@ type RecallScopeSelection =
  * `scope.not_found` on an unknown one, so a typo never silently narrows a
  * multi-scope read.
  */
-function resolveExplicitScope(engine: CortexEngine, raw: string): string {
+function resolveExplicitScope(
+  engine: CortexEngine,
+  raw: string,
+  hideScopeIds = false,
+): string {
   const trimmed = raw.trim();
   if (trimmed.length === 0) {
     throw new CortexError("invalid_request", "--scopes entries must be non-empty scope ids");
@@ -1146,6 +1169,9 @@ function resolveExplicitScope(engine: CortexEngine, raw: string): string {
   if (trimmed.startsWith("scope:") && engine.getScope(trimmed.slice(6))) {
     return trimmed.slice(6);
   }
+  if (hideScopeIds) {
+    throw new CortexError("scope_forbidden", "scope is forbidden");
+  }
   throw new CortexError("scope.not_found", `scope ${trimmed} does not exist`, {
     scopeId: trimmed,
   });
@@ -1155,7 +1181,11 @@ function resolveExplicitScope(engine: CortexEngine, raw: string): string {
  * Parse `--scopes a,b`. Empty entries, `[]` and a wildcard mixed with concrete
  * scopes are caller errors (R1); duplicates collapse while preserving order.
  */
-function parseScopeList(engine: CortexEngine, raw: string): readonly string[] | "*" {
+function parseScopeList(
+  engine: CortexEngine,
+  raw: string,
+  hideScopeIds = false,
+): readonly string[] | "*" {
   const entries = raw.split(",").map((entry) => entry.trim());
   if (entries.some((entry) => entry.length === 0)) {
     throw new CortexError(
@@ -1175,7 +1205,7 @@ function parseScopeList(engine: CortexEngine, raw: string): readonly string[] | 
   const resolved: string[] = [];
   const seen = new Set<string>();
   for (const entry of entries) {
-    const scopeId = resolveExplicitScope(engine, entry);
+    const scopeId = resolveExplicitScope(engine, entry, hideScopeIds);
     if (seen.has(scopeId)) continue;
     seen.add(scopeId);
     resolved.push(scopeId);
@@ -1190,7 +1220,11 @@ function parseScopeList(engine: CortexEngine, raw: string): readonly string[] | 
  * otherwise `CORTEX_SCOPE` pins one scope and an unpinned caller gets `"*"`.
  * Conflicting combinations are rejected before any recall runs.
  */
-function recallScopeSelection(args: ParsedInvocation, ctx: CliContext): RecallScopeSelection {
+function recallScopeSelection(
+  args: ParsedInvocation,
+  ctx: CliContext,
+  hideScopeIds = false,
+): RecallScopeSelection {
   const rawScope = flag(args, "scope");
   const rawScopes = flag(args, "scopes");
   const wantsAll = bool(args, "all-scopes");
@@ -1217,15 +1251,25 @@ function recallScopeSelection(args: ParsedInvocation, ctx: CliContext): RecallSc
     return { kind: "multi", scopeIds: ALL_SCOPES_WILDCARD };
   }
   if (rawScopes !== undefined) {
-    return { kind: "multi", scopeIds: parseScopeList(ctx.engine, rawScopes) };
+    return { kind: "multi", scopeIds: parseScopeList(ctx.engine, rawScopes, hideScopeIds) };
   }
   if (rawScope !== undefined) {
-    return { kind: "single", scopeId: resolveScopeId(ctx.engine, rawScope) };
+    return {
+      kind: "single",
+      scopeId: hideScopeIds
+        ? resolveExplicitScope(ctx.engine, rawScope, true)
+        : resolveScopeId(ctx.engine, rawScope),
+    };
   }
 
   const envScope = ctx.env.CORTEX_SCOPE?.trim();
   if (envScope !== undefined && envScope.length > 0 && envScope !== ALL_SCOPES_WILDCARD) {
-    return { kind: "single", scopeId: resolveScopeId(ctx.engine, envScope) };
+    return {
+      kind: "single",
+      scopeId: hideScopeIds
+        ? resolveExplicitScope(ctx.engine, envScope, true)
+        : resolveScopeId(ctx.engine, envScope),
+    };
   }
   return { kind: "multi", scopeIds: ALL_SCOPES_WILDCARD };
 }
@@ -1277,6 +1321,176 @@ function timestampSelector(
     return parsed;
   }
   return toEpochMs(stdinValue(stdin, ...stdinKeys));
+}
+
+/**
+ * Opt-in `cortex/resolution@1` request from CLI flags and/or JSON stdin.
+ * Returns `undefined` when no resolution option was requested so ordinary
+ * recall payloads stay byte-for-byte unchanged.
+ */
+function resolutionRequestFrom(
+  args: ParsedInvocation,
+  stdin: JsonObject,
+): JsonObject | undefined {
+  const rawStdin = stdin["resolution"];
+  let base: JsonObject = {};
+  if (rawStdin !== undefined && rawStdin !== null) {
+    if (typeof rawStdin !== "object" || Array.isArray(rawStdin)) {
+      throw new UsageError("resolution must be a JSON object");
+    }
+    base = { ...(rawStdin as JsonObject) };
+  }
+  const subjectFlag = flag(args, "resolve-subject", "resolution-subject");
+  const settingFlag = flag(args, "resolve-setting", "resolution-setting");
+  if (subjectFlag !== undefined || settingFlag !== undefined) {
+    const subject = (subjectFlag ?? stringField(base, "subject")).trim();
+    const setting = (settingFlag ?? stringField(base, "setting")).trim();
+    if (!subject || !setting) {
+      throw new UsageError(
+        "--resolve-subject and --resolve-setting are required together",
+      );
+    }
+    base["subject"] = subject;
+    base["setting"] = setting;
+  }
+  const ablation =
+    jsonFlag(args, "resolve-ablation") ?? jsonFlag(args, "resolution-ablation");
+  if (ablation !== undefined) base["ablation"] = ablation;
+  const projectId = flag(args, "resolve-project-id", "resolution-project-id");
+  if (projectId !== undefined && projectId.trim().length > 0) {
+    base["projectId"] = projectId.trim();
+  }
+  const deadlineRaw = flag(args, "resolve-deadline-at", "resolution-deadline-at");
+  if (deadlineRaw !== undefined) {
+    const deadlineAt = toEpochMs(deadlineRaw);
+    if (deadlineAt === undefined) {
+      throw new UsageError("--resolve-deadline-at must be an ISO timestamp or epoch milliseconds");
+    }
+    base["deadlineAt"] = deadlineAt;
+  }
+  if (bool(args, "resolve-ambiguous-subject", "resolution-ambiguous-subject")) {
+    base["ambiguousSubject"] = true;
+  }
+  if (Object.keys(base).length === 0) return undefined;
+  if (!stringField(base, "subject").trim() || !stringField(base, "setting").trim()) {
+    throw new UsageError(
+      "resolution requires subject and setting (--resolve-subject/--resolve-setting or JSON stdin)",
+    );
+  }
+  return base;
+}
+
+function formatResolutionRef(ref: JsonObject): string {
+  const scopeId = stringField(ref, "scopeId");
+  const evidenceId = stringField(ref, "evidenceId");
+  const quote = stringField(ref, "quote");
+  const extras: string[] = [];
+  if (stringField(ref, "approvalAuditHash")) {
+    extras.push(`approval=${stringField(ref, "approvalAuditHash")}`);
+  }
+  if (stringField(ref, "beliefId")) extras.push(`belief=${stringField(ref, "beliefId")}`);
+  return `  - [${scopeId}] ${evidenceId}: "${quote}"${extras.length ? ` (${extras.join(", ")})` : ""}`;
+}
+
+function timestampLabel(value: unknown): string {
+  if (typeof value !== "number" || !Number.isFinite(value)) return "";
+  try {
+    return `${value} (${new Date(value).toISOString()})`;
+  } catch {
+    return String(value);
+  }
+}
+
+function formatResolutionLines(resolution: JsonObject): string[] {
+  const state = stringField(resolution, "state");
+  const reason = stringField(resolution, "reason");
+  const lines: string[] = [`Resolution: ${state}${reason ? ` (${reason})` : ""}`];
+  const basis = Array.isArray(resolution["basis"])
+    ? (resolution["basis"] as JsonObject[])
+    : [];
+  const alternatives = Array.isArray(resolution["alternatives"])
+    ? (resolution["alternatives"] as JsonObject[])
+    : [];
+  const missing = Array.isArray(resolution["missing"])
+    ? (resolution["missing"] as unknown[]).map((entry) => String(entry))
+    : [];
+  if (state === "supported") {
+    const conclusion = asJsonObject(resolution["conclusion"]);
+    if (conclusion) {
+      const unit = stringField(conclusion, "unit");
+      lines.push(
+        `Conclusion: ${stringField(conclusion, "value")}${unit ? ` ${unit}` : ""}`,
+      );
+      if (conclusion["validAt"] !== undefined || conclusion["invalidAt"] !== undefined) {
+        const from = timestampLabel(conclusion["validAt"]);
+        const to = timestampLabel(conclusion["invalidAt"]);
+        lines.push(`Applicable: from ${from || "open"} to ${to || "open"}`);
+      }
+    }
+    if (basis.length > 0) {
+      lines.push("Basis:");
+      lines.push(...basis.map(formatResolutionRef));
+    }
+    const coverage = asJsonObject(resolution["coverage"]);
+    if (coverage) {
+      lines.push(
+        `Coverage: ${stringField(coverage, "method")} ${stringField(coverage, "revision")}`,
+      );
+    }
+    lines.push(
+      `Clocks: asOfValid=${timestampLabel(resolution["asOfValid"])} asOfRecorded=${timestampLabel(
+        resolution["asOfRecorded"],
+      )}`,
+    );
+    lines.push(`Policy revision: ${stringField(resolution, "policyRevision")}`);
+  } else if (state === "partial") {
+    lines.push(`Missing: ${missing.join(", ")}`);
+    if (basis.length > 0) {
+      lines.push("Visible context:");
+      lines.push(...basis.map(formatResolutionRef));
+    }
+    lines.push("No conclusion.");
+  } else if (state === "contested") {
+    lines.push("Review required — conflicting positions:");
+    if (alternatives.length > 0) lines.push(...alternatives.map(formatResolutionRef));
+    if (basis.length > 0) {
+      lines.push("Shared basis:");
+      lines.push(...basis.map(formatResolutionRef));
+    }
+    lines.push("No conclusion.");
+  } else {
+    lines.push("No conclusion; nothing known.");
+  }
+  lines.push(`instruction: ${String(resolution["instruction"] ?? false)}`);
+  return lines;
+}
+
+function hasResolutionExtension(body: JsonObject): boolean {
+  const resolution = asJsonObject(body["resolution"]);
+  return resolution !== undefined && stringField(resolution, "schema") === RESOLUTION_SCHEMA;
+}
+
+function targetAdvertisesResolution(target: DaemonTarget): boolean {
+  const capabilities = asJsonObject(target.health["capabilities"]);
+  if (!capabilities) return false;
+  const marker = capabilities["resolution"];
+  if (marker === true) return true;
+  const record = asJsonObject(marker);
+  if (!record) return false;
+  if (record["supported"] === false) return false;
+  const schema = stringField(record, "schema");
+  if (schema.length > 0 && schema !== RESOLUTION_SCHEMA) return false;
+  return record["supported"] === true || schema === RESOLUTION_SCHEMA;
+}
+
+function resolutionUnsupportedOutcome(): CommandOutcome {
+  const unsupported = resolutionUnsupported();
+  return {
+    data: { command: "recall", ...unsupported },
+    text:
+      `Resolution unsupported by this daemon (status: ${unsupported.status}, ` +
+      `feature: ${unsupported.feature}, schema: ${unsupported.schema}, instruction: false).`,
+  };
 }
 
 /**
@@ -1354,6 +1568,7 @@ function multiScopeRecallRequest(
           ...(excludeSourcePrefixes.length > 0 ? { excludeSourcePrefixes } : {}),
         })
       : undefined;
+  const resolution = resolutionRequestFrom(args, stdin);
   return {
     scopeIds,
     query,
@@ -1388,6 +1603,7 @@ function multiScopeRecallRequest(
     ...(stdinBoolean(stdin, "recordTrace", "record_trace") !== undefined
       ? { recordTrace: stdinBoolean(stdin, "recordTrace", "record_trace") === true }
       : {}),
+    ...(resolution !== undefined ? { resolution: resolution as unknown as RecallRequest["resolution"] } : {}),
     rerank: stdinBoolean(stdin, "rerank") === true,
   };
 }
@@ -1503,6 +1719,16 @@ function applyMultiScopeView(response: RecallResponse, view: RecallView): JsonOb
     scopesQueried: [...(response.scopesQueried ?? [])],
     scopeFacets: computeScopeFacets(items),
     ...(response.explanation !== undefined ? { explanation: response.explanation } : {}),
+    ...(response.resolution !== undefined ? { resolution: response.resolution } : {}),
+    ...(response.resolutionSubject !== undefined
+      ? { resolutionSubject: response.resolutionSubject }
+      : {}),
+    ...(response.resolutionCandidateIds !== undefined
+      ? { resolutionCandidateIds: response.resolutionCandidateIds }
+      : {}),
+    ...(response.resolutionTelemetry !== undefined
+      ? { resolutionTelemetry: response.resolutionTelemetry }
+      : {}),
     ...(abstentionReason !== undefined ? { abstentionReason } : {}),
     ...(view.sourcePrefix.length > 0 ? { sourcePrefix: view.sourcePrefix } : {}),
     ...(itemsFiltered ? { itemsFiltered: true, itemsReturned: items.length } : {}),
@@ -1582,10 +1808,11 @@ function singleScopeRecallOutcome(
         )}/${String(stats["fusedCandidates"] ?? items.length)} candidates, ${String(
           stats["elapsedMs"] ?? 0,
         )}ms)`;
-  const text = explain
-    ? [base, ...formatRecallExplanation(body)].join("\n")
-    : base;
-  return { data: { command: "recall", ...body }, text };
+  const resolution = asJsonObject(body["resolution"]);
+  const lines = [base];
+  if (resolution !== undefined) lines.push(...formatResolutionLines(resolution));
+  if (explain) lines.push(...formatRecallExplanation(body));
+  return { data: { command: "recall", ...body }, text: lines.join("\n") };
 }
 
 /** Bounded, content-free human explanation derived from the additive diagnostics. */
@@ -1651,7 +1878,8 @@ async function commandRecall(
     args.positionals.join(" ").trim() ||
     flag(args, "query", "q") ||
     stringField(stdin, "query");
-  const selection = recallScopeSelection(args, ctx);
+  const hideScopeIds = resolutionRequestFrom(args, stdin) !== undefined;
+  const selection = recallScopeSelection(args, ctx, hideScopeIds);
   const explain = bool(args, "explain");
   if (selection.kind === "multi") {
     const request = multiScopeRecallRequest(args, stdin, query, selection.scopeIds);
@@ -1677,6 +1905,7 @@ function recallPayloadFrom(
     args.positionals.join(" ").trim() ||
     flag(args, "query", "q") ||
     stringField(stdin, "query");
+  const resolution = resolutionRequestFrom(args, stdin);
   return payloadFromFlags(stdin, {
     query,
     ...(scope !== undefined ? { scope } : {}),
@@ -1687,6 +1916,7 @@ function recallPayloadFrom(
     as_of_recorded: flag(args, "as-of-recorded"),
     source_prefix: flag(args, "source-prefix"),
     include_history: bool(args, "include-history") ? true : undefined,
+    ...(resolution !== undefined ? { resolution } : {}),
   });
 }
 
@@ -1788,6 +2018,13 @@ async function commandRecallOverDaemon(
 ): Promise<CommandOutcome> {
   const { payload, multi } = proxyRecallPayload(args, stdin, env);
   const body = await proxyDaemonJson(target, "POST", "/v1/recall", payload);
+  const resolutionRequested = payload["resolution"] !== undefined;
+  if (
+    resolutionRequested &&
+    (!targetAdvertisesResolution(target) || !hasResolutionExtension(body))
+  ) {
+    return resolutionUnsupportedOutcome();
+  }
   const explain = bool(args, "explain");
   if (multi) return multiScopeRecallOutcome(body, explain);
   const scopeLabel =
@@ -1857,10 +2094,14 @@ function formatMultiScopeRecall(body: JsonObject): string {
   const scopeLabel =
     scopesQueried.length > 0 ? scopesQueried.join(", ") : "all scopes";
   const status = stringField(body, "status");
+  const resolution = asJsonObject(body["resolution"]);
   if (status === "nothing_known" || items.length === 0) {
-    return isMulti
+    const empty = isMulti
       ? `Nothing known across ${scopeLabel}.`
       : `Nothing known in ${scopeLabel}.`;
+    return resolution !== undefined
+      ? [empty, ...formatResolutionLines(resolution)].join("\n")
+      : empty;
   }
   const lines: string[] = [];
   const fenced = stringField(body, "fencedContext");
@@ -1882,6 +2123,7 @@ function formatMultiScopeRecall(body: JsonObject): string {
       stats["elapsedMs"] ?? 0,
     )}ms)`,
   );
+  if (resolution !== undefined) lines.push(...formatResolutionLines(resolution));
   return lines.join("\n");
 }
 
@@ -7978,7 +8220,10 @@ export async function runCli(argv: string[], io: CliRunIO = {}): Promise<CliRunR
       case "recall": {
         const target = await proxyTarget();
         if (target) return output(await commandRecallOverDaemon(args, target, stdin, env));
-        ctx = openCliContext(contextOptions);
+        const hasResolution = resolutionRequestFrom(args, stdin) !== undefined;
+        ctx = openCliContext(
+          hasResolution ? { ...contextOptions, deferScopeCheck: true } : contextOptions,
+        );
         return output(await commandRecall(args, ctx, stdin));
       }
       case "assert": {

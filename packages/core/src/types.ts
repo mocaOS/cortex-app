@@ -50,6 +50,16 @@ export interface ScopePolicy {
    * one keeps the built-in Cortex vocabulary and a byte-identical policy row.
    */
   ontology?: ScopeOntology;
+  /**
+   * Wave 52 additive local resolution policy registry. Persisted inside the
+   * same `policy_json` row (no schema migration); ordinary recall ignores it.
+   */
+  resolutionPolicies?: import("./resolution-contract.ts").ResolutionAuthorityPolicy[];
+  /**
+   * Wave 52 additive register / signed-snapshot coverage configuration for
+   * this scope. Persisted inside `policy_json`; ordinary recall ignores it.
+   */
+  resolutionRegisters?: ResolutionRegisterConfig[];
 }
 
 export interface ScopeRecord extends ScopePolicy {
@@ -619,6 +629,242 @@ export interface ScopeFacet {
   count: number;
 }
 
+// ---------------------------------------------------------------------------
+// Wave 52 — additive decision resolution contract (`cortex/resolution@1`)
+// ---------------------------------------------------------------------------
+//
+// Spec: docs/v2/23-TRUSTWORTHY-ANSWERS-AND-AGENT-CONTINUITY.md §4.3. These
+// logical types are transport-neutral: every transport uses its native
+// spelling (JSON camelCase; `cortex/resolution@1`). Ordinary recall is
+// byte-for-byte unchanged when `RecallRequest.resolution` is omitted.
+
+export const RESOLUTION_SCHEMA = "cortex/resolution@1" as const;
+export type ResolutionSchema = typeof RESOLUTION_SCHEMA;
+
+export const RESOLUTION_STATES = [
+  "supported",
+  "partial",
+  "contested",
+  "unknown",
+] as const;
+export type ResolutionState = (typeof RESOLUTION_STATES)[number];
+
+export const RESOLUTION_REASONS = [
+  "authorized_grant",
+  "applicable_default",
+  "missing_support",
+  "ambiguous_subject",
+  "incomplete_coverage",
+  "conflict",
+  "budget",
+] as const;
+export type ResolutionReason = (typeof RESOLUTION_REASONS)[number];
+
+/**
+ * Finite allowlist for `Resolution.missing`. Entries are field/fact names, not
+ * source ids or free prose — an inaccessible source id must never leak through
+ * a reason or missing list.
+ */
+export const RESOLUTION_MISSING_FIELDS = [
+  "approval",
+  "authority",
+  "coverage",
+  "decision",
+  "policy",
+  "quote",
+  "subject",
+  "validity",
+] as const;
+export type ResolutionMissingField = (typeof RESOLUTION_MISSING_FIELDS)[number];
+
+/** Ablation switches for the W52 bounded read (absent/true enables a stage). */
+export interface ResolutionRecallAblation {
+  /** Reserve at least one candidate per authorized policy source scope. */
+  sourceReservation?: boolean;
+  /** Include deeper/context candidates beyond the decisive evidence set. */
+  additionalCandidates?: boolean;
+  /** p52-refs batched exact-reference follow-up (<=4 distinct references). */
+  referenceFollowup?: boolean;
+  /** p52 exact register event lookup (<=32 events + overflow sentinel). */
+  exactLookup?: boolean;
+  /** p52 focused policy search (at most one, visible-evidence terms only). */
+  focusedSearch?: boolean;
+  /** p52 global score packing; false uses fixed per-scope round-robin. */
+  globalPacking?: boolean;
+  /** p52 conflicting-support classification; false picks first top tier. */
+  conflictSupport?: boolean;
+  /** p52 content-free telemetry; false omits resolutionTelemetry. */
+  telemetry?: boolean;
+  /** p52 cancellation/deadline checks; false ignores the stop signal. */
+  cancellation?: boolean;
+}
+
+/** Optional runtime hooks (race injection, custom pure seams). */
+export interface ResolutionRecallHooks {
+  /** Called after lookup before the final live recheck; may mutate state. */
+  beforeRecheck?: (attempt: number) => void;
+  /** Observe stage counts (content-free). */
+  onStage?: (stage: string, count: number) => void;
+  /** Optional exact lookup seam override (tests / W55 ablations). */
+  exactLookupSeam?: import("./p52-candidates.ts").ExactRegisterLookup;
+  /** Optional focused search seam override. */
+  focusedSearchSeam?: import("./p52-candidates.ts").FocusedSearchSeam;
+  /** Optional reference lookup seam override. */
+  referenceLookupSeam?: import("./p52-candidates.ts").ScopedReferenceLookup;
+  /** Optional measured reader token estimator for packing. */
+  measureReaderTokens?: (content: string) => number;
+}
+
+/** Additive bounded-reader options for an opt-in resolution request. */
+export interface ResolutionRecallOptions {
+  ablation?: ResolutionRecallAblation;
+  /** Absolute UTC-ms deadline propagated unchanged to every stage. */
+  deadlineAt?: number;
+  /** Optional caller-owned cancellation/deadline signal (p52-candidates shape). */
+  signal?: import("./p52-candidates.ts").ResolutionStopSignal;
+  /** Optional opaque project/ownership id (defaults to local engine project). */
+  projectId?: string;
+  /** Caller assertion of subject ambiguity (clarification control). */
+  ambiguousSubject?: boolean;
+  /** Extra authorized aliases: alias -> canonical subject identity. */
+  aliases?: Record<string, string>;
+  /** Original evidence-id filter; narrows only, never authorizes a scope. */
+  allowedEvidenceIds?: readonly string[];
+  /** Optional extra policies (merged with scope-persisted local policies). */
+  policies?: import("./resolution-contract.ts").ResolutionAuthorityPolicy[];
+  /** Optional coverage witness override (still validated by policy + q52). */
+  coverage?: import("./p52-rules.ts").DecisionCoverage;
+  /** Optional extra synthetic register/snapshot configs (local test seam). */
+  registers?: ResolutionRegisterConfig[];
+  hooks?: ResolutionRecallHooks;
+}
+
+/** Opt-in request extension; existing scope/query/clock/k/maxTokens still apply. */
+export interface ResolutionRequest {
+  /** Exact registry identity or unambiguous authorized alias. */
+  subject: string;
+  /** Versioned local-policy setting key. */
+  setting: string;
+  /** Optional additive bounded-read options; omitted defaults apply. */
+  options?: ResolutionRecallOptions;
+  /** Convenience additive aliases for the same options. */
+  ablation?: ResolutionRecallAblation;
+  deadlineAt?: number;
+  projectId?: string;
+  ambiguousSubject?: boolean;
+  aliases?: Record<string, string>;
+}
+
+/**
+ * Wave 52 scope-persisted register / snapshot coverage configuration.
+ * Effective only when the setting policy authorizes the owning scope and the
+ * caller's authorized scopes include it; every proof still passes through
+ * q52-coverage and resolveDecisionRules.
+ */
+export interface ResolutionRegisterConfig {
+  /** Stable opaque source id (defaults to the owning scope id). */
+  sourceId?: string;
+  /** Settings served; absent means every setting. */
+  settings?: string[];
+  /** Optional subject restriction; absent means every subject. */
+  subjects?: string[];
+  /** `register` (default) or `snapshot` completeness proof. */
+  method?: "register" | "snapshot";
+  /** Opaque coverage revision (non-empty). */
+  revision: string;
+  /** Optional revision schedule by pinned clock: latest matching `from` wins. */
+  revisions?: Array<{ revision: string; from: number; to?: number }>;
+  /** Optional subject-specific revision overrides (latest matching twice). */
+  revisionBySubject?: Record<string, string>;
+  /** Snapshot covered half-open valid interval `[coveredFrom, coveredTo)`. */
+  coveredFrom?: number;
+  coveredTo?: number;
+  /** Signed snapshot flag (snapshot method only). */
+  signed?: boolean;
+  /** Register configured/authorized flag (both methods). */
+  authorized?: boolean;
+  /** Optional explicit configured flag for register sources. */
+  configured?: boolean;
+  /** Feed state, mapped to partial_sync/missing_feeds failures. */
+  feedState?: "current" | "partial" | "missing" | "interrupted";
+  /** Register consistency/exhaustiveness flags (default true). */
+  consistent?: boolean;
+  exhaustive?: boolean;
+  /** Failure flags copied onto the coverage proof. */
+  truncated?: boolean;
+  overflowed?: boolean;
+  partialSync?: boolean;
+  stale?: boolean;
+  missingFeeds?: boolean;
+  unresolvedGaps?: boolean;
+  scopeRestricted?: boolean;
+  filteredRequiredRecords?: boolean;
+  changedSince?: boolean;
+}
+
+/** One verified span from a live parent evidence record. */
+export interface SourceRef {
+  scopeId: string;
+  evidenceId: string;
+  contentHash: string;
+  quote: string;
+  locator?: EvidenceLocator;
+  beliefId?: string;
+  /** Present only when a signed `belief.approve` receipt verified. */
+  approvalAuditHash?: string;
+}
+
+/** Which local source proved completeness, and the opaque revision it covered. */
+export interface ResolutionCoverage {
+  method: "register" | "snapshot";
+  revision: string;
+}
+
+/** Resolved value and its half-open validity interval `[validAt, invalidAt)`. */
+export interface ResolutionConclusion {
+  value: string;
+  unit?: string;
+  validAt?: number;
+  invalidAt?: number;
+}
+
+/**
+ * Result payload. All instants are UTC milliseconds. `instruction` is always
+ * `false`: no resolution state grants a tool permission.
+ */
+export interface Resolution {
+  schema: ResolutionSchema;
+  state: ResolutionState;
+  reason: ResolutionReason;
+  asOfValid: number;
+  asOfRecorded: number;
+  policyRevision: string;
+  coverage?: ResolutionCoverage;
+  basis: SourceRef[];
+  alternatives: SourceRef[];
+  missing: string[];
+  conclusion?: ResolutionConclusion;
+  instruction: false;
+}
+
+/** Additive capability discovery shape for negotiation with older daemons. */
+export interface ResolutionCapability {
+  schema: ResolutionSchema;
+  supported: boolean;
+}
+
+/**
+ * Typed client outcome when a transport/daemon predates `resolution` support.
+ * A missing extension is never a verified answer.
+ */
+export interface ResolutionUnsupported {
+  schema: ResolutionSchema;
+  status: "unsupported";
+  feature: "resolution";
+  supportedSchemas: string[];
+  instruction: false;
+}
+
 export interface RecallRequest {
   /**
    * Target scope id, or `"*"` for all scopes in the store.
@@ -696,6 +942,12 @@ export interface RecallRequest {
    * multi-scope recall before global rerank windowing and `k` slicing.
    */
   sourceFilter?: import("./source-filter.ts").SourceFilter;
+  /**
+   * Opt-in Wave 52 applicability resolution (`cortex/resolution@1`). Omitted
+   * keeps ordinary recall byte-for-byte unchanged; a missing extension on an
+   * old daemon cannot imply a verified answer.
+   */
+  resolution?: ResolutionRequest;
 }
 
 export interface RecallCitation {
@@ -888,6 +1140,28 @@ export interface RecallResponse {
   scopeFacets?: ScopeFacet[];
   /** W51 additive bounded, content-free explanation diagnostics. */
   explanation?: RecallExplanation;
+  /**
+   * Present only when `RecallRequest.resolution` was requested and the
+   * responder supports `cortex/resolution@1`. `status` still means retrieval
+   * returned data; only `resolution.state === "supported"` may carry a
+   * resolved value.
+   */
+  resolution?: Resolution;
+  /**
+   * Additive canonical subject bound by resolution (exact registry identity or
+   * unambiguous authorized alias). Absent on ordinary recall.
+   */
+  resolutionSubject?: string;
+  /**
+   * Additive visible candidate-pool ids observed by the bounded resolution
+   * read (deduplicated evidence ids, <= 40). Absent on ordinary recall.
+   */
+  resolutionCandidateIds?: string[];
+  /**
+   * Additive content-free bounded-read telemetry when resolution ran and the
+   * telemetry ablation is enabled. Absent on ordinary recall.
+   */
+  resolutionTelemetry?: import("./p52-candidates.ts").ResolutionFetchTelemetry;
 }
 
 export interface ForgetInput {

@@ -15,6 +15,7 @@ export type ToolErrorCode =
   | "cross_scope_parent"
   | "scope_unknown"
   | "scope_violation"
+  | "scope_forbidden"
   | "authority_violation"
   | "integrity_downgrade_refused"
   | "claim_conflict"
@@ -89,6 +90,7 @@ function causeForCitationCode(code: string): string | undefined {
 const CODE_MAP: Record<string, ToolErrorCode> = {
   tombstone_blocked: "tombstone_blocked",
   "scope.not_found": "scope_unknown",
+  "scope_forbidden": "scope_forbidden",
   "scope.invalid_name": "invalid_argument",
   "scope.model_not_allowed": "scope_violation",
   "scope.endpoint_not_allowed": "scope_violation",

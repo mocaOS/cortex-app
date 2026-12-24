@@ -19,11 +19,17 @@ import {
 import { beliefFtsText, ZERO_HASH, WriteGateway } from "./gateway.ts";
 import {
   computeScopeFacets,
+  fenceMultiScopeItems,
   recallAcrossScopes,
   resolveCoreRecallScopes,
   type MultiScopeRecallAdapter,
   type MultiScopeScopeSignal,
 } from "./multi-scope.ts";
+import {
+  resolveRecallWithResolution,
+  type ResolutionHost,
+} from "./resolution.ts";
+import type { ResolutionAuthorityPolicy } from "./resolution-contract.ts";
 import {
   extractAutoEntities,
   isContractionAutoEntity,
@@ -268,6 +274,7 @@ import {
   isEvidenceStatusAlive,
   lowestIntegrity,
   type ApprovalResult,
+  type AuditEntry,
   type AuditEntryType,
   type BeliefInput,
   type BeliefKind,
@@ -325,11 +332,13 @@ import {
   type RecallPhaseStats,
   type RecallRequest,
   type RecallResponse,
+  type RecallStats,
   type RelationEdge,
   type RelationInput,
   type ScopeKind,
   type ScopePolicy,
   type ScopeRecord,
+  type ResolutionRegisterConfig,
   type ScopeStatsRecord,
   type Standing,
   type SyncBundle,
@@ -2303,6 +2312,10 @@ export interface CreateScopeInput {
    * schema) and persisted inside the scope's `policy_json`.
    */
   ontology?: ScopeOntology;
+  /** Wave 52 additive local resolution policies persisted on the scope. */
+  resolutionPolicies?: ResolutionAuthorityPolicy[];
+  /** Wave 52 additive register / snapshot coverage configuration. */
+  resolutionRegisters?: ResolutionRegisterConfig[];
 }
 
 /**
@@ -2320,6 +2333,9 @@ export interface UpdateScopeInput {
   allowedModels?: string[];
   allowedEndpoints?: string[];
   ontology?: ScopeOntology | null;
+  /** Wave 52 additive replacement arrays (absent keeps current). */
+  resolutionPolicies?: ResolutionAuthorityPolicy[];
+  resolutionRegisters?: ResolutionRegisterConfig[];
 }
 
 export interface GraphInspectQuery {
@@ -4513,6 +4529,8 @@ export class CortexEngine {
       ...(input.allowedModels ? { allowedModels: [...input.allowedModels] } : {}),
       ...(input.allowedEndpoints ? { allowedEndpoints: [...input.allowedEndpoints] } : {}),
       ...(ontology ? { ontology } : {}),
+      ...(input.resolutionPolicies ? { resolutionPolicies: [...input.resolutionPolicies] } : {}),
+      ...(input.resolutionRegisters ? { resolutionRegisters: [...input.resolutionRegisters] } : {}),
     };
     const scope: ScopeRecord = {
       ...policy,
@@ -4583,6 +4601,12 @@ export class CortexEngine {
       ...(patch.allowedEndpoints !== undefined
         ? { allowedEndpoints: [...patch.allowedEndpoints] }
         : {}),
+      ...(patch.resolutionPolicies !== undefined
+        ? { resolutionPolicies: [...patch.resolutionPolicies] }
+        : {}),
+      ...(patch.resolutionRegisters !== undefined
+        ? { resolutionRegisters: [...patch.resolutionRegisters] }
+        : {}),
     };
     if (patch.ontology !== undefined) {
       if (patch.ontology === null) {
@@ -4641,6 +4665,8 @@ export class CortexEngine {
       ...(scope.allowedModels ? { allowedModels: scope.allowedModels } : {}),
       ...(scope.allowedEndpoints ? { allowedEndpoints: scope.allowedEndpoints } : {}),
       ...(scope.ontology ? { ontology: scope.ontology } : {}),
+      ...(scope.resolutionPolicies ? { resolutionPolicies: scope.resolutionPolicies } : {}),
+      ...(scope.resolutionRegisters ? { resolutionRegisters: scope.resolutionRegisters } : {}),
       createdAt: scope.createdAt,
       createdBy: scope.createdBy,
     };
@@ -4653,6 +4679,51 @@ export class CortexEngine {
 
   listScopes(): ScopeRecord[] {
     return this.writeGateway.listScopes().map((scope) => this.toScopeRecord(scope));
+  }
+
+  /**
+   * Wave 52 — register/merge a versioned local resolution policy on a scope.
+   * Persisted in the existing scope policy row (no schema migration). A newer
+   * policy with the same revision replaces the prior copy; distinct revisions
+   * accumulate so historical approval authority can be verified.
+   */
+  registerResolutionPolicy(
+    scopeId: string,
+    policy: ResolutionAuthorityPolicy,
+    signer?: PrincipalKeypair,
+  ): ScopeRecord {
+    if (!policy || typeof policy !== "object" || Array.isArray(policy)) {
+      throw new CortexError("invalid_request", "resolution policy must be an object");
+    }
+    const scope = this.requireScope(scopeId);
+    const existing = scope.resolutionPolicies ?? [];
+    const next = [
+      ...existing.filter((entry) => entry.revision !== policy.revision),
+      policy,
+    ];
+    return this.updateScope(scopeId, { resolutionPolicies: next }, signer);
+  }
+
+  /** Wave 52 — configure/replace a register or snapshot coverage config. */
+  configureResolutionRegister(
+    scopeId: string,
+    config: ResolutionRegisterConfig,
+    signer?: PrincipalKeypair,
+  ): ScopeRecord {
+    if (!config || typeof config !== "object" || Array.isArray(config)) {
+      throw new CortexError("invalid_request", "resolution register config must be an object");
+    }
+    const scope = this.requireScope(scopeId);
+    const existing = scope.resolutionRegisters ?? [];
+    const key = (entry: ResolutionRegisterConfig): string =>
+      `${entry.sourceId ?? scopeId}\u0000${entry.method ?? "register"}\u0000${(entry.settings ?? []).join(",")}\u0000${(entry.subjects ?? []).join(",")}`;
+    const next = [...existing.filter((entry) => key(entry) !== key(config)), config];
+    return this.updateScope(scopeId, { resolutionRegisters: next }, signer);
+  }
+
+  /** Wave 52 — read the append-only signed audit entries (read-only). */
+  listAuditEntries(scopeId?: string): AuditEntry[] {
+    return this.writeGateway.auditEntries(scopeId);
   }
 
   /** Scope records plus cheap counts for pickers, chat sidebars and CLIs. */
@@ -12828,6 +12899,9 @@ export class CortexEngine {
    *  - everything else federates through {@link recallAcrossScopes}.
    */
   async recall(request: RecallRequest): Promise<RecallResponse> {
+    if (request.resolution !== undefined) {
+      return this.recallWithResolution(request);
+    }
     const resolved = resolveCoreRecallScopes(
       () => this.listScopes().map((scope) => scope.id),
       (scopeId) => this.writeGateway.getScope(scopeId) !== undefined,
@@ -12855,6 +12929,93 @@ export class CortexEngine {
       resolved.scopeIds,
       request.sourceFilter ? { sourceFilter: request.sourceFilter } : undefined,
     );
+  }
+
+  /** Wave 52 — read-only host seam passed to the resolution orchestrator. */
+  private resolutionHost(): ResolutionHost {
+    return {
+      now: () => this.nowFn(),
+      listScopes: () => this.listScopes(),
+      getScope: (id) => this.getScope(id),
+      listEvidence: (scopeId, includeRetracted = false, includeArchived = false) =>
+        this.listEvidence(scopeId, includeRetracted, includeArchived),
+      listBeliefs: (scopeId, includeRetracted = false) =>
+        this.listBeliefs(scopeId, includeRetracted),
+      getEvidence: (id) => this.getEvidence(id),
+      getBelief: (id) => this.getBelief(id),
+      listPrincipals: () => this.listPrincipals(),
+      auditEntries: () => this.writeGateway.auditEntries(),
+      beliefParents: (beliefId) =>
+        this.writeGateway
+          .all<{ parent_type: string; parent_id: string; scope_id: string }>(
+            `SELECT parent_type, parent_id, scope_id FROM derivations
+              WHERE child_id = ? ORDER BY parent_type ASC, parent_id ASC`,
+            [beliefId],
+          )
+          .map((row) => ({
+            parentType: row.parent_type,
+            parentId: row.parent_id,
+            scopeId: row.scope_id,
+          })),
+    };
+  }
+
+  /**
+   * Wave 52 §4.2 bounded resolution read. One pinned clock pair, authorized
+   * scopes resolved fail-closed, bounded retrieval/packing, returned-excerpt
+   * quote verification and a post-pack live recheck with at-most-once retry.
+   */
+  private async recallWithResolution(request: RecallRequest): Promise<RecallResponse> {
+    const startedAt = this.nowFn();
+    const result = resolveRecallWithResolution(this.resolutionHost(), request);
+    const items = result.items;
+    const multi = result.wasMultiRequest;
+    const scopeId = multi
+      ? ALL_SCOPES_WILDCARD
+      : (result.scopesQueried[0] ?? ALL_SCOPES_WILDCARD);
+    const scopeFacets = multi ? computeScopeFacets(items) : undefined;
+    const stats: RecallStats = {
+      scopeId,
+      query: String(request.query ?? ""),
+      k: result.k,
+      fts: { candidates: 0, bestScore: 0 },
+      vector: { candidates: 0, bestScore: 0 },
+      ppr: { candidates: 0, bestScore: 0 },
+      fusedCandidates: result.fusedCandidates,
+      returned: items.length,
+      abstained: result.status === "nothing_known",
+      elapsedMs: Math.max(0, this.nowFn() - startedAt),
+      usedTokens: result.usedTokens,
+      ...(multi
+        ? {
+            scopesQueried: [...result.scopesQueried],
+            scopeFacets,
+          }
+        : {}),
+    };
+    return {
+      status: result.status,
+      items,
+      watchDeltas: [],
+      fencedContext: fenceMultiScopeItems(items),
+      stats,
+      instruction: false,
+      ...(result.abstentionReason !== undefined
+        ? { abstentionReason: result.abstentionReason }
+        : {}),
+      ...(multi
+        ? {
+            scopesQueried: [...result.scopesQueried],
+            scopeFacets: scopeFacets ?? [],
+          }
+        : {}),
+      resolution: result.resolution,
+      resolutionSubject: result.resolvedSubject,
+      ...(result.candidateIds.length > 0
+        ? { resolutionCandidateIds: [...result.candidateIds] }
+        : {}),
+      ...(result.telemetry !== undefined ? { resolutionTelemetry: result.telemetry } : {}),
+    };
   }
 
   /**
@@ -12899,6 +13060,7 @@ export class CortexEngine {
   private multiScopeRecallAdapter(): MultiScopeRecallAdapter {
     return {
       recallSingleScope: (request) => this.recallSingleScope(request),
+      recallWithResolution: (request) => this.recallWithResolution(request),
       hasReranker: () => Boolean(this.reranker),
       isCalibratedEmbedder: () => this.embedder.minCosine !== undefined,
       embedQueryVector: async (query) => {

@@ -31,6 +31,8 @@ import {
   reembedScopeVectors,
   renderDeletionCertificateMarkdown,
   renderKnowledgePageMarkdown,
+  resolutionCapability,
+  resolutionUnsupported,
   resolveScopeConflict,
   verifyDeletionCertificate,
   type SourceFilter,
@@ -113,7 +115,9 @@ import {
   type PagePatchInput,
   type ProfileOptions,
   type RecallInput,
+  type RecallResolutionOutcome,
   type ReadScopeResolution,
+  type ResolutionRecallInput,
   type RecordInput,
   type ReembedScopeOptions,
   resolveReadScopes,
@@ -419,6 +423,35 @@ export class LocalCortexClient implements CortexClientInterface {
       scopeId: this.defaultScopeId,
       dbPath: this.dbPath,
       scopes: this.engine.listScopes().length,
+      capabilities: {
+        tier: "basic",
+        tierLabel: "Basic (Local)",
+        reranker: {
+          active: this.engine.reranker !== undefined,
+          mode: this.engine.reranker ? "cpu" : "off",
+          model: this.engine.reranker?.id ?? null,
+        },
+        embeddings: {
+          active: this.engine.embedder.id !== "deterministic-multilingual-v1",
+          mode: this.engine.embedder.id.startsWith("onnx:")
+            ? "onnx"
+            : this.engine.embedder.id === "deterministic-multilingual-v1"
+              ? "hash"
+              : "remote",
+          model:
+            this.engine.embedder.id === "deterministic-multilingual-v1"
+              ? null
+              : this.engine.embedder.id,
+          concurrency: 1,
+        },
+        llmIngestion: {
+          active: false,
+          model: null,
+          concurrency: 1,
+          autoEnrich: false,
+        },
+        resolution: resolutionCapability(true),
+      },
     };
   }
 
@@ -459,7 +492,9 @@ export class LocalCortexClient implements CortexClientInterface {
     );
   }
 
-  async recall(request: RecallInput): Promise<RecallResponse> {
+  async recall(request: ResolutionRecallInput): Promise<RecallResolutionOutcome>;
+  async recall(request: RecallInput): Promise<RecallResponse>;
+  async recall(request: RecallInput): Promise<RecallResolutionOutcome> {
     const resolved = this.resolveReadTargets(request.scopeId, request.scopeIds);
     const filter = parseSourceFilter(request);
     const hasSourceFilter = filter.include.length > 0 || filter.exclude.length > 0;
@@ -483,7 +518,11 @@ export class LocalCortexClient implements CortexClientInterface {
             scopeIds: resolved.kind === "wildcard" ? ALL_SCOPES_WILDCARD : resolved.scopeIds,
             ...(hasSourceFilter ? { sourceFilter: filter } : {}),
           });
-    return this.applySourceFilter(response, filter, requestedK, resolved.kind !== "single");
+    const filtered = this.applySourceFilter(response, filter, requestedK, resolved.kind !== "single");
+    if (request.resolution !== undefined && !filtered.resolution) {
+      return resolutionUnsupported();
+    }
+    return filtered;
   }
 
   /**

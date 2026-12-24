@@ -38,6 +38,7 @@ type JsonObject = Record<string, unknown>;
 /** The subset of `GET /health` this client relies on (plus forward-compat). */
 export interface DaemonHealth {
   status?: string;
+  ok?: boolean;
   version?: string;
   principalId?: string;
   apiKeyRequired?: boolean;
@@ -353,7 +354,10 @@ export async function resolveRunningDaemon(
         { url },
       );
     }
-    if (probe.health.status !== "ok") {
+    if (
+      probe.health.status !== "ok" &&
+      !(probe.health.status === undefined && probe.health.ok === true)
+    ) {
       throw new CortexError(
         "daemon.unreachable",
         `--daemon ${url} reported status ${String(probe.health.status)} instead of ok`,
@@ -463,7 +467,14 @@ export async function proxyDaemonJson(
     const message =
       nonEmpty(result.body?.["error"]) ??
       `daemon at ${target.url} answered HTTP ${result.status} for ${method.toUpperCase()} ${path}`;
-    if (!apiKey && (result.status === 401 || result.status === 403)) {
+    if (
+      !apiKey &&
+      (result.status === 401 ||
+        (result.status === 403 &&
+          code !== "scope_forbidden" &&
+          code !== "scope_violation" &&
+          code !== "insufficient_role"))
+    ) {
       throw authRequiredError(target.url);
     }
     if (!apiKey && (code === "unauthorized" || code === "invalid_api_key")) {

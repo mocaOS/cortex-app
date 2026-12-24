@@ -26,6 +26,10 @@ import {
   CortexError,
   DEFAULT_PRIVATE_SCOPE_ID,
   canonicalize,
+  authoritySetting,
+  effectiveAuthorityPolicy,
+  parseSourceFilter,
+  resolutionCapability,
   sha256Hex,
   signPayload,
   verifySignature,
@@ -39,6 +43,8 @@ import {
   type IntegrityLevel,
   type PrincipalKeypair,
   type RecallRequest,
+  type ResolutionRequest,
+  type SourceFilter,
   type ScopeKind,
   type Standing,
   type WorkOrderStatus,
@@ -612,7 +618,13 @@ function methodNotAllowed(path: string, method: string): Response {
 
 function statusForCode(code: string): number {
   if (code.endsWith("not_found")) return 404;
-  if (code === "scope_violation" || code === "scope_mismatch") return 403;
+  if (
+    code === "scope_violation" ||
+    code === "scope_mismatch" ||
+    code === "scope_forbidden"
+  ) {
+    return 403;
+  }
   if (code === "payload_too_large") return 413;
   return 400;
 }
@@ -658,6 +670,221 @@ function failure(error: unknown): Response {
 function routeTemplate(method: string, path: string): string {
   if (path.startsWith("/v1/admin/keys/")) return "/v1/admin/keys/:keyId";
   return path;
+}
+
+function epochValue(payload: JsonObject, keys: string[]): number | undefined {
+  const raw = firstString(payload, keys);
+  if (raw !== undefined) {
+    const numeric = Number(raw);
+    if (Number.isFinite(numeric)) return Math.trunc(numeric);
+    const parsed = Date.parse(raw);
+    if (Number.isFinite(parsed)) return parsed;
+  }
+  const value = payload[keys[0] ?? ""] ?? payload[keys[1] ?? ""] ?? payload[keys[2] ?? ""];
+  if (typeof value === "number" && Number.isFinite(value)) return Math.trunc(value);
+  if (typeof value === "string" && value.trim().length > 0) {
+    const numeric = Number(value);
+    if (Number.isFinite(numeric)) return Math.trunc(numeric);
+    const parsed = Date.parse(value);
+    if (Number.isFinite(parsed)) return parsed;
+  }
+  return undefined;
+}
+
+function normalizeHubResolution(raw: unknown): ResolutionRequest {
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
+    throw new CortexError("invalid_request", "resolution must be a JSON object");
+  }
+  const source = raw as JsonObject;
+  const subject = str(source, ["subject"]);
+  const setting = str(source, ["setting"]);
+  if (!subject || !setting) {
+    throw new CortexError("invalid_request", "resolution requires subject and setting");
+  }
+  const request: ResolutionRequest = { subject, setting };
+  if (source["options"] !== undefined && source["options"] !== null) {
+    if (typeof source["options"] !== "object" || Array.isArray(source["options"])) {
+      throw new CortexError("invalid_request", "resolution.options must be a JSON object");
+    }
+    request.options = source["options"] as ResolutionRequest["options"];
+  }
+  if (source["ablation"] !== undefined && source["ablation"] !== null) {
+    request.ablation = source["ablation"] as ResolutionRequest["ablation"];
+  }
+  const deadlineAt = epochValue(source, ["deadlineAt", "deadline_at"]);
+  if (deadlineAt !== undefined) request.deadlineAt = deadlineAt;
+  const projectId = str(source, ["projectId", "project_id"]);
+  if (projectId !== undefined) request.projectId = projectId;
+  const ambiguousSubject = bool(source, ["ambiguousSubject", "ambiguous_subject"]);
+  if (ambiguousSubject !== undefined) request.ambiguousSubject = ambiguousSubject;
+  if (source["aliases"] !== undefined && source["aliases"] !== null) {
+    if (typeof source["aliases"] !== "object" || Array.isArray(source["aliases"])) {
+      throw new CortexError("invalid_request", "resolution.aliases must be a JSON object");
+    }
+    request.aliases = source["aliases"] as Record<string, string>;
+  }
+  return request;
+}
+
+function hubAuthorizedResolutionScopes(
+  engine: CortexEngine,
+  setting: string,
+  asOfRecorded: number,
+): Set<string> {
+  const scopes = engine.listScopes();
+  const policies = scopes.flatMap((scope) => scope.resolutionPolicies ?? []);
+  const effective = effectiveAuthorityPolicy(policies, asOfRecorded);
+  if (!effective) return new Set();
+  const settingPolicy = authoritySetting(effective, setting);
+  if (!settingPolicy) return new Set();
+  return new Set([
+    ...settingPolicy.defaultSourceScopes,
+    ...settingPolicy.registerSourceScopes,
+    ...settingPolicy.decisionScopes,
+  ]);
+}
+
+function hubEmptyResolutionBody(
+  engine: CortexEngine,
+  resolution: ResolutionRequest,
+  asOfValid: number,
+  asOfRecorded: number,
+): JsonObject {
+  const scopes = engine.listScopes();
+  const policies = scopes.flatMap((scope) => scope.resolutionPolicies ?? []);
+  const effective = effectiveAuthorityPolicy(policies, asOfRecorded);
+  return {
+    success: true,
+    scope: "*",
+    status: "nothing_known",
+    items: [],
+    watchDeltas: [],
+    fencedContext: "",
+    instruction: false,
+    abstentionReason: "resolution_missing_support",
+    resolution: {
+      schema: "cortex/resolution@1",
+      state: "unknown",
+      reason: "missing_support",
+      asOfValid,
+      asOfRecorded,
+      policyRevision: effective?.revision ?? "unavailable",
+      basis: [],
+      alternatives: [],
+      missing: ["decision"],
+      instruction: false,
+    },
+    resolutionSubject: resolution.subject,
+    scopesQueried: [],
+  };
+}
+
+function hubResolutionScopes(
+  payload: JsonObject,
+  auth: HubAuthContext,
+  engine: CortexEngine,
+  setting: string,
+  asOfRecorded: number,
+): {
+  scopeId?: string;
+  scopeIds?: string[];
+  responseScope: string;
+  wildcard: boolean;
+} {
+  const singular = str(payload, ["scope", "scopeId", "scope_id"]);
+  const pluralPresent = ["scopes", "scopeIds", "scope_ids"].some((key) =>
+    Object.prototype.hasOwnProperty.call(payload, key) &&
+    payload[key] !== undefined &&
+    payload[key] !== null,
+  );
+  if (singular !== undefined && pluralPresent) {
+    throw new CortexError(
+      "invalid_request",
+      "scope cannot be combined with scopes/scopeIds on a read request",
+    );
+  }
+  let pluralList: string[] | undefined;
+  let wildcard = false;
+  if (pluralPresent) {
+    const raw = payload["scopes"] ?? payload["scopeIds"] ?? payload["scope_ids"];
+    if (typeof raw === "string") {
+      if (raw.trim() === "*") wildcard = true;
+      else {
+        pluralList = raw
+          .split(",")
+          .map((entry) => entry.trim())
+          .filter((entry) => entry.length > 0);
+        if (pluralList.length === 0) {
+          throw new CortexError("invalid_request", "scopes must not be empty");
+        }
+        if (pluralList.includes("*")) {
+          if (pluralList.length > 1) {
+            throw new CortexError("invalid_request", "cannot mix wildcard '*' with concrete scopes");
+          }
+          wildcard = true;
+          pluralList = undefined;
+        }
+      }
+    } else if (Array.isArray(raw)) {
+      if (raw.length === 0) throw new CortexError("invalid_request", "scopes must not be an empty array");
+      const entries = raw.map((entry) => String(entry).trim());
+      if (entries.some((entry) => entry.length === 0)) {
+        throw new CortexError("invalid_request", "scopes entries must be non-empty strings");
+      }
+      const wildcards = entries.filter((entry) => entry === "*");
+      if (wildcards.length > 0) {
+        if (entries.length > 1) {
+          throw new CortexError("invalid_request", 'a wildcard scopes array must be exactly ["*"]');
+        }
+        wildcard = true;
+      } else {
+        pluralList = entries;
+      }
+    } else {
+      throw new CortexError("invalid_request", 'scopes must be an array of strings or "*"');
+    }
+  }
+  if (singular !== undefined) {
+    const trimmed = singular.trim();
+    if (trimmed.length === 0) throw new CortexError("invalid_request", "scope must be a non-empty string");
+    if (trimmed === "*") wildcard = true;
+  }
+  if (wildcard || (singular === undefined && pluralList === undefined)) {
+    const authorized = hubAuthorizedResolutionScopes(engine, setting, asOfRecorded);
+    const clipped = engine
+      .listScopes()
+      .map((scope) => scope.id)
+      .filter((id) => scopeMatches(auth.allowedScopes, id))
+      .filter((id) => authorized === undefined || authorized.has(id));
+    return {
+      scopeIds: clipped,
+      responseScope: clipped.length === 1 ? (clipped[0] as string) : "*",
+      wildcard: true,
+    };
+  }
+  if (pluralList !== undefined) {
+    const deduped: string[] = [];
+    const seen = new Set<string>();
+    for (const id of pluralList) {
+      if (!scopeMatches(auth.allowedScopes, id)) {
+        throw new HubAuthError(403, "scope_forbidden", "scope is forbidden");
+      }
+      if (!seen.has(id)) {
+        seen.add(id);
+        deduped.push(id);
+      }
+    }
+    return {
+      scopeIds: deduped,
+      responseScope: deduped.length === 1 ? (deduped[0] as string) : "*",
+      wildcard: true,
+    };
+  }
+  const explicit = (singular as string).trim();
+  if (!scopeMatches(auth.allowedScopes, explicit)) {
+    throw new HubAuthError(403, "scope_forbidden", "scope is forbidden");
+  }
+  return { scopeId: explicit, responseScope: explicit, wildcard: false };
 }
 
 function scopeFrom(
@@ -1168,6 +1395,9 @@ export function createTeamHub(options: TeamHubOptions): TeamHub {
           mode: "hub",
           scopes: engine.listScopes().length,
           principals: engine.listPrincipals().length,
+          capabilities: {
+            resolution: resolutionCapability(true),
+          },
         });
       }
       if (path === "/ui" || path === "/ui/" || path === "/ui/index.html") {
@@ -1863,6 +2093,90 @@ export function createTeamHub(options: TeamHubOptions): TeamHub {
         requireRole(authCtx, "reader");
         if (method !== "POST") return methodNotAllowed(path, method);
         const payload = await readJson(request, limit);
+        if (payload["resolution"] !== undefined && payload["resolution"] !== null) {
+          const resolution = normalizeHubResolution(payload["resolution"]);
+          const resolutionAsOfValid =
+            epochValue(payload, ["asOfValid", "as_of_valid", "asOf"]) ?? now();
+          const resolutionAsOfRecorded =
+            epochValue(payload, ["asOfRecorded", "as_of_recorded"]) ?? now();
+          const scopes = hubResolutionScopes(
+            payload,
+            authCtx,
+            engine,
+            resolution.setting,
+            resolutionAsOfRecorded,
+          );
+          if (
+            scopes.scopeId === undefined &&
+            (scopes.scopeIds === undefined || scopes.scopeIds.length === 0)
+          ) {
+            status = 200;
+            return json(
+              hubEmptyResolutionBody(
+                engine,
+                resolution,
+                resolutionAsOfValid,
+                resolutionAsOfRecorded,
+              ),
+            );
+          }
+          const replica = replicaFor(request, authCtx);
+          if (scopes.scopeId !== undefined) enforceReplicaAccess(replica, scopes.scopeId);
+          for (const id of scopes.scopeIds ?? []) enforceReplicaAccess(replica, id);
+          const requestBody: RecallRequest = {
+            ...(scopes.scopeId !== undefined
+              ? { scopeId: scopes.scopeId }
+              : { scopeIds: scopes.scopeIds ?? [] }),
+            query: str(payload, ["query", "q"]) ?? "",
+            k: Math.max(1, Math.min(100, Math.trunc(num(payload, ["k", "limit"]) ?? 8))),
+            maxTokens: Math.max(1, Math.trunc(num(payload, ["maxTokens", "max_tokens"]) ?? 2000)),
+            includeHistory: bool(payload, ["includeHistory", "include_history"]) ?? false,
+            rerank: bool(payload, ["rerank"]) ?? false,
+            resolution,
+          };
+          const minStanding = oneOf(str(payload, ["minStanding", "min_standing"]), STANDINGS, "minStanding");
+          if (minStanding) requestBody.minStanding = minStanding;
+          const asOfValid = epochValue(payload, ["asOfValid", "as_of_valid", "asOf"]);
+          if (asOfValid !== undefined) requestBody.asOfValid = asOfValid;
+          const asOfRecorded = epochValue(payload, ["asOfRecorded", "as_of_recorded"]);
+          if (asOfRecorded !== undefined) requestBody.asOfRecorded = asOfRecorded;
+          const minRelevance = num(payload, ["minRelevance", "min_relevance"]);
+          if (minRelevance !== undefined) requestBody.minRelevance = minRelevance;
+          const sourcePrefix = str(payload, ["sourcePrefix", "source_prefix"]);
+          const includeSourcePrefixes = strArray(payload, [
+            "includeSourcePrefixes",
+            "include_source_prefixes",
+          ]);
+          const excludeSourcePrefixes = strArray(payload, [
+            "excludeSourcePrefixes",
+            "exclude_source_prefixes",
+          ]);
+          if (
+            sourcePrefix !== undefined ||
+            includeSourcePrefixes.length > 0 ||
+            excludeSourcePrefixes.length > 0
+          ) {
+            const filter: SourceFilter = parseSourceFilter({
+              ...(sourcePrefix !== undefined ? { sourcePrefix } : {}),
+              ...(includeSourcePrefixes.length > 0 ? { includeSourcePrefixes } : {}),
+              ...(excludeSourcePrefixes.length > 0 ? { excludeSourcePrefixes } : {}),
+            });
+            requestBody.sourceFilter = filter;
+          }
+          const recallStart = now();
+          let response;
+          try {
+            response = await engine.recall(requestBody);
+          } catch (error) {
+            if (error instanceof CortexError && error.code === "scope_forbidden") {
+              throw new HubAuthError(403, "scope_forbidden", "scope is forbidden");
+            }
+            throw error;
+          }
+          metrics.observeRecall(now() - recallStart);
+          status = 200;
+          return json({ success: true, scope: scopes.responseScope, ...response });
+        }
         const requested = scopeFrom(payload, authCtx, options);
         enforceReplicaAccess(replicaFor(request, authCtx), requested);
         const requestBody: RecallRequest = {

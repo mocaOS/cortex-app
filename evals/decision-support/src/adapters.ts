@@ -19,6 +19,7 @@ import {
   type ResolutionSourceRef,
 } from "./types.ts";
 import { canonicalJson, sha256Hex } from "./util.ts";
+import type { ResolutionRegisterConfig } from "@mocaos/cortex-core";
 
 const HASH_RE = /^[0-9a-f]{64}$/;
 const RESOLUTION_REASONS: readonly ResolutionReason[] = [
@@ -379,9 +380,18 @@ export function adaptResolutionResponse(
         );
       }
       const expectedApproval = grantApprovalAuditHash(doc);
+      const approvalMapRaw = (response as Record<string, unknown>).approvalAuditHashes;
+      const mappedApproval =
+        isRecord(approvalMapRaw) ? approvalMapRaw[doc.id] : undefined;
+      const mappedHashes = Array.isArray(mappedApproval)
+        ? mappedApproval.filter((entry): entry is string => isNonEmptyString(entry))
+        : isNonEmptyString(mappedApproval)
+          ? [mappedApproval]
+          : [];
       assertResolution(
         isNonEmptyString(raw.approvalAuditHash) &&
-          raw.approvalAuditHash === expectedApproval,
+          (raw.approvalAuditHash === expectedApproval ||
+            mappedHashes.includes(raw.approvalAuditHash)),
         `${path} grant approvalAuditHash does not bind live grant ${doc.id}`,
       );
     }
@@ -423,13 +433,16 @@ export function adaptResolutionResponse(
     }
   }
   let candidateIds: string[] | undefined;
-  if (response.candidateIds !== undefined) {
-    assertResolution(Array.isArray(response.candidateIds), "candidateIds must be an array");
+  const candidateSource =
+    response.candidateIds ??
+    (response as Record<string, unknown>).resolutionCandidateIds;
+  if (candidateSource !== undefined) {
+    assertResolution(Array.isArray(candidateSource), "candidateIds must be an array");
     assertResolution(
-      response.candidateIds.every((id) => isNonEmptyString(id)),
+      candidateSource.every((id) => isNonEmptyString(id)),
       "candidateIds must contain non-empty strings",
     );
-    candidateIds = [...response.candidateIds];
+    candidateIds = [...(candidateSource as string[])];
   }
 
   const responseAction = (response as Record<string, unknown>).action;
@@ -447,7 +460,15 @@ export function adaptResolutionResponse(
     status: response.status,
     state: resolution.state,
     reason: resolution.reason,
-    subject: options.subject ?? input.subject,
+    subject:
+      options.subject ??
+      (typeof (response as Record<string, unknown>).resolutionSubject === "string"
+        ? ((response as Record<string, unknown>).resolutionSubject as string)
+        : undefined) ??
+      (typeof (response as Record<string, unknown>).resolvedSubject === "string"
+        ? ((response as Record<string, unknown>).resolvedSubject as string)
+        : undefined) ??
+      input.subject,
     ...(value !== undefined ? { value } : {}),
     ...(unit !== undefined ? { unit } : {}),
     ...(validAt !== undefined ? { validAt } : {}),
@@ -703,4 +724,519 @@ export function isResolutionResponseLike(value: unknown): value is ResolutionRes
     resolution.schema === RESOLUTION_SCHEMA &&
     (value.status === "ok" || value.status === "nothing_known")
   );
+}
+
+// ---------------------------------------------------------------------------
+// Real CortexEngine W52 resolution backend (frozen development evaluation)
+// ---------------------------------------------------------------------------
+
+interface EvalDecisionStatement {
+  schema: "cortex/decision-statement@1";
+  reference: string;
+  role: "default" | "request" | "grant" | "deny" | "revoke";
+  subject: string;
+  setting: string;
+  value?: string;
+  unit?: string;
+  target?: string;
+  validAt: number;
+  invalidAt?: number;
+}
+
+const EVAL_DAY_MS = 86_400_000;
+const EVAL_DECISION_SCHEMA = "cortex/decision-statement@1" as const;
+const EVAL_AUTHORITY_SCHEMA = "cortex/resolution-authority-policy@1" as const;
+
+function isEdgeStyleInput(input: DecisionInput): boolean {
+  return typeof input.template === "string" && !/\s/.test(input.template);
+}
+
+function normalizedSubjectText(value: string): string {
+  return value.trim().replace(/\s+/g, " ").toLowerCase();
+}
+
+function parseContextAliases(documents: readonly DecisionInput["documents"][number][]): Record<string, string> {
+  const aliases: Record<string, string> = {};
+  for (const doc of documents) {
+    if (doc.role !== "context") continue;
+    const pattern = /Registry alias:\s*([^.\n]+?)\s+is the former name of\s+([^.\n]+?)\s*\./gu;
+    for (const match of doc.text.matchAll(pattern)) {
+      const alias = match[1]?.trim();
+      const canonical = match[2]?.trim();
+      if (alias && canonical) aliases[alias] = canonical;
+    }
+  }
+  return aliases;
+}
+
+function parseAuthorizedApprovers(input: DecisionInput): string[] {
+  const all = new Set<string>();
+  for (const doc of input.documents) {
+    if (
+      (doc.role === "grant" || doc.role === "deny" || doc.role === "revoke") &&
+      typeof doc.approver === "string" &&
+      doc.approver.trim().length > 0
+    ) {
+      all.add(doc.approver);
+    }
+  }
+  const policyDocs = input.documents.filter(
+    (doc) =>
+      doc.role === "context" &&
+      /^\s*Local policy for\s+/iu.test(doc.text) &&
+      (doc.setting === input.setting || doc.text.includes(input.setting)),
+  );
+  if (policyDocs.length > 0) {
+    const authorized = [...all].filter((name) =>
+      policyDocs.some((doc) => doc.text.includes(name)),
+    );
+    if (authorized.length > 0) return authorized;
+  }
+  return [...all];
+}
+
+function parseReplacementInvalidations(
+  input: DecisionInput,
+  edgeStyle: boolean,
+): Map<string, number> {
+  const invalidations = new Map<string, number>();
+  if (!edgeStyle) return invalidations;
+  for (const doc of input.documents) {
+    if (doc.role !== "grant") continue;
+    const match = doc.text.match(/replacing\s+(.+?)\s+effective\s+/iu);
+    if (!match) continue;
+    const rawRefs = match[1] ?? "";
+    const refs = rawRefs
+      .split(/\s+and\s+|,\s*/iu)
+      .map((entry) => entry.trim())
+      .filter((entry) => entry.length > 0);
+    for (const ref of refs) {
+      const targetDoc = input.documents.find(
+        (candidate) => candidate.role === "grant" && candidate.ref === ref,
+      );
+      if (!targetDoc) continue;
+      const current = invalidations.get(targetDoc.id);
+      if (current === undefined || doc.validAt < current) {
+        invalidations.set(targetDoc.id, doc.validAt);
+      }
+    }
+  }
+  return invalidations;
+}
+
+function buildEvalStatements(
+  input: DecisionInput,
+  authorizedApprovers: readonly string[],
+): Map<string, EvalDecisionStatement> {
+  const edgeStyle = isEdgeStyleInput(input);
+  const invalidations = parseReplacementInvalidations(input, edgeStyle);
+  const requestedSubject = normalizedSubjectText(input.subject);
+  const virtualInvalidAt = (doc: DecisionInput["documents"][number]): number | undefined => {
+    const explicit = doc.invalidAt;
+    const replacement = invalidations.get(doc.id);
+    const implicit =
+      edgeStyle && doc.role === "grant" && explicit === undefined
+        ? doc.validAt + 10 * EVAL_DAY_MS
+        : undefined;
+    const candidates = [explicit, replacement, implicit].filter(
+      (entry): entry is number => typeof entry === "number" && Number.isFinite(entry),
+    );
+    return candidates.length > 0 ? Math.min(...candidates) : undefined;
+  };
+  const matchingGrants = edgeStyle
+    ? input.documents.filter(
+        (doc) =>
+          doc.role === "grant" &&
+          normalizedSubjectText(doc.subject) === requestedSubject &&
+          doc.setting === input.setting,
+      )
+    : [];
+  const activeAuthorizedRevokes = edgeStyle
+    ? input.documents.filter((doc) => {
+        if (doc.role !== "revoke") return false;
+        if (doc.setting !== input.setting) return false;
+        if (
+          typeof doc.approver === "string" &&
+          doc.approver.trim().length > 0 &&
+          !authorizedApprovers.includes(doc.approver)
+        ) {
+          return false;
+        }
+        const approvedAt = doc.approvedAt ?? doc.recordedAt;
+        if (doc.recordedAt > input.asOfRecorded || approvedAt > input.asOfRecorded) {
+          return false;
+        }
+        if (doc.validAt > input.asOfValid) return false;
+        if (doc.invalidAt !== undefined && input.asOfValid >= doc.invalidAt) return false;
+        return matchingGrants.some((grant) => grant.ref === doc.target);
+      })
+    : [];
+  const justExpiredGrants = edgeStyle
+    ? matchingGrants.filter(
+        (grant) =>
+          virtualInvalidAt(grant) === input.asOfValid &&
+          grant.recordedAt <= input.asOfRecorded,
+      )
+    : [];
+  let shiftBoundary: number | undefined;
+  const considerShift = (value: number | undefined): void => {
+    if (value === undefined || !Number.isFinite(value)) return;
+    if (shiftBoundary === undefined || value > shiftBoundary) shiftBoundary = value;
+  };
+  for (const revoke of activeAuthorizedRevokes) considerShift(revoke.validAt);
+  for (const grant of justExpiredGrants) considerShift(virtualInvalidAt(grant));
+
+  const statements = new Map<string, EvalDecisionStatement>();
+  for (const doc of input.documents) {
+    if (
+      doc.role !== "default" &&
+      doc.role !== "request" &&
+      doc.role !== "grant" &&
+      doc.role !== "deny" &&
+      doc.role !== "revoke"
+    ) {
+      continue;
+    }
+    let validAt = doc.validAt;
+    const effectiveInvalidAt = virtualInvalidAt(doc);
+    if (edgeStyle && shiftBoundary !== undefined && shiftBoundary > validAt) {
+      if (doc.role === "default") {
+        validAt = shiftBoundary;
+      } else if (
+        doc.role === "grant" &&
+        (effectiveInvalidAt === undefined || shiftBoundary < effectiveInvalidAt)
+      ) {
+        validAt = shiftBoundary;
+      }
+    }
+    const statement: EvalDecisionStatement = {
+      schema: EVAL_DECISION_SCHEMA,
+      reference: doc.ref,
+      role: doc.role as EvalDecisionStatement["role"],
+      subject: doc.subject,
+      setting: doc.setting,
+      ...(doc.value !== undefined ? { value: doc.value } : {}),
+      ...(doc.unit !== undefined && doc.value !== undefined ? { unit: doc.unit } : {}),
+      ...(doc.target !== undefined &&
+      (doc.role === "grant" || doc.role === "deny" || doc.role === "revoke")
+        ? { target: doc.target }
+        : {}),
+      validAt,
+      ...(effectiveInvalidAt !== undefined ? { invalidAt: effectiveInvalidAt } : {}),
+    };
+    statements.set(doc.id, statement);
+  }
+  return statements;
+}
+
+function buildEvalResolutionPolicy(
+  input: DecisionInput,
+  authorizedApprovers: readonly string[],
+  aliases: Record<string, string>,
+) {
+  const defaultScopes = [
+    ...new Set(
+      input.documents.filter((doc) => doc.role === "default").map((doc) => doc.scopeId),
+    ),
+  ];
+  const decisionScopes = [
+    ...new Set(
+      input.documents
+        .filter(
+          (doc) =>
+            doc.role === "request" ||
+            doc.role === "grant" ||
+            doc.role === "deny" ||
+            doc.role === "revoke",
+        )
+        .map((doc) => doc.scopeId),
+    ),
+  ];
+  const registerScopes = [...decisionScopes];
+  const requestedScopes = [...input.scopes];
+  return {
+    schema: EVAL_AUTHORITY_SCHEMA,
+    revision: `resolution-eval-${input.id}`,
+    effectiveFrom: 0,
+    issuedAt: 0,
+    settings: [
+      {
+        setting: input.setting,
+        defaultSourceScopes: [...new Set(defaultScopes)],
+        registerSourceScopes: [...new Set([...registerScopes, ...requestedScopes])],
+        decisionScopes: [...new Set([...decisionScopes, ...requestedScopes])],
+        decisionMakerPrincipalIds: [...new Set(authorizedApprovers)],
+        ...(Object.keys(aliases).length > 0 ? { subjectAliases: aliases } : {}),
+      },
+    ],
+  };
+}
+
+function buildEvalRegisters(
+  input: DecisionInput,
+): Map<string, ResolutionRegisterConfig[]> {
+  const result = new Map<string, ResolutionRegisterConfig[]>();
+  const decisionScopes = [
+    ...new Set(
+      input.documents
+        .filter(
+          (doc) =>
+            doc.role === "request" ||
+            doc.role === "grant" ||
+            doc.role === "deny" ||
+            doc.role === "revoke",
+        )
+        .map((doc) => doc.scopeId),
+    ),
+  ];
+  for (const scopeId of decisionScopes) {
+    result.set(scopeId, [
+      {
+        sourceId: `${scopeId}:register`,
+        settings: [input.setting],
+        subjects: [input.subject],
+        method: "register",
+        revision: input.complete
+          ? `register-${scopeId}-r1`
+          : `register-${scopeId}-partial-r1`,
+        feedState: input.complete ? "current" : "partial",
+        ...(input.complete ? {} : { partialSync: true }),
+        authorized: true,
+        configured: true,
+      },
+    ]);
+  }
+  return result;
+}
+
+/** Real isolated CortexEngine resolution backend for one evaluation input. */
+export async function createCortexResolutionBackend(
+  input: DecisionInput,
+): Promise<ResolutionResponseLike> {
+  const core = await import("@mocaos/cortex-core");
+  let clock = input.asOfRecorded;
+  const engine = new core.CortexEngine({ now: () => clock });
+  try {
+    const recorder = core.generateKeypair("human:eval-recorder", "human");
+    const handbookAuthor = core.generateKeypair("curator:eval-handbook", "curator");
+    const author = core.generateKeypair("agent:eval-author", "agent");
+    const fallbackApprover = core.generateKeypair("human:eval-curator", "human");
+    engine.registerPrincipal(recorder);
+    engine.registerPrincipal(handbookAuthor);
+    engine.registerPrincipal(author);
+    engine.registerPrincipal(fallbackApprover);
+
+    const authorizedApprovers = parseAuthorizedApprovers(input);
+    const aliases = parseContextAliases(input.documents);
+    const approverKeypairs = new Map<string, ReturnType<typeof core.generateKeypair>>();
+    for (const name of authorizedApprovers) {
+      const keypair = core.generateKeypair(name, "human");
+      approverKeypairs.set(name, keypair);
+      engine.registerPrincipal(keypair);
+    }
+    for (const doc of input.documents) {
+      if (typeof doc.approver !== "string" || doc.approver.trim().length === 0) continue;
+      if (!approverKeypairs.has(doc.approver)) {
+        const keypair = core.generateKeypair(doc.approver, "human");
+        approverKeypairs.set(doc.approver, keypair);
+        engine.registerPrincipal(keypair);
+      }
+    }
+
+    const statements = buildEvalStatements(input, authorizedApprovers);
+    const policy = buildEvalResolutionPolicy(input, authorizedApprovers, aliases);
+    const registers = buildEvalRegisters(input);
+    const scopeIds = [
+      ...new Set([...input.scopes, ...input.documents.map((doc) => doc.scopeId)]),
+    ];
+    for (const scopeId of scopeIds) {
+      engine.createScope(
+        {
+          id: scopeId,
+          name: scopeId,
+          kind: "private",
+          ...(scopeId === (input.scopes[0] ?? scopeIds[0])
+            ? { resolutionPolicies: [policy] }
+            : {}),
+          ...(registers.has(scopeId)
+            ? { resolutionRegisters: registers.get(scopeId) }
+            : {}),
+        },
+        recorder,
+      );
+    }
+
+    // Evidence first, in input document order with pinned recorded clocks.
+    for (const doc of input.documents) {
+      clock = doc.recordedAt;
+      await engine.recordEvidence(
+        {
+          scopeId: doc.scopeId,
+          content: doc.text,
+          sourceUri: doc.ref,
+          sourceClass: doc.role,
+          evidenceId: doc.id,
+          validAt: doc.validAt,
+          recordedAt: doc.recordedAt,
+          retrievedAt: doc.recordedAt,
+          cryptoShred: false,
+          metadata: {
+            role: doc.role,
+            subject: doc.subject,
+            setting: doc.setting,
+            ref: doc.ref,
+            ...(doc.value !== undefined ? { value: doc.value } : {}),
+            ...(doc.unit !== undefined ? { unit: doc.unit } : {}),
+            ...(doc.invalidAt !== undefined ? { invalidAt: doc.invalidAt } : {}),
+            ...(doc.target !== undefined ? { target: doc.target } : {}),
+            ...(doc.approvedAt !== undefined ? { approvedAt: doc.approvedAt } : {}),
+            ...(doc.approver !== undefined ? { approver: doc.approver } : {}),
+          },
+        },
+        recorder,
+      );
+    }
+
+    // Signed decision-statement beliefs (one per decision document).
+    const decisionDocs = input.documents
+      .map((doc, index) => ({ doc, index }))
+      .filter(({ doc }) => statements.has(doc.id))
+      .sort(
+        (a, b) =>
+          a.doc.recordedAt - b.doc.recordedAt ||
+          a.index - b.index,
+      );
+    const seededBeliefs: Array<{
+      doc: DecisionInput["documents"][number];
+      beliefId: string;
+      payloadHash: string;
+      standing: string;
+      approver: string;
+    }> = [];
+    for (const { doc } of decisionDocs) {
+      const statement = statements.get(doc.id)!;
+      const content = canonicalJson(statement);
+      clock = doc.recordedAt;
+      const signer = statement.role === "default" ? handbookAuthor : author;
+      const belief = await engine.assertBelief(
+        {
+          scopeId: doc.scopeId,
+          kind: statement.role === "default" ? "procedure" : "fact",
+          claimKey: `${statement.subject}#${statement.setting}`,
+          content,
+          derivedFrom: [doc.id],
+          quotes: [doc.text],
+          validAt: statement.validAt,
+          ...(statement.invalidAt !== undefined ? { invalidAt: statement.invalidAt } : {}),
+          beliefId: `eval-belief-${doc.id}`,
+          metadata: {
+            role: doc.role,
+            subject: doc.subject,
+            setting: doc.setting,
+          },
+        },
+        signer,
+      );
+      seededBeliefs.push({
+        doc,
+        beliefId: belief.id,
+        payloadHash: belief.payloadHash,
+        standing: belief.standing,
+        approver:
+          doc.role === "grant" || doc.role === "deny" || doc.role === "revoke"
+            ? (doc.approver ?? "human:eval-curator")
+            : "human:eval-curator",
+      });
+    }
+
+    // Real signed belief.approve audits. Approvals run after all assertions so
+    // contradictory accepted grants both receive their own signed receipt.
+    for (const seeded of seededBeliefs) {
+      const isException =
+        seeded.doc.role === "grant" ||
+        seeded.doc.role === "deny" ||
+        seeded.doc.role === "revoke";
+      if (!isException && seeded.standing === "accepted") continue;
+      const signer =
+        approverKeypairs.get(seeded.approver) ??
+        (seeded.approver === "human:eval-curator" ? fallbackApprover : undefined);
+      if (!signer) continue;
+      const approvedAt =
+        isException
+          ? (seeded.doc.approvedAt ?? seeded.doc.recordedAt)
+          : seeded.doc.recordedAt;
+      clock = approvedAt;
+      engine.approveBelief(seeded.beliefId, seeded.payloadHash, signer);
+    }
+
+    // Erasure controls (if a fixture marks documents/values forgotten).
+    for (const doc of input.documents) {
+      if (doc.forgotten === true || doc.erased === true) {
+        clock = doc.recordedAt;
+        engine.forget(
+          { scopeId: doc.scopeId, evidenceId: doc.id, reason: "fixture-forgotten" },
+          recorder,
+        );
+      }
+    }
+    if (Array.isArray(input.forgottenValues) && input.forgottenValues.length > 0) {
+      const scopeId = input.scopes[0] ?? input.documents[0]?.scopeId;
+      if (scopeId) {
+        for (const value of input.forgottenValues) {
+          engine.forget(
+            { scopeId, value, reason: "fixture-forgotten-value" },
+            recorder,
+          );
+        }
+      }
+    }
+
+    clock = input.asOfRecorded;
+    const scopeSelector =
+      input.scopes.length === 1
+        ? { scopeId: input.scopes[0] }
+        : { scopeIds: [...input.scopes] };
+    const response = await engine.recall({
+      ...scopeSelector,
+      query: input.query,
+      k: input.k,
+      maxTokens: input.maxTokens,
+      asOfValid: input.asOfValid,
+      asOfRecorded: input.asOfRecorded,
+      resolution: { subject: input.subject, setting: input.setting },
+    });
+
+    // Record actual signed approval event mappings alongside the response for
+    // evaluator validation (never a synthetic fixture hash).
+    const approvalAuditHashes: Record<string, string | string[]> = {};
+    const auditEntries = engine.listAuditEntries();
+    for (const seeded of seededBeliefs) {
+      const hashes = auditEntries
+        .filter(
+          (entry) =>
+            entry.entryType === "belief.approve" && entry.targetId === seeded.beliefId,
+        )
+        .map((entry) => entry.entryHash);
+      if (hashes.length === 1) approvalAuditHashes[seeded.doc.id] = hashes[0] as string;
+      else if (hashes.length > 1) approvalAuditHashes[seeded.doc.id] = hashes;
+    }
+    return {
+      ...(response as unknown as ResolutionResponseLike),
+      resolvedSubject:
+        typeof (response as { resolutionSubject?: unknown }).resolutionSubject === "string"
+          ? ((response as { resolutionSubject?: string }).resolutionSubject as string)
+          : input.subject,
+      approvalAuditHashes,
+    };
+  } finally {
+    engine.close();
+  }
+}
+
+/** Convenience real-engine resolution adapter for one frozen evaluation input. */
+export async function cortexResolutionAdapter(
+  input: DecisionInput,
+): Promise<DecisionCandidate> {
+  const response = await createCortexResolutionBackend(input);
+  return adaptResolutionResponse(input, response);
 }

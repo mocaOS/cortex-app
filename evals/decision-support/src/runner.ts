@@ -4,6 +4,7 @@ import { pathToFileURL } from "node:url";
 
 import {
   adaptResolutionResponse,
+  cortexResolutionAdapter,
   createCortexOrdinaryRecallBackend,
   ordinaryRecallAdapter,
 } from "./adapters.ts";
@@ -96,17 +97,25 @@ async function candidateForInput(
   }
   const hasResolution = isRecord(input.resolutionResponse);
   if (kind === "resolution" || (kind === "auto" && hasResolution)) {
-    if (!hasResolution) {
-      return errorCandidate(
-        "resolution",
-        new Error(`input ${input.id} has no resolutionResponse`),
-      );
+    if (hasResolution) {
+      try {
+        return adaptResolutionResponse(
+          input,
+          input.resolutionResponse as ResolutionResponseLike,
+        );
+      } catch (error) {
+        return errorCandidate("resolution", error);
+      }
     }
     try {
-      return adaptResolutionResponse(
-        input,
-        input.resolutionResponse as ResolutionResponseLike,
-      );
+      return await cortexResolutionAdapter(input);
+    } catch (error) {
+      return errorCandidate("resolution", error);
+    }
+  }
+  if (kind === "auto") {
+    try {
+      return await cortexResolutionAdapter(input);
     } catch (error) {
       return errorCandidate("resolution", error);
     }

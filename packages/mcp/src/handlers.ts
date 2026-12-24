@@ -13,7 +13,9 @@ import {
   ALL_SCOPES_WILDCARD,
   CortexError,
   DEFAULT_PRIVATE_SCOPE_ID,
+  authoritySetting,
   canonicalize,
+  effectiveAuthorityPolicy,
   extractEvidenceLocator,
   formatEvidenceLocator,
   normalizeValueKey,
@@ -94,6 +96,29 @@ function callerAllowsScope(ctx: ToolContext, scopeId: string): boolean {
   return allowed.includes(ALL_SCOPES_WILDCARD) || allowed.includes(scopeId);
 }
 
+function authorizedResolutionScopes(
+  engine: CortexEngine,
+  setting: string,
+  asOfRecorded: number,
+): Set<string> {
+  const scopes = engine.listScopes();
+  const policies = scopes.flatMap((scope) => scope.resolutionPolicies ?? []);
+  const effective = effectiveAuthorityPolicy(policies, asOfRecorded);
+  if (!effective) return new Set();
+  const settingPolicy = authoritySetting(effective, setting);
+  if (!settingPolicy) return new Set();
+  return new Set([
+    ...settingPolicy.defaultSourceScopes,
+    ...settingPolicy.registerSourceScopes,
+    ...settingPolicy.decisionScopes,
+  ]);
+}
+
+function resolutionPolicyRevision(engine: CortexEngine, asOfRecorded: number): string {
+  const policies = engine.listScopes().flatMap((scope) => scope.resolutionPolicies ?? []);
+  return effectiveAuthorityPolicy(policies, asOfRecorded)?.revision ?? "unavailable";
+}
+
 /**
  * R5 — writes stay strictly single-scope.
  *
@@ -138,6 +163,8 @@ interface ResolvedMcpReadScopes {
   isExplicitSingle: boolean;
   /** True when the request used `"*"`, a plural list or omitted both parameters. */
   wasMultiRequest: boolean;
+  /** True only when the request was a wildcard (`"*"`, `["*"]`, or omitted both parameters). */
+  isWildcard: boolean;
 }
 
 function dedupeScopeIds(ids: readonly string[]): string[] {
@@ -161,7 +188,11 @@ function dedupeScopeIds(ids: readonly string[]): string[] {
  * - omitted parameters, `"*"` and `["*"]` all resolve to every existing scope,
  *   clipped to the caller's allowlist when one is set.
  */
-function resolveMcpReadScopes(ctx: ToolContext, args: Args): ResolvedMcpReadScopes {
+function resolveMcpReadScopes(
+  ctx: ToolContext,
+  args: Args,
+  resolutionRequested = false,
+): ResolvedMcpReadScopes {
   const rawScopeId = args.scope_id;
   const rawScopeIds = args.scope_ids;
 
@@ -195,13 +226,16 @@ function resolveMcpReadScopes(ctx: ToolContext, args: Args): ResolvedMcpReadScop
       ctx.allowedScopes === undefined || ctx.allowedScopes.includes(ALL_SCOPES_WILDCARD)
         ? existing
         : existing.filter((id) => ctx.allowedScopes?.includes(id));
-    return { scopeIds: dedupeScopeIds(allowed), isExplicitSingle: false, wasMultiRequest: true };
+    return { scopeIds: dedupeScopeIds(allowed), isExplicitSingle: false, wasMultiRequest: true, isWildcard: true };
   }
 
   if (Array.isArray(rawScopeIds)) {
     const requested = dedupeScopeIds(rawScopeIds.filter((entry): entry is string => typeof entry === "string"));
     for (const id of requested) {
       if (!callerAllowsScope(ctx, id)) {
+        if (resolutionRequested) {
+          throw new ToolError("scope_forbidden", "scope is forbidden");
+        }
         throw new ToolError("scope_violation", `scope ${id} is outside the caller's allowed scopes`, {
           details: { scope_id: id, allowed_scopes: [...(ctx.allowedScopes ?? [])] },
         });
@@ -209,26 +243,35 @@ function resolveMcpReadScopes(ctx: ToolContext, args: Args): ResolvedMcpReadScop
     }
     for (const id of requested) {
       if (!ctx.engine.getScope(id)) {
+        if (resolutionRequested) {
+          throw new ToolError("scope_forbidden", "scope is forbidden");
+        }
         throw new ToolError("scope_unknown", `scope ${id} does not exist`, {
           details: { scope_id: id },
         });
       }
     }
-    return { scopeIds: requested, isExplicitSingle: false, wasMultiRequest: true };
+    return { scopeIds: requested, isExplicitSingle: false, wasMultiRequest: true, isWildcard: false };
   }
 
   const scopeId = rawScopeId as string;
   if (!callerAllowsScope(ctx, scopeId)) {
+    if (resolutionRequested) {
+      throw new ToolError("scope_forbidden", "scope is forbidden");
+    }
     throw new ToolError("scope_violation", `scope ${scopeId} is outside the caller's allowed scopes`, {
       details: { scope_id: scopeId, allowed_scopes: [...(ctx.allowedScopes ?? [])] },
     });
   }
   if (!ctx.engine.getScope(scopeId)) {
+    if (resolutionRequested) {
+      throw new ToolError("scope_forbidden", "scope is forbidden");
+    }
     throw new ToolError("scope_unknown", `scope ${scopeId} does not exist`, {
       details: { scope_id: scopeId },
     });
   }
-  return { scopeIds: [scopeId], isExplicitSingle: true, wasMultiRequest: false };
+  return { scopeIds: [scopeId], isExplicitSingle: true, wasMultiRequest: false, isWildcard: false };
 }
 
 /** `{ id: "*", name: "All scopes" }` — the scope ref for a multi-scope read. */
@@ -737,7 +780,27 @@ const CHANGE_OF_EVENT: Record<string, string> = {
 };
 
 async function recall(ctx: ToolContext, args: Args): Promise<ToolOutcome> {
-  const scopes = resolveMcpReadScopes(ctx, args);
+  const resolutionRaw = args.resolution;
+  const resolution =
+    resolutionRaw !== undefined && resolutionRaw !== null
+      ? (resolutionRaw as Record<string, unknown>)
+      : undefined;
+  const scopes = resolveMcpReadScopes(ctx, args, resolution !== undefined);
+  const asOfRecordedMs = parseTime(args.as_of_recorded as string | null | undefined) ?? ctx.engine.now();
+  let resolutionScopeIds = scopes.scopeIds;
+  let resolutionWildcard = false;
+  if (resolution !== undefined && scopes.isWildcard) {
+    const setting =
+      typeof resolution["setting"] === "string" ? resolution["setting"].trim() : "";
+    const authorized = authorizedResolutionScopes(ctx.engine, setting, asOfRecordedMs);
+    const callerWildcard =
+      ctx.allowedScopes === undefined || ctx.allowedScopes.includes(ALL_SCOPES_WILDCARD);
+    if (callerWildcard) {
+      resolutionWildcard = true;
+    } else {
+      resolutionScopeIds = scopes.scopeIds.filter((id) => authorized.has(id));
+    }
+  }
   const query = requireString(args, "query");
   const k = (args.k as number | undefined) ?? 10;
   const maxTokens = (args.max_tokens as number | undefined) ?? 4000;
@@ -766,8 +829,72 @@ async function recall(ctx: ToolContext, args: Args): Promise<ToolOutcome> {
   }
   const hasSourceFilter = sourceFilter.include.length > 0 || sourceFilter.exclude.length > 0;
 
+  if (
+    resolution !== undefined &&
+    !resolutionWildcard &&
+    resolutionScopeIds.length === 0
+  ) {
+    const asOfValidMs = parseTime(args.as_of_valid as string | null | undefined) ?? ctx.engine.now();
+    const resolutionObj = {
+      schema: "cortex/resolution@1",
+      state: "unknown",
+      reason: "missing_support",
+      asOfValid: asOfValidMs,
+      asOfRecorded: asOfRecordedMs,
+      policyRevision: resolutionPolicyRevision(ctx.engine, asOfRecordedMs),
+      basis: [],
+      alternatives: [],
+      missing: ["decision"],
+      instruction: false,
+    };
+    const stats = {
+      candidates: 0,
+      returned: 0,
+      arms: {
+        bm25: { candidates: 0 },
+        dense: { candidates: 0 },
+        ppr: { candidates: 0 },
+        temporal: { candidates: 0 },
+      },
+      fused: 0,
+      boosted: 0,
+      abstained: true,
+      abstain_reason: "no_candidates" as const,
+      latency_ms: 0,
+      reranked: false,
+      rerank_ms: 0,
+      embedder_id: ctx.engine.embedder.id,
+      embedder_ids: [ctx.engine.embedder.id],
+      as_of: {
+        valid: (args.as_of_valid as string | null | undefined) ?? null,
+        recorded: (args.as_of_recorded as string | null | undefined) ?? null,
+      },
+      tokens: { budget: maxTokens, evidence: 0, beliefs: 0 },
+      fused_with: ["rrf_k60", "recency_pm10", "standing_pm5"],
+      scopes_queried: [] as string[],
+    };
+    const structuredContent = {
+      status: "nothing_known" as const,
+      k,
+      recall_id: handle("rc", { query, scope_id: ALL_SCOPES_WILDCARD, k, ids: [] }),
+      scope: allScopesRef(),
+      items: [] as unknown[],
+      fenced_context: "",
+      watch_deltas: [] as unknown[],
+      scopes_queried: [] as string[],
+      scope_facets: [] as Array<{ scope_id: string; count: number }>,
+      stats,
+      next_watch_cursor: "w:0",
+      resolution: resolutionObj,
+      ...(typeof resolution?.["subject"] === "string"
+        ? { resolutionSubject: resolution["subject"] }
+        : {}),
+    };
+    return { structuredContent, text: renderJson({ status: structuredContent.status, stats, resolution: resolutionObj }) };
+  }
+
   // R3 — an authorized set that is empty is answered honestly, never widened.
-  if (scopes.scopeIds.length === 0) {
+  if (scopes.scopeIds.length === 0 && resolution === undefined) {
     const stats = {
       candidates: 0,
       returned: 0,
@@ -824,14 +951,28 @@ async function recall(ctx: ToolContext, args: Args): Promise<ToolOutcome> {
     asOfValid: parseTime(args.as_of_valid as string | null | undefined),
     asOfRecorded: parseTime(args.as_of_recorded as string | null | undefined),
     ...(args.rerank === true ? { rerank: true } : {}),
+    ...(resolution !== undefined
+      ? { resolution: resolution as unknown as import("@mocaos/cortex-core").ResolutionRequest }
+      : {}),
   };
 
   let response: RecallResponse;
   try {
     response = scopes.isExplicitSingle
       ? await ctx.engine.recall({ ...request, scopeId: scopes.scopeIds[0] })
-      : await ctx.engine.recall({ ...request, scopeIds: scopes.scopeIds });
+      : await ctx.engine.recall({
+          ...request,
+          scopeIds:
+            resolution !== undefined && scopes.wasMultiRequest
+              ? resolutionWildcard
+                ? ALL_SCOPES_WILDCARD
+                : resolutionScopeIds
+              : scopes.scopeIds,
+        });
   } catch (error) {
+    if (resolution !== undefined && error instanceof CortexError && error.code === "scope_forbidden") {
+      throw new ToolError("scope_forbidden", "scope is forbidden");
+    }
     throw toToolError(error);
   }
 
@@ -1063,10 +1204,20 @@ async function recall(ctx: ToolContext, args: Args): Promise<ToolOutcome> {
     scope_facets: scopeFacets,
     stats,
     next_watch_cursor: `w:${Math.max(maxDeltaSeq, storeSeq)}`,
+    ...(response.resolution !== undefined ? { resolution: response.resolution } : {}),
+    ...(response.resolutionSubject !== undefined
+      ? { resolutionSubject: response.resolutionSubject }
+      : {}),
+    ...(response.resolutionCandidateIds !== undefined
+      ? { resolutionCandidateIds: response.resolutionCandidateIds }
+      : {}),
+    ...(response.resolutionTelemetry !== undefined
+      ? { resolutionTelemetry: response.resolutionTelemetry }
+      : {}),
   };
   return {
     structuredContent,
-    text: fencedContext || renderJson({ status, stats }),
+    text: fencedContext || renderJson({ status, stats, ...(response.resolution !== undefined ? { resolution: response.resolution } : {}) }),
   };
 }
 

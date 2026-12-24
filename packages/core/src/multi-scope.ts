@@ -250,6 +250,8 @@ function lexicalProbeCollapsed(signals: readonly MultiScopeScopeSignal[]): boole
 export interface MultiScopeRecallAdapter {
   /** Execute the exact pre-multi-scope single-scope pipeline for one scope. */
   recallSingleScope(request: RecallRequest & { scopeId: string }): Promise<RecallResponse>;
+  /** Optional Wave 52 engine-owned resolution path (single global read). */
+  recallWithResolution?(request: RecallRequest): Promise<RecallResponse>;
   /** True when a cross-encoder reranker is configured on the engine. */
   hasReranker(): boolean;
   /** True when the active embedder publishes a calibrated `minCosine`. */
@@ -756,6 +758,9 @@ export async function recallAcrossScopes(
   targetScopeIds: readonly string[],
   options?: MultiScopeRecallOptions,
 ): Promise<RecallResponse> {
+  if (request.resolution !== undefined && adapter.recallWithResolution !== undefined) {
+    return adapter.recallWithResolution(request);
+  }
   const startedAt = adapter.now();
   const query = String(request.query ?? "");
   const k = Math.max(1, Math.min(100, request.k ?? 8));

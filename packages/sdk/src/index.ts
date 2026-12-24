@@ -44,3 +44,12 @@ export type {
   CreateCortexToolsOptions,
 } from "./ai-sdk.ts";
 export * from "./types.ts";
+export {
+  hasResolutionExtension,
+  hasValidResolutionExtension,
+  normalizeResolutionForValidation,
+  resolutionCapabilityFromHealth,
+  resolveResolutionOutcome,
+  validateResolutionTransport,
+  type ResolutionTransportContext,
+} from "./resolution.ts";

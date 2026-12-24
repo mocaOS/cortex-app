@@ -16,6 +16,11 @@ import { randomBytes } from "node:crypto";
 
 import type { ChatFrame, SourceRef } from "./pi-bridge.ts";
 import { ALL_SCOPES } from "./scope-selection.ts";
+import type { Resolution, ResolutionRequest } from "@mocaos/cortex-core";
+import {
+  buildResolutionChatView,
+  withheldResolution,
+} from "./resolution.ts";
 
 type Json = Record<string, unknown>;
 
@@ -36,6 +41,11 @@ export interface ResearchInput {
   mode: "chat" | "deep";
   history: HistoryMessage[];
   asOfValid?: number;
+  asOfRecorded?: number;
+  /** Opt-in `cortex/resolution@1` applicability resolution request. */
+  resolution?: ResolutionRequest;
+  k?: number;
+  maxTokens?: number;
   env: Record<string, string | undefined>;
   signal?: AbortSignal;
 }
@@ -383,6 +393,7 @@ interface ToolContext {
   scopeIds?: string[];
   query: string;
   asOfValid?: number;
+  resolution?: ResolutionRequest;
   bank: EvidenceBank;
   graph: Map<string, number>;
   /** Enriched entity views keyed by lowercased name, for the writer. */
@@ -1498,6 +1509,7 @@ export async function* runRemoteResearch(
     ...(input.scopeIds && input.scopeIds.length > 0 ? { scopeIds: [...input.scopeIds] } : {}),
     query: input.query,
     ...(input.asOfValid !== undefined ? { asOfValid: input.asOfValid } : {}),
+    ...(input.resolution !== undefined ? { resolution: input.resolution } : {}),
     bank,
     graph,
     knowledge,
@@ -1518,6 +1530,149 @@ export async function* runRemoteResearch(
       ? `Scope set to ${input.scopeName}; recall federates across ${input.scopeIds ? input.scopeIds.length : "all"} scope(s).`
       : `Scope locked to ${input.scopeName} (${input.scopeId}); recall blast radius cannot leak across scopes.`,
   };
+
+  if (input.resolution !== undefined) {
+    yield {
+      status: {
+        stage: "searching",
+        message: "Resolving opt-in applicability (cortex/resolution@1) over the authorized scopes…",
+      },
+    };
+    await tick();
+    let response: Json | undefined;
+    try {
+      response = await cortexJson(ctx.access, "/v1/recall", {
+        method: "POST",
+        body: JSON.stringify({
+          ...recallScopeBody(ctx),
+          query: input.query,
+          k: input.k ?? 8,
+          maxTokens: input.maxTokens ?? 2000,
+          ...(input.asOfValid !== undefined ? { asOfValid: input.asOfValid } : {}),
+          ...(input.asOfRecorded !== undefined ? { asOfRecorded: input.asOfRecorded } : {}),
+          resolution: input.resolution,
+        }),
+      });
+    } catch (error) {
+      const code =
+        typeof (error as { code?: unknown } | null)?.code === "string"
+          ? (error as { code: string }).code
+          : "stream_failed";
+      yield {
+        error: {
+          code,
+          message: error instanceof Error ? error.message : String(error),
+        },
+      };
+      yield {
+        done: {
+          requestId,
+          mode: "remote",
+          nothingKnown: true,
+          refused: true,
+          elapsedMs: Number((performance.now() - started).toFixed(1)),
+        },
+      };
+      return;
+    }
+    yield {
+      tool_call: {
+        tool: "cortex_recall",
+        args: { ...recallScopeBody(ctx), query: input.query, resolution: input.resolution },
+        summary: `resolution ${String(
+          (response.resolution as Json | undefined)?.state ?? "unsupported",
+        )}`,
+      },
+    };
+    await tick();
+    let view;
+    if (response.resolution === undefined) {
+      view = buildResolutionChatView({ resolution: undefined });
+    } else {
+      let resolution = response.resolution as Resolution;
+      const allowedScopes =
+        ctx.scopeIds && ctx.scopeIds.length > 0
+          ? new Set(ctx.scopeIds)
+          : ctx.scopeId !== ALL_SCOPES
+            ? new Set([ctx.scopeId])
+            : undefined;
+      if (
+        allowedScopes &&
+        [...resolution.basis, ...resolution.alternatives].some(
+          (ref) => !allowedScopes.has(ref.scopeId),
+        )
+      ) {
+        resolution = withheldResolution(resolution);
+      }
+      const items = Array.isArray(response.items)
+        ? (response.items as Array<Record<string, unknown>>)
+        : [];
+      view = buildResolutionChatView({
+        resolution,
+        items,
+        ...(typeof response.status === "string" ? { status: response.status } : {}),
+        ...(typeof response.abstentionReason === "string"
+          ? { abstentionReason: response.abstentionReason }
+          : {}),
+      });
+    }
+    yield {
+      thinking: `cortex_recall resolution=${view.state}${view.reason ? ` (${view.reason})` : ""}; instruction false.`,
+    };
+    yield {
+      cortex_trace: {
+        verb: "cortex_recall",
+        ms: Number((performance.now() - started).toFixed(1)),
+        evidenceCount: view.sources.filter((source) => source.type === "evidence").length,
+        beliefCount: view.sources.filter((source) => source.type === "belief").length,
+        contestedCount: view.state === "contested" ? 2 : 0,
+        scopeId: input.scopeId,
+      },
+    };
+    await tick();
+    yield {
+      resolution: view.resolution as unknown as Record<string, unknown>,
+    };
+    if (view.sources.length > 0) {
+      yield { sources: view.sources };
+      yield {
+        evidence: {
+          items: view.sources
+            .filter((source) => source.type === "evidence")
+            .map((source) => ({
+              id: source.id,
+              title: source.title,
+              integrity: source.integrity,
+              contentHash: source.contentHash,
+              quoteVerified: Boolean(source.quote),
+              ...(source.sourceUri ? { sourceUri: source.sourceUri } : {}),
+            })),
+        },
+      };
+    }
+    yield {
+      status: {
+        stage: "composing",
+        message: view.nothingKnown
+          ? "Nothing known — withholding a resolution conclusion…"
+          : `Rendering ${view.state} resolution…`,
+      },
+    };
+    await tick();
+    for (const chunk of chunkText(view.markdown)) {
+      yield { content: chunk };
+      await tick();
+    }
+    yield {
+      done: {
+        requestId,
+        mode: "remote",
+        ...(view.nothingKnown ? { nothingKnown: true, refused: true } : {}),
+        elapsedMs: Number((performance.now() - started).toFixed(1)),
+      },
+    };
+    return;
+  }
 
   const config = llmConfig(input.env);
   let researcherSummary = "";

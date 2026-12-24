@@ -87,6 +87,15 @@ export type {
   RecallResponse,
   RecallStats,
   ReembedOptions,
+  Resolution,
+  ResolutionCapability,
+  ResolutionConclusion,
+  ResolutionCoverage,
+  ResolutionRecallAblation,
+  ResolutionRecallOptions,
+  ResolutionRequest,
+  ResolutionUnsupported,
+  SourceRef,
   ReembedProgress,
   RelationEdge,
   RelationInput,
@@ -128,10 +137,15 @@ export {
   CortexError,
   DEFAULT_PRIVATE_SCOPE_ID,
   DeterministicMultilingualEmbedder,
+  RESOLUTION_CAPABILITY,
+  RESOLUTION_SCHEMA,
   generateKeypair,
   normalizeValueKey,
+  resolutionCapability,
+  resolutionUnsupported,
   sha256Hex,
   signPayload,
+  validateResolution,
   verifySignature,
 } from "@mocaos/cortex-core";
 
@@ -183,6 +197,10 @@ import type {
   RecallResponse,
   RecallStats,
   Reranker,
+  Resolution,
+  ResolutionCapability,
+  ResolutionRequest,
+  ResolutionUnsupported,
   ReembedProgress,
   ScopeDocumentsOptions,
   ScopeDocumentsResult,
@@ -249,6 +267,11 @@ export interface LocalCortexOptions {
 
 /** Options for the remote client speaking to a local daemon or a team hub. */
 export interface CortexHttpOptions {
+  /**
+   * When true, a resolution citation whose quote equals the whole returned
+   * excerpt is rejected as `citation_not_minimized` (fixture-strict mode).
+   */
+  strictResolutionQuoteMinimization?: boolean;
   /** Base URL, e.g. `"http://127.0.0.1:8787"`. */
   baseUrl: string;
   /** Sent as `X-API-Key` when set. */
@@ -433,6 +456,11 @@ export interface HealthCapabilities {
   docling?: {
     configured: boolean;
   };
+  /**
+   * Additive `cortex/resolution@1` capability discovery. A missing block on an
+   * old daemon is `capability_missing`, never a verified resolution answer.
+   */
+  resolution?: ResolutionCapability;
   /**
    * Present on a daemon that knows its vision (image captioning) role: the
    * resolved mode (`dedicated` / `fallback` / `off`), the model it would call,
@@ -867,6 +895,18 @@ export type RecallInput = Omit<RecallRequest, "scopeId"> & {
   /** Exclude every `sourceUri` value under one of these prefixes (wins over include). */
   excludeSourcePrefixes?: readonly string[];
 };
+
+/** Recall input that explicitly opts into `cortex/resolution@1`. */
+export type ResolutionRecallInput = RecallInput & { resolution: ResolutionRequest };
+
+/**
+ * Result of an opt-in resolution recall. A legacy responder that omits the
+ * extension (even on an ordinary `status: "ok"` payload) yields a typed
+ * `ResolutionUnsupported`, never a silently promoted answer.
+ */
+export type RecallResolutionOutcome =
+  | RecallResponse
+  | (ResolutionUnsupported & { resolution?: undefined });
 /** Belief input with an optional scope that falls back to the client default. */
 export type AssertInput = Omit<BeliefInput, "scopeId"> & { scopeId?: string };
 /** Forget request with an optional scope that falls back to the client default. */
@@ -1950,6 +1990,7 @@ export interface CortexClientInterface {
 
   health(): Promise<CortexHealth>;
   record(input: RecordInput, signer?: PrincipalKeypair): Promise<EvidenceRecord>;
+  recall(request: ResolutionRecallInput): Promise<RecallResolutionOutcome>;
   recall(request: RecallInput): Promise<RecallResponse>;
   assert(input: AssertInput, signer?: PrincipalKeypair): Promise<BeliefRecord>;
   forget(input: ForgetRequest, signer?: PrincipalKeypair): Promise<ForgetResult>;

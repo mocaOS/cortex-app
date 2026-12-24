@@ -52,6 +52,7 @@ import {
   type RecognitionFilter,
   type RerankResult,
   type Reranker,
+  type ResolutionCapability,
 } from "@mocaos/cortex-core";
 
 export type CliEnv = Record<string, string | undefined>;
@@ -113,6 +114,8 @@ export interface StackCapabilities {
     enabled: boolean;
     queued: number;
   };
+  /** Additive `cortex/resolution@1` capability discovery. */
+  resolution?: ResolutionCapability;
 }
 
 export interface ModelStackSummary {

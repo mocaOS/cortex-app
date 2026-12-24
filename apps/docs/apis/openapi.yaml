@@ -145,6 +145,11 @@ paths:
         capability view, so a three-light summary stays unchanged while vision is
         simply off.
 
+        `capabilities.resolution` advertises the opt-in `cortex/resolution@1`
+        contract as `{ schema: "cortex/resolution@1", supported: true }`; a
+        client treats an absent or disabled block as capability-missing and
+        never infers a verified decision answer.
+
         Additive `warmup` telemetry (`state`, `scopesWarmed`, `scopesSkipped`,
         `elapsedMs`, optional `error`) reports the opt-in bounded cold-start
         warm-up started by `cortex serve --warmup` without any SQL or syscall;
@@ -202,6 +207,9 @@ paths:
                     model: null
                     concurrency: 2
                     autoEnrich: false
+                  resolution:
+                    schema: cortex/resolution@1
+                    supported: true
                   docling:
                     configured: false
                   ocr:
@@ -483,6 +491,20 @@ paths:
         evidence budget consumed, chains scored, gain edges, evidence links, subject
         mentions, facet coverage and the conformal certificate). A daemon that does
         not run them simply omits both objects; the rest of the shape is unchanged.
+
+        **Opt-in resolution.** Send `resolution: { subject, setting, ... }` to
+        run the bounded `cortex/resolution@1` read over the authorized scopes.
+        The additive response carries `resolution` (`supported` | `partial` |
+        `contested` | `unknown`, always `instruction: false`), plus
+        `resolutionSubject`, `resolutionCandidateIds` and content-free
+        `resolutionTelemetry`. Only `supported` carries `conclusion`; `partial`
+        names `missing` fields, `contested` carries at least two `alternatives`,
+        and `unknown` returns `status: nothing_known` with empty `items`. An
+        explicit unauthorized scope fails closed with HTTP `403`
+        `code: scope_forbidden` before lookup with no scope or evidence id in
+        the error envelope. Omitting `resolution` leaves ordinary recall
+        byte-for-byte unchanged. A legacy daemon that omits the extension yields
+        the typed `ResolutionUnsupported` client outcome.
       operationId: recall
       x-mcp-tool: cortex_recall
       x-cortex-evidence-first: true
@@ -8008,6 +8030,303 @@ components:
           type: integer
           minimum: 0
       additionalProperties: false
+    ResolutionRecallAblation:
+      type: object
+      description: Additive bounded-read ablation switches (absent or true enables a stage).
+      properties:
+        sourceReservation:
+          type: boolean
+        additionalCandidates:
+          type: boolean
+        referenceFollowup:
+          type: boolean
+        exactLookup:
+          type: boolean
+        focusedSearch:
+          type: boolean
+        globalPacking:
+          type: boolean
+        conflictSupport:
+          type: boolean
+        telemetry:
+          type: boolean
+        cancellation:
+          type: boolean
+      additionalProperties: false
+    ResolutionRecallOptions:
+      type: object
+      description: Additive bounded-reader options for an opt-in resolution request.
+      properties:
+        ablation:
+          $ref: "#/components/schemas/ResolutionRecallAblation"
+        deadlineAt:
+          type: integer
+          description: Absolute UTC-ms deadline propagated unchanged.
+        projectId:
+          type: string
+          description: Opaque ownership/project id (default `cortex:local`).
+        ambiguousSubject:
+          type: boolean
+          description: Caller assertion of subject ambiguity.
+        aliases:
+          type: object
+          additionalProperties:
+            type: string
+          description: Alias to canonical subject identity.
+        allowedEvidenceIds:
+          type: array
+          maxItems: 40
+          items:
+            type: string
+          description: Narrowing evidence-id filter; never grants scope.
+        policies:
+          type: array
+          items:
+            type: object
+            additionalProperties: true
+        coverage:
+          type: object
+          additionalProperties: true
+        registers:
+          type: array
+          items:
+            type: object
+            additionalProperties: true
+      additionalProperties: true
+    ResolutionRequest:
+      type: object
+      description: |
+        Opt-in `cortex/resolution@1` request extension on `RecallRequest`.
+        `subject` is an exact registry identity or unambiguous authorized alias;
+        `setting` is the versioned local-policy setting key. Snake_case aliases
+        (`deadline_at`, `project_id`, `ambiguous_subject`) are accepted.
+      required: [subject, setting]
+      properties:
+        subject:
+          type: string
+          minLength: 1
+        setting:
+          type: string
+          minLength: 1
+        options:
+          $ref: "#/components/schemas/ResolutionRecallOptions"
+        ablation:
+          $ref: "#/components/schemas/ResolutionRecallAblation"
+        deadlineAt:
+          type: integer
+        deadline_at:
+          type: integer
+          description: snake_case alias of `deadlineAt`.
+        projectId:
+          type: string
+        project_id:
+          type: string
+          description: snake_case alias of `projectId`.
+        ambiguousSubject:
+          type: boolean
+        ambiguous_subject:
+          type: boolean
+          description: snake_case alias of `ambiguousSubject`.
+        aliases:
+          type: object
+          additionalProperties:
+            type: string
+      additionalProperties: false
+    SourceRef:
+      type: object
+      description: One verified returned-excerpt citation bound to its live parent.
+      required: [scopeId, evidenceId, contentHash, quote]
+      properties:
+        scopeId:
+          type: string
+        evidenceId:
+          type: string
+        contentHash:
+          type: string
+          pattern: "^[0-9a-f]{64}$"
+        quote:
+          type: string
+        locator:
+          type: object
+          additionalProperties: true
+        beliefId:
+          type: string
+        approvalAuditHash:
+          type: string
+          description: Verified signed `belief.approve` audit entry hash.
+      additionalProperties: false
+    ResolutionCoverage:
+      type: object
+      description: Which signed completeness proof covered the setting read.
+      required: [method, revision]
+      properties:
+        method:
+          type: string
+          enum: [register, snapshot]
+        revision:
+          type: string
+          minLength: 1
+      additionalProperties: false
+    ResolutionConclusion:
+      type: object
+      description: Resolved value with its half-open `[validAt, invalidAt)` interval.
+      required: [value]
+      properties:
+        value:
+          type: string
+        unit:
+          type: string
+        validAt:
+          type: integer
+        invalidAt:
+          type: integer
+      additionalProperties: false
+    Resolution:
+      type: object
+      description: |
+        Frozen `cortex/resolution@1` result. All instants are UTC milliseconds;
+        `instruction` is always false and only `supported` carries a conclusion.
+      required:
+        - schema
+        - state
+        - reason
+        - asOfValid
+        - asOfRecorded
+        - policyRevision
+        - basis
+        - alternatives
+        - missing
+        - instruction
+      properties:
+        schema:
+          type: string
+          const: cortex/resolution@1
+        state:
+          type: string
+          enum: [supported, partial, contested, unknown]
+        reason:
+          type: string
+          enum:
+            - authorized_grant
+            - applicable_default
+            - missing_support
+            - ambiguous_subject
+            - incomplete_coverage
+            - conflict
+            - budget
+        asOfValid:
+          type: integer
+        asOfRecorded:
+          type: integer
+        policyRevision:
+          type: string
+        coverage:
+          $ref: "#/components/schemas/ResolutionCoverage"
+        basis:
+          type: array
+          items:
+            $ref: "#/components/schemas/SourceRef"
+        alternatives:
+          type: array
+          items:
+            $ref: "#/components/schemas/SourceRef"
+        missing:
+          type: array
+          description: Finite allowlist of missing field/fact names.
+          items:
+            type: string
+            enum: [approval, authority, coverage, decision, policy, quote, subject, validity]
+        conclusion:
+          $ref: "#/components/schemas/ResolutionConclusion"
+        instruction:
+          type: boolean
+          const: false
+      additionalProperties: false
+    ResolutionCapability:
+      type: object
+      description: Capability discovery shape advertised under `/health` capabilities.
+      required: [schema, supported]
+      properties:
+        schema:
+          type: string
+          const: cortex/resolution@1
+        supported:
+          type: boolean
+      additionalProperties: false
+    ResolutionUnsupported:
+      type: object
+      description: |
+        Typed client outcome when a responder predates the resolution extension.
+        A missing extension never implies a verified answer.
+      required: [schema, status, feature, supportedSchemas, instruction]
+      properties:
+        schema:
+          type: string
+          const: cortex/resolution@1
+        status:
+          type: string
+          const: unsupported
+        feature:
+          type: string
+          const: resolution
+        supportedSchemas:
+          type: array
+          items:
+            type: string
+        instruction:
+          type: boolean
+          const: false
+      additionalProperties: false
+    ResolutionFetchTelemetry:
+      type: object
+      description: Content-free bounded-read telemetry (`cortex/resolution-fetch-telemetry@1`).
+      required:
+        - schema
+        - stages
+        - counts
+        - elapsedMs
+        - budget
+        - cancelled
+        - deadlineExceeded
+        - contentFree
+      properties:
+        schema:
+          type: string
+          const: cortex/resolution-fetch-telemetry@1
+        stages:
+          type: array
+          items:
+            type: object
+            additionalProperties: true
+        counts:
+          type: object
+          additionalProperties: true
+        elapsedMs:
+          type: number
+          minimum: 0
+        budget:
+          type: object
+          required: [k, maxTokens, exhausted, reasons]
+          properties:
+            k:
+              type: integer
+            maxTokens:
+              type: integer
+            exhausted:
+              type: boolean
+            reasons:
+              type: array
+              items:
+                type: string
+          additionalProperties: false
+        cancelled:
+          type: boolean
+        deadlineExceeded:
+          type: boolean
+        contentFree:
+          type: boolean
+          const: true
+      additionalProperties: false
     RecallRequest:
       type: object
       description: |
@@ -8169,6 +8488,9 @@ components:
         scope_ids:
           $ref: "#/components/schemas/ScopeIdOrWildcardList"
           description: snake_case alias of `scopes`.
+        resolution:
+          $ref: "#/components/schemas/ResolutionRequest"
+          description: Opt-in `cortex/resolution@1` request; omitted keeps ordinary recall unchanged.
       additionalProperties: false
     RecallCitation:
       type: object
@@ -8715,6 +9037,20 @@ components:
         itemsReturned:
           type: integer
           description: Number of items in the rebuilt page.
+        resolution:
+          $ref: "#/components/schemas/Resolution"
+          description: Present only when `RecallRequest.resolution` was requested and the responder supports `cortex/resolution@1`.
+        resolutionSubject:
+          type: string
+          description: Additive canonical subject bound by resolution.
+        resolutionCandidateIds:
+          type: array
+          maxItems: 40
+          items:
+            type: string
+          description: Additive visible admitted candidate-pool evidence ids.
+        resolutionTelemetry:
+          $ref: "#/components/schemas/ResolutionFetchTelemetry"
       additionalProperties: false
     AssertRequest:
       type: object
@@ -13124,6 +13460,11 @@ components:
               minimum: 0
               description: Documents currently waiting in the bounded lazy queue.
           additionalProperties: false
+        resolution:
+          $ref: "#/components/schemas/ResolutionCapability"
+          description: |
+            Additive `cortex/resolution@1` capability discovery
+            (`{ schema: "cortex/resolution@1", supported: true }`).
         vision:
           type: object
           description: |

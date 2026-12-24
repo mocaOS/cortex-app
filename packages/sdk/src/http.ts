@@ -10,7 +10,9 @@ import {
   ALL_SCOPES_WILDCARD,
   CortexError,
   DEFAULT_PRIVATE_SCOPE_ID,
+  resolutionUnsupported,
 } from "@mocaos/cortex-core";
+import { resolveResolutionOutcome } from "./resolution.ts";
 import type {
   ApiKeyRecord,
   ApprovalResult,
@@ -129,7 +131,9 @@ import {
   type PagePatchInput,
   type ProfileOptions,
   type RecallInput,
+  type RecallResolutionOutcome,
   type RecordInput,
+  type ResolutionRecallInput,
   type ReembedJobResponse,
   type ReembedScopeOptions,
   type ReembedStatusOptions,
@@ -1111,6 +1115,7 @@ export class CortexHttpClient implements CortexClientInterface {
   private readonly maxRetries: number;
   private readonly retryBaseDelayMs: number;
   private readonly extraHeaders: Record<string, string>;
+  private readonly strictResolutionQuoteMinimization: boolean;
   /** Single-scope default (pinned scope, else `scope:private`). */
   private readonly defaultScopeId: string;
   private readonly pinnedScopeId?: string;
@@ -1140,6 +1145,7 @@ export class CortexHttpClient implements CortexClientInterface {
     this.maxRetries = Math.max(0, options.maxRetries ?? DEFAULT_MAX_RETRIES);
     this.retryBaseDelayMs = options.retryBaseDelayMs ?? DEFAULT_RETRY_BASE_DELAY_MS;
     this.extraHeaders = options.headers ?? {};
+    this.strictResolutionQuoteMinimization = options.strictResolutionQuoteMinimization === true;
     // A pin is an explicitly requested concrete scope. `"*"` is a read target,
     // never a client default, so it does not pin the client.
     const requestedScope = options.scopeId?.trim();
@@ -1187,7 +1193,9 @@ export class CortexHttpClient implements CortexClientInterface {
     return unwrapOne<EvidenceRecord>(payload, ["evidence", "record", "result"]);
   }
 
-  async recall(request: RecallInput): Promise<RecallResponse> {
+  async recall(request: ResolutionRecallInput): Promise<RecallResolutionOutcome>;
+  async recall(request: RecallInput): Promise<RecallResponse>;
+  async recall(request: RecallInput): Promise<RecallResolutionOutcome> {
     const body = withoutUndefined({
       ...this.recallScopeFields(request),
       query: request.query,
@@ -1203,9 +1211,23 @@ export class CortexHttpClient implements CortexClientInterface {
       sourcePrefix: request.sourcePrefix,
       includeSourcePrefixes: sourcePrefixList(request.includeSourcePrefixes),
       excludeSourcePrefixes: sourcePrefixList(request.excludeSourcePrefixes),
+      resolution: request.resolution,
     });
     const payload = await this.request<unknown>("POST", "/v1/recall", body);
-    return unwrapOne<RecallResponse>(payload, ["recall", "result"]);
+    const response = unwrapOne<RecallResponse>(payload, ["recall", "result"]);
+    if (request.resolution === undefined) return response;
+    // A legacy daemon ignores the extension and returns ordinary recall (even
+    // with `status: "ok"`). Never mistake that payload for a verified answer.
+    const outcome = resolveResolutionOutcome(response, {
+      resolution: request.resolution,
+      ...(request.asOfValid !== undefined ? { asOfValid: request.asOfValid } : {}),
+      ...(request.asOfRecorded !== undefined ? { asOfRecorded: request.asOfRecorded } : {}),
+      ...(request.scopeId !== undefined ? { scopeId: request.scopeId } : {}),
+      ...(request.scopeIds !== undefined ? { scopeIds: request.scopeIds } : {}),
+      ...(this.strictResolutionQuoteMinimization ? { strictMinimization: true } : {}),
+    });
+    if (outcome.kind === "unsupported") return resolutionUnsupported();
+    return response;
   }
 
   async assert(input: AssertInput, _signer?: PrincipalKeypair): Promise<BeliefRecord> {

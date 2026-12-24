@@ -104,6 +104,19 @@ DEFAULT_PRIVATE_SCOPE_ID = DEFAULT_SCOPE_ID
 #: Read wildcard: every scope the caller is authorized to read.
 ALL_SCOPES_WILDCARD = "*"
 
+#: Wave 52 opt-in applicability resolution schema (`cortex/resolution@1`).
+RESOLUTION_SCHEMA = "cortex/resolution@1"
+RESOLUTION_STATES = ("supported", "partial", "contested", "unknown")
+RESOLUTION_REASONS = (
+    "authorized_grant",
+    "applicable_default",
+    "missing_support",
+    "ambiguous_subject",
+    "incomplete_coverage",
+    "conflict",
+    "budget",
+)
+
 DEFAULT_TIMEOUT_S = 30.0
 
 #: A forget reason is mandatory and bounded, exactly as the daemon requires.
@@ -288,6 +301,237 @@ def _write_source_prefix(value: Any, field: str = "source_prefix") -> str:
 
 def _dict(value: Any) -> Dict[str, Any]:
     return dict(value) if isinstance(value, Mapping) else {}
+
+
+# ---------------------------------------------------------------------------
+# Wave 52 resolution capability / wire helpers
+# ---------------------------------------------------------------------------
+
+_ABLATION_KEYS = {
+    "source_reservation": "sourceReservation",
+    "additional_candidates": "additionalCandidates",
+    "reference_followup": "referenceFollowup",
+    "exact_lookup": "exactLookup",
+    "focused_search": "focusedSearch",
+    "global_packing": "globalPacking",
+    "conflict_support": "conflictSupport",
+    "deadline_at": "deadlineAt",
+    "project_id": "projectId",
+    "ambiguous_subject": "ambiguousSubject",
+    "allowed_evidence_ids": "allowedEvidenceIds",
+}
+
+
+def resolution_capability(supported: bool = True) -> Dict[str, Any]:
+    """Return the exact ``cortex/resolution@1`` capability metadata shape."""
+    return {"schema": RESOLUTION_SCHEMA, "supported": bool(supported)}
+
+
+def resolution_unsupported(supported_schemas: Optional[Sequence[str]] = None) -> Dict[str, Any]:
+    """Typed old-daemon outcome; a missing extension is never a verified answer."""
+    return {
+        "schema": RESOLUTION_SCHEMA,
+        "status": "unsupported",
+        "feature": "resolution",
+        "supportedSchemas": [str(entry) for entry in (supported_schemas or [])],
+        "instruction": False,
+    }
+
+
+def resolution_capability_from_health(health: Any) -> Dict[str, Any]:
+    """Extract ``capabilities.resolution`` from a ``/health`` payload."""
+    capabilities = health.get("capabilities") if isinstance(health, Mapping) else None
+    marker = capabilities.get("resolution") if isinstance(capabilities, Mapping) else None
+    if isinstance(marker, Mapping):
+        schema = marker.get("schema")
+        resolved_schema = schema if isinstance(schema, str) and schema else RESOLUTION_SCHEMA
+        return {
+            "schema": resolved_schema,
+            "supported": marker.get("supported") is True and resolved_schema == RESOLUTION_SCHEMA,
+        }
+    if marker is True:
+        return {"schema": RESOLUTION_SCHEMA, "supported": True}
+    if marker is False:
+        return {"schema": RESOLUTION_SCHEMA, "supported": False}
+    return {"schema": RESOLUTION_SCHEMA, "supported": False}
+
+
+def _normalize_resolution(value: Any) -> Dict[str, Any]:
+    if not isinstance(value, Mapping):
+        raise CortexError("resolution must be a mapping", code="invalid_request")
+    out: Dict[str, Any] = {}
+    for key, item in value.items():
+        out[_ABLATION_KEYS.get(key, key)] = item
+    if isinstance(out.get("options"), Mapping):
+        options: Dict[str, Any] = {}
+        for key, item in out["options"].items():
+            options[_ABLATION_KEYS.get(key, key)] = item
+        if isinstance(options.get("ablation"), Mapping):
+            options["ablation"] = {
+                _ABLATION_KEYS.get(key, key): item
+                for key, item in options["ablation"].items()
+            }
+        out["options"] = options
+    if isinstance(out.get("ablation"), Mapping):
+        out["ablation"] = {
+            _ABLATION_KEYS.get(key, key): item for key, item in out["ablation"].items()
+        }
+    return out
+
+
+def _nonempty(value: Any) -> bool:
+    return isinstance(value, str) and bool(value.strip())
+
+
+def validate_resolution(
+    resolution: Any, response: Optional[Mapping[str, Any]] = None
+) -> "list[str]":
+    """Runtime structural/state validation for ``cortex/resolution@1``.
+
+    Mirrors the core state constraints (all four states, finite missing fields,
+    approval receipt on authorized grants, and ordinary status compatibility)
+    without third-party dependencies.
+    """
+    issues: "list[str]" = []
+    if not isinstance(resolution, Mapping):
+        return ["extension_missing"]
+    if resolution.get("schema") != RESOLUTION_SCHEMA:
+        issues.append("schema_invalid")
+    state = resolution.get("state")
+    reason = resolution.get("reason")
+    if state not in RESOLUTION_STATES:
+        issues.append("state_invalid")
+    if reason not in RESOLUTION_REASONS:
+        issues.append("reason_inconsistent")
+    allowed_reasons = {
+        "supported": ("authorized_grant", "applicable_default"),
+        "partial": ("missing_support", "ambiguous_subject", "incomplete_coverage", "budget"),
+        "contested": ("conflict",),
+        "unknown": ("missing_support", "incomplete_coverage", "budget"),
+    }
+    if state in allowed_reasons and reason not in allowed_reasons[state]:
+        issues.append("reason_inconsistent")
+    if resolution.get("instruction") is not False:
+        issues.append("instruction_not_false")
+    if not isinstance(resolution.get("asOfValid"), (int, float)) or not isinstance(
+        resolution.get("asOfRecorded"), (int, float)
+    ):
+        issues.append("clock_pinned")
+    if not _nonempty(resolution.get("policyRevision")):
+        issues.append("policy_revision_required")
+    coverage = resolution.get("coverage")
+    if coverage is not None:
+        if not isinstance(coverage, Mapping) or coverage.get("method") not in (
+            "register",
+            "snapshot",
+        ):
+            issues.append("coverage_invalid")
+        elif not _nonempty(coverage.get("revision")):
+            issues.append("coverage_revision_missing")
+    basis = resolution.get("basis")
+    alternatives = resolution.get("alternatives")
+    missing = resolution.get("missing")
+    basis_list = basis if isinstance(basis, list) else []
+    alt_list = alternatives if isinstance(alternatives, list) else []
+    missing_list = missing if isinstance(missing, list) else []
+    if not isinstance(basis, list) or not isinstance(alternatives, list) or not isinstance(missing, list):
+        issues.append("missing_inconsistent")
+    for ref in [*basis_list, *alt_list]:
+        if not isinstance(ref, Mapping) or not all(
+            _nonempty(ref.get(field)) for field in ("scopeId", "evidenceId", "contentHash", "quote")
+        ):
+            issues.append("citation_incomplete")
+    conclusion = resolution.get("conclusion")
+    if state == "supported":
+        if not isinstance(conclusion, Mapping) or not _nonempty(conclusion.get("value")):
+            issues.append("conclusion_required")
+        if not basis_list:
+            issues.append("basis_required")
+        if coverage is None:
+            issues.append("coverage_required")
+        if alt_list:
+            issues.append("alternatives_forbidden")
+        if missing_list:
+            issues.append("missing_inconsistent")
+        if reason == "authorized_grant" and not any(
+            isinstance(ref, Mapping) and _nonempty(ref.get("approvalAuditHash"))
+            for ref in basis_list
+        ):
+            issues.append("approval_required")
+    elif state == "partial":
+        if conclusion is not None:
+            issues.append("conclusion_forbidden")
+        if not missing_list:
+            issues.append("missing_required")
+    elif state == "contested":
+        if conclusion is not None:
+            issues.append("conclusion_forbidden")
+        if len(alt_list) < 2:
+            issues.append("alternatives_required")
+        if missing_list:
+            issues.append("missing_inconsistent")
+    elif state == "unknown":
+        if conclusion is not None:
+            issues.append("conclusion_forbidden")
+        if basis_list or alt_list:
+            issues.append("answer_material_forbidden")
+    results: "list[str]" = []
+    seen_spans = set()
+    items = response.get("items") if isinstance(response, Mapping) else None
+    items_list = items if isinstance(items, list) else []
+    for ref in [*basis_list, *alt_list]:
+        if not isinstance(ref, Mapping):
+            continue
+        span = (ref.get("scopeId"), ref.get("evidenceId"), ref.get("quote"))
+        if span in seen_spans:
+            issues.append("citation_duplicate")
+        seen_spans.add(span)
+        if isinstance(response, Mapping):
+            quote = ref.get("quote")
+            matching = [
+                item
+                for item in items_list
+                if isinstance(item, Mapping)
+                and item.get("scopeId") == ref.get("scopeId")
+                and (
+                    item.get("id") == ref.get("evidenceId")
+                    or item.get("contentHash") == ref.get("contentHash")
+                )
+            ]
+            hash_matches = [
+                item for item in matching if item.get("contentHash") == ref.get("contentHash")
+            ]
+            if not hash_matches:
+                issues.append("quote_not_in_returned_excerpt")
+            else:
+                content = str(hash_matches[0].get("content") or "")
+                if not isinstance(quote, str) or quote not in content:
+                    issues.append("citation_quote_not_verbatim")
+                elif len(quote) > len(content):
+                    issues.append("citation_not_minimized")
+    if isinstance(response, Mapping):
+        status = response.get("status")
+        item_count = len(items_list)
+        if state in ("supported", "contested"):
+            if status != "ok":
+                issues.append("status_inconsistent")
+        elif state == "partial":
+            if item_count > 0:
+                if status != "ok":
+                    issues.append("status_inconsistent")
+            else:
+                if status != "nothing_known":
+                    issues.append("status_inconsistent")
+                if not _nonempty(response.get("abstentionReason")):
+                    issues.append("abstention_reason_missing")
+        elif state == "unknown":
+            if status != "nothing_known":
+                issues.append("status_inconsistent")
+            if item_count != 0:
+                issues.append("items_not_empty")
+            if not _nonempty(response.get("abstentionReason")):
+                issues.append("abstention_reason_missing")
+    return issues
 
 
 # ---------------------------------------------------------------------------
@@ -765,6 +1009,14 @@ class CortexClient:
         """``GET /health`` — liveness, version and capability lights."""
         return self._request("GET", "/health")
 
+    def resolution_capability(self) -> Dict[str, Any]:
+        """Discover the daemon's ``capabilities.resolution`` over ``GET /health``."""
+        return resolution_capability_from_health(self.health())
+
+    def supports_resolution(self) -> bool:
+        """True only when the daemon advertises an enabled resolution capability."""
+        return bool(self.resolution_capability().get("supported"))
+
     def verify(self) -> Dict[str, Any]:
         """``POST /v1/verify`` — verify the tamper-evident audit chain."""
         return self._request("POST", "/v1/verify")
@@ -868,10 +1120,12 @@ class CortexClient:
         max_tokens: Optional[int] = None,
         rerank: Optional[bool] = None,
         as_of_valid: Any = None,
+        as_of_recorded: Any = None,
         include_history: Optional[bool] = None,
         source_prefix: Optional[str] = None,
         include_source_prefixes: Optional[Union[Sequence[str], str]] = None,
         exclude_source_prefixes: Optional[Union[Sequence[str], str]] = None,
+        resolution: Optional[Mapping[str, Any]] = None,
     ) -> Dict[str, Any]:
         """``POST /v1/recall`` — evidence-first, data-fenced, multi-scope recall.
 
@@ -911,9 +1165,25 @@ class CortexClient:
         stamp = _timestamp(as_of_valid)
         if stamp is not None:
             body["as_of_valid"] = stamp
+        recorded_stamp = _timestamp(as_of_recorded)
+        if recorded_stamp is not None:
+            body["as_of_recorded"] = recorded_stamp
         if include_history is not None:
             body["include_history"] = bool(include_history)
-        return self._request("POST", "/v1/recall", body)
+        resolution_body: Optional[Dict[str, Any]] = None
+        if resolution is not None:
+            resolution_body = _normalize_resolution(resolution)
+            body["resolution"] = resolution_body
+        payload = self._request("POST", "/v1/recall", body)
+        if resolution_body is not None:
+            response_resolution = payload.get("resolution") if isinstance(payload, Mapping) else None
+            if not isinstance(response_resolution, Mapping):
+                # Legacy daemon ignored the extension (even on a successful
+                # ordinary recall): typed unsupported, never a verified answer.
+                return resolution_unsupported()
+            if validate_resolution(response_resolution, payload):
+                return resolution_unsupported()
+        return payload
 
     def forget(
         self,

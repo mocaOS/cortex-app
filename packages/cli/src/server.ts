@@ -36,6 +36,8 @@ import {
   DEFAULT_PRIVATE_SCOPE_ID,
   DEFAULT_ROUTER_TAU,
   documentKeySql,
+  authoritySetting,
+  effectiveAuthorityPolicy,
   getEntityTimeline,
   inspectPageFreshness,
   invalidateScopeProjectionCaches,
@@ -56,8 +58,10 @@ import {
   reembedScopeVectors,
   renderDeletionCertificateMarkdown,
   renderKnowledgePageMarkdown,
+  resolutionCapability,
   resolveScopeConflict,
   roleSatisfies,
+  validateResolution,
   sha256Hex,
   shutdownColdReader,
   SystemOneDecisionsClient,
@@ -95,6 +99,9 @@ import {
   type RecallRequest,
   type RecallItem,
   type ReembedProgress,
+  type ResolutionRecallAblation,
+  type ResolutionRecallOptions,
+  type ResolutionRequest,
   type Reranker,
   type RelationEdge,
   type RelationInput,
@@ -682,6 +689,178 @@ function pickTimestamp(payload: JsonObject, keys: string[]): number | undefined 
   return toEpochMs(firstDefined(payload, keys));
 }
 
+const RESOLUTION_ABLATION_ALIASES: ReadonlyArray<readonly [string, string]> = [
+  ["sourceReservation", "source_reservation"],
+  ["additionalCandidates", "additional_candidates"],
+  ["referenceFollowup", "reference_followup"],
+  ["exactLookup", "exact_lookup"],
+  ["focusedSearch", "focused_search"],
+  ["globalPacking", "global_packing"],
+  ["conflictSupport", "conflict_support"],
+  ["telemetry", "telemetry"],
+  ["cancellation", "cancellation"],
+];
+
+function normalizeResolutionAblation(value: unknown): ResolutionRecallAblation | undefined {
+  if (value === undefined || value === null) return undefined;
+  if (typeof value !== "object" || Array.isArray(value)) {
+    throw new CortexError("invalid_request", '"resolution.ablation" must be a JSON object');
+  }
+  const raw = value as JsonObject;
+  const out: ResolutionRecallAblation = {};
+  for (const [camel, snake] of RESOLUTION_ABLATION_ALIASES) {
+    const flag = pickBoolean(raw, [camel, snake]);
+    if (flag !== undefined) (out as Record<string, boolean>)[camel] = flag;
+  }
+  return out;
+}
+
+function normalizeResolutionOptions(value: unknown): ResolutionRecallOptions {
+  if (value === undefined || value === null) return {};
+  if (typeof value !== "object" || Array.isArray(value)) {
+    throw new CortexError("invalid_request", '"resolution.options" must be a JSON object');
+  }
+  const raw = value as JsonObject;
+  const out: ResolutionRecallOptions = {};
+  const ablation = normalizeResolutionAblation(raw["ablation"]);
+  if (ablation !== undefined) out.ablation = ablation;
+  const deadlineAt = pickNumber(raw, ["deadlineAt", "deadline_at"]);
+  if (deadlineAt !== undefined) out.deadlineAt = deadlineAt;
+  const projectId = pickString(raw, ["projectId", "project_id"]);
+  if (projectId !== undefined) out.projectId = projectId;
+  const ambiguousSubject = pickBoolean(raw, ["ambiguousSubject", "ambiguous_subject"]);
+  if (ambiguousSubject !== undefined) out.ambiguousSubject = ambiguousSubject;
+  const aliases = raw["aliases"];
+  if (aliases !== undefined && aliases !== null) {
+    if (typeof aliases !== "object" || Array.isArray(aliases)) {
+      throw new CortexError("invalid_request", '"resolution.options.aliases" must be a JSON object');
+    }
+    out.aliases = aliases as Record<string, string>;
+  }
+  const signal = raw["signal"];
+  if (signal !== undefined && signal !== null && typeof signal === "object" && !Array.isArray(signal)) {
+    out.signal = signal as ResolutionRecallOptions["signal"];
+  }
+  const allowedEvidenceIds = pickStringArray(raw, ["allowedEvidenceIds", "allowed_evidence_ids"]);
+  if (allowedEvidenceIds.length > 0) out.allowedEvidenceIds = allowedEvidenceIds;
+  if (Array.isArray(raw["policies"])) out.policies = raw["policies"] as ResolutionRecallOptions["policies"];
+  if (raw["coverage"] !== undefined && raw["coverage"] !== null && typeof raw["coverage"] === "object") {
+    out.coverage = raw["coverage"] as ResolutionRecallOptions["coverage"];
+  }
+  if (Array.isArray(raw["registers"])) out.registers = raw["registers"] as ResolutionRecallOptions["registers"];
+  return out;
+}
+
+/**
+ * Parse the opt-in `resolution` request object. Accepts the exact camelCase
+ * wire contract and additive snake_case aliases, returning camelCase fields.
+ */
+function parseResolutionRequest(payload: JsonObject): ResolutionRequest | undefined {
+  const raw = pickObject(payload, ["resolution"]);
+  if (raw === undefined) return undefined;
+  const subject = pickString(raw, ["subject"]);
+  const setting = pickString(raw, ["setting"]);
+  if (!subject || !setting) {
+    throw new CortexError(
+      "invalid_request",
+      "resolution requires non-empty subject and setting",
+    );
+  }
+  const optionsRaw = raw["options"];
+  const options = normalizeResolutionOptions(optionsRaw);
+  const topAblation = normalizeResolutionAblation(raw["ablation"]);
+  const deadlineAt = pickNumber(raw, ["deadlineAt", "deadline_at"]);
+  const projectId = pickString(raw, ["projectId", "project_id"]);
+  const ambiguousSubject = pickBoolean(raw, ["ambiguousSubject", "ambiguous_subject"]);
+  const aliasesRaw = raw["aliases"];
+  let aliases: Record<string, string> | undefined;
+  if (aliasesRaw !== undefined && aliasesRaw !== null) {
+    if (typeof aliasesRaw !== "object" || Array.isArray(aliasesRaw)) {
+      throw new CortexError("invalid_request", '"resolution.aliases" must be a JSON object');
+    }
+    aliases = aliasesRaw as Record<string, string>;
+  }
+  const request: ResolutionRequest = { subject, setting };
+  if (Object.keys(options).length > 0) request.options = options;
+  if (topAblation !== undefined) request.ablation = topAblation;
+  if (deadlineAt !== undefined) request.deadlineAt = deadlineAt;
+  if (projectId !== undefined) request.projectId = projectId;
+  if (ambiguousSubject !== undefined) request.ambiguousSubject = ambiguousSubject;
+  if (aliases !== undefined) request.aliases = aliases;
+  return request;
+}
+
+/** Effective policy-authorized scope union for a resolution setting (fail-closed empty set when absent). */
+function authorizedResolutionScopeSet(
+  engine: CortexEngine,
+  setting: string,
+  asOfRecorded: number,
+): Set<string> {
+  const scopes = engine.listScopes();
+  const policies = scopes.flatMap((scope) => scope.resolutionPolicies ?? []);
+  const effective = effectiveAuthorityPolicy(policies, asOfRecorded);
+  if (!effective) return new Set();
+  const settingPolicy = authoritySetting(effective, setting);
+  if (!settingPolicy) return new Set();
+  return new Set([
+    ...settingPolicy.defaultSourceScopes,
+    ...settingPolicy.registerSourceScopes,
+    ...settingPolicy.decisionScopes,
+  ]);
+}
+
+function emptyResolutionRecallBody(
+  engine: CortexEngine,
+  resolutionRequest: ResolutionRequest,
+  query: string,
+  k: number,
+  asOfValid: number,
+  asOfRecorded: number,
+): JsonObject {
+  const scopes = engine.listScopes();
+  const policies = scopes.flatMap((scope) => scope.resolutionPolicies ?? []);
+  const effective = effectiveAuthorityPolicy(policies, asOfRecorded);
+  const resolution = {
+    schema: "cortex/resolution@1",
+    state: "unknown",
+    reason: "missing_support",
+    asOfValid,
+    asOfRecorded,
+    policyRevision: effective?.revision ?? "unavailable",
+    basis: [],
+    alternatives: [],
+    missing: ["decision"],
+    instruction: false,
+  };
+  return {
+    success: true,
+    scope: ALL_SCOPES_WILDCARD,
+    status: "nothing_known",
+    items: [],
+    watchDeltas: [],
+    fencedContext: "",
+    instruction: false,
+    abstentionReason: "resolution_missing_support",
+    resolution,
+    resolutionSubject: resolutionRequest.subject,
+    scopesQueried: [],
+    scopeFacets: [],
+    stats: {
+      scopeId: ALL_SCOPES_WILDCARD,
+      query,
+      k,
+      fts: { candidates: 0, bestScore: 0 },
+      vector: { candidates: 0, bestScore: 0 },
+      ppr: { candidates: 0, bestScore: 0 },
+      fusedCandidates: 0,
+      returned: 0,
+      abstained: true,
+      elapsedMs: 0,
+      scopesQueried: [],
+    },
+  };
+}
+
 function pickEnum<T extends string>(
   value: string | undefined,
   allowed: readonly T[],
@@ -934,9 +1113,17 @@ function resolveReadableScopesForCaller(
   // R2 — explicit concrete scope(s).
   const explicitRaw = pluralList ?? (singular !== undefined ? [singular] : []);
   // Authorization FIRST (before existence): a forbidden scope is always 403 and
-  // never reveals whether the scope exists.
+  // never reveals whether the scope exists. Resolution failures disclose no id.
+  const hideScopeIds = hasKey(payload, "resolution") && payload["resolution"] !== undefined;
   for (const raw of explicitRaw) {
-    assertAuthAllowsScope(auth, raw);
+    try {
+      assertAuthAllowsScope(auth, raw);
+    } catch (error) {
+      if (hideScopeIds && error instanceof CortexError && error.code === "scope_forbidden") {
+        throw new CortexError("scope_forbidden", "scope is forbidden");
+      }
+      throw error;
+    }
   }
   // Alias-normalize, deduplicate preserving caller order, then verify existence.
   const resolvedScopeIds: string[] = [];
@@ -949,6 +1136,11 @@ function resolveReadableScopesForCaller(
   }
   for (const id of resolvedScopeIds) {
     if (!engine.getScope(id)) {
+      if (hideScopeIds) {
+        // OB-17: resolution reads must never distinguish nonexistent scopes from
+        // forbidden existing scopes or disclose scope identifiers.
+        throw new CortexError("scope_forbidden", "scope is forbidden");
+      }
       throw new CortexError("scope.not_found", `scope ${id} does not exist`, { scopeId: id });
     }
   }
@@ -1319,10 +1511,11 @@ export async function recallFromPayload(
   const engine = ctx.engine;
   // R1–R3 — omitted / `"*"` / plural resolve to the caller's authorized scope;
   // an explicit single or subset is authorized before existence.
-  const { scopeIds, isWildcard, wasExplicitSingle } = resolveReadableScopesForCaller(
-    engine,
-    auth,
-    payload,
+  const resolvedReadScopes = resolveReadableScopesForCaller(engine, auth, payload);
+  let { scopeIds, isWildcard, wasExplicitSingle } = resolvedReadScopes;
+  const rawResolution = pickObject(payload, ["resolution"]);
+  const resolutionRequest = parseResolutionRequest(
+    rawResolution !== undefined ? { resolution: rawResolution } : {},
   );
   const query = pickString(payload, ["query", "q"]) ?? "";
   const minStanding = pickEnum(
@@ -1351,10 +1544,38 @@ export async function recallFromPayload(
     1,
     Math.min(100, Math.trunc(pickNumber(payload, ["k", "limit"]) ?? 8)),
   );
+  const requestedAsOfValid =
+    pickTimestamp(payload, ["asOfValid", "as_of_valid", "as_of", "asOf"]) ?? engine.now();
+  const requestedAsOfRecorded =
+    pickTimestamp(payload, ["asOfRecorded", "as_of_recorded"]) ?? engine.now();
+  if (resolutionRequest !== undefined && isWildcard) {
+    // A wildcard resolution read clips to the caller allowlist AND the
+    // effective setting policy's authorized source scopes; an unauthorized
+    // existing scope (e.g. an unrelated private scope) is never an explicit
+    // forbidden read.
+    const authorized = authorizedResolutionScopeSet(
+      engine,
+      resolutionRequest.setting,
+      requestedAsOfRecorded,
+    );
+    if (authorized !== undefined) {
+      scopeIds = scopeIds.filter((id) => authorized.has(id));
+    }
+  }
   // R3 — a key whose allowlisted scopes do not exist yet gets an honest empty
   // answer (`abstentionReason: "scope_empty"`), never a fallback to another scope.
-  if (scopeIds.length === 0) {
+  if (scopeIds.length === 0 && resolutionRequest === undefined) {
     return emptyScopeRecallBody(query, requestedK);
+  }
+  if (scopeIds.length === 0 && resolutionRequest !== undefined) {
+    return emptyResolutionRecallBody(
+      engine,
+      resolutionRequest,
+      query,
+      requestedK,
+      requestedAsOfValid,
+      requestedAsOfRecorded,
+    );
   }
   const requestedSourcePrefix = (
     pickString(payload, ["sourcePrefix", "source_prefix"]) ?? ""
@@ -1425,10 +1646,34 @@ export async function recallFromPayload(
       : {}),
     ...(recordTrace !== undefined ? { recordTrace } : {}),
     ...(useDecomposer !== undefined ? { useDecomposer } : {}),
+    ...(resolutionRequest !== undefined ? { resolution: resolutionRequest } : {}),
   };
-  const response = await engine.recall(
-    !wasExplicitSingle && hasSourceFilter ? { ...request, sourceFilter } : request,
-  );
+  let response;
+  try {
+    response = await engine.recall(
+      !wasExplicitSingle && hasSourceFilter ? { ...request, sourceFilter } : request,
+    );
+  } catch (error) {
+    if (resolutionRequest !== undefined && error instanceof CortexError && error.code === "scope_forbidden") {
+      // Obligation OB-17: fail closed with no id, scope or existence disclosure.
+      throw new CortexError("scope_forbidden", "scope is forbidden");
+    }
+    throw error;
+  }
+  if (resolutionRequest !== undefined) {
+    const resolution = (response as { resolution?: unknown }).resolution;
+    if (resolution === undefined) {
+      throw new CortexError("internal_error", "resolution requested but response omitted resolution");
+    }
+    const issues = validateResolution(resolution);
+    if (issues.length > 0) {
+      throw new CortexError(
+        "internal_error",
+        `resolution response failed runtime validation: ${issues[0]}`,
+        { issues },
+      );
+    }
+  }
   /**
    * Honest view filters: `RecallRequest` carries no type switch, so a caller
    * that asks for `include_evidence: false` / `include_beliefs: false` gets the
@@ -4981,10 +5226,11 @@ export function deriveCapabilities(
       : provided;
     const withRoles =
       Object.keys(additive).length > 0 ? { ...withLiveReranker, ...additive } : withLiveReranker;
+    const withResolution = { ...withRoles, resolution: resolutionCapability(true) };
     if (provided.lazyEnrich !== undefined || lazyView.enabled) {
-      return { ...withRoles, lazyEnrich: { ...lazyView } };
+      return { ...withResolution, lazyEnrich: { ...lazyView } };
     }
-    return withRoles;
+    return withResolution;
   }
 
   const embedderId = ctx.engine.embedder.id;
@@ -5036,6 +5282,8 @@ export function deriveCapabilities(
     // Additive capability: the 3 lights above are untouched, this only says
     // whether opt-in lazy Tier D is on and how deep its queue is.
     lazyEnrich: { ...lazyView },
+    // Additive `cortex/resolution@1` capability discovery.
+    resolution: resolutionCapability(true),
     // Additive, zero-syscall role blocks (vision mode/verdict, Docling config).
     ...roleCapabilities(ctx, true),
   };

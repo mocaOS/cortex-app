@@ -1406,7 +1406,7 @@ describe("TOOLS.md", () => {
     }
     expect(committed).toContain("`internal_error`");
     // the stale hand-maintained list this replaced
-    expect(ERROR_CODES).toHaveLength(17);
+    expect(ERROR_CODES).toHaveLength(18);
     expect(new Set(ERROR_CODES).size).toBe(ERROR_CODES.length);
   });
 

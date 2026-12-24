@@ -1,50 +1,38 @@
-# Cortex v2 — Wave 51 · Honest recall and reliable first session
+# Cortex v2 — Wave 52 · Decision resolution (`cortex/resolution@1`)
 
-**2026-12-24 · Local implementation.** Wave 51 is sealed, independently reviewed,
-verified across all 13 full workspace gates, and committed locally on
-`impl/waves-50-55-trustworthy-answers` (parent Wave 50 commit
-`36d44d0b4aa74126f2bfecc87f7cda824bbc3c48`). Target upgraded to **Wave 55** by
-user request; continuing through Waves 52–55 with local commits only (no pushes,
-`main` merges, releases, deployments, or changelog edits).
+**2026-12-24 · Local implementation.** Wave 52 is sealed, independently reviewed,
+verified across all gates, and committed locally on
+`impl/waves-50-55-trustworthy-answers` (parent Wave 51 commit
+`dc3ba04479b3325f1d74a4469141ef046dd3d858`). Continuing locally through Waves
+53–55 (no pushes, `main` merges, releases, deployments, or changelog edits).
 [Specification](../docs/v2/23-TRUSTWORTHY-ANSWERS-AND-AGENT-CONTINUITY.md) ·
 [plan](../plans/2026-12-23-trustworthy-answers.md) ·
 [graph](../plans/2026-12-23-trustworthy-answers.graph.json).
 
-- Run-local evidence: `.cortex/runs/w51-2150/` (ignored on purpose; closed Wave 50
-  ledger `.cortex/runs/w5055-2043/` preserved intact). Key receipts: `w51.json`,
-  `slice51.md`, `quality51.json`, `review51.json`, `gates51.json`,
-  `integrated51.json`, plus preserved prior failed receipts
-  (`check51.1.result.json`, `review51-attempt1.json`).
-- **Result and scope (`verified` locally, rung 1):** wired bounded content-free
-  gate eligibility (`explainGateEligibility`), rule diagnostics (`gateRules`),
-  and final packed evidence sufficiency (`evaluatePackedSufficiency`) across
-  embedded `CortexEngine.recall`, federated `recallAcrossScopes`, CLI (`--json`,
-  `--explain`, multi-scope `sourceFilter` pushdown), SDK `LocalCortexClient`
-  (single + multi-scope `sourceFilter` pushdown), HTTP `/v1/recall`, and OpenAPI
-  `RecallExplanation` / `RecallStats`. Fixed equivalent version spellings,
-  exact punctuation-sensitive code/version ranking, same-source linked chunk
-  grounding, EN/DE property-concept paraphrases, fail-closed federated
-  `scope_forbidden`, tight-packing span demotion, CLI `$HOME/.cortex` path
-  precedence, and fail-fast `mktemp` walkthrough docs. Zero new `CORTEX_*` env
-  vars; all 45 frozen W50 files byte-identical.
-- **Measured gates (all 13 PASS):** installed `quickstart-smoke.ts --require`
-  PASS on Node `v22.24.0` and Bun `1.4.4` (documented `note://release-policy`
-  and `source://neutral-document`, positive cited, negative `nothing_known`);
-  unchanged 64/96 G3 calibration (`940cfdf2...`): `devG3=true`, `testG3=true`,
-  `60/63` (95.24%) abstentions, `1/13` (7.69%) false abstentions, `0/19` (0.00%)
-  hard-negative false answers (`10/10` plausible + `9/9` near-homonym), `9/10`
-  direct, `8/10` conflict, `9/10` temporal, `0` leaks; separate embedded-default
-  diagnostic (`ordinary.js`, no score cut): `44/63` (69.84%) abstentions (up
-  from `16/63`), `0/13` false abstentions, `7/19` hard-negative errors (down
-  from `19/19`), `0` leaks; `bun run typecheck` PASS; `bun run test:ts` 6,234
-  pass / 23 skip / 0 fail (354 files); `bun run test:py` PASS; `bun run test:e2e`
-  115 pass / 0 fail; `pack-and-smoke.ts` PASS; `validate-docs.mjs` 976 checks /
-  0 failures. Independent `a08` cleared `verdict: pass` with 0 findings.
-- **Next action:** Wave 52 core (`a12`) is validated (`98/98` supported, `40/40`
-  pairs, `41/41` defaults, `0/120` forbidden/wrong-subject) and `a13` transport
-  wiring is running; continue `a13 → check52 → a14 → seal52` and proceed through
-  Waves 53–55. The remaining text below records past sessions and is not a
-  branch, release or deployment instruction.
+- Run-local evidence: `.cortex/runs/w51-2150/` (`w52.json`, `slice52.md`,
+  `decision-dev.json`, `transport-matrix.json`, `review52.json`, `gates52.json`,
+  `integrated52.json`, plus retained prior attempts `review52-attempt{1,2,3}.json`).
+- **Result and scope (`verified` locally, rung 1):** implemented opt-in
+  `cortex/resolution@1` decision resolution (signed authority policy & real
+  `belief.approve` audit binding, two-clock `[validAt, invalidAt)` +
+  `asOfRecorded` temporal resolution, register/snapshot coverage proofs,
+  single-measurement span entailment bound to actual packed excerpts,
+  concurrency recheck, and fail-closed zero-oracle `scope_forbidden`) across
+  Core, Daemon HTTP `/v1/recall` + `/health`, CLI (`--daemon` & `--local`),
+  Hub, standalone 8-tool MCP (`cortex_recall`, strictly 8 tools), TS SDK,
+  zero-dep Python SDK, Cortex Chat (local & remote, fallback-safe), and OpenAPI.
+- **Measured gates (all PASS):** `evals/decision-support/src/runner.ts --split dev --ci`
+  (`120/120` integrity, `98/98` supported, `40/40` pairs both correct, `41/41`
+  default controls, `0/120` forbidden assertions, `0/120` wrong-subject grants,
+  `22/22` abstentions); W51 G3 omitted-resolution control PASS; full workspace
+  `typecheck`, `test:ts`, `test:py`, `test:e2e`, `quickstart-smoke --require`,
+  `validate-docs.mjs` PASS; independent `a14` cleared `verdict: pass` (0 findings).
+- **Next action:** proceed immediately to Wave 53 (`impact53 → a16 → inputs53 →
+  a19 → check53 → a20 → seal53`), then Wave 54 and Wave 55.
+
+## Previous checkpoint (Wave 51)
+- **Wave 51 commit:** `dc3ba04479b3325f1d74a4469141ef046dd3d858` (parent Wave 50
+  `36d44d0b4aa74126f2bfecc87f7cda824bbc3c48`). All 13 W51 gates & `a08` passed.
 
 ## Historical checkpoint — Wave 28 & Wave 29
 

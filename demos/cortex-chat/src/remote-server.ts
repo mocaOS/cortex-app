@@ -23,6 +23,7 @@ import type { ChatFrame } from "./pi-bridge.ts";
 import type { RecallItem } from "@mocaos/cortex-core";
 import type { Preset, SuggestedQuestion } from "./ui/presets.ts";
 import { runRemoteResearch, type HistoryMessage } from "./researcher.ts";
+import { parseChatResolution } from "./resolution.ts";
 import { assembleSourceDoc, verbatimSlice, type SourceDocRecord } from "./source-doc.ts";
 import {
   ALL_SCOPES,
@@ -218,7 +219,10 @@ async function cortexFetch(
         : typeof data.message === "string"
           ? data.message
           : `cortex HTTP ${response.status}`;
-    throw new Error(message);
+    const error = new Error(message) as Error & { code?: string; status?: number };
+    if (typeof data.code === "string" && data.code.length > 0) error.code = data.code;
+    error.status = response.status;
+    throw error;
   }
   return data;
 }
@@ -633,6 +637,31 @@ export function createRemoteChatHandler(
       const query = stringField(body, "query").trim();
       const deep = stringField(body, "mode", "chat") === "deep";
       const asOfValid = timestampField(body, "asOfValid");
+      const asOfRecorded = timestampField(body, "asOfRecorded");
+      const rawK = body.k ?? body.limit;
+      const kField =
+        typeof rawK === "number" && Number.isFinite(rawK) && rawK > 0
+          ? Math.trunc(rawK)
+          : typeof rawK === "string" && Number(rawK) > 0
+            ? Math.trunc(Number(rawK))
+            : undefined;
+      const rawMaxTokens = body.maxTokens ?? body.max_tokens;
+      const maxTokensField =
+        typeof rawMaxTokens === "number" && Number.isFinite(rawMaxTokens) && rawMaxTokens > 0
+          ? Math.trunc(rawMaxTokens)
+          : typeof rawMaxTokens === "string" && Number(rawMaxTokens) > 0
+            ? Math.trunc(Number(rawMaxTokens))
+            : undefined;
+      let resolution;
+      try {
+        resolution = parseChatResolution(body["resolution"]);
+      } catch (error) {
+        return errorJson(
+          "ask.invalid_resolution",
+          error instanceof Error ? error.message : "invalid resolution",
+          400,
+        );
+      }
       if (!query) return errorJson("ask.empty_query", "query is required", 400);
       let selection: ScopeSelection;
       try {
@@ -669,6 +698,10 @@ export function createRemoteChatHandler(
           mode: deep ? "deep" : "chat",
           history,
           ...(asOfValid !== undefined ? { asOfValid } : {}),
+          ...(asOfRecorded !== undefined ? { asOfRecorded } : {}),
+          ...(resolution !== undefined ? { resolution } : {}),
+          ...(kField !== undefined ? { k: kField } : {}),
+          ...(maxTokensField !== undefined ? { maxTokens: maxTokensField } : {}),
           env: options.env,
         }),
       );

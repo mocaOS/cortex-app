@@ -384,3 +384,31 @@ export * from "./fts-fast.ts";
 
 // ---- Wave 43 retrieval bridge & coverage synthesis adapters ----
 export * from "./w43-retrieval-bridge.ts";
+
+// ---- Wave 52 applicability resolution (`cortex/resolution@1`) ----
+//
+// Public contract helpers, runtime validation, authority/coverage evaluation,
+// the pure decision resolver and the engine-owned bounded orchestrator.
+// Internal fetch helpers (`p52-candidates`, `p52-excerpts`, `p52-refs`,
+// `p52-spans`, `p52-authority`, `p52-clocks`, `q52-coverage`) stay off the
+// package root unless a consumer needs them explicitly.
+export * from "./resolution-contract.ts";
+export {
+  RESOLUTION_CAPABILITY,
+  resolutionCapability,
+  resolutionUnsupported,
+  resolveRecallWithResolution,
+  type ResolutionHost,
+  type ResolutionRecallResult,
+} from "./resolution.ts";
+export {
+  resolveDecisionRules,
+  type DecisionBeliefInput,
+  type DecisionCoverage,
+  type DecisionCoverageWitness,
+  type DecisionEvidenceInput,
+  type DecisionParentInput,
+  type DecisionRulesInput,
+  type DecisionVisibility,
+  type SignedApprovalSeam,
+} from "./p52-rules.ts";

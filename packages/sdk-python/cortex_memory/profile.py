@@ -180,6 +180,11 @@ def normalize_recall(payload: Mapping[str, Any]) -> Dict[str, Any]:
     }
     if abstention:
         result["abstention_reason"] = abstention
+    if isinstance(payload.get("resolution"), Mapping):
+        result["resolution"] = dict(payload["resolution"])
+    for key in ("resolutionSubject", "resolutionCandidateIds", "resolutionTelemetry"):
+        if payload.get(key) is not None:
+            result[key] = payload.get(key)
     return result
 
 

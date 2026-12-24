@@ -15,8 +15,23 @@
  * which key is present and ignores unknown keys.
  */
 
-import type { CortexEngine, BeliefRecord, EvidenceRecord, RecallItem, RecallResponse } from "@mocaos/cortex-core";
+import type {
+  CortexEngine,
+  BeliefRecord,
+  EvidenceRecord,
+  RecallItem,
+  RecallResponse,
+  Resolution,
+  ResolutionRequest,
+  ResolutionUnsupported,
+} from "@mocaos/cortex-core";
 import { ALL_SCOPES } from "./scope-selection.ts";
+import {
+  buildResolutionChatView,
+  chatItemsFromRecall,
+  withheldResolution,
+  verifyResolutionLive,
+} from "./resolution.ts";
 
 export type ChatMode = "zero-key-local" | "live-pi-sdk" | "remote";
 export type AskMode = "chat" | "deep";
@@ -77,7 +92,8 @@ export type ChatFrame =
         elapsedMs: number;
       };
     }
-  | { error: { message: string; code?: string } };
+  | { error: { message: string; code?: string } }
+  | { resolution: Resolution | ResolutionUnsupported | Record<string, unknown> };
 
 export interface AskContext {
   engine: CortexEngine;
@@ -101,6 +117,12 @@ export interface AskInput {
   mode?: AskMode;
   /** Bi-temporal recall authority: only beliefs/evidence valid at this epoch ms. */
   asOfValid?: number;
+  /** Recorded-time authority: what the store knew at this epoch ms. */
+  asOfRecorded?: number;
+  /** Opt-in `cortex/resolution@1` applicability resolution request. */
+  resolution?: ResolutionRequest;
+  k?: number;
+  maxTokens?: number;
 }
 
 // ---------------------------------------------------------------------------
@@ -675,7 +697,10 @@ async function* askLocal(
   yield { status: { stage: "searching", message: "Searching memory (5-arm recall + HippoRAG-2 PPR)…" } };
   await tick();
   yield {
-    thinking: scopeThinking(ctx),
+    thinking:
+      input.resolution !== undefined
+        ? `Resolution over ${askScopeIds(ctx).length} authorized scope(s); current authorization and freshness rechecked.`
+        : scopeThinking(ctx),
   };
   if (input.asOfValid !== undefined) {
     yield {
@@ -684,16 +709,137 @@ async function* askLocal(
   }
 
   const recallStart = performance.now();
-  const recall = await ctx.engine.recall({
-    ...recallScopeArgs(ctx),
-    query: input.query,
-    k,
-    minRelevance: 0.02,
-    ...(input.asOfValid !== undefined ? { asOfValid: input.asOfValid } : {}),
-  });
+  let recall: RecallResponse;
+  try {
+    recall = await ctx.engine.recall({
+      ...recallScopeArgs(ctx),
+      query: input.query,
+      k: input.k ?? k,
+      ...(input.maxTokens !== undefined ? { maxTokens: input.maxTokens } : {}),
+      minRelevance: 0.02,
+      ...(input.asOfValid !== undefined ? { asOfValid: input.asOfValid } : {}),
+      ...(input.asOfRecorded !== undefined ? { asOfRecorded: input.asOfRecorded } : {}),
+      ...(input.resolution !== undefined ? { resolution: input.resolution } : {}),
+    });
+  } catch (error) {
+    if (
+      input.resolution !== undefined &&
+      typeof (error as { code?: unknown } | null)?.code === "string" &&
+      (error as { code: string }).code === "scope_forbidden"
+    ) {
+      yield { error: { code: "scope_forbidden", message: "scope is forbidden" } };
+      yield {
+        done: {
+          requestId: ctx.requestId,
+          mode: ctx.mode,
+          nothingKnown: true,
+          refused: true,
+          elapsedMs: Number((performance.now() - started).toFixed(1)),
+        },
+      };
+      return;
+    }
+    throw error;
+  }
   const recallMs = performance.now() - recallStart;
 
   if (ctx.signal?.aborted) return;
+
+  if (input.resolution !== undefined) {
+    const evidenceCount = recall.items.filter((item) => item.type === "evidence").length;
+    const beliefCount = recall.items.filter((item) => item.type === "belief").length;
+    const contestedCount = selectionContestedCount(ctx);
+    yield {
+      tool_call: {
+        tool: "cortex_recall",
+        args: {
+          ...recallToolArgs(ctx),
+          query: input.query,
+          k,
+          resolution: input.resolution,
+        },
+        summary: `resolution ${String(
+          (recall.resolution as { state?: string } | undefined)?.state ?? "unsupported",
+        )}`,
+      },
+    };
+    await tick();
+    let view;
+    if (recall.resolution === undefined) {
+      view = buildResolutionChatView({ resolution: undefined });
+    } else {
+      let resolution = recall.resolution as Resolution;
+      const allowedScopes = ctx.scopeId === ALL_SCOPES && !ctx.scopeIds ? undefined : new Set(askScopeIds(ctx));
+      if (!verifyResolutionLive(ctx.engine, resolution, allowedScopes)) {
+        resolution = withheldResolution(resolution);
+      }
+      view = buildResolutionChatView({
+        resolution,
+        items: chatItemsFromRecall(recall.items),
+        status: recall.status,
+        ...(recall.abstentionReason !== undefined
+          ? { abstentionReason: recall.abstentionReason }
+          : {}),
+      });
+    }
+    yield {
+      thinking: `cortex_recall resolution=${view.state}${view.reason ? ` (${view.reason})` : ""} in ${recallMs.toFixed(1)} ms; instruction false.`,
+    };
+    yield {
+      cortex_trace: {
+        verb: "cortex_recall",
+        ms: Number(recallMs.toFixed(1)),
+        evidenceCount,
+        beliefCount,
+        contestedCount,
+        scopeId: ctx.scopeId,
+      },
+    };
+    await tick();
+    yield { resolution: view.resolution };
+    if (view.sources.length > 0) {
+      yield { sources: view.sources };
+      yield {
+        evidence: {
+          items: view.sources
+            .filter((source) => source.type === "evidence")
+            .map((source) => ({
+              id: source.id,
+              title: source.title,
+              integrity: source.integrity,
+              contentHash: source.contentHash,
+              quoteVerified: Boolean(source.quote),
+              ...(source.sourceUri ? { sourceUri: source.sourceUri } : {}),
+            })),
+        },
+      };
+    }
+    yield {
+      status: {
+        stage: "composing",
+        message: view.nothingKnown
+          ? "Nothing known — withholding a resolution conclusion…"
+          : `Rendering ${view.state} resolution…`,
+      },
+    };
+    await tick();
+    for (const chunk of chunkMarkdown(view.markdown)) {
+      if (ctx.signal?.aborted) return;
+      yield { content: chunk };
+      await tick();
+    }
+    if (ctx.signal?.aborted) return;
+    yield {
+      done: {
+        requestId: ctx.requestId,
+        mode: ctx.mode,
+        ...(view.nothingKnown ? { nothingKnown: true, refused: true } : {}),
+        truncated: false,
+        elapsedMs: Number((performance.now() - started).toFixed(1)),
+      },
+    };
+    return;
+  }
 
   const corpus = selectionCorpus(ctx);
   const evidenceCount = recall.items.filter((item) => item.type === "evidence").length;
@@ -997,9 +1143,11 @@ async function* askLive(ctx: AskContext, input: AskInput): AsyncGenerator<ChatFr
     const recall = await ctx.engine.recall({
       ...recallScopeArgs(ctx),
       query: input.query,
-      k: 8,
+      k: input.k ?? 8,
+      ...(input.maxTokens !== undefined ? { maxTokens: input.maxTokens } : {}),
       minRelevance: 0.02,
       ...(input.asOfValid !== undefined ? { asOfValid: input.asOfValid } : {}),
+      ...(input.asOfRecorded !== undefined ? { asOfRecorded: input.asOfRecorded } : {}),
     });
     const recallMs = performance.now() - recallStart;
     const corpus = selectionCorpus(ctx);
@@ -1104,6 +1252,12 @@ function safeHost(url: string): string {
 }
 
 export async function* askStream(ctx: AskContext, input: AskInput): AsyncGenerator<ChatFrame> {
+  if (input.resolution !== undefined) {
+    // Deterministic resolution rendering: the LLM/extractive fallback must
+    // never promote the general policy as a personalized conclusion.
+    yield* askLocal(ctx, input);
+    return;
+  }
   if (ctx.mode === "live-pi-sdk") {
     yield* askLive(ctx, input);
     return;

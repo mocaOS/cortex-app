@@ -42,6 +42,7 @@ import {
   type ChatSeed,
 } from "./seed.ts";
 import { renderChatHtml, chatContentSecurityPolicy, createChatNonce } from "./ui/html.ts";
+import { parseChatResolution } from "./resolution.ts";
 import { assembleSourceDoc, verbatimSlice } from "./source-doc.ts";
 import type { SourceDocChunk } from "./source-doc.ts";
 import {
@@ -130,6 +131,15 @@ function timestampField(body: Record<string, unknown>, key: string): number | un
   if (typeof value === "string" && value.trim().length > 0) {
     const parsed = Date.parse(value);
     if (Number.isFinite(parsed)) return parsed;
+  }
+  return undefined;
+}
+
+function positiveIntField(body: Record<string, unknown>, ...keys: string[]): number | undefined {
+  for (const key of keys) {
+    const raw = body[key];
+    const parsed = typeof raw === "number" ? raw : typeof raw === "string" ? Number(raw) : NaN;
+    if (Number.isFinite(parsed) && parsed > 0) return Math.max(1, Math.trunc(parsed));
   }
   return undefined;
 }
@@ -952,6 +962,19 @@ export async function createChatApp(options: ChatAppOptions = {}): Promise<ChatA
       const query = stringField(body, "query").trim();
       const askMode = stringField(body, "mode", "chat") === "deep" ? "deep" : "chat";
       const asOfValid = timestampField(body, "asOfValid");
+      const asOfRecorded = timestampField(body, "asOfRecorded");
+      const recallK = positiveIntField(body, "k");
+      const recallMaxTokens = positiveIntField(body, "maxTokens", "max_tokens");
+      let resolution;
+      try {
+        resolution = parseChatResolution(body["resolution"]);
+      } catch (error) {
+        return errorJson(
+          "ask.invalid_resolution",
+          error instanceof Error ? error.message : "invalid resolution",
+          400,
+        );
+      }
       if (query.length === 0) return errorJson("ask.empty_query", "query is required", 400);
       let selection: ScopeSelection;
       try {
@@ -1016,7 +1039,15 @@ export async function createChatApp(options: ChatAppOptions = {}): Promise<ChatA
                 env,
                 principal: currentPrincipal,
               },
-              { query, mode: askMode, ...(asOfValid !== undefined ? { asOfValid } : {}) },
+              {
+                query,
+                mode: askMode,
+                ...(asOfValid !== undefined ? { asOfValid } : {}),
+                ...(asOfRecorded !== undefined ? { asOfRecorded } : {}),
+                ...(resolution !== undefined ? { resolution } : {}),
+                ...(recallK !== undefined ? { k: recallK } : {}),
+                ...(recallMaxTokens !== undefined ? { maxTokens: recallMaxTokens } : {}),
+              },
             )) {
               if (req.signal.aborted || closed) break;
               controller.enqueue(encoder.encode(`data: ${JSON.stringify(frame)}\n\n`));
