@@ -117,6 +117,7 @@ import {
 } from "@mocaos/cortex-core";
 
 import { createInspectorHandler, signInHtmlResponse } from "@mocaos/cortex-inspector";
+import { getEffectiveWorkshopCatalog } from "./locales/index.ts";
 import {
   abortGitSync,
   chunkMarkdown,
@@ -274,6 +275,12 @@ export interface CortexHttpOptions {
    * agent principal; it is registered on first approval.
    */
   curatorSigner?: PrincipalKeypair;
+  /** Pause background impact repair while preserving persisted stale markers. */
+  repairPaused?: boolean;
+  /** Optional default Inspector display locale (`en` or `de`; `?locale=` wins). */
+  uiLocale?: string;
+  /** Optional workshop preview actor seeded into Inspector markup. */
+  uiActorId?: string;
   /** Scope used when a payload omits one. Defaults to `scope:private`. */
   defaultScopeId?: string;
   /** Body limit in bytes. */
@@ -629,6 +636,10 @@ function pickStringArray(payload: JsonObject, keys: string[]): string[] {
   }
   if (typeof value === "string" && value.length > 0) return [value];
   return [];
+}
+
+function isPlainObject(value: unknown): value is JsonObject {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
 function pickObject(payload: JsonObject, keys: string[]): JsonObject | undefined {
@@ -3650,6 +3661,96 @@ function cheapCommunityCount(engine: CortexEngine, scopeId: string): number | un
  * (`searchCommunities(..., "")`), so it is free on a cached scope and honest
  * everywhere else: the count is of *detected* communities, not of the page.
  */
+/** Add bounded workshop decision fields onto core graph edges (additive). */
+function enrichGraphCoreEdgesForWorkshop(engine: CortexEngine, result: JsonObject): JsonObject {
+  const edges = Array.isArray(result["edges"]) ? (result["edges"] as JsonObject[]) : [];
+  const scopeDefault = typeof result["scopeId"] === "string" ? result["scopeId"] : "";
+  const enriched = edges.map((edge) => {
+    try {
+      const id = typeof edge["id"] === "string" ? edge["id"] : "";
+      const scopeId =
+        typeof edge["scopeId"] === "string" && edge["scopeId"].length > 0
+          ? (edge["scopeId"] as string)
+          : scopeDefault;
+      if (!id || !scopeId) return edge;
+      const relation = engine.writeGateway.get<{ belief_id: string | null }>(
+        `SELECT belief_id FROM relations WHERE id = ? AND scope_id = ? LIMIT 1`,
+        [id, scopeId],
+      );
+      const beliefId = relation?.belief_id ?? null;
+      if (!beliefId) return edge;
+      const belief = engine.getBelief(beliefId);
+      if (!belief) return edge;
+      const metadata = belief.metadata ?? {};
+      let statement: Record<string, unknown> | undefined;
+      try {
+        const parsed = JSON.parse(belief.content) as unknown;
+        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+          statement = parsed as Record<string, unknown>;
+        }
+      } catch {
+        statement = undefined;
+      }
+      const decisionish =
+        Boolean(statement && typeof statement["role"] === "string") ||
+        typeof metadata["role"] === "string" ||
+        typeof metadata["subject"] === "string" ||
+        typeof metadata["setting"] === "string";
+      if (!decisionish) return edge;
+      const parent = engine.writeGateway.get<{ parent_id: string }>(
+        `SELECT parent_id FROM derivations WHERE child_id = ? AND parent_type = 'evidence' ORDER BY parent_id LIMIT 1`,
+        [beliefId],
+      );
+      const evidence = parent?.parent_id ? engine.getEvidence(parent.parent_id) : undefined;
+      const metaQuotes = Array.isArray(metadata["quotes"])
+        ? (metadata["quotes"] as unknown[]).filter((entry): entry is string => typeof entry === "string" && entry.length > 0)
+        : [];
+      const quote = metaQuotes[0] ?? (evidence?.content && evidence.content.length <= 512 ? evidence.content : undefined);
+      const subject =
+        (typeof statement?.["subject"] === "string" && statement["subject"]) ||
+        (typeof metadata["subject"] === "string" && metadata["subject"]) ||
+        undefined;
+      const setting =
+        (typeof statement?.["setting"] === "string" && statement["setting"]) ||
+        (typeof metadata["setting"] === "string" && metadata["setting"]) ||
+        undefined;
+      const value =
+        (typeof statement?.["value"] === "string" && statement["value"]) ||
+        (typeof metadata["value"] === "string" && metadata["value"]) ||
+        undefined;
+      const unit =
+        (typeof statement?.["unit"] === "string" && statement["unit"]) ||
+        (typeof metadata["unit"] === "string" && metadata["unit"]) ||
+        undefined;
+      const validAt =
+        typeof statement?.["validAt"] === "number" ? statement["validAt"] : belief.validAt;
+      const invalidAt =
+        typeof statement?.["invalidAt"] === "number" ? statement["invalidAt"] : belief.invalidAt;
+      const replacementValue =
+        typeof metadata["replacementValue"] === "string" ? metadata["replacementValue"] : undefined;
+      return {
+        ...edge,
+        beliefId: belief.id,
+        ...(evidence ? { evidenceId: evidence.id } : {}),
+        ...(quote ? { quote } : {}),
+        ...(subject ? { subject } : {}),
+        ...(setting ? { setting } : {}),
+        ...(value ? { value } : {}),
+        ...(unit ? { unit } : {}),
+        ...(typeof validAt === "number" ? { validAt } : {}),
+        ...(typeof invalidAt === "number" ? { invalidAt } : {}),
+        recordedAt: belief.recordedAt,
+        standing: belief.standing,
+        actions: ["inspect", "correct", "expiry", "archiving", "revocation", "forget"],
+        ...(replacementValue ? { replacementValue } : {}),
+      };
+    } catch {
+      return edge;
+    }
+  });
+  return { ...result, edges: enriched };
+}
+
 export function graphCoreFromPayload(
   payload: JsonObject,
   ctx: CortexHttpContext,
@@ -3681,7 +3782,7 @@ export function graphCoreFromPayload(
       communities += communityCountForScope(engine, scopeId, Number(result.stats?.entities ?? 0));
     }
   }
-  return { success: true, ...result, communities };
+  return { success: true, ...enrichGraphCoreEdgesForWorkshop(engine, result as unknown as JsonObject), communities };
 }
 
 /**
@@ -3718,7 +3819,7 @@ export async function graphCoreFromPayloadAsync(
       communities += communityCountForScope(engine, scopeId, Number(result.stats?.entities ?? 0));
     }
   }
-  return { success: true, ...result, communities };
+  return { success: true, ...enrichGraphCoreEdgesForWorkshop(engine, result as unknown as JsonObject), communities };
 }
 
 /** Per-scope detected-community total, cheap when the scope is large/active. */
@@ -14224,6 +14325,98 @@ function pruneFromPayload(
 // HTTP router
 // ---------------------------------------------------------------------------
 
+async function impactRoutePayload(
+  request: Request,
+  url: URL,
+  limit: number,
+): Promise<JsonObject> {
+  const payload = await readJsonBody(request, limit);
+  const queryScope =
+    url.searchParams.get("scope") ?? url.searchParams.get("scope_id") ?? url.searchParams.get("scopeId");
+  if (queryScope !== null && queryScope.trim().length > 0) {
+    delete payload["scopeId"];
+    delete payload["scope_id"];
+    payload["scope"] = queryScope.trim();
+  }
+  return payload;
+}
+
+function impactPreviewInputFromPayload(
+  payload: JsonObject,
+  scopeId: string,
+  ctx: CortexHttpContext,
+): JsonObject {
+  const out: JsonObject = { ...payload, scopeId };
+  const authorization = isPlainObject(payload["authorization"])
+    ? { ...(payload["authorization"] as JsonObject) }
+    : {};
+  const approval = isPlainObject(payload["approval"])
+    ? { ...(payload["approval"] as JsonObject) }
+    : undefined;
+  const actorId = pickString(payload, [
+    "actorId",
+    "actor_id",
+    "actor",
+  ]) ?? pickString(authorization, ["actorId", "actor_id", "actor"]);
+  const approverId =
+    pickString(payload, ["approverId", "approver_id", "reviewerId", "reviewer_id", "curatorId", "curator_id"]) ??
+    (approval ? pickString(approval, ["approverId", "approver_id", "approvedBy"]) : undefined);
+  if (actorId) {
+    out["actorId"] = actorId;
+    authorization["actorId"] = actorId;
+  } else if (approverId) {
+    out["actorId"] = approverId;
+    authorization["actorId"] = approverId;
+  }
+  const role = pickString(payload, ["role", "actorRole", "actor_role"]) ?? pickString(authorization, ["role"]);
+  if (role) {
+    out["role"] = role;
+    authorization["role"] = role;
+  }
+  if (authorization["scopeId"] === undefined) authorization["scopeId"] = scopeId;
+  if (Object.keys(authorization).length > 0) out["authorization"] = authorization;
+  for (const [canonical, aliases] of [
+    ["mutationKind", ["mutation_kind", "kind"]],
+    ["mutationId", ["mutation_id"]],
+    ["targetId", ["target_id", "target"]],
+    ["evidenceId", ["evidence_id"]],
+    ["beliefId", ["belief_id"]],
+    ["replacementEvidenceId", ["replacement_evidence_id"]],
+    ["replacementBeliefId", ["replacement_belief_id"]],
+    ["validAt", ["valid_at"]],
+    ["invalidAt", ["invalid_at"]],
+    ["asOfValid", ["as_of_valid"]],
+    ["asOfRecorded", ["as_of_recorded"]],
+  ] as const) {
+    const value = firstDefined(payload, [canonical, ...aliases]);
+    if (value !== undefined) out[canonical] = value;
+  }
+  if (ctx.options?.curatorSigner) {
+    out["approverSigner"] = ctx.options.curatorSigner;
+    out["curatorSigner"] = ctx.options.curatorSigner;
+  }
+  out["authorSigner"] = ctx.signer;
+  return out;
+}
+
+function impactFailureResponse(result: Record<string, unknown>, statusOverride?: number): Response {
+  const code = typeof result["code"] === "string" ? result["code"] : "impact.invalid_request";
+  const httpStatus =
+    statusOverride ??
+    (typeof result["httpStatus"] === "number" ? result["httpStatus"] : 400);
+  return jsonResponse(
+    {
+      success: false,
+      error: `${code}: ${String(result["statusKey"] ?? "status.stale")}`,
+      code,
+      statusKey: result["statusKey"],
+      details: result["details"] ?? {},
+      previewId: result["previewId"],
+    },
+    httpStatus,
+  );
+}
+
 function methodNotAllowed(path: string, method: string): Response {
   return jsonResponse(
     {
@@ -14459,8 +14652,18 @@ async function dispatch(
         return signIn;
       }
     }
+    const uiUrl = new URL(request.url);
+    const uiLocale =
+      uiUrl.searchParams.get("locale") ??
+      uiUrl.searchParams.get("lang") ??
+      options.uiLocale ??
+      "en";
+    const uiActor = options.uiActorId ?? options.curatorSigner?.principalId ?? "";
     const inspector = createInspectorHandler({
       ...(options.defaultScopeId ? { defaultScope: options.defaultScopeId } : {}),
+      locale: uiLocale,
+      translations: getEffectiveWorkshopCatalog(uiLocale),
+      ...(uiActor ? { actorId: uiActor } : {}),
     });
     const uiResponse = await inspector(request);
     if (uiResponse.status !== 404) return uiResponse;
@@ -14638,6 +14841,12 @@ async function dispatch(
         "POST /v1/sync/import",
         "POST /v1/sync/receipts",
         "GET /v1/sync/receipts",
+        "POST /v1/impact/preview",
+        "POST /v1/impact/confirm",
+        "POST /v1/impact/cancel",
+        "POST /v1/impact/first-read",
+        "POST /v1/impact/read",
+        "GET /v1/impact/freshness",
         "POST /v1/ingest/batch",
         "POST /v1/ingest/dir",
         "GET /v1/ingest/status",
@@ -14680,6 +14889,125 @@ async function dispatch(
   if (path === "/v1/warmup/status") {
     if (method !== "GET" && method !== "HEAD") return methodNotAllowed(path, method);
     return jsonResponse(warmupStatusBody(ctx, requestAuth));
+  }
+
+  if (path === "/v1/impact/preview") {
+    if (method !== "POST") return methodNotAllowed(path, method);
+    const payload = await impactRoutePayload(request, url, limit);
+    const rawScope = pickString(payload, ["scope", "scopeId", "scope_id"]);
+    const scopeId = resolveScopeId(ctx.engine, rawScope, options.defaultScopeId);
+    assertAuthAllowsScope(requestAuth, scopeId);
+    const input = impactPreviewInputFromPayload(payload, scopeId, ctx);
+    const preview = ctx.engine.previewImpact(input, ctx.signer);
+    return jsonResponse({ success: true, ...preview, preview });
+  }
+
+  if (path === "/v1/impact/confirm") {
+    if (method !== "POST") return methodNotAllowed(path, method);
+    const payload = await impactRoutePayload(request, url, limit);
+    const previewObj = isPlainObject(payload["preview"])
+      ? payload["preview"]
+      : payload["schema"] === "cortex/impact-preview@1"
+        ? payload
+        : undefined;
+    const rawScope =
+      pickString(payload, ["scope", "scopeId", "scope_id"]) ??
+      (previewObj ? pickString(previewObj, ["scopeId", "scope_id", "scope"]) : undefined);
+    const scopeId = resolveScopeId(ctx.engine, rawScope, options.defaultScopeId);
+    assertAuthAllowsScope(requestAuth, scopeId);
+    const input = impactPreviewInputFromPayload(payload, scopeId, ctx);
+    const authorization = isPlainObject(payload["authorization"]) ? payload["authorization"] : {};
+    const actorId =
+      pickString(payload, ["actorId", "actor_id", "actor"]) ??
+      pickString(authorization, ["actorId", "actor_id", "actor"]) ??
+      (previewObj ? pickString(previewObj, ["actorId", "actor_id"]) : undefined);
+    input["preview"] = previewObj;
+    input["previewId"] =
+      pickString(payload, ["previewId", "preview_id"]) ??
+      (previewObj ? pickString(previewObj, ["previewId", "preview_id"]) : undefined);
+    if (actorId) {
+      input["actorId"] = actorId;
+      if (isPlainObject(input["authorization"])) {
+        (input["authorization"] as JsonObject)["actorId"] = actorId;
+      }
+    }
+    const submit = isPlainObject(payload["submit"]) ? payload["submit"] : {};
+    const expectedRevision =
+      pickString(payload, ["expectedRevision", "expected_revision"]) ??
+      pickString(submit, ["expectedRevision", "expected_revision"]) ??
+      pickString(payload, ["revision"]) ??
+      (previewObj ? pickString(previewObj, ["revision"]) : undefined);
+    const expectedDigest =
+      pickString(payload, ["expectedDigest", "expected_digest"]) ??
+      pickString(submit, ["expectedDigest", "expected_digest"]) ??
+      pickString(payload, ["digest"]) ??
+      (previewObj ? pickString(previewObj, ["digest"]) : undefined);
+    if (expectedRevision) input["expectedRevision"] = expectedRevision;
+    if (expectedDigest) input["expectedDigest"] = expectedDigest;
+    if (!pickString(input, ["mutationKind", "mutation_kind", "kind"]) && previewObj) {
+      const kind = pickString(previewObj, ["mutationKind", "mutation_kind"]);
+      if (kind) input["mutationKind"] = kind;
+    }
+    const result = ctx.engine.confirmImpact(input, ctx.signer);
+    if (!result.ok) return impactFailureResponse(result as unknown as Record<string, unknown>);
+    return jsonResponse({ success: true, ...result, preview: result.preview });
+  }
+
+  if (path === "/v1/impact/cancel") {
+    if (method !== "POST") return methodNotAllowed(path, method);
+    const payload = await impactRoutePayload(request, url, limit);
+    const previewObj = isPlainObject(payload["preview"])
+      ? payload["preview"]
+      : payload["schema"] === "cortex/impact-preview@1"
+        ? payload
+        : undefined;
+    const rawScope =
+      pickString(payload, ["scope", "scopeId", "scope_id"]) ??
+      (previewObj ? pickString(previewObj, ["scopeId", "scope_id", "scope"]) : undefined);
+    const scopeId =
+      rawScope !== undefined
+        ? resolveScopeId(ctx.engine, rawScope, options.defaultScopeId)
+        : undefined;
+    if (scopeId !== undefined) assertAuthAllowsScope(requestAuth, scopeId);
+    const authorization = isPlainObject(payload["authorization"]) ? payload["authorization"] : {};
+    const actorId =
+      pickString(payload, ["actorId", "actor_id", "actor"]) ??
+      pickString(authorization, ["actorId", "actor_id", "actor"]) ??
+      (previewObj ? pickString(previewObj, ["actorId", "actor_id"]) : undefined);
+    const result = ctx.engine.cancelImpactPreview({
+      ...payload,
+      ...(scopeId !== undefined ? { scopeId } : {}),
+      preview: previewObj as never,
+      previewId:
+        pickString(payload, ["previewId", "preview_id"]) ??
+        (previewObj ? pickString(previewObj, ["previewId", "preview_id"]) : undefined),
+      ...(actorId ? { actorId } : {}),
+    });
+    if (!result.ok) return impactFailureResponse(result as unknown as Record<string, unknown>);
+    return jsonResponse({
+      success: true,
+      ...result,
+      preview: result.session?.preview,
+    });
+  }
+
+  if (path === "/v1/impact/first-read" || path === "/v1/impact/read") {
+    if (method !== "POST") return methodNotAllowed(path, method);
+    const payload = await impactRoutePayload(request, url, limit);
+    const rawScope = pickString(payload, ["scope", "scopeId", "scope_id"]);
+    const scopeId = resolveScopeId(ctx.engine, rawScope, options.defaultScopeId);
+    assertAuthAllowsScope(requestAuth, scopeId);
+    const result = ctx.engine.firstReadImpact({ ...payload, scopeId }, ctx.signer);
+    return jsonResponse({ success: true, ...result, firstRead: result });
+  }
+
+  if (path === "/v1/impact/freshness") {
+    if (method !== "GET" && method !== "HEAD") return methodNotAllowed(path, method);
+    const rawScope = url.searchParams.get("scope") ?? url.searchParams.get("scope_id");
+    const scopeId = resolveScopeId(ctx.engine, rawScope, options.defaultScopeId);
+    assertAuthAllowsScope(requestAuth, scopeId);
+    const stale = ctx.engine.listStaleImpactArtifacts(scopeId);
+    return jsonResponse({ success: true, scopeId, count: stale.length, stale });
   }
 
   if (path === "/mcp") {
@@ -15601,6 +15929,26 @@ async function dispatch(
     const bundle = coerceSyncBundle(payload);
     const peerRegistered = registerSyncExporter(ctx.engine, bundle, payload["exporter"]);
     const result = await ctx.engine.importSyncBundle(bundle, ctx.signer);
+    const exporter = isPlainObject(payload["exporter"]) ? payload["exporter"] : {};
+    const peerReplicaId =
+      pickString(exporter, ["replicaId", "replica_id"]) ??
+      pickString(payload, ["replicaId", "replica_id", "peerReplicaId", "peer_replica_id"]);
+    if (peerReplicaId) {
+      ctx.engine.recordSyncPeerState({
+        scopeId: bundle.scopeId,
+        replicaId: peerReplicaId,
+        lastSeq: Math.max(0, Math.trunc(bundle.sinceSeq ?? 0)),
+        lastSeenAt: ctx.engine.now(),
+      });
+    } else if (bundle.exportedBy) {
+      ctx.engine.recordSyncPeerState({
+        scopeId: bundle.scopeId,
+        replicaId: bundle.exportedBy,
+        lastSeq: Math.max(0, Math.trunc(bundle.sinceSeq ?? 0)),
+        lastSeenAt: ctx.engine.now(),
+        fallback: true,
+      });
+    }
     return jsonResponse({ success: true, ...result, peerRegistered });
   }
 
@@ -15611,8 +15959,26 @@ async function dispatch(
         url.searchParams.get("scope") ?? url.searchParams.get("scope_id"),
         options.defaultScopeId,
       );
-      const receipts = listDeletionReceipts(ctx, scopeId);
-      return jsonResponse({ success: true, scopeId, count: receipts.length, receipts });
+      const fileReceipts = listDeletionReceipts(ctx, scopeId);
+      const seen = new Set(fileReceipts.map((receipt) => receipt.receiptId));
+      const merged = [...fileReceipts];
+      for (const stored of ctx.engine.listSyncReceipts(scopeId)) {
+        if (seen.has(stored.receiptId)) continue;
+        seen.add(stored.receiptId);
+        merged.push({
+          receiptId: stored.receiptId,
+          tombstoneId: stored.tombstoneId,
+          scopeId: stored.scopeId,
+          valueHash: stored.valueHash,
+          replicaId: stored.replicaId,
+          transport: stored.transport ?? "unknown",
+          seq: stored.seq,
+          appliedAt: stored.appliedAt,
+          signedBy: stored.signedBy,
+          signature: stored.signature ?? "",
+        });
+      }
+      return jsonResponse({ success: true, scopeId, count: merged.length, receipts: merged });
     }
     if (method !== "POST") return methodNotAllowed(path, method);
     const payload = await readJsonBody(request, limit);
@@ -15622,6 +15988,7 @@ async function dispatch(
     }
     assertDeletionReceipt(ctx, receipt);
     storeDeletionReceipt(ctx, receipt);
+    ctx.engine.recordSyncReceipt(receipt);
     return jsonResponse(
       {
         success: true,
@@ -16078,6 +16445,7 @@ export function createCortexHttpServer(
   options: CortexHttpOptions = {},
 ): CortexHttpServer {
   const ctx: CortexHttpContext = { engine, signer, options };
+  if (options.repairPaused !== undefined) engine.setRepairPaused(options.repairPaused);
   STARTED_AT.set(engine, STARTED_AT.get(engine) ?? Date.now());
   // Wave D4b — the durable job ledger exists from the first request: its table
   // is created, the previous boot's unfinished rows become `interrupted`, and

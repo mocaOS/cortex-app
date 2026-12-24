@@ -25,8 +25,66 @@ export {
   resolveInspectorOptions,
   serializeInspectorConfig,
 } from "./html.ts";
-export type { InspectorCspOptions, InspectorOptions } from "./html.ts";
+export type {
+  InspectorCspOptions,
+  InspectorOptions,
+  ResolvedInspectorOptions,
+} from "./html.ts";
 export { INSPECTOR_CLIENT_JS } from "./client/index.ts";
+export {
+  WORKSHOP_UI_CSS,
+  WORKSHOP_UI_FALLBACK,
+  WORKSHOP_UI_KEYS,
+  WORKSHOP_UI_LOCALES,
+  buildWorkshopProjectionRows,
+  normalizeWorkshopUiLocale,
+  renderWorkshopUiShell,
+  resolveWorkshopUiStrings,
+  translateWorkshopUiKey,
+  translateWorkshopUiText,
+  workshopUiConfig,
+} from "./p53-ui.ts";
+export type {
+  WorkshopProjection,
+  WorkshopProjectionRow,
+  WorkshopUiLocale,
+  WorkshopUiTranslations,
+} from "./p53-ui.ts";
+export {
+  DE_CATALOG,
+  EN_CATALOG,
+  LOCALE_CATALOGS,
+  SUPPORTED_LOCALES,
+  W53_DOM_ARIA_KEYS,
+  W53_DOM_IDS,
+  WORKSHOP_FROZEN_CATALOGS,
+  WORKSHOP_FROZEN_DE,
+  WORKSHOP_FROZEN_EN,
+  WORKSHOP_FROZEN_KEYS,
+  ariaLabelForDomId,
+  createTranslator,
+  describeImpactConfirmation,
+  describeResolution,
+  formatConclusion,
+  formatMessage,
+  formatQuote,
+  getCatalog,
+  localizedDomLabels,
+  resolveLocale,
+} from "./p53-locales.ts";
+export type {
+  Catalog,
+  ImpactActionKind,
+  ImpactConfirmation,
+  Locale,
+  MessageKey,
+  MessageParams,
+  ResolutionForDisplay,
+  Translator,
+  W53DomId,
+  WorkshopFrozenCatalog,
+  WorkshopFrozenKey,
+} from "./p53-locales.ts";
 export { CORTEX_FAVICON_DATA_URI, CORTEX_MARK_MASK_DATA_URI } from "./favicon.ts";
 export {
   SIGN_IN_CSS,
@@ -113,8 +171,12 @@ export function createInspectorHandler(
       });
     }
 
-    const resolved = resolveInspectorOptions(options);
-    const html = renderInspectorHtml({ ...options, nonce: resolved.nonce });
+    const queryLocale = new URL(request.url).searchParams.get("locale") ?? new URL(request.url).searchParams.get("lang");
+    const effectiveOptions: InspectorOptions = queryLocale
+      ? { ...options, locale: queryLocale }
+      : options;
+    const resolved = resolveInspectorOptions(effectiveOptions);
+    const html = renderInspectorHtml({ ...effectiveOptions, nonce: resolved.nonce });
     return new Response(method === "HEAD" ? null : html, {
       status: 200,
       headers: securityHeaders(options, resolved.nonce),

@@ -6,6 +6,7 @@ import { CLIENT_MEDIA } from "./media.ts";
 import { CLIENT_OKF } from "./okf.ts";
 import { CLIENT_DOCUMENTS } from "./documents.ts";
 import { CLIENT_GRAPH } from "./graph.ts";
+import { CLIENT_WORKSHOP } from "./workshop.ts";
 import { CLIENT_KEYS } from "./keys.ts";
 import { CLIENT_PROVENANCE } from "./provenance.ts";
 import { CLIENT_CURATOR } from "./curator.ts";
@@ -22,6 +23,7 @@ export const INSPECTOR_CLIENT_JS = [
   CLIENT_OKF,
   CLIENT_DOCUMENTS,
   CLIENT_GRAPH,
+  CLIENT_WORKSHOP,
   CLIENT_KEYS,
   CLIENT_PROVENANCE,
   CLIENT_CURATOR,

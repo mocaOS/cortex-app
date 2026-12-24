@@ -197,6 +197,7 @@ import {
   type Wave32FlagReader,
 } from "./commands-wave32.ts";
 import { CORTEX_VERSION } from "./version.ts";
+import { runWorkshopShowcaseCommand } from "./workshop-showcase.ts";
 
 type JsonObject = Record<string, unknown>;
 
@@ -241,6 +242,9 @@ const BOOLEAN_FLAGS = new Set([
   "include-failed",
   "force",
   "verify",
+  "workshop",
+  "cleanup",
+  "register-unavailable",
 ]);
 
 const SHORT_FLAGS: Record<string, string> = {
@@ -832,7 +836,8 @@ Commands:
   sync --peer <url>           Live bidirectional HTTP sync with a peer daemon
   install [agent|all]         Wire Cortex into local agent harnesses (idempotent)
   uninstall [agent|all]       Remove only Cortex-owned harness entries
-  showcase                    Seed a rich demo swarm and launch the Inspector
+  showcase [--workshop]       Seed a rich demo swarm and launch the Inspector
+                              (or run the disposable --workshop W53 walkthrough)
 
 Global options:
   --json                      Machine-readable JSON output
@@ -4450,6 +4455,24 @@ async function commandShowcase(
   io: CliRunIO,
   wantsJson: boolean,
 ): Promise<CommandOutcome> {
+  const workshopMode =
+    bool(args, "workshop") ||
+    args.positionals[0] === "workshop" ||
+    args.positionals[0] === "workshop-showcase";
+  if (workshopMode) {
+    const tokens: string[] = ["showcase"];
+    for (const positional of args.positionals) tokens.push(positional);
+    for (const name of args.booleans) tokens.push(`--${name}`);
+    for (const [name, values] of args.flags) {
+      for (const value of values) tokens.push(`--${name}`, value);
+    }
+    const outcome = await runWorkshopShowcaseCommand(tokens, { env });
+    return {
+      exitCode: outcome.exitCode,
+      data: outcome.data,
+      text: outcome.text,
+    };
+  }
   const explicitDir = flag(args, "dir", "data-dir") ?? env.CORTEX_SHOWCASE_DIR;
   const dataDir = explicitDir
     ? resolveDataDir(explicitDir, env)

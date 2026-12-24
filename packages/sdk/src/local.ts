@@ -60,6 +60,14 @@ import type {
   GraphInspectResult,
   GraphNeighborhoodResult,
   HandoffRecord,
+  ImpactCancelRequest,
+  ImpactCancelResult,
+  ImpactConfirmRequest,
+  ImpactConfirmResult,
+  ImpactFirstReadInput,
+  ImpactFirstReadResult,
+  ImpactPreview,
+  ImpactPreviewRequest,
   IntentRecord,
   KnowledgePage,
   KnowledgePageFreshness,
@@ -387,6 +395,9 @@ export class LocalCortexClient implements CortexClientInterface {
       ...(options.curatorPrincipalId !== undefined
         ? { curatorPrincipalId: options.curatorPrincipalId }
         : {}),
+      ...(options.curatorSigner !== undefined ? { curatorSigner: options.curatorSigner } : {}),
+      ...(options.repairPaused !== undefined ? { repairPaused: options.repairPaused } : {}),
+      ...(options.pauseRepair !== undefined ? { pauseRepair: options.pauseRepair } : {}),
       ...(options.reranker !== undefined ? { reranker: options.reranker } : {}),
       ...(options.now !== undefined ? { now: options.now } : {}),
     });
@@ -969,6 +980,65 @@ export class LocalCortexClient implements CortexClientInterface {
   async compileSkill(options: CompileSkillRequest): Promise<CompiledSkillArtifact> {
     const { scopeId, ...rest } = options;
     return compileSkillFromGraph(this.engine, scopeId ?? this.defaultScopeId, rest);
+  }
+
+  // ---- impact preview, governed submit and first-read freshness ----
+
+  async previewImpact(
+    input: ImpactPreviewRequest,
+    signer?: PrincipalKeypair,
+  ): Promise<ImpactPreview> {
+    const scopeId = input.scopeId ?? input.scope ?? this.defaultScopeId;
+    return this.engine.previewImpact({ ...input, scopeId }, signer ?? this.identity);
+  }
+
+  async confirmImpact(
+    input: ImpactConfirmRequest,
+    signer?: PrincipalKeypair,
+  ): Promise<ImpactConfirmResult> {
+    const previewActor =
+      input.actorId ??
+      input.actor_id ??
+      input.actor ??
+      input.preview?.actorId ??
+      input.authorization?.actorId;
+    return this.engine.confirmImpact(
+      {
+        ...input,
+        ...(previewActor !== undefined ? { actorId: previewActor } : {}),
+        ...(input.scopeId === undefined && input.preview?.scopeId !== undefined
+          ? { scopeId: input.preview.scopeId }
+          : {}),
+      },
+      signer ?? this.identity,
+    );
+  }
+
+  async cancelImpactPreview(
+    input: ImpactCancelRequest | string,
+    actorId?: string,
+  ): Promise<ImpactCancelResult> {
+    if (typeof input === "string") {
+      return this.engine.cancelImpactPreview(input, actorId);
+    }
+    const actor =
+      input.actorId ??
+      input.actor_id ??
+      input.actor ??
+      input.preview?.actorId ??
+      actorId;
+    return this.engine.cancelImpactPreview({
+      ...input,
+      ...(actor !== undefined ? { actorId: actor } : {}),
+    });
+  }
+
+  async firstReadImpact(
+    input: ImpactFirstReadInput,
+    signer?: PrincipalKeypair,
+  ): Promise<ImpactFirstReadResult> {
+    const scopeId = input.scopeId ?? input.scope ?? this.defaultScopeId;
+    return this.engine.firstReadImpact({ ...input, scopeId }, signer ?? this.identity);
   }
 
   // ---- watches ----

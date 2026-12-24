@@ -12,6 +12,7 @@ export const CLIENT_INIT = `
     bindDialog();
     bindDocuments();
     bindGraphControls();
+    bindWorkshopUi();
     bindKeys();
     bindTimeTravelControls();
     bindRecallForm();

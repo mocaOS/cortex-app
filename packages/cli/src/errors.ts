@@ -160,6 +160,19 @@ export function httpStatusForCode(code: string): number {
     return 502;
   }
   if (code === "conflict" || code === "git_sync_conflict" || code === "aborted") return 409;
+  // Wave 53 impact preview / governed submit typed errors.
+  if (code === "impact.preview_stale" || code === "impact.preview_cancelled" || code === "impact.preview_already_submitted") {
+    return 409;
+  }
+  if (code === "impact.preview_forbidden" || code === "impact.preview_scope_mismatch") return 403;
+  if (code === "impact.register_unavailable") return 503;
+  if (
+    code === "impact.invalid_request" ||
+    code === "impact.mutation_unsupported" ||
+    code === "impact.consent_required"
+  ) {
+    return 400;
+  }
   // Knowledge-page and compiled-skill contract violations are caller errors.
   if (
     code === "page.cyclic_or_nested_page" ||

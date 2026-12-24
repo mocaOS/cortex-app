@@ -129,6 +129,17 @@ export function requiredRoleForHttp(method: string, path: string): ApiKeyRole {
   }
   if (route === "/v1/skills/compile") return "read";
 
+  // Impact preview/first-read are pure reads; confirm/cancel use write.
+  if (
+    route === "/v1/impact/preview" ||
+    route === "/v1/impact/first-read" ||
+    route === "/v1/impact/read" ||
+    route === "/v1/impact/freshness"
+  ) {
+    return "read";
+  }
+  if (route === "/v1/impact/confirm" || route === "/v1/impact/cancel") return "write";
+
   if (route.startsWith("/v1/sync/")) return "admin";
   if (route === "/v1/verify") return "admin";
 

@@ -815,11 +815,13 @@ export const CLIENT_GRAPH = `
   function graphSelectNode(node) {
     if (!node) {
       state.selected = null;
+      if (typeof workshopSyncGraphNode === 'function') workshopSyncGraphNode(null);
       graphRenderInspector(null);
       graphDraw();
       return;
     }
     state.selected = node;
+    if (typeof workshopSyncGraphNode === 'function') workshopSyncGraphNode(node);
     graphRenderInspector(node);
     graphDraw();
     graphEnsureDocs(node);
@@ -1905,6 +1907,7 @@ export const CLIENT_GRAPH = `
     graph.stats = stats;
     state.coreGraph = data || null;
     state.graph = graph;
+    if (typeof workshopApplyProjection === 'function') workshopApplyProjection(data || {});
     graphLoaded = true;
     state.selected = null;
     graphFocusId = null;
@@ -1937,6 +1940,7 @@ export const CLIENT_GRAPH = `
     var detail = error && error.status === 404
       ? 'Graph API unavailable — this daemon does not expose /v1/graph/core yet.'
       : 'Unable to load graph — ' + graphErrorMessage(error);
+    if (typeof workshopSetError === 'function') workshopSetError(detail);
     graphRenderInspector(null, detail);
     var hint = $('graph-hint');
     if (hint) hint.textContent = detail;
@@ -1952,6 +1956,7 @@ export const CLIENT_GRAPH = `
     var connected = graphConnectedOnlyValue();
     var seq = ++graphLoadSeq;
     var gen = graphGeneration();
+    if (typeof workshopSetLoading === 'function') workshopSetLoading();
     var hint = $('graph-hint');
     if (hint) hint.textContent = 'Loading ' + scopeLabel(scope) + ' — top ' + graphCountLabel(limit) + (connected ? ' connected' : '') + ' entities...';
     var path = '/v1/graph/core?scope=' + enc(scope) +

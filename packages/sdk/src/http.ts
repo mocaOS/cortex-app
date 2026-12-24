@@ -32,6 +32,14 @@ import type {
   GraphInspectQuery,
   GraphInspectResult,
   GraphNeighborhoodResult,
+  ImpactCancelRequest,
+  ImpactCancelResult,
+  ImpactConfirmRequest,
+  ImpactConfirmResult,
+  ImpactFirstReadInput,
+  ImpactFirstReadResult,
+  ImpactPreview,
+  ImpactPreviewRequest,
   KnowledgePage,
   KnowledgePageFreshness,
   PrincipalKeypair,
@@ -2761,6 +2769,74 @@ export class CortexHttpClient implements CortexClientInterface {
     return unwrapOne<CompiledSkillArtifact>(payload, ["artifact", "skill", "result"]);
   }
 
+  // ---- impact preview, governed submit and first-read freshness ----
+
+  async previewImpact(input: ImpactPreviewRequest): Promise<ImpactPreview> {
+    const scope = input.scopeId ?? input.scope ?? this.defaultScopeId;
+    const query = queryString({ scope });
+    const body = withoutUndefined({ ...input, scope });
+    const payload = await this.request<unknown>("POST", `/v1/impact/preview${query}`, body);
+    return unwrapOne<ImpactPreview>(payload, ["preview"]);
+  }
+
+  async confirmImpact(input: ImpactConfirmRequest): Promise<ImpactConfirmResult> {
+    const scope = input.scopeId ?? input.scope ?? input.preview?.scopeId ?? this.defaultScopeId;
+    const query = queryString({ scope });
+    const body = withoutUndefined({ ...input, scope });
+    const payload = await this.request<Record<string, unknown>>(
+      "POST",
+      `/v1/impact/confirm${query}`,
+      body,
+    );
+    return {
+      ...payload,
+      ok: true,
+      wrote: true,
+      statusKey: "status.submitted",
+      previewId:
+        typeof payload["previewId"] === "string"
+          ? payload["previewId"]
+          : (input.previewId ?? input.preview?.previewId ?? ""),
+      preview: (payload["preview"] ?? input.preview ?? payload) as ImpactPreview,
+      session: payload["session"],
+      commitResult: payload["commitResult"] ?? payload,
+    } as unknown as ImpactConfirmResult;
+  }
+
+  async cancelImpactPreview(
+    input: ImpactCancelRequest | string,
+    actorId?: string,
+  ): Promise<ImpactCancelResult> {
+    const requestBody: Record<string, unknown> =
+      typeof input === "string" ? { previewId: input } : { ...input };
+    if (actorId !== undefined) requestBody["actorId"] = actorId;
+    const scope =
+      typeof input === "string"
+        ? undefined
+        : (input.scopeId ?? input.scope ?? input.preview?.scopeId);
+    const query = queryString({ scope });
+    const payload = await this.request<Record<string, unknown>>(
+      "POST",
+      `/v1/impact/cancel${query}`,
+      withoutUndefined(requestBody),
+    );
+    return {
+      ...payload,
+      ok: payload["ok"] !== false,
+      wrote: false,
+      statusKey:
+        typeof payload["statusKey"] === "string" ? payload["statusKey"] : "status.cancelled",
+    } as unknown as ImpactCancelResult;
+  }
+
+  async firstReadImpact(input: ImpactFirstReadInput): Promise<ImpactFirstReadResult> {
+    const scope = input.scopeId ?? input.scope ?? this.defaultScopeId;
+    const query = queryString({ scope });
+    const body = withoutUndefined({ ...input, scope });
+    const payload = await this.request<unknown>("POST", `/v1/impact/first-read${query}`, body);
+    return unwrapOne<ImpactFirstReadResult>(payload, ["firstRead"]);
+  }
+
   // ---- integrity ----
 
   /**
@@ -2995,10 +3071,19 @@ export class CortexHttpClient implements CortexClientInterface {
       });
     }
     if (!response.ok) {
+      let code = "http_error";
+      if (path.startsWith("/v1/impact/")) {
+        try {
+          const parsed = JSON.parse(text) as { code?: unknown; statusKey?: unknown };
+          if (typeof parsed.code === "string" && parsed.code.length > 0) code = parsed.code;
+        } catch {
+          /* keep the generic HTTP error code */
+        }
+      }
       throw new CortexHttpError(
         `Cortex ${method} ${path} failed with HTTP ${response.status}`,
         {
-          code: "http_error",
+          code,
           method,
           path,
           status: response.status,

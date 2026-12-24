@@ -63,6 +63,24 @@ export type {
   GraphNeighborhoodOptions,
   GraphNeighborhoodResult,
   HandoffRecord,
+  ImpactApproval,
+  ImpactArtifact,
+  ImpactArtifactKind,
+  ImpactAuthorization,
+  ImpactCancelRequest,
+  ImpactCancelResult,
+  ImpactConfirmation,
+  ImpactConfirmRequest,
+  ImpactConfirmResult,
+  ImpactDerivedSnippet,
+  ImpactEffects,
+  ImpactFirstReadInput,
+  ImpactFirstReadResult,
+  ImpactMutationKind,
+  ImpactPreview,
+  ImpactPreviewRequest,
+  ImpactSyncEffect,
+  ImpactWithheldSnippet,
   IntegrityLevel,
   IntentRecord,
   KnowledgePage,
@@ -187,6 +205,14 @@ import type {
   GraphInspectResult,
   GraphNeighborhoodOptions,
   GraphNeighborhoodResult,
+  ImpactCancelRequest,
+  ImpactCancelResult,
+  ImpactConfirmRequest,
+  ImpactConfirmResult,
+  ImpactFirstReadInput,
+  ImpactFirstReadResult,
+  ImpactPreview,
+  ImpactPreviewRequest,
   KnowledgePage,
   KnowledgePageFreshness,
   PageDeltaOp,
@@ -249,6 +275,12 @@ export interface LocalCortexOptions {
   ownerPrincipalId?: string;
   /** Curator principal allowed to approve beliefs. */
   curatorPrincipalId?: string;
+  /** Optional off-agent human/curator signer used by governed impact commits. */
+  curatorSigner?: PrincipalKeypair;
+  /** Pause the impact repair worker while preserving persisted stale markers. */
+  repairPaused?: boolean;
+  /** Alias for `repairPaused`. */
+  pauseRepair?: boolean;
   /** Optional cross-encoder reranker for opt-in `recall({ rerank: true })`. */
   reranker?: Reranker;
   /** Clock injection. Defaults to `Date.now`. */
@@ -2086,6 +2118,19 @@ export interface CortexClientInterface {
   pageFreshness?(slug: string, scopeId?: string): Promise<KnowledgePageFreshness>;
   /** Compile the scope's belief graph into a ready-to-write `SKILL.md` artifact. */
   compileSkill?(options: CompileSkillRequest): Promise<CompiledSkillArtifact>;
+
+  // ---- impact preview, governed submit and first-read freshness (optional) ----
+  /** Read-only impact preview for a correction/expiry/archiving/revocation/forget. */
+  previewImpact?(input: ImpactPreviewRequest, signer?: PrincipalKeypair): Promise<ImpactPreview>;
+  /** Recheck authorization/revision/digest inside the mutation transaction and commit. */
+  confirmImpact?(input: ImpactConfirmRequest, signer?: PrincipalKeypair): Promise<ImpactConfirmResult>;
+  /** Cancel a preview with zero writes; a later submit is rejected. */
+  cancelImpactPreview?(
+    input: ImpactCancelRequest | string,
+    actorId?: string,
+  ): Promise<ImpactCancelResult>;
+  /** Zero-write first read after commit (with repair paused warm/reopened state). */
+  firstReadImpact?(input: ImpactFirstReadInput, signer?: PrincipalKeypair): Promise<ImpactFirstReadResult>;
 
   createWatch(input: WatchInput, signer?: PrincipalKeypair): Promise<WatchRecord>;
   listWatches(scopeId?: string): Promise<WatchRecord[]>;

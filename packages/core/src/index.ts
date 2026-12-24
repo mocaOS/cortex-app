@@ -412,3 +412,25 @@ export {
   type DecisionVisibility,
   type SignedApprovalSeam,
 } from "./p52-rules.ts";
+
+// ---- Wave 53 impact preview, governed submit guard and first-read freshness ----
+export * from "./impact.ts";
+export {
+  projectImpactPreview,
+  recheckImpactPreview,
+  impactStateDigest,
+  impactAuthorizationFingerprint,
+  IMPACT_MUTATION_METADATA,
+  IMPACT_MUTATION_METADATA as P53_IMPACT_MUTATION_METADATA,
+  IMPACT_MUTATION_KINDS as P53_IMPACT_MUTATION_KINDS,
+  type ImpactPreviewInput,
+  type ImpactSectionInput,
+  type ImpactSkillInput,
+  type ImpactHandoffInput,
+  type ImpactCopyInput,
+  type ImpactDependencyEdge,
+  type ImpactMutationKind as P53ImpactMutationKind,
+  type ImpactAuthorization as P53ImpactAuthorization,
+  type ImpactPreview as P53ImpactPreview,
+  type ImpactRecheckResult,
+} from "./p53-impact.ts";

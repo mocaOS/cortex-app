@@ -11,6 +11,14 @@ import { randomBytes } from "node:crypto";
 import { INSPECTOR_CLIENT_JS } from "./client/index.ts";
 import { CORTEX_FAVICON_DATA_URI } from "./favicon.ts";
 import { CORTEX_BANNER_WHITE_DATA_URI } from "./logo.ts";
+import {
+  WORKSHOP_UI_CSS,
+  normalizeWorkshopUiLocale,
+  renderWorkshopUiShell,
+  workshopUiConfig,
+  type WorkshopUiLocale,
+  type WorkshopUiTranslations,
+} from "./p53-ui.ts";
 import { INSPECTOR_CSS } from "./styles.ts";
 
 export const INSPECTOR_VERSION = "2.1.5";
@@ -29,6 +37,24 @@ export interface InspectorOptions {
   nonce?: string;
   /** Version string shown in the footer. */
   version?: string;
+  /** Display locale for the workshop/Inspector labels (`en` or `de`). */
+  locale?: WorkshopUiLocale | string;
+  /** Injected locale catalog (flat frozen workshop keys). */
+  translations?: WorkshopUiTranslations;
+  /** Optional acting principal seeded into the workshop preview request. */
+  actorId?: string;
+}
+
+export interface ResolvedInspectorOptions {
+  title: string;
+  apiBase: string;
+  defaultScope: string;
+  nonce: string;
+  version: string;
+  curatorToken: string;
+  locale: WorkshopUiLocale;
+  translations: WorkshopUiTranslations;
+  actorId: string;
 }
 
 /**
@@ -116,12 +142,16 @@ export function inspectorContentSecurityPolicy(options: InspectorCspOptions): st
 }
 
 /** Resolve options into the exact values embedded in the document. */
-export function resolveInspectorOptions(options: InspectorOptions = {}): Required<
-  Pick<InspectorOptions, "title" | "apiBase" | "defaultScope" | "nonce" | "version">
-> & { curatorToken: string } {
+export function resolveInspectorOptions(
+  options: InspectorOptions = {},
+): ResolvedInspectorOptions {
   const nonce = /^[A-Za-z0-9_-]{8,}$/u.test(options.nonce ?? "")
     ? (options.nonce as string)
     : createInspectorNonce();
+  const translations =
+    options.translations && typeof options.translations === "object"
+      ? { ...options.translations }
+      : {};
   return {
     title: options.title?.trim() || INSPECTOR_TITLE,
     apiBase: normalizeApiBase(options.apiBase),
@@ -129,6 +159,9 @@ export function resolveInspectorOptions(options: InspectorOptions = {}): Require
     curatorToken: options.curatorToken ?? "",
     nonce,
     version: options.version?.trim() || INSPECTOR_VERSION,
+    locale: normalizeWorkshopUiLocale(options.locale),
+    translations,
+    actorId: typeof options.actorId === "string" ? options.actorId.trim() : "",
   };
 }
 
@@ -142,8 +175,14 @@ export function renderInspectorHtml(options: InspectorOptions = {}): string {
     curatorToken: resolved.curatorToken,
     title: resolved.title,
     version: resolved.version,
+    locale: resolved.locale,
+    workshopUi: workshopUiConfig(resolved.locale, resolved.translations, resolved.actorId),
   });
   const version = escapeHtml(resolved.version);
+  const workshopUiMarkup = renderWorkshopUiShell({
+    locale: resolved.locale,
+    translations: resolved.translations,
+  });
   const defaultIsAll = resolved.defaultScope === "*";
   const scopeOptions = [
     `<option value="*"${defaultIsAll ? " selected" : ""}>All scopes</option>`,
@@ -153,7 +192,7 @@ export function renderInspectorHtml(options: InspectorOptions = {}): string {
   ].join("");
 
   return `<!doctype html>
-<html lang="en" data-surface="cortex-inspector">
+<html lang="${resolved.locale}" data-surface="cortex-inspector">
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
@@ -164,7 +203,7 @@ export function renderInspectorHtml(options: InspectorOptions = {}): string {
 <link rel="preconnect" href="https://fonts.googleapis.com" />
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
 <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&amp;family=JetBrains+Mono:wght@400;500;600&amp;display=swap" rel="stylesheet" />
-<style nonce="${nonce}">${INSPECTOR_CSS}</style>
+<style nonce="${nonce}">${INSPECTOR_CSS}${WORKSHOP_UI_CSS}</style>
 </head>
 <body>
 <a class="skip-link" href="#main">Skip to content</a>
@@ -688,6 +727,7 @@ export function renderInspectorHtml(options: InspectorOptions = {}): string {
         </details>
       </aside>
     </div>
+    ${workshopUiMarkup}
   </section>
 
   <section class="view" id="view-keys" role="tabpanel" aria-labelledby="tab-keys" tabindex="0" hidden>

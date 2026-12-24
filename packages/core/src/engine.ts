@@ -29,6 +29,33 @@ import {
   resolveRecallWithResolution,
   type ResolutionHost,
 } from "./resolution.ts";
+import {
+  cancelImpactPreviewForEngine,
+  confirmImpactForEngine,
+  filterStaleRecallResponse,
+  firstReadImpactForEngine,
+  initImpactEngineState,
+  isImpactRepairPaused,
+  listImpactSyncPeers,
+  listImpactSyncReceipts,
+  listStaleImpactArtifacts,
+  previewImpactForEngine,
+  recordImpactSyncPeerState,
+  recordImpactSyncReceipt,
+  setImpactRepairPaused,
+  type ImpactCancelRequest,
+  type ImpactCancelResult,
+  type ImpactConfirmRequest,
+  type ImpactConfirmResult,
+  type ImpactFirstReadInput,
+  type ImpactFirstReadResult,
+  type ImpactPreview,
+  type ImpactPreviewRequest,
+  type ImpactStaleRow,
+  type ImpactSyncPeerRow,
+  type ImpactSyncPeerState,
+  type ImpactSyncReceiptRecord,
+} from "./impact.ts";
 import type { ResolutionAuthorityPolicy } from "./resolution-contract.ts";
 import {
   extractAutoEntities,
@@ -3981,6 +4008,12 @@ export class CortexEngine {
     // Side-effect free: the additive vision tables are created by the first
     // vision *write*, never by constructing an engine or reading `/health`.
     this.visionStore = new VisionStore(this.db, { now: this.nowFn });
+    initImpactEngineState(this, {
+      ...(options.repairPaused !== undefined || options.pauseRepair !== undefined
+        ? { repairPaused: options.repairPaused === true || options.pauseRepair === true }
+        : {}),
+      ...(options.curatorSigner ? { curatorSigner: options.curatorSigner } : {}),
+    });
     this.ensureDefaultScope();
     this.hydrateVectorIndex();
   }
@@ -12899,6 +12932,11 @@ export class CortexEngine {
    *  - everything else federates through {@link recallAcrossScopes}.
    */
   async recall(request: RecallRequest): Promise<RecallResponse> {
+    const response = await this.recallCore(request);
+    return filterStaleRecallResponse(this, request, response);
+  }
+
+  private async recallCore(request: RecallRequest): Promise<RecallResponse> {
     if (request.resolution !== undefined) {
       return this.recallWithResolution(request);
     }
@@ -26327,6 +26365,152 @@ export class CortexEngine {
     return result;
   }
 
+  // ---- Wave 53 impact preview, governed submit and first-read freshness ----
+
+  /** Read-only impact preview for correction/expiry/archiving/revocation/forget. */
+  previewImpact(input: ImpactPreviewRequest = {}, signer?: PrincipalKeypair): ImpactPreview {
+    return previewImpactForEngine(this, input, signer);
+  }
+
+  /** Transactional submit guard + governed commit for a previewed mutation. */
+  confirmImpact(
+    input: ImpactConfirmRequest | string = {},
+    second?: PrincipalKeypair | ImpactConfirmRequest,
+  ): ImpactConfirmResult {
+    if (typeof input === "string") {
+      const looksLikeKeypair =
+        isKeypairLike(second);
+      const request: ImpactConfirmRequest = looksLikeKeypair
+        ? { previewId: input }
+        : { ...(isRecordLike(second) ? (second as ImpactConfirmRequest) : {}), previewId: input };
+      return confirmImpactForEngine(this, request, looksLikeKeypair ? second : undefined);
+    }
+    const looksLikeKeypair = isKeypairLike(second);
+    const merged: ImpactConfirmRequest = looksLikeKeypair
+      ? input
+      : { ...(isRecordLike(second) ? (second as ImpactConfirmRequest) : {}), ...input };
+    return confirmImpactForEngine(this, merged, looksLikeKeypair ? second : undefined);
+  }
+
+  /** Alias matching the frozen workshop submit helper name. */
+  submitImpactPreview(
+    input: ImpactConfirmRequest | string = {},
+    signer?: PrincipalKeypair,
+  ): ImpactConfirmResult {
+    return this.confirmImpact(input, signer);
+  }
+
+  /** Alias for callers that prefer an explicit preview verb. */
+  confirmImpactPreview(
+    input: ImpactConfirmRequest | string = {},
+    signer?: PrincipalKeypair,
+  ): ImpactConfirmResult {
+    return this.confirmImpact(input, signer);
+  }
+
+  /** Cancel a preview without writing anything; a later submit is rejected. */
+  cancelImpactPreview(
+    first: ImpactPreview | ImpactCancelRequest | string,
+    second?: string | ImpactCancelRequest,
+    third?: string,
+  ): ImpactCancelResult {
+    return cancelImpactPreviewForEngine(this, first, second, third);
+  }
+
+  /** First read after commit (with repair paused), zero writes. */
+  firstReadImpact(input: ImpactFirstReadInput = {}, signer?: PrincipalKeypair): ImpactFirstReadResult {
+    return firstReadImpactForEngine(this, input, signer);
+  }
+
+  /** Alias matching the frozen first-read seam name. */
+  firstReadAfterCorrection(
+    input: ImpactFirstReadInput = {},
+    signer?: PrincipalKeypair,
+  ): ImpactFirstReadResult {
+    return firstReadImpactForEngine(this, input, signer);
+  }
+
+  /** Alias for callers that name the seam after impact. */
+  impactFirstRead(input: ImpactFirstReadInput = {}, signer?: PrincipalKeypair): ImpactFirstReadResult {
+    return firstReadImpactForEngine(this, input, signer);
+  }
+
+  setRepairPaused(paused: boolean): void {
+    setImpactRepairPaused(this, paused === true);
+  }
+
+  pauseRepair(): void {
+    setImpactRepairPaused(this, true);
+  }
+
+  resumeRepair(): void {
+    setImpactRepairPaused(this, false);
+  }
+
+  pauseRepairWorker(paused = true): void {
+    setImpactRepairPaused(this, paused === true);
+  }
+
+  isRepairPaused(): boolean {
+    return isImpactRepairPaused(this);
+  }
+
+  repairPaused(): boolean {
+    return isImpactRepairPaused(this);
+  }
+
+  /** Persisted sync peer state (used by ReplicaSyncCoordinator + tests). */
+  recordSyncPeerState(input: ImpactSyncPeerState): void {
+    recordImpactSyncPeerState(this, input);
+  }
+
+  /** Persist a verified signed DeletionReceipt from a sync peer. */
+  recordSyncReceipt(receipt: ImpactSyncReceiptRecord): boolean {
+    return recordImpactSyncReceipt(this, receipt);
+  }
+
+  listSyncReceipts(scopeId: string): ImpactSyncReceiptRecord[] {
+    return listImpactSyncReceipts(this, scopeId);
+  }
+
+  listSyncPeers(scopeId: string): ImpactSyncPeerRow[] {
+    return listImpactSyncPeers(this, scopeId);
+  }
+
+  listStaleImpactArtifacts(scopeId: string): ImpactStaleRow[] {
+    return listStaleImpactArtifacts(this, scopeId);
+  }
+
+  staleImpactArtifacts(scopeId: string): ImpactStaleRow[] {
+    return listStaleImpactArtifacts(this, scopeId);
+  }
+
+  getStaleImpactArtifacts(scopeId: string): ImpactStaleRow[] {
+    return listStaleImpactArtifacts(this, scopeId);
+  }
+
+  impactFreshness(scopeId: string): ImpactStaleRow[] {
+    return listStaleImpactArtifacts(this, scopeId);
+  }
+
+  /** Drop warm visibility/recall caches after an impact commit. */
+  invalidateAfterImpactWrite(scopeId: string): void {
+    this.evidencePlaintextCache.clear();
+    this.tokenDocFreqCache.clear();
+    this.queryEmbeddingCache.clear();
+    this.evidenceVisibilityCache.delete(scopeId);
+    this.beliefVisibilityCache.delete(scopeId);
+    this.liveEvidenceMapCache.delete(scopeId);
+    this.liveBeliefMapCache.delete(scopeId);
+    this.knownEntityCache.delete(scopeId);
+    this.queryEntityIndexCache.delete(scopeId);
+    this.entitySearchCache.delete(scopeId);
+    this.scopeDictionaryCache.delete(scopeId);
+    this.communityCache.delete(scopeId);
+    this.communityViewCache.delete(scopeId);
+    this.noteScopeWrite(scopeId);
+  }
+
   // ---- v1.0 importer ----
 
   async importV1Library(
@@ -26337,4 +26521,17 @@ export class CortexEngine {
   ): Promise<V1ImportSummary> {
     return runStreamingV1Import(this, zipOrNdjsonDir, scopeId, signer, options);
   }
+}
+
+function isRecordLike(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function isKeypairLike(value: unknown): value is PrincipalKeypair {
+  return (
+    isRecordLike(value) &&
+    typeof value["principalId"] === "string" &&
+    typeof value["publicKeyPem"] === "string" &&
+    typeof value["privateKeyPem"] === "string"
+  );
 }

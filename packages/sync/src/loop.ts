@@ -26,6 +26,7 @@ import {
   createDeletionReceipt,
   exporterDescriptor,
   publicPrincipal,
+  verifyDeletionReceipt,
   type DeletionReceipt,
   type ResidencyPolicy,
   type SyncDirection,
@@ -47,6 +48,8 @@ export interface ReplicaSyncCoordinatorOptions {
   intervalMs?: number;
   /** Public-only peer principals registered before import (pin verification). */
   peerPrincipals?: PrincipalKeypair[];
+  /** Optional explicit peer replica ids for impact/offline copy projections. */
+  peerReplicaIds?: string[];
   onResult?: (result: SyncRunResult) => void | Promise<void>;
   onError?: (error: unknown, transport?: SyncTransport) => void;
   now?: () => number;
@@ -62,6 +65,7 @@ export class ReplicaSyncCoordinator {
   private readonly direction: SyncDirection;
   private readonly intervalMs: number;
   private readonly peerPrincipals: PrincipalKeypair[];
+  private readonly peerReplicaIds: string[];
   private readonly onResult?: (result: SyncRunResult) => void | Promise<void>;
   private readonly onError?: (error: unknown, transport?: SyncTransport) => void;
   private readonly now: () => number;
@@ -90,6 +94,9 @@ export class ReplicaSyncCoordinator {
     this.direction = options.direction ?? "both";
     this.intervalMs = Math.max(1, options.intervalMs ?? 60_000);
     this.peerPrincipals = (options.peerPrincipals ?? []).map(publicPrincipal);
+    this.peerReplicaIds = [...(options.peerReplicaIds ?? [])].filter(
+      (id) => typeof id === "string" && id.length > 0 && id !== options.replicaId,
+    );
     this.onResult = options.onResult;
     this.onError = options.onError;
     this.now = options.now ?? Date.now;
@@ -147,8 +154,154 @@ export class ReplicaSyncCoordinator {
   private registerPeerPrincipals(): void {
     for (const peer of this.peerPrincipals) {
       const existing = this.engine.getPrincipal(peer.principalId);
-      if (existing) continue;
-      this.engine.registerPrincipal(peer);
+      if (!existing) this.engine.registerPrincipal(peer);
+      // Principal ids are not replica ids; keep only a fallback marker that the
+      // impact projection drops as soon as a real replica id/ack is observed.
+      this.recordPeerState({
+        replicaId: peer.principalId,
+        lastSeenAt: this.now(),
+        lastSeq: 0,
+        fallback: true,
+      });
+    }
+  }
+
+  /** Optional additive engine hooks (kept structural for old core doubles). */
+  private impactEngine(): CortexEngine & {
+    recordSyncPeerState?: (input: {
+      scopeId?: string;
+      replicaId: string;
+      lastSeq?: number;
+      lastSeenAt?: number;
+      lastVerifiedRevision?: string;
+      fallback?: boolean;
+    }) => void;
+    recordSyncReceipt?: (receipt: DeletionReceipt) => boolean;
+  } {
+    return this.engine as CortexEngine & {
+      recordSyncPeerState?: (input: {
+        scopeId?: string;
+        replicaId: string;
+        lastSeq?: number;
+        lastSeenAt?: number;
+        lastVerifiedRevision?: string;
+        fallback?: boolean;
+      }) => void;
+      recordSyncReceipt?: (receipt: DeletionReceipt) => boolean;
+    };
+  }
+
+  private recordPeerState(input: {
+    replicaId: string;
+    lastSeq?: number;
+    lastSeenAt?: number;
+    lastVerifiedRevision?: string;
+    fallback?: boolean;
+  }): void {
+    if (!input.replicaId || input.replicaId === this.replicaId) return;
+    const hook = this.impactEngine().recordSyncPeerState;
+    if (typeof hook === "function") {
+      try {
+        hook.call(this.engine, { scopeId: this.scopeId, ...input });
+      } catch {
+        /* additive state; a legacy engine keeps syncing */
+      }
+    }
+  }
+
+  private discoverPeerReplicaIds(transport: SyncTransport): string[] {
+    const found = new Set<string>();
+    const seen = new WeakSet<object>();
+    const add = (value: unknown): void => {
+      if (typeof value !== "string") return;
+      const trimmed = value.trim();
+      if (trimmed.length === 0 || trimmed === this.replicaId) return;
+      if (!/^[A-Za-z0-9._:-]+$/u.test(trimmed)) return;
+      if (/^human:|^agent:|^curator:|^service:/u.test(trimmed)) return;
+      found.add(trimmed);
+    };
+    const inspect = (value: unknown, depth: number): void => {
+      if (!value || typeof value !== "object" || depth > 3) return;
+      if (seen.has(value as object)) return;
+      seen.add(value as object);
+      if (value instanceof Map) {
+        for (const key of value.keys()) add(key);
+        return;
+      }
+      if (value instanceof Set) {
+        for (const entry of value.values()) {
+          if (typeof entry === "string" && /replica/iu.test(entry)) add(entry);
+        }
+        return;
+      }
+      const record = value as Record<string, unknown>;
+      if (Array.isArray(record["peerReplicaIds"])) {
+        for (const id of record["peerReplicaIds"] as unknown[]) add(id);
+      }
+      if (typeof record["knownPeerReplicaIds"] === "function") {
+        try {
+          const listed = (record["knownPeerReplicaIds"] as () => unknown)();
+          if (Array.isArray(listed)) for (const id of listed) add(id);
+        } catch {
+          /* optional discovery */
+        }
+      }
+      for (const key of Object.keys(record)) {
+        const child = record[key];
+        if (key === "hub" || key === "peers" || key === "offlineReplicas" || key === "replicas") {
+          inspect(child, depth + 1);
+        } else if (child instanceof Map || child instanceof Set) {
+          inspect(child, depth + 1);
+        } else if (key === "transport" || key === "transports" || key === "store" || key === "exchange") {
+          inspect(child, depth + 1);
+        }
+      }
+    };
+    inspect(transport, 0);
+    return [...found].sort();
+  }
+
+  private recordTransportPeers(transport: SyncTransport): void {
+    for (const replicaId of this.peerReplicaIds) {
+      this.recordPeerState({ replicaId, lastSeenAt: this.now(), lastSeq: 0 });
+    }
+    for (const replicaId of this.discoverPeerReplicaIds(transport)) {
+      this.recordPeerState({ replicaId, lastSeenAt: this.now(), lastSeq: 0 });
+    }
+  }
+
+  private verifyAndRecordReceipts(transport: SyncTransport, receipts: readonly DeletionReceipt[]): void {
+    if (receipts.length === 0) return;
+    const pinned = new Map<string, string>();
+    for (const peer of this.peerPrincipals) pinned.set(peer.principalId, peer.publicKeyPem);
+    for (const receipt of receipts) {
+      const registered = this.engine.getPrincipal(receipt.signedBy)?.publicKeyPem;
+      const candidates = [
+        ...(pinned.get(receipt.signedBy) ? [pinned.get(receipt.signedBy) as string] : []),
+        ...(registered ? [registered] : []),
+        ...pinned.values(),
+      ];
+      const verified = candidates.some((pem) => {
+        try {
+          return verifyDeletionReceipt(receipt, pem);
+        } catch {
+          return false;
+        }
+      });
+      if (!verified) continue;
+      this.recordPeerState({
+        replicaId: receipt.replicaId,
+        lastSeq: receipt.seq,
+        lastSeenAt: receipt.appliedAt,
+      });
+      const hook = this.impactEngine().recordSyncReceipt;
+      if (typeof hook === "function") {
+        try {
+          hook.call(this.engine, receipt);
+        } catch {
+          /* additive state; a legacy engine keeps syncing */
+        }
+      }
     }
   }
 
@@ -192,6 +345,7 @@ export class ReplicaSyncCoordinator {
       finishedAt: startedAt,
     };
     const pulls = direction !== "push";
+    this.recordTransportPeers(transport);
 
     if (pulls) {
       try {
@@ -202,8 +356,14 @@ export class ReplicaSyncCoordinator {
           const imported = await this.engine.importSyncBundle(peer.bundle, this.signer);
           result.pulled += countBundleRecords(peer.bundle);
           result.tombstonesApplied += imported.tombstonesImported;
+          this.recordPeerState({
+            replicaId: peer.peerReplicaId,
+            lastSeq: peer.seq,
+            lastSeenAt: this.now(),
+          });
           await this.publishReceipts(transport, peer.bundle, result);
         }
+        this.verifyAndRecordReceipts(transport, pulled.receipts);
       } catch (error) {
         result.errors.push(errorMessage(error));
       }
@@ -217,6 +377,7 @@ export class ReplicaSyncCoordinator {
         result.pushed += countBundleRecords(bundle);
         this.pushedSeq.set(transport.name, Math.max(since, outcome.seq));
         result.watermark = Math.max(result.watermark, outcome.seq);
+        this.recordTransportPeers(transport);
       } catch (error) {
         result.errors.push(errorMessage(error));
       }

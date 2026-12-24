@@ -1770,6 +1770,12 @@ export interface CortexEngineOptions {
   db?: import("./sqlite.ts").DatabaseHandle;
   embedder?: import("./embedder.ts").Embedder;
   curatorPrincipalId?: string;
+  /** Optional off-agent human/curator signer used by governed impact commits. */
+  curatorSigner?: PrincipalKeypair;
+  /** Pause the impact repair worker while preserving persisted stale markers. */
+  repairPaused?: boolean;
+  /** Alias for `repairPaused`. */
+  pauseRepair?: boolean;
   /** Clock injection for deterministic tests. */
   now?: () => number;
   /** Optional decision model for write-time injection/contradiction screening. */

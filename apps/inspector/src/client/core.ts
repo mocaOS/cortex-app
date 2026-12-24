@@ -1142,6 +1142,7 @@ export const CLIENT_CORE = `
     if (typeof docResetClientState === 'function') docResetClientState();
     if (typeof curatorResetClientState === 'function') curatorResetClientState();
     if (typeof graphResetClientState === 'function') graphResetClientState();
+    if (typeof workshopResetClientState === 'function') workshopResetClientState();
     if (typeof keysResetClientState === 'function') keysResetClientState();
   }
 

@@ -7515,6 +7515,173 @@ paths:
         "500":
           $ref: "#/components/responses/Error"
 
+  /v1/impact/preview:
+    post:
+      tags: [Impact]
+      summary: Read-only impact preview for a governed mutation
+      description: |
+        Projects the real derivations, knowledge-page freshness, compiled-skill
+        checks, handoffs and sync acknowledgments affected by a correction,
+        expiry, archiving, revocation or permanent forget. Writes nothing:
+        returns `cortex/impact-preview@1` with `readOnly: true`,
+        `instruction: false`, separated local/acknowledged/unknown-offline
+        effects and `remoteErasureClaimed: false`. Accepts `?scope=` or a
+        `scope`/`scopeId` body field.
+      operationId: previewImpact
+      parameters:
+        - name: scope
+          in: query
+          required: false
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ImpactPreviewRequest"
+      responses:
+        "200":
+          description: Read-only preview envelope.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ImpactPreviewEnvelope"
+        "400":
+          $ref: "#/components/responses/Error"
+        "403":
+          $ref: "#/components/responses/Error"
+        "500":
+          $ref: "#/components/responses/Error"
+  /v1/impact/confirm:
+    post:
+      tags: [Impact]
+      summary: Recheck authorization, revision and digest then commit one preview
+      description: |
+        Rechecks current authorization first (even for stale previews), then
+        scope, approval binding, preview id/kind, session state, revision,
+        digest and target version inside one transaction. Approvals flow through
+        the signed governed `belief.approve` path; UI `approved: true` alone
+        fails closed. Typed failures: `impact.preview_stale` (409),
+        `impact.preview_forbidden` (403), `impact.preview_scope_mismatch` (403),
+        `impact.preview_cancelled` (409), `impact.preview_already_submitted`
+        (409), `impact.invalid_request` (400).
+      operationId: confirmImpact
+      parameters:
+        - name: scope
+          in: query
+          required: false
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ImpactConfirmRequest"
+      responses:
+        "200":
+          description: Governed commit applied once.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ImpactConfirmEnvelope"
+        "400":
+          $ref: "#/components/responses/Error"
+        "403":
+          $ref: "#/components/responses/Error"
+        "409":
+          $ref: "#/components/responses/Error"
+        "500":
+          $ref: "#/components/responses/Error"
+  /v1/impact/cancel:
+    post:
+      tags: [Impact]
+      summary: Cancel a preview with zero writes
+      description: |
+        Marks the preview cancelled without writing the store or audit chain.
+        A later confirm returns `impact.preview_cancelled` (409). A different
+        actor returns `impact.preview_forbidden` (403).
+      operationId: cancelImpactPreview
+      parameters:
+        - name: scope
+          in: query
+          required: false
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ImpactCancelRequest"
+      responses:
+        "200":
+          description: Cancelled preview envelope.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ImpactCancelEnvelope"
+        "403":
+          $ref: "#/components/responses/Error"
+        "409":
+          $ref: "#/components/responses/Error"
+        "500":
+          $ref: "#/components/responses/Error"
+  /v1/impact/first-read:
+    post:
+      tags: [Impact]
+      summary: Zero-write first read after a commit with repair paused
+      description: |
+        Returns the live resolution plus visible and withheld derived snippets.
+        Unsupported stale summaries/sections carry `stale_pending_repair` even
+        when the warm cache is present and repair is paused; independently
+        supported material stays visible. Performs zero writes.
+      operationId: firstReadImpact
+      parameters:
+        - name: scope
+          in: query
+          required: false
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ImpactFirstReadRequest"
+      responses:
+        "200":
+          description: First-read projection with resolution and visited snippets.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ImpactFirstReadEnvelope"
+        "400":
+          $ref: "#/components/responses/Error"
+        "500":
+          $ref: "#/components/responses/Error"
+  /v1/impact/freshness:
+    get:
+      tags: [Impact]
+      summary: Persisted stale_pending_repair artifacts for a scope
+      description: Read-only list of persisted stale impact artifacts across reopen/restart.
+      operationId: listImpactFreshness
+      parameters:
+        - name: scope
+          in: query
+          required: false
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Stale artifacts list.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ImpactFreshnessEnvelope"
+        "500":
+          $ref: "#/components/responses/Error"
 components:
   securitySchemes:
     ApiKeyAuth:
@@ -7732,6 +7899,386 @@ components:
     WorkOrderStatus:
       type: string
       enum: [open, claimed, done, cancelled, failed]
+    ImpactPreviewRequest:
+      type: object
+      description: Preview coordinates; `mutationKind` is correction, expiry, archiving, revocation or forget.
+      properties:
+        scope:
+          type: string
+        scopeId:
+          type: string
+        mutationKind:
+          type: string
+          enum: [correction, expiry, archiving, revocation, forget]
+        target:
+          type: string
+        targetId:
+          type: string
+        evidenceId:
+          type: string
+        beliefId:
+          type: string
+        subject:
+          type: string
+        setting:
+          type: string
+        actorId:
+          type: string
+        producerId:
+          type: string
+        value:
+          type: string
+        unit:
+          type: string
+        validAt:
+          type: number
+        invalidAt:
+          type: number
+        approval:
+          $ref: "#/components/schemas/ImpactApproval"
+        approved:
+          type: boolean
+        asOfValid:
+          type: number
+        asOfRecorded:
+          type: number
+      additionalProperties: true
+    ImpactApproval:
+      type: object
+      required: [scopeId, approverId, approverKind, payloadHash, auditHash, approvedAt]
+      properties:
+        scopeId:
+          type: string
+        approverId:
+          type: string
+        approverKind:
+          type: string
+          enum: [human, curator]
+        payloadHash:
+          type: string
+          pattern: "^[0-9a-f]{64}$"
+        auditHash:
+          type: string
+          pattern: "^[0-9a-f]{64}$"
+        approvedAt:
+          type: number
+      additionalProperties: false
+    ImpactArtifact:
+      type: object
+      required: [id, kind, scopeId, version, digest, reliesOn]
+      properties:
+        id:
+          type: string
+        kind:
+          type: string
+          enum: [derivation, page_section, compiled_skill, handoff, sync_copy, evidence, belief]
+        scopeId:
+          type: string
+        version:
+          type: string
+        digest:
+          type: string
+          pattern: "^[0-9a-f]{64}$"
+        reliesOn:
+          type: array
+          items:
+            type: string
+        independentlySupported:
+          type: boolean
+        description:
+          type: string
+      additionalProperties: false
+    ImpactSyncEffect:
+      type: object
+      required: [replicaId, status]
+      properties:
+        replicaId:
+          type: string
+        status:
+          type: string
+          enum: [acknowledged, unknown_offline]
+        receiptId:
+          type: string
+        tombstoneId:
+          type: string
+        seq:
+          type: number
+        appliedAt:
+          type: number
+        lastVerifiedRevision:
+          type: string
+        lastSeenAt:
+          type: number
+      additionalProperties: false
+    ImpactEffects:
+      type: object
+      required: [localVerified, acknowledgedCopies, unknownOfflineCopies, remoteErasureClaimed, localCertificateScope]
+      properties:
+        localVerified:
+          type: object
+          required: [changedIds, deletedLocal]
+          properties:
+            changedIds:
+              type: array
+              items:
+                type: string
+            deletedLocal:
+              type: boolean
+            certificate:
+              type: string
+          additionalProperties: false
+        acknowledgedCopies:
+          type: array
+          items:
+            $ref: "#/components/schemas/ImpactSyncEffect"
+        unknownOfflineCopies:
+          type: array
+          items:
+            $ref: "#/components/schemas/ImpactSyncEffect"
+        remoteErasureClaimed:
+          type: boolean
+          const: false
+        localCertificateScope:
+          type: string
+          const: local_store_only
+      additionalProperties: false
+    ImpactPreview:
+      type: object
+      required:
+        [schema, previewId, scopeId, actorId, producerId, mutationKind, mutationId, subject, setting,
+         revision, digest, targetVersion, asOfValid, asOfRecorded, readOnly, authorization, affected,
+         preserved, effects, warnings, confirmation, instruction]
+      properties:
+        schema:
+          type: string
+          const: cortex/impact-preview@1
+        previewId:
+          type: string
+        scopeId:
+          type: string
+        actorId:
+          type: string
+        producerId:
+          type: string
+        mutationKind:
+          type: string
+          enum: [correction, expiry, archiving, revocation, forget]
+        mutationId:
+          type: string
+        subject:
+          type: string
+        setting:
+          type: string
+        revision:
+          type: string
+        digest:
+          type: string
+        targetVersion:
+          type: string
+        asOfValid:
+          type: number
+        asOfRecorded:
+          type: number
+        readOnly:
+          type: boolean
+          const: true
+        authorization:
+          type: object
+        approval:
+          $ref: "#/components/schemas/ImpactApproval"
+        affected:
+          type: object
+          properties:
+            derivations:
+              type: array
+              items:
+                $ref: "#/components/schemas/ImpactArtifact"
+            pageFreshness:
+              type: array
+              items:
+                $ref: "#/components/schemas/ImpactArtifact"
+            skillChecks:
+              type: array
+              items:
+                $ref: "#/components/schemas/ImpactArtifact"
+            handoffs:
+              type: array
+              items:
+                $ref: "#/components/schemas/ImpactArtifact"
+            syncCopies:
+              type: array
+              items:
+                $ref: "#/components/schemas/ImpactArtifact"
+        preserved:
+          type: array
+          items:
+            $ref: "#/components/schemas/ImpactArtifact"
+        effects:
+          $ref: "#/components/schemas/ImpactEffects"
+        warnings:
+          type: array
+          items:
+            type: string
+        confirmation:
+          type: object
+          properties:
+            labelKey:
+              type: string
+            confirmKey:
+              type: string
+            descriptionKey:
+              type: string
+            requiresApproval:
+              type: boolean
+        instruction:
+          type: boolean
+          const: false
+      additionalProperties: true
+    ImpactConfirmRequest:
+      type: object
+      properties:
+        scope:
+          type: string
+        scopeId:
+          type: string
+        previewId:
+          type: string
+        preview:
+          $ref: "#/components/schemas/ImpactPreview"
+        actorId:
+          type: string
+        expectedRevision:
+          type: string
+        expectedDigest:
+          type: string
+        mutationKind:
+          type: string
+        approved:
+          type: boolean
+      additionalProperties: true
+    ImpactCancelRequest:
+      type: object
+      properties:
+        scope:
+          type: string
+        scopeId:
+          type: string
+        previewId:
+          type: string
+        preview:
+          $ref: "#/components/schemas/ImpactPreview"
+        actorId:
+          type: string
+      additionalProperties: true
+    ImpactFirstReadRequest:
+      type: object
+      properties:
+        scope:
+          type: string
+        scopeId:
+          type: string
+        subject:
+          type: string
+        setting:
+          type: string
+        query:
+          type: string
+        asOfValid:
+          type: number
+        asOfRecorded:
+          type: number
+        repairPaused:
+          type: boolean
+        warmCache:
+          type: boolean
+      additionalProperties: true
+    ImpactPreviewEnvelope:
+      type: object
+      properties:
+        success:
+          type: boolean
+        preview:
+          $ref: "#/components/schemas/ImpactPreview"
+      additionalProperties: true
+    ImpactConfirmEnvelope:
+      type: object
+      properties:
+        success:
+          type: boolean
+        ok:
+          type: boolean
+        wrote:
+          type: boolean
+        statusKey:
+          type: string
+        previewId:
+          type: string
+        preview:
+          $ref: "#/components/schemas/ImpactPreview"
+      additionalProperties: true
+    ImpactCancelEnvelope:
+      type: object
+      properties:
+        success:
+          type: boolean
+        ok:
+          type: boolean
+        wrote:
+          type: boolean
+        statusKey:
+          type: string
+        previewId:
+          type: string
+      additionalProperties: true
+    ImpactFirstReadEnvelope:
+      type: object
+      properties:
+        success:
+          type: boolean
+        scopeId:
+          type: string
+        resolutionValid:
+          type: boolean
+        resolution:
+          type: object
+        visibleSnippets:
+          type: array
+          items:
+            type: object
+        withheldSnippets:
+          type: array
+          items:
+            type: object
+        preservedIndependentIds:
+          type: array
+          items:
+            type: string
+        pendingRepair:
+          type: array
+          items:
+            type: string
+        repairPaused:
+          type: boolean
+        wrote:
+          type: boolean
+          const: false
+        statusKey:
+          type: string
+      additionalProperties: true
+    ImpactFreshnessEnvelope:
+      type: object
+      properties:
+        success:
+          type: boolean
+        scopeId:
+          type: string
+        count:
+          type: number
+        stale:
+          type: array
+          items:
+            type: object
+      additionalProperties: true
     ErrorEnvelope:
       type: object
       description: |
