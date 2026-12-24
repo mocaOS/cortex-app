@@ -27,6 +27,33 @@ export type {
   ConflictCandidate,
   ConflictResolutionAction,
   ContestedAlternative,
+  ContinuityAcknowledgeRequest,
+  ContinuityAcknowledgeResult,
+  ContinuityAppendAck,
+  ContinuityAppendRequest,
+  ContinuityAppendResult,
+  ContinuityCapabilities,
+  ContinuityCapabilitiesOutcome,
+  ContinuityCapture,
+  ContinuityCheckpoint,
+  ContinuityCursor,
+  ContinuityDeleteCaptureRequest,
+  ContinuityDeleteCaptureResult,
+  ContinuityErrorCode,
+  ContinuityEventType,
+  ContinuityFeedbackEvent,
+  ContinuityFeedbackKind,
+  ContinuityFeedbackRequest,
+  ContinuityFeedbackResult,
+  ContinuityHandoffBinding,
+  ContinuityOutcome,
+  ContinuityRevalidation,
+  ContinuityRevalidationReason,
+  ContinuityResumeRequest,
+  ContinuityResumeResult,
+  ContinuitySourceRef,
+  ContinuityTransport,
+  ContinuityUnsupportedReason,
   CortexEngineOptions,
   CreateApiKeyInput,
   CreateApiKeyResult,
@@ -152,18 +179,42 @@ export type {
 
 export {
   ALL_SCOPES_WILDCARD,
+  CONTINUITY_CURSOR_MAX_AGE_MS,
+  CONTINUITY_DEFAULT_MAX_REVALIDATION_CHECKPOINTS,
+  CONTINUITY_EVENT_TYPES,
+  CONTINUITY_FEEDBACK_KINDS,
+  CONTINUITY_MAX_CAPTURE_BYTES,
+  CONTINUITY_MAX_CAPTURE_TTL_MS,
+  CONTINUITY_MAX_REVALIDATION_CHECKPOINTS,
+  CONTINUITY_SCHEMA,
   CortexError,
   DEFAULT_PRIVATE_SCOPE_ID,
   DeterministicMultilingualEmbedder,
   RESOLUTION_CAPABILITY,
   RESOLUTION_SCHEMA,
+  continuityCapabilitiesV1,
+  continuityCaptureCommitment,
+  continuityCheckpointContentHash,
+  continuityCheckpointSigningPayload,
+  continuityCheckpointToHandoff,
+  continuityDedupeKey,
+  continuityFeedbackContentHash,
+  continuityFeedbackKey,
   generateKeypair,
+  negotiateContinuityCapabilities,
   normalizeValueKey,
   resolutionCapability,
   resolutionUnsupported,
   sha256Hex,
   signPayload,
+  validateContinuityAcknowledgeRequest,
+  validateContinuityAppendRequest,
+  validateContinuityCheckpoint,
+  validateContinuityDeleteCaptureRequest,
+  validateContinuityFeedbackRequest,
+  validateContinuityResumeRequest,
   validateResolution,
+  verifyContinuityCheckpointSignature,
   verifySignature,
 } from "@mocaos/cortex-core";
 
@@ -188,6 +239,20 @@ import type {
   CommunitySearchResult,
   CompileSkillOptions,
   CompiledSkillArtifact,
+  ContinuityAcknowledgeRequest,
+  ContinuityAcknowledgeResult,
+  ContinuityAppendRequest,
+  ContinuityAppendResult,
+  ContinuityCapabilities,
+  ContinuityCapabilitiesOutcome,
+  ContinuityDeleteCaptureRequest,
+  ContinuityDeleteCaptureResult,
+  ContinuityFeedbackRequest,
+  ContinuityFeedbackResult,
+  ContinuityOutcome,
+  ContinuityResumeRequest,
+  ContinuityResumeResult,
+  ContinuityTransport,
   CreateKnowledgePageInput,
   CreateScopeInput,
   CreateWatchInput,
@@ -493,6 +558,11 @@ export interface HealthCapabilities {
    * old daemon is `capability_missing`, never a verified resolution answer.
    */
   resolution?: ResolutionCapability;
+  /**
+   * Additive `cortex/continuity@1` capability discovery. A missing block on an
+   * old daemon degrades to typed `unsupported`, never `ok`.
+   */
+  continuity?: ContinuityCapabilities;
   /**
    * Present on a daemon that knows its vision (image captioning) role: the
    * resolved mode (`dedicated` / `fallback` / `off`), the model it would call,
@@ -2118,6 +2188,26 @@ export interface CortexClientInterface {
   pageFreshness?(slug: string, scopeId?: string): Promise<KnowledgePageFreshness>;
   /** Compile the scope's belief graph into a ready-to-write `SKILL.md` artifact. */
   compileSkill?(options: CompileSkillRequest): Promise<CompiledSkillArtifact>;
+
+  // ---- continuity lifecycle (`cortex/continuity@1`, optional on the surface) ----
+  /** Shared `ContinuityTransport` view over this client (embedded or HTTP). */
+  continuityTransport?(): ContinuityTransport;
+  continuityCapabilities?(): Promise<ContinuityCapabilitiesOutcome>;
+  continuityAppend?(
+    request: ContinuityAppendRequest,
+  ): Promise<ContinuityOutcome<ContinuityAppendResult>>;
+  continuityResume?(
+    request: ContinuityResumeRequest,
+  ): Promise<ContinuityOutcome<ContinuityResumeResult>>;
+  continuityAcknowledge?(
+    request: ContinuityAcknowledgeRequest,
+  ): Promise<ContinuityOutcome<ContinuityAcknowledgeResult>>;
+  continuityFeedback?(
+    request: ContinuityFeedbackRequest,
+  ): Promise<ContinuityOutcome<ContinuityFeedbackResult>>;
+  continuityDeleteCapture?(
+    request: ContinuityDeleteCaptureRequest,
+  ): Promise<ContinuityOutcome<ContinuityDeleteCaptureResult>>;
 
   // ---- impact preview, governed submit and first-read freshness (optional) ----
   /** Read-only impact preview for a correction/expiry/archiving/revocation/forget. */

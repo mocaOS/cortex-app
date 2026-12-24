@@ -38,6 +38,7 @@ import {
   fenceMultiScopeItems,
   generateKeypair,
   parseSourceFilter,
+  previewLocalArchive,
   RESOLUTION_SCHEMA,
   resolutionUnsupported,
   type EvidenceInput,
@@ -196,6 +197,11 @@ import {
   type Wave32CommandOutcome,
   type Wave32FlagReader,
 } from "./commands-wave32.ts";
+import {
+  commandArchivePreview,
+  createArchivePreviewFlagReader,
+  type ArchivePreviewCliContext,
+} from "./archive-preview.ts";
 import { CORTEX_VERSION } from "./version.ts";
 import { runWorkshopShowcaseCommand } from "./workshop-showcase.ts";
 
@@ -245,6 +251,7 @@ const BOOLEAN_FLAGS = new Set([
   "workshop",
   "cleanup",
   "register-unavailable",
+  "apply",
 ]);
 
 const SHORT_FLAGS: Record<string, string> = {
@@ -828,6 +835,7 @@ Commands:
   verify-cert <file>          Verify a deletion certificate offline
   conflicts [list|resolve]    Inspect or resolve contradictions in a scope
   prune                       Expire TTL/pin-governed memory records
+  archive-preview <dir>       Preview a neutral local archive (preview-only; --apply pending)
   backup --out <dir>          Hot consistent backup of a data directory (VACUUM INTO)
   restore --from <dir>        Fail-closed restore of a cortex/backup@2 archive
   benchmark [run|verify|preflight]  Reproducible benchmark runner & manifest verifier
@@ -8394,6 +8402,23 @@ export async function runCli(argv: string[], io: CliRunIO = {}): Promise<CliRunR
       case "prune": {
         ctx = openCliContext(contextOptions);
         return output(await runEcosystemCommand(commandPrune, args, ctx));
+      }
+      case "archive-preview": {
+        // Preview-only and database-free: never opens SQLite or touches the archive.
+        const archivePreviewContext: ArchivePreviewCliContext = {
+          env,
+          previewLocalArchive,
+        };
+        const outcome = await commandArchivePreview(
+          archivePreviewContext,
+          args.positionals,
+          createArchivePreviewFlagReader(args.flags, args.booleans),
+        );
+        return output({
+          data: outcome.data,
+          text: outcome.text,
+          ...(outcome.exitCode !== undefined ? { exitCode: outcome.exitCode } : {}),
+        });
       }
       case "backup":
         return output(await commandBackupWired(backupArgvFromParsed(args), env));

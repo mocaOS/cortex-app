@@ -93,7 +93,10 @@ an unambiguous signal that the durable write did *not* happen.
 
 from __future__ import annotations
 
+import asyncio
+import copy
 import email.utils
+import inspect
 import ipaddress
 import json
 import math
@@ -126,6 +129,13 @@ __all__ = [
     "sanitize_url",
     "redact_secrets",
     "format_tier_advice",
+    "CONTINUITY_SCHEMA",
+    "CONTINUITY_EVENT_TYPES",
+    "CONTINUITY_ROUTES",
+    "ContinuityWireTransport",
+    "ClientContinuityBackend",
+    "continuity_capabilities_v1",
+    "negotiate_continuity_capabilities",
 ]
 
 CLIENT_VERSION = "2.1.5"
@@ -1140,6 +1150,21 @@ class CortexClient:
     def health(self) -> Dict[str, Any]:
         return self._call("health", "GET", self.ROUTE_HEALTH, None)
 
+    def continuity_transport(
+        self,
+        *,
+        routes: Optional[Mapping[str, Tuple[str, str]]] = None,
+        invoke: Optional[Any] = None,
+    ) -> "ContinuityWireTransport":
+        """Build the W54 continuity transport over this client.
+
+        Pure construction: no capability probe or network call happens until a
+        caller invokes one of the transport's camelCase methods.
+        """
+        return ContinuityWireTransport(
+            ClientContinuityBackend(self, routes=routes, invoke=invoke)
+        )
+
     # -- transport -----------------------------------------------------------
 
     def _call(
@@ -1310,7 +1335,7 @@ class CortexClient:
                 f"{safe_message or safe_body or safe_reason}",
                 status=int(exc.code),
                 code=code or "http_error",
-                detail=_redact_text(body_text[:400], api_key),
+                detail=_redact_text(body_text[:4000], api_key),
                 retry_after_s=_parse_retry_after(retry_header),
             ) from exc
         except (urllib.error.URLError, TimeoutError, OSError) as exc:
@@ -1904,3 +1929,611 @@ def format_tier_advice(health: Optional[Mapping[str, Any]]) -> Dict[str, Any]:
     if payload.get("version"):
         advice["serverVersion"] = _clean(payload.get("version"))
     return advice
+
+
+# ---------------------------------------------------------------------------
+# Wave 54 §6.1 — shared continuity transport (cortex/continuity@1)
+# ---------------------------------------------------------------------------
+
+CONTINUITY_SCHEMA = "cortex/continuity@1"
+CONTINUITY_EVENT_TYPES: Tuple[str, ...] = (
+    "checkpoint.append",
+    "handoff.resume",
+    "ack.advance",
+    "feedback.record",
+)
+CONTINUITY_DEFAULT_MAX_REVALIDATION_CHECKPOINTS = 32
+CONTINUITY_MAX_REVALIDATION_CHECKPOINTS = 64
+CONTINUITY_CURSOR_MAX_AGE_MS = 5 * 60_000
+
+CONTINUITY_ERROR_CODES = frozenset(
+    {
+        "continuity.invalid_request",
+        "continuity.invalid_checkpoint",
+        "continuity.invalid_capture",
+        "continuity.invalid_feedback",
+        "continuity.wrong_recipient",
+        "continuity.unauthorized",
+        "continuity.payload_conflict",
+        "continuity.sequence_conflict",
+        "continuity.signature_invalid",
+        "continuity.scope_mismatch",
+        "continuity.unknown_revision",
+        "continuity.unknown_checkpoint",
+        "continuity.not_delivered",
+        "continuity.interrupted",
+        "continuity.capture_expired",
+    }
+)
+_CONTINUITY_RETRYABLE_CODES = frozenset(
+    {"continuity.not_delivered", "continuity.interrupted"}
+)
+_CONTINUITY_OP_KEYS = {
+    "append": frozenset({"schema", "checkpoint"}),
+    "resume": frozenset(
+        {"schema", "scopeId", "sessionId", "principal", "recipient", "cursor", "now"}
+    ),
+    "acknowledge": frozenset(
+        {
+            "schema",
+            "scopeId",
+            "sessionId",
+            "principal",
+            "recipient",
+            "revision",
+            "delivered",
+            "now",
+        }
+    ),
+    "feedback": frozenset({"schema", "principal", "event"}),
+    "deleteCapture": frozenset(
+        {"schema", "scopeId", "sessionId", "turnId", "sender", "principal", "now"}
+    ),
+}
+
+#: Default daemon routes. Inject a ``routes`` override at bind time (`a21`/`bind54`).
+CONTINUITY_ROUTES: Dict[str, Tuple[str, str]] = {
+    "capabilities": ("GET", "/v1/continuity/capabilities"),
+    "append": ("POST", "/v1/continuity/append"),
+    "resume": ("POST", "/v1/continuity/resume"),
+    "acknowledge": ("POST", "/v1/continuity/acknowledge"),
+    "feedback": ("POST", "/v1/continuity/feedback"),
+    "deleteCapture": ("POST", "/v1/continuity/delete-capture"),
+}
+
+
+def _json_plain(value: Any) -> Any:
+    """Copy a JSON-compatible value without renaming any camelCase wire key."""
+    if value is None or isinstance(value, (str, bool, int)):
+        return value
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            raise ValueError("continuity wire values require finite numbers")
+        return value
+    if isinstance(value, Mapping):
+        return {str(key): _json_plain(child) for key, child in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_json_plain(child) for child in value]
+    raise TypeError(f"unsupported continuity wire value: {type(value).__name__}")
+
+
+def _continuity_rejected(
+    code: str,
+    message: str,
+    retryable: bool = False,
+    details: Optional[Mapping[str, Any]] = None,
+) -> Dict[str, Any]:
+    outcome: Dict[str, Any] = {
+        "status": "rejected",
+        "code": code,
+        "message": message,
+        "retryable": bool(retryable),
+    }
+    if details is not None:
+        outcome["details"] = _json_plain(dict(details))
+    return outcome
+
+
+def _continuity_unsupported(
+    reason: str,
+    *,
+    received_schema: Optional[str] = None,
+) -> Dict[str, Any]:
+    outcome: Dict[str, Any] = {
+        "status": "unsupported",
+        "reason": reason,
+        "supportedSchema": CONTINUITY_SCHEMA,
+    }
+    if received_schema is not None:
+        outcome["receivedSchema"] = received_schema
+    return outcome
+
+
+def continuity_capabilities_v1() -> Dict[str, Any]:
+    """Advertised capabilities for a continuity-v1 daemon."""
+    return {
+        "schema": CONTINUITY_SCHEMA,
+        "events": list(CONTINUITY_EVENT_TYPES),
+        "capture": True,
+        "maxRevalidationCheckpoints": CONTINUITY_DEFAULT_MAX_REVALIDATION_CHECKPOINTS,
+    }
+
+
+def negotiate_continuity_capabilities(payload: Any) -> Dict[str, Any]:
+    """Python twin of ``negotiateContinuityCapabilities`` (typed unsupported)."""
+    if not isinstance(payload, Mapping):
+        return _continuity_unsupported("older_daemon")
+    schema = payload.get("schema")
+    if not isinstance(schema, str):
+        return _continuity_unsupported("older_daemon")
+    if schema != CONTINUITY_SCHEMA:
+        return _continuity_unsupported("schema_mismatch", received_schema=schema)
+    events = payload.get("events")
+    if (
+        not isinstance(events, list)
+        or any(not isinstance(event, str) for event in events)
+        or any(required not in events for required in CONTINUITY_EVENT_TYPES)
+    ):
+        return _continuity_unsupported("missing_capability", received_schema=schema)
+    capture = payload.get("capture")
+    if not isinstance(capture, bool):
+        return _continuity_unsupported("missing_capability", received_schema=schema)
+    max_checkpoints = payload.get("maxRevalidationCheckpoints")
+    if (
+        isinstance(max_checkpoints, bool)
+        or not isinstance(max_checkpoints, int)
+        or max_checkpoints < 1
+        or max_checkpoints > CONTINUITY_MAX_REVALIDATION_CHECKPOINTS
+    ):
+        return _continuity_unsupported("missing_capability", received_schema=schema)
+    return {
+        "status": "ok",
+        "capabilities": {
+            "schema": CONTINUITY_SCHEMA,
+            "events": list(CONTINUITY_EVENT_TYPES),
+            "capture": capture,
+            "maxRevalidationCheckpoints": max_checkpoints,
+        },
+    }
+
+
+def resolve_maybe_awaitable(value: Any) -> Any:
+    """Resolve a sync value or awaitable at the synchronous provider boundary.
+
+    A running same-thread event loop cannot be re-entered, so an awaitable
+    returned inside one is driven to completion on a short-lived worker loop.
+    """
+    if not inspect.isawaitable(value):
+        return value
+
+    async def _await_one() -> Any:
+        return await value
+
+    try:
+        asyncio.get_running_loop()
+        running = True
+    except RuntimeError:
+        running = False
+    if not running:
+        return asyncio.run(_await_one())
+
+    box: Dict[str, Any] = {}
+
+    def _worker() -> None:
+        try:
+            box["value"] = asyncio.run(_await_one())
+        except BaseException as exc:  # pragma: no cover - surfaced below
+            box["error"] = exc
+
+    thread = threading.Thread(
+        target=_worker, name="cortex-continuity-await", daemon=True
+    )
+    thread.start()
+    thread.join()
+    if "error" in box:
+        raise box["error"]
+    return box.get("value")
+
+
+def _normalize_continuity_outcome(method: str, raw: Any) -> Dict[str, Any]:
+    if not isinstance(raw, Mapping):
+        return _continuity_rejected(
+            "continuity.invalid_request",
+            f"{method} transport returned a non-object outcome",
+        )
+    try:
+        outcome = _json_plain(dict(raw))
+    except (TypeError, ValueError) as exc:
+        return _continuity_rejected("continuity.invalid_request", str(exc))
+    status = outcome.get("status")
+    if status == "ok":
+        if method == "capabilities":
+            capabilities = outcome.get("capabilities")
+            if not isinstance(capabilities, Mapping):
+                return _continuity_rejected(
+                    "continuity.invalid_request",
+                    "capabilities outcome omitted the capabilities object",
+                )
+            return {"status": "ok", "capabilities": copy.deepcopy(capabilities)}
+        if "result" not in outcome:
+            return _continuity_rejected(
+                "continuity.invalid_request",
+                f"{method} outcome omitted the result object",
+            )
+        return {"status": "ok", "result": copy.deepcopy(outcome["result"])}
+    if status == "unsupported":
+        reason = outcome.get("reason")
+        if not isinstance(reason, str) or reason not in {
+            "older_daemon",
+            "schema_mismatch",
+            "missing_capability",
+        }:
+            reason = "older_daemon"
+        supported = outcome.get("supportedSchema")
+        if not isinstance(supported, str) or not supported:
+            supported = CONTINUITY_SCHEMA
+        normalized: Dict[str, Any] = {
+            "status": "unsupported",
+            "reason": reason,
+            "supportedSchema": supported,
+        }
+        if isinstance(outcome.get("receivedSchema"), str):
+            normalized["receivedSchema"] = outcome["receivedSchema"]
+        return normalized
+    if status == "rejected":
+        code = outcome.get("code")
+        if not isinstance(code, str) or not code:
+            code = "continuity.invalid_request"
+        message = outcome.get("message")
+        if not isinstance(message, str) or not message:
+            message = f"{method} request rejected"
+        retryable = outcome.get("retryable")
+        if not isinstance(retryable, bool):
+            retryable = code in _CONTINUITY_RETRYABLE_CODES
+        normalized = {
+            "status": "rejected",
+            "code": code,
+            "message": message,
+            "retryable": retryable,
+        }
+        if isinstance(outcome.get("details"), Mapping):
+            normalized["details"] = copy.deepcopy(dict(outcome["details"]))
+        return normalized
+    return _continuity_rejected(
+        "continuity.invalid_request",
+        f"{method} transport returned an unknown outcome status",
+    )
+
+
+def _outcome_from_continuity_exception(method: str, exc: BaseException) -> Dict[str, Any]:
+    code = getattr(exc, "code", "")
+    status = getattr(exc, "status", None)
+    parsed: Dict[str, Any] = {}
+    raw_detail = getattr(exc, "detail", "")
+    if isinstance(raw_detail, str) and raw_detail.strip():
+        try:
+            decoded = json.loads(raw_detail)
+        except ValueError:
+            decoded = None
+        if isinstance(decoded, Mapping):
+            parsed = dict(decoded)
+    parsed_message = parsed.get("message")
+    if not isinstance(parsed_message, str) or not parsed_message:
+        fallback_message = parsed.get("error")
+        parsed_message = fallback_message if isinstance(fallback_message, str) else ""
+    message = parsed_message or str(exc) or (code if isinstance(code, str) else "")
+    parsed_details = parsed.get("details")
+    details: Dict[str, Any] = (
+        dict(parsed_details) if isinstance(parsed_details, Mapping) else {}
+    )
+    parsed_retryable = parsed.get("retryable")
+    if isinstance(code, str) and code in CONTINUITY_ERROR_CODES:
+        retryable = (
+            parsed_retryable
+            if isinstance(parsed_retryable, bool)
+            else (
+                code in _CONTINUITY_RETRYABLE_CODES
+                or bool(getattr(exc, "retryable", False))
+            )
+        )
+        return _continuity_rejected(
+            code,
+            message or code,
+            retryable,
+            details or None,
+        )
+    if isinstance(status, int) and status in {404, 405, 501}:
+        return _continuity_unsupported("older_daemon")
+    if isinstance(status, int) and status in {401, 403}:
+        return _continuity_rejected(
+            "continuity.unauthorized",
+            message or "continuity request is not authorized",
+            False,
+            {"httpStatus": status, **details},
+        )
+    if isinstance(status, int) and status == 409:
+        return _continuity_rejected(
+            "continuity.payload_conflict",
+            message or "continuity conflict",
+            False,
+            {"httpStatus": status, **details},
+        )
+    if isinstance(status, int) and 400 <= status < 500:
+        return _continuity_rejected(
+            "continuity.invalid_request",
+            message or "continuity request rejected",
+            False,
+            {"httpStatus": status, **details},
+        )
+    if (
+        bool(getattr(exc, "timeout", False))
+        or (isinstance(status, int) and status >= 500)
+        or code in {"unreachable", "http_error", "invalid_json"}
+    ):
+        return _continuity_rejected(
+            "continuity.interrupted",
+            message or "continuity transport interrupted",
+            True,
+            details or None,
+        )
+    return _continuity_rejected(
+        "continuity.not_delivered",
+        message or type(exc).__name__,
+        True,
+        details or None,
+    )
+
+
+class ContinuityWireTransport:
+    """Exact camelCase ``cortex/continuity@1`` transport with an injected backend.
+
+    ``backend`` is an object exposing ``capabilities``, ``append``, ``resume``,
+    ``acknowledge``, ``feedback`` and ``deleteCapture`` (``delete_capture`` is
+    accepted as an alias), or a callable ``(method, payload) -> outcome``. Each
+    method may be synchronous or return an awaitable. Outcomes are returned as
+    plain JSON dicts with the TS contract's camelCase keys and never leak
+    snake_case. A capability-level ``unsupported`` result is cached so later
+    operations make **zero** additional backend calls.
+    """
+
+    _METHODS = (
+        "capabilities",
+        "append",
+        "resume",
+        "acknowledge",
+        "feedback",
+        "deleteCapture",
+    )
+
+    def __init__(self, backend: Any) -> None:
+        self._backend = backend
+        self._lock = threading.RLock()
+        self._capabilities: Optional[Dict[str, Any]] = None
+        self._unsupported: Optional[Dict[str, Any]] = None
+
+    def reset_cache(self) -> None:
+        with self._lock:
+            self._capabilities = None
+            self._unsupported = None
+
+    def _backend_callable(self, method: str) -> Optional[Any]:
+        backend = self._backend
+        if backend is None:
+            return None
+        if method == "deleteCapture":
+            fn = getattr(backend, "deleteCapture", None)
+            if fn is None:
+                fn = getattr(backend, "delete_capture", None)
+        else:
+            fn = getattr(backend, method, None)
+        if callable(fn):
+            return fn
+        if callable(backend):
+            return backend
+        return None
+
+    def _invoke(self, method: str, payload: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+        fn = self._backend_callable(method)
+        if fn is None:
+            return _continuity_unsupported("missing_capability")
+        try:
+            if fn is self._backend and not any(
+                callable(getattr(self._backend, name, None)) for name in self._METHODS
+            ):
+                raw = fn(method, payload)
+            elif method == "capabilities":
+                raw = fn()
+            else:
+                raw = fn(copy.deepcopy(payload))
+            raw = resolve_maybe_awaitable(raw)
+        except Exception as exc:
+            raw = _outcome_from_continuity_exception(method, exc)
+        return _normalize_continuity_outcome(method, raw)
+
+    def _short_circuit(self) -> Optional[Dict[str, Any]]:
+        with self._lock:
+            if self._unsupported is not None:
+                return copy.deepcopy(self._unsupported)
+        return None
+
+    def _remember_unsupported(self, outcome: Dict[str, Any]) -> Dict[str, Any]:
+        with self._lock:
+            self._unsupported = copy.deepcopy(outcome)
+        return copy.deepcopy(outcome)
+
+    def capabilities(self) -> Dict[str, Any]:
+        with self._lock:
+            if self._unsupported is not None:
+                return copy.deepcopy(self._unsupported)
+            if self._capabilities is not None:
+                return {
+                    "status": "ok",
+                    "capabilities": copy.deepcopy(self._capabilities),
+                }
+        outcome = self._invoke("capabilities", None)
+        if outcome.get("status") == "ok":
+            negotiated = negotiate_continuity_capabilities(outcome.get("capabilities"))
+            if negotiated.get("status") == "unsupported":
+                return self._remember_unsupported(negotiated)
+            capabilities = negotiated["capabilities"]
+            with self._lock:
+                self._capabilities = copy.deepcopy(capabilities)
+            return {"status": "ok", "capabilities": copy.deepcopy(capabilities)}
+        if outcome.get("status") == "unsupported":
+            return self._remember_unsupported(outcome)
+        return outcome
+
+    def _precheck(
+        self, method: str, request: Any
+    ) -> Tuple[bool, Any]:
+        if not isinstance(request, Mapping):
+            return False, _continuity_rejected(
+                "continuity.invalid_request",
+                f"{method} request must be an object",
+                False,
+                {"field": "request"},
+            )
+        try:
+            plain = _json_plain(dict(request))
+        except (TypeError, ValueError) as exc:
+            return False, _continuity_rejected("continuity.invalid_request", str(exc))
+        schema = plain.get("schema")
+        if not isinstance(schema, str) or not schema:
+            return False, _continuity_rejected(
+                "continuity.invalid_request",
+                "request schema must be a string",
+                False,
+                {"field": "schema"},
+            )
+        if schema != CONTINUITY_SCHEMA:
+            # Request-level mismatch is typed unsupported but does not poison
+            # later valid requests on the same transport.
+            return False, _continuity_unsupported(
+                "schema_mismatch", received_schema=schema
+            )
+        allowed = _CONTINUITY_OP_KEYS[method]
+        for key in plain:
+            if key not in allowed:
+                return False, _continuity_rejected(
+                    "continuity.invalid_request",
+                    f"unknown {method} request field: {key}",
+                    False,
+                    {"field": key},
+                )
+        return True, plain
+
+    def _operation(self, method: str, request: Any) -> Dict[str, Any]:
+        cached = self._short_circuit()
+        if cached is not None:
+            return cached
+        ok, checked = self._precheck(method, request)
+        if not ok:
+            return checked
+        outcome = self._invoke(method, checked)
+        if outcome.get("status") == "unsupported":
+            return self._remember_unsupported(outcome)
+        return outcome
+
+    def append(self, request: Mapping[str, Any]) -> Dict[str, Any]:
+        return self._operation("append", request)
+
+    def resume(self, request: Mapping[str, Any]) -> Dict[str, Any]:
+        return self._operation("resume", request)
+
+    def acknowledge(self, request: Mapping[str, Any]) -> Dict[str, Any]:
+        return self._operation("acknowledge", request)
+
+    def feedback(self, request: Mapping[str, Any]) -> Dict[str, Any]:
+        return self._operation("feedback", request)
+
+    def deleteCapture(self, request: Mapping[str, Any]) -> Dict[str, Any]:
+        return self._operation("deleteCapture", request)
+
+    def delete_capture(self, request: Mapping[str, Any]) -> Dict[str, Any]:
+        return self.deleteCapture(request)
+
+
+class ClientContinuityBackend:
+    """Continuity backend over ``CortexClient._call`` (HTTP-only, no CLI)."""
+
+    def __init__(
+        self,
+        client: CortexClient,
+        *,
+        routes: Optional[Mapping[str, Tuple[str, str]]] = None,
+        invoke: Optional[Any] = None,
+    ) -> None:
+        self._client = client
+        self._routes: Dict[str, Tuple[str, str]] = dict(CONTINUITY_ROUTES)
+        if routes is not None:
+            for method, route in routes.items():
+                self._routes[str(method)] = (str(route[0]), str(route[1]))
+        self._invoke = invoke
+
+    def _response_outcome(self, method: str, raw: Any) -> Dict[str, Any]:
+        if method == "capabilities":
+            if not isinstance(raw, Mapping) or not raw:
+                return negotiate_continuity_capabilities(raw)
+            status = raw.get("status")
+            if status == "unsupported":
+                return _normalize_continuity_outcome(method, raw)
+            if status == "rejected":
+                return _normalize_continuity_outcome(method, raw)
+            if status == "ok":
+                capabilities = raw.get("capabilities")
+                if isinstance(capabilities, Mapping):
+                    return negotiate_continuity_capabilities(capabilities)
+                payload = {key: value for key, value in raw.items() if key != "status"}
+                return negotiate_continuity_capabilities(payload)
+            return negotiate_continuity_capabilities(raw)
+        if isinstance(raw, Mapping):
+            status = raw.get("status")
+            if status in {"ok", "unsupported", "rejected"}:
+                return _normalize_continuity_outcome(method, raw)
+            if set(raw.keys()) == {"result"}:
+                return {"status": "ok", "result": copy.deepcopy(raw["result"])}
+            return {"status": "ok", "result": copy.deepcopy(dict(raw))}
+        return {"status": "ok", "result": copy.deepcopy(raw)}
+
+    def _call(self, method: str, request: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+        if self._invoke is not None:
+            try:
+                raw = self._invoke(method, request)
+                raw = resolve_maybe_awaitable(raw)
+            except Exception as exc:
+                return _outcome_from_continuity_exception(method, exc)
+            return self._response_outcome(method, raw)
+        http_method, path = self._routes[method]
+        body = None if http_method.upper() == "GET" else request
+        try:
+            raw = self._client._call(
+                f"continuity.{method}",
+                http_method,
+                path,
+                body,
+                allow_cli=False,
+            )
+        except Exception as exc:
+            return _outcome_from_continuity_exception(method, exc)
+        return self._response_outcome(method, raw)
+
+    def capabilities(self) -> Dict[str, Any]:
+        return self._call("capabilities", None)
+
+    def append(self, request: Mapping[str, Any]) -> Dict[str, Any]:
+        return self._call("append", _json_plain(dict(request)))
+
+    def resume(self, request: Mapping[str, Any]) -> Dict[str, Any]:
+        return self._call("resume", _json_plain(dict(request)))
+
+    def acknowledge(self, request: Mapping[str, Any]) -> Dict[str, Any]:
+        return self._call("acknowledge", _json_plain(dict(request)))
+
+    def feedback(self, request: Mapping[str, Any]) -> Dict[str, Any]:
+        return self._call("feedback", _json_plain(dict(request)))
+
+    def deleteCapture(self, request: Mapping[str, Any]) -> Dict[str, Any]:
+        return self._call("deleteCapture", _json_plain(dict(request)))
+
+    def delete_capture(self, request: Mapping[str, Any]) -> Dict[str, Any]:
+        return self.deleteCapture(request)

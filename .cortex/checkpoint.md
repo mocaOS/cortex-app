@@ -1,42 +1,40 @@
-# Cortex v2 — Wave 53 · Inspect and correct (§5)
+# Cortex v2 — Wave 54 · Continue a task (§6)
 
-**2026-12-24 · Local implementation.** Wave 53 is sealed, independently reviewed,
-verified across all gates (including tarball packaging and installed `--require`
-on Node 22 + Bun), and committed locally on
-`impl/waves-50-55-trustworthy-answers` (parent Wave 52 commit
-`d8057776ffd25ac75252f5082feb330aba1f1e21`). Continuing locally through Waves
-54–55 (no pushes, `main` merges, releases, deployments, or changelog edits).
+**2026-12-24 · Local implementation.** Wave 54 is sealed, independently reviewed,
+verified across all gates (including tarball packaging, installed `--require` on
+Node 22 + Bun, and bidirectional real loopback `Pi ↔ Hermes` E2E), and committed
+locally on `impl/waves-50-55-trustworthy-answers` (parent Wave 53 commit
+`962e4edcac16fe0ad882fbf5761dff062ab4b63f`). Proceeding to final **Wave 55**
+with local commits only (no pushes, `main` merges, releases, deployments, or
+changelog edits).
 [Specification](../docs/v2/23-TRUSTWORTHY-ANSWERS-AND-AGENT-CONTINUITY.md) ·
 [plan](../plans/2026-12-23-trustworthy-answers.md) ·
 [graph](../plans/2026-12-23-trustworthy-answers.graph.json).
 
-- Run-local evidence: `.cortex/runs/w51-2150/` (`w53.json`, `slice53.md`,
-  `access53.json`, `access-protocol.md`, `impact-api.md`, `review53.json`,
-  `integrated53.json`).
-- **Result and scope (`verified` locally + DOM simulation, rung 1):** wired
-  counterfactual impact preview (`cortex/impact-preview@1`), warm-cache
-  invalidation and persistent `stale_pending_repair` across SQLite reopen with
-  repair paused, independent support preservation (`section:projector-loan`),
-  transactional revision/digest + auth-before-staleness guards, real signed
-  `DeletionReceipt` peer acknowledgment tracking (`remoteErasureClaimed: false`,
-  `localCertificateScope: "local_store_only"`), daemon `/v1/impact/{preview,
-  confirm,cancel,first-read,freshness}` routes, SDK, OpenAPI, consolidated
-  128-key EN/DE catalogs exported via `@mocaos/cortex-inspector`, keyboard-operable
-  Inspector relationship table + preview dialog (focus return, stale scope-reply
-  discard), and `cortex showcase --workshop` wired to real W52 resolution and
-  impact engine.
-- **Measured gates (all PASS):** EN HTML `716,171 B` / DE HTML `716,732 B`
-  (`< 786,432 B`); idle boot 3 requests (`/health`, `/v1/scopes`, bounded
-  `/v1/graph/core`), 0 writes, 0 jobs, 0 provider calls; `check53` suites,
-  `test:e2e` (132/132), `typecheck`, `pack-and-smoke.ts`, `quickstart-smoke.ts
-  --require` (Node 22 + Bun), `validate-docs` (978 checks / 0 fail), and
-  independent `a20` (`verdict: pass`, 0 findings). Live AT (NVDA/JAWS/VoiceOver),
-  200% zoom, reduced-motion, and human usability studies remain explicitly
-  pending per `access-protocol.md`.
-- **Next action:** proceed immediately to Wave 54 (`shared54 → a21 → inputs54 →
-  bind54 → check54 → a26 → seal54`), then Wave 55.
+- Run-local evidence: `.cortex/runs/w51-2150/` (`w54.json`, `slice54.md`,
+  `continuity.json`, `import-verdict.json`, `client-wiring.json`, `shared-api.md`,
+  `review54.json`, `integrated54.json`).
+- **Result and scope (`verified` locally, rung 1):** implemented additive
+  `continuity_*` SQLite persistence/migration, `(scopeId, sessionId, turnId,
+  issuer)` append uniqueness with recipient-inclusive payload hash, server-clock
+  timestamps, strictly read-only bounded `resume` (32, `truncated: true`),
+  explicit delivery `acknowledge` (`delivered: false` refused), bounded
+  cursor-history retention preserving permanent retry semantics, capture-off-by-default
+  + scrub, 6 camelCase `/v1/continuity/*` HTTP routes, TS & Python stdlib-only
+  `ContinuityTransport` with legacy typed `unsupported`, real bidirectional
+  `Pi ↔ Hermes` loopback HTTP continuity + shared `q54-warnings` & review-only
+  feedback, and preview-only `cortex archive-preview` (`--apply` strictly refused
+  with `exitCode: 1`, `previewOnly: true`, zero writes).
+- **Measured gates (all PASS):** `check54` graph TS & Python suites, real
+  bidirectional E2E (14/14), `typecheck`, `pack-and-smoke.ts`, `quickstart-smoke.ts
+  --require` (Node 22 + Bun), W52 dev CI & W51 G3 regressions, `validate-docs`
+  (978 checks / 0 fail), and independent `a26` (`verdict: pass`, 0 findings).
+- **Next action:** complete final **Wave 55** (`study55 → a30 → inputs55 →
+  bind55 → check55 → a31 + a32 → reviews55 → seal55`), full final workspace
+  gates, and local Wave 55 commit.
 
 ## Previous checkpoints
+- **Wave 53 commit:** `962e4edcac16fe0ad882fbf5761dff062ab4b63f` (all gates & `a20` pass).
 - **Wave 52 commit:** `d8057776ffd25ac75252f5082feb330aba1f1e21` (all gates & `a14` pass).
 - **Wave 51 commit:** `dc3ba04479b3325f1d74a4469141ef046dd3d858` (all 13 gates & `a08` pass).
 

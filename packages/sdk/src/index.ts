@@ -53,3 +53,7 @@ export {
   validateResolutionTransport,
   type ResolutionTransportContext,
 } from "./resolution.ts";
+export {
+  parseContinuityCapabilitiesResponse,
+  normalizeContinuityOutcome,
+} from "./continuity.ts";

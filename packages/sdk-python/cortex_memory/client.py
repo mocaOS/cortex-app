@@ -117,6 +117,51 @@ RESOLUTION_REASONS = (
     "budget",
 )
 
+#: Wave 54 continuity lifecycle schema (`cortex/continuity@1`).
+CONTINUITY_SCHEMA = "cortex/continuity@1"
+CONTINUITY_EVENT_TYPES = (
+    "checkpoint.append",
+    "handoff.resume",
+    "ack.advance",
+    "feedback.record",
+)
+CONTINUITY_FEEDBACK_KINDS = ("used", "known", "irrelevant", "outdated")
+CONTINUITY_DEFAULT_MAX_REVALIDATION_CHECKPOINTS = 32
+CONTINUITY_MAX_REVALIDATION_CHECKPOINTS = 64
+CONTINUITY_CURSOR_MAX_AGE_MS = 5 * 60_000
+CONTINUITY_MAX_CAPTURE_BYTES = 4096
+CONTINUITY_MAX_CAPTURE_TTL_MS = 60 * 60_000
+CONTINUITY_ERROR_CODES = frozenset(
+    {
+        "continuity.invalid_request",
+        "continuity.invalid_checkpoint",
+        "continuity.invalid_capture",
+        "continuity.invalid_feedback",
+        "continuity.wrong_recipient",
+        "continuity.unauthorized",
+        "continuity.payload_conflict",
+        "continuity.sequence_conflict",
+        "continuity.signature_invalid",
+        "continuity.scope_mismatch",
+        "continuity.unknown_revision",
+        "continuity.unknown_checkpoint",
+        "continuity.not_delivered",
+        "continuity.interrupted",
+        "continuity.capture_expired",
+    }
+)
+CONTINUITY_RETRYABLE_CODES = frozenset(
+    {"continuity.interrupted", "continuity.not_delivered"}
+)
+CONTINUITY_ROUTES = {
+    "capabilities": ("GET", "/v1/continuity/capabilities"),
+    "append": ("POST", "/v1/continuity/append"),
+    "resume": ("POST", "/v1/continuity/resume"),
+    "acknowledge": ("POST", "/v1/continuity/acknowledge"),
+    "feedback": ("POST", "/v1/continuity/feedback"),
+    "deleteCapture": ("POST", "/v1/continuity/delete-capture"),
+}
+
 DEFAULT_TIMEOUT_S = 30.0
 
 #: A forget reason is mandatory and bounded, exactly as the daemon requires.
@@ -532,6 +577,183 @@ def validate_resolution(
             if not _nonempty(response.get("abstentionReason")):
                 issues.append("abstention_reason_missing")
     return issues
+
+
+# ---------------------------------------------------------------------------
+# Wave 54 continuity lifecycle helpers (cortex/continuity@1)
+# ---------------------------------------------------------------------------
+
+
+def continuity_unsupported(
+    reason: str = "older_daemon",
+    *,
+    received_schema: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Typed unsupported outcome; a missing extension is never ``ok``."""
+    if reason not in {"older_daemon", "schema_mismatch", "missing_capability"}:
+        reason = "older_daemon"
+    outcome: Dict[str, Any] = {
+        "status": "unsupported",
+        "reason": reason,
+        "supportedSchema": CONTINUITY_SCHEMA,
+    }
+    if isinstance(received_schema, str):
+        outcome["receivedSchema"] = received_schema
+    return outcome
+
+
+def continuity_capabilities_v1(capture: bool = True) -> Dict[str, Any]:
+    """Advertised capabilities for a continuity-v1 daemon."""
+    return {
+        "schema": CONTINUITY_SCHEMA,
+        "events": list(CONTINUITY_EVENT_TYPES),
+        "capture": bool(capture),
+        "maxRevalidationCheckpoints": CONTINUITY_DEFAULT_MAX_REVALIDATION_CHECKPOINTS,
+    }
+
+
+def negotiate_continuity_capabilities(payload: Any) -> Dict[str, Any]:
+    """Python twin of ``negotiateContinuityCapabilities`` (typed unsupported)."""
+    if not isinstance(payload, Mapping):
+        return continuity_unsupported("older_daemon")
+    schema = payload.get("schema")
+    if not isinstance(schema, str):
+        return continuity_unsupported("older_daemon")
+    if schema != CONTINUITY_SCHEMA:
+        return continuity_unsupported("schema_mismatch", received_schema=schema)
+    events = payload.get("events")
+    if (
+        not isinstance(events, list)
+        or any(not isinstance(event, str) for event in events)
+        or any(required not in events for required in CONTINUITY_EVENT_TYPES)
+    ):
+        return continuity_unsupported("missing_capability", received_schema=schema)
+    capture = payload.get("capture")
+    if not isinstance(capture, bool):
+        return continuity_unsupported("missing_capability", received_schema=schema)
+    max_checkpoints = payload.get("maxRevalidationCheckpoints")
+    if (
+        isinstance(max_checkpoints, bool)
+        or not isinstance(max_checkpoints, int)
+        or max_checkpoints < 1
+        or max_checkpoints > CONTINUITY_MAX_REVALIDATION_CHECKPOINTS
+    ):
+        return continuity_unsupported("missing_capability", received_schema=schema)
+    return {
+        "status": "ok",
+        "capabilities": {
+            "schema": CONTINUITY_SCHEMA,
+            "events": list(CONTINUITY_EVENT_TYPES),
+            "capture": capture,
+            "maxRevalidationCheckpoints": max_checkpoints,
+        },
+    }
+
+
+def _normalize_continuity_unsupported(raw: Mapping[str, Any]) -> Dict[str, Any]:
+    return continuity_unsupported(
+        str(raw.get("reason") or "older_daemon"),
+        received_schema=(
+            raw.get("receivedSchema")
+            if isinstance(raw.get("receivedSchema"), str)
+            else raw.get("schema")
+            if isinstance(raw.get("schema"), str) and raw.get("schema") != CONTINUITY_SCHEMA
+            else None
+        ),
+    )
+
+
+def _normalize_continuity_capabilities_response(raw: Any) -> Dict[str, Any]:
+    if not isinstance(raw, Mapping):
+        return negotiate_continuity_capabilities(raw)
+    status = raw.get("status")
+    if status == "unsupported":
+        return _normalize_continuity_unsupported(raw)
+    if status == "ok":
+        capabilities = raw.get("capabilities")
+        if isinstance(capabilities, Mapping):
+            return negotiate_continuity_capabilities(capabilities)
+        payload = {
+            key: value
+            for key, value in raw.items()
+            if key not in {"status", "success"}
+        }
+        return negotiate_continuity_capabilities(payload)
+    capabilities = raw.get("capabilities")
+    if isinstance(capabilities, Mapping):
+        return negotiate_continuity_capabilities(capabilities)
+    return negotiate_continuity_capabilities(raw)
+
+
+def _continuity_rejected(
+    code: str,
+    message: str,
+    retryable: Optional[bool] = None,
+    details: Optional[Mapping[str, Any]] = None,
+) -> Dict[str, Any]:
+    resolved_code = code if code in CONTINUITY_ERROR_CODES else "continuity.invalid_request"
+    outcome: Dict[str, Any] = {
+        "status": "rejected",
+        "code": resolved_code,
+        "message": message or resolved_code,
+        "retryable": (
+            bool(retryable)
+            if isinstance(retryable, bool)
+            else resolved_code in CONTINUITY_RETRYABLE_CODES
+        ),
+    }
+    if isinstance(details, Mapping):
+        outcome["details"] = dict(details)
+    return outcome
+
+
+def _normalize_continuity_outcome(method: str, raw: Any) -> Dict[str, Any]:
+    if not isinstance(raw, Mapping):
+        if raw is None:
+            return continuity_unsupported("older_daemon")
+        return {"status": "ok", "result": raw}
+    status = raw.get("status")
+    if status == "unsupported":
+        return _normalize_continuity_unsupported(raw)
+    if status == "rejected":
+        code = raw.get("code")
+        if not isinstance(code, str) or not code:
+            code = "continuity.invalid_request"
+        message = raw.get("message")
+        if not isinstance(message, str) or not message:
+            message = raw.get("error")
+        if not isinstance(message, str) or not message:
+            message = f"{method} request rejected"
+        retryable = raw.get("retryable")
+        details = raw.get("details") if isinstance(raw.get("details"), Mapping) else None
+        return _continuity_rejected(
+            code,
+            message,
+            retryable if isinstance(retryable, bool) else None,
+            details,
+        )
+    if status == "ok":
+        if "result" in raw:
+            return {"status": "ok", "result": raw.get("result")}
+        payload = {
+            key: value
+            for key, value in raw.items()
+            if key not in {"status", "success"}
+        }
+        return {"status": "ok", "result": payload}
+    if "result" in raw:
+        return {"status": "ok", "result": raw.get("result")}
+    return {"status": "ok", "result": dict(raw)}
+
+
+def _parse_continuity_detail(detail: Any) -> Optional[Dict[str, Any]]:
+    if not isinstance(detail, str) or not detail.strip():
+        return None
+    try:
+        parsed = json.loads(detail)
+    except ValueError:
+        return None
+    return dict(parsed) if isinstance(parsed, Mapping) else None
 
 
 # ---------------------------------------------------------------------------
@@ -1020,6 +1242,161 @@ class CortexClient:
     def verify(self) -> Dict[str, Any]:
         """``POST /v1/verify`` — verify the tamper-evident audit chain."""
         return self._request("POST", "/v1/verify")
+
+    # -- continuity lifecycle (`cortex/continuity@1`) -------------------------
+
+    def continuity_capabilities(self) -> Dict[str, Any]:
+        """``GET /v1/continuity/capabilities`` — typed capability negotiation.
+
+        An older daemon that lacks the extension (404/405/501 or an old payload
+        with no continuity schema) yields typed ``unsupported`` and never
+        ``ok``.
+        """
+        try:
+            raw = self._request("GET", CONTINUITY_ROUTES["capabilities"][1])
+        except CortexError as exc:
+            parsed = _parse_continuity_detail(exc.detail)
+            if parsed is not None:
+                outcome = _normalize_continuity_capabilities_response(parsed)
+                if outcome.get("status") == "unsupported":
+                    return outcome
+            return continuity_unsupported("older_daemon")
+        return _normalize_continuity_capabilities_response(raw)
+
+    def continuity_append(self, request: Mapping[str, Any]) -> Dict[str, Any]:
+        """``POST /v1/continuity/append`` — idempotent signed checkpoint append."""
+        return self._continuity_post("append", request)
+
+    def continuity_resume(self, request: Mapping[str, Any]) -> Dict[str, Any]:
+        """``POST /v1/continuity/resume`` — recipient/grant-checked resume (read-only)."""
+        return self._continuity_post("resume", request)
+
+    def continuity_acknowledge(self, request: Mapping[str, Any]) -> Dict[str, Any]:
+        """``POST /v1/continuity/acknowledge`` — explicit delivery acknowledgment."""
+        return self._continuity_post("acknowledge", request)
+
+    def continuity_feedback(self, request: Mapping[str, Any]) -> Dict[str, Any]:
+        """``POST /v1/continuity/feedback`` — scoped idempotent feedback event."""
+        return self._continuity_post("feedback", request)
+
+    def continuity_delete_capture(self, request: Mapping[str, Any]) -> Dict[str, Any]:
+        """``POST /v1/continuity/delete-capture`` — sender-only capture scrub."""
+        return self._continuity_post("deleteCapture", request)
+
+    def _continuity_post(
+        self,
+        method: str,
+        request: Mapping[str, Any],
+    ) -> Dict[str, Any]:
+        route_method, path = CONTINUITY_ROUTES[method]
+        if not isinstance(request, Mapping):
+            return _continuity_rejected(
+                "continuity.invalid_request",
+                f"{method} request must be an object",
+            )
+        try:
+            raw = self._request(route_method, path, dict(request))
+            expected_keys = {
+                "append": ("ack", "duplicate"),
+                "resume": ("checkpoints", "headRevision"),
+                "acknowledge": ("advanced", "cursor"),
+                "feedback": ("reviewOpened", "standingChanged"),
+                "deleteCapture": ("deleted",),
+            }.get(method, ())
+            if (
+                isinstance(raw, Mapping)
+                and "status" not in raw
+                and "result" not in raw
+                and any(key not in raw for key in expected_keys)
+            ):
+                return continuity_unsupported("older_daemon")
+        except CortexError as exc:
+            status = exc.status
+            if status in {404, 405, 501}:
+                return continuity_unsupported("older_daemon")
+            if isinstance(exc.code, str) and exc.code in CONTINUITY_ERROR_CODES:
+                parsed = _parse_continuity_detail(exc.detail)
+                details = (
+                    parsed.get("details")
+                    if parsed is not None and isinstance(parsed.get("details"), Mapping)
+                    else None
+                )
+                message = (
+                    parsed.get("message")
+                    if parsed is not None and isinstance(parsed.get("message"), str)
+                    else None
+                )
+                retryable = (
+                    parsed.get("retryable")
+                    if parsed is not None and isinstance(parsed.get("retryable"), bool)
+                    else exc.code in CONTINUITY_RETRYABLE_CODES
+                )
+                return _continuity_rejected(
+                    exc.code,
+                    message or str(exc) or exc.code,
+                    retryable,
+                    details,
+                )
+            parsed = _parse_continuity_detail(exc.detail)
+            if parsed is not None:
+                if parsed.get("status") == "unsupported":
+                    return _normalize_continuity_unsupported(parsed)
+                if parsed.get("status") == "rejected":
+                    return _normalize_continuity_outcome(method, parsed)
+                code = parsed.get("code")
+                if isinstance(code, str) and code in CONTINUITY_ERROR_CODES:
+                    return _continuity_rejected(
+                        code,
+                        str(
+                            parsed.get("message")
+                            or parsed.get("error")
+                            or code
+                        ),
+                        parsed.get("retryable")
+                        if isinstance(parsed.get("retryable"), bool)
+                        else None,
+                        parsed.get("details")
+                        if isinstance(parsed.get("details"), Mapping)
+                        else None,
+                    )
+            if status in {401, 403}:
+                return _continuity_rejected(
+                    "continuity.unauthorized",
+                    str(exc) or "continuity request is not authorized",
+                    False,
+                    {"httpStatus": status},
+                )
+            if status == 409:
+                return _continuity_rejected(
+                    "continuity.payload_conflict",
+                    str(exc) or "continuity conflict",
+                    False,
+                    {"httpStatus": status},
+                )
+            if status == 400:
+                return _continuity_rejected(
+                    "continuity.invalid_request",
+                    str(exc) or "continuity request is invalid",
+                    False,
+                    {"httpStatus": status},
+                )
+            if exc.code == "invalid_json":
+                return _continuity_rejected(
+                    "continuity.invalid_request",
+                    str(exc) or "continuity response was not JSON",
+                )
+            if status is None or status >= 500 or exc.code in {"unreachable", "http_error"}:
+                return _continuity_rejected(
+                    "continuity.interrupted",
+                    str(exc) or "continuity transport interrupted",
+                    True,
+                )
+            return _continuity_rejected(
+                "continuity.not_delivered",
+                str(exc) or type(exc).__name__,
+                True,
+            )
+        return _normalize_continuity_outcome(method, raw)
 
     def profile(self, name: str) -> Any:
         """Return a :class:`~cortex_memory.profile.CortexProfile` over this client."""
@@ -1795,6 +2172,11 @@ class CortexClient:
                 detail = exc.read().decode("utf-8", errors="replace")[:2000]
             except Exception:  # pragma: no cover - defensive
                 detail = ""
+            finally:
+                try:
+                    exc.close()
+                except Exception:  # pragma: no cover - defensive
+                    pass
             code, message = _structured_error(detail)
             raise CortexError(
                 f"cortex HTTP {exc.code} on {method} {path}: "

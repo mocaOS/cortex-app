@@ -467,7 +467,11 @@ describe("server /health OCR capability", () => {
     };
     const runtime = await startServer({ capabilities: full, env: {} });
     const health = await call(runtime.url, "GET", "/health");
-    expect(health.json.capabilities).toEqual({ ...full, resolution: { schema: "cortex/resolution@1", supported: true } });
+    expect(health.json.capabilities).toEqual({
+      ...full,
+      resolution: { schema: "cortex/resolution@1", supported: true },
+      continuity: runtime.engine.continuity.advertisedCapabilities(),
+    });
     expect("ocr" in (health.json.capabilities as Json)).toBe(false);
 
     const configured = await startServer({

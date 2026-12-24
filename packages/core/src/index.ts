@@ -413,6 +413,17 @@ export {
   type SignedApprovalSeam,
 } from "./p52-rules.ts";
 
+// ---- Wave 54 continuity contract, per-recipient delivery cursor and governed store ----
+export * from "./continuity-contract.ts";
+export * from "./p54-ack.ts";
+export * from "./continuity.ts";
+
+// ---- Wave 54 shared archive preview, warnings and review-only feedback ----
+export * from "./p54-archive.ts";
+export * from "./q54-feedback.ts";
+export * from "./q54-warnings.ts";
+export * from "./q54-feedback-disposition.ts";
+
 // ---- Wave 53 impact preview, governed submit guard and first-read freshness ----
 export * from "./impact.ts";
 export {

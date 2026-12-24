@@ -44,6 +44,19 @@ import type {
   BeliefRecord,
   CommunitySearchResult,
   CompiledSkillArtifact,
+  ContinuityAcknowledgeRequest,
+  ContinuityAcknowledgeResult,
+  ContinuityAppendRequest,
+  ContinuityAppendResult,
+  ContinuityCapabilitiesOutcome,
+  ContinuityDeleteCaptureRequest,
+  ContinuityDeleteCaptureResult,
+  ContinuityFeedbackRequest,
+  ContinuityFeedbackResult,
+  ContinuityOutcome,
+  ContinuityResumeRequest,
+  ContinuityResumeResult,
+  ContinuityTransport,
   CreateHandoffInput,
   CreateIntentInput,
   CreateScopeInput,
@@ -462,8 +475,103 @@ export class LocalCortexClient implements CortexClientInterface {
           autoEnrich: false,
         },
         resolution: resolutionCapability(true),
+        continuity: this.engine.continuity.advertisedCapabilities(),
       },
     };
+  }
+
+  // ---- continuity lifecycle (`cortex/continuity@1`) ----
+
+  async capabilities(): Promise<ContinuityCapabilitiesOutcome> {
+    return this.engine.continuity.capabilities();
+  }
+
+  async append(
+    request: ContinuityAppendRequest,
+  ): Promise<ContinuityOutcome<ContinuityAppendResult>> {
+    return this.engine.continuity.append(request, {
+      authenticatedPrincipal: this.identity.principalId,
+    });
+  }
+
+  async resume(
+    request: ContinuityResumeRequest,
+  ): Promise<ContinuityOutcome<ContinuityResumeResult>> {
+    return this.engine.continuity.resume(request, {
+      authenticatedPrincipal: this.identity.principalId,
+    });
+  }
+
+  async acknowledge(
+    request: ContinuityAcknowledgeRequest,
+  ): Promise<ContinuityOutcome<ContinuityAcknowledgeResult>> {
+    return this.engine.continuity.acknowledge(request, {
+      authenticatedPrincipal: this.identity.principalId,
+    });
+  }
+
+  async feedback(
+    request: ContinuityFeedbackRequest,
+  ): Promise<ContinuityOutcome<ContinuityFeedbackResult>> {
+    return this.engine.continuity.feedback(request, {
+      authenticatedPrincipal: this.identity.principalId,
+    });
+  }
+
+  async deleteCapture(
+    request: ContinuityDeleteCaptureRequest,
+  ): Promise<ContinuityOutcome<ContinuityDeleteCaptureResult>> {
+    return this.engine.continuity.deleteCapture(request, {
+      authenticatedPrincipal: this.identity.principalId,
+    });
+  }
+
+  async continuityCapabilities(): Promise<ContinuityCapabilitiesOutcome> {
+    return this.capabilities();
+  }
+
+  async continuityAppend(
+    request: ContinuityAppendRequest,
+  ): Promise<ContinuityOutcome<ContinuityAppendResult>> {
+    return this.append(request);
+  }
+
+  async continuityResume(
+    request: ContinuityResumeRequest,
+  ): Promise<ContinuityOutcome<ContinuityResumeResult>> {
+    return this.resume(request);
+  }
+
+  async continuityAcknowledge(
+    request: ContinuityAcknowledgeRequest,
+  ): Promise<ContinuityOutcome<ContinuityAcknowledgeResult>> {
+    return this.acknowledge(request);
+  }
+
+  async continuityFeedback(
+    request: ContinuityFeedbackRequest,
+  ): Promise<ContinuityOutcome<ContinuityFeedbackResult>> {
+    return this.feedback(request);
+  }
+
+  async continuityDeleteCapture(
+    request: ContinuityDeleteCaptureRequest,
+  ): Promise<ContinuityOutcome<ContinuityDeleteCaptureResult>> {
+    return this.deleteCapture(request);
+  }
+
+  continuityTransport(): ContinuityTransport {
+    return this;
+  }
+
+  /** Grant a principal current continuity access in one scope. */
+  grantContinuity(scopeId: string, principal: string): void {
+    this.engine.grantContinuity(scopeId, principal);
+  }
+
+  /** Revoke a principal's continuity access in one scope. */
+  revokeContinuity(scopeId: string, principal: string): void {
+    this.engine.revokeContinuity(scopeId, principal);
   }
 
   /** Register another principal, e.g. a sync peer whose bundles must verify. */

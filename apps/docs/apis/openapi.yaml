@@ -99,6 +99,8 @@ tags:
     description: Optional fourth capability role — caption the images a document registered and write one caption as evidence per image. A dry run is free, a live run answers `202`, status polling is `read`, starting or aborting is `ingest`.
   - name: Enrichment
     description: Background LLM graph/belief/community enrichment (`/v1/enrich`) and vector backfill (`/v1/reembed`). Both answer `202` with a job id, both can be cancelled (`/v1/enrich/abort`, `/v1/reembed/abort`); status polling is a `read` role, starting or cancelling a job is `ingest`.
+  - name: Continuity
+    description: Signed single-scope handoff checkpoints, per-recipient delivery cursors, bounded revalidation, scoped feedback and opt-in capture scrubbing (`cortex/continuity@1`).
   - name: MCP
     description: Stateless Streamable HTTP MCP transport. Same engine, same tools, same error codes.
   - name: Inspector
@@ -7682,6 +7684,208 @@ paths:
                 $ref: "#/components/schemas/ImpactFreshnessEnvelope"
         "500":
           $ref: "#/components/responses/Error"
+  /v1/continuity/capabilities:
+    get:
+      tags: [Continuity]
+      summary: Negotiated continuity v1 capabilities
+      description: |
+        Returns `{ success: true, status: "ok", capabilities: { schema:
+        "cortex/continuity@1", events, capture, maxRevalidationCheckpoints },
+        ...capabilities }`. `capture` is false by default: implicit raw tool
+        capture is disabled unless a deployment opts in. The route is read-only
+        and authenticates without recording API-key usage (zero SQLite writes).
+        A legacy responder without the extension yields typed `unsupported`
+        (`older_daemon`, `schema_mismatch` with `receivedSchema`, or
+        `missing_capability`), never `ok`.
+      operationId: getContinuityCapabilities
+      responses:
+        "200":
+          description: Capabilities or typed unsupported outcome.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ContinuityCapabilitiesEnvelope"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Error"
+        "405":
+          $ref: "#/components/responses/Error"
+  /v1/continuity/append:
+    post:
+      tags: [Continuity]
+      summary: Idempotently append one signed checkpoint
+      description: |
+        Enforces append uniqueness `(scopeId, sessionId, turnId, issuer)` at the
+        governed write path separately from per-recipient delivery dedupe.
+        `recipient` and content are inside the signed payload and content hash,
+        so a changed recipient or payload under the same key rejects with
+        `continuity.payload_conflict` while the original ack and checkpoint
+        survive. An identical retry returns the original immutable ack with
+        `duplicate: true` and one stored effect (crash-after-commit safe). A new
+        key whose `priorSequence` differs from the stream head returns
+        `continuity.sequence_conflict`. Signatures, current grants, source-ref
+        scope match, actor binding and capture consent/TTL are verified.
+      operationId: appendContinuityCheckpoint
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ContinuityAppendRequest"
+      responses:
+        "200":
+          description: Immutable append acknowledgment or typed unsupported outcome.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ContinuityAppendEnvelope"
+        "400":
+          $ref: "#/components/responses/Error"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Error"
+        "409":
+          $ref: "#/components/responses/Conflict"
+        "503":
+          $ref: "#/components/responses/Error"
+  /v1/continuity/resume:
+    post:
+      tags: [Continuity]
+      summary: Recipient and grant checked read-only resume
+      description: |
+        Requires `principal === recipient` and a current grant in `scopeId`;
+        wrong recipient, mismatched authenticated principal or revoked grant
+        returns `continuity.wrong_recipient` with zero checkpoint leakage.
+        Strictly read-only: zero SQLite writes, zero cursor mutations, zero
+        audit rows and no API-key usage update. Missing, stale (>5 min or clock
+        backwards) and ahead client cursors yield bounded revalidation; at most
+        `maxRevalidationCheckpoints` (32) checkpoints are returned and
+        `truncated: true` marks more beyond the window. Expired captures are
+        omitted from returned copies only.
+      operationId: resumeContinuityHandoff
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ContinuityResumeRequest"
+      responses:
+        "200":
+          description: Permitted checkpoints, cursor and revalidation status.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ContinuityResumeEnvelope"
+        "400":
+          $ref: "#/components/responses/Error"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Error"
+        "409":
+          $ref: "#/components/responses/Conflict"
+  /v1/continuity/acknowledge:
+    post:
+      tags: [Continuity]
+      summary: Explicit delivery acknowledgment advancing a per-recipient cursor
+      description: |
+        Advances the stored per-recipient cursor only when `delivered: true`.
+        `delivered: false` rejects with retryable `continuity.not_delivered` and
+        zero cursor movement. Revision ahead of the stream head returns
+        `continuity.unknown_revision`. An older or repeated ack succeeds with
+        `advanced: false` and never regresses the cursor. Retained cursor
+        history is bounded independently of permanent append retry semantics.
+      operationId: acknowledgeContinuityDelivery
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ContinuityAcknowledgeRequest"
+      responses:
+        "200":
+          description: Cursor result.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ContinuityAcknowledgeEnvelope"
+        "400":
+          $ref: "#/components/responses/Error"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Error"
+        "409":
+          $ref: "#/components/responses/Conflict"
+  /v1/continuity/feedback:
+    post:
+      tags: [Continuity]
+      summary: Scoped idempotent review feedback without standing change
+      description: |
+        Accepts `used`, `known`, `irrelevant` or `outdated` as scoped idempotent
+        events keyed by `(scopeId, sessionId, turnId, issuer, kind)`. An
+        identical retry replays the result (`duplicate: true`); a changed target
+        under the same key rejects with `continuity.payload_conflict`. `outdated`
+        opens one deterministic review (`reviewId`); `standingChanged` is
+        always `false` and belief standing is never mutated.
+      operationId: recordContinuityFeedback
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ContinuityFeedbackRequest"
+      responses:
+        "200":
+          description: Feedback result.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ContinuityFeedbackEnvelope"
+        "400":
+          $ref: "#/components/responses/Error"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Error"
+        "409":
+          $ref: "#/components/responses/Conflict"
+  /v1/continuity/delete-capture:
+    post:
+      tags: [Continuity]
+      summary: Sender-only scrub of optional raw capture
+      description: |
+        Requires the checkpoint sender as principal with a current grant
+        (`continuity.unauthorized` otherwise). Scrubs `capture` from the stored
+        checkpoint while preserving the signed `captureCommitment`, original
+        `contentHash`, immutable ack and signature validity, plus a signed
+        `continuity.delete_capture` audit entry. Idempotent: an already absent
+        capture returns `deleted: false`. Unknown checkpoint returns
+        `continuity.unknown_checkpoint`.
+      operationId: deleteContinuityCapture
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ContinuityDeleteCaptureRequest"
+      responses:
+        "200":
+          description: Capture deletion result.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ContinuityDeleteCaptureEnvelope"
+        "400":
+          $ref: "#/components/responses/Error"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Error"
+        "409":
+          $ref: "#/components/responses/Conflict"
 components:
   securitySchemes:
     ApiKeyAuth:
@@ -14012,6 +14216,14 @@ components:
           description: |
             Additive `cortex/resolution@1` capability discovery
             (`{ schema: "cortex/resolution@1", supported: true }`).
+        continuity:
+          $ref: "#/components/schemas/ContinuityCapabilities"
+          description: |
+            Additive `cortex/continuity@1` capability discovery
+            (`schema`, `events`, `capture`, `maxRevalidationCheckpoints`).
+            `capture` is `false` by default; `events` always lists all four v1
+            event types. A missing block degrades to typed `unsupported`, never
+            `ok`.
         vision:
           type: object
           description: |
@@ -16799,3 +17011,544 @@ components:
         delivery:
           $ref: "#/components/schemas/WebhookDeliveryResult"
       additionalProperties: false
+    ContinuitySourceRef:
+      type: object
+      description: Scoped evidence reference carried by a checkpoint; never a copied conclusion.
+      required: [scopeId, evidenceId, contentHash]
+      properties:
+        scopeId:
+          type: string
+        evidenceId:
+          type: string
+        contentHash:
+          type: string
+          pattern: "^[0-9a-f]{64}$"
+        beliefId:
+          type: string
+      additionalProperties: false
+    ContinuityCapture:
+      type: object
+      description: Opt-in raw tool output with explicit consent, byte and TTL limits.
+      required: [kind, text, consent, expiresAt]
+      properties:
+        kind:
+          type: string
+          const: tool-output
+        text:
+          type: string
+          maxLength: 4096
+        consent:
+          type: boolean
+          const: true
+        expiresAt:
+          type: integer
+          description: UTC milliseconds; must expire after createdAt within one hour.
+      additionalProperties: false
+    ContinuityCheckpoint:
+      type: object
+      description: One signed single-scope handoff checkpoint (`cortex/continuity@1`).
+      required: [schema, checkpointId, scopeId, sessionId, turnId, sender, recipient, sequence, priorSequence, sourceRefs, unresolvedSettings, lastAcknowledgedRevision, actor, createdAt, captureCommitment, signature]
+      properties:
+        schema:
+          type: string
+          const: cortex/continuity@1
+        checkpointId:
+          type: string
+        scopeId:
+          type: string
+        sessionId:
+          type: string
+        turnId:
+          type: string
+        sender:
+          type: string
+        recipient:
+          type: string
+        sequence:
+          type: integer
+          minimum: 1
+        priorSequence:
+          type: integer
+          minimum: 0
+        sourceRefs:
+          type: array
+          maxItems: 32
+          items:
+            $ref: "#/components/schemas/ContinuitySourceRef"
+        unresolvedSettings:
+          type: array
+          maxItems: 32
+          items:
+            type: string
+        lastAcknowledgedRevision:
+          type: [integer, "null"]
+          minimum: 0
+        actor:
+          type: string
+          description: Must equal sender; bound by the Ed25519 signature with scopeId.
+        createdAt:
+          type: integer
+          description: UTC milliseconds.
+        captureCommitment:
+          type: [string, "null"]
+          description: Signed SHA-256 commitment to capture kind/text/consent/expiresAt, or explicit null.
+        capture:
+          $ref: "#/components/schemas/ContinuityCapture"
+        signature:
+          type: string
+      additionalProperties: false
+    ContinuityCapabilities:
+      type: object
+      description: Capability object advertised by `/v1/continuity/capabilities` and `/health` capabilities.continuity.
+      required: [schema, events, capture, maxRevalidationCheckpoints]
+      properties:
+        schema:
+          type: string
+          const: cortex/continuity@1
+        events:
+          type: array
+          minItems: 4
+          items:
+            type: string
+            enum: [checkpoint.append, handoff.resume, ack.advance, feedback.record]
+        capture:
+          type: boolean
+          description: Optional raw capture support; false by default (implicit capture disabled).
+        maxRevalidationCheckpoints:
+          type: integer
+          minimum: 1
+          maximum: 64
+          description: Bounded revalidation window, 32 by default.
+      additionalProperties: false
+    ContinuityUnsupported:
+      type: object
+      description: Typed degradation for an older daemon, schema mismatch or missing capability.
+      required: [success, status, reason, supportedSchema]
+      properties:
+        success:
+          type: boolean
+          const: true
+        status:
+          type: string
+          const: unsupported
+        reason:
+          type: string
+          enum: [older_daemon, schema_mismatch, missing_capability]
+        supportedSchema:
+          type: string
+          const: cortex/continuity@1
+        receivedSchema:
+          type: string
+      additionalProperties: true
+    ContinuityRejected:
+      type: object
+      description: Structured continuity rejection envelope.
+      required: [success, status, code, error, message, retryable]
+      properties:
+        success:
+          type: boolean
+          const: false
+        status:
+          type: string
+          const: rejected
+        code:
+          type: string
+          enum:
+            - continuity.invalid_request
+            - continuity.invalid_checkpoint
+            - continuity.invalid_capture
+            - continuity.invalid_feedback
+            - continuity.wrong_recipient
+            - continuity.unauthorized
+            - continuity.payload_conflict
+            - continuity.sequence_conflict
+            - continuity.signature_invalid
+            - continuity.scope_mismatch
+            - continuity.unknown_revision
+            - continuity.unknown_checkpoint
+            - continuity.not_delivered
+            - continuity.interrupted
+            - continuity.capture_expired
+        error:
+          type: string
+        message:
+          type: string
+        retryable:
+          type: boolean
+        details:
+          type: object
+          additionalProperties: true
+      additionalProperties: true
+    ContinuityCapabilitiesEnvelope:
+      oneOf:
+        - type: object
+          required: [success, status, capabilities]
+          properties:
+            success:
+              type: boolean
+              const: true
+            status:
+              type: string
+              const: ok
+            capabilities:
+              $ref: "#/components/schemas/ContinuityCapabilities"
+            schema:
+              type: string
+              const: cortex/continuity@1
+            events:
+              type: array
+              items:
+                type: string
+            capture:
+              type: boolean
+            maxRevalidationCheckpoints:
+              type: integer
+          additionalProperties: true
+        - $ref: "#/components/schemas/ContinuityUnsupported"
+    ContinuityAppendRequest:
+      type: object
+      required: [schema, checkpoint]
+      properties:
+        schema:
+          type: string
+          const: cortex/continuity@1
+        checkpoint:
+          $ref: "#/components/schemas/ContinuityCheckpoint"
+      additionalProperties: false
+    ContinuityAppendAck:
+      type: object
+      description: Immutable acknowledgment replayed exactly on identical retry.
+      required: [schema, key, scopeId, sessionId, turnId, sender, recipient, sequence, revision, contentHash, acceptedAt]
+      properties:
+        schema:
+          type: string
+          const: cortex/continuity@1
+        key:
+          type: string
+        scopeId:
+          type: string
+        sessionId:
+          type: string
+        turnId:
+          type: string
+        sender:
+          type: string
+        recipient:
+          type: string
+        sequence:
+          type: integer
+        revision:
+          type: integer
+          minimum: 1
+        contentHash:
+          type: string
+        acceptedAt:
+          type: integer
+          description: Server clock (`engine.now()`) UTC milliseconds.
+      additionalProperties: false
+    ContinuityAppendResult:
+      type: object
+      required: [ack, duplicate]
+      properties:
+        ack:
+          $ref: "#/components/schemas/ContinuityAppendAck"
+        duplicate:
+          type: boolean
+      additionalProperties: false
+    ContinuityAppendEnvelope:
+      oneOf:
+        - type: object
+          required: [success, status, result]
+          properties:
+            success:
+              type: boolean
+              const: true
+            status:
+              type: string
+              const: ok
+            result:
+              $ref: "#/components/schemas/ContinuityAppendResult"
+          additionalProperties: false
+        - $ref: "#/components/schemas/ContinuityUnsupported"
+        - $ref: "#/components/schemas/ContinuityRejected"
+    ContinuityCursor:
+      type: object
+      required: [revision, verifiedAt]
+      properties:
+        revision:
+          type: integer
+          minimum: 0
+        verifiedAt:
+          type: integer
+      additionalProperties: false
+    ContinuityResumeRequest:
+      type: object
+      required: [schema, scopeId, sessionId, principal, recipient, now]
+      properties:
+        schema:
+          type: string
+          const: cortex/continuity@1
+        scopeId:
+          type: string
+        sessionId:
+          type: string
+        principal:
+          type: string
+        recipient:
+          type: string
+        cursor:
+          oneOf:
+            - $ref: "#/components/schemas/ContinuityCursor"
+            - type: "null"
+        now:
+          type: integer
+      additionalProperties: false
+    ContinuityRevalidation:
+      type: object
+      required: [required, bounded]
+      properties:
+        required:
+          type: boolean
+        reason:
+          type: string
+          enum: [missing_cursor, stale_cursor, cursor_ahead]
+        bounded:
+          type: boolean
+      additionalProperties: false
+    ContinuityResumeResult:
+      type: object
+      required: [schema, scopeId, sessionId, recipient, headRevision, acknowledgedRevision, acknowledgedCursor, revalidation, truncated, checkpoints, unresolvedSettings]
+      properties:
+        schema:
+          type: string
+          const: cortex/continuity@1
+        scopeId:
+          type: string
+        sessionId:
+          type: string
+        recipient:
+          type: string
+        headRevision:
+          type: integer
+        acknowledgedRevision:
+          type: integer
+        acknowledgedCursor:
+          oneOf:
+            - $ref: "#/components/schemas/ContinuityCursor"
+            - type: "null"
+        revalidation:
+          $ref: "#/components/schemas/ContinuityRevalidation"
+        truncated:
+          type: boolean
+        checkpoints:
+          type: array
+          maxItems: 32
+          items:
+            $ref: "#/components/schemas/ContinuityCheckpoint"
+        unresolvedSettings:
+          type: array
+          items:
+            type: string
+      additionalProperties: false
+    ContinuityResumeEnvelope:
+      oneOf:
+        - type: object
+          required: [success, status, result]
+          properties:
+            success:
+              type: boolean
+              const: true
+            status:
+              type: string
+              const: ok
+            result:
+              $ref: "#/components/schemas/ContinuityResumeResult"
+          additionalProperties: false
+        - $ref: "#/components/schemas/ContinuityUnsupported"
+        - $ref: "#/components/schemas/ContinuityRejected"
+    ContinuityAcknowledgeRequest:
+      type: object
+      required: [schema, scopeId, sessionId, principal, recipient, revision, delivered, now]
+      properties:
+        schema:
+          type: string
+          const: cortex/continuity@1
+        scopeId:
+          type: string
+        sessionId:
+          type: string
+        principal:
+          type: string
+        recipient:
+          type: string
+        revision:
+          type: integer
+          minimum: 1
+        delivered:
+          type: boolean
+        now:
+          type: integer
+      additionalProperties: false
+    ContinuityAcknowledgeResult:
+      type: object
+      required: [schema, scopeId, sessionId, recipient, revision, advanced, cursor]
+      properties:
+        schema:
+          type: string
+          const: cortex/continuity@1
+        scopeId:
+          type: string
+        sessionId:
+          type: string
+        recipient:
+          type: string
+        revision:
+          type: integer
+        advanced:
+          type: boolean
+        cursor:
+          $ref: "#/components/schemas/ContinuityCursor"
+      additionalProperties: false
+    ContinuityAcknowledgeEnvelope:
+      oneOf:
+        - type: object
+          required: [success, status, result]
+          properties:
+            success:
+              type: boolean
+              const: true
+            status:
+              type: string
+              const: ok
+            result:
+              $ref: "#/components/schemas/ContinuityAcknowledgeResult"
+          additionalProperties: false
+        - $ref: "#/components/schemas/ContinuityUnsupported"
+        - $ref: "#/components/schemas/ContinuityRejected"
+    ContinuityFeedbackEvent:
+      type: object
+      required: [schema, scopeId, sessionId, turnId, issuer, kind, target, createdAt]
+      properties:
+        schema:
+          type: string
+          const: cortex/continuity@1
+        scopeId:
+          type: string
+        sessionId:
+          type: string
+        turnId:
+          type: string
+        issuer:
+          type: string
+        kind:
+          type: string
+          enum: [used, known, irrelevant, outdated]
+        target:
+          $ref: "#/components/schemas/ContinuitySourceRef"
+        createdAt:
+          type: integer
+      additionalProperties: false
+    ContinuityFeedbackRequest:
+      type: object
+      required: [schema, principal, event]
+      properties:
+        schema:
+          type: string
+          const: cortex/continuity@1
+        principal:
+          type: string
+        event:
+          $ref: "#/components/schemas/ContinuityFeedbackEvent"
+      additionalProperties: false
+    ContinuityFeedbackResult:
+      type: object
+      required: [schema, key, duplicate, kind, reviewOpened, standingChanged]
+      properties:
+        schema:
+          type: string
+          const: cortex/continuity@1
+        key:
+          type: string
+        duplicate:
+          type: boolean
+        kind:
+          type: string
+          enum: [used, known, irrelevant, outdated]
+        reviewOpened:
+          type: boolean
+        reviewId:
+          type: string
+        standingChanged:
+          type: boolean
+          const: false
+      additionalProperties: false
+    ContinuityFeedbackEnvelope:
+      oneOf:
+        - type: object
+          required: [success, status, result]
+          properties:
+            success:
+              type: boolean
+              const: true
+            status:
+              type: string
+              const: ok
+            result:
+              $ref: "#/components/schemas/ContinuityFeedbackResult"
+          additionalProperties: false
+        - $ref: "#/components/schemas/ContinuityUnsupported"
+        - $ref: "#/components/schemas/ContinuityRejected"
+    ContinuityDeleteCaptureRequest:
+      type: object
+      required: [schema, scopeId, sessionId, turnId, sender, principal, now]
+      properties:
+        schema:
+          type: string
+          const: cortex/continuity@1
+        scopeId:
+          type: string
+        sessionId:
+          type: string
+        turnId:
+          type: string
+        sender:
+          type: string
+        principal:
+          type: string
+        now:
+          type: integer
+      additionalProperties: false
+    ContinuityDeleteCaptureResult:
+      type: object
+      required: [schema, scopeId, sessionId, turnId, sender, deleted]
+      properties:
+        schema:
+          type: string
+          const: cortex/continuity@1
+        scopeId:
+          type: string
+        sessionId:
+          type: string
+        turnId:
+          type: string
+        sender:
+          type: string
+        deleted:
+          type: boolean
+      additionalProperties: false
+    ContinuityDeleteCaptureEnvelope:
+      oneOf:
+        - type: object
+          required: [success, status, result]
+          properties:
+            success:
+              type: boolean
+              const: true
+            status:
+              type: string
+              const: ok
+            result:
+              $ref: "#/components/schemas/ContinuityDeleteCaptureResult"
+          additionalProperties: false
+        - $ref: "#/components/schemas/ContinuityUnsupported"
+        - $ref: "#/components/schemas/ContinuityRejected"

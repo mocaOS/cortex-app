@@ -77,6 +77,14 @@ import {
   type BeliefRecord,
   type CompileSkillOptions,
   type ConflictResolutionAction,
+  type ContinuityAcknowledgeRequest,
+  type ContinuityAppendRequest,
+  type ContinuityCallContext,
+  type ContinuityCapabilitiesOutcome,
+  type ContinuityDeleteCaptureRequest,
+  type ContinuityFeedbackRequest,
+  type ContinuityOutcome,
+  type ContinuityResumeRequest,
   type CortexEngine,
   type CreateWorkOrderInput,
   type DerivationEdge,
@@ -5327,7 +5335,11 @@ export function deriveCapabilities(
       : provided;
     const withRoles =
       Object.keys(additive).length > 0 ? { ...withLiveReranker, ...additive } : withLiveReranker;
-    const withResolution = { ...withRoles, resolution: resolutionCapability(true) };
+    const withResolution = {
+      ...withRoles,
+      resolution: resolutionCapability(true),
+      continuity: ctx.engine.continuity.advertisedCapabilities(),
+    };
     if (provided.lazyEnrich !== undefined || lazyView.enabled) {
       return { ...withResolution, lazyEnrich: { ...lazyView } };
     }
@@ -5385,6 +5397,8 @@ export function deriveCapabilities(
     lazyEnrich: { ...lazyView },
     // Additive `cortex/resolution@1` capability discovery.
     resolution: resolutionCapability(true),
+    // Additive `cortex/continuity@1` capability discovery (capture off by default).
+    continuity: ctx.engine.continuity.advertisedCapabilities(),
     // Additive, zero-syscall role blocks (vision mode/verdict, Docling config).
     ...roleCapabilities(ctx, true),
   };
@@ -14325,6 +14339,110 @@ function pruneFromPayload(
 // HTTP router
 // ---------------------------------------------------------------------------
 
+// ---------------------------------------------------------------------------
+// Wave 54 continuity lifecycle (`cortex/continuity@1`)
+// ---------------------------------------------------------------------------
+
+function continuityCodeHttpStatus(code: string): number {
+  if (code === "continuity.unauthorized" || code === "continuity.wrong_recipient") {
+    return 403;
+  }
+  if (
+    code === "continuity.payload_conflict" ||
+    code === "continuity.sequence_conflict" ||
+    code === "continuity.unknown_revision" ||
+    code === "continuity.unknown_checkpoint" ||
+    code === "continuity.not_delivered" ||
+    code === "continuity.capture_expired"
+  ) {
+    return 409;
+  }
+  if (code === "continuity.interrupted") return 503;
+  return 400;
+}
+
+function continuityCapabilitiesResponse(
+  outcome: ContinuityCapabilitiesOutcome,
+): Response {
+  if (outcome.status === "ok") {
+    return jsonResponse({
+      success: true,
+      status: "ok",
+      capabilities: outcome.capabilities,
+      ...outcome.capabilities,
+    });
+  }
+  return jsonResponse({
+    success: true,
+    status: "unsupported",
+    reason: outcome.reason,
+    supportedSchema: outcome.supportedSchema,
+    ...(outcome.receivedSchema !== undefined
+      ? { receivedSchema: outcome.receivedSchema }
+      : {}),
+  });
+}
+
+function continuityOperationResponse<T>(
+  outcome: ContinuityOutcome<T>,
+): Response {
+  if (outcome.status === "ok") {
+    return jsonResponse({
+      success: true,
+      status: "ok",
+      result: outcome.result,
+    });
+  }
+  if (outcome.status === "unsupported") {
+    return jsonResponse({
+      success: true,
+      status: "unsupported",
+      reason: outcome.reason,
+      supportedSchema: outcome.supportedSchema,
+      ...(outcome.receivedSchema !== undefined
+        ? { receivedSchema: outcome.receivedSchema }
+        : {}),
+    });
+  }
+  return jsonResponse(
+    {
+      success: false,
+      status: "rejected",
+      code: outcome.code,
+      error: `${outcome.code}: ${outcome.message}`,
+      message: outcome.message,
+      retryable: outcome.retryable,
+      ...(outcome.details !== undefined ? { details: outcome.details } : {}),
+    },
+    continuityCodeHttpStatus(outcome.code),
+  );
+}
+
+function continuityCallContext(
+  ctx: CortexHttpContext,
+  auth: RequestAuth,
+): ContinuityCallContext {
+  if (auth.mode === "scoped" && auth.record?.principalId) {
+    return { authenticatedPrincipal: auth.record.principalId };
+  }
+  return { authenticatedPrincipal: ctx.signer.principalId };
+}
+
+function continuityPayloadScope(payload: JsonObject, kind: string): string | undefined {
+  if (kind === "append") {
+    const checkpoint = isPlainObject(payload["checkpoint"]) ? payload["checkpoint"] : undefined;
+    const scopeId = checkpoint?.["scopeId"];
+    return typeof scopeId === "string" ? scopeId : undefined;
+  }
+  if (kind === "feedback") {
+    const event = isPlainObject(payload["event"]) ? payload["event"] : undefined;
+    const scopeId = event?.["scopeId"];
+    return typeof scopeId === "string" ? scopeId : undefined;
+  }
+  const scopeId = payload["scopeId"];
+  return typeof scopeId === "string" ? scopeId : undefined;
+}
+
 async function impactRoutePayload(
   request: Request,
   url: URL,
@@ -14742,8 +14860,12 @@ async function dispatch(
       scopeHint,
       // `/health` is a pure probe: authenticate with `recordUsage: false` so a
       // load balancer or systemd watchdog can never execute `UPDATE api_keys`
-      // (and never take a SQLite WAL write lock) just to learn liveness.
-      path === "/health" ? { recordUsage: false } : undefined,
+      // (and never take a SQLite WAL write lock) just to learn liveness. The
+      // same zero-write rule applies to continuity capabilities and resume,
+      // which are strictly read-only by contract.
+      path === "/health" || path.startsWith("/v1/continuity/")
+        ? { recordUsage: false }
+        : undefined,
     );
     if (!result.ok) {
       return jsonResponse(
@@ -14847,6 +14969,12 @@ async function dispatch(
         "POST /v1/impact/first-read",
         "POST /v1/impact/read",
         "GET /v1/impact/freshness",
+        "GET /v1/continuity/capabilities",
+        "POST /v1/continuity/append",
+        "POST /v1/continuity/resume",
+        "POST /v1/continuity/acknowledge",
+        "POST /v1/continuity/feedback",
+        "POST /v1/continuity/delete-capture",
         "POST /v1/ingest/batch",
         "POST /v1/ingest/dir",
         "GET /v1/ingest/status",
@@ -14889,6 +15017,71 @@ async function dispatch(
   if (path === "/v1/warmup/status") {
     if (method !== "GET" && method !== "HEAD") return methodNotAllowed(path, method);
     return jsonResponse(warmupStatusBody(ctx, requestAuth));
+  }
+
+  if (path === "/v1/continuity/capabilities") {
+    if (method !== "GET" && method !== "HEAD") return methodNotAllowed(path, method);
+    return continuityCapabilitiesResponse(await ctx.engine.continuity.capabilities());
+  }
+
+  if (path === "/v1/continuity/append") {
+    if (method !== "POST") return methodNotAllowed(path, method);
+    const payload = await readJsonBody(request, limit);
+    const rawScope = continuityPayloadScope(payload, "append");
+    if (rawScope !== undefined) assertAuthAllowsScope(requestAuth, rawScope);
+    const outcome = await ctx.engine.continuity.append(
+      payload as unknown as ContinuityAppendRequest,
+      continuityCallContext(ctx, requestAuth),
+    );
+    return continuityOperationResponse(outcome);
+  }
+
+  if (path === "/v1/continuity/resume") {
+    if (method !== "POST") return methodNotAllowed(path, method);
+    const payload = await readJsonBody(request, limit);
+    const rawScope = continuityPayloadScope(payload, "resume");
+    if (rawScope !== undefined) assertAuthAllowsScope(requestAuth, rawScope);
+    const outcome = await ctx.engine.continuity.resume(
+      payload as unknown as ContinuityResumeRequest,
+      continuityCallContext(ctx, requestAuth),
+    );
+    return continuityOperationResponse(outcome);
+  }
+
+  if (path === "/v1/continuity/acknowledge") {
+    if (method !== "POST") return methodNotAllowed(path, method);
+    const payload = await readJsonBody(request, limit);
+    const rawScope = continuityPayloadScope(payload, "acknowledge");
+    if (rawScope !== undefined) assertAuthAllowsScope(requestAuth, rawScope);
+    const outcome = await ctx.engine.continuity.acknowledge(
+      payload as unknown as ContinuityAcknowledgeRequest,
+      continuityCallContext(ctx, requestAuth),
+    );
+    return continuityOperationResponse(outcome);
+  }
+
+  if (path === "/v1/continuity/feedback") {
+    if (method !== "POST") return methodNotAllowed(path, method);
+    const payload = await readJsonBody(request, limit);
+    const rawScope = continuityPayloadScope(payload, "feedback");
+    if (rawScope !== undefined) assertAuthAllowsScope(requestAuth, rawScope);
+    const outcome = await ctx.engine.continuity.feedback(
+      payload as unknown as ContinuityFeedbackRequest,
+      continuityCallContext(ctx, requestAuth),
+    );
+    return continuityOperationResponse(outcome);
+  }
+
+  if (path === "/v1/continuity/delete-capture") {
+    if (method !== "POST") return methodNotAllowed(path, method);
+    const payload = await readJsonBody(request, limit);
+    const rawScope = continuityPayloadScope(payload, "delete-capture");
+    if (rawScope !== undefined) assertAuthAllowsScope(requestAuth, rawScope);
+    const outcome = await ctx.engine.continuity.deleteCapture(
+      payload as unknown as ContinuityDeleteCaptureRequest,
+      continuityCallContext(ctx, requestAuth),
+    );
+    return continuityOperationResponse(outcome);
   }
 
   if (path === "/v1/impact/preview") {

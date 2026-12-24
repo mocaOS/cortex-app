@@ -53,6 +53,7 @@ import {
   type RerankResult,
   type Reranker,
   type ResolutionCapability,
+  type ContinuityCapabilities,
 } from "@mocaos/cortex-core";
 
 export type CliEnv = Record<string, string | undefined>;
@@ -116,6 +117,8 @@ export interface StackCapabilities {
   };
   /** Additive `cortex/resolution@1` capability discovery. */
   resolution?: ResolutionCapability;
+  /** Additive `cortex/continuity@1` capability discovery. */
+  continuity?: ContinuityCapabilities;
 }
 
 export interface ModelStackSummary {

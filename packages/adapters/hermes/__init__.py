@@ -73,6 +73,7 @@ Design contract (verified against ``agent/memory_provider.py`` at HEAD):
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import importlib.util
 import inspect
@@ -89,7 +90,7 @@ import unicodedata
 import urllib.parse
 from collections import OrderedDict
 from pathlib import Path
-from typing import Any, Dict, List, Mapping, Optional, Sequence
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 logger = logging.getLogger(__name__)
 
@@ -102,6 +103,12 @@ __all__ = [
     "HERMES_RUNTIME",
     "CHECKPOINT_API_VERSION",
     "PLUGIN_DIR",
+    "CONTINUITY_SCHEMA",
+    "CONTINUITY_EVENT_TYPES",
+    "ContinuityWireTransport",
+    "ClientContinuityBackend",
+    "continuity_capabilities_v1",
+    "negotiate_continuity_capabilities",
 ]
 
 PLUGIN_DIR = Path(__file__).resolve().parent
@@ -289,6 +296,12 @@ CortexConfig = _client_module.CortexConfig
 CortexError = _client_module.CortexError
 format_tier_advice = _client_module.format_tier_advice
 is_loopback_url = _client_module.is_loopback_url
+CONTINUITY_SCHEMA = _client_module.CONTINUITY_SCHEMA
+CONTINUITY_EVENT_TYPES = _client_module.CONTINUITY_EVENT_TYPES
+ContinuityWireTransport = _client_module.ContinuityWireTransport
+ClientContinuityBackend = _client_module.ClientContinuityBackend
+continuity_capabilities_v1 = _client_module.continuity_capabilities_v1
+negotiate_continuity_capabilities = _client_module.negotiate_continuity_capabilities
 
 
 def _load_config_schema() -> Any:
@@ -1122,9 +1135,22 @@ class CortexMemoryProvider(MemoryProvider):
 
     pre_compress_checkpoint_api_version = CHECKPOINT_API_VERSION
 
-    def __init__(self) -> None:
+    def __init__(self, *, continuity_transport: Any = None) -> None:
         # All state is instance-scoped on purpose (multiplexed gateways).
         self._client: Optional[CortexClient] = None
+        # W54 §6.1 continuity transport (injected at the provider boundary; no
+        # implicit capability probe or network call on initialize/switch absent
+        # an injected transport).
+        self._continuity_constructor_transport: Any = continuity_transport
+        self._continuity_transport: Optional[ContinuityWireTransport] = None
+        self._continuity_scope_id: str = ""
+        self._continuity_principal: str = ""
+        self._continuity_recipient: str = ""
+        self._continuity_now: Optional[Any] = None
+        self._continuity_auto_resume: bool = True
+        self._continuity_cursors: Dict[Tuple[str, str, str], Dict[str, Any]] = {}
+        self.last_continuity_resume: Optional[Dict[str, Any]] = None
+        self.last_continuity_append: Optional[Dict[str, Any]] = None
         self._session_id = ""
         self._hermes_home = ""
         self._agent_context = "primary"
@@ -1355,8 +1381,32 @@ class CortexMemoryProvider(MemoryProvider):
         self._cwd = str(kwargs.get("cwd") or "").strip()
         self._resumed = bool(kwargs.get("resumed"))
         self._notice_callback = kwargs.get("notice_callback")
+        self._continuity_scope_id = str(
+            kwargs.get("continuity_scope_id")
+            or kwargs.get("continuity_scope")
+            or ""
+        ).strip()
+        self._continuity_principal = str(
+            kwargs.get("continuity_principal")
+            or self._agent_identity
+            or self._user_id
+            or ""
+        ).strip()
+        self._continuity_recipient = str(
+            kwargs.get("continuity_recipient") or self._continuity_principal or ""
+        ).strip()
+        now_fn = kwargs.get("continuity_now") or kwargs.get("clock")
+        self._continuity_now = now_fn if callable(now_fn) else None
+        self._continuity_auto_resume = bool(kwargs.get("continuity_auto_resume", True))
+        self._continuity_cursors = {}
+        self.last_continuity_resume = None
+        self.last_continuity_append = None
         self._reset_erasure_state()
         self._bind_client()
+        if "continuity_transport" in kwargs:
+            self.set_continuity_transport(kwargs.get("continuity_transport"))
+        elif self._continuity_constructor_transport is not None:
+            self.set_continuity_transport(self._continuity_constructor_transport)
         self._load_checkpoints()
         logger.info(
             "cortex memory provider: context=%s scope=%s transport=%s",
@@ -1373,7 +1423,7 @@ class CortexMemoryProvider(MemoryProvider):
         reset: bool = False,
         rewound: bool = False,
         **kwargs: Any,
-    ) -> None:
+    ) -> Optional[Dict[str, Any]]:
         self._session_id = str(new_session_id or "")
         if parent_session_id:
             self._parent_session_id = str(parent_session_id)
@@ -1384,6 +1434,170 @@ class CortexMemoryProvider(MemoryProvider):
                 self._prefetch_cache.clear()
                 self._prefetch_order.clear()
             self._status["state"] = "idle"
+        if self._continuity_transport is not None and self._continuity_auto_resume:
+            return self.continuity_resume_session(self._session_id)
+        return None
+
+    # -- W54 §6.1 continuity transport (cortex/continuity@1) -----------------
+
+    def set_continuity_transport(self, transport: Any) -> None:
+        """Bind an injectable sync/async continuity transport at the provider seam.
+
+        Accepts an exact camelCase ``ContinuityTransport`` backend (sync or
+        async methods), a callable ``(method, payload) -> outcome``, a
+        ``ContinuityWireTransport`` instance, a ``CortexClient``, or the
+        sentinel ``"client"`` to adapt the provider's existing client. Pure
+        binding: no capability probe or network call is made here.
+        """
+        self._continuity_cursors = {}
+        self.last_continuity_resume = None
+        self.last_continuity_append = None
+        if transport is None:
+            self._continuity_transport = None
+            return
+        if isinstance(transport, ContinuityWireTransport):
+            self._continuity_transport = transport
+            return
+        if transport is True or (
+            isinstance(transport, str) and transport.strip().lower() == "client"
+        ):
+            client = self._bind_client()
+            self._continuity_transport = ContinuityWireTransport(
+                ClientContinuityBackend(client)
+            )
+            return
+        if isinstance(transport, CortexClient):
+            self._continuity_transport = ContinuityWireTransport(
+                ClientContinuityBackend(transport)
+            )
+            return
+        self._continuity_transport = ContinuityWireTransport(transport)
+
+    def continuity_transport(self) -> Optional[ContinuityWireTransport]:
+        return self._continuity_transport
+
+    @staticmethod
+    def _continuity_missing_outcome() -> Dict[str, Any]:
+        return {
+            "status": "unsupported",
+            "reason": "missing_capability",
+            "supportedSchema": CONTINUITY_SCHEMA,
+        }
+
+    def _continuity_invoke(self, method: str, payload: Any = None) -> Dict[str, Any]:
+        transport = self._continuity_transport
+        if transport is None:
+            return self._continuity_missing_outcome()
+        try:
+            if method == "capabilities":
+                return transport.capabilities()
+            if method == "deleteCapture":
+                return transport.deleteCapture(payload)
+            return getattr(transport, method)(payload)
+        except Exception as exc:  # pragma: no cover - transport wrapper catches
+            return {
+                "status": "rejected",
+                "code": "continuity.invalid_request",
+                "message": self._redact(str(exc)),
+                "retryable": False,
+            }
+
+    def continuity_capabilities(self) -> Dict[str, Any]:
+        return self._continuity_invoke("capabilities")
+
+    def continuity_append(self, request: Mapping[str, Any]) -> Dict[str, Any]:
+        outcome = self._continuity_invoke("append", request)
+        self.last_continuity_append = outcome
+        return outcome
+
+    def _store_continuity_cursor(
+        self,
+        request: Any,
+        result: Any,
+        cursor_key: str,
+    ) -> None:
+        if not isinstance(result, Mapping):
+            return
+        cursor = result.get(cursor_key)
+        if not isinstance(cursor, Mapping):
+            return
+        source = request if isinstance(request, Mapping) else {}
+        scope_id = str(result.get("scopeId") or source.get("scopeId") or "")
+        session_id = str(result.get("sessionId") or source.get("sessionId") or "")
+        recipient = str(result.get("recipient") or source.get("recipient") or "")
+        if not scope_id or not session_id or not recipient:
+            return
+        self._continuity_cursors[(scope_id, session_id, recipient)] = copy.deepcopy(
+            dict(cursor)
+        )
+
+    def continuity_resume(self, request: Mapping[str, Any]) -> Dict[str, Any]:
+        outcome = self._continuity_invoke("resume", request)
+        self.last_continuity_resume = outcome
+        if outcome.get("status") == "ok":
+            self._store_continuity_cursor(
+                request, outcome.get("result"), "acknowledgedCursor"
+            )
+        return outcome
+
+    def continuity_acknowledge(self, request: Mapping[str, Any]) -> Dict[str, Any]:
+        outcome = self._continuity_invoke("acknowledge", request)
+        if outcome.get("status") == "ok":
+            self._store_continuity_cursor(request, outcome.get("result"), "cursor")
+        return outcome
+
+    def continuity_feedback(self, request: Mapping[str, Any]) -> Dict[str, Any]:
+        return self._continuity_invoke("feedback", request)
+
+    def continuity_delete_capture(self, request: Mapping[str, Any]) -> Dict[str, Any]:
+        return self._continuity_invoke("deleteCapture", request)
+
+    def continuity_deleteCapture(self, request: Mapping[str, Any]) -> Dict[str, Any]:
+        return self.continuity_delete_capture(request)
+
+    def _continuity_now_ms(self) -> int:
+        clock = self._continuity_now
+        value = clock() if callable(clock) else int(time.time() * 1000)
+        return int(value)
+
+    def continuity_resume_session(
+        self, session_id: Optional[str] = None
+    ) -> Optional[Dict[str, Any]]:
+        """Resume the current/new session through the shared continuity contract.
+
+        Sends exactly one camelCase ``resume`` request with the cached explicit
+        acknowledgment cursor (or ``null`` for bounded revalidation). Returns
+        ``None`` when no transport/identity is configured, or when an unsupported
+        outcome was already cached (in which case zero backend calls are made).
+        """
+        transport = self._continuity_transport
+        if transport is None:
+            return None
+        sid = str(session_id if session_id is not None else self._session_id or "")
+        principal = (
+            self._continuity_principal or self._agent_identity or self._user_id or ""
+        ).strip()
+        recipient = (self._continuity_recipient or principal).strip()
+        if not sid or not principal or not recipient:
+            return None
+        try:
+            scope_id = (
+                self._continuity_scope_id
+                or self._effective_write_scope(self._bind_client())
+            )
+        except Exception:  # pragma: no cover - defensive
+            scope_id = self._continuity_scope_id or "private"
+        cursor = self._continuity_cursors.get((scope_id, sid, recipient))
+        request: Dict[str, Any] = {
+            "schema": CONTINUITY_SCHEMA,
+            "scopeId": scope_id,
+            "sessionId": sid,
+            "principal": principal,
+            "recipient": recipient,
+            "cursor": copy.deepcopy(cursor) if isinstance(cursor, Mapping) else None,
+            "now": self._continuity_now_ms(),
+        }
+        return self.continuity_resume(request)
 
     def _reset_erasure_state(self) -> None:
         """Clear per-turn/per-session erasure bookkeeping."""

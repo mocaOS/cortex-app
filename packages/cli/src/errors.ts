@@ -166,6 +166,20 @@ export function httpStatusForCode(code: string): number {
   }
   if (code === "impact.preview_forbidden" || code === "impact.preview_scope_mismatch") return 403;
   if (code === "impact.register_unavailable") return 503;
+  // Wave 54 continuity lifecycle outcomes.
+  if (code === "continuity.unauthorized" || code === "continuity.wrong_recipient") return 403;
+  if (
+    code === "continuity.payload_conflict" ||
+    code === "continuity.sequence_conflict" ||
+    code === "continuity.unknown_revision" ||
+    code === "continuity.unknown_checkpoint" ||
+    code === "continuity.not_delivered" ||
+    code === "continuity.capture_expired"
+  ) {
+    return 409;
+  }
+  if (code === "continuity.interrupted") return 503;
+  if (code.startsWith("continuity.")) return 400;
   if (
     code === "impact.invalid_request" ||
     code === "impact.mutation_unsupported" ||

@@ -419,6 +419,10 @@ export type AuditEntryType =
   | "intent.create"
   | "handoff.create"
   | "sync.import"
+  | "continuity.append"
+  | "continuity.ack"
+  | "continuity.feedback"
+  | "continuity.delete_capture"
   | "rebuild";
 
 export interface AuditEntry {
@@ -1776,6 +1780,11 @@ export interface CortexEngineOptions {
   repairPaused?: boolean;
   /** Alias for `repairPaused`. */
   pauseRepair?: boolean;
+  /**
+   * Additive Wave 54 continuity transport options (capture off by default,
+   * grants, clock, bounded revalidation and cursor-history retention).
+   */
+  continuity?: import("./continuity.ts").ContinuityEngineTransportOptions;
   /** Clock injection for deterministic tests. */
   now?: () => number;
   /** Optional decision model for write-time injection/contradiction screening. */

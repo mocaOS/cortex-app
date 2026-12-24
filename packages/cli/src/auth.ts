@@ -129,6 +129,16 @@ export function requiredRoleForHttp(method: string, path: string): ApiKeyRole {
   }
   if (route === "/v1/skills/compile") return "read";
 
+  // Continuity capabilities and resume are read-only; every other lifecycle
+  // operation writes governed continuity state.
+  if (
+    route === "/v1/continuity/capabilities" ||
+    route === "/v1/continuity/resume"
+  ) {
+    return "read";
+  }
+  if (route.startsWith("/v1/continuity/")) return "write";
+
   // Impact preview/first-read are pure reads; confirm/cancel use write.
   if (
     route === "/v1/impact/preview" ||

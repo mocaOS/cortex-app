@@ -26,6 +26,7 @@ import {
   verifySignature,
   type BeliefKind,
   type BeliefOperation,
+  type ContinuityTransport,
   type GraphInspectQuery,
   type PrincipalKeypair,
   type RecallResponse,
@@ -40,6 +41,16 @@ import {
 // re-exported, so the published `@mocaos/cortex-pi` declarations do not leak
 // the unpublished `@mocaos/cortex-feeders` specifier.
 import { GitFeeder, detectGitRepoLayout } from "@mocaos/cortex-feeders";
+
+import {
+  PiContinuityAdapter,
+  piContinuityWarningLine,
+  type PiContinuityCheckpointInput,
+  type PiContinuityExtensionEvent,
+  type PiContinuityResumeSuccess,
+  type PiContinuityWarningInput,
+  type PiContinuityWarningOutcome,
+} from "./continuity.ts";
 
 import type {
   AgentToolResult,
@@ -224,6 +235,27 @@ export interface CortexPiExtensionOptions {
   logger?: CortexPiLogger;
   /** Clock injection, forwarded to a locally opened engine. */
   now?: () => number;
+  /**
+   * Additive W54 continuity transport. When omitted, the extension makes no
+   * continuity calls and behaves exactly as before.
+   */
+  continuityTransport?: ContinuityTransport;
+  /** Outgoing checkpoint recipient; defaults to the bound principal ID. */
+  continuityRecipient?: string;
+  /** Deterministic turn ID for a recorded compaction checkpoint. */
+  continuityTurnId?: (evidence: {
+    id: string;
+    sourceClass: string;
+    recordedAt: number;
+  }) => string;
+  /** Sourced decisions evaluated before each agent start. */
+  continuityWarnings?:
+    | readonly PiContinuityWarningInput[]
+    | (() => readonly PiContinuityWarningInput[]);
+  /** Additive observer for typed continuity lifecycle outcomes. */
+  onContinuityEvent?: (event: PiContinuityExtensionEvent) => void;
+  /** Called after a continuity adapter is bound on session_start. */
+  onContinuityAdapter?: (adapter: PiContinuityAdapter) => void | Promise<void>;
 }
 
 interface BufferedTurn {
@@ -260,6 +292,11 @@ interface ExtensionState {
   emittedWorkOrders: Set<string>;
   /** Detached cold-repo auto-seed; never awaited by `session_start`. */
   autoSeedPromise?: Promise<void>;
+  /** W54 continuity adapter bound for the active Pi session, if injected. */
+  continuity?: PiContinuityAdapter;
+  continuitySequence: number;
+  continuityTurnInputs: Map<string, PiContinuityCheckpointInput>;
+  continuityResume?: PiContinuityResumeSuccess;
 }
 
 interface BoundCortex {
@@ -299,6 +336,18 @@ interface BoundOptions {
   autoSeedExclude?: readonly string[];
   logger: CortexPiLogger;
   now?: () => number;
+  continuityTransport?: ContinuityTransport;
+  continuityRecipient?: string;
+  continuityTurnId?: (evidence: {
+    id: string;
+    sourceClass: string;
+    recordedAt: number;
+  }) => string;
+  continuityWarnings?:
+    | readonly PiContinuityWarningInput[]
+    | (() => readonly PiContinuityWarningInput[]);
+  onContinuityEvent?: (event: PiContinuityExtensionEvent) => void;
+  onContinuityAdapter?: (adapter: PiContinuityAdapter) => void | Promise<void>;
 }
 
 /**
@@ -324,6 +373,8 @@ export function createCortexExtension(
     deliveredDeltas: new Set(),
     bufferedTurns: [],
     emittedWorkOrders: new Set(),
+    continuitySequence: 0,
+    continuityTurnInputs: new Map(),
   };
 
   return (pi: ExtensionAPI): void => {
@@ -371,6 +422,42 @@ async function onSessionStart(
     state.currentPrompt = undefined;
     state.deliveredDeltas.clear();
     state.identityError = undefined;
+
+    state.continuity = undefined;
+    state.continuityResume = undefined;
+    state.continuitySequence = 0;
+    state.continuityTurnInputs = new Map();
+    if (config.continuityTransport) {
+      const adapter = new PiContinuityAdapter({
+        transport: config.continuityTransport,
+        principal,
+        scopeId: writeScopeId,
+        sessionId: state.sessionKey,
+        now: () => engine.now(),
+      });
+      state.continuity = adapter;
+      try {
+        const capabilities = await adapter.capabilities();
+        emitContinuityEvent(config, { type: "capabilities", outcome: capabilities });
+        const resume = await adapter.resume({
+          cursor: null,
+          now: engine.now(),
+        });
+        emitContinuityEvent(config, { type: "resume", outcome: resume });
+        if (resume.status === "ok") {
+          state.continuityResume = resume.result;
+          for (const checkpoint of resume.result.checkpoints) {
+            state.continuitySequence = Math.max(
+              state.continuitySequence,
+              checkpoint.sequence,
+            );
+          }
+        }
+        if (config.onContinuityAdapter) await config.onContinuityAdapter(adapter);
+      } catch (error) {
+        config.logger("cortex-pi: continuity session_start failed", error);
+      }
+    }
 
     // Opt-in, detached: the layout probe and the feeder sync both run off the
     // `session_start` path, so a cold repository never delays a run.
@@ -471,6 +558,57 @@ async function seedColdRepo(config: BoundOptions, bound: BoundCortex): Promise<v
   );
 }
 
+function emitContinuityEvent(
+  config: BoundOptions,
+  event: PiContinuityExtensionEvent,
+): void {
+  if (!config.onContinuityEvent) return;
+  try {
+    config.onContinuityEvent(event);
+  } catch (error) {
+    config.logger("cortex-pi: continuity event observer failed", error);
+  }
+}
+
+function collectContinuityWarnings(
+  state: ExtensionState,
+  config: BoundOptions,
+): string[] {
+  const adapter = state.continuity;
+  const configured = config.continuityWarnings;
+  if (!adapter || !configured) return [];
+  let inputs: readonly PiContinuityWarningInput[];
+  try {
+    inputs = typeof configured === "function" ? configured() : configured;
+  } catch (error) {
+    config.logger("cortex-pi: continuity warnings failed", error);
+    return [];
+  }
+  const lines: string[] = [];
+  for (const input of inputs) {
+    const outcome = adapter.evaluateWarning(input);
+    emitContinuityEvent(config, { type: "warning", outcome });
+    if (outcome.show && outcome.warning) {
+      lines.push(piContinuityWarningLine(outcome.warning));
+    }
+  }
+  return lines;
+}
+
+function mergeFencedWarnings(
+  block: string | undefined,
+  warningLines: readonly string[],
+): string | undefined {
+  if (warningLines.length === 0) return block;
+  if (!block) return `${FENCE_OPEN}\n${warningLines.join("\n")}\n${FENCE_CLOSE}`;
+  const lines = block.split("\n");
+  if (lines[lines.length - 1] === FENCE_CLOSE) {
+    lines.splice(lines.length - 1, 0, ...warningLines);
+    return lines.join("\n");
+  }
+  return `${block}\n${warningLines.join("\n")}`;
+}
+
 function onBeforeAgentStart(
   state: ExtensionState,
   config: BoundOptions,
@@ -479,13 +617,37 @@ function onBeforeAgentStart(
   const prompt = (event.prompt ?? textOf(event.message) ?? "").trim();
   if (prompt.length === 0) return Promise.resolve(undefined);
   state.currentPrompt = prompt;
+  const warningLines = collectContinuityWarnings(state, config);
+
+  const withWarnings = (
+    recalledBlock: string | undefined,
+    compact: boolean,
+  ): BeforeAgentStartResult | undefined => {
+    const merged = mergeFencedWarnings(recalledBlock, warningLines);
+    if (!merged) return undefined;
+    // Cache split: the static policy (+ host prompt) is the cacheable
+    // prefix, the per-turn recall stays in its own fenced segment.
+    const split = buildCacheSplitSystemContext({
+      hostSystemPrompt: event.systemPrompt,
+      recalledContext: merged,
+      compact,
+    });
+    return {
+      message: {
+        customType: PI_CONTEXT_CUSTOM_TYPE,
+        content: merged,
+        display: false,
+      },
+      systemPrompt: split.systemPrompt,
+    };
+  };
 
   let bound: BoundCortex;
   try {
     bound = bindCortex(state, config);
   } catch (error) {
     config.logger("cortex-pi: before_agent_start skipped", error);
-    return Promise.resolve(undefined);
+    return Promise.resolve(withWarnings(undefined, true));
   }
 
   const { engine } = bound;
@@ -496,10 +658,12 @@ function onBeforeAgentStart(
     readScopes = resolveReadScopes(config, engine, {});
   } catch (error) {
     config.logger("cortex-pi: before_agent_start scope resolution failed", error);
-    return Promise.resolve(undefined);
+    return Promise.resolve(withWarnings(undefined, true));
   }
   // An empty authorized set is an honest empty recall: inject nothing.
-  if (readScopes.scopeIds.length === 0) return Promise.resolve(undefined);
+  if (readScopes.scopeIds.length === 0) {
+    return Promise.resolve(withWarnings(undefined, true));
+  }
 
   const request = {
     query: prompt,
@@ -519,38 +683,22 @@ function onBeforeAgentStart(
         watchDeltas: response.watchDeltas.length,
       };
 
-      // Honest abstention: no items means no injection at all.
+      // Honest abstention: no items means no injection at all (unless a
+      // sourced continuity warning must be surfaced before the action).
       if (response.status === "nothing_known" || response.items.length === 0) {
-        return undefined;
+        return withWarnings(undefined, response.status !== "ok");
       }
 
       const deltas = freshDeltas(state, response.watchDeltas);
       const block = renderFencedBlock(response.items, deltas, {
         withScope: isMultiScopeResponse(response),
       });
-      if (!block) return undefined;
-
-      // Cache split: the static policy (+ host prompt) is the cacheable
-      // prefix, the per-turn recall stays in its own fenced segment.
-      const split = buildCacheSplitSystemContext({
-        hostSystemPrompt: event.systemPrompt,
-        recalledContext: block,
-        compact: response.status !== "ok",
-      });
-
-      const result: BeforeAgentStartResult = {
-        message: {
-          customType: PI_CONTEXT_CUSTOM_TYPE,
-          content: block,
-          display: false,
-        },
-        systemPrompt: split.systemPrompt,
-      };
-      return result;
+      if (!block) return withWarnings(undefined, response.status !== "ok");
+      return withWarnings(block, response.status !== "ok");
     })
     .catch((error: unknown) => {
       config.logger("cortex-pi: recall failed", error);
-      return undefined;
+      return withWarnings(undefined, true);
     });
 }
 
@@ -631,6 +779,46 @@ function recordTurn(
   });
 }
 
+function continuityCheckpointForEvidence(
+  state: ExtensionState,
+  config: BoundOptions,
+  evidence: {
+    id: string;
+    sourceClass: string;
+    scopeId: string;
+    contentHash: string;
+    recordedAt: number;
+  },
+  principalId: string,
+): PiContinuityCheckpointInput {
+  const turnId = config.continuityTurnId
+    ? config.continuityTurnId(evidence)
+    : `turn-${evidence.id}`;
+  const existing = state.continuityTurnInputs.get(turnId);
+  if (existing) return existing;
+  const sequence = state.continuitySequence + 1;
+  const input: PiContinuityCheckpointInput = {
+    turnId,
+    recipient: config.continuityRecipient ?? principalId,
+    sequence,
+    priorSequence: sequence - 1,
+    sourceRefs: [
+      {
+        scopeId: evidence.scopeId,
+        evidenceId: evidence.id,
+        contentHash: evidence.contentHash,
+      },
+    ],
+    unresolvedSettings: state.continuityResume?.unresolvedSettings ?? [],
+    lastAcknowledgedRevision:
+      state.continuityResume?.acknowledgedCursor?.revision ?? null,
+    createdAt: evidence.recordedAt,
+  };
+  state.continuityTurnInputs.set(turnId, input);
+  state.continuitySequence = sequence;
+  return input;
+}
+
 async function onSessionBeforeCompact(
   state: ExtensionState,
   config: BoundOptions,
@@ -678,6 +866,25 @@ async function onSessionBeforeCompact(
     );
     state.lastCheckpointEvidenceId = evidence.id;
     emitCompactionWorkOrder(state, config, bound, evidence.id);
+    if (state.continuity && config.continuityTransport) {
+      try {
+        const input = continuityCheckpointForEvidence(
+          state,
+          config,
+          evidence,
+          principal.principalId,
+        );
+        const outcome = await state.continuity.appendCheckpoint(input);
+        emitContinuityEvent(config, {
+          type: "append",
+          evidenceId: evidence.id,
+          outcome,
+        });
+      } catch (error) {
+        // Continuity transport degradation must never cancel local compaction.
+        config.logger("cortex-pi: continuity append failed", error);
+      }
+    }
     return undefined;
   } catch (error) {
     config.logger("cortex-pi: compaction checkpoint failed", error);
@@ -718,6 +925,10 @@ async function onSessionShutdown(
   state.principal = undefined;
   state.currentPrompt = undefined;
   state.deliveredDeltas.clear();
+  state.continuity = undefined;
+  state.continuityResume = undefined;
+  state.continuitySequence = 0;
+  state.continuityTurnInputs.clear();
 }
 
 // ---------------------------------------------------------------------------
@@ -766,6 +977,24 @@ function normalizeOptions(options: CortexPiExtensionOptions): BoundOptions {
     ...(options.autoSeedExclude ? { autoSeedExclude: options.autoSeedExclude } : {}),
     logger: options.logger ?? (() => {}),
     ...(options.now ? { now: options.now } : {}),
+    ...(options.continuityTransport
+      ? { continuityTransport: options.continuityTransport }
+      : {}),
+    ...(options.continuityRecipient
+      ? { continuityRecipient: options.continuityRecipient }
+      : {}),
+    ...(options.continuityTurnId
+      ? { continuityTurnId: options.continuityTurnId }
+      : {}),
+    ...(options.continuityWarnings
+      ? { continuityWarnings: options.continuityWarnings }
+      : {}),
+    ...(options.onContinuityEvent
+      ? { onContinuityEvent: options.onContinuityEvent }
+      : {}),
+    ...(options.onContinuityAdapter
+      ? { onContinuityAdapter: options.onContinuityAdapter }
+      : {}),
   };
 }
 

@@ -279,7 +279,11 @@ describe("wave23 /health capabilities", () => {
     };
     const { call } = await startServer(runtime, { capabilities: full });
     const health = await call("GET", "/health");
-    expect(health.json?.capabilities).toEqual({ ...full, resolution: { schema: "cortex/resolution@1", supported: true } });
+    expect(health.json?.capabilities).toEqual({
+      ...full,
+      resolution: { schema: "cortex/resolution@1", supported: true },
+      continuity: runtime.engine.continuity.advertisedCapabilities(),
+    });
     expect((health.json?.capabilities as StackCapabilities).llmIngestion.concurrency).toBe(32);
   });
 

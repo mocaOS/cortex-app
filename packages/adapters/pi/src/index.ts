@@ -15,6 +15,8 @@ export type {
   CortexPiLogger,
 } from "./extension.ts";
 
+export * from "./continuity.ts";
+
 export {
   CORTEX_MCP_DEFAULT_ARGS,
   CORTEX_MCP_DEFAULT_BASE_URL,

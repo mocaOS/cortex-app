@@ -12,6 +12,12 @@ import {
   DEFAULT_PRIVATE_SCOPE_ID,
   resolutionUnsupported,
 } from "@mocaos/cortex-core";
+import {
+  continuityRejectedOutcome,
+  continuityUnsupportedOutcome,
+  normalizeContinuityOutcome,
+  parseContinuityCapabilitiesResponse,
+} from "./continuity.ts";
 import { resolveResolutionOutcome } from "./resolution.ts";
 import type {
   ApiKeyRecord,
@@ -20,6 +26,19 @@ import type {
   BeliefRecord,
   CommunitySearchResult,
   CompiledSkillArtifact,
+  ContinuityAcknowledgeRequest,
+  ContinuityAcknowledgeResult,
+  ContinuityAppendRequest,
+  ContinuityAppendResult,
+  ContinuityCapabilitiesOutcome,
+  ContinuityDeleteCaptureRequest,
+  ContinuityDeleteCaptureResult,
+  ContinuityFeedbackRequest,
+  ContinuityFeedbackResult,
+  ContinuityOutcome,
+  ContinuityResumeRequest,
+  ContinuityResumeResult,
+  ContinuityTransport,
   CreateApiKeyInput,
   CreateApiKeyResult,
   CreateScopeInput,
@@ -218,6 +237,15 @@ function asObject(value: unknown): Record<string, unknown> | undefined {
   return value !== null && typeof value === "object" && !Array.isArray(value)
     ? (value as Record<string, unknown>)
     : undefined;
+}
+
+function parseJsonObjectText(text: string | undefined): Record<string, unknown> | undefined {
+  if (typeof text !== "string" || text.trim().length === 0) return undefined;
+  try {
+    return asObject(JSON.parse(text) as unknown);
+  } catch {
+    return undefined;
+  }
 }
 
 /**
@@ -1177,6 +1205,233 @@ export class CortexHttpClient implements CortexClientInterface {
       mode: "http",
       version: typeof payload.version === "string" ? payload.version : SDK_VERSION,
     } as CortexHealth;
+  }
+
+  // ---- continuity lifecycle (`cortex/continuity@1`) ----
+
+  /**
+   * `GET /v1/continuity/capabilities`. A legacy daemon (404/405/501, or a
+   * payload with no continuity schema) yields typed `unsupported`, never `ok`.
+   */
+  async capabilities(): Promise<ContinuityCapabilitiesOutcome> {
+    try {
+      const payload = await this.request<unknown>("GET", "/v1/continuity/capabilities");
+      return parseContinuityCapabilitiesResponse(payload);
+    } catch (error) {
+      const parsed =
+        error instanceof CortexHttpError ? parseJsonObjectText(error.detail) : undefined;
+      if (parsed !== undefined) {
+        const outcome = parseContinuityCapabilitiesResponse(parsed);
+        if (outcome.status === "unsupported") return outcome;
+      }
+      return parseContinuityCapabilitiesResponse(undefined);
+    }
+  }
+
+  async append(
+    request: ContinuityAppendRequest,
+  ): Promise<ContinuityOutcome<ContinuityAppendResult>> {
+    return this.continuityPost<ContinuityAppendResult>(
+      "/v1/continuity/append",
+      request,
+      ["ack", "duplicate"],
+    );
+  }
+
+  async resume(
+    request: ContinuityResumeRequest,
+  ): Promise<ContinuityOutcome<ContinuityResumeResult>> {
+    return this.continuityPost<ContinuityResumeResult>(
+      "/v1/continuity/resume",
+      request,
+      ["checkpoints", "headRevision"],
+    );
+  }
+
+  async acknowledge(
+    request: ContinuityAcknowledgeRequest,
+  ): Promise<ContinuityOutcome<ContinuityAcknowledgeResult>> {
+    return this.continuityPost<ContinuityAcknowledgeResult>(
+      "/v1/continuity/acknowledge",
+      request,
+      ["advanced", "cursor"],
+    );
+  }
+
+  async feedback(
+    request: ContinuityFeedbackRequest,
+  ): Promise<ContinuityOutcome<ContinuityFeedbackResult>> {
+    return this.continuityPost<ContinuityFeedbackResult>(
+      "/v1/continuity/feedback",
+      request,
+      ["reviewOpened", "standingChanged"],
+    );
+  }
+
+  async deleteCapture(
+    request: ContinuityDeleteCaptureRequest,
+  ): Promise<ContinuityOutcome<ContinuityDeleteCaptureResult>> {
+    return this.continuityPost<ContinuityDeleteCaptureResult>(
+      "/v1/continuity/delete-capture",
+      request,
+      ["deleted"],
+    );
+  }
+
+  async continuityCapabilities(): Promise<ContinuityCapabilitiesOutcome> {
+    return this.capabilities();
+  }
+
+  async continuityAppend(
+    request: ContinuityAppendRequest,
+  ): Promise<ContinuityOutcome<ContinuityAppendResult>> {
+    return this.append(request);
+  }
+
+  async continuityResume(
+    request: ContinuityResumeRequest,
+  ): Promise<ContinuityOutcome<ContinuityResumeResult>> {
+    return this.resume(request);
+  }
+
+  async continuityAcknowledge(
+    request: ContinuityAcknowledgeRequest,
+  ): Promise<ContinuityOutcome<ContinuityAcknowledgeResult>> {
+    return this.acknowledge(request);
+  }
+
+  async continuityFeedback(
+    request: ContinuityFeedbackRequest,
+  ): Promise<ContinuityOutcome<ContinuityFeedbackResult>> {
+    return this.feedback(request);
+  }
+
+  async continuityDeleteCapture(
+    request: ContinuityDeleteCaptureRequest,
+  ): Promise<ContinuityOutcome<ContinuityDeleteCaptureResult>> {
+    return this.deleteCapture(request);
+  }
+
+  continuityTransport(): ContinuityTransport {
+    return this;
+  }
+
+  private async continuityPost<T>(
+    path: string,
+    request: unknown,
+    expectedResultKeys: readonly string[],
+  ): Promise<ContinuityOutcome<T>> {
+    try {
+      const payload = await this.request<unknown>(
+        "POST",
+        path,
+        request as Record<string, unknown>,
+      );
+      const object = asObject(payload);
+      if (
+        object !== undefined &&
+        object["status"] === undefined &&
+        object["result"] === undefined &&
+        expectedResultKeys.some(
+          (key) => !Object.prototype.hasOwnProperty.call(object, key),
+        )
+      ) {
+        return continuityUnsupportedOutcome<T>("older_daemon");
+      }
+      return normalizeContinuityOutcome<T>(payload);
+    } catch (error) {
+      return this.continuityErrorOutcome<T>(error);
+    }
+  }
+
+  private continuityErrorOutcome<T>(error: unknown): ContinuityOutcome<T> {
+    const httpError = error instanceof CortexHttpError ? error : undefined;
+    if (
+      httpError?.status === 404 ||
+      httpError?.status === 405 ||
+      httpError?.status === 501
+    ) {
+      return continuityUnsupportedOutcome<T>("older_daemon");
+    }
+    const parsed = httpError ? parseJsonObjectText(httpError.detail) : undefined;
+    if (parsed !== undefined) {
+      if (parsed["status"] === "unsupported") {
+        const capabilities = parseContinuityCapabilitiesResponse(parsed);
+        if (capabilities.status === "unsupported") return capabilities;
+      }
+      if (parsed["status"] === "rejected") {
+        return normalizeContinuityOutcome<T>(parsed);
+      }
+      const code = parsed["code"];
+      if (typeof code === "string" && code.startsWith("continuity.")) {
+        const message =
+          typeof parsed["message"] === "string" && parsed["message"].length > 0
+            ? parsed["message"]
+            : typeof parsed["error"] === "string" && parsed["error"].length > 0
+              ? parsed["error"]
+              : code;
+        const retryable =
+          typeof parsed["retryable"] === "boolean"
+            ? parsed["retryable"]
+            : code === "continuity.interrupted" || code === "continuity.not_delivered";
+        const details = asObject(parsed["details"]);
+        return normalizeContinuityOutcome<T>({
+          status: "rejected",
+          code,
+          message,
+          retryable,
+          ...(details !== undefined ? { details } : {}),
+        });
+      }
+    }
+    const status = httpError?.status;
+    if (status === 401 || status === 403) {
+      return continuityRejectedOutcome<T>(
+        "continuity.unauthorized",
+        httpError?.message ?? "continuity request is not authorized",
+        false,
+        { httpStatus: status },
+      );
+    }
+    if (status === 409) {
+      return continuityRejectedOutcome<T>(
+        "continuity.payload_conflict",
+        httpError?.message ?? "continuity conflict",
+        false,
+        { httpStatus: status },
+      );
+    }
+    if (status === 400) {
+      return continuityRejectedOutcome<T>(
+        "continuity.invalid_request",
+        httpError?.message ?? "continuity request is invalid",
+        false,
+        { httpStatus: status },
+      );
+    }
+    if (httpError?.code === "invalid_json") {
+      return continuityRejectedOutcome<T>(
+        "continuity.invalid_request",
+        httpError.message,
+      );
+    }
+    if (
+      httpError === undefined ||
+      status === undefined ||
+      status >= 500 ||
+      httpError.retryable
+    ) {
+      return continuityRejectedOutcome<T>(
+        "continuity.interrupted",
+        httpError?.message ?? "continuity transport interrupted",
+        true,
+      );
+    }
+    return continuityRejectedOutcome<T>(
+      "continuity.not_delivered",
+      httpError.message,
+      true,
+    );
   }
 
   // ---- evidence & beliefs ----
@@ -3072,7 +3327,7 @@ export class CortexHttpClient implements CortexClientInterface {
     }
     if (!response.ok) {
       let code = "http_error";
-      if (path.startsWith("/v1/impact/")) {
+      if (path.startsWith("/v1/impact/") || path.startsWith("/v1/continuity/")) {
         try {
           const parsed = JSON.parse(text) as { code?: unknown; statusKey?: unknown };
           if (typeof parsed.code === "string" && parsed.code.length > 0) code = parsed.code;

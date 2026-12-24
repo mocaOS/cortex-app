@@ -295,6 +295,10 @@ import type { RerankCallOptions, Reranker } from "./reranker.ts";
 import { bindParams, openDatabase, type DatabaseHandle } from "./sqlite.ts";
 import { InMemoryVectorIndex } from "./vector-index.ts";
 import {
+  ContinuityEngineTransport,
+  ensureContinuitySchema,
+} from "./continuity.ts";
+import {
   ALL_SCOPES_WILDCARD,
   CortexError,
   integrityRank,
@@ -3753,6 +3757,8 @@ export class CortexEngine {
    * database that predates the layer.
    */
   readonly visionStore: VisionStore;
+  /** Additive Wave 54 governed continuity transport over this store. */
+  readonly continuity: ContinuityEngineTransport;
   readonly decisionModel?: DecisionModel;
   readonly reranker?: Reranker;
   readonly recognitionFilter?: RecognitionFilter;
@@ -4003,6 +4009,8 @@ export class CortexEngine {
     this.writeGateway = new WriteGateway({ db: this.db, now: this.nowFn, vectorIndex: this.vectorIndex });
     this.writeGateway.initSchema();
     this.ensureVerificationSchema();
+    ensureContinuitySchema(this.db, this.nowFn);
+    this.continuity = new ContinuityEngineTransport(this, options.continuity ?? {});
     // Runs `ensureEnrichmentSchema()` and adds the additive enrichment tables.
     this.enrichmentStore = new EnrichmentStore(this.db, { now: this.nowFn });
     // Side-effect free: the additive vision tables are created by the first
@@ -25937,6 +25945,23 @@ export class CortexEngine {
         createdAt: row.created_at,
         signature: row.signature,
       }));
+  }
+
+  // ---- Wave 54 governed continuity grants ----
+
+  /** Grant one principal current continuity access in a scope. */
+  grantContinuity(scopeId: string, principal: string): void {
+    this.continuity.grant(scopeId, principal);
+  }
+
+  /** Revoke a principal's continuity access in a scope (current checks fail). */
+  revokeContinuity(scopeId: string, principal: string): void {
+    this.continuity.revoke(scopeId, principal);
+  }
+
+  /** True while `principal` has an unrevoked continuity grant in `scopeId`. */
+  hasContinuityGrant(scopeId: string, principal: string): boolean {
+    return this.continuity.hasGrant(scopeId, principal);
   }
 
   // ---- replica sync ----
