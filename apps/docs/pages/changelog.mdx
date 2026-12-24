@@ -28,7 +28,7 @@ All notable changes to Cortex are documented here, organized by date.
 ### Wave 53 — Inspect & correct / impact preview / EN+DE Inspector
 
 - **Impact preview & freshness:** added `cortex/impact-preview@1` and `/v1/impact/{preview,confirm,cancel,first-read,freshness}` with counterfactual independent-support preservation, auth-before-staleness (`403 impact.preview_forbidden`, `409 impact.preview_stale|cancelled|already_submitted`), warm-cache invalidation, and persistent `stale_pending_repair` across SQLite reopen with paused repair.
-- **Signed deletion receipts & Inspector:** signed `DeletionReceipt` peer tracking reports `remoteErasureClaimed:false` and `localCertificateScope:"local_store_only"`; `@mocaos/cortex-inspector` consolidates 128-key EN/DE locales; the Inspector HTML is ~716 KiB (<768 KiB) with idle boot of 3 requests / 0 writes / 0 providers; `cortex showcase --workshop` renders the workshop tour.
+- **Signed deletion receipts & Inspector:** signed `DeletionReceipt` peer tracking reports `remoteErasureClaimed:false` and `localCertificateScope:"local_store_only"`; `@mocaos/cortex-inspector` consolidates 128-key EN/DE locales; the Inspector HTML is ~716 KiB (under 768 KiB) with idle boot of 3 requests / 0 writes / 0 providers; `cortex showcase --workshop` renders the workshop tour.
 
 ### Wave 54 — Governed continuity, Pi ↔ Hermes & preview-only archive
 
