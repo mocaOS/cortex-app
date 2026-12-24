@@ -939,6 +939,9 @@ function checkSpecDocs(root, failures) {
   return checks;
 }
 
+/** Internal campaign/wave/probe markers that must not leak into public changelog entries. */
+const INTERNAL_CHANGELOG_MARKER_RE = /\bWaves?\s+\d+\b|\bW\d{2,}[A-Za-z]?\b|\b[pq]\d{2}-[a-z]/u;
+
 function checkChangelogStructure(pages, failures) {
   let checks = 0;
   const changelog = pages.find((page) => page.path === "/changelog");
@@ -953,12 +956,14 @@ function checkChangelogStructure(pages, failures) {
       failures.push(`changelog: "${heading}" has no ### subheadlines`);
     }
   };
-  for (const line of changelog.source.split(/\r?\n/u)) {
+  const lines = changelog.source.split(/\r?\n/u);
+  checks += 1;
+  lines.forEach((line, index) => {
     if (/^```/u.test(line.trim())) {
       inFence = !inFence;
-      continue;
+      return;
     }
-    if (inFence) continue;
+    if (inFence) return;
     if (/^##\s+/u.test(line)) {
       finish();
       heading = line.trim();
@@ -966,7 +971,13 @@ function checkChangelogStructure(pages, failures) {
     } else if (/^###\s+/u.test(line) && heading !== null) {
       subheadings += 1;
     }
-  }
+    const marker = INTERNAL_CHANGELOG_MARKER_RE.exec(line);
+    if (marker) {
+      failures.push(
+        `changelog:${index + 1}: internal marker "${marker[0]}" must not appear in public changelog prose`,
+      );
+    }
+  });
   finish();
   return checks;
 }
