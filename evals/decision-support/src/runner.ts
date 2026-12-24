@@ -232,7 +232,7 @@ Options:
   --split <dev|test|all>     Fixture split (dev = all loaded development questions; test = disjoint split for future corpora; default: dev)
   --ci                       Deterministic gate mode over the entire requested split
   --ci-subset                Use the fixed fast CI subset of the requested split
-  --tasks                    Also invoke the task harness extension when connected
+  --tasks                    Also invoke the W55 paired task harness wired to the real Wave 54 product
   --adapter <auto|ordinary|resolution>  Candidate adapter (default: auto)
   --ci-size <n>              CI subset maximum questions (default: 24)
   --out <path>               Write the JSON report to a file as well as stdout
@@ -301,6 +301,25 @@ export function parseCliArgs(argv: readonly string[]): CliOptions {
 async function tryRunTasks(
   options: CliOptions,
 ): Promise<{ status: string; [key: string]: unknown }> {
+  const productModulePath = join(DECISION_SUPPORT_ROOT, "src", "task-product.ts");
+  if (existsSync(productModulePath)) {
+    const module = (await import(pathToFileURL(productModulePath).href)) as Record<string, unknown>;
+    const runner = module.runRegisteredTasks ?? module.runTasks ?? module.default;
+    if (typeof runner === "function") {
+      const result = await (runner as (opts: CliOptions) => Promise<unknown> | unknown)(options);
+      if (isRecord(result) && isRecord(result.report)) {
+        return {
+          status: "ok",
+          result: result.report,
+          ...(result.productBinding !== undefined
+            ? { productBinding: result.productBinding }
+            : {}),
+          ...(result.gates !== undefined ? { gates: result.gates } : {}),
+        };
+      }
+      return { status: "ok", result };
+    }
+  }
   const candidates = [
     join(DECISION_SUPPORT_ROOT, "task", "index.ts"),
     join(DECISION_SUPPORT_ROOT, "task", "runner.ts"),
@@ -318,6 +337,13 @@ async function tryRunTasks(
     return { status: "loaded", exports: Object.keys(module) };
   }
   return { status: "unavailable", reason: "task module not connected" };
+}
+
+function tasksGatePass(tasksEntry: Record<string, unknown>): boolean {
+  if (tasksEntry.status !== "ok") return false;
+  const gates = tasksEntry.gates;
+  if (isRecord(gates) && gates.pass === false) return false;
+  return true;
 }
 
 export interface CliDependencies {
@@ -403,16 +429,20 @@ export async function runCli(
     };
   }
   let payload: Record<string, unknown> = { ...result.report };
+  let tasksOk = true;
   if (options.tasks) {
     try {
+      const tasksEntry =
+        dependencies.tasksRunner !== undefined
+          ? { status: "ok", result: await dependencies.tasksRunner(options) }
+          : await tryRunTasks(options);
+      tasksOk = tasksGatePass(tasksEntry);
       payload = {
         ...payload,
-        tasks:
-          dependencies.tasksRunner !== undefined
-            ? { status: "ok", result: await dependencies.tasksRunner(options) }
-            : await tryRunTasks(options),
+        tasks: tasksEntry,
       };
     } catch (error) {
+      tasksOk = false;
       payload = {
         ...payload,
         tasks: {
@@ -427,8 +457,9 @@ export async function runCli(
     mkdirSync(dirname(outPath), { recursive: true });
     writeFileSync(outPath, `${JSON.stringify(payload, null, 2)}\n`, "utf8");
   }
+  const ciPass = result.report.gates.pass && (!options.tasks || tasksOk);
   return {
-    exitCode: result.report.gates.pass ? 0 : 1,
+    exitCode: options.tasks && options.ci ? (ciPass ? 0 : 1) : result.report.gates.pass ? 0 : 1,
     payload,
   };
 }

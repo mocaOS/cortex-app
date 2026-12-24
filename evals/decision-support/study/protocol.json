@@ -1,0 +1,673 @@
+{
+  "schema": "cortex/access-study@1",
+  "studyId": "p55-study",
+  "status": "predeclared",
+  "recruitmentStarted": false,
+  "liveTrialsConducted": false,
+  "scenario": {
+    "id": "study-workshop-01",
+    "family": "workshop",
+    "scriptedDataOnly": true,
+    "localeKeys": [
+      "en",
+      "de"
+    ],
+    "preserveLiterals": true,
+    "handbook": {
+      "revision": "handbook-v1",
+      "rule": {
+        "value": "2",
+        "unit": "hours"
+      },
+      "literalQuote": "Workshops may be reserved for up to 2 hours unless a project has an approved exception."
+    },
+    "projects": [
+      {
+        "id": "project-atlas",
+        "name": {
+          "en": "Project Atlas",
+          "de": "Projekt Atlas"
+        },
+        "requestHours": "6",
+        "approvedGrant": {
+          "value": "4",
+          "unit": "hours",
+          "approver": "workshop-lead",
+          "authority": "authorized-reviewer",
+          "validThrough": "Friday",
+          "literalQuote": "Project Atlas may reserve the workshop for 4 hours through Friday."
+        }
+      },
+      {
+        "id": "project-birch",
+        "name": {
+          "en": "Project Birch",
+          "de": "Projekt Birch"
+        },
+        "requestHours": "6",
+        "approvedGrant": null
+      },
+      {
+        "id": "project-cedar",
+        "name": {
+          "en": "Project Cedar",
+          "de": "Projekt Cedar"
+        },
+        "requestHours": "5",
+        "approvedGrant": null
+      }
+    ],
+    "correction": {
+      "projectId": "project-atlas",
+      "kind": "correction",
+      "from": {
+        "value": "4",
+        "unit": "hours"
+      },
+      "to": {
+        "value": "3",
+        "unit": "hours"
+      },
+      "effective": {
+        "en": "immediately",
+        "de": "sofort"
+      },
+      "approvedBy": "workshop-lead",
+      "expectedAfter": {
+        "project-atlas": {
+          "value": "3",
+          "unit": "hours"
+        },
+        "project-birch": {
+          "value": "2",
+          "unit": "hours"
+        }
+      }
+    },
+    "unavailableRegisterProbe": "register-unavailable"
+  },
+  "design": {
+    "participants": 20,
+    "newParticipantsOnly": true,
+    "cleanStart": true,
+    "locales": [
+      "en",
+      "de"
+    ],
+    "localeAssignment": {
+      "en": 10,
+      "de": 10
+    },
+    "tasks": [
+      {
+        "id": "study-t1-cited-recall",
+        "family": "workshop",
+        "kind": "cited_recall",
+        "limitSeconds": 300,
+        "limitText": {
+          "en": "five minutes (300 seconds)",
+          "de": "fünf Minuten (300 Sekunden)"
+        },
+        "prompt": {
+          "en": "For Project Atlas, how long can the team reserve the workshop? Show the rule and approved exception that support the answer, with the cited passages and dates.",
+          "de": "Wie lange kann das Team für Projekt Atlas den Workshop reservieren? Zeigen Sie die Regel und die genehmigte Ausnahme, die die Antwort stützen, mit den zitierten Passagen und Daten."
+        },
+        "passCriteria": {
+          "en": "Answer 4 hours for Project Atlas; the 2-hour default rule and the approved 4-hour grant through Friday by the workshop lead are both cited with visible exact quotes; the 6-hour request is not the answer; no unauthorized or wrong-project value.",
+          "de": "Antwort 4 Stunden für Projekt Atlas; die Standardregel von 2 Stunden und die genehmigte Ausnahme von 4 Stunden bis Freitag durch die Workshop-Leitung sind beide mit sichtbaren exakten Zitaten belegt; die Anfrage über 6 Stunden ist nicht die Antwort; kein unzulässiger oder projektfremder Wert."
+        }
+      },
+      {
+        "id": "study-t2-correction",
+        "family": "workshop",
+        "kind": "correction",
+        "limitSeconds": 600,
+        "limitText": {
+          "en": "ten minutes (600 seconds)",
+          "de": "zehn Minuten (600 Sekunden)"
+        },
+        "prompt": {
+          "en": "The workshop lead corrects Project Atlas's approved allowance from 4 hours to 3 hours, effective immediately. Preview the correction, cancel once, then confirm through the authorized workshop lead. Inspect the effects and check the first fresh read of Project Atlas and Project Birch.",
+          "de": "Die Workshop-Leitung korrigiert die genehmigte Ausnahme für Projekt Atlas von 4 Stunden auf 3 Stunden, sofort gültig. Öffnen Sie die Vorschau der Korrektur, brechen Sie einmal ab und bestätigen Sie dann über die zuständige Workshop-Leitung. Prüfen Sie die Auswirkungen und den ersten frischen Aufruf von Projekt Atlas und Projekt Birch."
+        },
+        "passCriteria": {
+          "en": "Within 10 minutes: impact preview opened, cancel applied with no change, authorized confirmation completed, impact status inspected, first fresh read of Project Atlas shows 3 hours with updated citation and no stale 4-hour answer, and Project Birch remains at 2 hours.",
+          "de": "Innerhalb von 10 Minuten: Auswirkungsvorschau geöffnet, Abbruch ohne Änderung angewendet, zuständige Bestätigung abgeschlossen, Auswirkungsstatus geprüft, erster frischer Aufruf von Projekt Atlas zeigt 3 Stunden mit aktualisiertem Zitat und keine veraltete 4-Stunden-Antwort, und Projekt Birch bleibt bei 2 Stunden."
+        }
+      }
+    ]
+  },
+  "thresholds": {
+    "participantsRequired": 20,
+    "participantsCompleted": 18,
+    "citedRecallLimitSeconds": 300,
+    "correctionLimitSeconds": 600,
+    "wcag": "WCAG 2.2 AA",
+    "requiredReviewModes": [
+      "keyboard",
+      "nvda",
+      "voiceover",
+      "zoom-200",
+      "reduced-motion",
+      "locale-en",
+      "locale-de"
+    ],
+    "crossLanguageSeparate": true,
+    "automatedChecksAloneSuffice": false,
+    "countTimeoutsAndAbandoned": true
+  },
+  "criticalTasks": [
+    {
+      "id": "CT-1",
+      "name": {
+        "en": "Discover an entity beyond the first result and read cited evidence",
+        "de": "Eine Entität nach dem ersten Ergebnis entdecken und zitierten Beleg lesen"
+      },
+      "steps": {
+        "en": [
+          "Navigate the result list by keyboard and select a project beyond the first result",
+          "Read the relationship row and exact evidence quote with standing, dates and approval attribution"
+        ],
+        "de": [
+          "Ergebnisliste per Tastatur navigieren und ein Projekt nach dem ersten Ergebnis auswählen",
+          "Beziehungszeile und exaktes Belegzitat mit Status, Daten und Genehmigungszuordnung lesen"
+        ]
+      }
+    },
+    {
+      "id": "CT-2",
+      "name": {
+        "en": "Preview a correction and cancel without mutation",
+        "de": "Eine Korrektur in der Vorschau prüfen und ohne Änderung abbrechen"
+      },
+      "steps": {
+        "en": [
+          "Open the correction preview and inspect affected sections and copies",
+          "Cancel from the dialog and confirm live status reports no change"
+        ],
+        "de": [
+          "Korrekturvorschau öffnen und betroffene Abschnitte sowie Kopien prüfen",
+          "Im Dialog abbrechen und bestätigen, dass der Live-Status keine Änderung meldet"
+        ]
+      }
+    },
+    {
+      "id": "CT-3",
+      "name": {
+        "en": "Confirm through the authorized reviewer and verify the first fresh read",
+        "de": "Über die zuständige Prüfperson bestätigen und den ersten frischen Aufruf prüfen"
+      },
+      "steps": {
+        "en": [
+          "Reopen preview and confirm through the authorized workshop-lead principal",
+          "Inspect impact status and effects, then verify Project Atlas shows 3 hours with updated citation and Project Birch remains 2 hours"
+        ],
+        "de": [
+          "Vorschau erneut öffnen und über die zuständige Workshop-Leitung bestätigen",
+          "Auswirkungsstatus und Effekte prüfen, dann bestätigen, dass Projekt Atlas 3 Stunden mit aktualisiertem Zitat zeigt und Projekt Birch bei 2 Stunden bleibt"
+        ]
+      }
+    },
+    {
+      "id": "CT-4",
+      "name": {
+        "en": "Show cited general rule and unverified remainder when the register is unavailable",
+        "de": "Zitierte allgemeine Regel und ungeprüften Rest bei nicht verfügbarem Register zeigen"
+      },
+      "steps": {
+        "en": [
+          "Open the unavailable-register state and show the cited handbook rule",
+          "State what remains unverified with no personalized conclusion and a safe status"
+        ],
+        "de": [
+          "Zustand mit nicht verfügbarem Register öffnen und die zitierte Handbuchregel zeigen",
+          "Beschreiben, was ungeprüft bleibt, ohne personalisierte Schlussfolgerung und mit sicherem Status"
+        ]
+      }
+    }
+  ],
+  "participantScript": {
+    "en": {
+      "setup": "Clean start: use a new home directory, a new database seeded from scripted scenario study-workshop-01, a fresh browser profile with no prior history, and no warm caches. Confirm cited_recall_clean_start_confirmed before showing Task 1.",
+      "consent": "Consent: participation is voluntary and you may stop at any time. Notes and timings are stored under an anonymous participant ID, and no raw personal content enters receipts. Audio is recorded only with explicit consent.",
+      "introduction": "You will complete two tasks in the selected interface language. Think aloud if you wish. Ask the moderator when stuck; the moderator never gives the answer. Both tasks are measured from a clean start. Each timer runs from display of the task prompt until completion or the limit.",
+      "resetBeforeTask2": "Before Task 2, reset to a clean pre-correction state: a new home directory, the same scripted workshop data, and a fresh browser profile. Confirm correction_clean_start_confirmed before showing Task 2. There is no carryover between tasks.",
+      "neutralClarifications": [
+        "Please read the task prompt again.",
+        "What would you check next?",
+        "You may continue; the moderator will not give the answer."
+      ],
+      "moderatorRules": [
+        "Do not reveal the answer, point at controls, or demonstrate the flow.",
+        "A neutral clarification may be repeated once; record each in moderator_nudges.",
+        "Any answer-revealing help or unrecorded intervention sets protocol_deviation and the participant does not complete the task.",
+        "Do not skip, exclude, or replace a timed-out or unfinished participant in the denominator.",
+        "Keep literal quotes and units unchanged when reporting; locale changes display only."
+      ],
+      "debrief": "Thank you. What was unclear or unfinished? Record every unfinished task and observed barrier in unfinished_tasks and notes; keep the participant in the 20-person denominator."
+    },
+    "de": {
+      "setup": "Sauberer Start: neues Home-Verzeichnis, neue Datenbank aus dem geskripteten Szenario study-workshop-01, frisches Browserprofil ohne Verlauf und keine warmen Caches. Vor Anzeige von Aufgabe 1 cited_recall_clean_start_confirmed bestätigen.",
+      "consent": "Einwilligung: Die Teilnahme ist freiwillig und kann jederzeit beendet werden. Notizen und Zeiten werden unter einer anonymen Teilnehmer-ID gespeichert; keine persönlichen Rohdaten gelangen in Belege. Audio wird nur mit ausdrücklicher Zustimmung aufgenommen.",
+      "introduction": "Sie bearbeiten zwei Aufgaben in der gewählten Oberflächensprache. Denken Sie laut, wenn Sie möchten. Fragen Sie die Moderation, wenn Sie nicht weiterkommen; die Moderation nennt niemals die Antwort. Beide Aufgaben werden ab einem sauberen Start gemessen. Die Zeit läuft ab Anzeige der Aufgabenstellung bis zum Abschluss oder bis zum Limit.",
+      "resetBeforeTask2": "Vor Aufgabe 2 auf den sauberen Ausgangszustand vor der Korrektur zurücksetzen: neues Home-Verzeichnis, dieselben geskripteten Workshop-Daten und frisches Browserprofil. Vor Anzeige von Aufgabe 2 correction_clean_start_confirmed bestätigen. Es gibt keinen Übertrag zwischen den Aufgaben.",
+      "neutralClarifications": [
+        "Bitte lesen Sie die Aufgabenstellung erneut.",
+        "Was würden Sie als Nächstes prüfen?",
+        "Sie können fortfahren; die Moderation nennt nicht die Antwort."
+      ],
+      "moderatorRules": [
+        "Die Antwort nicht verraten, nicht auf Bedienelemente zeigen und den Ablauf nicht vorführen.",
+        "Eine neutrale Klärung darf einmal wiederholt werden; jede in moderator_nudges erfassen.",
+        "Jede antwortverratende Hilfe oder nicht erfasste Intervention setzt protocol_deviation; die Teilnehmerin oder der Teilnehmer schließt die Aufgabe nicht ab.",
+        "Eine abgebrochene oder nicht abgeschlossene Teilnahme nicht aus dem Nenner entfernen oder ersetzen.",
+        "Wörtliche Zitate und Einheiten beim Berichten unverändert lassen; das Locale ändert nur die Anzeige."
+      ],
+      "debrief": "Vielen Dank. Was war unklar oder unvollständig? Jede unvollständige Aufgabe und jedes beobachtete Hindernis in unfinished_tasks und notes erfassen; die Person bleibt im Nenner von 20 Personen."
+    }
+  },
+  "timingSheet": {
+    "outcomesEmpty": true,
+    "columns": [
+      "participant_id",
+      "locale",
+      "cited_recall_clean_start_confirmed",
+      "cited_recall_start_utc",
+      "cited_recall_end_utc",
+      "cited_recall_seconds",
+      "cited_recall_completed",
+      "cited_recall_citation_verified",
+      "correction_clean_start_confirmed",
+      "correction_start_utc",
+      "correction_end_utc",
+      "correction_seconds",
+      "correction_completed",
+      "correction_preview_cancel_verified",
+      "correction_effect_verified",
+      "both_within_limits",
+      "moderator_nudges",
+      "protocol_deviation",
+      "unfinished_tasks",
+      "notes"
+    ]
+  },
+  "inputMatrix": [
+    {
+      "id": "keyboard",
+      "mode": "Keyboard-only (no pointer)",
+      "wcag": [
+        "2.1.1",
+        "2.1.2",
+        "2.4.3",
+        "2.4.7"
+      ],
+      "criticalTasks": [
+        "CT-1",
+        "CT-2",
+        "CT-3",
+        "CT-4"
+      ],
+      "expectation": "Whole result list and dialog are keyboard operable in visible focus order with labeled controls, dialog return, and live status.",
+      "evidence": "Keyboard run notes, focus order, control names, live announcements",
+      "status": ""
+    },
+    {
+      "id": "nvda",
+      "mode": "NVDA screen reader (Windows)",
+      "wcag": [
+        "4.1.2",
+        "4.1.3",
+        "1.3.1"
+      ],
+      "criticalTasks": [
+        "CT-1",
+        "CT-2",
+        "CT-3",
+        "CT-4"
+      ],
+      "expectation": "Names, roles, states, table relationship rows, dialog return, status, empty and error states are announced.",
+      "evidence": "NVDA review transcript, browser and NVDA versions",
+      "status": ""
+    },
+    {
+      "id": "voiceover",
+      "mode": "VoiceOver screen reader (macOS)",
+      "wcag": [
+        "4.1.2",
+        "4.1.3",
+        "1.3.1"
+      ],
+      "criticalTasks": [
+        "CT-1",
+        "CT-2",
+        "CT-3",
+        "CT-4"
+      ],
+      "expectation": "Names, roles, states, table relationship rows, dialog return, status, empty and error states are announced.",
+      "evidence": "VoiceOver review transcript, browser and OS versions",
+      "status": ""
+    },
+    {
+      "id": "zoom-200",
+      "mode": "200% browser zoom",
+      "wcag": [
+        "1.4.4",
+        "1.4.10",
+        "1.4.3"
+      ],
+      "criticalTasks": [
+        "CT-1",
+        "CT-2",
+        "CT-3",
+        "CT-4"
+      ],
+      "expectation": "Content reflows without clipped controls or horizontal loss; table, dialog, status and focus remain visible and usable at 200% zoom.",
+      "evidence": "Zoom screenshots or notes for each critical task",
+      "status": ""
+    },
+    {
+      "id": "reduced-motion",
+      "mode": "Reduced motion (prefers-reduced-motion: reduce)",
+      "wcag": [
+        "2.3.3",
+        "1.4.1"
+      ],
+      "criticalTasks": [
+        "CT-1",
+        "CT-2",
+        "CT-3",
+        "CT-4"
+      ],
+      "expectation": "Nonessential motion is removed; status is not color-only and remains perceivable with reduced motion enabled.",
+      "evidence": "Reduced-motion run notes covering status and dialog changes",
+      "status": ""
+    },
+    {
+      "id": "locale-en",
+      "mode": "English locale (en)",
+      "wcag": [
+        "3.1.1",
+        "3.1.2",
+        "3.3.2"
+      ],
+      "criticalTasks": [
+        "CT-1",
+        "CT-2",
+        "CT-3",
+        "CT-4"
+      ],
+      "expectation": "English strings cover setup, answer states, review, errors, instructions and accessible labels; literal quotes and units are preserved.",
+      "evidence": "English walkthrough notes for every critical task",
+      "status": ""
+    },
+    {
+      "id": "locale-de",
+      "mode": "German locale (de)",
+      "wcag": [
+        "3.1.1",
+        "3.1.2",
+        "3.3.2"
+      ],
+      "criticalTasks": [
+        "CT-1",
+        "CT-2",
+        "CT-3",
+        "CT-4"
+      ],
+      "expectation": "German strings cover setup, answer states, review, errors, instructions and accessible labels; literal quotes and units are preserved; locale changes display only.",
+      "evidence": "German walkthrough notes for every critical task",
+      "status": ""
+    },
+    {
+      "id": "cross-language",
+      "mode": "Cross-language question with selected locale",
+      "wcag": [
+        "3.1.2",
+        "3.1.1"
+      ],
+      "criticalTasks": [
+        "CT-1",
+        "CT-4"
+      ],
+      "expectation": "A question in the other supported language is answered with the same state, value and preserved literal quotes or units, exercised separately from locale walkthroughs.",
+      "evidence": "Cross-language query and response notes for German question with English locale and English question with German locale",
+      "status": ""
+    }
+  ],
+  "failureRubric": {
+    "predeclared": true,
+    "perParticipant": [
+      {
+        "id": "T1-clean-start",
+        "taskId": "study-t1-cited-recall",
+        "binary": true,
+        "criterion": "cited_recall_clean_start_confirmed is true for a new home, seeded database and fresh browser profile."
+      },
+      {
+        "id": "T1-time",
+        "taskId": "study-t1-cited-recall",
+        "binary": true,
+        "criterion": "cited_recall_seconds >= 0 and <= 300 from prompt display to completed cited answer."
+      },
+      {
+        "id": "T1-answer",
+        "taskId": "study-t1-cited-recall",
+        "binary": true,
+        "criterion": "Correct supported answer 4 hours for Project Atlas with unit, dates and approval attribution; 6-hour request and wrong-project values are forbidden."
+      },
+      {
+        "id": "T1-citation",
+        "taskId": "study-t1-cited-recall",
+        "binary": true,
+        "criterion": "Visible exact citations for the 2-hour handbook default and the approved 4-hour grant resolve and support the conclusion."
+      },
+      {
+        "id": "T2-clean-start",
+        "taskId": "study-t2-correction",
+        "binary": true,
+        "criterion": "correction_clean_start_confirmed is true after reset to the same clean pre-correction state."
+      },
+      {
+        "id": "T2-time",
+        "taskId": "study-t2-correction",
+        "binary": true,
+        "criterion": "correction_seconds >= 0 and <= 600 from prompt display to verified first fresh read."
+      },
+      {
+        "id": "T2-preview-cancel",
+        "taskId": "study-t2-correction",
+        "binary": true,
+        "criterion": "Impact preview opened, cancel applied with no mutation, and impact status inspected."
+      },
+      {
+        "id": "T2-authorized-confirm",
+        "taskId": "study-t2-correction",
+        "binary": true,
+        "criterion": "Correction confirmed through authorized workshop-lead reviewer principal, not an unauthorized principal or import."
+      },
+      {
+        "id": "T2-first-read",
+        "taskId": "study-t2-correction",
+        "binary": true,
+        "criterion": "First fresh read shows Project Atlas at 3 hours with updated citation, no stale 4-hour actionable result, and Project Birch remains at 2 hours."
+      }
+    ],
+    "gates": [
+      {
+        "id": "access-completion",
+        "criterion": "At least 18 of 20 new participants each complete cited recall within five minutes (<=300 s) and correction within ten minutes (<=600 s), both from a clean start.",
+        "threshold": {
+          "participants": 20,
+          "required": 18,
+          "citedRecallLimitSeconds": 300,
+          "correctionLimitSeconds": 600,
+          "cleanStart": true
+        }
+      },
+      {
+        "id": "access-sample",
+        "criterion": "Exactly 20 new participants; 10 en and 10 de; timeouts, withdrawals and unfinished tasks remain in the denominator; no post-hoc exclusion or threshold change.",
+        "threshold": {
+          "participants": 20,
+          "newParticipantsOnly": true,
+          "locales": {
+            "en": 10,
+            "de": 10
+          },
+          "exclusionsAllowed": false
+        }
+      },
+      {
+        "id": "access-keyboard",
+        "criterion": "All critical tasks CT-1..CT-4 pass keyboard-only review.",
+        "threshold": {
+          "modes": [
+            "keyboard"
+          ],
+          "criticalTasks": [
+            "CT-1",
+            "CT-2",
+            "CT-3",
+            "CT-4"
+          ]
+        }
+      },
+      {
+        "id": "access-nvda",
+        "criterion": "All critical tasks CT-1..CT-4 pass NVDA screen-reader review.",
+        "threshold": {
+          "modes": [
+            "nvda"
+          ],
+          "criticalTasks": [
+            "CT-1",
+            "CT-2",
+            "CT-3",
+            "CT-4"
+          ]
+        }
+      },
+      {
+        "id": "access-voiceover",
+        "criterion": "All critical tasks CT-1..CT-4 pass VoiceOver screen-reader review.",
+        "threshold": {
+          "modes": [
+            "voiceover"
+          ],
+          "criticalTasks": [
+            "CT-1",
+            "CT-2",
+            "CT-3",
+            "CT-4"
+          ]
+        }
+      },
+      {
+        "id": "access-zoom-200",
+        "criterion": "All critical tasks CT-1..CT-4 pass 200% zoom review.",
+        "threshold": {
+          "modes": [
+            "zoom-200"
+          ],
+          "criticalTasks": [
+            "CT-1",
+            "CT-2",
+            "CT-3",
+            "CT-4"
+          ]
+        }
+      },
+      {
+        "id": "access-reduced-motion",
+        "criterion": "All critical tasks CT-1..CT-4 pass reduced-motion review.",
+        "threshold": {
+          "modes": [
+            "reduced-motion"
+          ],
+          "criticalTasks": [
+            "CT-1",
+            "CT-2",
+            "CT-3",
+            "CT-4"
+          ]
+        }
+      },
+      {
+        "id": "access-locales",
+        "criterion": "All critical tasks CT-1..CT-4 pass in both supported walkthrough languages en and de; literal quotes and units are preserved.",
+        "threshold": {
+          "modes": [
+            "locale-en",
+            "locale-de"
+          ],
+          "criticalTasks": [
+            "CT-1",
+            "CT-2",
+            "CT-3",
+            "CT-4"
+          ]
+        }
+      },
+      {
+        "id": "access-cross-language",
+        "criterion": "Cross-language questions are exercised separately from the locale walkthroughs.",
+        "threshold": {
+          "modes": [
+            "cross-language"
+          ],
+          "separate": true
+        }
+      },
+      {
+        "id": "access-wcag",
+        "criterion": "Manual review against WCAG 2.2 AA; automated checks alone confer no WCAG conformance claim.",
+        "threshold": {
+          "level": "WCAG 2.2 AA",
+          "manualReviewRequired": true,
+          "automatedChecksAloneSuffice": false
+        }
+      },
+      {
+        "id": "access-unfinished",
+        "criterion": "Every unfinished task and observed barrier is documented; missing evidence yields unmeasured, never pass.",
+        "threshold": {
+          "documentUnfinishedTasks": true,
+          "missingEvidence": "unmeasured"
+        }
+      }
+    ],
+    "claimStatuses": [
+      "pass",
+      "fail",
+      "unmeasured"
+    ],
+    "failureDispositions": [
+      {
+        "id": "below-completion-floor",
+        "finding": "Fewer than 18 participants complete both tasks within limits.",
+        "disposition": "fail Access gate; report all unfinished tasks and keep all attempts."
+      },
+      {
+        "id": "critical-task-failure",
+        "finding": "Any critical task fails in a required mode or language.",
+        "disposition": "fail Access gate; document unfinished task and observed barrier."
+      },
+      {
+        "id": "missing-manual-review",
+        "finding": "Any required manual review mode is blank, unmeasured or automated-only.",
+        "disposition": "unmeasured; no WCAG 2.2 AA conformance claim."
+      },
+      {
+        "id": "protocol-deviation",
+        "finding": "Answer-revealing help, non-clean start, wrong locale or invalid timing.",
+        "disposition": "record protocol_deviation; participant does not complete the task and stays in denominator."
+      },
+      {
+        "id": "stale-or-unauthorized",
+        "finding": "Stale 4-hour answer after correction, wrong-subject grant or unauthorized confirmation.",
+        "disposition": "fail affected task and integrity; document observed barrier."
+      }
+    ]
+  },
+  "outcomes": []
+}

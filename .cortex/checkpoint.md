@@ -1,42 +1,63 @@
-# Cortex v2 — Wave 54 · Continue a task (§6)
+# Cortex v2 — Waves 50–55 · Trustworthy answers and agent continuity (Complete locally)
 
-**2026-12-24 · Local implementation.** Wave 54 is sealed, independently reviewed,
-verified across all gates (including tarball packaging, installed `--require` on
-Node 22 + Bun, and bidirectional real loopback `Pi ↔ Hermes` E2E), and committed
-locally on `impl/waves-50-55-trustworthy-answers` (parent Wave 53 commit
-`962e4edcac16fe0ad882fbf5761dff062ab4b63f`). Proceeding to final **Wave 55**
-with local commits only (no pushes, `main` merges, releases, deployments, or
-changelog edits).
+**2026-12-24 · Local implementation complete (target = 55).** All six waves
+(**Waves 50–55**) are sealed, independently reviewed across all 7 independent
+review gates (`a04`, `a08`, `a14`, `a20`, `a26`, `a31`, `a32` — all
+`verdict: pass`, 0 findings), verified across all workspace gates, and committed
+locally on `impl/waves-50-55-trustworthy-answers`. Local commits only — no
+pushes, `main` merges, releases, deployments, or changelog edits.
 [Specification](../docs/v2/23-TRUSTWORTHY-ANSWERS-AND-AGENT-CONTINUITY.md) ·
 [plan](../plans/2026-12-23-trustworthy-answers.md) ·
 [graph](../plans/2026-12-23-trustworthy-answers.graph.json).
 
-- Run-local evidence: `.cortex/runs/w51-2150/` (`w54.json`, `slice54.md`,
-  `continuity.json`, `import-verdict.json`, `client-wiring.json`, `shared-api.md`,
-  `review54.json`, `integrated54.json`).
-- **Result and scope (`verified` locally, rung 1):** implemented additive
-  `continuity_*` SQLite persistence/migration, `(scopeId, sessionId, turnId,
-  issuer)` append uniqueness with recipient-inclusive payload hash, server-clock
-  timestamps, strictly read-only bounded `resume` (32, `truncated: true`),
-  explicit delivery `acknowledge` (`delivered: false` refused), bounded
-  cursor-history retention preserving permanent retry semantics, capture-off-by-default
-  + scrub, 6 camelCase `/v1/continuity/*` HTTP routes, TS & Python stdlib-only
-  `ContinuityTransport` with legacy typed `unsupported`, real bidirectional
-  `Pi ↔ Hermes` loopback HTTP continuity + shared `q54-warnings` & review-only
-  feedback, and preview-only `cortex archive-preview` (`--apply` strictly refused
-  with `exitCode: 1`, `previewOnly: true`, zero writes).
-- **Measured gates (all PASS):** `check54` graph TS & Python suites, real
-  bidirectional E2E (14/14), `typecheck`, `pack-and-smoke.ts`, `quickstart-smoke.ts
-  --require` (Node 22 + Bun), W52 dev CI & W51 G3 regressions, `validate-docs`
-  (978 checks / 0 fail), and independent `a26` (`verdict: pass`, 0 findings).
-- **Next action:** complete final **Wave 55** (`study55 → a30 → inputs55 →
-  bind55 → check55 → a31 + a32 → reviews55 → seal55`), full final workspace
-  gates, and local Wave 55 commit.
+- Run-local evidence: `.cortex/runs/w51-2150/` (Wave 51–55 seals, ordered
+  patches, scorecards, receipts, and preserved prior failed attempts) and
+  `.cortex/runs/w5055-2043/` (closed Wave 50 baseline ledger, preserved intact).
+- **Wave 55 result & scope (`verified` locally, rung 1):** wired `--tasks` in
+  `evals/decision-support/src/runner.ts` onto the real W54 product (`CortexEngine`
+  W52 resolution + W54 continuity + `q54-warnings`, `pi` & `hermes`), wired the
+  real W54 `resolution` CPU arm in `evals/ops-scale-bench/src/decision-cost.ts
+  --local`, verified offline reproduction bundle & cold rehearsal (`evals/reproduce/`),
+  synthetic OCR `q55-ocr-01`, predeclared bilingual study protocol (`evals/decision-support/study/`),
+  and clean local product replay (`a30`). Zero evaluator or threshold changes;
+  all 43/45 frozen W50 files byte-identical (only allowed `adapters.ts`/`runner.ts`
+  extended); zero new `CORTEX_*` env vars; standalone MCP strictly 8 tools.
+- **Final measured gates (all 14 PASS on sealed tree `b3e7f56a8d93529e9575753f3a9ef83e3c4d174a`):**
+  - `runner.ts --split dev --tasks --ci`: PASS (`120/120` dev cases; paired
+    scripted-local tasks across 160 isolated trials: `resolution` **32/32**,
+    `resolution_resume_warnings` **32/32** vs `ordinary` 18/32 & `none` 0/32;
+    paired wins 7 / losses 0 / ties 9, 95% cluster CI `[0.214286, 0.611111]`,
+    sign `p = 0.015625`, `0` integrity regressions).
+  - `decision-cost.ts --local`: PASS (all 6 CPU arms at `k=5`, 4,096-token
+    budget, 560 runs/arm, `q.n = 120`, cache isolation verified; real
+    `resolution` **98/98** supported, **252/252** required spans, +58 recovered /
+    0 displaced, `costPerCorrectAnswer: null` / `missing_rates`; `dense` & `deep`
+    explicitly `unavailable`).
+  - Full workspace: `bun run test:ts` **6,829 pass / 23 skip / 0 fail** (401
+    files, 134,808 assertions); `bun run test:py` PASS; `bun run test:e2e` PASS;
+    `bun run typecheck` PASS; `scripts/release/pack-and-smoke.ts` PASS;
+    `scripts/release/quickstart-smoke.ts --require` (Node `v22.24.0` + Bun
+    `1.4.4`) PASS; `validate-docs.mjs` PASS (978 checks / 0 fail);
+    `study/render.ts --check` PASS; `rehearse-cold-offline.ts --json` PASS
+    (`networkCalls: 0`); W51 G3 calibrated gate PASS (`60/63`, `1/13`, `0/19`,
+    `0` leaks).
+  - Dual independent reviews: `a31` (methods: `verdict: pass`, 0 findings) and
+    `a32` (integrity: `verdict: pass`, 0 findings) cleared the exact same tree.
+- **Explicit open qualifications / promotion restrictions:** no public leadership
+  claim from development fixtures or internal reruns; human participant study
+  (`0/20`, `timing-sheet.csv` blank), live assistive-technology review (NVDA,
+  VoiceOver, 200% zoom, reduced motion, WCAG 2.2 AA — `accessible-input-matrix.csv`
+  blank), live agent / dense / deep provider arms, canonical external benchmarks
+  (27 registry entries), permissioned real OCR samples, and archive apply
+  (strictly preview-only) all remain explicitly **`unmeasured`** / pending.
 
-## Previous checkpoints
-- **Wave 53 commit:** `962e4edcac16fe0ad882fbf5761dff062ab4b63f` (all gates & `a20` pass).
-- **Wave 52 commit:** `d8057776ffd25ac75252f5082feb330aba1f1e21` (all gates & `a14` pass).
-- **Wave 51 commit:** `dc3ba04479b3325f1d74a4469141ef046dd3d858` (all 13 gates & `a08` pass).
+## Local commit chain (`impl/waves-50-55-trustworthy-answers`)
+- **Wave 55:** local HEAD (evaluation harnesses, paired tasks, decision-cost, offline reproduction & study checklists)
+- **Wave 54:** `b22fef5765ddd83d6138fbad5716aebfa3612a40` (governed SQLite continuity, bidirectional Pi/Hermes HTTP protocol, shared warnings & preview-only archive onboarding)
+- **Wave 53:** `962e4edcac16fe0ad882fbf5761dff062ab4b63f` (counterfactual impact preview, paused-repair freshness, Inspector EN/DE UI & workshop showcase)
+- **Wave 52:** `d8057776ffd25ac75252f5082feb330aba1f1e21` (opt-in `cortex/resolution@1` across core, transports, SDKs, 8-tool MCP, chat & OpenAPI)
+- **Wave 51:** `dc3ba04479b3325f1d74a4469141ef046dd3d858` (honest packed sufficiency, bilingual/code grounding & CLI path parity)
+- **Wave 50:** `36d44d0b4aa74126f2bfecc87f7cda824bbc3c48` (frozen executable baseline)
 
 ## Historical checkpoint — Wave 28 & Wave 29
 
