@@ -422,9 +422,11 @@ function uncalibratedGroundingFactor(
   return 1 + 0.12 * relative;
 }
 
-function exactCodeSurfaceRankingFactor(query: string, content: string): number {
-  const surfaces = extractCodeSurfaces(query);
-  const versions = extractExplicitVersionPhrases(query);
+function exactCodeSurfaceRankingFactor(
+  surfaces: readonly string[],
+  versions: readonly string[],
+  content: string,
+): number {
   if (surfaces.length === 0 && versions.length === 0) return 1;
   let factor = 1;
   for (const surface of surfaces) {
@@ -18286,6 +18288,10 @@ export class CortexEngine {
       }
     }
     const groundingCoverageSpread = maxGroundingCoverage - minGroundingCoverage > 1e-9;
+    const queryCodeSurfaces = extractCodeSurfaces(query);
+    const queryExplicitVersions = extractExplicitVersionPhrases(query);
+    const hasExactCodeQuery =
+      queryCodeSurfaces.length > 0 || queryExplicitVersions.length > 0;
     const candidates = [...fused.values()]
       .map((candidate) => {
         let factor = 1;
@@ -18341,7 +18347,13 @@ export class CortexEngine {
                 evidenceVisible.size >= LARGE_SCOPE_DIVERSITY_THRESHOLD,
               )
             : 1;
-        const exactAnchorFactor = exactCodeSurfaceRankingFactor(query, candidateText);
+        const exactAnchorFactor = hasExactCodeQuery
+          ? exactCodeSurfaceRankingFactor(
+              queryCodeSurfaces,
+              queryExplicitVersions,
+              candidateText,
+            )
+          : 1;
         const lexicalGroundingFactor = uncalibratedRoute
           ? uncalibratedGroundingFactor(
               groundingCoverageById.get(candidate.id) ?? 0,
@@ -24246,17 +24258,7 @@ export class CortexEngine {
       edges.push({ source, target, weight });
     };
 
-    for (const row of this.writeGateway.all<{
-      id: string;
-      name: string;
-      normalized_name: string;
-    }>(
-      "SELECT id, name, normalized_name FROM entities WHERE scope_id = ? ORDER BY id",
-      [scopeId],
-    )) {
-      if (addEntity(row.id, row.name)) entityIdByName.set(row.normalized_name, row.id);
-    }
-    for (const row of this.writeGateway.all<{
+    const relationRows = this.writeGateway.all<{
       from_entity_id: string;
       to_entity_id: string;
       weight: number | null;
@@ -24267,25 +24269,16 @@ export class CortexEngine {
       // every topic into one label. Curated (non-co-occurrence) relations stay.
       "SELECT from_entity_id, to_entity_id, weight FROM relations WHERE scope_id = ? AND predicate <> 'co_occurs'",
       [scopeId],
-    )) {
-      addEntity(row.from_entity_id, row.from_entity_id);
-      addEntity(row.to_entity_id, row.to_entity_id);
-      addEdge(row.from_entity_id, row.to_entity_id, row.weight ?? 1);
-    }
-    for (const row of this.writeGateway.all<{
+    );
+    const entityLinkRows = this.writeGateway.all<{
       subject_type: string;
       subject_id: string;
       entity_id: string;
-    }>("SELECT subject_type, subject_id, entity_id FROM entity_links WHERE scope_id = ?", [scopeId])) {
-      if (row.subject_type !== "evidence") continue;
-      if (!addEvidence(row.subject_id)) continue;
-      if (!addEntity(row.entity_id, row.entity_id)) continue;
-      addEdge(row.subject_id, row.entity_id, 1);
-    }
+    }>("SELECT subject_type, subject_id, entity_id FROM entity_links WHERE scope_id = ?", [scopeId]);
     // Derived bipartite graph: only names seen by ≥2 passages can bridge two
     // documents, so the single-mention tail (the majority of a large corpus)
     // never enters the community graph.
-    for (const row of this.writeGateway.all<{
+    const autoLinkRows = this.writeGateway.all<{
       normalized_name: string;
       display_name: string;
       owner_id: string;
@@ -24299,7 +24292,34 @@ export class CortexEngine {
         ORDER BY s.doc_freq DESC, l.normalized_name, l.owner_id
         LIMIT ${COMMUNITY_MAX_AUTO_ROWS}`,
       [scopeId],
+    );
+    // No edge source means every node is an isolated singleton, which the
+    // default minSize=2 detector drops; skip the large entity scan entirely.
+    if (relationRows.length === 0 && entityLinkRows.length === 0 && autoLinkRows.length === 0) {
+      return { nodes: [], edges: [] };
+    }
+    for (const row of this.writeGateway.all<{
+      id: string;
+      name: string;
+      normalized_name: string;
+    }>(
+      "SELECT id, name, normalized_name FROM entities WHERE scope_id = ? ORDER BY id",
+      [scopeId],
     )) {
+      if (addEntity(row.id, row.name)) entityIdByName.set(row.normalized_name, row.id);
+    }
+    for (const row of relationRows) {
+      addEntity(row.from_entity_id, row.from_entity_id);
+      addEntity(row.to_entity_id, row.to_entity_id);
+      addEdge(row.from_entity_id, row.to_entity_id, row.weight ?? 1);
+    }
+    for (const row of entityLinkRows) {
+      if (row.subject_type !== "evidence") continue;
+      if (!addEvidence(row.subject_id)) continue;
+      if (!addEntity(row.entity_id, row.entity_id)) continue;
+      addEdge(row.subject_id, row.entity_id, 1);
+    }
+    for (const row of autoLinkRows) {
       // A promoted entity already has a curated node; reuse it instead of
       // adding a second node for the same name through the auto prefix.
       const entityNodeId =

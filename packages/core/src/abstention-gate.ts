@@ -668,9 +668,28 @@ function tokenizeCasedWords(text: string): string[] {
   return normalized.match(CASED_TOKEN_PATTERN) ?? [];
 }
 
-function prepareCandidate(candidate: AbstentionCandidate): PreparedCandidate {
-  const lowered = normalizeText(candidate.content);
-  const wordTokens = tokenizeWords(candidate.content);
+interface PreparedContent {
+  lowered: string;
+  wordStems: Set<string>;
+  wordTokens: string[];
+  wordJoinedPairs: Set<string>;
+  casedTokens: string[];
+  codeAnchors: CodeAnchor[];
+}
+
+/**
+ * Bounded, pure content-token cache. Packed sufficiency evaluates the same
+ * permitted passages across several coverage/property checks; preparing each
+ * passage once keeps the final W51 pass cheap on every recall.
+ */
+const PREPARED_CONTENT_CACHE = new Map<string, PreparedContent>();
+const PREPARED_CONTENT_CACHE_LIMIT = 1024;
+
+function prepareContent(content: string): PreparedContent {
+  const cached = PREPARED_CONTENT_CACHE.get(content);
+  if (cached !== undefined) return cached;
+  const lowered = normalizeText(content);
+  const wordTokens = tokenizeWords(content);
   const wordStems = new Set<string>();
   for (const token of wordTokens) {
     wordStems.add(token);
@@ -682,6 +701,24 @@ function prepareCandidate(candidate: AbstentionCandidate): PreparedCandidate {
     const right = wordTokens[index + 1];
     if (left !== undefined && right !== undefined) wordJoinedPairs.add(`${left}${right}`);
   }
+  const prepared: PreparedContent = {
+    lowered,
+    wordStems,
+    wordTokens,
+    wordJoinedPairs,
+    casedTokens: tokenizeCasedWords(content),
+    codeAnchors: extractCodeAnchors(content),
+  };
+  if (PREPARED_CONTENT_CACHE.size >= PREPARED_CONTENT_CACHE_LIMIT) {
+    const oldest = PREPARED_CONTENT_CACHE.keys().next().value;
+    if (oldest !== undefined) PREPARED_CONTENT_CACHE.delete(oldest);
+  }
+  PREPARED_CONTENT_CACHE.set(content, prepared);
+  return prepared;
+}
+
+function prepareCandidate(candidate: AbstentionCandidate): PreparedCandidate {
+  const prepared = prepareContent(candidate.content);
   const score = sanitizeScore(candidate.score);
   const hasDense = candidate.denseScore !== undefined;
   const denseScore = hasDense ? sanitizeScore(candidate.denseScore) : score;
@@ -690,12 +727,12 @@ function prepareCandidate(candidate: AbstentionCandidate): PreparedCandidate {
   return {
     id: candidate.id,
     content: candidate.content,
-    lowered,
-    wordStems,
-    wordTokens,
-    wordJoinedPairs,
-    casedTokens: tokenizeCasedWords(candidate.content),
-    codeAnchors: extractCodeAnchors(candidate.content),
+    lowered: prepared.lowered,
+    wordStems: prepared.wordStems,
+    wordTokens: prepared.wordTokens,
+    wordJoinedPairs: prepared.wordJoinedPairs,
+    casedTokens: prepared.casedTokens,
+    codeAnchors: prepared.codeAnchors,
     score,
     denseScore,
     rerankScore,
@@ -820,7 +857,7 @@ export function normalizeWordToken(token: string): string {
 
 /** Raw normalized word tokens of a passage (punctuation-separated). */
 export function contentTokensOf(text: string): string[] {
-  return tokenizeWords(String(text ?? "")).map(normalizeWordToken).filter((token) => token.length > 0);
+  return prepareContent(String(text ?? "")).wordTokens.filter((token) => token.length > 0);
 }
 
 const MORPH_SUFFIXES: readonly string[] = [
@@ -876,8 +913,12 @@ const MORPH_SUFFIXES: readonly string[] = [
  * `north`/`northwind`, `solar`/`solaris`, `kestrel`/`kestrelia` or
  * `audit`/`auditor`.
  */
-export function morphologicalRoots(token: string): Set<string> {
-  const normalized = normalizeWordToken(token);
+const MORPHOLOGICAL_ROOTS_CACHE = new Map<string, Set<string>>();
+const MORPHOLOGICAL_ROOTS_CACHE_LIMIT = 4096;
+
+function morphologicalRootSet(normalized: string): Set<string> {
+  const cached = MORPHOLOGICAL_ROOTS_CACHE.get(normalized);
+  if (cached !== undefined) return cached;
   const roots = new Set<string>();
   if (normalized.length === 0) return roots;
   roots.add(normalized);
@@ -901,7 +942,16 @@ export function morphologicalRoots(token: string): Set<string> {
       add(base.slice(0, -1));
     }
   }
+  if (MORPHOLOGICAL_ROOTS_CACHE.size >= MORPHOLOGICAL_ROOTS_CACHE_LIMIT) {
+    const oldest = MORPHOLOGICAL_ROOTS_CACHE.keys().next().value;
+    if (oldest !== undefined) MORPHOLOGICAL_ROOTS_CACHE.delete(oldest);
+  }
+  MORPHOLOGICAL_ROOTS_CACHE.set(normalized, roots);
   return roots;
+}
+
+export function morphologicalRoots(token: string): Set<string> {
+  return new Set(morphologicalRootSet(normalizeWordToken(token)));
 }
 
 /** Exact, stem and bounded inflectional/derivational token equality. */
@@ -911,8 +961,8 @@ export function tokensAreMorphologicallyEqual(a: string, b: string): boolean {
   if (left.length === 0 || right.length === 0) return false;
   if (left === right) return true;
   if (retrievalStem(left) === retrievalStem(right)) return true;
-  const leftRoots = morphologicalRoots(left);
-  for (const root of morphologicalRoots(right)) {
+  const leftRoots = morphologicalRootSet(left);
+  for (const root of morphologicalRootSet(right)) {
     if (leftRoots.has(root)) return true;
   }
   return false;
@@ -941,12 +991,13 @@ export interface QueryTokenUnit {
  * occur in the permitted evidence (`roll back` ↔ `rollback`, `on-call` tokens
  * → `on`+`call`). The unit list is the denominator for coverage checks.
  */
-export function buildQueryTokenUnits(
-  query: string,
-  contents: readonly string[] = [],
-): QueryTokenUnit[] {
+const KEPT_QUERY_TOKENS_CACHE = new Map<string, Array<{ token: string; index: number }>>();
+const KEPT_QUERY_TOKENS_CACHE_LIMIT = 512;
+
+function keptQueryTokens(query: string): Array<{ token: string; index: number }> {
+  const cached = KEPT_QUERY_TOKENS_CACHE.get(query);
+  if (cached !== undefined) return cached;
   const rawTokens = tokenizeWords(query).map(normalizeWordToken);
-  const contentTokenSets = contents.map((content) => new Set(contentTokensOf(content)));
   const kept: Array<{ token: string; index: number }> = [];
   rawTokens.forEach((token, index) => {
     if (token.length < 2 && !/\d/u.test(token)) return;
@@ -954,6 +1005,20 @@ export function buildQueryTokenUnits(
     if (QUESTION_AND_LEAD_WORDS.has(token)) return;
     kept.push({ token, index });
   });
+  if (KEPT_QUERY_TOKENS_CACHE.size >= KEPT_QUERY_TOKENS_CACHE_LIMIT) {
+    const oldest = KEPT_QUERY_TOKENS_CACHE.keys().next().value;
+    if (oldest !== undefined) KEPT_QUERY_TOKENS_CACHE.delete(oldest);
+  }
+  KEPT_QUERY_TOKENS_CACHE.set(query, kept);
+  return kept;
+}
+
+export function buildQueryTokenUnits(
+  query: string,
+  contents: readonly string[] = [],
+): QueryTokenUnit[] {
+  const contentTokenSets = contents.map((content) => new Set(contentTokensOf(content)));
+  const kept = keptQueryTokens(query);
   const units: QueryTokenUnit[] = [];
   const seenUnits = new Set<string>();
   const pushUnit = (unit: string, tokens: readonly string[]): void => {

@@ -74,6 +74,9 @@ export function detectCommunities(
   const maxIterations = options.maxIterations ?? DEFAULT_MAX_ITERATIONS;
   const minSize = options.minSize ?? DEFAULT_MIN_SIZE;
   const maxCommunities = options.maxCommunities ?? DEFAULT_MAX_COMMUNITIES;
+  // With no edges every node is a singleton; when the minimum community size
+  // is 2+ no singleton can survive, so skip the full node-map/sort pass.
+  if (graph.edges.length === 0 && minSize >= 2) return [];
 
   const byId = new Map<string, CommunityGraphNode>();
   for (const node of graph.nodes) {

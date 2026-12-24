@@ -252,7 +252,7 @@ if (parentPort) {
         const payload = build(message.scopeId, rows, communitiesInfo);
         const json = JSON.stringify(payload);
         const bytes = new TextEncoder().encode(json);
-        parentPort.postMessage({ id: id, ok: true, jsonBytes: bytes });
+        parentPort.postMessage({ id: id, ok: true, jsonBytes: bytes }, [bytes.buffer]);
         return;
       }
       parentPort.postMessage({ id: id, ok: true, results: results });
