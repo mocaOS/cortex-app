@@ -37,6 +37,7 @@ import {
   computeScopeFacets,
   fenceMultiScopeItems,
   generateKeypair,
+  parseSourceFilter,
   type EvidenceInput,
   type PrincipalKind,
   type RecallItem,
@@ -208,6 +209,7 @@ const BOOLEAN_FLAGS = new Set([
   "shred",
   "dry-run",
   "include-history",
+  "explain",
   "include-collections",
   "quiet",
   "pretty",
@@ -835,7 +837,7 @@ Record options:
 Recall options:
   --k <n> --max-tokens <n> --min-standing <standing>
   --as-of <iso|ms> --as-of-recorded <iso|ms> --source-prefix <uri>
-  --include-history
+  --include-history --explain
   --scope <id>                Search exactly one concrete scope
   --scopes <a,b>              Search a comma-separated list (alias "private" ok)
   --all-scopes                Search every scope in the store
@@ -1319,6 +1321,39 @@ function multiScopeRecallRequest(
   const conformalAlpha = stdinNumber(stdin, "conformalAlpha", "conformal_alpha");
   const dedupCosineThreshold = stdinNumber(stdin, "dedupCosineThreshold", "dedup_cosine_threshold");
   const embedderId = stdinString(stdin, "embedderId", "embedder_id");
+  const sourcePrefix = (
+    flag(args, "source-prefix") ??
+    stdinString(stdin, "sourcePrefix", "source_prefix") ??
+    ""
+  ).trim();
+  const includeSourcePrefixes = Array.isArray(stdin["includeSourcePrefixes"])
+    ? (stdin["includeSourcePrefixes"] as unknown[]).filter(
+        (value): value is string => typeof value === "string",
+      )
+    : Array.isArray(stdin["include_source_prefixes"])
+      ? (stdin["include_source_prefixes"] as unknown[]).filter(
+          (value): value is string => typeof value === "string",
+        )
+      : [];
+  const excludeSourcePrefixes = Array.isArray(stdin["excludeSourcePrefixes"])
+    ? (stdin["excludeSourcePrefixes"] as unknown[]).filter(
+        (value): value is string => typeof value === "string",
+      )
+    : Array.isArray(stdin["exclude_source_prefixes"])
+      ? (stdin["exclude_source_prefixes"] as unknown[]).filter(
+          (value): value is string => typeof value === "string",
+        )
+      : [];
+  const sourceFilter =
+    sourcePrefix.length > 0 ||
+    includeSourcePrefixes.length > 0 ||
+    excludeSourcePrefixes.length > 0
+      ? parseSourceFilter({
+          ...(sourcePrefix.length > 0 ? { sourcePrefix } : {}),
+          ...(includeSourcePrefixes.length > 0 ? { includeSourcePrefixes } : {}),
+          ...(excludeSourcePrefixes.length > 0 ? { excludeSourcePrefixes } : {}),
+        })
+      : undefined;
   return {
     scopeIds,
     query,
@@ -1340,6 +1375,7 @@ function multiScopeRecallRequest(
       : {}),
     ...(dedupCosineThreshold !== undefined ? { dedupCosineThreshold } : {}),
     ...(embedderId !== undefined ? { embedderId } : {}),
+    ...(sourceFilter !== undefined ? { sourceFilter } : {}),
     ...(stdinBoolean(stdin, "fullContent", "full_content") !== undefined
       ? { fullContent: stdinBoolean(stdin, "fullContent", "full_content") === true }
       : {}),
@@ -1440,12 +1476,11 @@ function applyMultiScopeView(response: RecallResponse, view: RecallView): JsonOb
     if (items.length === 0) {
       status = "nothing_known";
       stats["abstained"] = true;
-      if (before > 0) {
+      if (before > 0 || response.abstentionReason === "filtered_by_source") {
         stats["abstainReason"] = "filtered_by_source";
         abstentionReason = "filtered_by_source";
       } else if (abstentionReason !== undefined) {
-        delete stats["abstainReason"];
-        abstentionReason = undefined;
+        stats["abstainReason"] = abstentionReason;
       }
     } else {
       status = "partial";
@@ -1467,6 +1502,7 @@ function applyMultiScopeView(response: RecallResponse, view: RecallView): JsonOb
     stats,
     scopesQueried: [...(response.scopesQueried ?? [])],
     scopeFacets: computeScopeFacets(items),
+    ...(response.explanation !== undefined ? { explanation: response.explanation } : {}),
     ...(abstentionReason !== undefined ? { abstentionReason } : {}),
     ...(view.sourcePrefix.length > 0 ? { sourcePrefix: view.sourcePrefix } : {}),
     ...(itemsFiltered ? { itemsFiltered: true, itemsReturned: items.length } : {}),
@@ -1530,11 +1566,15 @@ async function commandRecordOverDaemon(
  * body. `scopeLabel` is the scope the LOCAL invocation resolved; the human
  * "Nothing known" line names it exactly as before.
  */
-function singleScopeRecallOutcome(body: JsonObject, scopeLabel: string): CommandOutcome {
+function singleScopeRecallOutcome(
+  body: JsonObject,
+  scopeLabel: string,
+  explain = false,
+): CommandOutcome {
   const items = Array.isArray(body["items"]) ? (body["items"] as unknown[]) : [];
   const stats = (body["stats"] ?? {}) as JsonObject;
   const status = stringField(body, "status");
-  const text =
+  const base =
     status === "nothing_known" || items.length === 0
       ? `Nothing known in ${scopeLabel}.`
       : `${stringField(body, "fencedContext")}\n(${items.length} items, ${String(
@@ -1542,7 +1582,64 @@ function singleScopeRecallOutcome(body: JsonObject, scopeLabel: string): Command
         )}/${String(stats["fusedCandidates"] ?? items.length)} candidates, ${String(
           stats["elapsedMs"] ?? 0,
         )}ms)`;
+  const text = explain
+    ? [base, ...formatRecallExplanation(body)].join("\n")
+    : base;
   return { data: { command: "recall", ...body }, text };
+}
+
+/** Bounded, content-free human explanation derived from the additive diagnostics. */
+function formatRecallExplanation(body: JsonObject): string[] {
+  const explanation = (body["explanation"] ?? {}) as JsonObject;
+  const stats = (body["stats"] ?? {}) as JsonObject;
+  const gateEligibility = (explanation["gateEligibility"] ??
+    stats["gateEligibility"]) as JsonObject | undefined;
+  const gateRules = (explanation["gateRules"] ?? stats["gateRules"]) as
+    | JsonObject[]
+    | undefined;
+  const sufficiency = (explanation["sufficiency"] ??
+    stats["sufficiency"]) as JsonObject | undefined;
+  const lines: string[] = ["Explanation:"];
+  if (gateEligibility !== undefined && typeof gateEligibility === "object") {
+    const reason =
+      typeof gateEligibility["reason"] === "string"
+        ? ` reason=${gateEligibility["reason"]}`
+        : "";
+    lines.push(
+      `  gateEligibility rule=${String(gateEligibility["rule"] ?? "")} outcome=${String(
+        gateEligibility["outcome"] ?? "",
+      )} applied=${String(gateEligibility["applied"] ?? "")}${reason}`,
+    );
+  }
+  if (Array.isArray(gateRules) && gateRules.length > 0) {
+    lines.push(
+      `  gateRules ${gateRules
+        .map((entry) => {
+          const rule = String(entry["rule"] ?? "");
+          const outcome = String(entry["outcome"] ?? "");
+          const reason =
+            typeof entry["reason"] === "string" ? `:${entry["reason"]}` : "";
+          return `${rule}=${outcome}${reason}`;
+        })
+        .join(", ")}`,
+    );
+  }
+  if (sufficiency !== undefined && typeof sufficiency === "object") {
+    const reason =
+      typeof sufficiency["reason"] === "string"
+        ? ` reason=${sufficiency["reason"]}`
+        : "";
+    lines.push(
+      `  sufficiency rule=${String(sufficiency["rule"] ?? "")} outcome=${String(
+        sufficiency["outcome"] ?? "",
+      )} items=${String(sufficiency["itemCount"] ?? 0)} anchors=${String(
+        sufficiency["anchorsMatched"] ?? 0,
+      )}/${String(sufficiency["anchorsFound"] ?? 0)} properties=${String(
+        sufficiency["propertyTermsMatched"] ?? 0,
+      )}/${String(sufficiency["propertyTerms"] ?? 0)}${reason}`,
+    );
+  }
+  return lines.length > 1 ? lines : [];
 }
 
 async function commandRecall(
@@ -1555,18 +1652,19 @@ async function commandRecall(
     flag(args, "query", "q") ||
     stringField(stdin, "query");
   const selection = recallScopeSelection(args, ctx);
+  const explain = bool(args, "explain");
   if (selection.kind === "multi") {
     const request = multiScopeRecallRequest(args, stdin, query, selection.scopeIds);
     const response = await ctx.engine.recall(request);
     const body = applyMultiScopeView(response, recallViewFrom(args, stdin, request.k ?? 8));
     return {
       data: { command: "recall", ...body },
-      text: formatMultiScopeRecall(body),
+      text: explain ? [formatMultiScopeRecall(body), ...formatRecallExplanation(body)].join("\n") : formatMultiScopeRecall(body),
     };
   }
   const payload = recallPayloadFrom(args, stdin, selection.scopeId);
   const body = await recallFromPayload(payload, httpContext(ctx));
-  return singleScopeRecallOutcome(body, selection.scopeId);
+  return singleScopeRecallOutcome(body, selection.scopeId, explain);
 }
 
 /** Single-scope recall payload from flags/stdin. */
@@ -1690,10 +1788,15 @@ async function commandRecallOverDaemon(
 ): Promise<CommandOutcome> {
   const { payload, multi } = proxyRecallPayload(args, stdin, env);
   const body = await proxyDaemonJson(target, "POST", "/v1/recall", payload);
-  if (multi) return multiScopeRecallOutcome(body);
+  const explain = bool(args, "explain");
+  if (multi) return multiScopeRecallOutcome(body, explain);
   const scopeLabel =
     stringField(body, "scope") || proxyScopeLabel(args, env, target);
-  return singleScopeRecallOutcome(body, scopeLabel === ALL_SCOPES_WILDCARD ? "all scopes" : scopeLabel);
+  return singleScopeRecallOutcome(
+    body,
+    scopeLabel === ALL_SCOPES_WILDCARD ? "all scopes" : scopeLabel,
+    explain,
+  );
 }
 
 /**
@@ -1705,7 +1808,7 @@ async function commandRecallOverDaemon(
  * the direct-SQLite path byte-for-byte — even when `"*"` resolves to exactly
  * one scope (the daemon would otherwise fence with its own predicate).
  */
-function multiScopeRecallOutcome(body: JsonObject): CommandOutcome {
+function multiScopeRecallOutcome(body: JsonObject, explain = false): CommandOutcome {
   const items = Array.isArray(body["items"]) ? (body["items"] as RecallItem[]) : [];
   const normalized: JsonObject = {
     ...body,
@@ -1718,7 +1821,9 @@ function multiScopeRecallOutcome(body: JsonObject): CommandOutcome {
   };
   return {
     data: { command: "recall", ...normalized },
-    text: formatMultiScopeRecall(normalized),
+    text: explain
+      ? [formatMultiScopeRecall(normalized), ...formatRecallExplanation(normalized)].join("\n")
+      : formatMultiScopeRecall(normalized),
   };
 }
 

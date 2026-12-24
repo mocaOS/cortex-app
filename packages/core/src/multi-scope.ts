@@ -23,6 +23,7 @@
 import {
   ALL_SCOPES_WILDCARD,
   CortexError,
+  type RecallExplanation,
   type RecallItem,
   type RecallLegStats,
   type RecallPhaseStats,
@@ -36,6 +37,22 @@ import { packRecallItems } from "./excerpt.ts";
 import { normalizeRerankScores } from "./fusion.ts";
 import { recallItemMatchesSourceFilter, type SourceFilter } from "./source-filter.ts";
 import { isRetrievalStopword } from "./stopwords.ts";
+import {
+  contentSupportsCodeSurface,
+  contentSupportsExplicitVersion,
+  evaluateAbstentionGate,
+  explainGateEligibility,
+  extractCodeSurfaces,
+  extractExplicitVersionPhrases,
+  isMultiHopOrClauseQuery,
+  isSiblingCodeSurface,
+  type AbstentionGateEligibilityDiagnostic,
+  type GateRuleDiagnostic,
+} from "./abstention-gate.ts";
+import {
+  conflictVisibleForQuery,
+  evaluatePackedSufficiency,
+} from "./sufficiency.ts";
 
 /** Above this many candidate scopes a zero-LLM probe narrows the active set. */
 export const MULTI_SCOPE_PRESCREEN_THRESHOLD = 6;
@@ -95,6 +112,31 @@ export interface MultiScopeRecallOptions {
    */
   sourceFilter?: SourceFilter;
 }
+
+function exactCodeSurfaceRankingFactor(query: string, content: string): number {
+  const surfaces = extractCodeSurfaces(query);
+  const versions = extractExplicitVersionPhrases(query);
+  if (surfaces.length === 0 && versions.length === 0) return 1;
+  let factor = 1;
+  for (const surface of surfaces) {
+    if (contentSupportsCodeSurface(content, surface)) factor *= 1.6;
+    else if (
+      extractCodeSurfaces(content).some((candidate) =>
+        isSiblingCodeSurface(surface, candidate),
+      )
+    ) {
+      factor *= 0.85;
+    } else {
+      factor *= 0.9;
+    }
+  }
+  for (const version of versions) {
+    factor *= contentSupportsExplicitVersion(content, version) ? 1.6 : 0.9;
+  }
+  return factor;
+}
+
+
 
 /** Clamp one probe score to finite `[0, 1]`; non-finite values become `0`. */
 function clampProbeScore(value: number): number {
@@ -726,9 +768,31 @@ export async function recallAcrossScopes(
       ? sourceFilter
       : undefined;
 
-  // (a) No authorized/existing scope: honest empty answer, never a fallback.
+  // (a) No authorized/existing scope: honest empty answer with bounded
+  // content-free diagnostics, never a fallback or adapter probe.
   if (targetScopeIds.length === 0) {
-    return abstainedResponse(query, k, adapter.now() - startedAt, "scope_empty", [], []);
+    const gateEligibility = explainGateEligibility({
+      gateEnabled: true,
+      alreadyAbstained: true,
+      calibratedEmbedder: adapter.isCalibratedEmbedder(),
+      ftsCandidates: 0,
+      claimKeyPredictions: 0,
+      tripleEvidenceHits: 0,
+      loneUnrerankedFallback: false,
+      singleDocDecisiveRerank: false,
+      candidateCount: 0,
+    });
+    const sufficiency = evaluatePackedSufficiency({ query, items: [] }).diagnostics;
+    const base = abstainedResponse(query, k, adapter.now() - startedAt, "scope_empty", [], []);
+    return {
+      ...base,
+      explanation: { gateEligibility, sufficiency },
+      stats: {
+        ...base.stats,
+        gateEligibility,
+        sufficiency,
+      },
+    };
   }
 
   // (b) Single target: delegate to the exact single-scope pipeline and keep the
@@ -755,25 +819,48 @@ export async function recallAcrossScopes(
     const filteredItems = response.items
       .filter((item) => recallItemMatchesSourceFilter(item, activeFilter))
       .slice(0, k);
-    const abstained = filteredItems.length === 0;
-    const filteredBySource = abstained && preFilterCount > 0;
-    const abstentionReason = filteredBySource
-      ? "filtered_by_source"
-      : abstained
-        ? (response.abstentionReason ?? "no_candidates")
-        : undefined;
+    const sufficiency = evaluatePackedSufficiency({
+      query,
+      items: filteredItems,
+      conflictVisible: conflictVisibleForQuery(query, filteredItems),
+      multiHopLikely: isMultiHopOrClauseQuery(query),
+    });
+    const demotedBySufficiency =
+      filteredItems.length > 0 && !sufficiency.sufficient;
+    const selected = demotedBySufficiency ? [] : filteredItems;
+    const abstained = selected.length === 0;
+    const filteredBySource = abstained && preFilterCount > 0 && !demotedBySufficiency;
+    const abstentionReason = demotedBySufficiency
+      ? (sufficiency.reason ?? "insufficient_premise_support")
+      : filteredBySource
+        ? "filtered_by_source"
+        : abstained
+          ? (response.abstentionReason ?? "no_candidates")
+          : undefined;
+    const explanation: RecallExplanation = {
+      ...(response.explanation?.gateEligibility !== undefined
+        ? { gateEligibility: response.explanation.gateEligibility }
+        : {}),
+      ...(response.explanation?.gateRules !== undefined
+        ? { gateRules: response.explanation.gateRules }
+        : {}),
+      sufficiency: sufficiency.diagnostics,
+    };
     const next: RecallResponse = {
       ...response,
       status: abstained ? "nothing_known" : "ok",
-      items: filteredItems,
-      fencedContext: fenceMultiScopeItems(filteredItems),
+      items: selected,
+      fencedContext: fenceMultiScopeItems(selected),
       scopesQueried: [scopeId],
-      scopeFacets: computeScopeFacets(filteredItems),
+      scopeFacets: computeScopeFacets(selected),
+      explanation,
       stats: {
         ...response.stats,
-        returned: filteredItems.length,
+        returned: selected.length,
         abstained,
         scopesQueried: [scopeId],
+        ...(demotedBySufficiency ? { usedTokens: 0, excerptedItems: 0 } : {}),
+        sufficiency: sufficiency.diagnostics,
         phases: response.stats.phases ?? emptyRecallPhases(),
       },
     };
@@ -950,7 +1037,16 @@ export async function recallAcrossScopes(
           // merged pool, so N scopes never pay N cross-encoder round-trips.
           ...(willGlobalRerank ? { rerank: false } : {}),
         });
-      } catch {
+      } catch (caught) {
+        // OB-17: a denied explicit scope fails closed. An authorization error
+        // from any target scope must never be swallowed into an answer from a
+        // sibling scope.
+        if (
+          caught instanceof CortexError &&
+          /(forbidden|unauthorized)/iu.test(caught.code)
+        ) {
+          throw caught;
+        }
         continue;
       }
       perScopeResponses.push(response);
@@ -1064,6 +1160,9 @@ export async function recallAcrossScopes(
   let crossScopeScoring: NonNullable<RecallStats["crossScopeScoring"]> | undefined;
   let reranked = false;
   let rerankMs = 0;
+  let globalLexical: Map<string, number> | undefined;
+  let globalDense: Map<string, number> | undefined;
+  let globalRefinedLexical: Map<string, number> | undefined;
 
   if (willGlobalRerank) {
     // Regime 1 — one cross-encoder pass over a scope-diverse window.
@@ -1145,6 +1244,9 @@ export async function recallAcrossScopes(
     }
     const calibrated = adapter.isCalibratedEmbedder();
     crossScopeScoring = calibrated ? "dense_bm25" : "bm25_score";
+    globalLexical = lexical;
+    globalDense = dense;
+    globalRefinedLexical = refinedLexical;
     const lexicalMap = refinedLexical ?? lexical;
     ranked = candidates
       .map((item) => {
@@ -1158,6 +1260,9 @@ export async function recallAcrossScopes(
         // Gentle integrity/standing tie-discipline.
         if (item.integrity === "untrusted_external") score *= 0.9;
         if (item.type === "belief" && item.standing === "accepted") score *= 1.04;
+        // Exact punctuation/version surface tie-breaker (`POL-04.2.1` vs
+        // `POL-04-2-1`, `2.1.5` vs `2.1.50`, explicit `version N`).
+        score *= exactCodeSurfaceRankingFactor(query, item.content);
         return { item: { ...item, score }, score };
       })
       .sort(
@@ -1167,6 +1272,69 @@ export async function recallAcrossScopes(
           a.item.scopeId.localeCompare(b.item.scopeId) ||
           (a.item.id < b.item.id ? -1 : a.item.id > b.item.id ? 1 : 0),
       );
+  }
+
+  // (e.2) W51 global calibrated confidence gate over the merged pool.
+  const calibratedMultiScope = adapter.isCalibratedEmbedder();
+  const gateEligibility: AbstentionGateEligibilityDiagnostic | undefined =
+    candidates.length > 0
+      ? explainGateEligibility({
+          gateEnabled: true,
+          alreadyAbstained: false,
+          calibratedEmbedder: calibratedMultiScope,
+          // The global calibrated gate runs on merged scores irrespective of
+          // the per-scope lexical leg; a zero lexical count records that this
+          // call site does not short-circuit on per-scope FTS.
+          ftsCandidates: 0,
+          claimKeyPredictions: 0,
+          tripleEvidenceHits: 0,
+          loneUnrerankedFallback: false,
+          singleDocDecisiveRerank: false,
+          candidateCount: candidates.length,
+        })
+      : undefined;
+  let gateRules: GateRuleDiagnostic[] | undefined;
+  let globalGateReason: string | undefined;
+  if (gateEligibility?.applied === true) {
+    if (globalDense === undefined || globalLexical === undefined) {
+      const queryVector = await getQueryVector();
+      const started = adapter.now();
+      const signals = await computeGlobalSignals(
+        adapter,
+        query,
+        ranked!.map((entry) => entry.item),
+        queryVector,
+      );
+      globalScoringMs += Math.max(0, adapter.now() - started);
+      globalLexical = signals.lexical;
+      globalDense = signals.dense;
+      globalRefinedLexical = signals.refinedLexical;
+    }
+    const lexicalForGate = globalRefinedLexical ?? globalLexical ?? new Map<string, number>();
+    const denseForGate = globalDense ?? new Map<string, number>();
+    const gateCandidates = ranked!.slice(0, 10).map((entry) => {
+      const key = multiScopeItemKey(entry.item);
+      const denseRaw = denseForGate.get(key);
+      const lexicalRaw = lexicalForGate.get(key) ?? 0;
+      return {
+        id: entry.item.id,
+        content: entry.item.content,
+        score: entry.score,
+        ...(denseRaw !== undefined ? { denseScore: denseRaw } : {}),
+        ftsHit: lexicalRaw > 0,
+      };
+    });
+    const gateVerdict = evaluateAbstentionGate({
+      query,
+      candidates: gateCandidates,
+      calibratedEmbedder: true,
+      neuralReranked: false,
+      ftsTotalCandidates: 0,
+    });
+    gateRules = gateVerdict.diagnostics.rules;
+    if (gateVerdict.abstain) {
+      globalGateReason = gateVerdict.reason ?? "ungrounded_dense_ood";
+    }
   }
 
   // (f) `k` upper bound + the exact fair token packer single-scope recall uses.
@@ -1181,7 +1349,25 @@ export async function recallAcrossScopes(
     },
   );
   excerptMs += Math.max(0, adapter.now() - excerptStartedAt);
-  const selected = packed.items;
+  // (f.2) W51 final sufficiency on the globally ranked, permitted, packed
+  // evidence. A required span/entity lost during token packing (e.g. `QX-42`
+  // dropped by a tight excerpt budget) or a weak merged match demotes to an
+  // honest `nothing_known` with empty items and fence.
+  const sufficiency = evaluatePackedSufficiency({
+    query,
+    items: packed.items,
+    conflictVisible: conflictVisibleForQuery(query, packed.items),
+    multiHopLikely: isMultiHopOrClauseQuery(query),
+  });
+  const demotedByGate = globalGateReason !== undefined;
+  const demotedBySufficiency = packed.items.length > 0 && !sufficiency.sufficient;
+  const demoted = demotedByGate || demotedBySufficiency;
+  const selected = demoted ? [] : packed.items;
+  const demotionReason = demotedByGate
+    ? globalGateReason
+    : demotedBySufficiency
+      ? (sufficiency.reason ?? "insufficient_premise_support")
+      : undefined;
 
   // (g) Fencing, facets and aggregated stats.
   const scopeFacets = computeScopeFacets(selected);
@@ -1194,15 +1380,25 @@ export async function recallAcrossScopes(
     ppr = mergeLegStats(ppr, group.response.stats.ppr);
   }
   const abstained = selected.length === 0;
+  const explanation: RecallExplanation = {
+    ...(gateEligibility !== undefined ? { gateEligibility } : {}),
+    ...(gateRules !== undefined ? { gateRules } : {}),
+    sufficiency: sufficiency.diagnostics,
+  };
   const response: RecallResponse = {
     status: abstained ? "nothing_known" : "ok",
     items: selected,
     watchDeltas,
     fencedContext: fenceMultiScopeItems(selected),
     instruction: false,
-    ...(abstained ? { abstentionReason: "no_candidates" } : {}),
+    ...(demoted
+      ? { abstentionReason: demotionReason }
+      : abstained
+        ? { abstentionReason: "no_candidates" }
+        : {}),
     scopesQueried: [...activeScopeIds],
     scopeFacets,
+    explanation,
     stats: {
       ...baseStats(query, k),
       fts,
@@ -1214,10 +1410,13 @@ export async function recallAcrossScopes(
       elapsedMs: Math.max(0, adapter.now() - startedAt),
       reranked,
       rerankMs,
-      usedTokens: packed.usedTokens,
-      excerptedItems: packed.excerptedCount,
+      usedTokens: demoted ? 0 : packed.usedTokens,
+      excerptedItems: demoted ? 0 : packed.excerptedCount,
       scopesQueried: [...activeScopeIds],
       ...(scopesScreened !== undefined ? { scopesScreened } : {}),
+      ...(gateEligibility !== undefined ? { gateEligibility } : {}),
+      ...(gateRules !== undefined ? { gateRules } : {}),
+      sufficiency: sufficiency.diagnostics,
       crossScopeScoring,
       // Doc 21 §1.3 symmetry: cross-scope recall reports the same aggregated
       // breakdown a single-scope pass does, including the coordinator's own

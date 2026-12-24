@@ -468,16 +468,14 @@ export class LocalCortexClient implements CortexClientInterface {
     // page while matching chunks sat just below the cut. This mirrors the
     // daemon's own recall handler exactly.
     const requestedK = Math.max(1, Math.min(100, Math.trunc(request.k ?? 8)));
-    const candidateK = hasSourceFilter
-      ? Math.min(100, Math.max(requestedK * 4, 40))
-      : request.k;
-    const engineRequest = hasSourceFilter ? { ...request, k: candidateK } : request;
+    const engineRequest = hasSourceFilter ? { ...request, k: requestedK } : request;
     const response =
       resolved.kind === "single"
         ? await this.engine.recall({
             ...engineRequest,
             scopeId: resolved.scopeId,
             scopeIds: undefined,
+            ...(hasSourceFilter ? { sourceFilter: filter } : {}),
           })
         : await this.engine.recall({
             ...engineRequest,

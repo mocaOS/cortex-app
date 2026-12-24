@@ -40,6 +40,7 @@
  */
 
 import { isRetrievalStopword, retrievalStem } from "./stopwords.ts";
+import { extractBilingualAnchors } from "./bilingual-anchor.ts";
 
 export type AbstentionReason =
   | "ungrounded_dense_ood"
@@ -81,6 +82,84 @@ export interface AbstentionGateInput {
   crossLingualLikely?: boolean;
 }
 
+export type GateRuleId =
+  | "ungrounded_dense_ood"
+  | "code_homonym"
+  | "name_homonym"
+  | "missing_entity_anchor"
+  | "premise_support";
+
+export type GateRuleOutcome = "triggered" | "passed" | "skipped";
+
+/** Finite, content-free skip reasons for bounded gate diagnostics. */
+export type GateSkipReason =
+  | "preempted"
+  | "empty_query_or_candidates"
+  | "uncalibrated_embedder"
+  | "lexical_candidates_present"
+  | "claim_key_present"
+  | "cross_lingual"
+  | "high_rerank_confidence"
+  | "high_dense_confidence"
+  | "no_code_anchor"
+  | "short_code_anchor"
+  | "no_proper_phrase"
+  | "multi_hop_clause"
+  | "first_person_memory"
+  | "no_entity_anchor"
+  | "no_candidates"
+  | "anchor_not_in_top"
+  | "few_content_tokens";
+
+export interface GateRuleDiagnostic {
+  rule: GateRuleId;
+  /** True when the rule's preconditions held and it evaluated a verdict. */
+  applied: boolean;
+  outcome: GateRuleOutcome;
+  /** Trigger reason, skip reason; absent when the rule passed. */
+  reason?: AbstentionReason | GateSkipReason;
+}
+
+/** Finite, content-free reasons the base engine skipped the gate call site. */
+export type GateEligibilitySkipReason =
+  | "gate_disabled"
+  | "already_abstained"
+  | "uncalibrated_embedder"
+  | "lexical_candidates_present"
+  | "claim_key_present"
+  | "triple_evidence_present"
+  | "lone_unreranked_fallback"
+  | "single_doc_decisive_rerank"
+  | "no_candidates";
+
+export interface AbstentionGateEligibilityInput {
+  /** Base engine: `ablation.abstentionGate !== false`. */
+  gateEnabled?: boolean;
+  /** Base engine: recall is already abstained before the gate call site. */
+  alreadyAbstained?: boolean;
+  /** Base engine: `calibratedEmbedder` (`embedder.minCosine !== undefined`). */
+  calibratedEmbedder: boolean;
+  /** Base engine: `legFts.candidates`. */
+  ftsCandidates: number;
+  /** Base engine: count of claim-key beliefs for this query. */
+  claimKeyPredictions: number;
+  /** Base engine: count of triple-evidence hits. */
+  tripleEvidenceHits: number;
+  /** Base engine: lone dense fallback candidate without neural rerank. */
+  loneUnrerankedFallback: boolean;
+  /** Base engine: single residual rerank fallback already decisive. */
+  singleDocDecisiveRerank: boolean;
+  /** Base engine: retrieval candidates in the gate window. */
+  candidateCount: number;
+}
+
+export interface AbstentionGateEligibilityDiagnostic {
+  rule: "abstention_gate";
+  applied: boolean;
+  outcome: "applied" | "skipped";
+  reason?: GateEligibilitySkipReason;
+}
+
 export interface AbstentionGateDiagnostics {
   anchorsFound: string[];
   anchorsMatched: string[];
@@ -88,6 +167,8 @@ export interface AbstentionGateDiagnostics {
   topDense: number;
   topRerank?: number;
   crossLingualDetected: boolean;
+  /** One bounded diagnostic per gate rule, in evaluation order. */
+  rules: GateRuleDiagnostic[];
 }
 
 export interface AbstentionGateVerdict {
@@ -221,7 +302,7 @@ const GERMAN_CUES: ReadonlySet<string> = new Set([
   "würde", "würden", "gibt", "nenne", "zeige", "bitte", "wofür", "wodurch",
 ]);
 
-type LanguageId = "en" | "de" | "unknown";
+export type LanguageId = "en" | "de" | "unknown";
 
 function detectLanguage(text: string): LanguageId {
   const tokens = tokenizeWords(text);
@@ -267,6 +348,18 @@ function dominantScript(text: string): string | undefined {
   return best;
 }
 
+export function detectQueryLanguage(query: string): LanguageId {
+  return detectLanguage(query);
+}
+
+export function isCrossLingualQuery(
+  query: string,
+  contents: readonly string[],
+  explicit?: boolean,
+): boolean {
+  return detectCrossLingual(query, contents, explicit);
+}
+
 function detectCrossLingual(
   query: string,
   contents: readonly string[],
@@ -291,7 +384,7 @@ function detectCrossLingual(
 // Hard anchor extraction: code/version identifiers and proper noun phrases
 // ---------------------------------------------------------------------------
 
-interface CodeAnchor {
+export interface CodeAnchor {
   /** Normalized verbatim identifier, e.g. "orion-9", "rfc-8446", "v4.2". */
   value: string;
   /** Leading alphabetic family base, e.g. "orion". */
@@ -322,9 +415,13 @@ interface HardAnchors {
  * `DSGVO-17-Prüfung`) are deliberately NOT absorbed.
  */
 const CODE_IDENTIFIER_PATTERN =
-  /(?<![A-Za-z0-9])[A-Za-z]{1,16}[-_]?\d+(?:\.\d+)?(?![A-Za-z0-9])/gu;
+  /(?<![A-Za-z0-9])[A-Za-z]{1,16}[-_]?\d+(?:\.\d+)*(?![A-Za-z0-9])/gu;
+/** Bare multi-dot numeric versions (`2.1.5`, `2.1.50`, `2.1.5.1`). */
+const NUMERIC_VERSION_PATTERN =
+  /(?<![\p{L}\p{N}._-])\d+(?:\.\d+){2,}(?![\p{L}\p{N}._-])/gu;
 
 function splitCodeIdentifier(value: string): { base: string; suffix: string } | undefined {
+  if (/^\d+(?:\.\d+)+$/u.test(value)) return { base: "", suffix: value };
   const match = /^([\p{L}]+)(.*)$/u.exec(value);
   if (!match) return undefined;
   const base = (match[1] ?? "").toLowerCase();
@@ -333,19 +430,21 @@ function splitCodeIdentifier(value: string): { base: string; suffix: string } | 
   return { base, suffix };
 }
 
-function extractCodeAnchors(text: string): CodeAnchor[] {
+export function extractCodeAnchors(text: string): CodeAnchor[] {
   const normalized = text.normalize("NFKC");
   const anchors: CodeAnchor[] = [];
   const seen = new Set<string>();
-  for (const match of normalized.match(CODE_IDENTIFIER_PATTERN) ?? []) {
+  const add = (match: string): void => {
     // Normalize whitespace/punctuation around the identifier; keep - _ . inside.
     const value = match.toLowerCase();
-    if (seen.has(value)) continue;
+    if (seen.has(value)) return;
     const parts = splitCodeIdentifier(value);
-    if (!parts) continue;
+    if (!parts) return;
     seen.add(value);
     anchors.push({ value, base: parts.base, suffix: parts.suffix });
-  }
+  };
+  for (const match of normalized.match(CODE_IDENTIFIER_PATTERN) ?? []) add(match);
+  for (const match of normalized.match(NUMERIC_VERSION_PATTERN) ?? []) add(match);
   return anchors;
 }
 
@@ -482,10 +581,16 @@ function extractHardAnchors(query: string): HardAnchors {
     addWordParts(anchor.value);
   }
 
-  // German nouns are always capitalized, so a single capitalized token in a
-  // German query is not evidence of a proper noun. Code anchors still apply.
+  // German nouns are always capitalized, and Title-Case / ASCII-German queries
+  // (e.g. `Aurora Zahlungsarchitektur Diagramm Gateway Abrechnung`) capitalize
+  // nearly every word; do not collapse those into one giant English proper phrase.
   const queryIsGerman = detectLanguage(query) === "de";
-  if (!queryIsGerman) {
+  const alphabeticTokens = tokens.filter((token) => /\p{L}/u.test(token.raw));
+  const capitalizedAlphabeticCount = alphabeticTokens.filter((token) => token.capitalized).length;
+  const queryIsTitleCaseHeavy =
+    alphabeticTokens.length >= 5 &&
+    capitalizedAlphabeticCount / alphabeticTokens.length >= 0.8;
+  if (!queryIsGerman && !queryIsTitleCaseHeavy) {
     // ONLY consecutive mid-sentence Capitalized tokens form multi-word proper
     // noun phrases. A capitalized word + lowercase word is never merged.
     let run: QueryToken[] = [];
@@ -544,6 +649,7 @@ interface PreparedCandidate {
   lowered: string;
   wordStems: Set<string>;
   wordTokens: string[];
+  wordJoinedPairs: Set<string>;
   casedTokens: string[];
   codeAnchors: CodeAnchor[];
   score: number;
@@ -570,6 +676,12 @@ function prepareCandidate(candidate: AbstentionCandidate): PreparedCandidate {
     wordStems.add(token);
     wordStems.add(retrievalStem(token));
   }
+  const wordJoinedPairs = new Set<string>();
+  for (let index = 0; index + 1 < wordTokens.length; index += 1) {
+    const left = wordTokens[index];
+    const right = wordTokens[index + 1];
+    if (left !== undefined && right !== undefined) wordJoinedPairs.add(`${left}${right}`);
+  }
   const score = sanitizeScore(candidate.score);
   const hasDense = candidate.denseScore !== undefined;
   const denseScore = hasDense ? sanitizeScore(candidate.denseScore) : score;
@@ -581,6 +693,7 @@ function prepareCandidate(candidate: AbstentionCandidate): PreparedCandidate {
     lowered,
     wordStems,
     wordTokens,
+    wordJoinedPairs,
     casedTokens: tokenizeCasedWords(candidate.content),
     codeAnchors: extractCodeAnchors(candidate.content),
     score,
@@ -594,12 +707,15 @@ function prepareCandidate(candidate: AbstentionCandidate): PreparedCandidate {
 
 /** Stem/plural-aware token presence: `incident` matches `incidents`. */
 function tokenPresentIn(candidate: PreparedCandidate, word: string): boolean {
-  const lower = word.toLowerCase();
+  const lower = normalizeWordToken(word);
   if (lower.length === 0) return false;
   if (containsToken(candidate.lowered, lower)) return true;
-  const stem = retrievalStem(lower);
-  if (candidate.wordStems.has(stem)) return true;
-  return stemCovered(stem, candidate.wordStems);
+  if (candidate.wordJoinedPairs.has(lower.replace(/[-_]/gu, ""))) return true;
+  if (candidate.wordStems.has(retrievalStem(lower))) return true;
+  for (const token of candidate.wordTokens) {
+    if (tokensAreMorphologicallyEqual(lower, token)) return true;
+  }
+  return false;
 }
 
 function phrasePresentIn(candidate: PreparedCandidate, words: readonly string[]): boolean {
@@ -611,16 +727,71 @@ function anchorPresentIn(candidate: PreparedCandidate, anchor: CodeAnchor | Prop
   return phrasePresentIn(candidate, anchor.words);
 }
 
+function versionCoreOfSurface(value: string): string | undefined {
+  const normalized = String(value ?? "").normalize("NFKC").toLowerCase().trim();
+  if (/^\d+(?:\.\d+)+$/u.test(normalized)) return normalized;
+  const prefixed = /^(?:version|ver|v)\.?\s*(\d+(?:\.\d+)*)$/iu.exec(normalized);
+  return prefixed?.[1];
+}
+
+function contentSupportsVersionCore(content: string, versionCore: string): boolean {
+  if (versionCore.length === 0) return false;
+  const escaped = escapeRegExp(versionCore);
+  const pattern = new RegExp(
+    `(?<![\\p{L}\\p{N}_]|\\d[.\\-_])(?:(?:version|ver|v)\\.?\\s*)?${escaped}(?![\\p{L}\\p{N}_]|[.\\-_]\\d)`,
+    "iu",
+  );
+  return pattern.test(String(content ?? "").normalize("NFKC"));
+}
+
 function codeTokenPresent(candidate: PreparedCandidate, value: string): boolean {
-  return containsToken(candidate.lowered, value);
+  if (value.length === 0) return false;
+  const text = candidate.lowered;
+  const isBoundary = (char: string | undefined): boolean =>
+    char === undefined || !/[\p{L}\p{N}_]/u.test(char);
+  let index = text.indexOf(value);
+  while (index >= 0) {
+    const before = index > 0 ? text[index - 1] : undefined;
+    const afterIndex = index + value.length;
+    const after = afterIndex < text.length ? text[afterIndex] : undefined;
+    if (isBoundary(before) && isBoundary(after)) {
+      const prevBeforeSeparator = index >= 2 ? text[index - 2] : undefined;
+      const nextAfterSeparator = afterIndex + 1 < text.length ? text[afterIndex + 1] : undefined;
+      const continuedAfter =
+        after !== undefined &&
+        /[.\-_]/u.test(after) &&
+        nextAfterSeparator !== undefined &&
+        /\p{N}/u.test(nextAfterSeparator);
+      const continuedBefore =
+        before !== undefined &&
+        /[.\-_]/u.test(before) &&
+        prevBeforeSeparator !== undefined &&
+        /\p{N}/u.test(prevBeforeSeparator);
+      if (!continuedAfter && !continuedBefore) return true;
+    }
+    index = text.indexOf(value, index + 1);
+  }
+  const core = versionCoreOfSurface(value);
+  if (core !== undefined && core.includes(".")) {
+    return contentSupportsVersionCore(candidate.content, core);
+  }
+  return false;
 }
 
 function numericCore(anchor: CodeAnchor): string {
   return anchor.suffix.replace(/[^0-9.]/gu, "");
 }
 
-function isSiblingCode(queryAnchor: CodeAnchor, candidateAnchor: CodeAnchor): boolean {
+export function isSiblingCode(queryAnchor: CodeAnchor, candidateAnchor: CodeAnchor): boolean {
   if (queryAnchor.value === candidateAnchor.value) return false;
+  const leftVersion = versionCoreOfSurface(queryAnchor.value);
+  const rightVersion = versionCoreOfSurface(candidateAnchor.value);
+  if (leftVersion !== undefined && rightVersion !== undefined) {
+    if (leftVersion === rightVersion) return false;
+    const leftHead = /^\d+/u.exec(leftVersion)?.[0];
+    const rightHead = /^\d+/u.exec(rightVersion)?.[0];
+    return leftHead !== undefined && leftHead === rightHead;
+  }
   if (queryAnchor.base !== candidateAnchor.base) return false;
   if (queryAnchor.suffix === candidateAnchor.suffix) return false;
   if (numericCore(queryAnchor) === numericCore(candidateAnchor) && numericCore(queryAnchor) !== "") {
@@ -637,27 +808,625 @@ function isSiblingCode(queryAnchor: CodeAnchor, candidateAnchor: CodeAnchor): bo
 function stemCovered(queryStem: string, stems: ReadonlySet<string>): boolean {
   if (stems.has(queryStem)) return true;
   for (const stem of stems) {
-    if (stem === queryStem) return true;
-    if (queryStem.length >= PREFIX_MATCH_MIN_STEM && stem.startsWith(queryStem)) return true;
-    if (stem.length >= PREFIX_MATCH_MIN_STEM && queryStem.startsWith(stem)) return true;
+    if (tokensAreMorphologicallyEqual(queryStem, stem)) return true;
   }
   return false;
+}
+
+/** Lowercase NFKC fold used for token comparison. */
+export function normalizeWordToken(token: string): string {
+  return String(token ?? "").normalize("NFKC").toLowerCase();
+}
+
+/** Raw normalized word tokens of a passage (punctuation-separated). */
+export function contentTokensOf(text: string): string[] {
+  return tokenizeWords(String(text ?? "")).map(normalizeWordToken).filter((token) => token.length > 0);
+}
+
+const MORPH_SUFFIXES: readonly string[] = [
+  "ization",
+  "isation",
+  "ation",
+  "ature",
+  "ungen",
+  "ments",
+  "ities",
+  "ness",
+  "ical",
+  "ance",
+  "ence",
+  "ment",
+  "tion",
+  "ing",
+  "ung",
+  "ers",
+  "est",
+  "ate",
+  "ize",
+  "ise",
+  "ive",
+  "ial",
+  "ity",
+  "ure",
+  "ant",
+  "ent",
+  "ed",
+  "es",
+  "en",
+  "er",
+  "ly",
+  "al",
+  "st",
+  "te",
+  "ten",
+  "et",
+  "t",
+  "n",
+  "e",
+  "d",
+  "s",
+  "y",
+];
+
+/**
+ * Bounded morphological root set for one normalized token. Handles exact stems,
+ * regular plurals (`-s`/`-es`/`-ies`), `-ed`/`-ing`, silent-e drop and common
+ * derivational suffixes (`sign`/`signature`, `authorize`/`authorization`,
+ * German `-en`/`-ung`). Never equates arbitrary shared prefixes such as
+ * `north`/`northwind`, `solar`/`solaris`, `kestrel`/`kestrelia` or
+ * `audit`/`auditor`.
+ */
+export function morphologicalRoots(token: string): Set<string> {
+  const normalized = normalizeWordToken(token);
+  const roots = new Set<string>();
+  if (normalized.length === 0) return roots;
+  roots.add(normalized);
+  const add = (value: string): void => {
+    if (value.length >= 3) roots.add(value);
+  };
+  if (normalized.endsWith("ies") && normalized.length > 4) {
+    add(`${normalized.slice(0, -3)}y`);
+  }
+  for (const suffix of MORPH_SUFFIXES) {
+    if (!normalized.endsWith(suffix)) continue;
+    const base = normalized.slice(0, -suffix.length);
+    if (base.length < 3) continue;
+    add(base);
+    if (base.length >= 4 && base.endsWith("e")) add(base.slice(0, -1));
+    if (
+      base.length >= 4 &&
+      base[base.length - 1] !== undefined &&
+      base[base.length - 1] === base[base.length - 2]
+    ) {
+      add(base.slice(0, -1));
+    }
+  }
+  return roots;
+}
+
+/** Exact, stem and bounded inflectional/derivational token equality. */
+export function tokensAreMorphologicallyEqual(a: string, b: string): boolean {
+  const left = normalizeWordToken(a);
+  const right = normalizeWordToken(b);
+  if (left.length === 0 || right.length === 0) return false;
+  if (left === right) return true;
+  if (retrievalStem(left) === retrievalStem(right)) return true;
+  const leftRoots = morphologicalRoots(left);
+  for (const root of morphologicalRoots(right)) {
+    if (leftRoots.has(root)) return true;
+  }
+  return false;
+}
+
+/** Adjacent concatenated token pairs of one token list (`roll` + `back`). */
+export function joinedAdjacentTokens(tokens: readonly string[]): Set<string> {
+  const joined = new Set<string>();
+  for (let index = 0; index + 1 < tokens.length; index += 1) {
+    const left = tokens[index];
+    const right = tokens[index + 1];
+    if (left !== undefined && right !== undefined) joined.add(`${left}${right}`);
+  }
+  return joined;
+}
+
+export interface QueryTokenUnit {
+  /** Normalized unit token, joined when a compound query pair matches evidence. */
+  unit: string;
+  /** Original normalized content tokens covered by this unit. */
+  tokens: string[];
+}
+
+/**
+ * Build the query's unique content-token units, joining adjacent compounds that
+ * occur in the permitted evidence (`roll back` ↔ `rollback`, `on-call` tokens
+ * → `on`+`call`). The unit list is the denominator for coverage checks.
+ */
+export function buildQueryTokenUnits(
+  query: string,
+  contents: readonly string[] = [],
+): QueryTokenUnit[] {
+  const rawTokens = tokenizeWords(query).map(normalizeWordToken);
+  const contentTokenSets = contents.map((content) => new Set(contentTokensOf(content)));
+  const kept: Array<{ token: string; index: number }> = [];
+  rawTokens.forEach((token, index) => {
+    if (token.length < 2 && !/\d/u.test(token)) return;
+    if (isRetrievalStopword(token)) return;
+    if (QUESTION_AND_LEAD_WORDS.has(token)) return;
+    kept.push({ token, index });
+  });
+  const units: QueryTokenUnit[] = [];
+  const seenUnits = new Set<string>();
+  const pushUnit = (unit: string, tokens: readonly string[]): void => {
+    if (unit.length === 0 || seenUnits.has(unit)) return;
+    seenUnits.add(unit);
+    units.push({ unit, tokens: [...new Set(tokens)] });
+  };
+  for (let index = 0; index < kept.length; index += 1) {
+    const current = kept[index] as { token: string; index: number };
+    const next = kept[index + 1];
+    if (next !== undefined && next.index === current.index + 1) {
+      const combined = `${current.token}${next.token}`;
+      if (contentTokenSets.some((set) => set.has(combined))) {
+        pushUnit(combined, [current.token, next.token]);
+        index += 1;
+        continue;
+      }
+    }
+    pushUnit(current.token, [current.token]);
+  }
+  return units;
+}
+
+export interface QueryTokenCoverage {
+  units: string[];
+  matched: string[];
+  missing: string[];
+  coverage: number;
+}
+
+/** Coverage of prepared query units by one or more passages. */
+export function coverageForQueryUnits(
+  units: readonly QueryTokenUnit[],
+  contents: readonly string[],
+): QueryTokenCoverage {
+  const prepared = contents.map((content) =>
+    prepareCandidate({
+      id: "coverage",
+      content: String(content ?? ""),
+      score: 0,
+      ftsHit: false,
+    }),
+  );
+  const matched: string[] = [];
+  const missing: string[] = [];
+  for (const unit of units) {
+    const covered = prepared.some((candidate) =>
+      unit.tokens.some((token) => {
+        if (candidate.wordJoinedPairs.has(normalizeWordToken(token).replace(/[-_]/gu, ""))) {
+          return true;
+        }
+        return candidate.wordTokens.some((word) =>
+          tokensAreMorphologicallyEqual(token, word),
+        );
+      }) ||
+      candidate.wordTokens.some((word) => tokensAreMorphologicallyEqual(unit.unit, word)) ||
+      candidate.wordJoinedPairs.has(unit.unit.replace(/[-_]/gu, "")) ||
+      (prepared.length > 0 &&
+        unit.tokens.some((token) => token === unit.unit) &&
+        tokenPresentIn(candidate, unit.unit)),
+    );
+    if (covered) matched.push(unit.unit);
+    else missing.push(unit.unit);
+  }
+  return {
+    units: units.map((unit) => unit.unit),
+    matched,
+    missing,
+    coverage: units.length > 0 ? matched.length / units.length : 0,
+  };
 }
 
 const ALPHABETIC_ROOT_PATTERN = /^\p{L}+$/u;
 
 /**
- * True when two stems share a >= 4-character alphabetic root with a >= 3-char
- * derivational gap (`sign`/`signature`, `auth`/`authentication`), while keeping
- * short unrelated extensions (`audit`/`auditor`) apart.
+ * True when two tokens share a bounded derivational root (`sign`/`signature`,
+ * `authorize`/`authorization`) while keeping distinct prefixes (`audit` /
+ * `auditor`, `north` / `northwind`) apart.
  */
 function sharesAlphabeticRoot(a: string, b: string): boolean {
   if (a.length < 4 || b.length < 4) return false;
   if (!ALPHABETIC_ROOT_PATTERN.test(a) || !ALPHABETIC_ROOT_PATTERN.test(b)) return false;
-  const shorter = a.length <= b.length ? a : b;
-  const longer = a.length <= b.length ? b : a;
-  if (longer.length - shorter.length < 3) return false;
-  return longer.startsWith(shorter);
+  return tokensAreMorphologicallyEqual(a, b);
+}
+
+// ---------------------------------------------------------------------------
+// Pure query-evidence profile and property support (shared by gate + sufficiency)
+// ---------------------------------------------------------------------------
+
+function queryContentTokens(query: string): string[] {
+  const queryTokens = tokenizeWords(query);
+  const contentTokens: string[] = [];
+  for (const token of queryTokens) {
+    if (token.length < 2 && !/\d/u.test(token)) continue;
+    if (isRetrievalStopword(token)) continue;
+    if (QUESTION_AND_LEAD_WORDS.has(token)) continue;
+    contentTokens.push(token);
+  }
+  return contentTokens;
+}
+
+export interface QueryEvidenceProfile {
+  language: LanguageId;
+  codeAnchors: readonly CodeAnchor[];
+  properPhrases: readonly (readonly string[])[];
+  properTokens: readonly string[];
+  anchorLabels: readonly string[];
+  anchorWords: readonly string[];
+  contentTokens: readonly string[];
+  targetTokens: readonly string[];
+}
+
+/** Exact punctuation-bearing code/version surfaces (`POL-04.2.1`, `2.1.5`, `v4.2`, `POL 04 2 1`). */
+const CODE_SURFACE_PATTERN =
+  /(?<![\p{L}\p{N}_])(?:[A-Za-z]{1,16}[-_.]?\d+(?:[.\-_]\d+)*|[A-Za-z]{1,5}(?:\s+\d+){3,}|\d+(?:\.\d+){2,})(?![\p{L}\p{N}])/gu;
+
+/** Explicit natural-language version phrases (`version 1`, `v2`). */
+const EXPLICIT_VERSION_PATTERN =
+  /(?<![\p{L}\p{N}])(?:version|ver|v)\.?\s*(\d+(?:\.\d+)*)(?![\p{L}\p{N}.])/giu;
+
+function normalizeCodeSurface(value: string): string {
+  return value
+    .normalize("NFKC")
+    .toLowerCase()
+    .replace(/\s+/gu, " ")
+    .trim();
+}
+
+/**
+ * Extract exact punctuation-sensitive code/version surfaces in query order.
+ *
+ * Unlike {@link extractCodeAnchors} (which normalizes a family and its first
+ * numeric segment), a surface preserves every separator: `POL-04.2.1`,
+ * `POL-04-2-1` and `POL 04 2 1` are distinct surfaces even though FTS5 yields
+ * identical tokens for all three.
+ */
+export function extractCodeSurfaces(text: string): string[] {
+  const normalized = String(text ?? "").normalize("NFKC");
+  const surfaces: string[] = [];
+  const seen = new Set<string>();
+  CODE_SURFACE_PATTERN.lastIndex = 0;
+  for (const match of normalized.match(CODE_SURFACE_PATTERN) ?? []) {
+    const value = normalizeCodeSurface(match);
+    if (value.length === 0 || seen.has(value)) continue;
+    seen.add(value);
+    surfaces.push(value);
+  }
+  return surfaces;
+}
+
+/** Exact `version N` / `vN` numeric labels in query order. */
+export function extractExplicitVersionPhrases(text: string): string[] {
+  const normalized = String(text ?? "").normalize("NFKC");
+  const versions: string[] = [];
+  const seen = new Set<string>();
+  EXPLICIT_VERSION_PATTERN.lastIndex = 0;
+  for (const match of normalized.matchAll(EXPLICIT_VERSION_PATTERN)) {
+    const value = match[1];
+    if (value === undefined || seen.has(value)) continue;
+    seen.add(value);
+    versions.push(value);
+  }
+  return versions;
+}
+
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&");
+}
+
+/** True when `content` carries an explicit `version N` / `vN` (or dotted equivalent). */
+export function contentSupportsExplicitVersion(
+  content: string,
+  version: string,
+): boolean {
+  if (version.length === 0) return false;
+  const normalized = String(content ?? "").normalize("NFKC");
+  const pattern = new RegExp(
+    `(?<![\\p{L}\\p{N}])(?:version\\s*|ver\\.?\\s*|v\\.?\\s*)${escapeRegExp(version)}(?![\\p{L}\\p{N}.])`,
+    "iu",
+  );
+  if (pattern.test(normalized)) return true;
+  if (version.includes(".")) {
+    return contentSupportsVersionCore(normalized, version);
+  }
+  return false;
+}
+
+/**
+ * True when two exact code surfaces name the same family (or numeric version
+ * head) while differing in separator or version suffix: `POL-04.2.1` vs
+ * `POL-04-2-1` / `POL-04.2.10`, `Orion-9` vs `Orion-7`, `2.1.5` vs `2.1.50`.
+ */
+export function isSiblingCodeSurface(left: string, right: string): boolean {
+  const a = normalizeCodeSurface(left);
+  const b = normalizeCodeSurface(right);
+  if (a.length === 0 || b.length === 0 || a === b) return false;
+  const leftVersion = versionCoreOfSurface(a);
+  const rightVersion = versionCoreOfSurface(b);
+  if (leftVersion !== undefined && rightVersion !== undefined) {
+    if (leftVersion === rightVersion) return false;
+    const leftHead = /^\d+/u.exec(leftVersion)?.[0];
+    const rightHead = /^\d+/u.exec(rightVersion)?.[0];
+    return leftHead !== undefined && leftHead === rightHead;
+  }
+  const parse = (value: string): { base: string; digits: string[] } => {
+    const match = /^([a-z]*)(.*)$/u.exec(value);
+    const base = match?.[1] ?? "";
+    const digits = (match?.[2] ?? "").match(/\d+/gu) ?? [];
+    return { base, digits };
+  };
+  const leftParsed = parse(a);
+  const rightParsed = parse(b);
+  if (leftParsed.base.length > 0 || rightParsed.base.length > 0) {
+    if (leftParsed.base !== rightParsed.base) return false;
+    if (leftParsed.base.length === 0) return false;
+    // A single-letter family (`v4.2` vs `v2`) only collides when the numeric
+    // head agrees with the query's; multi-letter families always collide.
+    if (leftParsed.base.length < 2) {
+      return (
+        leftParsed.digits[0] !== undefined &&
+        leftParsed.digits[0] === rightParsed.digits[0]
+      );
+    }
+    return true;
+  }
+  return (
+    leftParsed.digits[0] !== undefined &&
+    leftParsed.digits[0] === rightParsed.digits[0]
+  );
+}
+
+/** True when an exact normalized code surface (or equivalent version spelling) occurs in `content`. */
+export function contentSupportsCodeSurface(content: string, surface: string): boolean {
+  const target = normalizeCodeSurface(surface);
+  if (target.length === 0) return false;
+  if (extractCodeSurfaces(content).includes(target)) return true;
+  const core = versionCoreOfSurface(target);
+  if (core !== undefined && core.includes(".")) {
+    return contentSupportsVersionCore(content, core);
+  }
+  return false;
+}
+
+/** Pure, deterministic profile of the entity and property terms in a query. */
+export function buildQueryEvidenceProfile(query: string): QueryEvidenceProfile {
+  const anchors = extractHardAnchors(query);
+  return {
+    language: detectLanguage(query),
+    codeAnchors: anchors.code.map((anchor) => ({ ...anchor })),
+    properPhrases: anchors.phrases.map((phrase) => [...phrase.words]),
+    properTokens: [...anchors.properTokens],
+    anchorLabels: [...anchors.labels],
+    anchorWords: [...anchors.words],
+    contentTokens: queryContentTokens(query),
+    targetTokens: extractInterrogativeTarget(query),
+  };
+}
+
+/** True when one candidate/content passage supports every word of a phrase. */
+export function phraseSupportedInContent(words: readonly string[], content: string): boolean {
+  const candidate = prepareCandidate({
+    id: "content",
+    content: String(content ?? ""),
+    score: 0,
+    ftsHit: false,
+  });
+  return phrasePresentIn(candidate, words);
+}
+
+/** Single anchor-word presence in one content passage with gate parity. */
+export function anchorWordSupportedInContent(
+  word: string,
+  content: string,
+  options: { genericPrefix?: boolean } = {},
+): boolean {
+  const candidate = prepareCandidate({
+    id: "content",
+    content: String(content ?? ""),
+    score: 0,
+    ftsHit: false,
+  });
+  if (!tokenPresentIn(candidate, word)) return false;
+  if (
+    options.genericPrefix === true &&
+    genericPrefixIsLowercaseContinuation(candidate, word.toLowerCase())
+  ) {
+    return false;
+  }
+  return true;
+}
+
+/** Per-term stem/morphological presence test across permitted packed contents. */
+export function matchQueryTermsInContents(
+  terms: readonly string[],
+  contents: readonly string[],
+): boolean[] {
+  const prepared = contents.map((content, index) =>
+    prepareCandidate({
+      id: String(index),
+      content: String(content ?? ""),
+      score: 0,
+      ftsHit: false,
+    }),
+  );
+  return terms.map((term) => {
+    const normalized = normalizeWordToken(term);
+    const joined = normalized.replace(/[-_]/gu, "");
+    return prepared.some((candidate) => {
+      if (candidate.wordJoinedPairs.has(joined)) return true;
+      if (candidate.wordStems.has(retrievalStem(normalized))) return true;
+      return candidate.wordTokens.some((word) =>
+        tokensAreMorphologicallyEqual(normalized, word),
+      );
+    });
+  });
+}
+
+/** Temporal qualifier words that modify a question without naming a property. */
+const TEMPORAL_QUALIFIER_WORDS: ReadonlySet<string> = new Set([
+  "current",
+  "currently",
+  "now",
+  "latest",
+  "recent",
+  "recently",
+  "today",
+  "existing",
+  "original",
+  "originally",
+  "previous",
+  "previously",
+]);
+
+function computePremiseReason(
+  query: string,
+  anchors: HardAnchors,
+  candidates: readonly PreparedCandidate[],
+  options: {
+    multiHop?: boolean;
+    checkAnchorDistinguishing?: boolean;
+    applyTargetForMultiHop?: boolean;
+    relaxMultiHopTarget?: boolean;
+  } = {},
+): AbstentionReason | undefined {
+  const contentTokens = queryContentTokens(query);
+  if (contentTokens.length === 0) return undefined;
+
+  const tokenCovered = (token: string): boolean => {
+    const normalized = normalizeWordToken(token);
+    const joined = normalized.replace(/[-_]/gu, "");
+    return candidates.some((candidate) => {
+      if (candidate.wordJoinedPairs.has(joined)) return true;
+      if (candidate.wordStems.has(retrievalStem(normalized))) return true;
+      return candidate.wordTokens.some((word) =>
+        tokensAreMorphologicallyEqual(normalized, word),
+      );
+    });
+  };
+
+  const hasAnchors =
+    anchors.code.length > 0 ||
+    anchors.phrases.length > 0 ||
+    anchors.properTokens.length > 0;
+  const target = extractInterrogativeTarget(query).filter(
+    (token) => !TEMPORAL_QUALIFIER_WORDS.has(token) && !isBoilerplateToken(token),
+  );
+  const targetGuardActive =
+    options.multiHop !== true ||
+    (options.applyTargetForMultiHop === true && options.relaxMultiHopTarget !== true);
+  if (target.length >= 1 && target.length <= 3 && targetGuardActive) {
+    const missingTarget = target.filter((token) => !tokenCovered(token));
+    if (missingTarget.length > 0) {
+      const nonAnchorContent: string[] = [];
+      for (const token of contentTokens) {
+        if (anchors.words.has(token)) continue;
+        if (!nonAnchorContent.includes(token)) nonAnchorContent.push(token);
+      }
+      const nonAnchorCovered = nonAnchorContent.filter((token) => tokenCovered(token)).length;
+      const overallCoverage =
+        nonAnchorContent.length > 0 ? nonAnchorCovered / nonAnchorContent.length : 0;
+      const targetCoverage = (target.length - missingTarget.length) / target.length;
+      if (contentTokens.length >= MIN_PREMISE_CONTENT_TOKENS) {
+        const hasPremiseGrounding = nonAnchorCovered >= 1 || hasAnchors;
+        // An explicit asked-for property is less than half grounded (a wholly
+        // missing single target `budget`, or a compound target with a missing
+        // modifier `parental leave policy` over a passage holding only the
+        // verb `leave`) while the overall query coverage is also at most half.
+        // A broad synthesis ("main themes across all reports") or a high-
+        // coverage paraphrase keeps its loose lexical overlap allowance; a
+        // zero-overlap confident semantic match stays governed by its scores.
+        if (
+          hasPremiseGrounding &&
+          targetCoverage < 0.5 &&
+          overallCoverage <= 0.5
+        ) {
+          return "insufficient_premise_support";
+        }
+      } else if (nonAnchorCovered >= 1 || hasAnchors) {
+        // Short property question with a grounded entity/topic term but a
+        // missing explicit target (`budget for the workshop` over a location
+        // passage). A short broad query with no grounded term still passes.
+        return "insufficient_premise_support";
+      }
+    }
+  }
+
+  if (
+    !options.multiHop &&
+    options.checkAnchorDistinguishing !== false &&
+    hasAnchors &&
+    contentTokens.length >= MIN_PREMISE_CONTENT_TOKENS
+  ) {
+    const distinguishing: string[] = [];
+    for (const token of contentTokens) {
+      if (anchors.words.has(token)) continue;
+      if (isBoilerplateToken(token)) continue;
+      distinguishing.push(token);
+    }
+    if (distinguishing.length >= 2 && distinguishing.every((token) => !tokenCovered(token))) {
+      return "insufficient_premise_support";
+    }
+  }
+  return undefined;
+}
+
+export interface PremiseSupportOptions {
+  crossLingual?: boolean;
+  /** Defaults to true, matching the gate's multi-hop safety exemption. */
+  skipMultiHopClause?: boolean;
+  /** Safe caller flag: retrieval/graph resolved a multi-hop or bridged query. */
+  multiHopLikely?: boolean;
+  /** Defaults to true; packed sufficiency relaxes the lexical anchor panel. */
+  checkAnchorDistinguishing?: boolean;
+  /** Packed sufficiency may enforce the target guard on multi-hop queries. */
+  applyTargetForMultiHop?: boolean;
+  /** Safe flag: a matched proper phrase or triple bridge already grounds it. */
+  relaxMultiHopTarget?: boolean;
+}
+
+/**
+ * Pure unsupported-premise check over candidate contents. Used by the gate's
+ * Rule 3 and the packed-evidence sufficiency pass so both share one rule.
+ */
+export function assessPremiseSupport(
+  query: string,
+  contents: readonly string[],
+  options: PremiseSupportOptions = {},
+): AbstentionReason | undefined {
+  if (options.crossLingual === true) return undefined;
+  const multiHop =
+    options.multiHopLikely === true ||
+    (options.skipMultiHopClause !== false && isMultiHopOrClauseQuery(query));
+  const anchors = extractHardAnchors(query);
+  const prepared = contents.map((content, index) =>
+    prepareCandidate({
+      id: String(index),
+      content: String(content ?? ""),
+      score: 0,
+      ftsHit: false,
+    }),
+  );
+  return computePremiseReason(query, anchors, prepared, {
+    multiHop,
+    ...(options.checkAnchorDistinguishing !== undefined
+      ? { checkAnchorDistinguishing: options.checkAnchorDistinguishing }
+      : {}),
+    ...(options.applyTargetForMultiHop !== undefined
+      ? { applyTargetForMultiHop: options.applyTargetForMultiHop }
+      : {}),
+    ...(options.relaxMultiHopTarget !== undefined
+      ? { relaxMultiHopTarget: options.relaxMultiHopTarget }
+      : {}),
+  });
 }
 
 // ---------------------------------------------------------------------------
@@ -686,8 +1455,12 @@ const BOILERPLATE_STEMS: ReadonlySet<string> = new Set(
   BOILERPLATE_WORDS.flatMap((word) => [word, retrievalStem(word)]),
 );
 
-function isBoilerplateToken(token: string): boolean {
-  return BOILERPLATE_STEMS.has(token) || BOILERPLATE_STEMS.has(retrievalStem(token));
+export function isBoilerplateToken(token: string): boolean {
+  const normalized = normalizeWordToken(token);
+  return (
+    BOILERPLATE_STEMS.has(normalized) ||
+    BOILERPLATE_STEMS.has(retrievalStem(normalized))
+  );
 }
 
 // ---------------------------------------------------------------------------
@@ -759,13 +1532,37 @@ function collectTargetTokens(
  * is not enough — overall non-anchor coverage must also be `< 0.5` before
  * declaring `insufficient_premise_support`.
  */
+const TARGET_ARTICLES: ReadonlySet<string> = new Set([
+  "the", "a", "an", "der", "die", "das", "den", "dem", "des", "ein", "eine", "einen", "einem", "einer",
+]);
+const GERMAN_COPULAS: ReadonlySet<string> = new Set(["ist", "sind", "war", "waren"]);
+const GERMAN_MEASURE_HEADS: ReadonlySet<string> = new Set([
+  "hoch", "viel", "viele", "lange", "lang", "oft", "schnell", "gross", "groß", "stark", "gross",
+]);
+
 function extractInterrogativeTarget(query: string): string[] {
   const tokens = tokenizeWords(query);
   const first = tokens[0];
   const second = tokens[1];
   const third = tokens[2];
+  const fourth = tokens[3];
   if (first === "what" && (second === "is" || second === "are")) {
-    const start = third === "the" ? 3 : 2;
+    const start = third !== undefined && TARGET_ARTICLES.has(third) ? 3 : 2;
+    return collectTargetTokens(tokens, start, true, true, false);
+  }
+  if (first === "was" && second !== undefined && GERMAN_COPULAS.has(second)) {
+    const start = third !== undefined && TARGET_ARTICLES.has(third) ? 3 : 2;
+    return collectTargetTokens(tokens, start, true, true, false);
+  }
+  if (
+    first === "wie" &&
+    second !== undefined &&
+    GERMAN_MEASURE_HEADS.has(second) &&
+    third !== undefined &&
+    GERMAN_COPULAS.has(third)
+  ) {
+    const start =
+      fourth !== undefined && TARGET_ARTICLES.has(fourth) ? 4 : 3;
     return collectTargetTokens(tokens, start, true, true, false);
   }
   if (first === "how" && second === "many") {
@@ -799,13 +1596,17 @@ function genericPrefixIsLowercaseContinuation(
   return false;
 }
 
-function buildDiagnostics(context: GateContext): AbstentionGateDiagnostics {
+function buildDiagnostics(
+  context: GateContext,
+  rules: readonly GateRuleDiagnostic[],
+): AbstentionGateDiagnostics {
   const diagnostics: AbstentionGateDiagnostics = {
     anchorsFound: context.anchors.labels,
     anchorsMatched: context.anchorsMatched,
     codeTokensMissing: context.codeTokensMissing,
     topDense: context.topDense,
     crossLingualDetected: context.crossLingual,
+    rules: rules.map((entry) => ({ ...entry })),
   };
   if (context.topRerank !== undefined) diagnostics.topRerank = context.topRerank;
   return diagnostics;
@@ -813,30 +1614,52 @@ function buildDiagnostics(context: GateContext): AbstentionGateDiagnostics {
 
 function makeVerdict(
   context: GateContext,
-  reason?: AbstentionReason,
+  reason: AbstentionReason | undefined,
+  rules: readonly GateRuleDiagnostic[],
 ): AbstentionGateVerdict {
   const verdict: AbstentionGateVerdict = {
     abstain: reason !== undefined,
-    diagnostics: buildDiagnostics(context),
+    diagnostics: buildDiagnostics(context, rules),
   };
   if (reason !== undefined) verdict.reason = reason;
   return verdict;
 }
 
-function evaluateRule2a(
-  context: GateContext,
-  input: AbstentionGateInput,
-): AbstentionReason | undefined {
+type RuleEvaluation = {
+  outcome: GateRuleOutcome;
+  reason?: AbstentionReason | GateSkipReason;
+};
+
+function triggeredRule(reason: AbstentionReason): RuleEvaluation {
+  return { outcome: "triggered", reason };
+}
+
+function passedRule(): RuleEvaluation {
+  return { outcome: "passed" };
+}
+
+function skippedRule(reason: GateSkipReason): RuleEvaluation {
+  return { outcome: "skipped", reason };
+}
+
+function evaluateRule2a(context: GateContext, input: AbstentionGateInput): RuleEvaluation {
   const { top3, anchors, topDense, topRerank } = context;
-  if (input.neuralReranked && (topRerank ?? 0) >= HOMONYM_RERANK_CEILING) return undefined;
+  if (input.neuralReranked && (topRerank ?? 0) >= HOMONYM_RERANK_CEILING) {
+    return skippedRule("high_rerank_confidence");
+  }
   // Code/version identifiers are language-independent (Orion-9 != Orion-7 in
   // every language), so Rule 2a intentionally runs even on cross-lingual
   // queries; only numeric-suffix expansion and confidence guards suppress it.
-  for (const codeAnchor of anchors.code) {
+  const eligibleAnchors = anchors.code.filter(
+    (anchor) => anchor.base.length >= 3 || anchor.base.length === 0,
+  );
+  if (eligibleAnchors.length === 0) {
+    return skippedRule(anchors.code.length > 0 ? "short_code_anchor" : "no_code_anchor");
+  }
+  for (const codeAnchor of eligibleAnchors) {
     // Require >= 3-letter alpha base so 1-2 letter scientific symbols (CD4/CD8,
     // IL-6/IL-8, Th1/Th17, H3/H4) never trigger false abstentions on biomedical
     // abstracts while real institutional codes (Orion-9, RFC-8446, SKU-402) do.
-    if (codeAnchor.base.length < 3) continue;
     if (top3.some((candidate) => codeTokenPresent(candidate, codeAnchor.value))) continue;
     const queryCore = numericCore(codeAnchor);
     // A high-confidence match may be a spelled-out expansion of the same
@@ -865,23 +1688,27 @@ function evaluateRule2a(
       }
       if (hasSibling) break;
     }
-    if (hasSibling) return "near_homonym_mismatch";
+    if (hasSibling) return triggeredRule("near_homonym_mismatch");
   }
-  return undefined;
+  return passedRule();
 }
 
-function evaluateRule2b(
-  context: GateContext,
-  input: AbstentionGateInput,
-): AbstentionReason | undefined {
-  if (context.crossLingual) return undefined;
+function evaluateRule2b(context: GateContext, input: AbstentionGateInput): RuleEvaluation {
+  if (context.crossLingual) return skippedRule("cross_lingual");
   const { top3, anchors, topDense, topRerank } = context;
-  if (input.calibratedEmbedder && topDense >= 0.72) return undefined;
-  if (input.neuralReranked && (topRerank ?? 0) >= HOMONYM_RERANK_CEILING) return undefined;
-  for (const phrase of anchors.phrases) {
-    if (phrase.words.length < 2) continue;
+  if (input.calibratedEmbedder && topDense >= 0.72) {
+    return skippedRule("high_dense_confidence");
+  }
+  if (input.neuralReranked && (topRerank ?? 0) >= HOMONYM_RERANK_CEILING) {
+    return skippedRule("high_rerank_confidence");
+  }
+  const phrases = anchors.phrases.filter((phrase) => {
+    if (phrase.words.length < 2) return false;
+    return new Set(phrase.words).size >= 2;
+  });
+  if (phrases.length === 0) return skippedRule("no_proper_phrase");
+  for (const phrase of phrases) {
     const words = [...new Set(phrase.words)];
-    if (words.length < 2) continue;
     if (top3.some((candidate) => phrasePresentIn(candidate, words))) continue;
     const present = words.filter((word, index) =>
       top3.some((candidate) => {
@@ -900,89 +1727,153 @@ function evaluateRule2b(
     // named entity grounded a candidate while a distinguishing proper word did
     // not ("Aurora Payroll"/"Aurora Payments", "Cinderworks Cloud"/
     // "Cinderworks Analytics").
-    if (present.length > 0 && missing.length > 0) return "near_homonym_mismatch";
+    if (present.length > 0 && missing.length > 0) return triggeredRule("near_homonym_mismatch");
   }
-  return undefined;
+  return passedRule();
 }
 
-function evaluateRule3(context: GateContext, input: AbstentionGateInput): AbstentionReason | undefined {
-  if (context.crossLingual) return undefined;
-  if (isMultiHopOrClauseQuery(input.query)) return undefined;
+function evaluateRule2c(context: GateContext, input: AbstentionGateInput): RuleEvaluation {
+  if (context.crossLingual) return skippedRule("cross_lingual");
+  if (isMultiHopOrClauseQuery(input.query)) return skippedRule("multi_hop_clause");
+  // First-person conversational memory queries ("What did I buy at ...",
+  // "Where did I go last week?") often refer to entities paraphrased across
+  // sessions; do not refuse them when lexical + dense grounding already fired.
+  if (
+    input.ftsTotalCandidates > 0 &&
+    /\b(i|my|me|we|our|myself)\b/i.test(input.query)
+  ) {
+    return skippedRule("first_person_memory");
+  }
+  const { top3, anchors, topDense, topRerank } = context;
+  if (anchors.code.length === 0 && anchors.properTokens.length === 0) {
+    return skippedRule("no_entity_anchor");
+  }
+  const missingCode = anchors.code.some(
+    (anchor) => !top3.some((candidate) => codeTokenPresent(candidate, anchor.value)),
+  );
+  const missingProper = anchors.properTokens.some(
+    (token) => !top3.some((candidate) => tokenPresentIn(candidate, token)),
+  );
+  if (!missingCode && !missingProper) return passedRule();
+  if (topDense >= MISSING_ANCHOR_DENSE_CEILING) {
+    return skippedRule("high_dense_confidence");
+  }
+  if (input.neuralReranked && (topRerank ?? 0) >= MISSING_ANCHOR_RERANK_CEILING) {
+    return skippedRule("high_rerank_confidence");
+  }
+  return triggeredRule("missing_entity_anchor");
+}
+
+function crossLingualTokenSupported(
+  token: string,
+  contentExtractions: ReadonlyArray<ReturnType<typeof extractBilingualAnchors>>,
+): boolean {
+  if (
+    contentExtractions.some(
+      (content) => content.contentTokens.includes(token) || content.anchors.includes(token),
+    )
+  ) {
+    return true;
+  }
+  const tokenShingles = extractBilingualAnchors(token).shingles;
+  for (const content of contentExtractions) {
+    for (const shingle of tokenShingles) {
+      if (shingle.length >= 3 && content.shingles.has(shingle)) return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Cross-lingual low-confidence premise rule. Zero-overlap cross-lingual pairs
+ * keep the dense rescue path (a genuine paraphrase may share no surface at
+ * all), and digit-bearing language-invariant anchors (years, versions, codes)
+ * ground directly. When only weak orthographic/lexical overlap exists, a
+ * shared surface token can be a false friend: require the lexical premise
+ * target and at least two supported query tokens before passing.
+ */
+function evaluateCrossLingualRule(
+  query: string,
+  anchors: HardAnchors,
+  top3: readonly PreparedCandidate[],
+): RuleEvaluation {
+  const queryExtraction = extractBilingualAnchors(query);
+  const contentExtractions = top3.map((candidate) =>
+    extractBilingualAnchors(candidate.content),
+  );
+  const tokenOverlap = queryExtraction.contentTokens.filter((token) =>
+    contentExtractions.some(
+      (content) => content.contentTokens.includes(token) || content.anchors.includes(token),
+    ),
+  );
+  let sharedShingle = false;
+  for (const shingle of queryExtraction.shingles) {
+    if (contentExtractions.some((content) => content.shingles.has(shingle))) {
+      sharedShingle = true;
+      break;
+    }
+  }
+  if (tokenOverlap.length === 0 && !sharedShingle) return skippedRule("cross_lingual");
+
+  const invariantAnchors = queryExtraction.anchors.filter((anchor) => /\d/u.test(anchor));
+  const invariantMatched = invariantAnchors.some((anchor) =>
+    contentExtractions.some(
+      (content) => content.anchors.includes(anchor) || content.contentTokens.includes(anchor),
+    ),
+  );
+  if (invariantMatched) return passedRule();
+
+  const premiseReason = computePremiseReason(query, anchors, top3);
+  if (premiseReason !== undefined) return triggeredRule(premiseReason);
+
+  const supportedTokens = queryExtraction.contentTokens.filter((token) =>
+    crossLingualTokenSupported(token, contentExtractions),
+  );
+  if (
+    queryExtraction.contentTokens.length < 2 ||
+    supportedTokens.length < 2
+  ) {
+    return triggeredRule("insufficient_premise_support");
+  }
+  return passedRule();
+}
+
+function evaluateRule3(context: GateContext, input: AbstentionGateInput): RuleEvaluation {
   const { top, top3, anchors, topDense, topRerank } = context;
-  if (!top) return undefined;
-  if (topDense >= PREMISE_DENSE_CEILING) return undefined;
-  if (input.neuralReranked && (topRerank ?? 0) >= PREMISE_RERANK_CEILING) return undefined;
-  // The premise guard only applies when an entity anchor grounded the top
-  // candidate: the corpus knows the entity, the question asks a property.
+  if (!top) return skippedRule("no_candidates");
+  if (topDense >= PREMISE_DENSE_CEILING) return skippedRule("high_dense_confidence");
+  if (input.neuralReranked && (topRerank ?? 0) >= PREMISE_RERANK_CEILING) {
+    return skippedRule("high_rerank_confidence");
+  }
+  if (isMultiHopOrClauseQuery(input.query)) return skippedRule("multi_hop_clause");
+  if (context.crossLingual) {
+    return evaluateCrossLingualRule(input.query, anchors, top3);
+  }
+  // When query anchors exist, the premise guard applies only after an entity
+  // anchor grounded the top candidate; anchor-free property questions still
+  // take the explicit-target unsupported-property path.
   const anchorsPresentInTop =
     anchors.code.some((anchor) => anchorPresentIn(top, anchor)) ||
     anchors.phrases.some((phrase) => anchorPresentIn(top, phrase)) ||
     anchors.properTokens.some((token) => tokenPresentIn(top, token));
-  if (!anchorsPresentInTop) return undefined;
-
-  const queryTokens = tokenizeWords(input.query);
-  const contentTokens: string[] = [];
-  for (const token of queryTokens) {
-    if (token.length < 2 && !/\d/u.test(token)) continue;
-    if (isRetrievalStopword(token)) continue;
-    if (QUESTION_AND_LEAD_WORDS.has(token)) continue;
-    contentTokens.push(token);
+  const hasQueryAnchors =
+    anchors.code.length > 0 ||
+    anchors.phrases.length > 0 ||
+    anchors.properTokens.length > 0;
+  if (hasQueryAnchors && !anchorsPresentInTop) return skippedRule("anchor_not_in_top");
+  if (queryContentTokens(input.query).length === 0) {
+    return skippedRule("few_content_tokens");
   }
-  if (contentTokens.length < MIN_PREMISE_CONTENT_TOKENS) return undefined;
-
-  const tokenCovered = (token: string): boolean => {
-    const stem = retrievalStem(token);
-    return top3.some((candidate) => {
-      if (stemCovered(stem, candidate.wordStems)) return true;
-      // Morphological root coverage: `sign` → `signature`, `auth` →
-      // `authentication`, `cert` → `certificate`, `sync` → `synchronization`.
-      // Both sides must share a >= 4-char alphabetic root; the >= 3-char
-      // length gap keeps unrelated short extensions (audit/auditor) distinct.
-      for (const candidateStem of candidate.wordStems) {
-        if (sharesAlphabeticRoot(stem, candidateStem)) return true;
-      }
-      return false;
-    });
-  };
-
-  // (a) Explicit interrogative target support: ask for a specific target
-  // noun phrase; zero target-token coverage across the top candidates means
-  // the corpus knows the entity but not the asked property. If the candidates
-  // already cover >= 3 distinct non-anchor content tokens, target absence is
-  // not decisive on its own: overall non-anchor coverage must also be < 0.5.
-  const target = extractInterrogativeTarget(input.query);
-  if (target.length >= 1 && target.every((token) => !tokenCovered(token))) {
-    const nonAnchorContent: string[] = [];
-    for (const token of contentTokens) {
-      if (anchors.words.has(token)) continue;
-      if (!nonAnchorContent.includes(token)) nonAnchorContent.push(token);
-    }
-    const nonAnchorCovered = nonAnchorContent.filter((token) => tokenCovered(token)).length;
-    const overallCoverage =
-      nonAnchorContent.length > 0 ? nonAnchorCovered / nonAnchorContent.length : 0;
-    if (nonAnchorCovered < 3 || overallCoverage < 0.5) {
-      return "insufficient_premise_support";
-    }
-  }
-
-  // (b) Fallback: at least two non-anchor distinguishing content tokens exist
-  // and none of them appear anywhere across the top-3 candidates.
-  const distinguishing: string[] = [];
-  for (const token of contentTokens) {
-    if (anchors.words.has(token)) continue;
-    if (isBoilerplateToken(token)) continue;
-    distinguishing.push(token);
-  }
-  if (distinguishing.length >= 2 && distinguishing.every((token) => !tokenCovered(token))) {
-    return "insufficient_premise_support";
-  }
-  return undefined;
+  const reason = computePremiseReason(input.query, anchors, top3);
+  return reason === undefined ? passedRule() : triggeredRule(reason);
 }
 
-function evaluateRule1(context: GateContext, input: AbstentionGateInput): AbstentionReason | undefined {
-  if (!input.calibratedEmbedder) return undefined;
-  if (input.ftsTotalCandidates !== 0) return undefined;
-  if (input.candidates.some((candidate) => candidate.claimKeyHit === true)) return undefined;
+function evaluateRule1(context: GateContext, input: AbstentionGateInput): RuleEvaluation {
+  if (!input.calibratedEmbedder) return skippedRule("uncalibrated_embedder");
+  if (input.ftsTotalCandidates !== 0) return skippedRule("lexical_candidates_present");
+  if (input.candidates.some((candidate) => candidate.claimKeyHit === true)) {
+    return skippedRule("claim_key_present");
+  }
   const minCosine =
     typeof input.minCosine === "number" && Number.isFinite(input.minCosine)
       ? input.minCosine
@@ -991,52 +1882,50 @@ function evaluateRule1(context: GateContext, input: AbstentionGateInput): Absten
   // (`minCosine`); a random foreign-language document sitting below `minCosine`
   // (e.g. an unrelated German doc at 0.438 cosine for an English OOD query)
   // must NEVER use `crossLingual` to bypass the OOD floor.
-  if (context.crossLingual && context.topDense >= minCosine) return undefined;
+  if (context.crossLingual && context.topDense >= minCosine) return passedRule();
   const floor = minCosine + DENSE_OOD_MARGIN;
-  if (!(context.topDense < floor)) return undefined;
+  if (!(context.topDense < floor)) return passedRule();
   const allFallbackOnly =
     context.ranked.length > 0 && context.ranked.every((candidate) => candidate.isFallbackOnly);
   if (input.neuralReranked && context.topRerank !== undefined) {
     if (context.rerankValues.length === 1 && !allFallbackOnly) {
-      if (context.topRerank >= RERANK_RESCUE_SINGLE_TOP) return undefined;
+      if (context.topRerank >= RERANK_RESCUE_SINGLE_TOP) return passedRule();
     } else if (context.rerankValues.length > 1) {
       if (
         context.topRerank >= RERANK_RESCUE_TOP &&
         context.topRerank - context.medianRerank >= RERANK_RESCUE_SPREAD
       ) {
-        return undefined;
+        return passedRule();
       }
     }
   }
-  return "ungrounded_dense_ood";
+  return triggeredRule("ungrounded_dense_ood");
 }
 
-function evaluateRule2c(context: GateContext, input: AbstentionGateInput): AbstentionReason | undefined {
-  if (context.crossLingual) return undefined;
-  if (isMultiHopOrClauseQuery(input.query)) return undefined;
-  // First-person conversational memory queries ("What did I buy at ...",
-  // "Where did I go last week?") often refer to entities paraphrased across
-  // sessions; do not refuse them when lexical + dense grounding already fired.
-  if (
-    input.ftsTotalCandidates > 0 &&
-    /\b(i|my|me|we|our|myself)\b/i.test(input.query)
-  ) {
-    return undefined;
-  }
-  const { top3, anchors, topDense, topRerank } = context;
-  if (anchors.code.length === 0 && anchors.properTokens.length === 0) return undefined;
-  const missingCode = anchors.code.some(
-    (anchor) => !top3.some((candidate) => codeTokenPresent(candidate, anchor.value)),
-  );
-  const missingProper = anchors.properTokens.some(
-    (token) => !top3.some((candidate) => tokenPresentIn(candidate, token)),
-  );
-  if (!missingCode && !missingProper) return undefined;
-  if (topDense >= MISSING_ANCHOR_DENSE_CEILING) return undefined;
-  if (input.neuralReranked && (topRerank ?? 0) >= MISSING_ANCHOR_RERANK_CEILING) {
-    return undefined;
-  }
-  return "missing_entity_anchor";
+/**
+ * Pure diagnostic of the base engine's gate eligibility conditions. Records
+ * whether the gate would run and a bounded skip reason when a precondition
+ * short-circuits it, without reading raw query text or evidence content.
+ */
+export function explainGateEligibility(
+  input: AbstentionGateEligibilityInput,
+): AbstentionGateEligibilityDiagnostic {
+  const skip = (reason: GateEligibilitySkipReason): AbstentionGateEligibilityDiagnostic => ({
+    rule: "abstention_gate",
+    applied: false,
+    outcome: "skipped",
+    reason,
+  });
+  if (input.gateEnabled === false) return skip("gate_disabled");
+  if (input.alreadyAbstained === true) return skip("already_abstained");
+  if (!input.calibratedEmbedder) return skip("uncalibrated_embedder");
+  if (input.ftsCandidates !== 0) return skip("lexical_candidates_present");
+  if (input.claimKeyPredictions !== 0) return skip("claim_key_present");
+  if (input.tripleEvidenceHits !== 0) return skip("triple_evidence_present");
+  if (input.loneUnrerankedFallback) return skip("lone_unreranked_fallback");
+  if (input.singleDocDecisiveRerank) return skip("single_doc_decisive_rerank");
+  if (!(input.candidateCount > 0)) return skip("no_candidates");
+  return { rule: "abstention_gate", applied: true, outcome: "applied" };
 }
 
 /**
@@ -1108,23 +1997,52 @@ export function evaluateAbstentionGate(input: AbstentionGateInput): AbstentionGa
   };
 
   if (input.query.trim().length === 0 || ranked.length === 0) {
-    return makeVerdict(context, "ungrounded_dense_ood");
+    const rules: GateRuleDiagnostic[] = (
+      [
+        "code_homonym",
+        "name_homonym",
+        "missing_entity_anchor",
+        "premise_support",
+        "ungrounded_dense_ood",
+      ] as const
+    ).map((rule) => ({
+      rule,
+      applied: false,
+      outcome: "skipped",
+      reason: "empty_query_or_candidates",
+    }));
+    return makeVerdict(context, "ungrounded_dense_ood", rules);
   }
 
-  const rule2a = evaluateRule2a(context, input);
-  if (rule2a) return makeVerdict(context, rule2a);
-
-  const rule2b = evaluateRule2b(context, input);
-  if (rule2b) return makeVerdict(context, rule2b);
-
-  const rule2c = evaluateRule2c(context, input);
-  if (rule2c) return makeVerdict(context, rule2c);
-
-  const rule3 = evaluateRule3(context, input);
-  if (rule3) return makeVerdict(context, rule3);
-
-  const rule1 = evaluateRule1(context, input);
-  if (rule1) return makeVerdict(context, rule1);
-
-  return makeVerdict(context);
+  const ruleOrder: ReadonlyArray<{
+    rule: GateRuleId;
+    evaluate: (context: GateContext, input: AbstentionGateInput) => RuleEvaluation;
+  }> = [
+    { rule: "code_homonym", evaluate: evaluateRule2a },
+    { rule: "name_homonym", evaluate: evaluateRule2b },
+    { rule: "missing_entity_anchor", evaluate: evaluateRule2c },
+    { rule: "premise_support", evaluate: evaluateRule3 },
+    { rule: "ungrounded_dense_ood", evaluate: evaluateRule1 },
+  ];
+  const rules: GateRuleDiagnostic[] = [];
+  let triggeredReason: AbstentionReason | undefined;
+  for (const { rule, evaluate } of ruleOrder) {
+    if (triggeredReason !== undefined) {
+      rules.push({ rule, applied: false, outcome: "skipped", reason: "preempted" });
+      continue;
+    }
+    const evaluation = evaluate(context, input);
+    const applied = evaluation.outcome !== "skipped";
+    const diagnostic: GateRuleDiagnostic = {
+      rule,
+      applied,
+      outcome: evaluation.outcome,
+    };
+    if (evaluation.reason !== undefined) diagnostic.reason = evaluation.reason;
+    rules.push(diagnostic);
+    if (evaluation.outcome === "triggered") {
+      triggeredReason = evaluation.reason as AbstentionReason;
+    }
+  }
+  return makeVerdict(context, triggeredReason, rules);
 }

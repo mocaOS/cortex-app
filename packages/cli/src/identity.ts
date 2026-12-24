@@ -40,20 +40,36 @@ const IDENTITY_SELF_TEST = "cortex-identity:v1";
 
 const PRINCIPAL_KINDS: readonly PrincipalKind[] = ["human", "agent", "curator", "service"];
 
-function expandHome(value: string): string {
-  if (value === "~") return homedir();
-  if (value.startsWith("~/")) return join(homedir(), value.slice(2));
+/**
+ * Home directory for a supplied environment. The live `process.env` keeps the
+ * OS-specific `homedir()` semantics (Windows `USERPROFILE`, POSIX `HOME`);
+ * an injected `env` record uses its own `HOME`/`USERPROFILE` so `runCli({ env })`
+ * and pure resolver tests stay isolated from the host user's data directory.
+ */
+function homeDirectory(env: Record<string, string | undefined>): string {
+  if (env === process.env) return homedir();
+  const chosen = env.HOME?.trim() || env.USERPROFILE?.trim();
+  return chosen ? resolve(chosen) : homedir();
+}
+
+function expandHome(
+  value: string,
+  env: Record<string, string | undefined> = process.env,
+): string {
+  const home = homeDirectory(env);
+  if (value === "~") return home;
+  if (value.startsWith("~/")) return join(home, value.slice(2));
   return value;
 }
 
-/** Data directory precedence: explicit flag, environment, `~/.cortex`. */
+/** Data directory precedence: explicit flag, environment, `$HOME/.cortex`. */
 export function resolveDataDir(
   explicit?: string,
   env: Record<string, string | undefined> = process.env,
 ): string {
   const chosen = explicit?.trim() || env.CORTEX_DATA_DIR?.trim();
-  if (chosen) return resolve(expandHome(chosen));
-  return join(homedir(), DEFAULT_DATA_DIR_NAME);
+  if (chosen) return resolve(expandHome(chosen, env));
+  return join(homeDirectory(env), DEFAULT_DATA_DIR_NAME);
 }
 
 /** Database precedence: explicit flag, environment, `<dataDir>/cortex.db`. */
@@ -63,7 +79,7 @@ export function resolveDbPath(
   env: Record<string, string | undefined> = process.env,
 ): string {
   const chosen = explicit?.trim() || env.CORTEX_DB?.trim();
-  if (chosen) return resolve(expandHome(chosen));
+  if (chosen) return resolve(expandHome(chosen, env));
   return join(dataDir, DEFAULT_DB_FILE);
 }
 

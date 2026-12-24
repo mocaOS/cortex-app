@@ -65,9 +65,18 @@ partner the longer it works for you.
 Prefer to run it yourself? Two commands:
 
 ```bash
-npx @mocaos/cortex init      # ./.cortex/cortex.db + a principal keypair
+npx @mocaos/cortex init      # ~/.cortex/cortex.db + a principal keypair
 npx @mocaos/cortex serve     # MCP + HTTP + /ui on http://127.0.0.1:8787
 ```
+
+`init` resolves `$HOME/.cortex` by default, so every project in that home shares
+one store and principal; it prints the resolved data directory, database path and
+scope. For an isolated project or disposable walkthrough, pass `--dir <path>` (or
+set `CORTEX_DATA_DIR`). `--db <path>` (or `CORTEX_DB`) overrides only the SQLite
+file; otherwise the database is `<dataDir>/cortex.db`. See the
+[quickstart](https://docs.cortex.eco/quickstart) for the isolated walkthrough,
+which runs in a subshell with a fresh `mktemp -d` directory and clears inherited
+Cortex routing/key variables.
 
 ```bash
 npx @mocaos/cortex install all   # wire Pi · OpenCode · Claude Code · Hermes · OpenClaw

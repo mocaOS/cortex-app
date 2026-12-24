@@ -8276,7 +8276,22 @@ components:
           type: boolean
         abstainReason:
           type: string
-          enum: [no_candidates, below_threshold, scope_empty, filtered_by_as_of, filtered_by_standing, budget_exhausted]
+          enum:
+            - no_candidates
+            - below_threshold
+            - scope_empty
+            - filtered_by_as_of
+            - filtered_by_standing
+            - filtered_by_source
+            - filtered_by_type
+            - budget_exhausted
+            - empty_query
+            - empty_evidence
+            - missing_entity_anchor
+            - near_homonym_mismatch
+            - insufficient_premise_support
+            - ambiguous_query
+            - ungrounded_dense_ood
         elapsedMs:
           type: number
           minimum: 0
@@ -8351,6 +8366,112 @@ components:
           $ref: "#/components/schemas/RecallTraversalStats"
         phases:
           $ref: "#/components/schemas/RecallPhaseStats"
+        gateEligibility:
+          $ref: "#/components/schemas/RecallGateEligibility"
+        gateRules:
+          type: array
+          description: |
+            Bounded per-rule diagnostics when the calibrated abstention gate
+            ran, in evaluation order.
+          items:
+            $ref: "#/components/schemas/RecallGateRule"
+        sufficiency:
+          $ref: "#/components/schemas/RecallSufficiencyDiagnostic"
+      additionalProperties: false
+    RecallGateEligibility:
+      type: object
+      description: |
+        Bounded, content-free calibrated abstention-gate eligibility diagnostic
+        (rule, applied/skipped, finite skip reason).
+      properties:
+        rule:
+          type: string
+          enum: [abstention_gate]
+        applied:
+          type: boolean
+        outcome:
+          type: string
+          enum: [applied, skipped]
+        reason:
+          type: string
+      additionalProperties: false
+    RecallGateRule:
+      type: object
+      description: Bounded per-rule abstention-gate diagnostic.
+      properties:
+        rule:
+          type: string
+          enum:
+            - ungrounded_dense_ood
+            - code_homonym
+            - name_homonym
+            - missing_entity_anchor
+            - premise_support
+        applied:
+          type: boolean
+        outcome:
+          type: string
+          enum: [triggered, passed, skipped]
+        reason:
+          type: string
+      additionalProperties: false
+    RecallSufficiencyDiagnostic:
+      type: object
+      description: |
+        Bounded, content-free final packed-sufficiency diagnostic (rule,
+        outcome, finite reason, counts and safe flags).
+      properties:
+        rule:
+          type: string
+          enum: [packed_sufficiency]
+        applied:
+          type: boolean
+        outcome:
+          type: string
+          enum: [sufficient, insufficient, skipped]
+        reason:
+          type: string
+          enum:
+            - empty_query
+            - empty_evidence
+            - missing_entity_anchor
+            - near_homonym_mismatch
+            - insufficient_premise_support
+            - ambiguous_query
+        crossLingual:
+          type: boolean
+        conflictVisible:
+          type: boolean
+        anchorsFound:
+          type: integer
+          minimum: 0
+        anchorsMatched:
+          type: integer
+          minimum: 0
+        propertyTerms:
+          type: integer
+          minimum: 0
+        propertyTermsMatched:
+          type: integer
+          minimum: 0
+        itemCount:
+          type: integer
+          minimum: 0
+      additionalProperties: false
+    RecallExplanation:
+      type: object
+      description: |
+        Bounded, content-free retrieval explanation combining gate eligibility,
+        gate rule outcomes (when eligible) and final packed sufficiency.
+      properties:
+        gateEligibility:
+          $ref: "#/components/schemas/RecallGateEligibility"
+        gateRules:
+          type: array
+          items:
+            $ref: "#/components/schemas/RecallGateRule"
+        sufficiency:
+          $ref: "#/components/schemas/RecallSufficiencyDiagnostic"
       additionalProperties: false
     RecallPhaseStats:
       type: object
@@ -8562,6 +8683,11 @@ components:
           description: Evidence-first context block for prompt injection; empty string on abstention.
         stats:
           $ref: "#/components/schemas/RecallStats"
+        explanation:
+          $ref: "#/components/schemas/RecallExplanation"
+        abstentionReason:
+          type: string
+          description: Bounded finite reason code present when `status` is `nothing_known`.
         instruction:
           type: boolean
           const: false

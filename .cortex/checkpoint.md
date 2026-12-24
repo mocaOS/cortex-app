@@ -1,31 +1,50 @@
-# Cortex v2 — Wave 50 · Executable baseline
+# Cortex v2 — Wave 51 · Honest recall and reliable first session
 
-**2026-12-23 · Local implementation.** The current session ends at Wave 50 by
-user request. Continue with **Wave 51** in a fresh session on this machine.
-Local commits only. [Specification](../docs/v2/23-TRUSTWORTHY-ANSWERS-AND-AGENT-CONTINUITY.md)
-· [plan](../plans/2026-12-23-trustworthy-answers.md) · [graph](../plans/2026-12-23-trustworthy-answers.graph.json).
+**2026-12-24 · Local implementation.** Wave 51 is sealed, independently reviewed,
+verified across all 13 full workspace gates, and committed locally on
+`impl/waves-50-55-trustworthy-answers` (parent Wave 50 commit
+`36d44d0b4aa74126f2bfecc87f7cda824bbc3c48`). Target upgraded to **Wave 55** by
+user request; continuing through Waves 52–55 with local commits only (no pushes,
+`main` merges, releases, deployments, or changelog edits).
+[Specification](../docs/v2/23-TRUSTWORTHY-ANSWERS-AND-AGENT-CONTINUITY.md) ·
+[plan](../plans/2026-12-23-trustworthy-answers.md) ·
+[graph](../plans/2026-12-23-trustworthy-answers.graph.json).
 
-- Planning base `5d260a8f188c2b31bfa108280d47186e30a8938b`, product 2.1.5.
-  Run-local evidence: `.cortex/runs/w5055-2043/` (ignored on purpose). Read
-  `checkpoint.md`, `run.json`, `w50.json`, `freeze.json`, `gates.json` and
-  `continuation-inventory.json` there. The reviewed evaluation patch is pinned
-  separately from this checkpoint. Prior failed checks and review are retained.
-- **Result and scope:** the independent review cleared the local evaluation
-  harness after repair. Installed `--observe` reproduces the unrelated answer
-  on Node 22 and Bun with both URIs. The positive question returns the cited
-  policy. `--require` must turn green in Wave 51. Authored fixture receipts
-  are noncanonical; no live external protocols or sealed qualification ran.
-- **Regression baseline:** the unchanged 64/96 split measured 30/63 correct
-  abstentions, 1/13 false abstentions and 17/19 hard-negative false answers
-  at its calibrated point. Original prompts and embedded defaults measured
-  16/63 correct abstentions separately. For the 120 development questions,
-  ordinary recall retained 110/119 sufficient record sets and 109/119 visible
-  span sets. Candidate-pool and decision state were unavailable.
-- **Next action:** verify the local commit, run receipts and frozen hashes. Reuse
-  the six isolated Wave 51 inputs after validation, replay their test-only deltas
-  against the reviewed parent, then follow `inputs51 → a07 → check51 → a08 →
-  seal51`. Keep later work provisional. The remaining text below records past
-  sessions and is not a branch, release or deployment instruction.
+- Run-local evidence: `.cortex/runs/w51-2150/` (ignored on purpose; closed Wave 50
+  ledger `.cortex/runs/w5055-2043/` preserved intact). Key receipts: `w51.json`,
+  `slice51.md`, `quality51.json`, `review51.json`, `gates51.json`,
+  `integrated51.json`, plus preserved prior failed receipts
+  (`check51.1.result.json`, `review51-attempt1.json`).
+- **Result and scope (`verified` locally, rung 1):** wired bounded content-free
+  gate eligibility (`explainGateEligibility`), rule diagnostics (`gateRules`),
+  and final packed evidence sufficiency (`evaluatePackedSufficiency`) across
+  embedded `CortexEngine.recall`, federated `recallAcrossScopes`, CLI (`--json`,
+  `--explain`, multi-scope `sourceFilter` pushdown), SDK `LocalCortexClient`
+  (single + multi-scope `sourceFilter` pushdown), HTTP `/v1/recall`, and OpenAPI
+  `RecallExplanation` / `RecallStats`. Fixed equivalent version spellings,
+  exact punctuation-sensitive code/version ranking, same-source linked chunk
+  grounding, EN/DE property-concept paraphrases, fail-closed federated
+  `scope_forbidden`, tight-packing span demotion, CLI `$HOME/.cortex` path
+  precedence, and fail-fast `mktemp` walkthrough docs. Zero new `CORTEX_*` env
+  vars; all 45 frozen W50 files byte-identical.
+- **Measured gates (all 13 PASS):** installed `quickstart-smoke.ts --require`
+  PASS on Node `v22.24.0` and Bun `1.4.4` (documented `note://release-policy`
+  and `source://neutral-document`, positive cited, negative `nothing_known`);
+  unchanged 64/96 G3 calibration (`940cfdf2...`): `devG3=true`, `testG3=true`,
+  `60/63` (95.24%) abstentions, `1/13` (7.69%) false abstentions, `0/19` (0.00%)
+  hard-negative false answers (`10/10` plausible + `9/9` near-homonym), `9/10`
+  direct, `8/10` conflict, `9/10` temporal, `0` leaks; separate embedded-default
+  diagnostic (`ordinary.js`, no score cut): `44/63` (69.84%) abstentions (up
+  from `16/63`), `0/13` false abstentions, `7/19` hard-negative errors (down
+  from `19/19`), `0` leaks; `bun run typecheck` PASS; `bun run test:ts` 6,234
+  pass / 23 skip / 0 fail (354 files); `bun run test:py` PASS; `bun run test:e2e`
+  115 pass / 0 fail; `pack-and-smoke.ts` PASS; `validate-docs.mjs` 976 checks /
+  0 failures. Independent `a08` cleared `verdict: pass` with 0 findings.
+- **Next action:** Wave 52 core (`a12`) is validated (`98/98` supported, `40/40`
+  pairs, `41/41` defaults, `0/120` forbidden/wrong-subject) and `a13` transport
+  wiring is running; continue `a13 → check52 → a14 → seal52` and proceed through
+  Waves 53–55. The remaining text below records past sessions and is not a
+  branch, release or deployment instruction.
 
 ## Historical checkpoint — Wave 28 & Wave 29
 

@@ -8,6 +8,11 @@
 
 import type { ScopeOntology } from "./ontology.ts";
 import type { EvidenceLocator } from "./evidence-locator.ts";
+import type {
+  AbstentionGateEligibilityDiagnostic,
+  GateRuleDiagnostic,
+} from "./abstention-gate.ts";
+import type { PackedSufficiencyDiagnostic } from "./sufficiency.ts";
 
 /**
  * Honest runtime state on the pluggable `Reranker` contract.
@@ -849,6 +854,19 @@ export interface RecallStats {
   crossScopeScoring?: "reranker" | "dense_bm25" | "bm25_score";
   /** Additive per-phase latency breakdown (doc 21 §1.3). */
   phases?: RecallPhaseStats;
+  /** W51 bounded gate-eligibility diagnostic (rule/applied|skipped/finite reason). */
+  gateEligibility?: AbstentionGateEligibilityDiagnostic;
+  /** W51 bounded per-rule diagnostics when the calibrated abstention gate ran. */
+  gateRules?: GateRuleDiagnostic[];
+  /** W51 bounded final packed-sufficiency diagnostic (rule/outcome/finite reason). */
+  sufficiency?: PackedSufficiencyDiagnostic;
+}
+
+/** W51 additive bounded, content-free recall explanation. */
+export interface RecallExplanation {
+  gateEligibility?: AbstentionGateEligibilityDiagnostic;
+  gateRules?: GateRuleDiagnostic[];
+  sufficiency?: PackedSufficiencyDiagnostic;
 }
 
 export interface RecallResponse {
@@ -868,6 +886,8 @@ export interface RecallResponse {
   scopesQueried?: string[];
   /** Distinct scopes contributing to `items`, ordered by count desc then scopeId asc. */
   scopeFacets?: ScopeFacet[];
+  /** W51 additive bounded, content-free explanation diagnostics. */
+  explanation?: RecallExplanation;
 }
 
 export interface ForgetInput {

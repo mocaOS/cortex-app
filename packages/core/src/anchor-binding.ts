@@ -41,19 +41,90 @@ function clampText(value: string): string {
     .trim();
 }
 
-/** Folds diacritics, case and punctuation into space-separated word tokens. */
-function normalizeSurface(value: string): string {
-  return String(value ?? "")
+interface SurfaceToken {
+  token: string;
+  /** Separator before this token in the folded original (may be whitespace). */
+  separatorBefore: string;
+}
+
+/**
+ * Folds diacritics, case and punctuation into word tokens while retaining the
+ * original separator before each token. The separator lets exact-surface
+ * matching distinguish `v4.2` from `v4.2.1` (punctuated numeric continuation)
+ * without losing punctuation-as-space matching (`Aurel Substrate` matches
+ * `aurel-substrate`).
+ */
+function surfaceTokensOf(value: string): SurfaceToken[] {
+  const folded = String(value ?? "")
     .normalize("NFKD")
     .replace(/\p{M}+/gu, "")
-    .toLowerCase()
-    .replace(/[^\p{L}\p{N}]+/gu, " ")
-    .replace(/\s+/gu, " ")
-    .trim();
+    .toLowerCase();
+  const tokens: SurfaceToken[] = [];
+  let previousEnd = 0;
+  for (const match of folded.matchAll(/[\p{L}\p{N}]+/gu)) {
+    const start = match.index ?? 0;
+    const token = match[0];
+    const separatorBefore = folded.slice(previousEnd, start);
+    tokens.push({ token, separatorBefore });
+    previousEnd = start + token.length;
+  }
+  return tokens;
+}
+
+/** Folds diacritics, case and punctuation into space-separated word tokens. */
+function normalizeSurface(value: string): string {
+  return surfaceTokensOf(value)
+    .map((entry) => entry.token)
+    .join(" ");
 }
 
 function tokensOf(normalized: string): string[] {
   return normalized.length === 0 ? [] : normalized.split(" ");
+}
+
+/**
+ * Exact phrase containment over folded token sequences. A contiguous token
+ * match is rejected when it is only a prefix/suffix of a punctuated numeric
+ * version or code (`v4.2` inside `v4.2.1`, `Orion-9` inside `Orion-9.1`), or
+ * when it starts inside another punctuated version token (`v4.2.0` for `2.0`).
+ * Whitespace-separated numbers (`Orion-9 3 times`) still match.
+ */
+function containsExactSurface(anchorTokens: readonly string[], content: string): boolean {
+  if (anchorTokens.length === 0) return false;
+  const contentTokens = surfaceTokensOf(content);
+  if (contentTokens.length < anchorTokens.length) return false;
+  for (let start = 0; start + anchorTokens.length <= contentTokens.length; start += 1) {
+    let matches = true;
+    for (let offset = 0; offset < anchorTokens.length; offset += 1) {
+      if (contentTokens[start + offset]?.token !== anchorTokens[offset]) {
+        matches = false;
+        break;
+      }
+    }
+    if (!matches) continue;
+    const first = contentTokens[start];
+    const previous = start > 0 ? contentTokens[start - 1] : undefined;
+    if (
+      first !== undefined &&
+      previous !== undefined &&
+      first.separatorBefore.length > 0 &&
+      !/\s/u.test(first.separatorBefore) &&
+      /\d$/u.test(previous.token)
+    ) {
+      continue;
+    }
+    const next = contentTokens[start + anchorTokens.length];
+    if (
+      next !== undefined &&
+      next.separatorBefore.length > 0 &&
+      !/\s/u.test(next.separatorBefore) &&
+      /^\d+$/u.test(next.token)
+    ) {
+      continue;
+    }
+    return true;
+  }
+  return false;
 }
 
 export type AnchorMatchKind = "exact" | "token_subset" | "none";
@@ -101,9 +172,9 @@ export function verifyAnchorContainment(
 
   const contentNormalized = normalizeSurface(input.content);
   if (contentNormalized.length === 0) return NOT_GROUNDED;
-  const padded = ` ${contentNormalized} `;
+  const anchorTokens = tokensOf(anchorNormalized);
 
-  if (padded.includes(` ${anchorNormalized} `)) {
+  if (containsExactSurface(anchorTokens, input.content)) {
     return {
       grounded: true,
       matchedSurface: clampText(input.anchor),
@@ -117,7 +188,7 @@ export function verifyAnchorContainment(
     if (aliasNormalized.length < ANCHOR_MIN_CHARS) continue;
     if (seenAliases.has(aliasNormalized)) continue;
     seenAliases.add(aliasNormalized);
-    if (padded.includes(` ${aliasNormalized} `)) {
+    if (containsExactSurface(tokensOf(aliasNormalized), input.content)) {
       return {
         grounded: true,
         matchedSurface: clampText(rawAlias),
@@ -126,7 +197,6 @@ export function verifyAnchorContainment(
     }
   }
 
-  const anchorTokens = tokensOf(anchorNormalized);
   const significant: string[] = [];
   const seenTokens = new Set<string>();
   for (const token of anchorTokens) {
