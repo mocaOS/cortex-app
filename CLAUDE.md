@@ -95,15 +95,27 @@ hanging suite had no timeout and the shell was abandoned.
 
 Whenever the 4-tier benchmark ladder (`evals/tier-ladder/results/tier-comparison.{md,json}`) changes, the Cortex skill (`apps/skills-portal/public/cortex/SKILL.md`, rebuilt with `node apps/skills-portal/scripts/build-manifest.mjs`) MUST carry the latest verified 4-tier scores, latency/cost tradeoffs, and the progressive onboarding workflow (auto-detect and configure the best available endpoints for instant uploads, then guide benchmark-backed tier upgrades on request) so agent harnesses such as Hermes can give grounded configuration advice.
 
-## Changelog structure
+## Changelog structure and public audience
 
-Every dated release entry in `apps/docs/pages/changelog.mdx` MUST follow the
-same outline as its neighbours: a `## <Month D, YYYY>` heading (optionally with
-the release in parentheses, e.g. `## December 17, 2026 (v2.0.1)`), followed by
-thematic `### <headline>` subsections with bulleted details underneath. Never
-publish a flat bullet-only release entry — the changelog's on-this-page
-navigation is generated from `###` headings, so a missing subsection level
-breaks the sidebar and page outline.
+`apps/docs/pages/changelog.mdx` is a **public, external-facing document** for
+users, operators and integrators outside the repository — readers do not know
+internal delivery terminology.
+
+- **Required outline:** every dated release entry MUST follow the same outline
+  as its neighbours: a `## <Month D, YYYY>` heading (optionally with the release
+  in parentheses, e.g. `## December 17, 2026 (v2.0.1)`), followed by thematic
+  `### <headline>` subsections with bulleted details underneath. Never publish a
+  flat bullet-only release entry — the changelog's on-this-page navigation is
+  generated from `###` headings, so a missing subsection level breaks the
+  sidebar and page outline.
+- **No internal campaign/wave jargon:** never mention internal wave or campaign
+  markers (`Wave 50`, `Waves 45–49`, `W51`, `W27F`), internal task/probe IDs
+  (`q54-warnings`, `q55-ocr-01`), frozen-file or harness bookkeeping, raw CI
+  command logs, or package tarball SHA-256 tables in `changelog.mdx` (keep those
+  in `.cortex/checkpoint.md`, execution plans or GitHub release bodies). Group
+  entries by user-facing capabilities, public API/CLI/SDK changes, upgrade
+  compatibility and honest scope limits. `apps/docs/scripts/validate-docs.mjs`
+  enforces both the `###` outline and the ban on internal wave markers.
 
 ## Naming and anonymity hygiene
 

@@ -257,6 +257,47 @@ description: Fixture changelog page.
   assertPass(runValidator(["--root", root]));
 });
 
+test("changelog rejects internal wave and probe markers", () => {
+  for (const snippet of [
+    "### Wave 51 — Honest recall",
+    "- Packaging the complete Waves 45–49 campaign.",
+    "- Added W51 tokenization caching.",
+    "- Shared `q54-warnings` emit warnings.",
+  ]) {
+    const root = buildFixture({
+      "apps/docs/pages/changelog.mdx": `---
+title: Changelog
+description: Fixture changelog page.
+---
+
+## December 24, 2026 (v2.2.0)
+
+### Feature group
+
+${snippet}
+`,
+    });
+    assertFail(runValidator(["--root", root]), /internal marker .* must not appear in public changelog prose/u);
+  }
+});
+
+test("changelog allows plain-English wave and retrieval terminology", () => {
+  const root = buildFixture({
+    "apps/docs/pages/changelog.mdx": `---
+title: Changelog
+description: Fixture changelog page.
+---
+
+## December 17, 2026 (v2.0.1)
+
+### Multi-scope retrieval
+
+- Confidence-triggered wave-2 widening skips crisp wave-1 winners, and the first wave of sync apps ships.
+`,
+  });
+  assertPass(runValidator(["--root", root]));
+});
+
 test("nav path without a page is rejected", () => {
   const root = buildFixture({
     "apps/docs/pages/guides/cli.mdx": null,
