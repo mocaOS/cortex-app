@@ -22,12 +22,14 @@ the transcript as signed evidence *before* any lossy rewrite.
 
 The verified loader (`plugins/memory/__init__.py` in Hermes Agent v0.19.0)
 discovers directory providers at `$HERMES_HOME/plugins/<name>/` — **not**
-`plugins/memory/<name>/`. The install is exactly six files:
+`plugins/memory/<name>/`. `cortex install hermes` copies every provider file
+into `$HERMES_HOME/plugins/cortex/` in one idempotent step:
 
 ```
 $HERMES_HOME/plugins/cortex/
   __init__.py        # MemoryProvider + register(ctx) — the entry point
   client.py          # zero-dependency Cortex v2 HTTP/CLI client
+  p58_continuity.py  # installed cross-harness continuity manager (HTTP)
   cli.py             # `hermes cortex status|verify|recall|sync`
   config_schema.py   # dashboard settings panel (never persists a secret)
   plugin.yaml        # catalog manifest + declared egress
@@ -35,12 +37,41 @@ $HERMES_HOME/plugins/cortex/
 ```
 
 ```bash
-D="${HERMES_HOME:-$HOME/.hermes}/plugins/cortex"
-mkdir -p "$D"
-cp __init__.py client.py cli.py config_schema.py plugin.yaml README.md "$D/"
+cortex install hermes             # copies provider files + cortex.json + status.json
+# or opt in to cross-harness continuity explicitly (default false):
+cortex install hermes --continuity --scope scope:private
 hermes memory setup     # pick "cortex"
 hermes memory status    # expect: provider=cortex, available
 ```
+
+### Cross-harness continuity (opt-in, sidecar only)
+
+Continuity stays **off by default** and uses zero new `CORTEX_*` environment
+variables. Opt in once via `cortex install hermes --continuity` (writes
+`continuity_enabled`, `continuity_task_key`, `continuity_recipient` and
+`continuity_cursor_path` into `$HERMES_HOME/cortex.json`) or edit the sidecar
+directly:
+
+```json
+{
+  "url": "http://127.0.0.1:8787",
+  "scope": "scope:private",
+  "continuity_enabled": true,
+  "continuity_task_key": "cortex/task-key@1:...",
+  "continuity_recipient": "hermes-agent",
+  "continuity_cursor_path": "cortex/continuity-cursor.json"
+}
+```
+
+When enabled, `initialize()` and `on_session_switch()` resume the persisted
+refs-only stream from the daemon; `prefetch()` renders the resumed references
+with at most one fenced, sourced warning (`instruction: false`), withholds stale
+guidance and explicitly acknowledges delivery; `on_pre_compress()` and
+handoff-marked `sync_turn()` turns append refs-only checkpoints within the
+existing bounded HTTP timeout and circuit breaker. Ordinary capture and local
+pre-compress checkpoints stay distinct, and every accepted checkpoint is
+re-read under Hermes's own permissions rather than inheriting the sender's
+authority.
 
 `discover_memory_providers()` finds `cortex` and
 `load_memory_provider("cortex")` returns a `CortexMemoryProvider` instance
@@ -478,8 +509,9 @@ Before opening a catalog PR:
       `$CORTEX_URL` hub — nothing else.
 - [ ] `hermes plugins validate <path> --install-deps` passes with zero warnings
       (Hermes v1.0.7).
-- [ ] Install path documented as `$HERMES_HOME/plugins/cortex/` with the exact
-      six files.
+- [ ] Install path documented as `$HERMES_HOME/plugins/cortex/` with the
+      provider files (`__init__.py`, `client.py`, `p58_continuity.py`,
+      `config_schema.py`, `cli.py`, `plugin.yaml`, `README.md`).
 - [ ] No bare `threading.Thread`: prefetch, sync and writer work go through
       `spawn_context_thread`.
 - [ ] `pre_compress_checkpoint_api_version = 2` is truthful: the archive is
@@ -490,8 +522,8 @@ Before opening a catalog PR:
 - [ ] `config_schema.py` writes `cortex.json` atomically with mode `0600` and
       never persists a secret; `plugin-catalog-entry.yaml` passes the suite.
 - [ ] `is_available()` never touches the network.
-- [ ] The loader contract holds in a real Hermes install: with the six files at
-      `$HERMES_HOME/plugins/cortex/`,
+- [ ] The loader contract holds in a real Hermes install: with the provider
+      files at `$HERMES_HOME/plugins/cortex/`,
       `discover_memory_providers()` lists `cortex` and
       `load_memory_provider("cortex")` returns a `CortexMemoryProvider`
       (checked against Hermes Agent v0.19.0).

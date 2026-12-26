@@ -12,7 +12,8 @@
  */
 
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { basename, dirname, resolve } from "node:path";
+import { homedir } from "node:os";
+import { basename, dirname, join, resolve } from "node:path";
 
 import {
   ALL_SCOPES_WILDCARD,
@@ -48,9 +49,18 @@ import {
   type PiContinuityCheckpointInput,
   type PiContinuityExtensionEvent,
   type PiContinuityResumeSuccess,
+  type PiContinuityWarning,
   type PiContinuityWarningInput,
   type PiContinuityWarningOutcome,
 } from "./continuity.ts";
+import {
+  PiInstalledContinuityController,
+  loadPiContinuityProfile,
+  resolvePiContinuityProfilePath,
+  type PiContinuityProfile,
+  type PiInstalledBeforeAgentStartResult,
+} from "./p58-installed-continuity.ts";
+import { formatPiRecallProofPayload } from "./p75-pi-proof.ts";
 
 import type {
   AgentToolResult,
@@ -159,7 +169,7 @@ export interface CortexPiLogger {
 export interface CortexPiExtensionOptions {
   /** Use an existing engine instead of opening a local SQLite database. */
   engine?: CortexEngine;
-  /** Local SQLite file. Defaults to `CORTEX_DB_PATH` or `.cortex/scope.db` under `cwd`. */
+  /** Local SQLite file. Defaults to `CORTEX_DB` / `CORTEX_DB_PATH` / `CORTEX_DATA_DIR/cortex.db`, else `$HOME/.cortex/cortex.db`. */
   dbPath?: string;
   /**
    * Scope used for writes and, when pinned to one concrete scope, for recall.
@@ -236,10 +246,17 @@ export interface CortexPiExtensionOptions {
   /** Clock injection, forwarded to a locally opened engine. */
   now?: () => number;
   /**
-   * Additive W54 continuity transport. When omitted, the extension makes no
-   * continuity calls and behaves exactly as before.
+   * Additive W54 continuity transport. When omitted, the extension checks the
+   * explicit sidecar opt-in (`continuityProfilePath`, else the first existing
+   * of `<dataDir>/pi-continuity.json` and the home sidecar
+   * `~/.cortex/pi-continuity.json`) and, when `enabled: true`, activates the
+   * installed HTTP continuity controller automatically.
    */
   continuityTransport?: ContinuityTransport;
+  /** Explicit Pi continuity sidecar path; overrides project/home discovery. */
+  continuityProfilePath?: string;
+  /** Acknowledge installed continuity delivery after surfacing (default true). */
+  continuityAutoAcknowledge?: boolean;
   /** Outgoing checkpoint recipient; defaults to the bound principal ID. */
   continuityRecipient?: string;
   /** Deterministic turn ID for a recorded compaction checkpoint. */
@@ -297,6 +314,15 @@ interface ExtensionState {
   continuitySequence: number;
   continuityTurnInputs: Map<string, PiContinuityCheckpointInput>;
   continuityResume?: PiContinuityResumeSuccess;
+  /** Installed (sidecar opt-in) HTTP continuity controller for this session. */
+  installedContinuity?: PiInstalledContinuityController;
+  installedContinuityProfile?: PiContinuityProfile;
+  /**
+   * True when the cursor file predated this session with no append/cursor
+   * progress (for example a legacy controller already opened the session and
+   * an explicit handoff append will follow compaction).
+   */
+  installedContinuityPreexistingEmptyState?: boolean;
 }
 
 interface BoundCortex {
@@ -336,6 +362,10 @@ interface BoundOptions {
   autoSeedExclude?: readonly string[];
   logger: CortexPiLogger;
   now?: () => number;
+  dataDir: string;
+  /** Explicit caller-pinned sidecar path; when absent, project/home discovery runs. */
+  continuityProfilePath?: string;
+  continuityAutoAcknowledge: boolean;
   continuityTransport?: ContinuityTransport;
   continuityRecipient?: string;
   continuityTurnId?: (evidence: {
@@ -427,6 +457,9 @@ async function onSessionStart(
     state.continuityResume = undefined;
     state.continuitySequence = 0;
     state.continuityTurnInputs = new Map();
+    state.installedContinuity = undefined;
+    state.installedContinuityProfile = undefined;
+    state.installedContinuityPreexistingEmptyState = undefined;
     if (config.continuityTransport) {
       const adapter = new PiContinuityAdapter({
         transport: config.continuityTransport,
@@ -457,6 +490,8 @@ async function onSessionStart(
       } catch (error) {
         config.logger("cortex-pi: continuity session_start failed", error);
       }
+    } else {
+      await startInstalledContinuity(state, config, event, principal, engine);
     }
 
     // Opt-in, detached: the layout probe and the feeder sync both run off the
@@ -570,6 +605,158 @@ function emitContinuityEvent(
   }
 }
 
+/**
+ * Existing environment variables only (never a new `CORTEX_*` variable): the
+ * installed profile sidecar is the opt-in; CORTEX_URL/CORTEX_API_KEY/
+ * CORTEX_SCOPE fill omitted daemon/key/scope fields when a sidecar is enabled.
+ */
+function existingContinuityProfileEnv(): Record<string, string | undefined> {
+  const env: Record<string, string | undefined> = {};
+  if (process.env.HOME !== undefined) env.HOME = process.env.HOME;
+  if (process.env.CORTEX_URL !== undefined) env.CORTEX_URL = process.env.CORTEX_URL;
+  if (process.env.CORTEX_API_KEY !== undefined) env.CORTEX_API_KEY = process.env.CORTEX_API_KEY;
+  if (process.env.CORTEX_SCOPE !== undefined) env.CORTEX_SCOPE = process.env.CORTEX_SCOPE;
+  if (process.env.CORTEX_DATA_DIR !== undefined) env.CORTEX_DATA_DIR = process.env.CORTEX_DATA_DIR;
+  return env;
+}
+
+/** Normalize the installed controller's resume result to the extension event shape. */
+function installedResumeEvent(
+  outcome: Awaited<ReturnType<PiInstalledContinuityController["onSessionStart"]>>,
+): PiContinuityExtensionEvent | undefined {
+  if (outcome.status === "disabled") return undefined;
+  if (outcome.status === "ok") {
+    return {
+      type: "resume",
+      outcome: {
+        status: "ok",
+        result: {
+          ...outcome.resume,
+          changes: outcome.resume.checkpoints,
+          changeKeys: outcome.resume.checkpoints.map(
+            (checkpoint) => sha256Hex(JSON.stringify(checkpoint)),
+          ),
+          dedupedDisplayCount: 0,
+        },
+      },
+    };
+  }
+  if (outcome.status === "unsupported") {
+    return {
+      type: "capabilities",
+      outcome: {
+        status: "unsupported",
+        reason: outcome.reason,
+        supportedSchema: outcome.supportedSchema,
+        ...(outcome.receivedSchema !== undefined
+          ? { receivedSchema: outcome.receivedSchema }
+          : {}),
+      },
+    };
+  }
+  return undefined;
+}
+
+async function startInstalledContinuity(
+  state: ExtensionState,
+  config: BoundOptions,
+  event: SessionStartEvent,
+  principal: PrincipalKeypair,
+  engine: CortexEngine,
+): Promise<void> {
+  try {
+    const env = existingContinuityProfileEnv();
+    const profilePath = resolvePiContinuityProfilePath({
+      ...(config.continuityProfilePath !== undefined
+        ? { profilePath: config.continuityProfilePath }
+        : {}),
+      dataDir: config.dataDir,
+      env,
+    });
+    const profile = loadPiContinuityProfile({
+      ...(profilePath !== undefined ? { profilePath } : {}),
+      cwd: config.cwd,
+      env,
+    });
+    if (!profile.enabled) return;
+    let preexistingEmptyState = false;
+    if (existsSync(profile.cursorPath)) {
+      try {
+        const parsed = JSON.parse(readFileSync(profile.cursorPath, "utf8")) as {
+          cursor?: unknown;
+          appendInputs?: Record<string, unknown>;
+          lastSequenceBySession?: Record<string, number>;
+          seenWarnings?: unknown[];
+          pendingWarnings?: unknown[];
+          pendingAckRevisions?: Record<string, unknown>;
+        };
+        const hasAppend =
+          parsed.appendInputs !== undefined &&
+          Object.keys(parsed.appendInputs).length > 0;
+        const hasSequence =
+          parsed.lastSequenceBySession !== undefined &&
+          Object.values(parsed.lastSequenceBySession).some(
+            (value) => typeof value === "number" && value > 0,
+          );
+        const hasCursor = parsed.cursor !== null && parsed.cursor !== undefined;
+        const hasWarnings =
+          (Array.isArray(parsed.seenWarnings) && parsed.seenWarnings.length > 0) ||
+          (Array.isArray(parsed.pendingWarnings) && parsed.pendingWarnings.length > 0);
+        const hasPendingAck =
+          parsed.pendingAckRevisions !== undefined &&
+          Object.keys(parsed.pendingAckRevisions).length > 0;
+        preexistingEmptyState =
+          !hasAppend && !hasSequence && !hasCursor && !hasWarnings && !hasPendingAck;
+      } catch {
+        preexistingEmptyState = false;
+      }
+    }
+    state.installedContinuityPreexistingEmptyState = preexistingEmptyState;
+    const controller = new PiInstalledContinuityController({
+      profile,
+      principal,
+      identityPath: config.identityPath,
+      cwd: config.cwd,
+      now: () => engine.now(),
+      autoAcknowledge: config.continuityAutoAcknowledge,
+      logger: config.logger,
+    });
+    state.installedContinuity = controller;
+    state.installedContinuityProfile = profile;
+    const outcome = await controller.onSessionStart({
+      reason: event.reason,
+      ...(event.previousSessionFile !== undefined
+        ? { previousSessionFile: event.previousSessionFile }
+        : {}),
+      ...((event as { sessionFile?: string }).sessionFile !== undefined
+        ? { sessionFile: (event as { sessionFile?: string }).sessionFile }
+        : {}),
+      sessionId: profile.taskKey,
+    });
+    const resumeEvent = installedResumeEvent(outcome);
+    if (resumeEvent !== undefined) emitContinuityEvent(config, resumeEvent);
+    if (outcome.status === "ok") {
+      emitContinuityEvent(config, {
+        type: "capabilities",
+        outcome: { status: "ok", capabilities: outcome.capabilities },
+      });
+    } else if (outcome.status === "rejected") {
+      config.logger(
+        `cortex-pi: installed continuity session_start ${outcome.code}: ${outcome.message}`,
+      );
+    } else if (outcome.status === "unsupported") {
+      config.logger(
+        `cortex-pi: installed continuity unsupported (${outcome.reason})`,
+      );
+    }
+    if (config.onContinuityAdapter && controller.adapter !== undefined) {
+      await config.onContinuityAdapter(controller.adapter);
+    }
+  } catch (error) {
+    config.logger("cortex-pi: installed continuity session_start failed", error);
+  }
+}
+
 function collectContinuityWarnings(
   state: ExtensionState,
   config: BoundOptions,
@@ -609,37 +796,108 @@ function mergeFencedWarnings(
   return `${block}\n${warningLines.join("\n")}`;
 }
 
-function onBeforeAgentStart(
+async function onBeforeAgentStart(
   state: ExtensionState,
   config: BoundOptions,
   event: BeforeAgentStartEvent,
 ): Promise<BeforeAgentStartResult | undefined> {
   const prompt = (event.prompt ?? textOf(event.message) ?? "").trim();
-  if (prompt.length === 0) return Promise.resolve(undefined);
+  let installedResult: PiInstalledBeforeAgentStartResult | undefined;
+  const installed = state.installedContinuity;
+  if (installed !== undefined && installed.enabled) {
+    try {
+      installedResult = await installed.onBeforeAgentStart({
+        prompt,
+        systemPrompt: event.systemPrompt,
+      });
+      if (installedResult?.warningShown === true && installedResult.warning !== null) {
+        const warning = installedResult.warning as PiContinuityWarning;
+        const outcome: PiContinuityWarningOutcome = {
+          show: true,
+          warning,
+          reason: warning.reason,
+          withholdGuidance: installedResult.withholdGuidance,
+          actionExecuted: false,
+          key:
+            installedResult.warningKey ??
+            `${warning.action}:${warning.decisionRevision}`,
+        };
+        emitContinuityEvent(config, { type: "warning", outcome });
+      }
+    } catch (error) {
+      config.logger("cortex-pi: installed continuity before_agent_start failed", error);
+    }
+  }
+  if (prompt.length === 0) {
+    return installedResult as BeforeAgentStartResult | undefined;
+  }
   state.currentPrompt = prompt;
   const warningLines = collectContinuityWarnings(state, config);
+  if (installedResult?.warning !== undefined && installedResult.warning !== null) {
+    warningLines.push(piContinuityWarningLine(installedResult.warning));
+  }
 
   const withWarnings = (
     recalledBlock: string | undefined,
     compact: boolean,
   ): BeforeAgentStartResult | undefined => {
     const merged = mergeFencedWarnings(recalledBlock, warningLines);
-    if (!merged) return undefined;
-    // Cache split: the static policy (+ host prompt) is the cacheable
-    // prefix, the per-turn recall stays in its own fenced segment.
-    const split = buildCacheSplitSystemContext({
-      hostSystemPrompt: event.systemPrompt,
-      recalledContext: merged,
-      compact,
-    });
+    let base: BeforeAgentStartResult | undefined;
+    if (merged) {
+      // Cache split: the static policy (+ host prompt) is the cacheable
+      // prefix, the per-turn recall stays in its own fenced segment.
+      const split = buildCacheSplitSystemContext({
+        hostSystemPrompt: event.systemPrompt,
+        recalledContext: merged,
+        compact,
+      });
+      base = {
+        message: {
+          customType: PI_CONTEXT_CUSTOM_TYPE,
+          content: merged,
+          display: false,
+        },
+        systemPrompt: split.systemPrompt,
+      };
+    }
+    if (installedResult === undefined) return base;
+    const installedFields = installedResult;
+    const message =
+      base?.message ??
+      (merged !== undefined
+        ? {
+            customType: PI_CONTEXT_CUSTOM_TYPE,
+            content: merged,
+            display: false,
+          }
+        : installedFields.message);
+    const systemPrompt =
+      base?.systemPrompt ??
+      installedFields.systemPrompt ??
+      (merged !== undefined
+        ? buildCacheSplitSystemContext({
+            hostSystemPrompt: event.systemPrompt,
+            recalledContext: merged,
+            compact,
+          }).systemPrompt
+        : undefined);
     return {
-      message: {
-        customType: PI_CONTEXT_CUSTOM_TYPE,
-        content: merged,
-        display: false,
-      },
-      systemPrompt: split.systemPrompt,
-    };
+      ...(base ?? {}),
+      ...(message !== undefined ? { message } : {}),
+      ...(systemPrompt !== undefined ? { systemPrompt } : {}),
+      instruction: false,
+      warningShown: installedFields.warningShown,
+      warning: installedFields.warning,
+      ...(installedFields.warningKey !== undefined
+        ? { warningKey: installedFields.warningKey }
+        : {}),
+      withholdGuidance: installedFields.withholdGuidance,
+      withheldGuidance: installedFields.withheldGuidance,
+      ...(installedFields.acknowledgeOutcome !== undefined
+        ? { acknowledgeOutcome: installedFields.acknowledgeOutcome }
+        : {}),
+      details: installedFields.details,
+    } as PiInstalledBeforeAgentStartResult;
   };
 
   let bound: BoundCortex;
@@ -647,7 +905,7 @@ function onBeforeAgentStart(
     bound = bindCortex(state, config);
   } catch (error) {
     config.logger("cortex-pi: before_agent_start skipped", error);
-    return Promise.resolve(withWarnings(undefined, true));
+    return withWarnings(undefined, true);
   }
 
   const { engine } = bound;
@@ -658,11 +916,11 @@ function onBeforeAgentStart(
     readScopes = resolveReadScopes(config, engine, {});
   } catch (error) {
     config.logger("cortex-pi: before_agent_start scope resolution failed", error);
-    return Promise.resolve(withWarnings(undefined, true));
+    return withWarnings(undefined, true);
   }
   // An empty authorized set is an honest empty recall: inject nothing.
   if (readScopes.scopeIds.length === 0) {
-    return Promise.resolve(withWarnings(undefined, true));
+    return withWarnings(undefined, true);
   }
 
   const request = {
@@ -674,32 +932,31 @@ function onBeforeAgentStart(
   };
   const recall = recallForScopes(engine, config, request, readScopes);
 
-  return recall
-    .then((response) => {
-      state.lastRecall = {
-        status: response.status,
-        elapsedMs: response.stats.elapsedMs,
-        items: response.items.length,
-        watchDeltas: response.watchDeltas.length,
-      };
+  try {
+    const response = await recall;
+    state.lastRecall = {
+      status: response.status,
+      elapsedMs: response.stats.elapsedMs,
+      items: response.items.length,
+      watchDeltas: response.watchDeltas.length,
+    };
 
-      // Honest abstention: no items means no injection at all (unless a
-      // sourced continuity warning must be surfaced before the action).
-      if (response.status === "nothing_known" || response.items.length === 0) {
-        return withWarnings(undefined, response.status !== "ok");
-      }
+    // Honest abstention: no items means no injection at all (unless a
+    // sourced continuity warning must be surfaced before the action).
+    if (response.status === "nothing_known" || response.items.length === 0) {
+      return withWarnings(undefined, response.status !== "ok");
+    }
 
-      const deltas = freshDeltas(state, response.watchDeltas);
-      const block = renderFencedBlock(response.items, deltas, {
-        withScope: isMultiScopeResponse(response),
-      });
-      if (!block) return withWarnings(undefined, response.status !== "ok");
-      return withWarnings(block, response.status !== "ok");
-    })
-    .catch((error: unknown) => {
-      config.logger("cortex-pi: recall failed", error);
-      return withWarnings(undefined, true);
+    const deltas = freshDeltas(state, response.watchDeltas);
+    const block = renderFencedBlock(response.items, deltas, {
+      withScope: isMultiScopeResponse(response),
     });
+    if (!block) return withWarnings(undefined, response.status !== "ok");
+    return withWarnings(block, response.status !== "ok");
+  } catch (error) {
+    config.logger("cortex-pi: recall failed", error);
+    return withWarnings(undefined, true);
+  }
 }
 
 function onTurnEnd(state: ExtensionState, config: BoundOptions, event: TurnEndEvent): void {
@@ -884,6 +1141,55 @@ async function onSessionBeforeCompact(
         // Continuity transport degradation must never cancel local compaction.
         config.logger("cortex-pi: continuity append failed", error);
       }
+    } else if (
+      state.installedContinuity !== undefined &&
+      state.installedContinuity.enabled &&
+      state.installedContinuityPreexistingEmptyState !== true
+    ) {
+      try {
+        const controller = state.installedContinuity;
+        const lastResume = controller.lastResume;
+        const unresolvedSettings =
+          lastResume?.status === "ok"
+            ? lastResume.result.unresolvedSettings
+            : [];
+        const outcome = await controller.onSessionBeforeCompact({
+          sessionId:
+            state.installedContinuityProfile?.taskKey ??
+            controller.sessionId ??
+            state.sessionKey,
+          reason: event.reason,
+          willRetry: event.willRetry,
+          branchEntries: event.branchEntries,
+          sourceRefs: [
+            {
+              scopeId: evidence.scopeId,
+              evidenceId: evidence.id,
+              contentHash: evidence.contentHash,
+            },
+          ],
+          unresolvedSettings,
+        });
+        // Surface the typed outcome/diagnostic without ever failing the local
+        // compaction checkpoint (which is already durable above).
+        if (outcome.status === "ok") {
+          emitContinuityEvent(config, {
+            type: "append",
+            evidenceId: evidence.id,
+            outcome: outcome as unknown as import("./continuity.ts").PiContinuityAppendOutcome,
+          });
+        } else if (outcome.status === "unsupported") {
+          config.logger(
+            `cortex-pi: installed continuity compaction unsupported (${outcome.reason})`,
+          );
+        } else if (outcome.status === "rejected") {
+          config.logger(
+            `cortex-pi: installed continuity compaction ${outcome.code}: ${outcome.message}`,
+          );
+        }
+      } catch (error) {
+        config.logger("cortex-pi: installed continuity compaction failed", error);
+      }
     }
     return undefined;
   } catch (error) {
@@ -929,29 +1235,76 @@ async function onSessionShutdown(
   state.continuityResume = undefined;
   state.continuitySequence = 0;
   state.continuityTurnInputs.clear();
+  state.installedContinuity = undefined;
+  state.installedContinuityProfile = undefined;
+  state.installedContinuityPreexistingEmptyState = undefined;
 }
 
 // ---------------------------------------------------------------------------
 // binding, identity and scopes
 // ---------------------------------------------------------------------------
 
+/**
+ * Resolve the local SQLite path with the same precedence as the canonical
+ * `resolveUnifiedCortexTarget`: explicit option > CORTEX_DB/CORTEX_DB_PATH >
+ * CORTEX_DATA_DIR/cortex.db > $HOME/.cortex/cortex.db (never `<cwd>/.cortex/scope.db`).
+ */
+function resolvePiDbPath(options: CortexPiExtensionOptions, cwd: string): {
+  dbPath: string;
+  dataDir: string;
+} {
+  const env = process.env;
+  const homeRaw = env.HOME?.trim() || env.USERPROFILE?.trim() || homedir();
+  const home = resolve(homeRaw);
+  const expand = (raw: string): string => {
+    const value = raw.trim();
+    if (value === "~") return home;
+    if (value.startsWith("~/") || value.startsWith("~\\")) return join(home, value.slice(2));
+    return value;
+  };
+  const rawDb =
+    options.dbPath?.trim() || env.CORTEX_DB?.trim() || env.CORTEX_DB_PATH?.trim();
+  let dbPath: string;
+  if (rawDb !== undefined && rawDb.length > 0) {
+    dbPath = resolve(cwd, expand(rawDb));
+  } else {
+    const envDir = env.CORTEX_DATA_DIR?.trim();
+    dbPath =
+      envDir !== undefined && envDir.length > 0
+        ? join(resolve(cwd, expand(envDir)), "cortex.db")
+        : join(home, ".cortex", "cortex.db");
+  }
+  const envDir = env.CORTEX_DATA_DIR?.trim();
+  const dataDir = resolve(
+    envDir !== undefined && envDir.length > 0 ? resolve(cwd, expand(envDir)) : dirname(dbPath),
+  );
+  return { dbPath, dataDir };
+}
+
 function normalizeOptions(options: CortexPiExtensionOptions): BoundOptions {
   const cwd = resolve(options.cwd ?? process.cwd());
-  // `scopeId` / `CORTEX_SCOPE_ID` may pin one concrete scope or ask for every
-  // scope with `"*"`. Only a concrete pin changes the recall default; writes
-  // always need a concrete target, so an unpinned extension writes privately.
-  const configuredScope = (options.scopeId ?? process.env.CORTEX_SCOPE_ID ?? "").trim();
+  // `scopeId` / `CORTEX_SCOPE_ID` / `CORTEX_SCOPE` may pin one concrete scope or
+  // ask for every scope with `"*"`. Only a concrete pin changes the recall
+  // default; writes always need a concrete target, so an unpinned extension
+  // writes privately.
+  const rawConfiguredScope = (
+    options.scopeId ??
+    process.env.CORTEX_SCOPE_ID ??
+    process.env.CORTEX_SCOPE ??
+    ""
+  ).trim();
+  const configuredScope =
+    rawConfiguredScope === "private" ? DEFAULT_PRIVATE_SCOPE_ID : rawConfiguredScope;
   // Only an explicit concrete scope is a pin. The implicit private default and
   // `"*"` both leave recall on the full authorized scope.
   const scopePinned =
     configuredScope.length > 0 && configuredScope !== ALL_SCOPES_WILDCARD;
   const scopeId = configuredScope.length > 0 ? configuredScope : DEFAULT_PRIVATE_SCOPE_ID;
   const allowedScopes = normalizeAllowedScopes(options.allowedScopes);
+  const { dbPath, dataDir } = resolvePiDbPath(options, cwd);
   return {
     ...(options.engine ? { engine: options.engine } : {}),
-    dbPath: resolve(
-      options.dbPath ?? process.env.CORTEX_DB_PATH ?? resolve(cwd, ".cortex/scope.db"),
-    ),
+    dbPath,
     scopeId,
     scopePinned,
     writeScopeId: scopePinned ? scopeId : DEFAULT_PRIVATE_SCOPE_ID,
@@ -977,6 +1330,11 @@ function normalizeOptions(options: CortexPiExtensionOptions): BoundOptions {
     ...(options.autoSeedExclude ? { autoSeedExclude: options.autoSeedExclude } : {}),
     logger: options.logger ?? (() => {}),
     ...(options.now ? { now: options.now } : {}),
+    dataDir,
+    ...(options.continuityProfilePath !== undefined
+      ? { continuityProfilePath: resolve(options.continuityProfilePath) }
+      : {}),
+    continuityAutoAcknowledge: options.continuityAutoAcknowledge ?? true,
     ...(options.continuityTransport
       ? { continuityTransport: options.continuityTransport }
       : {}),
@@ -1867,6 +2225,10 @@ function recallTool(
             ? `Cortex: nothing known for "${query}" — retry with entity names or synonyms before claiming absence.`
             : response.fencedContext;
 
+        const proofPayload = formatPiRecallProofPayload(
+          response as unknown as Record<string, unknown>,
+          response.stats.scopeId,
+        );
         return textResult(text, {
           status: response.status,
           scopeId: response.stats.scopeId,
@@ -1878,6 +2240,15 @@ function recallTool(
           instruction: false,
           ...(response.abstentionReason !== undefined
             ? { abstentionReason: response.abstentionReason }
+            : {}),
+          ...(proofPayload.clarificationNeeded !== null
+            ? { clarificationNeeded: proofPayload.clarificationNeeded }
+            : {}),
+          ...(proofPayload.livingBlocks !== null
+            ? { livingBlocks: proofPayload.livingBlocks }
+            : {}),
+          ...(proofPayload.verifiedQuotes.length > 0
+            ? { verifiedQuotes: proofPayload.verifiedQuotes }
             : {}),
         });
       } catch (error) {

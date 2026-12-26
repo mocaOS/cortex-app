@@ -13,6 +13,10 @@ import {
   resolveInspectorOptions,
   type InspectorOptions,
 } from "./html.ts";
+import {
+  createMountedAccessibleReviewRouter,
+  type MountedReviewActionInput,
+} from "./p75-mounted-review.ts";
 
 export {
   INSPECTOR_TITLE,
@@ -85,6 +89,29 @@ export type {
   WorkshopFrozenCatalog,
   WorkshopFrozenKey,
 } from "./p53-locales.ts";
+export {
+  P71_DE_MESSAGES,
+  P71_EN_MESSAGES,
+  P71_LOCALES,
+  P71_MESSAGES,
+  escapeP71Html,
+  normalizeP71Locale,
+  p71Message,
+  renderDeletionScopeNotice,
+  renderModelConsentPanel,
+  renderSubjectKnowledgeView,
+} from "./p71-accessible-review.ts";
+export type {
+  P71DeletionScopeNoticeInput,
+  P71Locale,
+  P71MessageKey,
+  P71MessageParams,
+  P71ModelConsentPanelInput,
+  P71SubjectKnowledgeItem,
+  P71SubjectKnowledgeViewInput,
+  P71TechnicalFields,
+  P71TechnicalValue,
+} from "./p71-accessible-review.ts";
 export { CORTEX_FAVICON_DATA_URI, CORTEX_MARK_MASK_DATA_URI } from "./favicon.ts";
 export {
   SIGN_IN_CSS,
@@ -94,10 +121,152 @@ export {
   signInHtmlResponse,
 } from "./login.ts";
 export type { SignInOptions } from "./login.ts";
+export * from "./p75-mounted-review.ts";
 
-export type InspectorHandlerOptions = InspectorOptions;
+export interface InspectorReviewOptions {
+  /** Consent scope id shown in the mounted review routes. */
+  scopeId?: string;
+  /** Human-readable subject label shown in the subject-knowledge view. */
+  subjectLabel?: string;
+  /** Initial capture consent flag. */
+  captureConsent?: boolean;
+  /** Initial model-egress consent flag. */
+  modelEgressConsent?: boolean;
+}
+
+export interface InspectorHandlerOptions extends InspectorOptions {
+  /** Shared router so mounted consent mutations persist across requests. */
+  reviewRouter?: ReturnType<typeof createMountedAccessibleReviewRouter>;
+  /** Initial state for the per-handler mounted review router. */
+  review?: InspectorReviewOptions;
+}
 
 const UI_PATHS = new Set(["/", "/ui", "/ui/", "/ui/index.html"]);
+const MOUNTED_REVIEW_PATHS = new Set([
+  "/ui/review",
+  "/ui/consent",
+  "/ui/deletion-notice",
+]);
+
+/**
+ * Parse one boolean form field. JSON requests require a strict boolean; only
+ * `application/x-www-form-urlencoded` admits the HTML form string spellings.
+ */
+function parseBooleanField(
+  value: unknown,
+  allowFormStrings: boolean,
+): boolean | undefined {
+  if (typeof value === "boolean") return value;
+  if (allowFormStrings && typeof value === "string") {
+    const normalized = value.trim().toLowerCase();
+    if (normalized === "true" || normalized === "1" || normalized === "on") return true;
+    if (normalized === "false" || normalized === "0" || normalized === "off") return false;
+  }
+  return undefined;
+}
+
+async function readMountedReviewBody(
+  request: Request,
+): Promise<NonNullable<MountedReviewActionInput["body"]>> {
+  const raw = await request.text();
+  if (raw.trim().length === 0) return {};
+  const contentType = (request.headers.get("content-type") ?? "").toLowerCase();
+  const isJson = contentType.includes("application/json");
+  const isForm = contentType.includes("application/x-www-form-urlencoded");
+  let source: Record<string, unknown> = {};
+  if (isJson) {
+    try {
+      const parsed = JSON.parse(raw) as unknown;
+      if (parsed !== null && typeof parsed === "object" && !Array.isArray(parsed)) {
+        source = parsed as Record<string, unknown>;
+      }
+    } catch {
+      source = {};
+    }
+  } else {
+    try {
+      const params = new URLSearchParams(raw);
+      for (const [key, value] of params.entries()) source[key] = value;
+    } catch {
+      source = {};
+    }
+  }
+  const hasOwn = (key: string): boolean =>
+    Object.prototype.hasOwnProperty.call(source, key);
+
+  const rawConsent =
+    typeof source["consent"] === "string"
+      ? source["consent"].trim().toLowerCase()
+      : undefined;
+  let action: unknown =
+    typeof source["action"] === "string" ? source["action"] : undefined;
+  let hasCapture = false;
+  let rawCapture: unknown;
+  let hasEgress = false;
+  let rawEgress: unknown;
+
+  const parseField = (value: unknown): unknown => {
+    const parsed = parseBooleanField(value, isForm);
+    return parsed !== undefined ? parsed : value;
+  };
+
+  if (rawConsent !== undefined) {
+    if (rawConsent === "grant") {
+      action = "grant";
+      hasCapture = true;
+      rawCapture = true;
+      hasEgress = true;
+      rawEgress = true;
+    } else if (
+      rawConsent === "keep_local" ||
+      rawConsent === "local" ||
+      rawConsent === "refuse"
+    ) {
+      action = "refuse";
+    } else if (rawConsent === "withdraw" || rawConsent === "revoke") {
+      action = "revoke";
+      hasCapture = true;
+      rawCapture = false;
+      hasEgress = true;
+      rawEgress = false;
+    } else {
+      action = rawConsent;
+    }
+  } else {
+    if (hasOwn("captureConsent")) {
+      hasCapture = true;
+      rawCapture = isJson
+        ? source["captureConsent"]
+        : isForm
+          ? parseField(source["captureConsent"])
+          : source["captureConsent"];
+    }
+    if (hasOwn("modelEgressConsent")) {
+      hasEgress = true;
+      rawEgress = isJson
+        ? source["modelEgressConsent"]
+        : isForm
+          ? parseField(source["modelEgressConsent"])
+          : source["modelEgressConsent"];
+    }
+  }
+
+  return {
+    ...(hasOwn("scopeId") ? { scopeId: source["scopeId"] as string } : {}),
+    ...(action !== undefined
+      ? {
+          action: action as NonNullable<
+            MountedReviewActionInput["body"]
+          >["action"],
+        }
+      : {}),
+    ...(typeof source["previewDigest"] === "string"
+      ? { previewDigest: source["previewDigest"] }
+      : {}),
+    ...(hasCapture ? { captureConsent: rawCapture as boolean } : {}),
+    ...(hasEgress ? { modelEgressConsent: rawEgress as boolean } : {}),
+  };
+}
 
 function securityHeaders(options: InspectorOptions, nonce: string): Record<string, string> {
   return {
@@ -132,20 +301,73 @@ export function inspectorHtmlResponse(options: InspectorOptions = {}): Response 
  * method/path gets a precise 405/404 so a daemon can compose it safely.
  */
 export function createInspectorHandler(
-  options: InspectorOptions = {},
+  options: InspectorHandlerOptions = {},
 ): (request: Request) => Promise<Response> {
+  const scopeId =
+    options.review?.scopeId ??
+    (options.defaultScope && options.defaultScope !== "*"
+      ? options.defaultScope
+      : "scope:private");
+  const subjectLabel =
+    options.review?.subjectLabel ?? (options.actorId || "You");
+  const reviewRouter =
+    options.reviewRouter ??
+    createMountedAccessibleReviewRouter({
+      scopeId,
+      subjectLabel,
+      captureConsent: options.review?.captureConsent === true,
+      modelEgressConsent: options.review?.modelEgressConsent === true,
+    });
+
   return async function inspectorHandler(request: Request): Promise<Response> {
     const method = request.method.toUpperCase();
-    const path = new URL(request.url).pathname;
+    const url = new URL(request.url);
+    const path = url.pathname;
+    const normalizedPath =
+      path.length > 1 ? path.replace(/\/+$/u, "") : path;
+    const mountedPath = MOUNTED_REVIEW_PATHS.has(normalizedPath)
+      ? normalizedPath
+      : undefined;
 
     if (method === "OPTIONS") {
+      const allowMountedPost = mountedPath === "/ui/consent";
+      const allow = allowMountedPost
+        ? "GET, POST, HEAD, OPTIONS"
+        : "GET, HEAD, OPTIONS";
       return new Response(null, {
         status: 204,
         headers: {
-          allow: "GET, HEAD, OPTIONS",
-          "access-control-allow-methods": "GET, HEAD, OPTIONS",
+          allow,
+          "access-control-allow-methods": allow,
           "access-control-allow-headers": "content-type, x-api-key, authorization, x-curator-token",
         },
+      });
+    }
+
+    if (mountedPath !== undefined) {
+      const locale =
+        url.searchParams.get("locale") ??
+        url.searchParams.get("lang") ??
+        (typeof options.locale === "string" ? options.locale : undefined);
+      const body =
+        method === "POST" ? await readMountedReviewBody(request) : null;
+      const result = reviewRouter.handle({
+        path: mountedPath as MountedReviewActionInput["path"],
+        method: method === "HEAD" ? "GET" : (method as "GET" | "POST"),
+        ...(locale !== undefined ? { locale } : {}),
+        ...(body !== null ? { body } : {}),
+      });
+      const resolved = resolveInspectorOptions({
+        ...options,
+        ...(locale !== undefined ? { locale } : {}),
+      });
+      const headers = securityHeaders(options, resolved.nonce);
+      if (result.errorCode !== undefined) {
+        headers["x-cortex-error-code"] = result.errorCode;
+      }
+      return new Response(method === "HEAD" ? null : result.body, {
+        status: result.status,
+        headers,
       });
     }
 

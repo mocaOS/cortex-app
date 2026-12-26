@@ -13,10 +13,14 @@ import {
 import {
   CORTEX_DATA_FENCE_CLOSE,
   CORTEX_DATA_FENCE_OPEN,
+  OPENCODE_V2_PLUGIN_ID,
   buildOpenCodeConfig,
   buildOpenCodeInstallCommands,
   createOpenCodeCortexPlugin,
+  createOpenCodeV2Plugin,
+  default as defaultOpenCodePlugin,
   mergeOpenCodeConfig,
+  resolveOpenCodeStorePaths,
   serializeOpenCodeConfig,
   type OpenCodeCortexPlugin,
   type OpenCodeCortexPluginOptions,
@@ -106,6 +110,23 @@ describe("OpenCode V2 config generation", () => {
     expect(serialized).not.toContain("$CORTEX_API_KEY");
     expect(serialized).not.toContain("${CORTEX_API_KEY}");
     expect(JSON.stringify(config)).not.toMatch(ENV_DOLLAR_PATTERN);
+  });
+
+  test("emits and merges OpenCode V2 plugins entries", () => {
+    const config = buildOpenCodeConfig({
+      transport: "http",
+      plugins: ["@mocaos/cortex-opencode", "@mocaos/cortex-opencode"],
+    });
+    expect(config.plugins).toEqual(["@mocaos/cortex-opencode"]);
+
+    const merged = mergeOpenCodeConfig(
+      { plugins: ["opencode-existing"] },
+      buildOpenCodeConfig({
+        transport: "http",
+        plugins: ["@mocaos/cortex-opencode", "opencode-existing"],
+      }),
+    );
+    expect(merged.plugins).toEqual(["opencode-existing", "@mocaos/cortex-opencode"]);
   });
 
   test("honors transport, server name, scope and codemode opt-in", () => {
@@ -269,6 +290,168 @@ describe("OpenCode config merge", () => {
     expect(() =>
       mergeOpenCodeConfig(null, [] as unknown as Record<string, unknown>),
     ).toThrow(/patch must be an object/);
+  });
+});
+
+describe("OpenCode V2 host entrypoint", () => {
+  test("default export is a host-compatible { id, setup } plugin definition", () => {
+    expect(defaultOpenCodePlugin.id).toBe(OPENCODE_V2_PLUGIN_ID);
+    expect(typeof defaultOpenCodePlugin.setup).toBe("function");
+  });
+
+  test("setup wires prompt recall and compaction checkpoint hooks", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "cortex-opencode-v2-"));
+    try {
+      const engine = new CortexEngine({ dbPath: ":memory:" });
+      openEngines.push(engine);
+      const principal = generateKeypair("opencode:test-agent", "agent");
+      const callbacks = new Map<
+        string,
+        (event: Record<string, unknown>) => unknown | Promise<unknown>
+      >();
+      const ctx = {
+        location: { directory: dir },
+        options: {},
+        session: {
+          hook: (name: string, callback: (event: Record<string, unknown>) => unknown) => {
+            callbacks.set(name, callback);
+            return Promise.resolve({ dispose: () => {} });
+          },
+        },
+      };
+
+      const plugin = createOpenCodeV2Plugin({
+        engine,
+        principal,
+        cwd: dir,
+        logger: () => {},
+      });
+      const cleanup = await plugin.setup(ctx);
+      expect(typeof cleanup).toBe("function");
+      expect([...callbacks.keys()].sort()).toEqual(["compaction", "context", "prompt"]);
+
+      await callbacks.get("prompt")?.({ sessionID: "ses_v2", prompt: { text: "When does Orion freeze?" } });
+      engine.registerPrincipal(principal);
+      engine.createScope(
+        { id: DEFAULT_PRIVATE_SCOPE_ID, name: "Private", kind: "private" },
+        principal,
+      );
+      await engine.recordEvidence(
+        {
+          scopeId: DEFAULT_PRIVATE_SCOPE_ID,
+          content: "Orion deploy freeze starts on Friday",
+          sourceClass: "test_note",
+        },
+        principal,
+      );
+
+      const contextEvent: Record<string, unknown> = {
+        sessionID: "ses_v2",
+        system: [],
+        messages: [{ role: "user", content: "When does Orion freeze?" }],
+      };
+      await callbacks.get("context")?.(contextEvent);
+      const system = contextEvent.system as Array<{ type: string; text?: string }>;
+      expect(system.some((part) => part.type === "text" && part.text?.includes("Orion deploy freeze"))).toBe(
+        true,
+      );
+
+      const compactionEvent: Record<string, unknown> = {
+        sessionID: "ses_v2",
+        messages: [
+          { role: "user", content: [{ type: "text", text: "Deploy freeze starts Friday" }] },
+          { role: "assistant", parts: [{ type: "text", text: "Recorded." }] },
+        ],
+      };
+      await callbacks.get("compaction")?.(compactionEvent);
+      const result = compactionEvent.result as { summary?: string; metadata?: Record<string, unknown> };
+      expect(result.summary).toContain("Cortex durable checkpoint");
+      expect(typeof result.metadata?.cortexEvidenceId).toBe("string");
+      const checkpoints = engine
+        .listEvidence(DEFAULT_PRIVATE_SCOPE_ID)
+        .filter((entry) => entry.sourceClass === "opencode_compaction_checkpoint");
+      expect(checkpoints).toHaveLength(1);
+      expect(checkpoints[0]?.id).toBe(
+        result.metadata?.cortexEvidenceId as string | undefined,
+      );
+
+      await cleanup?.();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("compaction hook fails closed when the checkpoint cannot be written", async () => {
+    const engine = new CortexEngine({ dbPath: ":memory:" });
+    const principal = generateKeypair("opencode:v2-closed", "agent");
+    const callbacks = new Map<string, (event: Record<string, unknown>) => unknown>();
+    const plugin = createOpenCodeV2Plugin({ engine, principal, logger: () => {} });
+    await plugin.setup({
+      options: {},
+      session: {
+        hook: (name, callback) => {
+          callbacks.set(name, callback as (event: Record<string, unknown>) => unknown);
+          return Promise.resolve({ dispose: () => {} });
+        },
+      },
+    });
+    engine.close();
+    await expect(
+      Promise.resolve(callbacks.get("compaction")?.({ sessionID: "ses_closed", messages: ["keep me"] })),
+    ).rejects.toThrow(/failed closed/);
+  });
+});
+
+describe("OpenCode default store paths", () => {
+  const envClean = {} as Record<string, string | undefined>;
+
+  test("defaults to the shared $HOME/.cortex/cortex.db store and home identity", () => {
+    const cwd = "/tmp/opencode-project-a";
+    const homeDir = "/tmp/opencode-home-a";
+    const paths = resolveOpenCodeStorePaths({ cwd, homeDir, env: envClean });
+    expect(paths.dbPath).toBe(join(homeDir, ".cortex", "cortex.db"));
+    expect(paths.identityPath).toBe(
+      join(homeDir, ".cortex", "principals", "opencode-ed25519.json"),
+    );
+    expect(paths.isolatedProject).toBe(false);
+  });
+
+  test("keeps the legacy cwd-only store only when isolated project mode is requested", () => {
+    const cwd = "/tmp/opencode-project-b";
+    const homeDir = "/tmp/opencode-home-b";
+    const isolated = resolveOpenCodeStorePaths({ cwd, homeDir, env: envClean, isolatedProject: true });
+    expect(isolated.dbPath).toBe(join(cwd, ".cortex", "scope.db"));
+    expect(isolated.identityPath).toBe(
+      join(cwd, ".cortex", "principals", "opencode-ed25519.json"),
+    );
+    expect(isolated.isolatedProject).toBe(true);
+    const mode = resolveOpenCodeStorePaths({ cwd, homeDir, env: envClean, projectMode: "isolated" });
+    expect(mode.dbPath).toBe(join(cwd, ".cortex", "scope.db"));
+    expect(
+      resolveOpenCodeStorePaths({ cwd, homeDir, env: envClean, isolated: true }).dbPath,
+    ).toBe(join(cwd, ".cortex", "scope.db"));
+  });
+
+  test("honours explicit dbPath and existing CORTEX_DB / CORTEX_DATA_DIR overrides", () => {
+    const cwd = "/tmp/opencode-project-c";
+    const homeDir = "/tmp/opencode-home-c";
+    expect(
+      resolveOpenCodeStorePaths({ cwd, homeDir, env: envClean, dbPath: "custom/state.db" }).dbPath,
+    ).toBe(join(cwd, "custom", "state.db"));
+    expect(
+      resolveOpenCodeStorePaths({
+        cwd,
+        homeDir,
+        env: { CORTEX_DB: "/tmp/shared/cortex.db" },
+      }).dbPath,
+    ).toBe("/tmp/shared/cortex.db");
+    expect(
+      resolveOpenCodeStorePaths({
+        cwd,
+        homeDir,
+        env: { CORTEX_DATA_DIR: "/tmp/data-dir" },
+      }).dbPath,
+    ).toBe(join("/tmp/data-dir", "cortex.db"));
   });
 });
 

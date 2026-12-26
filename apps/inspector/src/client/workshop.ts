@@ -1017,6 +1017,7 @@ export const CLIENT_WORKSHOP = `
       invalidAt: row ? row.invalidAt : undefined,
       actorId: actor,
       role: role,
+      expectedRevision: workshopText(workshopConfig().revision) || undefined,
       authorization: { actorId: actor, scopeId: scope, role: role, authorized: true },
       targetDetail: {
         id: workshopText(row && row.id),
@@ -1109,6 +1110,12 @@ export const CLIENT_WORKSHOP = `
     var actor = workshopText(preview.actorId) || workshopActorId();
     var role = workshopText(preview.authorization && preview.authorization.role) ||
       workshopText(workshopConfig().role) || 'reviewer';
+    var confirmUnit = workshopText(row && row.unit);
+    var confirmValue = kind === 'correction'
+      ? (workshopText(row && row.replacementValue) || workshopText(row && row.value) || '3')
+      : workshopText(row && row.value);
+    var confirmTargetId = workshopText(preview.targetId) ||
+      workshopText(row && (row.evidenceId || row.beliefId || row.targetId || row.edgeId || row.id));
     var payload = {
       previewId: previewId,
       preview_id: previewId,
@@ -1116,6 +1123,11 @@ export const CLIENT_WORKSHOP = `
       scope: scope,
       actorId: actor,
       mutationKind: kind,
+      targetId: confirmTargetId,
+      subject: workshopText(preview.subject) || workshopText(row && row.subject),
+      setting: workshopText(preview.setting) || workshopText(row && row.relationship),
+      value: confirmValue || undefined,
+      unit: confirmUnit || undefined,
       expectedRevision: preview.revision,
       expectedDigest: preview.digest,
       authorization: {

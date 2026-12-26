@@ -178,13 +178,21 @@ export function workshopUiConfig(
   locale: unknown = "en",
   translations?: WorkshopUiTranslations | null,
   actorId?: string | null,
-): { locale: WorkshopUiLocale; strings: Record<string, string>; actorId?: string } {
+  revision?: string | null,
+): {
+  locale: WorkshopUiLocale;
+  strings: Record<string, string>;
+  actorId?: string;
+  revision?: string;
+} {
   const normalized = normalizeWorkshopUiLocale(locale);
   const actor = typeof actorId === "string" ? actorId.trim() : "";
+  const scopeRevision = typeof revision === "string" ? revision.trim() : "";
   return {
     locale: normalized,
     strings: resolveWorkshopUiStrings(normalized, translations),
     ...(actor ? { actorId: actor } : {}),
+    ...(scopeRevision ? { revision: scopeRevision } : {}),
   };
 }
 
