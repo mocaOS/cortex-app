@@ -1029,6 +1029,11 @@ export interface RecallRequest {
   deadlineMs?: number;
   /** Wave 61 — caller-owned cancellation signal propagated through every stage. */
   signal?: AbortSignal;
+  /**
+   * Wave 84 — strictly opt-in lossless sufficiency verifier. Omitted keeps
+   * offline zero-model CPU recall byte-for-byte unchanged with zero overhead.
+   */
+  sufficiencyVerifier?: import("./p84-sufficiency-verifier.ts").OptionalSufficiencyVerifier;
 }
 
 export interface RecallCitation {
@@ -1267,6 +1272,8 @@ export interface RecallExplanation {
   qfsrDecision?: import("./p76-qfsr-router.ts").QfsrDecision;
   /** Wave 79 truthful adaptive-routing diagnostics (explain/trace requested only). */
   adaptiveRouting?: RecallAdaptiveRoutingStats;
+  /** Wave 84 opt-in lossless sufficiency verifier diagnostic (when opted in). */
+  optionalSufficiencyVerification?: import("./p84-sufficiency-verifier.ts").OptionalSufficiencyDiagnostic;
 }
 
 export interface RecallResponse {

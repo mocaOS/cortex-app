@@ -26,6 +26,10 @@ import {
   type MultiScopeScopeSignal,
 } from "./multi-scope.ts";
 import {
+  applyOptionalSufficiencyVerification,
+  verifyPackedRecallSufficiency,
+} from "./p84-sufficiency-verifier.ts";
+import {
   resolveRecallWithResolution,
   type ResolutionHost,
 } from "./resolution.ts";
@@ -17758,10 +17762,26 @@ export class CortexEngine {
    * under overload, then runs the deadline-aware recall pipeline.
    */
   async recall(request: RecallRequest): Promise<RecallResponse> {
+    const runWithOptionalVerifier = async (): Promise<RecallResponse> => {
+      const response = await this.recallUnadmitted(request);
+      if (
+        request.sufficiencyVerifier === undefined ||
+        response.status !== "ok" ||
+        response.items.length === 0
+      ) {
+        return response;
+      }
+      const verification = await verifyPackedRecallSufficiency({
+        query: request.query,
+        items: response.items,
+        verifier: request.sufficiencyVerifier,
+      });
+      return applyOptionalSufficiencyVerification(response, verification);
+    };
     if (this.recallAdmission === null) {
       try {
         this.recallWatermarkMemo = new Map();
-        return await this.recallUnadmitted(request);
+        return await runWithOptionalVerifier();
       } finally {
         this.recallWatermarkMemo = undefined;
       }
@@ -17786,7 +17806,7 @@ export class CortexEngine {
     }
     try {
       this.recallWatermarkMemo = new Map();
-      return await this.recallUnadmitted(request);
+      return await runWithOptionalVerifier();
     } finally {
       this.recallWatermarkMemo = undefined;
       admission.lease.release();
