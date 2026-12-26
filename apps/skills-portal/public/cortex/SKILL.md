@@ -16,6 +16,18 @@ Copy scope IDs exactly, including the prefix: `scope:team:platform` stays
 `scope:team:platform`, not `team:platform`. Preserve opaque `sc_…` IDs too.
 For setup only, skip to **Connect or diagnose**.
 
+| User intent | First tool |
+|---|---|
+| Ask what was decided, verify whether a claim or stored handoff is still current, or search memory | `cortex_recall` |
+| Ask **why** a policy or belief is recorded, what supports it, or trace provenance/dependency paths | `cortex_graph` (`mode: "why"` or `"paths"`) |
+| Save a new source note, transcript excerpt, or raw evidence | `cortex_record` |
+| Add, corroborate, supersede, or contest a policy claim/belief with supporting evidence | `cortex_assert` |
+| Preview (`dry_run: true`) or execute forgetting/retraction of a specific target | `cortex_forget` |
+| List scopes, check caller identity/permissions, or resolve canonical scope IDs | `cortex_scopes` |
+| Create or list agent handoffs, or subscribe/check scope change watches | `cortex_watch` (`action: "create_handoff"` / `"list_handoffs"`) |
+| Claim, update, or submit a scoped work order / task checkpoint | `cortex_work` |
+| Pure local code, math, git, regex, or general question not needing project memory | **No Cortex tool** |
+
 ```text
 cortex_recall({"query":"release checklist owner","scope_id":"scope:private","k":3,"max_tokens":1000})
 ```
@@ -207,6 +219,9 @@ embeddings and `POST /v1/enrich` for graph work; verify job status and recheck a
 representative query. Report the actual active tier, benefit and cost.
 
 Source: `evals/tier-ladder/results/tier-comparison.md` · [Benchmark details](https://docs.cortex.eco/benchmarks/overview).
+Offline local ONNX hybrid RRF presets (`createOfflineHybridRrfReranker`,
+`rrf50` Apache-2.0 or `tri_rrf`, `allowRemoteModels: false`) are also available
+opt-in for air-gapped Tier B reranking without remote endpoints.
 Do not combine runs with different models or infer a missing tier.
 For operator details see [setup](https://cortexskills.org/setup/SKILL.md),
 [MCP](https://cortexskills.org/mcp/SKILL.md) or [Hermes](https://cortexskills.org/hermes/SKILL.md).
