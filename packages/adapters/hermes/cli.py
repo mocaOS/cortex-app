@@ -45,7 +45,7 @@ from typing import Any, Dict, List, Optional, Sequence, TextIO
 __all__ = ["register_cli", "main", "cortex_command"]
 
 PLUGIN_DIR = Path(__file__).resolve().parent
-CLI_VERSION = "2.3.1"
+CLI_VERSION = "2.3.2"
 
 CORTEX_USAGE = (
     "usage: hermes cortex {status,verify,recall,sync} ...\n"
@@ -206,6 +206,13 @@ def _failure(exc: BaseException, client: Any = None) -> Dict[str, Any]:
     retry_after = getattr(exc, "retry_after_s", None)
     if retry_after is not None:
         payload["retry_after_s"] = retry_after
+    is_timeout = bool(getattr(exc, "timeout", False))
+    if not is_timeout:
+        lowered = payload["error"].lower()
+        if "timed out" in lowered or "no answer within" in lowered or "daemon busy" in lowered:
+            is_timeout = True
+    if is_timeout:
+        payload["busy"] = True
     return payload
 
 
@@ -723,7 +730,11 @@ def cmd_verify(args: argparse.Namespace) -> int:
             f"recall={payload.get('recall_status', '?')}, transport={payload.get('transport', '?')})"
         )
         if payload["ok"]
-        else f"cortex: verify FAILED — {payload.get('error', 'unknown error')}"
+        else (
+            f"cortex: verify FAILED (daemon busy / timed out) — {payload.get('error', 'unknown error')}"
+            if payload.get("busy")
+            else f"cortex: verify FAILED — {payload.get('error', 'unknown error')}"
+        )
     ]
     advice = payload.get("tier_advice") if isinstance(payload.get("tier_advice"), dict) else {}
     if advice.get("ok"):

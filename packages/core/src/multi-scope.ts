@@ -567,6 +567,7 @@ const RECALL_PHASE_MS_FIELDS = [
   "visibilityMs",
   "embedMs",
   "ftsMs",
+  "ftsIndexBuildMs",
   "vectorMs",
   "contextMs",
   "tripleMs",
@@ -595,6 +596,7 @@ export function emptyRecallPhases(): RecallPhaseStats {
     visibilityMs: 0,
     embedMs: 0,
     ftsMs: 0,
+    ftsIndexBuildMs: 0,
     vectorMs: 0,
     contextMs: 0,
     tripleMs: 0,
@@ -644,6 +646,9 @@ export function mergeRecallPhases(
 ): RecallPhaseStats {
   const merged = emptyRecallPhases();
   let rerankCacheHits = 0;
+  let sawBuilding = false;
+  let sawWarm = false;
+  let sawSqlite = false;
   for (const response of perScopeResponses) {
     const phases = response.stats.phases;
     if (phases === undefined) continue;
@@ -654,6 +659,9 @@ export function mergeRecallPhases(
     if (Number.isFinite(hits) && hits > 0) {
       rerankCacheHits += Math.trunc(hits);
     }
+    if (phases.ftsIndexState === "building") sawBuilding = true;
+    else if (phases.ftsIndexState === "warm") sawWarm = true;
+    else if (phases.ftsIndexState === "sqlite_fallback") sawSqlite = true;
   }
 
   merged.embedMs = (merged.embedMs ?? 0) + (extra.queryEmbedMs ?? 0);
@@ -671,6 +679,9 @@ export function mergeRecallPhases(
     perScopeResponses.length > 0 &&
     perScopeResponses.every((response) => response.stats.phases?.embedCacheHit === true);
   merged.rerankCacheHits = rerankCacheHits;
+  if (sawBuilding) merged.ftsIndexState = "building";
+  else if (sawWarm && !sawSqlite) merged.ftsIndexState = "warm";
+  else if (sawSqlite || sawWarm) merged.ftsIndexState = "sqlite_fallback";
   return merged;
 }
 

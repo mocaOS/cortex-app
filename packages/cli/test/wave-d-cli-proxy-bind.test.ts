@@ -422,11 +422,12 @@ describe("resolveRunningDaemon", () => {
     expect(String(caught?.message)).toContain("--local");
   });
 
-  test("a slow-but-alive daemon is still proxied (lock budget), never bypassed into a second writer", async () => {
+  test("a slow-but-alive daemon is still proxied (lock budget), retries once on timeout, and respects explicit budget", async () => {
     const dataDir = tempDir();
     writeDaemonLock(dataDir, sampleLock({ port: 9, pid: process.pid }));
-    // Honours the probe's AbortSignal, like a real socket: 700ms is inside the
-    // lock budget (1500ms) but outside the explicit --daemon budget (500ms).
+    // Honours the probe's AbortSignal, like a real socket: 700ms is comfortably
+    // inside both the lock budget (3000ms) and the relaxed default --daemon
+    // budget (2000ms), while exceeding an explicit 300ms budget.
     const slowFetch = (async (_url: string, init?: RequestInit) => {
       await new Promise((resolvePromise, reject) => {
         const signal = init?.signal;
@@ -439,24 +440,51 @@ describe("resolveRunningDaemon", () => {
       return Response.json({ status: "ok", principalId: "human:test" });
     }) as unknown as typeof fetch;
 
-    // The lock probe waits 1500ms, so a daemon finishing a heavy ingest is not
-    // mistaken for "no daemon" (which would open SQLite and contend).
+    // Both lock probe and default explicit --daemon probe succeed on a 700ms daemon.
     const target = await resolveRunningDaemon({ dataDir, env: baseEnv(), fetchImpl: slowFetch });
     expect(target?.url).toBe("http://127.0.0.1:9");
+    const explicitTarget = await resolveRunningDaemon({
+      dataDir,
+      env: baseEnv(),
+      daemonUrl: "http://127.0.0.1:9",
+      fetchImpl: slowFetch,
+    });
+    expect(explicitTarget?.url).toBe("http://127.0.0.1:9");
 
-    // An explicit --daemon keeps its short 500ms budget and reports honestly.
+    // Transient first-probe timeout retries once with backoff and succeeds.
+    let attempts = 0;
+    const flakyTimeoutFetch = (async () => {
+      attempts += 1;
+      if (attempts === 1) {
+        throw new DOMException("The operation was aborted.", "TimeoutError");
+      }
+      return Response.json({ status: "ok", principalId: "human:test" });
+    }) as unknown as typeof fetch;
+    const retried = await resolveRunningDaemon({
+      dataDir,
+      env: baseEnv(),
+      daemonUrl: "http://127.0.0.1:9",
+      healthTimeoutMs: 250,
+      fetchImpl: flakyTimeoutFetch,
+    });
+    expect(retried?.url).toBe("http://127.0.0.1:9");
+    expect(attempts).toBe(2);
+
+    // An explicit tight budget that times out twice reports daemon busy / timed out.
     let caught: any;
     try {
       await resolveRunningDaemon({
         dataDir,
         env: baseEnv(),
         daemonUrl: "http://127.0.0.1:9",
+        healthTimeoutMs: 120,
         fetchImpl: slowFetch,
       });
     } catch (error) {
       caught = error;
     }
     expect(caught?.code).toBe("daemon.unreachable");
+    expect(String(caught?.message)).toContain("daemon busy / timed out");
   });
 
   test("an unreachable --daemon fails closed instead of opening a local store", async () => {

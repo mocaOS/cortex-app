@@ -11,6 +11,10 @@ export interface ScopedEpochCacheStats {
 
 export interface ScopedEpochLruCache<V> {
   get(scopeId: string, currentEpoch: string): V | undefined;
+  /** Inspect a cached entry without mutating LRU recency or miss counters. */
+  peek(scopeId: string): { epoch: string; value: V; rowCount: number } | undefined;
+  /** List currently cached scope IDs (oldest first). */
+  keys(): string[];
   set(scopeId: string, epoch: string, value: V, rowCount: number): void;
   invalidateScope(scopeId: string): boolean;
   hasFresh(scopeId: string, currentEpoch: string): boolean;
@@ -74,6 +78,16 @@ export function createScopedEpochLruCache<V>(options: {
       entries.set(scopeId, entry);
       hits += 1;
       return entry.value;
+    },
+
+    peek(scopeId: string): { epoch: string; value: V; rowCount: number } | undefined {
+      const entry = entries.get(scopeId);
+      if (!entry) return undefined;
+      return { epoch: entry.epoch, value: entry.value, rowCount: entry.rowCount };
+    },
+
+    keys(): string[] {
+      return [...entries.keys()];
     },
 
     set(scopeId: string, epoch: string, value: V, rowCount: number): void {

@@ -278,6 +278,48 @@ interface ScopePostings {
 export interface MemoryFtsBuildOptions {
   /** Optional read-only DB handle enabling zero-content-heap rowid hydration. */
   db?: DatabaseHandle;
+  /** Internal pre-built compact state from `buildScopedMemoryFtsIndexChunked`. */
+  _prebuilt?: PrebuiltSingleScopeFtsState;
+}
+
+export interface ChunkedMemoryFtsBuildOptions {
+  /** Rows read per SQLite keyset chunk (default 250). */
+  chunkRows?: number;
+  /** Max synchronous CPU budget per event-loop slice in milliseconds (default 8). */
+  sliceBudgetMs?: number;
+  /** Abort signal (e.g. engine shutdown or scope clear). */
+  signal?: AbortSignal;
+  /** Optional custom event-loop yield hook (defaults to `setImmediate` / `setTimeout(0)`). */
+  yieldFn?: () => Promise<void>;
+}
+
+interface OverlayDoc {
+  id: string;
+  scopeId: string;
+  rowid?: number;
+  content: string;
+  length: number;
+  tf: Map<string, number>;
+}
+
+interface PrebuiltSingleScopeFtsState {
+  scopeId: string;
+  docIds: string[];
+  docLengths: Uint32Array;
+  docRowids: Float64Array | undefined;
+  docContents: string[] | undefined;
+  db: DatabaseHandle | undefined;
+  totalTokens: number;
+  compactTerms: Map<string, CompactPosting>;
+  sortedStems: string[];
+}
+
+function defaultEventLoopYield(): Promise<void> {
+  return new Promise((resolve) => {
+    const immediate = (globalThis as { setImmediate?: (cb: () => void) => unknown }).setImmediate;
+    if (typeof immediate === "function") immediate(() => resolve());
+    else setTimeout(() => resolve(), 0);
+  });
 }
 
 export class MemoryFtsIndex {
@@ -296,6 +338,7 @@ export class MemoryFtsIndex {
   private readonly scopePostings: Map<string, ScopePostings>;
   private readonly averageDocLength: number;
   private readonly totalDocs: number;
+  private readonly baseTotalTokens: number;
   private readonly phraseCache = new Map<string, PhrasePosting>();
   private readonly phraseScoresCache = new Map<string, CompactPosting>();
   private readonly prefixLeafCache = new Map<string, string[]>();
@@ -305,12 +348,52 @@ export class MemoryFtsIndex {
   private readonly accTouched: Uint32Array;
   private accGen = 0;
 
+  // Incremental write overlay — lazily allocated on first mutation so untouched
+  // indexes pay zero memory or query overhead.
+  private baseDocIndexById: Map<string, number> | undefined;
+  private tombstonedBaseDocs: Set<number> | undefined;
+  private tombstonedTokens = 0;
+  private tombstonedStemDfByScope: Map<string, Map<string, number>> | undefined;
+  private overlayDocs: Map<string, OverlayDoc> | undefined;
+  private overlayTermsByScope: Map<string, Map<string, Map<string, number>>> | undefined;
+  private overlayTotalTokens = 0;
+  private mutationCount = 0;
+
   constructor(
     table: MemoryFtsTable,
     rows: Iterable<{ id: string; scope_id: string; content: string; rowid?: number }>,
     options: MemoryFtsBuildOptions = {},
   ) {
     this.table = table;
+    if (options._prebuilt !== undefined) {
+      const pre = options._prebuilt;
+      const total = pre.docIds.length;
+      this.totalDocs = total;
+      this.baseTotalTokens = pre.totalTokens;
+      this.docIds = pre.docIds;
+      this.docLengths = pre.docLengths;
+      this.db = pre.db;
+      this.docRowids = pre.docRowids;
+      this.docContents = pre.docContents;
+      this.singleScopeId = total > 0 ? pre.scopeId : undefined;
+      this.docScopeIds = undefined;
+      this.globalDocFreq = new Map();
+      this.globalPostings = undefined;
+      this.globalSortedStems = pre.sortedStems;
+      this.averageDocLength = total > 0 ? Math.max(1, pre.totalTokens / total) : 1;
+      this.scopePostings = new Map();
+      if (total > 0) {
+        this.scopePostings.set(pre.scopeId, {
+          terms: pre.compactTerms,
+          sortedStems: pre.sortedStems,
+        });
+      }
+      this.accScores = new Float64Array(total);
+      this.accStamp = new Uint32Array(total);
+      this.accTouched = new Uint32Array(total);
+      return;
+    }
+
     const docIds: string[] = [];
     const docScopeIdsTemp: string[] = [];
     const docLengthsTemp: number[] = [];
@@ -375,6 +458,7 @@ export class MemoryFtsIndex {
 
     const total = docIds.length;
     this.totalDocs = total;
+    this.baseTotalTokens = totalTokens;
     this.docIds = docIds;
     this.docLengths = Uint32Array.from(docLengthsTemp);
     const useLazyContent = allHaveRowids && total > 0 && options.db !== undefined;
@@ -443,7 +527,306 @@ export class MemoryFtsIndex {
   }
 
   get size(): number {
-    return this.totalDocs;
+    return Math.max(
+      0,
+      this.totalDocs - (this.tombstonedBaseDocs?.size ?? 0) + (this.overlayDocs?.size ?? 0),
+    );
+  }
+
+  /** Number of incremental upserts/removals applied since the base build. */
+  get deltaCount(): number {
+    return this.mutationCount;
+  }
+
+  /** True when the incremental overlay has grown enough to warrant background compaction. */
+  shouldCompact(): boolean {
+    return this.mutationCount >= Math.max(256, Math.floor(this.totalDocs * 0.05));
+  }
+
+  private ensureBaseDocIndexById(): Map<string, number> {
+    if (this.baseDocIndexById === undefined) {
+      const map = new Map<string, number>();
+      for (let i = 0; i < this.docIds.length; i += 1) {
+        map.set(this.docIds[i]!, i);
+      }
+      this.baseDocIndexById = map;
+    }
+    return this.baseDocIndexById;
+  }
+
+  private clearQueryMicroCaches(): void {
+    this.phraseCache.clear();
+    this.phraseScoresCache.clear();
+    this.prefixLeafCache.clear();
+  }
+
+  private removeOverlayDoc(id: string): boolean {
+    const existing = this.overlayDocs?.get(id);
+    if (existing === undefined) return false;
+    this.overlayDocs!.delete(id);
+    this.overlayTotalTokens = Math.max(0, this.overlayTotalTokens - existing.length);
+    const scopeTerms = this.overlayTermsByScope?.get(existing.scopeId);
+    if (scopeTerms !== undefined) {
+      for (const stem of existing.tf.keys()) {
+        const docsForStem = scopeTerms.get(stem);
+        if (docsForStem !== undefined) {
+          docsForStem.delete(id);
+          if (docsForStem.size === 0) scopeTerms.delete(stem);
+        }
+      }
+      if (scopeTerms.size === 0) this.overlayTermsByScope!.delete(existing.scopeId);
+    }
+    return true;
+  }
+
+  private tombstoneBaseDoc(docIndex: number): void {
+    if (this.tombstonedBaseDocs === undefined) this.tombstonedBaseDocs = new Set();
+    if (this.tombstonedBaseDocs.has(docIndex)) return;
+    this.tombstonedBaseDocs.add(docIndex);
+    this.tombstonedTokens += this.docLengths[docIndex] ?? 0;
+    const scopeId = this.scopeOfDoc(docIndex);
+    const content = this.fetchContentsByDocIndexes([docIndex]).get(docIndex) ?? "";
+    if (content.length > 0) {
+      const uniqueStems = new Set(tokenizeFtsContent(content));
+      if (uniqueStems.size > 0) {
+        if (this.tombstonedStemDfByScope === undefined) {
+          this.tombstonedStemDfByScope = new Map();
+        }
+        let stemCounts = this.tombstonedStemDfByScope.get(scopeId);
+        if (stemCounts === undefined) {
+          stemCounts = new Map();
+          this.tombstonedStemDfByScope.set(scopeId, stemCounts);
+        }
+        for (const stem of uniqueStems) {
+          stemCounts.set(stem, (stemCounts.get(stem) ?? 0) + 1);
+        }
+      }
+    }
+  }
+
+  /**
+   * Incrementally inserts or replaces one document in O(tokens(doc)) without
+   * rebuilding the base typed-array index. Pass `isNew: true` when `id` is a
+   * freshly minted UUID so the lazy `baseDocIndexById` map is not even built.
+   */
+  upsertDocument(
+    doc: { id: string; scope_id: string; content: string; rowid?: number },
+    options?: { isNew?: boolean },
+  ): void {
+    const id = String(doc.id);
+    const scopeId = String(doc.scope_id);
+    const content = typeof doc.content === "string" ? doc.content : "";
+    if (this.overlayDocs?.has(id)) {
+      this.removeOverlayDoc(id);
+    } else if (options?.isNew !== true || this.baseDocIndexById !== undefined) {
+      const map = options?.isNew === true ? this.baseDocIndexById : this.ensureBaseDocIndexById();
+      const baseIdx = map?.get(id);
+      if (baseIdx !== undefined) this.tombstoneBaseDoc(baseIdx);
+    }
+
+    const tokens = tokenizeFtsContent(content);
+    const tf = new Map<string, number>();
+    for (let i = 0; i < tokens.length; i += 1) {
+      const stem = tokens[i]!;
+      tf.set(stem, (tf.get(stem) ?? 0) + 1);
+    }
+
+    if (this.overlayDocs === undefined) this.overlayDocs = new Map();
+    if (this.overlayTermsByScope === undefined) this.overlayTermsByScope = new Map();
+    this.overlayDocs.set(id, {
+      id,
+      scopeId,
+      ...(doc.rowid !== undefined ? { rowid: doc.rowid } : {}),
+      content,
+      length: tokens.length,
+      tf,
+    });
+    this.overlayTotalTokens += tokens.length;
+    if (tf.size > 0) {
+      let scopeTerms = this.overlayTermsByScope.get(scopeId);
+      if (scopeTerms === undefined) {
+        scopeTerms = new Map();
+        this.overlayTermsByScope.set(scopeId, scopeTerms);
+      }
+      for (const [stem, freq] of tf) {
+        let posting = scopeTerms.get(stem);
+        if (posting === undefined) {
+          posting = new Map();
+          scopeTerms.set(stem, posting);
+        }
+        posting.set(id, freq);
+      }
+    }
+    this.mutationCount += 1;
+    this.clearQueryMicroCaches();
+  }
+
+  /**
+   * Incrementally removes a retracted/deleted document from the index so it is
+   * immediately absent from recall without rebuilding the scope.
+   */
+  removeDocument(id: string): boolean {
+    const key = String(id);
+    let changed = this.removeOverlayDoc(key);
+    const baseIdx = this.ensureBaseDocIndexById().get(key);
+    if (baseIdx !== undefined && !this.tombstonedBaseDocs?.has(baseIdx)) {
+      this.tombstoneBaseDoc(baseIdx);
+      changed = true;
+    }
+    if (changed) {
+      this.mutationCount += 1;
+      this.clearQueryMicroCaches();
+    }
+    return changed;
+  }
+
+  /** True when `id` is currently live (either in the overlay or untombstoned in base). */
+  hasDocument(id: string): boolean {
+    const key = String(id);
+    if (this.overlayDocs?.has(key)) return true;
+    const baseIdx = this.ensureBaseDocIndexById().get(key);
+    return baseIdx !== undefined && !this.tombstonedBaseDocs?.has(baseIdx);
+  }
+
+  private effectiveTotalDocs(): number {
+    return Math.max(1, this.size);
+  }
+
+  private effectiveAverageDocLength(): number {
+    const total = this.size;
+    if (total <= 0) return 1;
+    const tokens = Math.max(0, this.baseTotalTokens - this.tombstonedTokens + this.overlayTotalTokens);
+    return Math.max(1, tokens / total);
+  }
+
+  private effectiveGlobalStemDf(scopeId: string, stem: string): number {
+    const baseDf = this.globalDocIdsForStem(stem)?.length ?? 0;
+    let tombDf = 0;
+    if (this.tombstonedStemDfByScope !== undefined) {
+      if (this.singleScopeId !== undefined) {
+        tombDf = this.tombstonedStemDfByScope.get(scopeId)?.get(stem) ?? 0;
+      } else {
+        for (const map of this.tombstonedStemDfByScope.values()) {
+          tombDf += map.get(stem) ?? 0;
+        }
+      }
+    }
+    let overlayDf = 0;
+    if (this.overlayTermsByScope !== undefined) {
+      if (this.singleScopeId !== undefined) {
+        overlayDf = this.overlayTermsByScope.get(scopeId)?.get(stem)?.size ?? 0;
+      } else {
+        for (const map of this.overlayTermsByScope.values()) {
+          overlayDf += map.get(stem)?.size ?? 0;
+        }
+      }
+    }
+    return Math.max(0, baseDf - tombDf + overlayDf);
+  }
+
+  private evaluateNodeOverlay(scopeId: string, node: FtsNode): Map<string, number> {
+    const out = new Map<string, number>();
+    const scopeTerms = this.overlayTermsByScope?.get(scopeId);
+    if (scopeTerms === undefined || scopeTerms.size === 0 || this.overlayDocs === undefined) {
+      return out;
+    }
+    if (node.kind === "and") {
+      const left = this.evaluateNodeOverlay(scopeId, node.left);
+      if (left.size === 0) return out;
+      const right = this.evaluateNodeOverlay(scopeId, node.right);
+      if (right.size === 0) return out;
+      const [smaller, larger] = left.size <= right.size ? [left, right] : [right, left];
+      for (const [docId, score] of smaller) {
+        const other = larger.get(docId);
+        if (other !== undefined) out.set(docId, score + other);
+      }
+      return out;
+    }
+    if (node.kind === "or") {
+      const left = this.evaluateNodeOverlay(scopeId, node.left);
+      for (const [docId, score] of left) out.set(docId, score);
+      const right = this.evaluateNodeOverlay(scopeId, node.right);
+      for (const [docId, score] of right) out.set(docId, (out.get(docId) ?? 0) + score);
+      return out;
+    }
+    const effectiveN = this.effectiveTotalDocs();
+    const avgLen = this.effectiveAverageDocLength();
+    const scoreTf = (docLen: number, tf: number, df: number): number => {
+      const idf = Math.max(MIN_IDF, Math.log((effectiveN - df + 0.5) / (df + 0.5)));
+      const norm = 1 - FTS_B + (FTS_B * docLen) / avgLen;
+      return (idf * (tf * (FTS_K1 + 1))) / (tf + FTS_K1 * norm);
+    };
+
+    if (node.tokens.length > 1) {
+      const tokens = node.tokens;
+      const lastIdx = tokens.length - 1;
+      let candidates: Set<string> | undefined;
+      for (let ti = 0; ti < tokens.length; ti += 1) {
+        const token = tokens[ti]!;
+        const matched = new Set<string>();
+        if (node.prefix && ti === lastIdx) {
+          const prefixStem = lexicalPorterStem(token.toLowerCase());
+          for (const [stem, posting] of scopeTerms) {
+            if (!stem.startsWith(prefixStem)) continue;
+            for (const docId of posting.keys()) matched.add(docId);
+          }
+        } else {
+          const posting = scopeTerms.get(token);
+          if (posting !== undefined) {
+            for (const docId of posting.keys()) matched.add(docId);
+          }
+        }
+        if (matched.size === 0) return out;
+        if (candidates === undefined) {
+          candidates = matched;
+        } else {
+          for (const docId of [...candidates]) {
+            if (!matched.has(docId)) candidates.delete(docId);
+          }
+          if (candidates.size === 0) return out;
+        }
+      }
+      if (candidates === undefined || candidates.size === 0) return out;
+      const tfs: Array<{ doc: OverlayDoc; tf: number }> = [];
+      for (const docId of candidates) {
+        const doc = this.overlayDocs.get(docId);
+        if (doc === undefined || doc.scopeId !== scopeId) continue;
+        const tf = this.phraseTfFromContent(doc.content, tokens, node.prefix);
+        if (tf > 0) tfs.push({ doc, tf });
+      }
+      if (tfs.length === 0) return out;
+      const baseDf = node.prefix ? 0 : this.phraseGlobalDf(tokens);
+      const df = Math.max(1, baseDf + tfs.length);
+      for (const { doc, tf } of tfs) {
+        out.set(doc.id, scoreTf(doc.length, tf, df));
+      }
+      return out;
+    }
+
+    if (node.prefix) {
+      const stemPrefix = lexicalPorterStem((node.tokens[0] as string).toLowerCase());
+      for (const [stem, posting] of scopeTerms) {
+        if (!stem.startsWith(stemPrefix)) continue;
+        const df = Math.max(1, this.effectiveGlobalStemDf(scopeId, stem));
+        for (const [docId, tf] of posting) {
+          const doc = this.overlayDocs.get(docId);
+          if (doc === undefined || doc.scopeId !== scopeId) continue;
+          out.set(docId, (out.get(docId) ?? 0) + scoreTf(doc.length, tf, df));
+        }
+      }
+      return out;
+    }
+
+    const stem = node.tokens[0] as string;
+    const posting = scopeTerms.get(stem);
+    if (posting === undefined) return out;
+    const df = Math.max(1, this.effectiveGlobalStemDf(scopeId, stem));
+    for (const [docId, tf] of posting) {
+      const doc = this.overlayDocs.get(docId);
+      if (doc === undefined || doc.scopeId !== scopeId) continue;
+      out.set(docId, scoreTf(doc.length, tf, df));
+    }
+    return out;
   }
 
   private scopeOfDoc(docIndex: number): string {
@@ -509,13 +892,15 @@ export class MemoryFtsIndex {
     if (typeof token !== "string" || token.length < 2) return undefined;
     if (!/^[\p{L}\p{N}][\p{L}\p{N}_-]*$/u.test(token)) return undefined;
     const scope = this.scopePostings.get(scopeId);
-    if (scope === undefined) return 0;
+    const overlayTerms = this.overlayTermsByScope?.get(scopeId);
+    if (scope === undefined && overlayTerms === undefined) return 0;
     if (/[^\p{L}\p{N}]/u.test(token)) return undefined;
     const stem = lexicalPorterStem(token.toLowerCase());
-    const posting = scope.terms.get(stem);
-    if (posting === undefined) return 0;
-    const df = posting.docIds.length;
-    return Math.min(cap, Math.max(0, df));
+    const baseDf = scope?.terms.get(stem)?.docIds.length ?? 0;
+    const tombDf = this.tombstonedStemDfByScope?.get(scopeId)?.get(stem) ?? 0;
+    const overlayDf = overlayTerms?.get(stem)?.size ?? 0;
+    const df = Math.max(0, baseDf - tombDf + overlayDf);
+    return Math.min(cap, df);
   }
 
   private phraseTfFromContent(
@@ -903,6 +1288,7 @@ export class MemoryFtsIndex {
         return (docIds[leftIndex] as string) > (docIds[rightIndex] as string);
       };
 
+      const tombstoned = this.tombstonedBaseDocs;
       const selectTopK = (
         count: number,
         forEachEntry: (fn: (docIndex: number, rawScore: number) => void) => void,
@@ -911,9 +1297,11 @@ export class MemoryFtsIndex {
         if (count <= limit) {
           const kept: Array<{ docIndex: number; score: number }> = [];
           forEachEntry((docIndex, rawScore) => {
+            if (tombstoned !== undefined && tombstoned.has(docIndex)) return;
             if (this.scopeOfDoc(docIndex) !== scopeId) return;
             kept.push({ docIndex, score: Math.max(0, rawScore) });
           });
+          if (kept.length === 0) return [];
           const contents = this.fetchContentsByDocIndexes(kept.map((k) => k.docIndex));
           const hits: MemoryFtsHit[] = kept.map((k) => ({
             id: docIds[k.docIndex] as string,
@@ -963,6 +1351,8 @@ export class MemoryFtsIndex {
           }
         };
         forEachEntry((docIndex, rawScore) => {
+          if (tombstoned !== undefined && tombstoned.has(docIndex)) return;
+          if (this.scopeOfDoc(docIndex) !== scopeId) return;
           const score = Math.max(0, rawScore);
           if (size < limit) {
             heapDoc[size] = docIndex;
@@ -976,11 +1366,11 @@ export class MemoryFtsIndex {
           heapScore[0] = score;
           siftDown(0);
         });
+        if (size === 0) return [];
         const winnerIndexes: number[] = [];
         const winnerScores: number[] = [];
         for (let index = 0; index < size; index += 1) {
           const docIndex = heapDoc[index] as number;
-          if (this.scopeOfDoc(docIndex) !== scopeId) continue;
           winnerIndexes.push(docIndex);
           winnerScores.push(heapScore[index] as number);
         }
@@ -994,22 +1384,47 @@ export class MemoryFtsIndex {
         return hits;
       };
 
+      const mergeWithOverlay = (baseHits: MemoryFtsHit[]): MemoryFtsHit[] => {
+        const overlayDocs = this.overlayDocs;
+        if (overlayDocs === undefined || overlayDocs.size === 0) return baseHits;
+        const overlayScores = this.evaluateNodeOverlay(scopeId, ast);
+        if (overlayScores.size === 0) return baseHits;
+        const merged = new Map<string, MemoryFtsHit>();
+        for (const hit of baseHits) {
+          if (!overlayDocs.has(hit.id)) merged.set(hit.id, hit);
+        }
+        for (const [docId, rawScore] of overlayScores) {
+          const doc = overlayDocs.get(docId);
+          if (doc === undefined || doc.scopeId !== scopeId) continue;
+          const score = Math.max(0, rawScore);
+          const prior = merged.get(docId);
+          if (prior === undefined || score > prior.score) {
+            merged.set(docId, { id: docId, score, content: doc.content });
+          }
+        }
+        return [...merged.values()]
+          .sort((a, b) => b.score - a.score || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))
+          .slice(0, limit);
+      };
+
       const pureOrCount = this.tryAccumulatePureOr(scopeId, ast);
       if (pureOrCount !== null) {
         const accTouched = this.accTouched;
         const accScores = this.accScores;
-        return selectTopK(pureOrCount, (fn) => {
+        const baseHits = selectTopK(pureOrCount, (fn) => {
           for (let i = 0; i < pureOrCount; i += 1) {
             const d = accTouched[i]!;
             fn(d, accScores[d]!);
           }
         });
+        return mergeWithOverlay(baseHits);
       }
 
       const scores = this.evaluateNode(scopeId, ast);
-      return selectTopK(scores.size, (fn) => {
+      const baseHits = selectTopK(scores.size, (fn) => {
         for (const [docIndex, rawScore] of scores) fn(docIndex, rawScore);
       });
+      return mergeWithOverlay(baseHits);
     } catch {
       return null;
     }
@@ -1117,6 +1532,143 @@ export function buildScopedMemoryFtsIndex(
       }
     }
     const idx = new MemoryFtsIndex(table, normalizeRows(), { db });
+    return idx.size > 0 ? idx : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Builds one deterministic single-scope `MemoryFtsIndex` cooperatively in
+ * bounded event-loop slices so `/health`, concurrent writes and live SQLite
+ * FTS5 recalls stay responsive throughout cold materialisation of 60k–250k
+ * row scopes.
+ *
+ * Strictly SELECT-only (`WHERE scope_id = ? AND rowid > ? ORDER BY rowid LIMIT ?`):
+ * zero SQLite writes, zero DDL, and cleanly abortable via `options.signal`.
+ */
+export async function buildScopedMemoryFtsIndexChunked(
+  db: DatabaseHandle,
+  table: MemoryFtsTable,
+  scopeId: string,
+  options: ChunkedMemoryFtsBuildOptions = {},
+): Promise<MemoryFtsIndex | undefined> {
+  const chunkRows = Math.max(16, Math.min(2_000, Math.floor(options.chunkRows ?? 250)));
+  const sliceBudgetMs = Math.max(1, Math.min(50, Number(options.sliceBudgetMs ?? 8)));
+  const signal = options.signal;
+  const yieldLoop = options.yieldFn ?? defaultEventLoopYield;
+  if (signal?.aborted) return undefined;
+
+  try {
+    const stmt = db.prepare(
+      `SELECT rowid, id, scope_id, content FROM ${table} WHERE scope_id = ? AND rowid > ? ORDER BY rowid LIMIT ?`,
+    );
+    const docIds: string[] = [];
+    const docLengthsTemp: number[] = [];
+    const docRowidsTemp: number[] = [];
+    const rawTerms = new Map<string, number[]>();
+    const tf = new Map<string, number>();
+    let totalTokens = 0;
+    let lastRowid = Number.MIN_SAFE_INTEGER;
+    let sliceStart = performance.now();
+
+    for (;;) {
+      if (signal?.aborted) return undefined;
+      const chunk = stmt.all<{
+        rowid: number;
+        id: string;
+        scope_id: string;
+        content: string | null;
+      }>(scopeId, lastRowid, chunkRows);
+      if (chunk.length === 0) break;
+
+      for (let i = 0; i < chunk.length; i += 1) {
+        const row = chunk[i]!;
+        const rid = Number(row.rowid);
+        if (rid > lastRowid) lastRowid = rid;
+        const docIndex = docIds.length;
+        docIds.push(String(row.id));
+        docRowidsTemp.push(rid);
+        const content = typeof row.content === "string" ? row.content : "";
+        const tokens = tokenizeFtsContent(content);
+        docLengthsTemp.push(tokens.length);
+        totalTokens += tokens.length;
+        if (tokens.length > 0) {
+          tf.clear();
+          for (let t = 0; t < tokens.length; t += 1) {
+            const stem = tokens[t]!;
+            tf.set(stem, (tf.get(stem) ?? 0) + 1);
+          }
+          for (const [stem, termFreq] of tf) {
+            let sp = rawTerms.get(stem);
+            if (sp === undefined) {
+              sp = [docIndex, termFreq];
+              rawTerms.set(stem, sp);
+            } else {
+              sp.push(docIndex, termFreq);
+            }
+          }
+        }
+        if ((i & 31) === 31 && performance.now() - sliceStart >= sliceBudgetMs) {
+          await yieldLoop();
+          if (signal?.aborted) return undefined;
+          sliceStart = performance.now();
+        }
+      }
+
+      if (chunk.length < chunkRows) break;
+      await yieldLoop();
+      if (signal?.aborted) return undefined;
+      sliceStart = performance.now();
+    }
+
+    const total = docIds.length;
+    if (total === 0) return undefined;
+    const docLengths = Uint32Array.from(docLengthsTemp);
+    const docRowids = Float64Array.from(docRowidsTemp);
+    const averageDocLength = Math.max(1, totalTokens / total);
+    const compactTerms = new Map<string, CompactPosting>();
+
+    let compacted = 0;
+    for (const [stem, pairs] of rawTerms) {
+      const count = pairs.length >>> 1;
+      const df = count;
+      const idf = Math.max(MIN_IDF, Math.log((total - df + 0.5) / (df + 0.5)));
+      const docArr = new Uint32Array(count);
+      const weightArr = new Float64Array(count);
+      for (let i = 0; i < count; i += 1) {
+        const dIdx = pairs[i << 1]!;
+        const termFreq = pairs[(i << 1) + 1]!;
+        const norm = 1 - FTS_B + (FTS_B * docLengths[dIdx]!) / averageDocLength;
+        docArr[i] = dIdx;
+        weightArr[i] = (idf * (termFreq * (FTS_K1 + 1))) / (termFreq + FTS_K1 * norm);
+      }
+      compactTerms.set(stem, { docIds: docArr, weights: weightArr });
+      compacted += 1;
+      if ((compacted & 511) === 0 && performance.now() - sliceStart >= sliceBudgetMs) {
+        await yieldLoop();
+        if (signal?.aborted) return undefined;
+        sliceStart = performance.now();
+      }
+    }
+    rawTerms.clear();
+
+    if (signal?.aborted) return undefined;
+    const sortedStems = [...compactTerms.keys()].sort();
+    const idx = new MemoryFtsIndex(table, [], {
+      db,
+      _prebuilt: {
+        scopeId,
+        docIds,
+        docLengths,
+        docRowids,
+        docContents: undefined,
+        db,
+        totalTokens,
+        compactTerms,
+        sortedStems,
+      },
+    });
     return idx.size > 0 ? idx : undefined;
   } catch {
     return undefined;

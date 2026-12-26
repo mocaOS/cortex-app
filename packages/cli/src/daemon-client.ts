@@ -86,13 +86,15 @@ export interface ProxyCallOptions {
   timeoutMs?: number;
 }
 
-const DEFAULT_HEALTH_TIMEOUT_MS = 500;
+const DEFAULT_HEALTH_TIMEOUT_MS = 2_000;
 /**
  * Lock-file probe budget. Longer than an explicit `--daemon` probe: a busy
- * daemon (one finishing a heavy ingest) must not be mistaken for "no daemon",
- * which would send this process into a second competing SQLite writer.
+ * daemon (one finishing a heavy ingest or background index build) must not be
+ * mistaken for "no daemon", which would send this process into a second
+ * competing SQLite writer.
  */
-const DEFAULT_LOCK_HEALTH_TIMEOUT_MS = 1500;
+const DEFAULT_LOCK_HEALTH_TIMEOUT_MS = 3_000;
+const HEALTH_RETRY_BACKOFF_MS = 200;
 const DEFAULT_PROXY_TIMEOUT_MS = 30_000;
 
 function nonEmpty(value: unknown): string | undefined {
@@ -202,6 +204,7 @@ interface FetchJsonResult {
   status: number;
   body?: JsonObject;
   error?: string;
+  timedOut?: boolean;
 }
 
 async function fetchJson(
@@ -214,11 +217,12 @@ async function fetchJson(
   try {
     response = await fetchImpl(url, { ...init, signal: AbortSignal.timeout(timeoutMs) });
   } catch (error) {
-    const message =
-      (error as Error)?.name === "TimeoutError" || (error as Error)?.name === "AbortError"
-        ? `no answer within ${timeoutMs}ms`
-        : (error as Error)?.message ?? String(error);
-    return { ok: false, status: 0, error: message };
+    const timedOut =
+      (error as Error)?.name === "TimeoutError" || (error as Error)?.name === "AbortError";
+    const message = timedOut
+      ? `no answer within ${timeoutMs}ms`
+      : (error as Error)?.message ?? String(error);
+    return { ok: false, status: 0, error: message, timedOut };
   }
   let text: string;
   try {
@@ -252,10 +256,10 @@ function authRequiredError(url: string): CortexError {
 type ProbeOutcome =
   | { kind: "ok"; health: DaemonHealth }
   | { kind: "auth" }
-  | { kind: "unreachable"; reason: string }
+  | { kind: "unreachable"; reason: string; timedOut?: boolean }
   | { kind: "not_daemon"; reason: string };
 
-async function probeHealth(
+async function probeHealthOnce(
   baseUrl: string,
   apiKey: string | undefined,
   fetchImpl: typeof fetch,
@@ -273,7 +277,9 @@ async function probeHealth(
     fetchImpl,
     timeoutMs,
   );
-  if (result.error !== undefined) return { kind: "unreachable", reason: result.error };
+  if (result.error !== undefined) {
+    return { kind: "unreachable", reason: result.error, timedOut: result.timedOut === true };
+  }
   if (result.status === 401 || result.status === 403) return { kind: "auth" };
   if (!result.ok || !result.body) {
     const code = typeof result.body?.["code"] === "string" ? result.body["code"] : undefined;
@@ -282,6 +288,24 @@ async function probeHealth(
   }
   const health = result.body as DaemonHealth;
   return { kind: "ok", health };
+}
+
+async function probeHealth(
+  baseUrl: string,
+  apiKey: string | undefined,
+  fetchImpl: typeof fetch,
+  timeoutMs: number,
+  retryOnTimeout = true,
+): Promise<ProbeOutcome> {
+  const first = await probeHealthOnce(baseUrl, apiKey, fetchImpl, timeoutMs);
+  if (first.kind !== "unreachable" || first.timedOut !== true || !retryOnTimeout) {
+    return first;
+  }
+  // A transient GC pause or heavy background query can delay one `/health`
+  // probe; retry once with a short backoff before declaring the daemon busy.
+  // Connection refused fails fast above without sleeping.
+  await new Promise((resolve) => setTimeout(resolve, Math.min(HEALTH_RETRY_BACKOFF_MS, Math.max(25, Math.floor(timeoutMs / 4)))));
+  return probeHealthOnce(baseUrl, apiKey, fetchImpl, timeoutMs);
 }
 
 function samePath(left: string, right: string): boolean {
@@ -340,11 +364,13 @@ export async function resolveRunningDaemon(
     const probe = await probeHealth(url, apiKey, fetchImpl, flagTimeoutMs);
     if (probe.kind === "auth") throw authRequiredError(url);
     if (probe.kind === "unreachable") {
+      const stateLabel =
+        probe.timedOut === true ? "daemon busy / timed out on /health" : "did not answer /health";
       throw new CortexError(
         "daemon.unreachable",
-        `--daemon ${url} did not answer /health (${probe.reason}); start it, fix the URL, ` +
+        `--daemon ${url} ${stateLabel} (${probe.reason}); retry shortly, start it, fix the URL, ` +
           "or omit --daemon to use the local store",
-        { url },
+        { url, timedOut: probe.timedOut === true },
       );
     }
     if (probe.kind === "not_daemon") {

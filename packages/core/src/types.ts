@@ -1143,6 +1143,10 @@ export interface RecallPhaseStats {
   visibilityMs?: number;
   embedMs?: number;
   ftsMs?: number;
+  /** Synchronous in-memory FTS index build time during this recall (`0` when warm or async). */
+  ftsIndexBuildMs?: number;
+  /** Whether lexical recall used a warm in-memory FTS index, served SQLite while a background build ran, or used SQLite directly. */
+  ftsIndexState?: "warm" | "building" | "sqlite_fallback";
   vectorMs?: number;
   contextMs?: number;
   tripleMs?: number;
