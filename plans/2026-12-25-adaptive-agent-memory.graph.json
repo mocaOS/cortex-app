@@ -1,0 +1,2287 @@
+{
+  "schema": "cortex/graph@1",
+  "id": "w63-72-adaptive-agent-memory",
+  "pattern": "CG-05",
+  "escalation_reason": "Waves 63-72 span ten independent engineering workstreams (measurement integrity, compact MCP/activation, persistent L0-L6 learning, adaptive multilingual retrieval, graph reasoning, grounded answers, document structure, scale/freshness, Apache-2.0 distribution and qualification). Staged diamonds isolate each wave onto reviewed predecessors while keeping 32 worker slots saturated.",
+  "outcome": "Deliver and independently verify the Waves 63-72 improvements specified in docs/v2/25-ADAPTIVE-LEARNING-AND-UNIVERSAL-AGENT-MEMORY.md locally without commits or releases.",
+  "finish_condition": "All ten waves sealed with independent reviews, clean-commit qualification verified by the offline verifier, sole-writer local integration applied and all workspace gates green.",
+  "orchestrator": {
+    "context_budget": 60000,
+    "max_parallel_agents": 32,
+    "initial_dispatch": [
+      "p63-bundle-gen",
+      "p63-threshold-verifier",
+      "p63-abstention-audit",
+      "p63-real-agent-harness",
+      "p63-integrity-triage",
+      "p63-lme-qa-harness",
+      "p63-beir-transfer",
+      "p63-recall-finalizer",
+      "p64-target-resolver",
+      "p64-mcp-compact",
+      "p64-daemon-mcp-parity",
+      "p64-doctor",
+      "p64-python-local",
+      "p64-real-host-e2e",
+      "p65-session-capture",
+      "p65-consolidation",
+      "p65-living-pages",
+      "p65-curation-overlay",
+      "p65-portable-archive",
+      "p66-adaptive-router",
+      "p66-structure-maxp",
+      "p66-multilingual-tok",
+      "p66-multisession-coverage",
+      "p66-multilingual-bench",
+      "p67-closure-meet",
+      "p67-code-graph-ast",
+      "p67-graph-ablation-eval",
+      "p68-grounded-packet",
+      "p69-doc-structure",
+      "p70-scale-fastpath",
+      "p70-source-freshness",
+      "p71-apache-compliance"
+    ],
+    "refill": "Reconcile durable leases first; prioritize blocking defects, reviews, earliest open wave, and bounded optimization loops.",
+    "checkpoint": "Before dispatch, after each batch/seal/heavy command, and across compaction windows."
+  },
+  "write_domains": [
+    {
+      "id": "product",
+      "writer": "integrate",
+      "paths": [
+        "packages/",
+        "evals/",
+        "scripts/release/",
+        "apps/inspector/",
+        "apps/docs/",
+        "apps/skills-portal/",
+        "docs/",
+        "plans/",
+        ".cortex/checkpoint.md"
+      ]
+    }
+  ],
+  "nodes": [
+    {
+      "id": "preflight",
+      "kind": "check",
+      "context": "none",
+      "role": "Confirm approval, snapshot B0 and B1, initialize durable coordinator state, verify tools/resources and run compaction-recovery drill.",
+      "requires": [
+        "spawn-subagent",
+        "parallel",
+        "write-isolation",
+        "subprocess",
+        "cancellation"
+      ],
+      "run": [
+        [
+          "git",
+          "rev-parse",
+          "HEAD"
+        ],
+        [
+          "bun",
+          "--version"
+        ],
+        [
+          "node",
+          "--version"
+        ],
+        [
+          "python3",
+          "--version"
+        ]
+      ],
+      "outputs": [
+        "snapshot.json",
+        "run.json",
+        "queue.json",
+        "checkpoint.md"
+      ],
+      "budget": {
+        "retry_cap": 0,
+        "deadline_s": 900
+      }
+    },
+    {
+      "id": "baseline",
+      "kind": "check",
+      "context": "none",
+      "role": "Freeze immutable B0 and B1 digests, ownership map and baseline diagnostics before dispatching branches.",
+      "run": [
+        [
+          "bun",
+          "--no-env-file",
+          "run",
+          "typecheck"
+        ]
+      ],
+      "outputs": [
+        "baseline.json",
+        "ownership.json"
+      ],
+      "budget": {
+        "retry_cap": 1,
+        "deadline_s": 1800
+      }
+    },
+    {
+      "id": "p63-bundle-gen",
+      "kind": "llm",
+      "model": "litellm/ds41-flash-local",
+      "context": "fresh",
+      "role": "Build raw-artifact qualification bundle generator with real dataset/split SHA-256 hashes, per-query IDs, package/tree/lockfile digests, argv/cacheOff provenance, and separate pass/skip/fail/unmeasured counts.",
+      "inputs": [
+        "ownership.json"
+      ],
+      "outputs": [
+        "p63-bundle-gen.patch"
+      ],
+      "requires": [
+        "spawn-subagent",
+        "write-isolation"
+      ],
+      "budget": {
+        "retry_cap": 1,
+        "deadline_s": 3600,
+        "max_steps": 140,
+        "max_tokens": 64000
+      }
+    },
+    {
+      "id": "p63-threshold-verifier",
+      "kind": "llm",
+      "model": "litellm/ds41-flash-local",
+      "context": "fresh",
+      "role": "Build mechanical qualification threshold and post-seal byte-drift verifier recomputing Spec 24/25 floors, paired confidence lower bounds, and rejecting mock/fixture/degraded runs for live claims.",
+      "inputs": [
+        "ownership.json"
+      ],
+      "outputs": [
+        "p63-threshold-verifier.patch"
+      ],
+      "requires": [
+        "spawn-subagent",
+        "write-isolation"
+      ],
+      "budget": {
+        "retry_cap": 1,
+        "deadline_s": 3600,
+        "max_steps": 140,
+        "max_tokens": 64000
+      }
+    },
+    {
+      "id": "p63-abstention-audit",
+      "kind": "llm",
+      "model": "litellm/ds41-flash-local",
+      "context": "fresh",
+      "role": "Build clean dev/test split-audited abstention report separating strict-empty vs non-empty nothing_known, untouched product default vs calibrated operating point, and ambiguity diagnostics.",
+      "inputs": [
+        "ownership.json"
+      ],
+      "outputs": [
+        "p63-abstention-audit.patch"
+      ],
+      "requires": [
+        "spawn-subagent",
+        "write-isolation"
+      ],
+      "budget": {
+        "retry_cap": 1,
+        "deadline_s": 3600,
+        "max_steps": 140,
+        "max_tokens": 64000
+      }
+    },
+    {
+      "id": "p63-real-agent-harness",
+      "kind": "llm",
+      "model": "litellm/ds41-flash-local",
+      "context": "fresh",
+      "role": "Build zero-oracle real-agent 6-family task evaluator stripping all task/template metadata, enforcing all-in serialized 1024/4096 token budgets, grading first actions + verbatim quotes + hidden unit checks, with raw SQLite FTS5 & native Markdown controls.",
+      "inputs": [
+        "ownership.json"
+      ],
+      "outputs": [
+        "p63-real-agent-harness.patch"
+      ],
+      "requires": [
+        "spawn-subagent",
+        "write-isolation"
+      ],
+      "budget": {
+        "retry_cap": 1,
+        "deadline_s": 3600,
+        "max_steps": 140,
+        "max_tokens": 64000
+      }
+    },
+    {
+      "id": "p63-integrity-triage",
+      "kind": "llm",
+      "model": "litellm/ds41-flash-local",
+      "context": "fresh",
+      "role": "Reproduce and classify decision-cost integrity failures (stale_action / unsupported_grant), separate warm-hit vs build-miss latencies, and enforce unmeasured USD when tariff rates are absent.",
+      "inputs": [
+        "ownership.json"
+      ],
+      "outputs": [
+        "p63-integrity-triage.patch"
+      ],
+      "requires": [
+        "spawn-subagent",
+        "write-isolation"
+      ],
+      "budget": {
+        "retry_cap": 1,
+        "deadline_s": 3600,
+        "max_steps": 140,
+        "max_tokens": 64000
+      }
+    },
+    {
+      "id": "p63-lme-qa-harness",
+      "kind": "llm",
+      "model": "litellm/ds41-flash-local",
+      "context": "fresh",
+      "role": "Build fixed-reader LongMemEval-S & LoCoMo QA + citation + abstention evaluator separating macro/micro SessionRecall@5, ALL-gold vs ANY-gold support@5, strict-empty vs reader abstention, order-swap judge calibration, and packet-vs-raw ablation.",
+      "inputs": [
+        "ownership.json"
+      ],
+      "outputs": [
+        "p63-lme-qa-harness.patch"
+      ],
+      "requires": [
+        "spawn-subagent",
+        "write-isolation"
+      ],
+      "budget": {
+        "retry_cap": 1,
+        "deadline_s": 3600,
+        "max_steps": 140,
+        "max_tokens": 64000
+      }
+    },
+    {
+      "id": "p63-beir-transfer",
+      "kind": "llm",
+      "model": "litellm/ds41-flash-local",
+      "context": "fresh",
+      "role": "Build multi-corpus BEIR transfer protocol supporting SciFact, NFCorpus and unseen third BEIR corpora with fresh paired B0/B1/Candidate runs, Recall@10/100 stage attribution, zero-hit counts and latency telemetry.",
+      "inputs": [
+        "ownership.json"
+      ],
+      "outputs": [
+        "p63-beir-transfer.patch"
+      ],
+      "requires": [
+        "spawn-subagent",
+        "write-isolation"
+      ],
+      "budget": {
+        "retry_cap": 1,
+        "deadline_s": 3600,
+        "max_steps": 140,
+        "max_tokens": 64000
+      }
+    },
+    {
+      "id": "p63-recall-finalizer",
+      "kind": "llm",
+      "model": "litellm/ds41-flash-local",
+      "context": "fresh",
+      "role": "Build single authoritative finalizeRecallResponse module unifying governed/contested belief inclusion, all-in serialized token budgeting, default packed-sufficiency reachability, conflict surfacing, fencedContext rendering and stats consistency.",
+      "inputs": [
+        "ownership.json"
+      ],
+      "outputs": [
+        "p63-recall-finalizer.patch"
+      ],
+      "requires": [
+        "spawn-subagent",
+        "write-isolation"
+      ],
+      "budget": {
+        "retry_cap": 1,
+        "deadline_s": 3600,
+        "max_steps": 140,
+        "max_tokens": 64000
+      }
+    },
+    {
+      "id": "p64-target-resolver",
+      "kind": "llm",
+      "model": "litellm/ds41-flash-local",
+      "context": "fresh",
+      "role": "Build canonical inward-facing target resolver (shared by CLI, daemon, standalone MCP, adapters without CLI imports) unifying store path, scope:private ambiguity diagnostics, effective model roles and fail-closed disconnected-daemon checks.",
+      "inputs": [
+        "ownership.json"
+      ],
+      "outputs": [
+        "p64-target-resolver.patch"
+      ],
+      "requires": [
+        "spawn-subagent",
+        "write-isolation"
+      ],
+      "budget": {
+        "retry_cap": 1,
+        "deadline_s": 3600,
+        "max_steps": 140,
+        "max_tokens": 64000
+      }
+    },
+    {
+      "id": "p64-mcp-compact",
+      "kind": "llm",
+      "model": "litellm/ds41-flash-local",
+      "context": "fresh",
+      "role": "Build transitive per-tool $defs schema pruner slashing standalone MCP tools/list <= 60 KB (stretch <= 30 KB), single-copy compact response serializer eliminating 3x text duplication, all-in serialized token budgeting and structured isError recovery hints.",
+      "inputs": [
+        "ownership.json"
+      ],
+      "outputs": [
+        "p64-mcp-compact.patch"
+      ],
+      "requires": [
+        "spawn-subagent",
+        "write-isolation"
+      ],
+      "budget": {
+        "retry_cap": 1,
+        "deadline_s": 3600,
+        "max_steps": 140,
+        "max_tokens": 64000
+      }
+    },
+    {
+      "id": "p64-daemon-mcp-parity",
+      "kind": "llm",
+      "model": "litellm/ds41-flash-local",
+      "context": "fresh",
+      "role": "Build canonical 8-tool default daemon /mcp registry with opt-in legacy compatibility flag and per-request API-key principal binding for human-approval signer checks.",
+      "inputs": [
+        "ownership.json"
+      ],
+      "outputs": [
+        "p64-daemon-mcp-parity.patch"
+      ],
+      "requires": [
+        "spawn-subagent",
+        "write-isolation"
+      ],
+      "budget": {
+        "retry_cap": 1,
+        "deadline_s": 3600,
+        "max_steps": 140,
+        "max_tokens": 64000
+      }
+    },
+    {
+      "id": "p64-doctor",
+      "kind": "llm",
+      "model": "litellm/ds41-flash-local",
+      "context": "fresh",
+      "role": "Build universal cortex doctor --disposable --json probe verifying target resolution, effective rerank/embedder stack, 0-egress offline check, disposable write/recall/correct/forget roundtrip and cross-platform service backend (fixing win32).",
+      "inputs": [
+        "ownership.json"
+      ],
+      "outputs": [
+        "p64-doctor.patch"
+      ],
+      "requires": [
+        "spawn-subagent",
+        "write-isolation"
+      ],
+      "budget": {
+        "retry_cap": 1,
+        "deadline_s": 3600,
+        "max_steps": 140,
+        "max_tokens": 64000
+      }
+    },
+    {
+      "id": "p64-python-local",
+      "kind": "llm",
+      "model": "litellm/ds41-flash-local",
+      "context": "fresh",
+      "role": "Build CortexClient.local() / AsyncCortexClient.local() managing local daemon discovery/auto-start, clean teardown, offline health checks and cross-platform paths with zero manual Node setup.",
+      "inputs": [
+        "ownership.json"
+      ],
+      "outputs": [
+        "p64-python-local.patch"
+      ],
+      "requires": [
+        "spawn-subagent",
+        "write-isolation"
+      ],
+      "budget": {
+        "retry_cap": 1,
+        "deadline_s": 3600,
+        "max_steps": 140,
+        "max_tokens": 64000
+      }
+    },
+    {
+      "id": "p64-real-host-e2e",
+      "kind": "llm",
+      "model": "litellm/ds41-flash-local",
+      "context": "fresh",
+      "role": "Build multi-process installed Pi/Hermes/Claude Code/OpenCode V2 continuity E2E launching separate OS child processes through real entry points with zero injected transport, compaction, restart, revocation and sourced warning ack.",
+      "inputs": [
+        "ownership.json"
+      ],
+      "outputs": [
+        "p64-real-host-e2e.patch"
+      ],
+      "requires": [
+        "spawn-subagent",
+        "write-isolation"
+      ],
+      "budget": {
+        "retry_cap": 1,
+        "deadline_s": 3600,
+        "max_steps": 140,
+        "max_tokens": 64000
+      }
+    },
+    {
+      "id": "p65-session-capture",
+      "kind": "llm",
+      "model": "litellm/ds41-flash-local",
+      "context": "fresh",
+      "role": "Build model-free-first L0 scoped session & turn capture with idempotent replay keys, task boundary segmentation, retention/drop_saved_turns and consent enforcement.",
+      "inputs": [
+        "ownership.json"
+      ],
+      "outputs": [
+        "p65-session-capture.patch"
+      ],
+      "requires": [
+        "spawn-subagent",
+        "write-isolation"
+      ],
+      "budget": {
+        "retry_cap": 1,
+        "deadline_s": 3600,
+        "max_steps": 140,
+        "max_tokens": 64000
+      }
+    },
+    {
+      "id": "p65-consolidation",
+      "kind": "llm",
+      "model": "litellm/ds41-flash-local",
+      "context": "fresh",
+      "role": "Build deterministic L1->L2 observation consolidation: deduplication, distinct-evidence-root/principal reinforcement counting, contradiction supersedes/contested linkage, tag-isolated preferences and quote-verified optional model refinement seam.",
+      "inputs": [
+        "ownership.json"
+      ],
+      "outputs": [
+        "p65-consolidation.patch"
+      ],
+      "requires": [
+        "spawn-subagent",
+        "write-isolation"
+      ],
+      "budget": {
+        "retry_cap": 1,
+        "deadline_s": 3600,
+        "max_steps": 140,
+        "max_tokens": 64000
+      }
+    },
+    {
+      "id": "p65-living-pages",
+      "kind": "llm",
+      "model": "litellm/ds41-flash-local",
+      "context": "fresh",
+      "role": "Build model-free-first L5 living knowledge pages & procedural skill compiler with stable block IDs preserving untouched bytes on delta refresh, snapshot cutoffs, single-flight watermarks and immediate withholding under paused repair.",
+      "inputs": [
+        "ownership.json"
+      ],
+      "outputs": [
+        "p65-living-pages.patch"
+      ],
+      "requires": [
+        "spawn-subagent",
+        "write-isolation"
+      ],
+      "budget": {
+        "retry_cap": 1,
+        "deadline_s": 3600,
+        "max_steps": 140,
+        "max_tokens": 64000
+      }
+    },
+    {
+      "id": "p65-curation-overlay",
+      "kind": "llm",
+      "model": "litellm/ds41-flash-local",
+      "context": "fresh",
+      "role": "Build presentation feedback (used/known/irrelevant/outdated) and reversible edit/invalidate/restore curation overlays preserved across reindexing and distinct from permanent forget/tombstone/crypto-shred.",
+      "inputs": [
+        "ownership.json"
+      ],
+      "outputs": [
+        "p65-curation-overlay.patch"
+      ],
+      "requires": [
+        "spawn-subagent",
+        "write-isolation"
+      ],
+      "budget": {
+        "retry_cap": 1,
+        "deadline_s": 3600,
+        "max_steps": 140,
+        "max_tokens": 64000
+      }
+    },
+    {
+      "id": "p65-portable-archive",
+      "kind": "llm",
+      "model": "litellm/ds41-flash-local",
+      "context": "fresh",
+      "role": "Build L6 versioned portable memory archive with idempotent dry-run and isolated-scope --apply preserving evidence, beliefs, tombstones, overlays, feedback, cursors (requires_rebind), rollback and Markdown/OKF projection.",
+      "inputs": [
+        "ownership.json"
+      ],
+      "outputs": [
+        "p65-portable-archive.patch"
+      ],
+      "requires": [
+        "spawn-subagent",
+        "write-isolation"
+      ],
+      "budget": {
+        "retry_cap": 1,
+        "deadline_s": 3600,
+        "max_steps": 140,
+        "max_tokens": 64000
+      }
+    },
+    {
+      "id": "p66-adaptive-router",
+      "kind": "llm",
+      "model": "litellm/ds41-flash-local",
+      "context": "fresh",
+      "role": "Build query-adaptive cheap-first retrieval router & calibrated A+C fusion retaining zero-key CPU speed/precision on exact/multi-hop/synthesis queries while dynamically engaging dense/neural rerank on paraphrase/cross-lingual/low-grounding queries.",
+      "inputs": [
+        "ownership.json"
+      ],
+      "outputs": [
+        "p66-adaptive-router.patch"
+      ],
+      "requires": [
+        "spawn-subagent",
+        "write-isolation"
+      ],
+      "budget": {
+        "retry_cap": 1,
+        "deadline_s": 3600,
+        "max_steps": 140,
+        "max_tokens": 64000
+      }
+    },
+    {
+      "id": "p66-structure-maxp",
+      "kind": "llm",
+      "model": "litellm/ds41-flash-local",
+      "context": "fresh",
+      "role": "Build structure-aware paragraph/heading chunking with parent-window MaxP scoring and fielded BM25+ (title/filename/heading/body) targeting high-recall document discovery without short-claim regression.",
+      "inputs": [
+        "ownership.json"
+      ],
+      "outputs": [
+        "p66-structure-maxp.patch"
+      ],
+      "requires": [
+        "spawn-subagent",
+        "write-isolation"
+      ],
+      "budget": {
+        "retry_cap": 1,
+        "deadline_s": 3600,
+        "max_steps": 140,
+        "max_tokens": 64000
+      }
+    },
+    {
+      "id": "p66-multilingual-tok",
+      "kind": "llm",
+      "model": "litellm/ds41-flash-local",
+      "context": "fresh",
+      "role": "Build multi-script & code-switching lexical analyzer supporting Latin, CJK bigrams/trigrams, Arabic, Hebrew, Devanagari, Cyrillic and Greek normalization with script detection and FTS5-safe subword indexing.",
+      "inputs": [
+        "ownership.json"
+      ],
+      "outputs": [
+        "p66-multilingual-tok.patch"
+      ],
+      "requires": [
+        "spawn-subagent",
+        "write-isolation"
+      ],
+      "budget": {
+        "retry_cap": 1,
+        "deadline_s": 3600,
+        "max_steps": 140,
+        "max_tokens": 64000
+      }
+    },
+    {
+      "id": "p66-multisession-coverage",
+      "kind": "llm",
+      "model": "litellm/ds41-flash-local",
+      "context": "fresh",
+      "role": "Build complementary multi-session and multi-event temporal coverage selector maximizing distinct session and distinct date-anchor coverage for full-support multi-event recall.",
+      "inputs": [
+        "ownership.json"
+      ],
+      "outputs": [
+        "p66-multisession-coverage.patch"
+      ],
+      "requires": [
+        "spawn-subagent",
+        "write-isolation"
+      ],
+      "budget": {
+        "retry_cap": 1,
+        "deadline_s": 3600,
+        "max_steps": 140,
+        "max_tokens": 64000
+      }
+    },
+    {
+      "id": "p66-multilingual-bench",
+      "kind": "llm",
+      "model": "litellm/ds41-flash-local",
+      "context": "fresh",
+      "role": "Build 10+ language and code-switching retrieval benchmark suite (Latin, CJK, Arabic, Devanagari, Cyrillic, Greek, mixed scripts) reporting per-language macro nDCG@10, Recall@5 and worst-language floor.",
+      "inputs": [
+        "ownership.json"
+      ],
+      "outputs": [
+        "p66-multilingual-bench.patch"
+      ],
+      "requires": [
+        "spawn-subagent",
+        "write-isolation"
+      ],
+      "budget": {
+        "retry_cap": 1,
+        "deadline_s": 3600,
+        "max_steps": 140,
+        "max_tokens": 64000
+      }
+    },
+    {
+      "id": "p67-closure-meet",
+      "kind": "llm",
+      "model": "litellm/ds41-flash-local",
+      "context": "fresh",
+      "role": "Build case-insensitive rare-entity anchor discovery, bounded CLOSE one-hop local closure with set-complete selection, and MEET bidirectional bottleneck paths with interior-hop protection (fixing chainWeight=0 facet branch).",
+      "inputs": [
+        "ownership.json"
+      ],
+      "outputs": [
+        "p67-closure-meet.patch"
+      ],
+      "requires": [
+        "spawn-subagent",
+        "write-isolation"
+      ],
+      "budget": {
+        "retry_cap": 1,
+        "deadline_s": 3600,
+        "max_steps": 140,
+        "max_tokens": 64000
+      }
+    },
+    {
+      "id": "p67-code-graph-ast",
+      "kind": "llm",
+      "model": "litellm/ds41-flash-local",
+      "context": "fresh",
+      "role": "Build movement-stable multi-language code graph extractor (qualified symbol IDs without line-hash brittleness, scoped import/call resolution with explicit resolved vs ambiguous_candidate status, symbol-to-decision impact neighborhood).",
+      "inputs": [
+        "ownership.json"
+      ],
+      "outputs": [
+        "p67-code-graph-ast.patch"
+      ],
+      "requires": [
+        "spawn-subagent",
+        "write-isolation"
+      ],
+      "budget": {
+        "retry_cap": 1,
+        "deadline_s": 3600,
+        "max_steps": 140,
+        "max_tokens": 64000
+      }
+    },
+    {
+      "id": "p67-graph-ablation-eval",
+      "kind": "llm",
+      "model": "litellm/ds41-flash-local",
+      "context": "fresh",
+      "role": "Build counterfactual graph-contribution evaluator comparing lexical, dense, hybrid graph-off, graph-on, shuffled-edge and removed-bridge arms with paired bootstrap CIs.",
+      "inputs": [
+        "ownership.json"
+      ],
+      "outputs": [
+        "p67-graph-ablation-eval.patch"
+      ],
+      "requires": [
+        "spawn-subagent",
+        "write-isolation"
+      ],
+      "budget": {
+        "retry_cap": 1,
+        "deadline_s": 3600,
+        "max_steps": 140,
+        "max_tokens": 64000
+      }
+    },
+    {
+      "id": "p68-grounded-packet",
+      "kind": "llm",
+      "model": "litellm/ds41-flash-local",
+      "context": "fresh",
+      "role": "Build compact citation-complete evidence packet builder, explicit conflict pair presenter, missing-fact counting/temporal guard, ambiguity clarification helper and quote-entailed synthesis verifier.",
+      "inputs": [
+        "ownership.json"
+      ],
+      "outputs": [
+        "p68-grounded-packet.patch"
+      ],
+      "requires": [
+        "spawn-subagent",
+        "write-isolation"
+      ],
+      "budget": {
+        "retry_cap": 1,
+        "deadline_s": 3600,
+        "max_steps": 140,
+        "max_tokens": 64000
+      }
+    },
+    {
+      "id": "p69-doc-structure",
+      "kind": "llm",
+      "model": "litellm/ds41-flash-local",
+      "context": "fresh",
+      "role": "Build deterministic PDF/document structure extractor preserving reading order, headings, table cells with verified (page, row, col, value, bbox) locators (preventing page-locator shadowing), figure captions and fielded search.",
+      "inputs": [
+        "ownership.json"
+      ],
+      "outputs": [
+        "p69-doc-structure.patch"
+      ],
+      "requires": [
+        "spawn-subagent",
+        "write-isolation"
+      ],
+      "budget": {
+        "retry_cap": 1,
+        "deadline_s": 3600,
+        "max_steps": 140,
+        "max_tokens": 64000
+      }
+    },
+    {
+      "id": "p70-scale-fastpath",
+      "kind": "llm",
+      "model": "litellm/ds41-flash-local",
+      "context": "fresh",
+      "role": "Build high-scale SQLite query-plan & shortlist optimizer targeting 10k warm recall p95 <= 250-500 ms and 60k <= 500 ms with stable variance, plus bounded 429/503 Retry-After admission control and fast restore helpers.",
+      "inputs": [
+        "ownership.json"
+      ],
+      "outputs": [
+        "p70-scale-fastpath.patch"
+      ],
+      "requires": [
+        "spawn-subagent",
+        "write-isolation"
+      ],
+      "budget": {
+        "retry_cap": 1,
+        "deadline_s": 3600,
+        "max_steps": 140,
+        "max_tokens": 64000
+      }
+    },
+    {
+      "id": "p70-source-freshness",
+      "kind": "llm",
+      "model": "litellm/ds41-flash-local",
+      "context": "fresh",
+      "role": "Build signed source sync receipts, freshness epochs, rename-safe reconciliation (eliminating pure-rename tombstone ordering hazards), fail-closed partial/revoked sweep markers, recall freshness metadata and churn oracle.",
+      "inputs": [
+        "ownership.json"
+      ],
+      "outputs": [
+        "p70-source-freshness.patch"
+      ],
+      "requires": [
+        "spawn-subagent",
+        "write-isolation"
+      ],
+      "budget": {
+        "retry_cap": 1,
+        "deadline_s": 3600,
+        "max_steps": 140,
+        "max_tokens": 64000
+      }
+    },
+    {
+      "id": "p71-apache-compliance",
+      "kind": "llm",
+      "model": "litellm/ds41-flash-local",
+      "context": "fresh",
+      "role": "Build automated Apache-2.0/third-party license & NOTICE verifier + models.lock generator, plus accessible plain-language EN/DE subject-review & consent panel module for Inspector.",
+      "inputs": [
+        "ownership.json"
+      ],
+      "outputs": [
+        "p71-apache-compliance.patch"
+      ],
+      "requires": [
+        "spawn-subagent",
+        "write-isolation"
+      ],
+      "budget": {
+        "retry_cap": 1,
+        "deadline_s": 3600,
+        "max_steps": 140,
+        "max_tokens": 64000
+      }
+    },
+    {
+      "id": "inputs63",
+      "kind": "code",
+      "join": {
+        "policy": "ALL_REQUIRED",
+        "over": [
+          "p63-bundle-gen",
+          "p63-threshold-verifier",
+          "p63-abstention-audit",
+          "p63-real-agent-harness",
+          "p63-integrity-triage",
+          "p63-lme-qa-harness",
+          "p63-beir-transfer",
+          "p63-recall-finalizer"
+        ],
+        "deadline_s": 10800
+      }
+    },
+    {
+      "id": "bind63",
+      "kind": "llm",
+      "model": "litellm/ds41-flash-local",
+      "context": "fresh",
+      "role": "Assemble Wave 63 branches onto reviewed predecessor, wire shared entry points cleanly, run bounded verification and export bind63.patch.",
+      "inputs": [
+        "inputs63"
+      ],
+      "outputs": [
+        "bind63.patch"
+      ],
+      "requires": [
+        "spawn-subagent",
+        "write-isolation"
+      ],
+      "budget": {
+        "retry_cap": 1,
+        "deadline_s": 5400,
+        "max_steps": 200,
+        "max_tokens": 80000
+      }
+    },
+    {
+      "id": "check63",
+      "kind": "check",
+      "context": "none",
+      "role": "Run clean-commit coordinator gates and paired diagnostics for Wave 63.",
+      "run": [
+        [
+          "bash",
+          "-c",
+          "exec flock -E 75 -w 60 ~/.local/state/agent-orchestration/heavy.lock timeout -k 10 900 bun --no-env-file run typecheck"
+        ]
+      ],
+      "outputs": [
+        "candidate63.json"
+      ],
+      "budget": {
+        "retry_cap": 1,
+        "deadline_s": 3600
+      }
+    },
+    {
+      "id": "review63",
+      "kind": "llm",
+      "model": "litellm/ds41-flash-local",
+      "context": "fresh",
+      "role": "Independent read-only correctness, anti-overfitting and contract review of Wave 63 candidate.",
+      "inputs": [
+        "candidate63.json"
+      ],
+      "outputs": [
+        "review63.json"
+      ],
+      "requires": [
+        "spawn-subagent"
+      ],
+      "budget": {
+        "retry_cap": 1,
+        "deadline_s": 2400,
+        "max_steps": 90,
+        "max_tokens": 54000
+      }
+    },
+    {
+      "id": "seal63",
+      "kind": "store",
+      "role": "Seal reviewed Wave 63 ordered patches and tree digest.",
+      "outputs": [
+        "seals/63.json"
+      ]
+    },
+    {
+      "id": "inputs64",
+      "kind": "code",
+      "join": {
+        "policy": "ALL_REQUIRED",
+        "over": [
+          "seal63",
+          "p64-target-resolver",
+          "p64-mcp-compact",
+          "p64-daemon-mcp-parity",
+          "p64-doctor",
+          "p64-python-local",
+          "p64-real-host-e2e"
+        ],
+        "deadline_s": 10800
+      }
+    },
+    {
+      "id": "bind64",
+      "kind": "llm",
+      "model": "litellm/ds41-flash-local",
+      "context": "fresh",
+      "role": "Assemble Wave 64 branches onto reviewed predecessor, wire shared entry points cleanly, run bounded verification and export bind64.patch.",
+      "inputs": [
+        "inputs64"
+      ],
+      "outputs": [
+        "bind64.patch"
+      ],
+      "requires": [
+        "spawn-subagent",
+        "write-isolation"
+      ],
+      "budget": {
+        "retry_cap": 1,
+        "deadline_s": 5400,
+        "max_steps": 200,
+        "max_tokens": 80000
+      }
+    },
+    {
+      "id": "check64",
+      "kind": "check",
+      "context": "none",
+      "role": "Run clean-commit coordinator gates and paired diagnostics for Wave 64.",
+      "run": [
+        [
+          "bash",
+          "-c",
+          "exec flock -E 75 -w 60 ~/.local/state/agent-orchestration/heavy.lock timeout -k 10 900 bun --no-env-file run typecheck"
+        ]
+      ],
+      "outputs": [
+        "candidate64.json"
+      ],
+      "budget": {
+        "retry_cap": 1,
+        "deadline_s": 3600
+      }
+    },
+    {
+      "id": "review64",
+      "kind": "llm",
+      "model": "litellm/ds41-flash-local",
+      "context": "fresh",
+      "role": "Independent read-only correctness, anti-overfitting and contract review of Wave 64 candidate.",
+      "inputs": [
+        "candidate64.json"
+      ],
+      "outputs": [
+        "review64.json"
+      ],
+      "requires": [
+        "spawn-subagent"
+      ],
+      "budget": {
+        "retry_cap": 1,
+        "deadline_s": 2400,
+        "max_steps": 90,
+        "max_tokens": 54000
+      }
+    },
+    {
+      "id": "seal64",
+      "kind": "store",
+      "role": "Seal reviewed Wave 64 ordered patches and tree digest.",
+      "outputs": [
+        "seals/64.json"
+      ]
+    },
+    {
+      "id": "inputs65",
+      "kind": "code",
+      "join": {
+        "policy": "ALL_REQUIRED",
+        "over": [
+          "seal64",
+          "p65-session-capture",
+          "p65-consolidation",
+          "p65-living-pages",
+          "p65-curation-overlay",
+          "p65-portable-archive"
+        ],
+        "deadline_s": 10800
+      }
+    },
+    {
+      "id": "bind65",
+      "kind": "llm",
+      "model": "litellm/ds41-flash-local",
+      "context": "fresh",
+      "role": "Assemble Wave 65 branches onto reviewed predecessor, wire shared entry points cleanly, run bounded verification and export bind65.patch.",
+      "inputs": [
+        "inputs65"
+      ],
+      "outputs": [
+        "bind65.patch"
+      ],
+      "requires": [
+        "spawn-subagent",
+        "write-isolation"
+      ],
+      "budget": {
+        "retry_cap": 1,
+        "deadline_s": 5400,
+        "max_steps": 200,
+        "max_tokens": 80000
+      }
+    },
+    {
+      "id": "check65",
+      "kind": "check",
+      "context": "none",
+      "role": "Run clean-commit coordinator gates and paired diagnostics for Wave 65.",
+      "run": [
+        [
+          "bash",
+          "-c",
+          "exec flock -E 75 -w 60 ~/.local/state/agent-orchestration/heavy.lock timeout -k 10 900 bun --no-env-file run typecheck"
+        ]
+      ],
+      "outputs": [
+        "candidate65.json"
+      ],
+      "budget": {
+        "retry_cap": 1,
+        "deadline_s": 3600
+      }
+    },
+    {
+      "id": "review65",
+      "kind": "llm",
+      "model": "litellm/ds41-flash-local",
+      "context": "fresh",
+      "role": "Independent read-only correctness, anti-overfitting and contract review of Wave 65 candidate.",
+      "inputs": [
+        "candidate65.json"
+      ],
+      "outputs": [
+        "review65.json"
+      ],
+      "requires": [
+        "spawn-subagent"
+      ],
+      "budget": {
+        "retry_cap": 1,
+        "deadline_s": 2400,
+        "max_steps": 90,
+        "max_tokens": 54000
+      }
+    },
+    {
+      "id": "seal65",
+      "kind": "store",
+      "role": "Seal reviewed Wave 65 ordered patches and tree digest.",
+      "outputs": [
+        "seals/65.json"
+      ]
+    },
+    {
+      "id": "inputs66",
+      "kind": "code",
+      "join": {
+        "policy": "ALL_REQUIRED",
+        "over": [
+          "seal65",
+          "p66-adaptive-router",
+          "p66-structure-maxp",
+          "p66-multilingual-tok",
+          "p66-multisession-coverage",
+          "p66-multilingual-bench"
+        ],
+        "deadline_s": 10800
+      }
+    },
+    {
+      "id": "bind66",
+      "kind": "llm",
+      "model": "litellm/ds41-flash-local",
+      "context": "fresh",
+      "role": "Assemble Wave 66 branches onto reviewed predecessor, wire shared entry points cleanly, run bounded verification and export bind66.patch.",
+      "inputs": [
+        "inputs66"
+      ],
+      "outputs": [
+        "bind66.patch"
+      ],
+      "requires": [
+        "spawn-subagent",
+        "write-isolation"
+      ],
+      "budget": {
+        "retry_cap": 1,
+        "deadline_s": 5400,
+        "max_steps": 200,
+        "max_tokens": 80000
+      }
+    },
+    {
+      "id": "check66",
+      "kind": "check",
+      "context": "none",
+      "role": "Run clean-commit coordinator gates and paired diagnostics for Wave 66.",
+      "run": [
+        [
+          "bash",
+          "-c",
+          "exec flock -E 75 -w 60 ~/.local/state/agent-orchestration/heavy.lock timeout -k 10 900 bun --no-env-file run typecheck"
+        ]
+      ],
+      "outputs": [
+        "candidate66.json"
+      ],
+      "budget": {
+        "retry_cap": 1,
+        "deadline_s": 3600
+      }
+    },
+    {
+      "id": "review66",
+      "kind": "llm",
+      "model": "litellm/ds41-flash-local",
+      "context": "fresh",
+      "role": "Independent read-only correctness, anti-overfitting and contract review of Wave 66 candidate.",
+      "inputs": [
+        "candidate66.json"
+      ],
+      "outputs": [
+        "review66.json"
+      ],
+      "requires": [
+        "spawn-subagent"
+      ],
+      "budget": {
+        "retry_cap": 1,
+        "deadline_s": 2400,
+        "max_steps": 90,
+        "max_tokens": 54000
+      }
+    },
+    {
+      "id": "seal66",
+      "kind": "store",
+      "role": "Seal reviewed Wave 66 ordered patches and tree digest.",
+      "outputs": [
+        "seals/66.json"
+      ]
+    },
+    {
+      "id": "inputs67",
+      "kind": "code",
+      "join": {
+        "policy": "ALL_REQUIRED",
+        "over": [
+          "seal66",
+          "p67-closure-meet",
+          "p67-code-graph-ast",
+          "p67-graph-ablation-eval"
+        ],
+        "deadline_s": 10800
+      }
+    },
+    {
+      "id": "bind67",
+      "kind": "llm",
+      "model": "litellm/ds41-flash-local",
+      "context": "fresh",
+      "role": "Assemble Wave 67 branches onto reviewed predecessor, wire shared entry points cleanly, run bounded verification and export bind67.patch.",
+      "inputs": [
+        "inputs67"
+      ],
+      "outputs": [
+        "bind67.patch"
+      ],
+      "requires": [
+        "spawn-subagent",
+        "write-isolation"
+      ],
+      "budget": {
+        "retry_cap": 1,
+        "deadline_s": 5400,
+        "max_steps": 200,
+        "max_tokens": 80000
+      }
+    },
+    {
+      "id": "check67",
+      "kind": "check",
+      "context": "none",
+      "role": "Run clean-commit coordinator gates and paired diagnostics for Wave 67.",
+      "run": [
+        [
+          "bash",
+          "-c",
+          "exec flock -E 75 -w 60 ~/.local/state/agent-orchestration/heavy.lock timeout -k 10 900 bun --no-env-file run typecheck"
+        ]
+      ],
+      "outputs": [
+        "candidate67.json"
+      ],
+      "budget": {
+        "retry_cap": 1,
+        "deadline_s": 3600
+      }
+    },
+    {
+      "id": "review67",
+      "kind": "llm",
+      "model": "litellm/ds41-flash-local",
+      "context": "fresh",
+      "role": "Independent read-only correctness, anti-overfitting and contract review of Wave 67 candidate.",
+      "inputs": [
+        "candidate67.json"
+      ],
+      "outputs": [
+        "review67.json"
+      ],
+      "requires": [
+        "spawn-subagent"
+      ],
+      "budget": {
+        "retry_cap": 1,
+        "deadline_s": 2400,
+        "max_steps": 90,
+        "max_tokens": 54000
+      }
+    },
+    {
+      "id": "seal67",
+      "kind": "store",
+      "role": "Seal reviewed Wave 67 ordered patches and tree digest.",
+      "outputs": [
+        "seals/67.json"
+      ]
+    },
+    {
+      "id": "inputs68",
+      "kind": "code",
+      "join": {
+        "policy": "ALL_REQUIRED",
+        "over": [
+          "seal67",
+          "p68-grounded-packet"
+        ],
+        "deadline_s": 10800
+      }
+    },
+    {
+      "id": "bind68",
+      "kind": "llm",
+      "model": "litellm/ds41-flash-local",
+      "context": "fresh",
+      "role": "Assemble Wave 68 branches onto reviewed predecessor, wire shared entry points cleanly, run bounded verification and export bind68.patch.",
+      "inputs": [
+        "inputs68"
+      ],
+      "outputs": [
+        "bind68.patch"
+      ],
+      "requires": [
+        "spawn-subagent",
+        "write-isolation"
+      ],
+      "budget": {
+        "retry_cap": 1,
+        "deadline_s": 5400,
+        "max_steps": 200,
+        "max_tokens": 80000
+      }
+    },
+    {
+      "id": "check68",
+      "kind": "check",
+      "context": "none",
+      "role": "Run clean-commit coordinator gates and paired diagnostics for Wave 68.",
+      "run": [
+        [
+          "bash",
+          "-c",
+          "exec flock -E 75 -w 60 ~/.local/state/agent-orchestration/heavy.lock timeout -k 10 900 bun --no-env-file run typecheck"
+        ]
+      ],
+      "outputs": [
+        "candidate68.json"
+      ],
+      "budget": {
+        "retry_cap": 1,
+        "deadline_s": 3600
+      }
+    },
+    {
+      "id": "review68",
+      "kind": "llm",
+      "model": "litellm/ds41-flash-local",
+      "context": "fresh",
+      "role": "Independent read-only correctness, anti-overfitting and contract review of Wave 68 candidate.",
+      "inputs": [
+        "candidate68.json"
+      ],
+      "outputs": [
+        "review68.json"
+      ],
+      "requires": [
+        "spawn-subagent"
+      ],
+      "budget": {
+        "retry_cap": 1,
+        "deadline_s": 2400,
+        "max_steps": 90,
+        "max_tokens": 54000
+      }
+    },
+    {
+      "id": "seal68",
+      "kind": "store",
+      "role": "Seal reviewed Wave 68 ordered patches and tree digest.",
+      "outputs": [
+        "seals/68.json"
+      ]
+    },
+    {
+      "id": "inputs69",
+      "kind": "code",
+      "join": {
+        "policy": "ALL_REQUIRED",
+        "over": [
+          "seal68",
+          "p69-doc-structure"
+        ],
+        "deadline_s": 10800
+      }
+    },
+    {
+      "id": "bind69",
+      "kind": "llm",
+      "model": "litellm/ds41-flash-local",
+      "context": "fresh",
+      "role": "Assemble Wave 69 branches onto reviewed predecessor, wire shared entry points cleanly, run bounded verification and export bind69.patch.",
+      "inputs": [
+        "inputs69"
+      ],
+      "outputs": [
+        "bind69.patch"
+      ],
+      "requires": [
+        "spawn-subagent",
+        "write-isolation"
+      ],
+      "budget": {
+        "retry_cap": 1,
+        "deadline_s": 5400,
+        "max_steps": 200,
+        "max_tokens": 80000
+      }
+    },
+    {
+      "id": "check69",
+      "kind": "check",
+      "context": "none",
+      "role": "Run clean-commit coordinator gates and paired diagnostics for Wave 69.",
+      "run": [
+        [
+          "bash",
+          "-c",
+          "exec flock -E 75 -w 60 ~/.local/state/agent-orchestration/heavy.lock timeout -k 10 900 bun --no-env-file run typecheck"
+        ]
+      ],
+      "outputs": [
+        "candidate69.json"
+      ],
+      "budget": {
+        "retry_cap": 1,
+        "deadline_s": 3600
+      }
+    },
+    {
+      "id": "review69",
+      "kind": "llm",
+      "model": "litellm/ds41-flash-local",
+      "context": "fresh",
+      "role": "Independent read-only correctness, anti-overfitting and contract review of Wave 69 candidate.",
+      "inputs": [
+        "candidate69.json"
+      ],
+      "outputs": [
+        "review69.json"
+      ],
+      "requires": [
+        "spawn-subagent"
+      ],
+      "budget": {
+        "retry_cap": 1,
+        "deadline_s": 2400,
+        "max_steps": 90,
+        "max_tokens": 54000
+      }
+    },
+    {
+      "id": "seal69",
+      "kind": "store",
+      "role": "Seal reviewed Wave 69 ordered patches and tree digest.",
+      "outputs": [
+        "seals/69.json"
+      ]
+    },
+    {
+      "id": "inputs70",
+      "kind": "code",
+      "join": {
+        "policy": "ALL_REQUIRED",
+        "over": [
+          "seal69",
+          "p70-scale-fastpath",
+          "p70-source-freshness"
+        ],
+        "deadline_s": 10800
+      }
+    },
+    {
+      "id": "bind70",
+      "kind": "llm",
+      "model": "litellm/ds41-flash-local",
+      "context": "fresh",
+      "role": "Assemble Wave 70 branches onto reviewed predecessor, wire shared entry points cleanly, run bounded verification and export bind70.patch.",
+      "inputs": [
+        "inputs70"
+      ],
+      "outputs": [
+        "bind70.patch"
+      ],
+      "requires": [
+        "spawn-subagent",
+        "write-isolation"
+      ],
+      "budget": {
+        "retry_cap": 1,
+        "deadline_s": 5400,
+        "max_steps": 200,
+        "max_tokens": 80000
+      }
+    },
+    {
+      "id": "check70",
+      "kind": "check",
+      "context": "none",
+      "role": "Run clean-commit coordinator gates and paired diagnostics for Wave 70.",
+      "run": [
+        [
+          "bash",
+          "-c",
+          "exec flock -E 75 -w 60 ~/.local/state/agent-orchestration/heavy.lock timeout -k 10 900 bun --no-env-file run typecheck"
+        ]
+      ],
+      "outputs": [
+        "candidate70.json"
+      ],
+      "budget": {
+        "retry_cap": 1,
+        "deadline_s": 3600
+      }
+    },
+    {
+      "id": "review70",
+      "kind": "llm",
+      "model": "litellm/ds41-flash-local",
+      "context": "fresh",
+      "role": "Independent read-only correctness, anti-overfitting and contract review of Wave 70 candidate.",
+      "inputs": [
+        "candidate70.json"
+      ],
+      "outputs": [
+        "review70.json"
+      ],
+      "requires": [
+        "spawn-subagent"
+      ],
+      "budget": {
+        "retry_cap": 1,
+        "deadline_s": 2400,
+        "max_steps": 90,
+        "max_tokens": 54000
+      }
+    },
+    {
+      "id": "seal70",
+      "kind": "store",
+      "role": "Seal reviewed Wave 70 ordered patches and tree digest.",
+      "outputs": [
+        "seals/70.json"
+      ]
+    },
+    {
+      "id": "inputs71",
+      "kind": "code",
+      "join": {
+        "policy": "ALL_REQUIRED",
+        "over": [
+          "seal70",
+          "p71-apache-compliance"
+        ],
+        "deadline_s": 10800
+      }
+    },
+    {
+      "id": "bind71",
+      "kind": "llm",
+      "model": "litellm/ds41-flash-local",
+      "context": "fresh",
+      "role": "Assemble Wave 71 branches onto reviewed predecessor, wire shared entry points cleanly, run bounded verification and export bind71.patch.",
+      "inputs": [
+        "inputs71"
+      ],
+      "outputs": [
+        "bind71.patch"
+      ],
+      "requires": [
+        "spawn-subagent",
+        "write-isolation"
+      ],
+      "budget": {
+        "retry_cap": 1,
+        "deadline_s": 5400,
+        "max_steps": 200,
+        "max_tokens": 80000
+      }
+    },
+    {
+      "id": "check71",
+      "kind": "check",
+      "context": "none",
+      "role": "Run clean-commit coordinator gates and paired diagnostics for Wave 71.",
+      "run": [
+        [
+          "bash",
+          "-c",
+          "exec flock -E 75 -w 60 ~/.local/state/agent-orchestration/heavy.lock timeout -k 10 900 bun --no-env-file run typecheck"
+        ]
+      ],
+      "outputs": [
+        "candidate71.json"
+      ],
+      "budget": {
+        "retry_cap": 1,
+        "deadline_s": 3600
+      }
+    },
+    {
+      "id": "review71",
+      "kind": "llm",
+      "model": "litellm/ds41-flash-local",
+      "context": "fresh",
+      "role": "Independent read-only correctness, anti-overfitting and contract review of Wave 71 candidate.",
+      "inputs": [
+        "candidate71.json"
+      ],
+      "outputs": [
+        "review71.json"
+      ],
+      "requires": [
+        "spawn-subagent"
+      ],
+      "budget": {
+        "retry_cap": 1,
+        "deadline_s": 2400,
+        "max_steps": 90,
+        "max_tokens": 54000
+      }
+    },
+    {
+      "id": "seal71",
+      "kind": "store",
+      "role": "Seal reviewed Wave 71 ordered patches and tree digest.",
+      "outputs": [
+        "seals/71.json"
+      ]
+    },
+    {
+      "id": "qualify",
+      "kind": "check",
+      "context": "none",
+      "role": "Run clean-commit full qualification across B0, B1 and Candidate (standard ladder A/B/C/mock-D, full BEIR SciFact/NFCorpus, full LongMemEval-S, multilingual, real-agent 6-family, abstention, graph ablation, 10k/60k scale, license audit) and certify with offline verifier.",
+      "run": [
+        [
+          "bash",
+          "-c",
+          "exec flock -E 75 -w 60 ~/.local/state/agent-orchestration/heavy.lock timeout -k 10 3600 bun --no-env-file run typecheck"
+        ]
+      ],
+      "outputs": [
+        "scorecard.json",
+        "reproduce-receipt.json"
+      ],
+      "budget": {
+        "retry_cap": 1,
+        "deadline_s": 14400
+      }
+    },
+    {
+      "id": "methods72",
+      "kind": "llm",
+      "model": "litellm/ds41-flash-local",
+      "context": "fresh",
+      "role": "Independent read-only statistical and methodology review of Wave 72 qualification bundle and raw receipts.",
+      "inputs": [
+        "scorecard.json",
+        "reproduce-receipt.json"
+      ],
+      "outputs": [
+        "methods72.json"
+      ],
+      "requires": [
+        "spawn-subagent"
+      ],
+      "budget": {
+        "retry_cap": 1,
+        "deadline_s": 2400,
+        "max_steps": 90,
+        "max_tokens": 54000
+      }
+    },
+    {
+      "id": "integrity72",
+      "kind": "llm",
+      "model": "litellm/ds41-flash-local",
+      "context": "fresh",
+      "role": "Independent read-only security, licensing, anonymity hygiene and contract audit of the full Waves 63-72 diff.",
+      "inputs": [
+        "scorecard.json",
+        "reproduce-receipt.json"
+      ],
+      "outputs": [
+        "integrity72.json"
+      ],
+      "requires": [
+        "spawn-subagent"
+      ],
+      "budget": {
+        "retry_cap": 1,
+        "deadline_s": 2400,
+        "max_steps": 90,
+        "max_tokens": 54000
+      }
+    },
+    {
+      "id": "reviews72",
+      "kind": "code",
+      "join": {
+        "policy": "ALL_REQUIRED",
+        "over": [
+          "methods72",
+          "integrity72"
+        ],
+        "deadline_s": 5400
+      }
+    },
+    {
+      "id": "seal72",
+      "kind": "store",
+      "role": "Seal final verified Wave 72 tree and qualification bundle.",
+      "outputs": [
+        "seals/72.json"
+      ]
+    },
+    {
+      "id": "integrate",
+      "kind": "code",
+      "context": "none",
+      "role": "Sole local writer applying verified cumulative patch into the uncommitted working tree.",
+      "writes": "product",
+      "inputs": [
+        "seals/72.json"
+      ],
+      "outputs": [
+        "integrate.result.json"
+      ]
+    },
+    {
+      "id": "gates",
+      "kind": "check",
+      "context": "none",
+      "role": "Run all full workspace gates (git diff --check, typecheck, test:ts, test:py, test:e2e, quickstart-smoke, pack-and-smoke, validate-docs) on the integrated live tree.",
+      "run": [
+        [
+          "git",
+          "diff",
+          "--check"
+        ],
+        [
+          "bash",
+          "-c",
+          "exec flock -E 75 -w 60 ~/.local/state/agent-orchestration/heavy.lock timeout -k 10 300 bun --no-env-file run typecheck"
+        ],
+        [
+          "bash",
+          "-c",
+          "exec flock -E 75 -w 60 ~/.local/state/agent-orchestration/heavy.lock timeout -k 10 900 bun --no-env-file run test:ts"
+        ],
+        [
+          "bash",
+          "-c",
+          "exec flock -E 75 -w 60 ~/.local/state/agent-orchestration/heavy.lock timeout -k 10 600 bun --no-env-file run test:py"
+        ],
+        [
+          "bash",
+          "-c",
+          "exec flock -E 75 -w 60 ~/.local/state/agent-orchestration/heavy.lock timeout -k 10 900 bun --no-env-file run test:e2e"
+        ],
+        [
+          "bash",
+          "-c",
+          "exec flock -E 75 -w 60 ~/.local/state/agent-orchestration/heavy.lock timeout -k 10 600 bun --no-env-file run scripts/release/quickstart-smoke.ts --require"
+        ],
+        [
+          "bash",
+          "-c",
+          "exec flock -E 75 -w 60 ~/.local/state/agent-orchestration/heavy.lock timeout -k 10 900 bun --no-env-file run scripts/release/pack-and-smoke.ts"
+        ]
+      ],
+      "outputs": [
+        "gates.result.json"
+      ],
+      "budget": {
+        "retry_cap": 1,
+        "deadline_s": 5400
+      }
+    },
+    {
+      "id": "handoff",
+      "kind": "store",
+      "role": "Record final local handoff summary and checkpoint without committing or releasing.",
+      "outputs": [
+        "handoff.json",
+        "checkpoint.md"
+      ]
+    }
+  ],
+  "edges": [
+    {
+      "from": "preflight",
+      "to": "baseline"
+    },
+    {
+      "from": "baseline",
+      "to": "p63-bundle-gen"
+    },
+    {
+      "from": "baseline",
+      "to": "p63-threshold-verifier"
+    },
+    {
+      "from": "baseline",
+      "to": "p63-abstention-audit"
+    },
+    {
+      "from": "baseline",
+      "to": "p63-real-agent-harness"
+    },
+    {
+      "from": "baseline",
+      "to": "p63-integrity-triage"
+    },
+    {
+      "from": "baseline",
+      "to": "p63-lme-qa-harness"
+    },
+    {
+      "from": "baseline",
+      "to": "p63-beir-transfer"
+    },
+    {
+      "from": "baseline",
+      "to": "p63-recall-finalizer"
+    },
+    {
+      "from": "baseline",
+      "to": "p64-target-resolver"
+    },
+    {
+      "from": "baseline",
+      "to": "p64-mcp-compact"
+    },
+    {
+      "from": "baseline",
+      "to": "p64-daemon-mcp-parity"
+    },
+    {
+      "from": "baseline",
+      "to": "p64-doctor"
+    },
+    {
+      "from": "baseline",
+      "to": "p64-python-local"
+    },
+    {
+      "from": "baseline",
+      "to": "p64-real-host-e2e"
+    },
+    {
+      "from": "baseline",
+      "to": "p65-session-capture"
+    },
+    {
+      "from": "baseline",
+      "to": "p65-consolidation"
+    },
+    {
+      "from": "baseline",
+      "to": "p65-living-pages"
+    },
+    {
+      "from": "baseline",
+      "to": "p65-curation-overlay"
+    },
+    {
+      "from": "baseline",
+      "to": "p65-portable-archive"
+    },
+    {
+      "from": "baseline",
+      "to": "p66-adaptive-router"
+    },
+    {
+      "from": "baseline",
+      "to": "p66-structure-maxp"
+    },
+    {
+      "from": "baseline",
+      "to": "p66-multilingual-tok"
+    },
+    {
+      "from": "baseline",
+      "to": "p66-multisession-coverage"
+    },
+    {
+      "from": "baseline",
+      "to": "p66-multilingual-bench"
+    },
+    {
+      "from": "baseline",
+      "to": "p67-closure-meet"
+    },
+    {
+      "from": "baseline",
+      "to": "p67-code-graph-ast"
+    },
+    {
+      "from": "baseline",
+      "to": "p67-graph-ablation-eval"
+    },
+    {
+      "from": "baseline",
+      "to": "p68-grounded-packet"
+    },
+    {
+      "from": "baseline",
+      "to": "p69-doc-structure"
+    },
+    {
+      "from": "baseline",
+      "to": "p70-scale-fastpath"
+    },
+    {
+      "from": "baseline",
+      "to": "p70-source-freshness"
+    },
+    {
+      "from": "baseline",
+      "to": "p71-apache-compliance"
+    },
+    {
+      "from": "p63-bundle-gen",
+      "to": "inputs63"
+    },
+    {
+      "from": "p63-threshold-verifier",
+      "to": "inputs63"
+    },
+    {
+      "from": "p63-abstention-audit",
+      "to": "inputs63"
+    },
+    {
+      "from": "p63-real-agent-harness",
+      "to": "inputs63"
+    },
+    {
+      "from": "p63-integrity-triage",
+      "to": "inputs63"
+    },
+    {
+      "from": "p63-lme-qa-harness",
+      "to": "inputs63"
+    },
+    {
+      "from": "p63-beir-transfer",
+      "to": "inputs63"
+    },
+    {
+      "from": "p63-recall-finalizer",
+      "to": "inputs63"
+    },
+    {
+      "from": "inputs63",
+      "to": "bind63"
+    },
+    {
+      "from": "bind63",
+      "to": "check63"
+    },
+    {
+      "from": "check63",
+      "to": "review63"
+    },
+    {
+      "from": "review63",
+      "to": "seal63"
+    },
+    {
+      "from": "seal63",
+      "to": "inputs64"
+    },
+    {
+      "from": "p64-target-resolver",
+      "to": "inputs64"
+    },
+    {
+      "from": "p64-mcp-compact",
+      "to": "inputs64"
+    },
+    {
+      "from": "p64-daemon-mcp-parity",
+      "to": "inputs64"
+    },
+    {
+      "from": "p64-doctor",
+      "to": "inputs64"
+    },
+    {
+      "from": "p64-python-local",
+      "to": "inputs64"
+    },
+    {
+      "from": "p64-real-host-e2e",
+      "to": "inputs64"
+    },
+    {
+      "from": "inputs64",
+      "to": "bind64"
+    },
+    {
+      "from": "bind64",
+      "to": "check64"
+    },
+    {
+      "from": "check64",
+      "to": "review64"
+    },
+    {
+      "from": "review64",
+      "to": "seal64"
+    },
+    {
+      "from": "seal64",
+      "to": "inputs65"
+    },
+    {
+      "from": "p65-session-capture",
+      "to": "inputs65"
+    },
+    {
+      "from": "p65-consolidation",
+      "to": "inputs65"
+    },
+    {
+      "from": "p65-living-pages",
+      "to": "inputs65"
+    },
+    {
+      "from": "p65-curation-overlay",
+      "to": "inputs65"
+    },
+    {
+      "from": "p65-portable-archive",
+      "to": "inputs65"
+    },
+    {
+      "from": "inputs65",
+      "to": "bind65"
+    },
+    {
+      "from": "bind65",
+      "to": "check65"
+    },
+    {
+      "from": "check65",
+      "to": "review65"
+    },
+    {
+      "from": "review65",
+      "to": "seal65"
+    },
+    {
+      "from": "seal65",
+      "to": "inputs66"
+    },
+    {
+      "from": "p66-adaptive-router",
+      "to": "inputs66"
+    },
+    {
+      "from": "p66-structure-maxp",
+      "to": "inputs66"
+    },
+    {
+      "from": "p66-multilingual-tok",
+      "to": "inputs66"
+    },
+    {
+      "from": "p66-multisession-coverage",
+      "to": "inputs66"
+    },
+    {
+      "from": "p66-multilingual-bench",
+      "to": "inputs66"
+    },
+    {
+      "from": "inputs66",
+      "to": "bind66"
+    },
+    {
+      "from": "bind66",
+      "to": "check66"
+    },
+    {
+      "from": "check66",
+      "to": "review66"
+    },
+    {
+      "from": "review66",
+      "to": "seal66"
+    },
+    {
+      "from": "seal66",
+      "to": "inputs67"
+    },
+    {
+      "from": "p67-closure-meet",
+      "to": "inputs67"
+    },
+    {
+      "from": "p67-code-graph-ast",
+      "to": "inputs67"
+    },
+    {
+      "from": "p67-graph-ablation-eval",
+      "to": "inputs67"
+    },
+    {
+      "from": "inputs67",
+      "to": "bind67"
+    },
+    {
+      "from": "bind67",
+      "to": "check67"
+    },
+    {
+      "from": "check67",
+      "to": "review67"
+    },
+    {
+      "from": "review67",
+      "to": "seal67"
+    },
+    {
+      "from": "seal67",
+      "to": "inputs68"
+    },
+    {
+      "from": "p68-grounded-packet",
+      "to": "inputs68"
+    },
+    {
+      "from": "inputs68",
+      "to": "bind68"
+    },
+    {
+      "from": "bind68",
+      "to": "check68"
+    },
+    {
+      "from": "check68",
+      "to": "review68"
+    },
+    {
+      "from": "review68",
+      "to": "seal68"
+    },
+    {
+      "from": "seal68",
+      "to": "inputs69"
+    },
+    {
+      "from": "p69-doc-structure",
+      "to": "inputs69"
+    },
+    {
+      "from": "inputs69",
+      "to": "bind69"
+    },
+    {
+      "from": "bind69",
+      "to": "check69"
+    },
+    {
+      "from": "check69",
+      "to": "review69"
+    },
+    {
+      "from": "review69",
+      "to": "seal69"
+    },
+    {
+      "from": "seal69",
+      "to": "inputs70"
+    },
+    {
+      "from": "p70-scale-fastpath",
+      "to": "inputs70"
+    },
+    {
+      "from": "p70-source-freshness",
+      "to": "inputs70"
+    },
+    {
+      "from": "inputs70",
+      "to": "bind70"
+    },
+    {
+      "from": "bind70",
+      "to": "check70"
+    },
+    {
+      "from": "check70",
+      "to": "review70"
+    },
+    {
+      "from": "review70",
+      "to": "seal70"
+    },
+    {
+      "from": "seal70",
+      "to": "inputs71"
+    },
+    {
+      "from": "p71-apache-compliance",
+      "to": "inputs71"
+    },
+    {
+      "from": "inputs71",
+      "to": "bind71"
+    },
+    {
+      "from": "bind71",
+      "to": "check71"
+    },
+    {
+      "from": "check71",
+      "to": "review71"
+    },
+    {
+      "from": "review71",
+      "to": "seal71"
+    },
+    {
+      "from": "seal71",
+      "to": "qualify"
+    },
+    {
+      "from": "qualify",
+      "to": "methods72"
+    },
+    {
+      "from": "qualify",
+      "to": "integrity72"
+    },
+    {
+      "from": "methods72",
+      "to": "reviews72"
+    },
+    {
+      "from": "integrity72",
+      "to": "reviews72"
+    },
+    {
+      "from": "reviews72",
+      "to": "seal72"
+    },
+    {
+      "from": "seal72",
+      "to": "integrate"
+    },
+    {
+      "from": "integrate",
+      "to": "gates"
+    },
+    {
+      "from": "gates",
+      "to": "handoff"
+    }
+  ]
+}
