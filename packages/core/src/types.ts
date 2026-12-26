@@ -1147,6 +1147,10 @@ export interface RecallPhaseStats {
   ftsIndexBuildMs?: number;
   /** Whether lexical recall used a warm in-memory FTS index, served SQLite while a background build ran, or used SQLite directly. */
   ftsIndexState?: "warm" | "building" | "sqlite_fallback";
+  /** Synchronous corpus-level lexical rescore index build time during this recall (`0` when warm, skipped, or ineligible). */
+  lexicalCorpusBuildMs?: number;
+  /** Whether the scope's lexical rescore corpus was warm, built synchronously, skipped for a large scope, or ineligible. */
+  lexicalCorpusState?: "warm" | "built" | "skipped_large_scope" | "ineligible";
   vectorMs?: number;
   contextMs?: number;
   tripleMs?: number;

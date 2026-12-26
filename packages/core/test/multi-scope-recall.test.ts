@@ -685,6 +685,7 @@ describe("recall phase symmetry across scopes (doc 21 §1.3)", () => {
     "embedMs",
     "ftsMs",
     "ftsIndexBuildMs",
+    "lexicalCorpusBuildMs",
     "vectorMs",
     "contextMs",
     "tripleMs",
@@ -704,12 +705,17 @@ describe("recall phase symmetry across scopes (doc 21 §1.3)", () => {
     expect(phases).toBeDefined();
     const present = phases as Record<string, unknown>;
     const requiredKeys = [...PHASE_MS_FIELDS, "embedCacheHit", "rerankCacheHits"];
-    const optionalKeys = new Set(["ftsIndexState", "pprSkipped"]);
+    const optionalKeys = new Set(["ftsIndexState", "lexicalCorpusState", "pprSkipped"]);
     expect(Object.keys(present).filter((k) => !optionalKeys.has(k)).sort()).toEqual(
       requiredKeys.sort(),
     );
     if (present.ftsIndexState !== undefined) {
       expect(["warm", "building", "sqlite_fallback"]).toContain(String(present.ftsIndexState));
+    }
+    if (present.lexicalCorpusState !== undefined) {
+      expect(["warm", "built", "skipped_large_scope", "ineligible"]).toContain(
+        String(present.lexicalCorpusState),
+      );
     }
     for (const field of PHASE_MS_FIELDS) {
       const value = present[field];
@@ -830,6 +836,7 @@ describe("recall phase symmetry across scopes (doc 21 §1.3)", () => {
       embedMs: 0,
       ftsMs: 0,
       ftsIndexBuildMs: 0,
+      lexicalCorpusBuildMs: 0,
       vectorMs: 0,
       contextMs: 0,
       tripleMs: 0,
