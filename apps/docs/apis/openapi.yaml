@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: Cortex Local REST API
-  version: 2.3.1
+  version: 2.3.2
   summary: Accountable institutional knowledge graph for agent swarms.
   description: |
     One local daemon, one engine, two parity views. Every `/v1/*` route is also
@@ -179,7 +179,7 @@ paths:
                 $ref: "#/components/schemas/Health"
               example:
                 status: ok
-                version: 2.3.1
+                version: 2.3.2
                 engine: sqlite
                 driver: better-sqlite3
                 scopes: 2
@@ -266,7 +266,7 @@ paths:
                 $ref: "#/components/schemas/RootDescriptor"
               example:
                 name: cortex
-                version: 2.3.1
+                version: 2.3.2
                 engine: sqlite
                 driver: better-sqlite3
                 routes:
@@ -9784,6 +9784,14 @@ components:
         ftsMs:
           type: number
           minimum: 0
+        ftsIndexBuildMs:
+          type: number
+          minimum: 0
+          description: Synchronous in-memory FTS index build milliseconds spent during this recall (0 when warm or building asynchronously in the background).
+        ftsIndexState:
+          type: string
+          enum: [warm, building, sqlite_fallback]
+          description: State of the scoped in-memory FTS index during this recall.
         vectorMs:
           type: number
           minimum: 0
