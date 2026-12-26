@@ -879,7 +879,7 @@ function installHermes(
   const statusPath = join(paths.hermesPluginDir, "status.json");
   const status: JsonObject = {
     provider: "cortex",
-    version: "2.2.0",
+    version: "2.3.0",
     url: config.baseUrl,
     ...(config.scopeExplicit ? { scope: config.scopeId } : {}),
     entry: "__init__.py",

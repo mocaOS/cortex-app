@@ -1,6 +1,6 @@
 ---
 name: cortex
-version: "2.2.0"
+version: "2.3.0"
 description: Use Cortex to answer “what did we decide?”, resume a handoff, trace a dependency, or remember, correct or forget project knowledge. Use for cited answers from a connected Cortex store and for Cortex setup or tier advice.
 category: core
 status: active

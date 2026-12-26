@@ -7,6 +7,42 @@ All notable changes to Cortex are documented here, organized by date.
 
 ---
 
+## December 26, 2026 (v2.3.0)
+
+**Release [`v2.3.0`](https://github.com/mocaOS/cortex-app/releases/tag/v2.3.0)** — correction-aware agent recall, sub-second 60k–250k scale, opt-in offline local ONNX hybrid reranking, lossless long-transcript sufficiency verification, expanded zero-dependency Python SDK, and multi-harness continuity:
+
+### Correction-aware recall, honest abstention & coding-agent accuracy
+
+- **Unified recall finalizer & calibrated default abstention:** consolidated recall sufficiency, verbatim quote binding, revision-aware citations, atomic proof packing, and versioned document withdrawal cascades behind a single authoritative finalizer. On the held-out `evals/abstention-bench` Tier 0 calibration gate (`G3`), default zero-model recall reaches **100%** correct abstentions, **0%** false abstentions, and **0%** hard-negative false answers (`AURC(dev) = 0.0053`), plus **102/102** on matched-negative sufficiency controls (subject binding, requested-fact, count completeness, bitemporal windows, authority, and clarification routing).
+- **Imperative work-order & coding-agent path calibration:** calibrated imperative work-order recall and excluded local workspace filenames (`docs/HISTORY.md`, `handoff/TURN1_PLAN.md`, `src/AuthHandler.ts`) and `snake_case` substrings from mandatory institutional entity/code anchors while preserving framework names (`Node.js`, `Next.js`, `Vue.js`) and strict abstention on real code, entity, and API-version mismatches. On live coding-agent action worlds, Cortex reaches **97.3% (36/37)** full independent oracle pass@1 (hidden executable checks, zero scope leaks, verbatim citations; `Holm p < 1e-6` vs naive/markdown baselines) and **83.3% (20/24) `pass^3`** on 24 blind unseen holdout worlds vs **16.7% (4/24)** for native markdown memory (`+66.7 pp`, `Holm p = 0.000031`).
+- **Opt-in lossless windowed sufficiency verifier (`recall({ sufficiencyVerifier })`):** added `verifyPackedRecallSufficiency`, `buildLosslessEvidenceWindows`, and `classifySufficiencyQueryIntent` to `@mocaos/cortex-core` and `@mocaos/cortex-client`. Callers on long conversational transcripts can evaluate full overlapping character windows with zero middle truncation while preserving open-ended advice and preference queries. On the full **500/500 LongMemEval-S** corpus (zero-model baseline `SR@5 = 0.9737`, `_abs = 14/30`), opt-in verification lifts abstention recall to **90.0% (27/30)** at `conf >= 0.75` (**93.3% / 28/30** at `conf >= 0.70`) with **0.000 pp** loss on `single-session-preference` (`30/30`) and **2.66 pp** full-population `SR@5` loss (**2.23 pp** at `conf >= 0.80`; **0.33 pp** on the 130-question stripped-ID blind slice). Omitting `sufficiencyVerifier` leaves the zero-model default path unchanged.
+
+### Sub-second cold starts, streaming hydration & bounded memory at 60k–250k scale
+
+- **Lazy per-scope startup & streaming SQLite hydration:** eliminated eager constructor prewarm and forwarded native `Statement.iterate()` on both `bun:sqlite` and `node:sqlite`, streaming per-scope lexical and vector caches on demand into a compact typed-array `MemoryFtsIndex` and zero-object flat-slab `ScopedVectorIndex` (`buildScopedVectorIndexFromRawBlobs`).
+- **Bounded long-running daemon caches:** replaced per-row lazy hydration closures with shared prototypes backed by a bounded `2,048`-entry full-row LRU and capped `evidencePlaintextCache` at `4,096` entries / `16 MiB`, preventing heap creep across long-running workloads while preserving zero SQLite writes on read (`total_changes() === 0`).
+- **Multi-process operational scale receipts:** verified across 5 independent processes with active churn and `VACUUM INTO` restore parity:
+  - **60k evidence / 160k beliefs (`8` scopes, `1 GB` DB):** store open **6.7 ms** (down from 704 ms), median cold recall **955 ms** (down from 43,000 ms, **45×** faster), warm recall **p50 38.3 ms / p95 73.8 ms**, single-scope RSS **392 MB** (down from 9,317 MB, **23×** lower), all-8-scope cold RSS **1,338 MB** (`1,091 MB` post-GC), `8/8` churn fresh hits with `0` stale hits, and `8/8` restore parity.
+  - **100k evidence / 250k beliefs (`16` scopes, `1.73 GB` DB):** store open **7.7 ms**, median cold recall **916 ms**, warm recall **p50 42.3 ms / p95 83.5 ms**, and **1,206 MB** steady RSS across 8 hot scopes.
+
+### Opt-in offline local ONNX hybrid RRF reranking
+
+- **Zero-key local reranking (`createOfflineHybridRrfReranker` / `HybridRrfReranker`):** exported from `@mocaos/cortex-core` and `@mocaos/cortex-client` with two modes — `rrf50` (Apache-2.0 lexical + local `ms-marco-MiniLM-L-6-v2` ONNX reciprocal rank fusion) and `tri_rrf` (dual local cross-encoders + lexical RRF). Remote downloads remain disabled (`allowRemoteModels = false`), the exact candidate pool and `Recall@100` are mathematically invariant, and per-query deadline overruns degrade cleanly to lexical order.
+- **Verified offline across 4 external BEIR domains (`2,677` test queries):** `SciFact` `0.7292 → 0.7439` (`tri_rrf`), `NFCorpus` `0.3551 → 0.3661` (`rrf50`, CI `[+0.0021, +0.0198]`), `ArguAna` `0.3463 → 0.3634` (`rrf50`, CI `[+0.0089, +0.0253]`), and `FiQA` (57,638 financial docs, 648 queries) `0.2360 → 0.2950` (`rrf50`, `+0.0591`, `227W/28L`, `p = 6.69e-40`) and `0.3091` (`tri_rrf`, `+0.0732`, `229W/41L`, `p = 7.56e-33`).
+
+### Multi-harness continuity, Python SDK, compact MCP & governed learning
+
+- **Expanded zero-dependency Python SDK (`mocaos-cortex`):** added embedded `LocalCortexClient`, `AsyncCortexClient`, frozen typed response models, decision authoring helpers, and native OpenAI Agents SDK bindings while keeping zero third-party runtime dependencies (`897` Python unit tests passing).
+- **Compact 8-tool MCP & installed harness parity:** `@mocaos/cortex-mcp` keeps strictly 8 canonical tools with compact proof projections (`<= 30 KB` envelope), structured errors, and zero CLI imports. Verified installed continuity proofs across **Claude Code, OpenCode, Pi, Hermes, and OpenClaw**, mounted Inspector review, and a First-Tool Routing Table in `SKILL.md` that lifted blind live agent exact-tool selection from **82.7% → 100.0% (75/75)** with **0** false activations and **0** unauthorized writes.
+- **Bounded graph reasoning, enrichment scheduling & procedure lifecycle:** added PACT query planning, bounded monotonic-deadline graph traversal (degrading honestly without serving stale data), persistent typed code-graph edge projections, conservative alias resolution, a bounded background enrichment scheduler, consented session capture with living knowledge pages, and counterfactual procedure eligibility, promotion, and retirement.
+
+### Upgrade compatibility, packaging & honest scope boundaries
+
+- **Drop-in upgrade & verified distribution:** strictly additive SQLite tables, zero new `CORTEX_*` environment variables, zero implicit model downloads, Apache-2.0 distribution audit passing across all packages, Dockerfiles, and skills, and all 5 npm tarballs + the zero-dependency PyPI wheel smoke-tested offline on **Node 22/24**, **Bun 1.4**, and **Python 3.10+**. Also fixed unquoted OpenAPI YAML colons for Zudoku production builds and made release-script temp paths portable across macOS/Linux/CI.
+- **Honest scope limits:** default zero-model recall still uses the deterministic hash embedder unless ONNX or remote embeddings are configured; offline ONNX reranking requires pre-cached local model weights; 4-hop hidden-bridge multi-hop and the full `250k`-evidence / `650k`-belief synthetic preset remain open frontiers; and all published live benchmark numbers remain first-party pending external reproductions.
+
+---
+
 ## December 24, 2026 (v2.2.0)
 
 **Release [`v2.2.0`](https://github.com/mocaOS/cortex-app/releases/tag/v2.2.0)** — trustworthy answers and agent continuity: honest packed-context recall, opt-in `cortex/resolution@1` decision resolution, counterfactual impact previews with an English/German Inspector, governed Pi ↔ Hermes continuity, and offline decision-support evaluation suites:

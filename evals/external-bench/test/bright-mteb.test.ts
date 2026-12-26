@@ -57,7 +57,7 @@ const TEST_ENV = {
 const BRIGHT_METADATA: BrightRunMetadata = {
   gitCommit: "e912c6600000000000000000000000000000000000",
   gitDirty: false,
-  cortexVersion: "2.2.0",
+  cortexVersion: "2.3.0",
   executedAt: "2026-12-17T12:00:00.000Z",
   environment: TEST_ENV,
   bootstrapSeed: 42,
@@ -67,7 +67,7 @@ const BRIGHT_METADATA: BrightRunMetadata = {
 const MTEB_METADATA: MtebRunMetadata = {
   gitCommit: "e912c6600000000000000000000000000000000000",
   gitDirty: false,
-  cortexVersion: "2.2.0",
+  cortexVersion: "2.3.0",
   executedAt: "2026-12-17T12:00:00.000Z",
   environment: TEST_ENV,
   bootstrapSeed: 42,

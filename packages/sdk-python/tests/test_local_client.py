@@ -118,7 +118,7 @@ class Handler(BaseHTTPRequestHandler):
                 {
                     "status": "ok",
                     "ok": True,
-                    "version": "2.2.0",
+                    "version": "2.3.0",
                     "engine": "sqlite",
                     "scope": args.scope,
                     "scopeId": args.scope,
@@ -257,7 +257,7 @@ class _InProcessHealthServer:
                 payload = {
                     "status": "ok",
                     "ok": True,
-                    "version": "2.2.0",
+                    "version": "2.3.0",
                     "engine": "sqlite",
                     "scope": DEFAULT_LOCAL_SCOPE,
                     "scopes": 1,
@@ -664,7 +664,7 @@ class ManagedDaemonTests(_ManagedBaseTest):
         self.assertEqual(report["source"], "managed")
         self.assertTrue(report["managed"])
         self.assertEqual(report["pid"], client.pid)
-        self.assertEqual(report["version"], "2.2.0")
+        self.assertEqual(report["version"], "2.3.0")
         self.assertEqual(report["health"]["status"], "ok")
         self.assertTrue(report["checks"]["process"]["ok"])
         self.assertTrue(report["checks"]["store_path"]["ok"])

@@ -261,13 +261,13 @@ workspace manifest matches it — so a mismatch fails before anything is publish
 | `packages/core/package.json`, `packages/mcp/package.json`, `packages/sdk/package.json`, `packages/cli/package.json`, `packages/adapters/pi/package.json` | `version` |
 | `package.json` (root, reference) | `version` |
 | `apps/docs/package.json` | `version` |
-| `packages/sdk-python/pyproject.toml` | `version` in PEP 440 form: npm `2.2.0` → `2.2.0` |
+| `packages/sdk-python/pyproject.toml` | `version` in PEP 440 form: npm `2.3.0` → `2.3.0` |
 | `packages/sdk-python/cortex_memory/client.py` | `SDK_VERSION` — must equal the same PEP 440 version |
 
 The workflow refuses to publish when the tag, `pyproject.toml`, `SDK_VERSION` and the built wheel disagree,
 so a half-finished bump cannot reach immutable PyPI.
 
-Commit (`chore(release): 2.2.0`), push, and let §1 run green on that commit **before** tagging.
+Commit (`chore(release): 2.3.0`), push, and let §1 run green on that commit **before** tagging.
 
 ### 3.2 Dry run the workflow
 
@@ -284,8 +284,8 @@ the SDK suite against it, and publishes nothing. npm and PyPI publish only on a 
 
 ```bash
 git switch main && git pull --ff-only origin main
-git tag -a v2.2.0 -m "Cortex 2.2.0"
-git push origin v2.2.0
+git tag -a v2.3.0 -m "Cortex 2.3.0"
+git push origin v2.3.0
 ```
 
 The tag push starts `.github/workflows/release-packages.yml`:
@@ -336,11 +336,11 @@ npx --yes cortex-mcp --help
 
 ```bash
 python3 -m venv /tmp/opencode/cortex-py-check
-/tmp/opencode/cortex-py-check/bin/python -m pip install mocaos-cortex==2.2.0
+/tmp/opencode/cortex-py-check/bin/python -m pip install mocaos-cortex==2.3.0
 /tmp/opencode/cortex-py-check/bin/python -c "import cortex_memory; print(cortex_memory.__version__)"
 ```
 
-`dist-tags` must read `latest=2.2.0` (or `alpha=2.2.0` with `latest` untouched). PyPI versions are
+`dist-tags` must read `latest=2.3.0` (or `alpha=2.3.0` with `latest` untouched). PyPI versions are
 immutable: a bad wheel means a new version and a new tag, never `--force`/delete-and-reupload as a habit.
 
 ### 3.5 Partial publish (npm, and a re-run of PyPI)
