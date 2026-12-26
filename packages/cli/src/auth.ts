@@ -137,6 +137,9 @@ export function requiredRoleForHttp(method: string, path: string): ApiKeyRole {
   ) {
     return "read";
   }
+  if (route === "/v1/continuity/grants") {
+    return verb === "GET" || verb === "HEAD" ? "read" : "write";
+  }
   if (route.startsWith("/v1/continuity/")) return "write";
 
   // Impact preview/first-read are pure reads; confirm/cancel use write.
@@ -149,6 +152,7 @@ export function requiredRoleForHttp(method: string, path: string): ApiKeyRole {
     return "read";
   }
   if (route === "/v1/impact/confirm" || route === "/v1/impact/cancel") return "write";
+  if (route === "/v1/decisions/author" || route === "/v1/decisions/revoke") return "write";
 
   if (route.startsWith("/v1/sync/")) return "admin";
   if (route === "/v1/verify") return "admin";
@@ -271,6 +275,8 @@ const MCP_TOOL_ROLES: Record<string, ApiKeyRole> = {
   cortex_evidence: "read",
   cortex_deletion_cert: "read",
   cortex_prune: "write",
+  cortex_scopes: "read",
+  cortex_work: "read",
 };
 
 /**
@@ -321,6 +327,24 @@ const MCP_TOOL_ACTION_ROLES: Record<string, Record<string, ApiKeyRole>> = {
     // Issuing reads the governed rows and signs a receipt; verifying is pure.
     issue: "read",
     verify: "read",
+  },
+  cortex_scopes: {
+    list: "read",
+    get: "read",
+    whoami: "read",
+    pending_approvals: "read",
+    stats: "read",
+    create: "write",
+    set_policy: "write",
+    register_principal: "write",
+  },
+  cortex_work: {
+    list: "read",
+    get: "read",
+    create: "write",
+    claim: "write",
+    release: "write",
+    submit: "write",
   },
 };
 

@@ -12,6 +12,10 @@ export type {
   ApiKeyRole,
   ApprovalResult,
   ArchiveEvidenceInput,
+  AuthorDecisionBeliefInput,
+  AuthoredDecisionBelief,
+  RevokeDecisionGrantInput,
+  RevokeDecisionGrantResult,
   ArchiveEvidenceResult,
   AuditEntry,
   AuditEntryType,
@@ -54,6 +58,32 @@ export type {
   ContinuitySourceRef,
   ContinuityTransport,
   ContinuityUnsupportedReason,
+  CrashRedeliveryPlan,
+  CrashRedeliverySelector,
+  HandoffAcknowledgeEvent,
+  HandoffAcknowledgment,
+  HandoffCapabilityNegotiation,
+  HandoffCursorEntry,
+  HandoffCursorSelector,
+  HandoffCursorView,
+  HandoffDeliverEvent,
+  HandoffDeliveryEvent,
+  HandoffDeliveryOutcome,
+  HandoffDeliveryRecord,
+  HandoffDeliveryRejection,
+  HandoffDeliveryState,
+  HandoffDeliveryTransitionResult,
+  HandoffDismissWarningEvent,
+  HandoffSourceRef,
+  HandoffWarningQuery,
+  NormalizedPortableTaskKeyParts,
+  PortableTaskKeyInput,
+  RecipientGrant,
+  RecipientGrantApprovalAuthority,
+  RecipientGrantRejectionReason,
+  RecipientGrantRequestInput,
+  RecipientGrantValidationResult,
+  RecipientGrantVerificationContext,
   CortexEngineOptions,
   CreateApiKeyInput,
   CreateApiKeyResult,
@@ -227,6 +257,7 @@ export type { VisionFailureClass } from "@mocaos/cortex-core";
 /** One bounded, sanitized diagnostic for a failed image (`failedImages`). */
 export type { VisionFailedImageDiagnostic } from "@mocaos/cortex-core";
 import type {
+  RecipientGrant,
   VisionCoverageSummary,
   VisionFailedImageDiagnostic,
 } from "@mocaos/cortex-core";
@@ -234,6 +265,8 @@ import type {
 import type {
   ApprovalResult,
   ArchiveEvidenceResult,
+  AuthorDecisionBeliefInput,
+  AuthoredDecisionBelief,
   BeliefInput,
   BeliefRecord,
   CommunitySearchResult,
@@ -289,6 +322,8 @@ import type {
   RecallStats,
   Reranker,
   Resolution,
+  RevokeDecisionGrantInput,
+  RevokeDecisionGrantResult,
   ResolutionCapability,
   ResolutionRequest,
   ResolutionUnsupported,
@@ -461,13 +496,76 @@ export interface ProfileIngestResult {
   deduplicated: boolean;
 }
 
+/** Ergonomic recall budget presets for `CortexProfile.recall()`. */
+export type ProfileRecallBudget = "low" | "mid" | "high";
+
 /** Options for `CortexProfile.recall()`. */
 export interface ProfileRecallOptions {
+  /** Ergonomic preset mapped onto `k` / `maxTokens` / `rerank`; explicit fields win. */
+  budget?: ProfileRecallBudget;
   k?: number;
   maxTokens?: number;
   rerank?: boolean;
   asOfValid?: number;
   includeHistory?: boolean;
+}
+
+/** Flexible input accepted by `CortexHttpClient.grantContinuity()`. */
+export interface GrantContinuityInput {
+  scopeId?: string;
+  scope?: string;
+  scope_id?: string;
+  senderPrincipalId?: string;
+  sender_principal_id?: string;
+  sender?: string;
+  recipientPrincipalId?: string;
+  recipient_principal_id?: string;
+  recipient?: string;
+  targetPrincipalId?: string;
+  target_principal_id?: string;
+  taskKey?: string;
+  task_key?: string;
+  now?: number;
+  issuedAt?: number;
+  issued_at?: number;
+  ttlMs?: number;
+  ttl_ms?: number;
+  expiresAt?: number;
+  expires_at?: number;
+  grant?: RecipientGrant;
+  [key: string]: unknown;
+}
+
+/** Response of `grantContinuity()`: the exact grant at top level and nested. */
+export interface GrantContinuityResponse extends RecipientGrant {
+  success?: boolean;
+  status?: "ok";
+  grant: RecipientGrant;
+  granted?: {
+    scopeId: string;
+    senderPrincipalId: string;
+    recipientPrincipalId: string;
+  };
+  [key: string]: unknown;
+}
+
+/** Response of `listContinuityGrants()` / `GET /v1/continuity/grants`. */
+export interface ContinuityGrantsListResponse {
+  success?: boolean;
+  status?: "ok";
+  schema?: string;
+  scopeId?: string;
+  grants: Array<{
+    scopeId: string;
+    principal: string;
+    recipientPrincipalId: string;
+    active: boolean;
+    grantedAt: number;
+    revokedAt?: number;
+  }>;
+  count: number;
+  approvalAuthorityTransferred?: false;
+  [key: string]: unknown;
 }
 
 /** Result of `CortexProfile.recall()`; `status` is preserved verbatim. */
@@ -478,6 +576,13 @@ export interface ProfileRecallResult {
   texts: string[];
   fencedContext: string;
   abstentionReason?: string;
+  clarificationNeeded?:
+    | RecallResponse["clarificationNeeded"]
+    | Record<string, unknown>
+    | null;
+  livingBlocks?: RecallResponse["livingBlocks"] | Record<string, unknown> | null;
+  /** True when an older server omitted all proof extension fields. */
+  legacyServerMode?: boolean;
   stats: RecallStats;
 }
 
@@ -2083,6 +2188,59 @@ export interface UpdateWebhookInput {
  */
 export type CuratorCredential = PrincipalKeypair | string;
 
+/** Typed quote-based decision authoring input (grant/deny/rule/request/default). */
+export type AuthorDecisionInput = AuthorDecisionBeliefInput & {
+  /** Approve with a distinct human/curator principal after authoring. */
+  approve?: boolean;
+  /** Optional explicit approver principal id (defaults to configured curator). */
+  approverId?: string;
+};
+
+export interface AuthorDecisionApprovalSummary {
+  approvedBy: string;
+  auditHash: string;
+  payloadHash: string;
+}
+
+export interface AuthorDecisionResult {
+  success?: boolean;
+  scopeId: string;
+  beliefId: string;
+  belief: BeliefRecord;
+  statement: unknown;
+  role: string;
+  reference: string;
+  subject: string;
+  setting: string;
+  claimKey: string;
+  content: string;
+  payloadHash: string;
+  evidenceId: string;
+  quote: string;
+  requiresApproval: boolean;
+  approved: boolean;
+  approvalPending: boolean;
+  standing?: string;
+  approval?: AuthorDecisionApprovalSummary;
+  targetReference?: string;
+  targetGrantId?: string;
+  targetGrant?: BeliefRecord;
+  [key: string]: unknown;
+}
+
+/** Typed quote-based grant revocation input. */
+export type RevokeDecisionInput = RevokeDecisionGrantInput & {
+  approve?: boolean;
+  approverId?: string;
+};
+
+export type RevokeDecisionResult = AuthorDecisionResult & {
+  targetReference: string;
+  targetGrantId: string;
+  targetGrant: BeliefRecord;
+  targetStatement: unknown;
+};
+
 /**
  * The shared surface of both clients, so application code can accept
  * `CortexClientInterface` and run embedded locally or remotely unchanged.
@@ -2221,6 +2379,20 @@ export interface CortexClientInterface {
   ): Promise<ImpactCancelResult>;
   /** Zero-write first read after commit (with repair paused warm/reopened state). */
   firstReadImpact?(input: ImpactFirstReadInput, signer?: PrincipalKeypair): Promise<ImpactFirstReadResult>;
+
+  // ---- quote-based decision authoring (optional on the shared surface) ----
+  /** Author a canonical decision belief from a verbatim live-parent quote. */
+  authorDecision?(
+    input: AuthorDecisionInput,
+    signer?: PrincipalKeypair,
+    approver?: PrincipalKeypair,
+  ): Promise<AuthorDecisionResult>;
+  /** Author a canonical revocation targeting an existing grant reference. */
+  revokeDecision?(
+    input: RevokeDecisionInput,
+    signer?: PrincipalKeypair,
+    approver?: PrincipalKeypair,
+  ): Promise<RevokeDecisionResult>;
 
   createWatch(input: WatchInput, signer?: PrincipalKeypair): Promise<WatchRecord>;
   listWatches(scopeId?: string): Promise<WatchRecord[]>;

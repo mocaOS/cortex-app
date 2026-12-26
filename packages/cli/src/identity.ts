@@ -78,7 +78,8 @@ export function resolveDbPath(
   explicit?: string,
   env: Record<string, string | undefined> = process.env,
 ): string {
-  const chosen = explicit?.trim() || env.CORTEX_DB?.trim();
+  const chosen =
+    explicit?.trim() || env.CORTEX_DB?.trim() || env.CORTEX_DB_PATH?.trim();
   if (chosen) return resolve(expandHome(chosen, env));
   return join(dataDir, DEFAULT_DB_FILE);
 }

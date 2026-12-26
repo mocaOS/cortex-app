@@ -62,6 +62,33 @@ function actions(report: HarnessInstallReport): string[] {
   return report.files.map((file) => file.action);
 }
 
+const HERMES_PROVIDER_FILES = [
+  "__init__.py",
+  "client.py",
+  "p58_continuity.py",
+  "p75_proof.py",
+  "config_schema.py",
+  "cli.py",
+  "plugin.yaml",
+  "README.md",
+  "plugin-catalog-entry.yaml",
+];
+const HERMES_CREATED_ACTIONS: Array<"create" | "update" | "unchanged" | "remove"> = [
+  "create",
+  "create",
+  ...HERMES_PROVIDER_FILES.map(() => "create" as const),
+];
+const HERMES_UNCHANGED_ACTIONS: Array<"create" | "update" | "unchanged" | "remove"> = [
+  "unchanged",
+  "unchanged",
+  ...HERMES_PROVIDER_FILES.map(() => "unchanged" as const),
+];
+function hermesProviderPaths(profileHome: string): string[] {
+  return HERMES_PROVIDER_FILES.map((file) =>
+    join(profileHome, "plugins", "cortex", file),
+  );
+}
+
 // ---------------------------------------------------------------------------
 // claude-code
 // ---------------------------------------------------------------------------
@@ -113,6 +140,17 @@ describe("install claude-code", () => {
     expect(JSON.stringify(hooks.UserPromptSubmit?.[0])).toContain("cortex recall");
     expect(JSON.stringify(hooks.PreCompact?.[0])).toContain("cortex record");
     expect(JSON.stringify(hooks.Stop?.[0])).toContain("echo user-stop");
+    // Stop is explicit opt-in: the default install leaves the user Stop hook alone.
+    expect(hooks.Stop).toHaveLength(1);
+    const generatedHooks = JSON.stringify([
+      hooks.SessionStart?.[1],
+      hooks.UserPromptSubmit?.[0],
+      hooks.PreCompact?.[0],
+    ]);
+    expect(generatedHooks).toContain("node");
+    expect(generatedHooks).toContain("bun");
+    expect(generatedHooks).not.toContain("jq");
+    expect(generatedHooks).not.toContain("sha256sum");
 
     const mcp = readJson(mcpPath);
     expect(mcp.customTopLevel).toBe(true);
@@ -155,6 +193,46 @@ describe("install claude-code", () => {
     const mcp = readJson(mcpPath);
     expect(mcp.customTopLevel).toBe(true);
     expect(mcp.mcpServers).toEqual({ github: { type: "stdio", command: "github-mcp" } });
+  });
+
+  test("--stop-checkpoint opts in to the bounded refs-only Stop hook beside user hooks", () => {
+    const { home, project, settingsPath } = fixture();
+    installHarness("claude-code", {
+      homeDir: home,
+      projectDir: project,
+      scopeId: "team:pricing",
+      stopCheckpoint: true,
+    });
+    const settings = readJson(settingsPath);
+    const hooks = settings.hooks as Record<string, Array<Record<string, unknown>>>;
+    expect(hooks.Stop).toHaveLength(2);
+    expect(JSON.stringify(hooks.Stop?.[0])).toContain("echo user-stop");
+    const stop = hooks.Stop?.[1] as { hooks: Array<{ command: string; timeout: number }> };
+    expect(stop.hooks[0]?.timeout).toBe(30);
+    expect(stop.hooks[0]?.command).toContain("cortex record");
+    expect(stop.hooks[0]?.command).toContain("claude_code_session_checkpoint");
+    expect(stop.hooks[0]?.command).toContain("claude-code-stop:");
+    expect(stop.hooks[0]?.command).toContain("transcript_sha256");
+    expect(stop.hooks[0]?.command).toContain('"--scope","team:pricing"');
+    expect(stop.hooks[0]?.command).toContain("refsOnly");
+    expect(stop.hooks[0]?.command).not.toContain("jq");
+    expect(stop.hooks[0]?.command).not.toContain("sha256sum");
+    const syntax = Bun.spawnSync(["sh", "-n", "-c", stop.hooks[0]?.command ?? ""]);
+    expect(syntax.exitCode).toBe(0);
+
+    const [again] = installHarness("claude-code", {
+      homeDir: home,
+      projectDir: project,
+      scopeId: "team:pricing",
+      stopCheckpoint: true,
+    });
+    expect(actions(again as HarnessInstallReport)).toEqual(["unchanged", "unchanged"]);
+
+    uninstallHarness("claude-code", { homeDir: home, projectDir: project });
+    const after = readJson(settingsPath);
+    const afterHooks = after.hooks as Record<string, unknown[]>;
+    expect(afterHooks.Stop).toHaveLength(1);
+    expect(JSON.stringify(afterHooks.Stop?.[0])).toContain("echo user-stop");
   });
 
   test("--dry-run reports the plan and writes nothing", () => {
@@ -204,7 +282,8 @@ describe("install opencode", () => {
     const merged = readJson(path);
     expect(merged.$schema).toBe("https://example.com/custom.json");
     expect(merged.provider).toEqual({ anthropic: { options: { apiKey: "{env:ANTHROPIC_API_KEY}" } } });
-    expect(merged.plugin).toEqual(["@other/existing-plugin", "@mocaos/cortex-opencode"]);
+    expect(merged.plugins).toEqual(["@other/existing-plugin", "@mocaos/cortex-opencode"]);
+    expect(merged.plugin).toBeUndefined();
     expect(merged.skills).toEqual([".opencode/skills", "./team-skills"]);
     const servers = (merged.mcp as Record<string, Record<string, unknown>>).servers as Record<
       string,
@@ -212,7 +291,19 @@ describe("install opencode", () => {
     >;
     expect(servers.github).toEqual({ type: "remote", url: "https://example.com/github/mcp" });
     expect(servers.cortex?.headers).toEqual({ "X-API-Key": "{env:CORTEX_API_KEY}" });
-    expect(servers["cortex-local"]?.command).toEqual(["npx", "-y", "@mocaos/cortex-mcp"]);
+    expect(servers["cortex-local"]?.command).toEqual([
+      "npx",
+      "-y",
+      "@mocaos/cortex-mcp",
+      "--db",
+      join(home, ".cortex", "cortex.db"),
+      "--scope",
+      "scope:private",
+    ]);
+    const localEnv = servers["cortex-local"]?.environment as Record<string, string>;
+    expect(localEnv.CORTEX_DB).toBe(join(home, ".cortex", "cortex.db"));
+    expect(localEnv.CORTEX_SCOPE).toBe("scope:private");
+    expect("CORTEX_URL" in localEnv).toBe(false);
 
     const text = readFileSync(path, "utf8");
     const [second] = installHarness("opencode", { homeDir: home, projectDir: project });
@@ -224,7 +315,8 @@ describe("install opencode", () => {
     expect(removed.provider).toBeDefined();
     // `$schema` and skills are user config: uninstall must never remove them.
     expect(removed.$schema).toBe("https://example.com/custom.json");
-    expect(removed.plugin).toEqual(["@other/existing-plugin"]);
+    expect(removed.plugins).toEqual(["@other/existing-plugin"]);
+    expect(removed.plugin).toBeUndefined();
     expect(removed.skills).toEqual([".opencode/skills", "./team-skills"]);
     const remaining = (removed.mcp as Record<string, Record<string, unknown>>).servers as Record<
       string,
@@ -344,6 +436,7 @@ describe("install pi", () => {
       cortexUrl: "https://cortex.example.com/",
       scopeId: "scope:team_platform",
       apiKey: "cortex_rw_literal",
+      continuity: true,
     });
     const mcp = readJson(join(project, ".pi", "mcp.json"));
     const servers = mcp.mcpServers as Record<string, Record<string, unknown>>;
@@ -352,6 +445,51 @@ describe("install pi", () => {
     expect((servers["cortex-local"]?.env as Record<string, string>).CORTEX_SCOPE).toBe(
       "scope:team_platform",
     );
+    const sidecar = readJson(join(home, ".cortex", "pi-continuity.json"));
+    expect(sidecar).toMatchObject({
+      enabled: true,
+      daemonUrl: "https://cortex.example.com",
+      apiKey: "cortex_rw_literal",
+      scopedKey: "cortex_rw_literal",
+      scopeId: "scope:team_platform",
+    });
+  });
+
+  test("writes the continuity sidecar only when --continuity is passed", () => {
+    const home = tempDir("cortex-install-pi3-home-");
+    const project = tempDir("cortex-install-pi3-project-");
+    const sidecar = join(home, ".cortex", "pi-continuity.json");
+
+    installHarness("pi", { homeDir: home, projectDir: project });
+    expect(existsSync(sidecar)).toBe(false);
+
+    const [report] = installHarness("pi", {
+      homeDir: home,
+      projectDir: project,
+      continuity: true,
+    });
+    expect(report?.installed).toBe(true);
+    expect(readJson(sidecar)).toMatchObject({
+      enabled: true,
+      daemonUrl: "http://127.0.0.1:8787",
+      scopeId: "scope:private",
+    });
+    expect(readJson(sidecar)).not.toHaveProperty("apiKey");
+    expect(statSync(sidecar).mode & 0o777).toBe(0o600);
+
+    const [again] = installHarness("pi", {
+      homeDir: home,
+      projectDir: project,
+      continuity: true,
+    });
+    expect(actions(again as HarnessInstallReport)).toEqual([
+      "unchanged",
+      "unchanged",
+      "unchanged",
+    ]);
+
+    uninstallHarness("pi", { homeDir: home, projectDir: project });
+    expect(existsSync(sidecar)).toBe(false);
   });
 });
 
@@ -436,7 +574,7 @@ describe("install hermes", () => {
     chmodSync(sidecar, 0o644);
     chmodSync(statusPath, 0o644);
     const unchanged = installHarness("hermes", { homeDir: home, projectDir: project });
-    expect(unchanged[0]?.files.map((f) => f.action)).toEqual(["unchanged", "unchanged"]);
+    expect(unchanged[0]?.files.map((f) => f.action)).toEqual(HERMES_UNCHANGED_ACTIONS);
     expect(statSync(sidecar).mode & 0o777).toBe(0o600);
     expect(statSync(statusPath).mode & 0o777).toBe(0o600);
   });
@@ -518,8 +656,12 @@ describe("install hermes HERMES_HOME", () => {
         installHarness("hermes", { projectDir: project, dryRun: true }),
         "hermes",
       );
-      expect(actions(dry)).toEqual(["create", "create"]);
-      expect(dry.files.map((file) => file.path)).toEqual([sidecar, status]);
+      expect(actions(dry)).toEqual(HERMES_CREATED_ACTIONS);
+      expect(dry.files.map((file) => file.path)).toEqual([
+        sidecar,
+        status,
+        ...hermesProviderPaths(profile),
+      ]);
       expect(existsSync(sidecar)).toBe(false);
       expect(existsSync(status)).toBe(false);
     });
@@ -527,12 +669,12 @@ describe("install hermes HERMES_HOME", () => {
     withHermesHome(profile, () => {
       const [report] = installHarness("hermes", { projectDir: project });
       expect(report?.detected).toBe(true);
-      expect(actions(report as HarnessInstallReport)).toEqual(["create", "create"]);
+      expect(actions(report as HarnessInstallReport)).toEqual(HERMES_CREATED_ACTIONS);
       expect(readJson(sidecar).url).toBe("http://127.0.0.1:8787");
       expect(readJson(status).provider).toBe("cortex");
 
       const [again] = installHarness("hermes", { projectDir: project });
-      expect(actions(again as HarnessInstallReport)).toEqual(["unchanged", "unchanged"]);
+      expect(actions(again as HarnessInstallReport)).toEqual(HERMES_UNCHANGED_ACTIONS);
 
       uninstallHarness("hermes", { projectDir: project });
       // Cortex-owned keys were the only content, so the files are removed.
@@ -563,7 +705,11 @@ describe("install hermes HERMES_HOME", () => {
         hermesHome: `  ${explicit}  `,
       });
       expect(report?.detected).toBe(true);
-      expect(report?.files.map((file) => file.path)).toEqual([sidecar, status]);
+      expect(report?.files.map((file) => file.path)).toEqual([
+        sidecar,
+        status,
+        ...hermesProviderPaths(explicit),
+      ]);
       expect(readJson(sidecar).url).toBe("http://127.0.0.1:8787");
 
       expect(existsSync(hermesFiles(ambient).sidecar)).toBe(false);
@@ -604,6 +750,7 @@ describe("install hermes HERMES_HOME", () => {
       expect(report?.files.map((file) => file.path)).toEqual([
         hermesFiles(profile).sidecar,
         hermesFiles(profile).status,
+        ...hermesProviderPaths(profile),
       ]);
     });
   });
@@ -635,8 +782,12 @@ describe("install hermes HERMES_HOME", () => {
         "hermes",
       );
       const expected = hermesFiles(join(resolve(homedir()), ".hermes-slice-a2"));
-      expect(dry.files.map((file) => file.path)).toEqual([expected.sidecar, expected.status]);
-      expect(actions(dry)).toEqual(["create", "create"]);
+      expect(dry.files.map((file) => file.path)).toEqual([
+        expected.sidecar,
+        expected.status,
+        ...hermesProviderPaths(join(resolve(homedir()), ".hermes-slice-a2")),
+      ]);
+      expect(actions(dry)).toEqual(HERMES_CREATED_ACTIONS);
       expect(existsSync(expected.sidecar)).toBe(false);
       expect(existsSync(join(literalTilde, ".hermes-slice-a2", "cortex.json"))).toBe(false);
     });
@@ -774,6 +925,7 @@ describe("cortex install CLI", () => {
     expect(existsSync(join(project, "opencode.json"))).toBe(true);
     const remaining = readJson(join(project, "opencode.json"));
     expect(remaining.mcp).toBeUndefined();
+    expect(remaining.plugins).toBeUndefined();
     expect(remaining.plugin).toBeUndefined();
     expect(remaining.skills).toEqual([".opencode/skills"]);
     expect(remaining.$schema).toBe("https://opencode.ai/config.json");

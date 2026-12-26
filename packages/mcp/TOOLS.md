@@ -525,6 +525,12 @@ Propose a belief derived from existing evidence or beliefs. Required: `operation
         "contentHash": {
           "type": "string"
         },
+        "revision": {
+          "type": "string"
+        },
+        "revisionStatus": {
+          "type": "string"
+        },
         "page": {
           "type": "integer",
           "minimum": 1
@@ -602,7 +608,10 @@ Propose a belief derived from existing evidence or beliefs. Required: `operation
           "type": "string"
         },
         "quote": {
-          "type": "string",
+          "type": [
+            "string",
+            "null"
+          ],
           "minLength": 1,
           "maxLength": 2000
         },
@@ -887,6 +896,24 @@ Propose a belief derived from existing evidence or beliefs. Required: `operation
         },
         "instruction": {
           "const": false
+        },
+        "authoritative": {
+          "type": "boolean"
+        },
+        "provenance": {
+          "enum": [
+            "authoritative",
+            "caller_simulation"
+          ]
+        },
+        "mode": {
+          "enum": [
+            "authoritative",
+            "simulation"
+          ]
+        },
+        "simulation": {
+          "type": "boolean"
         }
       },
       "additionalProperties": false
@@ -1475,6 +1502,12 @@ Retract knowledge by exactly one target, always with a `reason`: `evidence_id` (
         "contentHash": {
           "type": "string"
         },
+        "revision": {
+          "type": "string"
+        },
+        "revisionStatus": {
+          "type": "string"
+        },
         "page": {
           "type": "integer",
           "minimum": 1
@@ -1552,7 +1585,10 @@ Retract knowledge by exactly one target, always with a `reason`: `evidence_id` (
           "type": "string"
         },
         "quote": {
-          "type": "string",
+          "type": [
+            "string",
+            "null"
+          ],
           "minLength": 1,
           "maxLength": 2000
         },
@@ -1837,6 +1873,24 @@ Retract knowledge by exactly one target, always with a `reason`: `evidence_id` (
         },
         "instruction": {
           "const": false
+        },
+        "authoritative": {
+          "type": "boolean"
+        },
+        "provenance": {
+          "enum": [
+            "authoritative",
+            "caller_simulation"
+          ]
+        },
+        "mode": {
+          "enum": [
+            "authoritative",
+            "simulation"
+          ]
+        },
+        "simulation": {
+          "type": "boolean"
         }
       },
       "additionalProperties": false
@@ -2139,7 +2193,7 @@ Retract knowledge by exactly one target, always with a `reason`: `evidence_id` (
 
 **Behaviour:** read-only · additive · idempotent
 
-Read-only, scope-filtered graph inspection; `mode` picks the view and each mode has required companions. entity → `entity` (substring of a normalized name) returns the node and its belief ids; accepts `scope_id: "*"` or `scope_ids` and merges matching entities across every authorized scope. neighborhood → `entity` plus optional `depth` 1–3 and `limit` returns the surrounding entity/belief nodes and relation edges. why → `belief_id` returns the full derivation tree down to evidence. contested → no companion; groups contested beliefs by claim_key. stats → no companion; scope counters, accepting `scope_id: "*"` or `scope_ids` and aggregating across them. audit → no companion; verifies the Ed25519 audit chain. `entity` and `stats` default to every authorized scope; `why`, `neighborhood`, `contested` and `audit` are strictly single-scope. Optional `kind`, `min_standing` and `as_of_valid` narrow which beliefs entity, neighborhood, why and contested return.
+Read-only, scope-filtered graph inspection; `mode` picks the view and each mode has required companions. entity → `entity` (substring of a normalized name) returns the node and its belief ids; accepts `scope_id: "*"` or `scope_ids` and merges matching entities across every authorized scope. neighborhood → `entity` plus optional `depth` 1–3 and `limit` returns the surrounding entity/belief nodes and relation edges. why → `belief_id` returns the full derivation tree down to evidence. contested → no companion; groups contested beliefs by claim_key. stats → no companion; scope counters, accepting `scope_id: "*"` or `scope_ids` and aggregating across them. audit → no companion; verifies the Ed25519 audit chain. paths → `from` and `to` node ids/names returns bounded ordered edge-citing proof paths up to `max_hops` 1–4 over projected code/decision edges and ontology/co-occurrence relations, separating `weak_cooccurrence` from typed classes and never granting authority from graph inference (`ppr_skipped: "graph_starved"` on genuinely sparse graphs). `entity` and `stats` default to every authorized scope; `why`, `neighborhood`, `contested`, `audit` and `paths` are strictly single-scope. Optional `kind`, `min_standing` and `as_of_valid` narrow which beliefs entity, neighborhood, why and contested return.
 
 **Input schema**
 
@@ -2158,9 +2212,10 @@ Read-only, scope-filtered graph inspection; `mode` picks the view and each mode 
         "why",
         "contested",
         "stats",
-        "audit"
+        "audit",
+        "paths"
       ],
-      "description": "entity | neighborhood | why | contested | stats | audit — see the tool description for the companion each mode needs."
+      "description": "entity | neighborhood | why | contested | stats | audit | paths — see the tool description for the companion each mode needs."
     },
     "scope_id": {
       "type": "string",
@@ -2228,6 +2283,64 @@ Read-only, scope-filtered graph inspection; `mode` picks the view and each mode 
       "maximum": 500,
       "default": 50,
       "description": "Maximum nodes / contested groups / chain hops returned (default 50)."
+    },
+    "from": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 400,
+      "description": "Required for mode=paths: source node id or entity/symbol name."
+    },
+    "to": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 400,
+      "description": "Required for mode=paths: target node id or entity/symbol name."
+    },
+    "max_hops": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 4,
+      "description": "Hop cap for mode=paths (1–4, default 4)."
+    },
+    "max_fanout": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 64,
+      "description": "Per-node edge fanout cap for mode=paths (default 8)."
+    },
+    "max_paths": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 64,
+      "description": "Returned path cap per ranking for mode=paths (default 8)."
+    },
+    "deadline_ms": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 10000,
+      "description": "Wall-clock deadline for mode=paths in milliseconds (default 50)."
+    },
+    "include_weak": {
+      "type": "boolean",
+      "description": "Include weak_cooccurrence edges in mode=paths candidates (default true)."
+    },
+    "damping": {
+      "type": "number",
+      "minimum": 0,
+      "maximum": 0.999999,
+      "description": "OB-14 PPR damping for mode=paths (default 0.5)."
+    },
+    "min_graph_nodes": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 1000000,
+      "description": "Sparse-graph guard minimum live nodes for mode=paths PPR (default 64)."
+    },
+    "min_mention_coverage": {
+      "type": "number",
+      "minimum": 0,
+      "maximum": 1,
+      "description": "Sparse-graph guard minimum mention coverage for mode=paths PPR (default 0.05)."
     }
   }
 }
@@ -2422,6 +2535,507 @@ Read-only, scope-filtered graph inspection; `mode` picks the view and each mode 
         }
       }
     },
+    "path_from": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "path_to": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "paths": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "nodes",
+          "edges",
+          "hops",
+          "supportScore",
+          "minEdgeWeight",
+          "weakestEdgeClass",
+          "evidenceIds",
+          "grantsAuthority",
+          "authorityBasis",
+          "authorityEvidenceIds"
+        ],
+        "additionalProperties": true,
+        "properties": {
+          "nodes": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "edges": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": [
+                "from",
+                "predicate",
+                "to",
+                "edgeClass",
+                "evidenceId",
+                "locator",
+                "quote"
+              ],
+              "additionalProperties": true,
+              "properties": {
+                "from": {
+                  "type": "string"
+                },
+                "predicate": {
+                  "type": "string"
+                },
+                "to": {
+                  "type": "string"
+                },
+                "edgeClass": {
+                  "enum": [
+                    "explicit_decision_binding",
+                    "typed_code",
+                    "typed_ontology",
+                    "weak_cooccurrence"
+                  ]
+                },
+                "evidenceId": {
+                  "type": "string"
+                },
+                "locator": {
+                  "type": "object",
+                  "additionalProperties": true
+                },
+                "quote": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "hops": {
+            "type": "integer"
+          },
+          "supportScore": {
+            "type": "number"
+          },
+          "minEdgeWeight": {
+            "type": "number"
+          },
+          "weakestEdgeClass": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "enum": [
+              "explicit_decision_binding",
+              "typed_code",
+              "typed_ontology",
+              "weak_cooccurrence",
+              null
+            ]
+          },
+          "evidenceIds": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "grantsAuthority": {
+            "type": "boolean"
+          },
+          "authorityBasis": {
+            "enum": [
+              "explicit_decision_binding",
+              "none"
+            ]
+          },
+          "authorityEvidenceIds": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        }
+      }
+    },
+    "shortest_path": {
+      "oneOf": [
+        {
+          "type": "object",
+          "required": [
+            "nodes",
+            "edges",
+            "hops",
+            "supportScore",
+            "minEdgeWeight",
+            "weakestEdgeClass",
+            "evidenceIds",
+            "grantsAuthority",
+            "authorityBasis",
+            "authorityEvidenceIds"
+          ],
+          "additionalProperties": true,
+          "properties": {
+            "nodes": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "edges": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "required": [
+                  "from",
+                  "predicate",
+                  "to",
+                  "edgeClass",
+                  "evidenceId",
+                  "locator",
+                  "quote"
+                ],
+                "additionalProperties": true,
+                "properties": {
+                  "from": {
+                    "type": "string"
+                  },
+                  "predicate": {
+                    "type": "string"
+                  },
+                  "to": {
+                    "type": "string"
+                  },
+                  "edgeClass": {
+                    "enum": [
+                      "explicit_decision_binding",
+                      "typed_code",
+                      "typed_ontology",
+                      "weak_cooccurrence"
+                    ]
+                  },
+                  "evidenceId": {
+                    "type": "string"
+                  },
+                  "locator": {
+                    "type": "object",
+                    "additionalProperties": true
+                  },
+                  "quote": {
+                    "type": "string"
+                  }
+                }
+              }
+            },
+            "hops": {
+              "type": "integer"
+            },
+            "supportScore": {
+              "type": "number"
+            },
+            "minEdgeWeight": {
+              "type": "number"
+            },
+            "weakestEdgeClass": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "enum": [
+                "explicit_decision_binding",
+                "typed_code",
+                "typed_ontology",
+                "weak_cooccurrence",
+                null
+              ]
+            },
+            "evidenceIds": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "grantsAuthority": {
+              "type": "boolean"
+            },
+            "authorityBasis": {
+              "enum": [
+                "explicit_decision_binding",
+                "none"
+              ]
+            },
+            "authorityEvidenceIds": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            }
+          }
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "shortest_paths": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "nodes",
+          "edges",
+          "hops",
+          "supportScore",
+          "minEdgeWeight",
+          "weakestEdgeClass",
+          "evidenceIds",
+          "grantsAuthority",
+          "authorityBasis",
+          "authorityEvidenceIds"
+        ],
+        "additionalProperties": true,
+        "properties": {
+          "nodes": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "edges": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": [
+                "from",
+                "predicate",
+                "to",
+                "edgeClass",
+                "evidenceId",
+                "locator",
+                "quote"
+              ],
+              "additionalProperties": true,
+              "properties": {
+                "from": {
+                  "type": "string"
+                },
+                "predicate": {
+                  "type": "string"
+                },
+                "to": {
+                  "type": "string"
+                },
+                "edgeClass": {
+                  "enum": [
+                    "explicit_decision_binding",
+                    "typed_code",
+                    "typed_ontology",
+                    "weak_cooccurrence"
+                  ]
+                },
+                "evidenceId": {
+                  "type": "string"
+                },
+                "locator": {
+                  "type": "object",
+                  "additionalProperties": true
+                },
+                "quote": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "hops": {
+            "type": "integer"
+          },
+          "supportScore": {
+            "type": "number"
+          },
+          "minEdgeWeight": {
+            "type": "number"
+          },
+          "weakestEdgeClass": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "enum": [
+              "explicit_decision_binding",
+              "typed_code",
+              "typed_ontology",
+              "weak_cooccurrence",
+              null
+            ]
+          },
+          "evidenceIds": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "grantsAuthority": {
+            "type": "boolean"
+          },
+          "authorityBasis": {
+            "enum": [
+              "explicit_decision_binding",
+              "none"
+            ]
+          },
+          "authorityEvidenceIds": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        }
+      }
+    },
+    "highest_support_paths": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "nodes",
+          "edges",
+          "hops",
+          "supportScore",
+          "minEdgeWeight",
+          "weakestEdgeClass",
+          "evidenceIds",
+          "grantsAuthority",
+          "authorityBasis",
+          "authorityEvidenceIds"
+        ],
+        "additionalProperties": true,
+        "properties": {
+          "nodes": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "edges": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": [
+                "from",
+                "predicate",
+                "to",
+                "edgeClass",
+                "evidenceId",
+                "locator",
+                "quote"
+              ],
+              "additionalProperties": true,
+              "properties": {
+                "from": {
+                  "type": "string"
+                },
+                "predicate": {
+                  "type": "string"
+                },
+                "to": {
+                  "type": "string"
+                },
+                "edgeClass": {
+                  "enum": [
+                    "explicit_decision_binding",
+                    "typed_code",
+                    "typed_ontology",
+                    "weak_cooccurrence"
+                  ]
+                },
+                "evidenceId": {
+                  "type": "string"
+                },
+                "locator": {
+                  "type": "object",
+                  "additionalProperties": true
+                },
+                "quote": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "hops": {
+            "type": "integer"
+          },
+          "supportScore": {
+            "type": "number"
+          },
+          "minEdgeWeight": {
+            "type": "number"
+          },
+          "weakestEdgeClass": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "enum": [
+              "explicit_decision_binding",
+              "typed_code",
+              "typed_ontology",
+              "weak_cooccurrence",
+              null
+            ]
+          },
+          "evidenceIds": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "grantsAuthority": {
+            "type": "boolean"
+          },
+          "authorityBasis": {
+            "enum": [
+              "explicit_decision_binding",
+              "none"
+            ]
+          },
+          "authorityEvidenceIds": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        }
+      }
+    },
+    "ppr": {
+      "type": "object",
+      "additionalProperties": true
+    },
+    "ppr_skipped": {
+      "enum": [
+        "graph_starved"
+      ]
+    },
+    "graph_starved": {
+      "type": "boolean"
+    },
+    "damping": {
+      "type": "number"
+    },
+    "tolerance": {
+      "type": "number"
+    },
+    "max_iterations": {
+      "type": "integer"
+    },
+    "path_stats": {
+      "type": "object",
+      "additionalProperties": true
+    },
     "truncated": {
       "type": "boolean"
     }
@@ -2582,6 +3196,12 @@ Read-only, scope-filtered graph inspection; `mode` picks the view and each mode 
         "contentHash": {
           "type": "string"
         },
+        "revision": {
+          "type": "string"
+        },
+        "revisionStatus": {
+          "type": "string"
+        },
         "page": {
           "type": "integer",
           "minimum": 1
@@ -2659,7 +3279,10 @@ Read-only, scope-filtered graph inspection; `mode` picks the view and each mode 
           "type": "string"
         },
         "quote": {
-          "type": "string",
+          "type": [
+            "string",
+            "null"
+          ],
           "minLength": 1,
           "maxLength": 2000
         },
@@ -2944,6 +3567,24 @@ Read-only, scope-filtered graph inspection; `mode` picks the view and each mode 
         },
         "instruction": {
           "const": false
+        },
+        "authoritative": {
+          "type": "boolean"
+        },
+        "provenance": {
+          "enum": [
+            "authoritative",
+            "caller_simulation"
+          ]
+        },
+        "mode": {
+          "enum": [
+            "authoritative",
+            "simulation"
+          ]
+        },
+        "simulation": {
+          "type": "boolean"
         }
       },
       "additionalProperties": false
@@ -3290,15 +3931,15 @@ Recall before you answer: call this before stating anything about the codebase o
       "type": "integer",
       "minimum": 1,
       "maximum": 50,
-      "default": 10,
-      "description": "Maximum items returned (1–50, default 10)."
+      "default": 8,
+      "description": "Maximum items returned (1–50, default 8)."
     },
     "max_tokens": {
       "type": "integer",
       "minimum": 200,
       "maximum": 32000,
-      "default": 4000,
-      "description": "Token budget for the recalled context (200–32000, default 4000)."
+      "default": 2000,
+      "description": "Token budget for the recalled context (200–32000, default 2000)."
     },
     "kinds": {
       "type": "array",
@@ -3359,7 +4000,24 @@ Recall before you answer: call this before stating anything about the codebase o
     "explain": {
       "type": "boolean",
       "default": false,
-      "description": "Include per-arm scoring detail in the response."
+      "description": "Include bounded content-free explanation diagnostics, including the retrieval stage trace, in the response."
+    },
+    "evidence_only": {
+      "type": "boolean",
+      "default": false,
+      "description": "Return only exact immutable evidence passages whose locators independently verify (derived beliefs and unverified citations omitted)."
+    },
+    "include_neighbors": {
+      "type": "boolean",
+      "default": false,
+      "description": "Opt-in adjacent sibling passage expansion: attach immediate active in-scope sibling chunks (chunkIndex - 1, chunkIndex + 1) from the same multi-chunk sourceUri as clearly labelled neighbor_context with exact verified locators, packed atomically from leftover maxTokens budget."
+    },
+    "ablation": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "boolean"
+      },
+      "description": "Optional per-request retrieval-lever ablation flags (absent runs tuned defaults; false disables one lever for this request)."
     },
     "rerank": {
       "type": "boolean",
@@ -3391,6 +4049,20 @@ Recall before you answer: call this before stating anything about the codebase o
         "maxLength": 512
       },
       "description": "Drop any item whose evidence source or any citation source matches one of these prefixes; exclude always wins."
+    },
+    "budget": {
+      "enum": [
+        "low",
+        "mid",
+        "high"
+      ],
+      "description": "Optional bounded-work preset mapping deterministically onto candidate, hop and rerank caps with a default deadline."
+    },
+    "deadline_ms": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 60000,
+      "description": "Optional end-to-end recall deadline in milliseconds (0–60000). Expired/aborted reads return a typed honest degraded result, never a stale cache value."
     },
     "resolution": {
       "type": "object",
@@ -3521,6 +4193,24 @@ Recall before you answer: call this before stating anything about the codebase o
           "additionalProperties": {
             "type": "string"
           }
+        },
+        "simulation": {
+          "type": "boolean"
+        },
+        "policies": {
+          "type": "array",
+          "items": {
+            "type": "object"
+          }
+        },
+        "coverage": {
+          "type": "object"
+        },
+        "registers": {
+          "type": "array",
+          "items": {
+            "type": "object"
+          }
         }
       }
     }
@@ -3612,6 +4302,41 @@ Recall before you answer: call this before stating anything about the codebase o
         "null"
       ]
     },
+    "explanation": {
+      "type": "object",
+      "description": "Bounded content-free explanation diagnostics when `explain` is true (gate eligibility, sufficiency, stage trace).",
+      "additionalProperties": true
+    },
+    "stage_trace": {
+      "type": "object",
+      "description": "Content-free Wave 59 retrieval stage trace when `explain` is true.",
+      "additionalProperties": true
+    },
+    "defaultSufficiency": {
+      "type": "object",
+      "additionalProperties": true
+    },
+    "degraded": {
+      "type": "boolean"
+    },
+    "incomplete_reason": {
+      "enum": [
+        "deadline_exceeded",
+        "aborted"
+      ]
+    },
+    "queue_wait_ms": {
+      "type": "number"
+    },
+    "stages_completed": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "served_stale": {
+      "const": false
+    },
     "resolution": {
       "$ref": "#/$defs/Resolution"
     },
@@ -3627,6 +4352,112 @@ Recall before you answer: call this before stating anything about the codebase o
     },
     "resolutionTelemetry": {
       "$ref": "#/$defs/ResolutionFetchTelemetry"
+    },
+    "authoritative": {
+      "type": "boolean"
+    },
+    "provenance": {
+      "enum": [
+        "authoritative",
+        "caller_simulation"
+      ]
+    },
+    "mode": {
+      "enum": [
+        "authoritative",
+        "simulation"
+      ]
+    },
+    "clarification_needed": {
+      "type": [
+        "object",
+        "null"
+      ],
+      "additionalProperties": true
+    },
+    "living_blocks": {
+      "type": [
+        "object",
+        "null"
+      ],
+      "additionalProperties": true
+    },
+    "qfsr": {
+      "type": [
+        "object",
+        "null"
+      ],
+      "additionalProperties": true
+    },
+    "diagnostics": {
+      "type": "object",
+      "required": [
+        "mode",
+        "simulation",
+        "authoritative",
+        "provenance",
+        "strippedOverrides",
+        "simulationOverrides"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "mode": {
+          "enum": [
+            "authoritative",
+            "simulation"
+          ]
+        },
+        "simulation": {
+          "type": "boolean"
+        },
+        "authoritative": {
+          "type": "boolean"
+        },
+        "provenance": {
+          "enum": [
+            "authoritative",
+            "caller_simulation"
+          ]
+        },
+        "strippedOverrides": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "simulationOverrides": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "ingress": {
+          "type": "string"
+        }
+      }
+    },
+    "simulation": {
+      "type": "object",
+      "required": [
+        "nonAuthoritative",
+        "provenance",
+        "callerOverrides"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "nonAuthoritative": {
+          "const": true
+        },
+        "provenance": {
+          "const": "caller_simulation"
+        },
+        "callerOverrides": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      }
     }
   },
   "$defs": {
@@ -3785,6 +4616,12 @@ Recall before you answer: call this before stating anything about the codebase o
         "contentHash": {
           "type": "string"
         },
+        "revision": {
+          "type": "string"
+        },
+        "revisionStatus": {
+          "type": "string"
+        },
         "page": {
           "type": "integer",
           "minimum": 1
@@ -3862,7 +4699,10 @@ Recall before you answer: call this before stating anything about the codebase o
           "type": "string"
         },
         "quote": {
-          "type": "string",
+          "type": [
+            "string",
+            "null"
+          ],
           "minLength": 1,
           "maxLength": 2000
         },
@@ -4147,6 +4987,24 @@ Recall before you answer: call this before stating anything about the codebase o
         },
         "instruction": {
           "const": false
+        },
+        "authoritative": {
+          "type": "boolean"
+        },
+        "provenance": {
+          "enum": [
+            "authoritative",
+            "caller_simulation"
+          ]
+        },
+        "mode": {
+          "enum": [
+            "authoritative",
+            "simulation"
+          ]
+        },
+        "simulation": {
+          "type": "boolean"
         }
       },
       "additionalProperties": false
@@ -4816,6 +5674,12 @@ Append one immutable, content-addressed, Ed25519-signed evidence record to a sco
         "contentHash": {
           "type": "string"
         },
+        "revision": {
+          "type": "string"
+        },
+        "revisionStatus": {
+          "type": "string"
+        },
         "page": {
           "type": "integer",
           "minimum": 1
@@ -4893,7 +5757,10 @@ Append one immutable, content-addressed, Ed25519-signed evidence record to a sco
           "type": "string"
         },
         "quote": {
-          "type": "string",
+          "type": [
+            "string",
+            "null"
+          ],
           "minLength": 1,
           "maxLength": 2000
         },
@@ -5178,6 +6045,24 @@ Append one immutable, content-addressed, Ed25519-signed evidence record to a sco
         },
         "instruction": {
           "const": false
+        },
+        "authoritative": {
+          "type": "boolean"
+        },
+        "provenance": {
+          "enum": [
+            "authoritative",
+            "caller_simulation"
+          ]
+        },
+        "mode": {
+          "enum": [
+            "authoritative",
+            "simulation"
+          ]
+        },
+        "simulation": {
+          "type": "boolean"
         }
       },
       "additionalProperties": false
@@ -5924,6 +6809,12 @@ Append one immutable, content-addressed, Ed25519-signed evidence record to a sco
         "contentHash": {
           "type": "string"
         },
+        "revision": {
+          "type": "string"
+        },
+        "revisionStatus": {
+          "type": "string"
+        },
         "page": {
           "type": "integer",
           "minimum": 1
@@ -6001,7 +6892,10 @@ Append one immutable, content-addressed, Ed25519-signed evidence record to a sco
           "type": "string"
         },
         "quote": {
-          "type": "string",
+          "type": [
+            "string",
+            "null"
+          ],
           "minLength": 1,
           "maxLength": 2000
         },
@@ -6286,6 +7180,24 @@ Append one immutable, content-addressed, Ed25519-signed evidence record to a sco
         },
         "instruction": {
           "const": false
+        },
+        "authoritative": {
+          "type": "boolean"
+        },
+        "provenance": {
+          "enum": [
+            "authoritative",
+            "caller_simulation"
+          ]
+        },
+        "mode": {
+          "enum": [
+            "authoritative",
+            "simulation"
+          ]
+        },
+        "simulation": {
+          "type": "boolean"
         }
       },
       "additionalProperties": false
@@ -6976,6 +7888,12 @@ Append one immutable, content-addressed, Ed25519-signed evidence record to a sco
         "contentHash": {
           "type": "string"
         },
+        "revision": {
+          "type": "string"
+        },
+        "revisionStatus": {
+          "type": "string"
+        },
         "page": {
           "type": "integer",
           "minimum": 1
@@ -7053,7 +7971,10 @@ Append one immutable, content-addressed, Ed25519-signed evidence record to a sco
           "type": "string"
         },
         "quote": {
-          "type": "string",
+          "type": [
+            "string",
+            "null"
+          ],
           "minLength": 1,
           "maxLength": 2000
         },
@@ -7338,6 +8259,24 @@ Append one immutable, content-addressed, Ed25519-signed evidence record to a sco
         },
         "instruction": {
           "const": false
+        },
+        "authoritative": {
+          "type": "boolean"
+        },
+        "provenance": {
+          "enum": [
+            "authoritative",
+            "caller_simulation"
+          ]
+        },
+        "mode": {
+          "enum": [
+            "authoritative",
+            "simulation"
+          ]
+        },
+        "simulation": {
+          "type": "boolean"
         }
       },
       "additionalProperties": false
@@ -7990,6 +8929,12 @@ Append one immutable, content-addressed, Ed25519-signed evidence record to a sco
         "contentHash": {
           "type": "string"
         },
+        "revision": {
+          "type": "string"
+        },
+        "revisionStatus": {
+          "type": "string"
+        },
         "page": {
           "type": "integer",
           "minimum": 1
@@ -8067,7 +9012,10 @@ Append one immutable, content-addressed, Ed25519-signed evidence record to a sco
           "type": "string"
         },
         "quote": {
-          "type": "string",
+          "type": [
+            "string",
+            "null"
+          ],
           "minLength": 1,
           "maxLength": 2000
         },
@@ -8352,6 +9300,24 @@ Append one immutable, content-addressed, Ed25519-signed evidence record to a sco
         },
         "instruction": {
           "const": false
+        },
+        "authoritative": {
+          "type": "boolean"
+        },
+        "provenance": {
+          "enum": [
+            "authoritative",
+            "caller_simulation"
+          ]
+        },
+        "mode": {
+          "enum": [
+            "authoritative",
+            "simulation"
+          ]
+        },
+        "simulation": {
+          "type": "boolean"
         }
       },
       "additionalProperties": false
@@ -8689,6 +9655,10 @@ Reusable operating procedures (`prompts/list`, `prompts/get`), cached `ttlMs: 30
 
 `subscriptions/listen` returns a `text/event-stream` that opens with the JSON-RPC response (carrying `subscriptionId`) and the requested `list_changed` notifications, then streams `notifications/resources/updated` whenever `cortex_record`, `cortex_assert` or `cortex_forget` mutates a scope. Each event carries `_meta["io.modelcontextprotocol/subscriptionId"]`, the scope id and the stale resource URIs; the event is a URI, never the graph, so subscribers re-read with fresh cache hints.
 
+## Compact projections
+
+`tools/list` prunes each schema's `$defs` to its exact transitive `$ref` closure (standard <= 58 KB for all eight tools). Pass `compact: true` in `tools/list` params, `x-cortex-mcp-compact: true`, or `cortex-mcp --compact` for the <= 30 KB compact projection with concise single-line descriptions and identical validation semantics. `cortex_recall` accepts `compact: true` (or the same header/flag) for a single-copy response under an all-in serialized UTF-8/4 token budget.
+
 ## Error codes
 
 Tool failures return `isError: true` with a structured body:
@@ -8696,7 +9666,8 @@ Tool failures return `isError: true` with a structured body:
 ```json
 {
   "code": "<code>",
-  "reason": "<human reason>",
+  "message": "<human message>",
+  "recoveryHint": "<actionable repair hint>",
   "retryable": false,
   "details": {}
 }

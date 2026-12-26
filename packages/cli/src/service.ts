@@ -41,6 +41,7 @@ import { fileURLToPath } from "node:url";
 import { CortexError } from "@mocaos/cortex-core";
 
 import { DEFAULT_HOST, DEFAULT_PORT } from "./version.ts";
+import { resolveServiceBackend } from "./p64-doctor.ts";
 
 /** Default unit basename; the unit file becomes `<serviceName>.service`. */
 export const DEFAULT_SERVICE_NAME = "cortex";
@@ -55,11 +56,18 @@ export const DEFAULT_SERVICE_NAME = "cortex";
 export const DEFAULT_ENV_FILE = "%h/.config/cortex/cortex.env";
 
 /** Which supervisor a call targets; chosen from `process.platform`. */
-export type ServiceBackend = "systemd" | "launchd";
+export type ServiceBackend = "systemd" | "launchd" | "windows-task-scheduler";
 
-/** `darwin` gets a LaunchAgent, every other platform the systemd user unit. */
+/**
+ * `darwin` gets a LaunchAgent, `win32` gets Task Scheduler, every other Unix
+ * platform the systemd user unit. Delegates to the shared `resolveServiceBackend`
+ * so Windows can never be mis-detected as systemd.
+ */
 export function serviceBackendFor(platform: NodeJS.Platform = process.platform): ServiceBackend {
-  return platform === "darwin" ? "launchd" : "systemd";
+  const backend = resolveServiceBackend(platform);
+  if (backend === "launchd-user") return "launchd";
+  if (backend === "windows-task-scheduler") return "windows-task-scheduler";
+  return "systemd";
 }
 
 /** The one manual activation line an operator can always run themselves. */

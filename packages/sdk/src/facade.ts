@@ -19,6 +19,7 @@ import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 
 import { CortexError, sha256Hex } from "./types.ts";
+import { normalizeSdkRecallProof } from "./p75-sdk-proof.ts";
 import type {
   BeliefRecord,
   CortexClientInterface,
@@ -39,6 +40,16 @@ import type {
 
 /** Default directory for profile databases: `~/.cortex/profiles`. */
 export const DEFAULT_PROFILE_BASE_DIR = join(homedir(), ".cortex", "profiles");
+
+/** Ergonomic profile recall presets; explicit `k`/`maxTokens`/`rerank` win. */
+export const PROFILE_RECALL_BUDGETS = {
+  low: { k: 4, maxTokens: 1024, rerank: false },
+  mid: { k: 8, maxTokens: 4096, rerank: true },
+  high: { k: 16, maxTokens: 8192, rerank: true },
+} as const satisfies Record<
+  "low" | "mid" | "high",
+  { k: number; maxTokens: number; rerank: boolean }
+>;
 
 /** Prefix every profile scope id starts with. */
 export const PROFILE_SCOPE_PREFIX = "scope:profile:";
@@ -308,15 +319,34 @@ export class CortexProfileFacade implements CortexProfile {
     options: ProfileRecallOptions = {},
   ): Promise<ProfileRecallResult> {
     await this.ensureScope();
+    let k = options.k;
+    let maxTokens = options.maxTokens;
+    let rerank = options.rerank;
+    if (options.budget !== undefined) {
+      const preset =
+        PROFILE_RECALL_BUDGETS[options.budget as keyof typeof PROFILE_RECALL_BUDGETS];
+      if (preset === undefined) {
+        throw new CortexError(
+          "invalid_request",
+          `budget must be one of low|mid|high, got ${JSON.stringify(options.budget)}`,
+        );
+      }
+      if (k === undefined) k = preset.k;
+      if (maxTokens === undefined) maxTokens = preset.maxTokens;
+      if (rerank === undefined) rerank = preset.rerank;
+    }
     const response = await this.client.recall({
       scopeId: this.scopeId,
       query: String(query ?? ""),
-      ...(options.k !== undefined ? { k: options.k } : {}),
-      ...(options.maxTokens !== undefined ? { maxTokens: options.maxTokens } : {}),
-      ...(options.rerank !== undefined ? { rerank: options.rerank } : {}),
+      ...(k !== undefined ? { k } : {}),
+      ...(maxTokens !== undefined ? { maxTokens } : {}),
+      ...(rerank !== undefined ? { rerank } : {}),
       ...(options.asOfValid !== undefined ? { asOfValid: options.asOfValid } : {}),
       ...(options.includeHistory !== undefined ? { includeHistory: options.includeHistory } : {}),
     });
+    const proof = normalizeSdkRecallProof(
+      response as unknown as Record<string, unknown>,
+    );
     return {
       status: response.status,
       items: response.items,
@@ -325,6 +355,9 @@ export class CortexProfileFacade implements CortexProfile {
       ...(response.abstentionReason !== undefined
         ? { abstentionReason: response.abstentionReason }
         : {}),
+      clarificationNeeded: proof.clarificationNeeded as ProfileRecallResult["clarificationNeeded"],
+      livingBlocks: proof.livingBlocks as ProfileRecallResult["livingBlocks"],
+      legacyServerMode: proof.legacyServerMode,
       stats: response.stats,
     };
   }

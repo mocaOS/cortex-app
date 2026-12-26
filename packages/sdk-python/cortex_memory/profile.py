@@ -30,6 +30,7 @@ from datetime import datetime, timezone
 from typing import Any, Dict, List, Mapping, Optional, Sequence
 
 from .client import CortexClient, CortexError, validate_forget_reason
+from .typed_models import _select_proof_response, recall_proof_fields
 
 __all__ = [
     "CortexProfile",
@@ -159,32 +160,40 @@ def normalize_recall(payload: Mapping[str, Any]) -> Dict[str, Any]:
     """Normalize a ``/v1/recall`` payload into the profile-shaped result.
 
     Returns ``{"status", "items", "texts", "fenced_context", "stats", "raw"}``
-    plus ``abstention_reason`` when the daemon reported one. ``"nothing_known"``
-    is preserved verbatim and never upgraded to an invented answer.
+    plus ``abstention_reason`` when the daemon reported one, and the additive
+    proof fields ``clarification_needed``, ``living_blocks`` and
+    ``legacy_server_mode``. ``"nothing_known"`` is preserved verbatim and never
+    upgraded to an invented answer.
     """
-    items = payload.get("items")
+    source = payload if isinstance(payload, Mapping) else {}
+    selected = _select_proof_response(source)
+    items = selected.get("items")
     item_list: List[Dict[str, Any]] = (
         [dict(item) for item in items if isinstance(item, Mapping)]
         if isinstance(items, list)
         else []
     )
-    status = _text_field(payload, "status") or ("ok" if item_list else "nothing_known")
-    abstention = _text_field(payload, "abstentionReason", "abstention_reason")
+    status = _text_field(selected, "status") or ("ok" if item_list else "nothing_known")
+    abstention = _text_field(selected, "abstentionReason", "abstention_reason")
     result: Dict[str, Any] = {
         "status": status,
         "items": item_list,
         "texts": [_text_field(item, "content") for item in item_list],
-        "fenced_context": _field(payload, "fencedContext", "fenced_context") or "",
-        "stats": payload.get("stats") if isinstance(payload.get("stats"), Mapping) else {},
+        "fenced_context": _field(selected, "fencedContext", "fenced_context") or "",
+        "stats": selected.get("stats") if isinstance(selected.get("stats"), Mapping) else {},
         "raw": payload,
     }
     if abstention:
         result["abstention_reason"] = abstention
-    if isinstance(payload.get("resolution"), Mapping):
-        result["resolution"] = dict(payload["resolution"])
+    if isinstance(selected.get("resolution"), Mapping):
+        result["resolution"] = dict(selected["resolution"])
     for key in ("resolutionSubject", "resolutionCandidateIds", "resolutionTelemetry"):
-        if payload.get(key) is not None:
-            result[key] = payload.get(key)
+        if selected.get(key) is not None:
+            result[key] = selected[key]
+    clarification_needed, living_blocks, legacy_server_mode = recall_proof_fields(source)
+    result["clarification_needed"] = clarification_needed
+    result["living_blocks"] = living_blocks
+    result["legacy_server_mode"] = legacy_server_mode
     return result
 
 
@@ -380,6 +389,7 @@ class CortexProfile:
         self,
         query: str,
         *,
+        budget: Optional[str] = None,
         k: Optional[int] = None,
         max_tokens: Optional[int] = None,
         rerank: Optional[bool] = None,
@@ -389,17 +399,33 @@ class CortexProfile:
 
         A profile is **one named scope**, so the recall is strictly pinned to
         ``self.scope_id``: it never widens to the client's other scopes even when
-        the client is unpinned. Returns ``{"status", "items", "texts",
-        "fenced_context", "abstention_reason", "stats", "raw"}``;
-        ``status == "nothing_known"`` is never upgraded to an invented answer.
+        the client is unpinned. ``budget`` is the ergonomic ``low|mid|high``
+        preset (explicit ``k`` / ``max_tokens`` / ``rerank`` win). Returns
+        ``{"status", "items", "texts", "fenced_context", "abstention_reason",
+        "stats", "raw"}``; ``status == "nothing_known"`` is never upgraded to
+        an invented answer.
         """
         self._ensure_scope()
+        params: Dict[str, Any] = {
+            "k": k,
+            "max_tokens": max_tokens,
+            "rerank": rerank,
+        }
+        if budget is not None:
+            from .async_client import resolve_budget  # lazy: avoids import cycle
+
+            params = resolve_budget(
+                budget,
+                k=k,
+                max_tokens=max_tokens,
+                rerank=rerank,
+            )
         payload = self.client.recall(
             str(query or ""),
             scope=self.scope_id,
-            k=k,
-            max_tokens=max_tokens,
-            rerank=rerank,
+            k=params["k"],
+            max_tokens=params["max_tokens"],
+            rerank=params["rerank"],
             as_of_valid=as_of_valid,
         )
         return normalize_recall(payload)

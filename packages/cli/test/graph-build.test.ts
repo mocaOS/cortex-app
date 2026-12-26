@@ -56,6 +56,7 @@ async function startServer(options: { apiKey?: string } = {}): Promise<Runtime> 
     port: 0,
     host: "127.0.0.1",
     defaultScopeId: DEFAULT_PRIVATE_SCOPE_ID,
+    mcpSurface: "legacy-extended",
     ...(options.apiKey ? { apiKey: options.apiKey } : {}),
   });
   servers.push(server);

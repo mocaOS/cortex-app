@@ -10,6 +10,12 @@
 import { readFileSync, statSync } from "node:fs";
 
 import {
+  attachCanonicalRecallProofFields,
+  validateCanonicalQuoteObjects,
+  validateCanonicalScopeIdStrict,
+} from "./p75-proof-projection.ts";
+
+import {
   ALL_SCOPES_WILDCARD,
   CortexError,
   DEFAULT_PRIVATE_SCOPE_ID,
@@ -18,9 +24,12 @@ import {
   effectiveAuthorityPolicy,
   extractEvidenceLocator,
   formatEvidenceLocator,
+  formatNeighborContextLines,
   normalizeValueKey,
   parseSourceFilter,
+  projectQfsrEnvelope,
   recallItemMatchesSourceFilter,
+  sanitizeResolutionRequestOptions,
   sha256Hex,
   type BeliefKind,
   type BeliefRecord,
@@ -40,6 +49,10 @@ import {
 
 import { CITATION_CAUSE_CODES, ToolError, toToolError } from "./errors.ts";
 import {
+  resolveEffectiveMcpRerank,
+  type McpRerankDefaultState,
+} from "./startup-models.ts";
+import {
   digest,
   estimateTokens,
   fence,
@@ -53,6 +66,8 @@ export interface ToolContext {
   engine: CortexEngine;
   signer: PrincipalKeypair;
   defaultScopeId?: string;
+  /** Startup model-stack rerank default; omitted derives from `engine.reranker`. */
+  rerankDefault?: McpRerankDefaultState;
   /**
    * Caller's scope allowlist (`cortex/multi-scope@1` R2/R3/R4).
    *
@@ -134,6 +149,20 @@ function scopeOf(ctx: ToolContext, args: Args): string {
         details: { scope_id: requested },
       });
     }
+    const scopeCheck = validateCanonicalScopeIdStrict(requested);
+    if (!scopeCheck.ok) {
+      throw new ToolError(
+        "invalid_argument",
+        scopeCheck.message ?? "scope_id is not canonical",
+        {
+          details: {
+            code: scopeCheck.code,
+            field: "scope_id",
+            scope_id: requested,
+          },
+        },
+      );
+    }
     if (!callerAllowsScope(ctx, requested)) {
       throw new ToolError("scope_violation", `scope ${requested} is outside the caller's allowed scopes`, {
         details: { scope_id: requested, allowed_scopes: [...(ctx.allowedScopes ?? [])] },
@@ -196,6 +225,44 @@ function resolveMcpReadScopes(
   const rawScopeId = args.scope_id;
   const rawScopeIds = args.scope_ids;
 
+  if (rawScopeId !== undefined) {
+    const scopeCheck = validateCanonicalScopeIdStrict(rawScopeId, {
+      allowWildcard: true,
+    });
+    if (!scopeCheck.ok) {
+      throw new ToolError(
+        "invalid_argument",
+        scopeCheck.message ?? "scope_id is not canonical",
+        {
+          details: {
+            code: scopeCheck.code,
+            field: "scope_id",
+            scope_id: rawScopeId,
+          },
+        },
+      );
+    }
+  }
+  if (Array.isArray(rawScopeIds)) {
+    for (const entry of rawScopeIds) {
+      const scopeCheck = validateCanonicalScopeIdStrict(entry, {
+        allowWildcard: true,
+      });
+      if (!scopeCheck.ok) {
+        throw new ToolError(
+          "invalid_argument",
+          scopeCheck.message ?? "scope_ids entry is not canonical",
+          {
+            details: {
+              code: scopeCheck.code,
+              field: "scope_ids",
+              scope_id: entry,
+            },
+          },
+        );
+      }
+    }
+  }
   if (rawScopeId !== undefined && rawScopeIds !== undefined) {
     throw new ToolError("invalid_argument", "scope_id cannot be combined with scope_ids", {
       details: { scope_id: rawScopeId, scope_ids: rawScopeIds },
@@ -622,6 +689,32 @@ async function record(ctx: ToolContext, args: Args): Promise<ToolOutcome> {
 // ---------------------------------------------------------------------------
 
 async function assert(ctx: ToolContext, args: Args): Promise<ToolOutcome> {
+  const quoteCheck = validateCanonicalQuoteObjects(args.quotes);
+  if (!quoteCheck.ok) {
+    throw new ToolError(
+      "invalid_argument",
+      quoteCheck.message ?? quoteCheck.code ?? "quotes are not canonical quote objects",
+      {
+        details: {
+          code: quoteCheck.code,
+          cause: quoteCheck.code,
+          field: "quotes",
+        },
+      },
+    );
+  }
+  if (args.quotes !== undefined && !Array.isArray(args.quotes)) {
+    throw new ToolError(
+      "invalid_argument",
+      "quotes must be an array of { evidence_id, quote } objects",
+      { details: { code: "invalid_quotes", field: "quotes" } },
+    );
+  }
+  if (Array.isArray(args.quotes) && args.quotes.length > 32) {
+    throw new ToolError("invalid_argument", "quotes accepts at most 32 entries", {
+      details: { code: "too_many_quotes", field: "quotes" },
+    });
+  }
   const scopeId = scopeOf(ctx, args);
   const replayed = findReplay(ctx, "cortex_assert", scopeId, args);
   if (replayed) return { structuredContent: replayed };
@@ -781,10 +874,22 @@ const CHANGE_OF_EVENT: Record<string, string> = {
 
 async function recall(ctx: ToolContext, args: Args): Promise<ToolOutcome> {
   const resolutionRaw = args.resolution;
-  const resolution =
+  const rawResolution =
     resolutionRaw !== undefined && resolutionRaw !== null
       ? (resolutionRaw as Record<string, unknown>)
       : undefined;
+  const sanitizedResolution =
+    rawResolution !== undefined
+      ? sanitizeResolutionRequestOptions(rawResolution, { ingress: "mcp" })
+      : undefined;
+  const resolution =
+    sanitizedResolution !== undefined
+      ? ((sanitizedResolution.request ?? rawResolution) as Record<string, unknown>)
+      : undefined;
+  const rerankDecision = resolveEffectiveMcpRerank(
+    typeof args.rerank === "boolean" ? args.rerank : undefined,
+    ctx.rerankDefault ?? { active: Boolean(ctx.engine.reranker) },
+  );
   const scopes = resolveMcpReadScopes(ctx, args, resolution !== undefined);
   const asOfRecordedMs = parseTime(args.as_of_recorded as string | null | undefined) ?? ctx.engine.now();
   let resolutionScopeIds = scopes.scopeIds;
@@ -802,8 +907,8 @@ async function recall(ctx: ToolContext, args: Args): Promise<ToolOutcome> {
     }
   }
   const query = requireString(args, "query");
-  const k = (args.k as number | undefined) ?? 10;
-  const maxTokens = (args.max_tokens as number | undefined) ?? 4000;
+  const k = (args.k as number | undefined) ?? 8;
+  const maxTokens = (args.max_tokens as number | undefined) ?? 2000;
   const includeEvidence = (args.include_evidence as boolean | undefined) ?? true;
   const includeBeliefs = (args.include_beliefs as boolean | undefined) ?? true;
   const kinds = args.kinds as string[] | undefined;
@@ -873,7 +978,7 @@ async function recall(ctx: ToolContext, args: Args): Promise<ToolOutcome> {
       fused_with: ["rrf_k60", "recency_pm10", "standing_pm5"],
       scopes_queried: [] as string[],
     };
-    const structuredContent = {
+    let structuredContent: Record<string, unknown> = {
       status: "nothing_known" as const,
       k,
       recall_id: handle("rc", { query, scope_id: ALL_SCOPES_WILDCARD, k, ids: [] }),
@@ -890,7 +995,10 @@ async function recall(ctx: ToolContext, args: Args): Promise<ToolOutcome> {
         ? { resolutionSubject: resolution["subject"] }
         : {}),
     };
-    return { structuredContent, text: renderJson({ status: structuredContent.status, stats, resolution: resolutionObj }) };
+    if (sanitizedResolution !== undefined) {
+      structuredContent = sanitizedResolution.stampResult(structuredContent);
+    }
+    return { structuredContent, text: renderJson({ status: structuredContent.status, stats, resolution: structuredContent.resolution }) };
   }
 
   // R3 — an authorized set that is empty is answered honestly, never widened.
@@ -950,9 +1058,21 @@ async function recall(ctx: ToolContext, args: Args): Promise<ToolOutcome> {
     includeHistory: (args.include_history as boolean | undefined) ?? false,
     asOfValid: parseTime(args.as_of_valid as string | null | undefined),
     asOfRecorded: parseTime(args.as_of_recorded as string | null | undefined),
-    ...(args.rerank === true ? { rerank: true } : {}),
+    rerank: rerankDecision.rerank,
+    ...(args.evidence_only === true ? { evidenceOnly: true } : {}),
+    ...(args.include_neighbors === true ? { includeNeighbors: true } : {}),
+    ...(args.explain === true ? { explain: true } : {}),
+    ...(args.ablation !== undefined && args.ablation !== null && typeof args.ablation === "object"
+      ? { ablation: args.ablation as import("@mocaos/cortex-core").RecallAblationFlags }
+      : {}),
     ...(resolution !== undefined
       ? { resolution: resolution as unknown as import("@mocaos/cortex-core").ResolutionRequest }
+      : {}),
+    ...(args.budget === "low" || args.budget === "mid" || args.budget === "high"
+      ? { budget: args.budget as "low" | "mid" | "high" }
+      : {}),
+    ...(typeof args.deadline_ms === "number" && Number.isFinite(args.deadline_ms)
+      ? { deadlineMs: Math.max(0, Math.min(60_000, Math.floor(args.deadline_ms))) }
       : {}),
   };
 
@@ -1034,11 +1154,15 @@ async function recall(ctx: ToolContext, args: Args): Promise<ToolOutcome> {
               metadata: citationEvidence.metadata,
             })
           : undefined);
+      const quote =
+        typeof citation.quote === "string" && citation.quote.length > 0
+          ? citation.quote
+          : null;
       return {
         evidence_id: citation.evidenceId,
-        quote: citation.quote ?? "",
-        quote_digest: citation.contentHash,
-        verified_at: citation.quote ? iso(ctx.engine.now()) : null,
+        quote,
+        quote_digest: citation.quoteDigest ?? citation.contentHash,
+        verified_at: citation.verifiedAt ?? null,
         offset: null,
         source_uri: citation.sourceUri ?? null,
         source_class: citationEvidence?.sourceClass ?? "human_document",
@@ -1061,6 +1185,9 @@ async function recall(ctx: ToolContext, args: Args): Promise<ToolOutcome> {
       invalid_at: iso(item.invalidAt ?? belief?.invalidAt),
       recorded_at: iso(item.recordedAt) ?? iso(ctx.engine.now()),
       ...(locator ? { locator, locator_label: formatEvidenceLocator(locator) } : {}),
+      ...(item.neighbors !== undefined && item.neighbors.length > 0
+        ? { neighbors: item.neighbors }
+        : {}),
       citations: wireCitations,
       derived_from: item.derivedFrom ?? [],
       contested_alternatives: (item.contestedAlternatives ?? []).map((alternative) => ({
@@ -1110,9 +1237,19 @@ async function recall(ctx: ToolContext, args: Args): Promise<ToolOutcome> {
   const status: "ok" | "nothing_known" | "partial" =
     wireItems.length === 0 ? "nothing_known" : filtered ? "partial" : "ok";
 
-  const evidenceTokens = wireItems
-    .filter((item) => item.type === "evidence")
-    .reduce((sum, item) => sum + estimateTokens(item.text), 0);
+  const neighborTokens = items.reduce(
+    (sum, item) =>
+      sum +
+      (item.neighbors ?? []).reduce(
+        (inner, neighbor) => inner + estimateTokens(neighbor.quote),
+        0,
+      ),
+    0,
+  );
+  const evidenceTokens =
+    wireItems
+      .filter((item) => item.type === "evidence")
+      .reduce((sum, item) => sum + estimateTokens(item.text), 0) + neighborTokens;
   const beliefTokens = wireItems
     .filter((item) => item.type === "belief")
     .reduce((sum, item) => sum + estimateTokens(item.text), 0);
@@ -1156,6 +1293,9 @@ async function recall(ctx: ToolContext, args: Args): Promise<ToolOutcome> {
     ...(response.stats.crossScopeScoring !== undefined
       ? { cross_scope_scoring: response.stats.crossScopeScoring }
       : {}),
+    ...(response.stats.neighborsIncluded !== undefined
+      ? { neighbors_included: response.stats.neighborsIncluded }
+      : {}),
   };
 
   const storeSeq = scopesQueried.reduce(
@@ -1170,24 +1310,28 @@ async function recall(ctx: ToolContext, args: Args): Promise<ToolOutcome> {
   // Single-scope recall keeps the pre-multi-scope fence bytes; every
   // multi-scope / wildcard / default read stamps `scope=<id>` on each line.
   const multiScopeRead = !scopes.isExplicitSingle;
+  const neighborLines = items.flatMap((item) =>
+    formatNeighborContextLines(item, { multiScopeStyle: multiScopeRead }),
+  );
   const fencedContext =
     status === "nothing_known"
       ? ""
       : fence(
-          wireItems
-            .map(
+          [
+            ...wireItems.map(
               (item) =>
                 `[${item.type} ${item.id}${multiScopeRead ? ` scope=${item.scope_id}` : ""}` +
                 ` score=${item.score.fused.toFixed(2)}` +
                 `${item.standing ? ` standing=${item.standing}` : ""}] ${item.text}`,
-            )
-            .join("\n"),
+            ),
+            ...neighborLines,
+          ].join("\n"),
         );
 
   const singleScopeId = scopes.scopeIds.length === 1 ? scopes.scopeIds[0] : undefined;
   const singleScope = singleScopeId ? ctx.engine.getScope(singleScopeId) : undefined;
 
-  const structuredContent = {
+  let structuredContent: Record<string, unknown> = {
     status,
     k,
     recall_id: handle("rc", {
@@ -1204,6 +1348,11 @@ async function recall(ctx: ToolContext, args: Args): Promise<ToolOutcome> {
     scope_facets: scopeFacets,
     stats,
     next_watch_cursor: `w:${Math.max(maxDeltaSeq, storeSeq)}`,
+    ...(response.explanation !== undefined ? { explanation: response.explanation } : {}),
+    ...(response.stageTrace !== undefined ? { stage_trace: response.stageTrace } : {}),
+    ...(response.defaultSufficiency !== undefined
+      ? { defaultSufficiency: response.defaultSufficiency }
+      : {}),
     ...(response.resolution !== undefined ? { resolution: response.resolution } : {}),
     ...(response.resolutionSubject !== undefined
       ? { resolutionSubject: response.resolutionSubject }
@@ -1214,10 +1363,48 @@ async function recall(ctx: ToolContext, args: Args): Promise<ToolOutcome> {
     ...(response.resolutionTelemetry !== undefined
       ? { resolutionTelemetry: response.resolutionTelemetry }
       : {}),
+    ...(response.authoritative !== undefined ? { authoritative: response.authoritative } : {}),
+    ...(response.provenance !== undefined ? { provenance: response.provenance } : {}),
+    ...(response.mode !== undefined ? { mode: response.mode } : {}),
+    ...(response.diagnostics !== undefined ? { diagnostics: response.diagnostics } : {}),
+    ...(response.simulation !== undefined ? { simulation: response.simulation } : {}),
+    ...(response.degraded === true
+      ? {
+          degraded: true,
+          incomplete_reason: response.incompleteReason,
+          queue_wait_ms: response.queueWaitMs ?? 0,
+          stages_completed: response.stagesCompleted ?? [],
+          served_stale: false as const,
+        }
+      : {}),
   };
+  if (sanitizedResolution !== undefined) {
+    structuredContent = sanitizedResolution.stampResult(structuredContent);
+  }
+  const qfsrDecision = response.explanation?.qfsrDecision;
+  if (qfsrDecision !== undefined) {
+    structuredContent.qfsr = projectQfsrEnvelope(qfsrDecision, {
+      compact: false,
+    });
+  }
+  structuredContent = attachCanonicalRecallProofFields(structuredContent, response);
   return {
     structuredContent,
-    text: fencedContext || renderJson({ status, stats, ...(response.resolution !== undefined ? { resolution: response.resolution } : {}) }),
+    text:
+      fencedContext ||
+      renderJson({
+        status,
+        stats,
+        ...(structuredContent.resolution !== undefined
+          ? { resolution: structuredContent.resolution }
+          : {}),
+        ...(structuredContent.clarification_needed !== undefined
+          ? { clarification_needed: structuredContent.clarification_needed }
+          : {}),
+        ...(structuredContent.living_blocks !== undefined
+          ? { living_blocks: structuredContent.living_blocks }
+          : {}),
+      }),
   };
 }
 
@@ -1310,7 +1497,7 @@ function flattenWhy(
           type: "evidence",
           depth: depth + 1,
           relationship: "derived_from",
-          evidence_quote: null,
+          evidence_quote: parent.evidence?.quote ?? null,
           integrity_level: engine.getEvidence(parent.parentId)?.integrity ?? "agent_derived",
         });
       } else if (parent.node) {
@@ -1607,6 +1794,91 @@ function graph(ctx: ToolContext, args: Args): ToolOutcome {
     ...(multiRead ? { scopes_queried: [...scopeIds] } : {}),
     truncated: false,
   };
+
+  if (mode === "paths") {
+    const from = requireString(args, "from");
+    const to = requireString(args, "to");
+    let result;
+    try {
+      result = ctx.engine.findEvidencePaths(scopeId, {
+        from,
+        to,
+        ...(typeof args.max_hops === "number" ? { maxHops: args.max_hops } : {}),
+        ...(typeof args.max_fanout === "number" ? { maxFanout: args.max_fanout } : {}),
+        ...(typeof args.max_paths === "number" ? { maxPaths: args.max_paths } : {}),
+        ...(typeof args.deadline_ms === "number" ? { deadlineMs: args.deadline_ms } : {}),
+        ...(typeof args.include_weak === "boolean"
+          ? { includeWeakCooccurrence: args.include_weak }
+          : {}),
+        ...(typeof args.damping === "number" ? { damping: args.damping } : {}),
+        ...(typeof args.min_graph_nodes === "number"
+          ? { minGraphNodes: args.min_graph_nodes }
+          : {}),
+        ...(typeof args.min_mention_coverage === "number"
+          ? { minMentionCoverage: args.min_mention_coverage }
+          : {}),
+      });
+    } catch (error) {
+      throw toToolError(error);
+    }
+    const serializePath = (path: {
+      nodes: string[];
+      edges: ReadonlyArray<unknown>;
+      hops: number;
+      supportScore: number;
+      minEdgeWeight: number;
+      weakestEdgeClass: string | null;
+      evidenceIds: string[];
+      grantsAuthority: boolean;
+      authorityBasis: string;
+      authorityEvidenceIds: string[];
+    }) => ({
+      nodes: [...path.nodes],
+      edges: path.edges.map((edge) => ({ ...(edge as Record<string, unknown>) })),
+      hops: path.hops,
+      supportScore: path.supportScore,
+      minEdgeWeight: path.minEdgeWeight,
+      weakestEdgeClass: path.weakestEdgeClass,
+      evidenceIds: [...path.evidenceIds],
+      grantsAuthority: path.grantsAuthority,
+      authorityBasis: path.authorityBasis,
+      authorityEvidenceIds: [...path.authorityEvidenceIds],
+    });
+    return {
+      structuredContent: {
+        ...base,
+        mode: "paths",
+        path_from: [...result.resolvedFrom],
+        path_to: [...result.resolvedTo],
+        paths: result.highestSupportPaths.map(serializePath),
+        shortest_path: result.shortestPath ? serializePath(result.shortestPath) : null,
+        shortest_paths: result.shortestPaths.map(serializePath),
+        highest_support_paths: result.highestSupportPaths.map(serializePath),
+        ppr: {
+          ranked: result.ppr.ranked,
+          iterations: result.ppr.iterations,
+          converged: result.ppr.converged,
+          damping: result.ppr.damping,
+          tolerance: result.ppr.tolerance,
+          maxIterations: result.ppr.maxIterations,
+          nodeCount: result.ppr.nodeCount,
+          mentionCoverage: result.ppr.mentionCoverage,
+          graphStarved: result.ppr.graphStarved,
+          ...(result.ppr.pprSkipped !== undefined ? { pprSkipped: result.ppr.pprSkipped } : {}),
+          starvedReasons: [...result.ppr.starvedReasons],
+          grantsAuthority: result.ppr.grantsAuthority,
+          tieBreak: result.ppr.tieBreak,
+        },
+        ...(result.pprSkipped !== undefined ? { ppr_skipped: result.pprSkipped } : {}),
+        graph_starved: result.graphStarved,
+        damping: result.damping,
+        tolerance: result.tolerance,
+        max_iterations: result.maxIterations,
+        path_stats: result.stats,
+        truncated: result.stats.truncated,
+      },
+    };
+  }
 
   if (mode === "entity") {
     const needle = requireString(args, "entity").trim().toLowerCase();

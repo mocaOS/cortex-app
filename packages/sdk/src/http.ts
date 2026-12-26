@@ -91,6 +91,10 @@ import {
   type ArchiveBySourceInput,
   type ArchiveEvidenceOptions,
   type AssertInput,
+  type AuthorDecisionInput,
+  type AuthorDecisionResult,
+  type RevokeDecisionInput,
+  type RevokeDecisionResult,
   type CommunitySearchOptions,
   type CompileSkillRequest,
   type ConnectGitSourceInput,
@@ -103,8 +107,11 @@ import {
   type ConnectorVerifyResult,
   type CortexClientInterface,
   type CortexHealth,
+  type ContinuityGrantsListResponse,
   type CortexHttpOptions,
   type CortexProfile,
+  type GrantContinuityInput,
+  type GrantContinuityResponse,
   type CreateConnectorSourceInput,
   type CreatePageInput,
   type CreateWebhookInput,
@@ -1312,6 +1319,77 @@ export class CortexHttpClient implements CortexClientInterface {
     return this.deleteCapture(request);
   }
 
+  /**
+   * `POST /v1/continuity/grants` — create/validate one explicit scoped
+   * recipient grant and grant continuity access to sender + recipient.
+   *
+   * Accepts either a grant request object, an exact `cortex/recipient-grant@1`
+   * payload, or the positional `(scopeId, recipientPrincipalId, options)`
+   * form. When no sender is supplied the daemon binds the authenticated key's
+   * principal as sender. Bounded TTL and `approvalAuthorityTransferred: false`
+   * are enforced server-side via `validateRecipientGrant`.
+   */
+  async grantContinuity(
+    input: GrantContinuityInput | string | Record<string, unknown>,
+    recipientPrincipalId?: string,
+    options: GrantContinuityInput = {},
+  ): Promise<GrantContinuityResponse> {
+    const body: Record<string, unknown> = {};
+    if (typeof input === "string") {
+      body.scopeId = input;
+      if (recipientPrincipalId !== undefined) {
+        body.recipientPrincipalId = recipientPrincipalId;
+      }
+      Object.assign(body, options);
+    } else if (input !== null && typeof input === "object" && !Array.isArray(input)) {
+      const record = input as Record<string, unknown>;
+      Object.assign(body, record);
+      if (
+        typeof record["schema"] === "string" &&
+        record["schema"] === "cortex/recipient-grant@1" &&
+        record["grantId"] !== undefined &&
+        record["grant"] === undefined
+      ) {
+        body.grant = record;
+      }
+      if (recipientPrincipalId !== undefined) {
+        body.recipientPrincipalId = recipientPrincipalId;
+      }
+      Object.assign(body, options);
+    }
+    const payload = await this.request<Record<string, unknown>>(
+      "POST",
+      "/v1/continuity/grants",
+      body,
+    );
+    const nested = asObject(payload["grant"]);
+    const grant = nested ?? payload;
+    return {
+      ...(grant as unknown as GrantContinuityResponse),
+      ...payload,
+      grant: grant as unknown as GrantContinuityResponse["grant"],
+    };
+  }
+
+  /** `GET /v1/continuity/grants` — list active/revoked grants in scope. */
+  async listContinuityGrants(options: {
+    scopeId?: string;
+    principal?: string;
+    recipientPrincipalId?: string;
+  } = {}): Promise<ContinuityGrantsListResponse> {
+    const params = new URLSearchParams();
+    if (options.scopeId !== undefined) params.set("scope", options.scopeId);
+    if (options.recipientPrincipalId !== undefined) {
+      params.set("recipientPrincipalId", options.recipientPrincipalId);
+    }
+    if (options.principal !== undefined) params.set("principal", options.principal);
+    const query = params.toString();
+    return this.request<ContinuityGrantsListResponse>(
+      "GET",
+      `/v1/continuity/grants${query.length > 0 ? `?${query}` : ""}`,
+    );
+  }
+
   continuityTransport(): ContinuityTransport {
     return this;
   }
@@ -1471,12 +1549,24 @@ export class CortexHttpClient implements CortexClientInterface {
       embedder_id: request.embedderId,
       min_relevance: request.minRelevance,
       rerank: request.rerank,
+      evidence_only: request.evidenceOnly,
+      include_neighbors: request.includeNeighbors,
+      explain: request.explain,
+      ablation: request.ablation,
       sourcePrefix: request.sourcePrefix,
       includeSourcePrefixes: sourcePrefixList(request.includeSourcePrefixes),
       excludeSourcePrefixes: sourcePrefixList(request.excludeSourcePrefixes),
       resolution: request.resolution,
+      budget: request.budget,
+      deadline_ms: request.deadlineMs,
     });
-    const payload = await this.request<unknown>("POST", "/v1/recall", body);
+    const payload = await this.request<unknown>(
+      "POST",
+      "/v1/recall",
+      body,
+      undefined,
+      request.signal,
+    );
     const response = unwrapOne<RecallResponse>(payload, ["recall", "result"]);
     if (request.resolution === undefined) return response;
     // A legacy daemon ignores the extension and returns ordinary recall (even
@@ -2384,6 +2474,8 @@ export class CortexHttpClient implements CortexClientInterface {
       allowed_models: input.allowedModels,
       allowed_endpoints: input.allowedEndpoints,
       ontology: input.ontology,
+      resolution_policies: input.resolutionPolicies,
+      resolution_registers: input.resolutionRegisters,
     });
     const payload = await this.request<unknown>("POST", "/v1/scopes", body);
     return unwrapOne<ScopeRecord>(payload, ["scope", "result"]);
@@ -2408,6 +2500,8 @@ export class CortexHttpClient implements CortexClientInterface {
       allowed_models: patch.allowedModels,
       allowed_endpoints: patch.allowedEndpoints,
       ontology: patch.ontology,
+      resolution_policies: patch.resolutionPolicies,
+      resolution_registers: patch.resolutionRegisters,
     });
     const payload = await this.request<unknown>(
       "PATCH",
@@ -3092,6 +3186,69 @@ export class CortexHttpClient implements CortexClientInterface {
     return unwrapOne<ImpactFirstReadResult>(payload, ["firstRead"]);
   }
 
+  // ---- quote-based decision authoring ----
+
+  async authorDecision(
+    input: AuthorDecisionInput,
+    _signer?: PrincipalKeypair,
+    _approver?: PrincipalKeypair,
+  ): Promise<AuthorDecisionResult> {
+    const scope = this.writeScope(input.scopeId, "authorDecision");
+    const body = withoutUndefined({
+      scope,
+      scope_id: scope,
+      role: input.role,
+      subject: input.subject,
+      setting: input.setting,
+      value: input.value,
+      unit: input.unit,
+      target_reference: input.targetReference,
+      evidence_id: input.evidenceId ?? input.evidence,
+      quote: input.quote,
+      valid_from: input.validFrom,
+      valid_until: input.validUntil,
+      reference: input.reference,
+      belief_id: input.beliefId,
+      kind: input.kind,
+      metadata: input.metadata,
+      builder_model: input.builderModel,
+      builder_endpoint: input.builderEndpoint,
+      approve: input.approve,
+      approver_id: input.approverId,
+    });
+    const payload = await this.request<unknown>("POST", "/v1/decisions/author", body);
+    return payload as AuthorDecisionResult;
+  }
+
+  async revokeDecision(
+    input: RevokeDecisionInput,
+    _signer?: PrincipalKeypair,
+    _approver?: PrincipalKeypair,
+  ): Promise<RevokeDecisionResult> {
+    const scope = this.writeScope(input.scopeId, "revokeDecision");
+    const body = withoutUndefined({
+      scope,
+      scope_id: scope,
+      grant_belief_id: input.grantBeliefId ?? input.targetGrantId,
+      target_grant_id: input.targetGrantId,
+      target_reference: input.targetReference ?? input.grantReference,
+      subject: input.subject,
+      setting: input.setting,
+      evidence_id: input.evidenceId ?? input.evidence,
+      quote: input.quote,
+      valid_from: input.validFrom,
+      valid_until: input.validUntil,
+      reference: input.reference,
+      belief_id: input.beliefId,
+      metadata: input.metadata,
+      kind: input.kind,
+      approve: input.approve,
+      approver_id: input.approverId,
+    });
+    const payload = await this.request<unknown>("POST", "/v1/decisions/revoke", body);
+    return payload as RevokeDecisionResult;
+  }
+
   // ---- integrity ----
 
   /**
@@ -3239,12 +3396,13 @@ export class CortexHttpClient implements CortexClientInterface {
     path: string,
     body?: Record<string, unknown> | FormData,
     extraHeaders?: Record<string, string>,
+    signal?: AbortSignal,
   ): Promise<T> {
     let lastError: CortexHttpError | undefined;
     for (let attempt = 0; attempt <= this.maxRetries; attempt += 1) {
       if (attempt > 0) await delay(this.retryBaseDelayMs * 2 ** (attempt - 1));
       try {
-        return await this.attempt<T>(method, path, body, extraHeaders);
+        return await this.attempt<T>(method, path, body, extraHeaders, signal);
       } catch (error) {
         const httpError =
           error instanceof CortexHttpError
@@ -3270,9 +3428,15 @@ export class CortexHttpClient implements CortexClientInterface {
     path: string,
     body?: Record<string, unknown> | FormData,
     extraHeaders?: Record<string, string>,
+    callerSignal?: AbortSignal,
   ): Promise<T> {
     const url = `${this.baseUrl}${path}`;
     const controller = new AbortController();
+    const onCallerAbort = (): void => controller.abort();
+    if (callerSignal !== undefined) {
+      if (callerSignal.aborted) controller.abort();
+      else callerSignal.addEventListener("abort", onCallerAbort, { once: true });
+    }
     let timeoutHandle: ReturnType<typeof setTimeout> | undefined;
     const timeout = new Promise<never>((_resolve, reject) => {
       timeoutHandle = setTimeout(() => {
@@ -3312,6 +3476,7 @@ export class CortexHttpClient implements CortexClientInterface {
       });
     } finally {
       if (timeoutHandle !== undefined) clearTimeout(timeoutHandle);
+      callerSignal?.removeEventListener("abort", onCallerAbort);
     }
 
     const text = await response.text();

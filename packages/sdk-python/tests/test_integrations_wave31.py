@@ -1414,7 +1414,17 @@ class ZeroDependencyTest(unittest.TestCase):
 
         self.assertEqual(
             integrations.__all__,
-            ["crewai", "langgraph", "litellm", "openai_agents", "pydantic_ai"],
+            [
+                "crewai",
+                "langgraph",
+                "litellm",
+                "openai_agents",
+                "openai_agents_native",
+                "pydantic_ai",
+                "create_openai_agent_tools",
+                "memory_instructions",
+                "openai_agents_available",
+            ],
         )
         self.assertIs(integrations.litellm, litellm_module)
         self.assertIs(integrations.crewai, crewai_module)

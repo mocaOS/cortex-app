@@ -1225,6 +1225,13 @@ class CortexClient:
             f"api_key={'set' if self.api_key else 'none'})"
         )
 
+    @classmethod
+    def local(cls, *args: Any, **kwargs: Any) -> "CortexClient":
+        """Open/discover the local Cortex daemon as a typed sync client."""
+        from .local import open_local_cortex
+
+        return open_local_cortex(*args, **kwargs)
+
     # -- introspection -------------------------------------------------------
 
     def health(self) -> Dict[str, Any]:
@@ -1282,6 +1289,104 @@ class CortexClient:
     def continuity_delete_capture(self, request: Mapping[str, Any]) -> Dict[str, Any]:
         """``POST /v1/continuity/delete-capture`` — sender-only capture scrub."""
         return self._continuity_post("deleteCapture", request)
+
+    # -- scoped recipient grants (Wave 58) -----------------------------------
+
+    def grant_continuity(
+        self,
+        scope_id: Any = None,
+        recipient_principal_id: Optional[str] = None,
+        **kwargs: Any,
+    ) -> Dict[str, Any]:
+        """``POST /v1/continuity/grants`` — explicit scoped recipient grant.
+
+        Accepts either a mapping of grant fields (camelCase or snake_case) or
+        keyword arguments (``scope_id``, ``sender_principal_id``,
+        ``recipient_principal_id``, ``task_key``, ``ttl_ms``, ``expires_at``,
+        ``now``, ``issued_at``, or an exact ``grant`` object). The daemon
+        validates bounded TTL, single-scope auth and
+        ``approvalAuthorityTransferred: false`` before granting continuity to
+        sender and recipient.
+        """
+        body: Dict[str, Any] = {}
+        if isinstance(scope_id, Mapping):
+            body.update(dict(scope_id))
+        elif scope_id is not None:
+            body["scopeId"] = scope_id
+        if isinstance(recipient_principal_id, Mapping):
+            body.update(dict(recipient_principal_id))
+        elif recipient_principal_id is not None:
+            body["recipientPrincipalId"] = recipient_principal_id
+        key_map = {
+            "scope": "scopeId",
+            "scopeId": "scopeId",
+            "scope_id": "scopeId",
+            "sender": "sender",
+            "senderPrincipalId": "senderPrincipalId",
+            "sender_principal_id": "senderPrincipalId",
+            "recipient": "recipient",
+            "recipientPrincipalId": "recipientPrincipalId",
+            "recipient_principal_id": "recipientPrincipalId",
+            "targetPrincipalId": "targetPrincipalId",
+            "target_principal_id": "targetPrincipalId",
+            "taskKey": "taskKey",
+            "task_key": "taskKey",
+            "issuedAt": "issuedAt",
+            "issued_at": "issuedAt",
+            "now": "now",
+            "ttlMs": "ttlMs",
+            "ttl_ms": "ttlMs",
+            "ttl": "ttlMs",
+            "expiresAt": "expiresAt",
+            "expires_at": "expiresAt",
+            "grant": "grant",
+        }
+        for key, value in kwargs.items():
+            if value is None:
+                continue
+            body[key_map.get(key, key)] = value
+        # An exact grant mapping passed directly as the sole positional arg.
+        if (
+            isinstance(body.get("schema"), str)
+            and body.get("schema") == CONTINUITY_SCHEMA.replace("continuity@1", "recipient-grant@1")
+            and body.get("grantId") is not None
+            and body.get("grant") is None
+        ):
+            body["grant"] = {
+                key: value
+                for key, value in body.items()
+                if key != "grant"
+            }
+        response = self._request("POST", "/v1/continuity/grants", body)
+        return dict(response) if isinstance(response, Mapping) else {"result": response}
+
+    #: camelCase alias matching the TypeScript client surface.
+    def grantContinuity(self, *args: Any, **kwargs: Any) -> Dict[str, Any]:
+        return self.grant_continuity(*args, **kwargs)
+
+    def list_continuity_grants(
+        self,
+        scope_id: Optional[str] = None,
+        *,
+        principal: Optional[str] = None,
+        recipient_principal_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """``GET /v1/continuity/grants`` — current grants in one scope."""
+        params: Dict[str, Any] = {}
+        if scope_id is not None:
+            params["scope"] = scope_id
+        if principal is not None:
+            params["principal"] = principal
+        if recipient_principal_id is not None:
+            params["recipientPrincipalId"] = recipient_principal_id
+        path = "/v1/continuity/grants"
+        if params:
+            path += "?" + urllib.parse.urlencode(params)
+        response = self._request("GET", path)
+        return dict(response) if isinstance(response, Mapping) else {"result": response}
+
+    def listContinuityGrants(self, *args: Any, **kwargs: Any) -> Dict[str, Any]:
+        return self.list_continuity_grants(*args, **kwargs)
 
     def _continuity_post(
         self,
@@ -1423,6 +1528,46 @@ class CortexClient:
         if kind:
             body["kind"] = str(kind).strip()
         return self._request("POST", "/v1/scopes", body)
+
+    def update_scope(
+        self,
+        scope_id: str,
+        patch: Optional[Mapping[str, Any]] = None,
+        **fields: Any,
+    ) -> Dict[str, Any]:
+        """``PATCH /v1/scopes/:id`` — persist scope policy and resolution config.
+
+        Accepts a patch mapping and/or keyword fields, including
+        ``resolution_policies`` / ``resolutionPolicies`` and
+        ``resolution_registers`` / ``resolutionRegisters``. Validation of the
+        policy/register shape is performed by the daemon before persistence.
+        """
+        identifier = _clean_id(scope_id)
+        if not identifier:
+            raise CortexError("scope_id must be non-empty", code="invalid_request")
+        body: Dict[str, Any] = {}
+        if patch is not None:
+            if not isinstance(patch, Mapping):
+                raise CortexError("scope patch must be a mapping", code="invalid_request")
+            for key, value in patch.items():
+                if value is not None:
+                    body[_scope_patch_key(str(key))] = value
+                elif str(key) == "ontology":
+                    body["ontology"] = None
+        for key, value in fields.items():
+            if value is None:
+                continue
+            if key == "ontology" and value is None:
+                body["ontology"] = None
+                continue
+            body[_scope_patch_key(key)] = value
+        if "ontology" in fields and fields.get("ontology") is None:
+            body["ontology"] = None
+        return self._request(
+            "PATCH",
+            f"/v1/scopes/{urllib.parse.quote(identifier, safe='')}",
+            body,
+        )
 
     # -- evidence & beliefs --------------------------------------------------
 
@@ -2086,6 +2231,89 @@ class CortexClient:
             body["scope"] = self._write_scope(scope_id, scope)
         return self._request("POST", "/v1/enrich/abort", body)
 
+    # -- generic governed impact ---------------------------------------------
+
+    def impact_preview(
+        self,
+        request: Optional[Mapping[str, Any]] = None,
+        **fields: Any,
+    ) -> Dict[str, Any]:
+        """``POST /v1/impact/preview`` — read-only generic impact preview."""
+        body = _impact_body(request, fields)
+        return self._request("POST", "/v1/impact/preview", body)
+
+    def impact_confirm(
+        self,
+        request: Optional[Union[Mapping[str, Any], str]] = None,
+        **fields: Any,
+    ) -> Dict[str, Any]:
+        """``POST /v1/impact/confirm`` — governed confirmation of a preview."""
+        if isinstance(request, str):
+            body: Dict[str, Any] = {"previewId": request}
+            body.update(_impact_fields(fields))
+        else:
+            body = _impact_body(request, fields)
+        return self._request("POST", "/v1/impact/confirm", body)
+
+    def impact_cancel(
+        self,
+        request: Optional[Union[Mapping[str, Any], str]] = None,
+        **fields: Any,
+    ) -> Dict[str, Any]:
+        """``POST /v1/impact/cancel`` — cancel a preview with zero writes."""
+        if isinstance(request, str):
+            body: Dict[str, Any] = {"previewId": request}
+            body.update(_impact_fields(fields))
+        else:
+            body = _impact_body(request, fields)
+        return self._request("POST", "/v1/impact/cancel", body)
+
+    # -- quote-based decision authoring -------------------------------------
+
+    def author_decision(
+        self,
+        request: Optional[Union[Mapping[str, Any], str]] = None,
+        **fields: Any,
+    ) -> Dict[str, Any]:
+        """``POST /v1/decisions/author`` — author a decision from a live quote.
+
+        Pass a mapping and/or keyword fields such as ``scope_id``/``scopeId``,
+        ``role``, ``subject``, ``setting``, ``value``, ``unit``,
+        ``evidence_id``/``evidenceId``, ``quote``, ``valid_from``/``validFrom``,
+        ``valid_until``, ``target_reference``, ``reference``, ``approve`` and
+        ``approver_id``. Snake_case keys are normalized to the camelCase wire
+        fields accepted by the daemon; the canonical statement JSON is built
+        server-side (never hand-authored by the caller).
+        """
+        body = _decision_body(request, fields)
+        if "scope" not in body and "scopeId" not in body and self.scope:
+            body["scope"] = self.scope
+        if "scopeId" in body and "scope" not in body:
+            body["scope"] = body["scopeId"]
+        if "scope" in body and "scopeId" not in body:
+            body["scopeId"] = body["scope"]
+        return self._request("POST", "/v1/decisions/author", body)
+
+    def revoke_decision(
+        self,
+        request: Optional[Union[Mapping[str, Any], str]] = None,
+        **fields: Any,
+    ) -> Dict[str, Any]:
+        """``POST /v1/decisions/revoke`` — author a revocation from a quote.
+
+        The target grant is resolved by ``target_reference``/``targetReference``
+        or ``grant_belief_id``/``grantBeliefId`` inside the scope's live
+        signed decision beliefs.
+        """
+        body = _decision_body(request, fields)
+        if "scope" not in body and "scopeId" not in body and self.scope:
+            body["scope"] = self.scope
+        if "scopeId" in body and "scope" not in body:
+            body["scope"] = body["scopeId"]
+        if "scope" in body and "scopeId" not in body:
+            body["scopeId"] = body["scope"]
+        return self._request("POST", "/v1/decisions/revoke", body)
+
     # -- transport -----------------------------------------------------------
 
     def _write_scope(self, scope_id: Optional[str], scope: Optional[str] = None) -> str:
@@ -2202,6 +2430,113 @@ class CortexClient:
                 detail=raw[:300],
             ) from exc
         return parsed if isinstance(parsed, dict) else {"result": parsed}
+
+
+_SCOPE_PATCH_ALIASES = {
+    "minDistinctPrincipals": "min_distinct_principals",
+    "minDistinctEvidenceRoots": "min_distinct_evidence_roots",
+    "requireHumanApproval": "require_human_approval",
+    "allowedModels": "allowed_models",
+    "allowedEndpoints": "allowed_endpoints",
+    "resolutionPolicies": "resolution_policies",
+    "resolutionRegisters": "resolution_registers",
+}
+
+_IMPACT_KEY_ALIASES = {
+    "preview_id": "previewId",
+    "scope_id": "scopeId",
+    "actor_id": "actorId",
+    "producer_id": "producerId",
+    "mutation_kind": "mutationKind",
+    "mutation_id": "mutationId",
+    "target_id": "targetId",
+    "evidence_id": "evidenceId",
+    "belief_id": "beliefId",
+    "expected_revision": "expectedRevision",
+    "expected_digest": "expectedDigest",
+    "as_of_valid": "asOfValid",
+    "as_of_recorded": "asOfRecorded",
+    "valid_at": "validAt",
+    "invalid_at": "invalidAt",
+    "replacement_evidence_id": "replacementEvidenceId",
+    "replacement_belief_id": "replacementBeliefId",
+    "withdrawn_ids": "withdrawnIds",
+    "replacement_ids": "replacementIds",
+    "approver_id": "approverId",
+    "content_hash": "contentHash",
+}
+
+
+_DECISION_KEY_ALIASES = {
+    "scope_id": "scopeId",
+    "evidence_id": "evidenceId",
+    "valid_from": "validFrom",
+    "valid_until": "validUntil",
+    "valid_to": "validUntil",
+    "target_reference": "targetReference",
+    "grant_reference": "grantReference",
+    "grant_belief_id": "grantBeliefId",
+    "target_grant_id": "targetGrantId",
+    "belief_id": "beliefId",
+    "author_principal_id": "authorPrincipalId",
+    "approver_id": "approverId",
+    "approver_principal_id": "approverPrincipalId",
+    "builder_model": "builderModel",
+    "builder_endpoint": "builderEndpoint",
+}
+
+
+def _decision_body(
+    request: Optional[Union[Mapping[str, Any], str]],
+    fields: Mapping[str, Any],
+) -> Dict[str, Any]:
+    out: Dict[str, Any] = {}
+    if isinstance(request, str):
+        cleaned = _clean_id(request)
+        if cleaned:
+            out["scope"] = cleaned
+    elif request is not None:
+        if not isinstance(request, Mapping):
+            raise CortexError("decision request must be a mapping", code="invalid_request")
+        for key, value in request.items():
+            if value is not None:
+                out[_DECISION_KEY_ALIASES.get(str(key), str(key))] = value
+    for key, value in fields.items():
+        if value is None:
+            continue
+        out[_DECISION_KEY_ALIASES.get(str(key), str(key))] = value
+    if "scopeId" in out and "scope" not in out:
+        out["scope"] = out["scopeId"]
+    elif "scope" in out and "scopeId" not in out:
+        out["scopeId"] = out["scope"]
+    return out
+
+
+def _scope_patch_key(key: str) -> str:
+    return _SCOPE_PATCH_ALIASES.get(key, key)
+
+
+def _impact_fields(fields: Mapping[str, Any]) -> Dict[str, Any]:
+    out: Dict[str, Any] = {}
+    for key, value in fields.items():
+        if value is None:
+            continue
+        out[_IMPACT_KEY_ALIASES.get(key, key)] = value
+    return out
+
+
+def _impact_body(
+    request: Optional[Mapping[str, Any]],
+    fields: Mapping[str, Any],
+) -> Dict[str, Any]:
+    if request is not None and not isinstance(request, Mapping):
+        raise CortexError("impact request must be a mapping", code="invalid_request")
+    out: Dict[str, Any] = {}
+    for key, value in (request or {}).items():
+        if value is not None:
+            out[_IMPACT_KEY_ALIASES.get(str(key), str(key))] = value
+    out.update(_impact_fields(fields))
+    return out
 
 
 def _query_string(params: Mapping[str, Any]) -> str:

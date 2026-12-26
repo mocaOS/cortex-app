@@ -20,6 +20,12 @@ import {
 
 import { ToolError, toToolError } from "./errors.ts";
 import { runTool, type ToolContext } from "./handlers.ts";
+import {
+  compactMcpToolList,
+  formatCompactRecallToolResult,
+  formatStructuredMcpToolError,
+} from "./p64-schema-compact.ts";
+import type { McpRerankDefaultState } from "./startup-models.ts";
 import { PROMPT_DEFINITIONS, getPromptDefinition, renderPrompt } from "./prompts.ts";
 import { RESOURCE_TEMPLATES, STATIC_RESOURCES, readResource } from "./resources.ts";
 import {
@@ -61,6 +67,12 @@ export interface ServerContext {
   engine: CortexEngine;
   signer: PrincipalKeypair;
   defaultScopeId?: string;
+  /** Compact tools/list and compact single-copy recall responses. */
+  compact?: boolean;
+  /** Explicit tools/list projection mode (`standard` default, `compact` <= 30 KB). */
+  toolListMode?: "standard" | "compact";
+  /** Startup rerank default state (CPU reranker active unless CORTEX_RERANK=off). */
+  rerankDefault?: McpRerankDefaultState;
   /**
    * Caller's scope allowlist (`cortex/multi-scope@1` R2–R4). Unset means the
    * caller is unrestricted; `"*"` grants every scope. Multi-scope reads clip
@@ -222,7 +234,35 @@ function publishScopeMutation(
 // Method dispatch
 // ---------------------------------------------------------------------------
 
-export async function dispatch(message: JsonRpcRequest, ctx: ServerContext): Promise<DispatchResult> {
+const COMPACT_HEADER = "x-cortex-mcp-compact";
+
+function compactHeaderRequested(headers: Headers | undefined): boolean {
+  if (!headers) return false;
+  const raw =
+    headers.get(COMPACT_HEADER) ??
+    headers.get("x-cortex-mcp-tool-list") ??
+    headers.get("x-cortex-mcp-surface");
+  if (raw === null) return false;
+  const value = raw.trim().toLowerCase();
+  return value === "1" || value === "true" || value === "yes" || value === "on" || value === "compact";
+}
+
+function compactParamsRequested(params: Record<string, unknown>): boolean {
+  if (params.compact === true || params.mode === "compact") return true;
+  const meta = readMeta(params);
+  return meta.compact === true || meta["cortex/compact"] === true;
+}
+
+export interface DispatchRequestOptions {
+  headers?: Headers;
+  compact?: boolean;
+}
+
+export async function dispatch(
+  message: JsonRpcRequest,
+  ctx: ServerContext,
+  requestOptions: DispatchRequestOptions = {},
+): Promise<DispatchResult> {
   const id = message.id ?? null;
   const method = message.method;
   const toolContext: ToolContext = {
@@ -230,6 +270,7 @@ export async function dispatch(message: JsonRpcRequest, ctx: ServerContext): Pro
     signer: ctx.signer,
     ...(ctx.defaultScopeId ? { defaultScopeId: ctx.defaultScopeId } : {}),
     ...(ctx.allowedScopes ? { allowedScopes: ctx.allowedScopes } : {}),
+    ...(ctx.rerankDefault ? { rerankDefault: ctx.rerankDefault } : {}),
   };
 
   if (message.jsonrpc !== "2.0" || typeof method !== "string") {
@@ -316,11 +357,20 @@ export async function dispatch(message: JsonRpcRequest, ctx: ServerContext): Pro
     }
 
     if (method === "tools/list") {
+      const compact =
+        compactParamsRequested(params) ||
+        compactHeaderRequested(requestOptions.headers) ||
+        requestOptions.compact === true ||
+        ctx.compact === true ||
+        ctx.toolListMode === "compact";
+      const tools = compactMcpToolList(TOOL_DEFINITIONS, {
+        mode: compact ? "compact" : "standard",
+      });
       return {
         response: success(
           {
             resultType: "complete",
-            tools: TOOL_DEFINITIONS.map(toolListing),
+            tools,
             ttlMs: 300_000,
             cacheScope: "public",
           },
@@ -344,9 +394,25 @@ export async function dispatch(message: JsonRpcRequest, ctx: ServerContext): Pro
           }),
         };
       }
+      const rawArgs =
+        typeof params.arguments === "object" &&
+        params.arguments !== null &&
+        !Array.isArray(params.arguments)
+          ? (params.arguments as Record<string, unknown>)
+          : {};
+      const argumentCompact = rawArgs.compact === true;
+      const argsForParse: Record<string, unknown> = { ...rawArgs };
+      delete argsForParse.compact;
+      const compactCall =
+        argumentCompact ||
+        compactParamsRequested(params) ||
+        compactHeaderRequested(requestOptions.headers) ||
+        requestOptions.compact === true ||
+        ctx.compact === true ||
+        ctx.toolListMode === "compact";
       let args: Record<string, unknown>;
       try {
-        args = parseToolArguments(tool, params.arguments ?? {});
+        args = parseToolArguments(tool, argsForParse);
       } catch (error) {
         const issues = (error as { issues?: Array<{ path: Array<string | number>; message: string }> })
           .issues ?? [];
@@ -370,6 +436,28 @@ export async function dispatch(message: JsonRpcRequest, ctx: ServerContext): Pro
         if (MUTATING_TOOLS.has(name) && !(name === "cortex_forget" && args.dry_run === true)) {
           publishScopeMutation(name, args, ctx, meta);
         }
+        if (name === "cortex_recall" && compactCall) {
+          const maxSerializedTokens =
+            typeof args.max_tokens === "number" && Number.isFinite(args.max_tokens)
+              ? args.max_tokens
+              : 2000;
+          const compactResult = formatCompactRecallToolResult(
+            {
+              resultType: "complete",
+              structuredContent: outcome.structuredContent,
+              content: [
+                {
+                  type: "text",
+                  text: outcome.text ?? renderJson(outcome.structuredContent),
+                },
+              ],
+              serverInfo: serverInfo(),
+              _meta: { ttlMs: 0, cacheScope: "private" },
+            },
+            { maxSerializedTokens },
+          );
+          return { response: success(compactResult, id) };
+        }
         return {
           response: success(
             toolResult(outcome.structuredContent, outcome.text ?? renderJson(outcome.structuredContent)),
@@ -377,17 +465,18 @@ export async function dispatch(message: JsonRpcRequest, ctx: ServerContext): Pro
           ),
         };
       } catch (error) {
-        const toolError = error instanceof ToolError ? error : toToolError(error);
-        const payload: Record<string, unknown> = toolError.toJSON();
+        const formatted = formatStructuredMcpToolError(error);
+        const structuredContent = formatted.structuredContent as
+          | Record<string, unknown>
+          | undefined;
+        if (structuredContent !== undefined && typeof structuredContent.reason !== "string") {
+          structuredContent.reason = structuredContent.message;
+        }
         return {
           response: success(
             {
-              resultType: "complete",
-              isError: true,
-              structuredContent: payload,
-              content: [{ type: "text", text: `${toolError.code}: ${toolError.reason}` }],
+              ...formatted,
               serverInfo: serverInfo(),
-              _meta: { ttlMs: 0, cacheScope: "private" },
             },
             id,
           ),
@@ -663,14 +752,25 @@ function subscriptionResponse(
 export function createMcpHttpHandler(
   engine: CortexEngine,
   signer: PrincipalKeypair,
-  options: { defaultScopeId?: string; allowedScopes?: readonly string[] } = {},
+  options: {
+    defaultScopeId?: string;
+    allowedScopes?: readonly string[];
+    rerankDefault?: McpRerankDefaultState;
+    compact?: boolean;
+    compactTools?: boolean;
+    toolListMode?: "standard" | "compact";
+  } = {},
 ): (req: Request) => Promise<Response> {
+  const compact = options.compact === true || options.compactTools === true;
   const ctx: ServerContext = {
     engine,
     signer,
     subscriptions: new SubscriptionHub(),
     ...(options.defaultScopeId ? { defaultScopeId: options.defaultScopeId } : {}),
     ...(options.allowedScopes ? { allowedScopes: options.allowedScopes } : {}),
+    ...(options.rerankDefault ? { rerankDefault: options.rerankDefault } : {}),
+    ...(compact ? { compact: true } : {}),
+    ...(options.toolListMode !== undefined ? { toolListMode: options.toolListMode } : {}),
   };
 
   return async function handle(req: Request): Promise<Response> {
@@ -751,7 +851,7 @@ export function createMcpHttpHandler(
     let subscription: SubscriptionStream | undefined;
 
     for (const entry of messages) {
-      const result = await dispatch(entry as JsonRpcRequest, ctx);
+      const result = await dispatch(entry as JsonRpcRequest, ctx, { headers: req.headers });
       if (result.response) responses.push(result.response);
       if (result.headers) headers = { ...headers, ...result.headers };
       if (result.subscription) subscription = result.subscription;
@@ -784,6 +884,10 @@ export interface StdioIo {
   defaultScopeId?: string;
   /** Caller's scope allowlist; see {@link ServerContext.allowedScopes}. */
   allowedScopes?: readonly string[];
+  rerankDefault?: McpRerankDefaultState;
+  compact?: boolean;
+  compactTools?: boolean;
+  toolListMode?: "standard" | "compact";
 }
 
 /** Newline-delimited JSON-RPC over stdin/stdout, for `npx @mocaos/cortex-mcp`. */
@@ -793,12 +897,16 @@ export async function runStdioServer(
   io: StdioIo = { input: process.stdin, output: process.stdout },
 ): Promise<void> {
   const hub = new SubscriptionHub();
+  const compact = io.compact === true || io.compactTools === true;
   const ctx: ServerContext = {
     engine,
     signer,
     subscriptions: hub,
     ...(io.defaultScopeId ? { defaultScopeId: io.defaultScopeId } : {}),
     ...(io.allowedScopes ? { allowedScopes: io.allowedScopes } : {}),
+    ...(io.rerankDefault ? { rerankDefault: io.rerankDefault } : {}),
+    ...(compact ? { compact: true } : {}),
+    ...(io.toolListMode !== undefined ? { toolListMode: io.toolListMode } : {}),
   };
 
   const write = (message: unknown): void => {

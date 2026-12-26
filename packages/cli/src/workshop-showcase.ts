@@ -23,6 +23,7 @@
 import {
   canonicalize,
   createKnowledgePage,
+  currentImpactRevisionForEngine,
   DECISION_STATEMENT_SCHEMA,
   decisionClaimKey,
   decisionContent,
@@ -2527,32 +2528,30 @@ async function ensureShowcaseW52Bridge(
       author,
     );
   }
-  // Persisted placeholder configs keep a16's governed correction on the
-  // register-aware path (leaving signed history intact) while the real
-  // reservation coverage witness is passed per call from the live fixture.
+  // Persist the real scope-owned register configuration so authoritative
+  // resolution reads need no caller-supplied `options.registers` override.
   for (const [scopeId, revision] of [
     [WORKSHOP_SCOPES.projectA, WORKSHOP_REGISTER_REVISIONS.projectA],
     [WORKSHOP_SCOPES.projectB, WORKSHOP_REGISTER_REVISIONS.projectB],
   ] as const) {
+    const config = {
+      sourceId: `register-${scopeId}`,
+      settings: [WORKSHOP_SETTING],
+      subjects: [WORKSHOP_SUBJECT],
+      method: "register" as const,
+      revision,
+      authorized: true,
+      configured: true,
+    };
     const scope = engine.getScope(scopeId);
-    if (!scope?.resolutionRegisters?.length) {
-      engine.updateScope(
-        scopeId,
-        {
-          resolutionRegisters: [
-            {
-              sourceId: "workshop-register-placeholder",
-              settings: ["workshop-register-placeholder"],
-              subjects: [WORKSHOP_SUBJECT],
-              method: "register",
-              revision,
-              authorized: true,
-              configured: true,
-            },
-          ],
-        },
-        author,
-      );
+    const existing = scope?.resolutionRegisters?.[0];
+    if (
+      !existing ||
+      existing.sourceId !== config.sourceId ||
+      existing.revision !== config.revision ||
+      !(existing.settings ?? []).includes(WORKSHOP_SETTING)
+    ) {
+      engine.updateScope(scopeId, { resolutionRegisters: [config] }, author);
     }
   }
 
@@ -2908,10 +2907,6 @@ async function resolveShowcaseWithW52(
       policyRevision: WORKSHOP_HANDBOOK_REVISION,
     } as never);
   }
-  const registerConfigs = w52RegisterConfigs(input.engine, fixture, input.asOfRecorded);
-  const currentProjectRegister = registerConfigs.find(
-    (config) => config["scopeId"] === input.scopeId,
-  );
   const response = await input.engine.recall({
     scopeIds: [input.scopeId, WORKSHOP_SCOPES.policy],
     query: "How long can a project reserve the Main Hall workshop?",
@@ -2920,9 +2915,6 @@ async function resolveShowcaseWithW52(
     resolution: {
       subject: input.request.subject,
       setting: input.request.setting,
-      options: {
-        registers: (currentProjectRegister ? [currentProjectRegister] : registerConfigs) as never,
-      },
     },
   });
   if (!response.resolution) {
@@ -3729,7 +3721,26 @@ async function defaultCommitCorrection(
   const auditsBefore = engine.writeGateway.auditEntries().length;
   // Leave the demo clock at the correction instant so the next read sees 3h.
   clock.set(WORKSHOP_SHOWCASE_CORRECTION_AT);
-  const confirmed = engine.confirmImpact(preview.previewId, reviewer);
+  const confirmed = engine.confirmImpact(
+    {
+      previewId: preview.previewId,
+      scopeId,
+      mutationKind: preview.mutationKind,
+      targetId: oldGrant?.evidenceId ?? preview.targetVersion.split("@")[0],
+      subject: preview.subject,
+      setting: preview.setting,
+      value: "3",
+      unit: WORKSHOP_SHOWCASE_UNIT,
+      expectedRevision: currentImpactRevisionForEngine(engine, scopeId),
+      actorId: preview.actorId,
+      producerId: preview.producerId,
+      approverSigner: reviewer,
+      curatorSigner: reviewer,
+      asOfValid: WORKSHOP_SHOWCASE_CORRECTION_AT,
+      asOfRecorded: WORKSHOP_SHOWCASE_CORRECTION_AT,
+    },
+    reviewer,
+  );
   if (!confirmed.ok) {
     throw new WorkshopShowcaseError(
       (confirmed.code as WorkshopShowcaseErrorCode) ?? "impact.invalid_request",
@@ -3992,6 +4003,7 @@ export async function createWorkshopShowcase(options: WorkshopShowcaseOptions = 
       authorSigner: author,
       asOfValid: asOf,
       asOfRecorded: asOf,
+      expectedRevision: currentImpactRevisionForEngine(engine, scopeId),
       ...(MUTATION_REQUIRES_APPROVAL[kind] ? {} : { approved: false }),
     };
     if (kind === "correction") {
@@ -4704,6 +4716,23 @@ export async function createWorkshopShowcase(options: WorkshopShowcaseOptions = 
       available,
       seed.actors.author,
     );
+    // Keep the persisted scope register witness synchronized with the signed
+    // register's availability so an archived register fails closed without a
+    // caller-supplied override.
+    engine.updateScope(project.scopeId, {
+      resolutionRegisters: [
+        {
+          sourceId: `register-${project.scopeId}`,
+          settings: [WORKSHOP_SETTING],
+          subjects: [WORKSHOP_SUBJECT],
+          method: "register",
+          revision: result.revision,
+          authorized: result.available,
+          configured: result.available,
+          ...(result.available ? {} : { changedSince: true }),
+        },
+      ],
+    });
     return {
       ...result,
       projectKey,

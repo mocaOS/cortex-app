@@ -20,6 +20,7 @@
  * multi-profile Hermes install must be wired where Hermes itself looks.
  */
 
+import { spawnSync } from "node:child_process";
 import {
   chmodSync,
   existsSync,
@@ -29,7 +30,12 @@ import {
   writeFileSync,
 } from "node:fs";
 import { homedir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+
+import { DEFAULT_PRIVATE_SCOPE_ID } from "@mocaos/cortex-core";
+
+import { buildHarnessMcpTargetConfig } from "./target-resolver.ts";
 
 /** Harnesses the installer knows how to wire. */
 export const SUPPORTED_HARNESSES = [
@@ -51,6 +57,19 @@ export const CORTEX_PI_EXTENSION = "@mocaos/cortex-pi";
 export const CORTEX_OPENCODE_PLUGIN = "@mocaos/cortex-opencode";
 export const CORTEX_BACKUP_SUFFIX = ".cortex.bak";
 
+/** Python provider files installed into `$HERMES_HOME/plugins/cortex/`. */
+export const HERMES_PROVIDER_FILES = [
+  "__init__.py",
+  "client.py",
+  "p58_continuity.py",
+  "p75_proof.py",
+  "config_schema.py",
+  "cli.py",
+  "plugin.yaml",
+  "README.md",
+  "plugin-catalog-entry.yaml",
+] as const;
+
 export interface HarnessInstallOptions {
   /** Home directory used for user-scope config. Defaults to `os.homedir()`. */
   homeDir?: string;
@@ -70,6 +89,24 @@ export interface HarnessInstallOptions {
   dryRun?: boolean;
   /** Literal API key. Defaults to each harness's environment placeholder. */
   apiKey?: string;
+  /** Explicit cross-harness continuity opt-in (`--continuity`); default false. */
+  continuity?: boolean;
+  /** Optional portable continuity task key written to the sidecar. */
+  continuityTaskKey?: string;
+  /** Optional recipient principal written to the sidecar. */
+  continuityRecipient?: string;
+  /** Optional continuity cursor path written to the sidecar. */
+  continuityCursorPath?: string;
+  /**
+   * Opt in to the Claude Code refs-only `Stop` session-checkpoint hook
+   * (`--stop-checkpoint`). Default false; existing Stop hooks stay untouched.
+   */
+  stopCheckpoint?: boolean;
+}
+
+export interface HarnessSmokeResult {
+  ok: boolean;
+  detail: string;
 }
 
 export type HarnessFileAction = "create" | "update" | "unchanged" | "remove";
@@ -93,6 +130,8 @@ export interface HarnessInstallReport {
   /** Non-fatal advisory (for example a literal key written to a project file). */
   warnings: string[];
   skippedReason?: string;
+  /** Post-install smoke result (Hermes imports the copied provider cleanly). */
+  smoke?: HarnessSmokeResult;
 }
 
 type JsonObject = Record<string, unknown>;
@@ -116,13 +155,16 @@ export function installHarness(
 
   if (target !== "all") {
     const harness = harnesses[0] as SupportedHarness;
+    const extras: { smoke?: HarnessSmokeResult } = {};
+    const files = installOne(harness, paths, config, extras);
     return [
       {
         harness,
         detected: detectAtPaths(harness, paths),
         installed: true,
-        files: installOne(harness, paths, config),
+        files,
         warnings: apiKeyWarnings(harness, paths, config),
+        ...(extras.smoke !== undefined ? { smoke: extras.smoke } : {}),
       },
     ];
   }
@@ -139,12 +181,15 @@ export function installHarness(
         skippedReason: "not detected on this machine",
       };
     }
+    const extras: { smoke?: HarnessSmokeResult } = {};
+    const files = installOne(harness, paths, config, extras);
     return {
       harness,
       detected: true,
       installed: true,
-      files: installOne(harness, paths, config),
+      files,
       warnings: apiKeyWarnings(harness, paths, config),
+      ...(extras.smoke !== undefined ? { smoke: extras.smoke } : {}),
     };
   });
 }
@@ -215,6 +260,7 @@ interface HarnessPaths {
   openclaw: string;
   piSettings: string;
   piMcp: string;
+  piContinuity: string;
   hermesHome: string;
   hermesSidecar: string;
   hermesPluginDir: string;
@@ -228,6 +274,11 @@ interface ResolvedConfig {
   scopeExplicit: boolean;
   apiKey?: string;
   dryRun: boolean;
+  continuity: boolean;
+  continuityTaskKey?: string;
+  continuityRecipient?: string;
+  continuityCursorPath?: string;
+  stopCheckpoint: boolean;
 }
 
 function resolveTargets(target: InstallTarget): SupportedHarness[] {
@@ -258,6 +309,7 @@ function resolvePaths(options: HarnessInstallOptions): HarnessPaths {
     openclaw: join(home, ".openclaw", "openclaw.json"),
     piSettings: join(project, ".pi", "settings.json"),
     piMcp: join(project, ".pi", "mcp.json"),
+    piContinuity: join(home, ".cortex", "pi-continuity.json"),
     hermesHome,
     hermesSidecar: join(hermesHome, "cortex.json"),
     hermesPluginDir: join(hermesHome, "plugins", "cortex"),
@@ -316,6 +368,17 @@ function resolveConfig(options: HarnessInstallOptions): ResolvedConfig {
     scopeExplicit: Boolean(explicitScope && explicitScope.length > 0),
     ...(options.apiKey !== undefined ? { apiKey: options.apiKey } : {}),
     dryRun: options.dryRun ?? false,
+    continuity: options.continuity === true,
+    ...(options.continuityTaskKey !== undefined && options.continuityTaskKey.trim().length > 0
+      ? { continuityTaskKey: options.continuityTaskKey.trim() }
+      : {}),
+    ...(options.continuityRecipient !== undefined && options.continuityRecipient.trim().length > 0
+      ? { continuityRecipient: options.continuityRecipient.trim() }
+      : {}),
+    ...(options.continuityCursorPath !== undefined && options.continuityCursorPath.trim().length > 0
+      ? { continuityCursorPath: options.continuityCursorPath.trim() }
+      : {}),
+    stopCheckpoint: options.stopCheckpoint === true,
   };
 }
 
@@ -355,6 +418,7 @@ function installOne(
   harness: SupportedHarness,
   paths: HarnessPaths,
   config: ResolvedConfig,
+  extras?: { smoke?: HarnessSmokeResult },
 ): HarnessFilePlan[] {
   switch (harness) {
     case "claude-code":
@@ -366,8 +430,42 @@ function installOne(
     case "pi":
       return installPi(paths, config);
     case "hermes":
-      return installHermes(paths, config);
+      return installHermes(paths, config, extras);
   }
+}
+
+/**
+ * Local store path aligned with `resolveUnifiedCortexTarget`: env
+ * `CORTEX_DB` / `CORTEX_DB_PATH` / `CORTEX_DATA_DIR` > `$HOME/.cortex/cortex.db`.
+ */
+function resolveInstallerLocalDbPath(paths: HarnessPaths): string {
+  const env = process.env;
+  const home = paths.home;
+  const expand = (raw: string): string => {
+    const value = raw.trim();
+    if (value === "~") return home;
+    if (value.startsWith("~/") || value.startsWith("~\\")) return join(home, value.slice(2));
+    return value;
+  };
+  const rawDb = env.CORTEX_DB?.trim() || env.CORTEX_DB_PATH?.trim();
+  if (rawDb !== undefined && rawDb.length > 0) return resolve(paths.project, expand(rawDb));
+  const envDir = env.CORTEX_DATA_DIR?.trim();
+  if (envDir !== undefined && envDir.length > 0) {
+    return join(resolve(paths.project, expand(envDir)), "cortex.db");
+  }
+  return join(home, ".cortex", "cortex.db");
+}
+
+function localMcpTarget(harness: "claude-code" | "opencode" | "openclaw" | "pi", paths: HarnessPaths, config: ResolvedConfig) {
+  const options = {
+    dbPath: resolveInstallerLocalDbPath(paths),
+    scopeId: config.scopeId,
+    homeDir: paths.home,
+    cwd: paths.project,
+    env: { HOME: paths.home },
+    ...(config.apiKey !== undefined ? { apiKey: config.apiKey } : {}),
+  };
+  return buildHarnessMcpTargetConfig(harness, options);
 }
 
 function installClaudeCode(paths: HarnessPaths, config: ResolvedConfig): HarnessFilePlan[] {
@@ -380,15 +478,7 @@ function installClaudeCode(paths: HarnessPaths, config: ResolvedConfig): Harness
         headers: { "X-API-Key": config.apiKey ?? "${CORTEX_API_KEY}" },
         timeout: 600_000,
       },
-      "cortex-local": {
-        command: CORTEX_MCP_COMMAND,
-        args: [...CORTEX_MCP_ARGS],
-        env: {
-          CORTEX_URL: config.baseUrl,
-          CORTEX_SCOPE: config.scopeId,
-          CORTEX_API_KEY: config.apiKey ?? "${CORTEX_API_KEY}",
-        },
-      },
+      "cortex-local": localMcpTarget("claude-code", paths, config),
     },
   });
 
@@ -422,35 +512,86 @@ function mergeClaudeHooks(settings: JsonObject, config: ResolvedConfig): JsonObj
   return existing;
 }
 
+// Portable hook generators mirroring `@mocaos/cortex-claude-code`: JSON and
+// SHA-256 come from `node` (or `bun`), never external `jq` / `sha256sum`.
+function portableRuntimePrelude(exitCode: 0 | 2): string {
+  return (
+    `J=node; command -v node >/dev/null 2>&1 || J=bun; ` +
+    `command -v "$J" >/dev/null 2>&1 || exit ${exitCode};`
+  );
+}
+
+function jsonStringFieldScript(field: string): string {
+  return (
+    `let s="";process.stdin.on("data",d=>s+=d).on("end",()=>{try{` +
+    `const j=JSON.parse(s);const v=j&&j[${JSON.stringify(field)}];` +
+    `if(typeof v==="string")process.stdout.write(v)}catch{}})`
+  );
+}
+
+function portableExtractor(field: string): string {
+  const script = `${portableRuntimePrelude(0)} "$J" -e ${shellQuote(jsonStringFieldScript(field))}`;
+  return `sh -c ${shellQuote(script)}`;
+}
+
 function claudeHookGroups(config: ResolvedConfig): Record<string, CortexHookGroup> {
   const scope = shellQuote(config.scopeId);
   const recallBrief =
     `cortex recall --json --query 'project standing brief' --scope ${scope}` +
-    " --k 5 --max-tokens 1200 2>/dev/null | jq -r '.fencedContext // empty'";
-  const promptRecall = [
-    "sh",
-    "-c",
-    shellQuote(
-      `q=$(jq -r '.prompt // empty'); [ -z "$q" ] && exit 0; ` +
-        `cortex recall --json --query "$q" --scope ${scope} --k 5 --max-tokens 1200 ` +
-        "2>/dev/null | jq -r '.fencedContext // empty'",
-    ),
+    ` --k 5 --max-tokens 1200 2>/dev/null | ${portableExtractor("fencedContext")}`;
+  const promptScript = [
+    portableRuntimePrelude(0),
+    "in=$(cat);",
+    `q=$(printf %s "$in" | "$J" -e ${shellQuote(jsonStringFieldScript("prompt"))});`,
+    `[ -z "$q" ] && exit 0;`,
+    `cortex recall --json --query "$q" --scope ${scope} --k 5 --max-tokens 1200 2>/dev/null | "$J" -e ${shellQuote(jsonStringFieldScript("fencedContext"))};`,
+    "exit 0",
   ].join(" ");
-  const preCompact = [
-    "sh",
-    "-c",
-    shellQuote(
-      'in=$(cat); tp=$(printf %s "$in" | jq -r ".transcript_path // empty"); ' +
-        'sid=$(printf %s "$in" | jq -r ".session_id // empty"); ' +
-        '[ -n "$tp" ] && [ -f "$tp" ] || exit 2; ' +
-        'ck=$(sha256sum "$tp" | cut -d" " -f1); ' +
-        `cortex record "$(cat "$tp")" --source-class claude_code_compaction_checkpoint ` +
-        `--source-uri "claude-code:session:$sid" ` +
-        `--idempotency-key "claude-code-precompact:$sid:$ck" --scope ${scope} --json || exit 2`,
-    ),
+  const promptRecall = `sh -c ${shellQuote(promptScript)}`;
+  const digestScript =
+    'const fs=require("fs"),c=require("crypto");' +
+    'process.stdout.write(c.createHash("sha256").update(fs.readFileSync(process.argv[1])).digest("hex"))';
+  const preCompactScript = [
+    portableRuntimePrelude(2),
+    "in=$(cat);",
+    `tp=$(printf %s "$in" | "$J" -e ${shellQuote(jsonStringFieldScript("transcript_path"))});`,
+    `sid=$(printf %s "$in" | "$J" -e ${shellQuote(jsonStringFieldScript("session_id"))});`,
+    `trg=$(printf %s "$in" | "$J" -e ${shellQuote(jsonStringFieldScript("trigger"))});`,
+    `[ -n "$tp" ] && [ -f "$tp" ] || exit 2;`,
+    `ck=$("$J" -e ${shellQuote(digestScript)} "$tp") || exit 2;`,
+    `cortex record "$(cat "$tp")" --source-class claude_code_compaction_checkpoint` +
+      ` --source-uri "claude-code:session:$sid"` +
+      ` --idempotency-key "claude-code-precompact:$sid:$ck"` +
+      ` --metadata "{\\"hook\\":\\"PreCompact\\",\\"trigger\\":\\"$trg\\"}"` +
+      ` --scope ${scope} --json || exit 2`,
   ].join(" ");
+  const preCompact = `sh -c ${shellQuote(preCompactScript)}`;
+  const stopScript = [
+    "/* cortex record --json: refs-only bounded Stop checkpoint */",
+    'let s="";',
+    'process.stdin.on("data",d=>s+=d).on("end",()=>{',
+    "let j={};try{j=JSON.parse(s)||{}}catch{}",
+    'const fs=require("fs"),crypto=require("crypto"),cp=require("child_process");',
+    'const sid=typeof j.session_id==="string"?j.session_id.trim().slice(0,200):"";',
+    'const tp=typeof j.transcript_path==="string"?j.transcript_path.trim().slice(0,1024):"";',
+    "if(!sid&&!tp)return;",
+    'let ck="";',
+    'if(tp){try{ck=crypto.createHash("sha256").update(fs.readFileSync(tp)).digest("hex")}catch{}}',
+    'if(!ck){try{ck=crypto.createHash("sha256").update(sid+"\\n"+tp).digest("hex")}catch{}}',
+    'const ref={hook:"Stop",session_id:sid,transcript_path:tp,transcript_sha256:ck};',
+    "const content=JSON.stringify(ref).slice(0,1024);",
+    `const args=["record",content,"--source-class","claude_code_session_checkpoint",` +
+      `"--source-uri","claude-code:session:"+sid,` +
+      `"--idempotency-key","claude-code-stop:"+sid+":"+ck,` +
+      `"--metadata",JSON.stringify({hook:"Stop",refsOnly:true}),"--scope",${JSON.stringify(config.scopeId)},"--json"];`,
+    `try{cp.spawnSync("cortex",args,{stdio:["ignore","ignore","ignore"],timeout:29500})}catch{}`,
+    "});",
+  ].join("");
+  const stopCheckpoint = `sh -c ${shellQuote(
+    `${portableRuntimePrelude(0)} exec "$J" -e ${shellQuote(stopScript)}`,
+  )}`;
 
-  return {
+  const groups: Record<string, CortexHookGroup> = {
     SessionStart: {
       matcher: "startup|resume|clear|compact",
       hooks: [{ type: "command", command: recallBrief, timeout: 20 }],
@@ -463,6 +604,12 @@ function claudeHookGroups(config: ResolvedConfig): Record<string, CortexHookGrou
       hooks: [{ type: "command", command: preCompact, timeout: 120 }],
     },
   };
+  if (config.stopCheckpoint) {
+    groups.Stop = {
+      hooks: [{ type: "command", command: stopCheckpoint, timeout: 30 }],
+    };
+  }
+  return groups;
 }
 
 function isCortexHookGroup(value: unknown): boolean {
@@ -489,21 +636,22 @@ function installOpenCode(paths: HarnessPaths, config: ResolvedConfig): HarnessFi
           codemode: false,
           timeout: 60_000,
         },
-        "cortex-local": {
-          type: "local",
-          command: [CORTEX_MCP_COMMAND, ...CORTEX_MCP_ARGS],
-          environment: {
-            CORTEX_URL: "{env:CORTEX_URL}",
-            CORTEX_SCOPE: config.scopeId,
-            CORTEX_API_KEY: config.apiKey ?? "{env:CORTEX_API_KEY}",
-          },
-          codemode: false,
-          timeout: 60_000,
-        },
+        "cortex-local": localMcpTarget("opencode", paths, config),
       },
     },
   });
-  merged.plugin = unionStrings(existing.plugin, [CORTEX_OPENCODE_PLUGIN]);
+  // OpenCode V2 reads `plugins`; migrate a legacy V1 `plugin` array without
+  // losing user entries and write the Cortex package exactly once.
+  const legacyPlugins = Array.isArray(existing.plugin)
+    ? existing.plugin.filter((entry): entry is string => typeof entry === "string")
+    : [];
+  const currentPlugins = Array.isArray(existing.plugins)
+    ? existing.plugins.filter((entry): entry is string => typeof entry === "string")
+    : [];
+  merged.plugins = unionStrings([...legacyPlugins, ...currentPlugins], [
+    CORTEX_OPENCODE_PLUGIN,
+  ]);
+  if (Array.isArray(existing.plugin)) delete merged.plugin;
   merged.skills = unionStrings(existing.skills, [".opencode/skills"]);
 
   return [commitJson(paths.opencodeProject, merged, config.dryRun)];
@@ -521,17 +669,7 @@ function installOpenClaw(paths: HarnessPaths, config: ResolvedConfig): HarnessFi
           requestTimeoutMs: 60_000,
           connectionTimeoutMs: 15_000,
         },
-        "cortex-local": {
-          command: CORTEX_MCP_COMMAND,
-          args: [...CORTEX_MCP_ARGS],
-          env: {
-            CORTEX_URL: config.baseUrl,
-            CORTEX_API_KEY: config.apiKey ?? "${CORTEX_API_KEY}",
-            CORTEX_SCOPE: config.scopeId,
-          },
-          requestTimeoutMs: 60_000,
-          connectionTimeoutMs: 15_000,
-        },
+        "cortex-local": localMcpTarget("openclaw", paths, config),
       },
     },
     skills: {
@@ -567,27 +705,111 @@ function installPi(paths: HarnessPaths, config: ResolvedConfig): HarnessFilePlan
         exposure: "direct",
         timeout: 60,
       },
-      "cortex-local": {
-        command: CORTEX_MCP_COMMAND,
-        args: [...CORTEX_MCP_ARGS],
-        env: {
-          CORTEX_URL: config.baseUrl,
-          CORTEX_SCOPE: config.scopeId,
-          CORTEX_API_KEY: config.apiKey ?? "${CORTEX_API_KEY}",
-        },
-        exposure: "direct",
-        timeout: 60,
-      },
+      "cortex-local": localMcpTarget("pi", paths, config),
     },
   });
 
-  return [
+  const plans = [
     commitJson(paths.piSettings, settingsNext, config.dryRun),
     commitJson(paths.piMcp, mcpNext, config.dryRun),
   ];
+  if (config.continuity === true) {
+    const continuity = readJson(paths.piContinuity);
+    const patch: JsonObject = {
+      enabled: true,
+      daemonUrl: config.baseUrl,
+      scopeId:
+        config.scopeId === "private" || config.scopeId.length === 0
+          ? DEFAULT_PRIVATE_SCOPE_ID
+          : config.scopeId,
+    };
+    if (config.apiKey !== undefined) {
+      patch.apiKey = config.apiKey;
+      patch.scopedKey = config.apiKey;
+    }
+    if (config.continuityTaskKey !== undefined) {
+      patch.taskKey = config.continuityTaskKey;
+    }
+    if (config.continuityRecipient !== undefined) {
+      patch.recipient = config.continuityRecipient;
+    }
+    if (config.continuityCursorPath !== undefined) {
+      patch.cursorPath = resolve(paths.home, config.continuityCursorPath);
+    }
+    plans.push(
+      commitJson(
+        paths.piContinuity,
+        mergeJson(continuity, patch),
+        config.dryRun,
+        0o600,
+      ),
+    );
+  }
+  return plans;
 }
 
-function installHermes(paths: HarnessPaths, config: ResolvedConfig): HarnessFilePlan[] {
+function hermesProviderSourceDir(): string {
+  return resolve(dirname(fileURLToPath(import.meta.url)), "..", "..", "adapters", "hermes");
+}
+
+/**
+ * Import the copied Hermes plugin in a clean Python process (stdlib only) and
+ * assert the provider + installed continuity manager are reachable.
+ */
+export function smokeCheckHermesPlugin(
+  pluginDir: string,
+): HarnessSmokeResult {
+  const required = ["__init__.py", "client.py", "p58_continuity.py", "p75_proof.py", "plugin.yaml", "config_schema.py"];
+  const missing = required.filter((file) => !existsSync(join(pluginDir, file)));
+  if (missing.length > 0) {
+    return { ok: false, detail: `missing:${missing.join(",")}` };
+  }
+  const parent = dirname(pluginDir);
+  const moduleName = basename(pluginDir);
+  const script = [
+    "import importlib, sys",
+    `sys.path.insert(0, ${JSON.stringify(parent)})`,
+    `m = importlib.import_module(${JSON.stringify(moduleName)})`,
+    "assert hasattr(m, 'CortexMemoryProvider')",
+    "assert hasattr(m, 'HermesContinuityManager')",
+    "assert callable(getattr(m, 'register', None))",
+    "print('cortex-hermes-smoke-ok')",
+  ].join("; ");
+  const result = spawnSync("python3", ["-c", script], {
+    encoding: "utf8",
+    timeout: 15_000,
+    env: {
+      PATH: process.env.PATH ?? "/usr/local/bin:/usr/bin:/bin",
+      HOME: dirname(parent),
+      TMPDIR: process.env.TMPDIR ?? "/tmp",
+      PYTHONDONTWRITEBYTECODE: "1",
+      NO_COLOR: "1",
+    },
+  });
+  if (result.error !== undefined) {
+    const code = (result.error as NodeJS.ErrnoException).code;
+    return {
+      ok: code === "ENOENT",
+      detail: code === "ENOENT" ? "python3_unavailable" : `spawn_failed:${result.error.message}`,
+    };
+  }
+  if (result.status !== 0) {
+    const stderr = (result.stderr ?? "").trim().replace(/\s+/gu, " ").slice(0, 160);
+    return { ok: false, detail: `exit_${String(result.status)}:${stderr || "no_stderr"}` };
+  }
+  return {
+    ok: (result.stdout ?? "").includes("cortex-hermes-smoke-ok"),
+    detail: (result.stdout ?? "").includes("cortex-hermes-smoke-ok")
+      ? "provider_import_ok"
+      : "missing_ok_marker",
+  };
+}
+
+function installHermes(
+  paths: HarnessPaths,
+  config: ResolvedConfig,
+  extras?: { smoke?: HarnessSmokeResult },
+): HarnessFilePlan[] {
   const sidecar = readJson(paths.hermesSidecar);
   // Hermes's `CortexConfig.resolve` treats ANY `scope` key in `cortex.json` as
   // an explicit operator pin. Only write `scope` when the operator actually
@@ -596,7 +818,64 @@ function installHermes(paths: HarnessPaths, config: ResolvedConfig): HarnessFile
   // scope is never clobbered back to `private`.
   const sidecarPatch: JsonObject = { url: config.baseUrl };
   if (config.scopeExplicit) sidecarPatch.scope = config.scopeId;
+  const existingContinuityEnabled =
+    typeof sidecar.continuity_enabled === "boolean"
+      ? sidecar.continuity_enabled
+      : undefined;
+  const continuityEnabled =
+    config.continuity === true
+      ? true
+      : existingContinuityEnabled !== undefined
+        ? existingContinuityEnabled
+        : false;
+  sidecarPatch.continuity_enabled = continuityEnabled;
+  if (config.continuity === true) {
+    sidecarPatch.continuity_task_key =
+      config.continuityTaskKey ??
+      (typeof sidecar.continuity_task_key === "string" &&
+      sidecar.continuity_task_key.trim().length > 0
+        ? sidecar.continuity_task_key.trim()
+        : "task:shared");
+    const recipient =
+      config.continuityRecipient ??
+      (typeof sidecar.continuity_recipient === "string" &&
+      sidecar.continuity_recipient.trim().length > 0
+        ? sidecar.continuity_recipient.trim()
+        : undefined);
+    if (recipient !== undefined) sidecarPatch.continuity_recipient = recipient;
+    sidecarPatch.continuity_cursor_path =
+      config.continuityCursorPath ??
+      (typeof sidecar.continuity_cursor_path === "string" &&
+      sidecar.continuity_cursor_path.trim().length > 0
+        ? sidecar.continuity_cursor_path.trim()
+        : join("cortex", "continuity-cursor.json"));
+  }
   const sidecarNext = mergeJson(sidecar, sidecarPatch);
+
+  // Copy the Python provider files into $HERMES_HOME/plugins/cortex/.
+  const sourceDir = hermesProviderSourceDir();
+  const copyPlans: HarnessFilePlan[] = [];
+  const copiedFiles: string[] = [];
+  for (const filename of HERMES_PROVIDER_FILES) {
+    const sourcePath = join(sourceDir, filename);
+    if (!existsSync(sourcePath)) continue;
+    let content: string;
+    try {
+      content = readFileSync(sourcePath, "utf8");
+    } catch {
+      continue;
+    }
+    copyPlans.push(
+      commitCopiedFile(join(paths.hermesPluginDir, filename), content, config.dryRun),
+    );
+    copiedFiles.push(filename);
+  }
+
+  const smoke = config.dryRun
+    ? { ok: true, detail: "dry_run" }
+    : smokeCheckHermesPlugin(paths.hermesPluginDir);
+  if (extras !== undefined) extras.smoke = smoke;
+
   const statusPath = join(paths.hermesPluginDir, "status.json");
   const status: JsonObject = {
     provider: "cortex",
@@ -604,10 +883,14 @@ function installHermes(paths: HarnessPaths, config: ResolvedConfig): HarnessFile
     url: config.baseUrl,
     ...(config.scopeExplicit ? { scope: config.scopeId } : {}),
     entry: "__init__.py",
+    continuity_enabled: continuityEnabled,
+    files: copiedFiles,
+    install_smoke: { ok: smoke.ok, detail: smoke.detail },
   };
   return [
     commitJson(paths.hermesSidecar, sidecarNext, config.dryRun, 0o600),
     commitJson(statusPath, status, config.dryRun, 0o600),
+    ...copyPlans,
   ];
 }
 
@@ -666,7 +949,15 @@ function uninstallOpenCode(paths: HarnessPaths, config: ResolvedConfig): Harness
   if (!existsSync(paths.opencodeProject)) return [];
   const existing = readJson(paths.opencodeProject);
   stripCortexServers(existing, "mcp");
-  assignOptionalArray(existing, "plugin", removeStrings(existing.plugin, [CORTEX_OPENCODE_PLUGIN]));
+  for (const key of ["plugins", "plugin"] as const) {
+    if (Array.isArray(existing[key])) {
+      assignOptionalArray(
+        existing,
+        key,
+        removeStrings(existing[key], [CORTEX_OPENCODE_PLUGIN]),
+      );
+    }
+  }
   // `$schema` and skills (including `.opencode/skills`) are user config; only
   // the Cortex MCP servers and the Cortex plugin entry are Cortex-owned.
   return [commitJson(paths.opencodeProject, existing, config.dryRun)];
@@ -702,6 +993,9 @@ function uninstallPi(paths: HarnessPaths, config: ResolvedConfig): HarnessFilePl
     stripCortexServers(mcp, "mcpServers");
     plans.push(commitJson(paths.piMcp, mcp, config.dryRun));
   }
+  if (existsSync(paths.piContinuity)) {
+    plans.push(commitJson(paths.piContinuity, {}, config.dryRun));
+  }
   return plans;
 }
 
@@ -711,6 +1005,11 @@ function uninstallHermes(paths: HarnessPaths, config: ResolvedConfig): HarnessFi
     const sidecar = readJson(paths.hermesSidecar);
     delete sidecar.url;
     delete sidecar.scope;
+    delete sidecar.continuity_enabled;
+    delete sidecar.continuity_task_key;
+    delete sidecar.continuity_recipient;
+    delete sidecar.continuity_cursor_path;
+    delete sidecar.continuity_handoff_recipient;
     plans.push(commitJson(paths.hermesSidecar, sidecar, config.dryRun));
   }
   const statusPath = join(paths.hermesPluginDir, "status.json");
@@ -718,6 +1017,12 @@ function uninstallHermes(paths: HarnessPaths, config: ResolvedConfig): HarnessFi
     const status = readJson(statusPath);
     if (status.provider === "cortex") {
       plans.push(commitJson(statusPath, {}, config.dryRun));
+    }
+  }
+  if (!config.dryRun) {
+    for (const filename of HERMES_PROVIDER_FILES) {
+      const plan = removeFilePlan(join(paths.hermesPluginDir, filename));
+      if (plan !== undefined) plans.push(plan);
     }
   }
   return plans;
@@ -809,6 +1114,45 @@ function removeStrings(existing: unknown, removals: readonly string[]): string[]
 function assignOptionalArray(doc: JsonObject, key: string, value: string[] | undefined): void {
   if (value === undefined) delete doc[key];
   else doc[key] = value;
+}
+
+function commitCopiedFile(
+  path: string,
+  content: string,
+  dryRun: boolean,
+  mode?: number,
+): HarnessFilePlan {
+  const read = readTextIfPresent(path, "install");
+  const existed = read.existed;
+  const previous = read.text;
+  const action: HarnessFileAction = !existed
+    ? "create"
+    : previous === content
+      ? "unchanged"
+      : "update";
+  const backupPath = `${path}${CORTEX_BACKUP_SUFFIX}`;
+  const diff = action === "unchanged" ? [] : existed ? ["~ content"] : ["+ content"];
+  if (action === "unchanged" || dryRun) {
+    if (action === "unchanged" && !dryRun && mode !== undefined && existed) {
+      chmodSync(path, mode);
+    }
+    if (existed && action === "update") return { path, action, backupPath, diff };
+    return { path, action, diff };
+  }
+  mkdirSync(dirname(path), { recursive: true });
+  if (existed) writeBackup(backupPath, previous);
+  writeFileSync(path, content, mode !== undefined ? { mode } : undefined);
+  if (mode !== undefined) chmodSync(path, mode);
+  return existed ? { path, action, backupPath, diff } : { path, action, diff };
+}
+
+function removeFilePlan(path: string): HarnessFilePlan | undefined {
+  if (!existsSync(path)) return undefined;
+  const previous = readFileSync(path, "utf8");
+  const backupPath = `${path}${CORTEX_BACKUP_SUFFIX}`;
+  writeBackup(backupPath, previous);
+  rmSync(path, { force: true });
+  return { path, action: "remove", backupPath, diff: ["- content"] };
 }
 
 function commitJson(

@@ -18,6 +18,21 @@ the shape the framework documents:
 
 from __future__ import annotations
 
-from . import crewai, langgraph, litellm, openai_agents, pydantic_ai
+from . import crewai, langgraph, litellm, openai_agents, openai_agents_native, pydantic_ai
+from .openai_agents_native import (
+    create_openai_agent_tools,
+    memory_instructions,
+    openai_agents_available,
+)
 
-__all__ = ["crewai", "langgraph", "litellm", "openai_agents", "pydantic_ai"]
+__all__ = [
+    "crewai",
+    "langgraph",
+    "litellm",
+    "openai_agents",
+    "openai_agents_native",
+    "pydantic_ai",
+    "create_openai_agent_tools",
+    "memory_instructions",
+    "openai_agents_available",
+]
