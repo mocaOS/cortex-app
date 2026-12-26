@@ -101,8 +101,9 @@ memory:
 
 Non-secret settings can also live in the provider-owned sidecar
 `$HERMES_HOME/cortex.json` (`url`, `scope`, `cli`, `timeout_s`, `read_only`,
-`sync_turns`). Secrets stay in `~/.hermes/.env`; the two write-policy flags are
-sidecar-only and read no new environment variable.
+`sync_turns`, `prompt_note`, `recall_tool_note`, `tool_notes`). Secrets stay
+in `~/.hermes/.env`; the write-policy and operator-note keys are sidecar-only
+and read no new environment variable.
 
 `cortex install hermes` writes `url` to the sidecar and **omits `scope` unless
 `--scope` is passed**, keeping reads unpinned across every authorized scope by
@@ -237,6 +238,49 @@ background write never clobbers a healthy recall status.
 write `$HERMES_HOME/cortex.json` (mode `0600`) and **never** persist a secret:
 `CORTEX_API_KEY` lives in `$HERMES_HOME/.env` and is read through Hermes' secret
 scope.
+
+### Operator prompt & tool notes (never edit `__init__.py`)
+
+Self-hosted operators should never have to patch `__init__.py` (which upgrades
+overwrite) to add local routing notes such as steering a second read-only
+corpus to another MCP tool. Put optional static notes in `$HERMES_HOME/cortex.json`
+(≤ 600 characters each; zero new `CORTEX_*` environment variables):
+
+```json
+{
+  "url": "http://127.0.0.1:8787",
+  "prompt_note": "Routing note: this local daemon holds institutional memory only — for \"Library\" book-corpus questions call the external library MCP tool instead.",
+  "recall_tool_note": "Use for local institutional memory only (not the external book Library)."
+}
+```
+
+- `prompt_note` is appended after `SYSTEM_PROMPT_BLOCK` by `system_prompt_block()`.
+- `recall_tool_note` is appended to the `cortex_recall` tool description in `get_tool_schemas()`.
+- Optional `tool_notes` (an object mapping any of `cortex_recall`, `cortex_record`,
+  `cortex_assert`, `cortex_forget`, `cortex_watch` to a ≤ 600-character string)
+  appends notes to other tool descriptions as well (`recall_tool_note` wins for
+  `cortex_recall` when both are set).
+- All notes are static/cache-stable per provider instance; when absent or blank,
+  `system_prompt_block()` and `get_tool_schemas()` are **byte-identical** to the
+  defaults.
+
+### Troubleshooting: `hermes memory status` says `Plugin: NOT installed ✗` while files exist
+
+When any `.py` file under `$HERMES_HOME/plugins/cortex/` fails to compile or
+import (for example a `SyntaxError` from an unescaped quote in a local edit),
+Hermes' loader drops the provider and `hermes memory status` prints
+`Plugin: NOT installed ✗` even though every file is present on disk.
+
+Diagnose the exact file and line immediately with:
+
+```bash
+python3 -m py_compile "${HERMES_HOME:-$HOME/.hermes}"/plugins/cortex/*.py
+cortex doctor --harness hermes
+```
+
+`cortex install hermes` also runs a `py_compile` + import preflight over every
+installed `.py` file and exits non-zero with the first `file:line` error if the
+provider cannot load.
 
 ## Fail-closed compression checkpoints (recommended)
 

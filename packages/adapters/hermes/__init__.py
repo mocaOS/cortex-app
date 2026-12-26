@@ -94,7 +94,7 @@ from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 logger = logging.getLogger(__name__)
 
-__version__ = "2.3.0"
+__version__ = "2.3.1"
 __all__ = [
     "CortexMemoryProvider",
     "CortexRecallStatus",
@@ -2102,10 +2102,25 @@ class CortexMemoryProvider(MemoryProvider):
 
     # -- prompt / recall ------------------------------------------------------
 
+    def _operator_notes_config(self) -> CortexConfig:
+        """Resolve static operator prompt/tool notes without network or secret I/O."""
+        if self._client is not None:
+            return self._client.config
+        return CortexConfig.resolve(self._hermes_home, api_key="")
+
     def system_prompt_block(self) -> str:
-        """Static, cache-stable text — no URLs, session ids or live counts."""
+        """Static, cache-stable text — no URLs, session ids or live counts.
+
+        When ``$HERMES_HOME/cortex.json`` carries a non-empty ``prompt_note``
+        (<= 600 chars), it is appended after ``SYSTEM_PROMPT_BLOCK`` so
+        self-hosted operators never need to patch ``__init__.py``. When absent,
+        the returned string is byte-identical to ``SYSTEM_PROMPT_BLOCK``.
+        """
         if not self.is_available():
             return ""
+        note = self._operator_notes_config().prompt_note
+        if note:
+            return f"{SYSTEM_PROMPT_BLOCK}\n\n{note}"
         return SYSTEM_PROMPT_BLOCK
 
     def prefetch(self, query: str, *, session_id: str = "") -> str:
@@ -2641,7 +2656,8 @@ class CortexMemoryProvider(MemoryProvider):
     # -- tools ----------------------------------------------------------------
 
     def get_tool_schemas(self) -> List[dict]:
-        return [
+        notes_cfg = self._operator_notes_config()
+        schemas: List[dict] = [
             {
                 "name": "cortex_recall",
                 "description": (
@@ -2840,6 +2856,11 @@ class CortexMemoryProvider(MemoryProvider):
                 },
             },
         ]
+        for schema in schemas:
+            note = notes_cfg.tool_note(str(schema.get("name", "")))
+            if note:
+                schema["description"] = f"{schema['description']} {note}"
+        return schemas
 
     def handle_tool_call(self, tool_name: str, args: dict, **kwargs: Any) -> str:
         args = args if isinstance(args, Mapping) else {}

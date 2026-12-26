@@ -35,11 +35,14 @@ import {
   renderServiceDryRunTemplateForPlatform,
   renderSystemdUserUnitTemplate,
   renderWindowsTaskTemplate,
+  resolveRuntimeVersions,
   resolveServiceBackend,
   runCortexDoctor,
   storeFingerprint,
   type DoctorReport,
 } from "../src/p64-doctor.ts";
+import { installHarness } from "../src/installer.ts";
+import { runCli } from "../src/index.ts";
 
 const dirs: string[] = [];
 
@@ -781,5 +784,115 @@ describe("runCortexDoctor target and platform checks", () => {
     expect(parsed.configConsistency).toHaveProperty("ok");
     expect(parsed.modelStack).toHaveProperty("zeroSilentFallback");
     expect(parsed.service).toHaveProperty("backend");
+    expect(parsed.versions).toHaveProperty("cli");
+    expect(parsed.versions).toHaveProperty("core");
+  });
+
+  test("reports resolved core version and detects nested vs top-level npm prefix drift", () => {
+    const prefix = tempDir("cortex-p64-prefix-");
+    const nestedCore = join(
+      prefix,
+      "node_modules",
+      "@mocaos",
+      "cortex",
+      "node_modules",
+      "@mocaos",
+      "cortex-core",
+      "package.json",
+    );
+    const topCore = join(prefix, "node_modules", "@mocaos", "cortex-core", "package.json");
+    writeJson(nestedCore, { name: "@mocaos/cortex-core", version: "2.3.1" });
+    writeJson(topCore, { name: "@mocaos/cortex-core", version: "2.1.4" });
+
+    const drifted = resolveRuntimeVersions(nestedCore);
+    expect(drifted.core).toBe("2.3.1");
+    expect(drifted.prefixCoreVersion).toBe("2.1.4");
+    expect(drifted.versionDrift).toBe(true);
+
+    // Aligning top-level core clears the drift flag.
+    writeJson(topCore, { name: "@mocaos/cortex-core", version: drifted.cli });
+    writeJson(nestedCore, { name: "@mocaos/cortex-core", version: drifted.cli });
+    const aligned = resolveRuntimeVersions(nestedCore);
+    expect(aligned.prefixCoreVersion).toBeNull();
+    expect(aligned.versionDrift).toBe(false);
+  });
+
+  test("cortex doctor --harness hermes verifies compile+import and catches broken __init__.py with file:line", async () => {
+    const home = tempDir("cortex-p64-hermes-home-");
+    const cwd = tempDir("cortex-p64-hermes-cwd-");
+    const dbPath = join(home, ".cortex", "cortex.db");
+    seedStore(dbPath);
+
+    // Before install: --harness hermes fails cleanly with recovery steps.
+    const missing = await runCortexDoctor({
+      dbPath,
+      homeDir: home,
+      cwd,
+      platform: "linux",
+      harness: "hermes",
+      env: baseEnv(),
+    });
+    expect(missing.ok).toBe(false);
+    expect(missing.exitCode).toBe(1);
+    expect(missing.harnesses?.hermes).toMatchObject({
+      installed: false,
+      compiles: false,
+      imports: false,
+    });
+
+    // Install Hermes plugin + sidecar prompt_note, then verify doctor passes and stays content-free.
+    installHarness("hermes", { homeDir: home, projectDir: cwd });
+    const secretPromptNote = 'SENSITIVE_ROUTING_MARKER "Library" -> mcp__library__search';
+    writeJson(join(home, ".hermes", "cortex.json"), {
+      url: "http://127.0.0.1:8787",
+      prompt_note: secretPromptNote,
+      recall_tool_note: "Local institutional memory only.",
+    });
+    const healthyCli = await runCli(
+      ["doctor", "--db", dbPath, "--home", home, "--harness", "hermes", "--json"],
+      { env: baseEnv({ HOME: home }) },
+    );
+    expect(healthyCli.exitCode).toBe(0);
+    const healthy = JSON.parse(healthyCli.stdout.trim()) as DoctorReport & { command: string };
+    expect(healthy.ok).toBe(true);
+    expect(healthy.harnesses?.hermes).toMatchObject({
+      installed: true,
+      compiles: true,
+      imports: true,
+      sidecar: {
+        exists: true,
+        validJson: true,
+        hasPromptNote: true,
+        hasRecallToolNote: true,
+      },
+    });
+    // Content-free contract: prompt_note text must never appear in doctor output.
+    expect(healthyCli.stdout).not.toContain("SENSITIVE_ROUTING_MARKER");
+
+    // Break __init__.py syntax and confirm both plain `cortex doctor` (auto-detected)
+    // and `--harness hermes` fail with exact file:line diagnostics.
+    const initPath = join(home, ".hermes", "plugins", "cortex", "__init__.py");
+    writeFileWithDirs(initPath, 'SYSTEM_PROMPT_BLOCK = "bad "quote" here"\n');
+    const broken = await runCortexDoctor({
+      dbPath,
+      homeDir: home,
+      cwd,
+      platform: "linux",
+      env: baseEnv(),
+    });
+    expect(broken.ok).toBe(false);
+    expect(broken.exitCode).toBe(1);
+    expect(broken.harnesses?.hermes).toMatchObject({
+      installed: true,
+      compiles: false,
+      imports: false,
+    });
+    expect(broken.harnesses?.hermes?.error).toContain("SyntaxError");
+    expect(broken.harnesses?.hermes?.error).toContain("__init__.py:1");
+    expect(broken.checks.find((check) => check.id === "harness-hermes")).toMatchObject({
+      required: true,
+      ok: false,
+      status: "fail",
+    });
   });
 });

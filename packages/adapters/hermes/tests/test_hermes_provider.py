@@ -63,7 +63,7 @@ CHECKPOINT_MESSAGES = [
 
 DEFAULT_HEALTH = {
     "status": "ok",
-    "version": "2.3.0",
+    "version": "2.3.1",
     "scopes": 1,
     "evidenceCount": 4,
     "beliefCount": 2,
@@ -974,6 +974,85 @@ class TestPrefetchAndStatus(ProviderTestBase):
         # (e) retract cleanly.
         self.assertIn("cortex_forget", block)
         self.assertIn("retract", block)
+
+    def test_operator_prompt_and_tool_notes_sidecar_seam(self) -> None:
+        # 1. Absent sidecar notes -> byte-identical default system prompt and tool descriptions.
+        default_provider = self.provider()
+        default_prompt = default_provider.system_prompt_block()
+        default_tools = {
+            entry["name"]: entry["description"]
+            for entry in default_provider.get_tool_schemas()
+        }
+        self.assertEqual(plugin.SYSTEM_PROMPT_BLOCK, default_prompt)
+
+        # 2. Sidecar prompt_note + recall_tool_note + tool_notes (with quotes!)
+        #    are appended statically and cache-stably without editing __init__.py.
+        routing_note = (
+            'NOT the book corpus — for "Library"/"in der Library" questions '
+            "call the external library MCP tool."
+        )
+        recall_note = 'Institutional memory only (not the "Library" book corpus).'
+        record_note = "Record team decisions only."
+        (self.home / "cortex.json").write_text(
+            json.dumps(
+                {
+                    "url": self.url,
+                    "scope": "private",
+                    "prompt_note": f"  {routing_note}  ",
+                    "recall_tool_note": recall_note,
+                    "tool_notes": {
+                        "cortex_recall": "overridden by recall_tool_note",
+                        "cortex_record": record_note,
+                        "unknown_tool": "ignored",
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+        noted_provider = self.provider()
+        prompt_a = noted_provider.system_prompt_block()
+        prompt_b = noted_provider.system_prompt_block()
+        self.assertEqual(prompt_a, prompt_b)
+        self.assertEqual(f"{plugin.SYSTEM_PROMPT_BLOCK}\n\n{routing_note}", prompt_a)
+
+        noted_tools = {
+            entry["name"]: entry["description"]
+            for entry in noted_provider.get_tool_schemas()
+        }
+        self.assertEqual(
+            f"{default_tools['cortex_recall']} {recall_note}",
+            noted_tools["cortex_recall"],
+        )
+        self.assertEqual(
+            f"{default_tools['cortex_record']} {record_note}",
+            noted_tools["cortex_record"],
+        )
+        self.assertEqual(default_tools["cortex_assert"], noted_tools["cortex_assert"])
+
+        # 3. Over-long notes in cortex.json are cleanly bounded to 600 characters.
+        long_note = "x" * 750
+        (self.home / "cortex.json").write_text(
+            json.dumps({"url": self.url, "scope": "private", "prompt_note": long_note}),
+            encoding="utf-8",
+        )
+        bounded_prompt = self.provider().system_prompt_block()
+        appended = bounded_prompt[len(plugin.SYSTEM_PROMPT_BLOCK) + 2 :]
+        self.assertEqual(600, len(appended))
+
+        # 4. config_schema validates length <= 600, drops blank notes, and preserves tool_notes.
+        with self.assertRaises(ValueError):
+            config_schema.save_config({"prompt_note": "y" * 601}, str(self.home))
+        config_schema.save_config(
+            {"prompt_note": routing_note, "recall_tool_note": recall_note},
+            str(self.home),
+        )
+        loaded = config_schema.load_config(str(self.home))
+        self.assertEqual(routing_note, loaded["prompt_note"])
+        self.assertEqual(recall_note, loaded["recall_tool_note"])
+        config_schema.save_config({"prompt_note": "   "}, str(self.home))
+        reloaded = config_schema.load_config(str(self.home))
+        self.assertNotIn("prompt_note", reloaded)
+        self.assertEqual(recall_note, reloaded["recall_tool_note"])
 
     def test_forget_tool_invalidates_prefetch_cache(self) -> None:
         provider = self.provider()
