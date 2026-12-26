@@ -140,6 +140,7 @@ function evaluateGoldPair(pair: GoldPair): GoldOutcome {
   const result = resolveEntityCandidates([incoming], [existing]);
   const exact = result.exactMatches[0];
   const lsh = result.lshAutoMerges[0];
+  const alias = result.aliasMerges?.[0];
   if (exact) {
     return {
       merged: true,
@@ -152,6 +153,13 @@ function evaluateGoldPair(pair: GoldPair): GoldOutcome {
       merged: true,
       channel: "lsh_auto_merge",
       matchedValue: `jaccard=${lsh.jaccard.toFixed(6)}`,
+    };
+  }
+  if (alias) {
+    return {
+      merged: true,
+      channel: "lsh_auto_merge",
+      matchedValue: `alias=${alias.channel}:${alias.score.toFixed(6)}`,
     };
   }
   const reasons = result.ambiguousPairs.flatMap((candidate) => [...candidate.reasons]);
@@ -195,6 +203,7 @@ function mergedIncomingIds(result: ReturnType<typeof resolveEntityCandidates>): 
   const merged = new Set<string>();
   for (const match of result.exactMatches) merged.add(match.incomingId);
   for (const merge of result.lshAutoMerges) merged.add(merge.incomingId);
+  for (const merge of result.aliasMerges ?? []) merged.add(merge.incomingId);
   return merged;
 }
 

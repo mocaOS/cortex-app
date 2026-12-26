@@ -36,6 +36,7 @@ import {
   type RecallPhaseStats,
   type RecallResponse,
 } from "@mocaos/cortex-core";
+import type { StartupPhaseTimings } from "./p80-lifecycle-clocks.ts";
 
 export const OPS_SCALE_SCHEMA = "cortex/ops-scale-bench@1" as const;
 export const DEFAULT_SEED = 42;
@@ -1651,7 +1652,18 @@ export interface ColdRecallMetrics {
   scopeId: string;
   /** True when the SQLite file was reopened for this pass. */
   reopened: boolean;
+  /** End-to-end cold wall time from before store open through first recall. */
   wallMs: number;
+  /** Store open/schema/hydration phase measured inside the constructor. */
+  storeOpenMs: number;
+  /** Constructor prewarm phase measured inside the constructor. */
+  constructorPrewarmMs: number;
+  /** First recall after the cold clock started. */
+  firstReadMs: number;
+  /** Entire cold window (store open + constructor prewarm + first recall). */
+  endToEndColdMs: number;
+  /** Phase timings ready for `auditColdStartHonesty`. */
+  startupPhaseTimings: StartupPhaseTimings;
   elapsedMs: number;
   returned: number;
   abstained: boolean;
@@ -1757,6 +1769,9 @@ export async function measureRecallScale(
 
   let working = engine;
   let reopened = false;
+  // The cold clock starts BEFORE `new CortexEngine({ dbPath })` so store open
+  // and constructor prewarm are part of the honest end-to-end cold window.
+  const coldStartedAt = performance.now();
   if (shouldReopen) {
     engine.close();
     working = options.reopenEngine
@@ -1764,24 +1779,46 @@ export async function measureRecallScale(
       : new CortexEngine({ dbPath });
     reopened = true;
   }
+  const rawStartupTimings =
+    reopened && typeof working.getStartupPhaseTimings === "function"
+      ? working.getStartupPhaseTimings()
+      : { storeOpenMs: 0, constructorPrewarmMs: 0 };
+  const storeOpenMs = round(Math.max(0, rawStartupTimings.storeOpenMs));
+  const constructorPrewarmMs = round(
+    Math.max(0, rawStartupTimings.constructorPrewarmMs),
+  );
 
   try {
     const first = queries[0];
     if (!first) throw new Error("measureRecallScale requires at least one query");
-    const coldStartedAt = performance.now();
+    const firstReadStartedAt = performance.now();
     const coldResponse = await working.recall({
       scopeId: first.scopeId,
       query: first.query,
       k: first.k ?? k,
     });
-    const coldWallMs = Math.max(0, performance.now() - coldStartedAt);
+    const firstReadMs = round(Math.max(0, performance.now() - firstReadStartedAt));
+    const endToEndColdMs = round(Math.max(0, performance.now() - coldStartedAt));
+    const startupPhaseTimings: StartupPhaseTimings = {
+      processStartMs: 0,
+      storeOpenMs,
+      constructorPrewarmMs,
+      explicitPrewarmMs: 0,
+      firstReadMs,
+      endToEndColdMs,
+    };
     const coldPhases: RecallPhaseStats = { ...(coldResponse.stats.phases ?? {}) };
     const cold: ColdRecallMetrics = {
       queryId: first.id ?? "cold_0",
       query: first.query,
       scopeId: first.scopeId,
       reopened,
-      wallMs: round(coldWallMs),
+      wallMs: endToEndColdMs,
+      storeOpenMs,
+      constructorPrewarmMs,
+      firstReadMs,
+      endToEndColdMs,
+      startupPhaseTimings,
       elapsedMs: round(coldResponse.stats.elapsedMs),
       returned: coldResponse.items.length,
       abstained: coldResponse.status === "nothing_known" || coldResponse.stats.abstained,

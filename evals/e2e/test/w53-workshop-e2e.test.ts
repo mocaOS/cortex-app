@@ -30,6 +30,7 @@ import {
   DECISION_STATEMENT_SCHEMA,
   RESOLUTION_AUTHORITY_POLICY_SCHEMA,
   createKnowledgePage,
+  currentImpactRevisionForEngine,
   decisionClaimKey,
   decisionContent,
   generateKeypair,
@@ -1087,6 +1088,13 @@ describe("W53 a19 authorized correction submit", () => {
         previewId,
         actorId: fixture.reviewer.principalId,
         scopeId: SCOPE,
+        mutationKind: "correction",
+        targetId: fixture.oldEvidenceId,
+        subject: SUBJECT,
+        setting: SETTING,
+        value: "3",
+        unit: "hours",
+        expectedRevision: currentImpactRevisionForEngine(fixture.engine, SCOPE),
       });
       expect(second.status).toBe(409);
       expect(second.json.code).toBe("impact.preview_already_submitted");
@@ -1141,11 +1149,22 @@ describe("W53 a19 stale and unauthorized submits", () => {
       expect(fixture.engine.listEvidence(SCOPE, true, true).length).toBe(evidenceBefore);
       expect(fixture.engine.listBeliefs(SCOPE, true).length).toBe(beliefsBefore);
 
+      const currentRevisionAfterWrite = currentImpactRevisionForEngine(fixture.engine, SCOPE);
+      const staleCoords = {
+        scopeId: SCOPE,
+        mutationKind: "correction",
+        targetId: fixture.oldEvidenceId,
+        subject: SUBJECT,
+        setting: SETTING,
+        value: "3",
+        unit: "hours",
+        expectedRevision: currentRevisionAfterWrite,
+      };
       // Direct stale confirm returns typed 409.
       const stale = await call(url, "POST", `/v1/impact/confirm?scope=${encodeURIComponent(SCOPE)}`, {
+        ...staleCoords,
         previewId,
         actorId: fixture.reviewer.principalId,
-        scopeId: SCOPE,
       });
       expect(stale.status).toBe(409);
       expect(stale.json.code).toBe("impact.preview_stale");
@@ -1153,6 +1172,7 @@ describe("W53 a19 stale and unauthorized submits", () => {
 
       // Unauthorized actor (and forged UI authority fields) on the STALE preview -> 403 forbidden.
       const unauthorized = await call(url, "POST", `/v1/impact/confirm?scope=${encodeURIComponent(SCOPE)}`, {
+        ...staleCoords,
         previewId,
         actorId: fixture.reader.principalId,
         approved: true,
@@ -1161,6 +1181,7 @@ describe("W53 a19 stale and unauthorized submits", () => {
       expect(unauthorized.status).toBe(403);
       expect(unauthorized.json.code).toBe("impact.preview_forbidden");
       const revoked = await call(url, "POST", `/v1/impact/confirm?scope=${encodeURIComponent(SCOPE)}`, {
+        ...staleCoords,
         previewId,
         actorId: fixture.reviewer.principalId,
         authorization: { actorId: fixture.reviewer.principalId, scopeId: SCOPE, authorized: false },
@@ -1199,6 +1220,7 @@ describe("W53 a19 paused-repair first read and restart", () => {
       setting: SETTING,
       value: "3",
       unit: "hours",
+      expectedRevision: currentImpactRevisionForEngine(fixture.engine, SCOPE),
       validAt: CORRECTION,
       invalidAt: WINDOW_END,
       actorId: fixture.reviewer.principalId,
@@ -1216,6 +1238,13 @@ describe("W53 a19 paused-repair first read and restart", () => {
       previewId: preview.json.preview.previewId,
       actorId: fixture.reviewer.principalId,
       scopeId: SCOPE,
+      mutationKind: "correction",
+      targetId: fixture.oldEvidenceId,
+      subject: SUBJECT,
+      setting: SETTING,
+      value: "3",
+      unit: "hours",
+      expectedRevision: preview.json.preview.revision,
     });
     expect(confirmed.status).toBe(200);
     expect(confirmed.json).toMatchObject({ ok: true, wrote: true, statusKey: "status.submitted" });
@@ -1428,20 +1457,21 @@ describe("W53 a19 sync offline peer and reconnect", () => {
     const server = createCortexHttpServer(engineA, signerA, { curatorSigner: reviewerA });
     servers.push(server);
     const info = await server.listen(0, "127.0.0.1");
-    const previewBody = {
+    const previewBody = () => ({
       scope,
       mutationKind: "forget",
       evidenceId: record.id,
       subject: "project:alpha",
       setting: "workshop",
+      expectedRevision: currentImpactRevisionForEngine(engineA, scope),
       actorId: reviewerA.principalId,
       producerId: signerA.principalId,
-    };
+    });
     const offlinePreview = await call(
       info.url,
       "POST",
       `/v1/impact/preview?scope=${encodeURIComponent(scope)}`,
-      previewBody,
+      previewBody(),
     );
     expect(offlinePreview.status).toBe(200);
     const offlineWire = offlinePreview.json.preview as Json;
@@ -1454,7 +1484,20 @@ describe("W53 a19 sync offline peer and reconnect", () => {
     expect(offlineWire.effects.unknownOfflineCopies.map((copy: Json) => copy.replicaId)).toContain("replica-b");
     expect(offlineWire.affected.syncCopies.length).toBeGreaterThan(0);
 
-    const confirmed = engineA.confirmImpact(offlineWire.previewId, reviewerA);
+    const confirmed = engineA.confirmImpact(
+      {
+        previewId: offlineWire.previewId,
+        scopeId: scope,
+        mutationKind: "forget",
+        targetId: record.id,
+        subject: "project:alpha",
+        setting: "workshop",
+        expectedRevision: offlineWire.revision,
+        actorId: reviewerA.principalId,
+        producerId: signerA.principalId,
+      },
+      reviewerA,
+    );
     expect(confirmed.ok).toBe(true);
     if (!confirmed.ok) throw new Error(confirmed.code);
     expect((await coordinatorA.run("push"))[0]?.errors).toEqual([]);
@@ -1463,7 +1506,7 @@ describe("W53 a19 sync offline peer and reconnect", () => {
       info.url,
       "POST",
       `/v1/impact/preview?scope=${encodeURIComponent(scope)}`,
-      previewBody,
+      previewBody(),
     );
     expect(offlineAgain.json.preview.effects.unknownOfflineCopies.map((copy: Json) => copy.replicaId)).toContain("replica-b");
     expect(offlineAgain.json.preview.effects.acknowledgedCopies).toEqual([]);
@@ -1480,7 +1523,7 @@ describe("W53 a19 sync offline peer and reconnect", () => {
       info.url,
       "POST",
       `/v1/impact/preview?scope=${encodeURIComponent(scope)}`,
-      previewBody,
+      previewBody(),
     );
     expect(ackPreview.status).toBe(200);
     const ackWire = ackPreview.json.preview as Json;

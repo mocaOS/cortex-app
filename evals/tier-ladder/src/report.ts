@@ -637,6 +637,12 @@ export interface SuiteDetail {
   notes: string[];
 }
 
+/** Truthful execution mode of each neural-capable role (never a silent fallback). */
+export interface TierEffectiveModes {
+  embedder: "hash" | "remote" | "onnx";
+  reranker: "cpu" | "gpu" | "onnx";
+}
+
 export interface TierMode {
   embedder: string;
   reranker: string;
@@ -645,6 +651,8 @@ export interface TierMode {
   concurrency: number;
   degraded: string[];
   mock: boolean;
+  /** Observed role modes; additive so older receipts without it still parse. */
+  effectiveModes?: TierEffectiveModes;
 }
 
 /**
@@ -1058,6 +1066,11 @@ export function renderComparisonMarkdown(report: TierLadderReport): string {
     lines.push(
       `Roles: embedder \`${tier.mode.embedder}\` · reranker \`${tier.mode.reranker}\` · ingest \`${tier.mode.ingestModel ?? "off"}\` · decomposer \`${tier.mode.decomposer ?? "off"}\` · concurrency ${tier.mode.concurrency || "—"}`,
     );
+    if (tier.mode.effectiveModes) {
+      lines.push(
+        `Effective modes: embedder \`${tier.mode.effectiveModes.embedder}\` · reranker \`${tier.mode.effectiveModes.reranker}\``,
+      );
+    }
     if (tier.mode.degraded.length > 0) {
       lines.push("");
       lines.push(`Degraded: ${tier.mode.degraded.map((entry) => `\`${entry}\``).join(", ")}`);

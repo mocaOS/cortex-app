@@ -1815,12 +1815,17 @@ async function runMcpPillar(runDir: string, checks: Checks): Promise<void> {
 async function runDaemonMcpPillar(runDir: string, checks: Checks): Promise<void> {
   await withDaemon(runDir, { name: "daemon-mcp" }, async (daemon) => {
     const mcp = async (method: string, params: Json = {}, id: string = randomUUID()): Promise<Json> => {
-      const response = await daemon.call("POST", "/mcp", {
-        jsonrpc: "2.0",
-        id,
-        method,
-        params,
-      });
+      const response = await daemon.call(
+        "POST",
+        "/mcp",
+        {
+          jsonrpc: "2.0",
+          id,
+          method,
+          params,
+        },
+        { "x-cortex-mcp-surface": "legacy-extended" },
+      );
       checks.equal(`daemon /mcp ${method} status`, response.status, 200);
       return response.json;
     };

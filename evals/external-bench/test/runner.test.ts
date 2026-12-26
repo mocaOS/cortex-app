@@ -78,6 +78,7 @@ describe("external selector contract", () => {
     expect([...EXTERNAL_SUPPORTED_SUITE_IDS]).toEqual([
       "longmemeval_s_full",
       "beir_scifact_full",
+      "beir_nfcorpus_full",
     ]);
     const all = resolveExternalSelector("all");
     expect(all.expandedAll).toBe(true);

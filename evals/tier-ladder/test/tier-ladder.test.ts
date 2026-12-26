@@ -407,6 +407,61 @@ describe("configuration & CLI", () => {
     expect(empty.embedding.model).toBeUndefined();
     expect(empty.embedding.baseUrl).toBeUndefined();
     expect(empty.ingestConcurrency).toBe(32);
+    expect(readLadderEnv({ CORTEX_EMBEDDING_ONNX_PRESET: "granite-97m" }).embedding.model).toBe(
+      "onnx:granite-97m",
+    );
+  });
+
+  test("onnx: selectors wire local ONNX roles with honest effective modes", () => {
+    const env = readLadderEnv({
+      CORTEX_EMBEDDING_MODEL: "onnx:granite-97m",
+      CORTEX_RERANK_MODEL: "onnx:ms-marco-minilm",
+    });
+    const usage = freshUsage();
+    const cache = new RunEmbeddingCache(usage);
+    const tierC = createTierStack("tier-c-embeddings", {
+      mock: false,
+      envConfig: env,
+      usage,
+      cache,
+    });
+    expect(tierC.degraded).toEqual([]);
+    expect(tierC.labels.embedder).toBe("onnx:granite-97m");
+    expect(tierC.labels.reranker).toBe("onnx:ms-marco-minilm");
+    expect(tierC.embedder.id).toBe(
+      "onnx:ibm-granite/granite-embedding-97m-multilingual-r2@384",
+    );
+    expect(tierC.embedder.dim).toBe(384);
+    expect(tierC.effectiveModes.embedder).toBe("onnx");
+    expect(tierC.effectiveModes.reranker).toBe("onnx");
+    expect(tierC.reranker.mode).toBe("onnx");
+
+    const tierB = createTierStack("tier-b-improved", {
+      mock: false,
+      envConfig: env,
+      usage,
+      cache,
+    });
+    expect(tierB.degraded).toEqual([]);
+    expect(tierB.effectiveModes.embedder).toBe("hash");
+    expect(tierB.effectiveModes.reranker).toBe("onnx");
+    expect(tierB.labels.embedder).toBe("cortex-ngram-hash-v2@256");
+
+    const unknown = createTierStack("tier-c-embeddings", {
+      mock: false,
+      envConfig: readLadderEnv({
+        CORTEX_EMBEDDING_MODEL: "onnx:does-not-exist",
+        CORTEX_RERANK_MODEL: "onnx:does-not-exist",
+      }),
+      usage: freshUsage(),
+      cache: new RunEmbeddingCache(freshUsage()),
+    });
+    expect(unknown.degraded).toContain("embedding_onnx_preset_unknown:onnx:does-not-exist");
+    expect(unknown.degraded).toContain("rerank_onnx_preset_unknown:onnx:does-not-exist");
+    expect(unknown.effectiveModes.embedder).toBe("hash");
+    expect(unknown.effectiveModes.reranker).toBe("cpu");
+    expect(unknown.labels.embedder).toBe("fallback:cortex-ngram-hash-v2@256");
+    expect(unknown.labels.reranker).toBe("fallback:rerank:cpu-cross-v1");
   });
 
   test("cli flags parse and reject unknown values", () => {

@@ -71,7 +71,7 @@ One fresh, isolated directory per run:
   home/                    # HERMES_HOME (isolated Hermes state)
     config.yaml            # memory.provider=cortex, mcp_servers.cortex, model (live)
     .env                   # CORTEX_URL / CORTEX_SCOPE / OPENAI_API_KEY (live)
-    plugins/cortex/        # all 6 adapter files: *.py + plugin.yaml + README.md
+    plugins/cortex/        # provider modules (including continuity), plugin.yaml, README.md
     skills/{cortex,setup,hermes,mcp}/SKILL.md
     cortex/checkpoints.json
   logs/                    # daemon, MCP HTTP/stdio, mcp-trace.jsonl, live usage files
@@ -115,6 +115,12 @@ reference agent in place of the model. It proves the *plumbing and the substrate
 cascade) without an LLM. It is what CI should run. It cannot tell you whether a
 particular model chooses the right tool.
 
+For C05 the mock reader quotes the unique evidence sentence matching the
+question's subject and record reference, with that item's ID. It declines
+ambiguous or missing support. The expected value and seeded ID are used for
+scoring, not for rendering the answer. This is a within-window citation check,
+not a top-one ranking metric.
+
 `--live` runs real `hermes -z "<prompt>" --yolo --accept-hooks --skills
 cortex,setup,hermes,mcp --usage-file <path>` sessions, with `$HERMES_HOME/config.yaml`
 selecting `memory.provider: cortex`, `mcp_servers.cortex.url` and (for the custom
@@ -140,7 +146,7 @@ clauses, `absent`/`not off`), canonical JSON, the RFC 8032 Ed25519 vectors, trac
 receipt validation (JSON-RPC errors and `result.isError` never count), daemon proxy
 `/v1/record` and `/v1/forget` receipts, efficiency aggregation/report rendering, secret
 leak scanning across payload/report/trace, sandbox isolation (unique dirs, hermetic
-env, six-file plugin install failing on a missing file) and end-to-end runs: `--mock`
+env, plugin install failing on a missing continuity module) and end-to-end runs: `--mock`
 (expects 10/10 and a complete sandbox), `--live` without a provider (expects 8 blocked,
 0 failed, exit 0), `--live --strict` (expects non-zero on the same blocked run), plus a
 setup-failure test that expects a non-zero exit. The end-to-end tests skip — with the exact reason and the

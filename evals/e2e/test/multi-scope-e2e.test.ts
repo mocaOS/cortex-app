@@ -245,13 +245,23 @@ interface DaemonMcpResult {
 }
 
 async function daemonMcp(name: string, args: Json, apiKey: string = ADMIN_KEY): Promise<DaemonMcpResult> {
-  const response = await api(
-    "POST",
-    "/mcp",
-    { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: args } },
-    apiKey,
-  );
-  const result = (response.json["result"] ?? {}) as Json;
+  const response = await fetch(`${baseUrl}/mcp`, {
+    method: "POST",
+    headers: {
+      "content-type": "application/json",
+      "x-api-key": apiKey,
+      "x-cortex-mcp-surface": "legacy-extended",
+    },
+    body: JSON.stringify({
+      jsonrpc: "2.0",
+      id: 1,
+      method: "tools/call",
+      params: { name, arguments: args },
+    }),
+  });
+  const rawText = await response.text();
+  const responseJson = (rawText.trim().length > 0 ? JSON.parse(rawText) : {}) as Json;
+  const result = (responseJson["result"] ?? {}) as Json;
   const content = Array.isArray(result["content"]) ? (result["content"] as Json[]) : [];
   const text = typeof content[0]?.["text"] === "string" ? String(content[0]["text"]) : "{}";
   let body: Json = {};
@@ -262,6 +272,7 @@ async function daemonMcp(name: string, args: Json, apiKey: string = ADMIN_KEY): 
   }
   return { status: response.status, isError: result["isError"] === true, body };
 }
+
 
 // ---- standalone 8-tool MCP over stateless HTTP ----------------------------
 

@@ -614,12 +614,21 @@ export function selectOperatingPoint(
 ): AbstentionCurvePoint | null {
   if (curve.length === 0) return null;
   const passing = curve.filter((point) => point.meetsG3Gate);
+  // Prefer the smallest positive margin threshold over a zero threshold when
+  // the two tie on coverage and false-answer rate: zero is the no-margin
+  // default, so a calibrated positive threshold should not collapse back to it.
+  const thresholdTieBreak = (a: number, b: number): number => {
+    const aPositive = a > 0 ? a : Number.POSITIVE_INFINITY;
+    const bPositive = b > 0 ? b : Number.POSITIVE_INFINITY;
+    if (aPositive !== bPositive) return aPositive - bPositive;
+    return a - b;
+  };
   if (passing.length > 0) {
     const ranked = [...passing].sort(
       (a, b) =>
         b.coverage - a.coverage ||
         a.falseAnswerRate - b.falseAnswerRate ||
-        a.threshold - b.threshold,
+        thresholdTieBreak(a.threshold, b.threshold),
     );
     return ranked[0] ?? null;
   }

@@ -111,7 +111,10 @@ export class McpBridge {
     const body = JSON.stringify(message);
     this.recorder.record("mcp-request", label, body, allowedSecrets);
 
-    const headers: Record<string, string> = { "content-type": "application/json" };
+    const headers: Record<string, string> = {
+      "content-type": "application/json",
+      "x-cortex-mcp-surface": "legacy-extended",
+    };
     if (this.apiKey !== undefined) headers["x-api-key"] = this.apiKey;
     const response = await fetch(this.url, { method: "POST", headers, body });
     const text = await response.text();

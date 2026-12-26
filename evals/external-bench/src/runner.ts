@@ -3,9 +3,10 @@
  * External benchmark campaign runner (Wave 50 §2.2).
  *
  * Implements the existing `--suites` / `--cache-dir` entry point named by the
- * `external` credibility profile. The first two real adapters are
- * `longmemeval_s_full` and `beir_scifact_full`; every other external registry
- * entry stays visible and is reported explicitly as unsupported.
+ * `external` credibility profile. The real adapters are `longmemeval_s_full`,
+ * `beir_scifact_full` and the Wave 56 pinned second BEIR corpus
+ * `beir_nfcorpus_full`; every other external registry entry stays visible and
+ * is reported explicitly as unsupported.
  *
  * Contract:
  *   - `--suites <a,b>` selects external registry ids (or `all` for the whole
@@ -63,6 +64,11 @@ import {
   type BeirEvaluationResult,
 } from "./beir.ts";
 import {
+  P56_SUPPORTED_SUITE_IDS,
+  getP56SuiteContract,
+  type P56ExternalSuiteId,
+} from "./p56-protocol.ts";
+import {
   LONG_MEM_EVAL_PINNED_DATASET,
   LONG_MEM_EVAL_UPSTREAM_REF,
   isAbstentionAnswer,
@@ -81,11 +87,13 @@ export const EXTERNAL_SUITE_RESULT_SCHEMA = "cortex/external-suite-result@1";
 export const EXTERNAL_SUPPORTED_SUITE_IDS = [
   "longmemeval_s_full",
   "beir_scifact_full",
+  "beir_nfcorpus_full",
 ] as const;
 export type ExternalSupportedSuiteId =
   (typeof EXTERNAL_SUPPORTED_SUITE_IDS)[number];
 
 const SUPPORTED_SET: ReadonlySet<string> = new Set(EXTERNAL_SUPPORTED_SUITE_IDS);
+const P56_SUITE_SET: ReadonlySet<string> = new Set(P56_SUPPORTED_SUITE_IDS);
 const DEFAULT_CACHE_RELATIVE = join(".local", "state", "cortex-bench-cache");
 const BOOTSTRAP_SEED = 42;
 const BOOTSTRAP_RESAMPLES = 2000;
@@ -179,6 +187,9 @@ export function resolveExternalSelector(
   for (const id of requestedSuites) {
     const entry = getBenchmarkEntry(id);
     if (entry === undefined) {
+      // beir_nfcorpus_full is pinned by the p56 protocol contract even when it
+      // is not yet listed in the external credibility registry.
+      if (P56_SUITE_SET.has(id)) continue;
       throw new ExternalBenchUsageError(`unknown external suite selector "${id}"`);
     }
     if (entry.origin !== "external") {
@@ -237,7 +248,7 @@ export const EXTERNAL_BENCH_USAGE = [
   "  --json                 Emit JSON report (reports are JSON by default)",
   "  --help                 Show this help",
   "",
-  "Supported full protocols: longmemeval_s_full, beir_scifact_full",
+  "Supported full protocols: longmemeval_s_full, beir_scifact_full, beir_nfcorpus_full",
   "Other external registry entries are reported explicitly as unsupported.",
 ].join("\n");
 
@@ -378,6 +389,8 @@ export interface ExternalFixtureInputs {
   longmemeval_s_full?: unknown;
   /** BEIR fixture unit object, or a path to a unit directory or JSON file. */
   beir_scifact_full?: BeirFixtureUnitInput | string;
+  /** Second pinned BEIR corpus fixture unit (NFCorpus protocol shape). */
+  beir_nfcorpus_full?: BeirFixtureUnitInput | string;
   longmemevalReader?: AnswerReader;
   longmemevalJudge?: AnswerJudge;
 }
@@ -871,6 +884,9 @@ const BEIR_ALLOWED_SPLIT_VALUES = new Set([
   "scifact",
   "scifact_full",
   "beir_scifact_full",
+  "nfcorpus",
+  "nfcorpus_full",
+  "beir_nfcorpus_full",
   "fixture",
 ]);
 
@@ -1303,7 +1319,12 @@ function makeBeirAttempt(
   const fixture = options.fixture;
   const origin = fixture ? "cortex_authored" : "external";
   const suiteId = fixture ? `fixture.${options.requestedSuite}` : options.requestedSuite;
-  const entry = fixture ? undefined : registryEntryFor(options.requestedSuite);
+  const entry = fixture ? undefined : getBenchmarkEntry(options.requestedSuite);
+  const contract = getP56SuiteContract(options.requestedSuite);
+  const splitRule =
+    contract.datasetId === "nfcorpus"
+      ? "official BEIR NFCorpus test split; all 323 official judged queries over the complete 3,633-document corpus; zero query/document slicing"
+      : "official BEIR SciFact test split; all 300 official judged queries over the complete 5,183-document corpus; zero query/document slicing";
   const dataset: DatasetReceipt = fixture
     ? {
         id: suiteId,
@@ -1319,15 +1340,14 @@ function makeBeirAttempt(
         nQueries: loaded.nQueries,
       }
     : {
-        id: "beir_scifact_full",
+        id: options.requestedSuite,
         origin: "external",
-        upstreamRef: entry?.upstreamUrl ?? "https://public.ukp.informatik.tu-darmstadt.de/thakur/BEIR/datasets/scifact.zip",
-        license: entry?.license ?? "CC BY-SA 4.0 (BEIR scifact distribution)",
+        upstreamRef: entry?.upstreamUrl ?? contract.upstreamUrl,
+        license: entry?.license ?? contract.license,
         accessStatus: entry?.accessStatus ?? "planned",
         contentSha256: loaded.contentSha256,
         splitHash: loaded.splitHash,
-        splitRule:
-          "official BEIR SciFact test split; all 300 official judged queries over the complete 5,183-document corpus; zero query/document slicing",
+        splitRule,
         nDocuments: loaded.nDocuments,
         nQueries: loaded.nQueries,
       };
@@ -1552,12 +1572,13 @@ async function executeSupportedSuite(
     });
   }
 
-  // beir_scifact_full
+  // BEIR full protocols: beir_scifact_full and beir_nfcorpus_full.
+  const beirContract = getP56SuiteContract(suiteId as P56ExternalSuiteId);
   let loaded;
   let materialized: MaterializedBeirFixture | undefined;
   if (fixture) {
     materialized = materializeBeirFixture(
-      options.fixtureInputs?.beir_scifact_full,
+      options.fixtureInputs?.[suiteId as "beir_scifact_full" | "beir_nfcorpus_full"],
       options.cwd ?? process.cwd(),
     );
     loaded = await loadBeirDataset(materialized.datasetDir, {
@@ -1565,7 +1586,8 @@ async function executeSupportedSuite(
       split: "test",
     });
   } else {
-    const datasetDir = join(cacheDir, "scifact");
+    const cacheEntry = beirContract.cacheEntry;
+    const datasetDir = join(cacheDir, cacheEntry);
     let isDir = false;
     try {
       isDir = existsSync(datasetDir) && statSync(datasetDir).isDirectory();
@@ -1574,32 +1596,34 @@ async function executeSupportedSuite(
     }
     if (!isDir) {
       throw new ExternalBenchDataError(
-        "missing live dataset for beir_scifact_full: expected scifact/ in benchmark cache (no fixture fallback; use --fixture explicitly)",
+        `missing live dataset for ${suiteId}: expected ${cacheEntry}/ in benchmark cache (no fixture fallback; use --fixture explicitly)`,
       );
     }
     try {
       loaded = await loadBeirDataset(datasetDir, {
-        datasetId: "scifact",
+        datasetId: beirContract.datasetId,
         split: "test",
       });
     } catch (error) {
       throw new ExternalBenchDataError(
-        `beir_scifact_full adapter failed: ${error instanceof Error ? error.message : String(error)}`,
+        `${suiteId} adapter failed: ${error instanceof Error ? error.message : String(error)}`,
       );
     }
   }
   const arms: BeirArm[] = ["bm25", "cortex_tier_a"];
   const baselineArm: BeirArm = "bm25";
   const primaryArm: BeirArm = "cortex_tier_a";
-  const sidecarNames = [
-    "beir_scifact_full.sha256",
-    "scifact.sha256",
-    "scifact.sha256.txt",
-  ];
+  const sidecarNames = beirContract.digestSidecarNames;
   if (!fixture) {
-    if (loaded.nQueries !== 300 || loaded.nDocuments !== 5183) {
+    const expectedQueries = beirContract.expectedCounts.queries;
+    const expectedDocs = beirContract.expectedCounts.documents;
+    if (
+      expectedQueries !== null &&
+      expectedDocs !== null &&
+      (loaded.nQueries !== expectedQueries || loaded.nDocuments !== expectedDocs)
+    ) {
       incompleteReasons.push(
-        `required_query_count_mismatch: expected 300 judged queries / 5183 documents, got ${loaded.nQueries} / ${loaded.nDocuments}`,
+        `required_query_count_mismatch: expected ${expectedQueries} judged queries / ${expectedDocs} documents, got ${loaded.nQueries} / ${loaded.nDocuments}`,
       );
     }
   }
@@ -1642,7 +1666,7 @@ async function executeSupportedSuite(
   } catch (error) {
     materialized?.cleanup();
     throw new ExternalBenchDataError(
-      `beir_scifact_full adapter failed: ${error instanceof Error ? error.message : String(error)}`,
+      `${suiteId} adapter failed: ${error instanceof Error ? error.message : String(error)}`,
     );
   }
   try {
@@ -1775,29 +1799,26 @@ function dryRunReport(
     options.selector ??
     (typeof options.suites === "string" ? options.suites : (options.suites ?? ["all"]).join(","));
   const supportedSet = new Set(resolved.requestedSuites.filter((id) => SUPPORTED_SET.has(id)));
+  const dryRunMeta = (id: string): { adapter: "longmemeval" | "beir" | null; cacheEntry: string | null } => {
+    if (id === "longmemeval_s_full") {
+      return { adapter: "longmemeval", cacheEntry: "longmemeval_s_cleaned.json" };
+    }
+    if (id === "beir_scifact_full") return { adapter: "beir", cacheEntry: "scifact" };
+    if (id === "beir_nfcorpus_full") return { adapter: "beir", cacheEntry: "nfcorpus" };
+    return { adapter: null, cacheEntry: null };
+  };
   const steps: ExternalDryRunStep[] = resolved.requestedSuites.map((id) => {
     const supported = supportedSet.has(id);
-    const adapter =
-      id === "longmemeval_s_full"
-        ? "longmemeval"
-        : id === "beir_scifact_full"
-          ? "beir"
-          : null;
-    const cacheEntry =
-      id === "longmemeval_s_full"
-        ? "longmemeval_s_cleaned.json"
-        : id === "beir_scifact_full"
-          ? "scifact"
-          : null;
+    const meta = dryRunMeta(id);
     return {
       id,
       suiteId: id,
       supported,
-      adapter: supported ? adapter : null,
+      adapter: supported ? meta.adapter : null,
       origin: fixture && supported ? "cortex_authored" : "external",
       requiresLiveModels: supported && !fixture,
-      cacheEntry,
-      cachePresent: cacheEntry !== null ? existsSync(join(cacheDir, cacheEntry)) : null,
+      cacheEntry: meta.cacheEntry,
+      cachePresent: meta.cacheEntry !== null ? existsSync(join(cacheDir, meta.cacheEntry)) : null,
       reason: supported ? null : "adapter_not_implemented",
     };
   });
@@ -1815,22 +1836,12 @@ function dryRunReport(
     steps,
     suites: resolved.requestedSuites.map((id) => {
       const supported = supportedSet.has(id);
-      const adapter =
-        id === "longmemeval_s_full"
-          ? "longmemeval"
-          : id === "beir_scifact_full"
-            ? "beir"
-            : null;
-      const cacheEntry =
-        id === "longmemeval_s_full"
-          ? "longmemeval_s_cleaned.json"
-          : id === "beir_scifact_full"
-            ? "scifact"
-            : undefined;
+      const meta = dryRunMeta(id);
+      const cacheEntry = meta.cacheEntry ?? undefined;
       return {
         suiteId: id,
         requestedSuite: id,
-        adapter: supported ? adapter : null,
+        adapter: supported ? meta.adapter : null,
         origin: fixture && supported ? "cortex_authored" : "external",
         status: supported ? ("complete" as SuiteStatus) : "unsupported",
         ...(cacheEntry !== undefined
