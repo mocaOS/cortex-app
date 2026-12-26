@@ -77,6 +77,8 @@ tags:
     description: Scope creation and enumeration. Scope ids are the hard privacy boundary.
   - name: Curator
     description: Off-agent human governance — the pending queue and hash-bound approval. The agent API key is never accepted for approval.
+  - name: Decisions
+    description: Signed decision authoring and grant revocation from verbatim evidence quotes, with optional distinct human or curator approval (`cortex/resolution@1` contracts).
   - name: Sync
     description: Signed replica export and import between peers.
   - name: Verify
@@ -7878,6 +7880,153 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/ContinuityDeleteCaptureEnvelope"
+        "400":
+          $ref: "#/components/responses/Error"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Error"
+        "409":
+          $ref: "#/components/responses/Conflict"
+  /v1/continuity/grants:
+    get:
+      tags: [Continuity]
+      summary: List recipient continuity grants or validate one serialized grant
+      description: |
+        Lists scoped recipient delivery grants (`scopeId`, `principal`,
+        `recipientPrincipalId`, `active`, `grantedAt`, optional `revokedAt`)
+        when no `grant` query parameter is supplied, optionally filtered by
+        `recipientPrincipalId` or `senderPrincipalId`. With `grant=<json>` and
+        optional `now`, `taskKey` and `recipientPrincipalId`, validates one
+        serialized `cortex/recipient-grant@1` grant without writing.
+      operationId: listContinuityGrants
+      parameters:
+        - name: scope
+          in: query
+          required: false
+          schema:
+            type: string
+        - name: grant
+          in: query
+          required: false
+          schema:
+            type: string
+        - name: now
+          in: query
+          required: false
+          schema:
+            type: integer
+        - name: recipientPrincipalId
+          in: query
+          required: false
+          schema:
+            type: string
+        - name: senderPrincipalId
+          in: query
+          required: false
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Recipient grant list or validated grant.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ContinuityGrantsEnvelope"
+        "400":
+          $ref: "#/components/responses/Error"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Error"
+        "409":
+          $ref: "#/components/responses/Conflict"
+    post:
+      tags: [Continuity]
+      summary: Create a scoped recipient continuity grant
+      description: |
+        Creates a `cortex/recipient-grant@1` delivery grant in one concrete
+        scope. The sender defaults to the authenticated principal; recipient
+        identity, optional task key, TTL and expiry come from the body.
+        Approval authority always remains with the sender
+        (`approvalAuthorityTransferred: false`, `purpose: handoff_delivery_only`).
+      operationId: createContinuityGrant
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ContinuityGrantRequest"
+      responses:
+        "200":
+          description: Created recipient grant.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ContinuityGrantEnvelope"
+        "400":
+          $ref: "#/components/responses/Error"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Error"
+        "409":
+          $ref: "#/components/responses/Conflict"
+  /v1/decisions/author:
+    post:
+      tags: [Decisions]
+      summary: Author a signed decision belief from live parent evidence
+      description: |
+        Authors a signed decision policy, register, default rule, request,
+        grant, denial or revocation from an exact `evidenceId` and verbatim
+        `quote`. Authoring never approves itself: `approve: true` (or an
+        `approverId`) binds a distinct human or curator approval to the exact
+        signed `payloadHash`.
+      operationId: authorDecision
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/DecisionAuthorRequest"
+      responses:
+        "200":
+          description: Authored decision belief and optional approval.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DecisionAuthorEnvelope"
+        "400":
+          $ref: "#/components/responses/Error"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Error"
+        "409":
+          $ref: "#/components/responses/Conflict"
+  /v1/decisions/revoke:
+    post:
+      tags: [Decisions]
+      summary: Author a signed decision-grant revocation from live parent evidence
+      description: |
+        Authors a signed revocation targeting an existing grant reference
+        (`targetReference` or `targetGrantId`) from an exact `evidenceId` and
+        verbatim `quote`. Approval follows the same distinct human or curator
+        rule as `/v1/decisions/author`.
+      operationId: revokeDecisionGrant
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/DecisionRevokeRequest"
+      responses:
+        "200":
+          description: Authored revocation and optional approval.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DecisionAuthorEnvelope"
         "400":
           $ref: "#/components/responses/Error"
         "401":
@@ -17623,3 +17772,289 @@ components:
           additionalProperties: false
         - $ref: "#/components/schemas/ContinuityUnsupported"
         - $ref: "#/components/schemas/ContinuityRejected"
+    RecipientGrant:
+      type: object
+      required:
+        [schema, grantId, scopeId, senderPrincipalId, recipientPrincipalId, issuedAt, expiresAt, ttlMs, approvalAuthorityTransferred, approvalAuthority, purpose, canApprove]
+      properties:
+        schema:
+          type: string
+          const: cortex/recipient-grant@1
+        grantId:
+          type: string
+        scopeId:
+          type: string
+        senderPrincipalId:
+          type: string
+        recipientPrincipalId:
+          type: string
+        taskKey:
+          type: string
+        issuedAt:
+          type: integer
+        expiresAt:
+          type: integer
+        ttlMs:
+          type: integer
+        approvalAuthorityTransferred:
+          type: boolean
+          const: false
+        approvalAuthority:
+          type: string
+          enum: [sender_retained]
+        purpose:
+          type: string
+          const: handoff_delivery_only
+        canApprove:
+          type: boolean
+          const: false
+        revokedAt:
+          type: integer
+      additionalProperties: false
+    ContinuityGrantRequest:
+      type: object
+      description: Recipient continuity grant creation input — either a serialized `grant` or explicit recipient fields with the sender defaulting to the authenticated principal.
+      properties:
+        scope:
+          type: string
+        scopeId:
+          type: string
+        recipientPrincipalId:
+          type: string
+        senderPrincipalId:
+          type: string
+        taskKey:
+          type: string
+        ttlMs:
+          type: integer
+        expiresAt:
+          type: integer
+        issuedAt:
+          type: integer
+        grant:
+          $ref: "#/components/schemas/RecipientGrant"
+      additionalProperties: true
+    ContinuityGrantEnvelope:
+      type: object
+      required: [success, status, schema, grant]
+      properties:
+        success:
+          type: boolean
+          const: true
+        status:
+          type: string
+          const: ok
+        schema:
+          type: string
+          const: cortex/recipient-grant@1
+        grant:
+          $ref: "#/components/schemas/RecipientGrant"
+        granted:
+          type: object
+          properties:
+            scopeId:
+              type: string
+            senderPrincipalId:
+              type: string
+            recipientPrincipalId:
+              type: string
+          additionalProperties: false
+      additionalProperties: true
+    ContinuityGrantListEntry:
+      type: object
+      required: [scopeId, principal, recipientPrincipalId, active, grantedAt]
+      properties:
+        scopeId:
+          type: string
+        principal:
+          type: string
+        recipientPrincipalId:
+          type: string
+        active:
+          type: boolean
+        grantedAt:
+          type: integer
+        revokedAt:
+          type: integer
+      additionalProperties: false
+    ContinuityGrantsEnvelope:
+      type: object
+      required: [success, status, schema]
+      properties:
+        success:
+          type: boolean
+          const: true
+        status:
+          type: string
+          const: ok
+        schema:
+          type: string
+          const: cortex/recipient-grant@1
+        scopeId:
+          type: string
+        valid:
+          type: boolean
+        grants:
+          type: array
+          items:
+            $ref: "#/components/schemas/ContinuityGrantListEntry"
+        count:
+          type: integer
+        grant:
+          $ref: "#/components/schemas/RecipientGrant"
+        approvalAuthorityTransferred:
+          type: boolean
+          const: false
+        approvalAuthority:
+          type: string
+        purpose:
+          type: string
+      additionalProperties: true
+    DecisionAuthorRequest:
+      type: object
+      required: [evidenceId, quote]
+      properties:
+        scope:
+          type: string
+        scopeId:
+          type: string
+        reference:
+          type: string
+        evidenceId:
+          type: string
+        quote:
+          type: string
+        role:
+          type: string
+          enum: [default, request, grant, deny, revoke]
+        subject:
+          type: string
+        setting:
+          type: string
+        value:
+          type: string
+        unit:
+          type: string
+        targetReference:
+          type: string
+        grantBeliefId:
+          type: string
+        validFrom:
+          oneOf:
+            - type: string
+            - type: integer
+        validUntil:
+          oneOf:
+            - type: string
+            - type: integer
+        kind:
+          type: string
+          enum: [fact, procedure]
+        approverId:
+          type: string
+        approve:
+          type: boolean
+        authorPrincipalId:
+          type: string
+      additionalProperties: true
+    DecisionRevokeRequest:
+      type: object
+      required: [evidenceId, quote]
+      properties:
+        scope:
+          type: string
+        scopeId:
+          type: string
+        reference:
+          type: string
+        evidenceId:
+          type: string
+        quote:
+          type: string
+        targetReference:
+          type: string
+        targetGrantId:
+          type: string
+        subject:
+          type: string
+        setting:
+          type: string
+        validFrom:
+          oneOf:
+            - type: string
+            - type: integer
+        validUntil:
+          oneOf:
+            - type: string
+            - type: integer
+        approverId:
+          type: string
+        approve:
+          type: boolean
+        authorPrincipalId:
+          type: string
+      additionalProperties: true
+    DecisionAuthorEnvelope:
+      type: object
+      required: [success, beliefId, belief, payloadHash]
+      properties:
+        success:
+          type: boolean
+          const: true
+        scopeId:
+          type: string
+        beliefId:
+          type: string
+        belief:
+          type: object
+          additionalProperties: true
+        statement:
+          type: object
+          additionalProperties: true
+        role:
+          type: string
+        reference:
+          type: string
+        subject:
+          type: string
+        setting:
+          type: string
+        claimKey:
+          type: string
+        content:
+          type: string
+        payloadHash:
+          type: string
+        evidenceId:
+          type: string
+        quote:
+          type: string
+        requiresApproval:
+          type: boolean
+        approved:
+          type: boolean
+        approvalPending:
+          type: boolean
+        standing:
+          type: string
+        targetReference:
+          type: string
+        targetGrantId:
+          type: string
+        targetGrant:
+          type: object
+          additionalProperties: true
+        targetStatement:
+          type: object
+          additionalProperties: true
+        approval:
+          type: object
+          properties:
+            approvedBy:
+              type: string
+            auditHash:
+              type: string
+            payloadHash:
+              type: string
+          additionalProperties: true
+      additionalProperties: true
