@@ -68,6 +68,20 @@ import {
   type TaskMode,
   type TaskOutcome,
 } from "./p55-meter.ts";
+import {
+  computeDecisionCostUsd,
+  splitDecisionCostLatency,
+  summarizePerArmRss,
+  tariffCardFromMeterRates,
+  triageDecisionCostRuns,
+  type DecisionCostLatencySplit,
+  type DecisionCostRunObservation,
+  type DecisionCostRunsTriage,
+  type DecisionCostUsdResult,
+  type PerArmRssReport,
+} from "./p63-integrity-triage.ts";
+
+export * from "./p63-integrity-triage.ts";
 
 export const DECISION_COST_SCHEMA = "cortex/decision-cost-report@1" as const;
 export const TOKENIZER_ID = "cortex/utf16-quarter@1" as const;
@@ -843,10 +857,17 @@ export async function createCortexResolutionRecallBackend(
   budget: Pick<ArmQueryBudget, "k" | "maxTokens"> = { k: 5, maxTokens: 4096 },
 ): Promise<BuiltRecallBackend> {
   const t0 = performance.now();
+  const fixtureK = Number.isFinite(input.k) && input.k > 0 ? Math.trunc(input.k) : budget.k;
+  const fixtureMaxTokens =
+    Number.isFinite(input.maxTokens) && input.maxTokens >= 0
+      ? Math.trunc(input.maxTokens)
+      : budget.maxTokens;
   const effectiveInput: DecisionInput = {
     ...input,
-    k: budget.k,
-    maxTokens: budget.maxTokens,
+    // Honor the fixture's own narrow constraint while never exceeding the
+    // arm's budget: uniform ablation limits must not widen a truncation case.
+    k: Math.max(1, Math.min(fixtureK, budget.k)),
+    maxTokens: Math.max(0, Math.min(fixtureMaxTokens, budget.maxTokens)),
   };
   let rawResponse: ResolutionResponseLike | undefined;
   let buildError: string | undefined;
@@ -1159,6 +1180,7 @@ interface RunObservation {
   latencyMs: number;
   executeMs: number;
   buildMs: number;
+  rssMb: number;
   status: ArmRunStatus;
   packedItems: PackedItem[];
   candidate: DecisionCandidate;
@@ -1393,6 +1415,8 @@ interface ArmReport {
   accounting: ResourceAccountingReport | null;
   cost: Record<string, unknown> | null;
   costPerCorrectAnswer: number | null;
+  latencySplit?: DecisionCostLatencySplit;
+  triage?: DecisionCostRunsTriage;
 }
 
 interface BudgetEvaluation {
@@ -1403,6 +1427,10 @@ interface BudgetEvaluation {
   processPeakRssMb: number;
   scheduleSummary: Record<string, unknown>;
   cacheIsolation: Record<string, unknown>;
+  latencySplit: DecisionCostLatencySplit;
+  rssTriage: PerArmRssReport;
+  triage: DecisionCostRunsTriage;
+  usd: DecisionCostUsdResult;
 }
 
 function requiredSpanEntries(
@@ -1796,6 +1824,7 @@ async function evaluateBudget(options: EvaluationOptions): Promise<BudgetEvaluat
       result.candidate ??
       candidateFromPacked(arm.id, status, packedItems, result.candidateIds, input);
     const latencyMs = Math.max(0, performance.now() - start);
+    const currentRss = rssMb();
     const observation: RunObservation = {
       runId: context.run.runId,
       runIndex: context.run.runIndex,
@@ -1812,6 +1841,7 @@ async function evaluateBudget(options: EvaluationOptions): Promise<BudgetEvaluat
       latencyMs,
       executeMs,
       buildMs,
+      rssMb: currentRss,
       status,
       packedItems,
       candidate,
@@ -1843,8 +1873,8 @@ async function evaluateBudget(options: EvaluationOptions): Promise<BudgetEvaluat
         calls: observation.retries,
       });
     }
-    const currentRss = rssMb();
-    if (currentRss > state.peakRssMb) state.peakRssMb = currentRss;
+    const currentRssAfter = currentRss;
+    if (currentRssAfter > state.peakRssMb) state.peakRssMb = currentRssAfter;
     if (measuredInputTokens > state.peakContextTokens) {
       state.peakContextTokens = measuredInputTokens;
     }
@@ -2046,8 +2076,21 @@ async function evaluateBudget(options: EvaluationOptions): Promise<BudgetEvaluat
     const warmObs = measuredObs.filter((obs) => obs.temperature === "warm");
     const coldObs = measuredObs.filter((obs) => obs.temperature === "cold");
     const warmupObs = state.observations.filter((obs) => obs.phase === "warmup");
+    const runObservations: DecisionCostRunObservation[] = state.observations.map((obs) => ({
+      arm: obs.arm,
+      taskId: obs.baseId,
+      temperature: obs.temperature,
+      ...(obs.temperature === "warm" ? { cacheHit: obs.cacheHit } : {}),
+      latencyMs: obs.latencyMs,
+      phase: obs.phase,
+      workload: obs.workload,
+      rssMb: obs.rssMb,
+    }));
+    const armLatencySplit = splitDecisionCostLatency(runObservations);
+    const armTriage = triageDecisionCostRuns(runObservations);
     const scheduleLatency = {
       source: "all measured q55 schedule runs; repetitions latency-only; quality n distinct",
+      split: armLatencySplit,
       warm: {
         ...latencyAccounting.latency.warm,
         byWorkload: {
@@ -2176,6 +2219,8 @@ async function evaluateBudget(options: EvaluationOptions): Promise<BudgetEvaluat
         gates: aggregate.gates,
       },
       latency: scheduleLatency,
+      latencySplit: armLatencySplit,
+      triage: armTriage,
       spanAccounting,
       packing,
       resources,
@@ -2188,12 +2233,54 @@ async function evaluateBudget(options: EvaluationOptions): Promise<BudgetEvaluat
         priceSource: rates !== undefined ? (rateProvenance ?? "explicit_input") : null,
         rateProvenance: rates !== undefined ? (rateProvenance ?? "explicit_input") : "none",
         priceDisposition: FROZEN_WORKLOAD55.cost.priceDisposition,
+        usd: computeDecisionCostUsd(
+          {
+            inputTokens: quantities.inputTokens,
+            outputTokens: quantities.outputTokens,
+            computeMs: quantities.computeMs,
+          },
+          tariffCardFromMeterRates(rates),
+        ),
       },
       costPerCorrectAnswer: accounting.costPerCorrectAnswer ?? null,
     };
     armReports.push(report);
     entriesByArm[armId] = report;
   }
+
+  const allRunObservations: DecisionCostRunObservation[] = [];
+  let totalInputTokens = 0;
+  let totalOutputTokens = 0;
+  let totalComputeMs = 0;
+  for (const state of states.values()) {
+    for (const obs of state.observations) {
+      allRunObservations.push({
+        arm: obs.arm,
+        taskId: obs.baseId,
+        temperature: obs.temperature,
+        ...(obs.temperature === "warm" ? { cacheHit: obs.cacheHit } : {}),
+        latencyMs: obs.latencyMs,
+        phase: obs.phase,
+        workload: obs.workload,
+        rssMb: obs.rssMb,
+      });
+    }
+    const armQuantities = sumQuantities(state.phases);
+    totalInputTokens += armQuantities.inputTokens;
+    totalOutputTokens += armQuantities.outputTokens;
+    totalComputeMs += armQuantities.computeMs;
+  }
+  const latencySplit = splitDecisionCostLatency(allRunObservations);
+  const rssTriage = summarizePerArmRss(allRunObservations);
+  const triage = triageDecisionCostRuns(allRunObservations);
+  const usd = computeDecisionCostUsd(
+    {
+      inputTokens: totalInputTokens,
+      outputTokens: totalOutputTokens,
+      computeMs: totalComputeMs,
+    },
+    tariffCardFromMeterRates(rates),
+  );
 
   const baselineReport = baselineArmId ? entriesByArm[baselineArmId] : undefined;
   const baselineP95Warm =
@@ -2459,6 +2546,10 @@ async function evaluateBudget(options: EvaluationOptions): Promise<BudgetEvaluat
     processPeakRssMb: processPeak,
     scheduleSummary,
     cacheIsolation,
+    latencySplit,
+    rssTriage,
+    triage,
+    usd,
   };
 }
 
@@ -2781,6 +2872,10 @@ export async function runDecisionCost(
       routes: deeper.routes,
       processPeakRssMb: deeper.processPeakRssMb,
       cacheIsolation: deeper.cacheIsolation,
+      latencySplit: deeper.latencySplit,
+      rssTriage: deeper.rssTriage,
+      triage: deeper.triage,
+      usd: deeper.usd,
     };
   } else {
     deeperReport = {
@@ -2890,6 +2985,7 @@ export async function runDecisionCost(
       ratesProvided: rates !== undefined,
       rateProvenance,
       priceDisposition: FROZEN_WORKLOAD55.cost.priceDisposition,
+      usd: evaluation.usd,
       formulas: {
         amortizedSetupCost: "setupCost * attempted / horizonTasks",
         amortizedTotalCost: "workloadCost + setupCost * attempted / horizonTasks",
@@ -2906,12 +3002,17 @@ export async function runDecisionCost(
       syntheticTariff: buildSyntheticTariffPositiveControl(),
     },
     deeperBudget: deeperReport,
+    latencySplit: evaluation.latencySplit,
+    rssTriage: evaluation.rssTriage,
+    triage: evaluation.triage,
+    usd: evaluation.usd,
     resources: {
       processPeakRssMb: evaluation.processPeakRssMb,
       diskBytes,
       diskDefinition: "frozen decision-support fixture source bytes on disk; engine storage is in-memory",
       contextDefinition: "max measured packed input tokens per arm (query + packed passages)",
       separatePerArm: true,
+      rssTriage: evaluation.rssTriage,
     },
     armModules: options.armModule ? [options.armModule] : [],
     limits: [

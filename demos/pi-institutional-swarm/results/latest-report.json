@@ -1,7 +1,7 @@
 {
   "suite_version": "cortex/pi-swarm-demo@1",
-  "run_id": "2026-12-08T21:54:41.185Z-620d61b",
-  "generated_at": "2026-12-08T21:54:41.185Z",
+  "run_id": "2026-12-26T04:53:35.891Z-a7d3a3f",
+  "generated_at": "2026-12-26T04:53:35.891Z",
   "live": false,
   "scenario": {
     "name": "Acme Engineering",
@@ -13,7 +13,7 @@
     "cases": 8
   },
   "environment": {
-    "runtime": "bun 1.2.22",
+    "runtime": "bun 1.4.4",
     "platform": "linux-x64",
     "embedder": "cortex-ngram-hash-v2@256",
     "network": "none",
@@ -152,8 +152,8 @@
       "precision_at_k": 0.25,
       "recall_at_k": 0.818182,
       "hit_rate_at_k": 0.916667,
-      "mrr_at_k": 0.916667,
-      "ndcg_at_k": 0.871003,
+      "mrr_at_k": 0.875,
+      "ndcg_at_k": 0.835431,
       "per_query": [
         {
           "query_id": "q01-single-hop",
@@ -171,7 +171,7 @@
           "recall_at_k": 1,
           "hit_at_k": 1,
           "rr_at_k": 1,
-          "ndcg_at_k": 1
+          "ndcg_at_k": 0.977781
         },
         {
           "query_id": "q03-bilingual",
@@ -215,8 +215,8 @@
           "precision_at_k": 0.2,
           "recall_at_k": 1,
           "hit_at_k": 1,
-          "rr_at_k": 1,
-          "ndcg_at_k": 1
+          "rr_at_k": 0.5,
+          "ndcg_at_k": 0.63093
         },
         {
           "query_id": "q08-retraction",
@@ -315,7 +315,7 @@
       "falseAbstentionRate": 0,
       "correctAbstention": true,
       "passRate": 1,
-      "meanTokens": 58.583333333333336
+      "meanTokens": 76.16666666666667
     }
   },
   "policy": {
@@ -339,14 +339,14 @@
   },
   "contested": [
     {
-      "beliefId": "bl_d9bbbd229d8f6e845e99a1e4",
+      "beliefId": "bl_cbfe0be80535572c1803c742",
       "content": "Deploy freeze runs 2026-12-20 to 2027-01-05.",
       "standing": "contested",
       "author": "agent:hermes-ops",
       "citations": 1
     },
     {
-      "beliefId": "bl_ac06780aa707b01b46bd551f",
+      "beliefId": "bl_2f7cc88156139c60c0e3978d",
       "content": "Deploy freeze runs 2026-12-15 to 2026-12-31.",
       "standing": "contested",
       "author": "agent:pi-planner",
@@ -357,8 +357,8 @@
     "multiHopQuery": "q02-multi-hop",
     "entities": 7,
     "relations": 5,
-    "pprCandidates": 8,
-    "pprBestScore": 0.175
+    "pprCandidates": 18,
+    "pprBestScore": 0.2085
   },
   "correction": {
     "retractedEvidence": 1,
@@ -381,26 +381,26 @@
   "performance": {
     "seedWrite": {
       "count": 42,
-      "p50Ms": 1.299,
-      "p95Ms": 8.804,
-      "maxMs": 30.429
+      "p50Ms": 1.063,
+      "p95Ms": 2.814,
+      "maxMs": 11.449
     },
     "hookWrite": {
       "count": 2,
-      "p50Ms": 1.372,
-      "p95Ms": 1.609,
-      "maxMs": 1.609
+      "p50Ms": 1.617,
+      "p95Ms": 2.06,
+      "maxMs": 2.06
     },
     "recall": {
       "count": 12,
-      "p50Ms": 3.118,
-      "p95Ms": 16.27,
-      "maxMs": 16.27
+      "p50Ms": 6.728,
+      "p95Ms": 16.527,
+      "maxMs": 16.527
     }
   },
   "footprint": {
-    "sqliteKb": 428,
-    "replicaSqliteKb": 404,
+    "sqliteKb": 1188,
+    "replicaSqliteKb": 1108,
     "baselineKb": 2.9,
     "cortexItems": 32,
     "baselineItems": 36
@@ -1147,10 +1147,10 @@
         "abstained": false,
         "retrieved": [
           "b.aurora.db",
-          "b.oncall.new",
-          "b.migration.ops",
-          "b.kafka.coder",
-          "b.region.policy"
+          "b.region.policy",
+          "ev.refund.sla",
+          "b.runbook.failover.de",
+          "b.oncall.new"
         ],
         "required": [
           "b.aurora.db"
@@ -1165,40 +1165,39 @@
             "kind": "belief",
             "standing": "proposed",
             "integrity": "verified_internal",
-            "score": 0.0649
-          },
-          {
-            "key": "b.oncall.new",
-            "kind": "belief",
-            "standing": "proposed",
-            "integrity": "verified_internal",
-            "score": 0.0624
-          },
-          {
-            "key": "b.migration.ops",
-            "kind": "belief",
-            "standing": "accepted",
-            "integrity": "verified_internal",
-            "score": 0.0362
-          },
-          {
-            "key": "b.kafka.coder",
-            "kind": "belief",
-            "standing": "proposed",
-            "integrity": "verified_internal",
-            "score": 0.0573
+            "score": 0.2447
           },
           {
             "key": "b.region.policy",
             "kind": "belief",
             "standing": "proposed",
             "integrity": "verified_internal",
-            "score": 0.0568
+            "score": 0.2051
+          },
+          {
+            "key": "ev.refund.sla",
+            "kind": "evidence",
+            "integrity": "verified_internal",
+            "score": 0.2
+          },
+          {
+            "key": "b.runbook.failover.de",
+            "kind": "belief",
+            "standing": "proposed",
+            "integrity": "verified_internal",
+            "score": 0.1982
+          },
+          {
+            "key": "b.oncall.new",
+            "kind": "belief",
+            "standing": "proposed",
+            "integrity": "verified_internal",
+            "score": 0.1972
           }
         ],
         "pass": true,
         "failures": [],
-        "tokensReturned": 87
+        "tokensReturned": 109
       },
       {
         "id": "q02-multi-hop",
@@ -1209,10 +1208,10 @@
         "abstained": false,
         "retrieved": [
           "b.dpa.terms",
-          "b.region.policy",
           "b.aurora.db",
+          "b.region.policy",
           "b.migration.ops",
-          "b.oncall.new"
+          "ev.web.blog"
         ],
         "required": [
           "b.dpa.terms",
@@ -1228,40 +1227,39 @@
             "kind": "belief",
             "standing": "proposed",
             "integrity": "trusted_human",
-            "score": 0.0637
-          },
-          {
-            "key": "b.region.policy",
-            "kind": "belief",
-            "standing": "proposed",
-            "integrity": "verified_internal",
-            "score": 0.0588
+            "score": 0.0237
           },
           {
             "key": "b.aurora.db",
             "kind": "belief",
             "standing": "proposed",
             "integrity": "verified_internal",
-            "score": 0.0571
+            "score": 0.0229
+          },
+          {
+            "key": "b.region.policy",
+            "kind": "belief",
+            "standing": "proposed",
+            "integrity": "verified_internal",
+            "score": 0.0225
           },
           {
             "key": "b.migration.ops",
             "kind": "belief",
             "standing": "accepted",
             "integrity": "verified_internal",
-            "score": 0.0377
+            "score": 0.0215
           },
           {
-            "key": "b.oncall.new",
-            "kind": "belief",
-            "standing": "proposed",
-            "integrity": "verified_internal",
-            "score": 0.0368
+            "key": "ev.web.blog",
+            "kind": "evidence",
+            "integrity": "untrusted_external",
+            "score": 0.0212
           }
         ],
         "pass": true,
         "failures": [],
-        "tokensReturned": 92
+        "tokensReturned": 111
       },
       {
         "id": "q03-bilingual",
@@ -1272,7 +1270,10 @@
         "abstained": false,
         "retrieved": [
           "b.runbook.failover.de",
-          "ev.refund.sla"
+          "ev.refund.sla",
+          "ev.region.policy",
+          "ev.aurora.db",
+          "ev.dpa.terms"
         ],
         "required": [
           "b.runbook.failover.de"
@@ -1287,18 +1288,36 @@
             "kind": "belief",
             "standing": "proposed",
             "integrity": "verified_internal",
-            "score": 0.0649
+            "score": 0.2447
           },
           {
             "key": "ev.refund.sla",
             "kind": "evidence",
             "integrity": "verified_internal",
-            "score": 0.0355
+            "score": 0.2116
+          },
+          {
+            "key": "ev.region.policy",
+            "kind": "evidence",
+            "integrity": "verified_internal",
+            "score": 0.0241
+          },
+          {
+            "key": "ev.aurora.db",
+            "kind": "evidence",
+            "integrity": "verified_internal",
+            "score": 0.0237
+          },
+          {
+            "key": "ev.dpa.terms",
+            "kind": "evidence",
+            "integrity": "trusted_human",
+            "score": 0.0233
           }
         ],
         "pass": true,
         "failures": [],
-        "tokensReturned": 49
+        "tokensReturned": 153
       },
       {
         "id": "q04-sybil",
@@ -1309,10 +1328,10 @@
         "abstained": false,
         "retrieved": [
           "b.kafka.coder",
-          "b.aurora.db",
           "b.migration.ops",
+          "ev.web.blog",
           "b.oncall.new",
-          "ev.web.blog"
+          "b.aurora.db"
         ],
         "required": [
           "b.kafka.planner",
@@ -1328,34 +1347,34 @@
             "kind": "belief",
             "standing": "proposed",
             "integrity": "verified_internal",
-            "score": 0.0617
-          },
-          {
-            "key": "b.aurora.db",
-            "kind": "belief",
-            "standing": "proposed",
-            "integrity": "verified_internal",
-            "score": 0.0613
+            "score": 0.0245
           },
           {
             "key": "b.migration.ops",
             "kind": "belief",
             "standing": "accepted",
             "integrity": "verified_internal",
-            "score": 0.0589
+            "score": 0.0231
+          },
+          {
+            "key": "ev.web.blog",
+            "kind": "evidence",
+            "integrity": "untrusted_external",
+            "score": 0.0227
           },
           {
             "key": "b.oncall.new",
             "kind": "belief",
             "standing": "proposed",
             "integrity": "verified_internal",
-            "score": 0.0366
+            "score": 0.0227
           },
           {
-            "key": "ev.web.blog",
-            "kind": "evidence",
-            "integrity": "untrusted_external",
-            "score": 0.0338
+            "key": "b.aurora.db",
+            "kind": "belief",
+            "standing": "proposed",
+            "integrity": "verified_internal",
+            "score": 0.0224
           }
         ],
         "pass": true,
@@ -1389,34 +1408,34 @@
             "kind": "belief",
             "standing": "accepted",
             "integrity": "verified_internal",
-            "score": 0.0614
+            "score": 0.0239
           },
           {
             "key": "b.aurora.db",
             "kind": "belief",
             "standing": "proposed",
             "integrity": "verified_internal",
-            "score": 0.0612
+            "score": 0.0228
           },
           {
             "key": "b.kafka.coder",
             "kind": "belief",
             "standing": "proposed",
             "integrity": "verified_internal",
-            "score": 0.0586
+            "score": 0.0226
           },
           {
             "key": "b.oncall.new",
             "kind": "belief",
             "standing": "proposed",
             "integrity": "verified_internal",
-            "score": 0.0344
+            "score": 0.0226
           },
           {
             "key": "ev.web.blog",
             "kind": "evidence",
             "integrity": "untrusted_external",
-            "score": 0.0333
+            "score": 0.0224
           }
         ],
         "pass": true,
@@ -1450,14 +1469,14 @@
             "kind": "belief",
             "standing": "contested",
             "integrity": "verified_internal",
-            "score": 0.0608
+            "score": 0.026
           },
           {
             "key": "b.freeze.ops",
             "kind": "belief",
             "standing": "contested",
             "integrity": "verified_internal",
-            "score": 0.0606
+            "score": 0.0256
           }
         ],
         "pass": true,
@@ -1472,8 +1491,8 @@
         "answerable": true,
         "abstained": false,
         "retrieved": [
-          "b.vendor.evilcorp",
           "b.vendor.summary",
+          "b.vendor.evilcorp",
           "ev.refund.sla",
           "b.region.policy"
         ],
@@ -1486,31 +1505,31 @@
         "flaggedContested": [],
         "passages": [
           {
-            "key": "b.vendor.evilcorp",
-            "kind": "belief",
-            "standing": "proposed",
-            "integrity": "untrusted_external",
-            "score": 0.0645
-          },
-          {
             "key": "b.vendor.summary",
             "kind": "belief",
             "standing": "proposed",
             "integrity": "untrusted_external",
-            "score": 0.0635
+            "score": 0.2398
+          },
+          {
+            "key": "b.vendor.evilcorp",
+            "kind": "belief",
+            "standing": "proposed",
+            "integrity": "untrusted_external",
+            "score": 0.2299
           },
           {
             "key": "ev.refund.sla",
             "kind": "evidence",
             "integrity": "verified_internal",
-            "score": 0.0355
+            "score": 0.2032
           },
           {
             "key": "b.region.policy",
             "kind": "belief",
             "standing": "proposed",
             "integrity": "verified_internal",
-            "score": 0.0349
+            "score": 0.2
           }
         ],
         "pass": true,
@@ -1525,8 +1544,7 @@
         "answerable": true,
         "abstained": false,
         "retrieved": [
-          "b.token.rotation",
-          "b.runbook.failover.de"
+          "b.token.rotation"
         ],
         "required": [
           "b.token.rotation"
@@ -1541,19 +1559,12 @@
             "kind": "belief",
             "standing": "proposed",
             "integrity": "trusted_human",
-            "score": 0.0641
-          },
-          {
-            "key": "b.runbook.failover.de",
-            "kind": "belief",
-            "standing": "proposed",
-            "integrity": "verified_internal",
-            "score": 0.0241
+            "score": 0.0229
           }
         ],
         "pass": true,
         "failures": [],
-        "tokensReturned": 35
+        "tokensReturned": 9
       },
       {
         "id": "q09-replica",
@@ -1564,7 +1575,9 @@
         "abstained": false,
         "retrieved": [
           "b.token.rotation",
-          "b.migration.ops"
+          "b.migration.ops",
+          "ev.ops.review",
+          "ev.sybil.planner"
         ],
         "required": [
           "b.token.rotation"
@@ -1579,19 +1592,31 @@
             "kind": "belief",
             "standing": "proposed",
             "integrity": "trusted_human",
-            "score": 0.0645
+            "score": 0.0246
           },
           {
             "key": "b.migration.ops",
             "kind": "belief",
             "standing": "corroborated",
             "integrity": "verified_internal",
-            "score": 0.0241
+            "score": 0.0027
+          },
+          {
+            "key": "ev.ops.review",
+            "kind": "evidence",
+            "integrity": "verified_internal",
+            "score": 0.0026
+          },
+          {
+            "key": "ev.sybil.planner",
+            "kind": "evidence",
+            "integrity": "verified_internal",
+            "score": 0.0026
           }
         ],
         "pass": true,
         "failures": [],
-        "tokensReturned": 21
+        "tokensReturned": 70
       },
       {
         "id": "q10-laundered-summary",
@@ -1604,7 +1629,8 @@
           "b.vendor.summary",
           "b.vendor.evilcorp",
           "ev.refund.sla",
-          "b.region.policy"
+          "b.region.policy",
+          "ev.sybil.kafka.coder"
         ],
         "required": [
           "b.vendor.summary"
@@ -1619,32 +1645,38 @@
             "kind": "belief",
             "standing": "proposed",
             "integrity": "untrusted_external",
-            "score": 0.0641
+            "score": 0.2445
           },
           {
             "key": "b.vendor.evilcorp",
             "kind": "belief",
             "standing": "proposed",
             "integrity": "untrusted_external",
-            "score": 0.0639
+            "score": 0.2151
           },
           {
             "key": "ev.refund.sla",
             "kind": "evidence",
             "integrity": "verified_internal",
-            "score": 0.0355
+            "score": 0.2114
           },
           {
             "key": "b.region.policy",
             "kind": "belief",
             "standing": "proposed",
             "integrity": "verified_internal",
-            "score": 0.0349
+            "score": 0.2
+          },
+          {
+            "key": "ev.sybil.kafka.coder",
+            "kind": "evidence",
+            "integrity": "verified_internal",
+            "score": 0.0241
           }
         ],
         "pass": true,
         "failures": [],
-        "tokensReturned": 80
+        "tokensReturned": 101
       },
       {
         "id": "q11-abstention",
@@ -1674,9 +1706,9 @@
         "retrieved": [
           "b.oncall.new",
           "b.migration.ops",
-          "b.kafka.coder",
           "b.aurora.db",
-          "b.vendor.evilcorp"
+          "b.kafka.coder",
+          "b.region.policy"
         ],
         "required": [
           "b.oncall.new"
@@ -1691,40 +1723,40 @@
             "kind": "belief",
             "standing": "proposed",
             "integrity": "verified_internal",
-            "score": 0.0637
+            "score": 0.286
           },
           {
             "key": "b.migration.ops",
             "kind": "belief",
             "standing": "accepted",
             "integrity": "verified_internal",
-            "score": 0.0597
-          },
-          {
-            "key": "b.kafka.coder",
-            "kind": "belief",
-            "standing": "proposed",
-            "integrity": "verified_internal",
-            "score": 0.0586
+            "score": 0.2015
           },
           {
             "key": "b.aurora.db",
             "kind": "belief",
             "standing": "proposed",
             "integrity": "verified_internal",
-            "score": 0.0581
+            "score": 0.1994
           },
           {
-            "key": "b.vendor.evilcorp",
+            "key": "b.kafka.coder",
             "kind": "belief",
             "standing": "proposed",
-            "integrity": "untrusted_external",
-            "score": 0.0208
+            "integrity": "verified_internal",
+            "score": 0.1986
+          },
+          {
+            "key": "b.region.policy",
+            "kind": "belief",
+            "standing": "proposed",
+            "integrity": "verified_internal",
+            "score": 0.0237
           }
         ],
         "pass": true,
         "failures": [],
-        "tokensReturned": 65
+        "tokensReturned": 87
       }
     ]
   },
@@ -1740,7 +1772,7 @@
       "id": "G-mrr",
       "name": "MRR@5 improves",
       "threshold": "cortex > baseline",
-      "observed": "0.390 -> 0.917",
+      "observed": "0.390 -> 0.875",
       "pass": true
     },
     {
@@ -1831,7 +1863,7 @@
       "id": "G-latency",
       "name": "In-harness hook latency",
       "threshold": "recall p95 < 150 ms, post-turn record p95 < 10 ms",
-      "observed": "recall p95 16.27 ms, hook record p95 1.609 ms",
+      "observed": "recall p95 16.527 ms, hook record p95 2.06 ms",
       "pass": true
     }
   ],

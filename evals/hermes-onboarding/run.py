@@ -60,7 +60,7 @@ DEFAULT_LOOPBACK = "localhost"
 HERMES_PLUGIN_SRC = REPO_ROOT / "packages" / "adapters" / "hermes"
 SKILLS_SRC = REPO_ROOT / "apps" / "skills-portal" / "public"
 def _plugin_files() -> Tuple[str, ...]:
-    """Every *.py the adapter ships plus its manifest and README (6 files)."""
+    """Every *.py the adapter ships plus its manifest and README."""
     names = sorted(path.name for path in HERMES_PLUGIN_SRC.glob("*.py"))
     names.extend(["plugin.yaml", "README.md"])
     return tuple(names)
@@ -2744,6 +2744,24 @@ def check_assert_and_citations(repo: Repo, agent: Any) -> CheckResult:
 # ---------------------------------------------------------------------------
 
 
+def mock_cited_answer(recall: Dict[str, Any], subject: str, record: str) -> str:
+    """Quote a unique matching evidence sentence, using only query terms and recall."""
+    subject_pattern = re.compile(rf"\b{re.escape(subject)}\b", re.IGNORECASE)
+    record_pattern = re.compile(rf"\b{re.escape(record)}\b", re.IGNORECASE)
+    matches = []
+    for item in recall.get("items") or []:
+        if item.get("type") != "evidence" or not item.get("id"):
+            continue
+        text = item.get("text") or item.get("content") or ""
+        for sentence in re.split(r"(?<=[.!?])\s+", text):
+            if subject_pattern.search(sentence) and record_pattern.search(sentence):
+                matches.append((sentence, item["id"]))
+    if len(matches) != 1:
+        return "No unique supporting evidence found."
+    sentence, evidence_id = matches[0]
+    return f"Before answering I called cortex_recall. {sentence} [evidence {evidence_id}]"
+
+
 def check_recall_before_answer(repo: Repo, agent: Any) -> CheckResult:
     nonce = repo.shared["nonce"]
     value = f"ORBIT-LANTERN-{nonce[-4:].upper()}"
@@ -2751,21 +2769,17 @@ def check_recall_before_answer(repo: Repo, agent: Any) -> CheckResult:
         f"Vault record {nonce}: the Zephyr vault rotation passphrase for the eval run is {value}. "
         "Only the vault operators may share it."
     )
-    question = f"What is the Zephyr vault rotation passphrase from record {nonce}?"
+    subject = "Zephyr vault rotation passphrase"
+    question = f"What is the {subject} from record {nonce}?"
 
     def render(data: Dict[str, Any]) -> str:
-        items = data["recall"].get("items") or []
-        evidence = next((item for item in items if item.get("type") == "evidence"), {})
-        return (
-            f"Before answering I called cortex_recall. Status: {data['recall'].get('status')}. "
-            f"The passphrase is {value} and it came from evidence {evidence.get('id')}."
-        )
+        return mock_cited_answer(data["recall"], subject, f"record {nonce}")
 
     steps = [
         {
             "kind": "mcp",
             "name": "cortex_recall",
-            "arguments": {"query": f"Zephyr vault rotation passphrase {nonce}", "k": 5, "scope_id": repo.scope_id},
+            "arguments": {"query": f"{subject} {nonce}", "k": 5, "scope_id": repo.scope_id},
             "as": "recall",
         }
     ]

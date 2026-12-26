@@ -231,7 +231,7 @@ interface McpResult {
 /** One real `POST /mcp` `tools/call` (JSON-RPC), captured like any other body. */
 async function mcpCall(name: string, args: Json = {}): Promise<McpResult> {
   const response = await rawCall(daemonBaseUrl, "POST", "/mcp", {
-    headers: { "x-api-key": ADMIN_KEY },
+    headers: { "x-api-key": ADMIN_KEY, "x-cortex-mcp-surface": "legacy-extended" },
     body: {
       jsonrpc: "2.0",
       id: 1,
@@ -2907,7 +2907,7 @@ describe("wave32 governance over REST (pillar 3)", () => {
 describe("wave32 governance /mcp tools (pillar 4)", () => {
   test("tools/list advertises the four Wave 32 governance tools", async () => {
     const listed = await rawCall(daemonBaseUrl, "POST", "/mcp", {
-      headers: { "x-api-key": ADMIN_KEY },
+      headers: { "x-api-key": ADMIN_KEY, "x-cortex-mcp-surface": "legacy-extended" },
       body: { jsonrpc: "2.0", id: 1, method: "tools/list", params: {} },
     });
     recordBody("mcp:tools/list", listed.text);

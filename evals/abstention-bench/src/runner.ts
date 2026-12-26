@@ -55,6 +55,7 @@ import { dirname } from "node:path";
 // ---------------------------------------------------------------------------
 
 export { wilsonInterval };
+export * from "./p63-split-audit.ts";
 
 function rateWithCi(successes: number, n: number): { rate: number; ci95: [number, number] } {
   return wilsonInterval(successes, n);

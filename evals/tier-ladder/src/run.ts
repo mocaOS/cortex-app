@@ -35,6 +35,10 @@ import {
   HttpQueryDecomposer,
   HttpRecognitionFilter,
   HttpReranker,
+  ONNX_EMBEDDER_PRESETS,
+  ONNX_RERANKER_PRESETS,
+  OnnxLocalEmbedder,
+  OnnxLocalReranker,
   generateKeypair,
   type CandidateFact,
   type Embedder,
@@ -103,6 +107,7 @@ import {
   type SuiteScore,
   type SupportAttributionSummary,
   type SupportSample,
+  type TierEffectiveModes,
   type TierEnrichmentStats,
   type TierReport,
   type TierLadderReport,
@@ -238,8 +243,15 @@ export function readLadderEnv(env: Record<string, string | undefined> = process.
   const dim = Number(env.CORTEX_EMBEDDING_DIM ?? "");
   const concurrency = Number(env.CORTEX_INGEST_CONCURRENCY ?? "");
   const embedConc = Number(env.CORTEX_EMBED_CONCURRENCY ?? "");
+  // `CORTEX_EMBEDDING_ONNX_PRESET` is the existing local-preset selector; map
+  // it onto the same `onnx:<preset>` model notation used by CORTEX_*_MODEL so
+  // the ladder adds no new env knob.
+  const onnxEmbeddingPreset = env.CORTEX_EMBEDDING_ONNX_PRESET?.trim();
+  const embeddingModel = onnxEmbeddingPreset
+    ? `onnx:${onnxEmbeddingPreset}`
+    : env.CORTEX_EMBEDDING_MODEL;
   return {
-    embedding: role("EMBEDDING", env.CORTEX_EMBEDDING_MODEL),
+    embedding: role("EMBEDDING", embeddingModel),
     rerank: role("RERANK", env.CORTEX_RERANK_MODEL),
     ingest: role("INGEST", env.CORTEX_INGEST_MODEL),
     ingestConcurrency:
@@ -499,22 +511,50 @@ export class CountingRecognitionFilter implements RecognitionFilter {
  */
 class MockHttpEmbedder implements Embedder {
   readonly id = "openai-compatible:mock-embed-concept-v1";
-  readonly dim = MOCK_EMBED_DIM;
+  /**
+   * A real multilingual dense model carries semantic concepts *and* surface
+   * lexical/morphological similarity across topics. The mock vector keeps both
+   * channels in one space: concept-bearing texts occupy the semantic concept
+   * slots, conceptless texts the normalized deterministic n-gram slots, so the
+   * dense leg is not concept-only on non-lexicon documents.
+   */
+  readonly dim = MOCK_EMBED_DIM + 256;
   readonly minCosine = 0.5;
   private readonly stats: MockStats;
+  private readonly surface = new DeterministicMultilingualEmbedder(256);
+  private readonly vectorCache = new Map<string, Float32Array>();
 
   constructor(stats: MockStats) {
     this.stats = stats;
   }
 
+  private vectorOf(text: string): Float32Array {
+    const cached = this.vectorCache.get(text);
+    if (cached !== undefined) return cached;
+    const out = new Float32Array(this.dim);
+    if (conceptCounts(text).size > 0) {
+      const concept = mockEmbedding(text);
+      for (let index = 0; index < MOCK_EMBED_DIM; index += 1) {
+        out[index] = concept[index] ?? 0;
+      }
+    } else {
+      const lexical = this.surface.embedSync(text);
+      for (let index = 0; index < 256; index += 1) {
+        out[MOCK_EMBED_DIM + index] = lexical[index] ?? 0;
+      }
+    }
+    this.vectorCache.set(text, out);
+    return out;
+  }
+
   async embed(text: string): Promise<Float32Array> {
     this.stats.embeddings += 1;
-    return Float32Array.from(mockEmbedding(text));
+    return this.vectorOf(text);
   }
 
   async embedBatch(texts: string[]): Promise<Float32Array[]> {
     this.stats.embeddings += texts.length;
-    return texts.map((text) => Float32Array.from(mockEmbedding(text)));
+    return texts.map((text) => this.vectorOf(text));
   }
 }
 
@@ -858,6 +898,28 @@ function isHeavyModeChat(system: string, user: string): boolean {
 export type FetchLike = (input: string | URL | Request, init?: RequestInit) => Promise<Response>;
 
 export function createMockFetch(stats: MockStats): FetchLike {
+  /** Surface n-gram geometry used by the deterministic rerank stand-in. */
+  const rerankSurface = new DeterministicMultilingualEmbedder(256);
+  /** Local cross-feature scorer; a deterministic stand-in for a neural cross-encoder. */
+  const rerankCpu = new CpuCrossFeatureReranker();
+  /** Pure stand-in feature caches: the same query/document pair scores identically. */
+  const conceptVectorCache = new Map<string, number[]>();
+  const surfaceVectorCache = new Map<string, number[]>();
+  const cpuScoreCache = new Map<string, number[]>();
+  const conceptVectorOf = (text: string): number[] => {
+    const cached = conceptVectorCache.get(text);
+    if (cached !== undefined) return cached;
+    const vector = mockEmbedding(text);
+    conceptVectorCache.set(text, vector);
+    return vector;
+  };
+  const surfaceVectorOf = (text: string): number[] => {
+    const cached = surfaceVectorCache.get(text);
+    if (cached !== undefined) return cached;
+    const vector = Array.from(rerankSurface.embedSync(text));
+    surfaceVectorCache.set(text, vector);
+    return vector;
+  };
   return async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
     const raw = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
     const url = new URL(raw);
@@ -879,13 +941,26 @@ export function createMockFetch(stats: MockStats): FetchLike {
       stats.reranks += 1;
       const query = String(body.query ?? "");
       const documents = Array.isArray(body.documents) ? body.documents.map((doc) => String(doc)) : [];
-      const queryVector = mockEmbedding(query);
+      const queryVector = conceptVectorOf(query);
+      const querySurface = surfaceVectorOf(query);
+      const cpuKey = `${query}\u0000${documents.join("\u0000")}`;
+      let cpuByIndex = cpuScoreCache.get(cpuKey);
+      if (cpuByIndex === undefined) {
+        const cpuScores = await rerankCpu.rerank(query, documents);
+        const scores = new Array<number>(documents.length).fill(0);
+        for (const entry of cpuScores) {
+          if (entry.index >= 0 && entry.index < scores.length) scores[entry.index] = entry.score;
+        }
+        cpuByIndex = scores;
+        cpuScoreCache.set(cpuKey, scores);
+      }
       const scored = documents.map((document, index) => ({
         index,
         relevance_score: Number(
           (
-            0.7 * cosine(queryVector, mockEmbedding(document)) +
-            0.3 * lexicalOverlap(query, document)
+            0.7 * (cpuByIndex[index] ?? 0) +
+            0.35 * cosine(queryVector, conceptVectorOf(document)) +
+            0.05 * cosine(querySurface, surfaceVectorOf(document))
           ).toFixed(6),
         ),
       }));
@@ -969,6 +1044,7 @@ export interface TierStack {
     ingestModel: string | null;
     decomposer: string | null;
   };
+  effectiveModes: TierEffectiveModes;
   concurrency: number;
   embedConcurrency: number;
   degraded: string[];
@@ -1012,6 +1088,54 @@ function sanitizeModelName(model: string): string {
     .slice(0, 80) || "unnamed-model";
 }
 
+const ONNX_MODEL_PREFIX = "onnx:";
+/**
+ * Bounded CPU thread pool for local ONNX scoring. onnxruntime's default
+ * all-core pool adds scheduling overhead on small cross-encoders / embedders
+ * (measured ~3x slower at 64 threads than 8 on this host); 8 intra-op threads
+ * with 1 inter-op thread keeps batches predictable across all seven suites.
+ */
+const ONNX_SESSION_OPTIONS = { intraOpNumThreads: 8, interOpNumThreads: 1 } as const;
+
+function hasPreset(table: Record<string, unknown>, name: string): boolean {
+  return Object.prototype.hasOwnProperty.call(table, name);
+}
+
+/**
+ * Resolve the local-ONNX embedder selector from the existing
+ * `CORTEX_EMBEDDING_MODEL` / `CORTEX_EMBEDDING_ONNX_PRESET` variables.
+ *
+ * Accepts `onnx:<preset>` (the resolver notation), a bare preset alias
+ * (`granite-97m`, `cpu` → `granite-97m`) matching `model-config.ts`, and
+ * returns `undefined` for HTTP model ids so the existing HTTP path is intact.
+ */
+export function resolveOnnxEmbedderPreset(
+  model: string | undefined,
+): { selector: string; preset?: string } | undefined {
+  const raw = model?.trim();
+  if (!raw) return undefined;
+  if (raw.startsWith(ONNX_MODEL_PREFIX)) {
+    const requested = raw.slice(ONNX_MODEL_PREFIX.length).trim();
+    const preset = requested === "cpu" ? "granite-97m" : requested;
+    return hasPreset(ONNX_EMBEDDER_PRESETS, preset)
+      ? { selector: raw, preset }
+      : { selector: raw };
+  }
+  if (raw === "cpu") return { selector: raw, preset: "granite-97m" };
+  if (hasPreset(ONNX_EMBEDDER_PRESETS, raw)) return { selector: raw, preset: raw };
+  return undefined;
+}
+
+/** Resolve `CORTEX_RERANK_MODEL=onnx:<preset>` into a local ONNX cross-encoder. */
+export function resolveOnnxRerankerPreset(
+  model: string | undefined,
+): { selector: string; preset?: string } | undefined {
+  const raw = model?.trim();
+  if (!raw?.startsWith(ONNX_MODEL_PREFIX)) return undefined;
+  const preset = raw.slice(ONNX_MODEL_PREFIX.length).trim();
+  return hasPreset(ONNX_RERANKER_PRESETS, preset) ? { selector: raw, preset } : { selector: raw };
+}
+
 export function createTierStack(tier: TierId, options: StackOptions): TierStack {
   const env = options.envConfig;
   const degraded: string[] = [];
@@ -1026,13 +1150,28 @@ export function createTierStack(tier: TierId, options: StackOptions): TierStack 
   const deterministic = new DeterministicMultilingualEmbedder(256);
   let rawEmbedder: Embedder = deterministic;
   let embedderLabel = "cortex-ngram-hash-v2@256";
+  let embedderMode: TierEffectiveModes["embedder"] = "hash";
 
   if (tier === "tier-c-embeddings" || tier === "tier-d-full") {
     const baseUrl = options.mock ? "mock://embeddings" : env.embedding.baseUrl;
     const model = options.mock ? "mock-embed-concept-v1" : env.embedding.model;
+    const onnxEmbedder = options.mock ? undefined : resolveOnnxEmbedderPreset(model);
     if (options.mock) {
       rawEmbedder = new MockHttpEmbedder(options.mockStats ?? freshMockStats());
       embedderLabel = "mock-embed-concept-v1";
+      embedderMode = "remote";
+    } else if (onnxEmbedder?.preset) {
+      rawEmbedder = new OnnxLocalEmbedder({
+        preset: onnxEmbedder.preset,
+        maxChars: 900,
+        sessionOptions: { ...ONNX_SESSION_OPTIONS },
+        ...(options.queryPrefixEnabled === false ? { queryPrefix: "" } : {}),
+      });
+      embedderLabel = `onnx:${onnxEmbedder.preset}`;
+      embedderMode = "onnx";
+    } else if (onnxEmbedder) {
+      degraded.push(`embedding_onnx_preset_unknown:${onnxEmbedder.selector}`);
+      embedderLabel = `fallback:${deterministic.id}`;
     } else if (baseUrl && model) {
       rawEmbedder = new HttpOpenAIEmbedder({
         baseUrl,
@@ -1043,6 +1182,7 @@ export function createTierStack(tier: TierId, options: StackOptions): TierStack 
         ...fetchOption,
       });
       embedderLabel = sanitizeModelName(model);
+      embedderMode = "remote";
     } else {
       degraded.push("embedding_endpoint_missing");
       embedderLabel = `fallback:${deterministic.id}`;
@@ -1064,7 +1204,22 @@ export function createTierStack(tier: TierId, options: StackOptions): TierStack 
   if (tier !== "tier-a-basic") {
     const baseUrl = options.mock ? "mock://rerank" : env.rerank.baseUrl;
     const model = options.mock ? "mock-rerank-cross-v1" : env.rerank.model;
-    if (baseUrl && model) {
+    const onnxReranker = options.mock ? undefined : resolveOnnxRerankerPreset(model);
+    if (onnxReranker?.preset) {
+      // `fallbackToCpu: false`: a benchmark tier must fail loudly rather than
+      // silently measure the CPU heuristic under an ONNX label.
+      reranker = new OnnxLocalReranker({
+        preset: onnxReranker.preset,
+        fallbackToCpu: false,
+        batchSize: 40,
+        maxDocChars: 600,
+        sessionOptions: { ...ONNX_SESSION_OPTIONS },
+      });
+      rerankerLabel = `onnx:${onnxReranker.preset}`;
+    } else if (onnxReranker) {
+      degraded.push(`rerank_onnx_preset_unknown:${onnxReranker.selector}`);
+      rerankerLabel = "fallback:rerank:cpu-cross-v1";
+    } else if (baseUrl && model) {
       reranker = new HttpReranker({
         baseUrl,
         model,
@@ -1082,6 +1237,12 @@ export function createTierStack(tier: TierId, options: StackOptions): TierStack 
   }
 
   const countedReranker = new CountingReranker(reranker, options.usage);
+  const effectiveModes: TierEffectiveModes = {
+    embedder: embedderMode,
+    get reranker(): TierEffectiveModes["reranker"] {
+      return countedReranker.mode ?? "cpu";
+    },
+  };
 
   let llm: CompilerLlmClient | undefined;
   let decomposer: QueryDecomposer | undefined;
@@ -1146,6 +1307,7 @@ export function createTierStack(tier: TierId, options: StackOptions): TierStack 
     ...(decomposer ? { decomposer } : {}),
     ...(recognitionFilter ? { recognitionFilter } : {}),
     labels: { embedder: embedderLabel, reranker: rerankerLabel, ingestModel, decomposer: decomposerLabel },
+    effectiveModes,
     concurrency: options.ingestConcurrency ?? env.ingestConcurrency,
     embedConcurrency: env.embedConcurrency,
     degraded,
@@ -2459,11 +2621,13 @@ function scoreSuite(
  */
 export function resolvedLights(spec: TierSpec, degraded: string[], concurrency: number): [string, string, string] {
   if (spec.tier === "A") return ["🟢 Rerank (CPU)", "⚪ Embeddings", "⚪ LLM Graph"];
-  const rerank = degraded.includes("rerank_endpoint_missing") ? "🟠 Rerank (degraded)" : "🟢 Rerank (GPU)";
+  const rerank = degraded.some((entry) => entry.startsWith("rerank_"))
+    ? "🟠 Rerank (degraded)"
+    : "🟢 Rerank (GPU)";
   const embeddings =
     spec.tier === "B"
       ? "⚪ Embeddings"
-      : degraded.includes("embedding_endpoint_missing")
+      : degraded.some((entry) => entry.startsWith("embedding_"))
         ? "🟠 Embeddings (degraded)"
         : "🟢 Embeddings";
   const llm =
@@ -2900,6 +3064,7 @@ export async function runTierLadder(options: RunOptions = {}): Promise<TierLadde
           concurrency: stack.tier === "tier-d-full" ? stack.concurrency : 0,
           degraded: [...stack.degraded],
           mock,
+          effectiveModes: stack.effectiveModes,
         },
         suites: suiteResults.map((result) => result.score),
         suiteDetail: suiteResults.map((result) => ({

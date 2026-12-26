@@ -308,6 +308,37 @@ class RecallReceiptTests(unittest.TestCase):
         self.assertEqual(harness.recall_response_summary(b"not json")["body"][:8], "not json")
 
 
+class MockCitationTests(unittest.TestCase):
+    def test_answer_and_id_follow_the_same_returned_sentence(self) -> None:
+        distractor = {"type": "evidence", "id": "ev_old", "text": "Record 14: the build day is Monday."}
+        support = {"type": "evidence", "id": "ev_new", "text": "Record 14: the build owner is QA. Unrelated note."}
+        for items in ([distractor, support], [support, distractor]):
+            answer = harness.mock_cited_answer({"items": items}, "build owner", "record 14")
+            self.assertIn("the build owner is QA", answer)
+            self.assertIn("ev_new", answer)
+            self.assertNotIn("ev_old", answer)
+            self.assertNotIn("Unrelated note", answer)
+        changed = dict(support, text="Record 14: the build owner is Ops.")
+        answer = harness.mock_cited_answer({"items": [changed]}, "build owner", "record 14")
+        self.assertIn("Ops", answer)
+        self.assertNotIn("QA", answer)
+
+    def test_no_citation_when_support_is_missing_or_ambiguous(self) -> None:
+        row = {"type": "evidence", "id": "ev_a", "text": "Record 14: the build owner is QA."}
+        for items in (
+            [],
+            [dict(row, type="belief")],
+            [dict(row, id="")],
+            [dict(row, text="Record 140: the build owner is QA.")],
+            [dict(row, text="Record 14: notes. The build owner is QA.")],
+            [row, dict(row, id="ev_b", text="Record 14: the build owner is Ops.")],
+        ):
+            with self.subTest(items=items):
+                answer = harness.mock_cited_answer({"items": items}, "build owner", "record 14")
+                self.assertNotIn("ev_", answer)
+                self.assertNotIn("QA", answer)
+
+
 class McpToolCoverageTests(unittest.TestCase):
     """Coverage is an MCP fact; a daemon recall is not an MCP tool call."""
 
@@ -929,22 +960,24 @@ class SandboxTests(unittest.TestCase):
             self.assertIn("---", text)
             self.assertGreater(len(text), 1000)
 
-    def test_plugin_install_covers_six_files_and_fails_when_any_is_missing(self) -> None:
-        self.assertEqual(len(harness.PLUGIN_FILES), 6, harness.PLUGIN_FILES)
-        self.assertIn("README.md", harness.PLUGIN_FILES)
-        self.assertIn("plugin.yaml", harness.PLUGIN_FILES)
-        installed = harness.Sandbox("six-files").install_plugin()
-        self.assertEqual(sorted(installed), sorted(harness.PLUGIN_FILES))
-        self.assertIn("README.md", installed)
+    def test_plugin_install_requires_the_continuity_module(self) -> None:
+        expected = [
+            "__init__.py", "cli.py", "client.py", "config_schema.py",
+            "p58_continuity.py", "p75_proof.py", "plugin.yaml", "README.md",
+        ]
+        installed = harness.Sandbox("provider-files").install_plugin()
+        self.assertCountEqual(installed, expected)
 
         original_src = harness.HERMES_PLUGIN_SRC
         mutilated = self.temp / "plugin-src-missing"
         mutilated.mkdir()
-        (mutilated / "__init__.py").write_text("# incomplete plugin source\n", encoding="utf-8")
+        for name in expected:
+            if name != "p58_continuity.py":
+                shutil.copy2(original_src / name, mutilated / name)
         try:
             harness.HERMES_PLUGIN_SRC = mutilated
             sandbox = harness.Sandbox("missing-plugin-file")
-            with self.assertRaises(FileNotFoundError):
+            with self.assertRaisesRegex(FileNotFoundError, r"p58_continuity\.py"):
                 sandbox.install_plugin()
         finally:
             harness.HERMES_PLUGIN_SRC = original_src
