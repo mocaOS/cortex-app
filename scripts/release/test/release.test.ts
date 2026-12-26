@@ -169,6 +169,70 @@ describe("bundle and bin hygiene", () => {
   });
 });
 
+describe("monorepo version parity", () => {
+  test("every publishable manifest, runtime constant, Hermes file, Python SDK, Rust crate and OpenAPI spec matches release VERSION", () => {
+    const repoRoot = join(import.meta.dir, "..", "..", "..");
+    const readText = (rel: string): string => readFileSync(join(repoRoot, rel), "utf8");
+    const readJsonVersion = (rel: string): string =>
+      (JSON.parse(readText(rel)) as { version: string }).version;
+    const matchGroup = (rel: string, pattern: RegExp): string => {
+      const m = readText(rel).match(pattern);
+      expect(m, `${rel} did not match ${pattern}`).not.toBeNull();
+      return m![1]!;
+    };
+
+    // Root + publishable npm packages
+    expect(readJsonVersion("package.json")).toBe(VERSION);
+    for (const spec of PACKAGES) {
+      expect(readJsonVersion(join(spec.dir, "package.json"))).toBe(VERSION);
+    }
+
+    // TypeScript runtime version constants
+    expect(
+      matchGroup("packages/core/src/version.ts", /CORTEX_CORE_VERSION\s*=\s*"([^"]+)"/),
+    ).toBe(VERSION);
+    expect(
+      matchGroup("packages/cli/src/version.ts", /CORTEX_VERSION\s*=\s*"([^"]+)"/),
+    ).toBe(VERSION);
+    expect(
+      matchGroup("packages/sdk/src/types.ts", /SDK_VERSION\s*=\s*"([^"]+)"/),
+    ).toBe(VERSION);
+
+    // Python SDK
+    expect(
+      matchGroup("packages/sdk-python/pyproject.toml", /^version\s*=\s*"([^"]+)"/m),
+    ).toBe(VERSION);
+    expect(
+      matchGroup("packages/sdk-python/cortex_memory/client.py", /^SDK_VERSION\s*=\s*"([^"]+)"/m),
+    ).toBe(VERSION);
+
+    // Hermes adapter (all 5 versioned files — prevents doctor/status drift!)
+    expect(
+      matchGroup("packages/adapters/hermes/__init__.py", /^__version__\s*=\s*"([^"]+)"/m),
+    ).toBe(VERSION);
+    expect(
+      matchGroup("packages/adapters/hermes/client.py", /^CLIENT_VERSION\s*=\s*"([^"]+)"/m),
+    ).toBe(VERSION);
+    expect(
+      matchGroup("packages/adapters/hermes/cli.py", /^CLI_VERSION\s*=\s*"([^"]+)"/m),
+    ).toBe(VERSION);
+    expect(
+      matchGroup("packages/adapters/hermes/plugin.yaml", /^version:\s*"?([^\s"]+)"?/m),
+    ).toBe(VERSION);
+    expect(
+      matchGroup("packages/adapters/hermes/plugin-catalog-entry.yaml", /^version:\s*"?([^\s"]+)"?/m),
+    ).toBe(VERSION);
+
+    // Native Rust daemon + OpenAPI spec
+    expect(
+      matchGroup("native/cortexd/Cargo.toml", /^version\s*=\s*"([^"]+)"/m),
+    ).toBe(VERSION);
+    expect(
+      matchGroup("apps/docs/apis/openapi.yaml", /^\s*version:\s*([^\s]+)/m),
+    ).toBe(VERSION);
+  });
+});
+
 describe("real tarball release gate", () => {
   test(
     "packs five tarballs, installs them in an empty dir and runs on Bun + Node 22",

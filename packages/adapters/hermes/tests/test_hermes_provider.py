@@ -63,7 +63,7 @@ CHECKPOINT_MESSAGES = [
 
 DEFAULT_HEALTH = {
     "status": "ok",
-    "version": "2.3.1",
+    "version": "2.3.3",
     "scopes": 1,
     "evidenceCount": 4,
     "beliefCount": 2,
@@ -2466,6 +2466,21 @@ class TestPluginCatalogEntry(unittest.TestCase):
         self.assertIn("zero compiled binaries", block)
         self.assertIn("self-updater", block)
         self.assertIn("no secret", block.lower())
+
+    def test_adapter_versions_stay_in_sync_across_all_files(self) -> None:
+        plugin_yaml = _yaml_top_level(
+            (PLUGIN_DIR / "plugin.yaml").read_text(encoding="utf-8")
+        )
+        expected = plugin_yaml.get("version")
+        self.assertTrue(expected, "plugin.yaml must declare version")
+        self.assertEqual(expected, plugin.__version__)
+        self.assertEqual(expected, client_module.CLIENT_VERSION)
+        self.assertEqual(expected, cli.CLI_VERSION)
+        self.assertEqual(expected, self.top.get("version"))
+        cli_pkg = PLUGIN_DIR.parents[2] / "packages" / "cli" / "package.json"
+        if cli_pkg.is_file():
+            cli_version = json.loads(cli_pkg.read_text(encoding="utf-8")).get("version")
+            self.assertEqual(cli_version, expected)
 
 
 if __name__ == "__main__":
