@@ -34,7 +34,7 @@ import { dirname, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 export const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..", "..");
-export const VERSION = "2.3.1";
+export const VERSION = "2.3.2";
 export const REPOSITORY = "https://github.com/mocaOS/cortex-app.git";
 export const RELEASE_DIR = join(ROOT, "scripts", "release");
 export function resolveDefaultTmpRoot(): string {
@@ -98,14 +98,39 @@ export interface RunResult {
 export interface RunOptions {
   cwd?: string;
   env?: Record<string, string | undefined>;
+  /** When true, use `options.env` as the full child environment instead of merging `process.env`. */
+  replaceEnv?: boolean;
   input?: string;
   timeoutMs?: number;
 }
 
+/**
+ * Clean environment for isolated consumer smoke runs: strips every ambient
+ * `CORTEX_*` variable (especially `CORTEX_URL`, `CORTEX_SCOPE`, `CORTEX_API_KEY`,
+ * `CORTEX_DB`, model-role URLs) and pins `HOME` to the disposable consumer dir
+ * so a self-host operator's live daemon or `~/.cortex` is never touched.
+ */
+export function isolatedSmokeEnv(
+  consumerDir: string,
+  baseEnv: Record<string, string | undefined> = process.env,
+): Record<string, string | undefined> {
+  const out: Record<string, string | undefined> = {};
+  for (const [key, value] of Object.entries(baseEnv)) {
+    if (key.startsWith("CORTEX_")) continue;
+    if (value !== undefined) out[key] = value;
+  }
+  out.HOME = consumerDir;
+  out.USERPROFILE = consumerDir;
+  return out;
+}
+
 export function run(command: string, args: string[], options: RunOptions = {}): RunResult {
+  const childEnv = options.replaceEnv
+    ? { ...(options.env ?? {}) }
+    : { ...process.env, ...(options.env ?? {}) };
   const result = spawnSync(command, args, {
     cwd: options.cwd ?? ROOT,
-    env: { ...process.env, ...(options.env ?? {}) },
+    env: childEnv,
     encoding: "utf8",
     input: options.input,
     timeout: options.timeoutMs ?? 300_000,
@@ -811,19 +836,36 @@ function cliSteps(
   const failures: string[] = [];
   const result: ReactorResult["cli"] = { init: false, record: false, recall: false, verify: false };
 
+  const smokeEnv = isolatedSmokeEnv(consumerDir);
   if (reactor === "node") {
     // Prove the packed bin keeps its `#!/usr/bin/env node` shebang and exec bit:
     // execute the installed file directly instead of through `node`.
-    const direct = run(cli, ["--version"], { cwd: consumerDir, timeoutMs: 60_000 });
+    const direct = run(cli, ["--version"], {
+      cwd: consumerDir,
+      env: smokeEnv,
+      replaceEnv: true,
+      timeoutMs: 60_000,
+    });
     const executable = (statSync(cli).mode & 0o111) !== 0;
     if (!executable) failures.push("installed cortex bin is not executable");
     if (direct.code !== 0 || !direct.stdout.includes(VERSION)) {
       failures.push(`installed cortex bin did not run via its shebang (exit ${direct.code})`);
     }
   }
-  const step = (args: string[]): Record<string, unknown> => {
-    const run1 = run(bin.command, [...bin.args, cli, ...args, "--json", "--dir", dataDir], {
+  const step = (args: string[], forceLocal = true): Record<string, unknown> => {
+    const cliArgs = [
+      ...bin.args,
+      cli,
+      ...args,
+      ...(forceLocal ? ["--local"] : []),
+      "--json",
+      "--dir",
+      dataDir,
+    ];
+    const run1 = run(bin.command, cliArgs, {
       cwd: consumerDir,
+      env: smokeEnv,
+      replaceEnv: true,
       timeoutMs: 120_000,
     });
     if (run1.code !== 0) {
@@ -838,7 +880,7 @@ function cliSteps(
     }
   };
 
-  const init = step(["init"]);
+  const init = step(["init"], false);
   result.init = init["success"] === true && typeof init["principalId"] === "string";
   if (!result.init) failures.push("cortex init did not report a principal");
 
@@ -879,7 +921,7 @@ async function mcpSteps(
 
   const child = spawn(bin.command, [...bin.args, server, "--transport", "stdio", "--db", dbPath], {
     cwd: consumerDir,
-    env: process.env,
+    env: isolatedSmokeEnv(consumerDir),
     stdio: ["pipe", "pipe", "pipe"],
   });
 
@@ -1000,7 +1042,12 @@ function importSteps(
   script: string,
 ): { result: ReactorResult["imports"]; failures: string[] } {
   const bin = reactorBinary(reactor);
-  const runResult = run(bin.command, [...bin.args, script], { cwd: consumerDir, timeoutMs: 120_000 });
+  const runResult = run(bin.command, [...bin.args, script], {
+    cwd: consumerDir,
+    env: isolatedSmokeEnv(consumerDir),
+    replaceEnv: true,
+    timeoutMs: 120_000,
+  });
   const failures: string[] = [];
   if (runResult.code !== 0) {
     failures.push(`consumer ESM script exited ${runResult.code}: ${(runResult.stderr || runResult.stdout).trim().slice(0, 600)}`);
@@ -1228,6 +1275,9 @@ export function renderMarkdown(report: ReleaseReport): string {
   lines.push("## Isolated consumer install");
   lines.push("");
   lines.push(`- directory: \`${report.consumer.consumerDir}\` (outside the monorepo)`);
+  lines.push(
+    `- smoke target: isolated local temp stores under \`${report.consumer.consumerDir}/data-cli-<reactor>\` (\`--local\`, all ambient \`CORTEX_*\` env vars stripped)`,
+  );
   lines.push(`- install: \`${report.consumer.install.command}\``);
   lines.push(`- result: ${report.consumer.install.ok ? "ok" : "FAILED"} (${report.consumer.install.packages} packages)`);
   lines.push("");
@@ -1254,7 +1304,7 @@ export function renderMarkdown(report: ReleaseReport): string {
       '`exports` / `types` -> `./dist/index.js` / `./dist/index.d.ts`',
       '`files` -> `["dist", "README.md", "LICENSE"]`',
       "`repository` + `homepage` + `bugs`",
-      '`"workspace:*"` -> exact `2.3.1`',
+      '`"workspace:*"` -> exact `2.3.2`',
       "a `prepack`/`build` script that emits `dist/`",
     ];
     if (Object.keys(pkg.dependencies).length > 0) {

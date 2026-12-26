@@ -18,6 +18,7 @@ import {
   auditManifest,
   enforceNodeShebang,
   externalImports,
+  isolatedSmokeEnv,
   rewriteDeclarationExtensions,
   rewriteWorkspaceVersions,
   runPipeline,
@@ -145,6 +146,26 @@ describe("bundle and bin hygiene", () => {
     const nested = readFileSync(join(dir, "nested", "x.d.ts"), "utf8");
     expect(nested).toContain('"../y.js"');
     expect(nested).toContain('"./z.js"');
+  });
+
+  test("isolatedSmokeEnv strips every ambient CORTEX_* var and pins HOME to the consumer dir", () => {
+    const clean = isolatedSmokeEnv("/tmp/opencode/consumer-isolated", {
+      PATH: "/usr/local/bin:/usr/bin",
+      HOME: "/home/operator",
+      CORTEX_URL: "http://127.0.0.1:8787",
+      CORTEX_SCOPE: "scope:prod",
+      CORTEX_API_KEY: "cortex_rw_secret",
+      CORTEX_DB: "/var/lib/cortex/prod.db",
+      CORTEX_LLM_BASE_URL: "https://proxy.example.test/v1",
+      LANG: "C.UTF-8",
+    });
+    expect(clean.PATH).toBe("/usr/local/bin:/usr/bin");
+    expect(clean.LANG).toBe("C.UTF-8");
+    expect(clean.HOME).toBe("/tmp/opencode/consumer-isolated");
+    expect(clean.USERPROFILE).toBe("/tmp/opencode/consumer-isolated");
+    for (const key of Object.keys(clean)) {
+      expect(key.startsWith("CORTEX_")).toBe(false);
+    }
   });
 });
 

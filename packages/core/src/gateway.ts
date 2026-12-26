@@ -664,11 +664,42 @@ export interface GatewayOperationalCounters {
   correctionsPer100Writes: number;
 }
 
+export type FtsMutationEvent =
+  | {
+      table: "evidence_fts" | "belief_fts";
+      kind: "upsert";
+      scopeId: string;
+      id: string;
+      content: string;
+      rowid?: number;
+      isNew?: boolean;
+    }
+  | {
+      table: "evidence_fts" | "belief_fts";
+      kind: "delete";
+      scopeId?: string;
+      id: string;
+    }
+  | {
+      table: "evidence_fts" | "belief_fts";
+      kind: "clear";
+      scopeId?: string;
+    };
+
+export interface FtsMutationListener {
+  onBegin?: () => void;
+  onCommit: (events: readonly FtsMutationEvent[]) => void;
+  onRollback?: () => void;
+}
+
 export class WriteGateway {
   readonly db: DatabaseHandle;
   private readonly nowFn: () => number;
   private readonly vectorIndex?: InMemoryVectorIndex;
   private schemaReady = false;
+  private ftsTxDepth = 0;
+  private ftsTxEvents: FtsMutationEvent[] = [];
+  private ftsListener?: FtsMutationListener;
   /**
    * Zero-syscall `corrections_per_100_writes` (doc 08 §12.1, the single most
    * important instrumented number, and doc 11 §8.5's "no counter may be added
@@ -690,6 +721,33 @@ export class WriteGateway {
 
   now(): number {
     return this.nowFn();
+  }
+
+  /** Registers an atomic commit/rollback listener for `evidence_fts` / `belief_fts` writes. */
+  setFtsMutationListener(listener: FtsMutationListener | undefined): void {
+    this.ftsListener = listener;
+  }
+
+  private runWithFtsEvent(
+    sql: string,
+    params: unknown[],
+    buildEvent: (result: { changes: number; lastInsertRowid: number | bigint }) => FtsMutationEvent,
+  ): { changes: number; lastInsertRowid: number | bigint } {
+    if (this.ftsTxDepth > 0) {
+      const res = this.run(sql, params);
+      this.ftsTxEvents.push(buildEvent(res));
+      return res;
+    }
+    this.ftsListener?.onBegin?.();
+    let res: { changes: number; lastInsertRowid: number | bigint };
+    try {
+      res = this.run(sql, params);
+    } catch (error) {
+      this.ftsListener?.onRollback?.();
+      throw error;
+    }
+    this.ftsListener?.onCommit([buildEvent(res)]);
+    return res;
   }
 
   /**
@@ -789,7 +847,30 @@ export class WriteGateway {
   }
 
   transaction<T>(fn: () => T): T {
-    return this.db.transaction(fn);
+    const outermost = this.ftsTxDepth === 0;
+    if (outermost) {
+      this.ftsTxEvents = [];
+      this.ftsListener?.onBegin?.();
+    }
+    this.ftsTxDepth += 1;
+    let committed = false;
+    try {
+      const result = this.db.transaction(fn);
+      committed = true;
+      return result;
+    } finally {
+      this.ftsTxDepth -= 1;
+      if (outermost) {
+        const events = this.ftsTxEvents;
+        this.ftsTxEvents = [];
+        if (committed) {
+          if (events.length > 0) this.ftsListener?.onCommit(events);
+          else this.ftsListener?.onRollback?.();
+        } else {
+          this.ftsListener?.onRollback?.();
+        }
+      }
+    }
   }
 
   // ---- low-level helpers (reads + bound mutation runner) ----
@@ -1260,11 +1341,28 @@ export class WriteGateway {
         persistMedia && record.media ? JSON.stringify(record.media) : null,
       ],
     );
-    this.run("INSERT INTO evidence_fts (id, scope_id, content) VALUES (?, ?, ?)", [
-      record.id,
-      record.scopeId,
-      searchableContent,
-    ]);
+    this.insertEvidenceFts(record.id, record.scopeId, searchableContent, { isNew: true });
+  }
+
+  insertEvidenceFts(
+    evidenceId: string,
+    scopeId: string,
+    searchableContent: string,
+    options?: { isNew?: boolean },
+  ): void {
+    this.runWithFtsEvent(
+      "INSERT INTO evidence_fts (id, scope_id, content) VALUES (?, ?, ?)",
+      [evidenceId, scopeId, searchableContent],
+      (res) => ({
+        table: "evidence_fts",
+        kind: "upsert",
+        scopeId,
+        id: evidenceId,
+        content: searchableContent,
+        rowid: Number(res.lastInsertRowid),
+        ...(options?.isNew ? { isNew: true } : {}),
+      }),
+    );
   }
 
   setEvidenceRetracted(evidenceId: string, expiredAt: number): void {
@@ -1299,8 +1397,17 @@ export class WriteGateway {
     this.run("DELETE FROM encryption_keys WHERE evidence_id = ?", [evidenceId]);
   }
 
-  deleteEvidenceFts(evidenceId: string): void {
-    this.run("DELETE FROM evidence_fts WHERE id = ?", [evidenceId]);
+  deleteEvidenceFts(evidenceId: string, scopeId?: string): void {
+    this.runWithFtsEvent(
+      "DELETE FROM evidence_fts WHERE id = ?",
+      [evidenceId],
+      () => ({
+        table: "evidence_fts",
+        kind: "delete",
+        id: evidenceId,
+        ...(scopeId !== undefined ? { scopeId } : {}),
+      }),
+    );
   }
 
   insertBelief(record: BeliefRecord): void {
@@ -1339,11 +1446,29 @@ export class WriteGateway {
         record.metadata ? JSON.stringify(record.metadata) : null,
       ],
     );
-    this.run("INSERT INTO belief_fts (id, scope_id, content) VALUES (?, ?, ?)", [
-      record.id,
-      record.scopeId,
-      multilingualFtsContent(beliefFtsText(record.claimKey, record.content)),
-    ]);
+    const ftsContent = multilingualFtsContent(beliefFtsText(record.claimKey, record.content));
+    this.insertBeliefFts(record.id, record.scopeId, ftsContent, { isNew: true });
+  }
+
+  insertBeliefFts(
+    beliefId: string,
+    scopeId: string,
+    searchableContent: string,
+    options?: { isNew?: boolean },
+  ): void {
+    this.runWithFtsEvent(
+      "INSERT INTO belief_fts (id, scope_id, content) VALUES (?, ?, ?)",
+      [beliefId, scopeId, searchableContent],
+      (res) => ({
+        table: "belief_fts",
+        kind: "upsert",
+        scopeId,
+        id: beliefId,
+        content: searchableContent,
+        rowid: Number(res.lastInsertRowid),
+        ...(options?.isNew ? { isNew: true } : {}),
+      }),
+    );
   }
 
   updateBelief(
@@ -1382,8 +1507,17 @@ export class WriteGateway {
     this.run(`UPDATE beliefs SET ${sets.join(", ")} WHERE id = ?`, params);
   }
 
-  deleteBeliefFts(beliefId: string): void {
-    this.run("DELETE FROM belief_fts WHERE id = ?", [beliefId]);
+  deleteBeliefFts(beliefId: string, scopeId?: string): void {
+    this.runWithFtsEvent(
+      "DELETE FROM belief_fts WHERE id = ?",
+      [beliefId],
+      () => ({
+        table: "belief_fts",
+        kind: "delete",
+        id: beliefId,
+        ...(scopeId !== undefined ? { scopeId } : {}),
+      }),
+    );
   }
 
   insertVector(input: VectorInput): void {
@@ -1420,8 +1554,16 @@ export class WriteGateway {
 
   clearIndexes(scopeId?: string): void {
     if (scopeId) {
-      this.run("DELETE FROM evidence_fts WHERE scope_id = ?", [scopeId]);
-      this.run("DELETE FROM belief_fts WHERE scope_id = ?", [scopeId]);
+      this.runWithFtsEvent("DELETE FROM evidence_fts WHERE scope_id = ?", [scopeId], () => ({
+        table: "evidence_fts",
+        kind: "clear",
+        scopeId,
+      }));
+      this.runWithFtsEvent("DELETE FROM belief_fts WHERE scope_id = ?", [scopeId], () => ({
+        table: "belief_fts",
+        kind: "clear",
+        scopeId,
+      }));
       this.run("DELETE FROM vectors WHERE scope_id = ?", [scopeId]);
       // The degree cache is derived from `relations`; a rebuild drops it and
       // the next `queryGraphCore` repopulates it lazily.
@@ -1429,8 +1571,14 @@ export class WriteGateway {
       this.deleteAutoEntityLinksForScope(scopeId);
       this.vectorIndex?.clear(scopeId);
     } else {
-      this.run("DELETE FROM evidence_fts");
-      this.run("DELETE FROM belief_fts");
+      this.runWithFtsEvent("DELETE FROM evidence_fts", [], () => ({
+        table: "evidence_fts",
+        kind: "clear",
+      }));
+      this.runWithFtsEvent("DELETE FROM belief_fts", [], () => ({
+        table: "belief_fts",
+        kind: "clear",
+      }));
       this.run("DELETE FROM vectors");
       this.run("DELETE FROM auto_entity_links");
       this.run("DELETE FROM auto_entity_stats");

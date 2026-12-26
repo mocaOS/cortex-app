@@ -16,7 +16,7 @@ import {
   signPayload,
   verifySignature,
 } from "./crypto.ts";
-import { beliefFtsText, ZERO_HASH, WriteGateway } from "./gateway.ts";
+import { beliefFtsText, ZERO_HASH, WriteGateway, type FtsMutationEvent } from "./gateway.ts";
 import {
   computeScopeFacets,
   fenceMultiScopeItems,
@@ -121,6 +121,7 @@ import {
 import {
   buildMemoryFtsIndex,
   buildScopedMemoryFtsIndex,
+  buildScopedMemoryFtsIndexChunked,
   type MemoryFtsIndex,
   type MemoryFtsTable,
 } from "./p70-memory-fts.ts";
@@ -1829,6 +1830,13 @@ const MEMORY_FTS_MIN_SCOPE_ROWS: Record<MemoryFtsTable, number> = {
   evidence_fts: 1_200,
   belief_fts: 3_000,
 };
+/**
+ * Maximum row count for a synchronous in-memory FTS build on the recall hot
+ * path. Larger scopes serve the cold recall immediately via SQLite FTS5 while
+ * materialising `MemoryFtsIndex` cooperatively in background 8 ms slices so
+ * `/health`, concurrent writes and `MAX_RECALL_DEADLINE_MS` are never blocked.
+ */
+const MEMORY_FTS_SYNC_BUILD_MAX_ROWS = 4_000;
 const MAX_TITLE_MATCHED_CACHE_ENTRIES = 512;
 
 /**
@@ -5080,6 +5088,8 @@ export class CortexEngine {
   private globalWriteEpoch = 0;
   /** Cumulative AES-GCM decrypt time (deltas feed `stats.phases.decryptMs`). */
   private decryptTotalMs = 0;
+  private ftsIndexBuildTotalMs = 0;
+  private closed = false;
   /**
    * Per-scope normalized-name dictionary for the retrieval-grade mention
    * compiler (Wave 33 §1.1).
@@ -5145,6 +5155,20 @@ export class CortexEngine {
       maxScope: number;
     }
   >();
+  /** Single-flight cooperative background chunked FTS builders keyed by `${table}\u0000${scopeId}`. */
+  private readonly scopedMemoryFtsBuilds = new Map<
+    string,
+    {
+      controller: AbortController;
+      promise: Promise<void>;
+      startDataVersion: number;
+      pendingDeltas: FtsMutationEvent[];
+      invalidated: boolean;
+    }
+  >();
+  /** Pre-transaction epoch snapshots captured by the WriteGateway FTS hook. */
+  private ftsTxPreScopedEpochs: Map<string, string> | undefined;
+  private ftsTxPreMemoryWatermark: string | undefined;
   /**
    * Honest startup phase timings captured in the constructor (read-only via
    * `getStartupPhaseTimings()`): store open/setup wall time and the time spent
@@ -5263,6 +5287,14 @@ export class CortexEngine {
     this.clearLazyBeliefRowCache = lazyBl.clearCache;
     this.writeGateway.initSchema();
     this.writeGateway.ensureScaleFastpathIndexes();
+    this.writeGateway.setFtsMutationListener({
+      onBegin: () => this.capturePreFtsTxEpochs(),
+      onCommit: (events) => this.applyCommittedFtsMutations(events),
+      onRollback: () => {
+        this.ftsTxPreScopedEpochs = undefined;
+        this.ftsTxPreMemoryWatermark = undefined;
+      },
+    });
     this.recallAdmission =
       options.recallAdmission === false
         ? null
@@ -5352,16 +5384,16 @@ export class CortexEngine {
         // legacy table-wide under the caps, or one partitioned LRU entry per
         // scope when the store exceeds the legacy caps. Small scopes keep the
         // exact SQLite FTS5 path.
-        this.memoryFtsIndexFor("evidence_fts", scope.id);
-        this.memoryFtsIndexFor("belief_fts", scope.id);
+        this.memoryFtsIndexFor("evidence_fts", scope.id, { allowSyncLargeBuild: true });
+        this.memoryFtsIndexFor("belief_fts", scope.id, { allowSyncLargeBuild: true });
       } catch {
         // Warmup is best-effort: recall still builds each cache lazily.
       }
     }
     try {
       // Legacy table-wide index prewarm (no-op for per-scope partitioned stores).
-      this.memoryFtsIndexFor("evidence_fts");
-      this.memoryFtsIndexFor("belief_fts");
+      this.memoryFtsIndexFor("evidence_fts", undefined, { allowSyncLargeBuild: true });
+      this.memoryFtsIndexFor("belief_fts", undefined, { allowSyncLargeBuild: true });
     } catch {
       // In-memory shortlist is an optimization; SQLite remains authoritative.
     }
@@ -5453,6 +5485,9 @@ export class CortexEngine {
   }
 
   close(): void {
+    this.closed = true;
+    this.cancelAllScopedMemoryFtsBuilds();
+    this.writeGateway.setFtsMutationListener(undefined);
     this.recallAdmission?.close();
     this.db.close();
   }
@@ -5613,13 +5648,12 @@ export class CortexEngine {
       this.liveBeliefMapCache.delete(scopeId);
       this.entitySearchCache.delete(scopeId);
       this.titleMatchedCache.clear();
-      // Per-scope FTS shortlist + memory index invalidation: drop only the
-      // written scope's entries (and unscoped `""` entries) so hot entries for
-      // unrelated scopes survive byte-identically.
+      // Per-scope FTS shortlist invalidation: drop only the written scope's
+      // cached query results. `scopedMemoryFtsCache` is maintained incrementally
+      // by `WriteGateway`'s atomic commit hook (and verified by per-table
+      // `scope_change_epochs` + `data_version`), so a single evidence write
+      // never destroys the 60k evidence_fts or 160k belief_fts index.
       this.purgeFtsShortlistCacheForScope(scopeId);
-      this.scopedMemoryFtsCache.evidence_fts.invalidateScope(scopeId);
-      this.scopedMemoryFtsCache.belief_fts.invalidateScope(scopeId);
-      this.memoryFtsScopeCountCache.clear();
     } else {
       // An unscoped write (`forget` without a scope, a rebuild, an import)
       // cannot tell which scope it touched, so every cached scope view goes.
@@ -5638,6 +5672,7 @@ export class CortexEngine {
       this.titleMatchedCache.clear();
       this.ftsShortlistCache.clear();
       this.memoryFtsCache.clear();
+      this.cancelAllScopedMemoryFtsBuilds();
       this.scopedMemoryFtsCache = {
         evidence_fts: createScopedEpochLruCache<MemoryFtsIndex>({
           maxScopes: MAX_SCOPED_MEMORY_FTS_SCOPES,
@@ -7122,8 +7157,6 @@ export class CortexEngine {
   }
 
   async recordEvidence(input: EvidenceInput, signer: PrincipalKeypair): Promise<EvidenceRecord> {
-    this.clearEvidencePlaintextCache();
-    this.noteScopeWrite(input.scopeId);
     const principal = this.requirePrincipal(signer);
     const scope = this.requireScope(input.scopeId);
     const content = String(input.content ?? "");
@@ -7286,6 +7319,8 @@ export class CortexEngine {
       return nextSeq;
     });
     record.seq = seq;
+    this.clearEvidencePlaintextCache();
+    this.noteScopeWrite(scope.id);
     this.writeGateway.setReplicaHead(scope.id, record.seq, now);
     // Wave 28 L1: the deterministic subject-mention layer is derived from the
     // evidence text alone, so it is compiled and stored right after the commit.
@@ -7314,8 +7349,6 @@ export class CortexEngine {
     inputs: readonly EvidenceInput[],
     signer: PrincipalKeypair,
   ): Promise<EvidenceBatchResult> {
-    this.clearEvidencePlaintextCache();
-    this.noteScopeWrite();
     const principal = this.requirePrincipal(signer);
     const result: EvidenceBatchResult = { records: [], blocked: [], duplicates: [], embedBatches: 0 };
 
@@ -7616,7 +7649,14 @@ export class CortexEngine {
           affectedMentionNames: [...scopeTouch.mentionNames],
         });
       }
+      return [...projectedScopes.keys()];
     });
+    if (prepared.length > 0) {
+      this.clearEvidencePlaintextCache();
+      for (const scopeId of new Set(prepared.map((entry) => entry.scope.id))) {
+        this.noteScopeWrite(scopeId);
+      }
+    }
 
     for (const entry of prepared) {
       const seq = entry.seq ?? 0;
@@ -9177,7 +9217,6 @@ export class CortexEngine {
     signer: PrincipalKeypair,
   ): Promise<BeliefBatchResult> {
     this.clearEvidencePlaintextCache();
-    this.noteScopeWrite();
     const principal = this.requirePrincipal(signer);
     const result: BeliefBatchResult = { beliefs: [], failed: [], embedBatches: 0 };
 
@@ -9841,13 +9880,13 @@ export class CortexEngine {
           ...(decoded.media ? { media: decoded.media } : {}),
         });
         this.writeGateway.setEvidenceActive(evidenceId);
-        this.writeGateway.deleteEvidenceFts(evidenceId);
+        this.writeGateway.deleteEvidenceFts(evidenceId, scope.id);
         if (decoded.content !== null) {
-          this.writeGateway.run("INSERT INTO evidence_fts (id, scope_id, content) VALUES (?, ?, ?)", [
+          this.writeGateway.insertEvidenceFts(
             evidenceId,
             scope.id,
             multilingualFtsContent(decoded.content),
-          ]);
+          );
         }
         const entry = this.writeGateway.appendAudit(signer, {
           scopeId: scope.id,
@@ -9873,8 +9912,6 @@ export class CortexEngine {
   }
 
   forget(input: ForgetInput, signer: PrincipalKeypair): ForgetResult {
-    this.clearEvidencePlaintextCache();
-    this.noteScopeWrite(input.scopeId);
     this.requirePrincipal(signer);
     if (!input.evidenceId && !input.beliefId && !input.value) {
       throw new CortexError("forget.no_target", "evidenceId, beliefId or value is required");
@@ -9895,8 +9932,11 @@ export class CortexEngine {
     }
     if (!scopeId) throw new CortexError("forget.no_scope", "scopeId is required");
     const scope = this.requireScope(scopeId);
+    this.clearEvidencePlaintextCache();
     // Wave 33 §1.1: forgetting removes derived auto links (and their stats), so
     // the cached mention dictionary for this scope is stale from here on.
+    // `invalidateScopeDictionary` also calls `noteScopeWrite(scope.id)` scoped
+    // strictly to the resolved target scope (never an unscoped global wipe).
     this.invalidateScopeDictionary(scope.id);
     if (targetEvidence && targetEvidence.scope_id !== scope.id) {
       throw new CortexError("forget.scope_mismatch", "evidence belongs to another scope");
@@ -10871,11 +10911,12 @@ export class CortexEngine {
           totals.tombstoneBlocked += 1;
           continue;
         }
-        this.writeGateway.run("INSERT INTO evidence_fts (id, scope_id, content) VALUES (?, ?, ?)", [
+        this.writeGateway.insertEvidenceFts(
           row.id,
           scope.id,
           multilingualFtsContent(content),
-        ]);
+          { isNew: true },
+        );
         this.writeGateway.insertAutoEntityLinks(
           scope.id,
           row.id,
@@ -10929,11 +10970,12 @@ export class CortexEngine {
           totals.tombstoneBlocked += 1;
           continue;
         }
-        this.writeGateway.run("INSERT INTO belief_fts (id, scope_id, content) VALUES (?, ?, ?)", [
+        this.writeGateway.insertBeliefFts(
           row.id,
           scope.id,
           multilingualFtsContent(beliefFtsText(row.claim_key, row.content)),
-        ]);
+          { isNew: true },
+        );
         // `task` stays FTS-only across a rebuild: it is lexically recallable
         // through the row just written above, but a rebuild must never hand it
         // a dense vector that the assert path deliberately withheld.
@@ -17005,6 +17047,24 @@ export class CortexEngine {
    * watermark. A warm hit costs O(1) with zero SQL; any write (scoped or raw
    * SQL, local or external connection) moves the watermark and misses.
    */
+  /** Sum of transactional epochs for one lexical base table across all scopes (O(scopes)). */
+  private tableEpochSum(table: MemoryFtsTable): number {
+    const tableName = table === "evidence_fts" ? "evidence" : "beliefs";
+    try {
+      const row = this.writeGateway.get<{ total: number | bigint }>(
+        "SELECT COALESCE(SUM(epoch), 0) AS total FROM scope_change_epochs WHERE table_name = ?",
+        [tableName],
+      );
+      return Number(row?.total ?? 0);
+    } catch {
+      return this.dbTotalChanges();
+    }
+  }
+
+  private memoryFtsCountWatermark(table: MemoryFtsTable): string {
+    return `${this.globalWriteEpoch}:${this.dbDataVersion()}:${this.tableEpochSum(table)}`;
+  }
+
   /** Epoch-memoized per-scope row counts for memory FTS eligibility. */
   private memoryFtsScopeCounts(
     table: MemoryFtsTable,
@@ -17016,7 +17076,7 @@ export class CortexEngine {
         maxScope: number;
       }
     | undefined {
-    const watermark = `${this.globalWriteEpoch}:${this.dbDataVersion()}:${this.dbTotalChanges()}`;
+    const watermark = this.memoryFtsCountWatermark(table);
     const cached = this.memoryFtsScopeCountCache.get(table);
     if (cached !== undefined && cached.watermark === watermark) return cached;
     try {
@@ -17051,35 +17111,373 @@ export class CortexEngine {
     );
   }
 
-  /** Per-scope epoch for the partitioned memory FTS LRU (no global counters). */
+  /**
+   * Per-scope, per-table epoch for the partitioned memory FTS LRU.
+   *
+   * Keyed strictly on the owning base table (`evidence` or `beliefs`) plus
+   * `PRAGMA data_version` and `globalWriteEpoch`, so writing an evidence row
+   * never invalidates a 160k-row `belief_fts` index (and vice versa).
+   */
   private scopedMemoryFtsEpoch(scopeId: string, table: MemoryFtsTable): string {
-    const local = this.scopeWriteGeneration.get(scopeId) ?? 0;
     const tableName = table === "evidence_fts" ? "evidence" : "beliefs";
-    return `${this.globalWriteEpoch}:${local}:${this.scopeTableEpoch(scopeId, tableName)}`;
+    return `${this.globalWriteEpoch}:${this.dbDataVersion()}:${this.scopeTableEpoch(scopeId, tableName)}`;
+  }
+
+  private cancelScopedMemoryFtsBuild(table: MemoryFtsTable, scopeId?: string): void {
+    for (const [key, entry] of [...this.scopedMemoryFtsBuilds.entries()]) {
+      const sep = key.indexOf("\u0000");
+      const entryTable = key.slice(0, sep);
+      const entryScope = key.slice(sep + 1);
+      if (entryTable !== table) continue;
+      if (scopeId !== undefined && entryScope !== scopeId) continue;
+      entry.invalidated = true;
+      entry.controller.abort();
+      this.scopedMemoryFtsBuilds.delete(key);
+    }
+  }
+
+  private cancelAllScopedMemoryFtsBuilds(): void {
+    for (const entry of this.scopedMemoryFtsBuilds.values()) {
+      entry.invalidated = true;
+      entry.controller.abort();
+    }
+    this.scopedMemoryFtsBuilds.clear();
+  }
+
+  private capturePreFtsTxEpochs(): void {
+    const scoped = new Map<string, string>();
+    for (const table of ["evidence_fts", "belief_fts"] as const) {
+      const lru = this.scopedMemoryFtsCache[table];
+      for (const scopeId of lru.keys()) {
+        scoped.set(`${table}\u0000${scopeId}`, this.scopedMemoryFtsEpoch(scopeId, table));
+      }
+    }
+    this.ftsTxPreScopedEpochs = scoped;
+    this.ftsTxPreMemoryWatermark = `${this.globalWriteEpoch}:${this.dbDataVersion()}:${this.dbTotalChanges()}`;
+  }
+
+  /**
+   * Applies committed `WriteGateway` FTS mutations incrementally to warm
+   * in-memory FTS indexes and any in-flight cooperative background builds.
+   *
+   * Runs only after SQLite has committed the transaction, so rolled-back writes
+   * never touch in-memory state. External-process or raw-SQL writes skip this
+   * hook and are caught automatically by `scope_change_epochs` / `data_version`.
+   */
+  private applyCommittedFtsMutations(events: readonly FtsMutationEvent[]): void {
+    const preScopedEpochs = this.ftsTxPreScopedEpochs;
+    const preLegacyWatermark = this.ftsTxPreMemoryWatermark;
+    this.ftsTxPreScopedEpochs = undefined;
+    this.ftsTxPreMemoryWatermark = undefined;
+    if (events.length === 0) return;
+
+    const postLegacyWatermark = `${this.globalWriteEpoch}:${this.dbDataVersion()}:${this.dbTotalChanges()}`;
+
+    // 1. Update cached table scope counts incrementally so governed writes never
+    //    force a full-table `SELECT COUNT(*) FROM belief_fts` / `evidence_fts`.
+    const touchedTables = new Set<MemoryFtsTable>();
+    for (const event of events) touchedTables.add(event.table);
+    for (const table of touchedTables) {
+      const cachedCount = this.memoryFtsScopeCountCache.get(table);
+      if (cachedCount === undefined) continue;
+      let clearCached = false;
+      for (const event of events) {
+        if (event.table !== table) continue;
+        if (event.kind === "clear") {
+          if (event.scopeId === undefined) {
+            clearCached = true;
+            break;
+          }
+          const prev = cachedCount.counts.get(event.scopeId) ?? 0;
+          cachedCount.counts.delete(event.scopeId);
+          cachedCount.total = Math.max(0, cachedCount.total - prev);
+        } else if (event.kind === "upsert") {
+          cachedCount.counts.set(
+            event.scopeId,
+            (cachedCount.counts.get(event.scopeId) ?? 0) + 1,
+          );
+          cachedCount.total += 1;
+        } else if (event.kind === "delete") {
+          if (event.scopeId !== undefined) {
+            const prev = cachedCount.counts.get(event.scopeId) ?? 0;
+            if (prev > 0) {
+              cachedCount.counts.set(event.scopeId, prev - 1);
+              cachedCount.total = Math.max(0, cachedCount.total - 1);
+            }
+          } else {
+            clearCached = true;
+            break;
+          }
+        }
+      }
+      if (clearCached) {
+        this.memoryFtsScopeCountCache.delete(table);
+      } else {
+        let maxScope = 0;
+        for (const n of cachedCount.counts.values()) {
+          if (n > maxScope) maxScope = n;
+        }
+        cachedCount.maxScope = maxScope;
+        cachedCount.watermark = this.memoryFtsCountWatermark(table);
+      }
+    }
+
+    // 2. Maintain small-table whole-DB `memoryFtsCache` incrementally when warm.
+    for (const table of touchedTables) {
+      const legacy = this.memoryFtsCache.get(table);
+      if (legacy === undefined) continue;
+      if (legacy.index === undefined) {
+        this.memoryFtsCache.delete(table);
+        continue;
+      }
+      if (preLegacyWatermark === undefined || legacy.watermark !== preLegacyWatermark) {
+        this.memoryFtsCache.delete(table);
+        continue;
+      }
+      let cleared = false;
+      for (const event of events) {
+        if (event.table !== table) continue;
+        if (event.kind === "clear") {
+          cleared = true;
+          break;
+        }
+        if (event.kind === "upsert") {
+          legacy.index.upsertDocument(
+            {
+              id: event.id,
+              scope_id: event.scopeId,
+              content: event.content,
+              ...(event.rowid !== undefined ? { rowid: event.rowid } : {}),
+            },
+            event.isNew ? { isNew: true } : undefined,
+          );
+        } else {
+          legacy.index.removeDocument(event.id);
+        }
+      }
+      if (cleared || legacy.index.shouldCompact()) {
+        this.memoryFtsCache.delete(table);
+      } else {
+        legacy.watermark = postLegacyWatermark;
+      }
+    }
+
+    // 3. Maintain partitioned per-scope `scopedMemoryFtsCache` and forward deltas
+    //    to any in-flight cooperative background build.
+    const mutatedScopedKeys = new Set<string>();
+    for (const event of events) {
+      const lru = this.scopedMemoryFtsCache[event.table];
+      if (event.kind === "clear") {
+        if (event.scopeId !== undefined) {
+          lru.invalidateScope(event.scopeId);
+          this.cancelScopedMemoryFtsBuild(event.table, event.scopeId);
+        } else {
+          for (const scopeId of lru.keys()) lru.invalidateScope(scopeId);
+          this.cancelScopedMemoryFtsBuild(event.table);
+        }
+        continue;
+      }
+
+      if (event.kind === "upsert") {
+        const buildKey = `${event.table}\u0000${event.scopeId}`;
+        const inflight = this.scopedMemoryFtsBuilds.get(buildKey);
+        if (inflight !== undefined && !inflight.invalidated) {
+          inflight.pendingDeltas.push(event);
+        }
+        const entry = lru.peek(event.scopeId);
+        if (entry === undefined) continue;
+        const expectedPre = preScopedEpochs?.get(buildKey);
+        if (expectedPre !== undefined && entry.epoch === expectedPre) {
+          entry.value.upsertDocument(
+            {
+              id: event.id,
+              scope_id: event.scopeId,
+              content: event.content,
+              ...(event.rowid !== undefined ? { rowid: event.rowid } : {}),
+            },
+            event.isNew ? { isNew: true } : undefined,
+          );
+          mutatedScopedKeys.add(buildKey);
+        } else {
+          lru.invalidateScope(event.scopeId);
+        }
+        continue;
+      }
+
+      // `delete`: forward to matching scope (or all warm scopes / builds of `table`).
+      const targetScopes =
+        event.scopeId !== undefined ? [event.scopeId] : lru.keys();
+      for (const [bKey, inflight] of this.scopedMemoryFtsBuilds.entries()) {
+        if (inflight.invalidated) continue;
+        const sep = bKey.indexOf("\u0000");
+        if (bKey.slice(0, sep) !== event.table) continue;
+        if (event.scopeId !== undefined && bKey.slice(sep + 1) !== event.scopeId) continue;
+        inflight.pendingDeltas.push(event);
+      }
+      for (const scopeId of targetScopes) {
+        const buildKey = `${event.table}\u0000${scopeId}`;
+        const entry = lru.peek(scopeId);
+        if (entry === undefined) continue;
+        const expectedPre = preScopedEpochs?.get(buildKey);
+        if (expectedPre !== undefined && entry.epoch === expectedPre) {
+          entry.value.removeDocument(event.id);
+          mutatedScopedKeys.add(buildKey);
+        } else {
+          lru.invalidateScope(scopeId);
+        }
+      }
+    }
+
+    for (const key of mutatedScopedKeys) {
+      const sep = key.indexOf("\u0000");
+      const table = key.slice(0, sep) as MemoryFtsTable;
+      const scopeId = key.slice(sep + 1);
+      const lru = this.scopedMemoryFtsCache[table];
+      const entry = lru.peek(scopeId);
+      if (entry === undefined) continue;
+      const postEpoch = this.scopedMemoryFtsEpoch(scopeId, table);
+      lru.set(scopeId, postEpoch, entry.value, Math.max(1, entry.value.size));
+      if (entry.value.shouldCompact() && !this.closed) {
+        this.scheduleScopedMemoryFtsBuild(table, scopeId);
+      }
+    }
+  }
+
+  /**
+   * Starts a single-flight cooperative background chunked build for one large
+   * scope's `MemoryFtsIndex`. Yields every ~8 ms so `/health`, concurrent
+   * writes and live SQLite FTS5 recalls stay responsive throughout the build.
+   */
+  private scheduleScopedMemoryFtsBuild(
+    table: MemoryFtsTable,
+    scopeId: string,
+    externalSignal?: AbortSignal,
+  ): Promise<void> {
+    const key = `${table}\u0000${scopeId}`;
+    const existing = this.scopedMemoryFtsBuilds.get(key);
+    if (existing !== undefined && !existing.invalidated) return existing.promise;
+    if (this.closed || externalSignal?.aborted) return Promise.resolve();
+
+    const controller = new AbortController();
+    const onExternalAbort = (): void => {
+      controller.abort();
+    };
+    if (externalSignal !== undefined) {
+      externalSignal.addEventListener("abort", onExternalAbort, { once: true });
+    }
+    const buildState = {
+      controller,
+      promise: Promise.resolve(),
+      startDataVersion: this.dbDataVersion(),
+      pendingDeltas: [] as FtsMutationEvent[],
+      invalidated: false,
+    };
+    const promise = (async () => {
+      try {
+        const index = await buildScopedMemoryFtsIndexChunked(this.db, table, scopeId, {
+          chunkRows: 250,
+          sliceBudgetMs: 8,
+          signal: controller.signal,
+        });
+        if (
+          index === undefined ||
+          this.closed ||
+          buildState.invalidated ||
+          controller.signal.aborted
+        ) {
+          return;
+        }
+        // If an external process wrote to the DB during the build, discard cleanly.
+        if (this.dbDataVersion() !== buildState.startDataVersion) return;
+        for (const delta of buildState.pendingDeltas) {
+          if (delta.kind === "clear") return;
+          if (delta.kind === "upsert" && delta.scopeId === scopeId) {
+            index.upsertDocument({
+              id: delta.id,
+              scope_id: delta.scopeId,
+              content: delta.content,
+              ...(delta.rowid !== undefined ? { rowid: delta.rowid } : {}),
+            });
+          } else if (delta.kind === "delete") {
+            index.removeDocument(delta.id);
+          }
+        }
+        const epoch = this.scopedMemoryFtsEpoch(scopeId, table);
+        this.scopedMemoryFtsCache[table].set(scopeId, epoch, index, Math.max(1, index.size));
+      } catch {
+        // In-memory FTS is strictly an acceleration cache; SQLite FTS5 remains authoritative.
+      } finally {
+        if (externalSignal !== undefined) {
+          externalSignal.removeEventListener("abort", onExternalAbort);
+        }
+        if (this.scopedMemoryFtsBuilds.get(key) === buildState) {
+          this.scopedMemoryFtsBuilds.delete(key);
+        }
+      }
+    })();
+    buildState.promise = promise;
+    this.scopedMemoryFtsBuilds.set(key, buildState);
+    return promise;
+  }
+
+  /** Reports whether a scope's in-memory FTS index is warm, building asynchronously, or on SQLite fallback. */
+  private ftsIndexStateForScope(scopeId: string): "warm" | "building" | "sqlite_fallback" {
+    const evKey = `evidence_fts\u0000${scopeId}`;
+    const blKey = `belief_fts\u0000${scopeId}`;
+    if (this.scopedMemoryFtsBuilds.has(evKey) || this.scopedMemoryFtsBuilds.has(blKey)) {
+      return "building";
+    }
+    const evEpoch = this.scopedMemoryFtsEpoch(scopeId, "evidence_fts");
+    if (this.scopedMemoryFtsCache.evidence_fts.hasFresh(scopeId, evEpoch)) {
+      return "warm";
+    }
+    const legacy = this.memoryFtsCache.get("evidence_fts");
+    if (legacy?.index !== undefined) return "warm";
+    return "sqlite_fallback";
   }
 
   /**
    * Lazily builds/reuses the in-memory FTS index for one lexical table.
    *
-   * Under the legacy table-wide caps a single whole-table index is shared by
-   * every scope (byte-identical to the p70 baseline). Once the table exceeds
-   * those caps, each hot scope gets its own SELECT-only partition cached in a
-   * bounded epoch LRU (`maxScopes: 16`, `maxTotalRows: 200_000`).
+   * - Small scopes (`<= MEMORY_FTS_SYNC_BUILD_MAX_ROWS`) build synchronously
+   *   (tens of ms) and stay byte-identical to the legacy baseline.
+   * - Large scopes (`> MEMORY_FTS_SYNC_BUILD_MAX_ROWS`, e.g. 60k–250k stores)
+   *   NEVER block the event loop synchronously on a cache miss: they return
+   *   `undefined` so the caller answers immediately via SQLite FTS5 while a
+   *   single-flight cooperative background build materialises `MemoryFtsIndex`
+   *   in 8 ms slices. Once warm, writes maintain the index incrementally in
+   *   sub-millisecond O(doc) time.
    */
   private memoryFtsIndexFor(
     table: MemoryFtsTable,
     scopeId?: string,
+    options?: { allowSyncLargeBuild?: boolean },
   ): MemoryFtsIndex | undefined {
     const stats = this.memoryFtsScopeCounts(table);
     if (stats === undefined) return undefined;
-    const { watermark } = stats;
+    const legacyWatermark = `${this.globalWriteEpoch}:${this.dbDataVersion()}:${this.dbTotalChanges()}`;
     if (this.memoryFtsEligible(table)) {
       const cached = this.memoryFtsCache.get(table);
-      if (cached !== undefined && cached.watermark === watermark) {
+      if (cached !== undefined && cached.watermark === legacyWatermark) {
         return cached.index;
       }
+      if (
+        stats.total > MEMORY_FTS_SYNC_BUILD_MAX_ROWS &&
+        options?.allowSyncLargeBuild !== true &&
+        scopeId !== undefined &&
+        scopeId.length > 0
+      ) {
+        const epoch = this.scopedMemoryFtsEpoch(scopeId, table);
+        const lru = this.scopedMemoryFtsCache[table];
+        const hit = lru.get(scopeId, epoch);
+        if (hit !== undefined) return hit;
+        if (!this.closed) void this.scheduleScopedMemoryFtsBuild(table, scopeId);
+        return undefined;
+      }
+      const buildStart = performance.now();
       const index = buildMemoryFtsIndex(this.db, table);
-      this.memoryFtsCache.set(table, { watermark, index });
+      this.ftsIndexBuildTotalMs += performance.now() - buildStart;
+      this.memoryFtsCache.set(table, { watermark: legacyWatermark, index });
       return index;
     }
     if (stats.total > LEGACY_MEMORY_FTS_MAX_ROWS[table]) {
@@ -17090,14 +17488,23 @@ export class CortexEngine {
       const lru = this.scopedMemoryFtsCache[table];
       const hit = lru.get(scopeId, epoch);
       if (hit !== undefined) return hit;
+      if (
+        scopeRows > MEMORY_FTS_SYNC_BUILD_MAX_ROWS &&
+        options?.allowSyncLargeBuild !== true
+      ) {
+        if (!this.closed) void this.scheduleScopedMemoryFtsBuild(table, scopeId);
+        return undefined;
+      }
+      const buildStart = performance.now();
       const index = buildScopedMemoryFtsIndex(this.db, table, scopeId);
+      this.ftsIndexBuildTotalMs += performance.now() - buildStart;
       if (index === undefined) return undefined;
       lru.set(scopeId, epoch, index, Math.max(scopeRows, index.size));
       return index;
     }
     const cached = this.memoryFtsCache.get(table);
-    if (cached !== undefined && cached.watermark === watermark) return cached.index;
-    this.memoryFtsCache.set(table, { watermark, index: undefined });
+    if (cached !== undefined && cached.watermark === legacyWatermark) return cached.index;
+    this.memoryFtsCache.set(table, { watermark: legacyWatermark, index: undefined });
     return undefined;
   }
 
@@ -17875,9 +18282,36 @@ export class CortexEngine {
       const entityStartedAt = performance.now();
       this.loadScopeKnownEntities(scopeId, false);
       this.loadScopeKnownEntities(scopeId, true);
+      // Also warm the write-path auto-entity dictionary so the first cold
+      // `POST /v1/record` after a daemon restart does not pay the dictionary scan.
+      this.loadScopeEntityDictionary(scopeId);
       const index = this.scopeEntitySearchIndex(scopeId);
       entityCount = index.entities.length;
       phases.entityIndexMs = roundMs(performance.now() - entityStartedAt);
+    }
+    if (signal?.aborted) {
+      return this.prewarmSkippedResult(
+        scopeId,
+        "aborted",
+        startedAt,
+        evidenceMap.size,
+        beliefMap.size,
+        entityCount,
+        phases,
+      );
+    }
+    // Cooperatively warm scoped in-memory FTS indexes in 8 ms chunks so large
+    // scopes warm up without blocking `/health` or the first recall/write.
+    for (const table of ["evidence_fts", "belief_fts"] as const) {
+      if (signal?.aborted || this.closed) break;
+      const stats = this.memoryFtsScopeCounts(table);
+      const scopeRows = stats?.counts.get(scopeId) ?? 0;
+      if (scopeRows >= MEMORY_FTS_MIN_SCOPE_ROWS[table]) {
+        const epoch = this.scopedMemoryFtsEpoch(scopeId, table);
+        if (!this.scopedMemoryFtsCache[table].hasFresh(scopeId, epoch)) {
+          await this.scheduleScopedMemoryFtsBuild(table, scopeId, signal);
+        }
+      }
     }
     if (signal?.aborted) {
       return this.prewarmSkippedResult(
@@ -20814,6 +21248,7 @@ export class CortexEngine {
     const embedHitsAtStart = this.queryEmbeddingStats.hits;
     const embedMissesAtStart = this.queryEmbeddingStats.misses;
     const decryptAtStart = this.decryptTotalMs;
+    const ftsIndexBuildAtStart = this.ftsIndexBuildTotalMs;
     let embedElapsedMs = 0;
     let rerankCacheHits = 0;
 
@@ -32196,6 +32631,8 @@ export class CortexEngine {
             visibilityMs: roundMs(phases.visibilityMs ?? 0),
             embedMs: roundMs(phases.embedMs ?? embedElapsedMs),
             ftsMs: roundMs(phases.ftsMs ?? 0),
+            ftsIndexBuildMs: roundMs(this.ftsIndexBuildTotalMs - ftsIndexBuildAtStart),
+            ftsIndexState: this.ftsIndexStateForScope(scope.id),
             vectorMs: roundMs(phases.vectorMs ?? 0),
             contextMs: roundMs(phases.contextMs ?? 0),
             tripleMs: roundMs(phases.tripleMs ?? 0),

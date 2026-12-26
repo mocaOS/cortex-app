@@ -2192,6 +2192,26 @@ class TestCli(ProviderTestBase):
         self.assertEqual("unavailable", payload["code"])
         self.assertIn("cortex HTTP 500", payload["error"])
 
+    def test_verify_distinguishes_daemon_busy_timeout_from_unreachable(self) -> None:
+        timeout_err = plugin.CortexError(
+            "cortex GET /health timed out after 5s",
+            code="unreachable",
+            transport="http",
+            timeout=True,
+        )
+        failure = cli._failure(timeout_err)
+        self.assertTrue(failure.get("busy"))
+        self.assertEqual("unreachable", failure["code"])
+
+        refused_err = plugin.CortexError(
+            "cortex GET /health connection refused",
+            code="unreachable",
+            transport="http",
+            timeout=False,
+        )
+        refused = cli._failure(refused_err)
+        self.assertNotIn("busy", refused)
+
     def test_recall_renders_items_and_honours_flags(self) -> None:
         code, out = _run_cli(self._argv("recall", "release train", "--k", "2", "--json"))
         payload = json.loads(out)

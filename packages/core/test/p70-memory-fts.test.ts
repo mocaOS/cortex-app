@@ -21,6 +21,8 @@ import { createHash } from "node:crypto";
 import {
   MemoryFtsIndex,
   buildMemoryFtsIndex,
+  buildScopedMemoryFtsIndex,
+  buildScopedMemoryFtsIndexChunked,
   type MemoryFtsHit,
   type MemoryFtsTable,
 } from "../src/p70-memory-fts.ts";
@@ -936,6 +938,117 @@ describe("buildMemoryFtsIndex", () => {
           .map((hit) => hit.id)
           .sort(),
       ).toEqual(["ev:archived", "ev:live1", "ev:live2", "ev:retracted"]);
+    } finally {
+      db.close();
+    }
+  });
+});
+
+describe("MemoryFtsIndex v2.3.2 — incremental overlay & cooperative chunked builder", () => {
+  test("upsertDocument and removeDocument update terms, prefixes, phrases and docFreq without rebuilding", () => {
+    const index = new MemoryFtsIndex("evidence_fts", [
+      { id: "ev:base-1", scope_id: "scope:s", content: "zephyr lattice primary calibration" },
+      { id: "ev:base-2", scope_id: "scope:s", content: "aurora gateway secondary telemetry" },
+    ]);
+    expect(index.size).toBe(2);
+    expect(index.deltaCount).toBe(0);
+
+    // 1. Insert brand-new document (isNew fast path).
+    index.upsertDocument(
+      {
+        id: "ev:new-3",
+        scope_id: "scope:s",
+        content: "quasar beacon deployment checklist for hermes operator",
+      },
+      { isNew: true },
+    );
+    expect(index.size).toBe(3);
+    expect(index.deltaCount).toBe(1);
+    expect(index.docFreq("scope:s", "quasar")).toBe(1);
+    expect(idsOf(index.query("scope:s", "quasar", undefined, 5))).toEqual(["ev:new-3"]);
+    expect(idsOf(index.query("scope:s", '"quasar beacon"', undefined, 5))).toEqual(["ev:new-3"]);
+    expect(idsOf(index.query("scope:s", "quas*", undefined, 5))).toEqual(["ev:new-3"]);
+    expect(idsOf(index.query("scope:s", "quasar AND hermes", undefined, 5))).toEqual(["ev:new-3"]);
+
+    // 2. Replace an existing base document: old tokens vanish, new tokens surface, zero duplicates.
+    index.upsertDocument({
+      id: "ev:base-1",
+      scope_id: "scope:s",
+      content: "solaris turbine upgraded calibration",
+    });
+    expect(index.size).toBe(3);
+    expect(index.docFreq("scope:s", "zephyr")).toBe(0);
+    expect(index.docFreq("scope:s", "solaris")).toBe(1);
+    expect(idsOf(index.query("scope:s", "zephyr", undefined, 5))).toEqual([]);
+    expect(idsOf(index.query("scope:s", "solaris", undefined, 5))).toEqual(["ev:base-1"]);
+
+    // 3. Remove a base doc and an overlay doc: both disappear immediately.
+    expect(index.removeDocument("ev:base-2")).toBe(true);
+    expect(index.removeDocument("ev:new-3")).toBe(true);
+    expect(index.size).toBe(1);
+    expect(index.docFreq("scope:s", "aurora")).toBe(0);
+    expect(index.docFreq("scope:s", "quasar")).toBe(0);
+    expect(idsOf(index.query("scope:s", "aurora OR quasar", undefined, 5))).toEqual([]);
+    expect(idsOf(index.query("scope:s", "solaris", undefined, 5))).toEqual(["ev:base-1"]);
+  });
+
+  test("buildScopedMemoryFtsIndexChunked yields cooperatively, matches sync builder parity, writes zero SQLite rows, and honours AbortSignal", async () => {
+    const db = openDatabase(":memory:");
+    const gateway = new WriteGateway({ db, now: () => NOW });
+    gateway.initSchema();
+    try {
+      const scopeId = "scope:chunked";
+      const totalRows = 320;
+      gateway.transaction(() => {
+        for (let i = 0; i < totalRows; i += 1) {
+          const content =
+            i === 275
+              ? "unique cobalt meridian needle for chunked parity check"
+              : `runbook entry ${i} describing telemetry checkpoint ${i % 17}`;
+          gateway.insertEvidenceFts(`ev:chunk:${i}`, scopeId, content, { isNew: true });
+        }
+      });
+
+      const syncIdx = buildScopedMemoryFtsIndex(db, "evidence_fts", scopeId);
+      expect(syncIdx).toBeDefined();
+
+      const changesBefore = Number(
+        (db.prepare("SELECT total_changes() AS n").get() as { n: number }).n,
+      );
+      let yieldCount = 0;
+      const chunkedIdx = await buildScopedMemoryFtsIndexChunked(db, "evidence_fts", scopeId, {
+        chunkRows: 50,
+        sliceBudgetMs: 1,
+        yieldFn: async () => {
+          yieldCount += 1;
+          await new Promise((r) => setTimeout(r, 0));
+        },
+      });
+      const changesAfter = Number(
+        (db.prepare("SELECT total_changes() AS n").get() as { n: number }).n,
+      );
+
+      expect(chunkedIdx).toBeDefined();
+      expect(yieldCount).toBeGreaterThanOrEqual(5);
+      expect(changesAfter - changesBefore).toBe(0);
+      expect(chunkedIdx!.size).toBe(syncIdx!.size);
+
+      for (const expr of ["cobalt meridian", '"cobalt meridian"', "telemetr*", "runbook AND checkpoint"]) {
+        const expected = syncIdx!.query(scopeId, expr, undefined, 10);
+        const actual = chunkedIdx!.query(scopeId, expr, undefined, 10);
+        expect(actual?.map((h) => h.id)).toEqual(expected?.map((h) => h.id));
+        for (let i = 0; i < (expected?.length ?? 0); i += 1) {
+          expect(actual![i]!.score).toBeCloseTo(expected![i]!.score, 6);
+        }
+      }
+
+      // AbortSignal cancels cleanly without throwing.
+      const abortController = new AbortController();
+      abortController.abort();
+      const aborted = await buildScopedMemoryFtsIndexChunked(db, "evidence_fts", scopeId, {
+        signal: abortController.signal,
+      });
+      expect(aborted).toBeUndefined();
     } finally {
       db.close();
     }

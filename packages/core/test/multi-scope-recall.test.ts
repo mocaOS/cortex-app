@@ -684,6 +684,7 @@ describe("recall phase symmetry across scopes (doc 21 §1.3)", () => {
     "visibilityMs",
     "embedMs",
     "ftsMs",
+    "ftsIndexBuildMs",
     "vectorMs",
     "contextMs",
     "tripleMs",
@@ -697,14 +698,19 @@ describe("recall phase symmetry across scopes (doc 21 §1.3)", () => {
     "dbMs",
   ] as const;
 
-  /** Every multi-scope response carries the same 16-field breakdown. */
+  /** Every multi-scope response carries the complete numeric phase breakdown. */
   function expectCompletePhases(response: RecallResponse): void {
     const phases = response.stats.phases;
     expect(phases).toBeDefined();
     const present = phases as Record<string, unknown>;
-    expect(Object.keys(present).sort()).toEqual(
-      [...PHASE_MS_FIELDS, "embedCacheHit", "rerankCacheHits"].sort(),
+    const requiredKeys = [...PHASE_MS_FIELDS, "embedCacheHit", "rerankCacheHits"];
+    const optionalKeys = new Set(["ftsIndexState", "pprSkipped"]);
+    expect(Object.keys(present).filter((k) => !optionalKeys.has(k)).sort()).toEqual(
+      requiredKeys.sort(),
     );
+    if (present.ftsIndexState !== undefined) {
+      expect(["warm", "building", "sqlite_fallback"]).toContain(String(present.ftsIndexState));
+    }
     for (const field of PHASE_MS_FIELDS) {
       const value = present[field];
       expect(typeof value).toBe("number");
@@ -823,6 +829,7 @@ describe("recall phase symmetry across scopes (doc 21 §1.3)", () => {
       visibilityMs: 0,
       embedMs: 0,
       ftsMs: 0,
+      ftsIndexBuildMs: 0,
       vectorMs: 0,
       contextMs: 0,
       tripleMs: 0,
