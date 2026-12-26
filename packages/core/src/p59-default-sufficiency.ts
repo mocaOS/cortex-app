@@ -1724,6 +1724,8 @@ function checkIdentity(
         if (
           model.entityTokens.some(
             (entity) =>
+              !queryHasStrict(entity.canonical) &&
+              !(entity.sentenceInitial && token.length <= 4) &&
               !unitsEquivalent(token, entity.canonical) &&
               orthographicallySimilar(token, entity.canonical),
           )
@@ -1853,6 +1855,69 @@ function crossLingualTokenSupported(
   return false;
 }
 
+export const IMPERATIVE_WORK_ORDER_RE =
+  /(?:^|[.;!\n]\s+)(?:please\s+)?(?:update|apply|rename|change|migrate|refactor|replace|fix|set|switch|enforce|implement|edit|modify|keep|preserve|leave|remove|delete|revert|configure|adjust|align|patch|convert|restore|ensure)\b/iu;
+
+export const IMPERATIVE_SCAFFOLDING_WORDS = new Set([
+  "update", "apply", "rename", "change", "changed", "migrate", "refactor", "replace",
+  "fix", "set", "switch", "enforce", "implement", "edit", "modify", "keep",
+  "preserve", "preserving", "leave", "leaving", "remove", "removed", "delete", "revert",
+  "configure", "adjust", "align", "patch", "convert", "restore", "ensure", "cite",
+  "module", "modules", "file", "files", "code", "function", "caller", "callers",
+  "currently", "still", "already", "existing", "intact", "place", "unchanged", "everywhere",
+  "another", "other", "different", "earlier", "later", "latest", "final", "last",
+  "old", "new", "newly", "current", "value", "values", "uses", "use", "using",
+  "returns", "return", "returned", "applies", "takes", "effect", "says", "said",
+  "note", "notes", "document", "documents", "chain", "team", "rule",
+  "handoff", "compacted", "published", "boundary", "state",
+]);
+
+export const IMPERATIVE_TEMPORAL_CUE_RE =
+  /\b(?:date|dates|cutoff|midnight|effective|before|after|since|until)\b/iu;
+
+export const CONTENT_ISO_DATE_OR_YEAR_RE =
+  /\b(?:19|20)\d{2}(?:-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?Z?)?)?\b/u;
+
+export function isImperativeWorkOrderText(query: string): boolean {
+  const trimmed = query.trim();
+  if (trimmed.length === 0 || /[?？]/u.test(trimmed)) return false;
+  const words = trimmed.toLowerCase().match(/[\p{L}\p{N}_-]+/gu) ?? [];
+  if (words.length < 10) return false;
+  const first = words[0] ?? "";
+  if (QUESTION_WORDS.has(first) || QUESTIONS_PREDICATE_AUX.has(first)) return false;
+  return IMPERATIVE_WORK_ORDER_RE.test(trimmed);
+}
+
+function isImperativeWorkOrderQuery(qm: QueryModel): boolean {
+  return qm.questionKind === "unknown" && isImperativeWorkOrderText(qm.query);
+}
+
+function countImperativeGroundedDomainTokens(
+  qm: QueryModel,
+  models: readonly ContentModel[],
+): number {
+  const seen = new Set<string>();
+  let count = 0;
+  for (const token of qm.contentTokens) {
+    const canon = canonicalToken(token);
+    if (canon.length < 2 || seen.has(canon)) continue;
+    if (isFramingToken(token) || STATE_ADJECTIVES.has(token) || qm.questionCueTokens.has(token)) {
+      continue;
+    }
+    if (IMPERATIVE_SCAFFOLDING_WORDS.has(canon)) continue;
+    seen.add(canon);
+    if (tokenGroundedWithSynonyms(token, models)) count += 1;
+  }
+  if (
+    /\b(?:date|dates|cutoff|midnight|effective|before|after|since|until)\b/iu.test(qm.query) &&
+    !seen.has("__time_cue__") &&
+    models.some((model) => contentSupportsTimeCue(model))
+  ) {
+    count += 1;
+  }
+  return count;
+}
+
 function checkProperty(
   qm: QueryModel,
   models: readonly ContentModel[],
@@ -1865,6 +1930,7 @@ function checkProperty(
   relaxProperty = false,
   conceptBridgeEnough = false,
   keywordBagPartial = false,
+  imperativeWorkOrder = false,
 ): PropertyResult {
   const targetsTotal = qm.targetTokens.length;
   const effectiveModels = groundingModels.length > 0 ? groundingModels : models;
@@ -2068,6 +2134,18 @@ function checkProperty(
     // single absent content-bearing role/predicate must not be forgiven once
     // the surrounding noun phrase matches; only explicit profile-specific,
     // multi-hop or temporal relaxations may waive an ungrounded action.
+    // Imperative work-order prompts (e.g. coding/policy task directives passed
+    // verbatim to recall) carry editing and workspace scaffolding terms that
+    // concise evidence records do not repeat; once at least two domain tokens
+    // (or one entity anchor plus one domain token) are grounded, missing
+    // directive scaffolding must not trigger false abstention.
+    const imperativeDomainCount = imperativeWorkOrder
+      ? countImperativeGroundedDomainTokens(qm, effectiveModels)
+      : 0;
+    const imperativeDomainGrounded =
+      imperativeWorkOrder &&
+      (imperativeDomainCount >= 2 ||
+        (imperativeDomainCount >= 1 && qm.entityGroups.some((group) => group.grounded)));
     if (
       !neuralRelaxed &&
       !multiHopActionOneShort &&
@@ -2075,7 +2153,8 @@ function checkProperty(
       !anchoredActionOneShort &&
       !codeIdentifierActionOneShort &&
       !cognateBridgeActionOneShort &&
-      !conjunctionUnionActionShort
+      !conjunctionUnionActionShort &&
+      !imperativeDomainGrounded
     ) {
       return {
         passed: false,
@@ -2846,6 +2925,7 @@ export function evaluateDefaultPackedSufficiency(
     qm.entityGroups.length === 0;
   const smallKeywordBagQuery =
     loweredKeywordBagQuery && input.smallCorpus === true;
+  const imperativeWorkOrder = isImperativeWorkOrderQuery(qm);
   const property = checkProperty(
     qm,
     models,
@@ -2858,6 +2938,7 @@ export function evaluateDefaultPackedSufficiency(
     relaxProperty,
     conceptBridgeEnough,
     smallKeywordBagQuery,
+    imperativeWorkOrder,
   );
   const propertyChecks: DefaultSufficiencyDiagnostic["checks"] = {
     ...checksBase,
@@ -2938,7 +3019,9 @@ export function evaluateDefaultPackedSufficiency(
         distinctUnits.length === 2 ? grounded >= 2 : grounded >= 2 && coverage >= 0.5;
       const keywordBagPartialCoverage =
         smallKeywordBagQuery && grounded >= 1;
-      if (!minimumMet && !keywordBagPartialCoverage) {
+      const imperativeDomainCoverage =
+        imperativeWorkOrder && countImperativeGroundedDomainTokens(qm, models) >= 2;
+      if (!minimumMet && !keywordBagPartialCoverage && !imperativeDomainCoverage) {
         if (
           qm.relational &&
           qm.contentTokens.some((token) => tokenGrounded(token, models))

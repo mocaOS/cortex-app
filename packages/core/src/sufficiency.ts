@@ -51,6 +51,12 @@ import {
   detectAmbiguousQueryClarification,
   type AmbiguousQueryClarification,
 } from "./p68-grounded-packet.ts";
+import {
+  CONTENT_ISO_DATE_OR_YEAR_RE,
+  IMPERATIVE_SCAFFOLDING_WORDS,
+  IMPERATIVE_TEMPORAL_CUE_RE,
+  isImperativeWorkOrderText,
+} from "./p59-default-sufficiency.ts";
 import { isRetrievalStopword, retrievalStem } from "./stopwords.ts";
 
 /** Structural subset of a packed RecallItem (compatible with `RecallItem[]`). */
@@ -2123,9 +2129,43 @@ export function evaluatePackedSufficiency(
         !openInterrogativeQuery &&
         effectiveMatchedCount >= 1 &&
         coverage >= 0.25;
+      // Multi-sentence imperative work-order prompts (e.g. coding/policy task
+      // directives passed verbatim to recall) carry editing/workspace
+      // scaffolding words that concise evidence records do not repeat. Require
+      // at least 2 distinct non-scaffolding domain matches (or 1 domain match
+      // plus an explicit temporal cue grounded by an ISO date/year) so genuine
+      // task recalls pass while unrelated scopes still strictly abstain.
+      const imperativeWorkOrder =
+        !openInterrogativeQuery && isImperativeWorkOrderText(query);
+      let imperativeWorkOrderMatch = false;
+      if (imperativeWorkOrder) {
+        const domainMatched = new Set<string>();
+        for (const token of lexicalCoverage.matched) {
+          const norm = normalizeWordToken(token);
+          if (norm.length >= 2 && !IMPERATIVE_SCAFFOLDING_WORDS.has(norm)) {
+            domainMatched.add(norm);
+          }
+        }
+        for (const token of lexicalCoverage.missing) {
+          const norm = normalizeWordToken(token);
+          if (
+            norm.length >= 2 &&
+            !IMPERATIVE_SCAFFOLDING_WORDS.has(norm) &&
+            propertyTokenGroundedInContents(token, effectiveContents)
+          ) {
+            domainMatched.add(norm);
+          }
+        }
+        const temporalCueGrounded =
+          IMPERATIVE_TEMPORAL_CUE_RE.test(query) &&
+          effectiveContents.some((text) => CONTENT_ISO_DATE_OR_YEAR_RE.test(text));
+        imperativeWorkOrderMatch =
+          domainMatched.size >= 2 || (domainMatched.size >= 1 && temporalCueGrounded);
+      }
       const hardUngrounded =
         !openQuestionEvidence &&
         !lowercaseKeywordPartialMatch &&
+        !imperativeWorkOrderMatch &&
         totalUnits >= 3 &&
         matchedLabels.size === 0 &&
         ((coverage < 0.4 && unionLexicalCoverage < 0.4) || effectiveMatchedCount <= 1);
