@@ -274,9 +274,11 @@ class UniversalDatabase implements DatabaseHandle {
     if (driver === "bun:sqlite") {
       this.directChangesStmt = this.db.prepare("SELECT changes() AS c");
     }
+    // Set busy_timeout FIRST so concurrent processes opening the same WAL file
+    // wait on `PRAGMA journal_mode = WAL` instead of throwing SQLITE_BUSY at 0 ms.
+    this.exec("PRAGMA busy_timeout = 5000");
     this.exec("PRAGMA journal_mode = WAL");
     this.exec("PRAGMA foreign_keys = ON");
-    this.exec("PRAGMA busy_timeout = 5000");
     this.exec("PRAGMA synchronous = NORMAL");
     this.exec("PRAGMA temp_store = MEMORY");
     // Recall hot path (doc 21 §1.2): a 64 MiB page cache keeps the scope's hot
