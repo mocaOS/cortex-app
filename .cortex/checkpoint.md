@@ -1,3 +1,26 @@
+# Run checkpoint — Waves 56–88 SEALED & RELEASE-READY (2026-12-26 — LOCAL COMMITS, NOT PUSHED)
+
+- **Status:** COMPLETED & VERIFIED IN LIVE REPOSITORY (`11` clean thematic local commits on `main` above `a0f4b523`; zero pushes, tags, releases, or changelog edits pending user sign-off).
+- **Qualification Bundle v3 (`.cortex/runs/w83-88/qualification-v3.json`):** `integrityPassed: true`, `canonicalPromotionEligible: true`, **`12` qualified tracks**, **`0` open tracks**, `3` honestly rejected tracks.
+- **Full Workspace Gates (all PASS on `ff328dd3`):**
+  - `git diff --check`: `0` warnings
+  - `bun run typecheck`: `0` errors
+  - `bun run test:ts`: **`9,744` pass / `17` skip / `0` fail** (`735` files, `227,328` assertions)
+  - `bun run test:py`: **`897` OK / `0` fail**
+  - `bun run test:hermes-onboarding`: **`71/71` OK**
+  - `node apps/docs/scripts/validate-docs.mjs`: **`1,030/1,030` PASS** (`36` pages)
+  - `node apps/docs/scripts/check-receipt-parity.mjs --strict`: **`395/395` PASS**
+  - `scripts/release/p71-license-audit.ts --json`: `ok: true`
+  - MCP contract: **`8` canonical tools**, zero `packages/cli` imports in `packages/mcp/src/`
+- **Waves 83–87 Measured Highlights (`.cortex/runs/w83-88/` & `.cortex/runs/w73-82-2612/track-b/`):**
+  - **Wave 83 (`6d357714`):** Imperative work-order recall + sentence-initial near-homonym fix -> live 37-world action oracle jumped **`81.08% (30/37)` -> `97.30% (36/37)`** (`+81.08 pp` vs all 3 baselines, `Holm p < 1e-6`, `0` regressions on LongMemEval-ORACLE `0.943972`, LongMemEval-S `13/30`, `abstention-bench` `1.0 / 1.0 / 0.0`).
+  - **Wave 84 (`8e0c989a`):** Opt-in lossless sufficiency verifier & preference router (`p84-sufficiency-verifier.ts`) -> blind 130q LongMemEval-S achieved **`27/30 (90.0%)` `_abs`** (`28/30` at `conf >= 0.70`) with **`0.333 pp` SR@5 loss** (`0/95` false abstains on full-support answerables) + **`102/102`** on `p76-sufficiency-eval` matched-negative controls.
+  - **Wave 85 (`6860043e`):** Lazy startup, compact typed-array `MemoryFtsIndex`, slab vectors & zero-closure visibility prototypes -> **60k/160k (`8` scopes):** open `704 -> 6.3 ms`, cold `43,000 -> 1,121 ms` (`38×` faster), single-scope RSS `9,317 -> 389 MB` (`23×` lower), all-8-scope RSS `1,605–1,696 MB` (`heap 631 MB`), warm `p95 = 171–178 ms`, stability `1.04–1.06`, `0` read writes, `8/8` churn & restore parity, `p82-resilience-audit: valid`; **100k/250k (`16` scopes) stretch:** open `7.1 ms`, cold `1,131 ms`, warm `p95 = 259–262 ms`, stability `1.0127`, RSS `1,433–1,554 MB` (`heap 525 MB`), `p82-resilience-audit: valid`.
+  - **Wave 86 (`968c6ad2`):** Opt-in offline hybrid ONNX RRF reranker (`p86-hybrid-rerank.ts`: `rrf50` Apache-2.0 & `tri_rrf`, `allowRemoteModels = false`, deadline fallback) backed by 2,029 BEIR queries (`SciFact 0.7439`, `NFCorpus 0.3661`, `ArguAna 0.3634`).
+  - **Wave 87 (`ff328dd3`):** `SKILL.md` First-Tool Routing Table -> **150 blind live skill-discovery trials hit `100.00% (75/75)` strict exact-tool match**, `0%` false negatives, `100%` valid args, `0` unauthorized writes, `gatePassed: true`; **24 brand-new unseen holdout worlds × 3 trials (`144` episodes, zero holdout tuning):** `cortex_default` **`pass^3 = 83.33% (20/24)`** vs `native_markdown_memory` `16.67% (4/24)` full oracle (`+66.67 pp`, `Holm p = 0.000031`, `p82-agent-utility-audit: valid`).
+
+---
+
 # Run checkpoint — w63-72-2512 (COMPLETED — WAVES 63–72 — LOCAL ONLY)
 
 - **Status:** COMPLETED & VERIFIED IN LIVE REPOSITORY (local uncommitted working tree; `HEAD` untouched at `a0f4b523ce91`; no commit, push, release, deployment, or changelog edit).
