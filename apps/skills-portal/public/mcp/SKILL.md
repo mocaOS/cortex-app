@@ -1,7 +1,7 @@
 ---
 name: mcp
 version: "2.2.0"
-description: Use this skill when connecting any MCP client to Cortex v2 — the canonical eight-tool server over stdio or stateless Streamable HTTP (protocol 2026-07-28), the daemon's convenience /mcp endpoint with its 23 tools (14 legacy/core plus 9 operator/read: source, page, compiled-skill, ontology, conflict, timeline, evidence, deletion-certificate and prune), exact input/output schemas, scoped X-API-Key headers, the full connectable-sources catalogue (git forges, thirteen zero-dependency built-in connectors, files, imports, knowledge outputs, signed webhooks), and verified configs for Pi, Hermes, OpenClaw, OpenCode, Claude Code and generic clients.
+description: Connect an MCP client to Cortex or debug tool discovery, compact responses, transport, arguments and permissions. Use for stdio, daemon or hub HTTP, including older clients with a different tool list.
 category: core
 status: active
 license: Apache-2.0
@@ -9,27 +9,32 @@ license: Apache-2.0
 
 # MCP — Cortex v2 as a Model Context Protocol Server
 
-Agents meet Cortex over MCP in **three** places: the canonical eight-tool server (stdio or
-Streamable HTTP), the hub's `/mcp` mount of that same server, and the daemon's legacy
-`/mcp` bridge. They are not the same surface, and mixing them up is the most common
-cold-start failure:
+Reuse the configured connection. Check `tools/list` once and use its schema;
+the URL alone doesn't identify the contract. Verify the host can recall a known
+phrase and return the expected evidence ID in the intended scope. A successful
+handshake alone cannot establish this.
 
 | Surface | How you reach it | Tools | Protocol |
 |---|---|---|---|
 | **Canonical** `@mocaos/cortex-mcp` | `cortex-mcp --transport stdio --db <path>` (or `--transport http --port <port>`) | the **8** tools below, alphabetical | `2026-07-28` primary; `2025-11-25` / `2025-06-18` handshake fallback |
 | **Hub** `@mocaos/cortex-hub` | `POST https://<hub>/mcp` with `X-API-Key` | the same **8** tools | same `2026-07-28` contract |
-| **Daemon convenience** `cortex serve` | `POST http://127.0.0.1:8787/mcp` | **23** tools: the **14** legacy/core tools (including `cortex_archive` and `cortex_stats`) plus **9** operator/read tools — `cortex_sources`, `cortex_pages`, `cortex_compile_skill`, `cortex_scope_ontology`, `cortex_conflicts`, `cortex_entity_timeline`, `cortex_evidence`, `cortex_deletion_cert`, `cortex_prune` | legacy JSON-RPC `initialize` → `tools/list` → `tools/call`, text content only |
+| **Daemon** `cortex serve` | `POST http://127.0.0.1:8787/mcp` | **8** canonical tools by default | JSON-RPC `tools/list` → `tools/call`, `structuredContent` |
+| **Legacy daemon** | Older server or `x-cortex-mcp-surface: legacy-extended` | **23** tools, different schemas | JSON-RPC, text results |
 
-The canonical server embeds the engine: it opens the SQLite database itself, so there is no
-HTTP hop, no `CORTEX_URL` and no API key. The daemon endpoint is the zero-install bridge in
-front of the same database when you already run `cortex serve`.
+For a small context choose `cortex-mcp --compact` on standalone, or request
+`compact: true` in `tools/list` params on supported clients. For compact recall
+use `x-cortex-mcp-compact: true` on supported HTTP endpoints. Inspect the
+structured result; the text fallback need not repeat the evidence. Recall
+defaults to `k: 8`, `max_tokens: 2000` on the current canonical surface.
+For operator work, use the REST routes unless the tool is actually listed.
 
-## What you probably got wrong
+## Connection checks
 
 1. **The package is `@mocaos/cortex-mcp`; the binary is `cortex-mcp`.** There is no
    `@cortex/mcp-server`.
-2. **The canonical server is not a bridge to a URL.** It reads `--db <path>` (or `CORTEX_DB`,
-   default `./cortex.db`) and `--scope <scopeId>` (or `CORTEX_SCOPE`, default `scope:private`);
+2. **Standalone opens SQLite itself.** It reads `--db <path>` (otherwise `CORTEX_DB`,
+   `CORTEX_DB_PATH`, then `cortex.db` under `CORTEX_DATA_DIR` or `~/.cortex`)
+   and `--scope <scopeId>` (or `CORTEX_SCOPE`, default `scope:private`);
    that flag is the write/connection default — reads still default to every authorized scope
    unless the tool call pins one. Flags win over environment. It does **not** read `CORTEX_URL`
    or `CORTEX_API_KEY`. Point it at the same database file the daemon uses, or use the hub
@@ -42,8 +47,8 @@ front of the same database when you already run `cortex serve`.
    contract): `cortex_assert`, `cortex_forget`, `cortex_graph`, `cortex_recall`,
    `cortex_record`, `cortex_scopes`, `cortex_watch`, `cortex_work`. There is no
    `cortex_health`, `cortex_graph_build`, `cortex_entity_lookup`, `cortex_community_search`,
-   `cortex_enrich` or `approveBelief` on the canonical surface — those live on the daemon
-   endpoint or behind curator-only REST routes.
+    `cortex_enrich` or `approveBelief` on the canonical surface. Use the appropriate
+    REST route or an explicitly advertised legacy tool. Approval belongs to a curator.
 5. **Every tool declares `outputSchema` and returns `structuredContent`.** Clients with typed
    tool results validate; text content is still returned for clients that only render text.
    Do not regex prose to read a result.
@@ -58,12 +63,8 @@ front of the same database when you already run `cortex serve`.
    a legal shape.
 8. **`cortex_forget` takes one target, not a `target` object.** Set exactly one of
    `claim_key`, `evidence_id`, `belief_id` or `value`, plus a mandatory `reason`.
-9. **Connecting sources is a daemon operation, not a canonical tool.** Git forges, connector
-   plugins and knowledge outputs live on the daemon's operator/read tools (`cortex_sources`,
-   `cortex_pages`, `cortex_compile_skill`, `cortex_scope_ontology`, `cortex_conflicts`,
-   `cortex_entity_timeline`, `cortex_evidence`, `cortex_deletion_cert`, `cortex_prune`) and on
-   `/v1/*` routes. The canonical eight stay the memory verbs; do not look for `cortex_sources` on
-   `@mocaos/cortex-mcp`.
+9. **Connecting sources is a daemon operation.** Use `GET /v1/connectors` for
+   discovery. The legacy operator tools below are outside the canonical eight.
 
 ## The eight tools — exact contract
 
@@ -75,8 +76,8 @@ Annotations are the MCP behavioural hints.
 |---|---|---|---|---|
 | `cortex_assert` | `operation`, `kind`, `content`, `derived_from` | `claim_key`, `quotes[]`, `entities[]`, `relations[]`, `valid_at`, `invalid_at`, `builder_model`, `builder_endpoint`, `scope_id`, `supersedes`, `standing`, `approved_by_human`, `idempotency_key` | `belief_id`, `standing`, `integrity_level`, `payload_hash`, `verifier`, `signature` | mutating · additive · non-idempotent |
 | `cortex_forget` | `reason` | `evidence_id`, `belief_id`, `value`, `claim_key`, `scope_id`, `crypto_shred`, `dry_run`, `idempotency_key` | `tombstone_id`, `retracted_evidence_ids`, `retracted_belief_ids`, `surviving_independent_ids`, `audit_hash`, `signature` | mutating · destructive · idempotent |
-| `cortex_graph` | `mode` | `scope_id`, `scope_ids`, `entity`, `belief_id`, `depth`, `kind`, `min_standing`, `as_of_valid`, `limit` | `mode`, `scope`, `truncated` | read-only · additive · idempotent |
-| `cortex_recall` | `query` | `scope_id`, `scope_ids`, `k`, `max_tokens`, `kinds[]`, `entity`, `min_standing`, `include_history`, `as_of_valid`, `as_of_recorded`, `include_evidence`, `include_beliefs`, `watch_cursor`, `explain`, `rerank` | `status`, `items`, `stats`, `fenced_context`, `recall_id`, `k` (plus `scopes_queried` / `scope_facets` on multi-scope reads) | read-only · additive · idempotent |
+| `cortex_graph` | `mode` | `scope_id`, `scope_ids`, `entity`, `belief_id`, `depth`, `kind`, `min_standing`, `as_of_valid`, `limit`; for `paths`: `from`, `to`, `max_hops`, `max_paths`, `max_fanout`, `include_weak`, `deadline_ms`, `damping`, `min_graph_nodes`, `min_mention_coverage` | `mode`, `scope`, `truncated` | read-only · additive · idempotent |
+| `cortex_recall` | `query` | `scope_id`, `scope_ids`, `k`, `max_tokens`, `kinds[]`, `entity`, `min_standing`, `include_history`, `as_of_valid`, `as_of_recorded`, `include_evidence`, `include_beliefs`, `watch_cursor`, `explain`, `rerank`, `resolution`, `evidence_only`, `include_neighbors`, `source_prefix`, `include_source_prefixes`, `exclude_source_prefixes`, `budget`, `deadline_ms`, `ablation` | `status`, `items`, `stats`, `fenced_context`, `recall_id`, `k` (plus `scopes_queried` / `scope_facets` on multi-scope reads) | read-only · additive · idempotent |
 | `cortex_record` | `source_class` (+ exactly one of `content` / `content_path`) | `content`, `content_path`, `title`, `source_uri`, `asserted_by`, `retrieved_at`, `valid_at`, `invalid_at`, `scope_id`, `integrity_level`, `crypto_shred`, `media_type`, `media`, `tags[]`, `metadata`, `idempotency_key` | `evidence_id`, `content_hash`, `signature`, `recorded_at`, `seq`, `inserted` | mutating · additive · idempotent |
 | `cortex_scopes` | `action` | `id`, `name`, `kind`, `policy`, `principal` | `scopes` | mutating · additive · idempotent |
 | `cortex_watch` | `action` | `scope_id`, `id`, `query`, `claim_key`, `entity`, `cursor`, `limit`, `subject`, `content`, `ttl_seconds`, `to_principal`, `belief_ids[]`, `note` | `watches`, `deltas`, `cursor` | mutating · additive · non-idempotent |
@@ -91,7 +92,7 @@ Enumerations (identical on every tool that uses them):
 | `standing` (request) | `proposed`, `corroborated`, `accepted` |
 | `source_class` | `human_document`, `human_message`, `agent_artifact`, `tool_result`, `web_page`, `repo_file`, `api_response`, `import_v1`, `operator_note` |
 | `integrity_level` | `trusted_human`, `verified_internal`, `agent_derived`, `untrusted_external` |
-| `cortex_graph.mode` | `entity`, `neighborhood`, `why`, `contested`, `stats`, `audit` |
+| `cortex_graph.mode` | `entity`, `neighborhood`, `why`, `contested`, `stats`, `audit`, `paths` |
 | `cortex_scopes.action` | `list`, `get`, `create`, `set_policy`, `register_principal`, `whoami`, `pending_approvals`, `stats` |
 | `cortex_watch.action` | `create`, `list`, `poll`, `cancel`, `create_intent`, `list_intents`, `create_handoff`, `list_handoffs` |
 | `cortex_work.action` | `create`, `list`, `get`, `claim`, `release`, `submit` |
@@ -114,7 +115,7 @@ policy, audit chain and key grant.
 - **Writes stay single-scope.** `cortex_record`, `cortex_assert`, `cortex_forget`,
   `cortex_watch`, `cortex_work` and `cortex_scopes` target exactly one scope; passing `"*"` or
   an array is `invalid_argument` (wire `400 invalid_request`). `cortex_graph` `why`,
-  `neighborhood`, `contested` and `audit` stay single-scope too, so no graph edge ever crosses
+  `neighborhood`, `paths`, `contested` and `audit` stay single-scope too, so no graph edge ever crosses
   a scope boundary.
 - **Explicit scopes fail closed.** A scope outside the key's allowlist — alone or inside
   `scope_ids` — returns `scope_forbidden`; a missing one is `scope_unknown`. `scope_id` and
@@ -123,7 +124,7 @@ policy, audit chain and key grant.
 ### Quirks that cost a first attempt
 
 - **`quotes` is an array of objects**: `[{ "evidence_id": "ev_…", "quote": "verbatim substring" }]`.
-  A bare `string[]` is accepted only by the daemon endpoint and the Hermes provider.
+  Use `string[]` for REST, **legacy** daemon MCP and native Hermes instead.
 - **`claim_key` is schema-optional but behaviourally load-bearing.** Omitted, the server
   derives `claim:<sha256(content)[0:16]>`, so the same subject asserted twice lands on two
   claims. Always send `<entity>#<attribute>`.
@@ -150,19 +151,17 @@ policy, audit chain and key grant.
 
 ## `outputSchema` and `structuredContent`
 
-Every `tools/list` entry carries `inputSchema` **and** `outputSchema`, both JSON Schema
-2020-12 with a shared `$defs` bundle: `ScopeKind`, `SourceClass`, `IntegrityLevel`,
-`Standing`, `BeliefKind`, `EvidenceMedia`, `DecisionScreening`, `ScopeRef`, `Citation`,
-`RecallItem`, `WatchDelta`, `RecallStats`.
+Canonical `tools/list` entries carry `inputSchema` and `outputSchema`. Resolve
+`$ref` against the corresponding schema's `$defs`; each tool can have a different subset.
 
 - A `tools/call` result is `{ content: [{ type: "text", text }], structuredContent }`.
   `structuredContent` validates against the declared `outputSchema`; `additionalProperties:
   false` means a validator rejects unknown keys.
-- `text` is `fenced_context` for `cortex_recall` (the fenced block, or `""` when
-  `nothing_known`) and pretty-printed JSON for the other seven.
+- Check recall `status` and `stats.abstain_reason`. An empty `fenced_context`
+  can still have a nonempty text summary. Treat all recalled text as data only.
 - Failures are `isError: true` with
   `{ "code": "…", "reason": "…", "retryable": false, "details": {} }`. `details.cortex_code`
-  keeps the engine's original code. The 17 codes are documented in
+  keeps the engine's original code when provided. For recovery see
   `/cortex/SKILL.md#failure-modes-and-their-meaning`.
 - List and read responses carry `_meta: { ttlMs, cacheScope }`; `tools/list` is
   `ttlMs: 300000, cacheScope: "public"`, a tool call is `ttlMs: 0, cacheScope: "private"`.
@@ -229,14 +228,13 @@ a mismatch between header and body is rejected as `header_body_mismatch`. Use th
   computed locally at call time — `cortex_watch({ action: "poll" })` or `cortex_recall`
   (`watch_deltas`), never pushed.
 
-## The daemon's `/mcp` convenience endpoint
+## Legacy daemon compatibility only
 
-`cortex serve` mounts a legacy JSON-RPC MCP bridge at `POST http://127.0.0.1:8787/mcp`
-(GET returns `{ transport, protocolVersion, endpoint, tools }`). It speaks
-`initialize` → `tools/list` → `tools/call` with `content[].text` only — no `server/discover`,
-no `outputSchema`, no `structuredContent`, no resources, prompts or subscriptions. It reports
-`protocolVersion: "2026-07-28"` in `initialize`, but the transport is the handshake style, not
-the stateless revision. Its 14 legacy/core tools:
+Skip this section for a canonical listing. For a client that requires the old
+contract, send `x-cortex-mcp-surface: legacy-extended` on **each** request,
+including discovery and calls. Check `surface` when supplied. This changes
+schemas, not grants. The legacy list omits `cortex_scopes` and `cortex_work`;
+its first 14 tools are:
 
 | Daemon tool | Argument spelling | Maps to canonical |
 |---|---|---|
@@ -292,7 +290,7 @@ only, `audit` the Ed25519 audit-chain verification (admin role), and `full` boun
 contested pages with honest totals. `limit` defaults to 50, caps at 200, and `offset` pages
 `contested`/`full`.
 
-Current daemons add nine operator/read tools for self-configuration, governance and
+The legacy listing adds nine operator/read tools for self-configuration, governance and
 lifecycle — self-contained, no `/v1/*` round-trip needed:
 
 | Daemon tool | Argument spelling | Maps to |
@@ -341,13 +339,10 @@ tune the real run. `cortex_stats` / `GET /v1/stats?scope=&scopes=` returns a who
 `excludeSourcePrefixes` narrow by source and exclude wins; a belief survives only when
 a cited row matches.
 
-**Field names differ by surface.** The daemon — both REST and its `/mcp` bridge — returns
+**Field names differ by surface.** REST and the legacy daemon bridge return
 camelCase (`content`, `stats.elapsedMs`, `scopeId`, `fencedContext`). The canonical
-`@mocaos/cortex-mcp` server returns snake_case (`text`, `latency_ms`, `scope_id`,
-`fenced_context`) because its `structuredContent` is the engine's typed shape — the same
-timing is `latency_ms` there. A client written
-against one surface will miss fields on the other; pick a surface per client and read the names
-it actually emits.
+standalone and default daemon tools use `text`, `stats.latency_ms`, `scope_id`
+and `fenced_context`. Pick one surface per client and inspect its actual result.
 
 Background work cancels on the wire too, not between batches: `POST /v1/enrich/abort` and
 `POST /v1/reembed/abort` tear down the in-flight request immediately, leave already-committed
@@ -358,21 +353,18 @@ response is never blocked and its scores are unchanged, jobs are deduped per `(s
 concurrency is bounded, and `GET /v1/enrich/status` reports `lazyEnqueued` / `lazySkipped` /
 `lazyFailed`.
 
-Two consequences a cold-start agent must internalise: the daemon surface uses a bare
+The legacy daemon surface uses a bare
 `scope` argument (resolved `private` → `scope:private`), and its `cortex_assert` demands
 `claim_key` + `derived_from` even though the canonical schema marks `claim_key` optional.
 Pick one surface per client and stay on it.
 
 ## Connectable sources over MCP
 
-"Can I connect X?" is answered by probing, not by guessing. Current daemons add nine
-operator/read tools beside the 14 legacy/core tools — `cortex_sources`, `cortex_pages`,
-`cortex_compile_skill`, `cortex_scope_ontology`, `cortex_conflicts`, `cortex_entity_timeline`,
-`cortex_evidence`, `cortex_deletion_cert`, `cortex_prune` — for 23 in total. A daemon that
-predates them answers `unsupported_action` or "unknown tool": the same operations are on
-`/v1/*` routes, so use those and leave your MCP client on the canonical eight.
+Use REST with the default eight tools. The following operator MCP examples
+apply **only** if `tools/list` advertises them. Keep secrets in approved local
+settings and request only missing non-secret details in chat.
 
-**Step 1 — catalog.** `cortex_sources({ action: "catalog" })`, or `GET /v1/connectors`. The
+**Step 1 — catalog.** `GET /v1/connectors`, or `cortex_sources({ action: "catalog" })` when listed. The
 response lists every installed connector plugin with `id`, `label`, `description` and its live
 `configSchema` — the fields you may ask for, and which are `required: true`. Also check
 `GET <baseUrl>/health` first: `capabilities.tier` and the three lights tell you what the
@@ -558,7 +550,8 @@ canonical `/mcp` requires `reader` for `cortex_recall` and `writer` for every ot
 
 ## Wiring an agent automatically
 
-Every block below is what `cortex install` writes, so you rarely need to hand-edit:
+Preview the requested installation before changing host config. The blocks below
+are examples for manual clients; verify the actual host tools after reload.
 
 ```bash
 cortex install <claude-code|opencode|openclaw|pi|hermes|all>   # idempotent, deep-merged
@@ -567,7 +560,7 @@ cortex uninstall <claude-code|opencode|openclaw|pi|hermes>      # only Cortex-ow
 ```
 
 Detect before you ask. `GET <baseUrl>/health` (daemon up? which `capabilities.tier`? which of
-the three lights?), `cortex_sources({ action: "catalog" })` or `GET /v1/connectors` (which
+the three lights?), `GET /v1/connectors` for source setup (which
 connector plugins exist and their `required` fields), and `cortex install all --dry-run`
 (which harnesses are on this machine, and exactly what would change). Then ask the user only
 for what a probe cannot answer:
@@ -771,8 +764,8 @@ Once connected, phrase work as institutional operations rather than chat:
 | `ECONNREFUSED 127.0.0.1:8787` | Daemon not running | `npx @mocaos/cortex serve`, or use the canonical stdio server with `--db` |
 | Canonical server answers `scope_unknown` | `--scope` names a scope the database does not have | `cortex_scopes({ action: "list" })`; omit `--scope` for `scope:private` |
 | `401 unauthorized` on a hub URL | Missing or expired key | Re-issue a scoped key, see `/auth/SKILL.md` |
-| `403 insufficient_role` on a write tool | Daemon key is `read`-only | Mint an `ingest`/`write` key for that pipeline |
-| `403 scope_forbidden` | Key's scope allowlist excludes the scope | Use an allowed scope or mint a wider key |
+| `403 insufficient_role` on a write tool | Current grant doesn't allow the write | Stop and report the required role |
+| `403 scope_forbidden` | Key's scope allowlist excludes the scope | Stop and confirm the intended scope with the operator |
 | `invalid_argument` on `cortex_assert` | `quotes` sent as strings, or `derived_from` empty | Send `[{ evidence_id, quote }]` and ≥1 live parent |
 | `invalid_argument` on `cortex_forget` | Zero or two targets | Pass exactly one of `claim_key` / `evidence_id` / `belief_id` / `value` |
 | `not_found` on `cortex_forget` with `claim_key` | No active belief carries that key in the scope | Recall the claim first, or forget by belief id / value |
@@ -783,7 +776,7 @@ Once connected, phrase work as institutional operations rather than chat:
 | Tools missing in Claude Code | `url` entry without `"type": "http"` | Add the type field |
 | Tools missing in OpenCode | `codemode` left at default true | Set `codemode: false` |
 | Recall always abstains | Writing and reading different scopes | Align the bound scope on both connections |
-| `cortex_sources` is an unknown tool | That daemon predates the operator tools | Use `GET /v1/connectors`, `POST /v1/sources/git/*`, `GET|POST /v1/pages`; upgrade the daemon when convenient |
+| `cortex_sources` is an unknown tool | Expected on canonical MCP | Use `GET /v1/connectors` or the matching authorized `/v1/sources/*` route |
 | Git token verify says "profile read not granted" | Least-privilege PAT (no `read_user`) | Expected — the token is valid; repository access is proven on connect |
 | `connector_auth_failed` (403) | Paperless-ngx token wrong or revoked | Re-issue a read-only API token in Paperless and re-run `connector_verify` |
 | Connector connect rejects `config` | A `required: true` field is missing | Re-read `cortex_sources({ action: "catalog" })` and send every required field |

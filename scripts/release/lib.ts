@@ -519,6 +519,21 @@ export function stagePackage(context: StageContext, spec: PackageSpec): StageRes
   const license = join(ROOT, "LICENSE");
   if (existsSync(license)) cpSync(license, join(dir, "LICENSE"));
 
+  // Third-party attribution travels with every tarball: prefer the package's
+  // own notices, otherwise fall back to the repository-level notice.
+  const noticeNames = ["THIRD-PARTY-NOTICES.md", "THIRD-PARTY-NOTICES.txt", "NOTICE"];
+  const packageNotices = noticeNames.filter((name) => existsSync(join(sourceDir, name)));
+  const noticeDocs =
+    packageNotices.length > 0
+      ? packageNotices
+      : noticeNames.filter((name) => existsSync(join(ROOT, name))).slice(0, 1);
+  for (const notice of noticeDocs) {
+    const sourceNotice = existsSync(join(sourceDir, notice))
+      ? join(sourceDir, notice)
+      : join(ROOT, notice);
+    cpSync(sourceNotice, join(dir, notice));
+  }
+
   const sourceDeps = rewriteWorkspaceVersions(source["dependencies"] as Record<string, string> | undefined);
   const external = Object.keys(sourceDeps).filter((name) => PUBLISHED.has(name));
 
@@ -570,7 +585,7 @@ export function stagePackage(context: StageContext, spec: PackageSpec): StageRes
   }
 
   const files = ["dist"];
-  for (const doc of ["README.md", ...spec.docs, "LICENSE"]) {
+  for (const doc of ["README.md", ...spec.docs, "LICENSE", ...noticeDocs]) {
     if (existsSync(join(dir, doc)) && !files.includes(doc)) files.push(doc);
   }
 

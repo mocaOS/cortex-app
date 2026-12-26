@@ -30,7 +30,7 @@ export const skills: Skill[] = [
   {
     slug: "cortex",
     name: "cortex",
-    description: "Use this skill for everyday work against a Cortex v2.2.0 instance — recording evidence, asserting and corroborating beliefs, recalling with citations, forgetting with tombstones, reading standing honestly, wiring your harness with cortex install, and connecting git, connector, file and memory sources.",
+    description: "Use Cortex to answer “what did we decide?”, resume a handoff, trace a dependency, or remember, correct or forget project knowledge. Use for cited answers from a connected Cortex store and for Cortex setup or tier advice.",
     version: "2.2.0",
     category: "core",
     status: "active",
@@ -40,7 +40,7 @@ export const skills: Skill[] = [
   {
     slug: "mcp",
     name: "mcp",
-    description: "Use this skill when connecting any MCP client to Cortex v2 — the canonical eight-tool server over stdio or stateless Streamable HTTP (protocol 2026-07-28), the daemon's convenience /mcp endpoint with its 23 tools (14 legacy/core plus 9 operator/read: source, page, compiled-skill, ontology, conflict, timeline, evidence, deletion-certificate and prune), exact input/output schemas, scoped X-API-Key headers, the full connectable-sources catalogue (git forges, thirteen zero-dependency built-in connectors, files, imports, knowledge outputs, signed webhooks), and verified configs for Pi, Hermes, OpenClaw, OpenCode, Claude Code and generic clients.",
+    description: "Connect an MCP client to Cortex or debug tool discovery, compact responses, transport, arguments and permissions. Use for stdio, daemon or hub HTTP, including older clients with a different tool list.",
     version: "2.2.0",
     category: "core",
     status: "active",
@@ -60,7 +60,7 @@ export const skills: Skill[] = [
   {
     slug: "graph",
     name: "graph",
-    description: "Use this skill when exploring or reasoning over the Cortex v2 knowledge graph — bipartite Evidence and Entity and Belief structure, HippoRAG-2 personalized PageRank, six-state standing, uncapped Auto-KG promotion, fast core/neighborhood/entity/community reads, bi-temporal as_of, derivation lineage, MemoRepair cascades, and parallel three-phase LLM graph enrichment with descriptions, aliases, claim-set provenance and human-readable community summaries.",
+    description: "Trace a Cortex claim to its sources, find an evidence path between entities, inspect competing beliefs, or preview which conclusions survive a correction. Use for graph exploration, lineage and enrichment.",
     version: "2.0.0",
     category: "features",
     status: "active",
@@ -174,7 +174,7 @@ export const catalogueMeta = {
   rootVersion: "2.2.0",
   active: 16,
   files: 17,
-  bytes: 311333,
+  bytes: 254684,
 } as const;
 
 export const skillCounts = {

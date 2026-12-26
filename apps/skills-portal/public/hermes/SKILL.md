@@ -17,19 +17,19 @@ evidence-first answers with citations.
 | You are about to… | Do this first |
 |---|---|
 | Call a tool | Inspect the live tool list. Native tools are `cortex_*`; MCP tools are `mcp__cortex__cortex_*` (double underscore). Bare `cortex_scopes` does not exist — it is `mcp__cortex__cortex_scopes`. Never guess names. |
-| Query graph, scopes or work orders | `mcp__cortex__cortex_graph`, `mcp__cortex__cortex_scopes`, `mcp__cortex__cortex_work`: canonical MCP has all three; daemon `/mcp` (23 tools) also has `cortex_graph` but lacks `cortex_scopes` and `cortex_work`. |
+| Query graph, scopes or work orders | Use `mcp__cortex__cortex_graph`, `mcp__cortex__cortex_scopes`, `mcp__cortex__cortex_work` on a canonical connection. Check `tools/list` first on older daemons. |
 | Check an existing provider | `hermes cortex status` (offline), then `hermes cortex verify` (`/health` + recall probe). |
-| Sidecar exists but plugin missing | Copy all six files into `$HERMES_HOME/plugins/cortex/`, then `hermes memory setup` (or `hermes config set memory.provider cortex`). |
+| Sidecar exists but plugin missing | Check the installer file list and import smoke result, then follow **Install** below. A sidecar alone cannot load the provider. |
 | Edit Hermes config | **Never** use `write_file`/`patch` on `$HERMES_HOME/config.yaml` — Hermes blocks it as security-sensitive. Use `hermes config set <key> <val>`, `manage_connections`, or ask the operator to edit the YAML. |
 | Run read-only | Set `read_only: true` in `cortex.json` and `compression.checkpoint_required: false` in `config.yaml`. |
 | Daemon down / HTTP 401 / 403 / 429 | `hermes cortex status --json` and `hermes cortex verify`; inspect `circuit_state`, `retry_after_s`, `last_error_code`. |
 | Recall returns `nothing_known` | Report the abstention and `abstention_reason`; never loop identical queries. |
 
-## What you probably got wrong
+## Host and memory boundaries
 
 1. **Plugin path** is `$HERMES_HOME/plugins/cortex/`, never `plugins/memory/cortex/`.
-2. **Copy all six files** — missing `cli.py` kills `hermes cortex`; missing `config_schema.py`
-   kills the dashboard config panel.
+2. **Check the plugin files** — `cli.py` provides `hermes cortex`, `config_schema.py`
+   powers the dashboard, and `p58_continuity.py` supplies cross-harness continuity.
 3. **No module-level state** — `register(ctx)` builds a fresh provider per profile.
 4. **Background threads** use `spawn_context_thread`, not bare `threading.Thread`.
 5. **Compaction is fail-closed** when `checkpoint_required: true`; a missing `evidence_id` is
@@ -38,7 +38,7 @@ evidence-first answers with citations.
 7. **`cortex_assert` quotes are strings** (`string[]`), not `{ evidence_id, quote }` objects: raw REST `/v1/assert` strips object entries to `[]`; Hermes native `cortex_assert` rejects non-string items locally with `invalid_request`.
 8. **Never guess MCP tool names** — Hermes prefixes them `mcp__cortex__cortex_*`.
 9. **Never write `$HERMES_HOME/config.yaml`** with `write_file`/`patch`.
-10. **Skills, provider and MCP are separate tiers**; install all three for full coverage.
+10. **Skills, provider and MCP are separate.** Add only what the user needs. Avoid duplicate writes.
 
 ## Three tiers, exact tool names
 
@@ -46,7 +46,7 @@ evidence-first answers with citations.
 |---|---|---|
 | Native MemoryProvider plugin | Ambient prefetch, automatic turn sync, fail-closed checkpoints, 5 tools | `$HERMES_HOME/plugins/cortex/` — tools are `cortex_recall`, `cortex_record`, `cortex_assert`, `cortex_forget`, `cortex_watch` |
 | Canonical standalone MCP `@mocaos/cortex-mcp` | 8 tools incl. `cortex_graph`, `cortex_scopes`, `cortex_work` | `mcp_servers:` in `config.yaml` — surfaced by Hermes as **`mcp__cortex__cortex_scopes`**, `mcp__cortex__cortex_graph`, `mcp__cortex__cortex_work`, `mcp__cortex__cortex_record`, `mcp__cortex__cortex_forget`, … (double underscore) |
-| Daemon `/mcp` bridge (`cortex serve`) | 23 tools (14 legacy/core + 9 operator/read; excludes `cortex_work` and `cortex_scopes`) | Same `mcp__<server>__<tool>` prefixing |
+| Daemon `/mcp` (`cortex serve`) | 8 canonical tools by default; older or `legacy-extended` connections may expose 23 different tools | Same `mcp__<server>__<tool>` prefixing |
 
 **Routing rule.** When asked to use Cortex MCP tools, or for scopes/graph/work orders, call
 `mcp__cortex__*`. Use native `cortex_*` for everyday memory recall/record/assert/forget/watch.
@@ -54,42 +54,43 @@ Pointed at the same daemon/DB they share one signed SQLite store — nothing is 
 
 ## Install
 
-**The path is `$HERMES_HOME/plugins/cortex/` — never `plugins/memory/cortex/`** (Hermes reads
-that as a provider named `memory`). Copy **all six files**:
+Confirm the intended daemon URL and profile. For a new connection, check whether
+the user wants automatic turn sync before enabling it. Use `read_only: true` for
+a read-only profile. The installer targets `$HERMES_HOME/plugins/cortex/`, not
+`plugins/memory/cortex/`. Keep secrets in the host's secret settings.
+
+```bash
+cortex install hermes --dry-run     # check profile and planned files
+cortex install hermes               # add --cortex-url <baseUrl> for a different daemon
+```
+
+Check `plugins/cortex/status.json` for `files` and `install_smoke` when present.
+The current installer copies available provider files. If an older or packaged
+installer wrote only configuration, install the matching provider from the same
+source version. From the repository root, for a missing plugin (Bash):
 
 ```bash
 D="${HERMES_HOME:-$HOME/.hermes}/plugins/cortex"
 mkdir -p "$D"
-cp packages/adapters/hermes/{__init__.py,client.py,cli.py,config_schema.py,plugin.yaml,README.md} "$D/"
+cp packages/adapters/hermes/{__init__.py,client.py,p58_continuity.py,cli.py,config_schema.py,plugin.yaml,README.md,plugin-catalog-entry.yaml} "$D/"
+```
+
+Activate once, then check through Hermes against the running daemon:
+
+```bash
 hermes memory setup                # choose "cortex"
 hermes memory status               # expect provider=cortex, available
 hermes cortex status               # offline config probe
 hermes cortex verify               # /health + one-item recall probe
 ```
 
-Without `cli.py`, `hermes cortex` does not exist; without `config_schema.py` the dashboard
-config panel cannot render or persist `cortex.json`. Start a daemon first (`cortex serve`,
-default `http://127.0.0.1:8787`) or point the provider at an existing one:
-
-```bash
-export CORTEX_URL="http://127.0.0.1:8787"   # default
-# export CORTEX_SCOPE="scope:team:platform"  # optional: pins BOTH reads and writes; omit for OB-17 multi-scope recall
-export CORTEX_API_KEY="cortex_rw_…"         # only if the server enforces auth
-```
-
-```bash
-cortex install hermes --dry-run                       # preview planned files and key diff
-cortex install hermes --cortex-url https://cortex.example.org --scope scope:team:platform
-cortex uninstall hermes                               # removes only Cortex-owned entries
-```
-
-**One-command setup:** `cortex install hermes` (or `npx @mocaos/cortex install hermes`)
-writes `$HERMES_HOME/cortex.json` with `url` **only** by default — omitting `scope` so OB-17
-multi-scope recall stays unpinned across all authorized scopes. It writes `scope` only with
-`--scope <id>` and preserves existing user keys; `--home /x` isolates from ambient
-`$HERMES_HOME`. It also writes `$HERMES_HOME/plugins/cortex/status.json` (mode `0600`). It
-does **not** copy the provider's Python files: copy all six above, and `hermes memory setup`
-(or `hermes config set memory.provider cortex`) still activates `cortex`.
+Finally, recall a known phrase in the intended scope and check the citation. A
+successful import or empty probe alone doesn't prove the intended store is in use.
+The sidecar `$HERMES_HOME/cortex.json` sets `url` and leaves a new profile unpinned
+unless you pass `--scope <id>`. `--home /x` uses `/x/.hermes`. Cross-harness
+continuity is opt-in for new profiles (`--continuity`, `--continuity-task-key`,
+`--continuity-recipient`). Before acting on a handoff, re-check the live evidence
+for corrections. Use `cortex uninstall hermes` to remove Cortex-owned wiring.
 
 **Precedence:** explicit override → environment (`CORTEX_URL`, alias `CORTEX_BASE_URL`;
 `CORTEX_SCOPE`, `CORTEX_API_KEY`, `CORTEX_TIMEOUT_S`, `CORTEX_CLI`) → `$HERMES_HOME/cortex.json`
@@ -215,10 +216,7 @@ mcp_servers:
 Remote variant: `url: "https://cortex.example.org/mcp"`, `headers: { X-API-Key: "${CORTEX_API_KEY}" }`,
 `enabled: true`, `timeout: 60` (`${CORTEX_API_KEY}` resolves from `$HERMES_HOME/.env`). The
 stdio `--db` must match the daemon's `cortex.db` or the two tiers will disagree. Runtime needs
-the Python MCP SDK: `pip install "mcp>=1.24,<2"` (or `hermes-agent[mcp]`). Pointing the same
-entry at the daemon's `/mcp` URL yields the 23-tool daemon bridge, which includes `cortex_graph`
-(7 modes); the canonical `@mocaos/cortex-mcp` server gives all 8 canonical tools including the
-two the daemon bridge lacks (`cortex_scopes`, `cortex_work`). Tool naming exists only as
+the Python MCP SDK: `pip install "mcp>=1.24,<2"` (or `hermes-agent[mcp]`). MCP names use
 `mcp__cortex__<tool>`; inspect the live tool list before calling. Full contract:
 `/mcp/SKILL.md`.
 
@@ -237,7 +235,7 @@ HERMES_HOME=~/.hermes-review   hermes memory setup   # reviewer:   scope=scope:t
 **Progressive setup.** The provider inherits the server's tier. Start on Tier A (zero keys,
 zero sockets; prefetch, sync and checkpoint all work). Probe with `hermes cortex verify` (and
 `GET /health` → `capabilities.tier`, `reranker`, `embeddings`, `llmIngestion`); then raise the
-server tier deliberately twice: shared `CORTEX_LLM_BASE_URL`/`CORTEX_LLM_API_KEY` and clean
+server tier only on request: approved `CORTEX_LLM_BASE_URL`/`CORTEX_LLM_API_KEY` and clean
 roles, `POST /v1/reembed` for embeddings, background `POST /v1/enrich`. Verified 5-core
 composite: **A 72.71 → B 75.37 (+2.66) → C 88.66 (+15.95) → D 93.29 (+20.58)** — full table in
 `/cortex/SKILL.md#tiers-verified-benchmarks--progressive-setup`.
@@ -261,7 +259,7 @@ correctly. `hermes cortex status --advice` surfaces the 3 tier lights + optional
 | Symptom | Cause / fix |
 |---|---|
 | Provider never loads | Wrong path `plugins/memory/cortex/` → use `plugins/cortex/`. |
-| `hermes cortex` unknown command | `cli.py` not copied → copy all six files. |
+| `hermes cortex` unknown command | Check `cli.py`, the active profile and plugin import; follow **Install**. |
 | Dashboard config panel missing | `config_schema.py` missing → copy it. |
 | Edit to `config.yaml` rejected | Agent guardrail → `hermes config set` or ask operator. |
 | Prefetch always empty | Empty scope, wrong `hermes_home`, non-`primary` context, or breaker `open`. Check `hermes cortex status --json`. |

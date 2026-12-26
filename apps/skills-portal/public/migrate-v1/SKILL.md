@@ -64,7 +64,8 @@ curl -sS http://127.0.0.1:8787/health | jq '{status, version, capabilities, embe
 
 `GET /health` is a pure read-only probe: it records no usage, takes no WAL write lock, and
 returns the model-space ids the daemon actually uses. That is how you confirm the target
-before importing; there is no separate local status or doctor probe.
+before importing. Where available, `cortex doctor --offline --json` checks local
+target configuration; it doesn't establish the remote daemon's model identity.
 
 Create the target scope first. Import never creates scopes implicitly — a typo would
 otherwise spray a corpus into the wrong place:

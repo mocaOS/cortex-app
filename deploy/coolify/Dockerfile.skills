@@ -17,12 +17,15 @@ WORKDIR /app/apps/skills-portal
 RUN npx next build
 
 FROM docker.io/library/node:22-alpine AS runtime
+LABEL org.opencontainers.image.licenses="Apache-2.0"
 WORKDIR /app
 ENV NODE_ENV=production
 ENV NEXT_TELEMETRY_DISABLED=1
 ENV HOSTNAME=0.0.0.0
 ENV PORT=3000
 
+COPY LICENSE ./LICENSE
+COPY THIRD-PARTY-NOTICES.md ./THIRD-PARTY-NOTICES.md
 COPY --from=builder /app/apps/skills-portal/package.json ./package.json
 COPY --from=builder /app/apps/skills-portal/node_modules ./node_modules
 COPY --from=builder /app/apps/skills-portal/.next ./.next

@@ -63,25 +63,16 @@ deep-merges beside unrelated servers and skills, backs up any rewritten file to
 `openclaw skills install` (or download it from `https://cortexskills.org/openclaw` first).
 
 ```bash
-cortex install openclaw                          # or --dry-run for the plan and key diff
-cortex install openclaw --cortex-url https://cortex.example.org --scope scope:team:platform
-cortex uninstall openclaw                        # removes only Cortex-owned entries
+cortex install openclaw --dry-run
+cortex install openclaw                          # after checking the target
 openclaw mcp doctor cortex --probe               # verify the registry entry connects
 ```
 
-**Probe before you ask:** `GET <baseUrl>/health` (daemon up? which `capabilities.tier`? which
-of the three lights?), `cortex_sources({ action: "catalog" })` or `GET /v1/connectors` (which
-connector plugins and which `required` fields), `cortex install all --dry-run` (which
-harnesses this machine has). Then ask only for: a remote `baseUrl` + scoped `X-API-Key`
-(loopback none), a tier-upgrade provider `baseUrl` + key + model id, a git repository (vendor,
-optional self-hosted Instance URL — `http://` LAN is fine — repository URL, and a
-least-privilege PAT; **`read_user` / User: Read is never required**), or a connector's
-`required: true` fields — Paperless-ngx takes an instance URL and a read-only API token, with
-optional tag/correspondent/document-type/storage-path filters.
-
-Connecting is `cortex_sources({ action: "git_verify" | "git_browse" | "git_connect" |
-"git_sync" | "git_abort" })` or `connector_verify` → `connector_connect` → `connector_sync`.
-The complete source menu and every HTTP route: `/setup/SKILL.md` and `/mcp/SKILL.md`.
+Confirm a known phrase returns the expected source and evidence ID through
+OpenClaw. For HTTP, check `GET /health` on the intended daemon. For connector
+setup, use `GET /v1/connectors` and its live `configSchema` (see `/setup/SKILL.md`).
+Keep secrets out of chat. Enable scheduled sync only for an authorized folder,
+scope and cadence. To remove Cortex wiring use `cortex uninstall openclaw`.
 
 ### Adapter helpers — `@mocaos/cortex-openclaw`
 
@@ -103,7 +94,7 @@ import {
 
 const commands = buildOpenClawInstallCommands({
   baseUrl: "http://127.0.0.1:8787",
-  scopeId: "private",
+  scopeId: "scope:private",
   stateDir: "/home/you/.openclaw/state/cortex",
   memoryDir: "/home/you/.openclaw/workspace/memory",
 });
@@ -111,7 +102,7 @@ for (const line of commands.sequence) console.log(line);
 
 const patch = mergeOpenClawConfig(
   buildOpenClawMcpConfig({ transport: "both" }),   // cortex + cortex-local
-  buildOpenClawSkillEnv({ scopeId: "private" }),
+  buildOpenClawSkillEnv({ scopeId: "scope:private" }),
 );
 // mergeOpenClawConfig also takes buildOpenClawCronSchedule(); unrelated config survives.
 ```
@@ -127,8 +118,8 @@ stdio:
 
 ```bash
 openclaw mcp add cortex --command npx --arg -y --arg @mocaos/cortex-mcp \
-  --env CORTEX_URL=http://127.0.0.1:8787 \
-  --env CORTEX_SCOPE=private
+  --env CORTEX_DB="$HOME/.cortex/cortex.db" \
+  --env CORTEX_SCOPE=scope:private
 ```
 
 Streamable HTTP (hub or local server):
@@ -155,7 +146,7 @@ Both land under `mcp.servers.<name>`. Per-server options include `enabled`,
         env: {
           CORTEX_URL: "http://127.0.0.1:8787",
           CORTEX_API_KEY: "cortex_rw_...",          // rw = record + recall, ro = recall only
-          CORTEX_SCOPE: "private",                  // write scope for this agent
+          CORTEX_SCOPE: "scope:private",            // write scope for this agent
           CORTEX_STATE_DIR: "/home/you/.openclaw/state/cortex",
           CORTEX_MEMORY_DIR: "/home/you/.openclaw/workspace/memory"
         }
