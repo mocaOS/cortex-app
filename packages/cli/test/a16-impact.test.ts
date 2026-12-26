@@ -8,6 +8,7 @@ import {
   DECISION_STATEMENT_SCHEMA,
   RESOLUTION_AUTHORITY_POLICY_SCHEMA,
   createKnowledgePage,
+  currentImpactRevisionForEngine,
   decisionContent,
   generateKeypair,
   validateImpactPreviewWire,
@@ -302,6 +303,7 @@ describe("W53 a16 real-engine impact preview, submit, freshness and sync", () =>
       setting: SETTING,
       value: "3",
       unit: "hours",
+      expectedRevision: currentImpactRevisionForEngine(engine, SCOPE),
       validAt: CORRECTION,
       invalidAt: WINDOW_END,
       actorId: fixture.reviewer.principalId,
@@ -328,23 +330,66 @@ describe("W53 a16 real-engine impact preview, submit, freshness and sync", () =>
       scopeId: SCOPE,
       mutationKind: "archiving",
       target: "ev:request-trailhead",
+      subject: SUBJECT,
+      setting: SETTING,
+      expectedRevision: currentImpactRevisionForEngine(engine, SCOPE),
       actorId: fixture.reviewer.principalId,
     });
     const cancelAudit = engine.listAuditEntries(SCOPE).length;
     const cancelResult = engine.cancelImpactPreview(cancelledPreview.previewId, fixture.reviewer.principalId);
     expect(cancelResult).toMatchObject({ ok: true, wrote: false, statusKey: "status.cancelled" });
     expect(engine.listAuditEntries(SCOPE).length).toBe(cancelAudit);
-    const afterCancel = engine.confirmImpact(cancelledPreview.previewId, fixture.reviewer);
+    const afterCancel = engine.confirmImpact(
+      {
+        previewId: cancelledPreview.previewId,
+        scopeId: SCOPE,
+        mutationKind: "archiving",
+        targetId: "ev:request-trailhead",
+        subject: SUBJECT,
+        setting: SETTING,
+        expectedRevision: cancelledPreview.revision,
+        actorId: fixture.reviewer.principalId,
+      },
+      fixture.reviewer,
+    );
     expect(afterCancel.ok).toBe(false);
     if (!afterCancel.ok) expect(afterCancel.code).toBe("impact.preview_cancelled");
 
-    const confirmed = engine.confirmImpact(preview.previewId, fixture.reviewer);
+    const confirmed = engine.confirmImpact(
+      {
+        previewId: preview.previewId,
+        scopeId: SCOPE,
+        mutationKind: "correction",
+        targetId: fixture.oldEvidenceId,
+        subject: SUBJECT,
+        setting: SETTING,
+        value: "3",
+        unit: "hours",
+        expectedRevision: preview.revision,
+        actorId: fixture.reviewer.principalId,
+      },
+      fixture.reviewer,
+    );
     expect(confirmed.ok).toBe(true);
     if (!confirmed.ok) throw new Error(`confirm failed ${confirmed.code}`);
     expect(confirmed.wrote).toBe(true);
     const audits = engine.listAuditEntries(SCOPE).slice(-4).map((entry) => entry.entryType);
     expect(audits).toEqual(["evidence.record", "belief.retract", "belief.assert", "belief.approve"]);
-    const double = engine.confirmImpact(preview.previewId, fixture.reviewer);
+    const double = engine.confirmImpact(
+      {
+        previewId: preview.previewId,
+        scopeId: SCOPE,
+        mutationKind: "correction",
+        targetId: fixture.oldEvidenceId,
+        subject: SUBJECT,
+        setting: SETTING,
+        value: "3",
+        unit: "hours",
+        expectedRevision: preview.revision,
+        actorId: fixture.reviewer.principalId,
+      },
+      fixture.reviewer,
+    );
     expect(double.ok).toBe(false);
     if (!double.ok) expect(double.code).toBe("impact.preview_already_submitted");
     const verified = engine.verifyAuditChain();
@@ -401,6 +446,7 @@ describe("W53 a16 real-engine impact preview, submit, freshness and sync", () =>
       setting: SETTING,
       value: "3",
       unit: "hours",
+      expectedRevision: currentImpactRevisionForEngine(engine, SCOPE),
       validAt: CORRECTION,
       invalidAt: WINDOW_END,
       actorId: fixture.reviewer.principalId,
@@ -414,7 +460,21 @@ describe("W53 a16 real-engine impact preview, submit, freshness and sync", () =>
       fixture.author,
     );
     const auditBefore = engine.listAuditEntries(SCOPE).length;
-    const stale = engine.confirmImpact(preview.previewId, fixture.reviewer);
+    const stale = engine.confirmImpact(
+      {
+        previewId: preview.previewId,
+        scopeId: SCOPE,
+        mutationKind: "correction",
+        targetId: fixture.oldEvidenceId,
+        subject: SUBJECT,
+        setting: SETTING,
+        value: "3",
+        unit: "hours",
+        expectedRevision: preview.revision,
+        actorId: fixture.reviewer.principalId,
+      },
+      fixture.reviewer,
+    );
     expect(stale.ok).toBe(false);
     if (!stale.ok) expect(stale.code).toBe("impact.preview_stale");
     expect(engine.listAuditEntries(SCOPE).length).toBe(auditBefore);
@@ -441,6 +501,7 @@ describe("W53 a16 real-engine impact preview, submit, freshness and sync", () =>
       target: fixture.oldEvidenceId,
       subject: SUBJECT,
       setting: SETTING,
+      expectedRevision: currentImpactRevisionForEngine(engine, SCOPE),
       actorId: fixture.reviewer.principalId,
       producerId: fixture.author.principalId,
       approved: true,
@@ -461,12 +522,25 @@ describe("W53 a16 real-engine impact preview, submit, freshness and sync", () =>
       evidenceId: ev.id,
       subject: "subject:only",
       setting: "setting:only",
+      expectedRevision: currentImpactRevisionForEngine(agentEngine, SCOPE),
       actorId: agent.principalId,
       producerId: agent.principalId,
       approved: true,
     });
     const auditsBeforeForget = agentEngine.listAuditEntries(SCOPE).length;
-    const forgetConfirm = agentEngine.confirmImpact(forgetPreview.previewId, agent);
+    const forgetConfirm = agentEngine.confirmImpact(
+      {
+        previewId: forgetPreview.previewId,
+        scopeId: SCOPE,
+        mutationKind: "forget",
+        targetId: ev.id,
+        subject: "subject:only",
+        setting: "setting:only",
+        expectedRevision: forgetPreview.revision,
+        actorId: agent.principalId,
+      },
+      agent,
+    );
     expect(forgetConfirm.ok).toBe(false);
     if (!forgetConfirm.ok) expect(["impact.preview_forbidden", "approval.self"]).toContain(forgetConfirm.code);
     expect(agentEngine.listAuditEntries(SCOPE).length).toBe(auditsBeforeForget);
@@ -488,6 +562,7 @@ describe("W53 a16 real-engine impact preview, submit, freshness and sync", () =>
             target: fixture.oldEvidenceId,
             subject: SUBJECT,
             setting: SETTING,
+            expectedRevision: currentImpactRevisionForEngine(engine, SCOPE),
             actorId: fixture.reviewer.principalId,
           }),
         }),
@@ -503,6 +578,12 @@ describe("W53 a16 real-engine impact preview, submit, freshness and sync", () =>
           headers: { "content-type": "application/json" },
           body: JSON.stringify({
             previewId: previewBody.preview.previewId,
+            scopeId: SCOPE,
+            mutationKind: "archiving",
+            targetId: fixture.oldEvidenceId,
+            subject: SUBJECT,
+            setting: SETTING,
+            expectedRevision: previewBody.preview.revision,
             actorId: fixture.reviewer.principalId,
           }),
         }),
@@ -519,12 +600,26 @@ describe("W53 a16 real-engine impact preview, submit, freshness and sync", () =>
         target: fixture.oldEvidenceId,
         subject: SUBJECT,
         setting: SETTING,
+        expectedRevision: currentImpactRevisionForEngine(engine, SCOPE),
         validAt: CORRECTION,
         actorId: fixture.reviewer.principalId,
         producerId: fixture.author.principalId,
       });
       expect(validateImpactPreviewWire(revokePreview)).toEqual([]);
-      const revoke = engine.confirmImpact(revokePreview.previewId, fixture.reviewer);
+      const revoke = engine.confirmImpact(
+        {
+          previewId: revokePreview.previewId,
+          scopeId: SCOPE,
+          mutationKind: "revocation",
+          targetId: fixture.oldEvidenceId,
+          subject: SUBJECT,
+          setting: SETTING,
+          expectedRevision: revokePreview.revision,
+          actorId: fixture.reviewer.principalId,
+          producerId: fixture.author.principalId,
+        },
+        fixture.reviewer,
+      );
       expect(revoke.ok).toBe(true);
       const afterRevoke = await engine.recall({
         scopeId: SCOPE,
@@ -650,6 +745,7 @@ describe("W53 a16 real-engine impact preview, submit, freshness and sync", () =>
       evidenceId: record.id,
       subject: "project:alpha",
       setting: "workshop",
+      expectedRevision: currentImpactRevisionForEngine(engineA, scope),
       actorId: reviewerA.principalId,
       producerId: signerA.principalId,
     });
@@ -660,7 +756,20 @@ describe("W53 a16 real-engine impact preview, submit, freshness and sync", () =>
     expect(preview.effects.acknowledgedCopies).toEqual([]);
     expect(preview.affected.syncCopies.length).toBeGreaterThan(0);
 
-    const confirmed = engineA.confirmImpact(preview.previewId, reviewerA);
+    const confirmed = engineA.confirmImpact(
+      {
+        previewId: preview.previewId,
+        scopeId: scope,
+        mutationKind: "forget",
+        targetId: record.id,
+        subject: "project:alpha",
+        setting: "workshop",
+        expectedRevision: preview.revision,
+        actorId: reviewerA.principalId,
+        producerId: signerA.principalId,
+      },
+      reviewerA,
+    );
     expect(confirmed.ok).toBe(true);
     if (!confirmed.ok) throw new Error(confirmed.code);
     // Offline B misses the tombstone; preview still reports unknown_offline.
@@ -672,6 +781,7 @@ describe("W53 a16 real-engine impact preview, submit, freshness and sync", () =>
       evidenceId: record.id,
       subject: "project:alpha",
       setting: "workshop",
+      expectedRevision: currentImpactRevisionForEngine(engineA, scope),
       actorId: signerA.principalId,
       producerId: signerA.principalId,
     });
@@ -692,6 +802,7 @@ describe("W53 a16 real-engine impact preview, submit, freshness and sync", () =>
       evidenceId: record.id,
       subject: "project:alpha",
       setting: "workshop",
+      expectedRevision: currentImpactRevisionForEngine(engineA, scope),
       actorId: signerA.principalId,
       producerId: signerA.principalId,
     });
@@ -723,6 +834,7 @@ describe("W53 a16 real-engine impact preview, submit, freshness and sync", () =>
         setting: SETTING,
         value: "3",
         unit: "hours",
+        expectedRevision: currentImpactRevisionForEngine(engine, SCOPE),
         validAt: CORRECTION,
         invalidAt: WINDOW_END,
         actorId: fixture.reviewer.principalId,
@@ -735,8 +847,15 @@ describe("W53 a16 real-engine impact preview, submit, freshness and sync", () =>
       try {
         await http.confirmImpact({
           previewId: preview.previewId,
-          actorId: fixture.reviewer.principalId,
           scopeId: SCOPE,
+          mutationKind: "correction",
+          targetId: fixture.oldEvidenceId,
+          subject: SUBJECT,
+          setting: SETTING,
+          value: "3",
+          unit: "hours",
+          expectedRevision: preview.revision,
+          actorId: fixture.reviewer.principalId,
         });
       } catch (caught) {
         error = caught;
@@ -752,6 +871,7 @@ describe("W53 a16 real-engine impact preview, submit, freshness and sync", () =>
         setting: SETTING,
         value: "3",
         unit: "hours",
+        expectedRevision: currentImpactRevisionForEngine(engine, SCOPE),
         validAt: CORRECTION,
         invalidAt: WINDOW_END,
         actorId: fixture.reviewer.principalId,
@@ -759,8 +879,15 @@ describe("W53 a16 real-engine impact preview, submit, freshness and sync", () =>
       });
       const confirmed = await http.confirmImpact({
         previewId: preview2.previewId,
-        actorId: fixture.reviewer.principalId,
         scopeId: SCOPE,
+        mutationKind: "correction",
+        targetId: fixture.oldEvidenceId,
+        subject: SUBJECT,
+        setting: SETTING,
+        value: "3",
+        unit: "hours",
+        expectedRevision: preview2.revision,
+        actorId: fixture.reviewer.principalId,
       });
       expect(confirmed.ok).toBe(true);
       expect(confirmed.wrote).toBe(true);
@@ -783,6 +910,9 @@ describe("W53 a16 real-engine impact preview, submit, freshness and sync", () =>
           scopeId: "scope:sdk",
           mutationKind: "archiving",
           target: record.id,
+          subject: "subject:sdk",
+          setting: "setting:sdk",
+          expectedRevision: currentImpactRevisionForEngine(local.engine, "scope:sdk"),
           actorId: local.identity.principalId,
           producerId: local.identity.principalId,
         });
@@ -791,6 +921,11 @@ describe("W53 a16 real-engine impact preview, submit, freshness and sync", () =>
           previewId: localPreview.previewId,
           actorId: local.identity.principalId,
           scopeId: "scope:sdk",
+          mutationKind: "archiving",
+          targetId: record.id,
+          subject: "subject:sdk",
+          setting: "setting:sdk",
+          expectedRevision: localPreview.revision,
         });
         expect(localConfirm.ok).toBe(true);
         const firstRead = await local.firstReadImpact({
@@ -824,6 +959,7 @@ describe("W53 a16 real-engine impact preview, submit, freshness and sync", () =>
             target: fixture.oldBeliefId,
             subject: SUBJECT,
             setting: SETTING,
+            expectedRevision: currentImpactRevisionForEngine(engine, SCOPE),
             invalidAt: WINDOW_END,
             actorId: fixture.reviewer.principalId,
           }),
@@ -836,7 +972,16 @@ describe("W53 a16 real-engine impact preview, submit, freshness and sync", () =>
         new Request(`http://localhost/v1/impact/confirm?scope=${encodeURIComponent(SCOPE)}`, {
           method: "POST",
           headers: { "content-type": "application/json" },
-          body: JSON.stringify({ previewId: expiryBody.preview.previewId, actorId: fixture.reviewer.principalId }),
+          body: JSON.stringify({
+            previewId: expiryBody.preview.previewId,
+            scopeId: SCOPE,
+            mutationKind: "expiry",
+            targetId: fixture.oldBeliefId,
+            subject: SUBJECT,
+            setting: SETTING,
+            expectedRevision: expiryBody.preview.revision,
+            actorId: fixture.reviewer.principalId,
+          }),
         }),
       );
       expect(expiryConfirm.status).toBe(200);
@@ -851,6 +996,7 @@ describe("W53 a16 real-engine impact preview, submit, freshness and sync", () =>
             evidenceId: fixture.oldEvidenceId,
             subject: SUBJECT,
             setting: SETTING,
+            expectedRevision: currentImpactRevisionForEngine(engine, SCOPE),
             actorId: fixture.reviewer.principalId,
           }),
         }),
@@ -867,6 +1013,12 @@ describe("W53 a16 real-engine impact preview, submit, freshness and sync", () =>
           headers: { "content-type": "application/json" },
           body: JSON.stringify({
             previewId: forgetBody.preview.previewId,
+            scopeId: SCOPE,
+            mutationKind: "forget",
+            targetId: fixture.oldEvidenceId,
+            subject: SUBJECT,
+            setting: SETTING,
+            expectedRevision: forgetBody.preview.revision,
             actorId: fixture.reviewer.principalId,
           }),
         }),

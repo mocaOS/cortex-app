@@ -107,6 +107,8 @@ export const SHARED_DEFS: JsonSchema = {
       },
       sourceUri: { type: "string" },
       contentHash: { type: "string" },
+      revision: { type: "string" },
+      revisionStatus: { type: "string" },
       page: { type: "integer", minimum: 1 },
       pageEnd: { type: "integer", minimum: 1 },
       headingPath: { type: "array", items: { type: "string" } },
@@ -133,7 +135,7 @@ export const SHARED_DEFS: JsonSchema = {
     additionalProperties: false,
     properties: {
       evidence_id: { type: "string" },
-      quote: { type: "string", minLength: 1, maxLength: 2000 },
+      quote: { type: ["string", "null"], minLength: 1, maxLength: 2000 },
       quote_digest: { type: "string", pattern: "^[0-9a-f]{64}$" },
       verified_at: { type: ["string", "null"], format: "date-time" },
       offset: { type: ["integer", "null"], minimum: 0 },
@@ -226,6 +228,10 @@ export const SHARED_DEFS: JsonSchema = {
         additionalProperties: false,
       },
       instruction: { const: false },
+      authoritative: { type: "boolean" },
+      provenance: { enum: ["authoritative", "caller_simulation"] },
+      mode: { enum: ["authoritative", "simulation"] },
+      simulation: { type: "boolean" },
     },
     additionalProperties: false,
   },
@@ -443,10 +449,10 @@ const assertInput = z
       )
       .min(1)
       .max(64),
-    quotes: z
-      .array(z.object({ evidence_id: z.string(), quote: z.string().min(1).max(2000) }).strict())
-      .max(32)
-      .optional(),
+    // Shape validation for quote objects runs in the handler through the
+    // frozen canonical validator so bare strings / empty quotes / missing
+    // evidence ids report their explicit issue codes.
+    quotes: z.unknown().optional(),
     entities: z
       .array(
         z
@@ -509,7 +515,7 @@ const forgetInput = z
 
 const graphInput = z
   .object({
-    mode: z.enum(["entity", "neighborhood", "why", "contested", "stats", "audit"]),
+    mode: z.enum(["entity", "neighborhood", "why", "contested", "stats", "audit", "paths"]),
     scope_id: readScopeId.optional(),
     scope_ids: readScopeIds.optional(),
     entity: z.string().max(200).optional(),
@@ -519,8 +525,73 @@ const graphInput = z
     min_standing: z.enum(["proposed", "corroborated", "accepted"]).optional(),
     as_of_valid: z.string().nullable().optional(),
     limit: z.number().int().min(1).max(500).optional(),
+    from: z.string().min(1).max(400).optional(),
+    to: z.string().min(1).max(400).optional(),
+    max_hops: z.number().int().min(1).max(4).optional(),
+    max_fanout: z.number().int().min(1).max(64).optional(),
+    max_paths: z.number().int().min(1).max(64).optional(),
+    deadline_ms: z.number().int().min(1).max(10_000).optional(),
+    include_weak: z.boolean().optional(),
+    damping: z.number().min(0).max(0.999999).optional(),
+    min_graph_nodes: z.number().int().min(0).max(1_000_000).optional(),
+    min_mention_coverage: z.number().min(0).max(1).optional(),
   })
   .strict();
+
+const evidencePathEdgeSchema = {
+  type: "object",
+  required: ["from", "predicate", "to", "edgeClass", "evidenceId", "locator", "quote"],
+  additionalProperties: true,
+  properties: {
+    from: { type: "string" },
+    predicate: { type: "string" },
+    to: { type: "string" },
+    edgeClass: {
+      enum: ["explicit_decision_binding", "typed_code", "typed_ontology", "weak_cooccurrence"],
+    },
+    evidenceId: { type: "string" },
+    locator: { type: "object", additionalProperties: true },
+    quote: { type: "string" },
+  },
+} as const;
+
+const evidencePathSchema = {
+  type: "object",
+  required: [
+    "nodes",
+    "edges",
+    "hops",
+    "supportScore",
+    "minEdgeWeight",
+    "weakestEdgeClass",
+    "evidenceIds",
+    "grantsAuthority",
+    "authorityBasis",
+    "authorityEvidenceIds",
+  ],
+  additionalProperties: true,
+  properties: {
+    nodes: { type: "array", items: { type: "string" } },
+    edges: { type: "array", items: evidencePathEdgeSchema },
+    hops: { type: "integer" },
+    supportScore: { type: "number" },
+    minEdgeWeight: { type: "number" },
+    weakestEdgeClass: {
+      type: ["string", "null"],
+      enum: [
+        "explicit_decision_binding",
+        "typed_code",
+        "typed_ontology",
+        "weak_cooccurrence",
+        null,
+      ],
+    },
+    evidenceIds: { type: "array", items: { type: "string" } },
+    grantsAuthority: { type: "boolean" },
+    authorityBasis: { enum: ["explicit_decision_binding", "none"] },
+    authorityEvidenceIds: { type: "array", items: { type: "string" } },
+  },
+} as const;
 
 // ---------------------------------------------------------------------------
 // cortex_recall
@@ -552,6 +623,7 @@ const resolutionRequestInput = z
         ambiguousSubject: z.boolean().optional(),
         aliases: z.record(z.string()).optional(),
         allowedEvidenceIds: z.array(z.string()).max(200).optional(),
+        simulation: z.boolean().optional(),
       })
       .passthrough()
       .optional(),
@@ -560,6 +632,10 @@ const resolutionRequestInput = z
     projectId: z.string().max(200).optional(),
     ambiguousSubject: z.boolean().optional(),
     aliases: z.record(z.string()).optional(),
+    simulation: z.boolean().optional(),
+    policies: z.array(z.unknown()).optional(),
+    coverage: z.unknown().optional(),
+    registers: z.array(z.unknown()).optional(),
   })
   .strict();
 
@@ -596,10 +672,15 @@ const recallInput = z
     include_beliefs: z.boolean().optional(),
     watch_cursor: z.string().optional(),
     explain: z.boolean().optional(),
+    evidence_only: z.boolean().optional(),
+    include_neighbors: z.boolean().optional(),
+    ablation: z.record(z.boolean()).optional(),
     rerank: z.boolean().optional(),
     source_prefix: z.string().min(1).max(512).optional(),
     include_source_prefixes: z.array(z.string().min(1).max(512)).max(200).optional(),
     exclude_source_prefixes: z.array(z.string().min(1).max(512)).max(200).optional(),
+    budget: z.enum(["low", "mid", "high"]).optional(),
+    deadline_ms: z.number().int().min(0).max(60_000).optional(),
   })
   .strict();
 
@@ -1067,7 +1148,7 @@ export const TOOL_DEFINITIONS: readonly ToolDefinition[] = [
     name: "cortex_graph",
     title: "Inspect the knowledge graph",
     description:
-      "Read-only, scope-filtered graph inspection; `mode` picks the view and each mode has required companions. entity → `entity` (substring of a normalized name) returns the node and its belief ids; accepts `scope_id: \"*\"` or `scope_ids` and merges matching entities across every authorized scope. neighborhood → `entity` plus optional `depth` 1–3 and `limit` returns the surrounding entity/belief nodes and relation edges. why → `belief_id` returns the full derivation tree down to evidence. contested → no companion; groups contested beliefs by claim_key. stats → no companion; scope counters, accepting `scope_id: \"*\"` or `scope_ids` and aggregating across them. audit → no companion; verifies the Ed25519 audit chain. `entity` and `stats` default to every authorized scope; `why`, `neighborhood`, `contested` and `audit` are strictly single-scope. Optional `kind`, `min_standing` and `as_of_valid` narrow which beliefs entity, neighborhood, why and contested return.",
+      "Read-only, scope-filtered graph inspection; `mode` picks the view and each mode has required companions. entity → `entity` (substring of a normalized name) returns the node and its belief ids; accepts `scope_id: \"*\"` or `scope_ids` and merges matching entities across every authorized scope. neighborhood → `entity` plus optional `depth` 1–3 and `limit` returns the surrounding entity/belief nodes and relation edges. why → `belief_id` returns the full derivation tree down to evidence. contested → no companion; groups contested beliefs by claim_key. stats → no companion; scope counters, accepting `scope_id: \"*\"` or `scope_ids` and aggregating across them. audit → no companion; verifies the Ed25519 audit chain. paths → `from` and `to` node ids/names returns bounded ordered edge-citing proof paths up to `max_hops` 1–4 over projected code/decision edges and ontology/co-occurrence relations, separating `weak_cooccurrence` from typed classes and never granting authority from graph inference (`ppr_skipped: \"graph_starved\"` on genuinely sparse graphs). `entity` and `stats` default to every authorized scope; `why`, `neighborhood`, `contested`, `audit` and `paths` are strictly single-scope. Optional `kind`, `min_standing` and `as_of_valid` narrow which beliefs entity, neighborhood, why and contested return.",
     annotations: {
       title: "Inspect the knowledge graph",
       readOnlyHint: true,
@@ -1081,9 +1162,9 @@ export const TOOL_DEFINITIONS: readonly ToolDefinition[] = [
       additionalProperties: false,
       properties: {
         mode: {
-          enum: ["entity", "neighborhood", "why", "contested", "stats", "audit"],
+          enum: ["entity", "neighborhood", "why", "contested", "stats", "audit", "paths"],
           description:
-            "entity | neighborhood | why | contested | stats | audit — see the tool description for the companion each mode needs.",
+            "entity | neighborhood | why | contested | stats | audit | paths — see the tool description for the companion each mode needs.",
         },
         scope_id: readScopeIdSchema,
         scope_ids: readScopeIdsSchema,
@@ -1126,6 +1207,64 @@ export const TOOL_DEFINITIONS: readonly ToolDefinition[] = [
           maximum: 500,
           default: 50,
           description: "Maximum nodes / contested groups / chain hops returned (default 50).",
+        },
+        from: {
+          type: "string",
+          minLength: 1,
+          maxLength: 400,
+          description: "Required for mode=paths: source node id or entity/symbol name.",
+        },
+        to: {
+          type: "string",
+          minLength: 1,
+          maxLength: 400,
+          description: "Required for mode=paths: target node id or entity/symbol name.",
+        },
+        max_hops: {
+          type: "integer",
+          minimum: 1,
+          maximum: 4,
+          description: "Hop cap for mode=paths (1–4, default 4).",
+        },
+        max_fanout: {
+          type: "integer",
+          minimum: 1,
+          maximum: 64,
+          description: "Per-node edge fanout cap for mode=paths (default 8).",
+        },
+        max_paths: {
+          type: "integer",
+          minimum: 1,
+          maximum: 64,
+          description: "Returned path cap per ranking for mode=paths (default 8).",
+        },
+        deadline_ms: {
+          type: "integer",
+          minimum: 1,
+          maximum: 10000,
+          description: "Wall-clock deadline for mode=paths in milliseconds (default 50).",
+        },
+        include_weak: {
+          type: "boolean",
+          description: "Include weak_cooccurrence edges in mode=paths candidates (default true).",
+        },
+        damping: {
+          type: "number",
+          minimum: 0,
+          maximum: 0.999999,
+          description: "OB-14 PPR damping for mode=paths (default 0.5).",
+        },
+        min_graph_nodes: {
+          type: "integer",
+          minimum: 0,
+          maximum: 1000000,
+          description: "Sparse-graph guard minimum live nodes for mode=paths PPR (default 64).",
+        },
+        min_mention_coverage: {
+          type: "number",
+          minimum: 0,
+          maximum: 1,
+          description: "Sparse-graph guard minimum mention coverage for mode=paths PPR (default 0.05).",
         },
       },
     },
@@ -1205,6 +1344,19 @@ export const TOOL_DEFINITIONS: readonly ToolDefinition[] = [
             failures: { type: "array", items: { type: "string" } },
           },
         },
+        path_from: { type: "array", items: { type: "string" } },
+        path_to: { type: "array", items: { type: "string" } },
+        paths: { type: "array", items: evidencePathSchema },
+        shortest_path: { oneOf: [evidencePathSchema, { type: "null" }] },
+        shortest_paths: { type: "array", items: evidencePathSchema },
+        highest_support_paths: { type: "array", items: evidencePathSchema },
+        ppr: { type: "object", additionalProperties: true },
+        ppr_skipped: { enum: ["graph_starved"] },
+        graph_starved: { type: "boolean" },
+        damping: { type: "number" },
+        tolerance: { type: "number" },
+        max_iterations: { type: "integer" },
+        path_stats: { type: "object", additionalProperties: true },
         truncated: { type: "boolean" },
       },
     }),
@@ -1240,15 +1392,15 @@ export const TOOL_DEFINITIONS: readonly ToolDefinition[] = [
           type: "integer",
           minimum: 1,
           maximum: 50,
-          default: 10,
-          description: "Maximum items returned (1–50, default 10).",
+          default: 8,
+          description: "Maximum items returned (1–50, default 8).",
         },
         max_tokens: {
           type: "integer",
           minimum: 200,
           maximum: 32000,
-          default: 4000,
-          description: "Token budget for the recalled context (200–32000, default 4000).",
+          default: 2000,
+          description: "Token budget for the recalled context (200–32000, default 2000).",
         },
         kinds: {
           type: "array",
@@ -1298,7 +1450,26 @@ export const TOOL_DEFINITIONS: readonly ToolDefinition[] = [
         explain: {
           type: "boolean",
           default: false,
-          description: "Include per-arm scoring detail in the response.",
+          description:
+            "Include bounded content-free explanation diagnostics, including the retrieval stage trace, in the response.",
+        },
+        evidence_only: {
+          type: "boolean",
+          default: false,
+          description:
+            "Return only exact immutable evidence passages whose locators independently verify (derived beliefs and unverified citations omitted).",
+        },
+        include_neighbors: {
+          type: "boolean",
+          default: false,
+          description:
+            "Opt-in adjacent sibling passage expansion: attach immediate active in-scope sibling chunks (chunkIndex - 1, chunkIndex + 1) from the same multi-chunk sourceUri as clearly labelled neighbor_context with exact verified locators, packed atomically from leftover maxTokens budget.",
+        },
+        ablation: {
+          type: "object",
+          additionalProperties: { type: "boolean" },
+          description:
+            "Optional per-request retrieval-lever ablation flags (absent runs tuned defaults; false disables one lever for this request).",
         },
         rerank: {
           type: "boolean",
@@ -1326,6 +1497,18 @@ export const TOOL_DEFINITIONS: readonly ToolDefinition[] = [
           items: { type: "string", minLength: 1, maxLength: 512 },
           description:
             "Drop any item whose evidence source or any citation source matches one of these prefixes; exclude always wins.",
+        },
+        budget: {
+          enum: ["low", "mid", "high"],
+          description:
+            "Optional bounded-work preset mapping deterministically onto candidate, hop and rerank caps with a default deadline.",
+        },
+        deadline_ms: {
+          type: "integer",
+          minimum: 0,
+          maximum: 60000,
+          description:
+            "Optional end-to-end recall deadline in milliseconds (0–60000). Expired/aborted reads return a typed honest degraded result, never a stale cache value.",
         },
         resolution: {
           type: "object",
@@ -1357,6 +1540,10 @@ export const TOOL_DEFINITIONS: readonly ToolDefinition[] = [
             projectId: { type: "string", maxLength: 200 },
             ambiguousSubject: { type: "boolean" },
             aliases: { type: "object", additionalProperties: { type: "string" } },
+            simulation: { type: "boolean" },
+            policies: { type: "array", items: { type: "object" } },
+            coverage: { type: "object" },
+            registers: { type: "array", items: { type: "object" } },
           },
         },
       },
@@ -1390,10 +1577,65 @@ export const TOOL_DEFINITIONS: readonly ToolDefinition[] = [
           },
         },
         next_watch_cursor: { type: ["string", "null"] },
+        explanation: {
+          type: "object",
+          description:
+            "Bounded content-free explanation diagnostics when `explain` is true (gate eligibility, sufficiency, stage trace).",
+          additionalProperties: true,
+        },
+        stage_trace: {
+          type: "object",
+          description:
+            "Content-free Wave 59 retrieval stage trace when `explain` is true.",
+          additionalProperties: true,
+        },
+        defaultSufficiency: { type: "object", additionalProperties: true },
+        degraded: { type: "boolean" },
+        incomplete_reason: { enum: ["deadline_exceeded", "aborted"] },
+        queue_wait_ms: { type: "number" },
+        stages_completed: { type: "array", items: { type: "string" } },
+        served_stale: { const: false },
         resolution: { $ref: "#/$defs/Resolution" },
         resolutionSubject: { type: "string" },
         resolutionCandidateIds: { type: "array", maxItems: 40, items: { type: "string" } },
         resolutionTelemetry: { $ref: "#/$defs/ResolutionFetchTelemetry" },
+        authoritative: { type: "boolean" },
+        provenance: { enum: ["authoritative", "caller_simulation"] },
+        mode: { enum: ["authoritative", "simulation"] },
+        clarification_needed: { type: ["object", "null"], additionalProperties: true },
+        living_blocks: { type: ["object", "null"], additionalProperties: true },
+        qfsr: { type: ["object", "null"], additionalProperties: true },
+        diagnostics: {
+          type: "object",
+          required: [
+            "mode",
+            "simulation",
+            "authoritative",
+            "provenance",
+            "strippedOverrides",
+            "simulationOverrides",
+          ],
+          additionalProperties: false,
+          properties: {
+            mode: { enum: ["authoritative", "simulation"] },
+            simulation: { type: "boolean" },
+            authoritative: { type: "boolean" },
+            provenance: { enum: ["authoritative", "caller_simulation"] },
+            strippedOverrides: { type: "array", items: { type: "string" } },
+            simulationOverrides: { type: "array", items: { type: "string" } },
+            ingress: { type: "string" },
+          },
+        },
+        simulation: {
+          type: "object",
+          required: ["nonAuthoritative", "provenance", "callerOverrides"],
+          additionalProperties: false,
+          properties: {
+            nonAuthoritative: { const: true },
+            provenance: { const: "caller_simulation" },
+            callerOverrides: { type: "array", items: { type: "string" } },
+          },
+        },
       },
     }),
     input: recallInput,

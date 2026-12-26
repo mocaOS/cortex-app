@@ -162,6 +162,17 @@ export function renderToolsMarkdown(): string {
       "the event is a URI, never the graph, so subscribers re-read with fresh cache hints.",
   );
   lines.push("");
+  lines.push("## Compact projections");
+  lines.push("");
+  lines.push(
+    "`tools/list` prunes each schema's `$defs` to its exact transitive `$ref` closure " +
+      "(standard <= 58 KB for all eight tools). Pass `compact: true` in `tools/list` params, " +
+      "`x-cortex-mcp-compact: true`, or `cortex-mcp --compact` for the <= 30 KB compact " +
+      "projection with concise single-line descriptions and identical validation semantics. " +
+      "`cortex_recall` accepts `compact: true` (or the same header/flag) for a single-copy " +
+      "response under an all-in serialized UTF-8/4 token budget.",
+  );
+  lines.push("");
   lines.push("## Error codes");
   lines.push("");
   lines.push("Tool failures return `isError: true` with a structured body:");
@@ -169,7 +180,13 @@ export function renderToolsMarkdown(): string {
   lines.push("```json");
   lines.push(
     JSON.stringify(
-      { code: "<code>", reason: "<human reason>", retryable: false, details: {} },
+      {
+        code: "<code>",
+        message: "<human message>",
+        recoveryHint: "<actionable repair hint>",
+        retryable: false,
+        details: {},
+      },
       null,
       2,
     ),
@@ -205,7 +222,7 @@ export function renderToolsMarkdown(): string {
   return lines.join("\n");
 }
 
-if (import.meta.main) {
+if (import.meta.main && /generate-tools-doc\.ts$/u.test(new URL(import.meta.url).pathname)) {
   const target = new URL("../TOOLS.md", import.meta.url);
   writeFileSync(target, renderToolsMarkdown(), "utf8");
   process.stdout.write(`wrote ${target.pathname}\n`);

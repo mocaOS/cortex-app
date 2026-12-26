@@ -150,6 +150,7 @@ export function httpStatusForCode(code: string): number {
   if (code === "pdf.pdftotext_failed") return 502;
   if (code === "method_not_allowed") return 405;
   if (code === "not_found") return 404;
+  if (code === "scope.ambiguous_private") return 409;
   if (code === "internal_error") return 500;
   // Upstream forges/connectors answered, but with a server-side failure.
   if (
@@ -219,6 +220,19 @@ export function httpStatusForCode(code: string): number {
     return 400;
   }
   if (/^(approval\.|gateway\.|principal\.)/u.test(code)) return 403;
+  if (
+    code === "decision.evidence_not_found" ||
+    code === "decision.grant_not_found"
+  ) {
+    return 404;
+  }
+  if (
+    code.startsWith("decision.") ||
+    code.startsWith("register.") ||
+    code.startsWith("policy.")
+  ) {
+    return 400;
+  }
   if (/\.not_found$/u.test(code) || code === "quote_not_found") return 404;
   if (
     /^(tombstone_blocked|work_order\.already_claimed|work_order\.not_lease_owner|supersede\.|sync\.invalid_signature)/u.test(

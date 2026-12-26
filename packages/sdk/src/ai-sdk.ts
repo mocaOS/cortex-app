@@ -85,10 +85,50 @@ export interface CortexRecallToolArgs {
   rerank?: boolean;
 }
 
+/** One normalized verified/legacy citation preserved by the recall tool. */
+export interface CortexRecallCitation {
+  evidenceId: string;
+  quote?: string | null;
+  quoteDigest?: string | null;
+  verifiedAt?: string | null;
+  sourceUri?: string | null;
+}
+
+function firstNonEmptyCitationString(
+  record: Record<string, unknown>,
+  keys: readonly string[],
+): string | null {
+  for (const key of keys) {
+    const value = record[key];
+    if (typeof value === "string" && value.length > 0) return value;
+  }
+  return null;
+}
+
+function normalizeRecallToolCitation(value: unknown): CortexRecallCitation {
+  const record =
+    value !== null && typeof value === "object" && !Array.isArray(value)
+      ? (value as Record<string, unknown>)
+      : {};
+  const rawQuote = record["quote"];
+  return {
+    evidenceId:
+      firstNonEmptyCitationString(record, ["evidenceId", "evidence_id", "id"]) ?? "",
+    quote:
+      typeof rawQuote === "string" && rawQuote.trim().length > 0 ? rawQuote : null,
+    quoteDigest: firstNonEmptyCitationString(record, ["quoteDigest", "quote_digest"]),
+    verifiedAt: firstNonEmptyCitationString(record, ["verifiedAt", "verified_at"]),
+    sourceUri: firstNonEmptyCitationString(record, ["sourceUri", "source_uri"]),
+  };
+}
+
 /** Result returned by `cortex_recall`; `nothing_known` is reported, never hidden. */
 export interface CortexRecallToolResult {
   status: "ok" | "nothing_known";
   abstentionReason?: string;
+  clarificationNeeded?: ProfileRecallResult["clarificationNeeded"];
+  livingBlocks?: ProfileRecallResult["livingBlocks"];
+  legacyServerMode?: ProfileRecallResult["legacyServerMode"];
   items: Array<{
     id: string;
     type: "evidence" | "belief";
@@ -103,6 +143,8 @@ export interface CortexRecallToolResult {
     locator?: EvidenceLocator;
     /** Compact citation label derived from `locator`. */
     locatorLabel?: string;
+    /** Verified/legacy source citations preserved from recall. */
+    citations?: CortexRecallCitation[];
   }>;
   /** Data-fenced context block, or `""` on abstention. */
   context: string;
@@ -395,20 +437,35 @@ export function createCortexTools(
         ...(recalled.abstentionReason !== undefined
           ? { abstentionReason: recalled.abstentionReason }
           : {}),
-        items: recalled.items.map((item) => ({
-          id: item.id,
-          type: item.type,
-          content: item.content,
-          score: item.score,
-          integrity: item.integrity,
-          ...(item.sourceUri !== undefined ? { sourceUri: item.sourceUri } : {}),
-          ...(item.standing !== undefined ? { standing: item.standing } : {}),
-          ...(item.claimKey !== undefined ? { claimKey: item.claimKey } : {}),
-          recordedAt: item.recordedAt,
-          ...(item.locator !== undefined
-            ? { locator: item.locator, locatorLabel: formatEvidenceLocator(item.locator) }
-            : {}),
-        })),
+        ...(recalled.clarificationNeeded !== undefined
+          ? { clarificationNeeded: recalled.clarificationNeeded }
+          : {}),
+        ...(recalled.livingBlocks !== undefined
+          ? { livingBlocks: recalled.livingBlocks }
+          : {}),
+        ...(recalled.legacyServerMode !== undefined
+          ? { legacyServerMode: recalled.legacyServerMode }
+          : {}),
+        items: recalled.items.map((item) => {
+          const rawCitations = (item as { citations?: unknown }).citations;
+          return {
+            id: item.id,
+            type: item.type,
+            content: item.content,
+            score: item.score,
+            integrity: item.integrity,
+            ...(item.sourceUri !== undefined ? { sourceUri: item.sourceUri } : {}),
+            ...(item.standing !== undefined ? { standing: item.standing } : {}),
+            ...(item.claimKey !== undefined ? { claimKey: item.claimKey } : {}),
+            recordedAt: item.recordedAt,
+            ...(item.locator !== undefined
+              ? { locator: item.locator, locatorLabel: formatEvidenceLocator(item.locator) }
+              : {}),
+            ...(Array.isArray(rawCitations)
+              ? { citations: rawCitations.map(normalizeRecallToolCitation) }
+              : {}),
+          };
+        }),
         context: buildCortexContextBlock(recalled),
       };
     },

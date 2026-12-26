@@ -84,6 +84,7 @@ async function startServer(options: CortexHttpOptions = {}): Promise<Runtime> {
     port: 0,
     host: "127.0.0.1",
     defaultScopeId: DEFAULT_PRIVATE_SCOPE_ID,
+    mcpSurface: "legacy-extended",
     dataDir: tempDir(),
     ...options,
   });
@@ -1620,7 +1621,7 @@ describe("wave34 cortex_evidence", () => {
     expect(none.body["abstentionReason"]).toBe("filtered_by_source");
 
     // When the engine itself already abstained there was nothing to filter, so
-    // its own (here: absent) reason survives instead of being relabelled.
+    // its own reason survives instead of being relabelled.
     const empty = await mcpCall(runtime.url, "cortex_recall", {
       scope: scopeId,
       query: "zqxwv plmokn",
@@ -1630,7 +1631,7 @@ describe("wave34 cortex_evidence", () => {
     expect(empty.isError).toBe(false);
     expect(empty.body["items"]).toEqual([]);
     expect(empty.body["status"]).toBe("nothing_known");
-    expect("abstentionReason" in empty.body).toBe(false);
+    expect(empty.body["abstentionReason"]).toBe("empty_evidence");
     expect(empty.body["stats"]["abstainReason"]).toBeUndefined();
     expect(empty.body["stats"]["abstained"]).toBe(true);
   });

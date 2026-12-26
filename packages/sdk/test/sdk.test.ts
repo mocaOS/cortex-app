@@ -464,8 +464,10 @@ function createMockCortex(
         return jsonResponse(evidence, 201);
       }
       case "POST /v1/recall": {
+        const explicitScope =
+          body?.scope ?? url.searchParams.get("scope") ?? undefined;
         const recall = await engine.recall({
-          scopeId: scope,
+          ...(explicitScope !== undefined ? { scopeId: explicitScope } : {}),
           query: body?.query,
           k: body?.k,
           maxTokens: body?.max_tokens,

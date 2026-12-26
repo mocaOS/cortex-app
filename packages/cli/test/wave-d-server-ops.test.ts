@@ -123,6 +123,7 @@ async function startServer(
   const server = createCortexHttpServer(engine, signer, {
     host: "127.0.0.1",
     defaultScopeId: DEFAULT_PRIVATE_SCOPE_ID,
+    mcpSurface: "legacy-extended",
     dataDir: tempDir(),
     ...options,
   });

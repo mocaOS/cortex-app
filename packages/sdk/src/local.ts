@@ -16,8 +16,11 @@ import {
   CortexError,
   DEFAULT_PRIVATE_SCOPE_ID,
   applyPageDelta,
+  approveDecisionBelief,
+  authorDecisionBelief,
   compileSkillFromGraph,
   createKnowledgePage,
+  decisionRequiresApproval,
   generateKeypair,
   getEntityTimeline,
   inspectPageFreshness,
@@ -34,6 +37,9 @@ import {
   resolutionCapability,
   resolutionUnsupported,
   resolveScopeConflict,
+  revokeDecisionGrant,
+  type ApprovedDecisionBelief,
+  type AuthoredDecisionBelief,
   verifyDeletionCertificate,
   type SourceFilter,
 } from "@mocaos/cortex-core";
@@ -117,6 +123,10 @@ import {
   type ArchiveBySourceInput,
   type ArchiveEvidenceOptions,
   type AssertInput,
+  type AuthorDecisionInput,
+  type AuthorDecisionResult,
+  type RevokeDecisionInput,
+  type RevokeDecisionResult,
   type CommunitySearchOptions,
   type CompileSkillRequest,
   type CortexClientInterface,
@@ -1147,6 +1157,133 @@ export class LocalCortexClient implements CortexClientInterface {
   ): Promise<ImpactFirstReadResult> {
     const scopeId = input.scopeId ?? input.scope ?? this.defaultScopeId;
     return this.engine.firstReadImpact({ ...input, scopeId }, signer ?? this.identity);
+  }
+
+  // ---- quote-based decision authoring ----
+
+  private decisionResult(
+    authored: AuthoredDecisionBelief,
+    approval?: ApprovedDecisionBelief,
+    extras: Record<string, unknown> = {},
+  ): AuthorDecisionResult {
+    const finalBelief = approval?.belief ?? authored.belief;
+    return {
+      ...extras,
+      success: true,
+      scopeId: authored.evidence.scopeId,
+      beliefId: authored.belief.id,
+      belief: finalBelief,
+      statement: authored.statement,
+      role: authored.role,
+      reference: authored.reference,
+      subject: authored.subject,
+      setting: authored.setting,
+      claimKey: authored.claimKey,
+      content: authored.content,
+      payloadHash: authored.belief.payloadHash,
+      evidenceId: authored.evidence.id,
+      quote: authored.quote,
+      requiresApproval: authored.requiresApproval,
+      approved: approval !== undefined,
+      approvalPending: authored.approvalPending && approval === undefined,
+      standing: finalBelief.standing,
+      ...(approval !== undefined
+        ? {
+            approval: {
+              approvedBy: approval.approvedBy,
+              auditHash: approval.approvalAuditHash,
+              payloadHash: approval.payloadHash,
+            },
+          }
+        : {}),
+    } as AuthorDecisionResult;
+  }
+
+  private maybeApproveDecision(
+    authored: AuthoredDecisionBelief,
+    input: { approve?: boolean; approverId?: string },
+    author: PrincipalKeypair,
+    approver?: PrincipalKeypair,
+  ): ApprovedDecisionBelief | undefined {
+    if (input.approve === false) return undefined;
+    if (
+      input.approve !== true &&
+      approver === undefined &&
+      input.approverId === undefined &&
+      !decisionRequiresApproval(authored.role)
+    ) {
+      return undefined;
+    }
+    if (
+      input.approve === undefined &&
+      approver === undefined &&
+      input.approverId === undefined
+    ) {
+      return undefined;
+    }
+    const candidate =
+      approver ??
+      (input.approverId !== undefined
+        ? (this.engine.getPrincipal(input.approverId) as PrincipalKeypair | undefined)
+        : undefined) ??
+      this.engine
+        .listPrincipals()
+        .find(
+          (principal) =>
+            principal.principalId !== author.principalId &&
+            (principal.kind === "human" || principal.kind === "curator") &&
+            typeof principal.privateKeyPem === "string" &&
+            principal.privateKeyPem.length > 0,
+        );
+    if (!candidate) {
+      throw new CortexError(
+        "approval.curator_not_configured",
+        "decision approval requires a distinct human or curator principal",
+      );
+    }
+    this.engine.registerPrincipal(candidate);
+    return approveDecisionBelief(this.engine, {
+      beliefId: authored.belief.id,
+      payloadHash: authored.belief.payloadHash,
+      approver: candidate,
+    });
+  }
+
+  async authorDecision(
+    input: AuthorDecisionInput,
+    signer?: PrincipalKeypair,
+    approver?: PrincipalKeypair,
+  ): Promise<AuthorDecisionResult> {
+    const scopeId = this.writeScope(input.scopeId, "authorDecision");
+    const author = signer ?? this.identity;
+    const authored = await authorDecisionBelief(
+      this.engine,
+      { ...input, scopeId },
+      author,
+    );
+    const approval = this.maybeApproveDecision(authored, input, author, approver);
+    return this.decisionResult(authored, approval);
+  }
+
+  async revokeDecision(
+    input: RevokeDecisionInput,
+    signer?: PrincipalKeypair,
+    approver?: PrincipalKeypair,
+  ): Promise<RevokeDecisionResult> {
+    const scopeId = this.writeScope(input.scopeId, "revokeDecision");
+    const author = signer ?? this.identity;
+    const authored = await revokeDecisionGrant(
+      this.engine,
+      { ...input, scopeId },
+      author,
+    );
+    const approval = this.maybeApproveDecision(authored, input, author, approver);
+    return this.decisionResult(authored, approval, {
+      targetReference: authored.targetReference,
+      targetGrantId: authored.targetGrant.id,
+      targetGrant: authored.targetGrant,
+      targetStatement: authored.targetStatement,
+    }) as RevokeDecisionResult;
   }
 
   // ---- watches ----

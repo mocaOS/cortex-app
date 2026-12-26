@@ -104,6 +104,7 @@ async function startServerWithEngine(
     port: 0,
     host: "127.0.0.1",
     defaultScopeId: DEFAULT_PRIVATE_SCOPE_ID,
+    mcpSurface: "legacy-extended",
     dataDir,
     ...options,
   });

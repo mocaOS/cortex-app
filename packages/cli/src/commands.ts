@@ -41,6 +41,10 @@ import {
   previewLocalArchive,
   RESOLUTION_SCHEMA,
   resolutionUnsupported,
+  previewGenericImpactForEngine,
+  confirmGenericImpactForEngine,
+  cancelGenericImpactForEngine,
+  resolveImpactAuthorizedPrincipalIds,
   type EvidenceInput,
   type PrincipalKind,
   type RecallItem,
@@ -54,11 +58,14 @@ import {
 import { FolderFeeder, GitFeeder, chunkMarkdown } from "@mocaos/cortex-feeders";
 import {
   DEFAULT_MAX_BYTES,
+  STRUCTURED_DOCUMENT_SCHEMA,
   SUPPORTED_DOCUMENT_EXTENSIONS,
   SUPPORTED_IMAGE_EXTENSIONS,
   extractEmbeddedImages,
+  extractStructuredDocument,
   normalizeArchivePath,
   parseDocument,
+  type ParsedDocument,
 } from "@mocaos/cortex-parsers";
 import {
   FilesystemSyncTransport,
@@ -76,6 +83,12 @@ import {
 } from "@mocaos/cortex-worker";
 
 import { UsageError, toErrorEnvelope } from "./errors.ts";
+import { classifyCliRecallOutcome } from "./p75-cli-proof-projection.ts";
+import {
+  P77_INGEST_METADATA_SCHEMA,
+  normalizeStructuredIngestMetadata,
+  type IngestRouteKind,
+} from "./p77-ingest-metadata.ts";
 import {
   findActiveDocumentBySourceUri,
   findAnyCanonicalSiblingForMedia,
@@ -85,10 +98,12 @@ import {
   type ReconcilePlan,
 } from "./ingest-reconcile.ts";
 import {
+  curatorPath,
   ensureDataDir,
   loadOrCreateCuratorKeypair,
   loadOrCreateIdentity,
   readIdentity,
+  readKeypairFile,
   resolveDataDir,
   resolveDbPath,
   type CortexIdentity,
@@ -204,6 +219,11 @@ import {
 } from "./archive-preview.ts";
 import { CORTEX_VERSION } from "./version.ts";
 import { runWorkshopShowcaseCommand } from "./workshop-showcase.ts";
+import {
+  runDecisionAuthorCommand,
+  type DecisionAuthorCliContext,
+} from "./decision-author-cli.ts";
+import { runCortexDoctor, type DoctorReport } from "./p64-doctor.ts";
 
 type JsonObject = Record<string, unknown>;
 
@@ -252,6 +272,25 @@ const BOOLEAN_FLAGS = new Set([
   "cleanup",
   "register-unavailable",
   "apply",
+  "approve",
+  "signed",
+  "unsigned",
+  "authorized",
+  "configured",
+  "consistent",
+  "exhaustive",
+  "stale",
+  "partial-sync",
+  "missing-feeds",
+  "unresolved-gaps",
+  "truncated",
+  "overflowed",
+  "scope-restricted",
+  "filtered-required-records",
+  "changed-since",
+  "disposable",
+  "offline",
+  "markdown",
 ]);
 
 const SHORT_FLAGS: Record<string, string> = {
@@ -809,12 +848,16 @@ Commands:
   assert                      Assert a belief from evidence or beliefs
   forget                      Retract with a value-keyed tombstone
   archive [id]                 Park evidence without forgetting it
+  archive export|import         Portable L6 archive export / preview / --apply import
   unarchive [id]               Restore archived evidence to the active set
   graph [query]               Inspect entities, contested beliefs and why lineage
   work [list|add|claim|submit] Coordinate work orders
   watch [list|add|intent|handoff] Local watches, intents and handoffs
   scopes [list|create]        Inspect or create scopes (proxies to --daemon / the daemon URL env)
   jobs [list|get <id>]        Inspect background ingest/enrich/reembed/forget jobs on a daemon
+  doctor                      Content-free target health (--disposable probe, --offline zero egress, --json)
+  decision [policy|register|rule|grant|revoke]  Author decisions from source quotes (no hand JSON)
+  impact preview|confirm|cancel  Strict generic impact guard (explicit target, value/unit, revision)
   verify                      Verify the Ed25519 audit hash chain offline
   approve <beliefId>          Off-agent human approval of one exact payloadHash
   worker                      Drain governed work orders with CORTEX_BUILDER_*
@@ -866,7 +909,7 @@ Record options:
 Recall options:
   --k <n> --max-tokens <n> --min-standing <standing>
   --as-of <iso|ms> --as-of-recorded <iso|ms> --source-prefix <uri>
-  --include-history --explain
+  --include-history --explain --include-neighbors
   --resolve-subject <id> --resolve-setting <key>  Opt-in cortex/resolution@1
   --resolve-ablation <json> --resolve-project-id <id>
   --resolve-deadline-at <iso|ms> --resolve-ambiguous-subject
@@ -899,6 +942,9 @@ Archive options:
   cortex unarchive <id> | --evidence <id> | --source-prefix <uri>
   --reason <text>             Archive only: why the evidence was parked
   --scope <id>                Concrete scope for the --source-prefix form
+  cortex archive export [scope] [--out <file>] [--markdown [dir]]
+  cortex archive import <file> [--dry-run | --apply] [--markdown [dir]]
+  --target-scope <id>         Isolated target scope for import (default derived from digest)
 
 Scopes options:
   --daemon <url>              Proxy list/create to that daemon (or ${DAEMON_URL_ENV})
@@ -1055,6 +1101,11 @@ Install / uninstall options:
   --cortex-url <url>          Cortex base URL (default http://127.0.0.1:8787)
   --scope <id>                Scope written into harness config
   --api-key <key>             Literal API key (defaults to the env placeholder)
+  --continuity                Opt in to cross-harness continuity (sidecar keys; default false)
+  --continuity-task-key <key> Portable task key for continuity handoffs
+  --continuity-recipient <id> Recipient principal for continuity handoffs
+  --continuity-cursor-path <p> Continuity cursor file (relative to HERMES_HOME)
+  --stop-checkpoint           Opt in to the Claude Code Stop refs-only checkpoint hook
   --dry-run                   Report planned writes and diffs, touch nothing
 `;
 
@@ -1616,6 +1667,24 @@ function multiScopeRecallRequest(
     ...(stdinBoolean(stdin, "recordTrace", "record_trace") !== undefined
       ? { recordTrace: stdinBoolean(stdin, "recordTrace", "record_trace") === true }
       : {}),
+    ...(stdinBoolean(stdin, "evidenceOnly", "evidence_only") !== undefined
+      ? { evidenceOnly: stdinBoolean(stdin, "evidenceOnly", "evidence_only") === true }
+      : {}),
+    ...(stdinBoolean(stdin, "includeNeighbors", "include_neighbors") !== undefined
+      ? {
+          includeNeighbors:
+            stdinBoolean(stdin, "includeNeighbors", "include_neighbors") === true,
+        }
+      : {}),
+    ...(stdinBoolean(stdin, "explain") !== undefined
+      ? { explain: stdinBoolean(stdin, "explain") === true }
+      : {}),
+    ...(stdin &&
+    typeof stdin["ablation"] === "object" &&
+    stdin["ablation"] !== null &&
+    !Array.isArray(stdin["ablation"])
+      ? { ablation: stdin["ablation"] as RecallRequest["ablation"] }
+      : {}),
     ...(resolution !== undefined ? { resolution: resolution as unknown as RecallRequest["resolution"] } : {}),
     rerank: stdinBoolean(stdin, "rerank") === true,
   };
@@ -1627,6 +1696,61 @@ interface RecallView {
   includeBeliefs: boolean;
   sourcePrefix: string;
   k: number;
+}
+
+function hasOwnKey(record: JsonObject, key: string): boolean {
+  return Object.prototype.hasOwnProperty.call(record, key);
+}
+
+function recallBodyIsProofBearing(
+  body: JsonObject,
+  view: ReturnType<typeof classifyCliRecallOutcome>,
+): boolean {
+  return (
+    view.reachability !== "connected" ||
+    (view.recallStatus !== "ok" && view.recallStatus !== "partial") ||
+    view.clarificationNeeded !== null ||
+    view.livingBlocks !== null ||
+    view.verifiedQuoteCount > 0 ||
+    hasOwnKey(body, "clarificationNeeded") ||
+    hasOwnKey(body, "clarification_needed") ||
+    hasOwnKey(body, "livingBlocks") ||
+    hasOwnKey(body, "living_blocks") ||
+    body["partial"] === true ||
+    body["itemsFiltered"] === true
+  );
+}
+
+/**
+ * Add classifier-derived proof fields to CLI `--json` recall successes only
+ * when the outcome is proof-bearing, partial/filtered or empty-scope. Ordinary
+ * legacy ok/partial recall keeps its exact pre-existing key set.
+ */
+function withCliRecallProofOutcome(data: JsonObject, body: JsonObject): JsonObject {
+  const view = classifyCliRecallOutcome({ response: body });
+  if (!recallBodyIsProofBearing(body, view)) return data;
+  const next: JsonObject = {
+    ...data,
+    reachability: view.reachability,
+    recallStatus: view.recallStatus,
+    itemCount: view.itemCount,
+    verifiedQuoteCount: view.verifiedQuoteCount,
+  };
+  const clarificationSupplied =
+    view.clarificationNeeded !== null ||
+    hasOwnKey(body, "clarificationNeeded") ||
+    hasOwnKey(body, "clarification_needed");
+  if (clarificationSupplied || view.reachability === "empty_scope") {
+    next["clarificationNeeded"] = view.clarificationNeeded;
+  }
+  const livingSupplied =
+    view.livingBlocks !== null ||
+    hasOwnKey(body, "livingBlocks") ||
+    hasOwnKey(body, "living_blocks");
+  if (livingSupplied || view.reachability === "empty_scope") {
+    next["livingBlocks"] = view.livingBlocks;
+  }
+  return next;
 }
 
 function recallViewFrom(args: ParsedInvocation, stdin: JsonObject, k: number): RecallView {
@@ -1720,6 +1844,13 @@ function applyMultiScopeView(response: RecallResponse, view: RecallView): JsonOb
   }
 
   stats["returned"] = items.length;
+  const explanation = asJsonObject(response.explanation);
+  const statsRecord = asJsonObject(response.stats);
+  const clarificationNeeded =
+    response.clarificationNeeded ??
+    explanation?.["clarificationNeeded"] ??
+    statsRecord?.["clarificationNeeded"];
+  const livingBlocks = response.livingBlocks;
   return {
     success: true,
     scope: ALL_SCOPES_WILDCARD,
@@ -1731,7 +1862,13 @@ function applyMultiScopeView(response: RecallResponse, view: RecallView): JsonOb
     stats,
     scopesQueried: [...(response.scopesQueried ?? [])],
     scopeFacets: computeScopeFacets(items),
+    ...(clarificationNeeded !== undefined ? { clarificationNeeded } : {}),
+    ...(livingBlocks !== undefined ? { livingBlocks } : {}),
     ...(response.explanation !== undefined ? { explanation: response.explanation } : {}),
+    ...(response.stageTrace !== undefined ? { stageTrace: response.stageTrace } : {}),
+    ...(response.defaultSufficiency !== undefined
+      ? { defaultSufficiency: response.defaultSufficiency }
+      : {}),
     ...(response.resolution !== undefined ? { resolution: response.resolution } : {}),
     ...(response.resolutionSubject !== undefined
       ? { resolutionSubject: response.resolutionSubject }
@@ -1825,7 +1962,10 @@ function singleScopeRecallOutcome(
   const lines = [base];
   if (resolution !== undefined) lines.push(...formatResolutionLines(resolution));
   if (explain) lines.push(...formatRecallExplanation(body));
-  return { data: { command: "recall", ...body }, text: lines.join("\n") };
+  return {
+    data: withCliRecallProofOutcome({ command: "recall", ...body }, body),
+    text: lines.join("\n"),
+  };
 }
 
 /** Bounded, content-free human explanation derived from the additive diagnostics. */
@@ -1899,7 +2039,7 @@ async function commandRecall(
     const response = await ctx.engine.recall(request);
     const body = applyMultiScopeView(response, recallViewFrom(args, stdin, request.k ?? 8));
     return {
-      data: { command: "recall", ...body },
+      data: withCliRecallProofOutcome({ command: "recall", ...body }, body),
       text: explain ? [formatMultiScopeRecall(body), ...formatRecallExplanation(body)].join("\n") : formatMultiScopeRecall(body),
     };
   }
@@ -1929,6 +2069,7 @@ function recallPayloadFrom(
     as_of_recorded: flag(args, "as-of-recorded"),
     source_prefix: flag(args, "source-prefix"),
     include_history: bool(args, "include-history") ? true : undefined,
+    include_neighbors: bool(args, "include-neighbors") ? true : undefined,
     ...(resolution !== undefined ? { resolution } : {}),
   });
 }
@@ -2070,7 +2211,7 @@ function multiScopeRecallOutcome(body: JsonObject, explain = false): CommandOutc
     scopeFacets: computeScopeFacets(items),
   };
   return {
-    data: { command: "recall", ...normalized },
+    data: withCliRecallProofOutcome({ command: "recall", ...normalized }, normalized),
     text: explain
       ? [formatMultiScopeRecall(normalized), ...formatRecallExplanation(normalized)].join("\n")
       : formatMultiScopeRecall(normalized),
@@ -2413,6 +2554,175 @@ async function commandArchiveOverDaemon(
         : "/v1/archive";
   const body = await proxyDaemonJson(target, "POST", route, payload);
   return archiveOutcome(body, action, stringField(body, "scopeId") || proxyScopeLabel(args, env, target));
+}
+
+
+/** `cortex archive export` — serialize one scope into a portable archive. */
+async function commandArchiveExport(
+  args: ParsedInvocation,
+  ctx: CliContext,
+): Promise<CommandOutcome> {
+  assertSingleScopeWrite(args, ctx.env);
+  const positionals = args.positionals.slice(1);
+  let scopeId = flag(args, "scope") ?? ctx.scopeId;
+  let outPath = flag(args, "out", "output", "file", "archive");
+  let markdownDir = flag(args, "markdown-dir", "out-dir");
+  const markdownRequested = bool(args, "markdown") || markdownDir !== undefined;
+  let scopePickedByFlag = flag(args, "scope") !== undefined;
+  for (const positional of positionals) {
+    if (!scopePickedByFlag && ctx.engine.getScope(positional)) {
+      scopeId = positional;
+      scopePickedByFlag = true;
+      continue;
+    }
+    if (outPath === undefined) {
+      outPath = positional;
+      continue;
+    }
+    if (markdownRequested && markdownDir === undefined) {
+      markdownDir = positional;
+      continue;
+    }
+    if (outPath === undefined) outPath = positional;
+  }
+  if (markdownRequested && markdownDir === undefined) {
+    if (outPath !== undefined) {
+      const resolvedOut = resolve(outPath);
+      markdownDir = join(
+        dirname(resolvedOut),
+        `${basename(resolvedOut).replace(/\.[^.]+$/u, "")}.okf`,
+      );
+    } else {
+      markdownDir = resolve(`${scopeId.replace(/[^A-Za-z0-9._-]+/gu, "_")}.okf`);
+    }
+  }
+  const archive = ctx.engine.exportPortableScopeArchive(scopeId, {
+    ...(markdownDir !== undefined ? { markdownDir } : {}),
+  });
+  const serialized = JSON.stringify(archive);
+  let writtenPath: string | undefined;
+  if (outPath !== undefined) {
+    writtenPath = resolve(outPath);
+    mkdirSync(dirname(writtenPath), { recursive: true });
+    writeFileSync(writtenPath, `${serialized}\n`, "utf8");
+  }
+  const text = writtenPath !== undefined
+    ? `Exported archive ${archive.archiveId} (${archive.archiveDigest}) from ${scopeId} to ${writtenPath}` +
+      (markdownDir !== undefined ? ` + Markdown ${resolve(markdownDir)}` : "")
+    : serialized;
+  return {
+    data: {
+      command: "archive-export",
+      schema: archive.schema,
+      archiveId: archive.archiveId,
+      archiveDigest: archive.archiveDigest,
+      sourceScopeId: archive.sourceScopeId,
+      counts: archive.counts,
+      ...(writtenPath !== undefined ? { path: writtenPath } : {}),
+      ...(markdownDir !== undefined ? { markdownDir: resolve(markdownDir) } : {}),
+      archive,
+    },
+    text,
+  };
+}
+
+/** `cortex archive import [--dry-run | --apply] [--markdown]` — isolated portable apply. */
+async function commandArchiveImport(
+  args: ParsedInvocation,
+  ctx: CliContext,
+): Promise<CommandOutcome> {
+  assertSingleScopeWrite(args, ctx.env);
+  const positionals = args.positionals.slice(1);
+  let archivePath = flag(args, "archive", "file", "in", "input");
+  if (archivePath === undefined) {
+    archivePath = positionals.shift();
+  }
+  if (archivePath === undefined || archivePath.trim().length === 0) {
+    throw new UsageError("archive import requires <file>");
+  }
+  const resolvedArchivePath = resolve(archivePath);
+  let raw: string;
+  try {
+    raw = readFileSync(resolvedArchivePath, "utf8");
+  } catch (error) {
+    throw new UsageError(
+      `archive import cannot read ${resolvedArchivePath}: ${(error as Error).message}`,
+    );
+  }
+  const dryRunFlag = bool(args, "dry-run");
+  const applyFlag = bool(args, "apply");
+  if (dryRunFlag && applyFlag) {
+    throw new UsageError("pass --dry-run or --apply, not both");
+  }
+  const dryRun = !applyFlag;
+  const targetScopeId =
+    flag(args, "target-scope", "target-scope-id", "target") ??
+    flag(args, "scope");
+  const markdownDirFlag = flag(args, "markdown-dir", "out-dir");
+  const markdownRequested = bool(args, "markdown") || markdownDirFlag !== undefined;
+  let markdownDir = markdownDirFlag;
+  if (markdownRequested && markdownDir === undefined) {
+    const extra = positionals.shift();
+    if (extra !== undefined) markdownDir = extra;
+    else if (flag(args, "out") !== undefined) markdownDir = flag(args, "out");
+    else {
+      const stem = basename(resolvedArchivePath).replace(/\.[^.]+$/u, "");
+      markdownDir = join(dirname(resolvedArchivePath), `${stem}.okf`);
+    }
+  }
+  if (targetScopeId !== undefined) {
+    const trimmed = targetScopeId.trim();
+    if (trimmed.length === 0 || trimmed === ALL_SCOPES_WILDCARD) {
+      throw new CortexError(
+        "invalid_request",
+        "archive import target scope must be one concrete scope",
+      );
+    }
+  }
+  const result = ctx.engine.applyPortableScopeArchive(raw, {
+    dryRun,
+    ...(targetScopeId !== undefined ? { targetScopeId: targetScopeId.trim() } : {}),
+    throwOnError: false,
+    ...(markdownRequested
+      ? {
+          markdown: true,
+          ...(markdownDir !== undefined ? { markdownDir } : {}),
+        }
+      : {}),
+  });
+  const ok = result.ok === true;
+  const importedEntries = Object.entries(result.imported ?? {});
+  const importedSummary = importedEntries
+    .map(([key, value]) => `${key}=${String(value)}`)
+    .join(", ");
+  const lines = [
+    `Archive import ${dryRun ? "(dry-run)" : "(apply)"}: ${ok ? "ok" : "errors"}`,
+    `Archive: ${result.archiveId ?? "unknown"} (${result.archiveDigest ?? "no-digest"})`,
+    `Target scope: ${result.targetScopeId} (isolated)`,
+    `Applied: ${result.applied ? "yes" : "no"}${result.idempotent ? " (idempotent)" : ""}`,
+    `Imported: ${importedSummary || "none"}`,
+    `Tombstone blocked: ${result.tombstoneBlocked.length > 0 ? result.tombstoneBlocked.join(", ") : "none"}`,
+    `Requires rebind: ${result.requiresRebind.length > 0 ? result.requiresRebind.join(", ") : "none"}`,
+  ];
+  if (markdownDir !== undefined && result.markdownFiles !== undefined) {
+    lines.push(
+      `Markdown projection: ${result.markdownFiles.length} files -> ${resolve(markdownDir)}`,
+    );
+  }
+  if (!ok) {
+    for (const issue of result.errors) {
+      lines.push(`  ${issue.code} ${issue.location}: ${issue.message}`);
+    }
+  }
+  return {
+    data: {
+      command: "archive-import",
+      mode: dryRun ? "dry-run" : "apply",
+      ...result,
+    },
+    text: lines.join("\n"),
+    ...(ok ? {} : { exitCode: 1 }),
+  };
 }
 
 async function commandGraph(
@@ -4739,6 +5049,82 @@ function resolvedDoclingUrl(env: Record<string, string | undefined>): string {
   return (env.DOCLING_SERVICE_URL ?? "").trim();
 }
 
+const MAX_CLI_STRUCTURED_EXTRACT_BYTES = 1_048_576;
+
+/** Structured document + immutable revision fields attached to ingested evidence. */
+function structuredFieldsForParsed(
+  parsed: ParsedDocument,
+  filename: string,
+  sourceUri: string,
+): Record<string, unknown> {
+  const existingStructured = parsed.metadata["structuredDocument"];
+  const structuredDocument =
+    existingStructured !== undefined
+      ? existingStructured
+      : parsed.byteLength <= MAX_CLI_STRUCTURED_EXTRACT_BYTES &&
+          (parsed.format === "markdown" || parsed.format === "text" || parsed.format === "html")
+        ? extractStructuredDocument({
+            format: parsed.format === "html" ? "html" : parsed.format,
+            filename,
+            sourceUri,
+            content: parsed.markdown,
+          })
+        : undefined;
+  const revisionHash =
+    typeof parsed.metadata["revisionHash"] === "string"
+      ? (parsed.metadata["revisionHash"] as string)
+      : parsed.sha256;
+  return {
+    ...(structuredDocument !== undefined
+      ? {
+          structuredDocumentSchema:
+            typeof parsed.metadata["structuredDocumentSchema"] === "string"
+              ? parsed.metadata["structuredDocumentSchema"]
+              : STRUCTURED_DOCUMENT_SCHEMA,
+          structuredDocument,
+        }
+      : {}),
+    revision: parsed.sha256,
+    revisionHash,
+    ...(parsed.metadata["immutableRevision"] !== undefined
+      ? { immutableRevision: parsed.metadata["immutableRevision"] }
+      : {}),
+  };
+}
+
+/** Route-independent normalized p77 ingest identity metadata for one chunk. */
+function p77IngestMetadataFields(input: {
+  parsed: ParsedDocument;
+  filename: string;
+  sourceUri: string;
+  scopeId: string;
+  route: IngestRouteKind;
+  chunkIndex: number;
+  locatorCoordinates?: Record<string, unknown> | null;
+}): Record<string, unknown> {
+  const revisionHash =
+    typeof input.parsed.metadata["revisionHash"] === "string"
+      ? (input.parsed.metadata["revisionHash"] as string)
+      : input.parsed.sha256;
+  const baseName = input.filename.split("/").pop() ?? input.filename;
+  const envelope = normalizeStructuredIngestMetadata({
+    route: input.route,
+    scopeId: input.scopeId,
+    sourceId: baseName,
+    sourceUri: input.sourceUri,
+    revisionHash,
+    chunkIndex: input.chunkIndex,
+    locatorCoordinates: input.locatorCoordinates ?? null,
+  });
+  return {
+    p77IngestSchema: P77_INGEST_METADATA_SCHEMA,
+    ingestMetadata: envelope,
+    ingestEnvelope: envelope,
+    idempotencyKey: envelope.idempotencyKey,
+    ingestIdempotencyKey: envelope.idempotencyKey,
+  };
+}
+
 async function commandIngestFile(
   args: ParsedInvocation,
   ctx: CliContext,
@@ -4775,6 +5161,7 @@ async function commandIngestFile(
     byteLength: parsed.byteLength,
     sha256: parsed.sha256,
     warnings: parsed.warnings,
+    ...structuredFieldsForParsed(parsed, filename, sourceUri),
     ...(parsed.format === "pdf" ? pickSafePdfOcrMetadata(parsed.metadata) : {}),
   };
   const chunks = chunked
@@ -4782,13 +5169,26 @@ async function commandIngestFile(
     : [];
   const inputs: EvidenceInput[] =
     chunks.length > 0
-      ? chunks.map((chunk) => ({
+      ? chunks.map((chunk, index) => ({
           scopeId: ctx.scopeId,
           content: chunk.context,
           sourceUri,
           sourceClass: "local_document",
           metadata: {
             ...baseMetadata,
+            ...p77IngestMetadataFields({
+              parsed,
+              filename,
+              sourceUri,
+              scopeId: ctx.scopeId,
+              route: "file",
+              chunkIndex: index,
+              locatorCoordinates: {
+                headingPath: chunk.headingPath,
+                startLine: chunk.startLine,
+                endLine: chunk.endLine,
+              },
+            }),
             chunkId: chunk.id,
             headingPath: chunk.headingPath,
             heading: chunk.headingPath[chunk.headingPath.length - 1] ?? "",
@@ -4797,7 +5197,26 @@ async function commandIngestFile(
             contentHash: chunk.contentHash,
           },
         }))
-      : [{ scopeId: ctx.scopeId, content: parsed.markdown, sourceUri, sourceClass: "local_document", metadata: baseMetadata }];
+      : [
+          {
+            scopeId: ctx.scopeId,
+            content: parsed.markdown,
+            sourceUri,
+            sourceClass: "local_document",
+            metadata: {
+              ...baseMetadata,
+              ...p77IngestMetadataFields({
+                parsed,
+                filename,
+                sourceUri,
+                scopeId: ctx.scopeId,
+                route: "file",
+                chunkIndex: 0,
+                locatorCoordinates: null,
+              }),
+            },
+          },
+        ];
   if (inputs.every((input) => input.content.trim().length === 0)) {
     throw new CortexError("evidence.empty", `${filename} produced no readable text`);
   }
@@ -6442,6 +6861,7 @@ export async function commandIngestDir(
         byteLength: parsed.byteLength,
         sha256: parsed.sha256,
         warnings: parsed.warnings,
+        ...structuredFieldsForParsed(parsed, file.filename, sourceUri),
         ...mediaMetadata,
         ...(parsed.format === "pdf" ? pickSafePdfOcrMetadata(parsed.metadata) : {}),
         ...(source.zipPath !== undefined ? { archivePath: source.zipPath, archiveEntry: file.relativePath } : {}),
@@ -6454,13 +6874,24 @@ export async function commandIngestDir(
           content: parsed.markdown,
           sourceUri,
           sourceClass: "local_document",
-          metadata: baseMetadata,
+          metadata: {
+            ...baseMetadata,
+            ...p77IngestMetadataFields({
+              parsed,
+              filename: file.filename,
+              sourceUri,
+              scopeId: ctx.scopeId,
+              route: "folder",
+              chunkIndex: 0,
+              locatorCoordinates: null,
+            }),
+          },
         });
       } else {
         const chunks = chunkMarkdown(sourceUri, parsed.markdown, {
           maxChars: INGEST_FILE_CHUNK_THRESHOLD,
         });
-        for (const chunk of chunks) {
+        for (const [chunkIndex, chunk] of chunks.entries()) {
           chunksCreated += 1;
           inputs.push({
             scopeId: ctx.scopeId,
@@ -6469,6 +6900,19 @@ export async function commandIngestDir(
             sourceClass: "local_document",
             metadata: {
               ...baseMetadata,
+              ...p77IngestMetadataFields({
+                parsed,
+                filename: file.filename,
+                sourceUri,
+                scopeId: ctx.scopeId,
+                route: "folder",
+                chunkIndex,
+                locatorCoordinates: {
+                  headingPath: chunk.headingPath,
+                  startLine: chunk.startLine,
+                  endLine: chunk.endLine,
+                },
+              }),
               chunkId: chunk.id,
               headingPath: chunk.headingPath,
               heading: chunk.headingPath[chunk.headingPath.length - 1] ?? "",
@@ -7149,6 +7593,11 @@ function harnessOptions(args: ParsedInvocation): HarnessInstallOptions {
     cortexUrl: flag(args, "cortex-url"),
     scopeId: flag(args, "scope"),
     apiKey: flag(args, "api-key"),
+    continuity: bool(args, "continuity"),
+    continuityTaskKey: flag(args, "continuity-task-key"),
+    continuityRecipient: flag(args, "continuity-recipient"),
+    continuityCursorPath: flag(args, "continuity-cursor-path"),
+    stopCheckpoint: bool(args, "stop-checkpoint", "claude-stop-checkpoint"),
     dryRun: bool(args, "dry-run"),
   };
 }
@@ -7207,6 +7656,235 @@ function commandHarnessInstall(
       harnesses: reports,
     },
     text: text.length > 0 ? text : "no harnesses detected on this machine",
+  };
+}
+
+// ---------------------------------------------------------------------------
+// `cortex decision` — typed decision authoring over signed records
+// ---------------------------------------------------------------------------
+
+function argvForSubcommand(args: ParsedInvocation): string[] {
+  const out = [...args.positionals];
+  for (const [name, values] of args.flags) {
+    for (const value of values) out.push(`--${name}`, value);
+  }
+  for (const name of args.booleans) out.push(`--${name}`);
+  return out;
+}
+
+async function commandDecision(args: ParsedInvocation, ctx: CliContext): Promise<CommandOutcome> {
+  let approver: ReturnType<typeof loadOrCreateCuratorKeypair> | undefined;
+  if (bool(args, "approve")) {
+    approver = loadOrCreateCuratorKeypair(ctx.dataDir, {
+      principalId: flag(args, "curator-id") ?? ctx.env.CORTEX_CURATOR_ID,
+    });
+    ctx.engine.registerPrincipal(approver);
+  }
+  const authorCtx: DecisionAuthorCliContext = {
+    engine: ctx.engine,
+    signer: ctx.identity,
+    identity: ctx.identity,
+    scopeId: ctx.scopeId,
+    env: ctx.env,
+    ...(approver !== undefined ? { approver } : {}),
+  };
+  const outcome = await runDecisionAuthorCommand(argvForSubcommand(args), authorCtx);
+  return {
+    data: outcome.data,
+    text: outcome.text,
+    ...(outcome.exitCode !== undefined ? { exitCode: outcome.exitCode } : {}),
+  };
+}
+
+// ---------------------------------------------------------------------------
+// `cortex impact preview|confirm|cancel` — strict generic impact guard
+// ---------------------------------------------------------------------------
+
+async function commandImpact(
+  args: ParsedInvocation,
+  ctx: CliContext,
+  stdin: JsonObject,
+): Promise<CommandOutcome> {
+  const action = (args.positionals[0] ?? "preview").trim().toLowerCase();
+  if (action !== "preview" && action !== "confirm" && action !== "cancel") {
+    throw new UsageError(`impact: unknown action "${action}" (expected preview, confirm or cancel)`);
+  }
+  const payload: JsonObject = { ...stdin };
+  const assign = (key: string, value: unknown): void => {
+    if (value !== undefined && value !== null && (typeof value !== "string" || value.trim().length > 0)) {
+      payload[key] = value;
+    }
+  };
+  assign("scopeId", flag(args, "scope", "scope-id") ?? ctx.scopeId);
+  assign("mutationKind", flag(args, "kind", "mutation-kind", "mutationKind"));
+  assign("targetId", flag(args, "target", "target-id", "targetId", "evidence", "evidence-id", "belief", "belief-id"));
+  assign("subject", flag(args, "subject"));
+  assign("setting", flag(args, "setting"));
+  assign("value", flag(args, "value"));
+  assign("unit", flag(args, "unit"));
+  assign("expectedRevision", flag(args, "expected-revision", "expectedRevision", "revision"));
+  assign("expectedDigest", flag(args, "expected-digest", "expectedDigest"));
+  assign("previewId", flag(args, "preview-id", "previewId"));
+  assign("actorId", flag(args, "actor", "actor-id", "actorId") ?? ctx.identity.principalId);
+  assign("producerId", flag(args, "producer", "producer-id", "producerId"));
+  assign("validAt", integerFlag(args, "valid-at") ?? flag(args, "valid-at"));
+  assign("invalidAt", integerFlag(args, "invalid-at") ?? flag(args, "invalid-at"));
+  const replacementEvidence = flag(args, "replacement-evidence", "replacement-evidence-id");
+  const replacementBelief = flag(args, "replacement-belief", "replacement-belief-id");
+  if (replacementEvidence || replacementBelief) {
+    payload["replacementIds"] = [replacementEvidence, replacementBelief].filter(
+      (entry): entry is string => entry !== undefined && entry.trim().length > 0,
+    );
+  }
+  if (action === "preview") {
+    const result = previewGenericImpactForEngine(ctx.engine, payload, ctx.identity);
+    if (!result.ok) {
+      throw new CortexError(result.code, result.message, result.details);
+    }
+    return {
+      data: { command: "impact", action, ...result },
+      text: bool(args, "json") ? JSON.stringify({ success: true, action, ...result }) : JSON.stringify(result.summary, null, 2),
+    };
+  }
+  if (action === "confirm") {
+    // A CLI invocation is a fresh process: rehydrate the preview session from
+    // the explicit coordinates when the caller supplied only its previewId.
+    const previewPayload = payload["preview"];
+    if (
+      !(
+        typeof previewPayload === "object" &&
+        previewPayload !== null &&
+        !Array.isArray(previewPayload)
+      ) &&
+      typeof payload["previewId"] === "string" &&
+      payload["previewId"].trim().length > 0
+    ) {
+      const rebuilt = previewGenericImpactForEngine(ctx.engine, payload, ctx.identity);
+      if (rebuilt.ok && rebuilt.preview.previewId === payload["previewId"]) {
+        payload["preview"] = rebuilt.preview;
+      }
+    }
+    const curatorPrincipalIds: string[] = [];
+    if (bool(args, "approve")) {
+      const curator = loadOrCreateCuratorKeypair(ctx.dataDir, {
+        principalId: flag(args, "curator-id") ?? ctx.env.CORTEX_CURATOR_ID,
+      });
+      ctx.engine.registerPrincipal(curator);
+      curatorPrincipalIds.push(curator.principalId);
+      payload["approverSigner"] = curator;
+      payload["curatorSigner"] = curator;
+    } else {
+      try {
+        const path = curatorPath(ctx.dataDir);
+        if (existsSync(path)) {
+          const curator = readKeypairFile(path);
+          if (curator) {
+            ctx.engine.registerPrincipal(curator);
+            curatorPrincipalIds.push(curator.principalId);
+          }
+        }
+      } catch {
+        /* best effort: a corrupt curator file fails closed at approval */
+      }
+    }
+    const fallbackPrincipalIds =
+      ctx.identity.kind === "human" || ctx.identity.kind === "curator"
+        ? [ctx.identity.principalId]
+        : [];
+    const confirmScopeId =
+      typeof payload["scopeId"] === "string" && payload["scopeId"].trim().length > 0
+        ? payload["scopeId"].trim()
+        : ctx.scopeId;
+    const confirmSetting =
+      typeof payload["setting"] === "string" && payload["setting"].trim().length > 0
+        ? payload["setting"].trim()
+        : undefined;
+    const actorPrincipalId =
+      typeof payload["actorId"] === "string" && payload["actorId"].trim().length > 0
+        ? payload["actorId"].trim()
+        : ctx.identity.principalId;
+    const authorizedPrincipalIds = resolveImpactAuthorizedPrincipalIds(ctx.engine, {
+      scopeId: confirmScopeId,
+      ...(confirmSetting !== undefined ? { setting: confirmSetting } : {}),
+      curatorPrincipalIds,
+      fallbackPrincipalIds,
+    });
+    const result = confirmGenericImpactForEngine(ctx.engine, payload, ctx.identity, {
+      authorizedPrincipalIds,
+      actorPrincipalId,
+    });
+    if (!result.ok) {
+      throw new CortexError(result.code, result.message, result.details);
+    }
+    return {
+      data: { command: "impact", action, ...result },
+      text: bool(args, "json") ? JSON.stringify({ success: true, action, ...result }) : JSON.stringify(result.summary, null, 2),
+    };
+  }
+  const result = cancelGenericImpactForEngine(ctx.engine, payload);
+  if (!result.ok) {
+    throw new CortexError(
+      result.code ?? "impact.invalid_request",
+      result.messageKey ?? "impact cancellation failed",
+      { ...(result.details ?? {}) },
+    );
+  }
+  return {
+    data: { command: "impact", action, ...result },
+    text: bool(args, "json") ? JSON.stringify({ success: true, action, ...result }) : `Cancelled ${String(result.previewId ?? "")}`,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// `cortex doctor` — content-free target health and disposable probe
+// ---------------------------------------------------------------------------
+
+function formatDoctorReportText(report: DoctorReport): string {
+  const passed = report.checks.filter((check) => check.status === "pass").length;
+  const targetLocation =
+    report.target.mode === "daemon"
+      ? `daemon=${report.target.daemonUrl ?? "(missing)"}`
+      : `db=${report.target.dbPath ?? "(missing)"}`;
+  const lines = [
+    `doctor: ${report.ok ? "ok" : "fail"} (${passed}/${report.checks.length} checks passed)`,
+    `target: mode=${report.target.mode} source=${report.target.source} scope=${report.target.scopeId} ${targetLocation}` +
+      `${report.target.storeFingerprint !== null ? ` fingerprint=${report.target.storeFingerprint}` : ""}`,
+    `service: platform=${report.platform} backend=${report.serviceBackend}`,
+  ];
+  for (const check of report.checks) {
+    const marker = check.status === "pass" ? "ok" : check.status === "fail" ? "fail" : "skip";
+    lines.push(`${marker} ${check.id}: ${check.summary}`);
+  }
+  for (const line of report.recovery) lines.push(`recovery: ${line}`);
+  return lines.join("\n");
+}
+
+async function commandDoctor(
+  args: ParsedInvocation,
+  env: Record<string, string | undefined>,
+): Promise<CommandOutcome> {
+  const apiKey = flag(args, "api-key", "apiKey") ?? env.CORTEX_API_KEY;
+  const timeoutRaw = integerFlag(args, "timeout-ms");
+  const report = await runCortexDoctor({
+    disposable: bool(args, "disposable"),
+    offline: bool(args, "offline"),
+    ...(flag(args, "db") !== undefined ? { dbPath: flag(args, "db") } : {}),
+    ...(flag(args, "dir", "data-dir") !== undefined
+      ? { dataDir: flag(args, "dir", "data-dir") }
+      : {}),
+    ...(flag(args, "daemon", "url") !== undefined
+      ? { daemonUrl: flag(args, "daemon", "url") }
+      : {}),
+    ...(flag(args, "scope") !== undefined ? { scopeId: flag(args, "scope") } : {}),
+    ...(bool(args, "local") ? { local: true } : {}),
+    ...(apiKey ? { apiKey } : {}),
+    ...(timeoutRaw !== undefined ? { timeoutMs: Math.max(1, timeoutRaw) } : {}),
+    env,
+  });
+  return {
+    data: { command: "doctor", ...report },
+    text: formatDoctorReportText(report),
+    exitCode: report.exitCode,
   };
 }
 
@@ -7715,6 +8393,17 @@ async function resolveProxyTarget(
       env,
       ...(apiKey ? { apiKey } : {}),
       daemonUrl,
+    });
+  }
+  // A configured daemon URL is authoritative for memory commands: a
+  // disconnected daemon fails closed instead of silently opening a local store.
+  const envDaemonUrl = env[DAEMON_URL_ENV]?.trim();
+  if (envDaemonUrl !== undefined && envDaemonUrl.length > 0) {
+    return resolveRunningDaemon({
+      dataDir,
+      env,
+      ...(apiKey ? { apiKey } : {}),
+      daemonUrl: envDaemonUrl,
     });
   }
   let expectedPrincipalId: string | undefined;
@@ -8271,6 +8960,16 @@ export async function runCli(argv: string[], io: CliRunIO = {}): Promise<CliRunR
       }
       case "archive":
       case "unarchive": {
+        const archiveSubcommand =
+          args.command === "archive" ? args.positionals[0] : undefined;
+        if (archiveSubcommand === "export" || archiveSubcommand === "import") {
+          ctx = openCliContext(contextOptions);
+          return output(
+            archiveSubcommand === "export"
+              ? await commandArchiveExport(args, ctx)
+              : await commandArchiveImport(args, ctx),
+          );
+        }
         const target = await proxyTarget();
         if (target) return output(await commandArchiveOverDaemon(args, target, stdin, env));
         ctx = openCliContext(contextOptions);
@@ -8438,6 +9137,18 @@ export async function runCli(argv: string[], io: CliRunIO = {}): Promise<CliRunR
       }
       case "showcase":
         return output(await commandShowcase(args, env, io, wantsJson));
+      case "decision":
+      case "decision-author": {
+        ctx = openCliContext(contextOptions);
+        return output(await commandDecision(args, ctx));
+      }
+      case "impact": {
+        ctx = openCliContext(contextOptions);
+        return output(await commandImpact(args, ctx, stdin));
+      }
+      case "doctor": {
+        return output(await commandDoctor(args, env));
+      }
       case "install":
         return output(commandHarnessInstall(args, "install", writeErr));
       case "uninstall":
@@ -8464,7 +9175,44 @@ export async function runCli(argv: string[], io: CliRunIO = {}): Promise<CliRunR
       }
     }
   } catch (error) {
-    const envelope = toErrorEnvelope(error);
+    const baseEnvelope = toErrorEnvelope(error);
+    const errorRecord = error as {
+      code?: unknown;
+      status?: unknown;
+      statusCode?: unknown;
+      message?: unknown;
+    } | null;
+    const envelope =
+      args.command === "recall"
+        ? (() => {
+            const projection = classifyCliRecallOutcome({
+              error: {
+                ...(typeof errorRecord?.code === "string"
+                  ? { code: errorRecord.code }
+                  : {}),
+                ...(typeof errorRecord?.status === "number"
+                  ? { status: errorRecord.status }
+                  : typeof errorRecord?.statusCode === "number"
+                    ? { status: errorRecord.statusCode }
+                    : {}),
+                ...(typeof errorRecord?.message === "string"
+                  ? { message: errorRecord.message }
+                  : {}),
+              },
+            });
+            return {
+              ...baseEnvelope,
+              reachability: projection.reachability,
+              recallStatus: projection.recallStatus,
+              itemCount: projection.itemCount,
+              verifiedQuoteCount: projection.verifiedQuoteCount,
+              clarificationNeeded: projection.clarificationNeeded,
+              livingBlocks: projection.livingBlocks,
+              errorCode: baseEnvelope.code,
+              recoveryHint: projection.recoveryHint,
+            };
+          })()
+        : baseEnvelope;
     if (wantsJson) writeOut(`${JSON.stringify(envelope)}\n`);
     else writeErr(`cortex: ${envelope.error}\n`);
     return {

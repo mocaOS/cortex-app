@@ -95,7 +95,11 @@ async function startServer(
   runtime?: { engine: CortexEngine; signer: ReturnType<typeof generateKeypair> },
 ) {
   const { engine, signer } = runtime ?? makeEngine();
-  const server = createCortexHttpServer(engine, signer, { port: 0, ...options });
+  const server = createCortexHttpServer(engine, signer, {
+    port: 0,
+    mcpSurface: "legacy-extended",
+    ...options,
+  });
   servers.push(server);
   const info = await server.listen(0, "127.0.0.1");
   const call = async (

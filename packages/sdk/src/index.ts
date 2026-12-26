@@ -19,6 +19,7 @@ export {
   CortexProfileFacade,
   DEFAULT_PROFILE_BASE_DIR,
   openCortexProfile,
+  PROFILE_RECALL_BUDGETS,
   PROFILE_SCOPE_PREFIX,
   profileScopeId,
   sanitizeProfileName,
@@ -57,3 +58,4 @@ export {
   parseContinuityCapabilitiesResponse,
   normalizeContinuityOutcome,
 } from "./continuity.ts";
+export * from "./p75-sdk-proof.ts";

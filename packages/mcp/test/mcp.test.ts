@@ -725,14 +725,16 @@ describe("rerank, multimodal media and decision screening", () => {
     await record(h, "Budget baseline is flat for Q4.");
     await record(h, "Budget memo mentions zebra planning and finance review.");
 
+    // W57: omitted rerank defaults ON whenever the engine carries a reranker.
     const plain = await h.tool("cortex_recall", { query: "budget zebra planning", k: 5 });
     expect(plain.isError).toBeUndefined();
-    expect(plain.structuredContent.stats.reranked).toBe(false);
-    expect(plain.structuredContent.stats.rerank_ms).toBe(0);
-    expect(documentsSeen).toHaveLength(0);
+    expect(plain.structuredContent.stats.reranked).toBe(true);
+    expect(plain.structuredContent.stats.rerank_ms).toBeGreaterThanOrEqual(0);
+    expect(documentsSeen).toHaveLength(1);
 
+    documentsSeen.length = 0;
     const reranked = await h.tool("cortex_recall", {
-      query: "budget zebra planning",
+      query: "zebra finance review",
       k: 5,
       rerank: true,
     });
@@ -742,6 +744,17 @@ describe("rerank, multimodal media and decision screening", () => {
     expect(documentsSeen).toHaveLength(1);
     expect(documentsSeen[0]?.length).toBeGreaterThan(0);
     expect(reranked.structuredContent.items[0].text).toContain("zebra");
+
+    documentsSeen.length = 0;
+    const disabled = await h.tool("cortex_recall", {
+      query: "zebra finance review",
+      k: 5,
+      rerank: false,
+    });
+    expect(disabled.isError).toBeUndefined();
+    expect(disabled.structuredContent.stats.reranked).toBe(false);
+    expect(disabled.structuredContent.stats.rerank_ms).toBe(0);
+    expect(documentsSeen).toHaveLength(0);
 
     const listed = await h.call("tools/list", {});
     const recall = listed.result.tools.find((tool: { name: string }) => tool.name === "cortex_recall");
@@ -1845,7 +1858,9 @@ describe("cli", () => {
       delete process.env.CORTEX_DB;
       delete process.env.CORTEX_SCOPE;
       const defaults = parseArgs([]);
-      expect(defaults.dbPath).toBe("./cortex.db");
+      const expectedHomeDb = `${process.env.HOME ?? ""}/.cortex/cortex.db`;
+      expect(defaults.dbPath.endsWith("/.cortex/cortex.db")).toBe(true);
+      expect(defaults.dbPath).toBe(expectedHomeDb);
       expect(defaults.scope).toBe("scope:private");
 
       const flagged = parseArgs(["--scope", "sc_teamscope01", "--db", "/tmp/other.db"]);
