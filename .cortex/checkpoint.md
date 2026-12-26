@@ -1,3 +1,35 @@
+# Run checkpoint — Release v2.3.1 (2026-12-26)
+
+- **Status:** VERIFIED & RELEASED (`v2.3.1`) — addresses Hermes self-host production feedback on upgraded 60k-evidence / 1M-relation Tier D stores.
+- **Changes:**
+  - **Core (`packages/core/src/p60-edge-projection.ts`, `packages/core/src/engine.ts`, `packages/core/src/version.ts`):**
+    - Made `reconcileWeakProjectionForScope()` strictly O(write) via incremental `affectedEvidenceIds` / `affectedPairKeys` / `affectedMentionNames` across all governed paths (`recordEvidence`, `recordEvidenceBatch`, `forget`, `forgetEvidenceBatch`, `supersedeEvidence`, `upsertProjectedEdgesForEvidence`, `promoteIncrementalMentions`, `deleteProjectedEdgesForEvidence`), with O(1) empty-scope early return and covering index `idx_sentence_stats_scope_kind_count`.
+    - Strictly isolated `syncVisible: false` (all governed engine writes never read/mutate `relations`, `entities`, or `entity_degrees`, preserving legacy Auto-KG `rel_auto_%` graphs immediately with no migration).
+    - Replaced per-row `COUNT(*)` `syncEntityDegree` with batched `syncEntityDegreesBatch` (`UNION ALL` + `GROUP BY` once per sweep), protected legacy `auto_entity_links`-backed `rel_auto_%` relations from orphan sweeps, made `syncQualifiedWeakPair` incremental in-place for already-qualified pairs, and fixed SQLite query-planner selection (`PRIMARY KEY (scope_id, evidence_id)` prefix / unary `+` guards) eliminating O(scope) index scans during bulk ingest (`ingest-100mb-vision.test.ts`: `>325 s` timeout -> `117 s` PASS).
+    - Exported `CORTEX_CORE_VERSION` (`2.3.1`) from `@mocaos/cortex-core`.
+  - **Hermes provider (`packages/adapters/hermes/{client.py,__init__.py,config_schema.py,README.md}`):**
+    - Added optional sidecar operator note seam (`prompt_note`, `recall_tool_note`, `tool_notes` in `$HERMES_HOME/cortex.json`, ≤ 600 chars, static/cache-stable, byte-identical defaults when absent, zero new `CORTEX_*` env vars, panel-supported in `config_schema.py`).
+    - Documented the seam and `hermes memory status` misreported `NOT installed` troubleshooting (`python3 -m py_compile ~/.hermes/plugins/cortex/*.py`, `cortex doctor --harness hermes`).
+  - **CLI & packaging (`packages/cli/src/{installer.ts,p64-doctor.ts,commands.ts}`, `scripts/release/lib.ts`):**
+    - Upgraded `smokeCheckHermesPlugin` to run `py_compile` on every `.py` file (using a temp `.pyc` dir) + package/sibling import, exiting non-zero in `cortex install hermes` with exact `SyntaxError: <file>:<line>: <msg>` on failure.
+    - Bundled Hermes provider files under `adapters/hermes/` inside the published `@mocaos/cortex` npm tarball.
+    - Added `versions: { cli, core, corePath, prefixCoreVersion, versionDrift }` and `--harness hermes` / auto-detected `harnesses.hermes` preflight to `cortex doctor` (content-free).
+  - **Docs & scale receipts (`apps/docs/pages/{changelog.mdx,benchmarks/operations.mdx,harness-wiring.mdx,guides/cli.mdx}`, `apps/skills-portal/public/hermes/SKILL.md`):**
+    - Labeled 60k–250k scale receipts explicitly as **Tier A zero-model** with Tier C/D expectation notes.
+- **Verification gates (all PASS on v2.3.1):**
+  - `bun run typecheck` (`NODE_OPTIONS=--max-old-space-size=4096`): `0` errors
+  - Package/app/ops/release TS suites (`550` files): **`7,880` pass / `15` skip / `0` fail** (`127,356` assertions, incl. `p60-index`, `installer`, `p64-doctor`, `ingest-100mb-vision`, `conflicts-and-graph-perf`, `scripts/release/test`)
+  - `bun run test:conformance`: **`37` pass / `0` fail** (`1,382` assertions)
+  - `bun run test:e2e`: **`172` pass / `0` fail** (`5,302` assertions)
+  - `bun run test:py`: **`899` OK / `0` fail** (`61` evals + `83` ops/execution + `402` hermes + `353` sdk-python)
+  - `bun run test:hermes-onboarding`: **`71/71` OK**
+  - `apps/docs`: `validate-docs` **`1,037/1,037`** (`0` failures), `validate-docs.test.mjs` **`37/37`**, `build-manifest.mjs --check` **synced**
+  - `scripts/release/p71-license-audit.ts --json`: `ok: true` (`0` errors, `0` warnings)
+  - `scripts/release/pack-and-smoke.ts`: **PASS** (`5` tarballs on Node v22.22.3 + Bun 1.2.22, plus live Node 22 npm-consumer `cortex install hermes` + `cortex doctor --harness hermes --json` smoke)
+  - PyPI local venv wheel gate: skipped locally (`python3.13-venv`/`ensurepip` absent on host); Python SDK version/zero-dep parity verified locally and wheel build/smoke gated by GitHub Actions `release-packages.yml` (`pypi-package` job).
+
+---
+
 # Run checkpoint — Waves 56–88 + Pre-Release Hardening SEALED (2026-12-26 — LOCAL COMMITS, NOT PUSHED)
 
 - **Status:** COMPLETED & VERIFIED IN LIVE REPOSITORY (`16` clean thematic local commits on `main` above `a0f4b523`; zero pushes, tags, releases, or changelog edits pending user sign-off).

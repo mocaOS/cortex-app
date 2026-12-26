@@ -1,6 +1,6 @@
 ---
 name: mcp
-version: "2.3.0"
+version: "2.3.1"
 description: Connect an MCP client to Cortex or debug tool discovery, compact responses, transport, arguments and permissions. Use for stdio, daemon or hub HTTP, including older clients with a different tool list.
 category: core
 status: active

@@ -1,4 +1,4 @@
-"""Automated v2.3.0 skill-parity and byte-budget regression suite.
+"""Automated v2.3.1 skill-parity and byte-budget regression suite.
 
 Each parity contract is backed by a small pure helper plus a red-proof unit
 test showing that the helper rejects tampered, stale, oversized or secret-like
@@ -363,7 +363,7 @@ class BenchmarkCacheParityTests(unittest.TestCase):
 
 
 # ---------------------------------------------------------------------------
-# 4. v2.3.0 feature coverage & Hermes v1.0.7 contract parity
+# 4. v2.3.1 feature coverage & Hermes v1.0.7 contract parity
 # ---------------------------------------------------------------------------
 
 class FeatureCoverageParityTests(unittest.TestCase):
@@ -456,12 +456,12 @@ class ManifestVersionSyncTests(unittest.TestCase):
         for rel in SKILL_RELS:
             text = (PUBLIC / rel).read_text()
             self.assertEqual(
-                frontmatter_version(text), "2.3.0",
-                f"{rel} frontmatter version is not 2.3.0",
+                frontmatter_version(text), "2.3.1",
+                f"{rel} frontmatter version is not 2.3.1",
             )
             self.assertEqual(
-                entries[rel]["version"], "2.3.0",
-                f"{rel} manifest version is not 2.3.0",
+                entries[rel]["version"], "2.3.1",
+                f"{rel} manifest version is not 2.3.1",
             )
 
     def test_red_proof_manifest_helper_flags_stale_hash(self):

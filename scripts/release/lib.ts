@@ -34,7 +34,7 @@ import { dirname, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 export const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..", "..");
-export const VERSION = "2.3.0";
+export const VERSION = "2.3.1";
 export const REPOSITORY = "https://github.com/mocaOS/cortex-app.git";
 export const RELEASE_DIR = join(ROOT, "scripts", "release");
 export function resolveDefaultTmpRoot(): string {
@@ -593,6 +593,31 @@ export function stagePackage(context: StageContext, spec: PackageSpec): StageRes
   }
 
   const files = ["dist"];
+  if (spec.short === "cli") {
+    const hermesSource = join(ROOT, "packages", "adapters", "hermes");
+    const hermesTarget = join(dir, "adapters", "hermes");
+    const hermesFiles = [
+      "__init__.py",
+      "client.py",
+      "p58_continuity.py",
+      "p75_proof.py",
+      "config_schema.py",
+      "cli.py",
+      "plugin.yaml",
+      "README.md",
+      "plugin-catalog-entry.yaml",
+    ];
+    mkdirSync(hermesTarget, { recursive: true });
+    let copied = 0;
+    for (const filename of hermesFiles) {
+      const src = join(hermesSource, filename);
+      if (existsSync(src)) {
+        cpSync(src, join(hermesTarget, filename));
+        copied += 1;
+      }
+    }
+    if (copied > 0) files.push("adapters");
+  }
   for (const doc of ["README.md", ...spec.docs, "LICENSE", ...noticeDocs]) {
     if (existsSync(join(dir, doc)) && !files.includes(doc)) files.push(doc);
   }
@@ -1229,7 +1254,7 @@ export function renderMarkdown(report: ReleaseReport): string {
       '`exports` / `types` -> `./dist/index.js` / `./dist/index.d.ts`',
       '`files` -> `["dist", "README.md", "LICENSE"]`',
       "`repository` + `homepage` + `bugs`",
-      '`"workspace:*"` -> exact `2.3.0`',
+      '`"workspace:*"` -> exact `2.3.1`',
       "a `prepack`/`build` script that emits `dist/`",
     ];
     if (Object.keys(pkg.dependencies).length > 0) {

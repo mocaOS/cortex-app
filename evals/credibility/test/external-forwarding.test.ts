@@ -81,7 +81,7 @@ function externalManifest(overrides: {
   return buildBenchmarkManifest({
     gitCommit: CLEAN_GIT.commit,
     gitDirty: false,
-    cortexVersion: "2.3.0",
+    cortexVersion: "2.3.1",
     executedAt: "2026-12-23T12:00:00.000Z",
     profile: "external",
     status: overrides.status ?? (fixture ? "degraded" : "complete"),
