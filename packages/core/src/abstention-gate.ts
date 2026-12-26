@@ -223,10 +223,9 @@ function normalizeText(text: string): string {
 }
 
 function tokenizeWords(text: string): string[] {
-  const normalized = NON_ASCII_PATTERN.test(text)
-    ? text.normalize("NFKC").toLowerCase()
-    : text.toLowerCase();
-  const pattern = NON_ASCII_PATTERN.test(text) ? WORD_TOKEN_PATTERN : ASCII_WORD_PATTERN;
+  const nonAscii = NON_ASCII_PATTERN.test(text);
+  const normalized = nonAscii ? text.normalize("NFKC").toLowerCase() : text.toLowerCase();
+  const pattern = nonAscii ? WORD_TOKEN_PATTERN : ASCII_WORD_PATTERN;
   pattern.lastIndex = 0;
   return normalized.match(pattern) ?? [];
 }
@@ -430,8 +429,14 @@ function splitCodeIdentifier(value: string): { base: string; suffix: string } | 
   return { base, suffix };
 }
 
+const CODE_ANCHORS_CACHE = new Map<string, CodeAnchor[]>();
+const CODE_ANCHORS_CACHE_LIMIT = 2048;
+
 export function extractCodeAnchors(text: string): CodeAnchor[] {
-  const normalized = text.normalize("NFKC");
+  const source = String(text ?? "");
+  const cached = CODE_ANCHORS_CACHE.get(source);
+  if (cached !== undefined) return cached;
+  const normalized = source.normalize("NFKC");
   const anchors: CodeAnchor[] = [];
   const seen = new Set<string>();
   const add = (match: string): void => {
@@ -445,6 +450,11 @@ export function extractCodeAnchors(text: string): CodeAnchor[] {
   };
   for (const match of normalized.match(CODE_IDENTIFIER_PATTERN) ?? []) add(match);
   for (const match of normalized.match(NUMERIC_VERSION_PATTERN) ?? []) add(match);
+  if (CODE_ANCHORS_CACHE.size >= CODE_ANCHORS_CACHE_LIMIT) {
+    const oldest = CODE_ANCHORS_CACHE.keys().next().value;
+    if (oldest !== undefined) CODE_ANCHORS_CACHE.delete(oldest);
+  }
+  CODE_ANCHORS_CACHE.set(source, anchors);
   return anchors;
 }
 
@@ -648,6 +658,7 @@ interface PreparedCandidate {
   content: string;
   lowered: string;
   wordStems: Set<string>;
+  wordRoots: Set<string>;
   wordTokens: string[];
   wordJoinedPairs: Set<string>;
   casedTokens: string[];
@@ -671,7 +682,11 @@ function tokenizeCasedWords(text: string): string[] {
 interface PreparedContent {
   lowered: string;
   wordStems: Set<string>;
+  /** Union of morphological roots for every word token (built lazily). */
+  wordRoots: Set<string>;
   wordTokens: string[];
+  /** Exact word-token membership set (built lazily). */
+  wordTokenSet: Set<string>;
   wordJoinedPairs: Set<string>;
   casedTokens: string[];
   codeAnchors: CodeAnchor[];
@@ -683,13 +698,16 @@ interface PreparedContent {
  * passage once keeps the final W51 pass cheap on every recall.
  */
 const PREPARED_CONTENT_CACHE = new Map<string, PreparedContent>();
-const PREPARED_CONTENT_CACHE_LIMIT = 1024;
+const PREPARED_CONTENT_CACHE_LIMIT = 16384;
 
 function prepareContent(content: string): PreparedContent {
   const cached = PREPARED_CONTENT_CACHE.get(content);
   if (cached !== undefined) return cached;
-  const lowered = normalizeText(content);
-  const wordTokens = tokenizeWords(content);
+  const nonAscii = NON_ASCII_PATTERN.test(content);
+  const lowered = nonAscii ? content.normalize("NFKC").toLowerCase() : content.toLowerCase();
+  const pattern = nonAscii ? WORD_TOKEN_PATTERN : ASCII_WORD_PATTERN;
+  pattern.lastIndex = 0;
+  const wordTokens = lowered.match(pattern) ?? [];
   const wordStems = new Set<string>();
   for (const token of wordTokens) {
     wordStems.add(token);
@@ -701,13 +719,41 @@ function prepareContent(content: string): PreparedContent {
     const right = wordTokens[index + 1];
     if (left !== undefined && right !== undefined) wordJoinedPairs.add(`${left}${right}`);
   }
+  let wordRootsValue: Set<string> | undefined;
+  let wordTokenSetValue: Set<string> | undefined;
+  let casedTokensValue: string[] | undefined;
+  let codeAnchorsValue: CodeAnchor[] | undefined;
   const prepared: PreparedContent = {
     lowered,
     wordStems,
     wordTokens,
     wordJoinedPairs,
-    casedTokens: tokenizeCasedWords(content),
-    codeAnchors: extractCodeAnchors(content),
+    get wordTokenSet(): Set<string> {
+      if (wordTokenSetValue === undefined) {
+        wordTokenSetValue = new Set();
+        for (const token of wordTokens) {
+          if (token.length > 0) wordTokenSetValue.add(token);
+        }
+      }
+      return wordTokenSetValue;
+    },
+    get wordRoots(): Set<string> {
+      if (wordRootsValue === undefined) {
+        wordRootsValue = new Set<string>();
+        for (const token of wordTokens) {
+          for (const root of morphologicalRootSet(token)) wordRootsValue.add(root);
+        }
+      }
+      return wordRootsValue;
+    },
+    get casedTokens(): string[] {
+      if (casedTokensValue === undefined) casedTokensValue = tokenizeCasedWords(content);
+      return casedTokensValue;
+    },
+    get codeAnchors(): CodeAnchor[] {
+      if (codeAnchorsValue === undefined) codeAnchorsValue = extractCodeAnchors(content);
+      return codeAnchorsValue;
+    },
   };
   if (PREPARED_CONTENT_CACHE.size >= PREPARED_CONTENT_CACHE_LIMIT) {
     const oldest = PREPARED_CONTENT_CACHE.keys().next().value;
@@ -731,8 +777,15 @@ function prepareCandidate(candidate: AbstentionCandidate): PreparedCandidate {
     wordStems: prepared.wordStems,
     wordTokens: prepared.wordTokens,
     wordJoinedPairs: prepared.wordJoinedPairs,
-    casedTokens: prepared.casedTokens,
-    codeAnchors: prepared.codeAnchors,
+    get wordRoots(): Set<string> {
+      return prepared.wordRoots;
+    },
+    get casedTokens(): string[] {
+      return prepared.casedTokens;
+    },
+    get codeAnchors(): CodeAnchor[] {
+      return prepared.codeAnchors;
+    },
     score,
     denseScore,
     rerankScore,
@@ -742,6 +795,38 @@ function prepareCandidate(candidate: AbstentionCandidate): PreparedCandidate {
   };
 }
 
+/**
+ * Fast exact/stem/root coverage check over a prepared candidate's word sets.
+ * Equivalent to `candidate.wordTokens.some(word => tokensAreMorphologicallyEqual(token, word))`
+ * but O(token roots) set lookups instead of a full word-token scan per unit.
+ */
+function preparedCoversToken(
+  prepared: { wordStems: Set<string>; wordRoots: Set<string> },
+  token: string,
+): boolean {
+  const normalized = normalizeWordToken(token);
+  if (normalized.length === 0) return false;
+  if (prepared.wordStems.has(normalized)) return true;
+  if (prepared.wordStems.has(retrievalStem(normalized))) return true;
+  for (const root of morphologicalRootSet(normalized)) {
+    if (prepared.wordRoots.has(root)) return true;
+  }
+  return false;
+}
+
+function candidateCoversToken(candidate: PreparedCandidate, token: string): boolean {
+  return preparedCoversToken(candidate, token);
+}
+
+function preparedTokenPresentIn(prepared: PreparedContent, word: string): boolean {
+  const lower = normalizeWordToken(word);
+  if (lower.length === 0) return false;
+  if (containsToken(prepared.lowered, lower)) return true;
+  if (prepared.wordJoinedPairs.has(lower.replace(/[-_]/gu, ""))) return true;
+  if (prepared.wordStems.has(retrievalStem(lower))) return true;
+  return preparedCoversToken(prepared, lower);
+}
+
 /** Stem/plural-aware token presence: `incident` matches `incidents`. */
 function tokenPresentIn(candidate: PreparedCandidate, word: string): boolean {
   const lower = normalizeWordToken(word);
@@ -749,10 +834,7 @@ function tokenPresentIn(candidate: PreparedCandidate, word: string): boolean {
   if (containsToken(candidate.lowered, lower)) return true;
   if (candidate.wordJoinedPairs.has(lower.replace(/[-_]/gu, ""))) return true;
   if (candidate.wordStems.has(retrievalStem(lower))) return true;
-  for (const token of candidate.wordTokens) {
-    if (tokensAreMorphologicallyEqual(lower, token)) return true;
-  }
-  return false;
+  return candidateCoversToken(candidate, lower);
 }
 
 function phrasePresentIn(candidate: PreparedCandidate, words: readonly string[]): boolean {
@@ -850,9 +932,21 @@ function stemCovered(queryStem: string, stems: ReadonlySet<string>): boolean {
   return false;
 }
 
+const NORMALIZED_WORD_TOKEN_CACHE = new Map<string, string>();
+const NORMALIZED_WORD_TOKEN_CACHE_LIMIT = 65536;
+
 /** Lowercase NFKC fold used for token comparison. */
 export function normalizeWordToken(token: string): string {
-  return String(token ?? "").normalize("NFKC").toLowerCase();
+  const key = String(token ?? "");
+  const cached = NORMALIZED_WORD_TOKEN_CACHE.get(key);
+  if (cached !== undefined) return cached;
+  const normalized = key.normalize("NFKC").toLowerCase();
+  if (NORMALIZED_WORD_TOKEN_CACHE.size >= NORMALIZED_WORD_TOKEN_CACHE_LIMIT) {
+    const oldest = NORMALIZED_WORD_TOKEN_CACHE.keys().next().value;
+    if (oldest !== undefined) NORMALIZED_WORD_TOKEN_CACHE.delete(oldest);
+  }
+  NORMALIZED_WORD_TOKEN_CACHE.set(key, normalized);
+  return normalized;
 }
 
 /** Raw normalized word tokens of a passage (punctuation-separated). */
@@ -914,7 +1008,7 @@ const MORPH_SUFFIXES: readonly string[] = [
  * `audit`/`auditor`.
  */
 const MORPHOLOGICAL_ROOTS_CACHE = new Map<string, Set<string>>();
-const MORPHOLOGICAL_ROOTS_CACHE_LIMIT = 4096;
+const MORPHOLOGICAL_ROOTS_CACHE_LIMIT = 65536;
 
 function morphologicalRootSet(normalized: string): Set<string> {
   const cached = MORPHOLOGICAL_ROOTS_CACHE.get(normalized);
@@ -954,18 +1048,39 @@ export function morphologicalRoots(token: string): Set<string> {
   return new Set(morphologicalRootSet(normalizeWordToken(token)));
 }
 
+/** Shared cached root set for one token (read-only). */
+export function tokenMorphologicalRoots(token: string): ReadonlySet<string> {
+  return morphologicalRootSet(normalizeWordToken(token));
+}
+
+const MORPH_EQUAL_CACHE = new Map<string, boolean>();
+const MORPH_EQUAL_CACHE_LIMIT = 65536;
+
 /** Exact, stem and bounded inflectional/derivational token equality. */
 export function tokensAreMorphologicallyEqual(a: string, b: string): boolean {
   const left = normalizeWordToken(a);
   const right = normalizeWordToken(b);
   if (left.length === 0 || right.length === 0) return false;
   if (left === right) return true;
-  if (retrievalStem(left) === retrievalStem(right)) return true;
-  const leftRoots = morphologicalRootSet(left);
-  for (const root of morphologicalRootSet(right)) {
-    if (leftRoots.has(root)) return true;
+  const cacheKey = left <= right ? `${left}\u0000${right}` : `${right}\u0000${left}`;
+  const cached = MORPH_EQUAL_CACHE.get(cacheKey);
+  if (cached !== undefined) return cached;
+  let equal = retrievalStem(left) === retrievalStem(right);
+  if (!equal) {
+    const leftRoots = morphologicalRootSet(left);
+    for (const root of morphologicalRootSet(right)) {
+      if (leftRoots.has(root)) {
+        equal = true;
+        break;
+      }
+    }
   }
-  return false;
+  if (MORPH_EQUAL_CACHE.size >= MORPH_EQUAL_CACHE_LIMIT) {
+    const oldest = MORPH_EQUAL_CACHE.keys().next().value;
+    if (oldest !== undefined) MORPH_EQUAL_CACHE.delete(oldest);
+  }
+  MORPH_EQUAL_CACHE.set(cacheKey, equal);
+  return equal;
 }
 
 /** Adjacent concatenated token pairs of one token list (`roll` + `back`). */
@@ -1017,7 +1132,6 @@ export function buildQueryTokenUnits(
   query: string,
   contents: readonly string[] = [],
 ): QueryTokenUnit[] {
-  const contentTokenSets = contents.map((content) => new Set(contentTokensOf(content)));
   const kept = keptQueryTokens(query);
   const units: QueryTokenUnit[] = [];
   const seenUnits = new Set<string>();
@@ -1026,12 +1140,22 @@ export function buildQueryTokenUnits(
     seenUnits.add(unit);
     units.push({ unit, tokens: [...new Set(tokens)] });
   };
+  let contentTokenSets: Array<Set<string>> | undefined;
+  const contentHasCombined = (combined: string): boolean => {
+    if (contents.length === 0) return false;
+    if (contentTokenSets === undefined) {
+      contentTokenSets = contents.map(
+        (content) => prepareContent(String(content ?? "")).wordTokenSet,
+      );
+    }
+    return contentTokenSets.some((set) => set.has(combined));
+  };
   for (let index = 0; index < kept.length; index += 1) {
     const current = kept[index] as { token: string; index: number };
     const next = kept[index + 1];
     if (next !== undefined && next.index === current.index + 1) {
       const combined = `${current.token}${next.token}`;
-      if (contentTokenSets.some((set) => set.has(combined))) {
+      if (contentHasCombined(combined)) {
         pushUnit(combined, [current.token, next.token]);
         index += 1;
         continue;
@@ -1050,45 +1174,137 @@ export interface QueryTokenCoverage {
 }
 
 /** Coverage of prepared query units by one or more passages. */
+const COVERAGE_RESULT_CACHE = new WeakMap<
+  readonly QueryTokenUnit[],
+  Map<string, QueryTokenCoverage>
+>();
+
 export function coverageForQueryUnits(
   units: readonly QueryTokenUnit[],
   contents: readonly string[],
 ): QueryTokenCoverage {
-  const prepared = contents.map((content) =>
-    prepareCandidate({
-      id: "coverage",
-      content: String(content ?? ""),
-      score: 0,
-      ftsHit: false,
-    }),
-  );
+  const singleContent = contents.length === 1 ? contents[0] : undefined;
+  let resultCache: Map<string, QueryTokenCoverage> | undefined;
+  if (singleContent !== undefined) {
+    resultCache = COVERAGE_RESULT_CACHE.get(units);
+    const cached = resultCache?.get(singleContent);
+    if (cached !== undefined) return cached;
+    if (resultCache === undefined) {
+      resultCache = new Map();
+      COVERAGE_RESULT_CACHE.set(units, resultCache);
+    }
+  }
+  const prepared = contents.map((content) => prepareContent(String(content ?? "")));
+  const unitData = units.map((unit) => ({
+    unit,
+    tokens: unit.tokens.map((token) => ({
+      token,
+      joined: normalizeWordToken(token).replace(/[-_]/gu, ""),
+    })),
+    unitJoined: unit.unit.replace(/[-_]/gu, ""),
+    sameToken: unit.tokens.some((token) => token === unit.unit),
+  }));
   const matched: string[] = [];
   const missing: string[] = [];
-  for (const unit of units) {
-    const covered = prepared.some((candidate) =>
-      unit.tokens.some((token) => {
-        if (candidate.wordJoinedPairs.has(normalizeWordToken(token).replace(/[-_]/gu, ""))) {
-          return true;
-        }
-        return candidate.wordTokens.some((word) =>
-          tokensAreMorphologicallyEqual(token, word),
-        );
-      }) ||
-      candidate.wordTokens.some((word) => tokensAreMorphologicallyEqual(unit.unit, word)) ||
-      candidate.wordJoinedPairs.has(unit.unit.replace(/[-_]/gu, "")) ||
-      (prepared.length > 0 &&
-        unit.tokens.some((token) => token === unit.unit) &&
-        tokenPresentIn(candidate, unit.unit)),
+  for (const entry of unitData) {
+    const { unit } = entry;
+    const covered = prepared.some(
+      (candidate) =>
+        entry.tokens.some(({ token, joined }) =>
+          candidate.wordJoinedPairs.has(joined) ||
+          preparedCoversToken(candidate, token),
+        ) ||
+        preparedCoversToken(candidate, unit.unit) ||
+        candidate.wordJoinedPairs.has(entry.unitJoined) ||
+        (prepared.length > 0 &&
+          entry.sameToken &&
+          preparedTokenPresentIn(candidate, unit.unit)),
     );
     if (covered) matched.push(unit.unit);
     else missing.push(unit.unit);
   }
-  return {
+  const result: QueryTokenCoverage = {
     units: units.map((unit) => unit.unit),
     matched,
     missing,
     coverage: units.length > 0 ? matched.length / units.length : 0,
   };
+  if (singleContent !== undefined && resultCache !== undefined) {
+    resultCache.set(singleContent, result);
+  }
+  return result;
+}
+
+
+const GROUNDING_BASE_UNIT_CACHE = new Map<string, QueryTokenUnit[]>();
+const GROUNDING_BASE_UNIT_CACHE_LIMIT = 1024;
+
+function groundingBaseUnits(query: string): QueryTokenUnit[] {
+  const cached = GROUNDING_BASE_UNIT_CACHE.get(query);
+  if (cached !== undefined) return cached;
+  const units: QueryTokenUnit[] = [];
+  const seen = new Set<string>();
+  for (const entry of keptQueryTokens(query)) {
+    if (entry.token.length === 0 || seen.has(entry.token)) continue;
+    seen.add(entry.token);
+    units.push({ unit: entry.token, tokens: [entry.token] });
+  }
+  if (GROUNDING_BASE_UNIT_CACHE.size >= GROUNDING_BASE_UNIT_CACHE_LIMIT) {
+    const oldest = GROUNDING_BASE_UNIT_CACHE.keys().next().value;
+    if (oldest !== undefined) GROUNDING_BASE_UNIT_CACHE.delete(oldest);
+  }
+  GROUNDING_BASE_UNIT_CACHE.set(query, units);
+  return units;
+}
+
+/**
+ * Uncalibrated-route grounding coverage of one candidate passage.
+ *
+ * Equivalent to `buildQueryTokenUnits(query, [content])` followed by
+ * `coverageForQueryUnits(units, [content])`, but the content is prepared once
+ * and the query's base unit array is shared across candidates so the WeakMap
+ * coverage cache hits for repeated candidate texts across recalls.
+ */
+export function groundingCoverage(query: string, content: string): number {
+  const prepared = prepareContent(content);
+  const kept = keptQueryTokens(query);
+  let joined = false;
+  for (let index = 0; index + 1 < kept.length; index += 1) {
+    const left = kept[index] as { token: string; index: number };
+    const right = kept[index + 1] as { token: string; index: number };
+    if (right.index !== left.index + 1) continue;
+    if (prepared.wordTokenSet.has(`${left.token}${right.token}`)) {
+      joined = true;
+      break;
+    }
+  }
+  let units: QueryTokenUnit[];
+  if (!joined) {
+    units = groundingBaseUnits(query);
+  } else {
+    units = [];
+    const seen = new Set<string>();
+    const pushUnit = (unit: string, tokens: readonly string[]): void => {
+      if (unit.length === 0 || seen.has(unit)) return;
+      seen.add(unit);
+      units.push({ unit, tokens: [...new Set(tokens)] });
+    };
+    for (let index = 0; index < kept.length; index += 1) {
+      const current = kept[index] as { token: string; index: number };
+      const next = kept[index + 1];
+      if (next !== undefined && next.index === current.index + 1) {
+        const combined = `${current.token}${next.token}`;
+        if (prepared.wordTokenSet.has(combined)) {
+          pushUnit(combined, [current.token, next.token]);
+          index += 1;
+          continue;
+        }
+      }
+      pushUnit(current.token, [current.token]);
+    }
+  }
+  if (units.length === 0) return 0;
+  return coverageForQueryUnits(units, [content]).coverage;
 }
 
 const ALPHABETIC_ROOT_PATTERN = /^\p{L}+$/u;
@@ -1155,8 +1371,14 @@ function normalizeCodeSurface(value: string): string {
  * `POL-04-2-1` and `POL 04 2 1` are distinct surfaces even though FTS5 yields
  * identical tokens for all three.
  */
+const CODE_SURFACES_CACHE = new Map<string, string[]>();
+const CODE_SURFACES_CACHE_LIMIT = 2048;
+
 export function extractCodeSurfaces(text: string): string[] {
-  const normalized = String(text ?? "").normalize("NFKC");
+  const source = String(text ?? "");
+  const cached = CODE_SURFACES_CACHE.get(source);
+  if (cached !== undefined) return cached;
+  const normalized = source.normalize("NFKC");
   const surfaces: string[] = [];
   const seen = new Set<string>();
   CODE_SURFACE_PATTERN.lastIndex = 0;
@@ -1166,6 +1388,11 @@ export function extractCodeSurfaces(text: string): string[] {
     seen.add(value);
     surfaces.push(value);
   }
+  if (CODE_SURFACES_CACHE.size >= CODE_SURFACES_CACHE_LIMIT) {
+    const oldest = CODE_SURFACES_CACHE.keys().next().value;
+    if (oldest !== undefined) CODE_SURFACES_CACHE.delete(oldest);
+  }
+  CODE_SURFACES_CACHE.set(source, surfaces);
   return surfaces;
 }
 
@@ -1315,23 +1542,15 @@ export function matchQueryTermsInContents(
   terms: readonly string[],
   contents: readonly string[],
 ): boolean[] {
-  const prepared = contents.map((content, index) =>
-    prepareCandidate({
-      id: String(index),
-      content: String(content ?? ""),
-      score: 0,
-      ftsHit: false,
-    }),
-  );
+  const prepared = contents.map((content) => prepareContent(String(content ?? "")));
   return terms.map((term) => {
     const normalized = normalizeWordToken(term);
     const joined = normalized.replace(/[-_]/gu, "");
+    const stem = retrievalStem(normalized);
     return prepared.some((candidate) => {
       if (candidate.wordJoinedPairs.has(joined)) return true;
-      if (candidate.wordStems.has(retrievalStem(normalized))) return true;
-      return candidate.wordTokens.some((word) =>
-        tokensAreMorphologicallyEqual(normalized, word),
-      );
+      if (candidate.wordStems.has(stem)) return true;
+      return preparedCoversToken(candidate, normalized);
     });
   });
 }
@@ -1372,9 +1591,7 @@ function computePremiseReason(
     return candidates.some((candidate) => {
       if (candidate.wordJoinedPairs.has(joined)) return true;
       if (candidate.wordStems.has(retrievalStem(normalized))) return true;
-      return candidate.wordTokens.some((word) =>
-        tokensAreMorphologicallyEqual(normalized, word),
-      );
+      return candidateCoversToken(candidate, normalized);
     });
   };
 

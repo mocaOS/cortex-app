@@ -423,6 +423,8 @@ export type AuditEntryType =
   | "continuity.ack"
   | "continuity.feedback"
   | "continuity.delete_capture"
+  | "procedure.outcome"
+  | "procedure.retirement"
   | "rebuild";
 
 export interface AuditEntry {
@@ -551,6 +553,8 @@ export interface RecallAblationFlags {
   rm3Prf?: boolean;
   timeBuckets?: boolean;
   aspectCoverage?: boolean;
+  /** Long-question topic/facet diversity window (default-ON; `false` disables). */
+  synthesisDiversity?: boolean;
   densePrf?: boolean;
   trigraph?: boolean;
   paths?: boolean;
@@ -617,6 +621,24 @@ export interface RecallAblationFlags {
   coverageSelector?: boolean;
   graphFastPass?: boolean;
   ftsStrictSkip?: boolean;
+  /**
+   * Wave 59 retrieval levers (Spec 24 §6). Every flag is default-ON with the
+   * same contract: absent/`undefined` runs the lever as tuned, `false` disables
+   * it for one request, and `true` enables it explicitly so evaluation can run
+   * single-switch and leave-one-out ablations without changing configuration.
+   */
+  /** Structured lexical tokenizer, exact-identifier FTS + structured scoring. */
+  structuredLexical?: boolean;
+  /** Parent-document passage windows and calibrated cross-lingual dense fusion. */
+  windowDenseFusion?: boolean;
+  /** Complementary multi-hop chain discovery and facet-gain selection. */
+  complementaryChainRerank?: boolean;
+  /** Complete-set-first citation-safe evidence bundle packing. */
+  evidenceBundlePack?: boolean;
+  /** Untouched-default profile-conditioned packed sufficiency. */
+  defaultPackedSufficiency?: boolean;
+  /** Content-free retrieval stage trace emitted when explain/trace is requested. */
+  stageTrace?: boolean;
 }
 
 /**
@@ -740,6 +762,8 @@ export interface ResolutionRecallOptions {
   coverage?: import("./p52-rules.ts").DecisionCoverage;
   /** Optional extra synthetic register/snapshot configs (local test seam). */
   registers?: ResolutionRegisterConfig[];
+  /** Explicit caller simulation of overrides (non-authoritative). */
+  simulation?: boolean;
   hooks?: ResolutionRecallHooks;
 }
 
@@ -757,6 +781,12 @@ export interface ResolutionRequest {
   projectId?: string;
   ambiguousSubject?: boolean;
   aliases?: Record<string, string>;
+  /** Top-level caller assumption overrides (stripped in authoritative reads). */
+  policies?: import("./resolution-contract.ts").ResolutionAuthorityPolicy[];
+  coverage?: import("./p52-rules.ts").DecisionCoverage;
+  registers?: ResolutionRegisterConfig[];
+  /** Explicit caller simulation: marks results non-authoritative. */
+  simulation?: boolean;
 }
 
 /**
@@ -768,6 +798,8 @@ export interface ResolutionRequest {
 export interface ResolutionRegisterConfig {
   /** Stable opaque source id (defaults to the owning scope id). */
   sourceId?: string;
+  /** Optional owning scope id stamped into signed snapshot payloads. */
+  scopeId?: string;
   /** Settings served; absent means every setting. */
   settings?: string[];
   /** Optional subject restriction; absent means every subject. */
@@ -783,8 +815,20 @@ export interface ResolutionRegisterConfig {
   /** Snapshot covered half-open valid interval `[coveredFrom, coveredTo)`. */
   coveredFrom?: number;
   coveredTo?: number;
-  /** Signed snapshot flag (snapshot method only). */
+  /** Alias for `coveredTo` (signed snapshot payload field). */
+  coveredUntil?: number;
+  /** Declarative flag; only cryptographic verification makes a snapshot signed. */
   signed?: boolean;
+  /** Cryptographic snapshot proof fields (Ed25519 over canonical payload). */
+  payloadHash?: string;
+  signerPrincipalId?: string;
+  signedBy?: string;
+  signerKeyId?: string;
+  signature?: string;
+  recordHashes?: string[];
+  setting?: string;
+  registerId?: string;
+  subject?: string;
   /** Register configured/authorized flag (both methods). */
   authorized?: boolean;
   /** Optional explicit configured flag for register sources. */
@@ -934,6 +978,28 @@ export interface RecallRequest {
   /** Optional flag to record a traversal trace row in `traversal_traces` (default false to keep hot-path writes zero-overhead unless opted in). */
   recordTrace?: boolean;
   /**
+   * Opt-in evidence-only projection: return only exact immutable evidence
+   * passages whose locators verify against the evidence record (derived
+   * beliefs and unverified citations are omitted). Absent keeps ordinary
+   * recall byte-for-byte unchanged.
+   */
+  evidenceOnly?: boolean;
+  /**
+   * Opt-in adjacent sibling passage expansion: for each top retrieved chunk
+   * from a multi-chunk `sourceUri`, attach its immediate active in-scope
+   * sibling chunks (`chunkIndex - 1`, `chunkIndex + 1`) as clearly labelled
+   * `neighbor_context` with exact verified locators, packed atomically from
+   * leftover `maxTokens` budget (never truncating the decisive top-k quote).
+   * Absent/`false` keeps ordinary recall byte-for-byte unchanged.
+   */
+  includeNeighbors?: boolean;
+  /**
+   * Opt-in content-free retrieval explanation including the Wave 59 stage
+   * trace (zero raw query/content leakage). Absent keeps ordinary recall
+   * response bytes unchanged.
+   */
+  explain?: boolean;
+  /**
    * Opt-in Wave 31 cosine de-duplication of the ranked recall items. When set
    * to a threshold in `(0, 1]` (e.g. `0.65`), a lower-ranked item whose stored
    * dense vector has cosine `>= threshold` against an already-kept
@@ -952,12 +1018,29 @@ export interface RecallRequest {
    * old daemon cannot imply a verified answer.
    */
   resolution?: ResolutionRequest;
+  /**
+   * Wave 61 — ergonomic bounded-work preset (`low` | `mid` | `high`). Maps
+   * deterministically onto candidate / hop / rerank caps and a default
+   * end-to-end deadline. Explicit `k`, `maxTokens` and `rerank` stay
+   * authoritative; omitted preserves the tuned default pipeline.
+   */
+  budget?: import("./p61-deadline-router.ts").RecallBudgetPreset;
+  /** Wave 61 — end-to-end recall deadline in milliseconds (clamped to 60s). */
+  deadlineMs?: number;
+  /** Wave 61 — caller-owned cancellation signal propagated through every stage. */
+  signal?: AbortSignal;
 }
 
 export interface RecallCitation {
   evidenceId: string;
   contentHash: string;
   quote?: string;
+  /** SHA-256 hex digest of the verified verbatim quote, or null when absent. */
+  quoteDigest?: string | null;
+  /** ISO timestamp when the quote was verified and pinned, or null when unverified/withdrawn. */
+  verifiedAt?: string | null;
+  /** Quote binding status projected from persisted parent evidence. */
+  quoteStatus?: "verified" | "withdrawn" | "unverified" | "legacy_ambiguous";
   sourceUri?: string;
   /** Optional structured source coordinates for the cited evidence. */
   locator?: EvidenceLocator;
@@ -991,6 +1074,13 @@ export interface RecallItem {
   derivedFrom?: string[];
   /** Optional structured source coordinates for this item's evidence. */
   locator?: EvidenceLocator;
+  /**
+   * Optional adjacent sibling passage context (present only when
+   * `RecallRequest.includeNeighbors === true`). Each entry carries its exact
+   * verbatim quote and verified `{ sourceUri, startLine, endLine, page,
+   * section, quote, ... }` locator.
+   */
+  neighbors?: import("./neighbor-passages.ts").RecallNeighbor[];
 }
 
 export interface RecallLegStats {
@@ -1063,6 +1153,8 @@ export interface RecallPhaseStats {
   embedCacheHit?: boolean;
   /** Documents whose cross-encoder score was served from the rerank LRU. */
   rerankCacheHits?: number;
+  /** OB-14 sparse-graph guard diagnostic when the live graph is starved. */
+  pprSkipped?: "graph_starved";
 }
 
 export interface RecallStats {
@@ -1096,8 +1188,10 @@ export interface RecallStats {
   recognitionFilterKept?: number;
   /** Recall items whose content was excerpted to fit the token budget. */
   excerptedItems?: number;
-  /** Estimated tokens consumed by the returned items. */
+  /** Estimated tokens consumed by the returned items and attached neighbours. */
   usedTokens?: number;
+  /** Adjacent sibling passages attached when `includeNeighbors` was requested. */
+  neighborsIncluded?: number;
   /** Wave 28 confidence-router outcome, when the router ran. */
   router?: RecallRouterStats;
   /** Wave 28 traversal-policy telemetry, when bounded traversal ran. */
@@ -1116,6 +1210,44 @@ export interface RecallStats {
   gateRules?: GateRuleDiagnostic[];
   /** W51 bounded final packed-sufficiency diagnostic (rule/outcome/finite reason). */
   sufficiency?: PackedSufficiencyDiagnostic;
+  /** Structured disambiguation guidance on an ambiguous refusal, when present. */
+  clarificationNeeded?: import("./p68-grounded-packet.ts").AmbiguousQueryClarification;
+  /** W59 profile-conditioned untouched-default packed-sufficiency diagnostic. */
+  defaultSufficiency?: import("./p59-default-sufficiency.ts").DefaultSufficiencyDiagnostic;
+  /** W59 content-free retrieval stage trace (only when explain/trace requested). */
+  stageTrace?: import("./p59-stage-trace.ts").RetrievalStageTrace;
+  /** W60 OB-14 sparse-graph diagnostic; set only on genuinely sparse graphs. */
+  pprSkipped?: "graph_starved";
+  /** Wave 61 — revision-safe recall cache outcome for this response. */
+  recallCache?: {
+    hit: boolean;
+    entries?: number;
+    misses?: number;
+  };
+  /** Wave 61 — typed honest degradation outcome when a deadline expired/aborted. */
+  deadline?: import("./p61-deadline-router.ts").DegradedRecallOutcome;
+  /** Wave 61 — mirror of the response-level degradation fields. */
+  degraded?: true;
+  incompleteReason?: "deadline_exceeded" | "aborted";
+  queueWaitMs?: number;
+  stagesCompleted?: Array<"candidate" | "rerank" | "graph" | "verify">;
+  servedStale?: false;
+}
+
+export interface RecallAdaptiveRoutingStats {
+  /** True only when an actual neural reranker is present for this recall. */
+  hasNeuralReranker: boolean;
+  /** Truthful reranker mode (`none` when no reranker is configured). */
+  rerankerMode: import("./p79-rerank-routing.ts").EffectiveRerankerMode;
+  /** Remaining recall budget forwarded to the adaptive router, or null when uncapped. */
+  budgetMs: number | null;
+  tier: import("./p66-adaptive-router.ts").AdaptiveRetrievalTier;
+  fastPath: boolean;
+  useDense: boolean;
+  useNeuralReranker: boolean;
+  reasonCodes: Array<import("./p66-adaptive-router.ts").AdaptiveRoutingReasonCode>;
+  /** Bounded rerank route decision, when the rerank stage was evaluated. */
+  boundedRerankRoute?: import("./p79-rerank-routing.ts").RerankRoutingDecision;
 }
 
 /** W51 additive bounded, content-free recall explanation. */
@@ -1123,6 +1255,18 @@ export interface RecallExplanation {
   gateEligibility?: AbstentionGateEligibilityDiagnostic;
   gateRules?: GateRuleDiagnostic[];
   sufficiency?: PackedSufficiencyDiagnostic;
+  /** Structured disambiguation guidance on an ambiguous refusal, when present. */
+  clarificationNeeded?: import("./p68-grounded-packet.ts").AmbiguousQueryClarification;
+  /** W59 untouched-default packed-sufficiency diagnostic, when it ran. */
+  defaultSufficiency?: import("./p59-default-sufficiency.ts").DefaultSufficiencyDiagnostic;
+  /** W59 content-free stage trace, when explain/trace was requested. */
+  stageTrace?: import("./p59-stage-trace.ts").RetrievalStageTrace;
+  /** W60 OB-14 sparse-graph diagnostic, when the live graph is starved. */
+  pprSkipped?: "graph_starved";
+  /** W76 question-conditioned facet sufficiency router decision. */
+  qfsrDecision?: import("./p76-qfsr-router.ts").QfsrDecision;
+  /** Wave 79 truthful adaptive-routing diagnostics (explain/trace requested only). */
+  adaptiveRouting?: RecallAdaptiveRoutingStats;
 }
 
 export interface RecallResponse {
@@ -1138,12 +1282,31 @@ export interface RecallResponse {
    * `"below_min_relevance"`), so callers never have to parse prose.
    */
   abstentionReason?: string;
+  /**
+   * Structured disambiguation guidance attached to an ambiguous refusal so an
+   * agent knows which terms are underspecified and which candidate
+   * interpretations to ask the user about.
+   */
+  clarificationNeeded?: import("./p68-grounded-packet.ts").AmbiguousQueryClarification;
   /** Present on multi-scope recall (and optional on single-scope): ordered scopes searched. */
   scopesQueried?: string[];
   /** Distinct scopes contributing to `items`, ordered by count desc then scopeId asc. */
   scopeFacets?: ScopeFacet[];
   /** W51 additive bounded, content-free explanation diagnostics. */
   explanation?: RecallExplanation;
+  /**
+   * W59 content-free retrieval stage trace. Present only when
+   * `RecallRequest.explain`/`recordTrace` was requested and the `stageTrace`
+   * ablation is enabled; pseudonymous ids only, never raw query/content.
+   */
+  stageTrace?: import("./p59-stage-trace.ts").RetrievalStageTrace;
+  /** W59 untouched-default packed-sufficiency diagnostic, when it ran. */
+  defaultSufficiency?: import("./p59-default-sufficiency.ts").DefaultSufficiencyDiagnostic;
+  /**
+   * Additive read-only projection of stored living-page blocks, attached only
+   * when the queried scope has at least one persisted living page.
+   */
+  livingBlocks?: import("./p74-living-recall.ts").LivingRecallProjection;
   /**
    * Present only when `RecallRequest.resolution` was requested and the
    * responder supports `cortex/resolution@1`. `status` still means retrieval
@@ -1166,6 +1329,37 @@ export interface RecallResponse {
    * telemetry ablation is enabled. Absent on ordinary recall.
    */
   resolutionTelemetry?: import("./p52-candidates.ts").ResolutionFetchTelemetry;
+  /** Wave 57 ingress provenance stamp; present only when resolution ran. */
+  authoritative?: boolean;
+  provenance?: "authoritative" | "caller_simulation";
+  mode?: "authoritative" | "simulation";
+  diagnostics?: {
+    mode: "authoritative" | "simulation";
+    simulation: boolean;
+    authoritative: boolean;
+    provenance: "authoritative" | "caller_simulation";
+    strippedOverrides: string[];
+    simulationOverrides: string[];
+    ingress?: string;
+  };
+  simulation?: {
+    nonAuthoritative: true;
+    provenance: "caller_simulation";
+    callerOverrides: string[];
+  };
+  /**
+   * Wave 61 typed honest degradation fields. Present only when the recall
+   * deadline expired or the caller's AbortSignal fired. No stale cached
+   * result is ever substituted (`servedStale: false`).
+   */
+  degraded?: true;
+  incompleteReason?: "deadline_exceeded" | "aborted";
+  queueWaitMs?: number;
+  stagesCompleted?: Array<"candidate" | "rerank" | "graph" | "verify">;
+  verifyReserveMs?: number;
+  verifyProtected?: true;
+  servedStale?: false;
+  deadline?: import("./p61-deadline-router.ts").DegradedRecallOutcome;
 }
 
 export interface ForgetInput {
@@ -1462,6 +1656,7 @@ export interface WhyNode {
       contentHash: string;
       status: string;
       quoteVerified: boolean;
+      quote?: string | null;
     };
   }>;
 }
@@ -1772,6 +1967,8 @@ export interface CreateHandoffInput {
 export interface CortexEngineOptions {
   dbPath?: string;
   db?: import("./sqlite.ts").DatabaseHandle;
+  /** Insert the default `scope:private` row on open (default true). */
+  ensureDefaultScope?: boolean;
   embedder?: import("./embedder.ts").Embedder;
   curatorPrincipalId?: string;
   /** Optional off-agent human/curator signer used by governed impact commits. */
@@ -1818,6 +2015,19 @@ export interface CortexEngineOptions {
   conformalAlpha?: number;
   /** Optional pre-calibrated CHASE conformal parameters. */
   conformalCalibration?: import("./evidence-set.ts").ConformalCalibration;
+  /** Optional recall admission backpressure tuning; `false` disables gating. */
+  recallAdmission?: import("./p70-scale-fastpath.ts").RecallAdmissionOptions | false;
+  /** Prewarm bounded per-scope scale caches on open (default false; opt-in). */
+  warmScaleFastpath?: boolean;
+  /**
+   * Optional graph-ablation seam: transforms the rebuild-invariant per-scope
+   * bridge graph before it is cached. Documents, tokens and lexical scores stay
+   * identical across arms; only the graph representation changes.
+   */
+  bridgeGraphTransform?: (
+    scopeId: string,
+    index: import("./bridge-graph.ts").BridgeGraphIndex,
+  ) => import("./bridge-graph.ts").BridgeGraphIndex;
 }
 
 /**

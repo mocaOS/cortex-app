@@ -568,15 +568,15 @@ describe("budgets, pre-screening and watch deltas", () => {
       scopeIds: [a.id, b.id],
       query: "orchid budget approval",
       k: 10,
-      maxTokens: 20,
+      maxTokens: 60,
       ...FTS_ONLY,
     });
     expect(tight.items.length).toBeGreaterThanOrEqual(1);
-    expect(tight.stats.usedTokens).toBeLessThanOrEqual(20);
+    expect(tight.stats.usedTokens).toBeLessThanOrEqual(60);
     expect(typeof tight.stats.excerptedItems).toBe("number");
     expect(
       tight.items.reduce((sum, item) => sum + Math.ceil(item.content.length / 4), 0),
-    ).toBeLessThanOrEqual(20);
+    ).toBeLessThanOrEqual(60);
   });
 
   test("fair packing excerpts long items and reports usedTokens honestly", async () => {

@@ -19,19 +19,51 @@
  * hermetic with zero downloads.
  */
 
-import type { RerankResult, Reranker } from "./reranker.ts";
-import type { OnnxQuantization } from "./onnx-embedder.ts";
-import { isRetrievalStopword, retrievalStem } from "./stopwords.ts";
+import type { RerankCallOptions, RerankResult, Reranker } from "./reranker.ts";
+import { extractMultiWindowExcerpt } from "./excerpt.ts";
+import {
+  configureTransformersEnvironment,
+  type OnnxQuantization,
+  type OnnxTransformersEnvironment,
+} from "./onnx-embedder.ts";
+import {
+  isLikelyGermanText,
+  tokensShareCognate,
+} from "./bilingual-anchor.ts";
+import { alphanumericSubTokens, isRetrievalStopword, retrievalStem } from "./stopwords.ts";
+import {
+  detectScriptProfile,
+  hasNonLatinScript,
+  scoreMultilingualLexicalMatch,
+  tokenizeMultilingual,
+} from "./p66-multilingual-tokenizer.ts";
+import {
+  extractStructuredLexicalTokens,
+  scoreStructuredLexicalMatch,
+} from "./p59-lexical.ts";
+import { scoreConversationRecall } from "./conversation.ts";
+import {
+  analyzeLexicalDocument,
+  lexicalBm25PlusScore,
+  lexicalBm25QueryTermWeight,
+} from "./lexical-bm25.ts";
 
 const TOKEN_PATTERN = /[\p{L}\p{N}]+/gu;
 /** ASCII fast path: for pure-ASCII text `\p{L}` is exactly `[a-z]`. */
 const ASCII_TOKEN_PATTERN = /[a-z0-9]+/g;
-/** Title (heading/first-line) term frequency is weighted 1.6x body matches. */
-const TITLE_WEIGHT = 1.6;
+/** Title (heading/first-line) term frequency is weighted 2x body matches. */
+const TITLE_WEIGHT = 2.0;
 /** BM25F-style saturation constant; stops repeated terms from running away. */
 const TF_SATURATION = 1.2;
 /** Prefix hits count less than an exact stem hit. */
 const PREFIX_MATCH_WEIGHT = 0.45;
+/**
+ * Queries longer than this are long-form passages (sentences, arguments,
+ * diffs); their raw token-coverage ratio is naturally lower, so absolute
+ * coverage is scaled by the query-length ratio instead of penalising them for
+ * not repeating every framing word.
+ */
+const LONG_QUERY_TERM_LIMIT = 24;
 /**
  * Minimum query-stem length for prefix matching. Short stems ("rate", "cell")
  * otherwise swallow unrelated longer stems ("rational", "cellulite"); 6+ char
@@ -44,11 +76,13 @@ const PREFIX_MATCH_MIN_STEM = 6;
  * concepts beats one that only repeats a partial bigram; phrase and proximity
  * break ties between documents that already cover the same concepts.
  */
-const COVERAGE_WEIGHT = 0.56;
+const COVERAGE_WEIGHT = 0.7;
 const PHRASE_WEIGHT = 0.22;
 const PROXIMITY_WEIGHT = 0.17;
+/** Mix of corpus IDF into the batch-local IDF when the engine supplies it. */
+const EXTERNAL_IDF_MIX = 0.45;
 /** Prose quality gates the lexical signal instead of adding a large free bonus. */
-const QUALITY_GATE_BASE = 0.25;
+const QUALITY_GATE_BASE = 0.15;
 const QUALITY_GATE_SCALE = 0.75;
 /** Small query-independent prior so factual short answers are not buried. */
 const QUALITY_PRIOR_WEIGHT = 0.05;
@@ -132,6 +166,30 @@ const SENTENCE_PEAK_MIN_COVERAGE = 0.8;
  * coverage mix and capped to keep scores in `[0, 1]`.
  */
 const ANCHOR_BONUS_SCALE = 0.08;
+/**
+ * General EN<->DE cognate-overlap lift (bounded, monotonic): a document that
+ * covers more of the query's tokens through the algorithmic cognate fold and
+ * compound splitter gets up to this share of its remaining headroom
+ * (`gain * coverage * (1 - score)`), so an exact same-language lexical head
+ * keeps its advantage while a cross-lingual passage with low surface overlap
+ * can still rise.
+ */
+const COGNATE_OVERLAP_GAIN = 0.8;
+/**
+ * Conversation-turn rescue: a transcript whose best local dialogue turn/sentence
+ * answers the query earns a bounded monotone lift into the document's remaining
+ * headroom. Non-transcript prose pays zero, so the flat lexical score stands
+ * exactly as before for abstracts and prose passages.
+ */
+const CONVERSATION_TURN_BLEND = 0.85;
+/**
+ * Bounded multilingual lexical lift: a script-aware match (CJK n-grams,
+ * Arabic/Devanagari/Cyrillic/Greek folding, code-switch tokens) moves the
+ * document into its remaining headroom. Monotone and additive, so an existing
+ * strong lexical head keeps its advantage while a cross-script passage the
+ * ASCII tokenizer missed can compete.
+ */
+const MULTILINGUAL_LEXICAL_BLEND = 0.55;
 
 function clamp01(value: number): number {
   if (!Number.isFinite(value) || value <= 0) return 0;
@@ -150,6 +208,15 @@ function tokenize(text: string): string[] {
 /** Append the normalized tokens of `text` to `out` (one pass, no join copies). */
 function tokenizeInto(text: string, out: string[]): void {
   if (NON_ASCII_PATTERN.test(text)) {
+    // Non-Latin scripts (CJK/Kana, Hangul, Arabic, Devanagari, Cyrillic,
+    // Greek) and code-switched lines take the multilingual tokenizer: folded
+    // variants, canonicalized Arabic and overlapping CJK/Kana n-grams. Latin
+    // text keeps its historical stream so English/German scores stay stable.
+    if (hasNonLatinScript(text)) {
+      const multilingual = tokenizeMultilingual(text);
+      for (const token of multilingual) out.push(token);
+      return;
+    }
     const matches = text.normalize("NFKC").toLowerCase().match(TOKEN_PATTERN);
     if (!matches) return;
     for (const match of matches) out.push(match);
@@ -382,6 +449,8 @@ interface AnalyzedDocument {
   prefixPositions: number[][];
   /** Document title term frequency per query term. */
   titleFrequencies: number[];
+  /** Unique folded content tokens used for the general cognate bridge. */
+  cognateTokens: string[];
 }
 
 /**
@@ -436,10 +505,10 @@ interface TokenFacts {
   prefixSlots: number[];
 }
 
-const TOKEN_FACTS_SLOTS = 1 << 13;
+const TOKEN_FACTS_SLOTS = 1 << 15;
 const TOKEN_FACTS_MASK = TOKEN_FACTS_SLOTS - 1;
 const TOKEN_FACTS_PROBES = 16;
-const TOKEN_FACTS_STRING_LIMIT = 50_000;
+const TOKEN_FACTS_STRING_LIMIT = 200_000;
 const tokenFactsTable: Array<TokenFacts | undefined> = new Array(TOKEN_FACTS_SLOTS);
 /** String-keyed fallback for NFKC-normalised tokens and saturated hash buckets. */
 const tokenFactsByString = new Map<string, TokenFacts>();
@@ -447,7 +516,13 @@ const tokenFactsByString = new Map<string, TokenFacts>();
 const TOKEN_HASH_SEED = 0x811c9dc5;
 
 function createTokenFacts(token: string): TokenFacts {
-  return { token, stem: stem(token), queryIndex: undefined, termIndex: -1, prefixSlots: [] };
+  return {
+    token,
+    stem: stem(token),
+    queryIndex: undefined,
+    termIndex: -1,
+    prefixSlots: [],
+  };
 }
 
 /** Point a cached entry at `queryIndex`, recomputing its hit flags if stale. */
@@ -522,6 +597,7 @@ function analyzeDocument(
   const bodyCounts = new Map<string, number>();
   const exactPositions: number[][] = [];
   const prefixPositions: number[][] = [];
+  const cognateTokenSet = new Set<string>();
   for (let termIndex = 0; termIndex < termCount; termIndex += 1) {
     exactPositions.push([]);
     prefixPositions.push([]);
@@ -543,6 +619,13 @@ function analyzeDocument(
     if (exactIndex >= 0) exactPositions[exactIndex]?.push(tokenCount);
     for (let slot = 0; slot < prefixSlots.length; slot += 1) {
       prefixPositions[prefixSlots[slot] ?? 0]?.push(tokenCount);
+    }
+    if (
+      facts.token.length >= 3 &&
+      cognateTokenSet.size < 512 &&
+      !isRetrievalStopword(facts.token)
+    ) {
+      cognateTokenSet.add(facts.token);
     }
     tokenCount += 1;
   };
@@ -643,24 +726,52 @@ function analyzeDocument(
     exactPositions,
     prefixPositions,
     titleFrequencies,
+    cognateTokens: [...cognateTokenSet],
   };
 }
 
 interface QueryTerm {
   stem: string;
+  /** Okapi BM25 query-frequency weight (1 for short queries and unique terms). */
+  weight: number;
 }
 
 function queryTerms(query: string): QueryTerm[] {
   const seen = new Set<string>();
   const terms: QueryTerm[] = [];
+  const frequencies = new Map<string, number>();
   for (const token of tokenize(query)) {
     if (isRetrievalStopword(token)) continue;
-    const stemmed = stem(token);
-    if (seen.has(stemmed)) continue;
-    seen.add(stemmed);
-    terms.push({ stem: stemmed });
+    // Letter-initial alphanumeric identifiers search their sub-word pieces too
+    // ("Bcl2" -> bcl, 2; "FoxO3a" -> foxo, 3, a, foxo3, 3a).
+    const pieces = /^\p{L}/u.test(token) ? alphanumericSubTokens(token) : [token];
+    for (const piece of pieces) {
+      if (isRetrievalStopword(piece)) continue;
+      const stemmed = stem(piece);
+      frequencies.set(stemmed, (frequencies.get(stemmed) ?? 0) + 1);
+      if (seen.has(stemmed)) continue;
+      seen.add(stemmed);
+      terms.push({ stem: stemmed, weight: 1 });
+    }
+  }
+  if (terms.length > LONG_QUERY_TERM_LIMIT) {
+    for (const term of terms) {
+      term.weight = lexicalBm25QueryTermWeight(frequencies.get(term.stem) ?? 1);
+    }
   }
   return terms;
+}
+
+/** Normalise a raw weighted coverage ratio, compensating long-query dilution. */
+function normalisedCoverage(
+  weighted: number,
+  total: number,
+  termCount: number,
+): number {
+  if (total <= 0) return 0;
+  const raw = weighted / total;
+  if (termCount <= LONG_QUERY_TERM_LIMIT) return clamp01(raw);
+  return clamp01(raw * (termCount / LONG_QUERY_TERM_LIMIT));
 }
 
 /** Term frequency in one region, with conservative prefix matching. */
@@ -717,7 +828,7 @@ function coverageScore(
   let weighted = 0;
   let total = 0;
   for (const term of terms) {
-    const termIdf = idf.get(term.stem) ?? 0;
+    const termIdf = (idf.get(term.stem) ?? 0) * term.weight;
     total += termIdf;
     const frequency =
       (TITLE_WEIGHT * termFrequency(analysis.titleCounts, term.stem) +
@@ -726,8 +837,7 @@ function coverageScore(
     if (frequency <= 0) continue;
     weighted += termIdf * (frequency / (frequency + TF_SATURATION));
   }
-  if (total <= 0) return 0;
-  return clamp01(weighted / total);
+  return normalisedCoverage(weighted, total, terms.length);
 }
 
 /** Shared empty position list for terms with no occurrence; never mutated. */
@@ -979,7 +1089,7 @@ function windowCoverageScore(
   for (let termIndex = 0; termIndex < terms.length; termIndex += 1) {
     const term = terms[termIndex];
     if (!term) continue;
-    const termIdf = idf.get(term.stem) ?? 0;
+    const termIdf = (idf.get(term.stem) ?? 0) * term.weight;
     total += termIdf;
     const frequency =
       WINDOW_TITLE_WEIGHT * (titleFrequencies[termIndex] ?? 0) +
@@ -988,8 +1098,7 @@ function windowCoverageScore(
     if (frequency <= 0) continue;
     weighted += termIdf * (frequency / (frequency + WINDOW_TF_SATURATION));
   }
-  if (total <= 0) return 0;
-  return clamp01(weighted / total);
+  return normalisedCoverage(weighted, total, terms.length);
 }
 
 /**
@@ -1266,12 +1375,39 @@ export class CpuCrossFeatureReranker implements Reranker {
   readonly id = "rerank:cpu-cross-v1";
   readonly mode = "cpu" as const;
 
-  async rerank(query: string, documents: string[], topN?: number): Promise<RerankResult[]> {
+  async rerank(
+    query: string,
+    documents: string[],
+    topN?: number,
+    options?: RerankCallOptions,
+  ): Promise<RerankResult[]> {
     if (documents.length === 0) return [];
     const terms = queryTerms(query);
     if (terms.length === 0) {
       return documents.map((_, index) => ({ index, score: 0 }));
     }
+    // Wave 59 structured lexical feature: exact symbols, paths, versions,
+    // dotted keys, codes, rare terms and EN/DE umlaut compounds. Scored once
+    // over the shared query tokens; applied only when it can distinguish
+    // documents (structured/rare tokens present), so plain bag-of-words queries
+    // keep their historical scores.
+    const structuredEnabled = options?.structuredLexical !== false;
+    const structuredTokens = structuredEnabled
+      ? (options?.structuredTokens ?? extractStructuredLexicalTokens(query))
+      : [];
+    const hasExactStructured = structuredTokens.some(
+      (token) =>
+        token.exact ||
+        token.compoundParts.length > 0 ||
+        token.kind === "version" ||
+        token.kind === "path" ||
+        token.kind === "code" ||
+        token.kind === "identifier" ||
+        token.kind === "dotted_key" ||
+        token.kind === "acronym" ||
+        /[äöüß]/iu.test(token.raw),
+    );
+    const structuredWeighted = hasExactStructured;
     // The query is identical for every document in the batch: index its stems
     // once so each analysis pass is a single lookup per token.
     const queryIndex = buildQueryStemIndex(terms);
@@ -1301,17 +1437,85 @@ export class CpuCrossFeatureReranker implements Reranker {
       documentFrequency.set(term.stem, frequency);
     }
     const idf = new Map<string, number>();
+    const externalTermIdf = (
+      options as
+        | (RerankCallOptions & { termIdf?: ReadonlyMap<string, number> })
+        | undefined
+    )?.termIdf;
+    const batchIdfByTerm = new Map<string, number>();
     for (const term of terms) {
-      idf.set(
+      batchIdfByTerm.set(
         term.stem,
         inverseDocumentFrequency(documentCount, documentFrequency.get(term.stem) ?? 0),
       );
     }
+    const extValues: number[] = [];
+    const batchValues: number[] = [];
+    for (const term of terms) {
+      const external = externalTermIdf?.get(term.stem);
+      if (typeof external === "number" && Number.isFinite(external) && external > 0) {
+        extValues.push(external);
+        batchValues.push(batchIdfByTerm.get(term.stem) ?? 1);
+      }
+    }
+    const extMean =
+      extValues.length > 0 ? extValues.reduce((a, b) => a + b, 0) / extValues.length : 1;
+    const batchMean =
+      batchValues.length > 0
+        ? batchValues.reduce((a, b) => a + b, 0) / batchValues.length
+        : 1;
+    for (const term of terms) {
+      const external = externalTermIdf?.get(term.stem);
+      const batch = batchIdfByTerm.get(term.stem) ?? 1;
+      if (typeof external === "number" && Number.isFinite(external) && external > 0) {
+        const extNormalized = (external / (extMean || 1)) * batchMean;
+        idf.set(term.stem, (1 - EXTERNAL_IDF_MIX) * batch + EXTERNAL_IDF_MIX * extNormalized);
+      } else {
+        idf.set(term.stem, batch);
+      }
+    }
+
+    // General EN<->DE cognate coverage over the batch. The algorithmically
+    // normalized query tokens (plus compound constituents) earn a bounded lift
+    // when the document carries a cognate token but not the same surface form.
+    const queryCognateTokens = [
+      ...new Set(
+        tokenize(query).filter((token) => !isRetrievalStopword(token) && token.length >= 3),
+      ),
+    ];
+    const germanQuery = isLikelyGermanText(query);
+    // Script-aware multilingual lexical arm: CJK/Kana n-grams, canonicalized
+    // Arabic/Devanagari/Cyrillic/Greek and code-switched queries. It applies
+    // only when either side carries a non-ASCII code point, so pure-ASCII
+    // batches keep their historical scores byte-identically.
+    const queryScriptProfile = detectScriptProfile(query);
+    const multilingualScriptQuery =
+      queryScriptProfile.isMixed ||
+      hasNonLatinScript(query) ||
+      isLikelyGermanText(query);
+    let queryTermsPresentInBatch = 0;
+    for (let termIndex = 0; termIndex < terms.length; termIndex += 1) {
+      let present = false;
+      for (const analysis of analyses) {
+        if (
+          (analysis?.exactPositions[termIndex]?.length ?? 0) > 0 ||
+          (analysis?.prefixPositions[termIndex]?.length ?? 0) > 0
+        ) {
+          present = true;
+          break;
+        }
+      }
+      if (present) queryTermsPresentInBatch += 1;
+    }
+    const batchPresence = terms.length > 0 ? queryTermsPresentInBatch / terms.length : 1;
+    const bilingualCognateEnabled = options?.bilingualCognate !== false;
+    const cognateEligible =
+      bilingualCognateEnabled && (germanQuery || batchPresence <= 0.5);
 
     const results: RerankResult[] = documents.map((_, index) => {
       const analysis = analyses[index];
       const document = documents[index];
-      const score =
+      let score =
         analysis && document !== undefined
           ? scoreDocumentForText(
               terms,
@@ -1324,8 +1528,108 @@ export class CpuCrossFeatureReranker implements Reranker {
               sentenceHits,
             )
           : 0;
+      if (structuredEnabled && structuredWeighted && document !== undefined) {
+        const structured = scoreStructuredLexicalMatch(structuredTokens, {
+          id: String(index),
+          content: document,
+        });
+        // Additive, bounded and non-destructive: a document whose acronym or
+        // exact identifier is absent keeps its base score unchanged (never a
+        // 0.72x penalty), while a matched identifier/version lifts the score
+        // and an explicit contradiction (wrong version / near-name sibling /
+        // wrong property) applies the scorer's own bounded penalty only.
+        const baseSignal = structured.exactScore;
+        score = clamp01(score + 0.16 * baseSignal - 0.24 * structured.totalPenalty);
+      }
+      if (analysis && cognateEligible && queryCognateTokens.length > 0) {
+        let matchedCognates = 0;
+        for (const queryToken of queryCognateTokens) {
+          let matched = false;
+          for (const documentToken of analysis.cognateTokens) {
+            if (documentToken === queryToken) {
+              matched = true;
+              break;
+            }
+            if (tokensShareCognate(queryToken, documentToken)) {
+              matched = true;
+              break;
+            }
+          }
+          if (matched) matchedCognates += 1;
+        }
+        if (matchedCognates > 0 && (germanQuery || matchedCognates >= 2)) {
+          const coverage = matchedCognates / queryCognateTokens.length;
+          const gate = qualityGate(analysis.quality);
+          score = clamp01(
+            score + COGNATE_OVERLAP_GAIN * coverage * (1 - score) * gate,
+          );
+        }
+      }
+      if (analysis && document !== undefined) {
+        const conversationFormStats = options?.conversationFormStats;
+        const conversation = scoreConversationRecall(
+          query,
+          document,
+          conversationFormStats !== undefined ? { formStats: conversationFormStats } : {},
+        );
+        if (conversation.transcript && conversation.score > 0) {
+          const bounded = clamp01(score);
+          score = clamp01(
+            bounded +
+              CONVERSATION_TURN_BLEND *
+                Math.max(0, conversation.score - bounded) *
+                (1 - bounded),
+          );
+        }
+      }
+      if (document !== undefined && multilingualScriptQuery) {
+        const multilingual = scoreMultilingualLexicalMatch(query, document);
+        if (multilingual.score > 0) {
+          const bounded = clamp01(score);
+          score = clamp01(
+            bounded +
+              MULTILINGUAL_LEXICAL_BLEND * multilingual.score * (1 - bounded),
+          );
+        }
+      }
       return { index, score };
     });
+    const lexicalModel = options?.lexicalModel;
+    if (lexicalModel !== undefined && lexicalModel.stemWeights.size > 0) {
+      const lexicalScores = documents.map((document, index) => {
+        if (document.length === 0) return 0;
+        const extraTf = lexicalModel.documentExtraTf?.[index];
+        const counts =
+          lexicalModel.documentCounts?.[index] ?? analyzeLexicalDocument(document);
+        return lexicalBm25PlusScore(
+          counts,
+          lexicalModel.stemWeights,
+          lexicalModel.idf,
+          lexicalModel.averageWeightedLength,
+          {
+            ...(extraTf !== undefined ? { extraTf } : {}),
+            ...(lexicalModel.delta !== undefined ? { delta: lexicalModel.delta } : {}),
+          },
+        );
+      });
+      let maxLexical = 0;
+      for (const score of lexicalScores) {
+        if (Number.isFinite(score) && score > maxLexical) maxLexical = score;
+      }
+      if (maxLexical > 0) {
+        // Declarative claim/statement queries keep a larger surface-lexical
+        // share; keyword/topic queries rely more on the fielded BM25+ model.
+        const lexicalBlend = 1;
+        for (let index = 0; index < results.length; index += 1) {
+          const entry = results[index]!;
+          const normalized = Math.min(1, Math.max(0, (lexicalScores[entry.index] ?? 0) / maxLexical));
+          entry.score = clamp01(
+            (1 - lexicalBlend) * entry.score +
+              lexicalBlend * normalized,
+          );
+        }
+      }
+    }
     results.sort((a, b) => b.score - a.score || a.index - b.index);
     return typeof topN === "number" && topN > 0 ? results.slice(0, topN) : results;
   }
@@ -1361,6 +1665,12 @@ export const ONNX_RERANKER_PRESETS: Record<string, OnnxRerankerPreset> = {
     license: "Apache-2.0",
     note: "Compact English MS MARCO cross-encoder (sequence classification).",
   },
+  "bge-reranker-base": {
+    model: "Xenova/bge-reranker-base",
+    maxLength: 512,
+    license: "MIT",
+    note: "BGE-base cross-encoder reranker (single-logit sequence classification).",
+  },
   "hs-rerank-1": {
     model: "hindsight-ai/hs-rerank-1",
     // Ships `onnx/model.onnx` only — the default `q8` fetch would 404.
@@ -1379,6 +1689,14 @@ export const ONNX_RERANKER_PRESETS: Record<string, OnnxRerankerPreset> = {
 const DEFAULT_ONNX_RERANK_MAX_LENGTH = 512;
 /** Documents scored per ONNX forward pass. */
 const DEFAULT_ONNX_RERANK_BATCH_SIZE = 16;
+/**
+ * Character cap per document before pair tokenization. BERT-style 512-token
+ * cross-encoders otherwise pad every batch to the longest full evidence body
+ * (up to ~13k chars on long conversational sessions) even though only the first 512 tokens are
+ * scored. A query-focused multi-window excerpt keeps the decisive span inside
+ * the budget and bounds CPU latency.
+ */
+const DEFAULT_ONNX_RERANK_MAX_DOC_CHARS = 800;
 
 export interface OnnxTokenizerPairOptions {
   text_pair: string[];
@@ -1436,10 +1754,17 @@ export interface OnnxLocalRerankerOptions {
   batchSize?: number;
   /** Max tokens per pair (defaults to the preset's bound, else 512). */
   maxLength?: number;
+  /** Max characters per document after query-focused excerpting (default 800). */
+  maxDocChars?: number;
+  /** Optional ONNX Runtime session options (e.g. intraOpNumThreads). */
+  sessionOptions?: Record<string, unknown>;
   /** Injectable pipeline factory for hermetic tests. */
   pipelineFactory?: OnnxRerankerPipelineFactory;
   /** Injectable dynamic module loader for hermetic missing-dependency tests. */
-  loadModule?: (specifier: string) => Promise<{ pipeline?: OnnxRerankerPipelineFactory }>;
+  loadModule?: (specifier: string) => Promise<{
+    pipeline?: OnnxRerankerPipelineFactory;
+    env?: OnnxTransformersEnvironment;
+  }>;
   /** Fall back to `CpuCrossFeatureReranker` when ONNX is unavailable. Default `true`. */
   fallbackToCpu?: boolean;
   /** Injectable warning sink for the one-time degraded-fallback notice. */
@@ -1462,6 +1787,19 @@ function isClassificationRow(value: unknown): value is ClassificationRow {
     value !== null &&
     !Array.isArray(value) &&
     typeof (value as { score?: unknown }).score === "number"
+  );
+}
+
+/**
+ * True for a pipeline exposing explicit pair tokenization + model scoring.
+ * The real transformers.js pipeline is callable *and* carries these members.
+ */
+function isPairTokenizerPipeline(
+  pipeline: OnnxAnyRerankerPipeline,
+): pipeline is OnnxTextClassificationPipeline {
+  const candidate = pipeline as Partial<OnnxTextClassificationPipeline>;
+  return (
+    typeof candidate.tokenizer === "function" && typeof candidate.model === "function"
   );
 }
 
@@ -1637,8 +1975,13 @@ export class OnnxLocalReranker implements Reranker {
   private readonly applySigmoid: boolean;
   private readonly batchSize: number;
   private readonly maxLength: number;
+  private readonly maxDocChars: number;
+  private readonly sessionOptions?: Record<string, unknown>;
   private readonly pipelineFactory?: OnnxRerankerPipelineFactory;
-  private readonly loadModule?: (specifier: string) => Promise<{ pipeline?: OnnxRerankerPipelineFactory }>;
+  private readonly loadModule?: (specifier: string) => Promise<{
+    pipeline?: OnnxRerankerPipelineFactory;
+    env?: OnnxTransformersEnvironment;
+  }>;
   private readonly fallbackToCpu: boolean;
   private readonly logger: { warn(message: string): void };
   private readonly cpuFallback = new CpuCrossFeatureReranker();
@@ -1673,6 +2016,14 @@ export class OnnxLocalReranker implements Reranker {
       requestedMaxLength >= 1
         ? Math.floor(requestedMaxLength)
         : DEFAULT_ONNX_RERANK_MAX_LENGTH;
+    const requestedMaxDocChars = options.maxDocChars;
+    this.maxDocChars =
+      typeof requestedMaxDocChars === "number" &&
+      Number.isFinite(requestedMaxDocChars) &&
+      requestedMaxDocChars >= 1
+        ? Math.floor(requestedMaxDocChars)
+        : DEFAULT_ONNX_RERANK_MAX_DOC_CHARS;
+    this.sessionOptions = options.sessionOptions;
     this.pipelineFactory = options.pipelineFactory;
     this.loadModule = options.loadModule;
     this.fallbackToCpu = options.fallbackToCpu ?? true;
@@ -1709,6 +2060,7 @@ export class OnnxLocalReranker implements Reranker {
       this.pipeline = factory("text-classification", this.model, {
         device: this.device,
         dtype: this.dtype,
+        ...(this.sessionOptions ? { session_options: this.sessionOptions } : {}),
       });
     }
     return this.pipeline;
@@ -1736,32 +2088,36 @@ export class OnnxLocalReranker implements Reranker {
 
   private async scoreDocuments(query: string, documents: string[]): Promise<number[]> {
     const pipeline = await this.loadPipeline();
+    // The real transformers.js pipeline is a *callable object* that also
+    // exposes tokenizer()/model(). Its callable `_call` does not support
+    // [query, document] text pairs, so prefer explicit pair tokenization when
+    // both members exist and keep the callable path for legacy injected fakes.
+    if (isPairTokenizerPipeline(pipeline)) {
+      const scores: number[] = [];
+      for (let start = 0; start < documents.length; start += this.batchSize) {
+        const batch = documents.slice(start, start + this.batchSize);
+        const inputs = pipeline.tokenizer(
+          batch.map(() => query),
+          {
+            text_pair: batch,
+            padding: true,
+            truncation: true,
+            max_length: this.maxLength,
+          },
+        );
+        const output = await pipeline.model(inputs);
+        scores.push(...logitsToScores(output, batch.length));
+      }
+      return scores;
+    }
     if (typeof pipeline === "function") {
       const pairs: Array<[string, string]> = documents.map((document) => [query, document]);
       const output = await pipeline(pairs, { top_k: undefined });
       return this.normalizeOutput(output, pairs.length);
     }
-    if (typeof pipeline.tokenizer !== "function" || typeof pipeline.model !== "function") {
-      throw new Error(
-        "OnnxLocalReranker: pipeline does not expose tokenizer()/model() for pair scoring",
-      );
-    }
-    const scores: number[] = [];
-    for (let start = 0; start < documents.length; start += this.batchSize) {
-      const batch = documents.slice(start, start + this.batchSize);
-      const inputs = pipeline.tokenizer(
-        batch.map(() => query),
-        {
-          text_pair: batch,
-          padding: true,
-          truncation: true,
-          max_length: this.maxLength,
-        },
-      );
-      const output = await pipeline.model(inputs);
-      scores.push(...logitsToScores(output, batch.length));
-    }
-    return scores;
+    throw new Error(
+      "OnnxLocalReranker: pipeline does not expose tokenizer()/model() for pair scoring",
+    );
   }
 
   private errorMessage(error: unknown): string {
@@ -1786,11 +2142,21 @@ export class OnnxLocalReranker implements Reranker {
     );
   }
 
-  async rerank(query: string, documents: string[], topN?: number): Promise<RerankResult[]> {
+  async rerank(
+    query: string,
+    documents: string[],
+    topN?: number,
+    options?: RerankCallOptions,
+  ): Promise<RerankResult[]> {
     if (documents.length === 0) return [];
     let scores: number[];
     try {
-      scores = await this.scoreDocuments(query, documents);
+      const prepared = documents.map((document, index) =>
+        extractMultiWindowExcerpt(query, document, this.maxDocChars, {
+          quotes: options?.quotes?.[index],
+        }),
+      );
+      scores = await this.scoreDocuments(query, prepared);
       // A later success clears the degraded latch so callers see honest state.
       this._degraded = false;
       this._degradedReason = undefined;
@@ -1817,7 +2183,10 @@ export class OnnxLocalReranker implements Reranker {
 }
 
 async function loadTransformersPipelineFactory(
-  loader?: (specifier: string) => Promise<{ pipeline?: OnnxRerankerPipelineFactory }>,
+  loader?: (specifier: string) => Promise<{
+    pipeline?: OnnxRerankerPipelineFactory;
+    env?: OnnxTransformersEnvironment;
+  }>,
 ): Promise<OnnxRerankerPipelineFactory> {
   const moduleName = "@huggingface/transformers";
   try {
@@ -1825,11 +2194,15 @@ async function loadTransformersPipelineFactory(
       loader ??
       (new Function("specifier", "return import(specifier)") as (
         specifier: string,
-      ) => Promise<{ pipeline?: OnnxRerankerPipelineFactory }>);
+      ) => Promise<{
+        pipeline?: OnnxRerankerPipelineFactory;
+        env?: OnnxTransformersEnvironment;
+      }>);
     const module = await dynamicImport(moduleName);
     if (typeof module.pipeline !== "function") {
       throw new Error("module has no `pipeline` export");
     }
+    configureTransformersEnvironment(module);
     return module.pipeline;
   } catch (error) {
     if (isMissingOptionalDependency(error)) {

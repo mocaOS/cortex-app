@@ -752,6 +752,144 @@ export function findContestedSiblingEvidence(
   return result;
 }
 
+const TEXTUAL_CONTEST_CUE =
+  /\b(?:disput(?:e|ed|es|ing)?|contest(?:ed|s|ing)?|contradict(?:s|ed|ing)?|conflict(?:s|ed|ing)?|controvers(?:y|ies|ial)?|disagree(?:s|d|ment)?|pass\s+or\s+fail|oppos(?:e|ed|ing)|versus|vs\.?|umstritten\w*|streit\w*|konflikt\w*|widerspruch\w*)\b/iu;
+const TEXTUAL_DISPUTE_MARKER =
+  /\b(?:disput(?:e|ed|es|ing)?|contest(?:ed|s|ing)?|contradict(?:s|ed|ing)?|conflict(?:s|ed|ing)?|controvers(?:y|ies|ial)?|disagree(?:s|d|ment)?|oppos(?:e|ed|ing)|side\s+[ab12]\b|umstritten\w*|streit\w*|konflikt\w*|widerspruch\w*)\b/iu;
+const TEXTUAL_CONTEST_STOPWORDS: ReadonlySet<string> = new Set([
+  "the", "and", "for", "with", "that", "this", "from", "into", "about", "over",
+  "under", "what", "which", "who", "whom", "when", "where", "why", "how", "are",
+  "was", "were", "has", "have", "had", "does", "did", "can", "could", "will",
+  "would", "should", "may", "might", "its", "their", "they", "them", "there",
+  "here", "than", "then", "also", "such", "been", "being", "not", "but", "all",
+  "any", "each", "one", "two", "more", "most", "some", "between", "among",
+  "der", "die", "das", "und", "oder", "mit", "von", "zu", "im", "am", "ist",
+  "sind", "ein", "eine", "einer", "eines", "auf", "für", "über", "nicht",
+]);
+
+function textualContestTokens(text: string): Set<string> {
+  const tokens = new Set<string>();
+  const words = text.toLowerCase().match(/[\p{L}\p{N}]+/gu) ?? [];
+  for (const word of words) {
+    if (word.length < 3 || TEXTUAL_CONTEST_STOPWORDS.has(word)) continue;
+    let stem = word;
+    if (stem.length > 5 && stem.endsWith("ing")) stem = stem.slice(0, -3);
+    else if (stem.length > 4 && stem.endsWith("ed")) stem = stem.slice(0, -2);
+    else if (stem.length > 4 && stem.endsWith("es")) stem = stem.slice(0, -2);
+    else if (stem.length > 3 && stem.endsWith("s")) stem = stem.slice(0, -1);
+    if (stem.length > 3 && stem.endsWith("e")) stem = stem.slice(0, -1);
+    if (stem.length >= 3) tokens.add(stem);
+  }
+  return tokens;
+}
+
+/**
+ * Zero-belief textual fallback for contested-claim sibling discovery.
+ *
+ * When a tier carries no governed `beliefs`/`derivations` graph, an explicit
+ * dispute question still needs both opposing passages in the visible window.
+ * A document is a dispute participant when it carries an explicit opposition
+ * marker (dispute / contested / contradict / conflict / side A-B / …); for
+ * each anchor in the visible window the sibling documents share at least one
+ * distinctive query token (or two anchor tokens) and are ordered by query
+ * overlap then id. Purely textual, bounded, deterministic; zero LLM.
+ */
+const TEXTUAL_CONTEST_DOC_CACHE_LIMIT = 2048;
+const textualContestDocCache = new Map<
+  string,
+  { tokens: Set<string>; marked: boolean }
+>();
+
+function textualContestDocInfo(text: string): { tokens: Set<string>; marked: boolean } {
+  const cached = textualContestDocCache.get(text);
+  if (cached !== undefined) return cached;
+  const info = {
+    tokens: textualContestTokens(text),
+    marked: TEXTUAL_DISPUTE_MARKER.test(text),
+  };
+  if (textualContestDocCache.size >= TEXTUAL_CONTEST_DOC_CACHE_LIMIT) {
+    const oldest = textualContestDocCache.keys().next().value;
+    if (oldest !== undefined) textualContestDocCache.delete(oldest);
+  }
+  textualContestDocCache.set(text, info);
+  return info;
+}
+
+/** True when the query text carries an explicit disputed/contested cue. */
+export function queryHasTextualContestCue(queryText: string): boolean {
+  return TEXTUAL_CONTEST_CUE.test(queryText);
+}
+
+export function findTextualContestedSiblingEvidence(
+  docs: readonly { id: string; text: string }[],
+  anchorIds: readonly string[],
+  queryTokens: readonly string[],
+  queryText: string,
+  options: FindContestedSiblingOptions = {},
+): Map<string, string[]> {
+  const result = new Map<string, string[]>();
+  if (docs.length < 2 || anchorIds.length === 0) return result;
+  const queryStemTokens = new Set(
+    queryTokens
+      .map((token) => [...textualContestTokens(token)][0] ?? "")
+      .filter((token) => token.length >= 3),
+  );
+  const queryStemTokenList = [...queryStemTokens];
+  const queryHasCue = TEXTUAL_CONTEST_CUE.test(queryText);
+  if (!queryHasCue) return result;
+  const maxClusterSize = Math.max(2, Math.floor(options.maxClusterSize ?? 4));
+  const docTokens = new Map<string, Set<string>>();
+  const marked = new Set<string>();
+  for (const doc of docs) {
+    const info = textualContestDocInfo(doc.text);
+    docTokens.set(doc.id, info.tokens);
+    if (info.marked) marked.add(doc.id);
+  }
+  if (marked.size === 0) return result;
+  for (const anchorId of anchorIds) {
+    const anchorTokens = docTokens.get(anchorId);
+    if (!anchorTokens) continue;
+    const anchorMarked = marked.has(anchorId);
+    if (!anchorMarked) continue;
+    const anchorTokenList = [...anchorTokens];
+    const scored: Array<{ id: string; overlap: number }> = [];
+    for (const doc of docs) {
+      if (doc.id === anchorId) continue;
+      const tokens = docTokens.get(doc.id);
+      if (!tokens) continue;
+      const docMarked = marked.has(doc.id);
+      // A sibling must carry an opposition marker OR share both a query token
+      // and a strong anchor overlap with a marked anchor.
+      let queryOverlap = 0;
+      for (let index = 0; index < queryStemTokenList.length; index += 1) {
+        if (tokens.has(queryStemTokenList[index]!)) queryOverlap += 1;
+      }
+      if (!docMarked && queryOverlap === 0) continue;
+      let anchorOverlap = 0;
+      for (let index = 0; index < anchorTokenList.length; index += 1) {
+        if (tokens.has(anchorTokenList[index]!)) anchorOverlap += 1;
+      }
+      if (!docMarked && !(anchorMarked && queryOverlap > 0 && anchorOverlap >= 2)) continue;
+      if (queryStemTokenList.length > 0 && queryOverlap === 0) {
+        if (anchorOverlap < 2) continue;
+      }
+      scored.push({
+        id: doc.id,
+        overlap: queryOverlap * 3 + anchorOverlap,
+      });
+    }
+    if (scored.length === 0) continue;
+    scored.sort(
+      (left, right) =>
+        right.overlap - left.overlap ||
+        (left.id < right.id ? -1 : left.id > right.id ? 1 : 0),
+    );
+    const siblings = scored.slice(0, maxClusterSize).map((entry) => entry.id);
+    if (siblings.length > 0) result.set(anchorId, siblings);
+  }
+  return result;
+}
+
 /** Options for {@link protectContestedSiblings}. */
 export interface ProtectContestedOptions<T> {
   /** Size of the visible top window (default 5). */
@@ -779,6 +917,74 @@ export interface ProtectContestedOptions<T> {
  *
  * Always returns a fresh array; the input is never mutated.
  */
+/** Options for {@link promotePriorityEvidence}. */
+export interface PromotePriorityEvidenceOptions {
+  /** Visible top window whose membership is protected (default 5). */
+  topWindow?: number;
+  /** Maximum number of missing priority ids promoted into the window (default 2). */
+  maxPromoted?: number;
+  /** Keep rank 0 pinned (default `true`). */
+  preserveRankZero?: boolean;
+  /** Ids already in the window that must not be displaced (default `priorityIds`). */
+  protectIds?: readonly string[];
+}
+
+/**
+ * Promote the highest-priority missing evidence ids into the top window.
+ *
+ * Every id in `priorityIds` that already sits inside the top window is kept.
+ * For each missing priority id (in priority order, capped at `maxPromoted`),
+ * the weakest non-priority slot inside the window is replaced: the promoted
+ * candidate moves into that slot and the displaced candidate moves to the
+ * tail. No id is invented, duplicated or lost; rank 0 stays pinned when
+ * `preserveRankZero` is true; the input array is never mutated.
+ */
+export function promotePriorityEvidence<T extends { id: string }>(
+  orderedCandidates: readonly T[],
+  priorityIds: readonly string[],
+  options: PromotePriorityEvidenceOptions = {},
+): T[] {
+  const result = [...orderedCandidates];
+  if (result.length === 0 || priorityIds.length === 0) return result;
+  const windowSize = Math.min(
+    result.length,
+    Math.max(1, Math.floor(options.topWindow ?? 5)),
+  );
+  const maxPromoted = Math.max(0, Math.floor(options.maxPromoted ?? 2));
+  if (maxPromoted === 0 || windowSize < 2) return result;
+  const preserveRankZero = options.preserveRankZero !== false;
+  const protectSet = new Set(options.protectIds ?? priorityIds);
+  const promotedIds = new Set<string>();
+  let promoted = 0;
+  for (const id of priorityIds) {
+    if (promoted >= maxPromoted) break;
+    if (promotedIds.has(id)) continue;
+    const inWindow = result
+      .slice(0, windowSize)
+      .some((candidate) => candidate.id === id);
+    if (inWindow) continue;
+    const sourceIndex = result.findIndex((candidate) => candidate.id === id);
+    if (sourceIndex < 0) continue;
+    let targetIndex = -1;
+    const firstReplaceable = preserveRankZero ? 1 : 0;
+    for (let index = windowSize - 1; index >= firstReplaceable; index -= 1) {
+      const candidate = result[index];
+      if (!candidate) continue;
+      if (protectSet.has(candidate.id) || promotedIds.has(candidate.id)) continue;
+      targetIndex = index;
+      break;
+    }
+    if (targetIndex < 0) continue;
+    const [promotedCandidate] = result.splice(sourceIndex, 1);
+    if (!promotedCandidate) continue;
+    const [displaced] = result.splice(targetIndex, 1, promotedCandidate);
+    if (displaced) result.push(displaced);
+    promotedIds.add(id);
+    promoted += 1;
+  }
+  return result;
+}
+
 export function protectContestedSiblings<
   T extends { id: string; type: "evidence" | "belief"; score: number },
 >(

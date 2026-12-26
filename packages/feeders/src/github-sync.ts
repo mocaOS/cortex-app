@@ -1484,7 +1484,7 @@ function pushWikiEvidence(
   }
   const chunks = chunkMarkdown(sourceUri, normalized, { maxChars: 1800, minChars: 450 });
   if (chunks.length === 0) return { ingested: false, skipped: true };
-  const inputs: EvidenceInput[] = chunks.map((chunk) => ({
+  const inputs: EvidenceInput[] = chunks.map((chunk, chunkIndex) => ({
     scopeId: ctx.connection.scopeId,
     content: chunk.context,
     sourceUri,
@@ -1497,6 +1497,7 @@ function pushWikiEvidence(
       commitSha: ctx.commitSha,
       fileSha: hash,
       fileChunkCount: chunks.length,
+      chunkIndex,
       path: relPath,
       connectionId: ctx.connection.id,
       wiki: true,
@@ -1890,7 +1891,7 @@ export async function syncGitConnection(
         // unusual one is still ingested instead of being dropped.
         verifyChunkTiling(body, chunks);
       }
-      const inputs: EvidenceInput[] = chunks.map((chunk) => ({
+      const inputs: EvidenceInput[] = chunks.map((chunk, chunkIndex) => ({
         scopeId: connection.scopeId,
         content: chunk.context,
         sourceUri,
@@ -1903,6 +1904,7 @@ export async function syncGitConnection(
           commitSha,
           fileSha,
           fileChunkCount: chunks.length,
+          chunkIndex,
           path: posixPath(relPath),
           connectionId: connection.id,
           chunkId: chunk.id,

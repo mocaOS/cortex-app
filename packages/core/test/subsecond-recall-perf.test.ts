@@ -377,10 +377,10 @@ describe("W6-A warm recall hot path", () => {
         query: "payments vendor sla atlas gateway QUASAR-LEDGER settlement window",
         k: 8,
       };
-      const warm = await engine.recall(request);
+      const { result: warm, sqls } = await capturePrepare(engine, () =>
+        engine.recall(request),
+      );
       expect(warm.items.length).toBeGreaterThan(0);
-
-      const { sqls } = await capturePrepare(engine, () => engine.recall(request));
 
       const likeAgainst = (table: RegExp): string[] =>
         sqls.filter((sql) => sql.includes("LIKE ?") && table.test(sql));
@@ -743,7 +743,6 @@ describe("W7-B claimKeyHits equality limbs seek the composite indexes", () => {
         query: "payments vendor sla atlas gateway QUASAR-LEDGER settlement window",
         k: 8,
       };
-      await engine.recall(request);
       const { sqls } = await capturePrepare(engine, () => engine.recall(request));
 
       // Red proof against the engine's real statements: the old

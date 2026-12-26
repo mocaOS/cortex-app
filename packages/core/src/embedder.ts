@@ -7,7 +7,15 @@
 
 import { formatQueryForEmbedder } from "./query-prefix.ts";
 import type { EvidenceMedia } from "./types.ts";
-import { isRetrievalStopword, splitGermanCompound } from "./stopwords.ts";
+import {
+  cognateLexicalVariants,
+  isLikelyGermanText,
+} from "./bilingual-anchor.ts";
+import {
+  isRetrievalStopword,
+  splitGermanCompound,
+  splitGermanCompoundGeneral,
+} from "./stopwords.ts";
 
 export interface Embedder {
   id: string;
@@ -123,7 +131,7 @@ function foldGermanWordVariants(word: string): string[] {
  * `kuendigungsfrist`, `kundigungsfrist`, and the `kündigung`/`kuendigung`/
  * `kundigung`/`frist` constituents.
  */
-export function expandMultilingualLexicalTerms(text: string): string[] {
+export function expandMultilingualLexicalTerms(text: string, includeBilingualCognates = true): string[] {
   const normalized = String(text ?? "")
     .normalize("NFKC")
     .toLowerCase();
@@ -135,6 +143,22 @@ export function expandMultilingualLexicalTerms(text: string): string[] {
     seen.add(term);
     expansions.push(term);
   };
+  const germanText = isLikelyGermanText(text);
+
+  // Algorithmic cross-lingual cognate variants (cognate fold, inflection stem
+  // and compound constituents). Purely additive OR arms for the FTS5 relaxed
+  // query; the raw query tokens stay unchanged and leading in the expression.
+  try {
+    if (includeBilingualCognates && germanText) {
+      for (const word of words) {
+        if (word.length < 4 || isRetrievalStopword(word)) continue;
+        if (!/^\p{L}+$/u.test(word)) continue;
+        for (const term of cognateLexicalVariants(word)) push(term);
+      }
+    }
+  } catch {
+    // Cognate expansion is additive: a failure leaves the fold/compound terms.
+  }
 
   for (const word of words) {
     const foldedVariants = [word, ...foldGermanWordVariants(word)];
@@ -148,6 +172,23 @@ export function expandMultilingualLexicalTerms(text: string): string[] {
       for (const part of splitGermanCompound(word)) {
         push(part);
         for (const folded of foldGermanWordVariants(part)) push(folded);
+      }
+    }
+
+    // Algorithmic German compound splitter: general stem endings, Fugen and
+    // inflection stripping. Guarded to German-looking words so English query
+    // expansions stay byte-identical to the pre-existing fold-only arms.
+    if (
+      word.length >= 8 &&
+      /^\p{L}+$/u.test(word) &&
+      (germanText || /[äöüß]/u.test(word))
+    ) {
+      for (const part of splitGermanCompoundGeneral(word)) {
+        push(part);
+        for (const folded of foldGermanWordVariants(part)) push(folded);
+        if (includeBilingualCognates) {
+          for (const term of cognateLexicalVariants(part)) push(term);
+        }
       }
     }
 
@@ -173,6 +214,7 @@ export function expandMultilingualLexicalTerms(text: string): string[] {
       }
     }
   }
+
   return expansions;
 }
 

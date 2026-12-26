@@ -90,6 +90,83 @@ function expectedSoftmax(
 }
 
 describe("Issue #6 OnnxLocalReranker pair scoring", () => {
+  test("is callable AND exposes tokenizer/model: pair scoring wins over legacy call", async () => {
+    const tokenizerCalls: TokenizerCall[] = [];
+    let callableCalls = 0;
+    const factory: OnnxRerankerPipelineFactory = async () => {
+      const pipeline = (async () => {
+        callableCalls += 1;
+        return [
+          { label: "LABEL_0", score: 1 },
+          { label: "LABEL_0", score: 1 },
+        ];
+      }) as unknown as {
+        tokenizer(texts: string[], options: OnnxTokenizerPairOptions): unknown;
+        model(inputs: unknown): Promise<OnnxModelOutput>;
+        (pairs: Array<[string, string]>, options?: Record<string, unknown>): Promise<unknown>;
+      };
+      pipeline.tokenizer = (texts, options) => {
+        tokenizerCalls.push({ texts, options });
+        return { pairs: texts.map((query, index) => [query, options.text_pair[index] ?? ""]) };
+      };
+      pipeline.model = async (inputs) => {
+        const pairs = (inputs as { pairs: Array<[string, string]> }).pairs;
+        return {
+          logits: {
+            data: Float32Array.from(pairs.map((_pair, index) => (index === 0 ? 4 : -4))),
+            dims: [pairs.length, 1],
+          },
+        };
+      };
+      return pipeline;
+    };
+    const reranker = new OnnxLocalReranker({
+      preset: "ms-marco-minilm",
+      pipelineFactory: factory,
+      fallbackToCpu: false,
+    });
+    const results = await reranker.rerank("query", ["relevant passage", "irrelevant passage"]);
+    expect(callableCalls).toBe(0);
+    expect(tokenizerCalls).toHaveLength(1);
+    expect(tokenizerCalls[0]?.options.text_pair).toEqual(["relevant passage", "irrelevant passage"]);
+    expect(results[0]?.index).toBe(0);
+    expect(results[0]?.score).toBeCloseTo(expectedSigmoid(4), 6);
+    expect(results[1]?.score).toBeCloseTo(expectedSigmoid(-4), 6);
+  });
+
+  test("excerpts long documents to maxDocChars and forwards session_options", async () => {
+    const tokenizerCalls: TokenizerCall[] = [];
+    let loadOptions: Record<string, unknown> | undefined;
+    const factory: OnnxRerankerPipelineFactory = async (_task, _model, options) => {
+      loadOptions = options;
+      return {
+        tokenizer(texts, options) {
+          tokenizerCalls.push({ texts, options });
+          return { pairs: texts.map((query, index) => [query, options.text_pair[index] ?? ""]) };
+        },
+        async model(inputs) {
+          const pairs = (inputs as { pairs: Array<[string, string]> }).pairs;
+          return {
+            logits: { data: new Float32Array(pairs.length).fill(0), dims: [pairs.length, 1] },
+          };
+        },
+      };
+    };
+    const reranker = new OnnxLocalReranker({
+      preset: "ms-marco-minilm",
+      maxDocChars: 200,
+      sessionOptions: { intraOpNumThreads: 2, interOpNumThreads: 1 },
+      pipelineFactory: factory,
+      fallbackToCpu: false,
+    });
+    const longDocument = `${"unrelated filler sentence. ".repeat(80)}The policy requires needle approval.`;
+    await reranker.rerank("needle approval policy", [longDocument]);
+    expect(loadOptions?.session_options).toEqual({ intraOpNumThreads: 2, interOpNumThreads: 1 });
+    const prepared = tokenizerCalls[0]?.options.text_pair[0] ?? "";
+    expect(prepared.length).toBeLessThanOrEqual(200);
+    expect(prepared).toContain("needle");
+  });
+
   test("scores single-logit heads via tokenizer text_pair + model logits + sigmoid", async () => {
     for (const preset of ["hs-rerank-1", "ms-marco-minilm"] as const) {
       const tokenizerCalls: TokenizerCall[] = [];

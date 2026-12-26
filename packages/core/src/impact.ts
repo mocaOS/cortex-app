@@ -42,6 +42,10 @@ import { resolveRecallWithResolution, type ResolutionHost } from "./resolution.t
 import { compileSkillFromGraph } from "./skill-compiler.ts";
 import { listKnowledgePages } from "./knowledge-pages.ts";
 import { projectImpactPreview } from "./p53-impact.ts";
+import {
+  validateGenericImpactConfirmRequest,
+  validateGenericImpactPreviewRequest,
+} from "./p57-impact-guard.ts";
 import { invalidateScopeProjectionCaches } from "./scope-epochs.ts";
 import {
   ALL_SCOPES_WILDCARD,
@@ -1627,7 +1631,7 @@ function buildPlan(
     oldBelief = findDecisionBelief(
       engine,
       scopeId,
-      targetId ?? "grant:target",
+      targetId ?? explicitSubject ?? explicitSetting ?? "",
       explicitSubject,
       explicitSetting,
       kind === "revocation" ? ["grant"] : ["grant", "default"],
@@ -1655,8 +1659,13 @@ function buildPlan(
     }
   }
   if (!targetId) {
-    if (kind === "archiving" || kind === "forget") targetId = oldEvidence?.id ?? oldBelief?.id ?? "target:unknown";
-    else targetId = oldBelief?.id ?? oldEvidence?.id ?? "grant:target";
+    const derivedTarget =
+      oldEvidence?.id ??
+      oldBelief?.id ??
+      (explicitSubject !== undefined || explicitSetting !== undefined
+        ? `target:${explicitSubject ?? "*"}#${explicitSetting ?? "*"}`
+        : "target:selected");
+    targetId = derivedTarget;
   }
   if (!matched.evidence && oldEvidence) matched.evidence = oldEvidence;
   const oldStatement = parseDecisionStatement(oldBelief);
@@ -1671,7 +1680,7 @@ function buildPlan(
     (nonEmpty(oldStatement?.["setting"]) ? String(oldStatement?.["setting"]) : undefined) ??
     pickString(oldBelief?.metadata?.["setting"]) ??
     (oldBelief?.claimKey.includes("#") ? oldBelief.claimKey.split("#")[1] : undefined) ??
-    "impact-setting";
+    "setting:unspecified";
 
   const now = engine.now();
   const asOfValid = pickNumber(input.asOfValid, m["asOfValid"], m["as_of_valid"]) ?? now;
@@ -1722,14 +1731,26 @@ function buildPlan(
   if (kind === "correction" || kind === "revocation") {
     const value =
       pickString(input.value, m["value"]) ??
-      (kind === "correction"
-        ? (nonEmpty(oldStatement?.["value"]) ? String(oldStatement?.["value"]) : "3")
+      (kind === "correction" && nonEmpty(oldStatement?.["value"])
+        ? String(oldStatement?.["value"])
         : undefined);
     const unit =
       pickString(input.unit, m["unit"]) ??
-      (kind === "correction"
-        ? (nonEmpty(oldStatement?.["unit"]) ? String(oldStatement?.["unit"]) : "hours")
+      (kind === "correction" && nonEmpty(oldStatement?.["unit"])
+        ? String(oldStatement?.["unit"])
         : undefined);
+    if (kind === "correction") {
+      if (value === undefined) {
+        throw new CortexError("impact.invalid_request", "value is required for a correction", {
+          field: "value",
+        });
+      }
+      if (unit === undefined) {
+        throw new CortexError("impact.invalid_request", "unit is required for a correction", {
+          field: "unit",
+        });
+      }
+    }
     const validAt =
       pickNumber(input.validAt, m["validAt"], m["valid_at"]) ?? asOfValid;
     const invalidAt =
@@ -1782,7 +1803,7 @@ function buildPlan(
         typeof m["content"] === "string" && !m["content"].trim().startsWith("{") ? m["content"] : undefined,
       ) ??
       (kind === "correction"
-        ? `The ${subject} ${setting} allowance is corrected to ${value ?? "3"} ${unit ?? "hours"}.`
+        ? `The ${subject} ${setting} allowance is corrected to ${value} ${unit}.`
         : `The ${subject} ${setting} grant ${oldRef} is revoked.`);
     replacementEvidenceContent = evidenceContent;
     const statementReference =
@@ -3130,13 +3151,37 @@ function failureResult(
   };
 }
 
+function previewCurrentRevisionContext(
+  engine: CortexEngine,
+  input: Record<string, unknown>,
+): { currentRevision?: string } {
+  try {
+    const scope = resolveImpactScope(engine, input as unknown as ImpactPreviewRequest);
+    return { currentRevision: scopeRevision(engine, scope.id) };
+  } catch {
+    return {};
+  }
+}
+
 export function previewImpactForEngine(
   engine: CortexEngine,
   input: ImpactPreviewRequest = {},
   signer?: PrincipalKeypair,
 ): ImpactPreview {
   if (!isRecord(input)) throw new CortexError("impact.invalid_request", "preview request must be an object");
-  const plan = buildPlan(engine, input, signer);
+  const previewValidation = validateGenericImpactPreviewRequest(
+    input,
+    previewCurrentRevisionContext(engine, input),
+  );
+  if (!previewValidation.ok) {
+    throw new CortexError(previewValidation.code, previewValidation.message, {
+      issues: previewValidation.errors,
+      fields: previewValidation.fields,
+      ...(previewValidation.reason !== undefined ? { reason: previewValidation.reason } : {}),
+    });
+  }
+  const validatedInput = previewValidation.request as unknown as ImpactPreviewRequest;
+  const plan = buildPlan(engine, validatedInput, signer);
   const preview = buildPreviewFromPlan(engine, plan, plan.baseRequest);
   const issues = validateImpactPreviewWire(preview);
   if (issues.length > 0) {
@@ -3698,22 +3743,30 @@ function staleFailureCode(
   currentActualRevision?: string,
 ): { code: string; details: Record<string, string> } | undefined {
   const submit = isRecord(request.submit) ? request.submit : {};
-  const expectedRevision =
-    pickString(request.expectedRevision, submit["expectedRevision"], request.revision) ??
-    preview.revision;
-  const expectedDigest =
-    pickString(request.expectedDigest, submit["expectedDigest"], request.digest) ??
-    preview.digest;
+  const expectedRevision = pickString(
+    request.expectedRevision,
+    submit["expectedRevision"],
+    request.revision,
+  );
+  const expectedDigest = pickString(
+    request.expectedDigest,
+    submit["expectedDigest"],
+    request.digest,
+  );
   const revisionChanged = previousActualRevision !== undefined && currentActualRevision !== undefined
     ? previousActualRevision !== currentActualRevision
     : current.revision !== preview.revision;
-  if (
-    (expectedRevision !== preview.revision && expectedRevision !== previousActualRevision) ||
-    revisionChanged
-  ) {
+  const expectedRevisionMismatch =
+    expectedRevision !== undefined &&
+    expectedRevision !== preview.revision &&
+    expectedRevision !== previousActualRevision;
+  if (expectedRevisionMismatch || revisionChanged) {
     return { code: "impact.preview_stale", details: { reason: "revision_changed" } };
   }
-  if (expectedDigest !== preview.digest || current.digest !== preview.digest) {
+  if (
+    current.digest !== preview.digest ||
+    (expectedDigest !== undefined && expectedDigest !== preview.digest)
+  ) {
     return { code: "impact.preview_stale", details: { reason: "digest_changed" } };
   }
   if (current.targetVersion !== preview.targetVersion) {
@@ -4548,6 +4601,20 @@ export function confirmImpactForEngine(
       if (stale) {
         rejectInside(failureResult(undefined, stale.code, stale.details));
       }
+      const confirmValidation = validateGenericImpactConfirmRequest(request);
+      if (!confirmValidation.ok) {
+        const mappedCode =
+          confirmValidation.code === "permission_revoked"
+            ? "impact.preview_forbidden"
+            : confirmValidation.code;
+        rejectInside(
+          failureResult(undefined, mappedCode, {
+            reason: confirmValidation.reason ?? confirmValidation.code,
+            fields: confirmValidation.fields.join(","),
+          }),
+        );
+      }
+      request = confirmValidation.request as unknown as ImpactConfirmRequest;
       const commitResult = commitMutationSync(
         engine,
         currentPlan,
@@ -4786,24 +4853,26 @@ export function firstReadImpactForEngine(
     const issues = validateResolution(input.resolution);
     resolution = issues.length === 0 ? input.resolution : null;
   } else {
-    const subject = pickString(input.subject, commitRow.subject, "workshop:main-hall") ?? "workshop:main-hall";
-    const setting = pickString(input.setting, commitRow.setting, "reservation-duration") ?? "reservation-duration";
-    const asOfValid = pickNumber(input.asOfValid) ?? engine.now();
-    const asOfRecorded = pickNumber(input.asOfRecorded) ?? asOfValid;
-    try {
-      const resolved = resolveRecallWithResolution(impactResolutionHost(engine), {
-        scopeId,
-        query: pickString(input.query) ?? "How long can I reserve the workshop?",
-        k: input.k ?? 8,
-        maxTokens: input.maxTokens ?? 2000,
-        asOfValid,
-        asOfRecorded,
-        resolution: { subject, setting },
-      });
-      const issues = validateResolution(resolved.resolution);
-      resolution = issues.length === 0 ? resolved.resolution : null;
-    } catch {
-      resolution = null;
+    const subject = pickString(input.subject, commitRow.subject);
+    const setting = pickString(input.setting, commitRow.setting);
+    if (subject !== undefined && setting !== undefined) {
+      const asOfValid = pickNumber(input.asOfValid) ?? engine.now();
+      const asOfRecorded = pickNumber(input.asOfRecorded) ?? asOfValid;
+      try {
+        const resolved = resolveRecallWithResolution(impactResolutionHost(engine), {
+          scopeId,
+          query: pickString(input.query) ?? `${subject} ${setting}`,
+          k: input.k ?? 8,
+          maxTokens: input.maxTokens ?? 2000,
+          asOfValid,
+          asOfRecorded,
+          resolution: { subject, setting },
+        });
+        const issues = validateResolution(resolved.resolution);
+        resolution = issues.length === 0 ? resolved.resolution : null;
+      } catch {
+        resolution = null;
+      }
     }
   }
   const resolutionValid = resolution !== null;

@@ -7,6 +7,7 @@
  */
 
 export * from "./chunker.ts";
+export * from "./code-projection.ts";
 export * from "./glob.ts";
 export * from "./ingest.ts";
 export * from "./folder-feeder.ts";

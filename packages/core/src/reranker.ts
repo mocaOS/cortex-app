@@ -16,6 +16,7 @@
  */
 
 import { extractMultiWindowExcerpt } from "./excerpt.ts";
+import type { LexicalFieldCounts } from "./lexical-bm25.ts";
 import { formatQueryForReranker } from "./query-prefix.ts";
 
 export interface RerankResult {
@@ -32,6 +33,42 @@ export interface RerankResult {
 export interface RerankCallOptions {
   /** Optional per-document verbatim quotes (aligned with `documents` indices) to anchor long-doc excerpts. */
   quotes?: ReadonlyArray<readonly string[] | undefined>;
+  /**
+   * Wave 59 structured lexical feature scoring (default twice: omitted/`true`
+   * runs it, `false` disables it for per-request ablations).
+   */
+  structuredLexical?: boolean;
+  /**
+   * Pre-tokenized structured query tokens shared from one recall pass, so a
+   * reranker never re-tokenizes the query for every batch.
+   */
+  structuredTokens?: readonly import("./p59-lexical.ts").StructuredLexicalToken[];
+  /**
+   * General EN<->DE cognate bridge participation for the CPU reranker
+   * (default `true`; `false` for non-hashed embedders / bilingual ablated
+   * passes keeps the base lexical ranking byte-identical).
+   */
+  bilingualCognate?: boolean;
+  /**
+   * Corpus-level fielded BM25+ model shared from the engine's lexical rescore
+   * (Porter-stemmed query weights, corpus IDF and average weighted length).
+   * When present the CPU reranker blends the fielded BM25+ relevance scale with
+   * its surface coverage/phrase/proximity features so the reranker stays
+   * aligned with the full stem-union lexical head.
+   */
+  lexicalModel?: {
+    stemWeights: ReadonlyMap<string, number>;
+    idf: ReadonlyMap<string, number>;
+    averageWeightedLength: number;
+    /** Optional BM25+ lower-bound delta override (defaults to the lexical constant). */
+    delta?: number;
+    /** Optional document-side expansion extras aligned with `documents`. */
+    documentExtraTf?: ReadonlyArray<ReadonlyMap<string, number> | undefined>;
+    /** Optional pre-analysed document stem counts aligned with `documents`. */
+    documentCounts?: ReadonlyArray<LexicalFieldCounts | undefined>;
+  };
+  /** Scope-level raw-token document frequencies shared with conversation scoring. */
+  conversationFormStats?: import("./conversation.ts").ConversationFormStats;
 }
 
 export interface Reranker {

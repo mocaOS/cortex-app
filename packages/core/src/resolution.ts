@@ -79,6 +79,16 @@ import { referenceKey, scopedIdentityKey, type ReferenceFamily } from "./p52-ref
 import { extractJoinKeys } from "./join-keys.ts";
 import { matchesSourceFilter, type SourceFilter } from "./source-filter.ts";
 import {
+  sanitizeResolutionRequestOptions,
+  stampResolutionResult,
+  verifyCoverageSnapshot,
+  type ResolutionProvenance,
+  type ResolutionMode,
+  type ResolutionSanitizationDiagnostics,
+  type ResolutionSanitizationContext,
+  type CoverageSignerPolicy,
+} from "./p57-coverage.ts";
+import {
   ALL_SCOPES_WILDCARD,
   CortexError,
   RESOLUTION_MISSING_FIELDS,
@@ -141,6 +151,16 @@ export interface ResolutionRecallResult {
   fusedCandidates: number;
   candidateIds: string[];
   telemetry?: ResolutionFetchTelemetry;
+  /** Provenance stamp produced by ingress sanitization (authoritative vs caller simulation). */
+  authoritative?: boolean;
+  provenance?: ResolutionProvenance;
+  mode?: ResolutionMode;
+  diagnostics?: ResolutionSanitizationDiagnostics;
+  simulation?: {
+    nonAuthoritative: true;
+    provenance: "caller_simulation";
+    callerOverrides: string[];
+  };
 }
 
 interface AttemptOutput {
@@ -1000,7 +1020,14 @@ function buildCoverage(
     let changedSince = config.changedSince ?? false;
     if (!changedSince) {
       const allRows = host.listEvidence(scopeId, true, true);
-      if (allRows.some((row) => row.status === "retracted" || row.content === null)) {
+      if (
+        allRows.some(
+          (row) =>
+            row.status === "retracted" ||
+            row.content === null ||
+            (typeof row.content === "string" && sha256Hex(row.content) !== row.contentHash),
+        )
+      ) {
         changedSince = true;
       }
       if (
@@ -1019,7 +1046,53 @@ function buildCoverage(
     const subjectForProof = resolvedSubject.trim().length > 0 ? resolvedSubject : rawSubject;
     if (method === "snapshot") {
       const coveredFrom = isFiniteInt(config.coveredFrom) ? config.coveredFrom : 0;
-      const coveredTo = isFiniteInt(config.coveredTo) ? config.coveredTo : coveredFrom;
+      const cryptoConfig = config as unknown as Record<string, unknown>;
+      const coveredTo = isFiniteInt(config.coveredTo)
+        ? config.coveredTo
+        : isFiniteInt(cryptoConfig["coveredUntil"])
+          ? (cryptoConfig["coveredUntil"] as number)
+          : coveredFrom;
+      // A declarative `signed: true` boolean is never cryptographic proof:
+      // signed defaults false unless Ed25519 verification succeeds against a
+      // registered principal authorized by the scope policy.
+      let signed = false;
+      const principals = host.listPrincipals().map((principal) => ({
+        principalId: principal.principalId,
+        publicKeyPem: principal.publicKeyPem,
+        kind: principal.kind,
+      }));
+      const signerPolicy =
+        (input.effective as unknown as CoverageSignerPolicy | undefined) ??
+        (input.settingPolicy as unknown as CoverageSignerPolicy | undefined);
+      if (signerPolicy !== undefined) {
+        const proofCandidate: Record<string, unknown> = {
+          ...cryptoConfig,
+          ...(isNonEmptyString(cryptoConfig["registerId"])
+            ? {}
+            : isNonEmptyString(config.sourceId)
+              ? { registerId: config.sourceId }
+              : {}),
+          ...(isNonEmptyString(cryptoConfig["subject"]) ? {} : { subject: subjectForProof }),
+          ...(isNonEmptyString(cryptoConfig["setting"]) ? {} : { setting: requestSetting }),
+        };
+        const proofScopeId = isNonEmptyString(cryptoConfig["scopeId"])
+          ? cryptoConfig["scopeId"]
+          : undefined;
+        const verified = verifyCoverageSnapshot(proofCandidate, {
+          principals,
+          policy: signerPolicy,
+          setting: requestSetting,
+          expectedSubject: subjectForProof,
+          expectedSetting: requestSetting,
+          ...(isNonEmptyString(config.sourceId) ? { registerId: config.sourceId } : {}),
+          ...(proofScopeId === "scope:unscoped" ? {} : { allowedScopes: [scopeId] }),
+          expectedRevision: revision,
+          asOfValid,
+          asOfRecorded,
+          requireExhaustive: true,
+        });
+        signed = verified.ok === true && verified.signed === true;
+      }
       witnesses.push({
         proof: {
           method: "snapshot",
@@ -1028,7 +1101,7 @@ function buildCoverage(
           subject: subjectForProof,
           setting: requestSetting,
           asOfValid,
-          signed: config.signed ?? true,
+          signed,
           authorized: configured,
           coveredFrom,
           coveredTo,
@@ -2330,7 +2403,27 @@ function mergeOptions(resolutionRequest: ResolutionRequest): ResolutionRecallOpt
     options.ambiguousSubject = resolutionRequest.ambiguousSubject;
   }
   if (isRecord(resolutionRequest.aliases)) options.aliases = resolutionRequest.aliases;
+  const raw = resolutionRequest as unknown as Record<string, unknown>;
+  if (Array.isArray(raw["policies"]) && options.policies === undefined) {
+    options.policies = raw["policies"] as ResolutionRecallOptions["policies"];
+  }
+  if (raw["coverage"] !== undefined && options.coverage === undefined) {
+    options.coverage = raw["coverage"] as ResolutionRecallOptions["coverage"];
+  }
+  if (Array.isArray(raw["registers"]) && options.registers === undefined) {
+    options.registers = raw["registers"] as ResolutionRecallOptions["registers"];
+  }
   return options;
+}
+
+export interface SanitizeResolutionForRecallOptions extends ResolutionSanitizationContext {}
+
+/** Sanitize an opt-in resolution request at a transport ingress boundary. */
+export function sanitizeResolutionForRecall(
+  input: unknown,
+  context: SanitizeResolutionForRecallOptions = {},
+): ReturnType<typeof sanitizeResolutionRequestOptions> {
+  return sanitizeResolutionRequestOptions(input, context);
 }
 
 /** Wave 52 capability metadata for transport negotiation. */
@@ -2363,10 +2456,28 @@ export function resolveRecallWithResolution(
   if (!isRecord(rawResolution)) {
     throw new CortexError("invalid_request", "resolution must be an object");
   }
-  const resolutionRequest = rawResolution as unknown as ResolutionRequest;
+  // Authoritative reads never trust caller-supplied policies/coverage/registers/
+  // aliases; only an explicit simulation keeps them (and is stamped non-authoritative).
+  const sanitized = sanitizeResolutionRequestOptions(rawResolution, { ingress: "engine" });
+  const resolutionRequest = (sanitized.request ?? rawResolution) as unknown as ResolutionRequest;
   const options = mergeOptions(resolutionRequest);
   const hooks = options.hooks;
   const rawSubject = typeof resolutionRequest.subject === "string" ? resolutionRequest.subject.trim() : "";
+  const stamp = (result: ResolutionRecallResult): ResolutionRecallResult => {
+    const stamped = stampResolutionResult(
+      { ...result, resolution: result.resolution },
+      sanitized,
+    );
+    return {
+      ...result,
+      resolution: stamped.resolution as Resolution,
+      authoritative: stamped.authoritative,
+      provenance: stamped.provenance,
+      mode: stamped.mode,
+      diagnostics: stamped.diagnostics,
+      ...(stamped.simulation !== undefined ? { simulation: stamped.simulation } : {}),
+    };
+  };
 
   for (let attempt = 0; attempt < 2; attempt += 1) {
     let attemptOutput: AttemptOutput | undefined;
@@ -2375,22 +2486,22 @@ export function resolveRecallWithResolution(
     } catch (error) {
       if (error instanceof CortexError && error.code === "scope_forbidden") {
         if (attempt === 0) throw error;
-        return forbiddenFallbackResult(host, request, rawSubject);
+        return stamp(forbiddenFallbackResult(host, request, rawSubject));
       }
       throw error;
     }
     if (attemptOutput === undefined) {
-      return forbiddenFallbackResult(host, request, rawSubject);
+      return stamp(forbiddenFallbackResult(host, request, rawSubject));
     }
     hooks?.beforeRecheck?.(attempt);
     const liveOk = liveRefsOk(host, attemptOutput.result, attemptOutput.beliefPayloads);
     const endSignature = stateSignature(host, attemptOutput.allowedScopes);
     if (liveOk && attemptOutput.startSignature === endSignature) {
-      return attemptOutput.result;
+      return stamp(attemptOutput.result);
     }
     if (attempt === 1) {
       break;
     }
   }
-  return forbiddenFallbackResult(host, request, rawSubject);
+  return stamp(forbiddenFallbackResult(host, request, rawSubject));
 }

@@ -741,3 +741,75 @@ describe("reviewer regressions — content hash and sanitization", () => {
     ).toBe("policy.md");
   });
 });
+
+
+describe("reviewer regressions — PDF table_cell composite locator", () => {
+  const PDF_TABLE_CONTENT = [
+    "## Page 3",
+    "",
+    "## Financials",
+    "",
+    "| Region | Revenue |",
+    "| --- | --- |",
+    "| Europe | 120 |",
+    "| Asia | 90 |",
+  ].join("\n");
+
+  const PDF_TABLE_CELL_BBOX = { x: 40, y: 80, width: 120, height: 20 };
+
+  const PDF_TABLE_INPUT: EvidenceLocatorInput = {
+    content: PDF_TABLE_CONTENT,
+    sourceUri: "upload://financials.pdf",
+    contentHash: "hash-pdf-table-cell",
+    metadata: {
+      filename: "financials.pdf",
+      format: "pdf",
+      page: 3,
+      pageNumber: 3,
+      headingPath: ["Page 3", "Financials"],
+      heading: "Financials",
+      table_cell: {
+        row: 2,
+        col: 2,
+        header: "Revenue",
+        value: "120",
+        bbox: PDF_TABLE_CELL_BBOX,
+      },
+    },
+  };
+
+  test("page metadata does not shadow table_cell row/col/header/value/bbox", () => {
+    const { locator, evidence } = verifiedFor(PDF_TABLE_INPUT);
+    expect(locator.kind).toBe("table_cell");
+    expect(locator.page).toBe(3);
+    expect(locator.row).toBe(2);
+    expect(locator.col).toBe(2);
+    expect(locator.header).toBe("Revenue");
+    expect(locator.value).toBe("120");
+    expect(locator.bbox).toEqual(PDF_TABLE_CELL_BBOX);
+    expect(locator.headingPath).toEqual(["Financials"]);
+    expect(formatEvidenceLocator(locator)).toBe("financials.pdf \u00b7 p. 3 \u00b7 B2");
+    expect(verifyEvidenceLocator(locator, evidence)).toEqual({ verified: true, reasons: [] });
+  });
+
+  test("tampered cell value is rejected even when page/row/col/bbox are intact", () => {
+    const { locator, evidence } = verifiedFor(PDF_TABLE_INPUT);
+    expect(verifyEvidenceLocator({ ...locator, value: "999" }, evidence)).toEqual({
+      verified: false,
+      reasons: ["cell_unverified"],
+    });
+    expect(verifyEvidenceLocator({ ...locator, value: " 120 " }, evidence)).toEqual({
+      verified: false,
+      reasons: ["cell_unverified"],
+    });
+    // Re-extraction from changed source text with identical numeric bounds also rejects.
+    const changedEvidence: EvidenceLocatorEvidence = {
+      ...evidence,
+      content: PDF_TABLE_CONTENT.replace("| Europe | 120 |", "| Europe | 121 |"),
+    };
+    expect(verifyEvidenceLocator(locator, changedEvidence)).toEqual({
+      verified: false,
+      reasons: ["cell_unverified"],
+    });
+  });
+});

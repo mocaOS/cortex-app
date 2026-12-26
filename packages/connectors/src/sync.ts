@@ -30,9 +30,22 @@ import {
   type PrincipalKeypair,
 } from "@mocaos/cortex-core";
 
+import type {
+  SourceFreshnessLedger,
+  SourceFreshnessTag,
+  SourceSyncReceipt,
+  SourceSyncStatus,
+} from "./p70-source-freshness.ts";
+import {
+  reconcileConnectorSweepConservative,
+  type ConservativeSweepStatus,
+  type SyncObservedItem,
+  type SyncReconcilePlan,
+} from "./p77-sync-reconcile.ts";
 import type { ConnectorRegistry } from "./registry.ts";
 import { scrubConnectorSecrets, type ConnectorSourceStore } from "./store.ts";
 import type {
+  ConnectorDeltaEvent,
   ConnectorDocument,
   ConnectorPlugin,
   ConnectorSourceRecord,
@@ -81,6 +94,24 @@ export interface SyncConnectorSourceOptions {
   registry: ConnectorRegistry;
   sourceId: string;
   signal?: AbortSignal;
+  /**
+   * Optional recall-visible source freshness ledger (Wave 77). Attaching a
+   * ledger records a receipt for this run; it never implies that the run was a
+   * full-inventory sweep.
+   */
+  freshnessLedger?: SourceFreshnessLedger;
+  /**
+   * Explicit full-inventory sweep status. Omit for ordinary delta-only syncs:
+   * unmentioned prior items stay live and only explicit upsert/delete events
+   * apply. `"complete"` declares a complete full inventory; any other status
+   * defers inferred absence and deletion.
+   */
+  sweepStatus?: ConservativeSweepStatus;
+  /**
+   * True when an explicit sweep stopped before observing every upstream item.
+   * A truncated sweep never withdraws or forgets anything.
+   */
+  truncated?: boolean;
 }
 
 /**
@@ -101,6 +132,58 @@ export interface SyncConnectorSourceOptions {
  */
 export interface ConnectorSyncOutcome extends ConnectorSyncResult {
   changedSourceUris: string[];
+  /** Recall-visible freshness tag when a freshness ledger was supplied. */
+  freshnessTag?: SourceFreshnessTag;
+  /** Signed/content-addressed sync receipt when a ledger was supplied. */
+  freshnessReceipt?: SourceSyncReceipt;
+  /** Conservative rename-safe sweep reconciliation plan. */
+  reconcilePlan?: SyncReconcilePlan;
+}
+
+const SWEEP_STATUS_VALUES: readonly ConservativeSweepStatus[] = [
+  "complete",
+  "partial",
+  "aborted",
+  "auth_revoked",
+  "error",
+];
+
+function isConservativeSweepStatus(value: unknown): value is ConservativeSweepStatus {
+  return typeof value === "string" && (SWEEP_STATUS_VALUES as readonly string[]).includes(value);
+}
+
+function readEventSweepSignals(event: ConnectorDeltaEvent): {
+  sweepStatus?: ConservativeSweepStatus;
+  truncated?: boolean;
+} {
+  const record = event as unknown as Record<string, unknown>;
+  const metadata =
+    record.metadata !== null && typeof record.metadata === "object" && !Array.isArray(record.metadata)
+      ? (record.metadata as Record<string, unknown>)
+      : undefined;
+  const rawStatus = record.sweep_status ?? record.sweepStatus ?? metadata?.sweep_status ?? metadata?.sweepStatus;
+  const rawTruncated = record.truncated ?? metadata?.truncated;
+  return {
+    ...(isConservativeSweepStatus(rawStatus) ? { sweepStatus: rawStatus } : {}),
+    ...(typeof rawTruncated === "boolean" ? { truncated: rawTruncated } : {}),
+  };
+}
+
+function freshnessStatusForSweep(
+  sweepStatus: ConservativeSweepStatus,
+  truncated: boolean,
+): SourceSyncStatus {
+  if (sweepStatus === "auth_revoked") return "auth_revoked";
+  if (sweepStatus === "error" || sweepStatus === "aborted") return "error";
+  if (sweepStatus === "partial" || truncated) return "partial";
+  return "complete";
+}
+
+function looksLikeAuthRevoked(error: unknown, message: string): boolean {
+  if (error instanceof CortexError && error.code === "connector_auth_failed") return true;
+  return /\b401\b|unauthorized|rejected the api token|invalid (?:api )?token|auth[_ ]revoked/iu.test(
+    message,
+  );
 }
 
 function emptyResult(
@@ -705,8 +788,13 @@ export async function syncConnectorSource(
 
     secrets = store.decryptSecretsFor(sourceId);
     const cursor = store.getCursor(sourceId);
+    const priorHashes = { ...cursor.itemHashes };
+    const priorSourceUris = { ...(cursor.itemSourceUris ?? {}) };
     const working: ConnectorSyncCursor = {
       itemHashes: { ...cursor.itemHashes },
+      ...(cursor.itemSourceUris !== undefined
+        ? { itemSourceUris: { ...cursor.itemSourceUris } }
+        : {}),
     };
     if (cursor.cursor !== undefined) working.cursor = cursor.cursor;
 
@@ -721,6 +809,40 @@ export async function syncConnectorSource(
     const generations = createGenerations();
     const changedSourceUris = new Set<string>();
 
+    let activeSweepStatus: ConservativeSweepStatus = options.sweepStatus ?? "complete";
+    let activeTruncated = options.truncated === true;
+    // Freshness receipt recording is independent from full-inventory sweep
+    // semantics: a supplied ledger NEVER implies that the caller observed the
+    // whole upstream corpus. Only an explicit sweep status/truncation signal
+    // (from options or a plugin event) turns on absence reconciliation.
+    let explicitSweepSignal =
+      options.sweepStatus !== undefined || options.truncated === true;
+    const observedByExternalId = new Map<string, SyncObservedItem>();
+    const deleteEvents: Array<{
+      externalId: string;
+      sourceUri: string;
+      contentHash?: string;
+    }> = [];
+    const deletedExternalIds = new Set<string>();
+
+    const inferPriorSourceUri = (externalId: string): string | undefined => {
+      const row = engine.db
+        .prepare(
+          `SELECT source_uri FROM evidence
+           WHERE scope_id = ? AND status = 'active'
+             AND metadata_json LIKE ? AND metadata_json LIKE ?
+           LIMIT 1`,
+        )
+        .get<{ source_uri: string | null }>(
+          source.scopeId,
+          `%"connectorId":${JSON.stringify(source.id)}%`,
+          `%"externalId":${JSON.stringify(externalId)}%`,
+        );
+      return typeof row?.source_uri === "string" && row.source_uri.length > 0
+        ? row.source_uri
+        : undefined;
+    };
+
     for await (const event of plugin.fetchDelta(
       source.config,
       secrets,
@@ -729,10 +851,38 @@ export async function syncConnectorSource(
     )) {
       if (controller.signal.aborted) break;
 
+      const eventSweep = readEventSweepSignals(event);
+      if (eventSweep.sweepStatus !== undefined) {
+        activeSweepStatus = eventSweep.sweepStatus;
+        explicitSweepSignal = true;
+      }
+      if (eventSweep.truncated === true) {
+        activeTruncated = true;
+        explicitSweepSignal = true;
+      }
+
       if (event.kind === "upsert") {
         const doc = event.doc;
-        const priorHash = working.itemHashes[doc.externalId];
-        if (priorHash !== undefined && priorHash === doc.contentHash) {
+        const revisionCandidate =
+          doc.metadata !== undefined && typeof doc.metadata["revision"] === "string"
+            ? (doc.metadata["revision"] as string)
+            : doc.metadata !== undefined && typeof doc.metadata["revisionHash"] === "string"
+              ? (doc.metadata["revisionHash"] as string)
+              : undefined;
+        observedByExternalId.set(doc.externalId, {
+          externalId: doc.externalId,
+          sourceUri: doc.sourceUri,
+          contentHash: doc.contentHash,
+          ...(revisionCandidate !== undefined ? { revision: revisionCandidate } : {}),
+        });
+        const priorHash = priorHashes[doc.externalId];
+        const priorUri =
+          priorSourceUris[doc.externalId] ?? inferPriorSourceUri(doc.externalId);
+        if (
+          priorHash !== undefined &&
+          priorHash === doc.contentHash &&
+          (priorUri === undefined || priorUri === doc.sourceUri)
+        ) {
           result.itemsSkipped += 1;
           continue;
         }
@@ -776,27 +926,144 @@ export async function syncConnectorSource(
           if (superseded > 0) changedSourceUris.add(doc.sourceUri);
         }
         working.itemHashes[doc.externalId] = doc.contentHash;
+        working.itemSourceUris = {
+          ...(working.itemSourceUris ?? {}),
+          [doc.externalId]: doc.sourceUri,
+        };
         result.itemsUpserted += 1;
         continue;
       }
 
-      // Exact URI retraction: `…/documents/42` must never touch
-      // `…/documents/420` (forgetBySourcePrefix is substring-based).
-      // A true upstream delete is a ban: `forget()` keeps its `OB-09`
-      // tombstone so the deleted text never resurrects.
-      forgetExactSourceUri(
-        engine,
-        signer,
-        source.scopeId,
-        event.sourceUri,
-        "removed from connector source",
-      );
-      delete working.itemHashes[event.externalId];
-      result.itemsDeleted += 1;
+      // Buffer deletes until sweep reconciliation: a partial/truncated sweep
+      // must never infer deletion or tombstone a still-live upstream document.
+      deleteEvents.push({
+        externalId: event.externalId,
+        sourceUri: event.sourceUri,
+        ...(event.contentHash !== undefined ? { contentHash: event.contentHash } : {}),
+      });
+      deletedExternalIds.add(event.externalId);
+      observedByExternalId.delete(event.externalId);
     }
 
     if (controller.signal.aborted) {
       throw new CortexError("aborted", "Sync aborted");
+    }
+
+    // Conservative sweep reconciliation: only a complete, untruncated sweep
+    // may emit withdraw/forget; incomplete sweeps defer absence and preserve
+    // both evidence and cursor itemHashes.
+    const deleteUriByExternalId = new Map(
+      deleteEvents.map((entry) => [entry.externalId, entry.sourceUri] as const),
+    );
+    const priorItems: SyncObservedItem[] = Object.entries(priorHashes).map(
+      ([externalId, contentHash]) => ({
+        externalId,
+        sourceUri:
+          priorSourceUris[externalId] ??
+          inferPriorSourceUri(externalId) ??
+          deleteUriByExternalId.get(externalId) ??
+          observedByExternalId.get(externalId)?.sourceUri ??
+          "",
+        contentHash,
+      }),
+    );
+    const observedItems = Array.from(observedByExternalId.values()).filter(
+      (item) => !deletedExternalIds.has(item.externalId),
+    );
+    // Incremental/delta plugins emit only changed documents; unmentioned prior
+    // items are assumed still live so a plain delta pass (even with a freshness
+    // ledger attached) never infers absence. Only an explicit sweep signal
+    // turns on full conservative sweep reconciliation.
+    const observedForPlan = [...observedItems];
+    if (!explicitSweepSignal) {
+      const observedIds = new Set(observedItems.map((item) => item.externalId));
+      for (const priorItem of priorItems) {
+        if (deletedExternalIds.has(priorItem.externalId)) continue;
+        if (!observedIds.has(priorItem.externalId)) observedForPlan.push(priorItem);
+      }
+    }
+    const plan = reconcileConnectorSweepConservative({
+      prior: priorItems,
+      observed: observedForPlan,
+      sweepStatus: activeSweepStatus,
+      truncated: activeTruncated,
+    });
+    result.reconcilePlan = plan;
+
+    for (const action of plan.actions) {
+      if (action.kind === "supersede_move") {
+        const priorSourceUri = action.priorSourceUri ?? action.sourceUri;
+        const matchedPrior = priorItems.find(
+          (item) =>
+            item.sourceUri === priorSourceUri &&
+            (item.externalId === action.externalId ||
+              item.contentHash === action.contentHash),
+        );
+        if (matchedPrior !== undefined && matchedPrior.externalId !== action.externalId) {
+          delete working.itemHashes[matchedPrior.externalId];
+          if (working.itemSourceUris !== undefined) {
+            delete working.itemSourceUris[matchedPrior.externalId];
+          }
+        }
+        if (priorSourceUri.length > 0 && priorSourceUri !== action.sourceUri) {
+          const superseded = supersedeExactSourceUri(
+            engine,
+            signer,
+            source.scopeId,
+            priorSourceUri,
+            "moved in connector source",
+          );
+          if (superseded > 0) changedSourceUris.add(priorSourceUri);
+        }
+        continue;
+      }
+      if (action.kind === "withdraw") {
+        forgetExactSourceUri(
+          engine,
+          signer,
+          source.scopeId,
+          action.sourceUri,
+          "removed from connector source",
+        );
+        delete working.itemHashes[action.externalId];
+        if (working.itemSourceUris !== undefined) {
+          delete working.itemSourceUris[action.externalId];
+        }
+        result.itemsDeleted += 1;
+        continue;
+      }
+      if (action.kind === "defer_absence") {
+        // Keep the prior itemHashes entry and all active evidence untouched.
+        continue;
+      }
+    }
+    // A delete event naming an item never recorded in the cursor still counts
+    // as processed on a complete sweep (legacy delete-event compatibility).
+    if (plan.completeSweep) {
+      for (const entry of deleteEvents) {
+        if (!(entry.externalId in priorHashes)) {
+          delete working.itemHashes[entry.externalId];
+          if (working.itemSourceUris !== undefined) {
+            delete working.itemSourceUris[entry.externalId];
+          }
+          result.itemsDeleted += 1;
+        }
+      }
+    }
+
+    if (options.freshnessLedger !== undefined) {
+      const receipt = options.freshnessLedger.recordSync({
+        sourceId,
+        scopeId: source.scopeId,
+        cursor: working.cursor ?? null,
+        itemsSeen: observedItems.length + deleteEvents.length,
+        itemsUpdated: result.itemsUpserted,
+        itemsRemoved: result.itemsDeleted,
+        status: freshnessStatusForSweep(activeSweepStatus, activeTruncated),
+        completedAt: Date.now(),
+      });
+      result.freshnessReceipt = receipt;
+      result.freshnessTag = options.freshnessLedger.evaluate(sourceId);
     }
 
     // The cursor only advances after a complete pass: an aborted or failed run
@@ -822,6 +1089,28 @@ export async function syncConnectorSource(
   } catch (error) {
     const aborted = controller.signal.aborted;
     const message = scrubConnectorSecrets(errorMessage(error), secrets);
+    if (options.freshnessLedger !== undefined) {
+      const failedSource = store.get(sourceId);
+      if (failedSource !== undefined) {
+        try {
+          options.freshnessLedger.recordSync({
+            sourceId,
+            scopeId: failedSource.scopeId,
+            cursor: store.getCursor(sourceId).cursor ?? null,
+            itemsSeen: 0,
+            itemsUpdated: 0,
+            itemsRemoved: 0,
+            status:
+              !aborted && looksLikeAuthRevoked(error, message)
+                ? "auth_revoked"
+                : "error",
+            completedAt: Date.now(),
+          });
+        } catch {
+          /* freshness receipt must never mask the sync failure */
+        }
+      }
+    }
     if (aborted) {
       // `abortConnectorSync()` already marked the row when it released the
       // lock; an externally cancelled sync marks it here. An aborted attempt

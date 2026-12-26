@@ -103,6 +103,14 @@ export interface CompileSubjectMentionsInput {
    * The index must have been built from `entities` / `aliases`.
    */
   index?: SurfaceResolutionIndex;
+  /**
+   * Optional scope-level base compilation (known entities only). When set,
+   * `entities` is the base cleaned list plus the per-document auto entities;
+   * their forms are overlaid on the shared index for this call and rolled
+   * back before returning, giving byte-identical results without rebuilding
+   * the 300+ entity index per document.
+   */
+  compileBase?: SubjectMentionCompileBase;
 }
 
 // ---------------------------------------------------------------------------
@@ -310,37 +318,116 @@ function firstInitial(token: string): string {
  * Uniqueness is *not* decided here — {@link canonicalizeSurface} fails closed
  * when more than one entity matches.
  */
-export function matchesAcronym(surface: string, candidateName: string): boolean {
-  const raw = cleanSurface(surface);
-  if (raw.length === 0) return false;
-  const cleaned = stripLeadingArticle(raw);
-  if (cleaned.length < 2) return false;
-  const tokens = candidateTokens(candidateName);
-  if (tokens.length < 2) return false;
+interface AcronymSurfaceInfo {
+  raw: string;
+  cleaned: string;
+  upper: string;
+  letters: string;
+  hasLetter: boolean;
+  initialismEligible: boolean;
+  singleWord: boolean;
+  wordCore: string;
+  clippedAllowed: boolean;
+}
 
-  // (a) initialism
+interface AcronymCandidateInfo {
+  tokenCount: number;
+  allInitials: string;
+  contentInitials: string;
+  firstCore: string;
+}
+
+const ACRONYM_SURFACE_CACHE = new Map<string, AcronymSurfaceInfo>();
+const ACRONYM_CANDIDATE_CACHE = new Map<string, AcronymCandidateInfo>();
+const ACRONYM_CACHE_LIMIT = 16_384;
+
+function acronymSurfaceInfo(surface: string): AcronymSurfaceInfo {
+  const cached = ACRONYM_SURFACE_CACHE.get(surface);
+  if (cached !== undefined) return cached;
+  const raw = cleanSurface(surface);
+  const cleaned = raw.length > 0 ? stripLeadingArticle(raw) : "";
   const upper = cleaned.normalize("NFC").replace(/[^\p{L}\p{N}]/gu, "").toUpperCase();
   const letters = upper.replace(/[^\p{L}]/gu, "");
-  if (letters.length >= 2 && letters.length <= 8) {
-    const allInitials = tokens.map(firstInitial).join("");
-    if (upper === allInitials) return true;
-    const contentInitials = tokens
-      .filter((token) => !ACRONYM_CONNECTORS.has(token.toLowerCase()))
-      .map(firstInitial)
-      .join("");
-    if (contentInitials.length >= 2 && upper === contentInitials) return true;
+  const hasLetter = /\p{L}/u.test(upper);
+  const initialismEligible =
+    cleaned.length >= 2 &&
+    hasLetter &&
+    upper.length >= 2 &&
+    upper.length <= 10 &&
+    (letters.length >= 2 || /\d/u.test(upper));
+  const words = cleaned.split(/\s+/u).filter((word) => word.length > 0);
+  const singleWord = words.length === 1;
+  const wordCore = singleWord
+    ? (words[0] as string).normalize("NFC").toLowerCase().replace(/[^\p{L}]/gu, "")
+    : "";
+  const clippedAllowed = singleWord && wordCore.length >= 3 && (cleaned !== raw || wordCore.length <= 5);
+  const info: AcronymSurfaceInfo = {
+    raw,
+    cleaned,
+    upper,
+    letters,
+    hasLetter,
+    initialismEligible,
+    singleWord,
+    wordCore,
+    clippedAllowed,
+  };
+  if (ACRONYM_SURFACE_CACHE.size >= ACRONYM_CACHE_LIMIT) {
+    const oldest = ACRONYM_SURFACE_CACHE.keys().next().value;
+    if (oldest !== undefined) ACRONYM_SURFACE_CACHE.delete(oldest);
+  }
+  ACRONYM_SURFACE_CACHE.set(surface, info);
+  return info;
+}
+
+function acronymCandidateInfo(candidateName: string): AcronymCandidateInfo {
+  const cached = ACRONYM_CANDIDATE_CACHE.get(candidateName);
+  if (cached !== undefined) return cached;
+  const tokens = candidateTokens(candidateName);
+  const allInitials = tokens.map(firstInitial).join("");
+  const contentInitials = tokens
+    .filter((token) => !ACRONYM_CONNECTORS.has(token.toLowerCase()))
+    .map(firstInitial)
+    .join("");
+  const firstCore = tokens.length > 0
+    ? (tokens[0] as string).toLowerCase().replace(/[^\p{L}]/gu, "")
+    : "";
+  const info: AcronymCandidateInfo = {
+    tokenCount: tokens.length,
+    allInitials,
+    contentInitials,
+    firstCore,
+  };
+  if (ACRONYM_CANDIDATE_CACHE.size >= ACRONYM_CACHE_LIMIT) {
+    const oldest = ACRONYM_CANDIDATE_CACHE.keys().next().value;
+    if (oldest !== undefined) ACRONYM_CANDIDATE_CACHE.delete(oldest);
+  }
+  ACRONYM_CANDIDATE_CACHE.set(candidateName, info);
+  return info;
+}
+
+export function matchesAcronym(surface: string, candidateName: string): boolean {
+  const info = acronymSurfaceInfo(surface);
+  if (info.raw.length === 0 || info.cleaned.length < 2) return false;
+  const candidate = acronymCandidateInfo(candidateName);
+  if (candidate.tokenCount < 2) return false;
+
+  // (a) initialism
+  if (info.initialismEligible) {
+    if (info.upper === candidate.allInitials) return true;
+    if (
+      candidate.contentInitials.length >= 2 &&
+      info.upper === candidate.contentInitials
+    ) {
+      return true;
+    }
   }
 
   // (b) clipped prefix of the first token — only for a single-token surface.
-  const words = cleaned.split(/\s+/u).filter((word) => word.length > 0);
-  if (words.length === 1) {
-    const word = (words[0] as string).normalize("NFC").toLowerCase().replace(/[^\p{L}]/gu, "");
-    // "the Fed" always qualifies; a bare clipped form must stay short so an
-    // ordinary word ("Crypto") cannot claim "Cryptocurrency Alliance".
-    if (word.length >= 3 && (cleaned !== raw || word.length <= 5)) {
-      const first = (tokens[0] as string).toLowerCase().replace(/[^\p{L}]/gu, "");
-      if (first.length >= word.length + 2 && first.startsWith(word)) return true;
-    }
+  if (info.clippedAllowed && info.singleWord) {
+    const word = info.wordCore;
+    const first = candidate.firstCore;
+    if (first.length >= word.length + 2 && first.startsWith(word)) return true;
   }
   return false;
 }
@@ -678,22 +765,73 @@ export interface SurfaceResolutionIndexOptions {
  * entity, so the single-entry fast path avoids 20k hash-table allocations per
  * build. De-duplication stays exact (a repeated id must never look ambiguous).
  */
+interface FormIndexMutation {
+  map: Map<string, string[]>;
+  key: string;
+  created: boolean;
+}
+
 function addToFormIndex(
   index: Map<string, string[]>,
   form: string,
   entityId: string,
+  log?: FormIndexMutation[],
 ): void {
   if (form.length === 0) return;
   const bucket = index.get(form);
   if (bucket === undefined) {
     index.set(form, [entityId]);
+    log?.push({ map: index, key: form, created: true });
     return;
   }
   if (bucket.length === 1) {
-    if (bucket[0] !== entityId) bucket.push(entityId);
+    if (bucket[0] !== entityId) {
+      bucket.push(entityId);
+      log?.push({ map: index, key: form, created: false });
+    }
     return;
   }
-  if (!bucket.includes(entityId)) bucket.push(entityId);
+  if (!bucket.includes(entityId)) {
+    bucket.push(entityId);
+    log?.push({ map: index, key: form, created: false });
+  }
+}
+
+function rollbackFormIndex(log: readonly FormIndexMutation[]): void {
+  for (let index = log.length - 1; index >= 0; index -= 1) {
+    const mutation = log[index] as FormIndexMutation;
+    if (mutation.created) mutation.map.delete(mutation.key);
+    else mutation.map.get(mutation.key)?.pop();
+  }
+}
+
+/** Applies one entity's name/alias forms to a surface index (shared build + overlay). */
+function addEntityToSurfaceIndex(
+  index: SurfaceResolutionIndex,
+  entity: KnownEntity,
+  log?: FormIndexMutation[],
+): void {
+  const id = entity.id;
+  const nameForms = nameFormsFor(entity.name);
+  const normalizedName = entity.normalizedName;
+  if (normalizedName.length > 0) addToFormIndex(index.exactByForm as Map<string, string[]>, normalizedName, id, log);
+  if (nameForms.normalized.length > 0 && nameForms.normalized !== normalizedName) {
+    addToFormIndex(index.exactByForm as Map<string, string[]>, nameForms.normalized, id, log);
+  }
+  for (const alias of entity.aliases ?? []) {
+    const [declaredForm, plainForm] = aliasFormsFor(alias);
+    addToFormIndex(index.declaredAliasByForm as Map<string, string[]>, declaredForm, id, log);
+    addToFormIndex(index.demonymAliasByForm as Map<string, string[]>, plainForm, id, log);
+  }
+  if (nameForms.tokenCount < 2) return;
+  (index.multiWordEntities as KnownEntity[]).push(entity);
+  addToFormIndex(index.initialismByUpper as Map<string, string[]>, nameForms.allInitials, id, log);
+  if (nameForms.contentInitials.length >= 2) {
+    addToFormIndex(index.initialismByUpper as Map<string, string[]>, nameForms.contentInitials, id, log);
+  }
+  for (const prefix of nameForms.clippedPrefixes) {
+    addToFormIndex(index.clippedPrefixEntities as Map<string, string[]>, prefix, id, log);
+  }
 }
 
 /**
@@ -799,52 +937,7 @@ export function buildSurfaceResolutionIndex(
   const demonymAliasByForm = new Map<string, string[]>();
   const multiWordEntities: KnownEntity[] = [];
 
-  if (strategy === "indexed") {
-    for (const entity of entities) {
-      const id = entity.id;
-      const nameForms = nameFormsFor(entity.name);
-      const normalizedName = entity.normalizedName;
-      if (normalizedName.length > 0) addToFormIndex(exactByForm, normalizedName, id);
-      if (nameForms.normalized.length > 0 && nameForms.normalized !== normalizedName) {
-        addToFormIndex(exactByForm, nameForms.normalized, id);
-      }
-      for (const alias of entity.aliases ?? []) {
-        const [declaredForm, plainForm] = aliasFormsFor(alias);
-        // Step 2 strips an article and cleans the declared alias…
-        addToFormIndex(declaredAliasByForm, declaredForm, id);
-        // …step 4 compares the plain normalization only.
-        addToFormIndex(demonymAliasByForm, plainForm, id);
-      }
-
-      if (nameForms.tokenCount < 2) continue;
-      multiWordEntities.push(entity);
-
-      // (a) initialisms — `matchesAcronym` accepts the full chain ("MOCA") and
-      // the connector-free chain ("MCA"); both are pre-computed here.
-      addToFormIndex(initialismByUpper, nameForms.allInitials, id);
-      if (nameForms.contentInitials.length >= 2) {
-        addToFormIndex(initialismByUpper, nameForms.contentInitials, id);
-      }
-
-      // (b) clipped prefixes of the first token — `matchesAcronym` requires
-      // `first.length >= word.length + 2`, so 3..first.length - 2 is exactly
-      // the reachable range.
-      for (const prefix of nameForms.clippedPrefixes) {
-        addToFormIndex(clippedPrefixEntities, prefix, id);
-      }
-    }
-
-    // Step 2's scan branch is bounded by the caller in the linear cascade; keep
-    // the same bound so a 50k-key alias table never pays for a 50k-entry index.
-    if (aliases !== undefined && aliases.size > 0 && aliases.size <= MAX_SCANNED_ALIAS_KEYS) {
-      for (const [key, id] of aliases) {
-        if (typeof id !== "string" || id.length === 0) continue;
-        addToFormIndex(aliasByForm, aliasFormsFor(key)[0], id);
-      }
-    }
-  }
-
-  return {
+  const index: SurfaceResolutionIndex = {
     entities,
     entityById,
     ...(aliases !== undefined ? { aliases } : {}),
@@ -857,6 +950,71 @@ export function buildSurfaceResolutionIndex(
     multiWordEntities,
     strategy,
   };
+  if (strategy === "indexed") {
+    for (const entity of entities) addEntityToSurfaceIndex(index, entity);
+
+    // Step 2's scan branch is bounded by the caller in the linear cascade; keep
+    // the same bound so a 50k-key alias table never pays for a 50k-entry index.
+    if (aliases !== undefined && aliases.size > 0 && aliases.size <= MAX_SCANNED_ALIAS_KEYS) {
+      for (const [key, id] of aliases) {
+        if (typeof id !== "string" || id.length === 0) continue;
+        addToFormIndex(aliasByForm, aliasFormsFor(key)[0], id);
+      }
+    }
+  }
+  return index;
+}
+
+export interface SubjectMentionCompileBase {
+  readonly cleanedEntities: KnownEntity[];
+  readonly index: SurfaceResolutionIndex;
+  readonly terms: SearchTerm[];
+  readonly termsSeen: Set<string>;
+  readonly seenIds: Set<string>;
+  readonly seenNames: Set<string>;
+}
+
+const COMPILE_BASE_CACHE = new WeakMap<object, SubjectMentionCompileBase>();
+
+/**
+ * Builds (once per known-entity array) the scope-level surface index and
+ * search terms shared by every per-document mention compile.
+ */
+export function getSubjectMentionCompileBase(
+  knownEntities: readonly KnownEntity[],
+): SubjectMentionCompileBase {
+  const cached = COMPILE_BASE_CACHE.get(knownEntities);
+  if (cached !== undefined) return cached;
+  const cleanedEntities: KnownEntity[] = [];
+  const seenIds = new Set<string>();
+  const seenNames = new Set<string>();
+  for (const entity of knownEntities) {
+    if (typeof entity.id !== "string" || entity.id.length === 0) continue;
+    if (entity.normalizedName.length < 2) continue;
+    if (seenIds.has(entity.id)) continue;
+    seenIds.add(entity.id);
+    seenNames.add(entity.normalizedName);
+    seenNames.add(normalizeAutoEntityName(entity.name));
+    cleanedEntities.push(entity);
+  }
+  const index = buildSurfaceResolutionIndex(cleanedEntities);
+  const terms: SearchTerm[] = [];
+  const termsSeen = new Set<string>();
+  for (const entity of cleanedEntities) {
+    addSearchTerm(entity.name, terms, termsSeen);
+    addSearchTerm(entity.normalizedName, terms, termsSeen);
+    for (const alias of entity.aliases ?? []) addSearchTerm(alias, terms, termsSeen);
+  }
+  const base: SubjectMentionCompileBase = {
+    cleanedEntities,
+    index,
+    terms,
+    termsSeen,
+    seenIds,
+    seenNames,
+  };
+  COMPILE_BASE_CACHE.set(knownEntities, base);
+  return base;
 }
 
 /**
@@ -1186,29 +1344,34 @@ interface SearchTerm {
 }
 
 /** Collects the bounded, deduplicated surface forms worth searching for. */
+function addSearchTerm(
+  term: string,
+  terms: SearchTerm[],
+  seen: Set<string>,
+): void {
+  if (terms.length >= MAX_SEARCH_TERMS) return;
+  const cleaned = term.trim();
+  if (cleaned.length < 2) return;
+  const needle = lowerSameLength(cleaned);
+  if (needle.trim().length < 2) return;
+  if (seen.has(needle)) return;
+  seen.add(needle);
+  terms.push({ needle });
+}
+
 function buildSearchTerms(
   entities: readonly KnownEntity[],
   aliases?: ReadonlyMap<string, string>,
 ): SearchTerm[] {
   const terms: SearchTerm[] = [];
   const seen = new Set<string>();
-  const add = (term: string): void => {
-    if (terms.length >= MAX_SEARCH_TERMS) return;
-    const cleaned = term.trim();
-    if (cleaned.length < 2) return;
-    const needle = lowerSameLength(cleaned);
-    if (needle.trim().length < 2) return;
-    if (seen.has(needle)) return;
-    seen.add(needle);
-    terms.push({ needle });
-  };
   for (const entity of entities) {
-    add(entity.name);
-    add(entity.normalizedName);
-    for (const alias of entity.aliases ?? []) add(alias);
+    addSearchTerm(entity.name, terms, seen);
+    addSearchTerm(entity.normalizedName, terms, seen);
+    for (const alias of entity.aliases ?? []) addSearchTerm(alias, terms, seen);
   }
   if (aliases) {
-    for (const key of aliases.keys()) add(key);
+    for (const key of aliases.keys()) addSearchTerm(key, terms, seen);
   }
   return terms;
 }
@@ -1335,62 +1498,120 @@ export function compileSubjectMentions(input: CompileSubjectMentionsInput): Subj
   const entities = input.entities ?? [];
   if (entities.length === 0) return [];
 
-  const entityById = new Map<string, KnownEntity>();
-  for (const entity of entities) entityById.set(entity.id, entity);
+  const base = input.compileBase;
+  let context: CompileContext;
+  let rollback = (): void => {};
+  if (base !== undefined && entities.length >= base.cleanedEntities.length) {
+    const autoEntities = entities.slice(base.cleanedEntities.length);
+    const formLog: FormIndexMutation[] = [];
+    const addedEntityIds: string[] = [];
+    const multiWordBefore = base.index.multiWordEntities.length;
+    for (const entity of autoEntities) {
+      if (!base.index.entityById.has(entity.id)) {
+        (base.index.entityById as Map<string, KnownEntity>).set(entity.id, entity);
+        addedEntityIds.push(entity.id);
+      }
+      addEntityToSurfaceIndex(base.index, entity, formLog);
+    }
+    const mutableIndex = base.index as {
+      aliases?: ReadonlyMap<string, string>;
+      strategy: "indexed" | "linear";
+    };
+    const previousAliases = mutableIndex.aliases;
+    mutableIndex.aliases = input.aliases;
+    if (input.aliases !== undefined && input.aliases.size > 0 && input.aliases.size <= MAX_SCANNED_ALIAS_KEYS) {
+      for (const [key, id] of input.aliases) {
+        if (typeof id !== "string" || id.length === 0) continue;
+        addToFormIndex(base.index.aliasByForm as Map<string, string[]>, aliasFormsFor(key)[0], id, formLog);
+      }
+    }
+    let terms: readonly SearchTerm[] = base.terms;
+    if (base.terms.length < MAX_SEARCH_TERMS) {
+      const built = [...base.terms];
+      const seen = new Set(base.termsSeen);
+      for (const entity of autoEntities) {
+        addSearchTerm(entity.name, built, seen);
+        addSearchTerm(entity.normalizedName, built, seen);
+        for (const alias of entity.aliases ?? []) addSearchTerm(alias, built, seen);
+      }
+      if (input.aliases !== undefined) {
+        for (const key of input.aliases.keys()) addSearchTerm(key, built, seen);
+      }
+      terms = built;
+    }
+    rollback = (): void => {
+      rollbackFormIndex(formLog);
+      for (const id of addedEntityIds) (base.index.entityById as Map<string, KnownEntity>).delete(id);
+      (base.index.multiWordEntities as KnownEntity[]).length = multiWordBefore;
+      mutableIndex.aliases = previousAliases;
+    };
+    context = {
+      entityById: base.index.entityById,
+      index: base.index,
+      terms,
+      ...(input.relationArguments !== undefined ? { relationArguments: input.relationArguments } : {}),
+      ...(input.evidenceId !== undefined ? { evidenceId: input.evidenceId } : {}),
+    };
+  } else {
+    const entityById = new Map<string, KnownEntity>();
+    for (const entity of entities) entityById.set(entity.id, entity);
+    context = {
+      entityById,
+      // One index per document: the whole candidate scan then runs on hash
+      // lookups instead of four full scans over `entities` per token.
+      index: input.index ?? buildSurfaceResolutionIndex(entities, input.aliases),
+      terms: buildSearchTerms(entities, input.aliases),
+      ...(input.relationArguments !== undefined ? { relationArguments: input.relationArguments } : {}),
+      ...(input.evidenceId !== undefined ? { evidenceId: input.evidenceId } : {}),
+    };
+  }
 
-  const title = typeof input.title === "string" ? input.title.trim() : "";
-  const titleNorm = title.length > 0 ? normalizeAutoEntityName(title) : "";
+  try {
+    const title = typeof input.title === "string" ? input.title.trim() : "";
+    const titleNorm = title.length > 0 ? normalizeAutoEntityName(title) : "";
+    const mentions: SubjectMention[] = [];
+    let titleMatched = false;
+    const sentences = splitIntoSentences(text);
+    for (const sentence of sentences) {
+      if (sentence.index >= MAX_SENTENCES) break;
+      const isTitleSentence =
+        titleNorm.length > 0 && normalizeAutoEntityName(sentence.text) === titleNorm;
+      if (isTitleSentence) titleMatched = true;
+      mentions.push(
+        ...collectMentions(
+          sentence.text,
+          sentence.index,
+          sentence.startOffset,
+          isTitleSentence,
+          context,
+        ),
+      );
+    }
 
-  const context: CompileContext = {
-    entityById,
-    // One index per document: the whole candidate scan then runs on hash
-    // lookups instead of four full scans over `entities` per token.
-    index: input.index ?? buildSurfaceResolutionIndex(entities, input.aliases),
-    terms: buildSearchTerms(entities, input.aliases),
-    ...(input.relationArguments !== undefined ? { relationArguments: input.relationArguments } : {}),
-    ...(input.evidenceId !== undefined ? { evidenceId: input.evidenceId } : {}),
-  };
+    if (titleNorm.length > 0 && !titleMatched) {
+      mentions.push(...collectMentions(title, -1, 0, true, context));
+    }
 
-  const mentions: SubjectMention[] = [];
-  let titleMatched = false;
-  const sentences = splitIntoSentences(text);
-  for (const sentence of sentences) {
-    if (sentence.index >= MAX_SENTENCES) break;
-    const isTitleSentence =
-      titleNorm.length > 0 && normalizeAutoEntityName(sentence.text) === titleNorm;
-    if (isTitleSentence) titleMatched = true;
-    mentions.push(
-      ...collectMentions(
-        sentence.text,
-        sentence.index,
-        sentence.startOffset,
-        isTitleSentence,
-        context,
-      ),
+    mentions.sort(
+      (a, b) =>
+        a.sentenceIndex - b.sentenceIndex ||
+        a.startOffset - b.startOffset ||
+        b.endOffset - a.endOffset ||
+        (a.entityId < b.entityId ? -1 : a.entityId > b.entityId ? 1 : 0),
     );
-  }
 
-  if (titleNorm.length > 0 && !titleMatched) {
-    mentions.push(...collectMentions(title, -1, 0, true, context));
+    const deduped: SubjectMention[] = [];
+    const seen = new Set<string>();
+    for (const mention of mentions) {
+      const key = `${mention.sentenceIndex}:${mention.startOffset}:${mention.entityId}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      deduped.push(mention);
+    }
+    return deduped;
+  } finally {
+    rollback();
   }
-
-  mentions.sort(
-    (a, b) =>
-      a.sentenceIndex - b.sentenceIndex ||
-      a.startOffset - b.startOffset ||
-      b.endOffset - a.endOffset ||
-      (a.entityId < b.entityId ? -1 : a.entityId > b.entityId ? 1 : 0),
-  );
-
-  const deduped: SubjectMention[] = [];
-  const seen = new Set<string>();
-  for (const mention of mentions) {
-    const key = `${mention.sentenceIndex}:${mention.startOffset}:${mention.entityId}`;
-    if (seen.has(key)) continue;
-    seen.add(key);
-    deduped.push(mention);
-  }
-  return deduped;
 }
 
 // ---------------------------------------------------------------------------

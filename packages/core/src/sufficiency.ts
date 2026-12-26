@@ -41,11 +41,17 @@ import {
   normalizeWordToken,
   phraseSupportedInContent,
   tokensAreMorphologicallyEqual,
+  tokenMorphologicalRoots,
   type CodeAnchor,
   type QueryTokenCoverage,
   type QueryTokenUnit,
 } from "./abstention-gate.ts";
-import { isRetrievalStopword } from "./stopwords.ts";
+import { tokenCognateGroundedInText } from "./bilingual-anchor.ts";
+import {
+  detectAmbiguousQueryClarification,
+  type AmbiguousQueryClarification,
+} from "./p68-grounded-packet.ts";
+import { isRetrievalStopword, retrievalStem } from "./stopwords.ts";
 
 /** Structural subset of a packed RecallItem (compatible with `RecallItem[]`). */
 export interface PackedSufficiencyItem {
@@ -99,6 +105,25 @@ export interface PackedSufficiencyInput {
    * frequency in the live scope index. Pure IR statistic; no content/labels.
    */
   unseenScopeTokens?: ReadonlySet<string> | readonly string[];
+  /**
+   * Safe caller flag: the caller asked for a large ranked list (`k >= 16`), so
+   * several matching subjects are a legitimate ranking rather than an
+   * underspecified single-answer collision. The short-keyword ambiguity guard
+   * still applies to small answer windows.
+   */
+  allowAmbiguousKeywordList?: boolean;
+  /**
+   * Small live scope: ordinary lowered keyword recalls with strong top-item
+   * coverage are not refused as ambiguous multi-subject collisions.
+   */
+  smallCorpus?: boolean;
+  /**
+   * Safe caller flag: the query is a structural chronological/ordering
+   * question whose interrogative target is a framing noun ("order", "task")
+   * rather than a factual entity to ground. Anchor and answer-shape checks
+   * still bind; only the bare target-noun guard is relaxed.
+   */
+  structuralOrderingFrame?: boolean;
 }
 
 export type SufficiencyReason =
@@ -107,13 +132,18 @@ export type SufficiencyReason =
   | "missing_entity_anchor"
   | "near_homonym_mismatch"
   | "insufficient_premise_support"
-  | "ambiguous_query";
+  | "ambiguous_query"
+  | "conflict_underpacked"
+  | "requested_property"
+  | "not_yet_effective"
+  | "invalid_temporal_window"
+  | "budget_insufficient";
 
 export interface PackedSufficiencyDiagnostic {
   rule: "packed_sufficiency";
   /** False only when the pass was skipped before evaluating evidence. */
   applied: boolean;
-  outcome: "sufficient" | "insufficient" | "skipped";
+  outcome: "sufficient" | "insufficient" | "skipped" | "abstained";
   reason?: SufficiencyReason;
   crossLingual: boolean;
   conflictVisible: boolean;
@@ -122,6 +152,8 @@ export interface PackedSufficiencyDiagnostic {
   propertyTerms: number;
   propertyTermsMatched: number;
   itemCount: number;
+  /** Structured disambiguation guidance when `reason === "ambiguous_query"`. */
+  clarificationNeeded?: AmbiguousQueryClarification;
 }
 
 export interface PackedSufficiencyVerdict {
@@ -133,6 +165,8 @@ export interface PackedSufficiencyVerdict {
    * support below the full single-passage coverage floor.
    */
   partialBridge?: boolean;
+  /** Structured disambiguation guidance for ambiguous refusals. */
+  clarificationNeeded?: AmbiguousQueryClarification;
   diagnostics: PackedSufficiencyDiagnostic;
 }
 
@@ -227,20 +261,117 @@ function propertySynonymsFor(token: string): readonly string[] {
   return [];
 }
 
+const PROPERTY_GROUNDED_CACHE_LIMIT = 131_072;
+const propertyGroundedCache = new Map<string, Map<string, boolean>>();
+let propertyGroundedEntries = 0;
+
+function propertyTokenGroundedInContent(token: string, content: string): boolean {
+  let perToken = propertyGroundedCache.get(token);
+  if (perToken === undefined) {
+    perToken = new Map<string, boolean>();
+    propertyGroundedCache.set(token, perToken);
+  }
+  const cached = perToken.get(content);
+  if (cached !== undefined) return cached;
+  let result =
+    coverageForQueryUnits([{ unit: token, tokens: [token] }], [content]).matched.length > 0;
+  if (!result) {
+    const peers = propertySynonymsFor(token);
+    if (peers.length > 0) {
+      const tokenNorm = normalizeWordToken(token);
+      result = peers.some(
+        (peer) =>
+          peer !== tokenNorm &&
+          coverageForQueryUnits([{ unit: peer, tokens: [peer] }], [content]).matched.length > 0,
+      );
+    }
+  }
+  if (!result) {
+    // General algorithmic cognate equivalence (EN<->DE umbrella/compound rules):
+    // a query token is grounded when a content carries a cognate token.
+    result = tokenCognateGroundedInText(token, content);
+  }
+  perToken.set(content, result);
+  propertyGroundedEntries += 1;
+  if (propertyGroundedEntries >= PROPERTY_GROUNDED_CACHE_LIMIT) {
+    propertyGroundedCache.clear();
+    propertyGroundedEntries = 0;
+  }
+  return result;
+}
+
 function propertyTokenGroundedInContents(
   token: string,
   contents: readonly string[],
 ): boolean {
-  if (coverageForQueryUnits([{ unit: token, tokens: [token] }], contents).matched.length > 0) {
-    return true;
+  for (const content of contents) {
+    if (propertyTokenGroundedInContent(token, content)) return true;
   }
-  const peers = propertySynonymsFor(token);
-  if (peers.length === 0) return false;
-  return peers.some(
-    (peer) =>
-      peer !== normalizeWordToken(token) &&
-      coverageForQueryUnits([{ unit: peer, tokens: [peer] }], contents).matched.length > 0,
-  );
+  return false;
+}
+
+/**
+ * Open answer-shape target nouns/adjectives: an open question names the shape
+ * of the answer (`difference`, `partner`, `contested`) rather than a concrete
+ * property value that must appear verbatim in the grounding passage.
+ */
+const OPEN_ANSWER_TARGET_TOKENS: ReadonlySet<string> = new Set([
+  "difference", "comparison", "compare", "change", "changes", "meaning",
+  "reason", "summary", "overview", "theme", "themes", "highlight",
+  "highlights", "contested", "dispute", "disputed", "conflict",
+  "disagreement", "partner", "partnership",
+]);
+
+const OPEN_INTERROGATIVE_WORDS: ReadonlySet<string> = new Set([
+  "what", "which", "who", "whom", "whose", "when", "where", "why", "how",
+  "is", "are", "was", "were", "does", "do", "did", "can", "could", "will",
+  "would", "should", "must", "has", "have", "had", "wer", "wann", "wo",
+  "warum", "wieso", "weshalb", "welche", "welcher", "welches", "welchen",
+  "welchem", "womit", "wofür", "wodurch", "wie", "was", "ist", "sind",
+  "hat", "haben", "kann", "können", "muss", "müssen", "soll", "sollen",
+  "gibt", "nenne", "zeige", "bitte",
+]);
+
+function isOpenInterrogativeQuery(query: string): boolean {
+  const normalized = String(query ?? "").normalize("NFKC").toLowerCase();
+  if (/[?？]/u.test(normalized)) return true;
+  const first = normalized.match(/[\p{L}]+/u)?.[0] ?? "";
+  return OPEN_INTERROGATIVE_WORDS.has(first);
+}
+
+function isFirstPersonQuery(query: string): boolean {
+  return /\b(?:i|my|me|mine|we|our|ours|us)\b/iu.test(String(query ?? ""));
+}
+
+function foldNameToken(token: string): string {
+  return String(token ?? "")
+    .normalize("NFKD")
+    .replace(/\p{M}+/gu, "")
+    .toLowerCase();
+}
+
+/**
+ * Multi-hop/bridged chains frequently transliterate or inflect a person/place
+ * name (`Wilfried Grobner` vs `Wilfried Gröbner`, `Paulo` vs `Paolo`). A
+ * diacritic-folded or one-edit variant still grounds the chain anchor, while
+ * a non-chain query keeps strict surface/orthographic near-homonym binding.
+ */
+function nameVariantSupportedInContent(word: string, content: string): boolean {
+  const foldedWord = foldNameToken(word);
+  if (foldedWord.length < 4) return false;
+  for (const token of contentTokensOf(content)) {
+    const foldedToken = foldNameToken(token);
+    if (foldedToken === foldedWord) return true;
+    if (
+      foldedWord.length >= 5 &&
+      foldedToken.length >= 5 &&
+      foldedWord[0] === foldedToken[0] &&
+      editDistanceAtMost(foldedWord, foldedToken, 1)
+    ) {
+      return true;
+    }
+  }
+  return false;
 }
 
 function contentHasSiblingCode(anchor: CodeAnchor, content: string): boolean {
@@ -263,9 +394,21 @@ interface CasedWord {
   lower: string;
 }
 
+const CASED_WORDS_CACHE_LIMIT = 8192;
+const casedWordsCache = new Map<string, CasedWord[]>();
+
 function casedWordsOf(content: string): CasedWord[] {
-  const matches = String(content ?? "").normalize("NFKC").match(/[\p{L}\p{N}]+/gu) ?? [];
-  return matches.map((raw) => ({ raw, lower: normalizeWordToken(raw) }));
+  const key = String(content ?? "");
+  const cached = casedWordsCache.get(key);
+  if (cached !== undefined) return cached;
+  const matches = key.normalize("NFKC").match(/[\p{L}\p{N}]+/gu) ?? [];
+  const words = matches.map((raw) => ({ raw, lower: normalizeWordToken(raw) }));
+  if (casedWordsCache.size >= CASED_WORDS_CACHE_LIMIT) {
+    const oldest = casedWordsCache.keys().next().value;
+    if (oldest !== undefined) casedWordsCache.delete(oldest);
+  }
+  casedWordsCache.set(key, words);
+  return words;
 }
 
 function isCapitalizedEntityWord(word: CasedWord): boolean {
@@ -277,10 +420,16 @@ function isCapitalizedEntityWord(word: CasedWord): boolean {
   return word.lower.length >= 2;
 }
 
+const CAPITALIZED_PHRASES_CACHE = new Map<string, string[][]>();
+const CAPITALIZED_PHRASES_CACHE_LIMIT = 8192;
+
 /** Capitalized space-separated multi-word entity phrases retained in evidence content. */
 function capitalizedPhrasesOf(content: string): string[][] {
+  const source = String(content ?? "");
+  const cached = CAPITALIZED_PHRASES_CACHE.get(source);
+  if (cached !== undefined) return cached;
   const phrases: string[][] = [];
-  for (const sentence of String(content ?? "").split(/[.!?\n;:]+/u)) {
+  for (const sentence of source.split(/[.!?\n;:]+/u)) {
     const rawWords = sentence.trim().split(/\s+/u).filter(Boolean);
     let run: string[] = [];
     const flush = (): void => {
@@ -305,6 +454,11 @@ function capitalizedPhrasesOf(content: string): string[][] {
     }
     flush();
   }
+  if (CAPITALIZED_PHRASES_CACHE.size >= CAPITALIZED_PHRASES_CACHE_LIMIT) {
+    const oldest = CAPITALIZED_PHRASES_CACHE.keys().next().value;
+    if (oldest !== undefined) CAPITALIZED_PHRASES_CACHE.delete(oldest);
+  }
+  CAPITALIZED_PHRASES_CACHE.set(source, phrases);
   return phrases;
 }
 
@@ -383,41 +537,123 @@ export function conflictVisibleForQuery(
   return false;
 }
 
+interface QueryBridgeIndex {
+  exact: Set<string>;
+  stems: Set<string>;
+  roots: Set<string>;
+}
+
+const QUERY_BRIDGE_INDEX_CACHE = new WeakMap<readonly QueryTokenUnit[], QueryBridgeIndex>();
+
+function queryBridgeIndex(queryUnits: readonly QueryTokenUnit[]): QueryBridgeIndex {
+  const cached = QUERY_BRIDGE_INDEX_CACHE.get(queryUnits);
+  if (cached !== undefined) return cached;
+  const queryTokens = [
+    ...new Set(queryUnits.flatMap((unit) => [unit.unit, ...unit.tokens])),
+  ];
+  const exact = new Set<string>();
+  const stems = new Set<string>();
+  const roots = new Set<string>();
+  for (const raw of queryTokens) {
+    const normalized = normalizeWordToken(raw);
+    exact.add(normalized);
+    stems.add(retrievalStemForToken(normalized));
+    for (const root of tokenMorphologicalRoots(normalized)) roots.add(root);
+  }
+  const index: QueryBridgeIndex = { exact, stems, roots };
+  QUERY_BRIDGE_INDEX_CACHE.set(queryUnits, index);
+  return index;
+}
+
+interface BridgeContentInfo {
+  tokens: string[];
+  tokenSet: Set<string>;
+  longStems: Set<string>;
+  longRoots?: Set<string>;
+  longTokens: string[];
+}
+
+const BRIDGE_CONTENT_CACHE = new Map<string, BridgeContentInfo>();
+const BRIDGE_CONTENT_CACHE_LIMIT = 8192;
+
+function bridgeContentInfo(content: string): BridgeContentInfo {
+  const cached = BRIDGE_CONTENT_CACHE.get(content);
+  if (cached !== undefined) return cached;
+  const tokens = contentTokensOf(content);
+  const tokenSet = new Set(tokens);
+  const longTokens = tokens.filter((token) => token.length >= 4);
+  const longStems = new Set<string>();
+  for (const token of longTokens) {
+    longStems.add(retrievalStemForToken(normalizeWordToken(token)));
+  }
+  const info: BridgeContentInfo = { tokens, tokenSet, longStems, longTokens };
+  if (BRIDGE_CONTENT_CACHE.size >= BRIDGE_CONTENT_CACHE_LIMIT) {
+    const oldest = BRIDGE_CONTENT_CACHE.keys().next().value;
+    if (oldest !== undefined) BRIDGE_CONTENT_CACHE.delete(oldest);
+  }
+  BRIDGE_CONTENT_CACHE.set(content, info);
+  return info;
+}
+
+function bridgeLongRoots(info: BridgeContentInfo): Set<string> {
+  if (info.longRoots === undefined) {
+    info.longRoots = new Set<string>();
+    for (const token of info.longTokens) {
+      for (const root of tokenMorphologicalRoots(token)) info.longRoots.add(root);
+    }
+  }
+  return info.longRoots;
+}
+
 function sharedConcreteBridgeTerm(
   leftContent: string,
   rightContent: string,
   queryUnits: readonly QueryTokenUnit[],
 ): boolean {
-  const leftTokens = contentTokensOf(leftContent);
-  const rightTokens = contentTokensOf(rightContent);
-  const rightSet = new Set(rightTokens);
-  const queryTokens = [
-    ...new Set(queryUnits.flatMap((unit) => [unit.unit, ...unit.tokens])),
-  ];
+  const leftTokens = bridgeContentInfo(leftContent).tokens;
+  const rightInfo = bridgeContentInfo(rightContent);
+  const rightSet = rightInfo.tokenSet;
+  const { exact: queryExact, stems: queryStems, roots: queryRoots } =
+    queryBridgeIndex(queryUnits);
+  const rightLongStems = rightInfo.longStems;
+  const matchesSet = (
+    token: string,
+    exact: ReadonlySet<string>,
+    stems: ReadonlySet<string>,
+    roots: ReadonlySet<string>,
+  ): boolean => {
+    const normalized = normalizeWordToken(token);
+    if (exact.has(normalized)) return true;
+    if (stems.has(retrievalStemForToken(normalized))) return true;
+    for (const root of tokenMorphologicalRoots(normalized)) {
+      if (roots.has(root)) return true;
+    }
+    return false;
+  };
   for (const token of leftTokens) {
     if (token.length < 4) continue;
     if (isRetrievalStopword(token) || isBoilerplateToken(token)) continue;
     if (BRIDGE_GENERIC_WORDS.has(token)) continue;
-    if (queryTokens.some((queryToken) => tokensAreMorphologicallyEqual(token, queryToken))) {
-      continue;
-    }
+    if (matchesSet(token, queryExact, queryStems, queryRoots)) continue;
     if (rightSet.has(token)) return true;
-    for (const other of rightTokens) {
-      if (other.length >= 4 && tokensAreMorphologicallyEqual(token, other)) return true;
+    if (matchesSet(token, rightSet, rightLongStems, bridgeLongRoots(rightInfo))) {
+      return true;
     }
   }
   return false;
 }
 
-function itemsAreLinked(
+// Imported indirectly through the stopwords module's stemmer to keep the
+// shared-bridge scan allocation-free.
+function retrievalStemForToken(token: string): string {
+  return retrievalStem(token);
+}
+
+function itemsShareProvenance(
   items: readonly PackedSufficiencyItem[],
-  contents: readonly string[],
   leftIndex: number,
   rightIndex: number,
-  queryUnits: readonly QueryTokenUnit[],
-  bridgedEvidence: boolean,
 ): boolean {
-  if (bridgedEvidence) return true;
   const left = items[leftIndex];
   const right = items[rightIndex];
   if (left === undefined || right === undefined) return false;
@@ -443,6 +679,19 @@ function itemsAreLinked(
   ) {
     return true;
   }
+  return false;
+}
+
+function itemsAreLinked(
+  items: readonly PackedSufficiencyItem[],
+  contents: readonly string[],
+  leftIndex: number,
+  rightIndex: number,
+  queryUnits: readonly QueryTokenUnit[],
+  bridgedEvidence: boolean,
+): boolean {
+  if (bridgedEvidence) return true;
+  if (itemsShareProvenance(items, leftIndex, rightIndex)) return true;
   return sharedConcreteBridgeTerm(
     contents[leftIndex] ?? "",
     contents[rightIndex] ?? "",
@@ -837,6 +1086,208 @@ function missingDistinguishingUnits(
     .map((unit) => unit.unit);
 }
 
+/**
+ * True when the query's whole content phrase occurs verbatim (adjacent tokens in
+ * order, allowing morphological inflection and joined compounds) in one
+ * passage. A non-interrogative multi-word keyword phrase that matches a packed
+ * passage as a phrase is a focused topic search, not an ambiguous reference to
+ * several unrelated subjects.
+ */
+function queryFullPhraseMatchesContent(
+  query: string,
+  content: string,
+  units: readonly QueryTokenUnit[],
+): boolean {
+  const raw = query
+    .normalize("NFKC")
+    .toLowerCase()
+    .match(/[\p{L}\p{N}]+/gu) ?? [];
+  const tokens = raw.filter(
+    (token) =>
+      token.length >= 2 &&
+      !isRetrievalStopword(token) &&
+      units.some(
+        (unit) =>
+          unitMatchesToken(unit, token) ||
+          unit.tokens.some((part) => tokensAreMorphologicallyEqual(part, token)),
+      ),
+  );
+  if (tokens.length < 2) return false;
+  const contentTokens = contentTokensOf(content);
+  for (let start = 0; start + tokens.length <= contentTokens.length; start += 1) {
+    let ok = true;
+    for (let offset = 0; offset < tokens.length; offset += 1) {
+      if (
+        !tokensAreMorphologicallyEqual(
+          tokens[offset] as string,
+          contentTokens[start + offset] as string,
+        )
+      ) {
+        ok = false;
+        break;
+      }
+    }
+    if (ok) return true;
+  }
+  const joined = tokens.join("");
+  if (contentTokens.some((token) => tokensAreMorphologicallyEqual(token, joined))) {
+    return true;
+  }
+  return joinedAdjacentTokens(contentTokens).has(joined);
+}
+
+function cueSentencesOf(content: string): string[] {
+  return String(content ?? "")
+    .replace(/\b(?:Dr|Mr|Mrs|Ms|St|Jr|Sr)\.\s+/gu, (match) => match.replace(".", " "))
+    .split(/[.!?\n;]+/u);
+}
+
+/** General duration cue for a `how long` answer in one sentence. */
+const DURATION_CUE_PATTERN =
+  /\b(?:second|seconds|minute|minutes|hour|hours|day|days|week|weeks|month|months|year|years|decade|decades|duration|period|window|lifetime|retention|while|since|ago|forever|until|sekunde|sekunden|minute|minuten|stunde|stunden|tag|tage|woche|wochen|monat|monate|jahr|jahre|dauer|zeitraum|frist)\b/iu;
+
+function howLongAnswerShapeGrounded(
+  query: string,
+  contents: readonly string[],
+  units: readonly QueryTokenUnit[],
+): boolean {
+  const normalized = query.trim().toLowerCase();
+  if (!/^(?:how\s+(?:long|much\s+time)|wie\s+lange)\b/u.test(normalized)) return true;
+  const framing = new Set<string>([
+    ...INTERCHANGEABLE_PREDICATES,
+    ...TEMPORAL_FRAMING_WORDS,
+    ...GERMAN_PREDICATE_WORDS,
+    ...BROAD_FRAMING_WORDS,
+  ]);
+  const queryUnitTokens = new Set(units.flatMap((unit) => [unit.unit, ...unit.tokens]));
+  const keyUnits = units.filter(
+    (unit) =>
+      !framing.has(unit.unit) &&
+      !DURATION_CUE_PATTERN.test(unit.unit) &&
+      !isBoilerplateToken(unit.unit),
+  );
+  if (keyUnits.length === 0) return true;
+  for (const content of contents) {
+    for (const sentence of cueSentencesOf(content)) {
+      if (sentence.trim().length === 0) continue;
+      if (!DURATION_CUE_PATTERN.test(sentence)) continue;
+      const tokens = contentTokensOf(sentence);
+      const hasDurationOutsideQuery = tokens.some(
+        (token) =>
+          DURATION_CUE_PATTERN.test(token) && !queryUnitTokens.has(token),
+      );
+      if (!hasDurationOutsideQuery) {
+        // Numeric duration ("20 minutes") where the unit itself was in the
+        // query still grounds the answer shape when a key unit is present.
+        if (!/\d/u.test(sentence)) continue;
+      }
+      if (coverageForQueryUnits(keyUnits, [sentence]).coverage > 0.25) return true;
+    }
+  }
+  return false;
+}
+
+const FREQUENCY_CUE_PATTERN =
+  /\b(?:daily|nightly|weekly|monthly|quarterly|annually|yearly|hourly|every|usually|always|never|sometimes|often|frequently|rarely|seldom|weekdays?|weekends?|mondays?|tuesdays?|wednesdays?|thursdays?|fridays?|saturdays?|sundays?|once|twice|morning|evening|täglich|wöchentlich|monatlich|jährlich|stündlich|meistens|immer|nie|manchmal|oft|montags?|dienstags?|mittwochs?|donnerstags?|freitags?|samstags?|sonntags?|morgens|abends)\b/iu;
+
+function howOftenAnswerShapeGrounded(
+  query: string,
+  contents: readonly string[],
+  units: readonly QueryTokenUnit[],
+  anchored: boolean,
+): boolean {
+  const normalized = query.trim().toLowerCase();
+  if (!/^(?:how\s+often|wie\s+oft)\b/u.test(normalized)) return true;
+  const framing = new Set<string>([
+    ...INTERCHANGEABLE_PREDICATES,
+    ...TEMPORAL_FRAMING_WORDS,
+    ...GERMAN_PREDICATE_WORDS,
+    ...BROAD_FRAMING_WORDS,
+  ]);
+  const keyUnits = units.filter(
+    (unit) =>
+      !framing.has(unit.unit) &&
+      !FREQUENCY_CUE_PATTERN.test(unit.unit) &&
+      !isBoilerplateToken(unit.unit),
+  );
+  if (keyUnits.length === 0) return true;
+  for (const content of contents) {
+    for (const sentence of cueSentencesOf(content)) {
+      if (sentence.trim().length === 0) continue;
+      if (!FREQUENCY_CUE_PATTERN.test(sentence)) continue;
+      if (
+        coverageForQueryUnits(keyUnits, [sentence]).coverage >=
+        (anchored ? 0.75 : 0.5)
+      ) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+const AGE_CUE_PATTERN =
+  /\b(?:years?\s+old|year-old|aged?|age|born|jahre\s+alt|jahre|geboren)\b/iu;
+
+function howOldAnswerShapeGrounded(
+  query: string,
+  contents: readonly string[],
+  units: readonly QueryTokenUnit[],
+): boolean {
+  const normalized = query.trim().toLowerCase();
+  if (!/^(?:how\s+old|wie\s+alt)\b/u.test(normalized)) return true;
+  const framing = new Set<string>([
+    ...INTERCHANGEABLE_PREDICATES,
+    ...TEMPORAL_FRAMING_WORDS,
+    ...GERMAN_PREDICATE_WORDS,
+    ...BROAD_FRAMING_WORDS,
+  ]);
+  const keyUnits = units.filter(
+    (unit) =>
+      !framing.has(unit.unit) &&
+      !AGE_CUE_PATTERN.test(unit.unit) &&
+      !isBoilerplateToken(unit.unit),
+  );
+  if (keyUnits.length === 0) return true;
+  for (const content of contents) {
+    for (const sentence of cueSentencesOf(content)) {
+      if (sentence.trim().length === 0) continue;
+      if (!AGE_CUE_PATTERN.test(sentence)) continue;
+      if (coverageForQueryUnits(keyUnits, [sentence]).coverage > 0.25) return true;
+    }
+  }
+  return false;
+}
+
+const MONTH_TOKENS: ReadonlySet<string> = new Set([
+  "january", "february", "march", "april", "may", "june", "july",
+  "august", "september", "october", "november", "december",
+  "januar", "februar", "märz", "mai", "juni", "juli", "oktober", "dezember",
+]);
+
+function monthQualifierContextGrounded(
+  query: string,
+  contents: readonly string[],
+): boolean {
+  if (
+    !/^(?:how\s+(?:many|much)|wie\s+(?:viele|viel))\b/u.test(
+      query.trim().toLowerCase(),
+    )
+  ) {
+    return true;
+  }
+  const raw = query
+    .normalize("NFKC")
+    .toLowerCase()
+    .match(/[\p{L}\p{N}]+/gu) ?? [];
+  const months = [...new Set(raw.filter((token) => MONTH_TOKENS.has(token)))];
+  if (months.length === 0) return true;
+  return months.some(
+    (month) =>
+      coverageForQueryUnits([{ unit: month, tokens: [month] }], contents).matched.length > 0,
+  );
+}
+
 function queryBigramMatchesContent(
   query: string,
   content: string,
@@ -875,7 +1326,23 @@ const LEADING_SUBJECT_STOPWORDS: ReadonlySet<string> = new Set([
   "der", "die", "das", "ein", "eine", "einen", "einem", "einer",
 ]);
 
+const LEADING_SUBJECT_CACHE_LIMIT = 8192;
+const leadingSubjectCache = new Map<string, { value: string | undefined }>();
+
 function leadingSubjectKey(content: string): string | undefined {
+  const key = String(content ?? "");
+  const cached = leadingSubjectCache.get(key);
+  if (cached !== undefined) return cached.value;
+  const value = computeLeadingSubjectKey(key);
+  if (leadingSubjectCache.size >= LEADING_SUBJECT_CACHE_LIMIT) {
+    const oldest = leadingSubjectCache.keys().next().value;
+    if (oldest !== undefined) leadingSubjectCache.delete(oldest);
+  }
+  leadingSubjectCache.set(key, { value });
+  return value;
+}
+
+function computeLeadingSubjectKey(content: string): string | undefined {
   const words = casedWordsOf(content);
   for (const word of words) {
     if (
@@ -908,7 +1375,7 @@ function leadingSubjectKey(content: string): string | undefined {
   return undefined;
 }
 
-function distinctSubjectCount(items: readonly PackedSufficiencyItem[]): number {
+export function distinctSubjectCount(items: readonly PackedSufficiencyItem[]): number {
   const presentIds = new Set(items.map((item) => item.id));
   const keys = new Set<string>();
   for (const item of items) {
@@ -954,6 +1421,7 @@ export function evaluatePackedSufficiency(
   const query = String(input.query ?? "");
   const items = Array.isArray(input.items) ? input.items : [];
   const contents = items.map((item) => String(item?.content ?? ""));
+  const uniqueContents = [...new Set(contents)];
   const queryExpansions = Array.isArray(input.queryExpansions)
     ? input.queryExpansions.filter((entry) => typeof entry === "string" && entry.trim().length > 0)
     : [];
@@ -976,6 +1444,44 @@ export function evaluatePackedSufficiency(
   );
   const effectiveUnits =
     nonBoilerplateUnits.length > 0 ? nonBoilerplateUnits : queryUnits;
+  const initialQueryCoverage = coverageForQueryUnits(effectiveUnits, uniqueContents);
+  const matchedUnitCount = initialQueryCoverage.matched.length;
+  // A long descriptive/scientific claim where most content units already match
+  // (>= 4 matched units, >= 0.60 coverage) keeps a single notation variant or
+  // missing scientific anchor from collapsing the whole answer. A short 5-unit
+  // question with 4 matched units (e.g. a conversational recommendation) gets
+  // the same tolerance while a focal single-entity query does not.
+  const strongClaimSupport =
+    (effectiveUnits.length >= 6 &&
+      matchedUnitCount >= 4 &&
+      initialQueryCoverage.coverage >= 0.6) ||
+    (effectiveUnits.length >= 5 &&
+      matchedUnitCount >= 4 &&
+      initialQueryCoverage.coverage >= 0.75);
+  const openInterrogativeQuery = isOpenInterrogativeQuery(effectiveQuery);
+  // A sibling code/version collision is decisive for short focused identifier
+  // queries, not for a long descriptive claim whose remaining terms match
+  // strongly despite one notation variant. Open interrogatives with a named
+  // code anchor keep suffix collisions strict.
+  const relaxSiblingCode =
+    !openInterrogativeQuery &&
+    effectiveUnits.length >= 7 &&
+    matchedUnitCount >= 4 &&
+    initialQueryCoverage.coverage >= 0.6;
+  const anchorlessOpenQuery =
+    openInterrogativeQuery &&
+    profile.anchorLabels.length === 0 &&
+    profile.codeAnchors.length === 0;
+  // Open conceptual/thematic questions in a lexical-only route can legitimately
+  // retrieve several semantic neighbours with low literal overlap; short
+  // out-of-domain keyword probes remain strict. Non-English questions accept a
+  // single packed match because lexical overlap is weaker across inflection.
+  const firstPersonQuery = isFirstPersonQuery(effectiveQuery);
+  const openQuestionEvidence =
+    anchorlessOpenQuery &&
+    matchedUnitCount >= 1 &&
+    (uniqueContents.length >= 3 ||
+      (uniqueContents.length > 0 && profile.language !== "en"));
   const conflictVisible =
     input.conflictVisible === true || conflictVisibleForQuery(effectiveQuery, items);
   const itemCount = items.length;
@@ -998,6 +1504,7 @@ export function evaluatePackedSufficiency(
     reason: SufficiencyReason | undefined,
     matchedLabels: ReadonlySet<string>,
     diagnosticsBase: PackedSufficiencyDiagnostic,
+    clarificationNeeded?: AmbiguousQueryClarification,
   ): PackedSufficiencyVerdict => {
     const uniqueTerms = [...new Set(profile.contentTokens)];
     const termMatches = uniqueTerms.length > 0
@@ -1011,11 +1518,19 @@ export function evaluatePackedSufficiency(
     };
     if (reason !== undefined) diagnostic.reason = reason;
     else delete diagnostic.reason;
+    if (clarificationNeeded !== undefined) {
+      diagnostic.clarificationNeeded = clarificationNeeded;
+    } else {
+      delete diagnostic.clarificationNeeded;
+    }
     const verdict: PackedSufficiencyVerdict = {
       sufficient,
       diagnostics: diagnostic,
     };
     if (reason !== undefined) verdict.reason = reason;
+    if (clarificationNeeded !== undefined) {
+      verdict.clarificationNeeded = clarificationNeeded;
+    }
     return verdict;
   };
 
@@ -1034,7 +1549,6 @@ export function evaluatePackedSufficiency(
   }
 
   const matchedLabels = new Set<string>();
-  const uniqueContents = [...new Set(contents)];
 
   // 1a. Exact punctuation-sensitive code/version surfaces and sibling
   // collisions (`POL-04.2.1` vs `POL-04-2-1` / `POL 04 2 1` / `POL-04.2.10`,
@@ -1054,14 +1568,16 @@ export function evaluatePackedSufficiency(
     );
     if (!subsumed) querySurfaces.push(value);
   }
-  const contentSurfaces = uniqueContents.map((content) => extractCodeSurfaces(content));
+  let contentSurfacesCache: string[][] | undefined;
+  const contentSurfaces = (): string[][] =>
+    (contentSurfacesCache ??= uniqueContents.map((content) => extractCodeSurfaces(content)));
   const missingCodes: string[] = [];
   let codeNearHomonym = false;
   for (const surface of querySurfaces) {
     const exact = uniqueContents.some(
       (content, index) =>
         contentSupportsCodeSurface(content, surface) ||
-        contentSurfaces[index]?.includes(surface) === true,
+        contentSurfaces()[index]?.includes(surface) === true,
     );
     if (exact) {
       matchedLabels.add(surface);
@@ -1079,7 +1595,7 @@ export function evaluatePackedSufficiency(
       continue;
     }
     missingCodes.push(surface);
-    const sibling = contentSurfaces.some((list) =>
+    const sibling = contentSurfaces().some((list) =>
       list.some((candidate) => isSiblingCodeSurface(surface, candidate)),
     );
     if (sibling) {
@@ -1105,7 +1621,7 @@ export function evaluatePackedSufficiency(
       }
     }
   }
-  if (codeNearHomonym) {
+  if (codeNearHomonym && !relaxSiblingCode) {
     return finish(false, "near_homonym_mismatch", matchedLabels, initial);
   }
 
@@ -1139,12 +1655,22 @@ export function evaluatePackedSufficiency(
   // the packed standalone content, so the missing-token panel is skipped.
   let missingProper = false;
   if (!crossLingual && !contextMatched) {
+    const allowNameVariants = multiHopLikely || bridgedEvidence;
+    const wordSupported = (word: string, content: string, genericPrefix = false): boolean =>
+      anchorWordSupportedInContent(
+        word,
+        content,
+        genericPrefix ? { genericPrefix: true } : {},
+      ) ||
+      (allowNameVariants && nameVariantSupportedInContent(word, content));
     let phraseNearHomonym = false;
     for (const phraseWords of profile.properPhrases) {
       const words = [...new Set(phraseWords)];
       if (words.length < 2) continue;
       const fullMatch = uniqueContents.some((content) =>
-        phraseSupportedInContent(words, content),
+        allowNameVariants
+          ? words.every((word) => wordSupported(word, content))
+          : phraseSupportedInContent(words, content),
       );
       if (fullMatch) {
         matchedLabels.add(phraseWords.join(" "));
@@ -1152,13 +1678,18 @@ export function evaluatePackedSufficiency(
       }
       const present = words.filter((word, index) =>
         uniqueContents.some((content) =>
-          anchorWordSupportedInContent(word, content, { genericPrefix: index === 0 }),
+          wordSupported(word, content, index === 0),
         ),
       );
       // Partial phrase overlap (`Aurora Payroll` vs `Aurora Payments`) is a
       // near homonym; all words merely distributed across different passages
-      // are not a substitution.
-      if (present.length > 0 && present.length < words.length) {
+      // are not a substitution. A multi-hop/bridged chain legitimately packs
+      // one endpoint per passage and may transliterate or inflect its name.
+      if (
+        !allowNameVariants &&
+        present.length > 0 &&
+        present.length < words.length
+      ) {
         phraseNearHomonym = true;
       }
     }
@@ -1168,9 +1699,18 @@ export function evaluatePackedSufficiency(
     const properPhraseWords = new Set(
       profile.properPhrases.flatMap((phraseWords) => phraseWords),
     );
+    // Two-word topic/keyword phrases often carry one sentence-initial capital
+    // or one rare compound token; a single missing proper token must not turn
+    // a short multi-word topic search into an entity-anchor refusal.
+    const shortKeywordTopicQuery =
+      effectiveUnits.length === 2 &&
+      profile.properPhrases.length === 0 &&
+      profile.properTokens.length <= 1 &&
+      profile.codeAnchors.length === 0 &&
+      explicitVersions.length === 0;
     for (const token of profile.properTokens) {
       const supported = uniqueContents.some((content) =>
-        anchorWordSupportedInContent(token, content),
+        wordSupported(token, content),
       );
       if (supported) {
         matchedLabels.add(token);
@@ -1180,11 +1720,32 @@ export function evaluatePackedSufficiency(
       // proper token through a hop link rather than in the packed text;
       // multi-word proper phrases still bind verbatim.
       if ((multiHopLikely || bridgedEvidence) && !properPhraseWords.has(token)) continue;
+      if (shortKeywordTopicQuery) continue;
       missingProper = true;
     }
   }
   if (missingCodes.length > 0 || missingVersion || missingProper) {
-    return finish(false, "missing_entity_anchor", matchedLabels, initial);
+    // A descriptive declarative claim may survive one notation variant in an
+    // entity anchor. An open interrogative names the entity it is asking about,
+    // so a missing proper anchor there needs the remaining question terms
+    // concentrated in one passage (not merely scattered across the packed bag).
+    const singlePassageStrongSupport =
+      !openInterrogativeQuery ||
+      !firstPersonQuery ||
+      profile.properPhrases.length > 0 ||
+      profile.properTokens.length <= 1 ||
+      uniqueContents.some((content) => {
+        const coverage = coverageForQueryUnits(effectiveUnits, [content]);
+        return coverage.matched.length >= 4 && coverage.coverage >= 0.65;
+      });
+    const claimRelaxesMissingAnchor =
+      strongClaimSupport &&
+      singlePassageStrongSupport &&
+      !missingVersion &&
+      !contextMatched;
+    if (!claimRelaxesMissingAnchor) {
+      return finish(false, "missing_entity_anchor", matchedLabels, initial);
+    }
   }
 
   const unseenScopeTokens: ReadonlySet<string> | undefined =
@@ -1281,7 +1842,93 @@ export function evaluatePackedSufficiency(
     }
   }
 
+  // Concept-aware effective passage choice: raw surface coverage can prefer a
+  // same-word sibling over the passage that actually carries the query's
+  // language-neutral concepts. Compare single passages by concept grounding
+  // when lexical-only, keeping the raw choice on ties.
+  if (lexicalOnly && !crossLingual && !conflictVisible && contents.length > 1) {
+    const conceptScoreFor = (contentList: readonly string[]): number => {
+      let score = 0;
+      for (const unit of effectiveUnits) {
+        if (propertyTokenGroundedInContents(unit.unit, contentList)) score += 1;
+      }
+      return score;
+    };
+    let bestContents = effectiveContents;
+    let bestScore = conceptScoreFor(effectiveContents);
+    let bestRaw = coverageForQueryUnits(effectiveUnits, effectiveContents).matched.length;
+    for (let index = 0; index < contents.length; index += 1) {
+      const candidate = [contents[index] as string];
+      const score = conceptScoreFor(candidate);
+      const raw = singleCoverages[index]?.matched.length ?? 0;
+      if (score > bestScore || (score === bestScore && raw > bestRaw)) {
+        bestScore = score;
+        bestRaw = raw;
+        bestContents = candidate;
+      }
+    }
+    if (bestContents !== effectiveContents) {
+      effectiveContents = bestContents;
+      effectiveCoverage = coverageForQueryUnits(effectiveUnits, effectiveContents);
+    }
+  }
+
+  // Open conversational (first-person) lexical questions must ground their
+  // concrete numeric qualifiers and answer-shape cues (duration, frequency,
+  // age, calendar qualifier) in the packed passages rather than across an
+  // unlinked bag of distractors.
+  const openQuestionSinglePassageActive =
+    lexicalOnly &&
+    openInterrogativeQuery &&
+    firstPersonQuery &&
+    !multiHopLikely &&
+    !bridgedEvidence &&
+    !aliasResolved &&
+    !contextMatched &&
+    !claimKeyMatched &&
+    !crossLingual &&
+    !conflictVisible;
+  if (openQuestionSinglePassageActive) {
+    let bestSingleIndex = 0;
+    let bestSinglePassageCoverage = -1;
+    for (let index = 0; index < singleCoverages.length; index += 1) {
+      const coverage = singleCoverages[index]?.coverage ?? 0;
+      if (coverage > bestSinglePassageCoverage) {
+        bestSinglePassageCoverage = coverage;
+        bestSingleIndex = index;
+      }
+    }
+    const bestSingleContent = contents[bestSingleIndex] ?? "";
+    const numericCompounds = effectiveQuery
+      .normalize("NFKC")
+      .match(/\b\d+-[\p{L}]+/gu) ?? [];
+    for (const compound of numericCompounds) {
+      const digits = compound.match(/^\d+/u)?.[0];
+      if (digits === undefined) continue;
+      if (
+        coverageForQueryUnits([{ unit: digits, tokens: [digits] }], [bestSingleContent])
+          .matched.length === 0
+      ) {
+        return finish(false, "insufficient_premise_support", matchedLabels, initial);
+      }
+    }
+    if (
+      !howLongAnswerShapeGrounded(effectiveQuery, contents, effectiveUnits) ||
+      !howOftenAnswerShapeGrounded(
+        effectiveQuery,
+        contents,
+        effectiveUnits,
+        profile.anchorLabels.length > 0,
+      ) ||
+      !howOldAnswerShapeGrounded(effectiveQuery, contents, effectiveUnits) ||
+      !monthQualifierContextGrounded(effectiveQuery, contents)
+    ) {
+      return finish(false, "insufficient_premise_support", matchedLabels, initial);
+    }
+  }
+
   let partialBridgeDetected = false;
+  let conceptBridgeEnough = false;
   // 3. Property/premise sufficiency over the effective single/bridged passage
   // set, plus lexical-only coverage/ambiguity controls.
   if (!crossLingual && !conflictVisible) {
@@ -1307,6 +1954,7 @@ export function evaluatePackedSufficiency(
       !claimKeyMatched &&
       !broadQuery &&
       !multiHopLikely &&
+      input.structuralOrderingFrame !== true &&
       targetTokens.length > 0 &&
       targetTokens.length <= 3;
     if (targetCheckActive) {
@@ -1338,8 +1986,80 @@ export function evaluatePackedSufficiency(
       const anyTargetGrounded = targetTokens.some((token) =>
         propertyTokenGroundedInContents(token, groundingContents),
       );
+      if (firstPersonQuery) {
+        let bestSingleIndex = 0;
+        let bestSingleCoverage = -1;
+        for (let index = 0; index < singleCoverages.length; index += 1) {
+          const coverage = singleCoverages[index]?.coverage ?? 0;
+          if (coverage > bestSingleCoverage) {
+            bestSingleCoverage = coverage;
+            bestSingleIndex = index;
+          }
+        }
+        const bestSingleContent = contents[bestSingleIndex] ?? "";
+        const propertyTargetAsked = targetTokens.some(
+          (token) => propertySynonymsFor(token).length > 0,
+        );
+        if (
+          propertyTargetAsked &&
+          bestSingleCoverage < 0.75 &&
+          !targetTokens.every((token) =>
+            propertyTokenGroundedInContents(token, [bestSingleContent]),
+          )
+        ) {
+          return finish(false, "insufficient_premise_support", matchedLabels, initial);
+        }
+        const anchorTokensInQuery = [
+          ...new Set([...profile.properPhrases.flat(), ...profile.properTokens]),
+        ];
+        const anchorInTarget = anchorTokensInQuery.some((anchor) =>
+          targetTokens.some((token) =>
+            tokensAreMorphologicallyEqual(anchor, token),
+          ),
+        );
+        if (anchorInTarget && groundingIndexes.size > 0) {
+          const provenanceIndexes = new Set<number>(matchedAnchorIndexes);
+          for (const anchorIdx of matchedAnchorIndexes) {
+            for (let other = 0; other < items.length; other += 1) {
+              if (provenanceIndexes.has(other)) continue;
+              if (itemsShareProvenance(items, anchorIdx, other)) {
+                provenanceIndexes.add(other);
+              }
+            }
+          }
+          const provenanceContents = [...provenanceIndexes].map(
+            (index) => contents[index] ?? "",
+          );
+          if (
+            !targetTokens.every((token) =>
+              propertyTokenGroundedInContents(token, provenanceContents),
+            )
+          ) {
+            return finish(false, "insufficient_premise_support", matchedLabels, initial);
+          }
+        }
+      }
       if (!anyTargetGrounded) {
-        return finish(false, "insufficient_premise_support", matchedLabels, initial);
+        const openAnswerTarget = targetTokens.every((token) =>
+          OPEN_ANSWER_TARGET_TOKENS.has(normalizeWordToken(token)),
+        );
+        const nonTargetUnits = effectiveUnits.filter(
+          (unit) =>
+            !targetTokens.some((token) =>
+              tokensAreMorphologicallyEqual(unit.unit, token),
+            ),
+        );
+        const nonTargetCoverage =
+          nonTargetUnits.length > 0
+            ? coverageForQueryUnits(nonTargetUnits, groundingContents).coverage
+            : 1;
+        const openTargetTolerated =
+          openAnswerTarget &&
+          (nonTargetCoverage >= 0.75 ||
+            (uniqueContents.length >= 3 && initialQueryCoverage.coverage >= 0.4));
+        if (!openTargetTolerated) {
+          return finish(false, "insufficient_premise_support", matchedLabels, initial);
+        }
       }
     }
 
@@ -1375,6 +2095,14 @@ export function evaluatePackedSufficiency(
       const missing = lexicalCoverage.missing.filter(
         (token) => !propertyTokenGroundedInContents(token, effectiveContents),
       );
+      if (
+        synonymMatchedCount >= 2 &&
+        effectiveMatchedCount >= 2 &&
+        coverage >= 0.25 &&
+        synonymMatchedCount >= lexicalCoverage.matched.length
+      ) {
+        conceptBridgeEnough = true;
+      }
       // Hard lexical refusal catches genuinely ungrounded hits (< 0.40 or <= 1
       // matched term on >= 3-unit queries) and unlinked bag-of-docs entity
       // queries whose asked property only appears in an unrelated passage.
@@ -1387,7 +2115,17 @@ export function evaluatePackedSufficiency(
         totalUnits >= 8 && items.length > 1
           ? coverageForQueryUnits(lexicalUnits, contents).coverage
           : coverage;
+      // A lowered keyword-bag topic recall with at least one grounded unit is
+      // ordinary partial lexical overlap in a small corpus, not an unsupported
+      // premise; interrogative/anchored queries keep the strict floor.
+      const lowercaseKeywordPartialMatch =
+        lowercaseKeywordQuery &&
+        !openInterrogativeQuery &&
+        effectiveMatchedCount >= 1 &&
+        coverage >= 0.25;
       const hardUngrounded =
+        !openQuestionEvidence &&
+        !lowercaseKeywordPartialMatch &&
         totalUnits >= 3 &&
         matchedLabels.size === 0 &&
         ((coverage < 0.4 && unionLexicalCoverage < 0.4) || effectiveMatchedCount <= 1);
@@ -1424,6 +2162,7 @@ export function evaluatePackedSufficiency(
           contentHasFullEvidenceEntityPhrase(content, queryUnits),
         );
       if (
+        !openQuestionEvidence &&
         entityGrounded &&
         queryUnits.length < 7 &&
         ((targetTokens.length > 0 && coverage < 0.7) || lowercaseKeywordQuery)
@@ -1453,8 +2192,22 @@ export function evaluatePackedSufficiency(
     const targetAlreadySatisfiedBySynonym =
       targetTokens.length > 0 &&
       targetTokens.every((token) => propertyTokenGroundedInContents(token, effectiveContents));
+    if (
+      conceptBridgeEnough &&
+      !queryContentTokens.every((token) => propertyTokenGroundedInContents(token, effectiveContents))
+    ) {
+      // Concept-bridged paraphrase: the language-neutral concepts ground the
+      // missing lexical terms (e.g. "keep files readable" <-> "format
+      // migration"); keep the bridge eligible for the downstream sufficiency
+      // check rather than refusing on raw surface coverage alone.
+      conceptBridgeEnough = true;
+    }
     const premiseReason =
-      contextMatched || claimKeyMatched || targetAlreadySatisfiedBySynonym
+      contextMatched ||
+      claimKeyMatched ||
+      targetAlreadySatisfiedBySynonym ||
+      openQuestionEvidence ||
+      conceptBridgeEnough
         ? undefined
         : assessPremiseSupport(
             query,
@@ -1478,6 +2231,7 @@ export function evaluatePackedSufficiency(
   // property) cannot be answered without guessing among sources.
   if (
     lexicalOnly &&
+    input.allowAmbiguousKeywordList !== true &&
     !multiHopLikely &&
     !bridgedEvidence &&
     !aliasResolved &&
@@ -1519,13 +2273,39 @@ export function evaluatePackedSufficiency(
     // Only consider genuinely matching items (never zero-overlap vector fillers!)
     // and never treat a 1-word specific lookup (`beryllium`, `loadConfig`,
     // `scopemarker0x0`) as an ambiguous multi-entity collision.
+    const smallKeywordTopicBypass =
+      input.smallCorpus === true &&
+      lowercaseKeywordQuery &&
+      !openInterrogativeQuery &&
+      initialQueryCoverage.coverage >= 0.5;
     if (
       shortUnits.length >= 2 &&
       shortUnits.length <= 3 &&
       !hasAnchor &&
       !broadQuery &&
-      !temporalUpdateCue
+      !temporalUpdateCue &&
+      !smallKeywordTopicBypass
     ) {
+      const clarificationDetection = detectAmbiguousQueryClarification(
+        effectiveQuery,
+        items.slice(0, 5).map((item) => ({
+          evidenceId: item.id,
+          ...(item.scopeId !== undefined ? { scopeId: item.scopeId } : {}),
+          content: item.content,
+          ...(item.score !== undefined ? { score: item.score } : {}),
+          ...(item.standing !== undefined ? { standing: item.standing } : {}),
+          ...(item.type !== undefined ? { type: item.type } : {}),
+        })),
+      );
+      if (clarificationDetection.ambiguous && !firstPersonQuery) {
+        return finish(
+          false,
+          "ambiguous_query",
+          matchedLabels,
+          initial,
+          clarificationDetection.clarificationNeeded ?? undefined,
+        );
+      }
       const matchingItems = items.filter((_item, index) => {
         const itemCov = coverageForQueryUnits(shortUnits, [contents[index] ?? ""]).coverage;
         return itemCov >= 0.5;
@@ -1572,6 +2352,11 @@ export function evaluatePackedSufficiency(
             }));
         const fullMatchSubjects = new Set<string>();
         const bigramSubjects = new Set<string>();
+        const exactTopicPhraseHit =
+          !openInterrogativeQuery &&
+          matchingItems.some((item) =>
+            queryFullPhraseMatchesContent(effectiveQuery, item.content, shortUnits),
+          );
         for (const item of matchingItems) {
           const subj = leadingSubjectKey(item.content) ?? item.sourceUri ?? item.id;
           if (coverageForQueryUnits(shortUnits, [item.content]).coverage >= 1) {
@@ -1599,13 +2384,21 @@ export function evaluatePackedSufficiency(
           shortUnits.length === 3 && bigramSubjects.size === 1;
         if (
           matchingSubjects >= 3 &&
+          !firstPersonQuery &&
           !queryNamesSubject &&
           !uniqueFocusedHit &&
-          !uniqueBigramWinner
+          !uniqueBigramWinner &&
+          !exactTopicPhraseHit
         ) {
-          return finish(false, "ambiguous_query", matchedLabels, initial);
+          return finish(
+            false,
+            "ambiguous_query",
+            matchedLabels,
+            initial,
+            clarificationDetection.clarificationNeeded ?? undefined,
+          );
         }
-        if (!queryNamesSubject && !uniqueFocusedHit) {
+        if (!queryNamesSubject && !uniqueFocusedHit && !exactTopicPhraseHit) {
           partialBridgeDetected = true;
         }
       }

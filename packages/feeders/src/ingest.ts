@@ -15,6 +15,7 @@
 
 import {
   CortexError,
+  sha256Hex,
   type CortexEngine,
   type EvidenceBatchResult,
   type EvidenceInput,
@@ -30,6 +31,12 @@ export interface ChunkEvidenceState {
   evidenceId: string | null;
   contentHash: string;
   headingPath: string[];
+  /**
+   * SHA-256 digest of the whole-file `projectedCodeGraph` owned by the primary
+   * chunk. Lets a later sync detect a graph change even when the primary chunk
+   * text itself stayed byte-identical.
+   */
+  codeGraphDigest?: string;
   /** Set when a tombstone forbids re-recording this exact content. */
   blocked?: boolean;
 }
@@ -41,6 +48,13 @@ export interface IngestOptions {
   sourceClass: string;
   /** File-level metadata merged into every evidence record of this source. */
   metadata: Record<string, unknown>;
+  /**
+   * Metadata merged only into the primary chunk (chunk index 0) of this source,
+   * e.g. a whole-file `projectedCodeGraph` that must not duplicate per chunk.
+   */
+  primaryChunkMetadata?: Record<string, unknown>;
+  /** Deterministic digest of the primary chunk's projected code graph. */
+  codeGraphDigest?: string;
   maxChars?: number;
   integrity?: IntegrityLevel;
   enqueueWorkOrders?: boolean;
@@ -63,6 +77,12 @@ export interface IngestSource {
   sourceClass: string;
   /** File-level metadata merged into every evidence record of this source. */
   metadata: Record<string, unknown>;
+  /**
+   * Metadata merged only into the primary chunk (chunk index 0) of this source.
+   */
+  primaryChunkMetadata?: Record<string, unknown>;
+  /** Deterministic digest of the primary chunk's projected code graph. */
+  codeGraphDigest?: string;
   /** Already-parsed plain text or Markdown for this source. */
   text: string;
   /** Chunk map from the previous sync, used for the delta. */
@@ -81,6 +101,50 @@ export interface IngestPassOptions {
 interface PendingChunk {
   sourceIndex: number;
   chunk: Chunk;
+  isPrimary: boolean;
+  /** 0-based chunk position within the source document. */
+  chunkIndex: number;
+  /** Total chunks in the current source revision. */
+  chunkCount: number;
+  codeGraphDigest?: string;
+  /** Explicit id for a re-recorded primary whose text matches a superseded row. */
+  evidenceId?: string;
+}
+
+function chunkState(
+  chunk: Chunk,
+  evidenceId: string | null,
+  codeGraphDigest: string | undefined,
+  blocked = false,
+): ChunkEvidenceState {
+  return {
+    evidenceId,
+    contentHash: chunk.contentHash,
+    headingPath: chunk.headingPath,
+    ...(codeGraphDigest !== undefined ? { codeGraphDigest } : {}),
+    ...(blocked ? { blocked: true } : {}),
+  };
+}
+
+/**
+ * Pick a deterministic evidence id that no prior (active or retracted) row
+ * occupies. Needed when a graph-only edit re-records byte-identical primary
+ * chunk text: the engine derives a content-keyed id whose retracted row would
+ * otherwise be returned verbatim with its stale metadata.
+ */
+function freshEvidenceId(
+  engine: CortexEngine,
+  scopeId: string,
+  sourceUri: string,
+  contentHash: string,
+  codeGraphDigest: string,
+): string {
+  for (let generation = 0; ; generation += 1) {
+    const id = `ev_${sha256Hex(
+      `chunk:${scopeId}:${sourceUri}:${contentHash}:${codeGraphDigest}:${generation}`,
+    ).slice(0, 24)}`;
+    if (!engine.getEvidence(id)) return id;
+  }
 }
 
 interface BatchCapableEngine {
@@ -90,11 +154,21 @@ interface BatchCapableEngine {
   ) => Promise<EvidenceBatchResult>;
 }
 
-function chunkMetadata(chunk: Chunk, base: Record<string, unknown>): Record<string, unknown> {
+function chunkMetadata(
+  chunk: Chunk,
+  base: Record<string, unknown>,
+  primary?: Record<string, unknown>,
+  isPrimary = false,
+  chunkIndex = 0,
+  chunkCount = 1,
+): Record<string, unknown> {
   const heading = chunk.headingPath.length > 0 ? chunk.headingPath[chunk.headingPath.length - 1] : "";
   return {
     ...base,
+    ...(isPrimary && primary ? primary : {}),
     chunkId: chunk.id,
+    chunkIndex,
+    chunkCount,
     headingPath: chunk.headingPath,
     heading: heading ?? "",
     startLine: chunk.startLine,
@@ -162,6 +236,11 @@ async function recordSingleChunk(
   source: IngestSource,
   options: IngestPassOptions,
   outcome: IngestOutcome,
+  isPrimary: boolean,
+  chunkIndex: number,
+  chunkCount: number,
+  codeGraphDigest?: string,
+  evidenceId?: string,
 ): Promise<void> {
   try {
     const record = await engine.recordEvidence(
@@ -170,16 +249,20 @@ async function recordSingleChunk(
         content: chunk.context,
         sourceUri: source.sourceUri,
         sourceClass: source.sourceClass,
-        metadata: chunkMetadata(chunk, source.metadata),
+        metadata: chunkMetadata(
+          chunk,
+          source.metadata,
+          source.primaryChunkMetadata,
+          isPrimary,
+          chunkIndex,
+          chunkCount,
+        ),
+        ...(evidenceId !== undefined ? { evidenceId } : {}),
         ...(options.integrity ? { integrity: options.integrity } : {}),
       },
       signer,
     );
-    outcome.chunks[chunk.id] = {
-      evidenceId: record.id,
-      contentHash: chunk.contentHash,
-      headingPath: chunk.headingPath,
-    };
+    outcome.chunks[chunk.id] = chunkState(chunk, record.id, codeGraphDigest);
     outcome.chunksAdded += 1;
     if (options.enqueueWorkOrders) {
       enqueueWorkOrder(engine, signer, scopeId, chunk, source, record.id);
@@ -187,12 +270,7 @@ async function recordSingleChunk(
     }
   } catch (error) {
     if (!(error instanceof CortexError) || error.code !== "tombstone_blocked") throw error;
-    outcome.chunks[chunk.id] = {
-      evidenceId: null,
-      contentHash: chunk.contentHash,
-      headingPath: chunk.headingPath,
-      blocked: true,
-    };
+    outcome.chunks[chunk.id] = chunkState(chunk, null, codeGraphDigest, true);
     outcome.chunksBlocked += 1;
   }
 }
@@ -217,33 +295,85 @@ export async function ingestTexts(
   const outcomes: IngestOutcome[] = sources.map(() => emptyOutcome());
   const pending: PendingChunk[] = [];
 
+  const supersededReason = options.removedReason ?? "chunk_superseded";
   sources.forEach((source, sourceIndex) => {
     const outcome = outcomes[sourceIndex] as IngestOutcome;
     const chunks = chunkMarkdown(source.sourceUri, source.text, { maxChars: options.maxChars });
-    for (const chunk of chunks) {
+    for (let chunkIndex = 0; chunkIndex < chunks.length; chunkIndex += 1) {
+      const chunk = chunks[chunkIndex] as Chunk;
+      const isPrimary = chunkIndex === 0;
       const prior = source.previous?.[chunk.id];
       if (prior && (prior.evidenceId || prior.blocked)) {
-        outcome.chunks[chunk.id] = prior;
-        outcome.chunksRetained += 1;
+        const digestChanged =
+          isPrimary &&
+          (prior.codeGraphDigest !== undefined || source.codeGraphDigest !== undefined) &&
+          prior.codeGraphDigest !== source.codeGraphDigest;
+        if (!digestChanged) {
+          outcome.chunks[chunk.id] = prior;
+          outcome.chunksRetained += 1;
+          continue;
+        }
+        // The whole-file projected code graph changed even though this
+        // primary chunk's text stayed byte-identical. Supersede the old row
+        // (no tombstone, so the same text can be re-recorded) so the trigger
+        // scrubs its stale projected entities/edges, then record a fresh row.
+        if (prior.evidenceId) {
+          engine.supersedeEvidence(
+            { scopeId, evidenceId: prior.evidenceId, reason: supersededReason },
+            signer,
+          );
+          outcome.chunksForgotten += 1;
+        }
+        const digest = source.codeGraphDigest ?? "none";
+        pending.push({
+          sourceIndex,
+          chunk,
+          isPrimary,
+          chunkIndex,
+          chunkCount: chunks.length,
+          ...(isPrimary && source.codeGraphDigest !== undefined
+            ? { codeGraphDigest: source.codeGraphDigest }
+            : {}),
+          evidenceId: freshEvidenceId(engine, scopeId, source.sourceUri, chunk.contentHash, digest),
+        });
         continue;
       }
-      pending.push({ sourceIndex, chunk });
+      pending.push({
+        sourceIndex,
+        chunk,
+        isPrimary,
+        chunkIndex,
+        chunkCount: chunks.length,
+        ...(isPrimary && source.codeGraphDigest !== undefined
+          ? { codeGraphDigest: source.codeGraphDigest }
+          : {}),
+      });
     }
   });
 
   const batch = (engine as BatchCapableEngine).recordEvidenceBatch;
   if (typeof batch === "function" && pending.length > 1) {
-    const inputs: EvidenceInput[] = pending.map(({ sourceIndex, chunk }) => {
-      const source = sources[sourceIndex] as IngestSource;
-      return {
-        scopeId,
-        content: chunk.context,
-        sourceUri: source.sourceUri,
-        sourceClass: source.sourceClass,
-        metadata: chunkMetadata(chunk, source.metadata),
-        ...(options.integrity ? { integrity: options.integrity } : {}),
-      };
-    });
+    const inputs: EvidenceInput[] = pending.map(
+      ({ sourceIndex, chunk, isPrimary, chunkIndex, chunkCount, evidenceId }) => {
+        const source = sources[sourceIndex] as IngestSource;
+        return {
+          scopeId,
+          content: chunk.context,
+          sourceUri: source.sourceUri,
+          sourceClass: source.sourceClass,
+          metadata: chunkMetadata(
+            chunk,
+            source.metadata,
+            source.primaryChunkMetadata,
+            isPrimary,
+            chunkIndex,
+            chunkCount,
+          ),
+          ...(evidenceId !== undefined ? { evidenceId } : {}),
+          ...(options.integrity ? { integrity: options.integrity } : {}),
+        };
+      },
+    );
     const result = await batch.call(engine, inputs, signer);
     const recorded = new Map<string, { evidenceId: string; added: boolean }>();
     for (const record of result.records) {
@@ -262,16 +392,12 @@ export async function ingestTexts(
     }
     const blockedContent = new Set(result.blocked.map((item) => item.content));
 
-    for (const { sourceIndex, chunk } of pending) {
+    for (const { sourceIndex, chunk, isPrimary, chunkIndex, chunkCount, codeGraphDigest, evidenceId } of pending) {
       const source = sources[sourceIndex] as IngestSource;
       const outcome = outcomes[sourceIndex] as IngestOutcome;
       const hit = recorded.get(chunk.id);
       if (hit) {
-        outcome.chunks[chunk.id] = {
-          evidenceId: hit.evidenceId,
-          contentHash: chunk.contentHash,
-          headingPath: chunk.headingPath,
-        };
+        outcome.chunks[chunk.id] = chunkState(chunk, hit.evidenceId, codeGraphDigest);
         if (hit.added) {
           outcome.chunksAdded += 1;
           if (options.enqueueWorkOrders) {
@@ -284,24 +410,45 @@ export async function ingestTexts(
         continue;
       }
       if (blockedContent.has(chunk.context)) {
-        outcome.chunks[chunk.id] = {
-          evidenceId: null,
-          contentHash: chunk.contentHash,
-          headingPath: chunk.headingPath,
-          blocked: true,
-        };
+        outcome.chunks[chunk.id] = chunkState(chunk, null, codeGraphDigest, true);
         outcome.chunksBlocked += 1;
         continue;
       }
       // The batch dropped this item (e.g. an id collision inside the batch):
       // record it individually so the delta map never loses a live chunk.
-      await recordSingleChunk(engine, signer, scopeId, chunk, source, options, outcome);
+      await recordSingleChunk(
+        engine,
+        signer,
+        scopeId,
+        chunk,
+        source,
+        options,
+        outcome,
+        isPrimary,
+        chunkIndex,
+        chunkCount,
+        codeGraphDigest,
+        evidenceId,
+      );
     }
   } else {
-    for (const { sourceIndex, chunk } of pending) {
+    for (const { sourceIndex, chunk, isPrimary, chunkIndex, chunkCount, codeGraphDigest, evidenceId } of pending) {
       const source = sources[sourceIndex] as IngestSource;
       const outcome = outcomes[sourceIndex] as IngestOutcome;
-      await recordSingleChunk(engine, signer, scopeId, chunk, source, options, outcome);
+      await recordSingleChunk(
+        engine,
+        signer,
+        scopeId,
+        chunk,
+        source,
+        options,
+        outcome,
+        isPrimary,
+        chunkIndex,
+        chunkCount,
+        codeGraphDigest,
+        evidenceId,
+      );
     }
   }
 
@@ -343,6 +490,12 @@ export async function ingestText(
         sourceUri: options.sourceUri,
         sourceClass: options.sourceClass,
         metadata: options.metadata,
+        ...(options.primaryChunkMetadata
+          ? { primaryChunkMetadata: options.primaryChunkMetadata }
+          : {}),
+        ...(options.codeGraphDigest !== undefined
+          ? { codeGraphDigest: options.codeGraphDigest }
+          : {}),
         text,
         ...(previous ? { previous } : {}),
       },

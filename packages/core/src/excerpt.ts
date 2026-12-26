@@ -25,6 +25,14 @@
  */
 
 import { isRetrievalStopword, retrievalStem } from "./stopwords.ts";
+import {
+  filterEvidenceOnlyItems,
+  packEvidenceBundle,
+  type EvidenceBundleItem,
+  type EvidenceOnlyFilterOptions,
+} from "./p59-evidence-bundle.ts";
+import type { EvidenceLocator } from "./evidence-locator.ts";
+import type { RecallItem } from "./types.ts";
 
 /** Default character budget for one excerpt (≈800 tokens at 4 chars/token). */
 export const DEFAULT_EXCERPT_MAX_CHARS = 3_200;
@@ -757,6 +765,85 @@ export interface PackRecallItemsOptions {
   fullContent?: boolean;
   /** Minimum char budget per packed item when fairly sharing maxTokens (default 240). */
   minItemChars?: number;
+  /**
+   * Wave 59 complete-set-first citation-safe pack guard: run
+   * `packEvidenceBundle` over the candidate set first so decisive items retain
+   * whole quotes/locators and the final trim never slices a quote mid-span.
+   */
+  evidenceBundlePack?: boolean;
+  /**
+   * Optional locators by candidate id, used by the evidence-bundle guard to
+   * account for full citation envelopes (source, revision, quote, locator).
+   */
+  locatorsById?: ReadonlyMap<string, EvidenceLocator>;
+  /** Optional content hashes / source URIs by candidate id for bundle packing. */
+  sourceUriById?: ReadonlyMap<string, string>;
+  contentHashById?: ReadonlyMap<string, string>;
+}
+
+/**
+ * Evidence-only recall projection helper (Spec 24 §6): exact immutable
+ * evidence passages with independently verified locators, excluding beliefs
+ * and unverified derivations. Kept here so the packing and evidence-only
+ * surfaces share one implementation in `excerpt.ts`.
+ */
+export function projectEvidenceOnlyRecallItems(
+  items: readonly RecallItem[],
+  options: EvidenceOnlyFilterOptions = {},
+): RecallItem[] {
+  return filterEvidenceOnlyItems(items, options);
+}
+
+function buildRecallEvidenceBundle<T extends { id: string; content: string }>(
+  candidates: readonly T[],
+  options: PackRecallItemsOptions,
+): string[] {
+  const maxTokens = Math.max(1, Math.floor(options.maxTokens));
+  const bundleItems: EvidenceBundleItem[] = candidates.map((candidate, index) => {
+    const locator = options.locatorsById?.get(candidate.id);
+    const sourceUri =
+      options.sourceUriById?.get(candidate.id) ??
+      (locator !== undefined && typeof locator.sourceUri === "string"
+        ? locator.sourceUri
+        : undefined);
+    const contentHash =
+      options.contentHashById?.get(candidate.id) ??
+      (locator !== undefined && typeof locator.contentHash === "string"
+        ? locator.contentHash
+        : undefined);
+    const locatorExtra =
+      locator !== undefined
+        ? (locator as unknown as Record<string, unknown>)
+        : undefined;
+    const revision =
+      typeof locatorExtra?.revision === "string" ? locatorExtra.revision : undefined;
+    const symbolId =
+      typeof locatorExtra?.symbolId === "string" ? locatorExtra.symbolId : undefined;
+    return {
+      id: candidate.id,
+      quote: candidate.content,
+      role: index === 0 ? "decisive_quote" : "supporting_quote",
+      required: index === 0 || index < Math.max(1, Math.min(3, candidates.length)),
+      ...(locator !== undefined ? { locator } : {}),
+      ...(sourceUri !== undefined ? { sourceUri } : {}),
+      ...(contentHash !== undefined ? { contentHash } : {}),
+      ...(revision !== undefined ? { revision } : {}),
+      ...(symbolId !== undefined ? { symbolId } : {}),
+      ...((candidate as { score?: number }).score !== undefined
+        ? { score: (candidate as { score?: number }).score as number }
+        : {}),
+    };
+  });
+  const bundle = packEvidenceBundle(bundleItems, {
+    maxTokens,
+    fence: true,
+    includeOptional: false,
+  });
+  // Whole required items that fit the exact serialized envelope are protected
+  // from excerpt/trim; clipped ones are excerpted normally below.
+  return bundle.items
+    .filter((entry) => entry.required)
+    .map((entry) => entry.id);
 }
 
 export interface PackedRecallResult<T> {
@@ -815,6 +902,14 @@ export function packRecallItems<T extends { id: string; content: string }>(
   }
   if (options.maxTokens <= 0) {
     return { items: [], usedTokens: 0, excerptedCount: 0 };
+  }
+  let protectedIds = new Set<string>();
+  if (options.evidenceBundlePack === true) {
+    try {
+      protectedIds = new Set(buildRecallEvidenceBundle(top, options));
+    } catch {
+      protectedIds = new Set();
+    }
   }
 
   if (options.fullContent === true || options.k <= 1 || top.length === 1) {
@@ -969,11 +1064,63 @@ export function packRecallItems<T extends { id: string; content: string }>(
     const overflow = usedTokens - options.maxTokens;
     const trimChars = Math.min(item.content.length - 1, overflow * 4 + 3);
     if (trimChars <= 0) continue;
+    const targetChars = Math.max(1, item.content.length - trimChars);
+    let content: string;
+    if (options.evidenceBundlePack === true) {
+      const anchored = excerptItemContent(
+        options.query,
+        item.content,
+        targetChars,
+        options.quotesById?.get(item.id),
+        1,
+      );
+      if (anchored.length <= targetChars && anchored.length > 0) {
+        content = anchored;
+      } else {
+        // Prefer a word/sentence boundary over slicing inside a word/quote.
+        const slice = item.content.slice(0, targetChars);
+        const boundary = Math.max(
+          slice.lastIndexOf("\n"),
+          slice.lastIndexOf(" "),
+          slice.lastIndexOf("."),
+        );
+        content = boundary >= Math.floor(targetChars * 0.6) ? slice.slice(0, boundary) : slice;
+      }
+    } else {
+      content = item.content.slice(0, targetChars);
+    }
+    if (content !== item.content) excerptedCount += protectedIds.has(item.id) ? 0 : 1;
     items[index] = {
       ...item,
-      content: item.content.slice(0, item.content.length - trimChars),
+      content,
     };
     usedTokens = countTokens(items);
+  }
+
+  // If a protected decisive item was still clipped only by rounding overflow,
+  // restore it verbatim when its own content fits the standalone budget.
+  if (protectedIds.size > 0 && options.maxTokens > 0) {
+    const firstId = top[0]?.id;
+    if (firstId !== undefined && protectedIds.has(firstId)) {
+      const original = top[0];
+      const current = items[0];
+      if (
+        original !== undefined &&
+        current !== undefined &&
+        current.id === firstId &&
+        current.content !== original.content &&
+        estimateTokensCount(original.content) <= options.maxTokens
+      ) {
+        const otherTokens = items
+          .slice(1)
+          .reduce((sum, entry) => sum + estimateTokensCount(entry.content), 0);
+        if (otherTokens + estimateTokensCount(original.content) <= options.maxTokens) {
+          items[0] = { ...current, content: original.content };
+          usedTokens = countTokens(items);
+          excerptedCount = Math.max(0, excerptedCount - 1);
+        }
+      }
+    }
   }
 
   return { items, usedTokens, excerptedCount };

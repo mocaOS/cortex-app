@@ -30,6 +30,8 @@ import {
 } from "./types.ts";
 import { xlsxToMarkdown } from "./xlsx.ts";
 import { looksLikeXml, xmlToMarkdown } from "./xml.ts";
+import { extractStructuredDocument, STRUCTURED_DOCUMENT_SCHEMA } from "./p69-doc-structure.ts";
+import { computeImmutableRevisionRecord } from "./p77-revision-identity.ts";
 
 export * from "./types.ts";
 export * from "./html.ts";
@@ -45,7 +47,38 @@ export * from "./extract-images.ts";
 export * from "./xlsx.ts";
 export * from "./xml.ts";
 export * from "./code-graph.ts";
+export * from "./p60-symbol-projection.ts";
+export {
+  CODE_GRAPH_V2_SCHEMA,
+  normalizeRelativePath,
+  computeStableSymbolId,
+  sliceLocator,
+  extractCodeGraphV2,
+  extractStableCodeGraph,
+  computeSymbolImpactNeighborhood,
+  type SourceLocator,
+  type StableCodeSymbol,
+  type StableImportBinding,
+  type StableCodeImport,
+  type StableCodeEdge,
+  type StableCodeGraphExtraction,
+  type StableSymbolIdInput,
+  type ExtractCodeGraphV2Options,
+  type SymbolBoundGovernanceDecision,
+  type SymbolGovernanceDecisionJoin,
+  type ImpactNeighborhoodNode,
+  type SymbolImpactNeighborhoodInput,
+  type SymbolImpactNeighborhood,
+  type CodeEdgePredicate as CodeGraphV2EdgePredicate,
+  type CodeResolutionStatus as CodeGraphV2ResolutionStatus,
+  formatCodeLocator as formatCodeGraphV2Locator,
+} from "./p67-code-graph-v2.ts";
 export * from "./loader-registry.ts";
+export * from "./p69-doc-structure.ts";
+export * from "./p77-revision-identity.ts";
+export * from "./p77-text-layout.ts";
+export * from "./p77-table-reanchor.ts";
+export * from "./p77-figure-region.ts";
 
 /**
  * Single authoritative input ceiling: 100 MB.
@@ -382,17 +415,68 @@ export async function parseDocument(
   const text = isTextFormat ? decodeUtf8(bytes) : "";
   const zipLimits = { maxEntryBytes: options.maxZipEntryBytes, maxTotalBytes: options.maxZipTotalBytes };
 
+  const MAX_STRUCTURED_EXTRACT_BYTES = 1_048_576;
+  const structuredMetadata = (
+    structuredFormat: "markdown" | "text" | "html",
+    content: string,
+    extraMetadata: Record<string, unknown> = {},
+  ): Record<string, unknown> => {
+    const revision = computeImmutableRevisionRecord({
+      scopeId: "document",
+      sourceId: "document",
+      filename,
+      bytes: originalBytes,
+    });
+    if (originalBytes.byteLength > MAX_STRUCTURED_EXTRACT_BYTES) {
+      return {
+        ...extraMetadata,
+        revision: revision.contentDigest,
+        revisionHash: revision.revisionHash,
+        immutableRevision: revision,
+        structuredExtractionSkippedReason: "exceeds_structured_byte_cap",
+      };
+    }
+    const structuredDocument = extractStructuredDocument({
+      format: structuredFormat,
+      filename,
+      content,
+    });
+    return {
+      ...extraMetadata,
+      structuredDocumentSchema: STRUCTURED_DOCUMENT_SCHEMA,
+      structuredDocument,
+      revision: revision.contentDigest,
+      revisionHash: revision.revisionHash,
+      immutableRevision: revision,
+    };
+  };
+
   switch (format) {
     case "markdown":
     case "text": {
       const title = titleFromMarkdown(text, filename);
-      return finalize(format, { title, markdown: text, warnings: truncationWarnings, metadata: { characters: text.length } }, filename, originalBytes);
+      return finalize(
+        format,
+        {
+          title,
+          markdown: text,
+          warnings: truncationWarnings,
+          metadata: structuredMetadata(format, text, { characters: text.length }),
+        },
+        filename,
+        originalBytes,
+      );
     }
     case "html": {
       const parsed = htmlToMarkdown(text);
       return finalize(
         "html",
-        { title: parsed.title, markdown: parsed.markdown, warnings: [...truncationWarnings, ...parsed.warnings] },
+        {
+          title: parsed.title,
+          markdown: parsed.markdown,
+          warnings: [...truncationWarnings, ...parsed.warnings],
+          metadata: structuredMetadata("html", text),
+        },
         filename,
         originalBytes,
       );

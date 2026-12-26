@@ -75,12 +75,15 @@ import {
 import {
   buildQueryTokenUnits,
   contentSupportsCodeSurface,
+  groundingCoverage,
   contentSupportsExplicitVersion,
   coverageForQueryUnits,
   evaluateAbstentionGate,
   explainGateEligibility,
   extractCodeSurfaces,
   extractExplicitVersionPhrases,
+  detectQueryLanguage,
+  isCrossLingualQuery,
   isMultiHopOrClauseQuery,
   isSiblingCodeSurface,
   type AbstentionGateEligibilityDiagnostic,
@@ -88,21 +91,78 @@ import {
 } from "./abstention-gate.ts";
 import {
   conflictVisibleForQuery,
+  distinctSubjectCount,
   evaluatePackedSufficiency,
   type PackedSufficiencyDiagnostic,
 } from "./sufficiency.ts";
 import { extractEvidenceLocator } from "./evidence-locator.ts";
 import {
+  buildRecallNeighbor,
+  neighborChunkTemporalOk,
+  packRecallNeighbors,
+  selectAdjacentSiblingChunks,
+  type NeighborChunkRecord,
+  type RecallNeighbor,
+} from "./neighbor-passages.ts";
+import {
   batchTokenDocFreqs,
   prescreenLexicalBalanced,
-  queryFtsWithInlineContent,
 } from "./fts-fast.ts";
+import {
+  RecallAdmissionController,
+  hydrateEvidenceBatchByIds,
+  queryBoundedFtsShortlist,
+  type BoundedFtsShortlistHit,
+} from "./p70-scale-fastpath.ts";
+import {
+  buildMemoryFtsIndex,
+  buildScopedMemoryFtsIndex,
+  type MemoryFtsIndex,
+  type MemoryFtsTable,
+} from "./p70-memory-fts.ts";
+import {
+  createScopedEpochLruCache,
+  type ScopedEpochLruCache,
+} from "./p80-scope-epoch-lru.ts";
+import {
+  DEFAULT_MIN_GRAPH_NODES,
+  DEFAULT_MIN_MENTION_COVERAGE,
+} from "./p60-evidence-paths.ts";
+import {
+  enqueueDeltaRefreshOrders,
+  planBriefInvalidationOnChange,
+  readLivingBriefSafe as readBriefSafePure,
+  type BriefChangeKind,
+  type BriefInvalidationPlan,
+  type DeltaRefreshOrder,
+  type LivingBriefPage,
+  type LivingBriefReadResult,
+  type LivingCompiledSkill,
+  type ReadLivingBriefSafeInput,
+} from "./p60-brief-refresh.ts";
+import { listKnowledgePages, type KnowledgePage } from "./knowledge-pages.ts";
+import type { CompiledSkillArtifact } from "./skill-compiler.ts";
+import {
+  bindSymbolToDecisionEvidence,
+  deleteProjectedBindingsForBeliefs,
+  deleteProjectedEdgesForEvidence,
+  deriveGroundingPairs,
+  ensureProjectedEdgeTables,
+  listProjectedEdges,
+  rebuildProjectedEdgesFromRetained,
+  reconcileWeakProjectionForScope,
+  upsertProjectedEdgesForEvidence,
+  type ProjectedEdgeRow,
+} from "./p60-edge-projection.ts";
 import {
   documentKeySql,
   listScopeDocuments,
   promoteAutoGraphUncapped,
+  queryEvidencePaths,
   queryGraphCore,
   queryGraphNeighborhood,
+  type EvidencePathQuery,
+  type ScopeEvidencePathsResult,
   type ColdQuerySpec,
   type GraphCoreOptions,
   type GraphCoreResult,
@@ -124,7 +184,29 @@ import {
   type ReembedOptions,
   type ReembedProgress,
 } from "./reembed.ts";
-import { parseTemporalIntent, type TemporalIntent } from "./temporal.ts";
+import {
+  isMultiSessionAggregationQuery,
+  parseTemporalIntent,
+  resolveRelativeTemporalWindow,
+  temporalIntentMatchesDate,
+  type TemporalIntent,
+  type RelativeTemporalWindow,
+} from "./temporal.ts";
+import {
+  conversationEvidenceGap,
+  conversationExpansionTokens,
+  conversationFormStats,
+  conversationHasAgeExpression,
+  conversationPersonalPrior,
+  isConversationalMemoryQuery,
+  scoreConversationRecall,
+  type ConversationFormStats,
+} from "./conversation.ts";
+import {
+  classifyConversationalCoverageNeed,
+  eventDateBucketFromTimestamp,
+  selectComplementarySessions,
+} from "./p66-multisession-coverage.ts";
 import { validateScopeOntology, type ScopeOntology } from "./ontology.ts";
 import {
   liftCommunityEvidenceRoundRobin,
@@ -135,10 +217,118 @@ import {
   searchEvidenceContextFts,
   type ContextHit,
 } from "./context-index.ts";
-import { findContestedSiblingEvidence, protectContestedSiblings } from "./contested-surface.ts";
+import {
+  findContestedSiblingEvidence,
+  findTextualContestedSiblingEvidence,
+  queryHasTextualContestCue,
+  promotePriorityEvidence,
+  protectContestedSiblings,
+} from "./contested-surface.ts";
+import {
+  acronymAliasMatches,
+  deriveEntityAcronymPairs,
+  extractDeterministicAliasPairs,
+  stripPossessiveSuffix,
+  type DeterministicAliasPair,
+} from "./p60-alias-resolution.ts";
 import { CpuCrossFeatureReranker, extractQueryAnchors, isCpuRerankerId } from "./cpu-reranker.ts";
-import { packRecallItems } from "./excerpt.ts";
-import { recallItemMatchesSourceFilter } from "./source-filter.ts";
+import {
+  decideAdaptiveRetrievalTier,
+  detectExactIdentifier,
+  detectScripts,
+  fuseLexicalAndNeuralCalibrated,
+} from "./p66-adaptive-router.ts";
+import {
+  decideBoundedRerankRoute,
+  resolveTruthfulRerankerMode,
+  type EffectiveRerankerMode,
+  type RerankRoutingDecision,
+} from "./p79-rerank-routing.ts";
+import {
+  hasNonLatinScript,
+  multilingualFtsContent,
+  tokenizeMultilingual,
+} from "./p66-multilingual-tokenizer.ts";
+import { estimateTokensCount, packRecallItems } from "./excerpt.ts";
+import {
+  buildStructuredFtsQueries,
+  extractStructuredLexicalTokens,
+  scoreStructuredLexicalMatch,
+  type StructuredLexicalScore,
+  type StructuredLexicalToken,
+} from "./p59-lexical.ts";
+import {
+  fuseCalibratedArms,
+  scorePassageWithDocumentWindow,
+  type EmbedderStamp,
+} from "./p59-dense-fusion.ts";
+import { discoverComplementaryChains, selectComplementaryTopK } from "./p59-chain-rerank.ts";
+import { selectSetCompleteChainWindow } from "./p67-closure-meet.ts";
+import { selectP67WindowOrder } from "./p67-window-ranker.ts";
+import {
+  buildBridgeGraphIndex,
+  extractBridgeQueryAnchors,
+  selectBridgeBeamOrder,
+  normalizeBridgeKey,
+  type BridgeExpansionOrigin,
+  type BridgeExpansionRecord,
+  type BridgeGraphIndex,
+  type BridgePathCandidate,
+} from "./bridge-graph.ts";
+import {
+  filterEvidenceOnlyItems,
+  packEvidenceBundle,
+  type EvidenceBundleItem,
+} from "./p59-evidence-bundle.ts";
+import {
+  evaluateDefaultPackedSufficiency,
+  type DefaultSufficiencyDiagnostic,
+  type DefaultRetrievalProfile,
+  type DefaultPackedSufficiencyVerdict,
+} from "./p59-default-sufficiency.ts";
+import {
+  finalizeRecallResponse,
+  mergeGovernedBeliefsIntoFastFallback,
+  shouldApplyDefaultPackedSufficiency,
+} from "./p63-recall-finalizer.ts";
+import {
+  detectAmbiguousQueryClarification,
+  type AmbiguousQueryClarification,
+  type CandidateInterpretation,
+} from "./p68-grounded-packet.ts";
+import {
+  mergePinnedQuoteBindings,
+  projectVerifiedCitationsForParents,
+  verifyAndPinQuotes,
+  type PinnedQuoteBinding,
+  type QuoteParentSnapshot,
+} from "./p74-quote-binding.ts";
+import {
+  revalidateBeforeAction,
+  type HandoffActionEnvelope,
+  type LiveDependencyOracle,
+  type PreActionRevalidationResult,
+} from "./p74-preaction-revalidate.ts";
+import {
+  evaluateGovernedObservation,
+  type GovernedObservationCandidate,
+  type GovernedStandingDecision,
+} from "./p74-governed-consolidation.ts";
+import {
+  finalizeAnyRecallResponse,
+  type FinalizerRouteKind,
+} from "./p74-unified-finalizer.ts";
+import {
+  projectLivingBlocksReadOnly,
+  type LivingOverlayInput,
+  type LivingRecallProjection,
+  type StoredLivingBlockInput,
+} from "./p74-living-recall.ts";
+import {
+  StageTraceRecorder,
+  type RetrievalStageTrace,
+} from "./p59-stage-trace.ts";
+import { matchesSourceFilter, recallItemMatchesSourceFilter } from "./source-filter.ts";
 import {
   blendPostRerank,
   computeConvexHybridBonus,
@@ -159,8 +349,10 @@ import {
   canonicalizeSurface,
   compileSubjectMentions,
   extractMentionAutoEntities,
+  getSubjectMentionCompileBase,
   matchesAcronym,
   type KnownEntity,
+  type SubjectMention,
 } from "./subject-mentions.ts";
 import {
   fuseResidualRankings,
@@ -220,6 +412,35 @@ import { loadSynonymNeighbors, searchEntityVectors, searchTripleVectors } from "
 // ---- Wave 35 leaf modules (35-1 Tier A/B/C, 35-2 Tier D) ----
 import { buildRm3Expansion, selectSelectiveBm25Tokens } from "./query-prf.ts";
 import {
+  analyzeLexicalCharNgrams,
+  analyzeLexicalCorpusDocument,
+  analyzeLexicalDocument,
+  lexicalBm25PlusScore,
+  lexicalBm25QueryTermWeight,
+  lexicalCharVectorFromCounts,
+  lexicalContentTokenCount,
+  lexicalPorterStem,
+  lexicalSpellingVariants,
+  lexicalWeightedLength,
+  LEXICAL_BM25_PLUS,
+  type LexicalCharVector,
+  type LexicalFieldCounts,
+} from "./lexical-bm25.ts";
+import {
+  analyzeMaxPDocumentPassages,
+  expandRecallCandidatesWithCooccurrence,
+  normalizedQueryAnchorStems,
+  normalizedStemKey,
+  prewarmCandidateMetaCache,
+  warmStemKeyCache,
+  prepareMaxPScoring,
+  scoreAnalyzedDocumentMaxPValue,
+  segmentMaxPDocumentPassages,
+  type AnalyzedMaxPDocument,
+  type MaxPCorpusStats,
+  type MaxPDocumentPassage,
+} from "./p66-structure-maxp.ts";
+import {
   DAY_MS,
   hasTemporalCue,
   selectAspectCoveredWithDedup,
@@ -249,7 +470,10 @@ import {
   propagateOneStepSharedEntity,
 } from "./residual-hop.ts";
 import { filterOrRepairByAnchor, verifyAnchorContainment } from "./anchor-binding.ts";
-import { selectComparativeFairWindow } from "./comparative-fairness.ts";
+import {
+  selectComparativeFairWindow,
+  selectSynthesisDiverseWindow,
+} from "./comparative-fairness.ts";
 import { selectPredicateClusterCoverage } from "./predicate-scan.ts";
 import {
   applyCoverageConstrainedSynthesis,
@@ -273,10 +497,11 @@ import {
 } from "./embedder.ts";
 import { beliefFileName, evidenceFileName, renderBeliefMarkdown, renderEvidenceMarkdown, writeMarkdownFile } from "./okf.ts";
 import { personalizedPageRank, specificitySeed, type PprGraphEdge, type PprGraphNode } from "./ppr.ts";
-import { isRetrievalStopword, retrievalStem, splitGermanCompound } from "./stopwords.ts";
+import { alphanumericSubTokens, isRetrievalStopword, retrievalStem, splitGermanCompound } from "./stopwords.ts";
 import { isNearDuplicateParaphrase } from "./conflict-paraphrase.ts";
 import {
   decomposeQuery,
+  decomposeQueryDeterministic,
   isFirstPersonPersonal,
   type QueryDecomposer,
   type QueryDecomposition,
@@ -358,6 +583,7 @@ import {
   type PromoteAutoGraphOptions,
   type PromoteAutoGraphResult,
   type RebuildResult,
+  type RecallAdaptiveRoutingStats,
   type RecallExplanation,
   type RecallItem,
   type RecallPhaseStats,
@@ -389,6 +615,332 @@ import {
   type WorkOrderStatus,
 } from "./types.ts";
 import { runStreamingV1Import } from "./v1-importer.ts";
+import {
+  checkRecallDeadline,
+  createRecallDeadlineContext,
+  decideAdaptiveGraphEscalation,
+  MAX_RECALL_DEADLINE_MS,
+  type DegradedRecallOutcome,
+  type RecallDeadlineContext,
+  type RecallStageName,
+} from "./p61-deadline-router.ts";
+import {
+  batchRerankCandidates,
+  buildScopedVectorIndex,
+  DEFAULT_EXACT_SCAN_THRESHOLD,
+  twoStageScopedVectorSearch,
+  type ScopedVectorIndex,
+  type ScopedVectorRecord,
+} from "./p61-shortlist-batch.ts";
+import {
+  buildRevisionSafeCacheKey,
+  RevisionSafeLruCache,
+  type RevisionSafeCacheStats,
+  type ScopeEpochValue,
+} from "./p61-revision-cache.ts";
+import {
+  invalidateScopeProjectionCaches,
+  readScopeEpochTuple,
+  registerScopeProjectionInvalidator,
+} from "./scope-epochs.ts";
+import {
+  applyVerifiedModelConsolidation,
+  consolidateObservationsDeterministic,
+  type ConsolidationOptions,
+  type ExistingObservation,
+  type ModelConsolidationProposal,
+  type ObservationCandidate,
+  type ObservationConsolidationResult,
+  type ObservationKind,
+  type StoredEvidence,
+  type VerifiedModelConsolidationResult,
+} from "./p65-consolidation.ts";
+import {
+  CurationOverlayLedger,
+  CURATION_OVERLAY_SCHEMA,
+  curationRecordFromBelief,
+  curationRecordFromEvidence,
+  emptyPresentationFeedbackState,
+  explainFeedbackRanking,
+  recordPresentationFeedback as recordPresentationFeedbackPure,
+  type CurationOverlayRecord,
+  type CurationProjection,
+  type CurationRecordDescriptor,
+  type CurationRestoreOutcome,
+  type CurationTargetType,
+  type CurationTombstoneCheckOptions,
+  type PresentationFeedbackEvent,
+  type PresentationFeedbackMultiplierOptions,
+  type PresentationFeedbackOutcome,
+  type PresentationFeedbackRankingExplanation,
+  type PresentationFeedbackState,
+  type RestoreCurationInput,
+  type SoftEditInput,
+  type SoftInvalidateInput,
+} from "./p65-curation-overlay.ts";
+import {
+  collectLivingPageObservations,
+  readLivingPageSafe,
+  refreshLivingPageDelta,
+  type LivingPageInvalidation,
+  type LivingPageObservation,
+  type LivingPageSnapshot,
+  type ProceduralCard,
+  type RefreshLivingPageDeltaInput,
+  type RefreshLivingPageDeltaResult,
+  type SafeLivingPageRead,
+} from "./p65-living-pages.ts";
+import {
+  applyPortableArchive,
+  derivePortableTargetScopeId,
+  exportPortableArchive,
+  parsePortableArchive,
+  projectArchiveToMarkdown,
+  type PortableArchive,
+  type PortableArchiveApplyOptions,
+  type PortableArchiveApplyResult,
+  type PortableArchiveSnapshot,
+  type PortableArchiveTargetState,
+  type PortableSourceCursorRecord,
+  writePortableArchiveMarkdown,
+} from "./p65-portable-archive.ts";
+import {
+  SessionCaptureManager,
+  type SessionCaptureBatchRequest,
+  type SessionCaptureBatchResult,
+  type SessionCaptureManagerOptions,
+  type SessionCaptureOutcome,
+} from "./p65-session-capture.ts";
+import {
+  recordMinimalConsentedOutcome,
+  type MinimalOutcomeRecord,
+  type OutcomeConsentDecision,
+} from "./p81-outcome-consent.ts";
+import {
+  verifyPostRestartRetirementPersistence,
+  type RestartPersistenceCheck,
+  type RetirementTriggerEvent,
+} from "./p81-procedure-retirement.ts";
+
+const P65_LEARNING_SCHEMA_STATEMENTS: readonly string[] = [
+  `CREATE TABLE IF NOT EXISTS p65_living_pages (
+     scope_id TEXT NOT NULL,
+     slug TEXT NOT NULL,
+     page_json TEXT NOT NULL,
+     updated_at INTEGER NOT NULL,
+     PRIMARY KEY (scope_id, slug)
+   )`,
+  `CREATE TABLE IF NOT EXISTS p65_presentation_feedback (
+     scope_id TEXT PRIMARY KEY,
+     state_json TEXT NOT NULL,
+     updated_at INTEGER NOT NULL
+   )`,
+  `CREATE TABLE IF NOT EXISTS p65_curation_overlays (
+     scope_id TEXT NOT NULL,
+     overlay_id TEXT NOT NULL,
+     sequence INTEGER NOT NULL,
+     record_json TEXT NOT NULL,
+     recorded_at INTEGER NOT NULL,
+     PRIMARY KEY (scope_id, overlay_id)
+   )`,
+  `CREATE TABLE IF NOT EXISTS p65_consolidated_observations (
+     scope_id TEXT PRIMARY KEY,
+     result_json TEXT NOT NULL,
+     updated_at INTEGER NOT NULL
+   )`,
+  `CREATE TABLE IF NOT EXISTS p65_source_cursors (
+     scope_id TEXT NOT NULL,
+     cursor_id TEXT NOT NULL,
+     record_json TEXT NOT NULL,
+     updated_at INTEGER NOT NULL,
+     PRIMARY KEY (scope_id, cursor_id)
+   )`,
+  `CREATE TABLE IF NOT EXISTS p65_import_id_map (
+     scope_id TEXT NOT NULL,
+     kind TEXT NOT NULL,
+     source_id TEXT NOT NULL,
+     target_id TEXT NOT NULL,
+     PRIMARY KEY (scope_id, kind, source_id)
+   )`,
+];
+
+const P81_PROCEDURE_SCHEMA_STATEMENTS: readonly string[] = [
+  `CREATE TABLE IF NOT EXISTS p81_procedure_outcomes (
+     scope_id TEXT NOT NULL,
+     event_key TEXT NOT NULL,
+     procedure_id TEXT NOT NULL,
+     version INTEGER NOT NULL,
+     outcome TEXT NOT NULL,
+     record_json TEXT NOT NULL,
+     recorded_at INTEGER NOT NULL,
+     PRIMARY KEY (scope_id, event_key)
+   )`,
+  `CREATE TABLE IF NOT EXISTS p81_procedure_retirements (
+     event_id TEXT PRIMARY KEY,
+     procedure_id TEXT,
+     source_id TEXT,
+     kind TEXT NOT NULL,
+     record_json TEXT NOT NULL,
+     recorded_at INTEGER NOT NULL
+   )`,
+];
+
+const RECALL_STAGES_FOR_DEADLINE: readonly RecallStageName[] = [
+  "candidate",
+  "rerank",
+  "graph",
+  "verify",
+];
+
+/** Tables whose per-scope epochs participate in the revision-safe recall key. */
+const RECALL_CACHE_EPOCH_TABLES: readonly string[] = [
+  "evidence",
+  "beliefs",
+  "entities",
+  "entity_aliases",
+  "relations",
+  "vectors",
+  "enrichment_state",
+  "community_summaries",
+  "evidence_context",
+  "triple_vectors",
+  "synonym_edges",
+  "vision_images",
+  "subject_mentions",
+];
+
+type RecallDeadlineCarrier = RecallRequest & {
+  __recallDeadline?: RecallDeadlineContext;
+  __recallStages?: RecallStageName[];
+};
+
+function recallDeadlineOf(request: RecallRequest): RecallDeadlineContext | undefined {
+  return (request as RecallDeadlineCarrier).__recallDeadline;
+}
+
+function recallStagesOf(request: RecallRequest): RecallStageName[] {
+  const carrier = request as RecallDeadlineCarrier;
+  if (carrier.__recallStages === undefined) carrier.__recallStages = [];
+  return carrier.__recallStages;
+}
+
+function cloneRecallResponse(response: RecallResponse): RecallResponse {
+  try {
+    return JSON.parse(JSON.stringify(response)) as RecallResponse;
+  } catch {
+    return response;
+  }
+}
+
+function clarificationItemsOf(
+  items: readonly RecallItem[],
+): Array<{
+  evidenceId: string;
+  scopeId: string;
+  content: string;
+  score: number;
+  standing?: string;
+  type: "evidence" | "belief";
+}> {
+  return items.slice(0, 5).map((item) => ({
+    evidenceId: item.id,
+    scopeId: item.scopeId,
+    content: item.content,
+    score: Number.isFinite(item.score) ? item.score : 0,
+    ...(item.standing !== undefined ? { standing: item.standing } : {}),
+    type: item.type,
+  }));
+}
+
+function fallbackClarificationForQuery(
+  query: string,
+  items: readonly RecallItem[],
+): AmbiguousQueryClarification {
+  const ambiguousTerms = [
+    ...new Set(
+      (query.normalize("NFKC").toLowerCase().match(/[\p{L}\p{N}]+/gu) ?? []).filter(
+        (token) => token.length >= 2,
+      ),
+    ),
+  ].slice(0, 5);
+  const candidateInterpretations: CandidateInterpretation[] = [];
+  const seen = new Set<string>();
+  for (const item of items.slice(0, 5)) {
+    const labelWords = (
+      item.content.normalize("NFKC").match(/[\p{L}\p{N}]+(?:[-_][\p{L}\p{N}]+)*/gu) ?? []
+    )
+      .slice(0, 4)
+      .map((word) => word.toLowerCase());
+    const label = labelWords.length > 0 ? labelWords.join(" ") : item.id.toLowerCase();
+    const key = label.replace(/[^\p{L}\p{N}]+/gu, " ").trim();
+    if (key.length === 0 || seen.has(key)) continue;
+    seen.add(key);
+    const quote = item.content.replace(/\s+/gu, " ").trim().slice(0, 240);
+    candidateInterpretations.push({
+      id: `entity:${key}`,
+      kind: "entity",
+      label,
+      entity: label,
+      evidenceIds: [item.id],
+      quote,
+    });
+    if (candidateInterpretations.length >= 5) break;
+  }
+  return { ambiguousTerms, candidateInterpretations };
+}
+
+function clarificationForAmbiguousRefusal(
+  query: string,
+  items: readonly RecallItem[],
+  packedSufficiency: ReturnType<typeof evaluatePackedSufficiency>,
+): AmbiguousQueryClarification {
+  if (packedSufficiency.clarificationNeeded !== undefined) {
+    return packedSufficiency.clarificationNeeded;
+  }
+  const detection = detectAmbiguousQueryClarification(
+    query,
+    clarificationItemsOf(items),
+  );
+  if (detection.clarificationNeeded !== null) {
+    return detection.clarificationNeeded;
+  }
+  return fallbackClarificationForQuery(query, items);
+}
+
+/**
+ * True when a recall option payload is losslessly canonicalizable: JSON-like
+ * primitives, arrays and plain objects with no function, symbol, non-finite
+ * number, cycle or non-plain instance. Anything else disables caching for that
+ * call instead of collapsing distinct option objects onto one digest.
+ */
+function isCanonicalizableCacheValue(
+  value: unknown,
+  seen: Set<object> = new Set(),
+): boolean {
+  if (value === null || value === undefined) return true;
+  const type = typeof value;
+  if (type === "string" || type === "boolean" || type === "bigint") return true;
+  if (type === "number") return Number.isFinite(value);
+  if (type !== "object") return false;
+  if (value instanceof Uint8Array) return true;
+  if (seen.has(value)) return false;
+  seen.add(value);
+  try {
+    if (Array.isArray(value)) {
+      return value.every((item) => isCanonicalizableCacheValue(item, seen));
+    }
+    const proto = Object.getPrototypeOf(value);
+    if (proto !== Object.prototype && proto !== null) return false;
+    if (Object.getOwnPropertySymbols(value).length > 0) return false;
+    const record = value as Record<string, unknown>;
+    for (const key of Object.keys(record)) {
+      if (!isCanonicalizableCacheValue(record[key], seen)) return false;
+    }
+    return true;
+  } finally {
+    seen.delete(value);
+  }
+}
 
 /**
  * Deterministic exact-surface code/version ranking tie-breaker.
@@ -401,9 +953,7 @@ import { runStreamingV1Import } from "./v1-importer.ts";
  * or explicit version token.
  */
 function uncalibratedGroundingCoverage(query: string, content: string): number {
-  const units = buildQueryTokenUnits(query, [content]);
-  if (units.length === 0) return 0;
-  return coverageForQueryUnits(units, [content]).coverage;
+  return groundingCoverage(query, content);
 }
 
 /**
@@ -427,25 +977,66 @@ function exactCodeSurfaceRankingFactor(
   versions: readonly string[],
   content: string,
 ): number {
-  if (surfaces.length === 0 && versions.length === 0) return 1;
-  let factor = 1;
-  for (const surface of surfaces) {
-    if (contentSupportsCodeSurface(content, surface)) {
-      factor *= 1.6;
-    } else if (
-      extractCodeSurfaces(content).some((candidate) =>
-        isSiblingCodeSurface(surface, candidate),
-      )
+  // A bare alphanumeric token (`p53`, `YAP1`, `CX3CR1`, `Th2`) is ordinary
+  // scientific/technical vocabulary, not a punctuation-coded identifier:
+  // treating every letter+digit token as an exact code surface multiplied
+  // unrelated ranking by 1.6/0.9 and cost >1 nDCG point on scientific claims.
+  // Only separator-bearing identifiers (`v1.4`, `Orion-9`, `POL-04.2.1`) and
+  // explicit version phrases carry exact-surface identity.
+  const identifierSurfaces = surfaces.filter(
+    (surface) =>
+      /[._]/u.test(surface) ||
+      /^[a-z0-9]+(?:-[a-z0-9]+){2,}$/u.test(surface) ||
+      /(?:\s+\d+){2,}/u.test(surface),
+  );
+  if (identifierSurfaces.length === 0 && versions.length === 0) return 1;
+  const contentSurfaces =
+    identifierSurfaces.length > 0 ? extractCodeSurfaces(content) : [];
+  const contentVersions =
+    versions.length > 0 ? extractExplicitVersionPhrases(content) : [];
+  let matches = 0;
+  let contradictions = 0;
+  for (const surface of identifierSurfaces) {
+    if (
+      contentSurfaces.includes(surface) ||
+      contentSupportsCodeSurface(content, surface)
     ) {
-      factor *= 0.85;
-    } else {
-      factor *= 0.9;
+      matches += 2;
+    } else if (contentSurfaces.some((candidate) => isSiblingCodeSurface(surface, candidate))) {
+      contradictions += 1;
     }
   }
   for (const version of versions) {
-    factor *= contentSupportsExplicitVersion(content, version) ? 1.6 : 0.9;
+    if (
+      contentVersions.includes(version) ||
+      contentSupportsExplicitVersion(content, version)
+    ) {
+      matches += 2;
+    } else if (contentVersions.some((candidate) => candidate !== version)) {
+      contradictions += 2;
+    }
   }
-  return factor;
+  if (matches === 0 && contradictions === 0) return 1;
+  // Bounded additive modulation: an exact code/version match lifts a passage,
+  // an explicit sibling-version/identifier contradiction lowers it, and a
+  // passage that merely lacks the query's identifier keeps a neutral factor
+  // of 1 instead of a multiplicative 0.9^N penalty.
+  return Math.max(0.7, Math.min(1.5, 1 + 0.16 * matches - 0.25 * contradictions));
+}
+
+/**
+ * A declarative claim/statement (scientific claim, technical assertion) rather
+ * than a question. Used for general query-shape-adaptive fusion: on a claim
+ * the BM25 lexical arm carries the ranking and the noisy auto-graph PPR echo
+ * is muted, while questions keep the full graph bridge weight for multi-hop.
+ */
+function isDeclarativeClaimLikeQuery(query: string): boolean {
+  const trimmed = query.trim();
+  if (trimmed.length === 0 || /[?？]/u.test(trimmed)) return false;
+  if ((trimmed.match(/[\p{L}\p{N}]+/gu)?.length ?? 0) < 6) return false;
+  return !/^(?:who|what|which|where|when|how|why|compare|summarize|summarise|list|find|explain|describe|wer|was|welche|welcher|welches|wo|wann|wie|warum|ist|sind|gibt)\b/iu.test(
+    trimmed,
+  );
 }
 
 export const DEFAULT_PRIVATE_SCOPE_ID = "scope:private";
@@ -466,7 +1057,9 @@ const RRF_MIN_RELEVANCE = 0.01;
  * outvote exact multi-term BM25 matches (BEIR dev: 0.42 nDCG@10 fused vs 0.63
  * from the lexical leg alone) and leaked abstentions on unknown topics.
  */
-const RRF_WEIGHT_FTS = 2;
+const RRF_WEIGHT_FTS = 12;
+/** Question-shaped queries keep the historical lexical weight so PPR bridges compete. */
+const RRF_WEIGHT_FTS_QUESTION = 0.5;
 /**
  * Wave 30 exact `claim_key` arm.
  *
@@ -501,14 +1094,19 @@ const CLAIM_KEY_INSCOPE_SCAN_MAX = 2000;
  */
 const BATCH_SUPPORT_MAX_ROUNDS = 8;
 /** Upper bound on cached per-(scope, token) document-frequency entries. */
-const MAX_TOKEN_DOC_FREQ_ENTRIES = 8192;
+const MAX_TOKEN_DOC_FREQ_ENTRIES = 32768;
 const RRF_WEIGHT_VECTOR = 0.2;
 const RRF_WEIGHT_VECTOR_CALIBRATED = 1;
 const RRF_WEIGHT_PPR = 1.4;
+/** Bounded graph echo/discovery on declarative simple queries (previously muted). */
+const RRF_WEIGHT_PPR_DECLARATIVE = 0.5;
+const RRF_WEIGHT_PPR_ECHO_DECLARATIVE = 0.25;
 /** Graph-echo contribution for items the lexical/dense legs already ranked. */
 const RRF_WEIGHT_PPR_ECHO = 0.5;
 
 const VECTOR_MIN_COSINE = 0.15;
+/** Compact-scope (<= this many visible docs) recall completeness backfill. */
+const COMPACT_SCOPE_COMPLETENESS_MAX = 16;
 /**
  * Wave 34 A1 — dense-only abstention floor for an *uncalibrated* embedder.
  *
@@ -665,6 +1263,11 @@ const BRIDGE_ENTITY_DOC_FREQ_RATIO = 0.15;
  * {@link DECOMPOSE_MAX_MICRO_QUERIES} so p50 stays under 8 ms.
  */
 const RRF_WEIGHT_DECOMPOSED = 4.0;
+/** Supporting weight for the zero-LLM deterministic grammatical fallback leg. */
+const RRF_WEIGHT_DETERMINISTIC = 1.0;
+const RRF_WEIGHT_DETERMINISTIC_NESTED = 4.0;
+/** Comparative/conjunctive fallback fires only when the flat head is starved. */
+const DETERMINISTIC_MAX_HEAD_COVERAGE = 0.15;
 const DECOMPOSE_MAX_HITS = 14;
 /**
  * The decomposed leg is a small, high-precision set of passages discovered
@@ -1076,14 +1679,24 @@ const WINDOW_RESCUE_WEIGHT = 0.65;
 const IDF_RARE_MIN_TOKENS = 4;
 const IDF_RARE_MIN_DOCS = 50;
 const IDF_RARE_TOKEN_LIMIT = 6;
-const IDF_RARE_LEG_WEIGHT = 0.85;
+const IDF_RARE_LEG_WEIGHT = 1.4;
 const IDF_RARE_FTS_LIMIT = 100;
 /** Only the head of a query is scored for document frequency (bounded cost). */
 const IDF_DF_TOKEN_LIMIT = 16;
 /** Temporal intent adjustments applied to already-matched candidates. */
 const TEMPORAL_RECENT_MAX_BOOST = 0.18;
 const TEMPORAL_RECENT_MIN_BOOST = 0.08;
+const TEMPORAL_OLDER_MAX_BOOST = 0.07;
+const TEMPORAL_OLDER_MIN_BOOST = 0.02;
 const TEMPORAL_WINDOW_BOOST = 0.15;
+/** Supporting turnaround leg for conversational thesaurus expansions. */
+const CONVERSATION_EXPANSION_LEG_WEIGHT = 2.4;
+const STRUCTURAL_CONVERSATION_EXPANSION_LEG_WEIGHT = 10;
+/** Bounded pre-rerank lift for the best local dialogue turn match. */
+const CONVERSATION_PRE_FACTOR = 0.8;
+const STRUCTURAL_CONVERSATION_PRE_FACTOR = 1.5;
+const STRUCTURAL_RELATIVE_DATE_BOOST = 0.15;
+const STRUCTURAL_RELATIVE_DATE_DAY_BOOST = 0.5;
 /**
  * A recency rank-boost only means something when the candidates actually span
  * time. On a corpus ingested in one loop every timestamp is a few milliseconds
@@ -1189,6 +1802,23 @@ const MAX_RERANK_SCORE_CACHE = 512;
  * from growing without bound; the least recently memoized scope is dropped.
  */
 const MAX_SCOPE_MEMO_ENTRIES = 32;
+const MAX_PREWARM_EVIDENCE_PER_SCOPE = 8_192;
+/** Visible evidence + belief rows at or below which ordinary keyword recalls
+ * get partial-overlap tolerance from default packed sufficiency. */
+const SMALL_CORPUS_VISIBLE_ROWS = 128;
+const MAX_FTS_SHORTLIST_CACHE_ENTRIES = 1_024;
+const MAX_FTS_SHORTLIST_CACHE_ENTRIES_PER_SCOPE = 256;
+const MAX_SCOPED_MEMORY_FTS_SCOPES = 16;
+const MAX_SCOPED_MEMORY_FTS_TOTAL_ROWS = 200_000;
+const LEGACY_MEMORY_FTS_MAX_ROWS: Record<MemoryFtsTable, number> = {
+  evidence_fts: 15_000,
+  belief_fts: 40_000,
+};
+const MEMORY_FTS_MIN_SCOPE_ROWS: Record<MemoryFtsTable, number> = {
+  evidence_fts: 1_200,
+  belief_fts: 3_000,
+};
+const MAX_TITLE_MATCHED_CACHE_ENTRIES = 512;
 
 /**
  * Default cold-start warm-up budgets (doc 22 §2.5).
@@ -1363,11 +1993,13 @@ function effectiveRerankerMode(
   convexFusion: boolean | undefined,
 ): RerankerMode {
   if (convexFusion === false) return "cpu";
-  const advertised = reranker?.effectiveMode ?? reranker?.mode;
+  // An absent reranker has no neural scorer: never mislabel it as `gpu`.
+  if (reranker === undefined) return "cpu";
+  const advertised = reranker.effectiveMode ?? reranker.mode;
   if (advertised === "cpu") return "cpu";
   if (advertised === "onnx") return "onnx";
   if (advertised === "gpu" || advertised === "http") return "gpu";
-  if (reranker && isCpuRerankerId(reranker.id)) return "cpu";
+  if (isCpuRerankerId(reranker.id)) return "cpu";
   return "gpu";
 }
 
@@ -1592,7 +2224,57 @@ const RERANK_CALIBRATED_MULTIHOP_WINDOW_MAX = 40;
  * front, so ranking is unchanged on an English query (the helper returns no
  * extra term there) and bounded on a German one.
  */
-const FTS_MULTILINGUAL_EXPANSION_MAX = 12;
+const FTS_MULTILINGUAL_EXPANSION_MAX = 24;
+/** Minimum scope size for the corpus-level lexical BM25+ rescore pipeline. */
+const LEXICAL_RESCORE_MIN_DOCS = 256;
+/**
+ * Minimum average weighted document length (title-weighted tokens) for the
+ * corpus-level lexical rescore: abstract-length documents carry substantial
+ * body context, while short paragraph corpora keep the established FTS5 mix.
+ */
+const LEXICAL_RESCORE_MIN_AVG_LENGTH = 150;
+/** Minimum scope size for corpus co-occurrence query expansion statistics. */
+const LEXICAL_COOCCURRENCE_MIN_DOCS = 256;
+/** Normalized fusion weight ceiling for a co-occurrence expansion term. */
+const LEXICAL_EXPANSION_ALPHA = 0.35;
+/** Local token window radius for corpus co-occurrence expansion. */
+const LEXICAL_COOCCURRENCE_WINDOW = 24;
+/** Maximum number of co-occurrence expansion terms added to a thin query. */
+const LEXICAL_COOCCURRENCE_MAX_TERMS = 15;
+/** Maximum document-frequency share for a co-occurrence expansion term. */
+const LEXICAL_COOCCURRENCE_MAX_DF_RATIO = 0.5;
+/**
+ * Co-occurrence expansion is for short, under-specified non-declarative
+ * queries: at most this many raw content tokens leans on associative
+ * vocabulary, while a long fully-specified claim already names its own
+ * concepts and expansion only drifts.
+ */
+const LEXICAL_EXPANSION_THIN_CONTENT_TOKENS = 6;
+/** Longer non-declarative topic queries still expand up to this content length. */
+const LEXICAL_EXPANSION_NONDECL_CONTENT_TOKENS = 10;
+/** Maximum lexical candidates returned into RRF fusion (full stem union). */
+const LEXICAL_CANDIDATE_LIMIT = 400;
+/** Top base candidates re-scored by MaxP best-passage rescue. */
+const LEXICAL_MAXP_TOP_CANDIDATES = 160;
+/** Additive MaxP best-passage rescue mix over the fielded BM25+ score. */
+const LEXICAL_MAXP_MIX = 0.2;
+/** Relative RRF weight of the character n-gram lexical leg vs the FTS leg. */
+const LEXICAL_CHAR_LEG_WEIGHT = 0.1;
+/** Top candidate coverage below which a long query gets co-occurrence rescue. */
+const LEXICAL_LOW_COVERAGE_RESCUE = 0.5;
+/** Document-side co-occurrence expansion add weight. */
+const LEXICAL_DOC_EXPANSION_ALPHA = 0.12;
+/** Gated zero-LLM RM3 pseudo-relevance feedback constants. */
+const LEXICAL_RM3_MIN_DOCS = 256;
+const LEXICAL_RM3_MIN_QUERY_STEMS = 4;
+const LEXICAL_RM3_HEAD_SIZE = 3;
+const LEXICAL_RM3_MAX_TERMS = 6;
+const LEXICAL_RM3_MIN_COVERAGE = 0.5;
+const LEXICAL_RM3_LAMBDA = 0.75;
+const LEXICAL_RM3_TITLE_WEIGHT = 2;
+const LEXICAL_RM3_MIN_DF = 2;
+const LEXICAL_RM3_MAX_DF_SHARE = 0.35;
+
 /**
  * Wave 34 A4/C1: conservative near-duplicate dedup for a calibrated
  * multi-result recall (`k >= 6`) that reaches with a dense embedder.
@@ -1644,11 +2326,35 @@ const TIER_C_HOP_WEIGHT = 0.24;
  * (below the oracle ceiling), so PPR collapses to a tie-breaker here while
  * comparison / nested multi-hop queries keep the full bridge weights.
  */
-const CPU_SIMPLE_RERANK_WEIGHT = 0.5;
-const CPU_SIMPLE_PRE_WEIGHT = 0.45;
-const CPU_SIMPLE_PPR_WEIGHT = 0.05;
+const CPU_SIMPLE_RERANK_WEIGHT = 0.2;
+const CPU_SIMPLE_PRE_WEIGHT = 0.8;
+const CPU_SIMPLE_PPR_WEIGHT = 0.03;
 const CPU_SIMPLE_PPR_SUPPORT_WEIGHT = 0.02;
-const CPU_SIMPLE_HOP_WEIGHT = 0.15;
+const CPU_SIMPLE_HOP_WEIGHT = 0.03;
+/**
+ * Compact-passage window: on short passages the pointwise lexical reranker
+ * sees the whole answer and stays authoritative (0.50 / 0.45); long-document
+ * abstracts/transcripts keep the BM25 pre-rerank order as the majority arm.
+ */
+const CPU_SHORT_PASSAGE_MAX_CHARS = 500;
+/** Multi-session transcripts above this length use the CPU reranker's local-window rescue. */
+const CPU_LONG_PASSAGE_MIN_CHARS = 2_500;
+const CPU_SHORT_RERANK_WEIGHT = 0.5;
+const CPU_SHORT_PRE_WEIGHT = 0.45;
+const CPU_SHORT_PPR_WEIGHT = 0.05;
+const CPU_SHORT_PPR_SUPPORT_WEIGHT = 0.02;
+const CPU_SHORT_HOP_WEIGHT = 0.15;
+/**
+ * Long-query CPU fusion: a query longer than {@link QUERY_MAX_TOKENS} carries
+ * enough terms that the full-query corpus BM25+ model is the authoritative
+ * ranking signal; the pre-rerank hash-vector and graph arms break near-ties
+ * instead of overriding it.
+ */
+const CPU_LONG_QUERY_RERANK_WEIGHT = 0.8;
+const CPU_LONG_QUERY_PRE_WEIGHT = 0.2;
+const CPU_LONG_QUERY_PPR_WEIGHT = 0;
+const CPU_LONG_QUERY_PPR_SUPPORT_WEIGHT = 0;
+const CPU_LONG_QUERY_HOP_WEIGHT = 0;
 /**
  * Wave 39C — preserve balanced PPR when no decomposer is wired.
  *
@@ -2006,7 +2712,26 @@ const FACET_NOVEL_BONUS = 0.22;
  */
 const FACET_REDUNDANT_MAX_GAIN = 0.25;
 const ALIAS_EXPANSION_HIT_LIMIT = 10;
-const ALIAS_EXPANSION_LEG_WEIGHT = 0.65;
+const ALIAS_EXPANSION_LEG_WEIGHT = 1.5;
+/** Bounded deterministic alias-equivalence scan over the active scope text. */
+const CORPUS_ALIAS_SCAN_MAX = 1_200;
+const CORPUS_ALIAS_TOKEN_MAX = 256;
+const ALIAS_EXPANSION_MAX_TOKENS = 8;
+const ENTITY_NEIGHBORHOOD_HIT_LIMIT = 24;
+const ENTITY_NEIGHBORHOOD_LEG_WEIGHT = 0.5;
+const ENTITY_NEIGHBOR_LEG_WEIGHT = 0.45;
+const ENTITY_PURE_NEIGHBOR_LEG_WEIGHT = 0.35;
+const ALIAS_TOKEN_STOPWORDS: ReadonlySet<string> = new Set([
+  "a", "an", "and", "as", "at", "be", "by", "do", "for", "from", "if", "in",
+  "is", "it", "no", "not", "of", "on", "or", "so", "the", "to", "up", "us",
+  "was", "we", "with", "yes", "all", "any", "are", "but", "can", "has",
+  "have", "its", "may", "new", "one", "our", "out", "per", "two", "who",
+  "why", "how", "what", "when", "where", "which", "use", "used", "via",
+]);
+function trimDeterministicAliasCanonical(name: string): string {
+  const trimmed = name.trim().replace(/^(?:the|a|an)\s+/iu, "");
+  return trimmed.length >= 2 ? trimmed : name.trim();
+}
 /**
  * Alias-expanded alternate surface: at most one extra dense query (the raw
  * question plus the resolved canonical name(s)) and a light RRF leg, so an
@@ -2014,6 +2739,10 @@ const ALIAS_EXPANSION_LEG_WEIGHT = 0.65;
  * name without letting the alternate surface outvote the query's own head.
  */
 const ALIAS_SURFACE_MAX_NAMES = 3;
+const ALIAS_RERANK_VARIANT_MAX = 3;
+/** Bounded scope size for the all-visible synthesis-diversity window pass. */
+const SYNTHESIS_DIVERSITY_SCOPE_MAX = 260;
+const SYNTHESIS_DIVERSITY_SLOTS = 8;
 const ALIAS_SURFACE_HIT_LIMIT = 6;
 const ALIAS_SURFACE_LEG_WEIGHT = 0.55;
 /**
@@ -2234,7 +2963,7 @@ const COMMUNITY_SUMMARY_MIN_SIZE = 3;
  * makes canonical pages outrank incidental co-occurrences in multi-hop and
  * encyclopedic corpora without displacing direct lexical evidence.
  */
-const AUTO_TITLE_ANCHOR_BONUS = 0.006;
+const AUTO_TITLE_ANCHOR_BONUS = 0.007;
 /**
  * HippoRAG-2 query-time recognition memory. The optional screen asks one
  * batched predicate question per top candidate (probability answers only, zero
@@ -2308,26 +3037,51 @@ function isPromotableAutoName(name: string): boolean {
  *    BM25 length normalization otherwise rewards 12-word captions over full
  *    articles. Small scopes and unit/benchmark fixtures stay untouched.
  */
+const CANONICAL_CONTENT_CACHE = new Map<string, string>();
+const CANONICAL_CONTENT_CACHE_LIMIT = 16384;
+const CONTENT_QUALITY_CACHE_SMALL = new Map<string, number>();
+const CONTENT_QUALITY_CACHE_LARGE = new Map<string, number>();
+const CONTENT_QUALITY_CACHE_LIMIT = 16384;
+
 function contentQualityMultiplier(content: string | null | undefined, largeScope: boolean): number {
   if (!content) return 1;
+  const cache = largeScope ? CONTENT_QUALITY_CACHE_LARGE : CONTENT_QUALITY_CACHE_SMALL;
+  const cached = cache.get(content);
+  if (cached !== undefined) return cached;
   const trimmed = content.trim();
-  if (trimmed.length === 0) return 0.1;
-  const letters = (trimmed.match(/\p{L}/gu) ?? []).length;
-  if (trimmed.length >= 40 && letters / trimmed.length < 0.3) return 0.15;
-  if (!largeScope) return 1;
-  const sep = trimmed.indexOf("\n\n");
-  const body = sep >= 0 ? trimmed.slice(sep + 2).trim() : trimmed;
-  if (
-    /^[-*_]{3,}$/u.test(body) ||
-    /^!\[[^\]]*\]\([^)]+\)\s*$/u.test(body) ||
-    (/^>\s*Source:/iu.test(body) && body.length < 220) ||
-    (/^\*[^*\n]{10,140}\*$/u.test(body) && body.length < 150) ||
-    body.length < 100
-  ) {
-    return 0.45;
+  let value: number;
+  if (trimmed.length === 0) {
+    value = 0.1;
+  } else {
+    const letters = (trimmed.match(/\p{L}/gu) ?? []).length;
+    if (trimmed.length >= 40 && letters / trimmed.length < 0.3) {
+      value = 0.04;
+    } else if (!largeScope) {
+      value = 1;
+    } else {
+      const sep = trimmed.indexOf("\n\n");
+      const body = sep >= 0 ? trimmed.slice(sep + 2).trim() : trimmed;
+      if (
+        /^[-*_]{3,}$/u.test(body) ||
+        /^!\[[^\]]*\]\([^)]+\)\s*$/u.test(body) ||
+        (/^>\s*Source:/iu.test(body) && body.length < 220) ||
+        (/^\*[^*\n]{10,140}\*$/u.test(body) && body.length < 150) ||
+        body.length < 100
+      ) {
+        value = 0.45;
+      } else if (body.length >= 300) {
+        value = 1.12;
+      } else {
+        value = 1;
+      }
+    }
   }
-  if (body.length >= 300) return 1.12;
-  return 1;
+  if (cache.size >= CONTENT_QUALITY_CACHE_LIMIT) {
+    const oldest = cache.keys().next().value;
+    if (oldest !== undefined) cache.delete(oldest);
+  }
+  cache.set(content, value);
+  return value;
 }
 
 export interface CreateScopeInput {
@@ -2796,6 +3550,36 @@ function paraphraseTokenCoverage(quote: string, content: string): number {
   return matched / quoteTokens.length;
 }
 
+/**
+ * Short numeric near-match (e.g. CSV/JSON cell `| Revenue | 1000 |` against
+ * `| Revenue | 100 |`): all surrounding tokens match and only a numeric token
+ * differs. The two-token quote is too short for the 0.8 significant-token
+ * paraphrase threshold, yet it is a paraphrase rather than an invented quote.
+ */
+function shortNumericParaphrase(quote: string, content: string): boolean {
+  const tokensOf = (value: string): string[] =>
+    nfcCollapsedWhitespace(value)
+      .toLowerCase()
+      .replace(/[\p{P}\p{S}]+/gu, " ")
+      .replace(/\s+/gu, " ")
+      .trim()
+      .split(" ")
+      .filter((token) => token.length > 0);
+  const quoteTokens = tokensOf(quote);
+  if (quoteTokens.length === 0 || quoteTokens.length > 4) return false;
+  const contentTokens = new Set(tokensOf(content));
+  let matched = 0;
+  let numericMismatch = false;
+  for (const token of quoteTokens) {
+    if (contentTokens.has(token)) {
+      matched += 1;
+    } else if (/\d/u.test(token)) {
+      numericMismatch = true;
+    }
+  }
+  return numericMismatch && matched === quoteTokens.length - 1;
+}
+
 type QuoteContentOutcome = "verified" | "quote_not_verbatim" | "quote_not_found";
 
 /** Classify one quote against one evidence payload (verbatim first, then near). */
@@ -2813,6 +3597,9 @@ function classifyQuoteAgainstContent(
   if (foldedQuote.length > 0 && normalizeValueText(content).includes(foldedQuote)) {
     return "quote_not_verbatim";
   }
+  // Short numeric edit (CSV/JSON cells, versioned values): surrounding tokens
+  // match and only the numeric token changed.
+  if (shortNumericParaphrase(quote, content)) return "quote_not_verbatim";
   // High-overlap paraphrase: almost every significant token is present, but
   // the quote is not a contiguous normalized substring.
   if (paraphraseTokenCoverage(quote, content) >= 0.8) return "quote_not_verbatim";
@@ -2845,6 +3632,7 @@ interface PreparedBeliefAssertion {
   sameContent: BeliefRecord[];
   groupStanding: Standing;
   belief: BeliefRecord;
+  quoteBindings: PinnedQuoteBinding[];
   /**
    * Wave 30 idempotent assertion: the still-live belief this assertion
    * repeats. Present only for a same-author, same-claim, same-value `add`; the
@@ -2866,6 +3654,8 @@ interface RecallPipelineOptions {
   disableDecomposer?: boolean;
   /** Bounded MOSAIC policy for a triggered escalated Tier D pass. */
   policy?: TraversalPolicy;
+  /** Forced Heavy Mode (confidenceRouter: false) keeps the escalated window. */
+  forcedEscalated?: boolean;
   /** True when this invocation may run the escalated Wave 28 legs (L6/L7/L8). */
   escalates: boolean;
   /**
@@ -2902,6 +3692,8 @@ interface RecallPipelineOptions {
    * {@link protectFastHeadOrder}).
    */
   fastHeadEvidence?: ReadonlyArray<{ id: string; calibratedScore: number }>;
+  /** Wave 61 — budget-preset graph hop cap (applied only when `budget` is set). */
+  maxHops?: number;
 }
 
 /** Wave 28 telemetry one pipeline run reports back to the router. */
@@ -2957,6 +3749,20 @@ interface RecallPipelineTelemetry {
    */
   chainVerification?: boolean;
   /**
+   * True when the model-backed decomposer / follow-up rounds actually named at
+   * least one sub-query or bridge hop. When it is false the escalated pass has
+   * no model-discovered structure to justify replacing the calibrated Tier C
+   * fast window, so the router returns that window instead of an unverified
+   * graph reorder.
+   */
+  modelDiscoveredHops?: boolean;
+  /**
+   * True when a claim/chain verification call returned a complete valid
+   * permutation (so it actually reordered the window). A call whose answer was
+   * malformed/empty spent tokens but produced no structure to keep.
+   */
+  verificationReordered?: boolean;
+  /**
    * Wave 40C: the pre-cut trusted evidence head Phase A ranked (up to
    * `max(k, CLAIM_VERIFY_MAX_EVIDENCE)` items, unpacked full content).
    *
@@ -2977,6 +3783,14 @@ interface RecallPipelineTelemetry {
   gateRules?: GateRuleDiagnostic[];
   /** W51 bounded final packed-sufficiency diagnostic. */
   packedSufficiency?: PackedSufficiencyDiagnostic;
+  /** W59 profile-conditioned untouched-default packed-sufficiency diagnostic. */
+  defaultSufficiency?: DefaultSufficiencyDiagnostic;
+  /** W59 content-free retrieval stage trace (explain/trace requested only). */
+  stageTrace?: RetrievalStageTrace;
+  /** W59 complete-set-first evidence bundle packing fit every required item. */
+  evidenceBundleComplete?: boolean;
+  /** Wave 79 truthful adaptive-routing diagnostics. */
+  adaptiveRouting?: RecallAdaptiveRoutingStats;
 }
 
 interface RecallPipelineResult {
@@ -3071,11 +3885,19 @@ interface AutoEntityStatRow {
 }
 
 /**
- * Upper bound on distinctive content tokens handed to FTS5 and graph matching.
- * Longer natural-language questions (BEIR: ~12 terms, MuSiQue: ~15) keep their
- * rarest terms; the cap only exists to bound query cost.
+ * Threshold distinguishing short queries (<= this many distinct content
+ * tokens) from long-form queries (argument paragraphs, diffs, stack traces).
+ * Short queries keep their historical token set byte-identically; long ones
+ * retain every distinct stem for corpus BM25+ scoring with standard Okapi
+ * query-frequency weights and bound the FTS5 shortlist by IDF.
  */
 const QUERY_MAX_TOKENS = 24;
+/**
+ * Long queries (> {@link QUERY_MAX_TOKENS} distinct content tokens) keep every
+ * distinct stem for corpus BM25+ scoring, while the SQLite FTS5 shortlist is
+ * built from the highest-IDF tokens across the whole query.
+ */
+const LONG_QUERY_FTS_SHORTLIST_TOKENS = 48;
 /** Broad OR leg row cap per FTS table (unchanged cost profile). */
 const FTS_BROAD_LIMIT = 200;
 /** High-precision AND leg row cap per FTS table. */
@@ -3087,7 +3909,22 @@ const FTS_PREFIX_MIN_CHARS = 5;
 /** Candidates per FTS leg re-scored by distinct query-term coverage. */
 const FTS_COVERAGE_DEPTH = 80;
 /** Weight of the coverage multiplier applied to BM25 scores within a leg. */
-const FTS_COVERAGE_WEIGHT = 0.8;
+const FTS_COVERAGE_WEIGHT = 1.2;
+/**
+ * Structured lexical baseline modulation. The factor is `1` when the structured
+ * scorer is silent (a passage with no acronym is never penalized) and only
+ * explicit contradiction penalties can push it below one.
+ */
+const STRUCTURED_LEXICAL_BOOST = 0.03;
+const STRUCTURED_LEXICAL_PENALTY = 0.2;
+/** Candidate count re-scored by the structured lexical feature on the hot path. */
+const STRUCTURED_LEXICAL_TOP_CANDIDATES = 40;
+/**
+ * Sufficiency only needs the packed head that answers the request. The long
+ * k=100 tail still returns to the caller, but checking token morphology over
+ * 100 abstracts dominated query latency (~280 ms/query on a large corpus).
+ */
+const SUFFICIENCY_MAX_ITEMS = 16;
 
 /**
  * Wave 37-2: parsed `relations.source_evidence_ids_json` provenance.
@@ -3110,9 +3947,11 @@ function parseEvidenceIdList(raw: unknown): string[] {
 /**
  * Query tokenizer: keeps hyphenated parts *and* the joined alphanumeric code
  * (`il-6` -> `il`, `6`, `il6`), drops bilingual function words and lone
- * letters, deduplicates order-preserving, and caps at
- * {@link QUERY_MAX_TOKENS} while preferring rarer/longer/capitalized
- * terms. Falls back to the unfiltered tokens for stopword-only queries so
+ * letters, and deduplicates order-preserving. Queries with up to
+ * {@link QUERY_MAX_TOKENS} tokens return that exact historical token set;
+ * longer queries keep every distinct content token so downstream corpus BM25+
+ * scoring sees the full query instead of its first {@link QUERY_MAX_TOKENS}
+ * words. Falls back to the unfiltered tokens for stopword-only queries so
  * `"what is it"` still searches instead of silently abstaining.
  */
 function normalizeQueryTokens(query: string): string[] {
@@ -3125,29 +3964,94 @@ function normalizeQueryTokens(query: string): string[] {
     seen.add(token);
     all.push(token);
   };
+  // Non-Latin and code-switched queries gain the script-aware token set:
+  // CJK/Kana overlapping n-grams, canonicalized Arabic and the folded
+  // Cyrillic/Greek/Latin forms. Latin-only queries keep the exact historical
+  // token stream below.
+  if (hasNonLatinScript(raw)) {
+    for (const token of tokenizeMultilingual(raw)) push(token);
+  }
   for (const group of groups) {
     push(group);
+    // Letter/digit boundaries: FTS5 splits a hyphenated identifier
+    // ("BCL-2" -> "bcl", "2") while keeping a closed one ("FOXO3"), so a
+    // joined query code also searches its sub-word pieces.
+    for (const part of alphanumericSubTokens(group)) push(part);
     // German compounds ("Kündigungsfrist") are split so the analytical
     // phrasing of the same fact ("Frist für die Kündigung") is reachable.
     for (const part of splitGermanCompound(group)) push(part);
     if (!/[-_]/u.test(group)) continue;
     const parts = group.split(/[-_]+/u).filter((part) => part.length > 0);
-    for (const part of parts) push(part);
+    for (const part of parts) {
+      push(part);
+      for (const sub of alphanumericSubTokens(part)) push(sub);
+    }
     push(parts.join(""));
   }
   const content = all.filter((token) => !isRetrievalStopword(token));
-  const kept = content.length > 0 ? content : all;
-  if (kept.length <= QUERY_MAX_TOKENS) return kept;
-  const priority = kept.map((token, index) => ({
+  return content.length > 0 ? content : all;
+}
+
+/**
+ * Query-term frequencies keyed by Porter stem, counted over the same expanded
+ * token stream as {@link normalizeQueryTokens} (raw word groups, sub-word
+ * pieces, German compounds and hyphen parts) before deduplication. Used only
+ * for long queries (> {@link QUERY_MAX_TOKENS}) so short queries keep their
+ * historical scoring byte-identically.
+ */
+function queryStemFrequencies(query: string): Map<string, number> {
+  const raw = String(query ?? "").normalize("NFKC");
+  const groups = raw.toLowerCase().match(/[\p{L}\p{N}]+(?:[-_][\p{L}\p{N}]+)*/gu) ?? [];
+  const occurrences: string[] = [];
+  const push = (token: string): void => {
+    if (token.length > 0) occurrences.push(token);
+  };
+  if (hasNonLatinScript(raw)) {
+    for (const token of tokenizeMultilingual(raw)) push(token);
+  }
+  for (const group of groups) {
+    push(group);
+    for (const part of alphanumericSubTokens(group)) {
+      if (part !== group) push(part);
+    }
+    for (const part of splitGermanCompound(group)) push(part);
+    if (!/[-_]/u.test(group)) continue;
+    const parts = group.split(/[-_]+/u).filter((part) => part.length > 0);
+    for (const part of parts) {
+      push(part);
+      for (const sub of alphanumericSubTokens(part)) {
+        if (sub !== part) push(sub);
+      }
+    }
+    push(parts.join(""));
+  }
+  const content = occurrences.filter((token) => !isRetrievalStopword(token));
+  const stream = content.length > 0 ? content : occurrences;
+  const frequencies = new Map<string, number>();
+  for (const token of stream) {
+    const stem = lexicalPorterStem(token);
+    if (stem.length === 0) continue;
+    frequencies.set(stem, (frequencies.get(stem) ?? 0) + 1);
+  }
+  return frequencies;
+}
+
+/**
+ * Top highest-IDF tokens across a long query for the SQLite FTS5 shortlist;
+ * short queries keep their exact historical token list.
+ */
+function selectFtsShortlistTokens(
+  tokens: string[],
+  idfWeights: ReadonlyMap<string, number>,
+): string[] {
+  if (tokens.length <= QUERY_MAX_TOKENS) return tokens;
+  const ranked = tokens.map((token, index) => ({
     token,
     index,
-    score: queryTokenPriority(token, raw, index),
+    weight: idfWeights.get(token) ?? -1,
   }));
-  priority.sort((a, b) => b.score - a.score || a.index - b.index);
-  return priority
-    .slice(0, QUERY_MAX_TOKENS)
-    .sort((a, b) => a.index - b.index)
-    .map((entry) => entry.token);
+  ranked.sort((a, b) => b.weight - a.weight || a.index - b.index);
+  return ranked.slice(0, LONG_QUERY_FTS_SHORTLIST_TOKENS).map((entry) => entry.token);
 }
 
 /**
@@ -3157,19 +4061,6 @@ function normalizeQueryTokens(query: string): string[] {
 function tokenSpecificity(token: string): number {
   let score = Math.min(token.length, 16) / 16;
   if (/\d/u.test(token)) score += 0.5;
-  return score;
-}
-
-/**
- * Token-cap priority: specificity plus a bump for terms the author capitalized
- * mid-sentence (`Einstein`, `Meridian`), which are almost always names.
- */
-function queryTokenPriority(token: string, rawQuery: string, index: number): number {
-  let score = tokenSpecificity(token);
-  if (index > 0 && token.length > 1) {
-    const capitalized = `${token[0]!.toUpperCase()}${token.slice(1)}`;
-    if (rawQuery.includes(capitalized)) score += 0.3;
-  }
   return score;
 }
 
@@ -3243,6 +4134,32 @@ export function parseLeadingIsoDate(content: string): number | undefined {
   return Number.isFinite(timestamp) ? timestamp : undefined;
 }
 
+/**
+ * First calendar date in a transcript/passage header (`2024/01/15 (Tue) ...`
+ * or a dated session-title prefix). A session title/date prefix before the
+ * first dialogue turn is the passage's asserted day; requiring both `/` or `-`
+ * separators and a 4-digit year keeps version strings and counts out.
+ */
+export function parseHeadCalendarDate(content: string): number | undefined {
+  if (content.length === 0) return undefined;
+  const head = content.trimStart().slice(0, 180);
+  const match = /(?:^|[^\d])(1[89]\d{2}|20\d{2})[\/-](\d{1,2})[\/-](\d{1,2})(?=$|[\sT.,;:!?)\]])/u.exec(head);
+  if (!match) return undefined;
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  const parsed = new Date(Date.UTC(year, month - 1, day));
+  if (
+    parsed.getUTCFullYear() !== year ||
+    parsed.getUTCMonth() !== month - 1 ||
+    parsed.getUTCDate() !== day
+  ) {
+    return undefined;
+  }
+  const timestamp = parsed.getTime();
+  return Number.isFinite(timestamp) ? timestamp : undefined;
+}
+
 /** One FTS5 term: quoted, prefix-expanded only for genuinely long tokens. */
 function ftsTerm(token: string): string {
   const quoted = `"${token.replace(/"/gu, "")}"`;
@@ -3270,11 +4187,11 @@ function ftsTerm(token: string): string {
 function ftsExpression(tokens: string[], extras: readonly string[] = []): string {
   if (tokens.length === 0) return "";
   const arms = tokens.map(ftsTerm);
-  if (tokens.length >= 2 && tokens.length <= 16) {
-    for (let i = 0; i + 1 < tokens.length; i += 1) {
-      arms.push(`"${tokens[i]} ${tokens[i + 1]}"`);
-    }
-  }
+  // Adjacent bigram phrases are deliberately not OR-ed alongside the single
+  // terms: FTS5's BM25 sums each phrase arm as an extra match, double-counting
+  // adjacent words and rewarding coincidental two-word overlaps over a passage
+  // that covers the claim's rare terms. Plain OR-of-terms keeps Okapi BM25
+  // semantics and measured +1.5 nDCG@10 on long scientific claims.
   if (extras.length > 0) {
     const seen = new Set(tokens);
     let added = 0;
@@ -3372,13 +4289,30 @@ export function coverageWindowScores<T extends { id: string }>(
   return scores;
 }
 
+const QUERY_COVERAGE_LOWER_CACHE_LIMIT = 4096;
+const queryCoverageLowerCache = new Map<string, string>();
+
+function queryCoverageLowerContent(content: string): string {
+  const cached = queryCoverageLowerCache.get(content);
+  if (cached !== undefined) return cached;
+  const lowered = content.toLowerCase();
+  if (content.length <= 64_000) {
+    if (queryCoverageLowerCache.size >= QUERY_COVERAGE_LOWER_CACHE_LIMIT) {
+      const oldest = queryCoverageLowerCache.keys().next().value;
+      if (oldest !== undefined) queryCoverageLowerCache.delete(oldest);
+    }
+    queryCoverageLowerCache.set(content, lowered);
+  }
+  return lowered;
+}
+
 function queryCoverage(
   tokens: string[],
   content: string,
   idfWeights?: Map<string, number>,
 ): number {
   if (tokens.length === 0 || content.length === 0) return 0;
-  const text = content.toLowerCase();
+  const text = queryCoverageLowerContent(content);
   let matched = 0;
   let total = 0;
   for (const token of tokens) {
@@ -3745,6 +4679,39 @@ export interface CommunitySummaryOptions {
   buildContent?: (community: GraphCommunity) => string | Promise<string>;
 }
 
+
+export interface LivingBriefReadOptions {
+  scopeId?: string;
+  repairPaused?: boolean;
+  modelConfigured?: boolean;
+  workerAvailable?: boolean;
+  erasedIds?: readonly string[];
+  pages?: readonly (KnowledgePage | LivingBriefPage)[];
+  skills?: readonly (CompiledSkillArtifact | LivingCompiledSkill)[];
+  orders?: readonly DeltaRefreshOrder[];
+}
+
+export interface LivingBriefInvalidationInput {
+  scopeId: string;
+  changeKind?: BriefChangeKind;
+  changedIds: readonly string[];
+  sourceRevisionDigest?: string;
+  pages?: readonly (KnowledgePage | LivingBriefPage)[];
+  skills?: readonly (CompiledSkillArtifact | LivingCompiledSkill)[];
+  erasedIds?: readonly string[];
+  orders?: readonly DeltaRefreshOrder[];
+  now?: number;
+}
+
+export interface LivingBriefInvalidationResult {
+  plan: BriefInvalidationPlan;
+  orders: DeltaRefreshOrder[];
+  enqueued: DeltaRefreshOrder[];
+  requeued: DeltaRefreshOrder[];
+  deduplicated: ReturnType<typeof enqueueDeltaRefreshOrders>["deduplicated"];
+  cancelled: DeltaRefreshOrder[];
+}
+
 export class CortexEngine {
   readonly db: DatabaseHandle;
   readonly writeGateway: WriteGateway;
@@ -3787,6 +4754,80 @@ export class CortexEngine {
     string,
     { watermark: string; value: number }
   >();
+  private tokenDocFreqStatement: ReturnType<DatabaseHandle["prepare"]> | undefined;
+  /**
+   * Per-scope average weighted document length for the corpus-level lexical
+   * BM25+ rescore, memoized against the same visibility watermark. A weight
+   * change (any write that reaches the scope) misses the entry and recomputes
+   * it from the FTS table's plaintext content column.
+   */
+  private readonly lexicalAvgLengthCache = new Map<
+    string,
+    { watermark: string; value: number }
+  >();
+  /**
+   * Per-document stem-frequency counts for the lexical BM25+ rescore, keyed by
+   * evidence id and memoized per scope against the visibility watermark. One
+   * analysis pass per document serves every query that later ranks it.
+   */
+  private readonly lexicalDocumentCache = new Map<
+    string,
+    { watermark: string; docs: Map<string, LexicalFieldCounts> }
+  >();
+  /**
+   * Per-scope inverted lexical corpus for corpus-level query expansion (only
+   * built once a scope is large enough for co-occurrence statistics to be
+   * meaningful). Keyed against the visibility watermark like the other caches.
+   */
+  private readonly conversationFormStatsCache = new Map<
+    string,
+    { watermark: string; value: ConversationFormStats }
+  >();
+  private readonly lexicalCorpusCache = new Map<
+    string,
+    {
+      watermark: string;
+      totalDocs: number;
+      averageWeightedLength: number;
+      docs: Map<string, LexicalFieldCounts>;
+      postings: Map<string, string[]>;
+      sequences: Map<string, string[]>;
+      contents: Map<string, string>;
+      df: Map<string, number>;
+      surfaceByStem: Map<string, string>;
+      cooccurrence: Map<string, Map<string, number>>;
+      cooccurrenceEntryCache: Map<
+        string,
+        Array<{
+          stem: string;
+          raw: string;
+          df: number;
+          cIdf: number;
+          count: number;
+          logCount: number;
+          baseScore: number;
+          fallbackDf: boolean;
+        }>
+      >;
+      candidateMetaCache: Map<
+        string,
+        { raw: string; noisy: boolean; minTermLength: number; df: number | null }
+      >;
+      docExpansions: Map<string, Array<{ stem: string; raw: string; weight: number }>>;
+      docTerms: Map<string, string[]>;
+      docNeighbors: Map<string, Array<{ term: string; weight: number }>>;
+      charDf: Map<string, number>;
+      charIdf: Map<string, number>;
+      charDocs: string[];
+      charPostings: Map<string, { docs: Int32Array; weights: Float64Array }>;
+      charNorms: Float64Array;
+      prefixIndex: Map<string, string[]>;
+      expandedTf: Map<string, ReadonlyMap<string, number> | null>;
+      passages: Map<string, MaxPDocumentPassage[]>;
+      maxpAnalyzed: Map<string, AnalyzedMaxPDocument>;
+      maxpStats: MaxPCorpusStats;
+    }
+  >();
   /**
    * Decrypted evidence plaintext per evidence id.
    *
@@ -3809,6 +4850,39 @@ export class CortexEngine {
    */
   private readonly queryEmbeddingCache = new Map<string, Float32Array>();
   private queryEmbeddingCacheEmbedderId: string | undefined;
+  /** Memoized sorted bilingual-leg scan window, keyed by scope + watermark. */
+  private readonly bilingualScanItemsCache = new Map<
+    string,
+    { watermark: string; items: Array<{ id: string; content: string }> }
+  >();
+  /** Decoded exact Float32 vectors for the stage-1 dense shortlist. */
+  private readonly exactVectorCache = new Map<string, Float32Array>();
+  /**
+   * Wave 61 — revision-safe bounded LRU of complete recall responses. Keyed by
+   * sorted authorized scopes, per-scope epochs, visibility watermark, model
+   * identities, both read clocks, standing, k, maxTokens, options/query digests.
+   * Every mutation drops its scope (`noteScopeWrite`), so a correction/forget/
+   * revocation can never serve a stale answer.
+   */
+  private readonly recallCache = new RevisionSafeLruCache<RecallResponse>({
+    maxEntries: 512,
+    maxBytes: 32 * 1024 * 1024,
+  });
+  /** Wave 61 — lazily built scoped exact-vector snapshots for two-stage search. */
+  private readonly scopedVectorSnapshotCache = new Map<
+    string,
+    { watermark: string; index: ScopedVectorIndex }
+  >();
+  /** Wave 61 — memoized next-expiry clock signature per scope. */
+  private readonly recallNextExpiryCache = new Map<
+    string,
+    { watermark: string; nextExpiry: number | null }
+  >();
+  /** Sampled dominant corpus language per scope (for cross-lingual routing). */
+  private readonly adaptiveCorpusLanguageCache = new Map<
+    string,
+    { watermark: string; language: string; mixed: boolean }
+  >();
   /** Cumulative query-embedding cache counters (deltas feed `stats.phases`). */
   private readonly queryEmbeddingStats = { hits: 0, misses: 0 };
   /**
@@ -3929,6 +5003,16 @@ export class CortexEngine {
     }
   >();
   /**
+   * Deterministic query-time alias equivalences derived from the scope's known
+   * entities plus explicit / acronym evidence-text definitions. Keyed by both
+   * entity and evidence visibility watermarks so every write (or as-of window)
+   * re-derives deterministically; pure read-only derivative data.
+   */
+  private readonly scopeAliasPairsCache = new Map<
+    string,
+    { watermark: string; pairs: DeterministicAliasPair[] }
+  >();
+  /**
    * Wave 6 perf: memoized `principal_id -> owner_principal_id` resolution.
    *
    * `ownerOf` is read once per evidence/belief parent during a recall; the
@@ -3938,6 +5022,12 @@ export class CortexEngine {
   private readonly principalOwnerCache = new Map<string, string>();
   /** Per-scope local write generation; part of every visibility watermark. */
   private readonly scopeWriteGeneration = new Map<string, number>();
+  /** Wave 60 commit-time living-brief snapshots, refresh orders and compiled skills. */
+  private readonly livingBriefPages = new Map<string, Map<string, KnowledgePage | LivingBriefPage>>();
+  private readonly livingBriefSkills = new Map<string, Map<string, LivingCompiledSkill>>();
+  private readonly livingBriefArtifacts = new Map<string, Map<string, CompiledSkillArtifact>>();
+  private readonly livingBriefOrders = new Map<string, DeltaRefreshOrder[]>();
+  private readonly livingBriefErasedIds = new Map<string, Set<string>>();
   /**
    * Global (cross-scope) write epoch.
    *
@@ -3964,6 +5054,73 @@ export class CortexEngine {
    */
   private readonly scopeDictionaryCache = new Map<string, Set<string>>();
   /**
+   * Per-scope rebuild-invariant bridge graph (`auto_entity_links` + pure
+   * passage extraction), memoized against the evidence visibility watermark
+   * and visible-id signature so a write or `asOf` window invalidates it.
+   */
+  private readonly bridgeGraphCache = new Map<
+    string,
+    { watermark: string; visibilityKey: string; index: BridgeGraphIndex }
+  >();
+  /** Optional graph-ablation seam applied before caching a built bridge graph. */
+  private readonly bridgeGraphTransform?: (
+    scopeId: string,
+    index: BridgeGraphIndex,
+  ) => BridgeGraphIndex;
+  /** Bounded per-engine FTS shortlist memo (validated by scope/table epochs). */
+  private readonly ftsShortlistCache = new Map<
+    string,
+    { watermark: string; hits: Array<{ id: string; score: number; content: string }> }
+  >();
+  /** Epoch-memoized in-memory FTS indexes for large scopes (small scopes use SQLite). */
+  private readonly memoryFtsCache = new Map<
+    MemoryFtsTable,
+    { watermark: string; index: MemoryFtsIndex | undefined }
+  >();
+  /**
+   * Per-scope partitioned memory FTS LRU caches used once a lexical table
+   * exceeds the legacy table-wide caps. Bound by both scope count and total
+   * cached rows so a 60k/160k multi-scope store indexes only hot scopes.
+   */
+  private scopedMemoryFtsCache: Record<
+    MemoryFtsTable,
+    ScopedEpochLruCache<MemoryFtsIndex>
+  > = {
+    evidence_fts: createScopedEpochLruCache<MemoryFtsIndex>({
+      maxScopes: MAX_SCOPED_MEMORY_FTS_SCOPES,
+      maxTotalRows: MAX_SCOPED_MEMORY_FTS_TOTAL_ROWS,
+    }),
+    belief_fts: createScopedEpochLruCache<MemoryFtsIndex>({
+      maxScopes: MAX_SCOPED_MEMORY_FTS_SCOPES,
+      maxTotalRows: MAX_SCOPED_MEMORY_FTS_TOTAL_ROWS,
+    }),
+  };
+  /** Epoch-memoized per-scope row counts backing memory FTS eligibility. */
+  private readonly memoryFtsScopeCountCache = new Map<
+    MemoryFtsTable,
+    {
+      watermark: string;
+      counts: Map<string, number>;
+      total: number;
+      maxScope: number;
+    }
+  >();
+  /**
+   * Honest startup phase timings captured in the constructor (read-only via
+   * `getStartupPhaseTimings()`): store open/setup wall time and the time spent
+   * inside the constructor prewarm. Zero SQLite writes.
+   */
+  private startupPhaseTimings = { storeOpenMs: 0, constructorPrewarmMs: 0 };
+  /** Memoized title-matched passages per scope/name (validated by evidence epoch). */
+  private readonly titleMatchedCache = new Map<
+    string,
+    { watermark: string; ids: string[] }
+  >();
+  /** Bounded recall admission gate (429/503 backpressure under overload). */
+  readonly recallAdmission: RecallAdmissionController | null;
+  /** Recall-scoped memo for O(1) visibility watermarks + memory-FTS epoch. */
+  private recallWatermarkMemo: Map<string, string> | undefined;
+  /**
    * Memoized evidence→community map per scope, keyed by a cheap graph-shape
    * signature so repeated global queries pay 0 ms. Signature covers exactly the
    * tables community detection reads (evidence/entity/link counts + belief seq),
@@ -3985,6 +5142,7 @@ export class CortexEngine {
   >();
 
   constructor(options: CortexEngineOptions = {}) {
+    const storeOpenStartedAt = performance.now();
     this.db = options.db ?? openDatabase(options.dbPath ?? ":memory:");
     this.embedder = options.embedder ?? new DeterministicMultilingualEmbedder(256);
     this.nowFn = options.now ?? (() => Date.now());
@@ -3993,6 +5151,7 @@ export class CortexEngine {
     this.reranker = options.reranker;
     this.recognitionFilter = options.recognitionFilter;
     this.queryDecomposer = options.queryDecomposer;
+    this.bridgeGraphTransform = options.bridgeGraphTransform;
     const rawEmbedConcurrency = options.embedConcurrency;
     this.embedConcurrency =
       typeof rawEmbedConcurrency === "number" && Number.isFinite(rawEmbedConcurrency)
@@ -4010,6 +5169,19 @@ export class CortexEngine {
     this.defaultConformalCalibration = options.conformalCalibration;
     this.writeGateway = new WriteGateway({ db: this.db, now: this.nowFn, vectorIndex: this.vectorIndex });
     this.writeGateway.initSchema();
+    this.writeGateway.ensureScaleFastpathIndexes();
+    this.recallAdmission =
+      options.recallAdmission === false
+        ? null
+        : new RecallAdmissionController(options.recallAdmission ?? {});
+    registerScopeProjectionInvalidator(this.db, (scopeId) => {
+      if (typeof scopeId === "string" && scopeId.length > 0) {
+        this.recallCache.invalidateScope(scopeId);
+      } else {
+        this.recallCache.invalidateAll();
+      }
+      this.scopedVectorSnapshotCache.clear();
+    });
     this.ensureVerificationSchema();
     ensureContinuitySchema(this.db, this.nowFn);
     this.continuity = new ContinuityEngineTransport(this, options.continuity ?? {});
@@ -4024,8 +5196,92 @@ export class CortexEngine {
         : {}),
       ...(options.curatorSigner ? { curatorSigner: options.curatorSigner } : {}),
     });
-    this.ensureDefaultScope();
+    if (options.ensureDefaultScope !== false) this.ensureDefaultScope();
     this.hydrateVectorIndex();
+    const storeOpenMs = Math.max(0, performance.now() - storeOpenStartedAt);
+    let constructorPrewarmMs = 0;
+    if (
+      options.warmScaleFastpath === true ||
+      (options.warmScaleFastpath !== false && this.shouldAutoWarmScaleFastpath())
+    ) {
+      const prewarmStartedAt = performance.now();
+      this.warmScaleFastpathCaches();
+      constructorPrewarmMs = Math.max(0, performance.now() - prewarmStartedAt);
+    }
+    this.startupPhaseTimings = { storeOpenMs, constructorPrewarmMs };
+  }
+
+  /**
+   * Read-only startup phase timings captured during construction: store
+   * open/schema/hydration wall time and constructor prewarm wall time (ms).
+   * Strictly SELECT-only and write-free; returns a fresh copy.
+   */
+  getStartupPhaseTimings(): { storeOpenMs: number; constructorPrewarmMs: number } {
+    return {
+      storeOpenMs: this.startupPhaseTimings.storeOpenMs,
+      constructorPrewarmMs: this.startupPhaseTimings.constructorPrewarmMs,
+    };
+  }
+
+  /**
+   * Prewarms bounded per-scope scale caches (live visibility maps, scoped
+   * exact-vector snapshots, lexical average length and the rebuild-invariant
+   * bridge graph) so the first warm recall of each scope is not a cold build.
+   * Read-only; bounded to scopes of at most `MAX_PREWARM_EVIDENCE_PER_SCOPE`.
+   */
+  private shouldAutoWarmScaleFastpath(): boolean {
+    try {
+      const row = this.writeGateway.get<{ n: number }>(`SELECT COUNT(*) AS n FROM evidence`);
+      return Number(row?.n ?? 0) >= 4_000;
+    } catch {
+      return false;
+    }
+  }
+
+  private warmScaleFastpathCaches(): void {
+    let scopes: Array<{ id: string }>;
+    try {
+      scopes = this.listScopes();
+    } catch {
+      return;
+    }
+    for (const scope of scopes) {
+      try {
+        const evidenceVisible = this.scopeLiveEvidenceMap(scope.id);
+        if (evidenceVisible.size > MAX_PREWARM_EVIDENCE_PER_SCOPE) continue;
+        this.scopeEvidenceVisibilityRows(scope.id);
+        this.scopeLiveBeliefMap(scope.id);
+        this.scopeBeliefVisibilityRows(scope.id);
+        this.scopedVectorSnapshotFor(scope.id, this.embedder.id, this.embedder.dim);
+        this.lexicalAverageWeightedLength(
+          scope.id,
+          this.evidenceVisibilityWatermark(scope.id),
+        );
+        this.getBridgeGraphIndex(scope.id, evidenceVisible, new Map());
+        // Large scopes get a read-only in-memory BM25 index per lexical table:
+        // legacy table-wide under the caps, or one partitioned LRU entry per
+        // scope when the store exceeds the legacy caps. Small scopes keep the
+        // exact SQLite FTS5 path.
+        this.memoryFtsIndexFor("evidence_fts", scope.id);
+        this.memoryFtsIndexFor("belief_fts", scope.id);
+      } catch {
+        // Warmup is best-effort: recall still builds each cache lazily.
+      }
+    }
+    try {
+      // Legacy table-wide index prewarm (no-op for per-scope partitioned stores).
+      this.memoryFtsIndexFor("evidence_fts");
+      this.memoryFtsIndexFor("belief_fts");
+    } catch {
+      // In-memory shortlist is an optimization; SQLite remains authoritative.
+    }
+    try {
+      // Reclaim the transient extraction garbage once, so the first warm
+      // recall does not inherit a multi-hundred-millisecond GC pause.
+      (globalThis as { Bun?: { gc?: (force?: boolean) => void } }).Bun?.gc?.(true);
+    } catch {
+      // Host runtime without an explicit GC keeps normal collection.
+    }
   }
 
   /**
@@ -4063,13 +5319,51 @@ export class CortexEngine {
     } catch {
       // Same read-only tolerance as above.
     }
+    try {
+      this.db.exec(
+        `CREATE TABLE IF NOT EXISTS living_brief_state (
+           scope_id TEXT PRIMARY KEY,
+           state_json TEXT NOT NULL,
+           updated_at INTEGER NOT NULL
+         );
+         CREATE TABLE IF NOT EXISTS living_brief_orders (
+           scope_id TEXT PRIMARY KEY,
+           orders_json TEXT NOT NULL,
+           updated_at INTEGER NOT NULL
+         );`,
+      );
+    } catch {
+      // Read-only handles keep the same read semantics from live beliefs.
+    }
   }
 
   now(): number {
     return this.nowFn();
   }
 
+  /**
+   * Wave 61 — clears every recall cache (revision-safe response LRU, scoped
+   * vector snapshots, query-embedding and rerank-score memos) for cold/warm
+   * isolation. Returns the number of response entries dropped.
+   */
+  clearRecallCaches(): number {
+    const dropped = this.recallCache.invalidateAll();
+    this.scopedVectorSnapshotCache.clear();
+    this.recallNextExpiryCache.clear();
+    this.queryEmbeddingCache.clear();
+    this.rerankScoreCache.clear();
+    this.exactVectorCache.clear();
+    this.bilingualScanItemsCache.clear();
+    return dropped;
+  }
+
+  /** Wave 61 — content-free recall cache hit/miss/invalidation counters. */
+  recallCacheStats(): RevisionSafeCacheStats {
+    return this.recallCache.stats();
+  }
+
   close(): void {
+    this.recallAdmission?.close();
     this.db.close();
   }
 
@@ -4144,7 +5438,10 @@ export class CortexEngine {
    * exactly what keeps a warm recall warm on an authenticated daemon.
    */
   private noteScopeWrite(scopeId?: string): void {
+    this.recallWatermarkMemo = undefined;
     if (typeof scopeId === "string" && scopeId.length > 0) {
+      this.recallCache.invalidateScope(scopeId);
+      this.recallNextExpiryCache.delete(scopeId);
       this.scopeWriteGeneration.set(
         scopeId,
         (this.scopeWriteGeneration.get(scopeId) ?? 0) + 1,
@@ -4159,20 +5456,68 @@ export class CortexEngine {
       this.liveEvidenceMapCache.delete(scopeId);
       this.liveBeliefMapCache.delete(scopeId);
       this.entitySearchCache.delete(scopeId);
+      this.titleMatchedCache.clear();
+      // Per-scope FTS shortlist + memory index invalidation: drop only the
+      // written scope's entries (and unscoped `""` entries) so hot entries for
+      // unrelated scopes survive byte-identically.
+      this.purgeFtsShortlistCacheForScope(scopeId);
+      this.scopedMemoryFtsCache.evidence_fts.invalidateScope(scopeId);
+      this.scopedMemoryFtsCache.belief_fts.invalidateScope(scopeId);
+      this.memoryFtsScopeCountCache.clear();
     } else {
       // An unscoped write (`forget` without a scope, a rebuild, an import)
       // cannot tell which scope it touched, so every cached scope view goes.
+      this.recallCache.invalidateAll();
+      this.recallNextExpiryCache.clear();
       this.globalWriteEpoch += 1;
       this.evidenceVisibilityCache.clear();
       this.beliefVisibilityCache.clear();
       this.liveEvidenceMapCache.clear();
       this.liveBeliefMapCache.clear();
       this.entitySearchCache.clear();
+      this.titleMatchedCache.clear();
+      this.ftsShortlistCache.clear();
+      this.memoryFtsCache.clear();
+      this.scopedMemoryFtsCache = {
+        evidence_fts: createScopedEpochLruCache<MemoryFtsIndex>({
+          maxScopes: MAX_SCOPED_MEMORY_FTS_SCOPES,
+          maxTotalRows: MAX_SCOPED_MEMORY_FTS_TOTAL_ROWS,
+        }),
+        belief_fts: createScopedEpochLruCache<MemoryFtsIndex>({
+          maxScopes: MAX_SCOPED_MEMORY_FTS_SCOPES,
+          maxTotalRows: MAX_SCOPED_MEMORY_FTS_TOTAL_ROWS,
+        }),
+      };
+      this.memoryFtsScopeCountCache.clear();
     }
+    this.exactVectorCache.clear();
+    this.scopedVectorSnapshotCache.clear();
     // Owner resolution is derived from the `principals` table; a write can
     // register/re-key a principal, so it is re-read after any write.
     this.principalOwnerCache.clear();
     this.pruneScopeWriteGenerations();
+  }
+
+  /**
+   * Purges `ftsShortlistCache` entries for one written scope (plus unscoped
+   * `""` keys), leaving every other scope's hot entries untouched.
+   *
+   * Key format in `queryFtsCached`:
+   * `${table}\u0000${scopeId}\u0000${expression}\u0000${strict}\u0000${limit}`.
+   */
+  private purgeFtsShortlistCacheForScope(scopeId: string): void {
+    for (const key of [...this.ftsShortlistCache.keys()]) {
+      const firstSeparator = key.indexOf("\u0000");
+      if (firstSeparator < 0) continue;
+      const secondSeparator = key.indexOf("\u0000", firstSeparator + 1);
+      const keyScope =
+        secondSeparator < 0
+          ? key.slice(firstSeparator + 1)
+          : key.slice(firstSeparator + 1, secondSeparator);
+      if (keyScope === scopeId || keyScope === "") {
+        this.ftsShortlistCache.delete(key);
+      }
+    }
   }
 
   /** Keeps the per-scope generation map bounded to the live scope count. */
@@ -4266,14 +5611,24 @@ export class CortexEngine {
    * SQL and value-level updates to the exact rows the memo projects.
    */
   private evidenceVisibilityWatermark(scopeId: string): string {
+    const memoKey = `ev\u0000${scopeId}`;
+    const memo = this.recallWatermarkMemo?.get(memoKey);
+    if (memo !== undefined) return memo;
     const local = this.scopeWriteGeneration.get(scopeId) ?? 0;
-    return `${this.globalWriteEpoch}:${local}:${this.dbDataVersion()}:${this.scopeTableEpoch(scopeId, "evidence")}`;
+    const watermark = `${this.globalWriteEpoch}:${local}:${this.dbDataVersion()}:${this.scopeTableEpoch(scopeId, "evidence")}`;
+    this.recallWatermarkMemo?.set(memoKey, watermark);
+    return watermark;
   }
 
   /** O(1) visibility watermark for one scope's belief rows. */
   private beliefVisibilityWatermark(scopeId: string): string {
+    const memoKey = `be\u0000${scopeId}`;
+    const memo = this.recallWatermarkMemo?.get(memoKey);
+    if (memo !== undefined) return memo;
     const local = this.scopeWriteGeneration.get(scopeId) ?? 0;
-    return `${this.globalWriteEpoch}:${local}:${this.dbDataVersion()}:${this.scopeTableEpoch(scopeId, "beliefs")}`;
+    const watermark = `${this.globalWriteEpoch}:${local}:${this.dbDataVersion()}:${this.scopeTableEpoch(scopeId, "beliefs")}`;
+    this.recallWatermarkMemo?.set(memoKey, watermark);
+    return watermark;
   }
 
   /**
@@ -4373,11 +5728,42 @@ export class CortexEngine {
     const cached = this.liveEvidenceMapCache.get(scopeId);
     if (cached && cached.watermark === watermark) return cached.map;
     const map = new Map<string, EvidenceRow>();
-    for (const light of this.scopeEvidenceVisibilityRows(scopeId, watermark)) {
-      if (light.status !== "active") continue;
-      if (light.expired_at !== null) continue;
-      if (!temporalEvidenceOk(light, undefined, undefined)) continue;
-      map.set(light.id, this.materializeEvidenceVisibilityRow(light));
+    let ids: string[] = [];
+    try {
+      ids = this.writeGateway
+        .all<{ id: string }>(
+          `SELECT id FROM evidence
+            WHERE scope_id = ? AND status = 'active' AND expired_at IS NULL
+            ORDER BY seq`,
+          [scopeId],
+        )
+        .map((row) => row.id);
+    } catch {
+      ids = [];
+    }
+    if (ids.length > 0) {
+      // p70 epoch-memoized batched visibility hydration (partial-index seek ids,
+      // then SQLite-safe IN (...) light-row hydration through the shared memo).
+      const hydrated = hydrateEvidenceBatchByIds(this.db, ids, {
+        scopeId,
+        epoch: watermark,
+        mode: "light",
+        liveOnly: true,
+      });
+      for (const row of hydrated.rows) {
+        const light = row as unknown as LightEvidenceRow;
+        if (!temporalEvidenceOk(light, undefined, undefined)) continue;
+        map.set(light.id, this.materializeEvidenceVisibilityRow(light));
+      }
+    }
+    if (map.size === 0) {
+      // Legacy fallback when the partial index query or hydration is empty.
+      for (const light of this.scopeEvidenceVisibilityRows(scopeId, watermark)) {
+        if (light.status !== "active") continue;
+        if (light.expired_at !== null) continue;
+        if (!temporalEvidenceOk(light, undefined, undefined)) continue;
+        map.set(light.id, this.materializeEvidenceVisibilityRow(light));
+      }
     }
     this.setBoundedScopeMemo(this.liveEvidenceMapCache, scopeId, { watermark, map });
     return map;
@@ -4397,13 +5783,36 @@ export class CortexEngine {
     const cached = this.liveBeliefMapCache.get(scopeId);
     if (cached && cached.watermark === watermark) return cached.map;
     const map = new Map<string, BeliefRow>();
-    for (const light of this.scopeBeliefVisibilityRows(scopeId, watermark)) {
-      if (light.standing === "retracted") continue;
-      if (light.standing === "superseded") continue;
-      if (light.expired_at !== null) continue;
-      if (!this.standingAllowed(light.standing, undefined)) continue;
-      if (!temporalBeliefOk(light, undefined, undefined)) continue;
-      map.set(light.id, this.materializeBeliefVisibilityRow(light));
+    let rows: LightBeliefRow[] = [];
+    try {
+      rows = this.writeGateway.all<LightBeliefRow>(
+        `SELECT id, scope_id, kind, claim_key, content_hash, normalized_content,
+                normalized_claim, integrity, standing, author_principal_id, owner_principal_id,
+                builder_model, builder_endpoint, valid_at, invalid_at, recorded_at, expired_at,
+                superseded_by, supersedes_belief_id, payload_hash, seq
+           FROM beliefs
+          WHERE scope_id = ? AND standing NOT IN ('retracted', 'superseded')
+            AND expired_at IS NULL`,
+        [scopeId],
+      );
+    } catch {
+      rows = [];
+    }
+    if (rows.length > 0) {
+      for (const light of rows) {
+        if (!this.standingAllowed(light.standing, undefined)) continue;
+        if (!temporalBeliefOk(light, undefined, undefined)) continue;
+        map.set(light.id, this.materializeBeliefVisibilityRow(light));
+      }
+    } else {
+      for (const light of this.scopeBeliefVisibilityRows(scopeId, watermark)) {
+        if (light.standing === "retracted") continue;
+        if (light.standing === "superseded") continue;
+        if (light.expired_at !== null) continue;
+        if (!this.standingAllowed(light.standing, undefined)) continue;
+        if (!temporalBeliefOk(light, undefined, undefined)) continue;
+        map.set(light.id, this.materializeBeliefVisibilityRow(light));
+      }
     }
     this.setBoundedScopeMemo(this.liveBeliefMapCache, scopeId, { watermark, map });
     return map;
@@ -5145,6 +6554,20 @@ export class CortexEngine {
       );
       const curatedNames = new Set<string>();
       const promoted: EntityRow[] = [];
+      /**
+       * The fast pass mirrors the unenriched Tier C entity rows: a promoted
+       * `ent_auto_*` row carried no `aliases_json` before enrichment upgraded
+       * it in place (extracted aliases live in `entity_aliases`, filtered by
+       * the acronym rule below), so ignore the mutable column for those rows
+       * to keep `routed_fast` byte-identical to Tier C.
+       */
+      const pushKnownEntity = (row: EntityRow): void => {
+        const entity = this.toKnownEntity(row);
+        if (fastEvidenceOnly && row.id.startsWith("ent_auto_") && entity.aliases !== undefined) {
+          delete entity.aliases;
+        }
+        entities.push(entity);
+      };
       for (const row of rows) {
         if (row.normalized_name.length < 2) continue;
         if (row.kind === "auto" || row.id.startsWith("ent_auto_")) {
@@ -5152,14 +6575,14 @@ export class CortexEngine {
           continue;
         }
         curatedNames.add(row.normalized_name);
-        entities.push(this.toKnownEntity(row));
+        pushKnownEntity(row);
       }
       const promotedNames = new Set<string>();
       for (const row of promoted) {
         if (curatedNames.has(row.normalized_name)) continue;
         if (promotedNames.has(row.normalized_name)) continue;
         promotedNames.add(row.normalized_name);
-        entities.push(this.toKnownEntity(row));
+        pushKnownEntity(row);
       }
     } catch {
       // A missing entities table means no known entities, never a write error.
@@ -5387,92 +6810,15 @@ export class CortexEngine {
     try {
       const text = typeof content === "string" ? content : "";
       if (text.trim().length === 0) return 0;
-      const loaded =
-        knownEntities === undefined || aliasMap === undefined
-          ? this.loadScopeKnownEntities(scopeId)
-          : undefined;
-      const known = knownEntities ?? loaded?.entities ?? [];
-      // Wave 33 §1.1: the scope's own name dictionary is a capitalisation
-      // witness, so a bridge entity that only ever heads a sentence in *this*
-      // document still earns a mention when another document of the batch (or
-      // an earlier write) already proved the name. `recordEvidenceBatch` hands
-      // the per-scope set in; the other callers load it (bounded, indexed).
-      const dictionary = scopeDictionary ?? this.loadScopeEntityDictionary(scopeId);
-      const documentNorm = normalizeAutoEntityName(text);
-      const entities: KnownEntity[] = [];
-      const seen = new Set<string>();
-      const seenNames = new Set<string>();
-      for (const entity of known) {
-        if (typeof entity.id !== "string" || entity.id.length === 0) continue;
-        if (entity.normalizedName.length < 2) continue;
-        if (seen.has(entity.id)) continue;
-        seen.add(entity.id);
-        // A known entity owns its name: the derived `auto:` twin must never
-        // compete with it, or every full-name mention would resolve ambiguous
-        // (two candidates) and the mention layer would silently drop it.
-        seenNames.add(entity.normalizedName);
-        seenNames.add(normalizeAutoEntityName(entity.name));
-        entities.push(entity);
-      }
-      // Acronyms resolve onto their spelled-out entity before any separate
-      // `auto:` twin is minted. Multi-word spans are therefore added first, and
-      // an all-caps 2–8 character span that uniquely matches exactly one of them
-      // becomes an *alias* instead of a competing entity — that is what lets
-      // "MOCA" bridge "Museum of Crypto Art" on a zero-curated Tier A scope.
-      //
-      // Wave 33 §1.1: the *retrieval* universe is wider than the visual one. A
-      // sentence-start single word witnessed by the title/heading, the document
-      // itself or the scope dictionary joins the candidate set, while
-      // `extractAutoEntities` and `promoteAutoGraphUncapped` keep their strict
-      // visual filter untouched.
-      const autoEntities = extractMentionAutoEntities(text, {
-        scopeDictionary: dictionary,
-      }).filter(
-        (mention) => mention.normalizedName.length >= 2 && mention.normalizedName !== documentNorm,
-      );
-      const orderedAutoEntities = [
-        ...autoEntities.filter((mention) => mention.normalizedName.includes(" ")),
-        ...autoEntities.filter((mention) => !mention.normalizedName.includes(" ")),
-      ];
-      const acronymAliases = new Map<string, string>(aliasMap ?? loaded?.aliases ?? []);
-      for (const mention of orderedAutoEntities) {
-        if (seenNames.has(mention.normalizedName)) continue;
-        const surface = mention.displayName.trim();
-        const compact = surface.replace(/[^\p{L}\p{N}&]/gu, "");
-        const isAcronymSurface =
-          compact.length >= 2 &&
-          compact.length <= 8 &&
-          surface === surface.toUpperCase() &&
-          /\p{Lu}/u.test(compact);
-        if (isAcronymSurface) {
-          const candidates = entities.filter(
-            (entity) => entity.name.includes(" ") && matchesAcronym(surface, entity.name),
-          );
-          if (candidates.length === 1) {
-            acronymAliases.set(mention.normalizedName, (candidates[0] as KnownEntity).id);
-            seenNames.add(mention.normalizedName);
-            continue;
-          }
-        }
-        const id = `auto:${mention.normalizedName}`;
-        if (seen.has(id)) continue;
-        seen.add(id);
-        seenNames.add(mention.normalizedName);
-        entities.push({
-          id,
-          name: mention.displayName,
-          normalizedName: mention.normalizedName,
-        });
-        if (entities.length >= MAX_SUBJECT_MENTION_ENTITIES) break;
-      }
-      if (entities.length === 0) return 0;
-      const aliases = acronymAliases;
-      const mentions = compileSubjectMentions({
-        text,
+      const mentions = this.compileDocumentSubjectMentions(
+        scopeId,
         evidenceId,
-        entities,
-        ...(aliases && aliases.size > 0 ? { aliases } : {}),
-      });
+        text,
+        knownEntities,
+        aliasMap,
+        scopeDictionary,
+      );
+      if (mentions === null) return 0;
       if (mentions.length === 0) {
         // Still clear a previous extraction, so a re-write of the same evidence
         // id cannot leave stale mentions behind.
@@ -5497,6 +6843,147 @@ export class CortexEngine {
     } catch {
       // The deterministic layer is additive: a failure never blocks evidence.
       return 0;
+    }
+  }
+
+  /**
+   * Pure per-document mention compile shared by the write path
+   * ({@link compileAndStoreSubjectMentions}) and the rebuild-invariant bridge
+   * walk ({@link expandBridgeNeighborhood}).
+   *
+   * Given the document text, the scope's curated/promoted entity universe and
+   * alias map, and the scope name dictionary, the result is a deterministic
+   * function of that document alone — no session insertion order or write-time
+   * state participates. `null` means the mention universe was empty (no rows
+   * compiled), matching the write path's legacy early return.
+   */
+  private compileDocumentSubjectMentions(
+    scopeId: string,
+    evidenceId: string,
+    content: string,
+    knownEntities?: KnownEntity[],
+    aliasMap?: Map<string, string>,
+    scopeDictionary?: ReadonlySet<string>,
+  ): SubjectMention[] | null {
+    try {
+      const text = typeof content === "string" ? content : "";
+      if (text.trim().length === 0) return [];
+      const loaded =
+        knownEntities === undefined || aliasMap === undefined
+          ? this.loadScopeKnownEntities(scopeId)
+          : undefined;
+      const known = knownEntities ?? loaded?.entities ?? [];
+      // Wave 33 §1.1: the scope's own name dictionary is a capitalisation
+      // witness, so a bridge entity that only ever heads a sentence in *this*
+      // document still earns a mention when another document of the batch (or
+      // an earlier write) already proved the name. `recordEvidenceBatch` hands
+      // the per-scope set in; the other callers load it (bounded, indexed).
+      const dictionary = scopeDictionary ?? this.loadScopeEntityDictionary(scopeId);
+      const documentNorm = normalizeAutoEntityName(text);
+      const compileBase =
+        knownEntities !== undefined
+          ? getSubjectMentionCompileBase(knownEntities)
+          : undefined;
+      const entities: KnownEntity[] = compileBase
+        ? compileBase.cleanedEntities.slice()
+        : [];
+      const seen = new Set<string>();
+      const seenNames = new Set<string>();
+      const localSeenIds = new Set<string>();
+      const localSeenNames = new Set<string>();
+      const hasSeenId = (id: string): boolean =>
+        compileBase !== undefined
+          ? compileBase.seenIds.has(id) || localSeenIds.has(id)
+          : seen.has(id);
+      const hasSeenName = (name: string): boolean =>
+        compileBase !== undefined
+          ? compileBase.seenNames.has(name) || localSeenNames.has(name)
+          : seenNames.has(name);
+      const markSeenId = (id: string): void => {
+        if (compileBase !== undefined) localSeenIds.add(id);
+        else seen.add(id);
+      };
+      const markSeenName = (name: string): void => {
+        if (compileBase !== undefined) localSeenNames.add(name);
+        else seenNames.add(name);
+      };
+      if (compileBase === undefined) {
+        for (const entity of known) {
+          if (typeof entity.id !== "string" || entity.id.length === 0) continue;
+          if (entity.normalizedName.length < 2) continue;
+          if (seen.has(entity.id)) continue;
+          seen.add(entity.id);
+          // A known entity owns its name: the derived `auto:` twin must never
+          // compete with it, or every full-name mention would resolve ambiguous
+          // (two candidates) and the mention layer would silently drop it.
+          seenNames.add(entity.normalizedName);
+          seenNames.add(normalizeAutoEntityName(entity.name));
+          entities.push(entity);
+        }
+      }
+      // Acronyms resolve onto their spelled-out entity before any separate
+      // `auto:` twin is minted. Multi-word spans are therefore added first, and
+      // an all-caps 2–8 character span that uniquely matches exactly one of them
+      // becomes an *alias* instead of a competing entity — that is what lets
+      // "MOCA" bridge "Museum of Crypto Art" on a zero-curated Tier A scope.
+      //
+      // Wave 33 §1.1: the *retrieval* universe is wider than the visual one. A
+      // sentence-start single word witnessed by the title/heading, the document
+      // itself or the scope dictionary joins the candidate set, while
+      // `extractAutoEntities` and `promoteAutoGraphUncapped` keep their strict
+      // visual filter untouched.
+      const autoEntities = extractMentionAutoEntities(text, {
+        scopeDictionary: dictionary,
+      }).filter(
+        (mention) => mention.normalizedName.length >= 2 && mention.normalizedName !== documentNorm,
+      );
+      const orderedAutoEntities = [
+        ...autoEntities.filter((mention) => mention.normalizedName.includes(" ")),
+        ...autoEntities.filter((mention) => !mention.normalizedName.includes(" ")),
+      ];
+      const acronymAliases = new Map<string, string>(aliasMap ?? loaded?.aliases ?? []);
+      for (const mention of orderedAutoEntities) {
+        if (hasSeenName(mention.normalizedName)) continue;
+        const surface = mention.displayName.trim();
+        const compact = surface.replace(/[^\p{L}\p{N}&]/gu, "");
+        const isAcronymSurface =
+          compact.length >= 2 &&
+          compact.length <= 8 &&
+          surface === surface.toUpperCase() &&
+          /\p{Lu}/u.test(compact);
+        if (isAcronymSurface) {
+          const candidates = entities.filter(
+            (entity) => entity.name.includes(" ") && matchesAcronym(surface, entity.name),
+          );
+          if (candidates.length === 1) {
+            acronymAliases.set(mention.normalizedName, (candidates[0] as KnownEntity).id);
+            markSeenName(mention.normalizedName);
+            continue;
+          }
+        }
+        const id = `auto:${mention.normalizedName}`;
+        if (hasSeenId(id)) continue;
+        markSeenId(id);
+        markSeenName(mention.normalizedName);
+        entities.push({
+          id,
+          name: mention.displayName,
+          normalizedName: mention.normalizedName,
+        });
+        if (entities.length >= MAX_SUBJECT_MENTION_ENTITIES) break;
+      }
+      if (entities.length === 0) return null;
+      const aliases = acronymAliases;
+      return compileSubjectMentions({
+        text,
+        evidenceId,
+        entities,
+        ...(aliases && aliases.size > 0 ? { aliases } : {}),
+        ...(compileBase !== undefined ? { compileBase } : {}),
+      });
+    } catch {
+      // The deterministic layer is additive: a failure never blocks evidence.
+      return [];
     }
   }
 
@@ -5624,6 +7111,19 @@ export class CortexEngine {
       record.seq = nextSeq;
       this.writeGateway.insertEvidence(record, content, !cryptoShred);
       this.writeGateway.insertAutoEntityLinks(scope.id, id, autoEntities);
+      // Wave 60: project typed code edges and incremental Tier-A mentions in
+      // the same governed transaction (never lazily on read).
+      upsertProjectedEdgesForEvidence(this.writeGateway, {
+        scopeId: scope.id,
+        evidenceId: id,
+        content: content.length > 1536 ? content.slice(0, 1536) : content,
+        sourceUri: input.sourceUri,
+        contentHash,
+        recordedAt,
+        metadata: metadata ?? {},
+        mentionOptions: { syncVisible: false, maxWindowsPerEvidence: 3, maxMentionsPerWindow: 6, maxMentionsPerEvidence: 3, maxPairsPerEvidence: 3, maxPairsPerScope: 8 },
+        reconcileWeak: true,
+      });
       if (encrypted && keyId) {
         this.writeGateway.run(
           `INSERT INTO encryption_keys
@@ -5894,6 +7394,7 @@ export class CortexEngine {
     });
 
     this.writeGateway.transaction(() => {
+      const projectedScopes = new Set<string>();
       for (let index = 0; index < prepared.length; index += 1) {
         const entry = prepared[index] as PreparedEvidence;
         const record = records[index] as EvidenceRecord;
@@ -5903,6 +7404,18 @@ export class CortexEngine {
         entry.seq = nextSeq;
         this.writeGateway.insertEvidence(record, entry.content, !entry.cryptoShred);
         this.writeGateway.insertAutoEntityLinks(entry.scope.id, entry.id, entry.autoEntities);
+        upsertProjectedEdgesForEvidence(this.writeGateway, {
+          scopeId: entry.scope.id,
+          evidenceId: entry.id,
+          content: entry.content.length > 1536 ? entry.content.slice(0, 1536) : entry.content,
+          sourceUri: entry.input.sourceUri,
+          contentHash: entry.contentHash,
+          recordedAt: entry.recordedAt,
+          metadata: entry.metadata ?? {},
+          mentionOptions: { syncVisible: false, maxWindowsPerEvidence: 3, maxMentionsPerWindow: 6, maxMentionsPerEvidence: 3, maxPairsPerEvidence: 3, maxPairsPerScope: 8 },
+          reconcileWeak: false,
+        });
+        projectedScopes.add(entry.scope.id);
         this.writeGateway.insertVector({
           ownerType: "evidence",
           ownerId: entry.id,
@@ -5945,6 +7458,9 @@ export class CortexEngine {
           nextSeq,
           entry.now,
         );
+      }
+      for (const projectedScope of projectedScopes) {
+        reconcileWeakProjectionForScope(this.writeGateway, projectedScope, { syncVisible: false, maxWindowsPerEvidence: 3, maxMentionsPerWindow: 6, maxMentionsPerEvidence: 3, maxPairsPerEvidence: 3, maxPairsPerScope: 8 });
       }
     });
 
@@ -6292,6 +7808,55 @@ export class CortexEngine {
     return this.normalizeQuoteCitations(rawQuotes)
       .map((citation) => citation.quote.trim())
       .filter((quote) => quote.length > 0);
+  }
+
+  private evidenceQuoteParentSnapshots(
+    parents: readonly ResolvedParent[],
+    scopeId: string,
+  ): QuoteParentSnapshot[] {
+    const snapshots: QuoteParentSnapshot[] = [];
+    for (const parent of parents) {
+      if (parent.type !== "evidence") continue;
+      const row = this.getEvidenceRow(parent.id);
+      if (!row) continue;
+      const record = this.evidenceFromRow(row);
+      snapshots.push({
+        evidenceId: parent.id,
+        scopeId: row.scope_id || scopeId,
+        content: record.content,
+        contentHash: row.content_hash,
+        active: isEvidenceStatusAlive(row.status) && row.expired_at === null,
+        ...(row.source_uri ? { sourceUri: row.source_uri } : {}),
+      });
+    }
+    return snapshots;
+  }
+
+  /**
+   * Pins every verified quote to its exact parent evidence identity, revision
+   * and span using the pure quote-binding module. NFC and collapsed-whitespace
+   * verbatim matching ensures every quote accepted by `verifyQuotes` resolves
+   * to an original-content span and is pinned.
+   */
+  private pinVerifiedQuotes(
+    rawQuotes: readonly unknown[],
+    parents: readonly ResolvedParent[],
+    scopeId: string,
+    verifiedAtIso: string,
+  ): PinnedQuoteBinding[] {
+    if (rawQuotes.length === 0) return [];
+    const snapshots = this.evidenceQuoteParentSnapshots(parents, scopeId);
+    if (snapshots.length === 0) return [];
+    const citations = this.normalizeQuoteCitations(rawQuotes).map((citation) => ({
+      quote: citation.quote,
+      ...(citation.evidenceId !== undefined ? { evidenceId: citation.evidenceId } : {}),
+    }));
+    const bindings: PinnedQuoteBinding[] = [];
+    for (const citation of citations) {
+      const single = verifyAndPinQuotes([citation], snapshots, scopeId, verifiedAtIso);
+      if (single.ok) bindings.push(...single.bindings);
+    }
+    return mergePinnedQuoteBindings(bindings, []);
   }
 
   private citationError(
@@ -6845,6 +8410,12 @@ export class CortexEngine {
     // retraction/supersession mints a new row too: the old one is no longer in
     // `existingGroup`.
     const now = this.nowFn();
+    const quoteBindings = this.pinVerifiedQuotes(
+      input.quotes ?? [],
+      parents,
+      scope.id,
+      new Date(now).toISOString(),
+    );
     const newValidAt = input.validAt ?? now;
     let contested = false;
     let supersedeTarget: BeliefRecord | undefined;
@@ -6925,6 +8496,7 @@ export class CortexEngine {
     const metadata: Record<string, unknown> = {
       ...(input.metadata ?? {}),
       ...(quotes.length > 0 ? { quotes } : {}),
+      ...(quoteBindings.length > 0 ? { quoteBindings } : {}),
     };
     if (implicitConflicts.length > 0) {
       const declared = Array.isArray(input.metadata?.contradictsBeliefIds)
@@ -6977,6 +8549,7 @@ export class CortexEngine {
       sameContent,
       groupStanding,
       belief,
+      quoteBindings,
       ...(idempotentTarget ? { idempotentTarget } : {}),
     };
   }
@@ -7048,6 +8621,10 @@ export class CortexEngine {
     // so `recall()` finds it lexically and `reembedScope()` never touches it.
     if (vector && belief.kind !== "task") this.insertBeliefVector(scope.id, id, vector);
 
+    const briefSnapshot =
+      supersedeTarget && this.hasLivingBriefArtifacts(scope.id)
+        ? this.captureLivingBriefArtifacts(scope.id)
+        : undefined;
     const seq = this.writeGateway.transaction(() => {
       const nextSeq = this.writeGateway.nextSeq("beliefs", scope.id);
       belief.seq = nextSeq;
@@ -7091,6 +8668,7 @@ export class CortexEngine {
           expiredAt: now,
           supersededBy: id,
         });
+        deleteProjectedBindingsForBeliefs(this.writeGateway, scope.id, [supersedeTarget.id]);
         this.writeGateway.appendAudit(signer, {
           scopeId: scope.id,
           entryType: "belief.retract",
@@ -7123,12 +8701,89 @@ export class CortexEngine {
           ...(conflictDecision ? { decision: conflictDecision } : {}),
         },
       });
+      if (supersedeTarget && briefSnapshot !== undefined) {
+        this.applyLivingBriefInvalidation(
+          {
+            scopeId: scope.id,
+            changeKind: "retracted",
+            changedIds: [supersedeTarget.id, id],
+            erasedIds: [supersedeTarget.id],
+            now,
+          },
+          briefSnapshot,
+        );
+      }
       this.recordWatchEvents(scope.id, content, "belief.asserted", id, nextSeq, now);
       return nextSeq;
     });
     belief.seq = seq;
     this.writeGateway.setReplicaHead(scope.id, seq, now);
+    this.bindPendingDecisionGroundings(scope.id, id, prepared.input);
     return this.getBelief(id) ?? belief;
+  }
+
+  /**
+   * Wave 60: binds explicit symbol/decision grounding citations that name a
+   * newly committed belief. A belief asserted after the evidence that cites
+   * both the symbol and the rule still produces its `governed_by` edge, while
+   * prose-only co-mention never binds.
+   */
+  private bindPendingDecisionGroundings(
+    scopeId: string,
+    beliefId: string,
+    input: BeliefInput,
+  ): void {
+    try {
+      const direct = deriveGroundingPairs((input.metadata ?? {}) as Record<string, unknown>);
+      if (direct.length > 0) {
+        const evidenceId =
+          typeof (input.metadata as Record<string, unknown> | undefined)?.evidenceId === "string"
+            ? String((input.metadata as Record<string, unknown>).evidenceId)
+            : (input.derivedFrom ?? []).find((id) => id.startsWith("ev_"));
+        if (evidenceId) {
+          for (const pair of direct) {
+            if (pair.beliefId !== beliefId) continue;
+            bindSymbolToDecisionEvidence(this.writeGateway, {
+              scopeId,
+              symbolNodeId: pair.symbolNodeId,
+              beliefId,
+              evidenceId,
+              now: this.nowFn(),
+            });
+          }
+        }
+      }
+      const rows = this.writeGateway.all<{ id: string; metadata_json: string | null }>(
+        `SELECT id, metadata_json FROM evidence
+         WHERE scope_id = ? AND status IN ('active', 'archived')
+           AND metadata_json LIKE '%symbolNodeId%'`,
+        [scopeId],
+      );
+      for (const row of rows) {
+        if (!row.metadata_json) continue;
+        let metadata: Record<string, unknown>;
+        try {
+          const parsed = JSON.parse(row.metadata_json) as unknown;
+          if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) continue;
+          metadata = parsed as Record<string, unknown>;
+        } catch {
+          continue;
+        }
+        for (const pair of deriveGroundingPairs(metadata)) {
+          if (pair.beliefId !== beliefId) continue;
+          bindSymbolToDecisionEvidence(this.writeGateway, {
+            scopeId,
+            symbolNodeId: pair.symbolNodeId,
+            beliefId,
+            evidenceId: row.id,
+            metadata,
+            now: this.nowFn(),
+          });
+        }
+      }
+    } catch {
+      // Projection grounding is derived; it never breaks a committed belief.
+    }
   }
 
   /**
@@ -7219,6 +8874,7 @@ export class CortexEngine {
       conflicts,
       implicitConflicts,
       groupStanding,
+      quoteBindings,
     } = prepared;
     const quotes = this.quoteTextsForInput(input.quotes);
     /**
@@ -7261,7 +8917,9 @@ export class CortexEngine {
         input.relations ?? [],
         signer,
       );
-      if (quotes.length > 0) this.mergeBeliefQuotes(target.id, quotes);
+      if (quotes.length > 0 || quoteBindings.length > 0) {
+        this.mergeBeliefQuotes(target.id, quotes, quoteBindings);
+      }
       const rank: Record<Standing, number> = {
         retracted: 0,
         superseded: 0,
@@ -7299,8 +8957,12 @@ export class CortexEngine {
     return this.getBelief(target.id) ?? target;
   }
 
-  /** Unions verified quotes into an existing belief's metadata block. */
-  private mergeBeliefQuotes(beliefId: string, quotes: readonly string[]): void {
+  /** Unions verified quotes and pinned bindings into an existing belief's metadata block. */
+  private mergeBeliefQuotes(
+    beliefId: string,
+    quotes: readonly string[],
+    quoteBindings: readonly PinnedQuoteBinding[] = [],
+  ): void {
     const row = this.getBeliefRow(beliefId);
     if (!row) return;
     let metadata: Record<string, unknown> = {};
@@ -7318,11 +8980,18 @@ export class CortexEngine {
       ? (metadata.quotes as unknown[]).filter((quote): quote is string => typeof quote === "string")
       : [];
     const merged = [...existing];
-    for (const quote of quotes) {
-      if (!merged.includes(quote)) merged.push(quote);
-    }
-    if (merged.length === existing.length) return;
+    const addQuote = (quote: string): void => {
+      if (quote.length > 0 && !merged.includes(quote)) merged.push(quote);
+    };
+    for (const quote of quotes) addQuote(quote);
+    for (const binding of quoteBindings) addQuote(binding.quote);
+    const existingBindings = mergePinnedQuoteBindings(metadata.quoteBindings, []);
+    const mergedBindings = mergePinnedQuoteBindings(metadata.quoteBindings, quoteBindings);
+    const bindingsChanged =
+      quoteBindings.length > 0 && mergedBindings.length !== existingBindings.length;
+    if (merged.length === existing.length && !bindingsChanged) return;
     metadata.quotes = merged;
+    if (mergedBindings.length > 0) metadata.quoteBindings = mergedBindings;
     this.writeGateway.run("UPDATE beliefs SET metadata_json = ? WHERE id = ?", [
       JSON.stringify(metadata),
       beliefId,
@@ -7848,6 +9517,9 @@ export class CortexEngine {
       this.writeGateway.deleteAutoEntityLinksForOwner(beliefId);
       retracted.push(beliefId);
     }
+    if (retracted.length > 0) {
+      deleteProjectedBindingsForBeliefs(this.writeGateway, scopeId, retracted);
+    }
     return retracted;
   }
 
@@ -8019,7 +9691,7 @@ export class CortexEngine {
           this.writeGateway.run("INSERT INTO evidence_fts (id, scope_id, content) VALUES (?, ?, ?)", [
             evidenceId,
             scope.id,
-            decoded.content,
+            multilingualFtsContent(decoded.content),
           ]);
         }
         const entry = this.writeGateway.appendAudit(signer, {
@@ -8091,6 +9763,9 @@ export class CortexEngine {
       signature: "",
     };
 
+    const briefSnapshot = this.hasLivingBriefArtifacts(scope.id)
+      ? this.captureLivingBriefArtifacts(scope.id)
+      : { pages: [], skills: [] };
     const auditHash = this.writeGateway.transaction(() => {
       const tombstoneIds: string[] = [];
       // `targetId` is the row the tombstone is *about*: the requested target for
@@ -8240,11 +9915,50 @@ export class CortexEngine {
         }
       }
 
+      // Wave 60: scrub every projected code/weak edge owned by a retracted
+      // evidence row atomically, then reconcile weak co-occurrence once.
+      for (const retractedId of result.retractedEvidenceIds) {
+        deleteProjectedEdgesForEvidence(this.writeGateway, scope.id, retractedId, {
+          reconcileWeak: false,
+          syncVisible: false,
+        });
+      }
+      if (result.retractedBeliefIds.length > 0) {
+        deleteProjectedBindingsForBeliefs(
+          this.writeGateway,
+          scope.id,
+          result.retractedBeliefIds,
+        );
+      }
+      if (result.retractedEvidenceIds.length > 0) {
+        reconcileWeakProjectionForScope(this.writeGateway, scope.id, { syncVisible: false, maxWindowsPerEvidence: 3, maxMentionsPerWindow: 6, maxMentionsPerEvidence: 3, maxPairsPerEvidence: 3, maxPairsPerScope: 8 });
+      }
+
       // Provenance conservation: deleting evidence scrubs its id from every
       // enriched claim set in the same transaction. Shared entities/relations
       // survive with clean provenance; only orphaned LLM rows are removed.
       if (result.retractedEvidenceIds.length > 0) {
         this.enrichmentStore.scrubEvidenceProvenance(scope.id, result.retractedEvidenceIds);
+      }
+
+      if (
+        (result.retractedEvidenceIds.length > 0 || result.retractedBeliefIds.length > 0) &&
+        briefSnapshot !== undefined
+      ) {
+        const changed = [...new Set([
+          ...result.retractedEvidenceIds,
+          ...result.retractedBeliefIds,
+        ])].sort();
+        this.applyLivingBriefInvalidation(
+          {
+            scopeId: scope.id,
+            changeKind: result.retractedEvidenceIds.length > 0 ? "forgotten" : "retracted",
+            changedIds: changed,
+            erasedIds: changed,
+            now,
+          },
+          briefSnapshot,
+        );
       }
 
       result.tombstoneIds = tombstoneIds;
@@ -8329,6 +10043,9 @@ export class CortexEngine {
     const now = this.nowFn();
     const tombstoneIdsByEvidence = new Map<string, string[]>();
 
+    const briefSnapshot = this.hasLivingBriefArtifacts(scope.id)
+      ? this.captureLivingBriefArtifacts(scope.id)
+      : { pages: [], skills: [] };
     const auditHash = this.writeGateway.transaction(() => {
       // One expansion for the whole batch — the old per-row loop paid a full
       // `derivations` scope scan for every evidence id.
@@ -8472,6 +10189,25 @@ export class CortexEngine {
         }
       }
 
+      // Wave 60: scrub projected rows for every retracted evidence row, then
+      // reconcile the scope's weak projection once after the whole batch.
+      for (const retractedId of result.retractedEvidenceIds) {
+        deleteProjectedEdgesForEvidence(this.writeGateway, scope.id, retractedId, {
+          reconcileWeak: false,
+          syncVisible: false,
+        });
+      }
+      if (result.retractedBeliefIds.length > 0) {
+        deleteProjectedBindingsForBeliefs(
+          this.writeGateway,
+          scope.id,
+          result.retractedBeliefIds,
+        );
+      }
+      if (result.retractedEvidenceIds.length > 0) {
+        reconcileWeakProjectionForScope(this.writeGateway, scope.id, { syncVisible: false, maxWindowsPerEvidence: 3, maxMentionsPerWindow: 6, maxMentionsPerEvidence: 3, maxPairsPerEvidence: 3, maxPairsPerScope: 8 });
+      }
+
       // Provenance conservation ONCE for the whole batch; degrees rebuilt once
       // after every relation/entity deletion is final.
       if (result.retractedEvidenceIds.length > 0) {
@@ -8479,6 +10215,26 @@ export class CortexEngine {
           deferDegrees: true,
         });
         this.writeGateway.recomputeScopeDegrees(scope.id);
+      }
+
+      if (
+        (result.retractedEvidenceIds.length > 0 || result.retractedBeliefIds.length > 0) &&
+        briefSnapshot !== undefined
+      ) {
+        const changed = [...new Set([
+          ...result.retractedEvidenceIds,
+          ...result.retractedBeliefIds,
+        ])].sort();
+        this.applyLivingBriefInvalidation(
+          {
+            scopeId: scope.id,
+            changeKind: result.retractedEvidenceIds.length > 0 ? "forgotten" : "retracted",
+            changedIds: changed,
+            erasedIds: changed,
+            now,
+          },
+          briefSnapshot,
+        );
       }
 
       // One `forget` audit entry per retracted evidence, exactly like N
@@ -8584,6 +10340,9 @@ export class CortexEngine {
       signature: "",
     };
 
+    const briefSnapshot = this.hasLivingBriefArtifacts(scope.id)
+      ? this.captureLivingBriefArtifacts(scope.id)
+      : { pages: [], skills: [] };
     const auditHash = this.writeGateway.transaction(() => {
       // Retract the replaced row exactly like `forget()` — but WITHOUT a value
       // tombstone: supersession marks an edit, it does not ban the value.
@@ -8684,6 +10443,27 @@ export class CortexEngine {
         }
       }
 
+      // Wave 60: scrub projected rows owned by the replaced/derived rows and
+      // reconcile weak co-occurrence in the same commit transaction.
+      const supersededEvidenceIds = [
+        targetEvidence.id,
+        ...derivedEvidence.map((row) => row.id),
+      ];
+      for (const retractedId of supersededEvidenceIds) {
+        deleteProjectedEdgesForEvidence(this.writeGateway, scope.id, retractedId, {
+          reconcileWeak: false,
+          syncVisible: false,
+        });
+      }
+      if (result.retractedBeliefIds.length > 0) {
+        deleteProjectedBindingsForBeliefs(
+          this.writeGateway,
+          scope.id,
+          result.retractedBeliefIds,
+        );
+      }
+      reconcileWeakProjectionForScope(this.writeGateway, scope.id, { syncVisible: false, maxWindowsPerEvidence: 3, maxMentionsPerWindow: 6, maxMentionsPerEvidence: 3, maxPairsPerEvidence: 3, maxPairsPerScope: 8 });
+
       // Provenance conservation, identical to `forget()`: the superseded id (and
       // every derived evidence row it took with it) is scrubbed from every
       // enriched claim set — and from the vision layer — in the same transaction.
@@ -8691,6 +10471,23 @@ export class CortexEngine {
         targetEvidence.id,
         ...derivedEvidence.map((row) => row.id),
       ]);
+
+      if (supersededEvidenceIds.length > 0 || result.retractedBeliefIds.length > 0) {
+        const changed = [...new Set([
+          ...supersededEvidenceIds,
+          ...result.retractedBeliefIds,
+        ])].sort();
+        this.applyLivingBriefInvalidation(
+          {
+            scopeId: scope.id,
+            changeKind: "retracted",
+            changedIds: changed,
+            erasedIds: changed,
+            now,
+          },
+          briefSnapshot,
+        );
+      }
 
       const body = {
         scopeId: scope.id,
@@ -8726,6 +10523,68 @@ export class CortexEngine {
     return result;
   }
 
+  /** Runs an async write body inside one exclusive transaction (savepoint-safe). */
+  private async runInTransactionAsync<T>(fn: () => Promise<T>): Promise<T> {
+    if (typeof this.db.transactionAsync === "function") {
+      return this.db.transactionAsync(fn);
+    }
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      const result = await fn();
+      this.db.exec("COMMIT");
+      return result;
+    } catch (error) {
+      try {
+        this.db.exec("ROLLBACK");
+      } catch {
+        // ignore if already rolled back
+      }
+      throw error;
+    }
+  }
+
+  /** Restores a pre-existing same-embedder vector row or re-embeds the text. */
+  private async restoreOrStoreVector(
+    existing: ReadonlyMap<
+      string,
+      {
+        ownerType: "evidence" | "belief";
+        ownerId: string;
+        scopeId: string;
+        embedderId: string;
+        dim: number;
+        binary: Uint8Array;
+        int8: Uint8Array;
+        float: Uint8Array;
+      }
+    >,
+    ownerType: "evidence" | "belief",
+    ownerId: string,
+    scopeId: string,
+    content: string,
+    media?: EvidenceMedia,
+  ): Promise<void> {
+    const prior = existing.get(`${ownerType}\u0000${ownerId}`);
+    if (
+      prior !== undefined &&
+      prior.embedderId === this.embedder.id &&
+      prior.dim === this.embedder.dim
+    ) {
+      this.writeGateway.insertVector({
+        ownerType: prior.ownerType,
+        ownerId: prior.ownerId,
+        scopeId: prior.scopeId,
+        embedderId: prior.embedderId,
+        dim: prior.dim,
+        binary: new Uint8Array(prior.binary),
+        int8: new Uint8Array(prior.int8),
+        float: new Uint8Array(prior.float),
+      });
+      return;
+    }
+    await this.storeVector(ownerType, ownerId, scopeId, content, media);
+  }
+
   async rebuildFromEvidence(scopeId?: string, signer?: PrincipalKeypair): Promise<RebuildResult> {
     this.evidencePlaintextCache.clear();
     this.noteScopeWrite(scopeId);
@@ -8741,6 +10600,7 @@ export class CortexEngine {
       auditHash: "",
     };
     for (const scope of scopes) {
+      await this.runInTransactionAsync(async () => {
       // Wave 33 §1.1 (OB-09): the mention dictionary is rebuilt from *surviving*
       // evidence only. `clearIndexes` drops `auto_entity_stats`, so a dictionary
       // read before it would witness names that a tombstoned / retracted
@@ -8748,6 +10608,51 @@ export class CortexEngine {
       // The rebuild is therefore two-phase: index every surviving active row,
       // then read the dictionary once from the freshly populated stats.
       this.invalidateScopeDictionary(scope.id);
+      // Keep byte-identical vectors for the same embedder/content so a rebuild
+      // does not re-embed and re-quantize every row just to reproduce them.
+      const existingVectors = new Map<
+        string,
+        {
+          ownerType: "evidence" | "belief";
+          ownerId: string;
+          scopeId: string;
+          embedderId: string;
+          dim: number;
+          binary: Uint8Array;
+          int8: Uint8Array;
+          float: Uint8Array;
+        }
+      >();
+      try {
+        for (const row of this.writeGateway.all<{
+          owner_id: string;
+          owner_type: "evidence" | "belief";
+          scope_id: string;
+          embedder_id: string;
+          dim: number;
+          binary: Uint8Array;
+          int8: Uint8Array;
+          float: Uint8Array;
+        }>(
+          `SELECT owner_id, owner_type, scope_id, embedder_id, dim, binary, int8, float
+             FROM vectors
+            WHERE scope_id = ? AND embedder_id = ? AND dim = ?`,
+          [scope.id, this.embedder.id, this.embedder.dim],
+        )) {
+          existingVectors.set(`${row.owner_type}\u0000${row.owner_id}`, {
+            ownerType: row.owner_type,
+            ownerId: row.owner_id,
+            scopeId: row.scope_id,
+            embedderId: row.embedder_id,
+            dim: Number(row.dim),
+            binary: row.binary,
+            int8: row.int8,
+            float: row.float,
+          });
+        }
+      } catch {
+        // A legacy schema without vectors still re-embeds through storeVector.
+      }
       this.writeGateway.clearIndexes(scope.id);
       // The Wave 27 derived indices (context headers, triple/entity vectors,
       // synonym edges, community summaries) are scoped derivations of the
@@ -8772,14 +10677,21 @@ export class CortexEngine {
         this.writeGateway.run("INSERT INTO evidence_fts (id, scope_id, content) VALUES (?, ?, ?)", [
           row.id,
           scope.id,
-          content,
+          multilingualFtsContent(content),
         ]);
         this.writeGateway.insertAutoEntityLinks(
           scope.id,
           row.id,
           extractAutoEntities(content),
         );
-        await this.storeVector("evidence", row.id, scope.id, content, decoded.media);
+        await this.restoreOrStoreVector(
+          existingVectors,
+          "evidence",
+          row.id,
+          scope.id,
+          content,
+          decoded.media,
+        );
         survivingEvidence.push({ id: row.id, content, recordedAt: row.recorded_at });
         totals.evidenceIndexed += 1;
         totals.vectorsIndexed += 1;
@@ -8823,17 +10735,38 @@ export class CortexEngine {
         this.writeGateway.run("INSERT INTO belief_fts (id, scope_id, content) VALUES (?, ?, ?)", [
           row.id,
           scope.id,
-          beliefFtsText(row.claim_key, row.content),
+          multilingualFtsContent(beliefFtsText(row.claim_key, row.content)),
         ]);
         // `task` stays FTS-only across a rebuild: it is lexically recallable
         // through the row just written above, but a rebuild must never hand it
         // a dense vector that the assert path deliberately withheld.
         if (row.kind !== "task") {
-          await this.storeVector("belief", row.id, scope.id, row.content);
+          await this.restoreOrStoreVector(
+            existingVectors,
+            "belief",
+            row.id,
+            scope.id,
+            row.content,
+          );
           totals.vectorsIndexed += 1;
         }
         totals.beliefsIndexed += 1;
       }
+
+      // Wave 60: replay the projection from retained evidence so the surviving
+      // typed code/decision/weak edge set is byte-identical with zero orphans.
+      rebuildProjectedEdgesFromRetained(this.writeGateway, {
+        scopeId: scope.id,
+        now: this.nowFn(),
+        mentionOptions: { syncVisible: false, maxWindowsPerEvidence: 3, maxMentionsPerWindow: 6, maxMentionsPerEvidence: 3, maxPairsPerEvidence: 3, maxPairsPerScope: 8 },
+        resetVisibleGraph: false,
+        projectionForEvidence: (row) => {
+          const full = this.getEvidenceRow(row.id);
+          const content = full ? this.evidenceFromRow(full).content : row.content;
+          if (content === null || content === undefined) return undefined;
+          return { content: content.length > 1536 ? content.slice(0, 1536) : content };
+        },
+      });
 
       if (auditSigner) {
         const entry = this.writeGateway.appendAudit(auditSigner, {
@@ -8851,6 +10784,7 @@ export class CortexEngine {
         });
         totals.auditHash = entry.entryHash;
       }
+      });
     }
     return totals;
   }
@@ -8863,17 +10797,107 @@ export class CortexEngine {
   ): Map<string, Float32Array> {
     const map = new Map<string, Float32Array>();
     if (candidates.length === 0) return map;
+    const missing: Array<{ itemType: "evidence" | "belief"; itemId: string }> = [];
+    for (const candidate of candidates) {
+      const key = `${candidate.itemType}:${candidate.itemId}`;
+      if (map.has(key)) continue;
+      const cached = this.exactVectorCache.get(key);
+      if (cached !== undefined) map.set(key, cached);
+      else missing.push(candidate);
+    }
+    if (missing.length === 0) return map;
     const rows = this.queryIn<{ owner_id: string; float: Uint8Array }>(
       "SELECT owner_id, float FROM vectors WHERE owner_id IN (__IDS__)",
-      candidates.map((candidate) => candidate.itemId),
+      missing.map((candidate) => candidate.itemId),
     );
     const byOwner = new Map<string, Float32Array>();
     for (const row of rows) byOwner.set(row.owner_id, bytesToFloat32(row.float));
-    for (const candidate of candidates) {
+    for (const candidate of missing) {
       const vector = byOwner.get(candidate.itemId);
-      if (vector) map.set(`${candidate.itemType}:${candidate.itemId}`, vector);
+      if (!vector) continue;
+      const key = `${candidate.itemType}:${candidate.itemId}`;
+      map.set(key, vector);
+      if (this.exactVectorCache.size >= 16384) {
+        const oldest = this.exactVectorCache.keys().next().value;
+        if (oldest !== undefined) this.exactVectorCache.delete(oldest);
+      }
+      this.exactVectorCache.set(key, vector);
     }
     return map;
+  }
+
+  /**
+   * Wave 61 — lazily built scoped exact-vector snapshot for two-stage
+   * shortlist search. Re-keyed by the scope's visibility/vector epochs and
+   * dropped by every engine write (`noteScopeWrite`).
+   */
+  private scopedVectorSnapshotFor(
+    scopeId: string,
+    embedderId: string,
+    dim: number,
+  ): ScopedVectorIndex | undefined {
+    const tuple =
+      readScopeEpochTuple(this.db, scopeId, ["vectors", "evidence", "beliefs"], "snapshot") ??
+      `changes=${this.dbTotalChanges()}`;
+    const watermark = `${this.globalWriteEpoch}:${this.scopeWriteGeneration.get(scopeId) ?? 0}:${this.dbDataVersion()}:${tuple}`;
+    const cacheKey = `${scopeId}\u0000${embedderId}\u0000${dim}`;
+    const cached = this.scopedVectorSnapshotCache.get(cacheKey);
+    if (cached !== undefined && cached.watermark === watermark) return cached.index;
+    let rows: Array<{
+      owner_id: string;
+      owner_type: "evidence" | "belief";
+      scope_id: string;
+      float: Uint8Array;
+      binary: Uint8Array;
+    }> = [];
+    try {
+      rows = this.writeGateway.all(
+        `SELECT v.owner_id, v.owner_type, v.scope_id, v.float, v.binary
+           FROM vectors v
+          WHERE v.scope_id = ? AND v.embedder_id = ? AND v.dim = ?
+            AND (
+              (v.owner_type = 'evidence' AND EXISTS (
+                 SELECT 1 FROM evidence e
+                  WHERE e.id = v.owner_id AND e.scope_id = v.scope_id
+                    AND e.status = 'active' AND e.expired_at IS NULL))
+              OR
+              (v.owner_type = 'belief' AND EXISTS (
+                 SELECT 1 FROM beliefs b
+                  WHERE b.id = v.owner_id AND b.scope_id = v.scope_id
+                    AND b.standing NOT IN ('retracted', 'superseded')
+                    AND b.expired_at IS NULL))
+            )`,
+        [scopeId, embedderId, dim],
+      );
+    } catch {
+      return undefined;
+    }
+    if (rows.length === 0) return undefined;
+    try {
+      const records: ScopedVectorRecord[] = [];
+      const binaryWords = Math.ceil(dim / 32);
+      for (const row of rows) {
+        const vector = bytesToFloat32(row.float);
+        if (vector.length !== dim) continue;
+        const storedBinary =
+          row.binary !== undefined && row.binary.byteLength >= binaryWords * 4
+            ? bytesToUint32(row.binary)
+            : undefined;
+        records.push({
+          id: row.owner_id,
+          scopeId: row.scope_id,
+          itemType: row.owner_type,
+          vector,
+          ...(storedBinary !== undefined ? { binary: storedBinary } : {}),
+        });
+      }
+      if (records.length === 0) return undefined;
+      const index = buildScopedVectorIndex(records);
+      this.scopedVectorSnapshotCache.set(cacheKey, { watermark, index });
+      return index;
+    } catch {
+      return undefined;
+    }
   }
 
   /**
@@ -9557,6 +11581,722 @@ export class CortexEngine {
     return frequencies;
   }
 
+  /** Deterministic visibility signature for the per-scope bridge graph cache. */
+  private bridgeGraphVisibilityKey(evidenceVisible: Map<string, EvidenceRow>): string {
+    let hash = 2166136261 >>> 0;
+    for (const id of evidenceVisible.keys()) {
+      for (let index = 0; index < id.length; index += 1) {
+        hash ^= id.charCodeAt(index);
+        hash = Math.imul(hash, 16777619) >>> 0;
+      }
+    }
+    return `${evidenceVisible.size}:${hash}`;
+  }
+
+  /**
+   * Rebuild-invariant per-scope passage/entity graph: stored
+   * `auto_entity_links` rows merged with pure per-passage phrase extraction
+   * (leading title, proper-noun phrases, acronyms, token-set signatures and
+   * stemmed content tokens). Memoized by visibility watermark + id signature.
+   */
+  private getBridgeGraphIndex(
+    scopeId: string,
+    evidenceVisible: Map<string, EvidenceRow>,
+    evidenceTextCache?: Map<string, string>,
+  ): BridgeGraphIndex {
+    const watermark = this.evidenceVisibilityWatermark(scopeId);
+    const visibilityKey = this.bridgeGraphVisibilityKey(evidenceVisible);
+    const cached = this.bridgeGraphCache.get(scopeId);
+    if (
+      cached !== undefined &&
+      cached.watermark === watermark &&
+      cached.visibilityKey === visibilityKey
+    ) {
+      return cached.index;
+    }
+    const ids = [...evidenceVisible.keys()].sort();
+    const textCache = evidenceTextCache ?? new Map<string, string>();
+    const entries: Array<{ id: string; content: string }> = [];
+    for (const id of ids) {
+      const row = evidenceVisible.get(id);
+      if (row === undefined) continue;
+      if (row.integrity === "untrusted_external") continue;
+      const content = this.readEvidenceText(id, evidenceVisible, textCache);
+      if (content.trim().length === 0) continue;
+      entries.push({ id, content });
+    }
+    let storedRows: Array<{
+      normalized_name: string;
+      display_name?: string;
+      owner_id: string;
+      weight: number;
+      is_title: number;
+    }> = [];
+    try {
+      storedRows = this.writeGateway.all<{
+        normalized_name: string;
+        owner_id: string;
+        weight: number;
+        is_title: number;
+      }>(
+        `SELECT normalized_name, owner_id, weight, is_title
+           FROM auto_entity_links
+          WHERE scope_id = ?
+          ORDER BY normalized_name ASC, owner_id ASC`,
+        [scopeId],
+      );
+    } catch {
+      // A scope with no derived links still builds from passage text.
+    }
+    const builtIndex = buildBridgeGraphIndex(entries, storedRows);
+    const index =
+      this.bridgeGraphTransform !== undefined
+        ? this.bridgeGraphTransform(scopeId, builtIndex)
+        : builtIndex;
+    if (this.bridgeGraphCache.size >= 16) {
+      const oldest = this.bridgeGraphCache.keys().next().value;
+      if (oldest !== undefined) this.bridgeGraphCache.delete(oldest);
+    }
+    this.bridgeGraphCache.set(scopeId, { watermark, visibilityKey, index });
+    return index;
+  }
+
+  /**
+   * Bidirectional, zero-LLM meet-in-the-middle bridge expansion over the
+   * rebuild-invariant passage/entity graph.
+   *
+   * Frontiers start from every distinct query anchor cluster: proper-name
+   * query phrases (matched against passage keys/titles), rare query content
+   * tokens, and the base-reranked head. Both directions expand only through
+   * bridges damped by `1 / log2(df + 2)`, with bounded per-state bridge count
+   * and per-bridge neighbour fanout; when two distinct anchor origins reach
+   * one passage (or their paths join) the merged two-sided chain is recorded
+   * in `meetPathIds`. Every discovered passage carries its verified parent,
+   * bridge key/df, hop depth, seed anchor score and path so a hidden 2nd–4th
+   * hop can be rescued into the top-k without relying on insertion order.
+   *
+   * Scope and temporal visibility use the caller's already-filtered
+   * `evidenceVisible` map; `untrusted_external` rows never bridge.
+   */
+  private expandBridgeNeighborhood(input: {
+    scopeId: string;
+    queryTokens: readonly string[];
+    normalizedQuery: string;
+    query?: string;
+    seedIds: readonly string[];
+    baseScores?: ReadonlyMap<string, number>;
+    evidenceVisible: Map<string, EvidenceRow>;
+    evidenceTextCache?: Map<string, string>;
+    maxHops?: number;
+    maxSeedPassages?: number;
+    maxBridgesPerHop?: number;
+    maxNeighborsPerHop?: number;
+    maxTotalDiscovered?: number;
+  }): Map<string, BridgeExpansionRecord> {
+    const scopeId = input.scopeId;
+    const maxHops = Math.min(5, Math.max(1, input.maxHops ?? 4));
+    const maxSeedPassages = Math.max(1, Math.min(18, input.maxSeedPassages ?? 12));
+    const maxBridgesPerHop = Math.max(1, Math.min(28, input.maxBridgesPerHop ?? 14));
+    const maxNeighborsPerHop = Math.max(1, Math.min(28, input.maxNeighborsPerHop ?? 6));
+    const maxTotalDiscovered = Math.max(1, input.maxTotalDiscovered ?? 340);
+    const evidenceVisible = input.evidenceVisible;
+    const queryText = input.query ?? input.normalizedQuery;
+    const index = this.getBridgeGraphIndex(
+      scopeId,
+      evidenceVisible,
+      input.evidenceTextCache,
+    );
+    const discovered = new Map<string, BridgeExpansionRecord>();
+    if (index.docs.size === 0) return discovered;
+
+    const docCount = index.docs.size;
+    const hubCap = Math.max(8, Math.min(40, Math.ceil(0.13 * docCount)));
+
+    const queryTokenStems = new Set<string>();
+    for (const match of queryText.toLowerCase().matchAll(/[\p{L}\p{N}]+/gu)) {
+      const token = match[0];
+      if (token.length < 2 || isRetrievalStopword(token)) continue;
+      const stem = retrievalStem(token);
+      if (stem.length > 0) queryTokenStems.add(stem);
+    }
+    const baseScores = input.baseScores ?? new Map<string, number>();
+    const baseScoreOf = (id: string): number => {
+      const raw = baseScores.get(id);
+      return typeof raw === "number" && Number.isFinite(raw) ? Math.max(0, raw) : 0;
+    };
+
+    interface SeedEntry {
+      id: string;
+      cluster: string;
+      anchorScore: number;
+      titleMatch: boolean;
+      baseRank: number;
+    }
+    const seedEntries: SeedEntry[] = [];
+    const seedBest = new Map<string, SeedEntry>();
+    const pushSeed = (entry: SeedEntry): void => {
+      if (!index.docs.has(entry.id) || entry.anchorScore <= 0) return;
+      seedEntries.push(entry);
+      const previous = seedBest.get(entry.id);
+      if (previous === undefined || entry.anchorScore > previous.anchorScore) {
+        seedBest.set(entry.id, entry);
+      } else {
+        if (entry.titleMatch) previous.titleMatch = true;
+        previous.baseRank = Math.min(previous.baseRank, entry.baseRank);
+      }
+    };
+
+    const queryWordCountForAnchors = queryText.trim().split(/\s+/u).filter(Boolean).length;
+    const closureGraph = queryWordCountForAnchors >= 22 ? index.closureGraph : undefined;
+    const anchors = extractBridgeQueryAnchors(queryText, closureGraph);
+    let clusterCounter = 0;
+    for (const anchor of anchors) {
+      const cluster = `a${clusterCounter}`;
+      clusterCounter += 1;
+      const bridgeKeyDocs = index.keyDocs.get(anchor.key) ?? [];
+      const keyDocs =
+        bridgeKeyDocs.length > 0
+          ? bridgeKeyDocs
+          : (closureGraph?.keyDocs.get(anchor.key) ?? []);
+      if (keyDocs.length === 0) {
+        const postings = anchor.tokens
+          .map((token) => index.stemDocs.get(token) ?? [])
+          .filter((list) => list.length > 0);
+        let intersection: string[] | null = null;
+        for (const list of postings) {
+          if (intersection === null) intersection = [...list];
+          else {
+            const set = new Set(list);
+            intersection = intersection.filter((id) => set.has(id));
+          }
+        }
+        const matched = intersection ?? [];
+        if (matched.length === 0) continue;
+        const df = matched.length;
+        const sorted = matched
+          .slice()
+          .sort(
+            (a, b) =>
+              baseScoreOf(b) - baseScoreOf(a) ||
+              (a < b ? -1 : a > b ? 1 : 0),
+          )
+          .slice(0, 4);
+        const spec = 1 / Math.log2(Math.max(2, df) + 2);
+        for (let offset = 0; offset < sorted.length; offset += 1) {
+          pushSeed({
+            id: sorted[offset] as string,
+            cluster,
+            anchorScore: anchor.weight * (0.45 + 0.55 * spec) * (1 - 0.1 * offset),
+            titleMatch: false,
+            baseRank: 99 + offset,
+          });
+        }
+        continue;
+      }
+      const df = keyDocs.length;
+      const spec = 1 / Math.log2(df + 2);
+      const noDetKey = normalizeBridgeKey(
+        anchor.raw.replace(/^(?:the|a|an)\s+/i, ""),
+      );
+      const sorted = keyDocs
+        .slice()
+        .sort((a, b) => {
+          const docA = index.docs.get(a);
+          const docB = index.docs.get(b);
+          const titleA =
+            docA !== undefined &&
+            (docA.titleAliases.has(anchor.key) ||
+              (noDetKey.length > 0 && docA.titleAliases.has(noDetKey)));
+          const titleB =
+            docB !== undefined &&
+            (docB.titleAliases.has(anchor.key) ||
+              (noDetKey.length > 0 && docB.titleAliases.has(noDetKey)));
+          return (
+            Number(titleB) - Number(titleA) ||
+            baseScoreOf(b) - baseScoreOf(a) ||
+            (a < b ? -1 : a > b ? 1 : 0)
+          );
+        });
+      const take = Math.min(3, sorted.length);
+      for (let offset = 0; offset < take; offset += 1) {
+        const id = sorted[offset] as string;
+        const doc = index.docs.get(id);
+        const titleMatch =
+          doc !== undefined &&
+          (doc.titleAliases.has(anchor.key) ||
+            (noDetKey.length > 0 && doc.titleAliases.has(noDetKey)));
+        pushSeed({
+          id,
+          cluster,
+          anchorScore:
+            anchor.weight *
+            (0.55 + 0.65 * spec) *
+            (titleMatch ? 1.25 : 1) *
+            (1 - 0.12 * offset),
+          titleMatch,
+          baseRank: 80 + offset,
+        });
+      }
+    }
+
+    // Rare query content tokens become lexical anchor clusters in their own
+    // right, so an anchor page the base reranker missed still seeds its own
+    // frontier.
+    const tokenHubCap = Math.max(6, Math.min(32, Math.ceil(0.08 * docCount)));
+    const tokenAnchors = [...queryTokenStems]
+      .map((token) => ({ token, df: (index.stemDocs.get(token) ?? []).length }))
+      .filter((entry) => entry.df >= 1 && entry.df <= tokenHubCap)
+      .sort(
+        (a, b) =>
+          a.df - b.df || (a.token < b.token ? -1 : a.token > b.token ? 1 : 0),
+      )
+      .slice(0, 8);
+    for (const { token, df } of tokenAnchors) {
+      const cluster = `t${clusterCounter}`;
+      clusterCounter += 1;
+      const ids = (index.stemDocs.get(token) ?? [])
+        .slice()
+        .sort(
+          (a, b) =>
+            baseScoreOf(b) - baseScoreOf(a) ||
+            (a < b ? -1 : a > b ? 1 : 0),
+        )
+        .slice(0, 3);
+      const spec = 1 / Math.log2(df + 2);
+      for (let offset = 0; offset < ids.length; offset += 1) {
+        pushSeed({
+          id: ids[offset] as string,
+          cluster,
+          anchorScore: 0.55 * spec * (1 - 0.15 * offset),
+          titleMatch: false,
+          baseRank: 70 + offset,
+        });
+      }
+    }
+
+    const baseSeedIds = [...new Set(input.seedIds)]
+      .filter((id) => evidenceVisible.has(id) && index.docs.has(id))
+      .slice(0, Math.max(1, Math.min(10, input.seedIds.length)));
+    for (let rank = 0; rank < baseSeedIds.length; rank += 1) {
+      pushSeed({
+        id: baseSeedIds[rank] as string,
+        cluster: "base",
+        anchorScore: 0.36 / (1 + 0.18 * rank),
+        titleMatch: false,
+        baseRank: rank,
+      });
+    }
+    if (seedEntries.length === 0) return discovered;
+
+    // Keep the strongest distinct seeds across every anchor cluster.
+    const dedupedSeeds: SeedEntry[] = [];
+    const seenSeed = new Set<string>();
+    const orderedSeeds = seedEntries
+      .slice()
+      .sort(
+        (a, b) =>
+          b.anchorScore - a.anchorScore ||
+          a.baseRank - b.baseRank ||
+          (a.id < b.id ? -1 : a.id > b.id ? 1 : 0),
+      );
+    for (const entry of orderedSeeds) {
+      const key = `${entry.cluster}\u0000${entry.id}`;
+      if (seenSeed.has(key)) continue;
+      seenSeed.add(key);
+      dedupedSeeds.push(entry);
+      if (dedupedSeeds.length >= maxSeedPassages) break;
+    }
+
+    interface OriginState {
+      cluster: string;
+      hopDepth: number;
+      pathScore: number;
+      pathIds: string[];
+      parentId: string;
+      bridgeKey: string;
+      bridgeDf: number;
+      anchorScore: number;
+      pathAnchorScore: number;
+    }
+    interface FrontierState extends OriginState {
+      docId: string;
+    }
+    const originBest = new Map<string, Map<string, OriginState>>();
+    const pathsByDoc = new Map<string, BridgePathCandidate[]>();
+    const notePath = (
+      docId: string,
+      path: Omit<BridgePathCandidate, "meet">,
+      meet = false,
+    ): void => {
+      if (path.pathIds.length < 1 || path.pathIds.length > 5) return;
+      let list = pathsByDoc.get(docId);
+      if (list === undefined) {
+        list = [];
+        pathsByDoc.set(docId, list);
+      }
+      const key = path.pathIds.join("\u0000");
+      if (list.some((entry) => entry.pathIds.join("\u0000") === key)) return;
+      list.push({ ...path, pathIds: [...path.pathIds], meet });
+      list.sort(
+        (a, b) =>
+          Number(b.meet) - Number(a.meet) ||
+          b.pathScore - a.pathScore ||
+          a.hopDepth - b.hopDepth ||
+          (a.pathIds.join("\u0000") < b.pathIds.join("\u0000") ? -1 : 1),
+      );
+      if (list.length > 8) list.length = 8;
+    };
+    const noteOrigin = (docId: string, origin: OriginState): boolean => {
+      let map = originBest.get(docId);
+      if (map === undefined) {
+        map = new Map();
+        originBest.set(docId, map);
+      }
+      const previous = map.get(origin.cluster);
+      if (
+        previous !== undefined &&
+        (previous.pathScore > origin.pathScore + 1e-12 ||
+          (Math.abs(previous.pathScore - origin.pathScore) <= 1e-12 &&
+            previous.hopDepth <= origin.hopDepth))
+      ) {
+        return false;
+      }
+      map.set(origin.cluster, origin);
+      return true;
+    };
+    const originsOf = (docId: string): BridgeExpansionOrigin[] => {
+      const map = originBest.get(docId);
+      if (map === undefined) return [];
+      return [...map.values()]
+        .sort(
+          (a, b) =>
+            b.pathScore - a.pathScore ||
+            a.hopDepth - b.hopDepth ||
+            (a.cluster < b.cluster ? -1 : a.cluster > b.cluster ? 1 : 0),
+        )
+        .map((origin) => ({
+          cluster: origin.cluster,
+          hopDepth: origin.hopDepth,
+          pathScore: origin.pathScore,
+          pathIds: [...origin.pathIds],
+          anchorScore: origin.anchorScore,
+        }));
+    };
+    const meetPathFor = (
+      origins: readonly OriginState[],
+    ): { pathIds: string[]; score: number } | undefined => {
+      const eligible = origins.filter(
+        (origin) => origin.cluster.startsWith("a") && origin.anchorScore >= 0.55,
+      );
+      if (eligible.length < 2) return undefined;
+      const sorted = eligible
+        .slice()
+        .sort(
+          (a, b) =>
+            b.pathScore - a.pathScore ||
+            a.hopDepth - b.hopDepth ||
+            (a.cluster < b.cluster ? -1 : a.cluster > b.cluster ? 1 : 0),
+        );
+      const first = sorted[0];
+      if (first === undefined) return undefined;
+      for (let index = 1; index < sorted.length; index += 1) {
+        const second = sorted[index];
+        if (second === undefined) continue;
+        const reversed = [...second.pathIds].reverse();
+        const union: string[] = [];
+        const seen = new Set<string>();
+        for (const id of [...first.pathIds, ...reversed]) {
+          if (id === first.pathIds[first.pathIds.length - 1] && id === reversed[0]) {
+            if (seen.has(id)) continue;
+          }
+          if (seen.has(id)) continue;
+          seen.add(id);
+          union.push(id);
+        }
+        if (union.length >= 2 && union.length <= 5) {
+          return {
+            pathIds: union,
+            score:
+              (first.pathScore + second.pathScore) *
+              (union.length <= 4 ? 1.25 : 1.0),
+          };
+        }
+      }
+      return undefined;
+    };
+    const recordFor = (
+      docId: string,
+      directSeed?: SeedEntry,
+    ): BridgeExpansionRecord => {
+      const originMap = originBest.get(docId) ?? new Map<string, OriginState>();
+      const origins = originsOf(docId);
+      const bestOrigin = [...originMap.values()].sort(
+        (a, b) =>
+          b.pathScore - a.pathScore ||
+          a.hopDepth - b.hopDepth ||
+          (a.cluster < b.cluster ? -1 : a.cluster > b.cluster ? 1 : 0),
+      )[0];
+      const meet = meetPathFor([...originMap.values()]);
+      const bestSeed = seedBest.get(docId);
+      const seed =
+        bestSeed !== undefined &&
+        (directSeed === undefined || bestSeed.anchorScore >= directSeed.anchorScore)
+          ? bestSeed
+          : directSeed;
+      const originAnchorScore = bestOrigin?.anchorScore ?? 0;
+      const record: BridgeExpansionRecord = {
+        id: docId,
+        hopDepth: bestOrigin?.hopDepth ?? 0,
+        parentId: bestOrigin?.parentId ?? docId,
+        bridgeLabel: bestOrigin?.bridgeKey ?? "",
+        bridgeKey: bestOrigin?.bridgeKey ?? "",
+        bridgeDf: bestOrigin?.bridgeDf ?? 0,
+        pathScore: bestOrigin?.pathScore ?? seed?.anchorScore ?? 0,
+        anchorCluster: bestOrigin?.cluster ?? seed?.cluster ?? "base",
+        anchorScore: seed?.anchorScore ?? 0,
+        pathAnchorScore: bestOrigin?.pathAnchorScore ?? seed?.anchorScore ?? 0,
+        directAnchor: seed !== undefined && seed.cluster.startsWith("a"),
+        titleMatch: seed?.titleMatch === true,
+        clusterHits: Math.max(1, originMap.size),
+        pathIds: bestOrigin === undefined ? [docId] : [...bestOrigin.pathIds],
+        origins,
+        paths: [...(pathsByDoc.get(docId) ?? [])],
+        ...(meet !== undefined
+          ? { meetPathIds: meet.pathIds, meetScore: meet.score }
+          : {}),
+      };
+      if (meet !== undefined) {
+        notePath(
+          docId,
+          {
+            pathIds: [...meet.pathIds],
+            pathScore: meet.score,
+            anchorScore: Math.max(
+              ...(origins.map((entry) => entry.anchorScore) as number[]),
+              seed?.anchorScore ?? 0,
+            ),
+            cluster: "meet",
+            hopDepth: 0,
+            bridgeKey: "",
+            bridgeDf: 0,
+          },
+          true,
+        );
+        record.paths = [...(pathsByDoc.get(docId) ?? [])];
+      }
+      void originAnchorScore;
+      return record;
+    };
+
+    let frontier: FrontierState[] = [];
+    for (const entry of dedupedSeeds) {
+      const origin: OriginState = {
+        cluster: entry.cluster,
+        hopDepth: 0,
+        pathScore: entry.anchorScore,
+        pathIds: [entry.id],
+        parentId: entry.id,
+        bridgeKey: "",
+        bridgeDf: 0,
+        anchorScore: entry.anchorScore,
+        pathAnchorScore: entry.anchorScore,
+      };
+      noteOrigin(entry.id, origin);
+      notePath(entry.id, {
+        pathIds: [entry.id],
+        pathScore: entry.anchorScore,
+        anchorScore: entry.anchorScore,
+        cluster: entry.cluster,
+        hopDepth: 0,
+        bridgeKey: "",
+        bridgeDf: 0,
+      });
+      frontier.push({ ...origin, docId: entry.id });
+      const previous = discovered.get(entry.id);
+      const bestSeed = seedBest.get(entry.id) ?? entry;
+      if (
+        previous === undefined ||
+        (!previous.directAnchor && bestSeed.cluster.startsWith("a")) ||
+        bestSeed.anchorScore > previous.anchorScore
+      ) {
+        discovered.set(entry.id, recordFor(entry.id, bestSeed));
+      }
+    }
+    for (const entry of dedupedSeeds) {
+      const previous = seedBest.get(entry.id);
+      if (
+        previous === undefined ||
+        entry.anchorScore > previous.anchorScore ||
+        (!previous.cluster.startsWith("a") && entry.cluster.startsWith("a"))
+      ) {
+        seedBest.set(entry.id, entry);
+      }
+    }
+
+    const frontierCap = 360;
+    const maxStates = 3000;
+    let stateBudget = 0;
+    for (
+      let hop = 1;
+      hop <= maxHops &&
+      frontier.length > 0 &&
+      discovered.size < maxTotalDiscovered &&
+      stateBudget < maxStates;
+      hop += 1
+    ) {
+      const nextStates = new Map<string, FrontierState>();
+      const orderedFrontier = frontier
+        .slice()
+        .sort(
+          (a, b) =>
+            b.pathScore - a.pathScore ||
+            a.hopDepth - b.hopDepth ||
+            (a.cluster < b.cluster ? -1 : a.cluster > b.cluster ? 1 : 0) ||
+            (a.docId < b.docId ? -1 : a.docId > b.docId ? 1 : 0),
+        )
+        .slice(0, frontierCap);
+      for (const state of orderedFrontier) {
+        if (discovered.size >= maxTotalDiscovered || stateBudget >= maxStates) break;
+        const doc = index.docs.get(state.docId);
+        if (doc === undefined) continue;
+        const keyEntries: Array<[string, number]> = [];
+        for (const [key, weight] of doc.keys) {
+          const postings = index.keyDocs.get(key);
+          if (postings === undefined) continue;
+          const df = postings.length;
+          if (df < 2 || df > hubCap) continue;
+          const damping = 1 / Math.log2(df + 2);
+          const isSignature = key.startsWith("~");
+          const queryOverlap =
+            !isSignature &&
+            (queryTokenStems.has(key) || input.queryTokens.includes(key));
+          let score =
+            weight *
+            damping *
+            (key.includes(" ") ? 1.12 : 1) *
+            (queryOverlap ? 0.78 : 1) *
+            (isSignature ? 0.95 : 1);
+          if (!(score > 0)) continue;
+          keyEntries.push([key, score]);
+        }
+        if (keyEntries.length === 0) continue;
+        keyEntries.sort(
+          (a, b) =>
+            b[1] - a[1] || (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0),
+        );
+        stateBudget += 1;
+        const chosenKeys = keyEntries.slice(0, maxBridgesPerHop);
+        for (const [key, keyScore] of chosenKeys) {
+          if (discovered.size >= maxTotalDiscovered) break;
+          const postings = index.keyDocs.get(key) ?? [];
+          const df = postings.length;
+          const scoredNeighbors: Array<{ id: string; edge: number }> = [];
+          for (const neighborId of postings) {
+            if (neighborId === state.docId) continue;
+            const neighborDoc = index.docs.get(neighborId);
+            if (neighborDoc === undefined) continue;
+            if (!evidenceVisible.has(neighborId)) continue;
+            const neighborWeight = neighborDoc.keys.get(key) ?? 1;
+            const titleBoost =
+              neighborDoc.titleAliases.has(key) || neighborDoc.titleKey === key
+                ? 1.5
+                : 1;
+            let queryCoverage = 0;
+            for (const token of queryTokenStems) {
+              if (neighborDoc.tokens.has(token)) queryCoverage += 1;
+            }
+            const baseNorm = baseScores.size > 0 ? baseScoreOf(neighborId) : 0;
+            const edge =
+              keyScore *
+              (0.65 + 0.35 * Math.min(1, neighborWeight / 2)) *
+              titleBoost *
+              (1 + 0.06 * Math.min(4, queryCoverage)) *
+              (1 + 0.22 * Math.min(1, baseNorm)) *
+              (1 / Math.sqrt(1 + neighborDoc.keys.size / 20));
+            if (!(edge > 0)) continue;
+            scoredNeighbors.push({ id: neighborId, edge });
+          }
+          if (scoredNeighbors.length === 0) continue;
+          scoredNeighbors.sort(
+            (a, b) => b.edge - a.edge || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0),
+          );
+          for (const neighbor of scoredNeighbors.slice(0, maxNeighborsPerHop)) {
+            if (discovered.size >= maxTotalDiscovered) break;
+            const pathScore = state.pathScore * neighbor.edge * 0.9;
+            const pathIds = [...state.pathIds, neighbor.id];
+            const origin: OriginState = {
+              cluster: state.cluster,
+              hopDepth: hop,
+              pathScore,
+              pathIds,
+              parentId: state.docId,
+              bridgeKey: key,
+              bridgeDf: df,
+              anchorScore: state.anchorScore,
+              pathAnchorScore: state.pathAnchorScore,
+            };
+            notePath(neighbor.id, {
+              pathIds,
+              pathScore,
+              anchorScore: state.pathAnchorScore,
+              cluster: state.cluster,
+              hopDepth: hop,
+              bridgeKey: key,
+              bridgeDf: df,
+            });
+            if (!noteOrigin(neighbor.id, origin)) {
+              const existingRecord = discovered.get(neighbor.id);
+              if (existingRecord !== undefined) {
+                existingRecord.paths = [...(pathsByDoc.get(neighbor.id) ?? [])];
+              }
+              continue;
+            }
+            const nextKey = `${state.cluster}\u0000${neighbor.id}`;
+            const previousNext = nextStates.get(nextKey);
+            if (previousNext === undefined || pathScore > previousNext.pathScore) {
+              nextStates.set(nextKey, { ...origin, docId: neighbor.id });
+            }
+            const previousRecord = discovered.get(neighbor.id);
+            const merged = recordFor(neighbor.id, seedBest.get(neighbor.id));
+            const shouldReplace =
+              previousRecord === undefined ||
+              (merged.meetPathIds !== undefined &&
+                previousRecord.meetPathIds === undefined) ||
+              (merged.meetPathIds === undefined) ===
+                (previousRecord.meetPathIds === undefined) &&
+                (merged.pathScore > previousRecord.pathScore + 1e-12 ||
+                  (previousRecord.directAnchor && !merged.directAnchor &&
+                    merged.hopDepth < previousRecord.hopDepth));
+            if (shouldReplace) discovered.set(neighbor.id, merged);
+            else if (previousRecord !== undefined) {
+              // Still refresh origin metadata for an already-discovered node.
+              const union = originsOf(neighbor.id);
+              if (union.length > (previousRecord.origins?.length ?? 0)) {
+                discovered.set(neighbor.id, {
+                  ...previousRecord,
+                  origins: union,
+                  clusterHits: Math.max(1, union.length),
+                  ...(previousRecord.meetPathIds === undefined
+                    ? (() => {
+                        const meet = meetPathFor([
+                          ...(originBest.get(neighbor.id)?.values() ?? []),
+                        ]);
+                        return meet !== undefined
+                          ? { meetPathIds: meet.pathIds, meetScore: meet.score }
+                          : {};
+                      })()
+                    : {}),
+                });
+              }
+            }
+          }
+        }
+      }
+      frontier = [...nextStates.values()];
+    }
+    return discovered;
+  }
+
   /**
    * Rare auto entities that co-occur inside the round-1 head but are absent
    * from the query: the hidden names a compositional question is chained
@@ -9690,13 +12430,14 @@ export class CortexEngine {
     if (optional.length > 0) {
       expression += ` AND (${optional.map(quoted).join(" OR ")})`;
     }
-    let rows: Array<{ id: string; rank: number }>;
+    let rows: Array<{ id: string; score: number; content: string }>;
     try {
-      rows = this.writeGateway.all<{ id: string; rank: number }>(
-        `SELECT id, bm25(evidence_fts, 0.0, 0.0, 1.0) AS rank FROM evidence_fts
-          WHERE evidence_fts MATCH ? AND scope_id = ? ORDER BY rank LIMIT ${BRIDGE_FTS_LIMIT}`,
-        [expression, scopeId],
-      );
+      rows = this.queryFtsCached({
+        table: "evidence_fts",
+        scopeId,
+        expression,
+        limit: BRIDGE_FTS_LIMIT,
+      });
     } catch {
       return [];
     }
@@ -9716,7 +12457,7 @@ export class CortexEngine {
         }
         return hits >= BRIDGE_MIN_TOKEN_HITS;
       })
-      .map((row) => ({ id: row.id, type: "evidence" as const, score: Math.max(0, -row.rank) }))
+      .map((row) => ({ id: row.id, type: "evidence" as const, score: row.score }))
       .sort((a, b) => b.score - a.score || (a.id < b.id ? -1 : 1));
   }
 
@@ -9736,25 +12477,41 @@ export class CortexEngine {
   ): string[] {
     const normalized = normalizeAutoEntityName(name);
     if (normalized.length < 2) return [];
-    const contains = normalized.length >= 4 ? `%${normalized}%` : `${normalized}%`;
-    let rows: Array<{ owner_id: string }>;
-    try {
-      rows = this.writeGateway.all<{ owner_id: string }>(
-        `SELECT owner_id FROM auto_entity_links
-          WHERE scope_id = ? AND is_title = 1
-            AND (normalized_name = ? OR normalized_name LIKE ?)
-          ORDER BY (normalized_name = ?) DESC, weight DESC, normalized_name ASC
-          LIMIT ${Math.max(1, limit)}`,
-        [scopeId, normalized, contains, normalized],
-      );
-    } catch {
-      return [];
+    const cacheKey = `${scopeId}\u0000${normalized}\u0000${limit}`;
+    const watermark = this.evidenceVisibilityWatermark(scopeId);
+    let rawIds: string[];
+    const cached = this.titleMatchedCache.get(cacheKey);
+    if (cached !== undefined && cached.watermark === watermark) {
+      this.titleMatchedCache.delete(cacheKey);
+      this.titleMatchedCache.set(cacheKey, cached);
+      rawIds = cached.ids;
+    } else {
+      const contains = normalized.length >= 4 ? `%${normalized}%` : `${normalized}%`;
+      let rows: Array<{ owner_id: string }>;
+      try {
+        rows = this.writeGateway.all<{ owner_id: string }>(
+          `SELECT owner_id FROM auto_entity_links
+            WHERE scope_id = ? AND is_title = 1
+              AND (normalized_name = ? OR normalized_name LIKE ?)
+            ORDER BY (normalized_name = ?) DESC, weight DESC, normalized_name ASC
+            LIMIT ${Math.max(1, limit)}`,
+          [scopeId, normalized, contains, normalized],
+        );
+      } catch {
+        rows = [];
+      }
+      rawIds = rows.map((row) => row.owner_id);
+      if (this.titleMatchedCache.size >= MAX_TITLE_MATCHED_CACHE_ENTRIES) {
+        const oldest = this.titleMatchedCache.keys().next().value;
+        if (oldest !== undefined) this.titleMatchedCache.delete(oldest);
+      }
+      this.titleMatchedCache.set(cacheKey, { watermark, ids: rawIds });
     }
     const out: string[] = [];
-    for (const row of rows) {
-      if (!evidenceVisible.has(row.owner_id)) continue;
-      if (out.includes(row.owner_id)) continue;
-      out.push(row.owner_id);
+    for (const id of rawIds) {
+      if (!evidenceVisible.has(id)) continue;
+      if (out.includes(id)) continue;
+      out.push(id);
     }
     return out;
   }
@@ -9798,19 +12555,20 @@ export class CortexEngine {
     expressions.push(all.map(quote).join(" OR "));
     const scores = new Map<string, number>();
     for (const expression of expressions) {
-      let rows: Array<{ id: string; rank: number }>;
+      let rows: Array<{ id: string; score: number; content: string }>;
       try {
-        rows = this.writeGateway.all<{ id: string; rank: number }>(
-          `SELECT id, bm25(evidence_fts, 0.0, 0.0, 1.0) AS rank FROM evidence_fts
-            WHERE evidence_fts MATCH ? AND scope_id = ? ORDER BY rank LIMIT ${Math.max(1, limit)}`,
-          [expression, scopeId],
-        );
+        rows = this.queryFtsCached({
+          table: "evidence_fts",
+          scopeId,
+          expression,
+          limit: Math.max(1, limit),
+        });
       } catch {
         continue;
       }
       for (const row of rows) {
         if (!evidenceVisible.has(row.id)) continue;
-        const score = Math.max(0, -row.rank);
+        const score = row.score;
         const prior = scores.get(row.id);
         if (prior === undefined || score > prior) scores.set(row.id, score);
       }
@@ -9845,7 +12603,7 @@ export class CortexEngine {
       hits.push({ id, type: "evidence", score: 1 / (hits.length + 1) });
     };
     if (decomposition.kind === "comparison") {
-      for (const arm of decomposition.subQueries.slice(0, 2)) {
+      for (const arm of decomposition.subQueries.slice(0, 3)) {
         const armTokens = normalizeQueryTokens(arm);
         const armAnchors = decomposition.anchorEntities.filter((anchor) =>
           arm.toLowerCase().includes(anchor.toLowerCase()),
@@ -9980,6 +12738,100 @@ export class CortexEngine {
   }
 
   /**
+   * Zero-LLM deterministic grammatical decomposition leg.
+   *
+   * Bounded to at most three deduplicated micro-queries; each runs one indexed
+   * FTS pass and the per-query rankings are fused with reciprocal-rank fusion.
+   * Pure reads: deterministic, rebuild-invariant and zero writes.
+   */
+  private deterministicDecompositionHits(
+    scopeId: string,
+    decomposition: QueryDecomposition,
+    evidenceVisible: Map<string, EvidenceRow>,
+    facetPrecision = true,
+  ): Array<{ id: string; type: "evidence"; score: number }> {
+    const subQueries = decomposition.subQueries.slice(0, 3);
+    if (subQueries.length === 0) return [];
+    const tokenLists = subQueries.map((subQuery) =>
+      normalizeQueryTokens(subQuery).slice(0, 8),
+    );
+    // Tokens every arm shares are context; per-arm tokens are its facet.
+    // Requiring the anchor (or shared context) and OR-ing only the facet
+    // keeps each micro-query precise instead of re-running one broad bag.
+    const sharedTokens = facetPrecision
+      ? new Set(
+          (tokenLists[0] ?? []).filter((token) =>
+            tokenLists.every((list) => list.includes(token)),
+          ),
+        )
+      : new Set<string>();
+    const scores = new Map<string, number>();
+    const seenSubQueries = new Set<string>();
+    for (let index = 0; index < subQueries.length; index += 1) {
+      const subQuery = subQueries[index] as string;
+      const tokens = tokenLists[index] ?? [];
+      if (tokens.length === 0) continue;
+      const key = tokens.join(" ");
+      if (seenSubQueries.has(key)) continue;
+      seenSubQueries.add(key);
+      const rankedIds: string[] = [];
+      const anchorsForSubQuery: string[] = [];
+      const required: string[] = [];
+      for (const anchor of decomposition.anchorEntities.slice(0, 3)) {
+        if (!subQuery.toLowerCase().includes(anchor.toLowerCase())) continue;
+        anchorsForSubQuery.push(anchor);
+        for (const token of normalizeQueryTokens(anchor)) {
+          if (!required.includes(token)) required.push(token);
+        }
+      }
+      for (const anchor of anchorsForSubQuery) {
+        for (const id of this.titleMatchedPassages(scopeId, anchor, evidenceVisible, 1)) {
+          if (!rankedIds.includes(id)) rankedIds.push(id);
+        }
+      }
+      const sharedForQuery = tokens.filter((token) => sharedTokens.has(token));
+      const facetTokens = tokens.filter((token) => !sharedTokens.has(token));
+      if (required.length === 0) {
+        for (const token of sharedForQuery) {
+          if (!required.includes(token)) required.push(token);
+        }
+      }
+      const optional = (facetTokens.length > 0 ? facetTokens : tokens).filter(
+        (token) => !required.includes(token),
+      );
+      let ftsHits = !facetPrecision
+        ? this.targetedFtsHits(scopeId, [], tokens, DECOMPOSE_FTS_LIMIT, evidenceVisible)
+        : this.targetedFtsHits(
+            scopeId,
+            required.slice(0, 3),
+            optional.slice(0, 6),
+            DECOMPOSE_FTS_LIMIT,
+            evidenceVisible,
+          );
+      if (ftsHits.length === 0) {
+        ftsHits = this.targetedFtsHits(
+          scopeId,
+          [],
+          tokens,
+          DECOMPOSE_FTS_LIMIT,
+          evidenceVisible,
+        );
+      }
+      for (const hit of ftsHits) {
+        if (!rankedIds.includes(hit.id)) rankedIds.push(hit.id);
+      }
+      rankedIds.forEach((id, rank) => {
+        if (!evidenceVisible.has(id)) return;
+        const prior = scores.get(id) ?? 0;
+        scores.set(id, prior + 1 / (DECOMPOSE_RRF_K + rank + 1));
+      });
+    }
+    return [...scores.entries()]
+      .map(([id, score]) => ({ id, type: "evidence" as const, score }))
+      .sort((left, right) => right.score - left.score || (left.id < right.id ? -1 : 1));
+  }
+
+  /**
    * Evidence passages linked to the given auto-extracted entity names, ordered
    * by link weight. One indexed lookup on `(scope_id, normalized_name)`.
    */
@@ -10082,7 +12934,7 @@ export class CortexEngine {
     const out: string[] = [];
     const seen = new Set<string>();
     const push = (surface: string): void => {
-      const trimmed = surface.trim();
+      const trimmed = stripPossessiveSuffix(surface.trim());
       const key = trimmed.toLowerCase();
       if (trimmed.length < 2 || seen.has(key) || out.length >= 32) return;
       seen.add(key);
@@ -10138,9 +12990,9 @@ export class CortexEngine {
     index: ReturnType<CortexEngine["buildQueryEntityIndex"]>,
     surface: string,
   ): { entityId: string | null; candidateCount: number; spelledOutEntityId?: string } {
-    const normalized = normalizeAutoEntityName(surface);
+    const normalized = normalizeAutoEntityName(stripPossessiveSuffix(surface));
     if (normalized.length < 2) return { entityId: null, candidateCount: 0 };
-    const cleaned = surface.trim();
+    const cleaned = stripPossessiveSuffix(surface.trim());
     const compact = cleaned.replace(/[^\p{L}\p{N}&]/gu, "");
     const looksAcronym =
       compact.length >= 2 &&
@@ -10172,6 +13024,14 @@ export class CortexEngine {
       return { entityId, candidateCount: 1 };
     }
     if (exact && exact.length > 1) {
+      // An exact entity row and its alias target ("ACME" the derived entity
+      // and "Acme Research Institute" the canonical it abbreviates) are one
+      // resolved identity, not an ambiguity: prefer the alias target and let
+      // expansion pull the sibling entity in.
+      const aliasTarget = index.known.aliases.get(normalized);
+      if (aliasTarget !== undefined && exact.includes(aliasTarget)) {
+        return { entityId: aliasTarget, candidateCount: 1 };
+      }
       return { entityId: null, candidateCount: exact.length };
     }
     if (!looksAcronym && !looksDemonym) return { entityId: null, candidateCount: 0 };
@@ -10189,6 +13049,388 @@ export class CortexEngine {
   }
 
   /**
+   * Deterministic query-time alias equivalences for one scope.
+   *
+   * Combines (a) explicit parenthetical / "also known as" alias definitions
+   * found in the scope's active evidence text, (b) acronym pairs among the
+   * scope's known entity names, and (c) uppercase short tokens observed in
+   * active evidence that uniquely abbreviate a multi-word known entity. The
+   * scan is bounded (sorted ids, first {@link CORPUS_ALIAS_SCAN_MAX} visible
+   * rows), respects the caller's visibility map (`asOf` / `forget()`), and is
+   * memoised under the entity + evidence visibility watermarks.
+   */
+  private loadScopeAliasPairs(
+    scopeId: string,
+    known: { entities: KnownEntity[]; aliases: Map<string, string> },
+    evidenceVisible?: Map<string, EvidenceRow>,
+    evidenceTextCache?: Map<string, string>,
+    cacheable = true,
+  ): DeterministicAliasPair[] {
+    if (evidenceVisible === undefined) {
+      return deriveEntityAcronymPairs(known.entities.map((entity) => entity.name));
+    }
+    const watermark = `${this.knownEntityWatermark(scopeId)}|${this.evidenceVisibilityWatermark(scopeId)}|${known.entities.length}`;
+    const cacheKey = `${scopeId}\u0000${cacheable ? "live" : "view"}`;
+    if (cacheable) {
+      const cached = this.scopeAliasPairsCache.get(cacheKey);
+      if (cached && cached.watermark === watermark) return cached.pairs;
+    }
+    const rawPairs: DeterministicAliasPair[] = [];
+    const entityDerivedPairs = deriveEntityAcronymPairs(
+      known.entities.map((entity) => entity.name),
+    );
+    const entityNameById = new Map(known.entities.map((entity) => [entity.id, entity.name]));
+    for (const [alias, entityId] of known.aliases) {
+      const canonical = entityNameById.get(entityId);
+      if (!canonical) continue;
+      rawPairs.push({ alias, canonical });
+      rawPairs.push({ alias: canonical, canonical: alias });
+    }
+    const multiWordNames = [
+      ...new Set(
+        known.entities
+          .map((entity) => trimDeterministicAliasCanonical(entity.name))
+          .filter((name) => name.split(/[^\p{L}\p{N}]+/u).filter((token) => token.length > 0).length >= 2),
+      ),
+    ].sort();
+    const uppercaseTokens = new Set<string>();
+    const scannedLowerPieces: string[] = [];
+    let scannedLowerLength = 0;
+    const sortedIds = [...evidenceVisible.keys()].sort().slice(0, CORPUS_ALIAS_SCAN_MAX);
+    for (const id of sortedIds) {
+      const text = this.readEvidenceText(id, evidenceVisible, evidenceTextCache);
+      if (text.length < 6) continue;
+      if (scannedLowerLength < 500_000) {
+        const piece = text.toLowerCase();
+        scannedLowerPieces.push(piece);
+        scannedLowerLength += piece.length + 1;
+      }
+      for (const pair of extractDeterministicAliasPairs(text)) rawPairs.push(pair);
+      for (const match of text.matchAll(/(?<![\p{L}\p{N}])[A-Z][A-Z0-9&'-]{1,9}(?![\p{L}\p{N}])/gu)) {
+        const token = stripPossessiveSuffix(match[0] ?? "");
+        if (token.length < 2 || token.length > 10) continue;
+        if (!/\p{L}/u.test(token) || ALIAS_TOKEN_STOPWORDS.has(token.toLowerCase())) continue;
+        uppercaseTokens.add(token);
+        if (uppercaseTokens.size >= CORPUS_ALIAS_TOKEN_MAX) break;
+      }
+      if (uppercaseTokens.size >= CORPUS_ALIAS_TOKEN_MAX) break;
+    }
+    const scannedLower = scannedLowerPieces.join("\n");
+    const escapeAliasRegex = (value: string): string =>
+      value.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&");
+    const standaloneInText = (needle: string): boolean => {
+      const clean = needle.trim().toLowerCase();
+      if (clean.length < 2) return false;
+      return new RegExp(
+        `(?<![\\p{L}\\p{N}])${escapeAliasRegex(clean)}(?![\\p{L}\\p{N}])`,
+        "u",
+      ).test(scannedLower);
+    };
+    for (const pair of entityDerivedPairs) {
+      if (!standaloneInText(pair.canonical) || !standaloneInText(pair.alias)) continue;
+      rawPairs.push(pair);
+    }
+    for (const token of [...uppercaseTokens].sort()) {
+      const matches = multiWordNames.filter((name) => acronymAliasMatches(token, name));
+      const unique = [...new Set(matches.map((name) => normalizeAutoEntityName(name)))];
+      if (unique.length !== 1) continue;
+      const canonical = matches.find(
+        (name) => normalizeAutoEntityName(name) === unique[0],
+      ) as string;
+      if (!standaloneInText(canonical)) continue;
+      const upper = token.replace(/[^\p{L}\p{N}]/gu, "").toUpperCase();
+      const initials = canonical
+        .split(/[^\p{L}\p{N}]+/u)
+        .filter((part) => part.length > 0)
+        .map((part) => (part[0] ?? "").toUpperCase())
+        .join("");
+      let display = canonical;
+      if (
+        upper.startsWith(initials) &&
+        /^\d+$/u.test(upper.slice(initials.length)) &&
+        !/(?:^|[\s-])\d+$/u.test(canonical)
+      ) {
+        const candidateDisplay = `${canonical} ${upper.slice(initials.length)}`;
+        if (!standaloneInText(candidateDisplay)) continue;
+        display = candidateDisplay;
+      }
+      rawPairs.push({ alias: token, canonical: display });
+      rawPairs.push({ alias: display, canonical: token });
+    }
+    // Fail closed on an ambiguous alias: one surface mapping to two different
+    // canonicals resolves to nothing. Deterministic ordering by key.
+    const byAlias = new Map<string, Map<string, DeterministicAliasPair>>();
+    for (const pair of rawPairs) {
+      const aliasNorm = normalizeAutoEntityName(stripPossessiveSuffix(pair.alias));
+      const canonicalNorm = normalizeAutoEntityName(trimDeterministicAliasCanonical(pair.canonical));
+      if (aliasNorm.length < 2 || canonicalNorm.length < 2 || aliasNorm === canonicalNorm) continue;
+      let bucket = byAlias.get(aliasNorm);
+      if (!bucket) {
+        bucket = new Map<string, DeterministicAliasPair>();
+        byAlias.set(aliasNorm, bucket);
+      }
+      if (!bucket.has(canonicalNorm)) {
+        bucket.set(canonicalNorm, {
+          alias: pair.alias.trim(),
+          canonical: pair.canonical.trim(),
+        });
+      }
+    }
+    const pairs: DeterministicAliasPair[] = [];
+    const seen = new Set<string>();
+    for (const aliasNorm of [...byAlias.keys()].sort()) {
+      const bucket = byAlias.get(aliasNorm);
+      if (!bucket || bucket.size !== 1) continue;
+      const pair = [...bucket.values()][0] as DeterministicAliasPair;
+      const key = `${aliasNorm}\u0000${normalizeAutoEntityName(pair.canonical)}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      pairs.push(pair);
+    }
+    pairs.sort(
+      (left, right) =>
+        (left.alias < right.alias ? -1 : left.alias > right.alias ? 1 : 0) ||
+        (left.canonical < right.canonical
+          ? -1
+          : left.canonical > right.canonical
+            ? 1
+            : 0),
+    );
+    if (cacheable) {
+      this.setBoundedScopeMemo(this.scopeAliasPairsCache, cacheKey, { watermark, pairs });
+    }
+    return pairs;
+  }
+
+  /**
+   * Evidence reachable through the query's resolved entity set and its 1-hop
+   * graph neighbourhood.
+   *
+   * Direct `entity_links` + `auto_entity_links` mentions of a matched entity or
+   * one of its verified aliases contribute a specificity-weighted score, and a
+   * 1-hop relation neighbour contributes a slightly stronger partner signal so
+   * a specific partner entity's other passages can join its hub's large
+   * fan-out. Bounded reads, visible evidence only, deterministic ordering.
+   */
+  private collectEntityNeighborhoodEvidence(
+    scopeId: string,
+    matchedEntities: ReadonlyArray<{ id: string; name: string; normalized_name: string }>,
+    aliasForms: readonly string[],
+    evidenceVisible: Map<string, EvidenceRow>,
+    fastEvidenceOnly = false,
+  ): {
+    hits: Array<{ id: string; type: "evidence"; score: number }>;
+    neighborHits: Array<{ id: string; type: "evidence"; score: number }>;
+    pureNeighborHits: Array<{ id: string; type: "evidence"; score: number }>;
+    neighborNames: string[];
+  } {
+    if (matchedEntities.length === 0) {
+      return { hits: [], neighborHits: [], pureNeighborHits: [], neighborNames: [] };
+    }
+    const matchedIds = [
+      ...new Set(matchedEntities.map((entity) => entity.id).filter((id) => id.length > 0)),
+    ].slice(0, 64);
+    const matchedForms = new Set<string>();
+    for (const entity of matchedEntities) {
+      const normalizedName = normalizeAutoEntityName(stripPossessiveSuffix(entity.name));
+      if (normalizedName.length >= 2) matchedForms.add(normalizedName);
+      if (entity.normalized_name.length >= 2) matchedForms.add(entity.normalized_name);
+    }
+    for (const form of aliasForms) {
+      const normalized = normalizeAutoEntityName(stripPossessiveSuffix(form));
+      if (normalized.length >= 2) matchedForms.add(normalized);
+    }
+    const neighborRows: Array<{ from_entity_id: string; to_entity_id: string; weight: number | null }> = [];
+    if (matchedIds.length > 0) {
+      try {
+        const forward = this.queryIn<{
+          from_entity_id: string;
+          to_entity_id: string;
+          weight: number | null;
+        }>(
+          `SELECT from_entity_id, to_entity_id, weight FROM relations
+            WHERE scope_id = ? AND from_entity_id IN (__IDS__)${fastEvidenceOnly ? " AND id GLOB 'rel_auto_*'" : ""}
+            ORDER BY weight DESC, id ASC LIMIT 256`,
+          matchedIds,
+          [scopeId],
+        );
+        const backward = this.queryIn<{
+          from_entity_id: string;
+          to_entity_id: string;
+          weight: number | null;
+        }>(
+          `SELECT from_entity_id, to_entity_id, weight FROM relations
+            WHERE scope_id = ? AND to_entity_id IN (__IDS__)${fastEvidenceOnly ? " AND id GLOB 'rel_auto_*'" : ""}
+            ORDER BY weight DESC, id ASC LIMIT 256`,
+          matchedIds,
+          [scopeId],
+        );
+        neighborRows.push(...forward, ...backward);
+      } catch {
+        // Missing relations table: direct links alone still contribute.
+      }
+    }
+    const matchedIdSet = new Set(matchedIds);
+    const neighborIds: string[] = [];
+    for (const row of neighborRows) {
+      for (const candidate of [row.from_entity_id, row.to_entity_id]) {
+        if (matchedIdSet.has(candidate) || neighborIds.includes(candidate)) continue;
+        if (neighborIds.length < 48) neighborIds.push(candidate);
+      }
+    }
+    const neighborForms = new Set<string>();
+    const neighborNames: string[] = [];
+    if (neighborIds.length > 0) {
+      try {
+        for (const row of this.queryIn<{ name: string; normalized_name: string }>(
+          `SELECT name, normalized_name FROM entities WHERE scope_id = ? AND id IN (__IDS__)${fastEvidenceOnly ? " AND id GLOB 'ent_auto_*'" : ""} ORDER BY id ASC`,
+          neighborIds,
+          [scopeId],
+        )) {
+          const normalizedName = normalizeAutoEntityName(stripPossessiveSuffix(row.name));
+          if (normalizedName.length >= 2) neighborForms.add(normalizedName);
+          if (row.normalized_name.length >= 2) neighborForms.add(row.normalized_name);
+          if (row.name.trim().length >= 2 && !neighborNames.includes(row.name.trim())) {
+            neighborNames.push(row.name.trim());
+          }
+        }
+      } catch {
+        // Missing entities table: no neighbour name forms.
+      }
+    }
+    const matchedScoreById = new Map<string, number>();
+    const neighborScoreById = new Map<string, number>();
+    const addScore = (
+      evidenceId: string,
+      score: number,
+      kind: "matched" | "neighbor",
+    ): void => {
+      if (!evidenceVisible.has(evidenceId) || !Number.isFinite(score) || score <= 0) return;
+      const target = kind === "matched" ? matchedScoreById : neighborScoreById;
+      target.set(evidenceId, (target.get(evidenceId) ?? 0) + score);
+    };
+    const linkWeight = (
+      rows: Array<{ evidence_id: string; key: string }>,
+      baseWeight: number,
+      kind: "matched" | "neighbor",
+    ): void => {
+      const counts = new Map<string, Set<string>>();
+      for (const row of rows) {
+        const set = counts.get(row.key) ?? new Set<string>();
+        set.add(row.evidence_id);
+        counts.set(row.key, set);
+      }
+      for (const row of rows) {
+        const fanout = counts.get(row.key)?.size ?? 1;
+        addScore(row.evidence_id, baseWeight / Math.log2(2 + fanout), kind);
+      }
+    };
+    try {
+      if (matchedIds.length > 0) {
+        linkWeight(
+          this.queryIn<{ evidence_id: string; key: string }>(
+            `SELECT subject_id AS evidence_id, entity_id AS key FROM entity_links
+              WHERE scope_id = ? AND subject_type = 'evidence' AND entity_id IN (__IDS__)${fastEvidenceOnly ? " AND id GLOB 'el_auto_*'" : ""}
+              ORDER BY subject_id ASC LIMIT 4000`,
+            matchedIds,
+            [scopeId],
+          ),
+          1.25,
+          "matched",
+        );
+      }
+      if (neighborIds.length > 0) {
+        linkWeight(
+          this.queryIn<{ evidence_id: string; key: string }>(
+            `SELECT subject_id AS evidence_id, entity_id AS key FROM entity_links
+              WHERE scope_id = ? AND subject_type = 'evidence' AND entity_id IN (__IDS__)${fastEvidenceOnly ? " AND id GLOB 'el_auto_*'" : ""}
+              ORDER BY subject_id ASC LIMIT 4000`,
+            neighborIds,
+            [scopeId],
+          ),
+          1.7,
+          "neighbor",
+        );
+      }
+    } catch {
+      // Missing entity_links table: auto mention links still contribute.
+    }
+    try {
+      const matchedFormList = [...matchedForms].sort();
+      if (matchedFormList.length > 0) {
+        linkWeight(
+          this.queryIn<{ evidence_id: string; key: string }>(
+            `SELECT owner_id AS evidence_id, normalized_name AS key FROM auto_entity_links
+              WHERE scope_id = ? AND normalized_name IN (__IDS__)
+              ORDER BY owner_id ASC LIMIT 4000`,
+            matchedFormList,
+            [scopeId],
+          ),
+          1.15,
+          "matched",
+        );
+      }
+      const neighborFormList = [...neighborForms].filter((form) => !matchedForms.has(form)).sort();
+      if (neighborFormList.length > 0) {
+        linkWeight(
+          this.queryIn<{ evidence_id: string; key: string }>(
+            `SELECT owner_id AS evidence_id, normalized_name AS key FROM auto_entity_links
+              WHERE scope_id = ? AND normalized_name IN (__IDS__)
+              ORDER BY owner_id ASC LIMIT 4000`,
+            neighborFormList,
+            [scopeId],
+          ),
+          1.45,
+          "neighbor",
+        );
+      }
+    } catch {
+      // Missing auto_entity_links table: entity links alone still contribute.
+    }
+    const scoreById = new Map<string, number>();
+    for (const [id, score] of matchedScoreById) {
+      scoreById.set(id, score + (neighborScoreById.get(id) ?? 0));
+    }
+    for (const [id, score] of neighborScoreById) {
+      if (scoreById.has(id)) continue;
+      // A passage about the partner entity itself (never mentioning the
+      // hub entity the query named) is the most specific neighbour evidence.
+      scoreById.set(id, score * 4.2);
+    }
+    const hits = [...scoreById.entries()]
+      .map(([id, score]) => ({ id, type: "evidence" as const, score }))
+      .sort(
+        (left, right) =>
+          right.score - left.score || (left.id < right.id ? -1 : left.id > right.id ? 1 : 0),
+      )
+      .slice(0, ENTITY_NEIGHBORHOOD_HIT_LIMIT);
+    const neighborHits = [...neighborScoreById.entries()]
+      .map(([id, score]) => ({
+        id,
+        type: "evidence" as const,
+        score,
+      }))
+      .sort(
+        (left, right) =>
+          right.score - left.score || (left.id < right.id ? -1 : left.id > right.id ? 1 : 0),
+      )
+      .slice(0, ENTITY_NEIGHBORHOOD_HIT_LIMIT);
+    const pureNeighborHits = [...neighborScoreById.entries()]
+      .filter(([id]) => !matchedScoreById.has(id))
+      .map(([id, score]) => ({
+        id,
+        type: "evidence" as const,
+        score,
+      }))
+      .sort(
+        (left, right) =>
+          right.score - left.score || (left.id < right.id ? -1 : left.id > right.id ? 1 : 0),
+      )
+      .slice(0, ENTITY_NEIGHBORHOOD_HIT_LIMIT);
+    return { hits, neighborHits, pureNeighborHits, neighborNames: neighborNames.slice(0, 8) };
+  }
+
+  /**
    * Adds canonical acronym / demonym / alias resolutions to the entity seeds and
    * reports the per-anchor seed statistics the confidence router consumes.
    *
@@ -10202,19 +13444,24 @@ export class CortexEngine {
     base: Array<{ id: string; name: string; normalized_name: string }>,
     enabled: boolean,
     fastEvidenceOnly = false,
+    evidenceVisible?: Map<string, EvidenceRow>,
+    evidenceTextCache?: Map<string, string>,
+    aliasCacheable = true,
   ): {
     matched: Array<{ id: string; name: string; normalized_name: string }>;
     seedStats: SeedResolutionStat[];
     /** Alternate surface terms the resolved entities answer to (acronym ↔ full). */
     aliasExpansionTokens: string[];
+    /** Deterministic alias ↔ canonical equivalences visible in this scope. */
+    aliasPairs: DeterministicAliasPair[];
   } {
     const matched = [...base];
-    if (!enabled) return { matched, seedStats: [], aliasExpansionTokens: [] };
+    if (!enabled) return { matched, seedStats: [], aliasExpansionTokens: [], aliasPairs: [] };
     let index: ReturnType<CortexEngine["buildQueryEntityIndex"]>;
     try {
       index = this.buildQueryEntityIndex(scopeId, fastEvidenceOnly);
     } catch {
-      return { matched, seedStats: [], aliasExpansionTokens: [] };
+      return { matched, seedStats: [], aliasExpansionTokens: [], aliasPairs: [] };
     }
     const ids = new Set(matched.map((entity) => entity.id));
     // Wave 6 perf: `byId` is built once with the memoized query entity index.
@@ -10222,16 +13469,60 @@ export class CortexEngine {
     const surfaces = this.queryAnchorSurfaces(query);
     const seedStats: SeedResolutionStat[] = [];
     const aliasExpansionTokens: string[] = [];
-    const noteAliasToken = (token: string): void => {
-      const normalized = normalizeAutoEntityName(token);
-      if (normalized.length < 2) return;
-      if (aliasExpansionTokens.includes(normalized)) return;
-      if (aliasExpansionTokens.length >= 4) return;
-      aliasExpansionTokens.push(normalized);
+    const rawQueryTokenSet = new Set(normalizeQueryTokens(query));
+    const aliasPairs =
+      evidenceVisible !== undefined &&
+      evidenceVisible.size > SYNTHESIS_DIVERSITY_SCOPE_MAX
+        ? []
+        : this.loadScopeAliasPairs(
+            scopeId,
+            index.known,
+            evidenceVisible,
+            evidenceTextCache,
+            aliasCacheable,
+          );
+    const pairByForm = new Map<string, string[]>();
+    const notePairForm = (form: string, other: string): void => {
+      const key = normalizeAutoEntityName(stripPossessiveSuffix(form));
+      if (key.length < 2) return;
+      const list = pairByForm.get(key) ?? [];
+      if (!list.includes(other)) list.push(other);
+      pairByForm.set(key, list);
     };
-    const addEntity = (entityId: string, surfaceHit: string): void => {
-      if (ids.has(entityId)) return;
-      if (matched.length >= PPR_MAX_SEED_ENTITIES) return;
+    for (const pair of aliasPairs) {
+      notePairForm(pair.alias, pair.canonical);
+      notePairForm(pair.canonical, pair.alias);
+    }
+    const aliasDisplayByNorm = new Map<string, string>();
+    const noteAliasDisplay = (form: string): void => {
+      const trimmed = stripPossessiveSuffix(String(form ?? "")).trim();
+      const normalized = normalizeAutoEntityName(trimmed);
+      if (normalized.length < 2) return;
+      const existing = aliasDisplayByNorm.get(normalized);
+      if (existing === undefined || (/\p{Ll}/u.test(existing) && !/\p{Ll}/u.test(trimmed))) {
+        aliasDisplayByNorm.set(normalized, trimmed);
+      }
+    };
+    for (const pair of aliasPairs) {
+      noteAliasDisplay(pair.alias);
+      noteAliasDisplay(pair.canonical);
+    }
+    for (const entity of index.byId.values()) noteAliasDisplay(entity.name);
+    const aliasExpansionSeen = new Set<string>();
+    const noteAliasToken = (token: string): void => {
+      const rawDisplay = stripPossessiveSuffix(String(token ?? "")).trim();
+      const normalized = normalizeAutoEntityName(rawDisplay);
+      if (normalized.length < 2) return;
+      if (aliasExpansionSeen.has(normalized)) return;
+      if (aliasExpansionTokens.length >= ALIAS_EXPANSION_MAX_TOKENS) return;
+      const tokenTerms = normalized.split(/\s+/u).filter((term) => term.length > 0);
+      if (tokenTerms.length > 0 && tokenTerms.every((term) => rawQueryTokenSet.has(term))) return;
+      aliasExpansionSeen.add(normalized);
+      aliasExpansionTokens.push(aliasDisplayByNorm.get(normalized) ?? rawDisplay);
+    };
+    const addEntity = (entityId: string, surfaceHit: string): boolean => {
+      if (ids.has(entityId)) return false;
+      if (matched.length >= PPR_MAX_SEED_ENTITIES) return false;
       const entity = byId.get(entityId);
       ids.add(entityId);
       matched.push({
@@ -10239,6 +13530,7 @@ export class CortexEngine {
         name: entity?.name ?? surfaceHit,
         normalized_name: entity?.normalizedName ?? normalizeAutoEntityName(surfaceHit),
       });
+      return true;
     };
     /**
      * Bidirectional acronym expansion: a spelled-out entity pulls in the one
@@ -10268,22 +13560,104 @@ export class CortexEngine {
         noteAliasToken(full.name);
       }
     };
-    for (const surface of surfaces.slice(0, 10)) {
+    const expandedEntities = new Set<string>();
+    const expandEntity = (entityId: string, surfaceHit: string): void => {
+      const queue: Array<{ id: string; surface: string }> = [{ id: entityId, surface: surfaceHit }];
+      while (queue.length > 0) {
+        const current = queue.shift() as { id: string; surface: string };
+        if (expandedEntities.has(current.id)) continue;
+        expandedEntities.add(current.id);
+        const entity = byId.get(current.id);
+        if (!entity) continue;
+        const forms = new Set<string>();
+        const addForm = (form: string): void => {
+          const normalized = normalizeAutoEntityName(stripPossessiveSuffix(form));
+          if (normalized.length >= 2) forms.add(normalized);
+        };
+        addForm(entity.name);
+        addForm(entity.normalizedName);
+        for (const alias of entity.aliases ?? []) {
+          addForm(alias);
+          noteAliasToken(alias);
+        }
+        for (const [alias, id] of index.known.aliases) {
+          if (id !== entity.id) continue;
+          addForm(alias);
+          noteAliasToken(alias);
+        }
+        const beforeCount = matched.length;
+        expandBidirectionally(entity.id, current.surface);
+        for (const form of [...forms].sort()) {
+          for (const other of pairByForm.get(form) ?? []) {
+            noteAliasToken(other);
+            addForm(other);
+            const targetId = index.exact.get(normalizeAutoEntityName(other));
+            if (targetId && targetId.length === 1) {
+              const addedId = targetId[0] as string;
+              if (addEntity(addedId, other)) queue.push({ id: addedId, surface: other });
+            } else if (targetId && targetId.length > 1) {
+              for (const candidateId of targetId) {
+                if (addEntity(candidateId, other)) queue.push({ id: candidateId, surface: other });
+              }
+            }
+          }
+        }
+        if (matched.length !== beforeCount) {
+          for (const added of matched.slice(beforeCount)) queue.push({ id: added.id, surface: added.name });
+        }
+      }
+    };
+    // Expand base-matched entities whose full name the query names (the
+    // surface pass below misses a spelled-out entity that also has a bare
+    // acronym row — an alias lookup is ambiguous by construction). A partial
+    // incidental match ("authentication" → "Alderwood Authentication") is
+    // not expanded unless a surface actually resolves to it.
+    const compactAliasScope =
+      evidenceVisible === undefined ||
+      evidenceVisible.size <= SYNTHESIS_DIVERSITY_SCOPE_MAX;
+    if (compactAliasScope) {
+      for (const entity of [...base]) {
+        const entityTerms = normalizeAutoEntityName(stripPossessiveSuffix(entity.name))
+          .split(/\s+/u)
+          .filter((term) => term.length > 0);
+        if (
+          entityTerms.length === 0 ||
+          !entityTerms.every((term) => rawQueryTokenSet.has(term))
+        ) {
+          continue;
+        }
+        expandEntity(entity.id, entity.name);
+      }
+    }
+    for (const surface of surfaces.slice(0, compactAliasScope ? 24 : 10)) {
       const resolution = this.resolveQuerySurface(index, surface);
       seedStats.push({ surface, candidateCount: resolution.candidateCount });
       const entityId = resolution.entityId;
-      if (entityId === null) continue;
-      addEntity(entityId, surface);
-      expandBidirectionally(entityId, surface);
-      // An acronym names both its own passage and the spelled-out entity's
-      // passages, so the canonical multi-word entity joins the seeds too.
-      if (resolution.spelledOutEntityId !== undefined) {
-        addEntity(resolution.spelledOutEntityId, surface);
-        const spelled = byId.get(resolution.spelledOutEntityId);
-        if (spelled) noteAliasToken(spelled.name);
+      if (entityId !== null) {
+        addEntity(entityId, surface);
+        expandEntity(entityId, surface);
+        // An acronym names both its own passage and the spelled-out entity's
+        // passages, so the canonical multi-word entity joins the seeds too.
+        if (resolution.spelledOutEntityId !== undefined) {
+          addEntity(resolution.spelledOutEntityId, surface);
+          expandEntity(resolution.spelledOutEntityId, surface);
+        }
+      }
+      // Explicit/acronym alias pairs can resolve a surface with no entity row
+      // of its own (e.g. a corpus-only abbreviation used in the query).
+      const surfaceNorm = normalizeAutoEntityName(stripPossessiveSuffix(surface));
+      for (const other of pairByForm.get(surfaceNorm) ?? []) {
+        noteAliasToken(other);
+        const targetId = index.exact.get(normalizeAutoEntityName(other));
+        if (targetId) {
+          for (const candidateId of targetId) {
+            addEntity(candidateId, other);
+            expandEntity(candidateId, other);
+          }
+        }
       }
     }
-    return { matched, seedStats, aliasExpansionTokens };
+    return { matched, seedStats, aliasExpansionTokens, aliasPairs };
   }
 
   /** Display names for a bounded set of curated entity ids (one indexed read). */
@@ -11405,27 +14779,36 @@ export class CortexEngine {
     // stops at `PPR_MAX_LINK_ROWS`. The fourfold oversample leaves room for
     // rows whose subject is invisible or filtered by the fast-pass rule, so the
     // first `PPR_MAX_LINK_ROWS` applied links are the same ones the unbounded
-    // read produced. In the evidence-only fast pass the `el_auto_*` filter is
+    // read produced. In the evidence-only fast pass the auto-entity filter is
     // pushed into SQL so `el_llm_*` rows never burn the LIMIT budget.
     const linkRowLimit = PPR_MAX_LINK_ROWS * 4;
     const fastLinkFilter =
-      wave27.wave28?.fastEvidenceOnly === true ? " AND id GLOB 'el_auto_*'" : "";
+      wave27.wave28?.fastEvidenceOnly === true
+        ? " AND (id GLOB 'el_auto_*' OR (entity_id GLOB 'ent_auto_*' AND subject_type = 'evidence'))"
+        : "";
     const linkSelect = `SELECT id, subject_type, subject_id, entity_id FROM entity_links WHERE scope_id = ?${fastLinkFilter}`;
     const linkLimitClause = ` LIMIT ${linkRowLimit}`;
 
     const applyLink = (row: LinkRow, budget: { rows: number }): void => {
       if (nodes.size >= PPR_MAX_NODES || budget.rows >= PPR_MAX_LINK_ROWS) return;
-      // Tier C parity: the evidence-only fast pass keeps exactly the derived,
-      // deterministic `el_auto_*` links an unenriched Tier C engine has. Every
-      // other row is enrichment state: `ent_llm_*` entities, `el_llm_*`
-      // extraction links, and the `el_<hex>` belief-`about` links the
-      // `assertBelief` write path inserts (plus alias-promotion links). A
-      // promoted auto entity keeps its immutable `ent_auto_*` id and its
-      // `el_auto_*` links even after enrichment upgrades its `kind`.
+      // Tier C parity: the evidence-only fast pass keeps exactly the
+      // deterministic evidence→auto links an unenriched Tier C engine has, both
+      // the `el_auto_*` projection and the `el_<hex>` evidence-mention links
+      // ingest/promotion writes for promoted entities. Enrichment state is
+      // `ent_llm_*` entities, `el_llm_*` extraction links, and the `el_<hex>`
+      // belief-`about` links `assertBelief` writes (subject_type = 'belief').
+      // A promoted auto entity keeps its immutable `ent_auto_*` id and its
+      // links even after enrichment upgrades its `kind`.
       if (wave27.wave28?.fastEvidenceOnly === true && row.entity_id.startsWith("ent_llm_")) {
         return;
       }
-      if (wave27.wave28?.fastEvidenceOnly === true && !row.id.startsWith("el_auto_")) return;
+      if (
+        wave27.wave28?.fastEvidenceOnly === true &&
+        !row.id.startsWith("el_auto_") &&
+        !(row.subject_type === "evidence" && row.entity_id.startsWith("ent_auto_"))
+      ) {
+        return;
+      }
       budget.rows += 1;
       const type: "evidence" | "belief" = row.subject_type === "evidence" ? "evidence" : "belief";
       const subjectOk = addItem(row.subject_id, type);
@@ -12357,15 +15740,21 @@ export class CortexEngine {
     const cached = this.tokenDocFreqCache.get(key);
     if (cached !== undefined && cached.watermark === watermark) return cached.value;
     let docFreq = 0;
-    try {
-      const row = this.writeGateway.get<{ n: number }>(
-        `SELECT COUNT(*) AS n FROM evidence_fts
-          WHERE evidence_fts MATCH ? AND scope_id = ?`,
-        [`"${token.replace(/"/gu, "")}"`, scopeId],
-      );
-      docFreq = row?.n ?? 0;
-    } catch {
-      docFreq = 0;
+    const memoryIndex = this.memoryFtsIndexFor("evidence_fts", scopeId);
+    const memoryDocFreq = memoryIndex?.docFreq(scopeId, token);
+    if (memoryDocFreq !== undefined) {
+      docFreq = memoryDocFreq;
+    } else {
+      try {
+        const row = this.writeGateway.get<{ n: number }>(
+          `SELECT COUNT(*) AS n FROM evidence_fts
+            WHERE evidence_fts MATCH ? AND scope_id = ?`,
+          [`"${token.replace(/"/gu, "")}"`, scopeId],
+        );
+        docFreq = row?.n ?? 0;
+      } catch {
+        docFreq = 0;
+      }
     }
     this.tokenDocFreqCache.set(key, { watermark, value: docFreq });
     while (this.tokenDocFreqCache.size > MAX_TOKEN_DOC_FREQ_ENTRIES) {
@@ -12389,16 +15778,21 @@ export class CortexEngine {
   ): Map<string, number> {
     const weights = new Map<string, number>();
     if (totalDocs <= 0) return weights;
-    const bounded = [...new Set(tokens)].slice(0, IDF_DF_TOKEN_LIMIT);
+    const distinct = [...new Set(tokens)];
+    const bounded =
+      distinct.length > QUERY_MAX_TOKENS ? distinct : distinct.slice(0, IDF_DF_TOKEN_LIMIT);
     const watermark = this.evidenceVisibilityWatermark(scopeId);
-    const freqs = batchTokenDocFreqs(
-      this.db,
-      scopeId,
-      bounded,
-      this.tokenDocFreqCache,
-      watermark,
-      { totalDocs, maxEntries: MAX_TOKEN_DOC_FREQ_ENTRIES },
-    );
+    const memoryIndex = this.memoryFtsIndexFor("evidence_fts", scopeId);
+    const freqs = memoryIndex !== undefined
+      ? this.memoryTokenDocFreqs(memoryIndex, scopeId, bounded, watermark)
+      : batchTokenDocFreqs(
+          this.db,
+          scopeId,
+          bounded,
+          this.tokenDocFreqCache,
+          watermark,
+          { totalDocs, maxEntries: MAX_TOKEN_DOC_FREQ_ENTRIES },
+        );
     for (const token of bounded) {
       const docFreq = freqs.get(token) ?? 0;
       if (docFreq <= 0) continue;
@@ -12408,9 +15802,938 @@ export class CortexEngine {
   }
 
   /**
+   * Resolves token document frequencies from the epoch-memoized in-memory FTS
+   * index when available, writing through the shared scoped doc-freq cache so
+   * later lexical-rescore reads stay O(1). Tokens outside the single-term
+   * grammar fall back to the SQLite posting-list count.
+   */
+  private memoryTokenDocFreqs(
+    memoryIndex: MemoryFtsIndex,
+    scopeId: string,
+    tokens: readonly string[],
+    watermark: string,
+  ): Map<string, number> {
+    const result = new Map<string, number>();
+    for (const token of tokens) {
+      const key = `${scopeId}\u0000${token}`;
+      const cached = this.tokenDocFreqCache.get(key);
+      if (cached !== undefined && cached.watermark === watermark) {
+        result.set(token, cached.value);
+        continue;
+      }
+      let docFreq = memoryIndex.docFreq(scopeId, token);
+      if (docFreq === undefined) docFreq = this.tokenDocFreq(scopeId, token);
+      this.tokenDocFreqCache.set(key, { watermark, value: docFreq });
+      while (this.tokenDocFreqCache.size > MAX_TOKEN_DOC_FREQ_ENTRIES) {
+        const oldest = this.tokenDocFreqCache.keys().next().value;
+        if (oldest === undefined) break;
+        this.tokenDocFreqCache.delete(oldest);
+      }
+      result.set(token, docFreq);
+    }
+    return result;
+  }
+
+  /**
+   * Per-scope average weighted (title-weighted + body) token length for the
+   * corpus-level lexical BM25+ score. Cached against the visibility watermark;
+   * an empty/unknown scope yields 0, which the scorer treats as 1.
+   */
+  private lexicalAverageWeightedLength(scopeId: string, watermark: string): number {
+    const cached = this.lexicalAvgLengthCache.get(scopeId);
+    if (cached !== undefined && cached.watermark === watermark) return cached.value;
+    let value = 0;
+    try {
+      const rows = this.writeGateway.all<{ content: string | null }>(
+        `SELECT content FROM evidence_fts WHERE scope_id = ?`,
+        [scopeId],
+      );
+      let total = 0;
+      for (const row of rows) {
+        const content = typeof row.content === "string" ? row.content : "";
+        if (content.length === 0) continue;
+        total += lexicalWeightedLength(content, LEXICAL_BM25_PLUS.titleWeight);
+      }
+      value = rows.length > 0 ? total / rows.length : 0;
+    } catch {
+      value = 0;
+    }
+    this.lexicalAvgLengthCache.set(scopeId, { watermark, value });
+    while (this.lexicalAvgLengthCache.size > 32) {
+      const oldest = this.lexicalAvgLengthCache.keys().next().value;
+      if (oldest === undefined) break;
+      this.lexicalAvgLengthCache.delete(oldest);
+    }
+    return value;
+  }
+
+  /** Per-scope lexical corpus index for co-occurrence expansion statistics. */
+  private lexicalCorpus(scopeId: string, watermark: string) {
+    const cached = this.lexicalCorpusCache.get(scopeId);
+    if (cached !== undefined && cached.watermark === watermark) return cached;
+    const docs = new Map<string, LexicalFieldCounts>();
+    const postings = new Map<string, string[]>();
+    const sequences = new Map<string, string[]>();
+    const contents = new Map<string, string>();
+    const surfaceByStem = new Map<string, string>();
+    const charPostingsRaw = new Map<string, number[]>();
+    const charDocs: string[] = [];
+    let totalWeighted = 0;
+    let totalBody = 0;
+    let totalTitle = 0;
+    let totalSentences = 0;
+    try {
+      const rows = this.writeGateway.all<{ id: string; content: string | null }>(
+        `SELECT id, content FROM evidence_fts WHERE scope_id = ?`,
+        [scopeId],
+      );
+      for (const row of rows) {
+        if (typeof row.id !== "string") continue;
+        const content = typeof row.content === "string" ? row.content : "";
+        if (content.length === 0) continue;
+        const analyzed = analyzeLexicalCorpusDocument(content);
+        const counts = analyzed.counts;
+        const sequence = analyzed.sequence;
+        docs.set(row.id, counts);
+        contents.set(row.id, content);
+        const docIdx = charDocs.length;
+        charDocs.push(row.id);
+        if (sequence.length > 0) sequences.set(row.id, sequence);
+        totalWeighted +=
+          LEXICAL_BM25_PLUS.titleWeight * counts.titleLength + counts.bodyLength;
+        totalBody += counts.bodyLength;
+        totalTitle += counts.titleLength;
+        totalSentences += Math.max(
+          1,
+          (content.match(/[.!?]+/gu)?.length ?? 0) +
+            (content.match(/\n\s*\n+/gu)?.length ?? 0) +
+            1,
+        );
+        if (counts.rawByStem !== undefined) {
+          for (const [stem, raw] of counts.rawByStem) {
+            if (!surfaceByStem.has(stem)) surfaceByStem.set(stem, raw);
+          }
+        }
+        for (const [gram, tf] of analyzed.charCounts) {
+          let list = charPostingsRaw.get(gram);
+          if (list === undefined) {
+            list = [];
+            charPostingsRaw.set(gram, list);
+          }
+          list.push(docIdx, tf);
+        }
+        for (const stem of counts.titleTf.keys()) {
+          let list = postings.get(stem);
+          if (list === undefined) {
+            list = [];
+            postings.set(stem, list);
+          }
+          list.push(row.id);
+        }
+        for (const stem of counts.bodyTf.keys()) {
+          if (counts.titleTf.has(stem)) continue;
+          let list = postings.get(stem);
+          if (list === undefined) {
+            list = [];
+            postings.set(stem, list);
+          }
+          list.push(row.id);
+        }
+      }
+    } catch {
+      // A missing FTS table leaves an empty corpus.
+    }
+    const df = new Map<string, number>();
+    for (const [stem, list] of postings) df.set(stem, list.length);
+    const averageBodyLength = docs.size > 0 ? totalBody / docs.size : 1;
+    const averageTitleLength = docs.size > 0 ? totalTitle / docs.size : 1;
+    const averagePassageLength =
+      totalSentences > 0 ? Math.max(1, totalBody / totalSentences) : Math.max(1, averageBodyLength);
+    const maxpStats: MaxPCorpusStats = {
+      documentCount: docs.size,
+      documentFrequency: df,
+      averageBodyLength,
+      averageTitleLength,
+      averageHeadingLength: 1,
+      averagePassageLength,
+    };
+    const charDf = new Map<string, number>();
+    for (const [gram, list] of charPostingsRaw) charDf.set(gram, list.length / 2);
+    const charIdf = new Map<string, number>();
+    for (const [gram, docFreq] of charDf) {
+      charIdf.set(gram, idfRareWeight(docFreq, Math.max(1, docs.size)));
+    }
+    const charPostings = new Map<string, { docs: Int32Array; weights: Float64Array }>();
+    const charNorms = new Float64Array(charDocs.length);
+    for (const [gram, flat] of charPostingsRaw) {
+      const idf = charIdf.get(gram) ?? 0;
+      const count = flat.length / 2;
+      const docIndex = new Int32Array(count);
+      const weights = new Float64Array(count);
+      for (let index = 0; index < count; index += 1) {
+        const docIdx = flat[index * 2]!;
+        const tf = flat[index * 2 + 1]!;
+        const weight = (1 + Math.log(tf)) * idf;
+        docIndex[index] = docIdx;
+        weights[index] = weight;
+        charNorms[docIdx] = charNorms[docIdx]! + weight * weight;
+      }
+      charPostings.set(gram, { docs: docIndex, weights });
+    }
+    for (let index = 0; index < charNorms.length; index += 1) {
+      charNorms[index] = Math.sqrt(charNorms[index]!);
+    }
+    const prefixIndex = new Map<string, string[]>();
+    for (const stem of postings.keys()) {
+      if (stem.length < 5 || !/^[a-z]/u.test(stem)) continue;
+      const key = stem.slice(0, 5);
+      let bucket = prefixIndex.get(key);
+      if (bucket === undefined) {
+        bucket = [];
+        prefixIndex.set(key, bucket);
+      }
+      bucket.push(stem);
+    }
+    for (const bucket of prefixIndex.values()) {
+      bucket.sort(
+        (left, right) =>
+          (postings.get(left)?.length ?? 0) - (postings.get(right)?.length ?? 0) ||
+          (left < right ? -1 : 1),
+      );
+    }
+    const corpusIdf = new Map<string, number>();
+    for (const [stem, docFreq] of df) {
+      corpusIdf.set(stem, idfRareWeight(docFreq, Math.max(1, docs.size)));
+    }
+    const docTerms = new Map<string, string[]>();
+    for (const [id, counts] of docs) {
+      const set = new Set<string>();
+      for (const stem of counts.titleTf.keys()) {
+        if (stem.length >= 3 && !isRetrievalStopword(stem)) set.add(stem);
+      }
+      for (const stem of counts.bodyTf.keys()) {
+        if (stem.length >= 3 && !isRetrievalStopword(stem)) set.add(stem);
+      }
+      docTerms.set(id, [...set]);
+    }
+    // Document-level co-occurrence neighbours top-5 per term. Counted with
+    // dense integer term ids over each left term's postings so the exact
+    // document-pair counts build in one linear scan instead of a nested
+    // string-keyed Map per document.
+    const termStrings = [...df.keys()];
+    warmStemKeyCache(termStrings);
+    const candidateMetaCache = new Map<
+      string,
+      { raw: string; noisy: boolean; minTermLength: number; df: number | null }
+    >();
+    prewarmCandidateMetaCache(
+      candidateMetaCache,
+      termStrings.map((term) => normalizedStemKey(term)),
+      surfaceByStem,
+      df,
+    );
+    const termId = new Map<string, number>();
+    for (let index = 0; index < termStrings.length; index += 1) {
+      termId.set(termStrings[index]!, index);
+    }
+    const eligibleNeighbor = new Uint8Array(termStrings.length);
+    for (let index = 0; index < termStrings.length; index += 1) {
+      const docFreq = df.get(termStrings[index]!) ?? 0;
+      if (docFreq >= 2 && !(docFreq / Math.max(1, docs.size) > 0.35)) {
+        eligibleNeighbor[index] = 1;
+      }
+    }
+    const docEligibleIds = new Map<string, Int32Array>();
+    for (const [id, terms] of docTerms) {
+      if (terms.length <= 1 || terms.length > 250) continue;
+      const ids: number[] = [];
+      for (let index = 0; index < terms.length; index += 1) {
+        const termIndex = termId.get(terms[index]!) ?? -1;
+        if (termIndex >= 0 && eligibleNeighbor[termIndex] === 1) ids.push(termIndex);
+      }
+      if (ids.length > 0) docEligibleIds.set(id, Int32Array.from(ids));
+    }
+    const termDfById = new Int32Array(termStrings.length);
+    const termIdfById = new Float64Array(termStrings.length);
+    for (let index = 0; index < termStrings.length; index += 1) {
+      const term = termStrings[index]!;
+      termDfById[index] = Math.max(1, df.get(term) ?? 1);
+      termIdfById[index] = corpusIdf.get(term) ?? 0.05;
+    }
+    const docNeighbors = new Map<string, Array<{ term: string; weight: number }>>();
+    const neighborCounts = new Int32Array(termStrings.length);
+    const touchedNeighbors: number[] = [];
+    const topIds: number[] = [];
+    const topWeights: number[] = [];
+    for (let leftId = 0; leftId < termStrings.length; leftId += 1) {
+      const term = termStrings[leftId]!;
+      const ids = postings.get(term) ?? [];
+      if (ids.length === 0) {
+        docNeighbors.set(term, []);
+        continue;
+      }
+      const termDf = termDfById[leftId]!;
+      touchedNeighbors.length = 0;
+      for (const id of ids) {
+        const rightIds = docEligibleIds.get(id);
+        if (rightIds === undefined) continue;
+        for (let index = 0; index < rightIds.length; index += 1) {
+          const rightId = rightIds[index]!;
+          if (rightId === leftId) continue;
+          if (neighborCounts[rightId] === 0) touchedNeighbors.push(rightId);
+          neighborCounts[rightId] = neighborCounts[rightId]! + 1;
+        }
+      }
+      topIds.length = 0;
+      topWeights.length = 0;
+      for (let index = 0; index < touchedNeighbors.length; index += 1) {
+        const rightId = touchedNeighbors[index]!;
+        const count = neighborCounts[rightId]!;
+        neighborCounts[rightId] = 0;
+        const weight = (count / termDf) * termIdfById[rightId]!;
+        if (!(weight > 0)) continue;
+        const other = termStrings[rightId]!;
+        const length = topWeights.length;
+        if (length >= 5) {
+          const worstWeight = topWeights[4]!;
+          const worstTerm = termStrings[topIds[4]!]!;
+          if (weight < worstWeight || (weight === worstWeight && other >= worstTerm)) continue;
+        }
+        let insertAt = length;
+        for (let pos = 0; pos < length; pos += 1) {
+          const existingWeight = topWeights[pos]!;
+          if (
+            weight > existingWeight ||
+            (weight === existingWeight && other < termStrings[topIds[pos]!]!)
+          ) {
+            insertAt = pos;
+            break;
+          }
+        }
+        topWeights.splice(insertAt, 0, weight);
+        topIds.splice(insertAt, 0, rightId);
+        if (topWeights.length > 5) {
+          topWeights.pop();
+          topIds.pop();
+        }
+      }
+      const ranked: Array<{ term: string; weight: number }> = [];
+      for (let index = 0; index < topIds.length; index += 1) {
+        ranked.push({ term: termStrings[topIds[index]!]!, weight: topWeights[index]! });
+      }
+      docNeighbors.set(term, ranked);
+    }
+    const expandedTf = new Map<string, ReadonlyMap<string, number> | null>();
+    const entry = {
+      watermark,
+      totalDocs: docs.size,
+      averageWeightedLength: docs.size > 0 ? totalWeighted / docs.size : 0,
+      docs,
+      postings,
+      sequences,
+      contents,
+      df,
+      surfaceByStem,
+      cooccurrence: new Map<string, Map<string, number>>(),
+      cooccurrenceEntryCache: new Map<
+        string,
+        Array<{
+          stem: string;
+          raw: string;
+          df: number;
+          cIdf: number;
+          count: number;
+          logCount: number;
+          baseScore: number;
+          fallbackDf: boolean;
+        }>
+      >(),
+      candidateMetaCache,
+      docExpansions: new Map<string, Array<{ stem: string; raw: string; weight: number }>>(),
+      docTerms,
+      docNeighbors,
+      charDf,
+      charIdf,
+      charDocs,
+      charPostings,
+      charNorms,
+      prefixIndex,
+      expandedTf,
+      passages: new Map<string, MaxPDocumentPassage[]>(),
+      maxpAnalyzed: new Map<string, AnalyzedMaxPDocument>(),
+      maxpStats,
+    };
+    this.lexicalCorpusCache.set(scopeId, entry);
+    while (this.lexicalCorpusCache.size > 8) {
+      const oldest = this.lexicalCorpusCache.keys().next().value;
+      if (oldest === undefined) break;
+      const victim = this.lexicalCorpusCache.get(oldest);
+      if (victim !== undefined) {
+        for (const counts of victim.docs.values()) counts.rawByStem?.clear();
+      }
+      this.lexicalCorpusCache.delete(oldest);
+    }
+    return entry;
+  }
+
+  /** Local-window corpus co-occurrence counts for one anchor stem. */
+  private lexicalCorpusCooccurrence(
+    corpus: ReturnType<CortexEngine["lexicalCorpus"]>,
+    stem: string,
+  ): Map<string, number> {
+    const cached = corpus.cooccurrence.get(stem);
+    if (cached !== undefined) return cached;
+    const counts = new Map<string, number>();
+    const ids = corpus.postings.get(stem) ?? [];
+    for (const id of ids) {
+      const sequence = corpus.sequences.get(id);
+      if (sequence === undefined || sequence.length === 0) continue;
+      for (
+        let position = sequence.indexOf(stem);
+        position >= 0;
+        position = sequence.indexOf(stem, position + 1)
+      ) {
+        const from = Math.max(0, position - LEXICAL_COOCCURRENCE_WINDOW);
+        const to = Math.min(sequence.length - 1, position + LEXICAL_COOCCURRENCE_WINDOW);
+        for (let neighborPosition = from; neighborPosition <= to; neighborPosition += 1) {
+          if (neighborPosition === position) continue;
+          const neighbor = sequence[neighborPosition]!;
+          if (neighbor === stem) continue;
+          counts.set(neighbor, (counts.get(neighbor) ?? 0) + 1);
+        }
+      }
+    }
+    corpus.cooccurrence.set(stem, counts);
+    return counts;
+  }
+
+  /** Document-level co-occurrence expansions for one anchor stem (top 3). */
+  private lexicalDocCooccurrenceExpansions(
+    corpus: ReturnType<CortexEngine["lexicalCorpus"]>,
+    stem: string,
+  ): Array<{ stem: string; raw: string; weight: number }> {
+    const cached = corpus.docExpansions.get(stem);
+    if (cached !== undefined) return cached;
+    const list = corpus.postings.get(stem) ?? [];
+    const docsWithStem = list.length;
+    if (docsWithStem < 2) {
+      corpus.docExpansions.set(stem, []);
+      return [];
+    }
+    const counts = new Map<string, number>();
+    for (const id of list) {
+      const countsForDoc = corpus.docs.get(id);
+      if (countsForDoc === undefined) continue;
+      for (const other of countsForDoc.titleTf.keys()) {
+        counts.set(other, (counts.get(other) ?? 0) + 1);
+      }
+      for (const other of countsForDoc.bodyTf.keys()) {
+        if (countsForDoc.titleTf.has(other)) continue;
+        counts.set(other, (counts.get(other) ?? 0) + 1);
+      }
+    }
+    const scored: Array<{ stem: string; raw: string; weight: number }> = [];
+    for (const [other, co] of counts) {
+      if (other === stem || other.length < 3) continue;
+      const dfOther = corpus.postings.get(other)?.length ?? 0;
+      if (dfOther < 2 || dfOther / Math.max(1, corpus.totalDocs) > 0.35) continue;
+      const assoc = co / docsWithStem;
+      const weight = assoc * idfRareWeight(dfOther, corpus.totalDocs);
+      if (!(weight > 0)) continue;
+      const raw = corpus.docs.get(list[0] ?? "")?.rawByStem?.get(other) ?? other;
+      const safeRaw = /^[\p{L}\p{N}]+$/u.test(raw) ? raw : other;
+      scored.push({ stem: other, raw: safeRaw, weight });
+    }
+    scored.sort(
+      (left, right) =>
+        right.weight - left.weight || (left.stem < right.stem ? -1 : 1),
+    );
+    const top = scored.slice(0, 3);
+    corpus.docExpansions.set(stem, top);
+    return top;
+  }
+
+  /** Bounded local-window co-occurrence expansion candidates for one query. */
+  private lexicalCooccurrenceExpansion(
+    corpus: ReturnType<CortexEngine["lexicalCorpus"]>,
+    queryTokens: readonly string[],
+    anchors: readonly string[],
+    maxTerms = LEXICAL_COOCCURRENCE_MAX_TERMS,
+    weightRatio = LEXICAL_EXPANSION_ALPHA,
+  ): Array<{ term: string; weight: number; surface: string; documentFrequency: number }> {
+    if (anchors.length === 0) return [];
+    const neededAnchors = new Set(normalizedQueryAnchorStems(queryTokens));
+    const anchorPostings = new Map<string, string[]>();
+    const cooccurrence = new Map<string, Map<string, number>>();
+    for (const anchor of anchors) {
+      anchorPostings.set(anchor, corpus.postings.get(anchor) ?? []);
+      if (!neededAnchors.has(anchor)) continue;
+      const neighbors = this.lexicalCorpusCooccurrence(corpus, anchor);
+      if (neighbors.size > 0) cooccurrence.set(anchor, neighbors);
+    }
+    const expansion = expandRecallCandidatesWithCooccurrence(
+      queryTokens.length > 0 ? [...queryTokens] : [...anchors],
+      {
+        documentCount: corpus.totalDocs,
+        documentFrequency: corpus.df,
+        postings: anchorPostings,
+        cooccurrence,
+        surfaceTerms: corpus.surfaceByStem,
+        anchorEntryCache: corpus.cooccurrenceEntryCache,
+        candidateMetaCache: corpus.candidateMetaCache,
+      },
+      {
+        maxExpansionTerms: maxTerms,
+        minDocFreq: 2,
+        maxDocFreqRatio: LEXICAL_COOCCURRENCE_MAX_DF_RATIO,
+        windowSize: LEXICAL_COOCCURRENCE_WINDOW,
+        minTermLength: 2,
+        maxExpansionWeightRatio: weightRatio,
+      },
+    );
+    return expansion.expandedTerms.map((candidate) => ({
+      term: candidate.term,
+      weight: candidate.weight,
+      surface: candidate.surface,
+      documentFrequency: candidate.documentFrequency,
+    }));
+  }
+
+  /** Top documents of the character n-gram TF-IDF cosine view. */
+  private lexicalCharLeg(
+    corpus: ReturnType<CortexEngine["lexicalCorpus"]>,
+    queryVector: LexicalCharVector,
+    limit: number,
+  ): Array<{ id: string; score: number }> {
+    if (queryVector.norm <= 0 || queryVector.weights.size === 0) return [];
+    const docCount = corpus.charDocs.length;
+    if (docCount === 0) return [];
+    const accumulators = new Float64Array(docCount);
+    for (const [gram, queryWeight] of queryVector.weights) {
+      const posting = corpus.charPostings.get(gram);
+      if (posting === undefined) continue;
+      const docs = posting.docs;
+      const weights = posting.weights;
+      for (let index = 0; index < docs.length; index += 1) {
+        const docIdx = docs[index]!;
+        accumulators[docIdx] = accumulators[docIdx]! + queryWeight * weights[index]!;
+      }
+    }
+    const hits: Array<{ id: string; score: number }> = [];
+    const queryNorm = queryVector.norm;
+    for (let docIdx = 0; docIdx < docCount; docIdx += 1) {
+      const dot = accumulators[docIdx]!;
+      if (!(dot > 0)) continue;
+      const docNorm = corpus.charNorms[docIdx]!;
+      if (!(docNorm > 0)) continue;
+      const rawScore = dot / (queryNorm * docNorm);
+      if (!(rawScore > 0)) continue;
+      const score = Math.max(0, Math.min(1, rawScore));
+      hits.push({ id: corpus.charDocs[docIdx]!, score });
+    }
+    hits.sort((left, right) => right.score - left.score || (left.id < right.id ? -1 : 1));
+    return hits.slice(0, limit);
+  }
+
+  /** Lazily segmented MaxP passages for one evidence id in the corpus cache. */
+  private lexicalMaxPPassages(
+    corpus: ReturnType<CortexEngine["lexicalCorpus"]>,
+    id: string,
+  ): MaxPDocumentPassage[] {
+    const cached = corpus.passages.get(id);
+    if (cached !== undefined) return cached;
+    const content = corpus.contents.get(id) ?? "";
+    const passages = content.length > 0 ? segmentMaxPDocumentPassages(content) : [];
+    corpus.passages.set(id, passages);
+    return passages;
+  }
+
+  /** Lazily query-independent MaxP field analysis for one evidence id. */
+  private lexicalMaxPAnalyzed(
+    corpus: ReturnType<CortexEngine["lexicalCorpus"]>,
+    id: string,
+  ): AnalyzedMaxPDocument {
+    const cached = corpus.maxpAnalyzed.get(id);
+    if (cached !== undefined) return cached;
+    const analyzed = analyzeMaxPDocumentPassages(this.lexicalMaxPPassages(corpus, id));
+    corpus.maxpAnalyzed.set(id, analyzed);
+    return analyzed;
+  }
+
+  /** Lazily computed document-side co-occurrence expansion extras for one id. */
+  private lexicalExpandedTf(
+    corpus: ReturnType<CortexEngine["lexicalCorpus"]>,
+    id: string,
+  ): ReadonlyMap<string, number> | undefined {
+    if (corpus.expandedTf.has(id)) return corpus.expandedTf.get(id) ?? undefined;
+    const counts = corpus.docs.get(id);
+    const terms = corpus.docTerms.get(id) ?? [];
+    let extra: Map<string, number> | null = null;
+    if (counts !== undefined && terms.length > 0) {
+      const map = new Map<string, number>();
+      for (const term of terms) {
+        const neighbors = corpus.docNeighbors.get(term);
+        if (neighbors === undefined || neighbors.length === 0) continue;
+        const combinedTf =
+          5 * (counts.titleTf.get(term) ?? 0) + (counts.bodyTf.get(term) ?? 0);
+        const tfFactor = Math.min(3, combinedTf > 0 ? combinedTf : 1);
+        for (const neighbor of neighbors) {
+          if (
+            (counts.titleTf.get(neighbor.term) ?? 0) > 0 ||
+            (counts.bodyTf.get(neighbor.term) ?? 0) > 0
+          ) {
+            continue;
+          }
+          map.set(
+            neighbor.term,
+            (map.get(neighbor.term) ?? 0) +
+              LEXICAL_DOC_EXPANSION_ALPHA * neighbor.weight * tfFactor,
+          );
+        }
+      }
+      if (map.size > 0) extra = map;
+    }
+    corpus.expandedTf.set(id, extra);
+    return extra ?? undefined;
+  }
+
+  /**
+   * Inputs for the corpus-level BM25+ field rescore of the evidence FTS head:
+   * Porter-stemmed query weights (one per distinct query stem), the corpus IDF
+   * per stem, and the cached corpus index for full stem-union candidate recall.
+   * Thin non-declarative queries additionally join bounded local-window
+   * co-occurrence expansion terms from `expandRecallCandidatesWithCooccurrence`
+   * and receive a small MaxP best-passage rescue. Returns undefined when no
+   * query token has corpus statistics, so the legacy FTS5 + coverage path stays
+   * byte-identical there.
+   */
+  private lexicalRescoreContext(
+    scopeId: string,
+    tokens: string[],
+    totalDocs: number,
+    rawQuery = "",
+  ): {
+    stemWeights: Map<string, number>;
+    idf: Map<string, number>;
+    baseStemWeights: Map<string, number>;
+    baseIdf: Map<string, number>;
+    averageWeightedLength: number;
+    expansionTokens: string[];
+    totalDocs: number;
+    queryTokens: string[];
+    /** Highest-IDF long-query tokens for the FTS5 shortlist (same as queryTokens for short queries). */
+    shortlistTokens: string[];
+    /** BM25+ lower-bound delta (0 for long queries to avoid linear term-count bias). */
+    bm25Delta: number;
+    /** True when the query exceeded {@link QUERY_MAX_TOKENS} distinct tokens. */
+    longQuery: boolean;
+    queryCharVector?: LexicalCharVector;
+    alreadyExpanded: boolean;
+    lowCoverageRescue: boolean;
+    maxpMix: number;
+    corpus?: ReturnType<CortexEngine["lexicalCorpus"]>;
+  } | undefined {
+    if (tokens.length === 0 || totalDocs <= 0) return undefined;
+    const distinctTokens = [...new Set(tokens)];
+    const longQuery = tokens.length > QUERY_MAX_TOKENS;
+    const watermark = this.evidenceVisibilityWatermark(scopeId);
+    const builtCorpus =
+      totalDocs >= LEXICAL_COOCCURRENCE_MIN_DOCS
+        ? this.lexicalCorpus(scopeId, watermark)
+        : undefined;
+    const corpusAvailable = builtCorpus !== undefined && builtCorpus.totalDocs > 0;
+    let bounded: string[];
+    if (longQuery) {
+      const ranked = distinctTokens.map((token, index) => {
+        const stem = lexicalPorterStem(token);
+        const df = corpusAvailable
+          ? (builtCorpus!.postings.get(stem)?.length ?? 0)
+          : this.tokenDocFreq(scopeId, token);
+        return {
+          token,
+          index,
+          idf: df > 0 ? idfRareWeight(df, totalDocs) : -1,
+        };
+      });
+      ranked.sort((a, b) => b.idf - a.idf || a.index - b.index);
+      bounded = ranked
+        .slice(0, LONG_QUERY_FTS_SHORTLIST_TOKENS)
+        .map((entry) => entry.token);
+    } else {
+      bounded = distinctTokens.slice(0, QUERY_MAX_TOKENS);
+    }
+    const scoringTokens = longQuery ? distinctTokens : bounded;
+    const qtfByStem = longQuery ? queryStemFrequencies(rawQuery) : undefined;
+    const primaryTokens =
+      rawQuery.length > 0
+        ? new Set(
+            rawQuery
+              .normalize("NFKC")
+              .toLowerCase()
+              .match(/[\p{L}\p{N}]+(?:[-_][\p{L}\p{N}]+)*/gu) ?? [],
+          )
+        : undefined;
+    const tokenWeightFor = (token: string, stem: string): number => {
+      const baseWeight = primaryTokens !== undefined && !primaryTokens.has(token) ? 0.3 : 1;
+      if (qtfByStem === undefined) return baseWeight;
+      return baseWeight * lexicalBm25QueryTermWeight(qtfByStem.get(stem) ?? 1);
+    };
+    const stemWeights = new Map<string, number>();
+    const idf = new Map<string, number>();
+    const expansionTokens: string[] = [];
+    let averageWeightedLength = 0;
+    let corpus: ReturnType<CortexEngine["lexicalCorpus"]> | undefined;
+    let baseStemWeights = new Map<string, number>();
+    let baseIdf = new Map<string, number>();
+    let queryCharVector: LexicalCharVector | undefined;
+    let alreadyExpanded = false;
+    const nonDeclarativeQuery =
+      rawQuery.length === 0 ||
+      (!isDeclarativeStatement(rawQuery) && !isDeclarativeClaimLikeQuery(rawQuery));
+    if (totalDocs >= LEXICAL_COOCCURRENCE_MIN_DOCS) {
+      const built = builtCorpus;
+      if (built !== undefined && built.totalDocs > 0) {
+        corpus = built;
+        averageWeightedLength = built.averageWeightedLength;
+        for (const token of scoringTokens) {
+          const stem = lexicalPorterStem(token);
+          if (stem.length === 0) continue;
+          if (!nonDeclarativeQuery && stem.length < 3) continue;
+          const tokenWeight = tokenWeightFor(token, stem);
+          if (!stemWeights.has(stem)) stemWeights.set(stem, tokenWeight);
+          const df = built.postings.get(stem)?.length ?? 0;
+          if (df <= 0) continue;
+          idf.set(stem, idfRareWeight(df, built.totalDocs));
+        }
+        baseStemWeights = new Map(stemWeights);
+        baseIdf = new Map(idf);
+        if (stemWeights.size > 0 && idf.size > 0) {
+          // Productive prefix neighbours (shared 5-char stem prefix) join the
+          // query model at a bounded weight; derived morphology often lands on
+          // a neighbouring Porter stem without sharing the exact stem.
+          for (const [stem, weight] of [...stemWeights.entries()]) {
+            if (stem.length < 5 || !/^[a-z]/u.test(stem)) continue;
+            const bucket = built.prefixIndex.get(stem.slice(0, 5)) ?? [];
+            let added = 0;
+            for (const neighbor of bucket) {
+              if (neighbor === stem || stemWeights.has(neighbor)) continue;
+              const df = built.postings.get(neighbor)?.length ?? 0;
+              if (df <= 0) continue;
+              stemWeights.set(neighbor, weight * 0.2);
+              idf.set(neighbor, idfRareWeight(df, built.totalDocs));
+              added += 1;
+              if (added >= 2) break;
+            }
+          }
+          const rawContentTokens = lexicalContentTokenCount(rawQuery);
+          const thinQuery =
+            rawContentTokens <= LEXICAL_EXPANSION_THIN_CONTENT_TOKENS ||
+            (nonDeclarativeQuery &&
+              rawContentTokens <= LEXICAL_EXPANSION_NONDECL_CONTENT_TOKENS);
+          if (thinQuery) {
+            alreadyExpanded = true;
+            const expansion = this.lexicalCooccurrenceExpansion(
+              built,
+              bounded,
+              [...baseStemWeights.keys()],
+              nonDeclarativeQuery ? 15 : 10,
+              nonDeclarativeQuery ? 0.35 : 0.3,
+            );
+            for (const candidate of expansion) {
+              if (stemWeights.has(candidate.term) || !(candidate.weight > 0)) continue;
+              if (candidate.documentFrequency <= 0) continue;
+              stemWeights.set(candidate.term, candidate.weight);
+              idf.set(
+                candidate.term,
+                idfRareWeight(candidate.documentFrequency, built.totalDocs),
+              );
+              const surface = candidate.surface;
+              if (
+                expansionTokens.length < 24 &&
+                /^[\p{L}\p{N}]+$/u.test(surface) &&
+                !expansionTokens.includes(surface)
+              ) {
+                expansionTokens.push(surface);
+              }
+            }
+          }
+        }
+        if (corpus !== undefined) {
+          queryCharVector = lexicalCharVectorFromCounts(
+            analyzeLexicalCharNgrams(rawQuery.length > 0 ? rawQuery : bounded.join(" ")),
+            corpus.charIdf,
+          );
+        }
+      }
+    } else {
+      const freqs = batchTokenDocFreqs(
+        this.db,
+        scopeId,
+        scoringTokens,
+        this.tokenDocFreqCache,
+        watermark,
+        { totalDocs, maxEntries: MAX_TOKEN_DOC_FREQ_ENTRIES },
+      );
+      for (const token of scoringTokens) {
+        const stem = lexicalPorterStem(token);
+        if (stem.length === 0) continue;
+        const tokenWeight = longQuery ? tokenWeightFor(token, stem) : 1;
+        if (!stemWeights.has(stem)) stemWeights.set(stem, tokenWeight);
+        const docFreq = freqs.get(token) ?? 0;
+        if (docFreq <= 0) continue;
+        const weight = idfRareWeight(docFreq, totalDocs);
+        if (weight > (idf.get(stem) ?? 0)) idf.set(stem, weight);
+      }
+      averageWeightedLength = this.lexicalAverageWeightedLength(scopeId, watermark);
+      baseStemWeights = new Map(stemWeights);
+      baseIdf = new Map(idf);
+    }
+    if (stemWeights.size === 0 || idf.size === 0) return undefined;
+    // Sub-word identifier pieces (BCL-2 -> bcl, 2; FOXO3a -> foxo3) and
+    // spelling variants broaden FTS candidate recall and join the query model;
+    // the canonical stem already aligns scoring.
+    for (const token of scoringTokens) {
+      for (const piece of alphanumericSubTokens(token)) {
+        if (piece === token || isRetrievalStopword(piece)) continue;
+        const stem = lexicalPorterStem(piece);
+        if (stem === lexicalPorterStem(token)) continue;
+        if (!nonDeclarativeQuery && stem.length < 3) continue;
+        if (!stemWeights.has(stem)) {
+          const df =
+            corpus?.postings.get(stem)?.length ?? this.tokenDocFreq(scopeId, piece);
+          if (df > 0) {
+            const pieceWeight = longQuery
+              ? lexicalBm25QueryTermWeight(qtfByStem?.get(stem) ?? 1)
+              : 1;
+            stemWeights.set(stem, pieceWeight);
+            idf.set(stem, idfRareWeight(df, totalDocs));
+          }
+        }
+        if (expansionTokens.length < 24 && !expansionTokens.includes(piece)) {
+          expansionTokens.push(piece);
+        }
+      }
+      for (const variant of lexicalSpellingVariants(token)) {
+        if (expansionTokens.length >= 24) break;
+        if (!expansionTokens.includes(variant)) expansionTokens.push(variant);
+      }
+    }
+    return {
+      stemWeights,
+      idf,
+      baseStemWeights,
+      baseIdf,
+      averageWeightedLength,
+      expansionTokens,
+      totalDocs,
+      queryTokens: bounded,
+      shortlistTokens: bounded,
+      bm25Delta: longQuery ? 0 : LEXICAL_BM25_PLUS.delta,
+      longQuery,
+      alreadyExpanded,
+      lowCoverageRescue: corpus !== undefined && !longQuery,
+      maxpMix: !longQuery && nonDeclarativeQuery ? LEXICAL_MAXP_MIX : 0,
+      ...(corpus !== undefined ? { corpus } : {}),
+      ...(queryCharVector !== undefined ? { queryCharVector } : {}),
+    };
+  }
+
+  /** Pre-weighted query stem terms for the fielded BM25+ document scorer. */
+  private lexicalQueryEntries(
+    stemWeights: ReadonlyMap<string, number>,
+    idf: ReadonlyMap<string, number>,
+  ): Array<{ stem: string; coef: number }> {
+    const entries: Array<{ stem: string; coef: number }> = [];
+    for (const [stem, weight] of stemWeights) {
+      if (weight <= 0) continue;
+      const idfValue = idf.get(stem) ?? 0;
+      if (idfValue <= 0) continue;
+      entries.push({ stem, coef: weight * idfValue });
+    }
+    return entries;
+  }
+
+  /** Fielded BM25+ score from pre-weighted query entries (byte-identical). */
+  private lexicalScoreEntries(
+    entries: ReadonlyArray<{ stem: string; coef: number }>,
+    counts: LexicalFieldCounts,
+    extraTf: ReadonlyMap<string, number> | undefined,
+    averageWeightedLength: number,
+    delta: number = LEXICAL_BM25_PLUS.delta,
+  ): number {
+    if (entries.length === 0) return 0;
+    const k1 = LEXICAL_BM25_PLUS.k1;
+    const b = LEXICAL_BM25_PLUS.b;
+    const titleWeight = LEXICAL_BM25_PLUS.titleWeight;
+    const length = titleWeight * counts.titleLength + counts.bodyLength;
+    const norm = 1 - b + (b * length) / Math.max(1, averageWeightedLength);
+    let score = 0;
+    const weightedTf = counts.weightedTf;
+    if (weightedTf !== undefined) {
+      if (extraTf === undefined) {
+        for (const entry of entries) {
+          const tf = weightedTf.get(entry.stem) ?? 0;
+          if (tf <= 0) continue;
+          score += entry.coef * ((tf * (k1 + 1)) / (tf + k1 * norm) + delta);
+        }
+      } else {
+        for (const entry of entries) {
+          const tf = (weightedTf.get(entry.stem) ?? 0) + (extraTf.get(entry.stem) ?? 0);
+          if (tf <= 0) continue;
+          score += entry.coef * ((tf * (k1 + 1)) / (tf + k1 * norm) + delta);
+        }
+      }
+    } else if (extraTf === undefined) {
+      for (const entry of entries) {
+        const tf =
+          titleWeight * (counts.titleTf.get(entry.stem) ?? 0) +
+          (counts.bodyTf.get(entry.stem) ?? 0);
+        if (tf <= 0) continue;
+        score += entry.coef * ((tf * (k1 + 1)) / (tf + k1 * norm) + delta);
+      }
+    } else {
+      for (const entry of entries) {
+        const tf =
+          titleWeight * (counts.titleTf.get(entry.stem) ?? 0) +
+          (counts.bodyTf.get(entry.stem) ?? 0) +
+          (extraTf.get(entry.stem) ?? 0);
+        if (tf <= 0) continue;
+        score += entry.coef * ((tf * (k1 + 1)) / (tf + k1 * norm) + delta);
+      }
+    }
+    return score;
+  }
+
+  /** Cached full-document title/body stem counts for one evidence id. */
+  private lexicalDocCounts(
+    scopeId: string,
+    watermark: string,
+    id: string,
+    text: string,
+  ): LexicalFieldCounts {
+    let scopeEntry = this.lexicalDocumentCache.get(scopeId);
+    if (scopeEntry === undefined || scopeEntry.watermark !== watermark) {
+      scopeEntry = { watermark, docs: new Map() };
+      this.lexicalDocumentCache.delete(scopeId);
+      this.lexicalDocumentCache.set(scopeId, scopeEntry);
+    }
+    const cached = scopeEntry.docs.get(id);
+    if (cached !== undefined) return cached;
+    const counts = analyzeLexicalDocument(text);
+    if (scopeEntry.docs.size >= 20_000) scopeEntry.docs.clear();
+    scopeEntry.docs.set(id, counts);
+    while (this.lexicalDocumentCache.size > 32) {
+      const oldest = this.lexicalDocumentCache.keys().next().value;
+      if (oldest === undefined) break;
+      this.lexicalDocumentCache.delete(oldest);
+    }
+    return counts;
+  }
+
+  /**
    * Rare-term core FTS5 leg: the highest-IDF query tokens OR-ed together.
    *
-   * On a SciFact claim the three to five decisive terms are the query; the
+   * On a scientific claim the three to five decisive terms are the query; the
    * framing words are in hundreds of abstracts. A dedicated leg over only the
    * rare terms keeps that signal out of the boiling pot of a broad BM25 OR.
    */
@@ -12426,19 +16749,20 @@ export class CortexEngine {
     const expression = rare
       .map(([token]) => `"${token.replace(/"/gu, "")}"`)
       .join(" OR ");
-    let rows: Array<{ id: string; rank: number }>;
+    let rows: Array<{ id: string; score: number; content: string }>;
     try {
-      rows = this.writeGateway.all<{ id: string; rank: number }>(
-        `SELECT id, bm25(evidence_fts, 0.0, 0.0, 1.0) AS rank FROM evidence_fts
-          WHERE evidence_fts MATCH ? AND scope_id = ? ORDER BY rank LIMIT ${IDF_RARE_FTS_LIMIT}`,
-        [expression, scopeId],
-      );
+      rows = this.queryFtsCached({
+        table: "evidence_fts",
+        scopeId,
+        expression,
+        limit: IDF_RARE_FTS_LIMIT,
+      });
     } catch {
       return [];
     }
     const scored = rows.map((row) => ({
       id: row.id,
-      score: Math.max(0, -row.rank),
+      score: row.score,
     }));
     const rareTokens = rare.map(([token]) => token);
     for (const candidate of scored) {
@@ -12446,6 +16770,185 @@ export class CortexEngine {
       if (ratio > 0) candidate.score *= 1 + FTS_COVERAGE_WEIGHT * ratio;
     }
     return scored.sort((a, b) => b.score - a.score || (a.id < b.id ? -1 : 1));
+  }
+
+  /**
+   * Bounded, epoch-memoized FTS5 shortlist through the p70 fast path.
+   *
+   * Wraps `queryBoundedFtsShortlist` (prepared-statement cache + SQLite-safe
+   * chunked visibility hydration support) and memoizes the bounded hit list by
+   * `(table, scope, expressions, limit)` under the scope/table visibility
+   * watermark. A warm hit costs O(1) with zero SQL; any write (scoped or raw
+   * SQL, local or external connection) moves the watermark and misses.
+   */
+  /** Epoch-memoized per-scope row counts for memory FTS eligibility. */
+  private memoryFtsScopeCounts(
+    table: MemoryFtsTable,
+  ):
+    | {
+        watermark: string;
+        counts: Map<string, number>;
+        total: number;
+        maxScope: number;
+      }
+    | undefined {
+    const watermark = `${this.globalWriteEpoch}:${this.dbDataVersion()}:${this.dbTotalChanges()}`;
+    const cached = this.memoryFtsScopeCountCache.get(table);
+    if (cached !== undefined && cached.watermark === watermark) return cached;
+    try {
+      const rows = this.writeGateway.all<{ scope_id: string; n: number }>(
+        `SELECT scope_id, COUNT(*) AS n FROM ${table} GROUP BY scope_id`,
+      );
+      const counts = new Map<string, number>();
+      let total = 0;
+      let maxScope = 0;
+      for (const row of rows) {
+        const n = Number(row.n ?? 0);
+        const scopeId = String(row.scope_id);
+        counts.set(scopeId, n);
+        total += n;
+        if (n > maxScope) maxScope = n;
+      }
+      const entry = { watermark, counts, total, maxScope };
+      this.memoryFtsScopeCountCache.set(table, entry);
+      return entry;
+    } catch {
+      return undefined;
+    }
+  }
+
+  /** True when the lexical table is large enough to benefit from the JS index. */
+  private memoryFtsEligible(table: MemoryFtsTable): boolean {
+    const stats = this.memoryFtsScopeCounts(table);
+    if (stats === undefined) return false;
+    return (
+      stats.maxScope >= MEMORY_FTS_MIN_SCOPE_ROWS[table] &&
+      stats.total <= LEGACY_MEMORY_FTS_MAX_ROWS[table]
+    );
+  }
+
+  /** Per-scope epoch for the partitioned memory FTS LRU (no global counters). */
+  private scopedMemoryFtsEpoch(scopeId: string, table: MemoryFtsTable): string {
+    const local = this.scopeWriteGeneration.get(scopeId) ?? 0;
+    const tableName = table === "evidence_fts" ? "evidence" : "beliefs";
+    return `${this.globalWriteEpoch}:${local}:${this.scopeTableEpoch(scopeId, tableName)}`;
+  }
+
+  /**
+   * Lazily builds/reuses the in-memory FTS index for one lexical table.
+   *
+   * Under the legacy table-wide caps a single whole-table index is shared by
+   * every scope (byte-identical to the p70 baseline). Once the table exceeds
+   * those caps, each hot scope gets its own SELECT-only partition cached in a
+   * bounded epoch LRU (`maxScopes: 16`, `maxTotalRows: 200_000`).
+   */
+  private memoryFtsIndexFor(
+    table: MemoryFtsTable,
+    scopeId?: string,
+  ): MemoryFtsIndex | undefined {
+    const stats = this.memoryFtsScopeCounts(table);
+    if (stats === undefined) return undefined;
+    const { watermark } = stats;
+    if (this.memoryFtsEligible(table)) {
+      const cached = this.memoryFtsCache.get(table);
+      if (cached !== undefined && cached.watermark === watermark) {
+        return cached.index;
+      }
+      const index = buildMemoryFtsIndex(this.db, table);
+      this.memoryFtsCache.set(table, { watermark, index });
+      return index;
+    }
+    if (stats.total > LEGACY_MEMORY_FTS_MAX_ROWS[table]) {
+      if (scopeId === undefined || scopeId.length === 0) return undefined;
+      const scopeRows = stats.counts.get(scopeId) ?? 0;
+      if (scopeRows < MEMORY_FTS_MIN_SCOPE_ROWS[table]) return undefined;
+      const epoch = this.scopedMemoryFtsEpoch(scopeId, table);
+      const lru = this.scopedMemoryFtsCache[table];
+      const hit = lru.get(scopeId, epoch);
+      if (hit !== undefined) return hit;
+      const index = buildScopedMemoryFtsIndex(this.db, table, scopeId);
+      if (index === undefined) return undefined;
+      lru.set(scopeId, epoch, index, Math.max(scopeRows, index.size));
+      return index;
+    }
+    const cached = this.memoryFtsCache.get(table);
+    if (cached !== undefined && cached.watermark === watermark) return cached.index;
+    this.memoryFtsCache.set(table, { watermark, index: undefined });
+    return undefined;
+  }
+
+  private queryFtsCached(input: {
+    table: "evidence_fts" | "belief_fts";
+    scopeId: string;
+    expression: string;
+    strictExpression?: string;
+    limit: number;
+  }): Array<{ id: string; score: number; content: string }> {
+    const watermark =
+      input.table === "evidence_fts"
+        ? this.evidenceVisibilityWatermark(input.scopeId)
+        : this.beliefVisibilityWatermark(input.scopeId);
+    const key = `${input.table}\u0000${input.scopeId}\u0000${input.expression}\u0000${input.strictExpression ?? ""}\u0000${input.limit}`;
+    const cached = this.ftsShortlistCache.get(key);
+    if (cached !== undefined && cached.watermark === watermark) {
+      this.ftsShortlistCache.delete(key);
+      this.ftsShortlistCache.set(key, cached);
+      return cached.hits;
+    }
+    let hits: Array<{ id: string; score: number; content: string }> | undefined;
+    const memoryIndex = this.memoryFtsIndexFor(input.table, input.scopeId);
+    if (memoryIndex !== undefined) {
+      const memoryHits = memoryIndex.query(
+        input.scopeId,
+        input.expression,
+        input.strictExpression,
+        input.limit,
+      );
+      if (memoryHits !== null) hits = memoryHits;
+    }
+    if (hits === undefined) {
+      const shortlist = queryBoundedFtsShortlist(this.db, {
+        table: input.table,
+        scopeId: input.scopeId,
+        expression: input.expression,
+        ...(input.strictExpression !== undefined && input.strictExpression.length > 0
+          ? { strictExpression: input.strictExpression }
+          : {}),
+        limit: input.limit,
+        candidateLimit: input.limit,
+        filterVisibility: false,
+        useMemo: false,
+      });
+      hits = shortlist.map((hit: BoundedFtsShortlistHit) => ({
+        id: hit.id,
+        score: hit.score,
+        content: hit.content,
+      }));
+    }
+    this.ftsShortlistCache.delete(key);
+    const scopePrefix = `${input.table}\u0000${input.scopeId}\u0000`;
+    let scopeEntries = 0;
+    for (const existingKey of this.ftsShortlistCache.keys()) {
+      if (existingKey.startsWith(scopePrefix)) scopeEntries += 1;
+    }
+    while (scopeEntries >= MAX_FTS_SHORTLIST_CACHE_ENTRIES_PER_SCOPE) {
+      let oldestScopeKey: string | undefined;
+      for (const existingKey of this.ftsShortlistCache.keys()) {
+        if (existingKey.startsWith(scopePrefix)) {
+          oldestScopeKey = existingKey;
+          break;
+        }
+      }
+      if (oldestScopeKey === undefined) break;
+      this.ftsShortlistCache.delete(oldestScopeKey);
+      scopeEntries -= 1;
+    }
+    if (this.ftsShortlistCache.size >= MAX_FTS_SHORTLIST_CACHE_ENTRIES) {
+      const oldest = this.ftsShortlistCache.keys().next().value;
+      if (oldest !== undefined) this.ftsShortlistCache.delete(oldest);
+    }
+    this.ftsShortlistCache.set(key, { watermark, hits });
+    return hits;
   }
 
   /**
@@ -12477,6 +16980,24 @@ export class CortexEngine {
     idfWeights?: Map<string, number>,
     multilingualExtras: readonly string[] = [],
     selective?: { totalDocs: number },
+    lexicalRescore?: {
+      stemWeights: Map<string, number>;
+      idf: Map<string, number>;
+      baseStemWeights?: Map<string, number>;
+      baseIdf?: Map<string, number>;
+      averageWeightedLength: number;
+      expansionTokens?: string[];
+      totalDocs?: number;
+      queryTokens?: string[];
+      shortlistTokens?: string[];
+      bm25Delta?: number;
+      longQuery?: boolean;
+      queryCharVector?: LexicalCharVector;
+      alreadyExpanded?: boolean;
+      lowCoverageRescue?: boolean;
+      maxpMix?: number;
+      corpus?: ReturnType<CortexEngine["lexicalCorpus"]>;
+    },
   ): Array<{ id: string; score: number }> {
     let broadTokens = tokens;
     if (selective !== undefined && selective.totalDocs > 0 && tokens.length > 0) {
@@ -12498,18 +17019,306 @@ export class CortexEngine {
     const expression = ftsExpression(broadTokens, multilingualExtras);
     if (expression.length === 0) return [];
     const strict = ftsStrictExpression(tokens);
-    const inlineHits = queryFtsWithInlineContent(this.db, {
+    const inlineHits = this.queryFtsCached({
       table,
       scopeId,
       expression,
+      ...(strict.length > 0 ? { strictExpression: strict } : {}),
       limit: FTS_BROAD_LIMIT,
-      ...(strict.length > 0 ? { strictExpression: strict, strictLimit: FTS_STRICT_LIMIT } : {}),
-      mode: "exact",
     });
-    if (inlineHits.length === 0) return [];
+    const lexicalActive = lexicalRescore !== undefined && table === "evidence_fts";
+    if (inlineHits.length === 0 && !(lexicalActive && lexicalRescore!.corpus !== undefined)) return [];
     const ranked = inlineHits.map((hit) => ({ id: hit.id, score: hit.score, content: hit.content }));
     const head = ranked.slice(0, FTS_COVERAGE_DEPTH);
-    for (const candidate of head) {
+    const rescoreList = lexicalActive ? ranked : head;
+    const lexicalWatermark = lexicalActive
+      ? this.evidenceVisibilityWatermark(scopeId)
+      : "";
+    const lexicalCountsById = new Map<string, LexicalFieldCounts>();
+    if (lexicalActive) {
+      const corpus = lexicalRescore!.corpus;
+      const baseQueryEntries = this.lexicalQueryEntries(
+        lexicalRescore!.stemWeights,
+        lexicalRescore!.idf,
+      );
+      const scoredById = new Map<string, { id: string; score: number }>();
+      const scoreCandidate = (id: string, content: string): void => {
+        if (scoredById.has(id)) return;
+        let counts = lexicalCountsById.get(id);
+        if (counts === undefined) {
+          const corpusCounts = corpus?.docs.get(id);
+          if (corpusCounts !== undefined) {
+            counts = corpusCounts;
+          } else {
+            const text = content.length > 0 ? content : (contentFor(id) ?? "");
+            if (text.length === 0) return;
+            counts = this.lexicalDocCounts(scopeId, lexicalWatermark, id, text);
+          }
+          lexicalCountsById.set(id, counts);
+        }
+        const extraTf = corpus !== undefined ? this.lexicalExpandedTf(corpus, id) : undefined;
+        const score = this.lexicalScoreEntries(
+          baseQueryEntries,
+          counts,
+          extraTf,
+          lexicalRescore!.averageWeightedLength,
+          lexicalRescore!.bm25Delta,
+        );
+        if (score > 0) scoredById.set(id, { id, score });
+      };
+      for (const candidate of rescoreList) {
+        scoreCandidate(candidate.id, candidate.content);
+      }
+      if (corpus !== undefined) {
+        const unionIds = new Set<string>();
+        for (const stem of lexicalRescore!.stemWeights.keys()) {
+          const list = corpus.postings.get(stem);
+          if (list === undefined) continue;
+          for (const id of list) unionIds.add(id);
+        }
+        for (const id of unionIds) scoreCandidate(id, "");
+      }
+      let scored = [...scoredById.values()];
+      scored.sort((a, b) => b.score - a.score || (a.id < b.id ? -1 : 1));
+      if (
+        corpus !== undefined &&
+        lexicalRescore!.lowCoverageRescue === true &&
+        lexicalRescore!.alreadyExpanded !== true &&
+        scored.length > 0 &&
+        lexicalRescore!.baseStemWeights !== undefined &&
+        lexicalRescore!.baseIdf !== undefined
+      ) {
+        const topCounts =
+          lexicalCountsById.get(scored[0]!.id) ?? corpus.docs.get(scored[0]!.id);
+        if (topCounts !== undefined) {
+          let totalBaseIdf = 0;
+          let matchedBaseIdf = 0;
+          for (const [stem, weight] of lexicalRescore!.baseStemWeights) {
+            const iv = lexicalRescore!.baseIdf.get(stem) ?? 0;
+            const contribution = Math.max(0.05, iv) * Math.max(0, weight);
+            totalBaseIdf += contribution;
+            if (topCounts.titleTf.has(stem) || topCounts.bodyTf.has(stem)) {
+              matchedBaseIdf += contribution;
+            }
+          }
+          const topCoverage =
+            totalBaseIdf > 0 ? matchedBaseIdf / totalBaseIdf : 1;
+          if (topCoverage < LEXICAL_LOW_COVERAGE_RESCUE) {
+            const nonDeclarativeRescue = (lexicalRescore!.maxpMix ?? 0) > 0;
+            const expansion = this.lexicalCooccurrenceExpansion(
+              corpus,
+              lexicalRescore!.queryTokens ?? tokens,
+              [...lexicalRescore!.baseStemWeights.keys()],
+              nonDeclarativeRescue ? 15 : 10,
+              nonDeclarativeRescue ? 0.35 : 0.3,
+            );
+            let addedExpansion = false;
+            for (const candidate of expansion) {
+              if (
+                lexicalRescore!.stemWeights.has(candidate.term) ||
+                !(candidate.weight > 0) ||
+                candidate.documentFrequency <= 0
+              ) {
+                continue;
+              }
+              lexicalRescore!.stemWeights.set(candidate.term, candidate.weight);
+              lexicalRescore!.idf.set(
+                candidate.term,
+                idfRareWeight(candidate.documentFrequency, corpus.totalDocs),
+              );
+              addedExpansion = true;
+            }
+            if (addedExpansion) {
+              const rescoredIds = new Set<string>();
+              for (const stem of lexicalRescore!.stemWeights.keys()) {
+                const list = corpus.postings.get(stem);
+                if (list === undefined) continue;
+                for (const id of list) rescoredIds.add(id);
+              }
+              const rescoredEntries = this.lexicalQueryEntries(
+                lexicalRescore!.stemWeights,
+                lexicalRescore!.idf,
+              );
+              const rescored: Array<{ id: string; score: number }> = [];
+              for (const id of rescoredIds) {
+                const counts = corpus.docs.get(id);
+                if (counts === undefined) continue;
+                lexicalCountsById.set(id, counts);
+                const extraTf = this.lexicalExpandedTf(corpus, id);
+                const score = this.lexicalScoreEntries(
+                  rescoredEntries,
+                  counts,
+                  extraTf,
+                  lexicalRescore!.averageWeightedLength,
+                  lexicalRescore!.bm25Delta,
+                );
+                if (score > 0) rescored.push({ id, score });
+              }
+              if (rescored.length > 0) {
+                rescored.sort((a, b) => b.score - a.score || (a.id < b.id ? -1 : 1));
+                scored = rescored;
+              }
+            }
+          }
+        }
+      }
+      // MaxP best-passage rescue over the confident lexical head: a relevant
+      // sentence in a long abstract earns a bounded additive boost, while the
+      // fielded BM25+ document score keeps the global evidence prior.
+      if (
+        corpus !== undefined &&
+        (lexicalRescore!.maxpMix ?? 0) > 0 &&
+        lexicalRescore!.queryTokens !== undefined &&
+        scored.length > 0
+      ) {
+        const rescueList = scored.slice(0, LEXICAL_MAXP_TOP_CANDIDATES);
+        const maxpPrepared = prepareMaxPScoring(
+          lexicalRescore!.queryTokens,
+          corpus.maxpStats,
+          { title: 1, heading: 2, body: 1, bestPassage: 1, beta: 0.35 },
+        );
+        for (const candidate of rescueList) {
+          const analyzed = this.lexicalMaxPAnalyzed(corpus, candidate.id);
+          if (analyzed.passageCount === 0) continue;
+          const maxpScore = scoreAnalyzedDocumentMaxPValue(maxpPrepared, analyzed);
+          candidate.score += (lexicalRescore!.maxpMix ?? 0) * maxpScore;
+        }
+        scored.sort((a, b) => b.score - a.score || (a.id < b.id ? -1 : 1));
+      }
+      scored = scored.slice(0, LEXICAL_CANDIDATE_LIMIT);
+      for (const candidate of scored) {
+        if (!lexicalCountsById.has(candidate.id)) {
+          const counts = corpus?.docs.get(candidate.id);
+          if (counts !== undefined) lexicalCountsById.set(candidate.id, counts);
+        }
+      }
+      // Bounded zero-LLM RM3 pseudo-relevance feedback over the confident
+      // lexical head: top-3 passages, top-6 high-IDF expansion terms,
+      // lambda = 0.75 original query / 0.25 feedback.
+      const totalDocs = lexicalRescore!.totalDocs ?? 0;
+      const queryStems = [...new Set(tokens.map((token) => lexicalPorterStem(token)))].filter(
+        (stem) => stem.length > 0 && lexicalRescore!.stemWeights.has(stem),
+      );
+      if (
+        totalDocs >= LEXICAL_RM3_MIN_DOCS &&
+        lexicalRescore!.longQuery !== true &&
+        queryStems.length >= LEXICAL_RM3_MIN_QUERY_STEMS &&
+        lexicalRescore!.stemWeights.size >= LEXICAL_RM3_MIN_QUERY_STEMS
+      ) {
+        const rmHead = scored.slice(0, LEXICAL_RM3_HEAD_SIZE);
+        const topCounts = lexicalCountsById.get(rmHead[0]?.id ?? "");
+        if (rmHead.length >= LEXICAL_RM3_HEAD_SIZE && topCounts !== undefined) {
+          const queryStemSet = new Set(queryStems);
+          let topHits = 0;
+          for (const stem of queryStems) {
+            if (topCounts.titleTf.has(stem) || topCounts.bodyTf.has(stem)) topHits += 1;
+          }
+          const topCoverage = topHits / queryStems.length;
+          const topScore = rmHead[0]?.score ?? 0;
+          if (topCoverage >= LEXICAL_RM3_MIN_COVERAGE && topScore > 0) {
+            const rmModel = new Map<string, number>();
+            for (const headDoc of rmHead) {
+              const counts = lexicalCountsById.get(headDoc.id);
+              if (counts === undefined) continue;
+              const relWeight = Math.max(0, headDoc.score / topScore);
+              if (relWeight <= 0) continue;
+              const total =
+                LEXICAL_RM3_TITLE_WEIGHT * counts.titleLength + counts.bodyLength;
+              if (total <= 0) continue;
+              for (const [stem, tf] of counts.titleTf) {
+                rmModel.set(
+                  stem,
+                  (rmModel.get(stem) ?? 0) +
+                    (relWeight * LEXICAL_RM3_TITLE_WEIGHT * tf) / total,
+                );
+              }
+              for (const [stem, tf] of counts.bodyTf) {
+                rmModel.set(stem, (rmModel.get(stem) ?? 0) + (relWeight * tf) / total);
+              }
+            }
+            let rmSum = 0;
+            for (const value of rmModel.values()) rmSum += value;
+            if (rmSum > 0) {
+              for (const [stem, value] of rmModel) rmModel.set(stem, value / rmSum);
+              const candidates: Array<{ stem: string; score: number; df: number }> = [];
+              const probabilityEntries: Array<{ stem: string; probability: number }> = [];
+              for (const [stem, probability] of rmModel) {
+                if (queryStemSet.has(stem) || stem.length < 3) continue;
+                probabilityEntries.push({ stem, probability });
+              }
+              probabilityEntries.sort(
+                (left, right) =>
+                  right.probability - left.probability ||
+                  (left.stem < right.stem ? -1 : 1),
+              );
+              const idfCeiling = idfRareWeight(LEXICAL_RM3_MIN_DF, totalDocs);
+              for (const entry of probabilityEntries) {
+                if (
+                  candidates.length >= LEXICAL_RM3_MAX_TERMS &&
+                  candidates[LEXICAL_RM3_MAX_TERMS - 1]!.score >
+                    entry.probability * idfCeiling
+                ) {
+                  break;
+                }
+                const df = this.tokenDocFreq(scopeId, entry.stem);
+                if (df < LEXICAL_RM3_MIN_DF || df / totalDocs > LEXICAL_RM3_MAX_DF_SHARE) continue;
+                const idfValue = idfRareWeight(df, totalDocs);
+                candidates.push({ stem: entry.stem, score: entry.probability * idfValue, df });
+                candidates.sort(
+                  (left, right) =>
+                    right.score - left.score ||
+                    (left.stem < right.stem ? -1 : 1),
+                );
+                if (candidates.length > LEXICAL_RM3_MAX_TERMS) candidates.pop();
+              }
+              const expansion = candidates;
+              // Preserve the stem-union / prefix / co-occurrence expansions
+              // already attached to the query model while applying RM3.
+              const newWeights = new Map(lexicalRescore!.stemWeights);
+              const newIdf = new Map(lexicalRescore!.idf);
+              // Keep the BM25+ score magnitude comparable to the raw query
+              // while applying lambda = 0.75 original / 0.25 feedback.
+              const feedbackScale =
+                (1 - LEXICAL_RM3_LAMBDA) * queryStems.length / LEXICAL_RM3_LAMBDA;
+              for (const stem of queryStems) {
+                const feedback = rmModel.get(stem) ?? 0;
+                newWeights.set(stem, 1 + feedbackScale * feedback);
+              }
+              for (const term of expansion) {
+                const feedbackWeight =
+                  feedbackScale * (rmModel.get(term.stem) ?? 0);
+                newWeights.set(
+                  term.stem,
+                  Math.max(newWeights.get(term.stem) ?? 0, feedbackWeight),
+                );
+                newIdf.set(term.stem, idfRareWeight(term.df, totalDocs));
+              }
+              if (newWeights.size > 0) {
+                const rmEntries = this.lexicalQueryEntries(newWeights, newIdf);
+                for (const candidate of scored) {
+                  const counts = lexicalCountsById.get(candidate.id);
+                  const extraTf =
+                    corpus !== undefined ? this.lexicalExpandedTf(corpus, candidate.id) : undefined;
+                  candidate.score =
+                    counts !== undefined
+                      ? this.lexicalScoreEntries(
+                          rmEntries,
+                          counts,
+                          extraTf,
+                          lexicalRescore!.averageWeightedLength,
+                          lexicalRescore!.bm25Delta,
+                        )
+                      : 0;
+                }
+                scored.sort((a, b) => b.score - a.score || (a.id < b.id ? -1 : 1));
+              }
+            }
+          }
+        }
+      }
+      return scored.map(({ id, score }) => ({ id, score }));
+    }
+    for (const candidate of rescoreList) {
       const text = candidate.content.length > 0 ? candidate.content : (contentFor(candidate.id) ?? "");
       const ratio = queryCoverage(tokens, text, idfWeights);
       if (ratio > 0) candidate.score *= 1 + FTS_COVERAGE_WEIGHT * ratio;
@@ -12808,6 +17617,7 @@ export class CortexEngine {
     }
     const visibilityStartedAt = performance.now();
     const evidenceMap = this.scopeLiveEvidenceMap(scopeId);
+    this.scopeEvidenceVisibilityRows(scopeId);
     await prewarmYieldToEventLoop();
     if (signal?.aborted) {
       phases.visibilityMs = roundMs(performance.now() - visibilityStartedAt);
@@ -12822,6 +17632,7 @@ export class CortexEngine {
       );
     }
     const beliefMap = this.scopeLiveBeliefMap(scopeId);
+    this.scopeBeliefVisibilityRows(scopeId);
     phases.visibilityMs = roundMs(performance.now() - visibilityStartedAt);
     await prewarmYieldToEventLoop();
     if (signal?.aborted) {
@@ -12941,42 +17752,798 @@ export class CortexEngine {
    *    same pipeline and only *attaches* `scopesQueried` / `scopeFacets`;
    *  - everything else federates through {@link recallAcrossScopes}.
    */
+  /**
+   * Public recall entry: applies bounded admission backpressure
+   * (`RecallAdmissionController`) with typed 429/503 `retryAfterSec` rejection
+   * under overload, then runs the deadline-aware recall pipeline.
+   */
   async recall(request: RecallRequest): Promise<RecallResponse> {
-    const response = await this.recallCore(request);
-    return filterStaleRecallResponse(this, request, response);
+    if (this.recallAdmission === null) {
+      try {
+        this.recallWatermarkMemo = new Map();
+        return await this.recallUnadmitted(request);
+      } finally {
+        this.recallWatermarkMemo = undefined;
+      }
+    }
+    const admission = await this.recallAdmission.acquire({
+      ...(request.signal !== undefined ? { signal: request.signal } : {}),
+    });
+    if (!admission.admitted) {
+      throw new CortexError(
+        "recall.overloaded",
+        `recall admission rejected (${admission.reason}); retry after ${admission.retryAfterSec}s`,
+        {
+          statusCode: admission.statusCode,
+          httpStatus: admission.statusCode,
+          retryAfterSec: admission.retryAfterSec,
+          reason: admission.reason,
+          queuedMs: admission.queuedMs,
+          active: admission.active,
+          queued: admission.queued,
+        },
+      );
+    }
+    try {
+      this.recallWatermarkMemo = new Map();
+      return await this.recallUnadmitted(request);
+    } finally {
+      this.recallWatermarkMemo = undefined;
+      admission.lease.release();
+    }
   }
 
-  private async recallCore(request: RecallRequest): Promise<RecallResponse> {
-    if (request.resolution !== undefined) {
-      return this.recallWithResolution(request);
+  /** Content-free recall admission counters (active/queued/429/503). */
+  recallAdmissionStats() {
+    return this.recallAdmission?.stats() ?? null;
+  }
+
+  private async recallUnadmitted(request: RecallRequest): Promise<RecallResponse> {
+    const startWallMs = this.nowFn();
+    const startPerfMs = performance.now();
+    const liveNow = (): number =>
+      startWallMs + Math.max(0, performance.now() - startPerfMs);
+    const explicitBudget = request.budget !== undefined;
+    const deadlineContext = createRecallDeadlineContext({
+      budget: request.budget ?? "high",
+      deadlineMs:
+        request.deadlineMs !== undefined
+          ? request.deadlineMs
+          : explicitBudget
+            ? undefined
+            : MAX_RECALL_DEADLINE_MS,
+      ...(request.signal !== undefined ? { signal: request.signal } : {}),
+      now: liveNow,
+    });
+    const carrier = request as RecallDeadlineCarrier;
+    carrier.__recallDeadline = deadlineContext;
+    const stages: RecallStageName[] = [];
+    carrier.__recallStages = stages;
+    const initialCheck = checkRecallDeadline(deadlineContext, stages);
+    if (initialCheck.degraded) {
+      return this.finalizeRecallExit(
+        this.buildDegradedRecallResponse(request, initialCheck),
+        request,
+        "degraded",
+      );
     }
-    const resolved = resolveCoreRecallScopes(
-      () => this.listScopes().map((scope) => scope.id),
-      (scopeId) => this.writeGateway.getScope(scopeId) !== undefined,
-      request,
+    const resolved =
+      request.resolution !== undefined
+        ? (() => {
+            const rawScopeId: unknown = request.scopeId;
+            const rawScopeIds: unknown = request.scopeIds;
+            const wildcard =
+              rawScopeId === "*" ||
+              rawScopeIds === "*" ||
+              (Array.isArray(rawScopeIds) && rawScopeIds.includes("*")) ||
+              (rawScopeId === undefined && rawScopeIds === undefined);
+            let scopeIds: string[];
+            if (wildcard) {
+              scopeIds = this.listScopes().map((scope) => scope.id);
+            } else if (typeof rawScopeId === "string" && rawScopeId.length > 0) {
+              scopeIds = [rawScopeId];
+            } else if (Array.isArray(rawScopeIds)) {
+              scopeIds = [
+                ...new Set(
+                  rawScopeIds.filter(
+                    (id): id is string =>
+                      typeof id === "string" && id.length > 0 && id !== "*",
+                  ),
+                ),
+              ];
+            } else {
+              scopeIds = [];
+            }
+            const single = !wildcard && typeof rawScopeId === "string";
+            return {
+              scopeIds,
+              isSingleScope: single && scopeIds.length === 1,
+              wasMultiRequest: wildcard || Array.isArray(rawScopeIds),
+              isExplicitSingle: single,
+            };
+          })()
+        : resolveCoreRecallScopes(
+            () => this.listScopes().map((scope) => scope.id),
+            (scopeId) => this.writeGateway.getScope(scopeId) !== undefined,
+            request,
+          );
+    const coreOutcome = this.recallCachedCore(carrier, resolved).then(
+      (response) => ({ ok: true as const, response }),
+      (error) => ({ ok: false as const, error }),
     );
+    const armDeadlineTimer =
+      request.deadlineMs !== undefined ||
+      request.budget !== undefined ||
+      request.signal !== undefined;
+    const raced = await this.raceRecallDeadline(
+      coreOutcome,
+      deadlineContext,
+      stages,
+      armDeadlineTimer,
+    );
+    if (raced.kind === "degraded") {
+      return this.finalizeRecallExit(
+        this.buildDegradedRecallResponse(request, raced.outcome),
+        request,
+        "degraded",
+      );
+    }
+    let response = raced.response;
+    const afterCheck = checkRecallDeadline(deadlineContext, stages);
+    if (afterCheck.degraded) {
+      return this.finalizeRecallExit(
+        this.buildDegradedRecallResponse(request, afterCheck),
+        request,
+        "degraded",
+      );
+    }
+    response = filterStaleRecallResponse(this, request, response);
+    if (request.includeNeighbors === true && response.items.length > 0) {
+      response = this.expandRecallNeighbors(request, response);
+    }
+    response = this.attachLivingBlocks(response, resolved.scopeIds);
+    const finalRoute: FinalizerRouteKind =
+      response.degraded === true
+        ? "degraded"
+        : response.resolution !== undefined
+          ? "resolution"
+          : resolved.wasMultiRequest || resolved.scopeIds.length > 1
+            ? "multi_scope"
+            : request.evidenceOnly === true
+              ? "evidence_only"
+              : "single_scope";
+    const finalMultiScope =
+      finalRoute === "multi_scope" ||
+      /\[(?:evidence|belief)\s+\S+[^\]]*\sscope=/u.test(response.fencedContext);
+    return this.finalizeRecallExit(response, request, finalRoute, {
+      ...(finalMultiScope ? { multiScope: true } : {}),
+    });
+  }
+
+  /**
+   * Attach immediate active in-scope adjacent sibling passages to each
+   * top-k evidence chunk when `RecallRequest.includeNeighbors` is requested.
+   *
+   * Scope isolation is checked per item (`item.scopeId`), tombstones come from
+   * the active-only source listing, `asOfValid`/`asOfRecorded` use the same
+   * temporal predicate as recall visibility, and packing is atomic from
+   * leftover `maxTokens` budget so top-k decisive quotes are never altered.
+   */
+  private expandRecallNeighbors(
+    request: RecallRequest,
+    response: RecallResponse,
+  ): RecallResponse {
+    const maxTokens = request.maxTokens ?? 2000;
+    const neighborsByParentId = new Map<string, RecallNeighbor[]>();
+    const sourceCache = new Map<string, NeighborChunkRecord[]>();
+    const temporal = {
+      ...(request.asOfValid !== undefined ? { asOfValid: request.asOfValid } : {}),
+      ...(request.asOfRecorded !== undefined ? { asOfRecorded: request.asOfRecorded } : {}),
+    };
+    const loadSiblingChunks = (
+      scopeId: string,
+      sourceUri: string,
+    ): NeighborChunkRecord[] => {
+      const cacheKey = `${scopeId}\u0000${sourceUri}`;
+      const cached = sourceCache.get(cacheKey);
+      if (cached !== undefined) return cached;
+      let records: NeighborChunkRecord[] = [];
+      try {
+        // `listEvidenceBySource` returns active rows only (forget tombstones
+        // are retracted), ordered by seq; filter exact URI + temporal window.
+        records = this.listEvidenceBySource(scopeId, sourceUri, 500)
+          .filter((record) => record.sourceUri === sourceUri)
+          .filter((record) =>
+            neighborChunkTemporalOk(record, temporal),
+          )
+          .filter(
+            (record) =>
+              request.sourceFilter === undefined ||
+              matchesSourceFilter(record.sourceUri, request.sourceFilter),
+          )
+          .map((record) => record as unknown as NeighborChunkRecord);
+      } catch {
+        records = [];
+      }
+      sourceCache.set(cacheKey, records);
+      return records;
+    };
+    for (const item of response.items) {
+      if (item.type !== "evidence") continue;
+      const sourceUri = item.sourceUri;
+      if (typeof sourceUri !== "string" || sourceUri.trim().length === 0) continue;
+      const activeChunks = loadSiblingChunks(item.scopeId, sourceUri);
+      if (activeChunks.length === 0) continue;
+      let target: NeighborChunkRecord | undefined = activeChunks.find(
+        (record) => record.id === item.id,
+      );
+      if (target === undefined) {
+        try {
+          const record = this.getEvidence(item.id);
+          if (record !== undefined) target = record as unknown as NeighborChunkRecord;
+        } catch {
+          target = undefined;
+        }
+      }
+      if (target === undefined) {
+        target = {
+          id: item.id,
+          scopeId: item.scopeId,
+          sourceUri,
+          content: item.content,
+          contentHash: item.contentHash,
+          integrity: item.integrity,
+          recordedAt: item.recordedAt,
+          status: "active",
+          ...(item.validAt !== undefined ? { validAt: item.validAt } : {}),
+        };
+      }
+      const selection = selectAdjacentSiblingChunks(target, activeChunks, {
+        evaluateTemporal: false,
+      });
+      const attached: RecallNeighbor[] = [];
+      for (const resolved of [selection.previous, selection.next]) {
+        if (resolved === undefined) continue;
+        const neighbor = buildRecallNeighbor({
+          record: resolved.record,
+          parent: item,
+          direction: resolved.direction,
+          offset: resolved.offset,
+          chunkIndex: resolved.chunkIndex,
+        });
+        if (neighbor === undefined) continue;
+        if (request.evidenceOnly === true && neighbor.locatorVerified !== true) continue;
+        attached.push(neighbor);
+      }
+      if (attached.length > 0) neighborsByParentId.set(item.id, attached);
+    }
+    const multiScopeStyle = /\[(?:evidence|belief)\s+\S+[^\]]*\sscope=/u.test(
+      response.fencedContext,
+    );
+    const packed = packRecallNeighbors({
+      items: response.items,
+      neighborsByParentId,
+      maxTokens,
+      ...(response.stats.usedTokens !== undefined
+        ? { usedTokens: response.stats.usedTokens }
+        : {}),
+      fencedContext: response.fencedContext,
+      multiScopeStyle,
+      evidenceOnly: request.evidenceOnly === true,
+    });
+    return {
+      ...response,
+      items: packed.items,
+      fencedContext:
+        response.status === "ok" ? packed.fencedContext : response.fencedContext,
+      stats: {
+        ...response.stats,
+        usedTokens: packed.usedTokens,
+        neighborsIncluded: packed.neighborsIncluded,
+      },
+    };
+  }
+
+  /** Wave 61 — races one recall core against its deadline/abort signal. */
+  private async raceRecallDeadline(
+    coreOutcome: Promise<
+      | { ok: true; response: RecallResponse }
+      | { ok: false; error: unknown }
+    >,
+    context: RecallDeadlineContext,
+    stages: RecallStageName[],
+    armTimer = true,
+  ): Promise<
+    | { kind: "ok"; response: RecallResponse }
+    | { kind: "degraded"; outcome: DegradedRecallOutcome }
+  > {
+    if (!armTimer && context.signal === undefined) {
+      const outcome = await coreOutcome;
+      if (!outcome.ok) throw outcome.error;
+      const postCheck = checkRecallDeadline(context, stages);
+      if (postCheck.degraded) return { kind: "degraded", outcome: postCheck };
+      return { kind: "ok", response: outcome.response };
+    }
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let onAbort: (() => void) | undefined;
+    let settleTimeout: ((value: { kind: "degraded"; outcome: DegradedRecallOutcome }) => void) | undefined;
+    const timeoutPromise = new Promise<{ kind: "degraded"; outcome: DegradedRecallOutcome }>(
+      (resolve) => {
+        settleTimeout = resolve;
+        const fire = (): void => {
+          const check = checkRecallDeadline(context, stages);
+          if (check.degraded) {
+            resolve({ kind: "degraded", outcome: check });
+            return;
+          }
+          // The real timer fired after the wall deadline: report honestly.
+          resolve({
+            kind: "degraded",
+            outcome: {
+              degraded: true,
+              incompleteReason: context.signal?.aborted === true ? "aborted" : "deadline_exceeded",
+              queueWaitMs: context.queueWaitMs,
+              stagesCompleted: [...stages],
+              verifyReserveMs: context.verifyReserveMs,
+              verifyProtected: true,
+              servedStale: false,
+              remainingMs: 0,
+              ...(context.signal?.aborted === true ? {} : { stoppedAtStage: RECALL_STAGES_FOR_DEADLINE.find((stage) => !stages.includes(stage)) }),
+            } as DegradedRecallOutcome,
+          });
+        };
+        if (context.signal?.aborted === true) {
+          fire();
+          return;
+        }
+        const remaining = Math.max(1, context.deadlineAt - this.nowFn());
+        timer = setTimeout(fire, Math.min(MAX_RECALL_DEADLINE_MS + 1000, remaining));
+        if (context.signal !== undefined) {
+          onAbort = fire;
+          context.signal.addEventListener("abort", onAbort, { once: true });
+        }
+      },
+    );
+    try {
+      const winner = await Promise.race([
+        coreOutcome.then((outcome) =>
+          outcome.ok
+            ? ({ kind: "ok" as const, response: outcome.response })
+            : ({ kind: "error" as const, error: outcome.error }),
+        ),
+        timeoutPromise,
+      ]);
+      if (winner.kind === "degraded") {
+        // Do not leak an unhandled rejection from the in-flight core.
+        void coreOutcome.catch(() => undefined);
+        return { kind: "degraded", outcome: winner.outcome };
+      }
+      if (winner.kind === "error") throw winner.error;
+      const postCheck = checkRecallDeadline(context, stages);
+      if (postCheck.degraded) return { kind: "degraded", outcome: postCheck };
+      return { kind: "ok", response: winner.response };
+    } finally {
+      if (timer !== undefined) clearTimeout(timer);
+      if (onAbort !== undefined) context.signal?.removeEventListener("abort", onAbort);
+      settleTimeout = undefined;
+    }
+  }
+
+  /** Wave 61 — canonical degraded response shape (never a stale cached value). */
+  private buildDegradedRecallResponse(
+    request: RecallRequest,
+    outcome: DegradedRecallOutcome,
+  ): RecallResponse {
+    const k = Math.max(1, Math.min(100, request.k ?? 8));
+    const scopeId =
+      typeof request.scopeId === "string" && request.scopeId.length > 0
+        ? request.scopeId
+        : Array.isArray(request.scopeIds) && request.scopeIds.length === 1
+          ? String(request.scopeIds[0])
+          : ALL_SCOPES_WILDCARD;
+    return {
+      status: "nothing_known",
+      items: [],
+      watchDeltas: [],
+      fencedContext: "",
+      instruction: false,
+      abstentionReason: outcome.incompleteReason,
+      degraded: true,
+      incompleteReason: outcome.incompleteReason,
+      queueWaitMs: outcome.queueWaitMs,
+      stagesCompleted: [...outcome.stagesCompleted],
+      verifyReserveMs: outcome.verifyReserveMs,
+      verifyProtected: true,
+      servedStale: false,
+      deadline: outcome,
+      stats: {
+        scopeId,
+        query: String(request.query ?? ""),
+        k,
+        fts: { candidates: 0, bestScore: 0 },
+        vector: { candidates: 0, bestScore: 0 },
+        ppr: { candidates: 0, bestScore: 0 },
+        fusedCandidates: 0,
+        returned: 0,
+        abstained: true,
+        elapsedMs: 0,
+        deadline: outcome,
+        ...(request.scopeIds !== undefined
+          ? { scopesQueried: Array.isArray(request.scopeIds) ? [...request.scopeIds] : [] }
+          : {}),
+      },
+    };
+  }
+
+  /** Wave 61 — minimal pipeline result when a stage deadline/abort fires. */
+  private buildDegradedPipelineResult(
+    request: RecallRequest & { scopeId: string },
+    outcome: DegradedRecallOutcome,
+    startedAt: number,
+  ): RecallPipelineResult {
+    const query = String(request.query ?? "");
+    const maxTokens = request.maxTokens ?? 2000;
+    return {
+      response: this.buildDegradedRecallResponse(request, outcome),
+      telemetry: {
+        chainsScored: 0,
+        subjectMentionsUsed: 0,
+        gainEdgesUsed: 0,
+        evidenceLinksUsed: 0,
+        heavyRoundCodes: [],
+        rounds: 0,
+        llmCalls: 0,
+        fastTop5: [],
+        seedStats: [],
+        decomposition: decomposeQuery(query),
+        matchedEntities: 0,
+        promptShare: { tokens: 0, budget: maxTokens },
+      },
+    };
+  }
+
+  /** Per-scope revision value for the revision-safe recall cache key. */
+  private recallScopeEpochValue(scopeId: string): ScopeEpochValue {
+    const local = this.scopeWriteGeneration.get(scopeId) ?? 0;
+    const dataVersion = this.dbDataVersion();
+    let tuple = readScopeEpochTuple(
+      this.db,
+      scopeId,
+      RECALL_CACHE_EPOCH_TABLES,
+      "recall",
+    );
+    if (tuple === null) {
+      tuple = `changes=${this.dbTotalChanges()}`;
+    }
+    return `${this.globalWriteEpoch}|${local}|${dataVersion}|${tuple}`;
+  }
+
+  /** Time-sensitive clock signature: next expiry instant per authorized scope. */
+  private recallClockSignature(scopeIds: readonly string[]): string {
+    const now = this.nowFn();
+    const parts: string[] = [];
+    for (const scopeId of scopeIds) {
+      try {
+        const watermark = `${this.evidenceVisibilityWatermark(scopeId)}|${this.beliefVisibilityWatermark(scopeId)}`;
+        const cached = this.recallNextExpiryCache.get(scopeId);
+        let nextExpiry: number | null;
+        if (
+          cached !== undefined &&
+          cached.watermark === watermark &&
+          (cached.nextExpiry === null || now < cached.nextExpiry)
+        ) {
+          nextExpiry = cached.nextExpiry;
+        } else {
+          let minExpiry = Number.POSITIVE_INFINITY;
+          for (const row of this.scopeEvidenceVisibilityRows(scopeId)) {
+            if (row.status !== "active") continue;
+            if (row.expired_at !== null && row.expired_at > now && row.expired_at < minExpiry) {
+              minExpiry = row.expired_at;
+            }
+          }
+          for (const row of this.scopeBeliefVisibilityRows(scopeId)) {
+            if (row.standing === "retracted" || row.standing === "superseded") continue;
+            if (row.expired_at !== null && row.expired_at > now && row.expired_at < minExpiry) {
+              minExpiry = row.expired_at;
+            }
+          }
+          nextExpiry = Number.isFinite(minExpiry) ? minExpiry : null;
+          this.recallNextExpiryCache.set(scopeId, { watermark, nextExpiry });
+          while (this.recallNextExpiryCache.size > 512) {
+            const oldest = this.recallNextExpiryCache.keys().next().value;
+            if (oldest === undefined) break;
+            this.recallNextExpiryCache.delete(oldest);
+          }
+        }
+        parts.push(`${scopeId}:${nextExpiry !== null ? String(nextExpiry) : "none"}`);
+      } catch {
+        parts.push(`${scopeId}:clock_unknown`);
+      }
+    }
+    return parts.join(",");
+  }
+
+  /** Revision-safe cache key for one resolved recall read. */
+  private buildRecallCacheKey(
+    request: RecallRequest,
+    resolvedScopeIds: readonly string[],
+    wasMultiRequest = false,
+  ): string | undefined {
+    const optionsPayload = {
+      multiScope: wasMultiRequest,
+      budget: request.budget ?? null,
+      deadlineMs: request.deadlineMs ?? null,
+      embedderId: request.embedderId ?? null,
+      minRelevance: request.minRelevance ?? null,
+      rerank: request.rerank ?? null,
+      recognitionMemory: request.recognitionMemory ?? null,
+      useDecomposer: request.useDecomposer ?? null,
+      fullContent: request.fullContent ?? null,
+      useRecognitionFilter: request.useRecognitionFilter ?? null,
+      ablation: request.ablation ?? null,
+      routerTau: request.routerTau ?? null,
+      evidenceBudget: request.evidenceBudget ?? null,
+      conformalAlpha: request.conformalAlpha ?? null,
+      conformalCalibration: request.conformalCalibration ?? null,
+      evidenceOnly: request.evidenceOnly === true,
+      includeNeighbors: request.includeNeighbors === true,
+      explain: request.explain === true,
+      dedupCosineThreshold: request.dedupCosineThreshold ?? null,
+      sourceFilter: request.sourceFilter ?? null,
+      resolution: request.resolution ?? null,
+      includeHistory: request.includeHistory ?? null,
+    };
+    if (!isCanonicalizableCacheValue(optionsPayload)) return undefined;
+    let optionsDigest: string;
+    try {
+      optionsDigest = sha256Hex(canonicalize(optionsPayload)).slice(0, 32);
+    } catch {
+      return undefined;
+    }
+    let staleSignature = "none";
+    try {
+      const row = this.writeGateway.get<{ n: number; m: number | null }>(
+        "SELECT COUNT(*) AS n, MAX(rowid) AS m FROM impact_stale_artifacts",
+      );
+      staleSignature = `${row?.n ?? 0}:${row?.m ?? 0}`;
+    } catch {
+      staleSignature = "unknown";
+    }
+    const scopeEpochs = new Map<string, ScopeEpochValue>();
+    for (const scopeId of resolvedScopeIds) {
+      scopeEpochs.set(scopeId, this.recallScopeEpochValue(scopeId));
+    }
+    const visibilityWatermark = `${this.globalWriteEpoch}:${this.dbDataVersion()}:${staleSignature}:${this.recallClockSignature(resolvedScopeIds)}`;
+    return buildRevisionSafeCacheKey({
+      authorizedScopeIds: resolvedScopeIds,
+      scopeEpochs,
+      visibilityWatermark,
+      embedderId: this.embedder.id,
+      rerankerId: request.rerank === true && this.reranker !== undefined ? this.reranker.id : null,
+      asOfValid: request.asOfValid ?? null,
+      asOfRecorded: request.asOfRecorded ?? null,
+      minStanding: request.minStanding ?? null,
+      k: Math.max(1, Math.min(100, request.k ?? 8)),
+      maxTokens: request.maxTokens ?? 2000,
+      optionsDigest,
+      queryDigest: sha256Hex(String(request.query ?? "")),
+    });
+  }
+
+  /** Wave 61 — revision-safe cache around the recall core. */
+  private async recallCachedCore(
+    request: RecallRequest,
+    resolved: ReturnType<typeof resolveCoreRecallScopes>,
+  ): Promise<RecallResponse> {
+    const cacheable = request.recordTrace !== true;
+    let cacheKey: string | undefined;
+    let scopeIds: string[] = [];
+    if (cacheable) {
+      try {
+        cacheKey = this.buildRecallCacheKey(
+          request,
+          resolved.scopeIds,
+          resolved.wasMultiRequest,
+        );
+        scopeIds = [...resolved.scopeIds];
+      } catch {
+        cacheKey = undefined;
+      }
+    }
+    if (cacheKey !== undefined) {
+      // A cached entry is only served when the live deadline/abort gate still
+      // passes: an expired or aborted call must degrade, never return stale
+      // cached data. Check before `get()` so a rejected lookup does not
+      // inflate the cache hit counter.
+      const deadlineContext = recallDeadlineOf(request);
+      const deadlineOpen =
+        deadlineContext !== undefined
+          ? !checkRecallDeadline(deadlineContext, recallStagesOf(request)).degraded
+          : request.signal?.aborted !== true;
+      if (deadlineOpen) {
+        const cached = this.recallCache.get(cacheKey);
+        if (cached !== undefined) {
+          const clone = cloneRecallResponse(cached);
+          const phases = clone.stats.phases;
+          clone.stats = {
+            ...clone.stats,
+            ...(phases !== undefined
+              ? {
+                  phases: {
+                    ...phases,
+                    visibilityMs: 0,
+                    embedMs: 0,
+                    ftsMs: 0,
+                    vectorMs: 0,
+                    contextMs: 0,
+                    tripleMs: 0,
+                    pprMs: 0,
+                    propositionLiftMs: 0,
+                    fusionMs: 0,
+                    rerankHttpMs: 0,
+                    chainScoringMs: 0,
+                    excerptMs: 0,
+                    decryptMs: 0,
+                    dbMs: 0,
+                    embedCacheHit: true,
+                    rerankCacheHits:
+                      request.rerank === true && clone.stats.reranked === true
+                        ? Math.max(1, phases.rerankCacheHits ?? 0)
+                        : (phases.rerankCacheHits ?? 0),
+                    ...(phases.pprSkipped !== undefined
+                      ? { pprSkipped: phases.pprSkipped }
+                      : {}),
+                  },
+                }
+              : {}),
+            recallCache: { hit: true, entries: this.recallCache.size },
+          };
+          return clone;
+        }
+      }
+    }
+    const response = await this.recallCore(request, resolved);
+    if (cacheKey !== undefined && response.degraded !== true) {
+      this.recallCache.set(cacheKey, cloneRecallResponse(response), scopeIds);
+      response.stats = {
+        ...response.stats,
+        recallCache: {
+          hit: false,
+          entries: this.recallCache.size,
+          misses: this.recallCache.stats().misses,
+        },
+      };
+    }
+    return response;
+  }
+
+  /**
+   * Finalize any ordinary or exceptional recall exit through the unified
+   * finalizer while preserving ranking, scores, citations, alternatives and
+   * telemetry verbatim. Budgets use the real request `maxTokens` and the final
+   * `stats.usedTokens` always equals the exact delivered fenced-context count.
+   */
+  private finalizeRecallExit(
+    response: RecallResponse,
+    request: RecallRequest,
+    route: FinalizerRouteKind,
+    options: { multiScope?: boolean } = {},
+  ): RecallResponse {
+    const existingFence =
+      typeof response.fencedContext === "string" ? response.fencedContext : "";
+    const multiScope =
+      options.multiScope ??
+      /\[(?:evidence|belief)\s+\S+[^\]]*\sscope=/u.test(existingFence);
+    const maxTokens =
+      typeof request.maxTokens === "number" && Number.isFinite(request.maxTokens)
+        ? request.maxTokens
+        : 2000;
+    const preserveSourceAttributes =
+      route === "resolution"
+        ? response.items.some(
+            (item) =>
+              typeof item.sourceUri === "string" && item.sourceUri.length > 0,
+          )
+        : multiScope && existingFence.includes(" source=");
+    const requestAsOfValid =
+      typeof request.asOfValid === "number" && Number.isFinite(request.asOfValid)
+        ? request.asOfValid
+        : undefined;
+    const requestAsOfRecorded =
+      typeof request.asOfRecorded === "number" &&
+      Number.isFinite(request.asOfRecorded)
+        ? request.asOfRecorded
+        : undefined;
+    const { response: finalized } = finalizeAnyRecallResponse(response, {
+      route,
+      maxTokens,
+      trimItemContentToBudget: true,
+      ...(multiScope ? { multiScope: true } : {}),
+      ...(preserveSourceAttributes ? { preserveSourceAttributes: true } : {}),
+      ...(requestAsOfValid !== undefined ? { asOfValidMs: requestAsOfValid } : {}),
+      ...(requestAsOfRecorded !== undefined
+        ? { asOfRecordedMs: requestAsOfRecorded }
+        : {}),
+    });
+    return finalized;
+  }
+
+  /** Attach a zero-write living-block projection only when pages exist. */
+  private attachLivingBlocks(
+    response: RecallResponse,
+    scopeIds: readonly string[],
+  ): RecallResponse {
+    const queried = [...new Set(scopeIds)];
+    if (queried.length === 0) return response;
+    const projections: LivingRecallProjection[] = [];
+    for (const scopeId of queried) {
+      if (this.readStoredLivingPages(scopeId).length === 0) continue;
+      projections.push(this.projectScopeLivingBlocks(scopeId));
+    }
+    if (projections.length === 0) return response;
+    if (projections.length === 1) {
+      return { ...response, livingBlocks: projections[0]! };
+    }
+    const merged: LivingRecallProjection = {
+      schema: projections[0]!.schema,
+      activeBlocks: projections.flatMap((projection) => projection.activeBlocks),
+      withheldBlocks: projections.flatMap((projection) => projection.withheldBlocks),
+      blockedBlocks: projections.flatMap((projection) => projection.blockedBlocks),
+      wroteToStorage: false,
+    };
+    return { ...response, livingBlocks: merged };
+  }
+
+  private async recallCore(
+    request: RecallRequest,
+    resolvedOverride?: ReturnType<typeof resolveCoreRecallScopes>,
+  ): Promise<RecallResponse> {
+    if (request.resolution !== undefined) {
+      const response = await this.recallWithResolution(request);
+      return this.finalizeRecallExit(response, request, "resolution");
+    }
+    const resolved =
+      resolvedOverride ??
+      resolveCoreRecallScopes(
+        () => this.listScopes().map((scope) => scope.id),
+        (scopeId) => this.writeGateway.getScope(scopeId) !== undefined,
+        request,
+      );
     if (resolved.scopeIds.length === 0) {
-      return recallAcrossScopes(this.multiScopeRecallAdapter(), request, []);
+      const response = await recallAcrossScopes(this.multiScopeRecallAdapter(), request, []);
+      return this.finalizeRecallExit(
+        response,
+        request,
+        resolved.wasMultiRequest ? "multi_scope" : "empty",
+        { multiScope: resolved.wasMultiRequest },
+      );
     }
     const single = resolved.scopeIds[0] as string;
     if (resolved.scopeIds.length === 1 && !resolved.wasMultiRequest) {
-      return this.recallSingleScope({ ...request, scopeId: single });
+      const response = await this.recallSingleScope({ ...request, scopeId: single });
+      return this.finalizeRecallExit(response, request, "single_scope");
     }
     if (resolved.scopeIds.length === 1) {
-      const response = await this.recallSingleScope({ ...request, scopeId: single });
-      return {
-        ...response,
+      const child = await this.recallSingleScope({ ...request, scopeId: single });
+      const response = {
+        ...child,
         scopesQueried: [single],
-        scopeFacets: computeScopeFacets(response.items),
-        stats: { ...response.stats, scopesQueried: [single] },
+        scopeFacets: computeScopeFacets(child.items),
+        stats: { ...child.stats, scopesQueried: [single] },
       };
+      return this.finalizeRecallExit(response, request, "multi_scope", {
+        multiScope: true,
+      });
     }
-    return recallAcrossScopes(
+    const response = await recallAcrossScopes(
       this.multiScopeRecallAdapter(),
       request,
       resolved.scopeIds,
       request.sourceFilter ? { sourceFilter: request.sourceFilter } : undefined,
     );
+    return this.finalizeRecallExit(response, request, "multi_scope", {
+      multiScope: true,
+    });
   }
 
   /** Wave 52 — read-only host seam passed to the resolution orchestrator. */
@@ -13063,6 +18630,11 @@ export class CortexEngine {
         ? { resolutionCandidateIds: [...result.candidateIds] }
         : {}),
       ...(result.telemetry !== undefined ? { resolutionTelemetry: result.telemetry } : {}),
+      ...(result.authoritative !== undefined ? { authoritative: result.authoritative } : {}),
+      ...(result.provenance !== undefined ? { provenance: result.provenance } : {}),
+      ...(result.mode !== undefined ? { mode: result.mode } : {}),
+      ...(result.diagnostics !== undefined ? { diagnostics: result.diagnostics } : {}),
+      ...(result.simulation !== undefined ? { simulation: result.simulation } : {}),
     };
   }
 
@@ -13104,10 +18676,33 @@ export class CortexEngine {
     }
   }
 
+  /** Account a finalized single-scope recall with its final `usedTokens`. */
+  private noteFinalizedPromptShare(
+    share: { tokens: number; budget: number } | undefined,
+    finalized: RecallResponse,
+  ): void {
+    if (share === undefined) {
+      this.notePromptShare(undefined);
+      return;
+    }
+    const finalizedTokens = finalized.stats?.usedTokens;
+    this.notePromptShare({
+      ...share,
+      tokens:
+        typeof finalizedTokens === "number" && Number.isFinite(finalizedTokens)
+          ? finalizedTokens
+          : share.tokens,
+    });
+  }
+
   /** The impure edges of the federated multi-scope recall, backed by this engine. */
   private multiScopeRecallAdapter(): MultiScopeRecallAdapter {
     return {
-      recallSingleScope: (request) => this.recallSingleScope(request),
+      recallSingleScope: (request) =>
+        this.recallSingleScope({
+          ...request,
+          scopeIds: [request.scopeId],
+        }),
       recallWithResolution: (request) => this.recallWithResolution(request),
       hasReranker: () => Boolean(this.reranker),
       isCalibratedEmbedder: () => this.embedder.minCosine !== undefined,
@@ -13123,6 +18718,16 @@ export class CortexEngine {
       prescreenScopes: async (scopeIds, query, queryVector) =>
         this.prescreenRecallScopes(scopeIds, query, queryVector),
       rerankCandidates: (query, items) => this.rerankMultiScopeCandidates(query, items),
+      embedderMode: () =>
+        this.embedder.minCosine !== undefined
+          ? "calibrated_dense"
+          : this.embedder.id.includes("hash")
+            ? "deterministic"
+            : "dense",
+      rerankerMode: () =>
+        this.reranker === undefined
+          ? "none"
+          : (this.reranker.effectiveMode ?? this.reranker.mode ?? "cpu"),
       lexicalScores: async (query, items) => this.multiScopeLexicalScores(query, items),
       denseScores: async (items, queryVector) => this.multiScopeDenseScores(items, queryVector),
       now: () => this.now(),
@@ -13307,20 +18912,63 @@ export class CortexEngine {
     quotes: ReadonlyArray<readonly string[] | undefined> | undefined,
     counter: { hits: number },
     signature = this.activeRecallSignature,
+    structuredLexical = true,
+    termIdf?: ReadonlyMap<string, number>,
+    structuredTokens?: readonly StructuredLexicalToken[],
+    bilingualCognate = true,
+    signal?: AbortSignal,
+    lexicalModel?: RerankCallOptions["lexicalModel"],
+    conversationFormStats?: RerankCallOptions["conversationFormStats"],
   ): Promise<Array<{ index: number; score: number }>> {
     const queryHash = sha256Hex(query).slice(0, 16);
     const modeTag = (reranker.effectiveMode ?? reranker.mode ?? "cpu") as string;
+    const termIdfTag =
+      termIdf !== undefined && termIdf.size > 0
+        ? sha256Hex(
+            [...termIdf.entries()]
+              .sort((left, right) => (left[0] < right[0] ? -1 : left[0] > right[0] ? 1 : 0))
+              .map(([key, value]) => `${key}=${value.toFixed(4)}`)
+              .join("\u0001"),
+          ).slice(0, 12)
+        : "";
+    const lexicalTag =
+      lexicalModel !== undefined
+        ? sha256Hex(
+            [
+              ...[...lexicalModel.stemWeights.entries()]
+                .sort((left, right) => (left[0] < right[0] ? -1 : left[0] > right[0] ? 1 : 0))
+                .map(([key, value]) => `${key}=${value.toFixed(4)}`),
+              ...[...lexicalModel.idf.entries()]
+                .sort((left, right) => (left[0] < right[0] ? -1 : left[0] > right[0] ? 1 : 0))
+                .map(([key, value]) => `${key}=${value.toFixed(4)}`),
+              lexicalModel.averageWeightedLength.toFixed(2),
+              lexicalModel.delta !== undefined ? lexicalModel.delta.toFixed(4) : "dflt",
+              ...(lexicalModel.documentExtraTf ?? []).map((extra) =>
+                extra === undefined
+                  ? "-"
+                  : [...extra.entries()]
+                      .sort((left, right) => (left[0] < right[0] ? -1 : left[0] > right[0] ? 1 : 0))
+                      .map(([key, value]) => `${key}=${value.toFixed(4)}`)
+                      .join(","),
+              ),
+            ].join("\u0001"),
+          ).slice(0, 12)
+        : "";
     const keyFor = (mode: string, document: string, anchors: string): string =>
       [
         reranker.id,
         mode,
         signature,
         queryHash,
+        termIdfTag,
+        lexicalTag,
+        conversationFormStats !== undefined ? "cfs1" : "cfs0",
         sha256Hex(`${document}\u0000${anchors}`).slice(0, 32),
       ].join("\u0000");
+    const cacheTag = `${structuredLexical ? modeTag : `${modeTag}:no-structured`}${bilingualCognate ? "" : ":no-bilingual-cognate"}`;
     const keys = documents.map((document, index) => {
       const anchors = (quotes?.[index] ?? []).join("\u0001");
-      return keyFor(modeTag, document, anchors);
+      return keyFor(cacheTag, document, anchors);
     });
     const cachedScores = new Map<number, number>();
     const missing: number[] = [];
@@ -13342,9 +18990,61 @@ export class CortexEngine {
         .sort((a, b) => b.score - a.score || a.index - b.index);
     }
     const subset = missing.map((index) => documents[index] ?? "");
-    const options: RerankCallOptions | undefined =
-      quotes === undefined ? undefined : { quotes: missing.map((index) => quotes[index]) };
-    const fresh = await reranker.rerank(query, subset, undefined, options);
+    const options = {
+      ...(quotes !== undefined
+        ? { quotes: missing.map((index) => quotes[index]) }
+        : {}),
+      structuredLexical,
+      ...(termIdf !== undefined && termIdf.size > 0 ? { termIdf } : {}),
+      ...(structuredTokens !== undefined ? { structuredTokens } : {}),
+      ...(conversationFormStats !== undefined ? { conversationFormStats } : {}),
+      bilingualCognate,
+      ...(lexicalModel !== undefined
+        ? {
+            lexicalModel:
+              lexicalModel.documentExtraTf !== undefined ||
+              lexicalModel.documentCounts !== undefined
+                ? {
+                    ...lexicalModel,
+                    ...(lexicalModel.documentExtraTf !== undefined
+                      ? {
+                          documentExtraTf: missing.map(
+                            (index) => lexicalModel.documentExtraTf?.[index],
+                          ),
+                        }
+                      : {}),
+                    ...(lexicalModel.documentCounts !== undefined
+                      ? {
+                          documentCounts: missing.map(
+                            (index) => lexicalModel.documentCounts?.[index],
+                          ),
+                        }
+                      : {}),
+                  }
+                : lexicalModel,
+          }
+        : {}),
+    } as RerankCallOptions & { termIdf?: ReadonlyMap<string, number> };
+    const batchAdapter: Reranker = {
+      id: reranker.id,
+      ...(reranker.mode !== undefined ? { mode: reranker.mode } : {}),
+      rerank: (_batchQuery, batchDocuments) =>
+        reranker.rerank(query, batchDocuments, undefined, options),
+    };
+    const batch = await batchRerankCandidates(
+      batchAdapter,
+      query,
+      subset.map((passage, index) => ({
+        id: String(index),
+        passage,
+        passageHash: passage,
+      })),
+      { maxBatchSize: 64, ...(signal !== undefined ? { signal } : {}) },
+    );
+    const fresh: Array<{ index: number; score: number }> = batch.results
+      .filter((entry) => Number.isFinite(entry.score))
+      .map((entry) => ({ index: entry.index, score: entry.score }))
+      .sort((a, b) => b.score - a.score || a.index - b.index);
     const postModeTag = (reranker.effectiveMode ?? reranker.mode ?? "cpu") as string;
     const rows: Array<{ index: number; score: number }> = [];
     for (const row of fresh) {
@@ -13353,7 +19053,11 @@ export class CortexEngine {
       rows.push({ index, score: row.score });
       const document = documents[index] ?? "";
       const anchors = (quotes?.[index] ?? []).join("\u0001");
-      const key = postModeTag === modeTag ? (keys[index] as string) : keyFor(postModeTag, document, anchors);
+      const postCacheTag = `${structuredLexical ? postModeTag : `${postModeTag}:no-structured`}${bilingualCognate ? "" : ":no-bilingual-cognate"}`;
+      const key =
+        postModeTag === modeTag
+          ? (keys[index] as string)
+          : keyFor(postCacheTag, document, anchors);
       this.rerankScoreCache.delete(key);
       this.rerankScoreCache.set(key, row.score);
       while (this.rerankScoreCache.size > MAX_RERANK_SCORE_CACHE) {
@@ -13379,7 +19083,19 @@ export class CortexEngine {
     if (!this.reranker || items.length === 0) return [];
     const documents = items.map((item) => item.content ?? "");
     // Raw, unbounded scores: `recallAcrossScopes` normalizes them monotonically.
-    return this.reranker.rerank(query, documents);
+    const reranker = this.reranker;
+    const batchAdapter: Reranker = {
+      id: reranker.id,
+      ...(reranker.mode !== undefined ? { mode: reranker.mode } : {}),
+      rerank: (_batchQuery, batchDocuments) => reranker.rerank(query, batchDocuments),
+    };
+    const batch = await batchRerankCandidates(
+      batchAdapter,
+      query,
+      documents.map((passage, index) => ({ id: String(index), passage })),
+      { maxBatchSize: 32 },
+    );
+    return batch.results.map((entry) => ({ index: entry.index, score: entry.score }));
   }
 
   /**
@@ -13405,6 +19121,10 @@ export class CortexEngine {
     request: RecallRequest & { scopeId: string },
   ): Promise<RecallResponse> {
     const ablation = request.ablation ?? {};
+    const deadline = recallDeadlineOf(request);
+    const budgetCaps =
+      request.budget !== undefined && deadline !== undefined ? deadline.caps : undefined;
+    const budgetMaxHops = budgetCaps?.maxHops;
     const tierDRequested = Boolean(this.queryDecomposer && request.useDecomposer === true);
     /**
      * Wave 39B: the router's fast pass and (when it escalates) the Tier D pass
@@ -13418,9 +19138,26 @@ export class CortexEngine {
       return recalledTypedDegrees;
     };
     if (!tierDRequested) {
-      const result = await this.recallPipeline(request, { escalates: false });
-      this.notePromptShare(result.telemetry.promptShare);
-      return this.stampFastTraversalStats(result.response, result.telemetry, request.k);
+      const result = await this.recallPipeline(request, {
+        escalates: false,
+        ...(budgetMaxHops !== undefined ? { maxHops: budgetMaxHops } : {}),
+      });
+      if (result.response.degraded === true) {
+        const finalized = this.finalizeRecallExit(
+          result.response,
+          request,
+          "degraded",
+        );
+        this.noteFinalizedPromptShare(result.telemetry.promptShare, finalized);
+        return finalized;
+      }
+      const finalized = this.finalizeRecallExit(
+        this.stampFastTraversalStats(result.response, result.telemetry, request.k),
+        request,
+        "single_scope",
+      );
+      this.noteFinalizedPromptShare(result.telemetry.promptShare, finalized);
+      return finalized;
     }
 
     const effectiveTau = request.routerTau ?? this.defaultRouterTau;
@@ -13450,7 +19187,17 @@ export class CortexEngine {
       escalates: false,
       disableDecomposer: true,
       fastEvidenceOnly: routerActive,
+      ...(budgetMaxHops !== undefined ? { maxHops: budgetMaxHops } : {}),
     });
+    if (fast.response.degraded === true) {
+      const finalized = this.finalizeRecallExit(
+        fast.response,
+        request,
+        "degraded",
+      );
+      this.noteFinalizedPromptShare(fast.telemetry.promptShare, finalized);
+      return finalized;
+    }
     // ---- Wave 35B-2: fast-pass set fragmentation (WikiSetRisk R_G) ----
     //
     // A genuinely fragmented multi-hop window — a set whose trusted internal
@@ -13583,7 +19330,100 @@ export class CortexEngine {
       ...(aliasExpansionAvailable ? { aliasExpansionAvailable: true } : {}),
       ...(fastSetFragmentation !== undefined ? { fragmentation: fastSetFragmentation } : {}),
     });
-    const decision = routeQuery(assessment, effectiveTau);
+    const baseDecision = routeQuery(assessment, effectiveTau);
+    let decision = baseDecision;
+    const adaptiveEscalationEnabled =
+      deadline !== undefined &&
+      (request.budget !== undefined ||
+        request.deadlineMs !== undefined ||
+        request.signal !== undefined ||
+        request.routerTau === undefined);
+    if (adaptiveEscalationEnabled) {
+      const adaptiveTopScores =
+        fast.telemetry.fastTop5.length > 0
+          ? fast.telemetry.fastTop5
+              .slice(0, 5)
+              .map((candidate) => candidate.calibratedScore)
+              .filter((score) => Number.isFinite(score))
+          : fast.response.items
+              .slice(0, 5)
+              .map((item) => Math.min(1, Math.max(0, item.score)));
+      /**
+       * A simple single-hop question has one whole-question facet. Its lexical
+       * token coverage (`cov5`, the confidence router's fallback facet reading)
+       * is structurally zero for a cross-lingual / paraphrase match, so feeding
+       * that reading into adaptive escalation turned a confident dense fast-path
+       * hit into a second full pipeline pass. The router's own dense floors
+       * already decided the shape is single-hop; pass the honest whole-question
+       * facet coverage so adaptive escalation does not override that decision.
+       */
+      const simpleSingleHopShape =
+        fast.telemetry.decomposition.kind === "simple" &&
+        fast.telemetry.decomposition.subQueries.length === 0 &&
+        !isGlobal &&
+        !hasRelativeBridgeClause(request.query) &&
+        !hasPossessiveOrChainedBridge(request.query);
+      const adaptive = decideAdaptiveGraphEscalation({
+        context: deadline,
+        assessment,
+        routing: baseDecision,
+        query: request.query,
+        decomposition: fast.telemetry.decomposition,
+        ...(simpleSingleHopShape ? { facetCoverage: 1 } : {}),
+        topScores: adaptiveTopScores,
+        stagesCompleted: [...recallStagesOf(request)],
+        graphAvailable: true,
+      });
+      if (adaptive.route === "degraded") {
+        const finalized = this.finalizeRecallExit(
+          this.buildDegradedRecallResponse(request, adaptive),
+          request,
+          "degraded",
+        );
+        this.noteFinalizedPromptShare(fast.telemetry.promptShare, finalized);
+        return finalized;
+      }
+      /**
+       * Adaptive escalation may *suppress* an escalation the router asked for
+       * when the deadline budget cannot pay for it, but it must never override
+       * a router-approved `routed_fast` decision: the router already scored
+       * dense/rerank grounding and multi-hop structure, while adaptive
+       * escalation's facet-coverage fallback is lexical `cov5` (structurally
+       * zero for a cross-lingual/paraphrase hit) and its flat-top reading
+       * re-escalated confident direct lookups into a second full pass. A
+       * `router_disabled` (tau=0) run therefore cannot be re-escalated by this
+       * adaptive override at all.
+       */
+      if (
+        baseDecision.route === "escalated" &&
+        adaptive.route === "fast_path" &&
+        (adaptive.reasons.length === 0 ||
+          (request.budget !== undefined && adaptive.suppressedReasons.length > 0))
+      ) {
+        decision = { ...baseDecision, route: "routed_fast" };
+      } else if (
+        baseDecision.route === "routed_fast" &&
+        !baseDecision.reasonCodes.includes("router_disabled") &&
+        adaptive.escalate &&
+        !simpleSingleHopShape &&
+        this.hasMaterialTypedGraph(request.scopeId)
+      ) {
+        /**
+         * On a sparse graph the lexical facet reading is unverified and must
+         * not re-escalate a confident fast hit; on an enriched typed graph the
+         * graph pass is exactly what the router's flat top-score reading lacks,
+         * so an adaptive escalation there can still pay for itself.
+         */
+        decision = {
+          ...baseDecision,
+          route: "escalated",
+          reasonCodes: [
+            ...baseDecision.reasonCodes,
+            ...adaptive.reasons.map((reason) => `adaptive_${reason}`),
+          ],
+        };
+      }
+    }
     /**
      * Wave 39A: a declarative claim whose fast-pass head is *uncertain* is the
      * one shape worth a single verification call. A claim is a verification
@@ -13601,7 +19441,10 @@ export class CortexEngine {
     const policy = choosePolicy({
       query: request.query,
       decomposition: fast.telemetry.decomposition,
-      confidence: assessment.confidence,
+      // Forced Heavy Mode (confidenceRouter: false) ignores the confidence
+      // route, so the chosen policy must not collapse to the zero-call
+      // fast_single rung: the escalated pass still runs its decomposer rounds.
+      confidence: routerActive ? assessment.confidence : 0,
       tau: effectiveTau,
       isGlobal,
       isComparison: isComparativeQuery(request.query),
@@ -13666,8 +19509,13 @@ export class CortexEngine {
 
     if (routerActive && decision.route === "routed_fast" && !verificationOnly) {
       const response = routedFastResponse();
-      this.notePromptShare(fast.telemetry.promptShare);
-      return response;
+      const finalized = this.finalizeRecallExit(
+        response,
+        request,
+        "fast_fallback",
+      );
+      this.noteFinalizedPromptShare(fast.telemetry.promptShare, finalized);
+      return finalized;
     }
 
     // Wave 40C: a verification-only claim verifies the head Phase A already
@@ -13682,17 +19530,35 @@ export class CortexEngine {
         policy,
         routedFastResponse,
       );
-      this.notePromptShare(fast.telemetry.promptShare);
-      return response;
+      const finalized = this.finalizeRecallExit(
+        response,
+        request,
+        response.stats.router?.route === "routed_fast"
+          ? "fast_fallback"
+          : "escalated",
+      );
+      this.noteFinalizedPromptShare(fast.telemetry.promptShare, finalized);
+      return finalized;
     }
 
     // Phase B — bounded escalated Tier D pass under the chosen MOSAIC policy.
     // The fast pass already embedded the query, so escalation reuses that vector
     // instead of paying a second embedding round-trip.
+    const effectivePolicy: TraversalPolicy = budgetCaps !== undefined
+      ? {
+          ...policy,
+          maxDepth: Math.min(
+            policy.maxDepth,
+            budgetCaps.maxHops,
+          ) as TraversalPolicy["maxDepth"],
+        }
+      : policy;
     const escalated = await this.recallPipeline(request, {
       escalates: true,
-      policy,
+      policy: effectivePolicy,
+      ...(routerActive ? {} : { forcedEscalated: true }),
       typedRelDegrees: getTypedRelDegrees,
+      ...(budgetMaxHops !== undefined ? { maxHops: budgetMaxHops } : {}),
       ...(verifyClaim ? { claimVerification: true } : {}),
       ...(policy.profile === "global_synthesis" && fast.telemetry.fastTop5.length > 0
         ? {
@@ -13709,8 +19575,162 @@ export class CortexEngine {
         ? { precomputedQueryVector: fast.telemetry.queryVector }
         : {}),
     });
-    const response = escalated.response;
-    this.notePromptShare(escalated.telemetry.promptShare);
+    /**
+     * If the escalated pass produced no model-named hop/verification (the
+     * decomposer returned empty sub-queries and no follow-up round named a
+     * bridge), its extra graph reordering has no verified chain to improve;
+     * keep the calibrated Tier C fast window Phase A already ranked. A model
+     * that named a hop or reordered a verification keeps the escalated window.
+     */
+    const escalatedHasModelStructure =
+      escalated.telemetry.modelDiscoveredHops === true ||
+      escalated.telemetry.verificationReordered === true;
+    /**
+     * An escalated pass that collapses to a near-empty window when the fast
+     * pass returned a full one lost recall rather than reordering it; keep the
+     * fast window instead of returning the truncated set.
+     */
+    const escalatedCollapsed =
+      escalated.response.items.length === 0 ||
+      (escalated.response.items.length < 2 &&
+        escalated.response.items.length < fast.response.items.length);
+    /**
+     * An enriched scope (community summaries or claim facets) already gave the
+     * fast pass graph material; when the decomposer named no hop, keep that
+     * calibrated window instead of an unverified graph reorder. A sparse scope
+     * with no scaffold keeps the escalated window (structured edge/facet
+     * evidence) unless the pass collapsed.
+     */
+    const useFastFallback =
+      routerActive &&
+      (escalatedCollapsed ||
+        (!escalatedHasModelStructure &&
+          this.hasEnrichedGraphScaffold(request.scopeId)));
+    let response = useFastFallback ? fast.response : escalated.response;
+    /**
+     * Phase A runs `fastEvidenceOnly: true`, so `fast.response` never includes
+     * governed belief rows. When the caller did not ask for `evidenceOnly` and
+     * `useFastFallback` keeps Phase A's calibrated evidence window, preserve
+     * governed beliefs surfaced by Phase B (preferring contested beliefs first)
+     * in any remaining open `k` and `maxTokens` slots without displacing a
+     * single ranked evidence passage. The single-authority finalizer re-runs
+     * sufficiency/conflict detection and re-emits `items`, `fencedContext`,
+     * `explanation.sufficiency` and `stats` from one final list.
+     */
+    if (
+      useFastFallback &&
+      request.evidenceOnly !== true &&
+      response.status === "ok" &&
+      escalated.response.status === "ok"
+    ) {
+      const merged = mergeGovernedBeliefsIntoFastFallback({
+        items: response.items,
+        escalatedResponse: escalated.response,
+        k: request.k,
+        maxTokens: request.maxTokens,
+        evidenceOnly: request.evidenceOnly,
+        useFastFallback: true,
+      });
+      if (merged.changed) {
+        const finalRerankerMode = effectiveRerankerMode(
+          this.reranker,
+          request.ablation?.convexFusion,
+        );
+        const calibrated = this.embedder.minCosine !== undefined;
+        const neuralRerankActive =
+          request.rerank === true &&
+          this.reranker !== undefined &&
+          finalRerankerMode !== "cpu";
+        const multiHopLikely =
+          fast.telemetry.decomposition.kind !== "simple" ||
+          isMultiHopOrClauseQuery(request.query) ||
+          hasRelativeBridgeClause(request.query) ||
+          hasPossessiveOrChainedBridge(request.query);
+        response = finalizeRecallResponse({
+          query: request.query,
+          response: fast.response,
+          items: merged.items,
+          escalatedResponse: escalated.response,
+          useFastFallback: true,
+          request: {
+            query: request.query,
+            ...(request.k !== undefined ? { k: request.k } : {}),
+            ...(request.maxTokens !== undefined
+              ? { maxTokens: request.maxTokens }
+              : {}),
+            ...(request.evidenceOnly !== undefined
+              ? { evidenceOnly: request.evidenceOnly }
+              : {}),
+            ...(request.minRelevance !== undefined
+              ? { minRelevance: request.minRelevance }
+              : {}),
+            ...(request.rerank !== undefined ? { rerank: request.rerank } : {}),
+            ...(request.asOfValid !== undefined
+              ? { asOfValid: request.asOfValid }
+              : {}),
+            ...(request.asOfRecorded !== undefined
+              ? { asOfRecorded: request.asOfRecorded }
+              : {}),
+            ...(request.ablation !== undefined
+              ? { ablation: request.ablation }
+              : {}),
+          },
+          ...(request.k !== undefined ? { k: request.k } : {}),
+          ...(request.maxTokens !== undefined
+            ? { maxTokens: request.maxTokens }
+            : {}),
+          ...(request.minRelevance !== undefined
+            ? { minRelevance: request.minRelevance }
+            : {}),
+          ...(request.ablation !== undefined
+            ? { ablation: request.ablation }
+            : {}),
+          ...(request.minRelevance === undefined &&
+          !(
+            request.query === request.query.toLowerCase() &&
+            !/[?？!.,;:]/u.test(request.query) &&
+            request.scopeIds === undefined
+          )
+            ? { explicitThreshold: true }
+            : {}),
+          ...(fast.telemetry.packedSufficiency?.conflictVisible === true
+            ? { conflictVisible: true }
+            : {}),
+          multiHopLikely,
+          bridgedEvidence: false,
+          lexicalOnly:
+            !calibrated &&
+            !neuralRerankActive &&
+            this.embedder.id === "cortex-ngram-hash-v2@256",
+          defaultSufficiencyEligible:
+            !calibrated &&
+            !(request.rerank === true && finalRerankerMode !== "cpu"),
+          pipelineEscalates: false,
+          calibratedEmbedder: calibrated,
+          reranked: request.rerank === true,
+          rerankerMode: finalRerankerMode,
+          embedderMinCosine: this.embedder.minCosine,
+          ...(request.asOfValid !== undefined
+            ? { asOfValid: request.asOfValid }
+            : {}),
+          ...(request.asOfRecorded !== undefined
+            ? { asOfRecorded: request.asOfRecorded }
+            : {}),
+        });
+      }
+    }
+    const chosenPromptShare = useFastFallback
+      ? fast.telemetry.promptShare
+      : escalated.telemetry.promptShare;
+    if (response.degraded === true) {
+      const finalized = this.finalizeRecallExit(
+        response,
+        request,
+        "degraded",
+      );
+      this.noteFinalizedPromptShare(chosenPromptShare, finalized);
+      return finalized;
+    }
     // A verification call is a real model call: the query is `escalated` and
     // carries an explicit cause, never a `routed_fast` label with hidden work.
     const verificationReasons = [
@@ -13732,9 +19752,9 @@ export class CortexEngine {
       llmCalls: escalated.telemetry.llmCalls,
     };
     response.stats.traversal = {
-      maxDepth: policy.maxDepth,
-      beamWidth: policy.beamWidth,
-      evidenceBudget: policy.evidenceBudget,
+      maxDepth: effectivePolicy.maxDepth,
+      beamWidth: effectivePolicy.beamWidth,
+      evidenceBudget: effectivePolicy.evidenceBudget,
       chainsScored: escalated.telemetry.chainsScored,
       gainEdgesUsed: escalated.telemetry.gainEdgesUsed,
       evidenceLinksUsed: escalated.telemetry.evidenceLinksUsed,
@@ -13763,7 +19783,13 @@ export class CortexEngine {
         evidenceIds: response.items.filter((item) => item.type === "evidence").map((item) => item.id),
       });
     }
-    return response;
+    const finalized = this.finalizeRecallExit(
+      response,
+      request,
+      useFastFallback ? "fast_fallback" : "escalated",
+    );
+    this.noteFinalizedPromptShare(chosenPromptShare, finalized);
+    return finalized;
   }
 
   /**
@@ -13868,6 +19894,22 @@ export class CortexEngine {
               // no verbatim quote anchors.
               quotesById: new Map<string, string[]>(),
               fullContent: request.fullContent === true || ablation.fairPacking === false,
+              evidenceBundlePack: ablation.evidenceBundlePack !== false,
+              locatorsById: new Map(
+                slotItems
+                  .filter((item) => item.locator !== undefined)
+                  .map((item) => [item.id, item.locator!] as const),
+              ),
+              sourceUriById: new Map(
+                slotItems
+                  .filter((item) => item.sourceUri !== undefined)
+                  .map((item) => [item.id, item.sourceUri!] as const),
+              ),
+              contentHashById: new Map(
+                slotItems
+                  .filter((item) => item.contentHash.length > 0)
+                  .map((item) => [item.id, item.contentHash] as const),
+              ),
             });
             response.items = packed.items;
             response.stats.returned = packed.items.length;
@@ -14435,6 +20477,23 @@ export class CortexEngine {
   ): Promise<RecallPipelineResult> {
 
     const startedAt = this.nowFn();
+    const deadline = recallDeadlineOf(request);
+    const deadlineStages = recallStagesOf(request);
+    const budgetCaps =
+      request.budget !== undefined && deadline !== undefined ? deadline.caps : undefined;
+    const markDeadlineStage = (stage: RecallStageName): void => {
+      if (!deadlineStages.includes(stage)) deadlineStages.push(stage);
+    };
+    const degradedStageCheck = (): RecallPipelineResult | undefined => {
+      if (deadline === undefined) return undefined;
+      const check = checkRecallDeadline(deadline, deadlineStages);
+      if (check.degraded) {
+        return this.buildDegradedPipelineResult(request, check, startedAt);
+      }
+      return undefined;
+    };
+    const initialDeadline = degradedStageCheck();
+    if (initialDeadline !== undefined) return initialDeadline;
     const scope = this.requireScope(request.scopeId);
     const query = String(request.query ?? "");
     const k = Math.max(1, Math.min(100, request.k ?? 8));
@@ -14447,6 +20506,16 @@ export class CortexEngine {
     // Evidence-only fast pass (Tier D router Phase A): no belief, triple,
     // contextual-header, community, semantic-gain or evidence-link leg runs.
     const fastEvidenceOnly = pipeline.fastEvidenceOnly === true;
+    /**
+     * True only when this *invocation* actually runs the decomposer legs.
+     * The router's fast Tier C pass still carries `request.useDecomposer`
+     * (the caller asked Tier D for escalation), but its pipeline disables the
+     * decomposer; keying behavior on the raw request flag silently changed
+     * FTS weights, structured lexical scoring and complementary chain rerank
+     * versus Tier C, breaking the byte-identical fast-path contract.
+     */
+    const decomposerPipelineActive =
+      request.useDecomposer === true && pipeline.disableDecomposer !== true;
     /**
      * Wave 39B: one typed-relation degree read per pipeline invocation.
      *
@@ -14491,6 +20560,7 @@ export class CortexEngine {
     // `phases.rerankHttpMs` (the cross-encoder call) and `phases.chainScoringMs`
     // (hop-chain SQL + decrypts) separate the two costs inside it.
     const phases: RecallPhaseStats = {};
+    let pprSkipped: "graph_starved" | undefined;
     const roundMs = (value: number): number => Math.round(Math.max(0, value) * 100) / 100;
     // Scope of the query-embedding / rerank-score memos for this pass.
     this.activeRecallSignature = this.recallRequestSignature(request);
@@ -14584,15 +20654,172 @@ export class CortexEngine {
     const legPpr = { candidates: 0, bestScore: 0 };
     const ftsEvidence: Array<{ id: string; type: "evidence"; score: number }> = [];
     const ftsBeliefs: Array<{ id: string; type: "belief"; score: number }> = [];
+    const ftsConversationExpansion: Array<{ id: string; type: "evidence"; score: number }> = [];
     const claimKeyBeliefs: Array<{ id: string; type: "belief"; score: number }> = [];
     const pprHits: Array<{ id: string; type: "evidence" | "belief"; score: number }> = [];
 
     const tokens = normalizeQueryTokens(query);
+    const longQuery = tokens.length > QUERY_MAX_TOKENS;
+    const conversationScoringActive =
+      /\?/u.test(query) ||
+      isMultiSessionAggregationQuery(query) ||
+      isConversationalMemoryQuery(query);
+    let conversationalTranscriptScope = false;
+    if (evidenceVisible.size > 0) {
+      let sampled = 0;
+      let dialogueSamples = 0;
+      for (const id of evidenceVisible.keys()) {
+        const text = this.readEvidenceText(id, evidenceVisible, evidenceTextCache);
+        if (text.length > 0) {
+          sampled += 1;
+          const hasUserRole = /\b(?:user|human)\s*:/iu.test(text);
+          const hasAssistantRole = /\b(?:assistant|ai|bot)\s*:/iu.test(text);
+          if (hasUserRole && hasAssistantRole) dialogueSamples += 1;
+        }
+        if (sampled >= 4) break;
+      }
+      conversationalTranscriptScope = sampled > 0 && dialogueSamples * 2 >= sampled;
+    }
+    const structuralCoverageNeed = classifyConversationalCoverageNeed(query);
+    const structuralCoverageActive =
+      conversationalTranscriptScope && structuralCoverageNeed !== "single_fact";
+    const asksAboutAgeQuery =
+      structuralCoverageActive &&
+      /\b(?:years?\s+(?:older|younger)|how\s+old|age|aged|how\s+many\s+years\s+(?:will|would|am|was|have|has|did|do|old|since))\b/iu.test(
+        query,
+      );
+    const structuralOrderingFrame =
+      structuralCoverageNeed === "temporal_sequence" &&
+      /\b(?:order|ordered|ordering|sequence|timeline|first|earliest|latest)\b/iu.test(query);
+    // Resolve relative query time ("10 days ago", "past two months", "last
+    // Saturday") against the newest asserted event date in the bounded scope;
+    // dated histories usually end at or just before the question instant, so
+    // this anchors relative timeline queries without a caller-supplied clock.
+    // Bounded to evidence-only dated scopes.
+    let relativeTemporalWindow: RelativeTemporalWindow | undefined;
+    if (structuralCoverageActive && evidenceVisible.size >= 2 && evidenceVisible.size <= 256) {
+      let latestVisibleValidAt: number | undefined;
+      for (const row of evidenceVisible.values()) {
+        if (row.valid_at === null || row.valid_at === undefined) continue;
+        if (!Number.isFinite(row.valid_at)) continue;
+        if (latestVisibleValidAt === undefined || row.valid_at > latestVisibleValidAt) {
+          latestVisibleValidAt = row.valid_at;
+        }
+      }
+      if (latestVisibleValidAt !== undefined) {
+        relativeTemporalWindow = resolveRelativeTemporalWindow(query, latestVisibleValidAt);
+      }
+    }
+    // Expansion-rarity statistics over a bounded visible scope: a rare matched
+    // synonym ("smoker" for "appliance") carries more weight than a common one.
+    let conversationFormStatsValue: ConversationFormStats | undefined;
+    if (
+      structuralCoverageActive &&
+      evidenceVisible.size >= 2 &&
+      evidenceVisible.size <= 256
+    ) {
+      const formStatsWatermark = this.evidenceVisibilityWatermark(scope.id);
+      const cachedFormStats = this.conversationFormStatsCache.get(scope.id);
+      if (cachedFormStats !== undefined && cachedFormStats.watermark === formStatsWatermark) {
+        conversationFormStatsValue = cachedFormStats.value;
+      } else {
+        try {
+          const texts: string[] = [];
+          for (const id of evidenceVisible.keys()) {
+            const text = this.readEvidenceText(id, evidenceVisible, evidenceTextCache);
+            if (text.length > 0) texts.push(text);
+          }
+          if (texts.length >= 2) conversationFormStatsValue = conversationFormStats(texts);
+        } catch {
+          conversationFormStatsValue = undefined;
+        }
+        if (conversationFormStatsValue !== undefined) {
+          this.conversationFormStatsCache.set(scope.id, {
+            watermark: formStatsWatermark,
+            value: conversationFormStatsValue,
+          });
+          while (this.conversationFormStatsCache.size > 16) {
+            const oldest = this.conversationFormStatsCache.keys().next().value;
+            if (oldest === undefined) break;
+            this.conversationFormStatsCache.delete(oldest);
+          }
+        }
+      }
+    }
+    const conversationExpansionTerms =
+      isConversationalMemoryQuery(query) || structuralCoverageActive
+        ? conversationExpansionTokens(query)
+        : [];
     // Wave 27 request-level leg switches. Absent map = tuned default; a flag
     // set to `false` disables exactly one leg for this request. Declared before
     // the lexical legs because the Wave 35 query-side levers gate them.
     const ablation = request.ablation ?? {};
+    const bilingualCognateActive =
+      this.embedder.id === "cortex-ngram-hash-v2@256" &&
+      this.embedder.minCosine === undefined &&
+      ablation.bilingualAnchor !== false;
     const ftsRareEvidence: Array<{ id: string; type: "evidence"; score: number }> = [];
+    const charEvidence: Array<{ id: string; type: "evidence"; score: number }> = [];
+    let lexicalRescore:
+      | ReturnType<CortexEngine["lexicalRescoreContext"]>
+      | undefined;
+    // Wave 59 structured lexical query set: exact identifiers, paths, versions,
+    // codes, dotted keys, rare terms and EN/DE umlaut/compound variants.
+    const structuredQuerySet =
+      ablation.structuredLexical !== false
+        ? buildStructuredFtsQueries(query)
+        : undefined;
+    const structuredQueryTokens: StructuredLexicalToken[] =
+      structuredQuerySet?.tokens ?? [];
+    /** Per-call structured scores for candidates already scored by an FTS leg. */
+    const structuredScoreCache = new Map<string, StructuredLexicalScore>();
+    const hasExactStructuredQuerySignal = structuredQueryTokens.some(
+      (token) =>
+        token.exact ||
+        token.compoundParts.length > 0 ||
+        token.kind === "version" ||
+        token.kind === "path" ||
+        token.kind === "code" ||
+        token.kind === "identifier" ||
+        token.kind === "dotted_key" ||
+        token.kind === "acronym" ||
+        /[äöüß]/iu.test(token.raw),
+    );
+    const hasStructuredQuerySignal =
+      hasExactStructuredQuerySignal ||
+      structuredQueryTokens.some((token) => token.idf >= 1.8);
+    // Wave 59 content-free stage trace (only when explain/trace is requested).
+    const traceRequested =
+      (request.explain === true || request.recordTrace === true) &&
+      ablation.stageTrace !== false;
+    const stageRecorder = traceRequested
+      ? new StageTraceRecorder({
+          authorizedScopeIds: [scope.id],
+          query,
+          maxTokens,
+          embedderMode:
+            this.embedder.minCosine !== undefined
+              ? "calibrated_dense"
+              : this.embedder.id.includes("hash")
+                ? "deterministic"
+                : "dense",
+          rerankerMode:
+            request.rerank === true && this.reranker !== undefined
+              ? (this.reranker.effectiveMode ?? this.reranker.mode ?? "cpu")
+              : "none",
+        })
+      : undefined;
+    const recordTraceSnapshot = (
+      stage: Parameters<StageTraceRecorder["recordStage"]>[0],
+      input: Parameters<StageTraceRecorder["recordStage"]>[1],
+    ): void => {
+      if (stageRecorder === undefined) return;
+      try {
+        stageRecorder.recordStage(stage, input);
+      } catch {
+        // Telemetry must never change recall correctness.
+      }
+    };
     // Wave 6 perf: `idfTokenWeights` issues one FTS5 posting-list COUNT per
     // token, so it is lexical (SQL) work and belongs inside `phases.ftsMs`
     // rather than in the untimed gap before it.
@@ -14604,26 +20831,48 @@ export class CortexEngine {
       tokens.length >= IDF_RARE_MIN_TOKENS
         ? this.idfTokenWeights(scope.id, tokens, evidenceVisible.size)
         : new Map<string, number>();
+    const rerankTermIdf = new Map<string, number>();
+    for (const [token, weight] of idfWeights) {
+      const stem = retrievalStem(token);
+      if (weight > (rerankTermIdf.get(stem) ?? 0)) rerankTermIdf.set(stem, weight);
+    }
     if (tokens.length > 0) {
       // Wave 34 A2: German diacritic/compound foldings as extra FTS OR terms.
       // Pure and deterministic; returns `[]` for an English/no-umlaut query, so
       // the FTS expression is unchanged there.
       let multilingualExtras: string[] = [];
       try {
-        multilingualExtras = expandMultilingualLexicalTerms(query).slice(
-          0,
-          FTS_MULTILINGUAL_EXPANSION_MAX,
-        );
+        multilingualExtras = expandMultilingualLexicalTerms(
+          query,
+          bilingualCognateActive,
+        ).slice(0, FTS_MULTILINGUAL_EXPANSION_MAX);
       } catch {
         multilingualExtras = [];
       }
+      lexicalRescore =
+        evidenceVisible.size >= LEXICAL_RESCORE_MIN_DOCS &&
+        this.lexicalAverageWeightedLength(
+          scope.id,
+          this.evidenceVisibilityWatermark(scope.id),
+        ) >= LEXICAL_RESCORE_MIN_AVG_LENGTH
+          ? this.lexicalRescoreContext(scope.id, tokens, evidenceVisible.size, query)
+          : undefined;
+
+      const ftsQueryTokens =
+        lexicalRescore !== undefined
+          ? lexicalRescore.shortlistTokens
+          : selectFtsShortlistTokens(tokens, idfWeights);
+      const evidenceExtras =
+        lexicalRescore !== undefined && lexicalRescore.expansionTokens.length > 0
+          ? [...multilingualExtras, ...lexicalRescore.expansionTokens]
+          : multilingualExtras;
       const evidenceLeg = this.ftsLeg(
         "evidence_fts",
         scope.id,
-        tokens,
+        ftsQueryTokens,
         (id) => this.evidenceTextOrNull(id, evidenceVisible, evidenceTextCache),
         idfWeights,
-        multilingualExtras,
+        evidenceExtras,
         // Wave 35A-1: IDF-selective broad-OR tokens over the evidence scope.
         // Wave 36 prune: opt-in. The live Wave 35 snapshot ablation proved the
         // selective pass regresses the default mix (it also dropped the
@@ -14633,17 +20882,50 @@ export class CortexEngine {
         evidenceVisible.size >= MIN_SELECTIVE_BM25_DOCS
           ? { totalDocs: evidenceVisible.size }
           : undefined,
+        lexicalRescore,
       );
       for (const row of evidenceLeg) {
         if (!evidenceVisible.has(row.id)) continue;
         ftsEvidence.push({ id: row.id, type: "evidence", score: row.score });
         legFts.bestScore = Math.max(legFts.bestScore, row.score);
       }
+      if (
+        lexicalRescore?.corpus !== undefined &&
+        lexicalRescore.queryCharVector !== undefined
+      ) {
+        const charLeg = this.lexicalCharLeg(
+          lexicalRescore.corpus,
+          lexicalRescore.queryCharVector,
+          100,
+        );
+        for (const row of charLeg) {
+          if (!evidenceVisible.has(row.id)) continue;
+          charEvidence.push({ id: row.id, type: "evidence", score: row.score });
+          legFts.bestScore = Math.max(legFts.bestScore, row.score);
+        }
+      }
+      if (conversationExpansionTerms.length > 0) {
+        // Supporting lexical leg over everyday concept expansions. It never
+        // replaces the query's own BM25 head: a document sharing only an
+        // expanded concept enters with bounded mass and is then ranked by the
+        // conversation-turn scorer.
+        const expansionLeg = this.ftsLeg(
+          "evidence_fts",
+          scope.id,
+          conversationExpansionTerms,
+          (id) => this.evidenceTextOrNull(id, evidenceVisible, evidenceTextCache),
+        );
+        for (const row of expansionLeg) {
+          if (!evidenceVisible.has(row.id)) continue;
+          ftsConversationExpansion.push({ id: row.id, type: "evidence", score: row.score });
+          legFts.bestScore = Math.max(legFts.bestScore, row.score);
+        }
+      }
       if (!fastEvidenceOnly) {
         const beliefLeg = this.ftsLeg(
           "belief_fts",
           scope.id,
-          tokens,
+          ftsQueryTokens,
           (id) => beliefsVisible.get(id)?.content ?? null,
           idfWeights,
           multilingualExtras,
@@ -14679,11 +20961,117 @@ export class CortexEngine {
           legFts.bestScore = Math.max(legFts.bestScore, row.score);
         }
       }
+      // Wave 59 structured FTS candidates: exact/rare/relaxed tiers run as
+      // bounded supplemental FTS queries so punctuation-sensitive versions
+      // (`v2.2.0`), qualified paths and umlaut/compound spellings reach the
+      // candidate pool even when the broad BM25 leg misses them. Hits merge by
+      // id taking the strongest BM25 × structured-match score.
+      if (
+        structuredQuerySet !== undefined &&
+        structuredQuerySet.hasTerms &&
+        !(decomposition.kind === "simple" && isDeclarativeClaimLikeQuery(query))
+      ) {
+        try {
+          const expressions = [
+            ...new Set(
+              [
+                structuredQuerySet.exact,
+                structuredQuerySet.rareAnd,
+                structuredQuerySet.relaxedOr,
+              ].filter((expression) => expression.length > 0),
+            ),
+          ];
+          const mergeStructuredHits = (
+            table: "evidence_fts" | "belief_fts",
+            visibleIds: Map<string, unknown>,
+            target: Array<{ id: string; type: "evidence" | "belief"; score: number }>,
+            contentFor: (id: string) => string | null,
+            itemType: "evidence" | "belief",
+          ): void => {
+            if (visibleIds.size === 0) return;
+            const best = new Map<string, { score: number; content: string }>();
+            for (const expression of expressions) {
+              const hits = this.queryFtsCached({
+                table,
+                scopeId: scope.id,
+                expression,
+                limit: FTS_STRICT_LIMIT,
+              });
+              for (const hit of hits) {
+                if (!visibleIds.has(hit.id)) continue;
+                const prior = best.get(hit.id);
+                if (prior === undefined || hit.score > prior.score) {
+                  best.set(hit.id, { score: hit.score, content: hit.content });
+                }
+              }
+            }
+            if (best.size === 0) return;
+            const ranked = [...best.entries()].sort(
+              (left, right) =>
+                right[1].score - left[1].score ||
+                (left[0] < right[0] ? -1 : left[0] > right[0] ? 1 : 0),
+            );
+            const existingById = new Map(target.map((entry) => [entry.id, entry]));
+            for (const [id, hit] of ranked) {
+              const content = hit.content.length > 0 ? hit.content : (contentFor(id) ?? "");
+              const structuredScore = scoreStructuredLexicalMatch(
+                structuredQueryTokens,
+                { id, content },
+              );
+              structuredScoreCache.set(id, structuredScore);
+              const score =
+                hit.score *
+                (1 + 0.35 * structuredScore.score + 0.3 * structuredScore.exactScore);
+              const existing = existingById.get(id);
+              if (existing === undefined) {
+                const entry = { id, type: itemType, score } as {
+                  id: string;
+                  type: "evidence" | "belief";
+                  score: number;
+                };
+                existingById.set(id, entry);
+                target.push(entry);
+              } else if (score > existing.score) {
+                existing.score = score;
+              }
+              legFts.bestScore = Math.max(legFts.bestScore, score);
+            }
+          };
+          mergeStructuredHits(
+            "evidence_fts",
+            evidenceVisible,
+            ftsEvidence,
+            (id) => this.evidenceTextOrNull(id, evidenceVisible, evidenceTextCache),
+            "evidence",
+          );
+          if (!fastEvidenceOnly && beliefsVisible.size > 0) {
+            mergeStructuredHits(
+              "belief_fts",
+              beliefsVisible,
+              ftsBeliefs,
+              (id) => beliefsVisible.get(id)?.content ?? null,
+              "belief",
+            );
+          }
+        } catch {
+          // The structured lexical leg is additive: a malformed/absent FTS table
+          // contributes no candidates.
+        }
+      }
       ftsEvidence.sort((a, b) => b.score - a.score || (a.id < b.id ? -1 : 1));
       ftsBeliefs.sort((a, b) => b.score - a.score || (a.id < b.id ? -1 : 1));
       claimKeyBeliefs.sort((a, b) => b.score - a.score || (a.id < b.id ? -1 : 1));
       legFts.candidates =
         ftsEvidence.length + ftsBeliefs.length + claimKeyBeliefs.length + ftsRareEvidence.length;
+      recordTraceSnapshot("candidate_lexical", {
+        items: [
+          ...ftsEvidence.map((hit) => ({ id: hit.id, scopeId: scope.id, score: hit.score })),
+          ...ftsBeliefs.map((hit) => ({ id: hit.id, scopeId: scope.id, score: hit.score })),
+          ...claimKeyBeliefs.map((hit) => ({ id: hit.id, scopeId: scope.id, score: hit.score })),
+          ...ftsRareEvidence.map((hit) => ({ id: hit.id, scopeId: scope.id, score: hit.score })),
+        ],
+        elapsedMs: roundMs(performance.now() - ftsStartedAt),
+      });
     }
     phases.ftsMs = roundMs(performance.now() - ftsStartedAt);
     phases.dbMs = roundMs((phases.dbMs ?? 0) + phases.ftsMs);
@@ -14710,15 +21098,49 @@ export class CortexEngine {
       minCosineOverride?: number,
     ): Array<{ id: string; score: number }> => {
       const poolMinCosine = minCosineOverride ?? vectorMinCosine;
+      const budgetPoolSize = budgetCaps
+        ? Math.max(1, Math.min(poolSize, Math.max(k, budgetCaps.candidateCap)))
+        : poolSize;
       const out: Array<{ id: string; score: number }> = [];
+      // Wave 61 — scope-before-top-k two-stage shortlist over the scoped exact
+      // Float32 snapshot: exact scan below the threshold, bounded binary
+      // Hamming shortlist above it, deterministic (score DESC, id ASC) ties.
+      try {
+        const snapshot = this.scopedVectorSnapshotFor(
+          scope.id,
+          this.embedder.id,
+          queryVector.length,
+        );
+        if (snapshot !== undefined) {
+          const twoStage = twoStageScopedVectorSearch(snapshot, {
+            authorizedScopes: [scope.id],
+            scopeIds: [scope.id],
+            vector: queryVector,
+            topK: budgetPoolSize,
+            shortlistCap: budgetPoolSize,
+            exactThreshold: DEFAULT_EXACT_SCAN_THRESHOLD,
+            minScore: poolMinCosine,
+            itemType,
+          });
+          for (const hit of twoStage.hits) {
+            out.push({ id: hit.id, score: hit.score });
+          }
+          return out;
+        }
+      } catch {
+        // The scoped snapshot is an optimisation: fall through to the in-memory index.
+      }
+      // On a large scope use the binary bit-vector Hamming stage as a bounded
+      // shortlist before exact Float32 rescoring, so a k=100 query never loads
+      // and rescales every stored vector on the way to the top-100.
       const scanned = this.vectorIndex.search({
         scopeId: scope.id,
         embedderId: this.embedder.id,
         dim: queryVector.length,
         itemType,
         vector: queryVector,
-        topK: poolSize,
-        shortlistK: poolSize,
+        topK: budgetPoolSize,
+        shortlistK: budgetPoolSize,
         minCosine: poolMinCosine,
         exactVectors: (candidates) => this.loadExactVectors(candidates),
       });
@@ -14746,18 +21168,18 @@ export class CortexEngine {
       const shortlist: Array<{
         id: string;
         distance: number;
-        vector: Float32Array;
+        floatBytes: Uint8Array;
       }> = [];
       for (const row of rows) {
         shortlist.push({
           id: row.owner_id,
           distance: hammingDistance(queryBinary, bytesToUint32(row.binary)),
-          vector: bytesToFloat32(row.float),
+          floatBytes: row.float,
         });
       }
       shortlist.sort((a, b) => a.distance - b.distance || (a.id < b.id ? -1 : 1));
-      for (const hit of shortlist.slice(0, poolSize)) {
-        const cosine = cosineFloat32(queryVector, hit.vector);
+      for (const hit of shortlist.slice(0, budgetPoolSize)) {
+        const cosine = cosineFloat32(queryVector, bytesToFloat32(hit.floatBytes));
         if (cosine < poolMinCosine) continue;
         out.push({ id: hit.id, score: cosine });
       }
@@ -14929,10 +21351,23 @@ export class CortexEngine {
         (a, b) => b.score - a.score || (a.id < b.id ? -1 : 1),
       );
       legVector.candidates = vectorHits.length;
+      recordTraceSnapshot("candidate_dense", {
+        items: vectorHits.map((hit) => ({
+          id: hit.id,
+          scopeId: scope.id,
+          score: denseScores.get(hit.id) ?? hit.score,
+        })),
+        elapsedMs: roundMs(performance.now() - vectorStartedAt),
+      });
     }
     phases.embedMs = roundMs(embedElapsedMs);
     phases.vectorMs = roundMs(performance.now() - vectorStartedAt - embedElapsedMs);
     phases.dbMs = roundMs((phases.dbMs ?? 0) + phases.vectorMs);
+    markDeadlineStage("candidate");
+    {
+      const candidateDegraded = degradedStageCheck();
+      if (candidateDegraded !== undefined) return candidateDegraded;
+    }
 
     // ---- Wave 35A-3: zero-call dense PRF centroid ----
     //
@@ -15230,10 +21665,30 @@ export class CortexEngine {
       baseMatchedEntities,
       ablation.subjectMentions !== false,
       fastEvidenceOnly,
+      evidenceVisible,
+      evidenceTextCache,
+      isDefaultLiveEvidence,
     );
     const matchedEntities = canonicalized.matched;
     telemetry.matchedEntities = matchedEntities.length;
     telemetry.seedStats = canonicalized.seedStats;
+    const entityNeighborhood =
+      matchedEntities.length > 0 &&
+      canonicalized.aliasExpansionTokens.length > 0 &&
+      evidenceVisible.size <= SYNTHESIS_DIVERSITY_SCOPE_MAX
+        ? this.collectEntityNeighborhoodEvidence(
+            scope.id,
+            matchedEntities,
+            canonicalized.aliasExpansionTokens,
+            evidenceVisible,
+            fastEvidenceOnly,
+          )
+        : { hits: [], neighborHits: [], pureNeighborHits: [], neighborNames: [] };
+    const entityNeighborhoodHits = entityNeighborhood.hits;
+    const entityNeighborHits = entityNeighborhood.neighborHits;
+    const entityPureNeighborHits = entityNeighborhood.pureNeighborHits;
+    const entityNeighborNames = entityNeighborhood.neighborNames;
+
 
     // ---- Wave 35A-1: gated RM3 pseudo-relevance feedback ----
     //
@@ -15361,30 +21816,111 @@ export class CortexEngine {
     // either direction reach the passage that only uses the other surface.
     const aliasSurfaceTerms: string[] = [];
     const aliasSurfaceSeen = new Set<string>();
+    const queryTokenSet = new Set(tokens);
+    const matchedNameForms = matchedEntities
+      .map((entity) => ({
+        key: normalizeValueText(entity.name),
+        tokens: normalizeQueryTokens(entity.name),
+      }))
+      .filter((entry) => entry.tokens.length > 0 && entry.tokens.every((token) => queryTokenSet.has(token)));
+    const isSupersetTitleNoise = (nameTokens: readonly string[], key: string): boolean =>
+      matchedNameForms.some(
+        (small) =>
+          small.key !== key &&
+          small.tokens.length < nameTokens.length &&
+          small.tokens.every((token) => nameTokens.includes(token)),
+      );
     const noteAliasSurfaceTerm = (term: string): void => {
       if (aliasSurfaceTerms.length >= ALIAS_SURFACE_MAX_NAMES) return;
       const name = term.trim();
       if (name.length < 2) return;
       const nameTokens = normalizeQueryTokens(name);
       if (nameTokens.length === 0) return;
-      if (nameTokens.every((token) => tokens.includes(token))) return;
+      if (nameTokens.every((token) => queryTokenSet.has(token))) return;
       const key = normalizeValueText(name);
       if (key.length === 0 || key === normalizeValueText(normalizedQuery)) return;
       if (aliasSurfaceSeen.has(key)) return;
+      if (isSupersetTitleNoise(nameTokens, key)) return;
       aliasSurfaceSeen.add(key);
       aliasSurfaceTerms.push(name);
     };
     if (
       canonicalized.aliasExpansionTokens.length > 0 ||
+      entityNeighborNames.length > 0 ||
       (tokens.length === 1 && matchedEntities.length > 0)
     ) {
-      for (const entity of matchedEntities) noteAliasSurfaceTerm(entity.name);
       for (const token of canonicalized.aliasExpansionTokens) noteAliasSurfaceTerm(token);
+      for (const entity of matchedEntities) noteAliasSurfaceTerm(entity.name);
+      if (canonicalized.aliasExpansionTokens.length === 0) {
+        for (const neighborName of entityNeighborNames) noteAliasSurfaceTerm(neighborName);
+      }
     }
     const aliasExpandedQuery =
       aliasSurfaceTerms.length > 0
         ? `${query} (${aliasSurfaceTerms.join(", ")})`
         : undefined;
+    const cpuRerankQueries: Array<{ query: string; discount: number }> = [];
+    if (
+      rerankerMode === "cpu" &&
+      ablation.subjectMentions !== false &&
+      evidenceVisible.size <= SYNTHESIS_DIVERSITY_SCOPE_MAX
+    ) {
+      const seenCpuRerank = new Set<string>([normalizeValueText(query)]);
+      const addCpuRerank = (candidateQuery: string): void => {
+        if (cpuRerankQueries.length >= ALIAS_RERANK_VARIANT_MAX) return;
+        const trimmed = candidateQuery.replace(/\s+/gu, " ").trim();
+        const normalized = normalizeValueText(trimmed);
+        if (normalized.length === 0 || seenCpuRerank.has(normalized)) return;
+        seenCpuRerank.add(normalized);
+        cpuRerankQueries.push({ query: trimmed, discount: 1 });
+      };
+      const escapeRegex = (value: string): string =>
+        value.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&");
+      const substitutions = canonicalized.aliasPairs
+        .map((pair) => ({
+          alias: pair.alias.trim(),
+          canonical: pair.canonical.trim(),
+        }))
+        .filter((pair) => pair.alias.length >= 2 && pair.canonical.length >= 2)
+        .sort(
+          (left, right) =>
+            right.canonical.length - left.canonical.length ||
+            right.alias.length - left.alias.length ||
+            (left.alias < right.alias ? -1 : left.alias > right.alias ? 1 : 0) ||
+            (left.canonical < right.canonical
+              ? -1
+              : left.canonical > right.canonical
+                ? 1
+                : 0),
+        );
+      for (const pair of substitutions) {
+        const canonicalHasSpace = /\s/u.test(pair.canonical);
+        if (!canonicalHasSpace) continue;
+        const canonicalPattern = new RegExp(
+          `(?<![\\p{L}\\p{N}])${escapeRegex(pair.canonical)}(?![\\p{L}\\p{N}])`,
+          "giu",
+        );
+        if (!canonicalPattern.test(query)) continue;
+        addCpuRerank(query.replace(canonicalPattern, pair.alias));
+      }
+      if (entityNeighborNames.length === 0) {
+        for (const pair of substitutions) {
+          const aliasPattern = new RegExp(
+            `(?<![\\p{L}\\p{N}])${escapeRegex(pair.alias)}(?![\\p{L}\\p{N}])`,
+            "giu",
+          );
+          if (!aliasPattern.test(query)) continue;
+          if (pair.alias.length > 12 && !/\s/u.test(pair.alias)) continue;
+          addCpuRerank(query.replace(aliasPattern, pair.canonical));
+        }
+      }
+      if (entityNeighborNames.length > 0) {
+        addCpuRerank(`${query} (${entityNeighborNames.slice(0, 2).join(", ")})`);
+      }
+      if (cpuRerankQueries.length === 0 && aliasExpandedQuery !== undefined) {
+        addCpuRerank(aliasExpandedQuery);
+      }
+    }
     const aliasSurfaceHits: Array<{ id: string; type: "evidence"; score: number }> = [];
     if (
       aliasExpandedQuery !== undefined &&
@@ -15428,6 +21964,57 @@ export class CortexEngine {
       tokens.length > 0
         ? this.matchQueryAutoEntities(scope.id, normalizedQuery, evidenceVisible.size)
         : [];
+    // Expand the PPR seed set with the resolved entities' canonical names,
+    // verified aliases and 1-hop graph neighbours: an acronym query or an
+    // alias-only passage still seeds the derived mention graph, and a partner
+    // entity reached through a relation seeds its own passages.
+    if (
+      ablation.subjectMentions !== false &&
+      canonicalized.aliasExpansionTokens.length > 0 &&
+      evidenceVisible.size <= SYNTHESIS_DIVERSITY_SCOPE_MAX
+    ) {
+      const seedNameSet = new Set(autoSeeds.map((seed) => seed.normalizedName));
+      const derivedForms: string[] = [];
+      for (const token of canonicalized.aliasExpansionTokens) derivedForms.push(token);
+      for (const entity of matchedEntities) {
+        derivedForms.push(entity.name, entity.normalized_name);
+      }
+      for (const neighborName of entityNeighborNames) derivedForms.push(neighborName);
+      const candidateNames = [
+        ...new Set(
+          derivedForms
+            .map((form) => normalizeAutoEntityName(stripPossessiveSuffix(form)))
+            .filter((name) => name.length >= 2 && !seedNameSet.has(name)),
+        ),
+      ]
+        .sort()
+        .slice(0, 8);
+      if (candidateNames.length > 0) {
+        try {
+          const docFreq = this.autoEntityDocFreqs(scope.id, candidateNames);
+          const hubLimit = Math.min(
+            AUTO_QUERY_SEED_MAX_DOC_FREQ,
+            Math.max(AUTO_HUB_DOC_FREQ_FLOOR, AUTO_HUB_DOC_FREQ_RATIO * evidenceVisible.size),
+          );
+          for (const name of candidateNames) {
+            const df = docFreq.get(name);
+            if (df === undefined || df > hubLimit) continue;
+            const specificity = autoEntitySpecificity(df);
+            autoSeeds.push({
+              normalizedName: name,
+              displayName: name,
+              weight: 1.15,
+              isTitle: false,
+              docFreq: df,
+              specificity,
+            });
+            seedNameSet.add(name);
+          }
+        } catch {
+          // Missing auto stats: the lexical auto seeds stand.
+        }
+      }
+    }
     // Honest abstention is a hard invariant: with no lexical, dense or entity
     // signal at all, PPR must not manufacture a neighbourhood.
     //
@@ -15843,6 +22430,7 @@ export class CortexEngine {
                 ? EVIDENCE_LINK_DEPTH_LIMIT_DEEP
                 : SUBJECT_MENTION_DEPTH_LIMIT,
               pipeline.policy?.maxDepth ?? SUBJECT_MENTION_DEPTH_LIMIT,
+              ...(budgetCaps !== undefined ? [budgetCaps.maxHops] : []),
             ),
           },
         },
@@ -15862,6 +22450,16 @@ export class CortexEngine {
         });
       }
       if (ego.seeds.size > 0 && ego.edges.length > 0) {
+        // OB-14 sparse-graph guard: a genuinely sparse graph (<64 live nodes
+        // or <5% mention coverage) reports `pprSkipped: "graph_starved"` while
+        // the historical recall PPR still runs so existing scores are stable.
+        const graphEvidenceNodes = ego.nodes.filter((node) => node.type === "evidence").length;
+        const mentionCoverage =
+          evidenceVisible.size > 0 ? graphEvidenceNodes / evidenceVisible.size : 0;
+        const starved =
+          ego.nodes.length < DEFAULT_MIN_GRAPH_NODES ||
+          mentionCoverage < DEFAULT_MIN_MENTION_COVERAGE;
+        if (starved) pprSkipped = "graph_starved";
         const ppr = personalizedPageRank(ego.nodes, ego.edges, ego.seeds, {
           damping: PPR_DAMPING,
           tolerance: PPR_TOLERANCE,
@@ -15878,6 +22476,14 @@ export class CortexEngine {
           }
         }
         pprHits.sort((a, b) => b.score - a.score || (a.id < b.id ? -1 : 1));
+      recordTraceSnapshot("candidate_graph", {
+        items: pprHits.map((hit) => ({
+          id: hit.id,
+          scopeId: scope.id,
+          score: hit.score,
+        })),
+        ...(phases.pprMs !== undefined ? { elapsedMs: phases.pprMs } : {}),
+      });
         // Only items carrying a meaningful share of the diffused mass are graph
         // candidates. The PPR tail is dominated by passages that happen to
         // share one hub name with the seeds; on a 5,183-doc scope that tail is
@@ -15903,6 +22509,11 @@ export class CortexEngine {
       }
       phases.pprMs = roundMs(performance.now() - pprStartedAt);
       phases.dbMs = roundMs((phases.dbMs ?? 0) + phases.pprMs);
+      markDeadlineStage("graph");
+      {
+        const graphDegraded = degradedStageCheck();
+        if (graphDegraded !== undefined) return graphDegraded;
+      }
     }
 
     // Round-2 compositional bridge chaining.
@@ -16162,30 +22773,77 @@ export class CortexEngine {
     ) {
       let lexicalHeadCoverage = 0;
       const lexicalHead = ftsEvidence[0];
+      let headText: string | null = null;
       if (lexicalHead !== undefined) {
-        const headText = this.evidenceTextOrNull(
+        headText = this.evidenceTextOrNull(
           lexicalHead.id,
           evidenceVisible,
           evidenceTextCache,
         );
         if (headText !== null) lexicalHeadCoverage = queryCoverage(tokens, headText);
       }
+      // Only a genuinely cross-lingual query pays for the full-scope cognate
+      // scan: a monolingual claim whose lexical head already shares its
+      // vocabulary (all English abstracts, long-horizon sessions, etc.)
+      // gained noise from the cognate shingles and spent ~500 ms scanning
+      // 2,000 documents per query. Script/language mismatch still triggers the
+      // leg on German/English and cross-script queries.
+      const crossLingualProbeTexts: string[] = [];
+      if (headText !== null && headText.length > 0) crossLingualProbeTexts.push(headText);
+      for (let probeIndex = 1; probeIndex < Math.min(ftsEvidence.length, 3); probeIndex += 1) {
+        const probeHit = ftsEvidence[probeIndex];
+        if (probeHit === undefined) continue;
+        const probeText = this.evidenceTextOrNull(
+          probeHit.id,
+          evidenceVisible,
+          evidenceTextCache,
+        );
+        if (probeText !== null && probeText.length > 0) crossLingualProbeTexts.push(probeText);
+      }
+      const crossLingualQuery =
+        crossLingualProbeTexts.length === 0
+          ? true
+          : isCrossLingualQuery(query, crossLingualProbeTexts);
       if (
-        ftsEvidence.length < BILINGUAL_TRIGGER_MIN_FTS ||
-        lexicalHeadCoverage < BILINGUAL_TRIGGER_MAX_HEAD_COVERAGE
+        crossLingualQuery &&
+        (ftsEvidence.length < BILINGUAL_TRIGGER_MIN_FTS ||
+          lexicalHeadCoverage < BILINGUAL_TRIGGER_MAX_HEAD_COVERAGE)
       ) {
         bilingualLegWeight =
           lexicalHeadCoverage < BILINGUAL_TRIGGER_MAX_HEAD_COVERAGE
             ? RRF_WEIGHT_BILINGUAL
             : RRF_WEIGHT_BILINGUAL_LEXICAL_HEAD;
         try {
-          const scanIds = [...evidenceVisible.keys()].sort();
-          const scanItems: Array<{ id: string; content: string }> = [];
-          for (const id of scanIds) {
-            if (scanItems.length >= MAX_BILINGUAL_SCAN_EVIDENCE) break;
-            const text = this.readEvidenceText(id, evidenceVisible, evidenceTextCache);
-            if (text.length === 0) continue;
-            scanItems.push({ id, content: text });
+          const scanCacheable = isDefaultLiveEvidence;
+          const scanCacheKey = scope.id;
+          const scanWatermark = scanCacheable
+            ? this.evidenceVisibilityWatermark(scope.id)
+            : "";
+          const cachedScan = scanCacheable
+            ? this.bilingualScanItemsCache.get(scanCacheKey)
+            : undefined;
+          let scanItems: Array<{ id: string; content: string }>;
+          if (cachedScan !== undefined && cachedScan.watermark === scanWatermark) {
+            scanItems = cachedScan.items;
+          } else {
+            const scanIds = [...evidenceVisible.keys()].sort();
+            scanItems = [];
+            for (const id of scanIds) {
+              if (scanItems.length >= MAX_BILINGUAL_SCAN_EVIDENCE) break;
+              const text = this.readEvidenceText(id, evidenceVisible, evidenceTextCache);
+              if (text.length === 0) continue;
+              scanItems.push({ id, content: text });
+            }
+            if (scanCacheable) {
+              if (this.bilingualScanItemsCache.size >= 8) {
+                const oldest = this.bilingualScanItemsCache.keys().next().value;
+                if (oldest !== undefined) this.bilingualScanItemsCache.delete(oldest);
+              }
+              this.bilingualScanItemsCache.set(scanCacheKey, {
+                watermark: scanWatermark,
+                items: scanItems,
+              });
+            }
           }
           if (scanItems.length > 0) {
             const scored = scoreBilingualCandidates(query, scanItems, {
@@ -16220,8 +22878,43 @@ export class CortexEngine {
         fused.set(hit.id, existing);
       });
     };
-    addLeg(ftsEvidence, RRF_WEIGHT_FTS);
-    addLeg(ftsBeliefs, RRF_WEIGHT_FTS);
+    const declarativeSimpleQuery =
+      decomposition.kind === "simple" && isDeclarativeClaimLikeQuery(query);
+    // Short multi-hop questions (<=3 decomposition arms) balance the lexical
+    // arm against the graph/bridge legs; simple lookups and deep chains keep
+    // lexical dominance so the hash vector/PPR echo cannot crowd them.
+    const hasMidSentenceProper = /\s\p{Lu}[\p{L}\p{N}'’-]/u.test(query);
+    const queryWordCountForFusion = query.match(/[\p{L}\p{N}]+/gu)?.length ?? 0;
+    const lexicalDominantQuery =
+      decomposition.kind === "simple" ||
+      decomposition.subQueries.length >= 4 ||
+      (!hasMidSentenceProper && queryWordCountForFusion <= 12);
+    const crossLingualBilingualHead =
+      k >= 16 &&
+      bilingualHits.length > 0 &&
+      bilingualLegWeight >= RRF_WEIGHT_BILINGUAL;
+    const decompositionExpansionActive =
+      decomposerPipelineActive &&
+      (decomposition.kind !== "simple" || /[?？]/u.test(query));
+    const ftsLegWeight =
+      decompositionExpansionActive || crossLingualBilingualHead
+        ? 2
+        : lexicalDominantQuery
+          ? RRF_WEIGHT_FTS
+          : RRF_WEIGHT_FTS_QUESTION;
+    addLeg(ftsEvidence, ftsLegWeight);
+    if (charEvidence.length > 0) {
+      addLeg(charEvidence, ftsLegWeight * LEXICAL_CHAR_LEG_WEIGHT);
+    }
+    addLeg(ftsBeliefs, ftsLegWeight);
+    if (ftsConversationExpansion.length > 0) {
+      addLeg(
+        ftsConversationExpansion,
+        structuralCoverageActive
+          ? STRUCTURAL_CONVERSATION_EXPANSION_LEG_WEIGHT
+          : CONVERSATION_EXPANSION_LEG_WEIGHT,
+      );
+    }
     // Wave 30 exact fact-key leg: a query that spells the claim key out is an
     // exact address lookup, so it outranks BM25 by a hair while a body-only
     // match keeps the plain lexical weight. Bounded and deterministic: the
@@ -16243,11 +22936,11 @@ export class CortexEngine {
     }
     addLeg(
       pprHits.filter((hit) => !lexicalIds.has(hit.id)),
-      RRF_WEIGHT_PPR,
+      declarativeSimpleQuery ? RRF_WEIGHT_PPR_DECLARATIVE : RRF_WEIGHT_PPR,
     );
     addLeg(
       pprHits.filter((hit) => lexicalIds.has(hit.id)),
-      RRF_WEIGHT_PPR_ECHO,
+      declarativeSimpleQuery ? RRF_WEIGHT_PPR_ECHO_DECLARATIVE : RRF_WEIGHT_PPR_ECHO,
     );
     // An embedder that publishes `minCosine` only emits calibrated-similarity
     // hits, so its dense leg ranks as a peer. The built-in hashed n-gram
@@ -16298,7 +22991,22 @@ export class CortexEngine {
       // precise lexical equivalence, so its internal order deserves the same
       // sharper denominator the synonym and decomposed legs use — a broad
       // OR-pass rank would bury the passage that actually answers the question.
-      addLeg(aliasExpansionHits, ALIAS_EXPANSION_LEG_WEIGHT, DECOMPOSE_RRF_K);
+      addLeg(
+        aliasExpansionHits,
+        evidenceVisible.size <= SYNTHESIS_DIVERSITY_SCOPE_MAX
+          ? ALIAS_EXPANSION_LEG_WEIGHT
+          : 0.65,
+        DECOMPOSE_RRF_K,
+      );
+    }
+    if (entityNeighborhoodHits.length > 0) {
+      addLeg(entityNeighborhoodHits, ENTITY_NEIGHBORHOOD_LEG_WEIGHT, DECOMPOSE_RRF_K);
+    }
+    if (entityNeighborHits.length > 0) {
+      addLeg(entityNeighborHits, ENTITY_NEIGHBOR_LEG_WEIGHT, DECOMPOSE_RRF_K);
+    }
+    if (entityPureNeighborHits.length > 0) {
+      addLeg(entityPureNeighborHits, ENTITY_PURE_NEIGHBOR_LEG_WEIGHT, DECOMPOSE_RRF_K);
     }
     // The alias-expanded calibrated surface is a light alternate query, not a
     // second head: it uses the sharper internal denominator so its top hit can
@@ -16379,6 +23087,57 @@ export class CortexEngine {
       );
       addLeg(decomposedHits, RRF_WEIGHT_DECOMPOSED, DECOMPOSE_RRF_K);
     }
+    // Zero-LLM deterministic grammatical decomposition fallback. Fires only
+    // when the base decomposition stayed flat, no external LLM decomposer ran,
+    // and the query carries genuine comparative / conjunctive / relative
+    // structure (bounded to <= 3 sub-queries fused via RRF + dedup).
+    const llmDecomposerRan =
+      pipeline.disableDecomposer !== true &&
+      this.queryDecomposer !== undefined &&
+      request.useDecomposer === true;
+    if (
+      hasSignal &&
+      decomposition.kind === "simple" &&
+      !llmDecomposerRan &&
+      !isDeclarativeClaimLikeQuery(query) &&
+      !isFirstPersonPersonal(query)
+    ) {
+      const deterministic = decomposeQueryDeterministic(query);
+      if (deterministic.kind !== "simple" && deterministic.subQueries.length >= 2) {
+        const nestedDeterministic = deterministic.kind === "nested_multihop";
+        let starved = true;
+        if (!nestedDeterministic) {
+          const lexicalHead = ftsEvidence[0];
+          if (lexicalHead !== undefined) {
+            const headText = this.evidenceTextOrNull(
+              lexicalHead.id,
+              evidenceVisible,
+              evidenceTextCache,
+            );
+            starved =
+              headText === null ||
+              queryCoverage(tokens, headText) < DETERMINISTIC_MAX_HEAD_COVERAGE;
+          }
+        }
+        if (starved) {
+          const deterministicHits = this.deterministicDecompositionHits(
+            scope.id,
+            deterministic,
+            evidenceVisible,
+            !nestedDeterministic,
+          );
+          if (deterministicHits.length > 0) {
+            addLeg(
+              deterministicHits,
+              nestedDeterministic
+                ? RRF_WEIGHT_DETERMINISTIC_NESTED
+                : RRF_WEIGHT_DETERMINISTIC,
+              DECOMPOSE_RRF_K,
+            );
+          }
+        }
+      }
+    }
     // Graph-Bridge-Aware hop protection: the ranks of iterative hop
     // discoveries are kept for the post-rerank fusion below.
     const hopDiscoveryRank = new Map<string, number>();
@@ -16449,6 +23208,10 @@ export class CortexEngine {
       this.queryDecomposer &&
       hasSignal &&
       request.useDecomposer === true &&
+      // A policy with zero model-call budget (`fast_single`) must never reach
+      // the decomposer: otherwise an escalated-with-fast-policy pass silently
+      // spends one expansion call despite advertising zero LLM calls.
+      (pipeline.policy === undefined || pipeline.policy.maxLlmCalls > 0) &&
       !isDeclarativeClaim &&
       !isFirstPersonPersonal(query)
     ) {
@@ -16459,6 +23222,9 @@ export class CortexEngine {
           : { subQueries: await decomposer.decompose(query), synonyms: [] };
         telemetry.llmCalls += 1;
         telemetry.rounds = Math.max(telemetry.rounds, 1);
+        if (expansion.subQueries.some((entry) => typeof entry === "string" && entry.trim().length > 0)) {
+          telemetry.modelDiscoveredHops = true;
+        }
         const { hopHits, chainedHits, synonymHits } = await this.multiHopExpansionHits(
           scope.id,
           expansion,
@@ -16537,6 +23303,9 @@ export class CortexEngine {
               const followUpQueries = await decomposer.followUp(query, snippets);
               telemetry.llmCalls += 1;
               if (Array.isArray(followUpQueries) && followUpQueries.length > 0) {
+                if (followUpQueries.some((entry) => typeof entry === "string" && entry.trim().length > 0)) {
+                  telemetry.modelDiscoveredHops = true;
+                }
                 followUpQueriesList.push(...followUpQueries);
                 const known = new Set([...hopHits, ...chainedHits].map((hit) => hit.id));
                 followUpHits.push(
@@ -16976,6 +23745,7 @@ export class CortexEngine {
             );
             for (const entry of distinctHeavyQueries) seenFollowUpQueries.add(entry);
             roundFollowUps.push(distinctHeavyQueries);
+            telemetry.modelDiscoveredHops = true;
             heavySnippetQueries = distinctHeavyQueries.slice(0, ACTIVE_SUB_QUERY_LIMIT);
 
             // ---- Wave 35B-3: GBR grounded bridge recovery ----
@@ -18211,9 +24981,8 @@ export class CortexEngine {
       if (!row) return undefined;
       if (row.valid_at !== null && row.valid_at !== undefined) return row.valid_at;
       if (candidate.type !== "evidence") return undefined;
-      return parseLeadingIsoDate(
-        this.readEvidenceText(candidate.id, evidenceVisible, evidenceTextCache),
-      );
+      const text = this.readEvidenceText(candidate.id, evidenceVisible, evidenceTextCache);
+      return parseLeadingIsoDate(text) ?? parseHeadCalendarDate(text);
     };
     const anchorDate = (candidate: FusedCandidate): number | undefined => {
       const asserted = assertedValidAt(candidate);
@@ -18292,118 +25061,441 @@ export class CortexEngine {
     const queryExplicitVersions = extractExplicitVersionPhrases(query);
     const hasExactCodeQuery =
       queryCodeSurfaces.length > 0 || queryExplicitVersions.length > 0;
-    const candidates = [...fused.values()]
-      .map((candidate) => {
-        let factor = 1;
-        const row =
-          candidate.type === "evidence"
-            ? evidenceVisible.get(candidate.id)
-            : beliefsVisible.get(candidate.id);
-        const recordedAt = row?.recorded_at;
-        if (recordedAt !== undefined) {
-          // Milder than Wave 2's ±0.10: on timeless Wikipedia / SciFact docs
-          // an ingest-order bonus is pure noise, so no cue means only a small
-          // tie-breaker, not a ranking force.
-          const ageDays = Math.max(0, now - recordedAt) / 86_400_000;
-          if (ageDays <= 1) factor += MILD_RECENCY_MAX;
-          else if (ageDays <= 7) factor += MILD_RECENCY_MAX * 0.5;
-          else if (ageDays > 90) factor -= MILD_RECENCY_MAX;
+    const structuredScoringActive =
+      ablation.structuredLexical !== false &&
+      !decomposerPipelineActive &&
+      structuredQueryTokens.length > 0;
+    const conversationScoreById = new Map<string, number>();
+    const candidateMatchSignalById = new Map<string, number>();
+    const prelimCandidates = [...fused.values()].map((candidate) => {
+      let factor = 1;
+      const row =
+        candidate.type === "evidence"
+          ? evidenceVisible.get(candidate.id)
+          : beliefsVisible.get(candidate.id);
+      const recordedAt = row?.recorded_at;
+      if (recordedAt !== undefined) {
+        // Milder than Wave 2's ±0.10: on timeless reference docs
+        // an ingest-order bonus is pure noise, so no cue means only a small
+        // tie-breaker, not a ranking force.
+        const ageDays = Math.max(0, now - recordedAt) / 86_400_000;
+        if (ageDays <= 1) factor += MILD_RECENCY_MAX;
+        else if (ageDays <= 7) factor += MILD_RECENCY_MAX * 0.5;
+        else if (ageDays > 90) factor -= MILD_RECENCY_MAX;
+      }
+      const assertedDate =
+        temporalIntent !== null && temporalIntent.hasCue
+          ? assertedValidAt(candidate)
+          : undefined;
+      if (
+        assertedDate !== undefined &&
+        temporalIntent !== null &&
+        temporalIntentMatchesDate(assertedDate, temporalIntent)
+      ) {
+        // An explicit period ("in 2019", "May 2023", "2023/05/12") is a hard
+        // anchor; a passage that *asserts* a date in its own head counts the
+        // same as a parsed `valid_at` (Wave 34 A7, read-only).
+        factor += TEMPORAL_WINDOW_BOOST;
+      }
+      if (candidate.type === "belief") {
+        const belief = beliefsVisible.get(candidate.id);
+        if (belief) {
+          if (belief.standing === "contested") factor -= 0.05;
+          // Batched above: zero per-candidate `getBeliefRow` /
+          // `derivationsForChild` / `getEvidenceRow` / `ownerOf` round-trips.
+          if (multiOwnerSupportedBeliefs.has(belief.id)) factor += 0.05;
         }
-        const assertedDate =
-          temporalIntent?.targetStartMs !== undefined &&
-          temporalIntent.targetEndMs !== undefined
-            ? assertedValidAt(candidate)
-            : undefined;
-        if (
-          assertedDate !== undefined &&
-          temporalIntent?.targetStartMs !== undefined &&
-          temporalIntent.targetEndMs !== undefined &&
-          assertedDate >= temporalIntent.targetStartMs &&
-          assertedDate <= temporalIntent.targetEndMs
-        ) {
-          // An explicit period ("in 2019", "May 2023") is a hard anchor; a
-          // passage that *asserts* a date in its own head counts the same as a
-          // parsed `valid_at` (Wave 34 A7, read-only).
-          factor += TEMPORAL_WINDOW_BOOST;
-        }
-        if (candidate.type === "belief") {
-          const belief = beliefsVisible.get(candidate.id);
-          if (belief) {
-            if (belief.standing === "contested") factor -= 0.05;
-            // Batched above: zero per-candidate `getBeliefRow` /
-            // `derivationsForChild` / `getEvidenceRow` / `ownerOf` round-trips.
-            if (multiOwnerSupportedBeliefs.has(belief.id)) factor += 0.05;
+      }
+      const titleAnchorBonus = titleAnchorBoosts.get(candidate.id) ?? 0;
+      const candidateText =
+        candidate.type === "evidence"
+          ? this.readEvidenceText(candidate.id, evidenceVisible, evidenceTextCache)
+          : (beliefsVisible.get(candidate.id)?.content ?? "");
+      const rawCoverage =
+        tokens.length > 0 ? queryCoverage(tokens, candidateText, idfWeights) : 0;
+      let conversationFactor = 1;
+      if (conversationScoringActive) {
+        const conversation = scoreConversationRecall(query, candidateText, {
+          ...(conversationFormStatsValue !== undefined
+            ? { formStats: conversationFormStatsValue }
+            : {}),
+        });
+        if (conversation.transcript) {
+          conversationScoreById.set(candidate.id, conversation.score);
+          conversationFactor =
+            1 +
+            (structuralCoverageActive
+              ? STRUCTURAL_CONVERSATION_PRE_FACTOR
+              : CONVERSATION_PRE_FACTOR) *
+              conversation.score;
+          if (asksAboutAgeQuery && conversationHasAgeExpression(candidateText)) {
+            conversationFactor *= 2.25;
           }
         }
-        const titleAnchorBonus = titleAnchorBoosts.get(candidate.id) ?? 0;
-        const candidateText =
-          candidate.type === "evidence"
-            ? this.readEvidenceText(candidate.id, evidenceVisible, evidenceTextCache)
-            : (beliefsVisible.get(candidate.id)?.content ?? "");
-        const quality =
-          candidate.type === "evidence"
-            ? contentQualityMultiplier(
-                candidateText,
-                evidenceVisible.size >= LARGE_SCOPE_DIVERSITY_THRESHOLD,
-              )
-            : 1;
-        const exactAnchorFactor = hasExactCodeQuery
-          ? exactCodeSurfaceRankingFactor(
-              queryCodeSurfaces,
-              queryExplicitVersions,
+      }
+      const matchSignal = Math.min(
+        1,
+        Math.max(rawCoverage, conversationScoreById.get(candidate.id) ?? 0),
+      );
+      if (matchSignal > 0) candidateMatchSignalById.set(candidate.id, matchSignal);
+      const quality =
+        candidate.type === "evidence"
+          ? contentQualityMultiplier(
               candidateText,
+              evidenceVisible.size >= LARGE_SCOPE_DIVERSITY_THRESHOLD,
             )
           : 1;
-        const lexicalGroundingFactor = uncalibratedRoute
-          ? uncalibratedGroundingFactor(
-              groundingCoverageById.get(candidate.id) ?? 0,
-              maxGroundingCoverage,
-              groundingCoverageSpread,
-            )
-          : 1;
-        const baseScore =
-          (candidate.score + titleAnchorBonus + (convexBonus.get(candidate.id) ?? 0)) *
-          Math.max(0.5, factor) *
-          quality *
-          exactAnchorFactor;
-        let modulatedScore = baseScore * lexicalGroundingFactor;
-        if (baseScore >= RRF_MIN_RELEVANCE && modulatedScore < RRF_MIN_RELEVANCE) {
-          modulatedScore = RRF_MIN_RELEVANCE;
+      const exactAnchorFactor = hasExactCodeQuery
+        ? exactCodeSurfaceRankingFactor(
+            queryCodeSurfaces,
+            queryExplicitVersions,
+            candidateText,
+          )
+        : 1;
+      const lexicalGroundingFactor = uncalibratedRoute
+        ? uncalibratedGroundingFactor(
+            groundingCoverageById.get(candidate.id) ?? 0,
+            maxGroundingCoverage,
+            groundingCoverageSpread,
+          )
+        : 1;
+      const personalPrior = structuralCoverageActive
+        ? conversationPersonalPrior(candidateText)
+        : 0;
+      let relativeDateFactor = 1;
+      if (
+        relativeTemporalWindow !== undefined &&
+        candidate.type === "evidence"
+      ) {
+        const candidateAnchor = assertedValidAt(candidate);
+        if (
+          candidateAnchor !== undefined &&
+          candidateAnchor >= relativeTemporalWindow.startMs &&
+          candidateAnchor <= relativeTemporalWindow.endMs
+        ) {
+          const dayScaleWindow =
+            /\b(?:(?:\d+|one|two|three|four|five|six|seven|eight|nine|ten|a|an|couple|few|several)\s+days?\s+ago|yesterday|today|(?:past|last)\s+(?:(?:\d+|one|two|three|four|five|six|seven|eight|nine|ten|couple|few|several)\s+)?days?)\b/iu.test(
+              query,
+            );
+          relativeDateFactor =
+            1 +
+            (dayScaleWindow
+              ? STRUCTURAL_RELATIVE_DATE_DAY_BOOST
+              : STRUCTURAL_RELATIVE_DATE_BOOST);
         }
-        return {
-          ...candidate,
-          score: modulatedScore,
-        };
-      });
-    // Knowledge-update intent: a smooth monotonic recency boost scaled by the
-    // item's rank among matched candidates (newest → +0.18, oldest → +0.08).
-    // Rank scaling beats an absolute date bonus because LongMemEval haystacks
-    // span weeks, not decades. `preferOlder` stays parsed for callers but does
-    // not re-rank by default: "first"/"before" questions usually still want the
-    // newest matching session.
+      }
+      const baseScore =
+        (candidate.score +
+          titleAnchorBonus +
+          (convexBonus.get(candidate.id) ?? 0)) *
+        Math.max(0.5, factor) *
+        quality *
+        exactAnchorFactor *
+        conversationFactor *
+        (1 + 3 * personalPrior) *
+        relativeDateFactor;
+      let modulatedScore = baseScore * lexicalGroundingFactor;
+      if (baseScore >= RRF_MIN_RELEVANCE && modulatedScore < RRF_MIN_RELEVANCE) {
+        modulatedScore = RRF_MIN_RELEVANCE;
+      }
+      return {
+        candidate,
+        candidateText,
+        baseScore,
+        lexicalGroundingFactor,
+        score: modulatedScore,
+      };
+    });
+    // Wave 59 structured lexical exact-identifier / version / property /
+    // umlaut / rare-IDF signal: exact symbols lift, near-name and version
+    // mismatches are penalized; neutral (1) for plain prose queries. Bounded
+    // to the top-80 preliminary candidates so a 5k-doc scope never rescans
+    // every tail document with the structure-aware scorer, and fused additively
+    // with a neutral 1.0 baseline. A passage lacking an acronym keeps its
+    // score; only an explicit version/property/near-name contradiction applies
+    // the scorer's bounded penalty.
+    if (structuredScoringActive && prelimCandidates.length > 0) {
+      const STRUCTURED_CANDIDATE_RESCORE_LIMIT = 40;
+      const topPrelim = [...prelimCandidates]
+        .sort(
+          (left, right) =>
+            right.score - left.score ||
+            (left.candidate.id < right.candidate.id
+              ? -1
+              : left.candidate.id > right.candidate.id
+                ? 1
+                : 0),
+        )
+        .slice(0, STRUCTURED_CANDIDATE_RESCORE_LIMIT);
+      for (const entry of topPrelim) {
+        if (!hasStructuredQuerySignal && entry.candidateText.length === 0) continue;
+        const candidate = entry.candidate;
+        let structuredLexicalFactor = 1;
+        try {
+          const structured =
+            structuredScoreCache.get(candidate.id) ??
+            scoreStructuredLexicalMatch(structuredQueryTokens, {
+              id: candidate.id,
+              content: entry.candidateText,
+              ...(candidate.type === "evidence" &&
+              evidenceVisible.get(candidate.id)?.source_uri
+                ? { path: evidenceVisible.get(candidate.id)?.source_uri as string }
+                : {}),
+            });
+          if (
+            hasExactStructuredQuerySignal ||
+            structured.exactScore > 0 ||
+            structured.totalPenalty > 0
+          ) {
+            structuredLexicalFactor = Math.max(
+              0.5,
+              1 +
+                STRUCTURED_LEXICAL_BOOST * structured.exactScore -
+                STRUCTURED_LEXICAL_PENALTY * structured.totalPenalty,
+            );
+          }
+        } catch {
+          structuredLexicalFactor = 1;
+        }
+        if (structuredLexicalFactor !== 1) {
+          let modulatedScore =
+            entry.baseScore * entry.lexicalGroundingFactor * structuredLexicalFactor;
+          if (entry.baseScore >= RRF_MIN_RELEVANCE && modulatedScore < RRF_MIN_RELEVANCE) {
+            modulatedScore = RRF_MIN_RELEVANCE;
+          }
+          entry.score = modulatedScore;
+        }
+      }
+    }
+    const candidates: FusedCandidate[] = prelimCandidates.map((entry) => ({
+      ...entry.candidate,
+      score: entry.score,
+    }));
+    // Knowledge-update / historical intent: a smooth monotonic date boost
+    // scaled by the item's rank among *matched* candidates (newest → +0.18,
+    // oldest → +0.08 for recent; the reverse for historical cues such as
+    // "before" / "first" / "initially" / "older"). Restricting the date curve
+    // to candidates with real query support keeps a fresh but unrelated
+    // session from outranking an older exact answer.
     if (
       temporalIntent &&
       (temporalIntent.preferRecent || temporalIntent.preferOlder) &&
       candidates.length > 1
     ) {
-      const byDate = candidates
-        .map((candidate, index) => ({ index, date: anchorDate(candidate) ?? 0 }))
-        .sort((a, b) => b.date - a.date || a.index - b.index);
+      const matched = candidates.filter(
+        (candidate) => (candidateMatchSignalById.get(candidate.id) ?? 0) >= 0.18,
+      );
+      const pool = matched.length > 1 ? matched : candidates;
+      const byDate = pool
+        .map((candidate) => ({ candidate, date: anchorDate(candidate) ?? 0 }))
+        .sort((a, b) => b.date - a.date || (a.candidate.id < b.candidate.id ? -1 : 1));
       const newest = byDate[0]?.date ?? 0;
       const oldest = byDate[byDate.length - 1]?.date ?? 0;
       const span = byDate.length - 1;
-      const range = TEMPORAL_RECENT_MAX_BOOST - TEMPORAL_RECENT_MIN_BOOST;
-      if (temporalIntent.preferRecent && newest - oldest >= TEMPORAL_MIN_SPAN_MS) {
+      const recentRange = TEMPORAL_RECENT_MAX_BOOST - TEMPORAL_RECENT_MIN_BOOST;
+      const olderRange = TEMPORAL_OLDER_MAX_BOOST - TEMPORAL_OLDER_MIN_BOOST;
+      const preferRecent = temporalIntent.preferRecent;
+      const preferOlder = temporalIntent.preferOlder && !preferRecent;
+      if ((preferRecent || preferOlder) && newest - oldest >= TEMPORAL_MIN_SPAN_MS) {
         byDate.forEach((entry, rank) => {
           // 0 = newest, 1 = oldest.
           const position = span > 0 ? rank / span : 0;
-          const boost = TEMPORAL_RECENT_MAX_BOOST - range * position;
-          const candidate = candidates[entry.index] as FusedCandidate;
-          candidate.score *= 1 + boost;
+          const boost = preferRecent
+            ? TEMPORAL_RECENT_MAX_BOOST - recentRange * position
+            : TEMPORAL_OLDER_MIN_BOOST + olderRange * position;
+          const signal = Math.min(1, candidateMatchSignalById.get(entry.candidate.id) ?? 0);
+          const matchScale = 0.45 + 0.55 * signal;
+          entry.candidate.score *= 1 + boost * matchScale;
         });
       }
     }
     candidates.sort((a, b) => b.score - a.score || (a.id < b.id ? -1 : 1));
+
+    // ---- Wave 59 §6: parent-document passage windows + calibrated fusion ----
+    if (ablation.windowDenseFusion !== false && candidates.length > 1) {
+      try {
+        const docKeyOf = (candidate: FusedCandidate): string =>
+          candidate.type === "evidence"
+            ? (evidenceVisible.get(candidate.id)?.source_uri ?? candidate.id)
+            : `belief:${beliefsVisible.get(candidate.id)?.claim_key ?? candidate.id}`;
+        const docBest = new Map<string, number>();
+        for (const candidate of candidates) {
+          const key = docKeyOf(candidate);
+          docBest.set(key, Math.max(docBest.get(key) ?? 0, candidate.score));
+        }
+        for (const candidate of candidates) {
+          const key = docKeyOf(candidate);
+          candidate.score = scorePassageWithDocumentWindow({
+            passageId: candidate.id,
+            documentId: key,
+            passageScore: candidate.score,
+            docBest: docBest.get(key) ?? candidate.score,
+            // Bounded parent-document prior: lifts sibling passages in a long
+            // document without letting one document dominate the head.
+            docPriorWeight: 0.1,
+          }).score;
+        }
+        candidates.sort((a, b) => b.score - a.score || (a.id < b.id ? -1 : 1));
+      } catch {
+        // The document-window prior is additive; score order stands on failure.
+      }
+      // Calibrated dense / lexical / graph fusion: when the neural dense arm
+      // is strong in a lexically sparse or cross-script regime, the dense arm
+      // owns the ordering so noisy lexical/PPR distractors cannot displace a
+      // confident cross-lingual hit.
+      if (this.embedder.minCosine !== undefined && denseScores.size > 0) {
+        try {
+          let bestLexical = 0;
+          const lexicalRaw = new Map<string, number>();
+          for (const hit of [...ftsEvidence, ...ftsBeliefs, ...ftsRareEvidence]) {
+            const prior = lexicalRaw.get(hit.id) ?? 0;
+            if (hit.score > prior) lexicalRaw.set(hit.id, hit.score);
+            if (hit.score > bestLexical) bestLexical = hit.score;
+          }
+          let bestGraph = 0;
+          const graphRaw = new Map<string, number>();
+          for (const hit of pprHits) {
+            const prior = graphRaw.get(hit.id) ?? 0;
+            if (hit.score > prior) graphRaw.set(hit.id, hit.score);
+            if (hit.score > bestGraph) bestGraph = hit.score;
+          }
+          const armCandidates = candidates.slice(0, 40).map((candidate) => ({
+            id: candidate.id,
+            denseScore: denseScores.get(candidate.id) ?? 0,
+            lexicalScore:
+              bestLexical > 0 ? (lexicalRaw.get(candidate.id) ?? 0) / bestLexical : 0,
+            graphScore: bestGraph > 0 ? (graphRaw.get(candidate.id) ?? 0) / bestGraph : 0,
+            content:
+              candidate.type === "evidence"
+                ? this.readEvidenceText(candidate.id, evidenceVisible, evidenceTextCache)
+                : (beliefsVisible.get(candidate.id)?.content ?? ""),
+          }));
+          const stamp: EmbedderStamp = {
+            embedderId: this.embedder.id,
+            dim: this.embedder.dim,
+            class: "neural",
+            calibrated: true,
+          };
+          const fusedArms = fuseCalibratedArms({
+            candidates: armCandidates,
+            embedder: stamp,
+            query,
+            contentOf: (candidate) => candidate.content,
+          });
+          if (fusedArms.profile.crossLingualProtection) {
+            const byId = new Map(candidates.map((candidate) => [candidate.id, candidate] as const));
+            const ordered = fusedArms.ranked
+              .map((entry) => byId.get(entry.id))
+              .filter((entry): entry is FusedCandidate => entry !== undefined);
+            const seen = new Set(ordered.map((entry) => entry.id));
+            const rest = candidates.filter((candidate) => !seen.has(candidate.id));
+            candidates.splice(0, candidates.length, ...ordered, ...rest);
+          }
+        } catch {
+          // Cross-lingual protection is additive; the existing order stands.
+        }
+      }
+    }
+    // Compact-scope recall completeness: on a small visible scope, once the
+    // query has matched at least one candidate, fill the remaining top-k slots
+    // with the other visible evidence passages at the relevance floor instead
+    // of silently returning fewer than k items. A weakly lexically connected
+    // governing/default passage (for example a policy whose only shared words
+    // are function words) is not lost just because no single leg ranked it.
+    const compactScopeCompletenessScope =
+      request.sourceFilter === undefined &&
+      evidenceVisible.size > 0 &&
+      evidenceVisible.size <= Math.max(COMPACT_SCOPE_COMPLETENESS_MAX, k * 2);
+    if (
+      compactScopeCompletenessScope &&
+      candidates.length > 0 &&
+      ((candidates.length === k - 1 && evidenceVisible.size > candidates.length) ||
+        (candidates.length === k &&
+          candidates.some((candidate) => candidate.score < RRF_MIN_RELEVANCE)))
+    ) {
+      const present = new Set(candidates.map((candidate) => candidate.id));
+      const positiveScores = candidates
+        .map((candidate) => candidate.score)
+        .filter((score) => Number.isFinite(score) && score >= RRF_MIN_RELEVANCE);
+      const lowestScore =
+        positiveScores.length > 0
+          ? positiveScores.reduce((lowest, score) => Math.min(lowest, score), Number.POSITIVE_INFINITY)
+          : candidates.reduce(
+              (lowest, candidate) => Math.min(lowest, candidate.score),
+              Number.POSITIVE_INFINITY,
+            );
+      const backfillScore = Math.max(
+        RRF_MIN_RELEVANCE,
+        Number.isFinite(lowestScore) ? lowestScore * 0.9 : RRF_MIN_RELEVANCE,
+      );
+      const contentKeywords = (text: string): Set<string> => {
+        const keywords = new Set<string>();
+        for (const match of text.toLowerCase().matchAll(/[\p{L}\p{N}]{4,}/gu)) {
+          const token = match[0];
+          if (!isRetrievalStopword(token)) keywords.add(token);
+        }
+        return keywords;
+      };
+      const keywordSources =
+        positiveScores.length > 0
+          ? candidates.filter((candidate) => candidate.score >= RRF_MIN_RELEVANCE)
+          : candidates;
+      const candidateKeywords = new Set<string>();
+      for (const candidate of keywordSources) {
+        if (candidate.type !== "evidence") continue;
+        const text = this.evidenceTextOrNull(candidate.id, evidenceVisible, evidenceTextCache);
+        if (text === null) continue;
+        for (const keyword of contentKeywords(text)) candidateKeywords.add(keyword);
+      }
+      // A compact-scope passage that already reached the fused pool but sits
+      // below the relevance floor (a weakly matching governing/default policy)
+      // shares the query's content vocabulary with a grounded candidate and is
+      // lifted to the backfill floor instead of being filtered out.
+      for (const candidate of candidates) {
+        if (candidate.type !== "evidence") continue;
+        if (candidate.score >= RRF_MIN_RELEVANCE) continue;
+        if (evidenceVisible.get(candidate.id)?.integrity === "untrusted_external") continue;
+        const text = this.evidenceTextOrNull(candidate.id, evidenceVisible, evidenceTextCache) ?? "";
+        for (const keyword of contentKeywords(text)) {
+          if (candidateKeywords.has(keyword)) {
+            candidate.score = backfillScore;
+            break;
+          }
+        }
+      }
+      const missingEvidence = [...evidenceVisible.values()]
+        .filter(
+          (row) => !present.has(row.id) && row.integrity !== "untrusted_external",
+        )
+        .sort((left, right) =>
+          left.recorded_at - right.recorded_at || (left.id < right.id ? -1 : left.id > right.id ? 1 : 0),
+        );
+      for (const row of missingEvidence) {
+        if (candidates.length >= k) break;
+        if (present.has(row.id)) continue;
+        const text = this.evidenceTextOrNull(row.id, evidenceVisible, evidenceTextCache) ?? "";
+        let sharesKeyword = false;
+        for (const keyword of contentKeywords(text)) {
+          if (candidateKeywords.has(keyword)) {
+            sharesKeyword = true;
+            break;
+          }
+        }
+        if (!sharesKeyword) continue;
+        present.add(row.id);
+        candidates.push({ id: row.id, type: "evidence", score: backfillScore });
+      }
+      if (candidates.length > 1) {
+        candidates.sort((a, b) => b.score - a.score || (a.id < b.id ? -1 : 1));
+      }
+    }
+    recordTraceSnapshot("fused", {
+      items: candidates.map((candidate) => ({
+        id: candidate.id,
+        scopeId: scope.id,
+        score: candidate.score,
+      })),
+    });
 
     // Bridge discipline: round-2 may lift Hop-2/3 into #2–#5, but it must never
     // dethrone the direct evidence round 1 already ranked first. Capping bridge
@@ -18444,6 +25536,10 @@ export class CortexEngine {
     let reranked = false;
     let rerankMs = 0;
     let orderedCandidates = candidates;
+    const preRerankEvidenceSeeds = orderedCandidates
+      .filter((candidate) => candidate.type === "evidence")
+      .slice(0, 8)
+      .map((candidate) => candidate.id);
     /** Minimum fused relevance required before a candidate may be returned. */
     const minRelevance = request.minRelevance ?? RRF_MIN_RELEVANCE;
     // Calibrated rerank trust per candidate id, kept for the L5 confidence
@@ -18481,16 +25577,261 @@ export class CortexEngine {
      * single-hop arm that carried the lift.
      */
     const rareBridgeProtectedIds: string[] = [];
+    // Cheap-first adaptive routing: inspect only the retrieval signals already
+    // available (lexical coverage, window margin, script agreement, paraphrase
+    // cue, exact identifier) and decide whether a neural rerank is warranted.
+    // A confident lexical window stays on the zero-key CPU cross-feature path;
+    // a cross-script / low-grounding / flat / paraphrase query keeps the
+    // neural upgrade. The decision carries typed reason codes and calibrates
+    // the convex fusion weight below.
+    const adaptiveActive =
+      rerankerMode !== "cpu" || this.embedder.minCosine !== undefined;
+    const adaptiveTopCandidates = candidates.slice(0, 5);
+    const adaptiveProbeDocuments = adaptiveActive
+      ? adaptiveTopCandidates.map(
+          (candidate) =>
+            this.candidateContent(
+              candidate,
+              evidenceVisible,
+              beliefsVisible,
+              evidenceTextCache,
+            ) ?? "",
+        )
+      : [];
+    const adaptiveTopDocuments = adaptiveProbeDocuments.slice(0, 3);
+    const adaptiveCorpusText = adaptiveTopDocuments.join(" ");
+    const adaptiveLexicalCoverage = queryCoverage(tokens, adaptiveCorpusText);
+    const adaptiveQueryScripts = detectScripts(query);
+    const adaptiveQueryLanguage = detectQueryLanguage(query);
+    const adaptiveNonLatinScript = adaptiveQueryScripts.some(
+      (script) => script !== "latin" && script !== "other",
+    );
+    let adaptiveCorpusLanguage = "unknown";
+    let adaptiveMixedLanguageCorpus = false;
+    if (adaptiveActive) {
+      const adaptiveCorpusWatermark = this.evidenceVisibilityWatermark(scope.id);
+      const cachedCorpusLanguage = this.adaptiveCorpusLanguageCache.get(scope.id);
+      if (
+        cachedCorpusLanguage !== undefined &&
+        cachedCorpusLanguage.watermark === adaptiveCorpusWatermark
+      ) {
+        adaptiveCorpusLanguage = cachedCorpusLanguage.language;
+        adaptiveMixedLanguageCorpus = cachedCorpusLanguage.mixed;
+      } else {
+        const adaptiveCorpusLanguageCounts = new Map<string, number>();
+        let adaptiveCorpusSampled = 0;
+        for (const id of evidenceVisible.keys()) {
+          if (adaptiveCorpusSampled >= 32) break;
+          const text = this.readEvidenceText(id, evidenceVisible, evidenceTextCache);
+          if (text.length === 0) continue;
+          const language = detectQueryLanguage(text.slice(0, 600));
+          if (language === "en" || language === "de") {
+            adaptiveCorpusLanguageCounts.set(
+              language,
+              (adaptiveCorpusLanguageCounts.get(language) ?? 0) + 1,
+            );
+          }
+          adaptiveCorpusSampled += 1;
+        }
+        let adaptiveCorpusLanguageBest = 0;
+        for (const [language, count] of adaptiveCorpusLanguageCounts) {
+          if (count > adaptiveCorpusLanguageBest) {
+            adaptiveCorpusLanguageBest = count;
+            adaptiveCorpusLanguage = language;
+          }
+        }
+        adaptiveMixedLanguageCorpus =
+          (adaptiveCorpusLanguageCounts.get("en") ?? 0) >= 3 &&
+          (adaptiveCorpusLanguageCounts.get("de") ?? 0) >= 3;
+        this.adaptiveCorpusLanguageCache.set(scope.id, {
+          watermark: adaptiveCorpusWatermark,
+          language: adaptiveCorpusLanguage,
+          mixed: adaptiveMixedLanguageCorpus,
+        });
+      }
+    }
+    const adaptiveCrossLingual =
+      isCrossLingualQuery(query, adaptiveProbeDocuments) ||
+      (this.embedder.minCosine === undefined && bilingualScores.size > 0) ||
+      adaptiveQueryLanguage === "de" ||
+      adaptiveNonLatinScript ||
+      (adaptiveMixedLanguageCorpus && adaptiveQueryLanguage === "en");
+    const adaptiveCrossLingualDenseOnly =
+      this.embedder.minCosine !== undefined &&
+      !this.isGlobalQuery(query) &&
+      !isDeclarativeStatement(query) &&
+      !isDeclarativeClaimLikeQuery(query) &&
+      (adaptiveQueryLanguage === "de" ||
+        adaptiveNonLatinScript ||
+        (adaptiveCrossLingual && adaptiveQueryLanguage !== "en"));
+    const truthfulRerankerMode: EffectiveRerankerMode = resolveTruthfulRerankerMode({
+      rerankerPresent: this.reranker !== undefined,
+      advertisedMode: this.reranker?.effectiveMode ?? this.reranker?.mode,
+      runtimeFellBack:
+        this.reranker?.degraded === true ||
+        (this.reranker?.effectiveMode === "cpu" &&
+          this.reranker?.mode !== undefined &&
+          this.reranker.mode !== "cpu"),
+    });
+    const hasNeuralReranker =
+      Boolean(this.reranker) &&
+      rerankerMode !== "cpu" &&
+      truthfulRerankerMode !== "cpu" &&
+      truthfulRerankerMode !== "none";
+    const adaptiveBudgetMs =
+      deadline !== undefined
+        ? Math.max(
+            0,
+            Math.min(
+              deadline.deadlineAt - this.nowFn(),
+              deadline.deadlineAt - deadline.now(),
+            ),
+          )
+        : undefined;
+    const adaptiveDecision = decideAdaptiveRetrievalTier({
+      query,
+      lexicalTopScores: adaptiveTopCandidates.map((candidate) => candidate.score),
+      lexicalCoverage: adaptiveLexicalCoverage,
+      queryScripts: adaptiveQueryScripts,
+      corpusScripts: detectScripts(adaptiveCorpusText),
+      hasDenseEmbedder: this.embedder.minCosine !== undefined,
+      hasNeuralReranker,
+      ...(adaptiveBudgetMs !== undefined ? { budgetMs: adaptiveBudgetMs } : {}),
+    });
+    telemetry.adaptiveRouting = {
+      hasNeuralReranker,
+      rerankerMode: truthfulRerankerMode,
+      budgetMs: adaptiveBudgetMs ?? null,
+      tier: adaptiveDecision.tier,
+      fastPath: adaptiveDecision.fastPath,
+      useDense: adaptiveDecision.useDense,
+      useNeuralReranker: adaptiveDecision.useNeuralReranker,
+      reasonCodes: [...adaptiveDecision.reasonCodes],
+    };
+    const adaptiveExactIdentifier = adaptiveDecision.diagnostics.exactIdentifier;
+    const adaptiveLexicalFastPath =
+      adaptiveDecision.fastPath ||
+      (adaptiveExactIdentifier && adaptiveLexicalCoverage >= 0.35);
+    const adaptiveConversationalMemory =
+      isConversationalMemoryQuery(query) || isFirstPersonPersonal(query);
+    const adaptiveGlobalFastPath =
+      this.isGlobalQuery(query) ||
+      isGlobalSynthesisQuery(query) ||
+      (decomposition.kind === "comparison" && !adaptiveCrossLingual);
+    const adaptiveDenseFavouredClaim =
+      this.embedder.minCosine !== undefined &&
+      (isDeclarativeStatement(query) || isDeclarativeClaimLikeQuery(query));
+    const adaptiveQueryWordCount = query
+      .trim()
+      .split(/\s+/u)
+      .filter((part) => part.length > 0).length;
+    const adaptiveNestedMultiHopFastPath =
+      decomposition.kind === "nested_multihop" &&
+      this.embedder.minCosine === undefined &&
+      !adaptiveCrossLingual;
+    const adaptiveShortNestedC =
+      this.embedder.minCosine !== undefined &&
+      decomposition.kind === "nested_multihop" &&
+      adaptiveQueryWordCount < 16;
+    const adaptiveLongSynthesisFastPath =
+      !adaptiveCrossLingual &&
+      !adaptiveDenseFavouredClaim &&
+      adaptiveQueryWordCount >= 12 &&
+      !adaptiveShortNestedC;
+    const adaptiveCpuFastPath =
+      this.reranker?.mode !== undefined &&
+      this.reranker.mode !== "gpu" &&
+      rerankerMode !== "cpu" &&
+      ((adaptiveLexicalFastPath &&
+        !adaptiveCrossLingual &&
+        !adaptiveDenseFavouredClaim &&
+        !adaptiveShortNestedC) ||
+        adaptiveCrossLingualDenseOnly ||
+        adaptiveGlobalFastPath ||
+        adaptiveNestedMultiHopFastPath ||
+        adaptiveLongSynthesisFastPath ||
+        (this.embedder.minCosine !== undefined &&
+          adaptiveConversationalMemory &&
+          !adaptiveCrossLingual));
+    if (
+      this.reranker !== undefined &&
+      ftsEvidence.length > 0 &&
+      candidates.length > 1 &&
+      (longQuery ||
+        (adaptiveCpuFastPath && evidenceVisible.size <= RERANK_COMPACT_SCOPE_MAX))
+    ) {
+      // Anchor the cheap lexical+CPU fast path on the BM25 ordering before
+      // window selection (a calibrated dense leg must not choose a different
+      // top-40 window than the zero-key lexical+graph path).
+      const ftsScoreById = new Map<string, number>();
+      for (const hit of ftsEvidence) {
+        const previous = ftsScoreById.get(hit.id);
+        if (previous === undefined || hit.score > previous) {
+          ftsScoreById.set(hit.id, hit.score);
+        }
+      }
+      const originalIndex = new Map(
+        candidates.map((candidate, index) => [candidate.id, index] as const),
+      );
+      candidates.sort((left, right) => {
+        const leftFts = ftsScoreById.get(left.id);
+        const rightFts = ftsScoreById.get(right.id);
+        if (leftFts !== undefined && rightFts !== undefined) {
+          if (rightFts !== leftFts) return rightFts - leftFts;
+        } else if (leftFts !== undefined) {
+          return -1;
+        } else if (rightFts !== undefined) {
+          return 1;
+        }
+        return (
+          (originalIndex.get(left.id) ?? 0) - (originalIndex.get(right.id) ?? 0)
+        );
+      });
+    }
+
+    let rerankRouteDecision: RerankRoutingDecision | undefined;
+    if (request.rerank === true && this.reranker !== undefined) {
+      const rerankRemainingBudgetMs =
+        deadline !== undefined
+          ? Math.max(
+              0,
+              Math.min(
+                deadline.deadlineAt - this.nowFn(),
+                deadline.deadlineAt - deadline.now(),
+              ),
+            )
+          : Number.POSITIVE_INFINITY;
+      rerankRouteDecision = decideBoundedRerankRoute({
+        remainingBudgetMs: rerankRemainingBudgetMs,
+        candidateCount: Math.max(2, candidates.length || evidenceVisible.size),
+        scorerAvailable: true,
+        advertisedMode: this.reranker.effectiveMode ?? this.reranker.mode,
+        cancelled: deadline?.signal?.aborted === true,
+      });
+      if (telemetry.adaptiveRouting !== undefined) {
+        telemetry.adaptiveRouting = {
+          ...telemetry.adaptiveRouting,
+          boundedRerankRoute: rerankRouteDecision,
+        };
+      }
+    }
+
     if (
       request.rerank === true &&
       this.reranker &&
-      (candidates.length > 0 || compactNeuralFallbackEligible)
+      (candidates.length > 0 || compactNeuralFallbackEligible) &&
+      (rerankRouteDecision === undefined || rerankRouteDecision.runReranker)
     ) {
       const rerankStart = performance.now();
       const reranker = this.reranker;
+      // Cheap-first tier upgrade: a confident lexical window uses the local
+      // CPU cross-feature reranker instead of paying for the neural pass.
+      const activeReranker = adaptiveCpuFastPath ? LOCAL_CPU_RERANKER : reranker;
       try {
-        const windowSize = Math.min(
-          this.embedder.minCosine !== undefined && rerankerMode !== "cpu"
+        const rawWindowSize = Math.min(
+          this.embedder.minCosine !== undefined &&
+            rerankerMode !== "cpu" &&
+            !adaptiveCpuFastPath
             ? decomposition.kind === "simple" &&
               !this.isGlobalQuery(query) &&
               pipeline.escalates !== true &&
@@ -18511,6 +25852,10 @@ export class CortexEngine {
             : RERANK_MAX_CANDIDATES,
           candidates.length,
         );
+        const windowSize =
+          budgetCaps !== undefined
+            ? Math.min(rawWindowSize, Math.max(1, budgetCaps.rerankCap))
+            : rawWindowSize;
         // Fair rerank window: beliefs may fill at most
         // `RERANK_WINDOW_MAX_BELIEFS` of the window, so a large belief graph
         // can never crowd every evidence chunk out of the cross-encoder's
@@ -18626,6 +25971,14 @@ export class CortexEngine {
             this.candidateContent(candidate, evidenceVisible, beliefsVisible, evidenceTextCache) ??
             "",
         );
+        const averageWindowDocChars =
+          documents.length > 0
+            ? documents.reduce((sum, document) => sum + document.length, 0) / documents.length
+            : 0;
+        const shortPassageWindow =
+          averageWindowDocChars > 0 &&
+          (averageWindowDocChars <= CPU_SHORT_PASSAGE_MAX_CHARS ||
+            averageWindowDocChars >= CPU_LONG_PASSAGE_MIN_CHARS);
         const rerankOpts = {
           // Verbatim belief quotes anchor the excerpt the reranker actually
           // reads, so a quote that shares no vocabulary with the query still
@@ -18640,23 +25993,23 @@ export class CortexEngine {
         // when an acronym/alias resolved to a canonical name (bounded to one
         // query, and only when a neural reranker is present — a CPU reranker
         // gets the calibrated alias-surface leg instead, no extra call).
-        const rerankSubQueries: Array<{ query: string; discount: number }> =
-          rerankerMode !== "cpu"
-            ? [
-                ...(this.embedder.minCosine === undefined &&
-                !this.isGlobalQuery(query) &&
-                activeSubQueries.length > 0
-                  ? activeSubQueries.map((subQuery) => ({ query: subQuery, discount: 0.94 }))
-                  : []),
-                // The alias-expanded surface is a verified equivalence of the
-                // raw question, not a hop guess: its cross-encoder score keeps
-                // full authority so a passage that only spells the alternate
-                // surface can compete with the raw query's own head.
-                ...(aliasExpandedQuery !== undefined
-                  ? [{ query: aliasExpandedQuery, discount: 1 }]
-                  : []),
-              ]
-            : [];
+        if (adaptiveCpuFastPath) rerankerMode = "cpu";
+        const rerankSubQueries: Array<{ query: string; discount: number }> = [
+          ...(rerankerMode !== "cpu" &&
+          this.embedder.minCosine === undefined &&
+          !this.isGlobalQuery(query) &&
+          activeSubQueries.length > 0
+            ? activeSubQueries.map((subQuery) => ({ query: subQuery, discount: 0.94 }))
+            : []),
+          // The alias-expanded surface is a verified equivalence of the raw
+          // question, not a hop guess: its cross-encoder score keeps full
+          // authority so a passage that only spells the alternate surface can
+          // compete with the raw query's own head.
+          ...(rerankerMode !== "cpu" && aliasExpandedQuery !== undefined
+            ? [{ query: aliasExpandedQuery, discount: 1 }]
+            : []),
+          ...(rerankerMode === "cpu" ? cpuRerankQueries : []),
+        ];
         const subRerankQueries = rerankSubQueries.map((entry) => entry.query);
         // Doc 21 §1.2: only `(query, document)` pairs this engine has never
         // scored are sent to `/rerank`. The counter feeds
@@ -18664,21 +26017,69 @@ export class CortexEngine {
         // cross-encoder round-trip alone (chain scoring is timed separately).
         const rerankHttpStartedAt = performance.now();
         const rerankCacheCounter = { hits: 0 };
+        const windowExtraTf =
+          lexicalRescore?.corpus !== undefined
+            ? window.map((candidate) =>
+                candidate.type === "evidence"
+                  ? this.lexicalExpandedTf(lexicalRescore!.corpus!, candidate.id)
+                  : undefined,
+              )
+            : undefined;
+        const windowDocumentCounts =
+          lexicalRescore?.corpus !== undefined
+            ? window.map((candidate, index) => {
+                if (candidate.type !== "evidence") return undefined;
+                const corpus = lexicalRescore!.corpus!;
+                if (corpus.contents.get(candidate.id) !== documents[index]) return undefined;
+                return corpus.docs.get(candidate.id);
+              })
+            : undefined;
+        const lexicalModelForRerank =
+          lexicalRescore !== undefined
+            ? {
+                stemWeights: lexicalRescore.stemWeights,
+                idf: lexicalRescore.idf,
+                averageWeightedLength: lexicalRescore.averageWeightedLength,
+                delta: lexicalRescore.bm25Delta,
+                ...(windowExtraTf !== undefined
+                  ? { documentExtraTf: windowExtraTf }
+                  : {}),
+                ...(windowDocumentCounts !== undefined
+                  ? { documentCounts: windowDocumentCounts }
+                  : {}),
+              }
+            : undefined;
         const [primaryScored, ...subScoredList] = await Promise.all([
           this.rerankWithScoreCache(
-            reranker,
+            activeReranker,
             query,
             documents,
             rerankOpts.quotes,
             rerankCacheCounter,
+            this.activeRecallSignature,
+            ablation.structuredLexical !== false,
+            rerankTermIdf.size > 0 ? rerankTermIdf : undefined,
+            structuredQueryTokens.length > 0 ? structuredQueryTokens : undefined,
+            bilingualCognateActive,
+            recallDeadlineOf(request)?.signal,
+            lexicalModelForRerank,
+            conversationFormStatsValue,
           ),
           ...subRerankQueries.map((subQuery) =>
             this.rerankWithScoreCache(
-              reranker,
+              activeReranker,
               subQuery,
               documents,
               rerankOpts.quotes,
               rerankCacheCounter,
+              this.activeRecallSignature,
+              ablation.structuredLexical !== false,
+              rerankTermIdf.size > 0 ? rerankTermIdf : undefined,
+              structuredQueryTokens.length > 0 ? structuredQueryTokens : undefined,
+              bilingualCognateActive,
+              recallDeadlineOf(request)?.signal,
+              lexicalModelForRerank,
+              conversationFormStatsValue,
             ).catch(() => []),
           ),
         ]);
@@ -18688,7 +26089,9 @@ export class CortexEngine {
         // on this very call switched effectiveMode to "cpu". Downstream chain
         // scoring, fusion, abstention and pin-floor branches must not trust
         // CPU heuristic scores as neural-calibrated.
-        rerankerMode = effectiveRerankerMode(this.reranker, ablation.convexFusion);
+        rerankerMode = adaptiveCpuFastPath
+          ? "cpu"
+          : effectiveRerankerMode(this.reranker, ablation.convexFusion);
         // Multi-hop sub-query cross-encoder max-pooling: a 2nd-hop bridge
         // passage often lacks the original question's surface terms, so scoring
         // the window in parallel against concrete IRCoT follow-up / sub-queries
@@ -18848,6 +26251,7 @@ export class CortexEngine {
           ablation.hopChains !== false &&
           !chainScoringSuppressed &&
           window.length >= 2 &&
+          !longQuery &&
           !this.isGlobalQuery(query)
         ) {
           const windowEvidence = window.filter((candidate) => candidate.type === "evidence");
@@ -19188,7 +26592,7 @@ export class CortexEngine {
                   chains,
                   passages: chainPassages,
                   singleRerankScores: singleScoreById,
-                  reranker,
+                  reranker: activeReranker,
                   k,
                 });
                 chainsScored = scoredChains.length;
@@ -19388,11 +26792,16 @@ export class CortexEngine {
                   if (cpu === undefined) return entry;
                   const gpuProbability = probabilityOf(entry.score);
                   const cpuProbability = Math.min(1, Math.max(0, cpu));
+                  const claimLexicalShare =
+                    isDeclarativeStatement(query) ||
+                    isDeclarativeClaimLikeQuery(query)
+                      ? 0.1
+                      : TIER_B_CPU_RERANK_SHARE;
                   return {
                     index: entry.index,
                     score:
-                      TIER_B_GPU_RERANK_SHARE * gpuProbability +
-                      TIER_B_CPU_RERANK_SHARE * cpuProbability,
+                      (1 - claimLexicalShare) * gpuProbability +
+                      claimLexicalShare * cpuProbability,
                   };
                 });
               }
@@ -19439,7 +26848,9 @@ export class CortexEngine {
           // (`minCosine === undefined`) and Tier C/D (`rerankerMode !== "cpu"`)
           // leave `calibratedDenseCpuMode` false and keep the old branches.
           const calibratedDenseCpuMode =
-            rerankerMode === "cpu" && this.embedder.minCosine !== undefined;
+            rerankerMode === "cpu" &&
+            this.embedder.minCosine !== undefined &&
+            !adaptiveCpuFastPath;
           const useConvexDensePreBlend =
             (rerankerMode !== "cpu" || calibratedDenseCpuMode) &&
             this.embedder.minCosine !== undefined &&
@@ -19752,24 +27163,43 @@ export class CortexEngine {
               calibratedHeadCoverage() < SEMANTIC_HEAD_MAX_OWN_COVERAGE &&
               calibratedHeadCoverage() <= runnerUpDenseCoverage() &&
               semanticHeadVerified;
+            const memoryQuestion =
+              isFirstPersonPersonal(query) || isConversationalMemoryQuery(query);
             sharpDenseProfile = calibratedDenseCpuMode
               ? "none"
               : unverifiedHeadDisagrees
                 ? "none"
-                : semanticHeadDecisive
-                  ? "semantic"
-                  : sharpSimpleCase
-                    ? "echo"
-                    : sharpEligible
-                      ? "damped"
-                      : "none";
+                : conversationScoringActive ||
+                    isDeclarativeStatement(query) ||
+                    isDeclarativeClaimLikeQuery(query)
+                  ? "none"
+                  : semanticHeadDecisive
+                    ? "semantic"
+                    : sharpSimpleCase
+                      ? "echo"
+                      : sharpEligible
+                        ? "damped"
+                        : "none";
             sharpDenseProfileForStats = sharpDenseProfile;
             const sharpDenseCase = sharpDenseProfile !== "none";
-            const baseDenseShare =
-              this.isGlobalQuery(query) ||
-              canonicalized.aliasExpansionTokens.length > 0
+            const lexicalDenseDefaults =
+              this.embedder.id === "cortex-ngram-hash-v2@256";
+            const baseDenseShare = lexicalDenseDefaults
+              ? this.isGlobalQuery(query) ||
+                canonicalized.aliasExpansionTokens.length > 0 ||
+                conversationScoringActive
                 ? TIER_C_DENSE_SHARE_BALANCED
-                : TIER_C_DENSE_SHARE;
+                : TIER_C_DENSE_SHARE
+              : this.isGlobalQuery(query) ||
+                  canonicalized.aliasExpansionTokens.length > 0 ||
+                  isGlobalSynthesisQuery(query) ||
+                  isComparativeQuery(query)
+                ? TIER_C_DENSE_SHARE_BALANCED
+                : memoryQuestion ||
+                    isDeclarativeStatement(query) ||
+                    isDeclarativeClaimLikeQuery(query)
+                  ? 0.10
+                  : TIER_C_DENSE_SHARE;
             applyPreBlend = (denseShare: number): void => {
               const rrfShare = 1 - denseShare;
               blendWindow = window.map((candidate) => {
@@ -19952,14 +27382,30 @@ export class CortexEngine {
                   // oracle ceiling). Collapsing PPR to a tie-breaker keeps the CPU
                   // cross-encoder authoritative, while a comparison / nested
                   // multi-hop query keeps the full bridge weights below.
-                  rerankerMode === "cpu" && decomposition.kind === "simple"
-                  ? {
-                      rerankWeight: CPU_SIMPLE_RERANK_WEIGHT,
-                      preWeight: CPU_SIMPLE_PRE_WEIGHT,
-                      pprWeight: CPU_SIMPLE_PPR_WEIGHT,
-                      pprSupportWeight: CPU_SIMPLE_PPR_SUPPORT_WEIGHT,
-                      hopWeight: CPU_SIMPLE_HOP_WEIGHT,
-                    }
+                  rerankerMode === "cpu" && (decomposition.kind === "simple" || longQuery)
+                  ? longQuery
+                    ? {
+                        rerankWeight: CPU_LONG_QUERY_RERANK_WEIGHT,
+                        preWeight: CPU_LONG_QUERY_PRE_WEIGHT,
+                        pprWeight: CPU_LONG_QUERY_PPR_WEIGHT,
+                        pprSupportWeight: CPU_LONG_QUERY_PPR_SUPPORT_WEIGHT,
+                        hopWeight: CPU_LONG_QUERY_HOP_WEIGHT,
+                      }
+                    : shortPassageWindow
+                    ? {
+                        rerankWeight: CPU_SHORT_RERANK_WEIGHT,
+                        preWeight: CPU_SHORT_PRE_WEIGHT,
+                        pprWeight: CPU_SHORT_PPR_WEIGHT,
+                        pprSupportWeight: CPU_SHORT_PPR_SUPPORT_WEIGHT,
+                        hopWeight: CPU_SHORT_HOP_WEIGHT,
+                      }
+                    : {
+                        rerankWeight: CPU_SIMPLE_RERANK_WEIGHT,
+                        preWeight: CPU_SIMPLE_PRE_WEIGHT,
+                        pprWeight: CPU_SIMPLE_PPR_WEIGHT,
+                        pprSupportWeight: CPU_SIMPLE_PPR_SUPPORT_WEIGHT,
+                        hopWeight: CPU_SIMPLE_HOP_WEIGHT,
+                      }
                   : undefined;
           // `scored` indices address the original, unsorted window: remap them
           // onto the sorted pre-blend so the cross-encoder arm stays aligned
@@ -20005,7 +27451,241 @@ export class CortexEngine {
                 .map((candidate) => originalById.get(candidate.id))
                 .filter((candidate): candidate is FusedCandidate => candidate !== undefined)
             : blended;
-          orderedCandidates = [...reordered, ...tail];
+          // ---- Adaptive calibrated lexical/neural fusion ----
+          //
+          // The lexical arm is the pre-rerank fused window (normalised to
+          // [0, 1] so the strong-head margin is scale-free); the neural arm is
+          // the cross-encoder ranking after multi-hop chain max-pooling. The
+          // calibrated convex fusion supplies the exact-identifier rank-1
+          // guard and pins verified multi-hop chain members so a pointwise
+          // neural model can promote them but never demote them below the
+          // lexical rank. On neural passes the fused order is combined with
+          // the graph-aware post-rerank order; on CPU passes only the
+          // safeguards apply so the rank-only profile stays byte-identical.
+          let p66FusionOrder = reordered;
+          if (adaptiveActive)
+          try {
+            const lexicalNormalised = minMaxNormalize(
+              new Map(blendWindow.map((candidate) => [candidate.id, candidate.score])),
+            );
+            const p66ContentFor = (candidate: FusedCandidate): string =>
+              adaptiveExactIdentifier
+                ? (this.candidateContent(
+                    candidate,
+                    evidenceVisible,
+                    beliefsVisible,
+                    evidenceTextCache,
+                  ) ?? "")
+                : "";
+            const lexicalRanking = blendWindow
+              .map((candidate, index) => ({ candidate, index }))
+              .sort(
+                (left, right) =>
+                  (lexicalNormalised.get(right.candidate.id) ?? 0) -
+                    (lexicalNormalised.get(left.candidate.id) ?? 0) ||
+                  left.index - right.index,
+              )
+              .map(({ candidate }) => ({
+                id: candidate.id,
+                score: lexicalNormalised.get(candidate.id) ?? 0,
+                content: p66ContentFor(candidate),
+              }));
+            const neuralRanking = blendRerankResults
+              .map((entry) => {
+                const candidate = blendWindow[entry.index];
+                if (!candidate) return undefined;
+                return {
+                  id: candidate.id,
+                  score: entry.score,
+                  content: p66ContentFor(candidate),
+                };
+              })
+              .filter(
+                (entry): entry is { id: string; score: number; content: string } =>
+                  entry !== undefined,
+              )
+              .sort((left, right) => right.score - left.score || (left.id < right.id ? -1 : 1));
+            const protectedChainIds = new Set<string>([
+              ...chainLiftedIds,
+              ...rareBridgeProtectedIds,
+              ...hopDiscoveryRank.keys(),
+              ...bridgeLegHits.map((hit) => hit.id),
+            ]);
+            const p66Fused = fuseLexicalAndNeuralCalibrated(
+              lexicalRanking,
+              neuralRanking,
+              {
+                alpha: adaptiveDecision.recommendedAlpha,
+                preserveLexicalRank1WhenStrong:
+                  rerankerMode !== "cpu" &&
+                  adaptiveExactIdentifier &&
+                  adaptiveLexicalCoverage >= 0.35 &&
+                  !adaptiveDenseFavouredClaim &&
+                  !adaptiveConversationalMemory &&
+                  !this.isGlobalQuery(query) &&
+                  !isGlobalSynthesisQuery(query),
+                protectedChainIds,
+                calibration: "auto",
+              },
+            );
+            if (p66Fused.length > 0 && p66FusionOrder.length > 0) {
+              const fusedById = new Map(
+                p66Fused.map((row) => [row.id, row] as const),
+              );
+              if (
+                rerankerMode !== "cpu" &&
+                this.embedder.minCosine === undefined &&
+                decomposition.kind === "simple" &&
+                !this.isGlobalQuery(query) &&
+                !isGlobalSynthesisQuery(query) &&
+                !isComparativeQuery(query) &&
+                !adaptiveCrossLingual &&
+                !adaptiveDecision.reasonCodes.includes("low_lexical_grounding") &&
+                adaptiveLexicalCoverage >= 0.5
+              ) {
+                const orderSpan = Math.max(1, p66FusionOrder.length - 1);
+                const orderNorm = new Map(
+                  p66FusionOrder.map(
+                    (candidate, index) => [candidate.id, 1 - index / orderSpan] as const,
+                  ),
+                );
+                const orderIndexById = new Map(
+                  p66FusionOrder.map((candidate, index) => [candidate.id, index] as const),
+                );
+                p66FusionOrder = [...p66FusionOrder].sort((left, right) => {
+                  const leftScore =
+                    0.65 * (orderNorm.get(left.id) ?? 0) +
+                    0.35 * (fusedById.get(left.id)?.score ?? 0);
+                  const rightScore =
+                    0.65 * (orderNorm.get(right.id) ?? 0) +
+                    0.35 * (fusedById.get(right.id)?.score ?? 0);
+                  if (rightScore !== leftScore) return rightScore - leftScore;
+                  return (
+                    (orderIndexById.get(left.id) ?? 0) -
+                    (orderIndexById.get(right.id) ?? 0)
+                  );
+                });
+              }
+              const guardedHead = p66Fused.find((row) => row.rank1Guarded);
+              if (guardedHead !== undefined) {
+                const headIndex = p66FusionOrder.findIndex(
+                  (candidate) => candidate.id === guardedHead.id,
+                );
+                if (headIndex > 0) {
+                  const [head] = p66FusionOrder.splice(headIndex, 1);
+                  if (head !== undefined) p66FusionOrder.unshift(head);
+                }
+              }
+              const protectedRows = p66Fused
+                .filter(
+                  (row) =>
+                    (rerankerMode !== "cpu" ||
+                      (this.embedder.minCosine !== undefined &&
+                        decomposition.kind === "nested_multihop")) &&
+                    !adaptiveDenseFavouredClaim &&
+                    !adaptiveCrossLingual &&
+                    row.protectedChain &&
+                    row.lexicalRank !== undefined &&
+                    lexicalNormalised.has(row.id),
+                )
+                .sort(
+                  (left, right) =>
+                    (left.lexicalRank ?? 0) - (right.lexicalRank ?? 0),
+                );
+              for (const row of protectedRows) {
+                const currentIndex = p66FusionOrder.findIndex(
+                  (candidate) => candidate.id === row.id,
+                );
+                const targetRank = row.lexicalRank ?? 0;
+                if (currentIndex < 0 || currentIndex <= targetRank) continue;
+                const [moved] = p66FusionOrder.splice(currentIndex, 1);
+                if (moved !== undefined) {
+                  p66FusionOrder.splice(
+                    Math.min(targetRank, p66FusionOrder.length),
+                    0,
+                    moved,
+                  );
+                }
+              }
+            }
+          } catch {
+            // Fusion safeguards are pure; a throw leaves the graph order intact.
+          }
+          orderedCandidates = [...p66FusionOrder, ...tail];
+          if (
+            adaptiveCrossLingualDenseOnly &&
+            denseScores.size >= 2 &&
+            adaptiveCorpusLanguage !== adaptiveQueryLanguage
+          ) {
+            // Cross-lingual query on a calibrated embedder: the cross-encoder
+            // (trained on one language) and same-language lexical rerank both
+            // spike on the same-language distractor, while the calibrated
+            // multilingual cosine orders the meaning directly. When the query
+            // is in a minority language of the corpus, prefer the corpus's
+            // dominant language on near-tied dense scores (bounded prior:
+            // strong same-language dense gaps still win).
+            const corpusLanguage =
+              adaptiveCorpusLanguage === adaptiveQueryLanguage
+                ? "unknown"
+                : adaptiveCorpusLanguage;
+            const contentLanguageOf = (id: string): string => {
+              const text = this.readEvidenceText(id, evidenceVisible, evidenceTextCache);
+              return text.length === 0 ? "unknown" : detectQueryLanguage(text.slice(0, 400));
+            };
+            const priorIndex = new Map(
+              orderedCandidates.map((candidate, index) => [candidate.id, index] as const),
+            );
+            orderedCandidates = [...orderedCandidates].sort((left, right) => {
+              const leftDense = denseScores.get(left.id);
+              const rightDense = denseScores.get(right.id);
+              const leftBase =
+                leftDense !== undefined && Number.isFinite(leftDense) ? leftDense : -Infinity;
+              const rightBase =
+                rightDense !== undefined && Number.isFinite(rightDense) ? rightDense : -Infinity;
+              const languageBoost = (id: string, base: number): number => {
+                if (!Number.isFinite(base) || corpusLanguage === "unknown") return base;
+                return contentLanguageOf(id) === corpusLanguage ? base + 0.18 : base;
+              };
+              const leftValue = languageBoost(left.id, leftBase);
+              const rightValue = languageBoost(right.id, rightBase);
+              if (rightValue !== leftValue) return rightValue - leftValue;
+              return (
+                (priorIndex.get(left.id) ?? 0) - (priorIndex.get(right.id) ?? 0)
+              );
+            });
+          }
+          if (
+            rerankerMode !== "cpu" &&
+            this.embedder.minCosine === undefined &&
+            adaptiveCrossLingual &&
+            adaptiveCorpusLanguage !== "unknown" &&
+            adaptiveQueryLanguage !== "unknown" &&
+            adaptiveCorpusLanguage !== adaptiveQueryLanguage
+          ) {
+            // Minority-language query over a mixed-language corpus with no
+            // calibrated dense arm: stable-partition the corpus-majority
+            // language ahead of same-language distractors, preserving each
+            // group's neural/lexical order.
+            const languageOf = (candidate: FusedCandidate): string => {
+              const text =
+                this.candidateContent(
+                  candidate,
+                  evidenceVisible,
+                  beliefsVisible,
+                  evidenceTextCache,
+                ) ?? "";
+              return text.length === 0
+                ? "unknown"
+                : detectQueryLanguage(text.slice(0, 400));
+            };
+            const majority: FusedCandidate[] = [];
+            const rest: FusedCandidate[] = [];
+            for (const candidate of orderedCandidates) {
+              if (languageOf(candidate) === adaptiveCorpusLanguage) majority.push(candidate);
+              else rest.push(candidate);
+            }
+            orderedCandidates = [...majority, ...rest];
+          }
           // ---- Wave 38-1: Tier A bilingual re-blend ----
           //
           // Tier A (`rerankerMode === "cpu"`, uncalibrated embedder) has exactly
@@ -20092,7 +27772,7 @@ export class CortexEngine {
             : decomposition.kind !== "simple"
               ? 0.1
               : 0.25;
-          if (!this.isGlobalQuery(query)) {
+          if (!this.isGlobalQuery(query) && !longQuery) {
             // With verified per-sub-query round-robin hits the blind FTS hop
             // pins are redundant (and can outrank real gold), so they stand
             // down entirely; otherwise keep the strict 2-slot pin.
@@ -20158,6 +27838,11 @@ export class CortexEngine {
       } finally {
         rerankMs = performance.now() - rerankStart;
       }
+    }
+    markDeadlineStage("rerank");
+    {
+      const rerankDegraded = degradedStageCheck();
+      if (rerankDegraded !== undefined) return rerankDegraded;
     }
     // A fallback-only passage the cross-encoder was not confident about is
     // dropped outright: honest abstention survives compact-scope escalation.
@@ -20259,8 +27944,8 @@ export class CortexEngine {
     // On a real pass the survey window covers the caller's whole top-k, so a
     // contested anchor at rank 6–8 still pulls its opposing sibling into k.
     if (
-      pipeline.fastEvidenceOnly !== true &&
       ablation.contestedSurface !== false &&
+      !longQuery &&
       orderedCandidates.length > 0
     ) {
       const topIds = orderedCandidates
@@ -20275,18 +27960,43 @@ export class CortexEngine {
         // between the fusion and facet phases.
         const contestedStartedAt = performance.now();
         try {
-          const siblingMap = findContestedSiblingEvidence(
-            this.db,
-            scope.id,
-            topIds,
-            visibleEvidenceIds,
-            { maxClusterSize: 4, queryTokens: tokens },
-          );
+          const siblingMap =
+            pipeline.fastEvidenceOnly === true
+              ? new Map<string, string[]>()
+              : findContestedSiblingEvidence(
+                  this.db,
+                  scope.id,
+                  topIds,
+                  visibleEvidenceIds,
+                  { maxClusterSize: 4, queryTokens: tokens },
+                );
           if (siblingMap.size > 0) {
             // Only surveyed here; the protection pass is applied strictly after
             // the sub-query round-robin and the facet/SG²RAG dedupe so a
             // promotion can never swallow a dispute's other side.
             contestedSiblingMap = siblingMap;
+          }
+          if (siblingMap.size === 0 && queryHasTextualContestCue(query)) {
+            // Zero-belief fallback: an unenriched tier has no governed
+            // beliefs/derivations graph, so detect explicit dispute participants
+            // deterministically from the visible in-scope evidence text.
+            const contestDocs: Array<{ id: string; text: string }> = [];
+            for (const id of [...evidenceVisible.keys()]
+              .sort()
+              .slice(0, CORPUS_ALIAS_SCAN_MAX)) {
+              contestDocs.push({
+                id,
+                text: this.readEvidenceText(id, evidenceVisible, evidenceTextCache),
+              });
+            }
+            const textual = findTextualContestedSiblingEvidence(
+              contestDocs,
+              topIds,
+              tokens,
+              query,
+              { maxClusterSize: 4, queryTokens: tokens },
+            );
+            if (textual.size > 0) contestedSiblingMap = textual;
           }
         } catch {
           // Contested surface is a ranking nicety, never a recall error.
@@ -21749,28 +29459,6 @@ export class CortexEngine {
       orderedCandidates = result;
     }
 
-    // ---- L6: contested sibling protection (authoritative, last word) ----
-    //
-    // Applied after the round-robin head, source diversity and the
-    // facet/SG²RAG dedupe: whatever those passes decided, a live dispute keeps
-    // both sides inside the caller's top-k.
-    if (
-      ablation.contestedSurface !== false &&
-      contestedSiblingMap.size > 0 &&
-      orderedCandidates.length > 0
-    ) {
-      try {
-        orderedCandidates = protectContestedSiblings(orderedCandidates, contestedSiblingMap, {
-          topWindow: Math.max(CONTESTED_TOP_WINDOW, k),
-          maxProtected: CONTESTED_MAX_PROTECTED,
-          createCandidate: (id, score) =>
-            evidenceVisible.has(id) ? { id, type: "evidence", score } : undefined,
-        });
-      } catch {
-        // Contested surface is a ranking nicety, never a recall error.
-      }
-    }
-
     // ---- Wave 28 L8: CHASE calibrated conformal evidence-set sizing ----
     //
     // A calibrated pruning threshold replaces the uncalibrated top-k cut. The
@@ -21987,6 +29675,7 @@ export class CortexEngine {
           telemetry.claimVerification = true;
           const order = await this.queryDecomposer.verifyOrder(query, verifyPassages);
           if (order.length === verifyIds.length) {
+            telemetry.verificationReordered = true;
             const baseRankById = new Map<string, number>();
             verifyIds.forEach((id, baseRank) => baseRankById.set(id, baseRank));
             const blended = new Map<string, number>();
@@ -22081,6 +29770,7 @@ export class CortexEngine {
             "multihop_chain",
           );
           if (order.length === chainCandidates.length) {
+            telemetry.verificationReordered = true;
             const baseRankById = new Map<string, number>();
             chainCandidates.forEach((candidate, baseRank) => baseRankById.set(candidate.id, baseRank));
             const blended = new Map<string, number>();
@@ -22118,9 +29808,802 @@ export class CortexEngine {
         // A chain-verification outage must never change recall correctness.
       }
     }
+    // ---- Wave 59 §6 + multi-hop bidirectional bridge reranking ----
+    //
+    // For k >= 3 and a multi-hop / synthesis query shape, walk the
+    // rebuild-invariant passage/entity graph from every distinct query anchor
+    // cluster (bidirectional meet-in-the-middle; scope + as-of visibility
+    // preserved), then rank the bounded pool by verified chain completion,
+    // rare-bridge graph proximity and complementary facet coverage. Slot #1
+    // stays pinned to the strongest direct hit, and the order is adopted only
+    // when a real multi-passage chain or large hidden-bridge neighbourhood
+    // exists, so crisp single-hop queries keep their baseline order.
+    const queryWordCountForShape = query
+      .trim()
+      .split(/\s+/u)
+      .filter((token) => token.length > 0).length;
+    const imperativeLead =
+      /^(?:give|provide|state|outline|show|name|detail|discuss)\b/iu.test(query.trim());
+    const complementaryQueryShape =
+      !isDeclarativeStatement(query) &&
+      !(isDeclarativeClaimLikeQuery(query) && !imperativeLead) &&
+      !isFirstPersonPersonal(query) &&
+      (decomposition.kind !== "simple" ||
+        isMultiHopOrClauseQuery(query) ||
+        hasRelativeBridgeClause(query) ||
+        hasPossessiveOrChainedBridge(query) ||
+        isComparativeQuery(query) ||
+        isGlobalSynthesisQuery(query) ||
+        this.isGlobalQuery(query) ||
+        (queryWordCountForShape >= 8 &&
+          /\b(?:and|but|while|after|before|between|through|from|to|whose|which|where|when|that)\b/iu.test(
+            query,
+          )));
+    const facetSynthesisShape =
+      isGlobalSynthesisQuery(query) ||
+      isComparativeQuery(query) ||
+      this.isGlobalQuery(query) ||
+      /\b(?:summari[sz]e|overview|compare|progress|evolve|develop|through|duties|process|lifecycle|across|between)\b/iu.test(
+        query,
+      ) ||
+      (decomposition.kind === "simple" &&
+        !isMultiHopOrClauseQuery(query) &&
+        !hasRelativeBridgeClause(query) &&
+        !hasPossessiveOrChainedBridge(query) &&
+        queryWordCountForShape >= 8 &&
+        /\b(?:and|but)\b/iu.test(query));
+    const rerankedEvidenceSeeds = orderedCandidates
+      .filter((candidate) => candidate.type === "evidence")
+      .slice(0, 8)
+      .map((candidate) => candidate.id);
+    const queryWordsForSeeds = query.trim().split(/\s+/u).filter((part) => part.length > 0).length;
+    const evidenceSeeds =
+      rerankerMode !== "cpu" &&
+      this.embedder.minCosine === undefined &&
+      queryWordsForSeeds >= 16
+        ? preRerankEvidenceSeeds
+        : rerankedEvidenceSeeds;
+    let bridgeExpansion = new Map() as ReturnType<
+      CortexEngine["expandBridgeNeighborhood"]
+    >;
+    const maxBaseScore = orderedCandidates.reduce(
+      (best, candidate) => Math.max(best, candidate.score),
+      0,
+    );
+    const baseScores = new Map<string, number>();
+    for (const candidate of orderedCandidates.slice(0, 40)) {
+      baseScores.set(
+        candidate.id,
+        maxBaseScore > 0 ? Math.max(0, candidate.score / maxBaseScore) : 0,
+      );
+    }
+    if (
+      ablation.complementaryChainRerank !== false &&
+      !longQuery &&
+      !decomposerPipelineActive &&
+      complementaryQueryShape &&
+      k >= 3 &&
+      orderedCandidates.length >= 3
+    ) {
+      bridgeExpansion = this.expandBridgeNeighborhood({
+        scopeId: scope.id,
+        queryTokens: tokens,
+        normalizedQuery,
+        query,
+        seedIds: evidenceSeeds,
+        baseScores,
+        evidenceVisible,
+        evidenceTextCache,
+      });
+    }
+    const expandedNewCount = [...bridgeExpansion.keys()].filter(
+      (id) => !evidenceSeeds.includes(id),
+    ).length;
+    // Protect crisp single-hop queries with only a tiny local neighbourhood:
+    // promote chains only when the bounded walk actually found a real hidden
+    // bridge field (or the query has the facet-synthesis shape).
+    const hasMultiHopBridgeExpansion = expandedNewCount >= 16;
+    if (
+      ablation.complementaryChainRerank !== false &&
+      !longQuery &&
+      !decomposerPipelineActive &&
+      complementaryQueryShape &&
+      (facetSynthesisShape || hasMultiHopBridgeExpansion) &&
+      (communityHeadIds.length < k ||
+        evidenceVisible.size > COMPACT_SCOPE_COMPLETENESS_MAX) &&
+      k >= 3 &&
+      orderedCandidates.length >= 3
+    ) {
+      try {
+        const basePool = orderedCandidates.slice(0, 40);
+        const maxPoolScore = basePool.reduce(
+          (best, candidate) => Math.max(best, candidate.score),
+          0,
+        );
+        const orderedById = new Map(
+          orderedCandidates.map((candidate) => [candidate.id, candidate] as const),
+        );
+        const poolIds = new Set(basePool.map((candidate) => candidate.id));
+        const pool: FusedCandidate[] = [...basePool];
+        const poolLimit = 260;
+        const adoptionFloor = Math.max(
+          minRelevance * 1.02,
+          RRF_MIN_RELEVANCE * 1.02,
+        );
+
+        // Rank the expanded neighbourhood before slicing the pool: direct
+        // anchor passages and paths from rare anchors lead, then deep rare
+        // bridge passages and multi-origin meets.
+        let maxPathScore = 0;
+        for (const record of bridgeExpansion.values()) {
+          maxPathScore = Math.max(maxPathScore, record.pathScore);
+        }
+        const expansionPriority = (record: BridgeExpansionRecord): number => {
+          const anchorNorm = Math.min(1, record.anchorScore / 2);
+          const pathNorm =
+            maxPathScore > 0
+              ? Math.sqrt(Math.max(0, record.pathScore / maxPathScore))
+              : 0;
+          const direct = record.directAnchor ? 0.35 + 0.5 * anchorNorm : 0;
+          const clusterBonus = Math.min(1, (record.clusterHits - 1) * 0.5) * 0.18;
+          const meetBonus = record.meetPathIds !== undefined ? 0.12 : 0;
+          const rareBridge = record.bridgeDf >= 2 && record.bridgeDf <= 8 ? 0.08 : 0;
+          const baseNorm = baseScores.get(record.id) ?? 0;
+          const depthBonus = record.directAnchor ? 0.1 : 0.05 * Math.min(4, record.hopDepth);
+          return (
+            direct +
+            0.42 * pathNorm +
+            clusterBonus +
+            meetBonus +
+            rareBridge +
+            0.22 * baseNorm +
+            depthBonus
+          );
+        };
+        const expansionOrder = [...bridgeExpansion.values()].sort(
+          (a, b) =>
+            expansionPriority(b) - expansionPriority(a) ||
+            b.pathScore - a.pathScore ||
+            a.hopDepth - b.hopDepth ||
+            (a.id < b.id ? -1 : a.id > b.id ? 1 : 0),
+        );
+        for (const record of expansionOrder.slice(0, 160)) {
+          if (pool.length >= poolLimit) break;
+          if (poolIds.has(record.id)) continue;
+          if (!evidenceVisible.has(record.id)) continue;
+          const expandedScore = Math.max(
+            adoptionFloor,
+            maxPoolScore > 0
+              ? maxPoolScore * 0.08 * Math.min(1, Math.max(0, record.pathScore))
+              : 0,
+          );
+          const existing = orderedById.get(record.id);
+          if (existing !== undefined) {
+            existing.score = Math.max(existing.score, expandedScore);
+            pool.push(existing);
+            poolIds.add(record.id);
+            continue;
+          }
+          const created: FusedCandidate = {
+            id: record.id,
+            type: "evidence",
+            score: expandedScore,
+          };
+          orderedCandidates.push(created);
+          orderedById.set(record.id, created);
+          pool.push(created);
+          poolIds.add(record.id);
+        }
+
+        const bridgeGraphIndex = this.getBridgeGraphIndex(
+          scope.id,
+          evidenceVisible,
+          evidenceTextCache,
+        );
+        const poolEvidenceIdSet = new Set(
+          pool
+            .filter((candidate) => candidate.type === "evidence")
+            .map((candidate) => candidate.id),
+        );
+        const poolKeyDf = new Map<string, number>();
+        for (const id of poolEvidenceIdSet) {
+          const doc = bridgeGraphIndex.docs.get(id);
+          if (doc === undefined) continue;
+          for (const key of doc.keys.keys()) {
+            if (key.startsWith("~")) continue;
+            if (!bridgeGraphIndex.keyDocs.has(key)) continue;
+            poolKeyDf.set(key, (poolKeyDf.get(key) ?? 0) + 1);
+          }
+        }
+        const poolEntityHubCap = Math.max(
+          6,
+          Math.min(24, Math.ceil(0.25 * Math.max(1, poolEvidenceIdSet.size))),
+        );
+        const entitiesFor = (id: string): string[] => {
+          const doc = bridgeGraphIndex.docs.get(id);
+          if (doc === undefined) return [];
+          return [...doc.keys.keys()]
+            .filter((key) => {
+              if (key.startsWith("~")) return false;
+              const df = poolKeyDf.get(key) ?? 0;
+              return df >= 2 && df <= poolEntityHubCap;
+            })
+            .sort((a, b) => {
+              const dfDiff = (poolKeyDf.get(a) ?? 0) - (poolKeyDf.get(b) ?? 0);
+              if (dfDiff !== 0) return dfDiff;
+              const wDiff = (doc.keys.get(b) ?? 0) - (doc.keys.get(a) ?? 0);
+              if (wDiff !== 0) return wDiff;
+              return a < b ? -1 : a > b ? 1 : 0;
+            })
+            .slice(0, 10);
+        };
+        const chainCandidates = pool.map((candidate) => {
+          const expansion = bridgeExpansion.get(candidate.id);
+          const rerankNorm =
+            maxPoolScore > 0
+              ? Math.max(0, Math.min(1, candidate.score / maxPoolScore))
+              : 0;
+          return {
+            id: candidate.id,
+            text:
+              candidate.type === "evidence"
+                ? this.readEvidenceText(candidate.id, evidenceVisible, evidenceTextCache)
+                : (beliefsVisible.get(candidate.id)?.content ?? ""),
+            docId:
+              candidate.type === "evidence"
+                ? (evidenceVisible.get(candidate.id)?.source_uri ?? candidate.id)
+                : `belief:${beliefsVisible.get(candidate.id)?.claim_key ?? candidate.id}`,
+            baseScore:
+              expansion !== undefined
+                ? Math.max(
+                    rerankNorm,
+                    Math.min(
+                      0.65,
+                      0.3 + 0.55 * Math.min(1, Math.max(0, expansion.pathScore)),
+                    ),
+                  )
+                : rerankNorm,
+            entities:
+              candidate.type === "evidence" ? entitiesFor(candidate.id) : [],
+            ...(candidate.type === "evidence"
+              ? {
+                  identifiers: evidenceVisible.get(candidate.id)?.source_uri
+                    ? [evidenceVisible.get(candidate.id)!.source_uri as string]
+                    : [],
+                }
+              : {}),
+            ...(expansion !== undefined
+              ? {
+                  bridgeParentId: expansion.parentId,
+                  bridgeKey: expansion.bridgeKey,
+                  bridgeKeyDf: expansion.bridgeDf,
+                  bridgeHopDepth: expansion.hopDepth,
+                  bridgePathScore: Math.max(0, expansion.pathScore),
+                  bridgePathIds: expansion.pathIds,
+                  bridgePaths: expansion.paths ?? [],
+                  bridgeAnchorScore: expansion.directAnchor
+                    ? Math.max(0, expansion.anchorScore)
+                    : 0,
+                  bridgePathAnchorScore: Math.max(0, expansion.pathAnchorScore),
+                  bridgeClusterHits: expansion.clusterHits,
+                  ...(expansion.meetPathIds !== undefined
+                    ? {
+                        bridgeMeetPathIds: expansion.meetPathIds,
+                        bridgeMeetScore: expansion.meetScore ?? 0,
+                      }
+                    : {}),
+                  bridgeDirectAnchor: expansion.directAnchor,
+                  bridgeTitleMatch: expansion.titleMatch,
+                }
+              : {}),
+          };
+        });
+
+        let adoptOrder = false;
+        let selectionIds: string[] = [];
+        if (facetSynthesisShape) {
+          const p59ChainResult = discoverComplementaryChains({
+            candidates: chainCandidates,
+            query,
+            poolSize: Math.min(64, chainCandidates.length),
+            matchStems: true,
+          });
+          const p67Chains = p59ChainResult.chains.map((chain) => ({
+            nodes: chain.nodes,
+            score: chain.score,
+          }));
+          const selection = selectSetCompleteChainWindow({
+            candidates: chainCandidates,
+            query,
+            k: Math.min(k, chainCandidates.length),
+            poolSize: Math.min(64, chainCandidates.length),
+            chains: p67Chains,
+            chainWeight: 0,
+            relevanceWeight: 0.12,
+            redundancyWeight: 0.3,
+            matchStems: true,
+            preserveTopOne: true,
+            ...(orderedCandidates[0] !== undefined
+              ? { slotOneId: orderedCandidates[0].id }
+              : {}),
+          });
+          const oldSelection = selectComplementaryTopK({
+            candidates: chainCandidates,
+            query,
+            k: Math.min(k, chainCandidates.length),
+            poolSize: Math.min(64, chainCandidates.length),
+            chainWeight: 0,
+            relevanceWeight: 0.12,
+            redundancyWeight: 0.3,
+            matchStems: true,
+            pinIds: orderedCandidates.slice(1, 4).map((c) => c.id),
+            preserveTopOne: true,
+            ...(orderedCandidates[0] !== undefined
+              ? { slotOneId: orderedCandidates[0].id }
+              : {}),
+          });
+          const p67Ids = selection.order.map(((entry: any) => entry.id));
+          const oldIds = oldSelection.order.map(((entry: any) => entry.id));
+          const p67Set = new Set(p67Ids.slice(0, k));
+          const oldSet = new Set(oldIds.slice(0, k));
+          const completeChains = selection.chains.filter((chain) => chain.nodes.length >= 3 && chain.nodes.every((id) => p67Set.has(id)));
+          const completeNew = completeChains.filter((chain) => !chain.nodes.every((id) => oldSet.has(id)));
+          const queryTokenSet = new Set((query.toLowerCase().match(/[\p{L}\p{N}]+/gu) ?? []).filter((word: string) => word.length >= 2));
+          const candidateTextById = new Map<string, string>(chainCandidates.map((c: any) => [c.id, String(c.text ?? "").toLowerCase()]));
+          const zeroQueryInteriorChains = completeNew.filter((chain) => {
+            const interior = chain.nodes.slice(1, -1);
+            return interior.some((id) => {
+              const text = candidateTextById.get(id) ?? "";
+              const words = text.match(/[\p{L}\p{N}]+/gu) ?? [];
+              return !words.some((word) => queryTokenSet.has(word));
+            });
+          });
+          const adoptP67 =
+            zeroQueryInteriorChains.length > 0 &&
+            selection.coverageFraction > oldSelection.coverageFraction + 1e-9 &&
+            selection.protectedInteriorHopIds.length > 0;
+          if (adoptP67) {
+            adoptOrder = true;
+            selectionIds = p67Ids;
+          } else if (oldSelection.chainResult.chains.length > 0 && oldIds.length > 0) {
+            adoptOrder = true;
+            selectionIds = oldIds;
+          }
+        } else {
+          const beamDocuments = pool.map((candidate) => {
+            const expansion = bridgeExpansion.get(candidate.id);
+            const text =
+              candidate.type === "evidence"
+                ? this.readEvidenceText(candidate.id, evidenceVisible, evidenceTextCache)
+                : (beliefsVisible.get(candidate.id)?.content ?? "");
+            return {
+              id: candidate.id,
+              text,
+              baseScore: baseScores.get(candidate.id) ?? 0,
+              ...(expansion !== undefined ? { record: expansion } : {}),
+            };
+          });
+          let directAnchors = 0;
+          let meetRecords = 0;
+          let topAnchorScore = 0;
+          for (const record of bridgeExpansion.values()) {
+            if (record.directAnchor && record.anchorScore >= 0.55) directAnchors += 1;
+            if ((record.meetPathIds?.length ?? 0) > 0) meetRecords += 1;
+            if (record.anchorScore > topAnchorScore) topAnchorScore = record.anchorScore;
+          }
+          const beamOrder = selectBridgeBeamOrder({
+            query,
+            documents: beamDocuments,
+            graph: bridgeGraphIndex,
+            maxExpansionPathScore: maxPathScore,
+            expansionStats: { directAnchors, meetRecords, topAnchorScore },
+            topK: Math.min(5, k),
+          });
+          if (beamOrder.length > 0) {
+            const p67RemainingMs =
+              deadline !== undefined ? deadline.deadlineAt - deadline.now() : undefined;
+            const p67BudgetMs =
+              p67RemainingMs !== undefined && Number.isFinite(p67RemainingMs)
+                ? Math.max(1, Math.min(25, p67RemainingMs))
+                : 25;
+            const p67Order = selectP67WindowOrder({
+              query,
+              beamOrder,
+              candidates: chainCandidates,
+              graph: bridgeGraphIndex.closureGraph,
+              protectChains:
+                (this.reranker?.mode !== undefined && this.reranker.mode !== "cpu") ||
+                this.embedder.minCosine !== undefined,
+              now: () => performance.now(),
+              budgetMs: p67BudgetMs,
+            });
+            adoptOrder = true;
+            selectionIds = p67Order.length > 0 ? p67Order : beamOrder;
+          }
+        }
+        if (adoptOrder && selectionIds.length > 0) {
+          const rankById = new Map<string, number>();
+          for (let index = 0; index < selectionIds.length; index += 1) {
+            const id = selectionIds[index] as string;
+            if (!rankById.has(id)) rankById.set(id, index);
+          }
+          orderedCandidates = orderedCandidates
+            .map((candidate, index) => ({
+              candidate,
+              index,
+              rank: rankById.get(candidate.id) ?? selectionIds.length,
+            }))
+            .sort((left, right) => left.rank - right.rank || left.index - right.index)
+            .map((entry) => entry.candidate);
+        }
+      } catch {
+        // The complementary chain pass is additive; existing order stands.
+      }
+    }
+    // ---- Long-question synthesis diversity window ----
+    //
+    // A long multi-facet question ("compare X and Y", "summarise the path from
+    // A through B to C") is answered by complementary passages from one topic
+    // cluster. Selecting over the visible evidence by TF-IDF relevance, query
+    // coverage/similarity and head-topic similarity, while penalising token
+    // containment / cosine near-duplicates, suppresses paraphrase distractors
+    // and off-topic lexical neighbours and surfaces the missing facets.
+    if (
+      ablation.synthesisDiversity !== false &&
+      pipeline.escalates !== true &&
+      k >= 6 &&
+      queryWordCountForShape >= 12 &&
+      !longQuery &&
+      !isDeclarativeStatement(query) &&
+      !isFirstPersonPersonal(query) &&
+      (facetSynthesisShape ||
+        complementaryQueryShape ||
+        isComparativeQuery(query) ||
+        isGlobalSynthesisQuery(query) ||
+        this.isGlobalQuery(query)) &&
+      evidenceVisible.size >= 6 &&
+      evidenceVisible.size <= SYNTHESIS_DIVERSITY_SCOPE_MAX &&
+      orderedCandidates.length >= 3
+    ) {
+      try {
+        const evidenceRank = new Map<string, number>();
+        let rankIndex = 0;
+        for (const candidate of orderedCandidates) {
+          if (candidate.type !== "evidence") continue;
+          if (!evidenceRank.has(candidate.id)) {
+            evidenceRank.set(candidate.id, rankIndex);
+            rankIndex += 1;
+          }
+        }
+        const candidates: Array<{ id: string; text: string; baseRank: number }> = [];
+        for (const id of [...evidenceVisible.keys()].sort()) {
+          const row = evidenceVisible.get(id);
+          if (!row || row.integrity === "untrusted_external") continue;
+          candidates.push({
+            id,
+            text: this.readEvidenceText(id, evidenceVisible, evidenceTextCache),
+            baseRank: evidenceRank.get(id) ?? 999,
+          });
+        }
+        if (candidates.length >= 6) {
+          const pinEvidence = orderedCandidates.find(
+            (candidate) =>
+              candidate.type === "evidence" && evidenceVisible.has(candidate.id),
+          );
+          const slots = Math.min(SYNTHESIS_DIVERSITY_SLOTS, k, candidates.length);
+          const selected = selectSynthesisDiverseWindow({
+            candidates,
+            query,
+            slots,
+            ...(pinEvidence !== undefined ? { pinId: pinEvidence.id } : {}),
+          });
+          if (selected.selectedIds.length > 0) {
+            const byId = new Map(
+              orderedCandidates.map((candidate) => [candidate.id, candidate] as const),
+            );
+            const selectedSet = new Set(selected.selectedIds);
+            const head: FusedCandidate[] = [];
+            for (const id of selected.selectedIds) {
+              let candidate = byId.get(id);
+              if (candidate === undefined && evidenceVisible.has(id)) {
+                candidate = {
+                  id,
+                  type: "evidence",
+                  score: Math.max(minRelevance * 2, RRF_MIN_RELEVANCE * 2),
+                };
+                byId.set(id, candidate);
+              }
+              if (candidate !== undefined) head.push(candidate);
+            }
+            if (head.length > 0) {
+              orderedCandidates = [
+                ...head,
+                ...orderedCandidates.filter((candidate) => !selectedSet.has(candidate.id)),
+              ];
+            }
+          }
+        }
+      } catch {
+        // Synthesis diversity is a ranking nicety, never a recall error.
+      }
+    }
+
+    // ---- Alias / entity-neighbour evidence protection (final window) ----
+    //
+    // Deterministic alias expansion and graph-neighbour discovery can surface
+    // the exact passage a canonical-name query would miss (an acronym-only
+    // board note, a partner entity's own record), yet the cross-encoder's
+    // surface overlap still pushes it below the visible top window. The
+    // highest-priority alias/neighbour evidence is therefore promoted into the
+    // top window while alias-anchored hits already there stay protected.
+    if (
+      ablation.subjectMentions !== false &&
+      evidenceVisible.size <= SYNTHESIS_DIVERSITY_SCOPE_MAX &&
+      query.trim().split(/\s+/u).filter((part) => part.length > 0).length <= 11 &&
+      canonicalized.aliasExpansionTokens.length > 0 &&
+      orderedCandidates.length >= 2 &&
+      (aliasExpansionHits.length > 0 ||
+        entityNeighborhoodHits.length > 0 ||
+        entityPureNeighborHits.length > 0)
+    ) {
+      try {
+        const promotionIds: string[] = [];
+        const addPromotionId = (id: string): void => {
+          if (id.length === 0 || promotionIds.includes(id)) return;
+          if (!evidenceVisible.has(id)) return;
+          promotionIds.push(id);
+        };
+        const aliasExpansionTexts = canonicalized.aliasExpansionTokens
+          .map((token) => stripPossessiveSuffix(token).toLowerCase().trim())
+          .filter((token) => token.length >= 2);
+        const aliasHitIds = aliasExpansionHits
+          .filter((hit) => {
+            if (aliasExpansionTexts.length === 0) return true;
+            const text = this.readEvidenceText(
+              hit.id,
+              evidenceVisible,
+              evidenceTextCache,
+            ).toLowerCase();
+            return aliasExpansionTexts.some((token) => text.includes(token));
+          })
+          .map((hit) => hit.id);
+        for (const id of aliasHitIds) addPromotionId(id);
+        for (const hit of entityPureNeighborHits) addPromotionId(hit.id);
+        for (const hit of entityNeighborhoodHits) addPromotionId(hit.id);
+        if (promotionIds.length > 0) {
+          const topWindow = Math.max(CONTESTED_TOP_WINDOW, 5);
+          const next = promotePriorityEvidence(orderedCandidates, promotionIds, {
+            topWindow,
+            maxPromoted: 2,
+            preserveRankZero: true,
+            protectIds: aliasHitIds,
+          });
+          orderedCandidates = next;
+        }
+      } catch {
+        // Priority protection is a ranking nicety, never a recall error.
+      }
+    }
+
+    // ---- L6: contested sibling protection (authoritative, last word) ----
+    //
+    // Applied after every rerank/coverage/facet pass: whatever those decided,
+    // a live dispute keeps both sides inside the visible top window.
+    if (
+      ablation.contestedSurface !== false &&
+      !longQuery &&
+      contestedSiblingMap.size > 0 &&
+      orderedCandidates.length > 0
+    ) {
+      try {
+        orderedCandidates = protectContestedSiblings(orderedCandidates, contestedSiblingMap, {
+          topWindow: Math.max(CONTESTED_TOP_WINDOW, k),
+          maxProtected: CONTESTED_MAX_PROTECTED,
+          createCandidate: (id, score) =>
+            evidenceVisible.has(id) ? { id, type: "evidence", score } : undefined,
+        });
+        // Bring every marked opposing sibling up to the visible top window:
+        // a dispute with one side already inside must still surface the other
+        // sides (bounded, and the anchor passages are never displaced).
+        const windowIds = orderedCandidates
+          .slice(0, CONTESTED_TOP_WINDOW)
+          .filter((candidate) => candidate.type === "evidence")
+          .map((candidate) => candidate.id);
+        const siblingPriority: string[] = [];
+        const anchorProtect: string[] = [];
+        for (const [anchorId, siblings] of contestedSiblingMap) {
+          if (!windowIds.includes(anchorId)) continue;
+          anchorProtect.push(anchorId);
+          for (const siblingId of siblings) {
+            if (siblingId === anchorId) continue;
+            if (!evidenceVisible.has(siblingId)) continue;
+            if (windowIds.includes(siblingId)) continue;
+            if (!siblingPriority.includes(siblingId)) siblingPriority.push(siblingId);
+          }
+        }
+        if (siblingPriority.length > 0) {
+          orderedCandidates = promotePriorityEvidence(orderedCandidates, siblingPriority, {
+            topWindow: CONTESTED_TOP_WINDOW,
+            maxPromoted: Math.max(CONTESTED_MAX_PROTECTED, 4),
+            preserveRankZero: true,
+            protectIds: anchorProtect,
+          });
+        }
+      } catch {
+        // Contested surface is a ranking nicety, never a recall error.
+      }
+    }
+    recordTraceSnapshot("reranked", {
+      items: orderedCandidates.map((candidate) => ({
+        id: candidate.id,
+        scopeId: scope.id,
+        score: candidate.score,
+      })),
+    });
+    if (
+      (pipeline.fastEvidenceOnly === true ||
+        (pipeline.escalates === true && this.hasEnrichedGraphScaffold(scope.id))) &&
+      orderedCandidates.length >= 5 &&
+      this.hasMaterialTypedGraph(scope.id)
+    ) {
+      try {
+        const seedIds = orderedCandidates
+          .filter((candidate) => candidate.type === "evidence")
+          .slice(0, 3)
+          .map((candidate) => candidate.id);
+        if (seedIds.length > 0) {
+          const links = this.enrichmentStore.listEvidenceLinksFrom(scope.id, seedIds, {
+            limit: 500,
+          });
+          const present = new Set(
+            orderedCandidates.slice(0, 6).map((candidate) => candidate.id),
+          );
+          let bestLink: { id: string; score: number } | undefined;
+          for (const link of links) {
+            if (present.has(link.dstEvidenceId)) continue;
+            if (!evidenceVisible.has(link.dstEvidenceId)) continue;
+            const text = this.readEvidenceText(
+              link.dstEvidenceId,
+              evidenceVisible,
+              evidenceTextCache,
+            );
+            const coverage = queryCoverage(tokens, text);
+            const score = coverage * Math.max(0, link.confidence ?? 0.5);
+            if (coverage >= 0.3 && (bestLink === undefined || score > bestLink.score)) {
+              bestLink = { id: link.dstEvidenceId, score };
+            }
+          }
+          const insertionIndex = Math.min(4, orderedCandidates.length);
+          const displaced = orderedCandidates[insertionIndex];
+          const displacedCoverage =
+            displaced !== undefined && evidenceVisible.has(displaced.id)
+              ? queryCoverage(
+                  tokens,
+                  this.readEvidenceText(displaced.id, evidenceVisible, evidenceTextCache),
+                )
+              : 0;
+          const bestCoverage =
+            bestLink !== undefined && evidenceVisible.has(bestLink.id)
+              ? queryCoverage(
+                  tokens,
+                  this.readEvidenceText(bestLink.id, evidenceVisible, evidenceTextCache),
+                )
+              : 0;
+          if (bestLink !== undefined && bestCoverage > displacedCoverage + 0.22) {
+            const anchorScore = orderedCandidates[Math.max(0, insertionIndex - 1)]?.score ?? 1;
+            const existing = orderedCandidates.find(
+              (candidate) => candidate.id === bestLink!.id,
+            );
+            const remaining = orderedCandidates.filter(
+              (candidate) => candidate.id !== bestLink!.id,
+            );
+            orderedCandidates = [
+              ...remaining.slice(0, insertionIndex),
+              {
+                id: bestLink.id,
+                type: "evidence",
+                score: Math.max(
+                  anchorScore * 0.99,
+                  existing?.score ?? 0,
+                  RRF_MIN_RELEVANCE * 2,
+                ),
+              },
+              ...remaining.slice(insertionIndex),
+            ];
+          }
+        }
+      } catch {
+        // Enriched evidence-link promotion is additive.
+      }
+    }
     const relevant = conformalAbstained
       ? []
       : orderedCandidates.filter(passesRelevanceFloor);
+    // Complementary session/date coverage for structural queries: rank 0 is
+    // pinned; remaining head slots greedily cover unseen sessions, event-date
+    // buckets and topical query facets. Min-max relevance keeps novelty from
+    // displacing a clearly stronger hit. Single-fact lookups pass through.
+    let coverageRelevant = relevant;
+    if (structuralCoverageActive && relevant.length > 2) {
+      try {
+        const poolLimit = Math.min(relevant.length, Math.max(k * 2, 20));
+        const pool = relevant.slice(0, poolLimit);
+        const rawScores = pool.map((candidate) => candidate.score);
+        let minScore = Number.POSITIVE_INFINITY;
+        let maxScore = Number.NEGATIVE_INFINITY;
+        for (const score of rawScores) {
+          if (score < minScore) minScore = score;
+          if (score > maxScore) maxScore = score;
+        }
+        const scoreSpan = maxScore - minScore;
+        const wrappers = pool.map((candidate, index) => {
+          const row =
+            candidate.type === "evidence"
+              ? evidenceVisible.get(candidate.id)
+              : beliefsVisible.get(candidate.id);
+          const content =
+            candidate.type === "evidence"
+              ? this.readEvidenceText(candidate.id, evidenceVisible, evidenceTextCache)
+              : (beliefsVisible.get(candidate.id)?.content ?? "");
+          let sessionId = candidate.id;
+          if (candidate.type === "evidence" && row?.metadata_json) {
+            try {
+              const metadata = JSON.parse(row.metadata_json) as Record<string, unknown>;
+              const rawSession =
+                metadata.sessionId ??
+                metadata.session_id ??
+                metadata.conversationId ??
+                metadata.id;
+              if (typeof rawSession === "string" && rawSession.trim().length > 0) {
+                sessionId = rawSession.trim();
+              }
+            } catch {
+              // Unparseable metadata falls back to the evidence id.
+            }
+          }
+          const anchorMs =
+            candidate.type === "evidence" && row?.valid_at !== null && row?.valid_at !== undefined
+              ? row.valid_at
+              : anchorDate(candidate);
+          const bucket =
+            anchorMs !== undefined && Number.isFinite(anchorMs)
+              ? eventDateBucketFromTimestamp(anchorMs)
+              : undefined;
+          const normalizedScore =
+            scoreSpan > 0 ? ((rawScores[index] ?? 0) - minScore) / scoreSpan : 1;
+          return {
+            id: candidate.id,
+            sessionId,
+            score: normalizedScore,
+            content,
+            ...(anchorMs !== undefined && Number.isFinite(anchorMs)
+              ? { timestampMs: anchorMs }
+              : {}),
+            ...(bucket !== undefined ? { eventDateBucket: bucket } : {}),
+          };
+        });
+        const selected = selectComplementarySessions(wrappers, query, {
+          topK: Math.min(k, pool.length),
+          maxPerSession: 1,
+          diversityLambda: 0.3,
+        });
+        if (selected.length > 0) {
+          const byId = new Map(pool.map((candidate) => [candidate.id, candidate] as const));
+          const selectedSet = new Set(selected.map((entry) => entry.id));
+          const head = selected
+            .map((entry) => byId.get(entry.id))
+            .filter((candidate): candidate is FusedCandidate => candidate !== undefined);
+          if (head.length > 0) {
+            coverageRelevant = [
+              ...head,
+              ...relevant.filter((candidate) => !selectedSet.has(candidate.id)),
+            ];
+          }
+        }
+      } catch {
+        // Coverage selection is a ranking nicety, never a recall error.
+      }
+    }
     // ---- Wave 35A-2: eight-bucket temporal window coverage ----
     //
     // A knowledge-update question ("what is X now", "how did X change") is
@@ -22133,13 +30616,13 @@ export class CortexEngine {
     // slots filled from the untouched score order. Only a multi-result
     // temporal query (`k >= 6`) opens the window; flat, undated or single-day
     // candidate lists pass through unchanged.
-    let windowedRelevant = relevant;
+    let windowedRelevant = coverageRelevant;
     if (
       // Wave 36 prune: opt-in. Eight-bucket coverage is kept and tested, but the
       // live Wave 35 ablation measured a regression at the default mix.
       ablation.timeBuckets === true &&
       k >= DEFAULT_DEDUP_MIN_K &&
-      relevant.length > 1 &&
+      coverageRelevant.length > 1 &&
       hasTemporalCue({
         intent: temporalIntent,
         decompositionKind: decomposition.kind,
@@ -22148,7 +30631,7 @@ export class CortexEngine {
     ) {
       try {
         const temporal = selectWithTemporalCoverage(
-          relevant.map((candidate) => {
+          coverageRelevant.map((candidate) => {
             const anchorMs = anchorDate(candidate);
             return {
               id: candidate.id,
@@ -22162,7 +30645,7 @@ export class CortexEngine {
         );
         if (temporal.gated) {
           const byId = new Map(
-            relevant.map((candidate) => [candidate.id, candidate] as const),
+            coverageRelevant.map((candidate) => [candidate.id, candidate] as const),
           );
           const ordered: FusedCandidate[] = [];
           for (const entry of temporal.order) {
@@ -22172,7 +30655,7 @@ export class CortexEngine {
           const orderedIds = new Set(ordered.map((candidate) => candidate.id));
           windowedRelevant = [
             ...ordered,
-            ...relevant.filter((candidate) => !orderedIds.has(candidate.id)),
+            ...coverageRelevant.filter((candidate) => !orderedIds.has(candidate.id)),
           ];
         }
       } catch {
@@ -22529,8 +31012,17 @@ export class CortexEngine {
        * and one claim would silently disappear. Duplicate *content* only needs
        * canonically equal text: Unicode NFC, case-folded, whitespace-collapsed.
        */
-      const canonicalContentText = (text: string): string =>
-        text.normalize("NFC").toLowerCase().replace(/\s+/gu, " ").trim();
+      const canonicalContentText = (text: string): string => {
+        const cached = CANONICAL_CONTENT_CACHE.get(text);
+        if (cached !== undefined) return cached;
+        const canonical = text.normalize("NFC").toLowerCase().replace(/\s+/gu, " ").trim();
+        if (CANONICAL_CONTENT_CACHE.size >= CANONICAL_CONTENT_CACHE_LIMIT) {
+          const oldest = CANONICAL_CONTENT_CACHE.keys().next().value;
+          if (oldest !== undefined) CANONICAL_CONTENT_CACHE.delete(oldest);
+        }
+        CANONICAL_CONTENT_CACHE.set(text, canonical);
+        return canonical;
+      };
       const exactContentKeyOf = (candidate: FusedCandidate): string => {
         if (candidate.type !== "evidence") return `${candidate.type}:${candidate.id}`;
         const text = this.readEvidenceText(candidate.id, evidenceVisible, evidenceTextCache);
@@ -22740,28 +31232,55 @@ export class CortexEngine {
           const row = beliefsVisible.get(candidate.id);
           if (!row) continue;
           const belief = this.beliefFromRow(row);
-          const citations = this.derivationsForChild(belief.id)
+          const parentEvidenceRows = this.derivationsForChild(belief.id)
             .filter((edge) => edge.parent_type === "evidence")
             .map((edge) => this.getEvidenceRow(edge.parent_id))
-            .filter((evidence): evidence is EvidenceRow => Boolean(evidence))
-            .map((evidence) => {
-              const evRecord = this.evidenceFromRow(evidence);
-              const locator = extractEvidenceLocator({
-                content: evRecord.content ?? "",
-                ...(evRecord.sourceUri ? { sourceUri: evRecord.sourceUri } : {}),
-                sourceClass: evRecord.sourceClass,
-                contentHash: evRecord.contentHash,
-                ...(evRecord.validAt !== undefined ? { validAt: evRecord.validAt } : {}),
-                recordedAt: evRecord.recordedAt,
-                ...(evRecord.metadata ? { metadata: evRecord.metadata } : {}),
-              });
-              return {
-                evidenceId: evidence.id,
-                contentHash: evidence.content_hash,
-                ...(evidence.source_uri ? { sourceUri: evidence.source_uri } : {}),
-                locator,
-              };
+            .filter((evidence): evidence is EvidenceRow => Boolean(evidence));
+          const parentSnapshots: QuoteParentSnapshot[] = parentEvidenceRows.map((evidence) => {
+            const evRecord = this.evidenceFromRow(evidence);
+            return {
+              evidenceId: evidence.id,
+              scopeId: evidence.scope_id,
+              content: evRecord.content,
+              contentHash: evidence.content_hash,
+              active: isEvidenceStatusAlive(evidence.status) && evidence.expired_at === null,
+              ...(evidence.source_uri ? { sourceUri: evidence.source_uri } : {}),
+            };
+          });
+          const projectedCitations = projectVerifiedCitationsForParents(
+            belief.metadata?.quoteBindings ?? belief.metadata?.quotes,
+            parentSnapshots,
+            scope.id,
+          );
+          const parentRowByEvidenceId = new Map(
+            parentEvidenceRows.map((evidence) => [evidence.id, evidence] as const),
+          );
+          const citations = projectedCitations.flatMap((projected) => {
+            const evidence = parentRowByEvidenceId.get(projected.evidenceId);
+            if (evidence === undefined) return [];
+            const evRecord = this.evidenceFromRow(evidence);
+            const locator = extractEvidenceLocator({
+              content: evRecord.content ?? "",
+              ...(evRecord.sourceUri ? { sourceUri: evRecord.sourceUri } : {}),
+              sourceClass: evRecord.sourceClass,
+              contentHash: evRecord.contentHash,
+              ...(evRecord.validAt !== undefined ? { validAt: evRecord.validAt } : {}),
+              recordedAt: evRecord.recordedAt,
+              ...(evRecord.metadata ? { metadata: evRecord.metadata } : {}),
             });
+            return [
+              {
+                evidenceId: projected.evidenceId,
+                contentHash: projected.contentHash,
+                quoteDigest: projected.quoteDigest,
+                ...(projected.sourceUri ? { sourceUri: projected.sourceUri } : {}),
+                ...(projected.quote !== null ? { quote: projected.quote } : {}),
+                verifiedAt: projected.verifiedAt,
+                quoteStatus: projected.status,
+                locator,
+              },
+            ];
+          });
           const alternatives = this.activeBeliefsByClaim(scope.id, belief.claimKey)
             .filter((other) => other.id !== belief.id && other.normalizedContent !== belief.normalizedContent)
             .map((other) => ({
@@ -22889,19 +31408,122 @@ export class CortexEngine {
       // 15k-char sessions returned one session and dropped nine. The packer
       // shares the budget fairly instead: short items stay 100 % verbatim and
       // long items keep a header plus query/quote-anchored windows.
+      recordTraceSnapshot("selected_topk", {
+        items: builtItems.map((item) => ({
+          id: item.id,
+          scopeId: scope.id,
+          score: item.score,
+        })),
+      });
+      // Complete-set-first citation-safe bundle guard: verify the decisive
+      // required quote+locators fit the exact serialized serialization budget
+      // before the fair character packer excerpts optional context.
+      if (ablation.evidenceBundlePack !== false && builtItems.length > 0) {
+        try {
+          const bundleItems: EvidenceBundleItem[] = builtItems.map((item, index) => ({
+            id: item.id,
+            quote: item.content,
+            role: index === 0 ? "decisive_quote" : "supporting_quote",
+            required: index === 0,
+            ...(item.locator !== undefined ? { locator: item.locator } : {}),
+            ...(item.sourceUri !== undefined ? { sourceUri: item.sourceUri } : {}),
+            contentHash: item.contentHash,
+            score: item.score,
+          }));
+          const bundle = packEvidenceBundle(bundleItems, {
+            maxTokens,
+            fence: true,
+            includeOptional: false,
+          });
+          telemetry.evidenceBundleComplete = bundle.complete;
+        } catch {
+          // Bundle accounting is additive; the fair packer still bounds bytes.
+        }
+      }
       const excerptStartedAt = performance.now();
       const packed = packRecallItems(builtItems, {
         query,
         k,
         maxTokens,
         quotesById,
-        fullContent: request.fullContent === true || ablation.fairPacking === false,
+        fullContent:
+          (request.fullContent === true && !structuralCoverageActive) ||
+          ablation.fairPacking === false,
+        evidenceBundlePack: ablation.evidenceBundlePack !== false,
+        locatorsById: new Map(
+          builtItems
+            .filter((item) => item.locator !== undefined)
+            .map((item) => [item.id, item.locator!] as const),
+        ),
+        sourceUriById: new Map(
+          builtItems
+            .filter((item) => item.sourceUri !== undefined)
+            .map((item) => [item.id, item.sourceUri!] as const),
+        ),
+        contentHashById: new Map(
+          builtItems
+            .filter((item) => item.contentHash.length > 0)
+            .map((item) => [item.id, item.contentHash] as const),
+        ),
       });
       phases.excerptMs = roundMs(performance.now() - excerptStartedAt);
       items = packed.items;
       usedTokens = packed.usedTokens;
       excerptedItems = packed.excerptedCount;
+      // Evidence-only projection: exact immutable evidence with verified
+      // locators; derived beliefs and unverified citations are omitted.
+      if (request.evidenceOnly === true && items.length > 0) {
+        const sourceContentById = new Map<string, string>();
+        const evidenceById = new Map<
+          string,
+          {
+            content: string;
+            sourceUri?: string;
+            contentHash?: string;
+            metadata?: Record<string, unknown>;
+          }
+        >();
+        for (const item of items) {
+          if (item.type !== "evidence") continue;
+          const row = evidenceVisible.get(item.id);
+          if (row === undefined) continue;
+          const record = this.evidenceFromRow(row);
+          const fullContent = record.content ?? item.content;
+          sourceContentById.set(item.id, fullContent);
+          evidenceById.set(item.id, {
+            content: fullContent,
+            ...(record.sourceUri !== undefined ? { sourceUri: record.sourceUri } : {}),
+            contentHash: record.contentHash,
+            ...(record.metadata !== undefined ? { metadata: record.metadata } : {}),
+          });
+        }
+        const projected = filterEvidenceOnlyItems(items, {
+          deriveLocator: true,
+          sourceContentById,
+          evidenceById,
+        });
+        if (projected.length !== items.length) {
+          const removed = items.length - projected.length;
+          if (projected.length === 0) {
+            abstained = true;
+            if (telemetry.abstentionReason === undefined) {
+              telemetry.abstentionReason = "insufficient_premise_support";
+            }
+          }
+          items = projected;
+          excerptedItems = Math.max(0, excerptedItems - removed);
+        }
+      }
     }
+    recordTraceSnapshot("packed_serialized", {
+      items: items.map((item) => ({
+        id: item.id,
+        scopeId: scope.id,
+        score: item.score,
+      })),
+      tokensUsed: usedTokens,
+      elapsedMs: phases.excerptMs ?? 0,
+    });
     // W51 final sufficiency on the permitted, packed evidence (after `k`,
     // excerpt/token packing and any source filtering). Safe flags only: a
     // visible conflict or contested standing survives the lexical property
@@ -22945,27 +31567,211 @@ export class CortexEngine {
         if (unseen.size > 0) unseenScopeTokens = unseen;
       }
     }
-    const packedSufficiency = evaluatePackedSufficiency({
-      query,
-      items,
-      conflictVisible,
-      multiHopLikely,
-      bridgedEvidence: tripleEvidenceHits.length > 0,
-      lexicalOnly,
-      ...(aliasSurfaceTerms.length > 0 ? { queryExpansions: aliasSurfaceTerms } : {}),
-      contextMatched: items.some((item) => contextHitIds.has(item.id)),
-      claimKeyMatched: items.some((item) => claimKeyHitIds.has(item.id)),
-      ...(unseenScopeTokens !== undefined ? { unseenScopeTokens } : {}),
-    });
+    const conversationalEvidenceGap =
+      !abstained &&
+      items.length > 0 &&
+      conversationEvidenceGap(
+        query,
+        items.map((item) => item.content),
+      );
+    const sufficiencyItems =
+      items.length > SUFFICIENCY_MAX_ITEMS ? items.slice(0, SUFFICIENCY_MAX_ITEMS) : items;
+    const sufficiencyContextMatched = sufficiencyItems.some((item) => contextHitIds.has(item.id));
+    const sufficiencyClaimKeyMatched = sufficiencyItems.some((item) =>
+      claimKeyHitIds.has(item.id),
+    );
+    let packedSufficiency: ReturnType<typeof evaluatePackedSufficiency> =
+      evaluatePackedSufficiency({
+        query,
+        items: sufficiencyItems,
+        conflictVisible,
+        multiHopLikely,
+        bridgedEvidence: tripleEvidenceHits.length > 0,
+        lexicalOnly,
+        // A ranked-list request (k >= 10) expects multiple matching subjects
+        // for a short keyword query; the ambiguity refusal governs small
+        // single-answer windows (k <= 5) only.
+        ...(k >= 10 ? { allowAmbiguousKeywordList: true } : {}),
+        ...(aliasSurfaceTerms.length > 0 ? { queryExpansions: aliasSurfaceTerms } : {}),
+        contextMatched: sufficiencyContextMatched,
+        claimKeyMatched: sufficiencyClaimKeyMatched,
+        structuralOrderingFrame,
+        ...(evidenceVisible.size + beliefsVisible.size <= SMALL_CORPUS_VISIBLE_ROWS
+          ? { smallCorpus: true }
+          : {}),
+        ...(unseenScopeTokens !== undefined ? { unseenScopeTokens } : {}),
+      });
+    // General declarative-claim relaxation: a scientific/technical claim may
+    // cite a gene/protein acronym, species name or hyphenated symbol that the
+    // supporting abstract spells differently (YAP1 omitted, Tetraspanin-3 vs
+    // "Tetraspanin 3", ComYMV vs the full virus name). When the claim's
+    // property terms are otherwise well covered (>= 50 %), an unresolved
+    // entity-anchor notation mismatch must not discard a grounded passage.
+    // Question-shaped queries and calibrated/neural routes keep strict parity.
+    if (
+      !packedSufficiency.sufficient &&
+      lexicalOnly &&
+      (packedSufficiency.reason === "missing_entity_anchor" ||
+        packedSufficiency.reason === "near_homonym_mismatch")
+    ) {
+      const trimmedQuery = query.trim();
+      const tokenCount = trimmedQuery.match(/[\p{L}\p{N}]+/gu)?.length ?? 0;
+      // A lowercase, punctuation-free word bag is a stripped keyword query,
+      // not a declarative sentence; keep its near-homonym anchor strict.
+      const keywordBagQuery =
+        trimmedQuery === trimmedQuery.toLowerCase() && !/[?？!.,;:]/u.test(trimmedQuery);
+      const declarativeClaim =
+        trimmedQuery.length > 0 &&
+        !keywordBagQuery &&
+        !/[?？]/u.test(trimmedQuery) &&
+        tokenCount >= 4 &&
+        !/^(?:who|what|which|where|when|how|why|compare|summarize|summarise|list|find|explain|describe|wer|was|welche|welcher|welches|wo|wann|wie|warum|ist|sind|gibt)\b/iu.test(
+          trimmedQuery,
+        );
+      const propertyTerms = packedSufficiency.diagnostics?.propertyTerms ?? 0;
+      const propertyTermsMatched = packedSufficiency.diagnostics?.propertyTermsMatched ?? 0;
+      if (
+        declarativeClaim &&
+        propertyTerms > 0 &&
+        propertyTermsMatched / propertyTerms >= 0.5
+      ) {
+        const relaxedDiagnostics = {
+          ...packedSufficiency.diagnostics,
+          outcome: "sufficient" as const,
+        };
+        delete (relaxedDiagnostics as { reason?: string }).reason;
+        packedSufficiency = {
+          sufficient: true,
+          diagnostics: relaxedDiagnostics,
+        };
+      }
+    }
     telemetry.packedSufficiency = packedSufficiency.diagnostics;
-    if (!abstained && !packedSufficiency.sufficient) {
+    // Wave 59 untouched-default profile-conditioned packed sufficiency on the
+    // FINAL packed visible evidence. A caller-supplied calibrated threshold
+    // (above the default floor) keeps the calibrated path separate.
+    let defaultPackedSufficiency: DefaultPackedSufficiencyVerdict | undefined;
+    const questionShapedQuery =
+      /[?？]/u.test(query) ||
+      /\b(what|which|who|whom|whose|when|where|why|how|is|are|was|were|does|do|did|can|could|will|would|should|must|has|have|had|wer|wann|wo|warum|welche|welcher|welches|welchen|welchem|wieso|weshalb|ist|sind|hat|haben|kann|muss|soll|gibt|wie|was)\b/iu.test(
+        query,
+      );
+    const lowercaseSingleScopeKeyword =
+      query === query.toLowerCase() &&
+      !/[?？!.,;:]/u.test(query) &&
+      request.scopeIds === undefined;
+    const defaultDemotionApplies =
+      request.minRelevance !== undefined || lowercaseSingleScopeKeyword;
+    // Default packed sufficiency governs single-answer windows; larger ranked
+    // lists keep their retrieval ranking intact. Normalized lowercase keyword
+    // queries remain eligible up to the ranked-list boundary.
+    const normalizedKeywordQuery =
+      query === query.toLowerCase() && !/[?？!.,;:]/u.test(query);
+    if (
+      ablation.defaultPackedSufficiency !== false &&
+      (k < 10 || (k < 16 && normalizedKeywordQuery)) &&
+      shouldApplyDefaultPackedSufficiency({
+        minRelevance: request.minRelevance,
+      }) &&
+      this.embedder.minCosine === undefined &&
+      !(request.rerank === true && rerankerMode !== "cpu") &&
+      items.length > 0 &&
+      (defaultDemotionApplies ||
+        items.length <= 4 ||
+        request.explain === true ||
+        request.recordTrace === true)
+    ) {
+      try {
+        const defaultProfile: DefaultRetrievalProfile =
+          pipeline.escalates === true || tripleEvidenceHits.length > 0
+            ? "graph_enriched"
+            : calibratedEmbedder
+              ? "dense_neural"
+              : reranked && rerankerMode !== "cpu"
+                ? "hash_neural_rerank"
+                : "hash_cpu";
+        defaultPackedSufficiency = evaluateDefaultPackedSufficiency({
+          query,
+          profile: defaultProfile,
+          items: items.map((item) => ({
+            id: item.id,
+            type: item.type,
+            content: item.content,
+            standing: item.standing,
+            contestedAlternatives: item.contestedAlternatives,
+            derivedFrom: item.derivedFrom,
+            citations: item.citations,
+            sourceUri: item.sourceUri,
+            validAt: item.validAt,
+            invalidAt: item.invalidAt,
+            ...(item.locator !== undefined ? { locator: item.locator } : {}),
+          })),
+          conflictVisible,
+          multiHopLikely,
+          bridgedEvidence: tripleEvidenceHits.length > 0,
+          queryExpansions: aliasSurfaceTerms,
+          ...(k >= 10 ? { allowAmbiguousKeywordList: true } : {}),
+          ...(evidenceVisible.size + beliefsVisible.size <= SMALL_CORPUS_VISIBLE_ROWS
+            ? { smallCorpus: true }
+            : {}),
+          ...(request.asOfValid !== undefined ? { asOfValid: request.asOfValid } : {}),
+          ...(request.asOfRecorded !== undefined ? { now: request.asOfRecorded } : {}),
+        });
+        telemetry.defaultSufficiency = defaultPackedSufficiency.diagnostic;
+      } catch {
+        // Default packed sufficiency is additive; the W51 verdict stands.
+      }
+    }
+    const defaultInsufficient =
+      defaultDemotionApplies && defaultPackedSufficiency?.sufficient === false;
+    // A W51-sufficient packed set that only W59's default sufficiency rejects
+    // for a missing predicate / near-homonym keeps its inspected hop-1 support
+    // visible under `nothing_known` (status stays a strict abstention for
+    // calibrated decisions; `items` preserves the partial bridge evidence).
+    let preservePartialSupportItems = false;
+    if (
+      !abstained &&
+      (conversationalEvidenceGap || !packedSufficiency.sufficient || defaultInsufficient)
+    ) {
+      const packedPropertyTerms = packedSufficiency.diagnostics.propertyTerms;
+      const packedPropertyTermsMatched = packedSufficiency.diagnostics.propertyTermsMatched;
+      const packedSubjectCount = distinctSubjectCount(items);
+      // Preserve inspected partial-support items only when W51 saw a focused
+      // support shape (anchored, claim-key, single-subject bridge, or fully
+      // covered property set); dispersed multi-subject sets stay strict-empty.
+      const focusedPartialSupport =
+        (packedSufficiency.diagnostics.anchorsFound ?? 0) > 0 ||
+        sufficiencyClaimKeyMatched ||
+        (packedSufficiency.partialBridge === true && packedSubjectCount <= 1) ||
+        (packedPropertyTerms > 0 &&
+          packedPropertyTermsMatched === packedPropertyTerms &&
+          packedSubjectCount <= 2);
+      const p59OnlyPredicateDemotion =
+        packedSufficiency.sufficient &&
+        defaultPackedSufficiency !== undefined &&
+        (defaultPackedSufficiency.reasonCode === "insufficient_premise_support" ||
+          defaultPackedSufficiency.reasonCode === "near_homonym_mismatch") &&
+        defaultPackedSufficiency.outcome === "abstain" &&
+        items.length > 0 &&
+        ((request.minRelevance !== undefined && request.minRelevance > 0) ||
+          focusedPartialSupport);
       abstained = true;
       demotedBySufficiency = true;
-      items = [];
-      usedTokens = 0;
-      excerptedItems = 0;
-      if (packedSufficiency.reason !== undefined) {
-        telemetry.abstentionReason = packedSufficiency.reason;
+      if (p59OnlyPredicateDemotion) {
+        preservePartialSupportItems = true;
+      } else {
+        items = [];
+        usedTokens = 0;
+        excerptedItems = 0;
+      }
+      if (conversationalEvidenceGap) {
+        telemetry.abstentionReason = "insufficient_premise_support";
+      } else if (!packedSufficiency.sufficient) {
+        if (packedSufficiency.reason !== undefined) {
+          telemetry.abstentionReason = packedSufficiency.reason;
+        }
+      } else if (defaultPackedSufficiency !== undefined) {
+        telemetry.abstentionReason = defaultPackedSufficiency.reasonCode;
       }
     } else if (!abstained && packedSufficiency.partialBridge === true && items.length > 0) {
       // Honest post-pack score scaling for discoverable partial-bridge (hop-1)
@@ -22995,10 +31801,45 @@ export class CortexEngine {
         score: item.score * scale,
       }));
     }
+    const clarificationNeeded =
+      abstained &&
+      (telemetry.abstentionReason === "ambiguous_query" ||
+        telemetry.abstentionReason === "near_homonym_mismatch")
+        ? clarificationForAmbiguousRefusal(
+            query,
+            sufficiencyItems,
+            packedSufficiency,
+          )
+        : undefined;
     // Wave 39C: the *final* `usedTokens` of this pass, captured for the
     // zero-syscall `promptShareMetrics()` counters (see `notePromptShare`).
     telemetry.promptShare = { tokens: usedTokens, budget: maxTokens };
+    recordTraceSnapshot("sufficiency_gate", {
+      items: items.map((item) => ({
+        id: item.id,
+        scopeId: scope.id,
+        score: item.score,
+        ...(abstained ? { reason: "withheld_by_sufficiency" as const } : {}),
+      })),
+      tokensUsed: usedTokens,
+      withheld: abstained,
+      ...(telemetry.abstentionReason !== undefined
+        ? { reasons: ["withheld_by_sufficiency" as const] }
+        : {}),
+    });
+    const stageTrace = stageRecorder?.toTrace();
+    if (stageTrace !== undefined) telemetry.stageTrace = stageTrace;
 
+    for (const stageName of RECALL_STAGES_FOR_DEADLINE) {
+      if (stageName !== "verify" && !deadlineStages.includes(stageName)) {
+        deadlineStages.push(stageName);
+      }
+    }
+    markDeadlineStage("verify");
+    {
+      const verifyDegraded = degradedStageCheck();
+      if (verifyDegraded !== undefined) return verifyDegraded;
+    }
     const lines = items.map((item) =>
       item.type === "evidence"
         ? `[evidence ${item.id} trust=${item.integrity}] ${item.content}`
@@ -23012,12 +31853,33 @@ export class CortexEngine {
         : {}),
       ...(telemetry.gateRules !== undefined ? { gateRules: telemetry.gateRules } : {}),
       sufficiency: packedSufficiency.diagnostics,
+      ...(clarificationNeeded !== undefined
+        ? { clarificationNeeded }
+        : {}),
+      ...(telemetry.defaultSufficiency !== undefined
+        ? { defaultSufficiency: telemetry.defaultSufficiency }
+        : {}),
+      ...(stageTrace !== undefined ? { stageTrace } : {}),
+      ...(pprSkipped !== undefined ? { pprSkipped } : {}),
+      ...(telemetry.adaptiveRouting !== undefined &&
+      (request.explain === true || request.recordTrace === true)
+        ? { adaptiveRouting: telemetry.adaptiveRouting }
+        : {}),
     };
 
+    const exposeDefaultSufficiency =
+      request.explain === true ||
+      request.recordTrace === true ||
+      request.minRelevance !== undefined ||
+      telemetry.defaultSufficiency?.outcome === "abstain";
     return {
       response: {
         status: abstained ? "nothing_known" : "ok",
-        items: abstained ? [] : items,
+        items: abstained
+          ? preservePartialSupportItems
+            ? items
+            : []
+          : items,
         watchDeltas,
         fencedContext: demotedBySufficiency
           ? ""
@@ -23027,7 +31889,14 @@ export class CortexEngine {
         ...(abstained && telemetry.abstentionReason !== undefined
           ? { abstentionReason: telemetry.abstentionReason }
           : {}),
+        ...(clarificationNeeded !== undefined
+          ? { clarificationNeeded }
+          : {}),
         explanation,
+        ...(stageTrace !== undefined ? { stageTrace } : {}),
+        ...(telemetry.defaultSufficiency !== undefined && exposeDefaultSufficiency
+          ? { defaultSufficiency: telemetry.defaultSufficiency }
+          : {}),
         stats: {
           scopeId: scope.id,
           query,
@@ -23036,8 +31905,8 @@ export class CortexEngine {
           vector: legVector,
           ppr: legPpr,
           fusedCandidates: candidates.length,
-          returned: abstained ? 0 : items.length,
-          abstained,
+          returned: abstained ? (preservePartialSupportItems ? items.length : 0) : items.length,
+          abstained: abstained && !preservePartialSupportItems,
           elapsedMs: this.nowFn() - startedAt,
           reranked,
           rerankMs,
@@ -23053,6 +31922,14 @@ export class CortexEngine {
             : {}),
           ...(telemetry.gateRules !== undefined ? { gateRules: telemetry.gateRules } : {}),
           sufficiency: packedSufficiency.diagnostics,
+          ...(clarificationNeeded !== undefined
+            ? { clarificationNeeded }
+            : {}),
+          ...(telemetry.defaultSufficiency !== undefined
+            ? { defaultSufficiency: telemetry.defaultSufficiency }
+            : {}),
+          ...(stageTrace !== undefined ? { stageTrace } : {}),
+          ...(pprSkipped !== undefined ? { pprSkipped } : {}),
           excerptedItems,
           usedTokens,
           // Wave 39C: the sharp-dense profile this pass selected (attribution
@@ -23084,6 +31961,7 @@ export class CortexEngine {
               this.queryEmbeddingStats.hits > embedHitsAtStart &&
               this.queryEmbeddingStats.misses === embedMissesAtStart,
             rerankCacheHits,
+            ...(pprSkipped !== undefined ? { pprSkipped } : {}),
           },
         },
         instruction: false,
@@ -23106,6 +31984,11 @@ export class CortexEngine {
    */
   /** Broad / aggregation query detection (shared by both diversity passes). */
   private isGlobalQuery(query: string): boolean {
+    // A first-person episodic question ("How much did I raise across all the
+    // charity events?") aggregates the speaker's own sessions, not the corpus
+    // themes; corpus-level community round-robin would replace its matching
+    // sessions with unrelated community heads.
+    if (isFirstPersonPersonal(query)) return false;
     return GLOBAL_QUERY_PATTERN.test(query);
   }
 
@@ -23265,6 +32148,47 @@ export class CortexEngine {
       return false;
     } catch {
       // A missing alias table contributes no cue, never an error.
+      return false;
+    }
+  }
+
+  /**
+   * True when the scope carries a materially enriched typed graph: at least
+   * four non-`co_occurs` typed relations (an extractor upgrades promoted auto
+   * rows in place, so the endpoint id need not be `ent_llm_*`). A sparse graph
+   * (one or two extracted relations on a large corpus) is not enough structure
+   * to replace the calibrated fast window when the decomposer named no hop; a
+   * rich one keeps the escalated graph pass worth its reordering.
+   */
+  /** True when the scope carries Tier D enrichment output (community/facet tables). */
+  private hasEnrichedGraphScaffold(scopeId: string): boolean {
+    if (typeof scopeId !== "string" || scopeId.length === 0) return false;
+    try {
+      const row = this.writeGateway.get<{ present: number }>(
+        `SELECT
+           (SELECT COUNT(*) FROM community_summaries WHERE scope_id = ? LIMIT 1) +
+           (SELECT COUNT(*) FROM claim_facets WHERE scope_id = ? LIMIT 1) AS present`,
+        [scopeId, scopeId],
+      );
+      return Number(row?.present ?? 0) > 0;
+    } catch {
+      return false;
+    }
+  }
+
+  private hasMaterialTypedGraph(scopeId: string): boolean {
+    if (typeof scopeId !== "string" || scopeId.length === 0) return false;
+    try {
+      const rows = this.writeGateway.all<{ id: string }>(
+        `SELECT id FROM relations
+          WHERE scope_id = ?
+            AND LOWER(COALESCE(predicate, '')) NOT IN ('', 'co_occurs')
+          ORDER BY id ASC
+          LIMIT 4`,
+        [scopeId],
+      );
+      return rows.length >= 4;
+    } catch {
       return false;
     }
   }
@@ -24352,26 +33276,46 @@ export class CortexEngine {
     const metadata = belief.metadata_json
       ? (JSON.parse(belief.metadata_json) as Record<string, unknown>)
       : {};
-    const quotes = Array.isArray(metadata.quotes) ? (metadata.quotes as string[]) : [];
     const edges = this.derivationsForChild(beliefId);
+    const evidenceSnapshots: QuoteParentSnapshot[] = [];
+    for (const edge of edges) {
+      if (edge.parent_type !== "evidence") continue;
+      const evidence = this.getEvidenceRow(edge.parent_id);
+      if (!evidence) continue;
+      const content = this.evidenceFromRow(evidence).content;
+      evidenceSnapshots.push({
+        evidenceId: evidence.id,
+        scopeId: evidence.scope_id,
+        content,
+        contentHash: evidence.content_hash,
+        active: isEvidenceStatusAlive(evidence.status) && evidence.expired_at === null,
+        ...(evidence.source_uri ? { sourceUri: evidence.source_uri } : {}),
+      });
+    }
+    const projectedQuotes = projectVerifiedCitationsForParents(
+      metadata.quoteBindings ?? metadata.quotes,
+      evidenceSnapshots,
+      belief.scope_id,
+    );
+    const projectionByEvidence = new Map(
+      projectedQuotes.map((entry) => [entry.evidenceId, entry]),
+    );
     const derivedFrom = edges.map((edge) => {
       if (edge.parent_type === "evidence") {
         const evidence = this.getEvidenceRow(edge.parent_id);
-        const content = evidence ? this.evidenceFromRow(evidence).content : null;
-        const quoteVerified =
-          quotes.length > 0 &&
-          typeof content === "string" &&
-          quotes.every((quote) => content.includes(quote.trim()));
+        const projection = projectionByEvidence.get(edge.parent_id);
+        const quoteVerified = projection?.status === "verified";
         return {
           parentType: "evidence" as const,
           parentId: edge.parent_id,
           edgeStrength: edge.edge_strength,
-          active: Boolean(evidence && isEvidenceStatusAlive(evidence.status)),
+          active: Boolean(evidence && isEvidenceStatusAlive(evidence.status) && evidence.expired_at === null),
           evidence: {
             contentHash: evidence?.content_hash ?? "",
             ...(evidence?.source_uri ? { sourceUri: evidence.source_uri } : {}),
             status: evidence?.status ?? "missing",
             quoteVerified,
+            ...(projection?.quote ? { quote: projection.quote } : {}),
           },
         };
       }
@@ -24572,10 +33516,387 @@ export class CortexEngine {
     });
   }
 
+  // ---- Wave 60 living briefs and compiled-skill invalidation ----
+
+  /**
+   * Registers a compiled skill snapshot with the engine (called by
+   * `compileSkillFromGraph()`); commit-time invalidations mark only dependent
+   * rules stale and zero-LLM reads withhold stale rules while preserving
+   * untouched independent rules byte-for-byte.
+   */
+  registerCompiledSkillArtifact(artifact: CompiledSkillArtifact): void {
+    const bySlug = this.livingBriefArtifacts.get(artifact.scopeId) ?? new Map<string, CompiledSkillArtifact>();
+    bySlug.set(artifact.slug, artifact);
+    this.livingBriefArtifacts.set(artifact.scopeId, bySlug);
+    // A fresh recompile supersedes a previous stale living skill snapshot.
+    const living = this.livingBriefSkills.get(artifact.scopeId);
+    if (living) {
+      const fresh: LivingCompiledSkill = {
+        ...artifact,
+        rules: artifact.rules.map((rule) => ({ ...rule, evidence: rule.evidence.map((e) => ({ ...e })), beliefParents: [...rule.beliefParents] })),
+        freshness: "fresh",
+        staleRuleBeliefIds: [],
+      };
+      living.set(artifact.slug, fresh);
+    }
+  }
+
+  /** Alias kept for callers that describe the action as recording. */
+  recordCompiledSkillArtifact(artifact: CompiledSkillArtifact): void {
+    this.registerCompiledSkillArtifact(artifact);
+  }
+
+  listCompiledSkillArtifacts(scopeId?: string): CompiledSkillArtifact[] {
+    const out: CompiledSkillArtifact[] = [];
+    for (const [scope, bySlug] of this.livingBriefArtifacts.entries()) {
+      if (scopeId !== undefined && scope !== scopeId) continue;
+      for (const artifact of bySlug.values()) out.push(artifact);
+    }
+    return out.sort(
+      (left, right) =>
+        (left.scopeId < right.scopeId ? -1 : left.scopeId > right.scopeId ? 1 : 0) ||
+        (left.slug < right.slug ? -1 : left.slug > right.slug ? 1 : 0),
+    );
+  }
+
+  /** Keeps the living-page snapshot current after create/applyDelta writes. */
+  noteKnowledgePageSnapshot(page: KnowledgePage): void {
+    const bySlug = this.livingBriefPages.get(page.scopeId) ?? new Map<string, KnowledgePage | LivingBriefPage>();
+    bySlug.set(page.slug, page);
+    this.livingBriefPages.set(page.scopeId, bySlug);
+  }
+
+  private hasLivingBriefArtifacts(scopeId: string): boolean {
+    if (
+      (this.livingBriefPages.get(scopeId)?.size ?? 0) > 0 ||
+      (this.livingBriefSkills.get(scopeId)?.size ?? 0) > 0 ||
+      (this.livingBriefArtifacts.get(scopeId)?.size ?? 0) > 0
+    ) {
+      return true;
+    }
+    try {
+      const page = this.writeGateway.get<{ present: number }>(
+        `SELECT 1 AS present FROM beliefs
+         WHERE scope_id = ? AND claim_key LIKE 'page:%'
+           AND standing NOT IN ('retracted', 'superseded') AND expired_at IS NULL
+         LIMIT 1`,
+        [scopeId],
+      );
+      if (page?.present) return true;
+      const state = this.writeGateway.get<{ present: number }>(
+        "SELECT 1 AS present FROM living_brief_state WHERE scope_id = ? LIMIT 1",
+        [scopeId],
+      );
+      if (state?.present) return true;
+    } catch {
+      // Missing additive tables mean no persisted brief state.
+    }
+    return false;
+  }
+
+  private captureLivingBriefArtifacts(scopeId: string): {
+    pages: Array<KnowledgePage | LivingBriefPage>;
+    skills: Array<CompiledSkillArtifact | LivingCompiledSkill>;
+  } {
+    const pagesBySlug = new Map<string, KnowledgePage | LivingBriefPage>();
+    let livePages: KnowledgePage[] = [];
+    try {
+      livePages = listKnowledgePages(this, scopeId);
+    } catch {
+      livePages = [];
+    }
+    for (const page of livePages) pagesBySlug.set(page.slug, page);
+    const storedPages = this.livingBriefPages.get(scopeId);
+    if (storedPages) {
+      for (const [slug, page] of storedPages) pagesBySlug.set(slug, page);
+    }
+    const skills: Array<CompiledSkillArtifact | LivingCompiledSkill> = [];
+    const storedSkills = this.livingBriefSkills.get(scopeId);
+    if (storedSkills && storedSkills.size > 0) {
+      for (const skill of storedSkills.values()) skills.push(skill);
+    } else {
+      for (const artifact of this.livingBriefArtifacts.get(scopeId)?.values() ?? []) {
+        skills.push(artifact);
+      }
+    }
+    return {
+      pages: [...pagesBySlug.values()].sort((a, b) => (a.slug < b.slug ? -1 : a.slug > b.slug ? 1 : 0)),
+      skills: skills.sort((a, b) => (a.slug < b.slug ? -1 : a.slug > b.slug ? 1 : 0)),
+    };
+  }
+
+  private loadPersistedLivingBriefState(scopeId: string): void {
+    try {
+      if (!this.livingBriefPages.has(scopeId) || !this.livingBriefSkills.has(scopeId)) {
+        const row = this.writeGateway.get<{ state_json: string }>(
+          "SELECT state_json FROM living_brief_state WHERE scope_id = ?",
+          [scopeId],
+        );
+        if (row?.state_json) {
+          const parsed = JSON.parse(row.state_json) as {
+            pages?: Array<KnowledgePage | LivingBriefPage>;
+            skills?: Array<LivingCompiledSkill>;
+            erasedIds?: string[];
+          };
+          if (!this.livingBriefPages.has(scopeId) && Array.isArray(parsed.pages)) {
+            const map = new Map<string, KnowledgePage | LivingBriefPage>();
+            for (const page of parsed.pages) map.set(page.slug, page);
+            this.livingBriefPages.set(scopeId, map);
+          }
+          if (!this.livingBriefSkills.has(scopeId) && Array.isArray(parsed.skills)) {
+            const map = new Map<string, LivingCompiledSkill>();
+            for (const skill of parsed.skills) map.set(skill.slug, skill);
+            this.livingBriefSkills.set(scopeId, map);
+          }
+          if (Array.isArray(parsed.erasedIds) && parsed.erasedIds.length > 0) {
+            const set = this.livingBriefErasedIds.get(scopeId) ?? new Set<string>();
+            for (const id of parsed.erasedIds) if (typeof id === "string" && id.length > 0) set.add(id);
+            this.livingBriefErasedIds.set(scopeId, set);
+          }
+        }
+      }
+      if (!this.livingBriefOrders.has(scopeId)) {
+        const orderRow = this.writeGateway.get<{ orders_json: string }>(
+          "SELECT orders_json FROM living_brief_orders WHERE scope_id = ?",
+          [scopeId],
+        );
+        if (orderRow?.orders_json) {
+          const parsed = JSON.parse(orderRow.orders_json) as DeltaRefreshOrder[];
+          if (Array.isArray(parsed)) this.livingBriefOrders.set(scopeId, parsed);
+        }
+      }
+    } catch {
+      // A missing additive table keeps in-memory state authoritative.
+    }
+  }
+
+  private persistLivingBriefState(scopeId: string, now: number): void {
+    try {
+      const pages = [...(this.livingBriefPages.get(scopeId)?.values() ?? [])].sort((a, b) =>
+        a.slug < b.slug ? -1 : a.slug > b.slug ? 1 : 0,
+      );
+      const skills = [...(this.livingBriefSkills.get(scopeId)?.values() ?? [])].sort((a, b) =>
+        a.slug < b.slug ? -1 : a.slug > b.slug ? 1 : 0,
+      );
+      const erasedIds = [...(this.livingBriefErasedIds.get(scopeId) ?? [])].sort();
+      this.writeGateway.run(
+        `INSERT OR REPLACE INTO living_brief_state (scope_id, state_json, updated_at)
+         VALUES (?, ?, ?)`,
+        [scopeId, canonicalize({ pages, skills, erasedIds }), now],
+      );
+      const orders = this.livingBriefOrders.get(scopeId) ?? [];
+      this.writeGateway.run(
+        `INSERT OR REPLACE INTO living_brief_orders (scope_id, orders_json, updated_at)
+         VALUES (?, ?, ?)`,
+        [scopeId, canonicalize(orders), now],
+      );
+    } catch {
+      // Persistence is additive; commit invalidation still survives in memory.
+    }
+  }
+
+  private applyLivingBriefInvalidation(
+    input: LivingBriefInvalidationInput,
+    snapshot?: {
+      pages: Array<KnowledgePage | LivingBriefPage>;
+      skills: Array<CompiledSkillArtifact | LivingCompiledSkill>;
+    },
+  ): LivingBriefInvalidationResult {
+    const scopeId = input.scopeId;
+    this.loadPersistedLivingBriefState(scopeId);
+    const artifacts = snapshot ?? this.captureLivingBriefArtifacts(scopeId);
+    const now = input.now ?? this.nowFn();
+    const changedIds = [...new Set(input.changedIds.filter((id) => typeof id === "string" && id.length > 0))].sort();
+    const changeKind: BriefChangeKind = input.changeKind ?? "changed";
+    const sourceRevisionDigest =
+      input.sourceRevisionDigest ??
+      `commit:${sha256Hex(canonicalize({ scopeId, changeKind, changedIds, now })).slice(0, 24)}`;
+    const plan = planBriefInvalidationOnChange({
+      scopeId,
+      changeKind,
+      changedIds,
+      sourceRevisionDigest,
+      pages: input.pages ?? artifacts.pages,
+      skills: input.skills ?? artifacts.skills,
+    });
+    const existingOrders = input.orders ? [...input.orders] : this.livingBriefOrders.get(scopeId) ?? [];
+    const enqueued = enqueueDeltaRefreshOrders({
+      scopeId,
+      sourceRevisionDigest,
+      plan,
+      existingOrders,
+      now,
+      ...(input.erasedIds !== undefined ? { erasedIds: input.erasedIds } : {}),
+    });
+    const pagesMap = new Map<string, KnowledgePage | LivingBriefPage>();
+    for (const page of plan.pages) pagesMap.set(page.slug, page);
+    this.livingBriefPages.set(scopeId, pagesMap);
+    const skillsMap = new Map<string, LivingCompiledSkill>();
+    for (const skill of plan.skills) skillsMap.set(skill.slug, skill);
+    this.livingBriefSkills.set(scopeId, skillsMap);
+    this.livingBriefOrders.set(scopeId, enqueued.orders);
+    const erased = this.livingBriefErasedIds.get(scopeId) ?? new Set<string>();
+    for (const id of input.erasedIds ?? changedIds) if (typeof id === "string" && id.length > 0) erased.add(id);
+    this.livingBriefErasedIds.set(scopeId, erased);
+    this.persistLivingBriefState(scopeId, now);
+    return {
+      plan,
+      orders: enqueued.orders,
+      enqueued: enqueued.enqueued,
+      requeued: enqueued.requeued,
+      deduplicated: enqueued.deduplicated,
+      cancelled: enqueued.cancelled,
+    };
+  }
+
+  /**
+   * Public commit-time invalidation entry point: plans dependent section/skill
+   * staleness, deduplicates delta refresh orders and persists the living
+   * snapshots. Reads remain zero-LLM / zero-worker.
+   */
+  invalidateLivingBriefs(input: LivingBriefInvalidationInput): LivingBriefInvalidationResult {
+    return this.applyLivingBriefInvalidation(input);
+  }
+
+  /** Alias for callers naming the change by plan. */
+  planAndEnqueueLivingBriefRefresh(input: LivingBriefInvalidationInput): LivingBriefInvalidationResult {
+    return this.applyLivingBriefInvalidation(input);
+  }
+
+  listDeltaRefreshOrders(scopeId?: string): DeltaRefreshOrder[] {
+    const out: DeltaRefreshOrder[] = [];
+    for (const [scope, orders] of this.livingBriefOrders.entries()) {
+      if (scopeId !== undefined && scope !== scopeId) continue;
+      out.push(...orders.map((order) => ({ ...order, affectedIds: [...order.affectedIds] })));
+    }
+    return out.map((order) => ({ ...order, affectedIds: [...order.affectedIds] }));
+  }
+
+  getLivingBriefOrders(scopeId?: string): DeltaRefreshOrder[] {
+    return this.listDeltaRefreshOrders(scopeId);
+  }
+
+  /**
+   * Zero-LLM, zero-worker, zero-write living-brief read. Accepts either
+   * `(scopeId?, options?)` or `(options)`. Stale sections/rules are withheld
+   * with a typed reason; untouched sibling sections keep identical bytes.
+   */
+  readLivingBriefSafe(
+    scopeIdOrOptions?: string | LivingBriefReadOptions,
+    maybeOptions?: LivingBriefReadOptions,
+  ): LivingBriefReadResult {
+    const options: LivingBriefReadOptions =
+      typeof scopeIdOrOptions === "string"
+        ? { ...(maybeOptions ?? {}), scopeId: scopeIdOrOptions }
+        : (scopeIdOrOptions ?? {});
+    const scopeFilter = options.scopeId;
+    const scopes =
+      scopeFilter !== undefined
+        ? [scopeFilter]
+        : [...new Set([
+            ...this.listScopes().map((scope) => scope.id),
+            ...this.livingBriefPages.keys(),
+            ...this.livingBriefSkills.keys(),
+            ...this.livingBriefArtifacts.keys(),
+          ])].sort();
+    const pages: Array<KnowledgePage | LivingBriefPage> = [];
+    const skills: Array<CompiledSkillArtifact | LivingCompiledSkill> = [];
+    const orders: DeltaRefreshOrder[] = [];
+    const erasedIds = new Set<string>(options.erasedIds ?? []);
+    for (const scopeId of scopes) {
+      if (!this.getScope(scopeId)) continue;
+      this.loadPersistedLivingBriefState(scopeId);
+      const providedPages = options.pages?.filter((page) => page.scopeId === scopeId);
+      if (providedPages && providedPages.length > 0) {
+        pages.push(...providedPages);
+      } else {
+        const stored = this.livingBriefPages.get(scopeId);
+        if (stored && stored.size > 0) {
+          pages.push(...stored.values());
+        } else {
+          try {
+            pages.push(...listKnowledgePages(this, scopeId));
+          } catch {
+            // Scope vanished between listing and read.
+          }
+        }
+      }
+      const providedSkills = options.skills?.filter((skill) => skill.scopeId === scopeId);
+      if (providedSkills && providedSkills.length > 0) {
+        skills.push(...providedSkills);
+      } else {
+        const storedSkills = this.livingBriefSkills.get(scopeId);
+        if (storedSkills && storedSkills.size > 0) {
+          skills.push(...storedSkills.values());
+        } else {
+          for (const artifact of this.livingBriefArtifacts.get(scopeId)?.values() ?? []) {
+            skills.push(artifact);
+          }
+        }
+      }
+      const providedOrders = options.orders?.filter((order) => order.scopeId === scopeId);
+      if (providedOrders && providedOrders.length > 0) orders.push(...providedOrders);
+      else orders.push(...(this.livingBriefOrders.get(scopeId) ?? []));
+      for (const id of this.livingBriefErasedIds.get(scopeId) ?? []) erasedIds.add(id);
+    }
+    const repairPaused = options.repairPaused ?? this.isRepairPaused();
+    const input: ReadLivingBriefSafeInput = {
+      ...(scopeFilter !== undefined ? { scopeId: scopeFilter } : {}),
+      pages,
+      skills,
+      orders,
+      erasedIds: [...erasedIds],
+      repairPaused,
+      ...(options.modelConfigured !== undefined ? { modelConfigured: options.modelConfigured } : {}),
+      ...(options.workerAvailable !== undefined ? { workerAvailable: options.workerAvailable } : {}),
+    };
+    return readBriefSafePure(input);
+  }
+
+  /** Alias for callers preferring the plural name. */
+  readLivingBriefs(
+    scopeIdOrOptions?: string | LivingBriefReadOptions,
+    maybeOptions?: LivingBriefReadOptions,
+  ): LivingBriefReadResult {
+    return this.readLivingBriefSafe(scopeIdOrOptions, maybeOptions);
+  }
+
   /** Fast SQL-driven core subgraph (highest-degree entities + real edges between them). */
   graphCore(scopeId: string, options: GraphCoreOptions = {}): GraphCoreResult {
     const scope = this.requireScope(scopeId);
     return queryGraphCore(this.db, scope.id, options);
+  }
+
+  /**
+   * Wave 60 bounded citation-backed proof paths over the persistent projected
+   * code/decision graph and typed ontology/co-occurrence relations.
+   *
+   * Accepts either `(scopeId, options)` or a single object carrying `scopeId`.
+   * Every returned edge cites `{ from, predicate, to, edgeClass, evidenceId,
+   * locator, quote }`; `weak_cooccurrence` never masquerades as a typed or
+   * explicit decision edge and graph inference never grants authority.
+   */
+  findEvidencePaths(
+    scopeIdOrInput: string | (EvidencePathQuery & { scopeId: string }),
+    maybeOptions?: Omit<EvidencePathQuery, "scopeId">,
+  ): ScopeEvidencePathsResult {
+    const scopeId =
+      typeof scopeIdOrInput === "string" ? scopeIdOrInput : scopeIdOrInput.scopeId;
+    const options =
+      typeof scopeIdOrInput === "string"
+        ? (maybeOptions ?? ({} as Omit<EvidencePathQuery, "scopeId">))
+        : scopeIdOrInput;
+    const scope = this.requireScope(scopeId);
+    return queryEvidencePaths(
+      this.db,
+      scope.id,
+      options as EvidencePathQuery,
+      (evidenceId, raw) => {
+        if (raw !== null) return raw;
+        const decoded = this.getEvidence(evidenceId)?.content;
+        return decoded ?? null;
+      },
+    );
   }
 
   /**
@@ -26556,6 +35877,2392 @@ export class CortexEngine {
     this.noteScopeWrite(scopeId);
   }
 
+  // ---- Wave 65 persistent L0–L6 learning lifecycle ----
+
+  private p65EnsureSchema(): void {
+    for (const statement of P65_LEARNING_SCHEMA_STATEMENTS) {
+      this.writeGateway.run(statement);
+    }
+  }
+
+  private readStoredLivePage(scopeId: string, slug: string): LivingPageSnapshot | undefined {
+    try {
+      const row = this.writeGateway.get<{ page_json: string }>(
+        "SELECT page_json FROM p65_living_pages WHERE scope_id = ? AND slug = ?",
+        [scopeId, slug],
+      );
+      if (!row?.page_json) return undefined;
+      const parsed = JSON.parse(row.page_json) as LivingPageSnapshot;
+      return parsed && typeof parsed === "object" && Array.isArray(parsed.blocks)
+        ? parsed
+        : undefined;
+    } catch {
+      return undefined;
+    }
+  }
+
+  private readStoredLivingPages(scopeId: string): LivingPageSnapshot[] {
+    try {
+      return this.writeGateway
+        .all<{ page_json: string }>(
+          "SELECT page_json FROM p65_living_pages WHERE scope_id = ? ORDER BY slug ASC",
+          [scopeId],
+        )
+        .map((row) => {
+          try {
+            return JSON.parse(row.page_json) as LivingPageSnapshot;
+          } catch {
+            return undefined;
+          }
+        })
+        .filter(
+          (page): page is LivingPageSnapshot =>
+            page !== undefined && Array.isArray(page.blocks) && typeof page.slug === "string",
+        );
+    } catch {
+      return [];
+    }
+  }
+
+  private readPresentationFeedbackState(scopeId: string): PresentationFeedbackState {
+    try {
+      const row = this.writeGateway.get<{ state_json: string }>(
+        "SELECT state_json FROM p65_presentation_feedback WHERE scope_id = ?",
+        [scopeId],
+      );
+      if (!row?.state_json) return emptyPresentationFeedbackState();
+      const parsed = JSON.parse(row.state_json) as PresentationFeedbackState;
+      if (
+        parsed &&
+        Array.isArray(parsed.entries) &&
+        Array.isArray(parsed.reviews)
+      ) {
+        return parsed;
+      }
+    } catch {
+      // Missing additive table or malformed row means no feedback yet.
+    }
+    return emptyPresentationFeedbackState();
+  }
+
+  private readStoredOverlayRecords(scopeId?: string): CurationOverlayRecord[] {
+    try {
+      const rows = scopeId !== undefined
+        ? this.writeGateway.all<{ record_json: string }>(
+            "SELECT record_json FROM p65_curation_overlays WHERE scope_id = ? ORDER BY sequence ASC, overlay_id ASC",
+            [scopeId],
+          )
+        : this.writeGateway.all<{ record_json: string }>(
+            "SELECT record_json FROM p65_curation_overlays ORDER BY scope_id ASC, sequence ASC, overlay_id ASC",
+          );
+      const records: CurationOverlayRecord[] = [];
+      for (const row of rows) {
+        try {
+          const parsed = JSON.parse(row.record_json) as CurationOverlayRecord;
+          if (parsed && parsed.schema === CURATION_OVERLAY_SCHEMA) records.push(parsed);
+        } catch {
+          // Ignore malformed additive rows; the ledger remains valid.
+        }
+      }
+      return records;
+    } catch {
+      return [];
+    }
+  }
+
+  private loadCurationLedger(scopeId?: string): CurationOverlayLedger {
+    return CurationOverlayLedger.fromRecords(this.readStoredOverlayRecords(scopeId), {
+      now: () => this.nowFn(),
+      gateway: this.writeGateway,
+    });
+  }
+
+  private readStoredSourceCursors(scopeId: string): PortableSourceCursorRecord[] {
+    try {
+      return this.writeGateway
+        .all<{ record_json: string }>(
+          "SELECT record_json FROM p65_source_cursors WHERE scope_id = ? ORDER BY cursor_id ASC",
+          [scopeId],
+        )
+        .map((row) => {
+          try {
+            return JSON.parse(row.record_json) as PortableSourceCursorRecord;
+          } catch {
+            return undefined;
+          }
+        })
+        .filter((entry): entry is PortableSourceCursorRecord => entry !== undefined);
+    } catch {
+      return [];
+    }
+  }
+
+  private readImportIdMap(scopeId: string): {
+    sourceToTarget: Map<string, string>;
+    targetToSource: Map<string, string>;
+  } {
+    const sourceToTarget = new Map<string, string>();
+    const targetToSource = new Map<string, string>();
+    try {
+      const rows = this.writeGateway.all<{
+        kind: string;
+        source_id: string;
+        target_id: string;
+      }>(
+        "SELECT kind, source_id, target_id FROM p65_import_id_map WHERE scope_id = ?",
+        [scopeId],
+      );
+      for (const row of rows) {
+        sourceToTarget.set(`${row.kind}:${row.source_id}`, row.target_id);
+        targetToSource.set(`${row.kind}:${row.target_id}`, row.source_id);
+      }
+    } catch {
+      // Missing additive map table means no imported-ID remapping yet.
+    }
+    return { sourceToTarget, targetToSource };
+  }
+
+  private p65TargetStateForScope(scopeId: string): PortableArchiveTargetState {
+    const snapshot = this.p65PortableSnapshotForScope(scopeId);
+    const { targetToSource } = this.readImportIdMap(scopeId);
+    const evidence = (snapshot.evidence ?? []).map((raw) => {
+      const record = raw as Record<string, unknown>;
+      const id = typeof record.id === "string" ? record.id : "";
+      const sourceId = targetToSource.get(`evidence:${id}`);
+      return sourceId !== undefined && sourceId !== id
+        ? { ...record, id: sourceId }
+        : record;
+    });
+    const beliefs = (snapshot.beliefs ?? []).map((raw) => {
+      const record = raw as Record<string, unknown>;
+      const id = typeof record.id === "string" ? record.id : "";
+      const sourceId = targetToSource.get(`belief:${id}`);
+      return sourceId !== undefined && sourceId !== id
+        ? { ...record, id: sourceId }
+        : record;
+    });
+    const derivations = (snapshot.derivations ?? []).map((raw) => {
+      const record = raw as Record<string, unknown>;
+      const childId = typeof record.childId === "string" ? record.childId : "";
+      const parentId = typeof record.parentId === "string" ? record.parentId : "";
+      const parentType = record.parentType === "evidence" ? "evidence" : "belief";
+      const sourceChild = targetToSource.get(`belief:${childId}`) ?? childId;
+      const sourceParent =
+        targetToSource.get(`${parentType}:${parentId}`) ?? parentId;
+      return { ...record, childId: sourceChild, parentId: sourceParent };
+    });
+    return {
+      scopeId,
+      evidence: evidence as unknown as PortableArchiveTargetState["evidence"],
+      beliefs: beliefs as unknown as PortableArchiveTargetState["beliefs"],
+      derivations: derivations as unknown as PortableArchiveTargetState["derivations"],
+      tombstones: (snapshot.tombstones ?? []).map((entry) => ({
+        ...(entry as Record<string, unknown>),
+      })) as unknown as PortableArchiveTargetState["tombstones"],
+      curationOverlays: (snapshot.curationOverlays ?? []).map((entry) => ({
+        ...(entry as Record<string, unknown>),
+      })) as unknown as PortableArchiveTargetState["curationOverlays"],
+      feedback: (snapshot.feedback ?? []).map((entry) => ({
+        ...(entry as Record<string, unknown>),
+      })) as unknown as PortableArchiveTargetState["feedback"],
+      livingPages: (snapshot.livingPages ?? []).map((entry) => ({
+        ...(entry as Record<string, unknown>),
+      })) as unknown as PortableArchiveTargetState["livingPages"],
+      sourceCursors: this.readStoredSourceCursors(scopeId),
+    };
+  }
+
+  private readStoredConsolidatedResult(
+    scopeId: string,
+  ): ObservationConsolidationResult | undefined {
+    try {
+      const row = this.writeGateway.get<{ result_json: string }>(
+        "SELECT result_json FROM p65_consolidated_observations WHERE scope_id = ?",
+        [scopeId],
+      );
+      if (!row?.result_json) return undefined;
+      const parsed = JSON.parse(row.result_json) as ObservationConsolidationResult;
+      return parsed && Array.isArray(parsed.observations) ? parsed : undefined;
+    } catch {
+      return undefined;
+    }
+  }
+
+  /**
+   * L0 capture façade: consent-gated, idempotent, model-free session turn
+   * capture written through the single WriteGateway schema path.
+   */
+  captureSessionTurns(
+    requestOrScopeId: SessionCaptureBatchRequest | string,
+    maybeRequestOrOptions?:
+      | SessionCaptureBatchRequest
+      | SessionCaptureBatchRequest["turns"]
+      | SessionCaptureManagerOptions,
+    maybeOptions?: SessionCaptureManagerOptions,
+  ): SessionCaptureOutcome<SessionCaptureBatchResult> {
+    let request: SessionCaptureBatchRequest;
+    let options: SessionCaptureManagerOptions = {};
+    if (typeof requestOrScopeId === "string") {
+      if (Array.isArray(maybeRequestOrOptions)) {
+        const extra = (maybeOptions ?? {}) as SessionCaptureManagerOptions & {
+          consentGranted?: boolean;
+          consent?: { consentGranted?: unknown };
+          retention?: SessionCaptureBatchRequest["retention"];
+        };
+        request = {
+          scopeId: requestOrScopeId,
+          turns: maybeRequestOrOptions as SessionCaptureBatchRequest["turns"],
+          ...(extra.consentGranted !== undefined
+            ? { consentGranted: extra.consentGranted }
+            : {}),
+          ...(extra.consent !== undefined ? { consent: extra.consent } : {}),
+          ...(extra.retention !== undefined ? { retention: extra.retention } : {}),
+        };
+        options = extra;
+      } else if (
+        maybeRequestOrOptions !== undefined &&
+        typeof maybeRequestOrOptions === "object" &&
+        Array.isArray((maybeRequestOrOptions as SessionCaptureBatchRequest).turns)
+      ) {
+        request = {
+          ...(maybeRequestOrOptions as SessionCaptureBatchRequest),
+          scopeId: requestOrScopeId,
+        };
+        options = maybeOptions ?? {};
+      } else {
+        request = {
+          ...((maybeRequestOrOptions as Record<string, unknown> | undefined) ?? {}),
+          scopeId: requestOrScopeId,
+        } as SessionCaptureBatchRequest;
+        options = maybeOptions ?? {};
+      }
+    } else {
+      request = requestOrScopeId;
+      options =
+        maybeRequestOrOptions !== undefined &&
+        typeof maybeRequestOrOptions === "object" &&
+        !Array.isArray(maybeRequestOrOptions)
+          ? (maybeRequestOrOptions as SessionCaptureManagerOptions)
+          : {};
+    }
+    const requestExtras = request as SessionCaptureBatchRequest & {
+      signer?: PrincipalKeypair;
+    };
+    const signer = options.signer ?? requestExtras.signer;
+    const manager = new SessionCaptureManager(this, {
+      now: options.now ?? (() => this.nowFn()),
+      ...(signer !== undefined ? { signer } : {}),
+      ...(options.consentByScope !== undefined
+        ? { consentByScope: options.consentByScope }
+        : {}),
+      ...(options.retention !== undefined
+        ? { retention: options.retention }
+        : request.retention !== undefined
+          ? { retention: request.retention }
+          : {}),
+      ...(options.segmentation !== undefined
+        ? { segmentation: options.segmentation }
+        : {}),
+    });
+    return manager.captureBatch(request);
+  }
+
+  private storedEvidenceForScope(scopeId: string): StoredEvidence[] {
+    return this.listEvidence(scopeId, true, true).map((evidence) => {
+      const root = evidence.metadata?.["evidenceRootId"];
+      return {
+        evidenceId: evidence.id,
+        content: evidence.content,
+        evidenceRootId:
+          typeof root === "string" && root.length > 0
+            ? root
+            : evidence.sourceUri ?? `evidence:${evidence.id}`,
+        principalId: evidence.assertedBy,
+        ...(evidence.sourceUri !== undefined
+          ? { sourceUri: evidence.sourceUri }
+          : {}),
+      };
+    });
+  }
+
+  private deriveObservationCandidates(scopeId: string): ObservationCandidate[] {
+    const evidenceById = new Map(
+      this.listEvidence(scopeId, true, true).map((evidence) => [evidence.id, evidence]),
+    );
+    const candidates: ObservationCandidate[] = [];
+    for (const belief of this.listBeliefs(scopeId)) {
+      const parents = this.derivationsForChild(belief.id).filter(
+        (edge) => edge.parent_type === "evidence",
+      );
+      const sources: NonNullable<ObservationCandidate["sources"]>[number][] = [];
+      for (const parent of parents) {
+        const evidence = evidenceById.get(parent.parent_id) ?? this.getEvidence(parent.parent_id);
+        if (!evidence || typeof evidence.content !== "string") continue;
+        const metadataQuotes = belief.metadata?.["quotes"];
+        let quote = evidence.content;
+        if (Array.isArray(metadataQuotes)) {
+          for (const raw of metadataQuotes) {
+            if (
+              typeof raw === "string" &&
+              raw.length > 0 &&
+              evidence.content.includes(raw)
+            ) {
+              quote = raw;
+              break;
+            }
+          }
+        }
+        if (quote === evidence.content && evidence.content.includes(belief.content)) {
+          quote = belief.content;
+        }
+        const evidenceRootRaw = evidence.metadata?.["evidenceRootId"];
+        const evidenceRootId =
+          typeof evidenceRootRaw === "string" && evidenceRootRaw.length > 0
+            ? evidenceRootRaw
+            : evidence.sourceUri ?? `evidence:${evidence.id}`;
+        sources.push({
+          evidenceId: evidence.id,
+          evidenceRootId,
+          principalId: evidence.assertedBy,
+          quote,
+          ...(evidence.sourceUri !== undefined
+            ? { sourceUri: evidence.sourceUri }
+            : {}),
+          ...(belief.validAt !== undefined ? { validAt: belief.validAt } : {}),
+        });
+      }
+      if (sources.length === 0) continue;
+      const segments = belief.claimKey.split(/[.#:/]+/u).filter((part) => part.length > 0);
+      const subject = segments[0] ?? "scope";
+      const attribute = segments.slice(1).join(".") || belief.claimKey;
+      const rawKind = belief.metadata?.["observationKind"];
+      const kind: ObservationKind =
+        typeof rawKind === "string" &&
+        (["observation", "preference", "profile", "policy"] as const).includes(
+          rawKind as ObservationKind,
+        )
+          ? (rawKind as ObservationKind)
+          : (["observation", "preference", "profile", "policy"] as const).includes(
+                belief.kind as ObservationKind,
+              )
+            ? (belief.kind as ObservationKind)
+            : "observation";
+      const profileTagRaw = belief.metadata?.["profileTag"];
+      const authorityRaw = belief.metadata?.["authority"];
+      candidates.push({
+        scopeId,
+        kind,
+        subject,
+        attribute,
+        value: belief.content,
+        ...(typeof profileTagRaw === "string" ? { profileTag: profileTagRaw } : {}),
+        ...(typeof authorityRaw === "string" ? { authority: authorityRaw } : {}),
+        ...(belief.validAt !== undefined ? { validAt: belief.validAt } : {}),
+        ...(belief.invalidAt !== undefined ? { invalidAt: belief.invalidAt } : {}),
+        ...(belief.metadata?.["approvedByHuman"] === true || belief.standing === "accepted"
+          ? { approvedByHuman: true }
+          : {}),
+        sources,
+        metadata: { beliefId: belief.id, claimKey: belief.claimKey },
+      });
+    }
+    return candidates;
+  }
+
+  /**
+   * L1→L2 consolidation façade: distinct evidence-root/principal anti-inflation
+   * plus an optional quote-verified model refinement seam. Deterministic when
+   * no proposals are supplied; additive persistence never touches signed rows.
+   */
+  consolidateScopeObservations(
+    inputOrScopeId: ConsolidateScopeObservationsInput | string,
+    maybeCandidatesOrInput?:
+      | readonly ObservationCandidate[]
+      | Partial<ConsolidateScopeObservationsInput>,
+    maybeOptionsOrProposals?:
+      | ConsolidationOptions
+      | readonly ModelConsolidationProposal[],
+    maybeOptions?: ConsolidationOptions,
+  ): ObservationConsolidationResult & {
+    model?: VerifiedModelConsolidationResult["model"];
+  } {
+    let input: ConsolidateScopeObservationsInput;
+    if (typeof inputOrScopeId === "string") {
+      if (Array.isArray(maybeCandidatesOrInput)) {
+        const third = maybeOptionsOrProposals;
+        const proposals = Array.isArray(third)
+          ? (third as readonly ModelConsolidationProposal[])
+          : undefined;
+        const options = Array.isArray(third)
+          ? maybeOptions
+          : (third as ConsolidationOptions | undefined);
+        input = {
+          scopeId: inputOrScopeId,
+          candidates: maybeCandidatesOrInput as readonly ObservationCandidate[],
+          ...(proposals !== undefined ? { proposals } : {}),
+          ...(options !== undefined ? { options } : {}),
+        };
+      } else {
+        input = {
+          scopeId: inputOrScopeId,
+          ...((maybeCandidatesOrInput as Partial<ConsolidateScopeObservationsInput> | undefined) ?? {}),
+          ...(maybeOptionsOrProposals !== undefined && !Array.isArray(maybeOptionsOrProposals)
+            ? { options: maybeOptionsOrProposals as ConsolidationOptions }
+            : {}),
+          ...(Array.isArray(maybeOptionsOrProposals)
+            ? { proposals: maybeOptionsOrProposals as readonly ModelConsolidationProposal[] }
+            : {}),
+        };
+      }
+    } else {
+      input = inputOrScopeId;
+    }
+    const scopeId = input.scopeId;
+    if (!scopeId || !this.getScope(scopeId)) {
+      throw new CortexError("scope.not_found", `scope ${String(scopeId)} does not exist`, {
+        scopeId,
+      });
+    }
+    const existingObservations =
+      input.existingObservations ??
+      this.readStoredConsolidatedResult(scopeId)?.observations ??
+      [];
+    const candidates =
+      input.candidates !== undefined
+        ? [...input.candidates]
+        : this.deriveObservationCandidates(scopeId);
+    const options: ConsolidationOptions = {
+      ...(input.options ?? {}),
+      ...(input.minDistinctEvidenceRoots !== undefined
+        ? { minDistinctEvidenceRoots: input.minDistinctEvidenceRoots }
+        : {}),
+      ...(input.minDistinctPrincipals !== undefined
+        ? { minDistinctPrincipals: input.minDistinctPrincipals }
+        : {}),
+    };
+    const deterministic = consolidateObservationsDeterministic(
+      candidates,
+      existingObservations,
+      options,
+    );
+    let result: ObservationConsolidationResult & {
+      model?: VerifiedModelConsolidationResult["model"];
+    } = deterministic;
+    if (input.proposals !== undefined) {
+      const evidence = input.evidence ?? this.storedEvidenceForScope(scopeId);
+      const scopedProposals = input.proposals.map((proposal) => {
+        const raw = proposal as ModelConsolidationProposal & Record<string, unknown>;
+        if (typeof raw.scopeId === "string" && raw.scopeId.trim().length > 0) {
+          return proposal;
+        }
+        const scoped = { ...raw, scopeId };
+        if (Array.isArray(raw.claims)) {
+          scoped.claims = raw.claims.map((claim) =>
+            isRecordLike(claim) &&
+            (typeof claim.scopeId !== "string" || claim.scopeId.trim().length === 0)
+              ? { ...claim, scopeId }
+              : claim,
+          );
+        }
+        if (Array.isArray(raw.observations)) {
+          scoped.observations = raw.observations.map((claim) =>
+            isRecordLike(claim) &&
+            (typeof claim.scopeId !== "string" || claim.scopeId.trim().length === 0)
+              ? { ...claim, scopeId }
+              : claim,
+          );
+        }
+        return scoped;
+      });
+      result = applyVerifiedModelConsolidation({
+        evidence,
+        proposals: scopedProposals,
+        baseResult: deterministic,
+        ...(Object.keys(options).length > 0 ? { options } : {}),
+      });
+    }
+    if (input.persist !== false) {
+      this.p65EnsureSchema();
+      this.writeGateway.run(
+        `INSERT OR REPLACE INTO p65_consolidated_observations
+           (scope_id, result_json, updated_at)
+         VALUES (?, ?, ?)`,
+        [scopeId, canonicalize(result), this.nowFn()],
+      );
+    }
+    return result;
+  }
+
+  /**
+   * L4/L5 delta living-page refresh façade. Collects verified scope
+   * observations by default, preserves untouched blocks byte-for-byte and
+   * persists the snapshot through the WriteGateway.
+   */
+  refreshLivingPage(
+    inputOrScopeId: RefreshLivingPageInput | string,
+    maybeSlugOrOptions?: string | RefreshLivingPageOptions,
+    maybeOptions?: RefreshLivingPageOptions,
+  ): RefreshLivingPageDeltaResult {
+    let input: RefreshLivingPageInput;
+    if (typeof inputOrScopeId === "string") {
+      if (typeof maybeSlugOrOptions !== "string") {
+        throw new CortexError("invalid_request", "refreshLivingPage requires a slug");
+      }
+      input = {
+        ...(maybeOptions ?? {}),
+        scopeId: inputOrScopeId,
+        slug: maybeSlugOrOptions,
+      };
+    } else {
+      input = inputOrScopeId;
+    }
+    const scopeId = input.scopeId;
+    const scope = this.getScope(scopeId);
+    if (!scope) {
+      throw new CortexError("scope.not_found", `scope ${scopeId} does not exist`, { scopeId });
+    }
+    const previous =
+      input.previous !== undefined
+        ? input.previous
+        : this.readStoredLivePage(scopeId, input.slug) ?? null;
+    const observations =
+      input.observations !== undefined
+        ? input.observations
+        : collectLivingPageObservations(this, scopeId, {
+            ...(input.asOfRecorded !== undefined ? { asOfRecorded: input.asOfRecorded } : {}),
+            ...(input.asOfSeq !== undefined ? { asOfSeq: input.asOfSeq } : {}),
+            ...(input.standings !== undefined ? { standings: input.standings } : {}),
+            ...(input.includeBeliefs !== undefined ? { includeBeliefs: input.includeBeliefs } : {}),
+            ...(input.includeEvidence !== undefined ? { includeEvidence: input.includeEvidence } : {}),
+            ...(input.defaultTopic !== undefined ? { defaultTopic: input.defaultTopic } : {}),
+          });
+    const result = refreshLivingPageDelta({
+      scopeId,
+      slug: input.slug,
+      ...(input.title !== undefined ? { title: input.title } : {}),
+      previous,
+      observations,
+      ...(input.snapshotCutoff !== undefined ? { snapshotCutoff: input.snapshotCutoff } : {}),
+      ...(input.now !== undefined ? { now: input.now } : {}),
+      ...(input.sourceRevision !== undefined ? { sourceRevision: input.sourceRevision } : {}),
+      ...(input.allowedStandings !== undefined ? { allowedStandings: input.allowedStandings } : {}),
+      ...(input.derivationEdges !== undefined ? { derivationEdges: input.derivationEdges } : {}),
+      ...(input.activeRefreshToken !== undefined
+        ? { activeRefreshToken: input.activeRefreshToken }
+        : {}),
+      ...(input.triggerToken !== undefined ? { triggerToken: input.triggerToken } : {}),
+      engine: input.engine ?? this,
+    });
+    if (input.persist !== false) {
+      this.p65EnsureSchema();
+      this.writeGateway.run(
+        `INSERT INTO p65_living_pages (scope_id, slug, page_json, updated_at)
+         VALUES (?, ?, ?, ?)
+         ON CONFLICT(scope_id, slug) DO UPDATE SET
+           page_json = excluded.page_json,
+           updated_at = excluded.updated_at`,
+        [scopeId, input.slug, canonicalize(result.page), this.nowFn()],
+      );
+    }
+    return result;
+  }
+
+  /**
+   * L4 correction-aware zero-model read façade. With repair paused, an
+   * invalidated block is immediately replaced by `withheld_pending_repair`
+   * while independent blocks stay byte-identical. Never writes.
+   */
+  readLivingPage(
+    scopeIdOrInput: string | (ReadLivingPageOptions & { scopeId: string; slug: string }),
+    maybeSlugOrOptions?: string | ReadLivingPageOptions,
+    maybeOptions?: ReadLivingPageOptions,
+  ): SafeLivingPageRead {
+    let scopeId: string;
+    let slug: string;
+    let options: ReadLivingPageOptions = {};
+    if (typeof scopeIdOrInput === "string") {
+      scopeId = scopeIdOrInput;
+      if (typeof maybeSlugOrOptions !== "string") {
+        throw new CortexError("invalid_request", "readLivingPage requires a slug");
+      }
+      slug = maybeSlugOrOptions;
+      options = maybeOptions ?? {};
+    } else {
+      scopeId = scopeIdOrInput.scopeId;
+      slug = scopeIdOrInput.slug;
+      options = scopeIdOrInput;
+    }
+    const page = options.page ?? this.readStoredLivePage(scopeId, slug);
+    if (!page) {
+      throw new CortexError(
+        "living.page_not_found",
+        `living page ${slug} not found in scope ${scopeId}`,
+        { scopeId, slug },
+      );
+    }
+    return readLivingPageSafe({
+      page,
+      ...(options.invalidatedIds !== undefined
+        ? { invalidatedIds: options.invalidatedIds }
+        : {}),
+      ...(options.invalidations !== undefined
+        ? { invalidations: options.invalidations }
+        : {}),
+      ...(options.invalidatedRevision !== undefined
+        ? { invalidatedRevision: options.invalidatedRevision }
+        : {}),
+      repairPaused: options.repairPaused ?? this.isRepairPaused(),
+      engine: this,
+      ...(options.procedures !== undefined ? { procedures: options.procedures } : {}),
+    });
+  }
+
+  /**
+   * Pure zero-SQLite-write living-block projection for one scope.
+   *
+   * Reads stored living pages and curation overlays through SELECT-only
+   * helpers (never `p65EnsureSchema`) and projects blocks against live support
+   * liveness, OB-09 value tombstones and active overlays. A scope without
+   * stored living pages yields an empty projection; recall attachment checks
+   * page existence separately so ordinary responses stay byte-identical.
+   */
+  projectScopeLivingBlocks(scopeId: string): LivingRecallProjection {
+    const pages = this.readStoredLivingPages(scopeId);
+    const blocks: StoredLivingBlockInput[] = [];
+    for (const page of pages) {
+      for (const block of page.blocks) {
+        const normalizedValueKeys: string[] = [];
+        const seenKeys = new Set<string>();
+        const addKey = (value: string): void => {
+          const key = normalizeValueKey(value);
+          if (key.length === 0 || seenKeys.has(key)) return;
+          seenKeys.add(key);
+          normalizedValueKeys.push(key);
+        };
+        addKey(block.topic);
+        addKey(block.heading);
+        addKey(block.markdown);
+        for (const citation of block.citations ?? []) addKey(citation.quote);
+        blocks.push({
+          blockId: block.blockId,
+          scopeId: page.scopeId || scopeId,
+          slug: page.slug,
+          heading: block.heading,
+          text: block.markdown,
+          supportIds: [...block.supportIds],
+          normalizedValueKeys,
+          updatedAt: block.updatedAt,
+        });
+      }
+    }
+    const records = this.readStoredOverlayRecords(scopeId);
+    const restoredIds = new Set<string>();
+    for (const record of records) {
+      if (record.kind === "restore" && typeof record.restoresOverlayId === "string") {
+        restoredIds.add(record.restoresOverlayId);
+      }
+    }
+    const overlays: LivingOverlayInput[] = [];
+    for (const record of records) {
+      if (record.kind !== "soft_edit" && record.kind !== "soft_invalidate") continue;
+      if (restoredIds.has(record.id)) continue;
+      overlays.push({
+        targetId: record.targetId,
+        scopeId: record.scopeId,
+        kind: record.kind,
+        ...(record.displayText !== undefined ? { displayText: record.displayText } : {}),
+        sequence: record.sequence,
+        active: true,
+      });
+    }
+    const lookup = {
+      isSupportActive: (id: string, scope: string): boolean => {
+        const evidence = this.getEvidence(id);
+        if (evidence !== undefined) {
+          return (
+            evidence.scopeId === scope &&
+            isEvidenceStatusAlive(evidence.status) &&
+            evidence.expiredAt === undefined
+          );
+        }
+        const belief = this.getBelief(id);
+        if (belief !== undefined) {
+          return (
+            belief.scopeId === scope &&
+            belief.standing !== "retracted" &&
+            belief.standing !== "superseded" &&
+            belief.expiredAt === undefined
+          );
+        }
+        return false;
+      },
+      isValueTombstoned: (normalizedKey: string, scope: string): boolean => {
+        try {
+          return this.writeGateway.findTombstone(scope, normalizedKey) !== undefined;
+        } catch {
+          return false;
+        }
+      },
+    };
+    return projectLivingBlocksReadOnly(blocks, overlays, lookup, {
+      repairPaused: this.isRepairPaused(),
+    });
+  }
+
+  /**
+   * Thin engine facade for live pre-action handoff dependency revalidation.
+   * Uses the caller-supplied oracle, or a default engine-backed live oracle.
+   */
+  revalidateHandoffBeforeAction(
+    envelope: HandoffActionEnvelope,
+    callerPrincipalId: string,
+    oracle?: LiveDependencyOracle,
+  ): PreActionRevalidationResult {
+    const defaultOracle: LiveDependencyOracle = {
+      isScopeAllowed: (principalId, scopeId) => {
+        const normalizedPrincipalId =
+          typeof principalId === "string" ? principalId.trim() : "";
+        if (normalizedPrincipalId.length === 0) return false;
+        const principal = this.getPrincipal(normalizedPrincipalId);
+        if (principal === undefined) return false;
+        const scope = this.getScope(scopeId);
+        if (scope === undefined) return false;
+        let grant: { revoked_at: number | null } | null | undefined;
+        try {
+          grant = this.writeGateway.get<{ revoked_at: number | null }>(
+            "SELECT revoked_at FROM continuity_grants WHERE scope_id = ? AND principal = ?",
+            [scopeId, normalizedPrincipalId],
+          );
+        } catch {
+          grant = undefined;
+        }
+        if (grant !== undefined && grant !== null) {
+          return grant.revoked_at === null;
+        }
+        if (scope.createdBy === normalizedPrincipalId) return true;
+        if (
+          principal.ownerPrincipalId !== undefined &&
+          principal.ownerPrincipalId === scope.createdBy
+        ) {
+          return true;
+        }
+        return scope.createdBy === "system";
+      },
+      currentRevisionForDecision: (scopeId, decisionId) => {
+        const belief =
+          this.getBelief(decisionId) ??
+          this.listBeliefs(scopeId, true).find((entry) => entry.claimKey === decisionId);
+        if (
+          belief &&
+          belief.scopeId === scopeId &&
+          belief.standing !== "retracted" &&
+          belief.standing !== "superseded" &&
+          belief.expiredAt === undefined
+        ) {
+          return `belief:${belief.id}:${belief.seq}:${belief.contentHash}`;
+        }
+        const evidence = this.getEvidence(decisionId);
+        if (
+          evidence &&
+          evidence.scopeId === scopeId &&
+          isEvidenceStatusAlive(evidence.status) &&
+          evidence.expiredAt === undefined
+        ) {
+          return `evidence:${evidence.id}:${evidence.seq}:${evidence.contentHash}:${evidence.status}`;
+        }
+        return null;
+      },
+      isEvidenceActive: (scopeId, evidenceId) => {
+        const evidence = this.getEvidence(evidenceId);
+        return Boolean(
+          evidence &&
+            evidence.scopeId === scopeId &&
+            isEvidenceStatusAlive(evidence.status) &&
+            evidence.expiredAt === undefined,
+        );
+      },
+      isBeliefActive: (scopeId, beliefId) => {
+        const belief = this.getBelief(beliefId);
+        return Boolean(
+          belief &&
+            belief.scopeId === scopeId &&
+            belief.standing !== "retracted" &&
+            belief.standing !== "superseded" &&
+            belief.expiredAt === undefined,
+        );
+      },
+    };
+    return revalidateBeforeAction(envelope, callerPrincipalId, oracle ?? defaultOracle);
+  }
+
+  /** Thin engine facade for governed observation-consolidation standing. */
+  evaluateGovernedObservationCandidate(
+    candidate: GovernedObservationCandidate,
+    policy?: {
+      minDistinctPrincipals?: number;
+      minDistinctEvidenceRoots?: number;
+      requireHumanApproval?: boolean;
+    },
+  ): GovernedStandingDecision {
+    return evaluateGovernedObservation(candidate, policy);
+  }
+
+  /** Read-only persisted presentation feedback state for one scope. */
+  getPresentationFeedbackState(scopeId: string): PresentationFeedbackState {
+    return this.readPresentationFeedbackState(scopeId);
+  }
+
+  /**
+   * Record presentation-only feedback idempotently by
+   * `(scopeId, targetId, principalId, eventKey)`. Never mutates signed
+   * standing, evidence bytes or numeric policy authority.
+   */
+  recordPresentationFeedback(
+    eventOrScope:
+      | PresentationFeedbackEvent
+      | ({ event?: PresentationFeedbackEvent } & Partial<PresentationFeedbackEvent>)
+      | string,
+    maybeOptionsOrEvent?:
+      | PresentationFeedbackEvent
+      | ({ event?: PresentationFeedbackEvent } & Partial<PresentationFeedbackEvent>)
+      | { persist?: boolean },
+    maybeOptions?: { persist?: boolean },
+  ): PresentationFeedbackOutcome {
+    let event: PresentationFeedbackEvent;
+    let persist = maybeOptions?.persist !== false;
+    if (typeof eventOrScope === "string") {
+      const raw = (maybeOptionsOrEvent ?? {}) as Partial<PresentationFeedbackEvent>;
+      event = { ...raw, scopeId: eventOrScope } as PresentationFeedbackEvent;
+      if (maybeOptions?.persist === false) persist = false;
+    } else if (
+      eventOrScope !== null &&
+      typeof eventOrScope === "object" &&
+      "event" in eventOrScope &&
+      eventOrScope.event !== undefined
+    ) {
+      event = eventOrScope.event;
+      const opts = maybeOptionsOrEvent as { persist?: boolean } | undefined;
+      if (opts?.persist === false) persist = false;
+    } else {
+      event = eventOrScope as PresentationFeedbackEvent;
+      const opts = maybeOptionsOrEvent as { persist?: boolean } | undefined;
+      if (opts?.persist === false) persist = false;
+    }
+    const scopeId =
+      typeof event?.scopeId === "string" && event.scopeId.trim().length > 0
+        ? event.scopeId
+        : "";
+    const state = scopeId.length > 0 ? this.readPresentationFeedbackState(scopeId) : emptyPresentationFeedbackState();
+    const outcome = recordPresentationFeedbackPure(state, event);
+    if (outcome.status === "accepted" && persist && scopeId.length > 0) {
+      this.p65EnsureSchema();
+      this.writeGateway.run(
+        `INSERT INTO p65_presentation_feedback (scope_id, state_json, updated_at)
+         VALUES (?, ?, ?)
+         ON CONFLICT(scope_id) DO UPDATE SET
+           state_json = excluded.state_json,
+           updated_at = excluded.updated_at`,
+        [scopeId, canonicalize(outcome.state), this.nowFn()],
+      );
+    }
+    return outcome;
+  }
+
+  /** Explain the bounded presentation-only ranking multiplier (read-only). */
+  presentationFeedbackRanking(
+    queryOrScopeId:
+      | string
+      | { scopeId: string; targetId: string; principalId?: string },
+    targetIdOrOptions?:
+      | string
+      | (PresentationFeedbackMultiplierOptions & { principalId?: string }),
+    maybeOptions?: PresentationFeedbackMultiplierOptions & { principalId?: string },
+  ): PresentationFeedbackRankingExplanation {
+    let query: { scopeId: string; targetId: string; principalId?: string };
+    let options: PresentationFeedbackMultiplierOptions & { principalId?: string } | undefined;
+    if (typeof queryOrScopeId === "string") {
+      const targetId = typeof targetIdOrOptions === "string" ? targetIdOrOptions : "";
+      options =
+        typeof targetIdOrOptions === "object" && targetIdOrOptions !== null
+          ? targetIdOrOptions
+          : maybeOptions;
+      query = {
+        scopeId: queryOrScopeId,
+        targetId,
+        ...(options?.principalId !== undefined ? { principalId: options.principalId } : {}),
+      };
+    } else {
+      query = queryOrScopeId;
+      options =
+        typeof targetIdOrOptions === "object" && targetIdOrOptions !== null
+          ? targetIdOrOptions
+          : maybeOptions;
+    }
+    if (options?.principalId !== undefined && query.principalId === undefined) {
+      query = { ...query, principalId: options.principalId };
+    }
+    const state = this.readPresentationFeedbackState(query.scopeId);
+    return explainFeedbackRanking(
+      state,
+      query,
+      options?.weights !== undefined ? { weights: options.weights } : undefined,
+    );
+  }
+
+  presentationFeedbackMultiplier(
+    queryOrScopeId:
+      | string
+      | { scopeId: string; targetId: string; principalId?: string },
+    targetIdOrOptions?:
+      | string
+      | (PresentationFeedbackMultiplierOptions & { principalId?: string }),
+    maybeOptions?: PresentationFeedbackMultiplierOptions & { principalId?: string },
+  ): number {
+    return this.presentationFeedbackRanking(
+      queryOrScopeId,
+      targetIdOrOptions,
+      maybeOptions,
+    ).multiplier;
+  }
+
+  /**
+   * Resolve a persisted belief/evidence row by target id, content hash or claim
+   * key (including retracted rows) so curation anchor metadata and tombstone
+   * value keys survive reindexing and content omission.
+   */
+  private findPersistedCurationTarget(
+    scopeId: string,
+    query: {
+      targetId?: string;
+      targetType?: CurationTargetType;
+      contentHash?: string;
+      claimKey?: string;
+    },
+  ): CurationRecordDescriptor | undefined {
+    const targetId = query.targetId?.trim();
+    if (targetId) {
+      if (query.targetType === "evidence") {
+        const evidence = this.getEvidence(targetId);
+        if (evidence) return curationRecordFromEvidence(evidence);
+      } else if (query.targetType === "belief") {
+        const belief = this.getBelief(targetId);
+        if (belief) return curationRecordFromBelief(belief);
+      } else {
+        const belief = this.getBelief(targetId);
+        if (belief) return curationRecordFromBelief(belief);
+        const evidence = this.getEvidence(targetId);
+        if (evidence) return curationRecordFromEvidence(evidence);
+      }
+    }
+    if (!scopeId) return undefined;
+    const wantedHash = query.contentHash?.trim();
+    const wantedClaim = query.claimKey?.trim();
+    if (wantedHash && query.targetType !== "evidence") {
+      const belief = this.listBeliefs(scopeId, true).find(
+        (entry) =>
+          entry.contentHash === wantedHash &&
+          (wantedClaim === undefined || entry.claimKey === wantedClaim),
+      );
+      if (belief) return curationRecordFromBelief(belief);
+    }
+    if (wantedHash && query.targetType !== "belief") {
+      const evidence = this.listEvidence(scopeId, true, true).find(
+        (entry) => entry.contentHash === wantedHash,
+      );
+      if (evidence) return curationRecordFromEvidence(evidence);
+    }
+    if (wantedClaim && query.targetType !== "evidence") {
+      const matches = this.listBeliefs(scopeId, true).filter(
+        (entry) => entry.claimKey === wantedClaim,
+      );
+      const belief = matches.length > 0 ? matches[matches.length - 1] : undefined;
+      if (belief) return curationRecordFromBelief(belief);
+    }
+    return undefined;
+  }
+
+  private resolveCurationDescriptor(
+    input: Partial<CurationRecordDescriptor> & {
+      scopeId?: string;
+      targetId?: string;
+      targetType?: CurationTargetType;
+      contentHash?: string;
+      claimKey?: string;
+      content?: string;
+    },
+  ): CurationRecordDescriptor {
+    let targetId = typeof input.targetId === "string" ? input.targetId.trim() : "";
+    let targetType = input.targetType;
+    let scopeId = typeof input.scopeId === "string" ? input.scopeId.trim() : "";
+    const wantedHash =
+      typeof input.contentHash === "string" && input.contentHash.trim().length > 0
+        ? input.contentHash.trim()
+        : undefined;
+    const descriptor = this.findPersistedCurationTarget(scopeId, {
+      ...(targetId.length > 0 ? { targetId } : {}),
+      ...(targetType !== undefined ? { targetType } : {}),
+      ...(wantedHash !== undefined ? { contentHash: wantedHash } : {}),
+      ...(input.claimKey !== undefined ? { claimKey: input.claimKey } : {}),
+    });
+    if (descriptor) {
+      if (scopeId.length === 0) scopeId = descriptor.scopeId;
+      if (targetId.length === 0) targetId = descriptor.targetId;
+      if (targetType === undefined) targetType = descriptor.targetType;
+    }
+    const content =
+      input.content !== undefined
+        ? input.content
+        : descriptor?.content;
+    let contentHash =
+      input.contentHash ??
+      descriptor?.contentHash ??
+      (content !== undefined ? sha256Hex(content) : undefined);
+    let resolvedTargetType = targetType ?? descriptor?.targetType;
+    if (!scopeId) {
+      throw new CortexError("invalid_request", "curation target scopeId is required");
+    }
+    if (!targetId && contentHash !== undefined) {
+      const claimKeyHint = input.claimKey ?? descriptor?.claimKey;
+      resolvedTargetType =
+        resolvedTargetType ?? (claimKeyHint !== undefined ? "belief" : "evidence");
+      targetId = "anchor-only";
+    }
+    if (!targetId) {
+      throw new CortexError("invalid_request", "curation targetId is required");
+    }
+    if (!resolvedTargetType) {
+      throw new CortexError("invalid_request", "curation targetType is required");
+    }
+    if (!contentHash) {
+      contentHash = input.contentHash ?? descriptor?.contentHash;
+    }
+    if (!contentHash) {
+      throw new CortexError("invalid_request", "curation contentHash is required");
+    }
+    const claimKey = input.claimKey ?? descriptor?.claimKey;
+    if (resolvedTargetType === "belief" && !claimKey) {
+      throw new CortexError("invalid_request", "claimKey is required for belief curation targets");
+    }
+    const valueKey =
+      input.valueKey ??
+      descriptor?.valueKey ??
+      (content !== undefined ? normalizeValueKey(content) : undefined);
+    const claimValueKey =
+      input.claimValueKey ??
+      descriptor?.claimValueKey ??
+      (content !== undefined && claimKey !== undefined
+        ? normalizeClaimValueKey(claimKey, content)
+        : undefined);
+    return {
+      scopeId,
+      targetId,
+      targetType: resolvedTargetType,
+      contentHash,
+      ...(claimKey !== undefined ? { claimKey } : {}),
+      ...(content !== undefined ? { content } : {}),
+      ...(valueKey !== undefined ? { valueKey } : {}),
+      ...(claimValueKey !== undefined ? { claimValueKey } : {}),
+    };
+  }
+
+  /**
+   * Apply a reversible presentation overlay (`soft_edit` or `soft_invalidate`)
+   * anchored by scope + target type + content hash + claim key. Returns the
+   * record merged with its current projection; signed records stay untouched.
+   */
+  applyCurationOverlay(input: ApplyCurationOverlayInput): ApplyCurationOverlayResult {
+    const raw = input;
+    const nestedDescriptor = raw.descriptor ?? raw.record ?? raw.target;
+    const nestedEdit = raw.softEdit;
+    const nestedInvalidate = raw.softInvalidate;
+    const mergedInput: Partial<CurationRecordDescriptor> & {
+      scopeId?: string;
+      targetId?: string;
+      targetType?: CurationTargetType;
+      contentHash?: string;
+      claimKey?: string;
+      content?: string;
+    } = {
+      ...(nestedDescriptor ?? {}),
+      ...(typeof raw.scopeId === "string" ? { scopeId: raw.scopeId } : {}),
+      ...(typeof raw.targetId === "string" ? { targetId: raw.targetId } : {}),
+      ...(raw.targetType !== undefined ? { targetType: raw.targetType } : {}),
+      ...(typeof raw.contentHash === "string" ? { contentHash: raw.contentHash } : {}),
+      ...(typeof raw.claimKey === "string" ? { claimKey: raw.claimKey } : {}),
+      ...(typeof raw.content === "string" ? { content: raw.content } : {}),
+    };
+    const descriptor = this.resolveCurationDescriptor(mergedInput);
+    const actionRaw = raw.kind ?? raw.action;
+    let kind: "soft_edit" | "soft_invalidate";
+    if (typeof actionRaw === "string") {
+      const normalized = actionRaw.trim().toLowerCase().replace(/[-\s]/gu, "_");
+      if (normalized === "soft_edit" || normalized === "edit" || normalized === "softedit") {
+        kind = "soft_edit";
+      } else if (
+        normalized === "soft_invalidate" ||
+        normalized === "invalidate" ||
+        normalized === "softinvalidate" ||
+        normalized === "hide"
+      ) {
+        kind = "soft_invalidate";
+      } else {
+        kind = normalized.includes("edit") ? "soft_edit" : "soft_invalidate";
+      }
+    } else if (nestedEdit !== undefined) {
+      kind = "soft_edit";
+    } else if (nestedInvalidate !== undefined) {
+      kind = "soft_invalidate";
+    } else if (
+      raw.originalQuote !== undefined ||
+      raw.displayText !== undefined ||
+      raw.annotation !== undefined
+    ) {
+      kind = "soft_edit";
+    } else {
+      kind = "soft_invalidate";
+    }
+    const principalId =
+      raw.principalId?.trim() ||
+      nestedEdit?.principalId ||
+      nestedInvalidate?.principalId ||
+      this.listPrincipals()[0]?.principalId ||
+      "curator:local";
+    const recordedAt =
+      raw.recordedAt ?? nestedEdit?.recordedAt ?? nestedInvalidate?.recordedAt ?? this.nowFn();
+    const eventKey = raw.eventKey ?? nestedEdit?.eventKey ?? nestedInvalidate?.eventKey;
+    const reason = raw.reason ?? nestedEdit?.reason ?? nestedInvalidate?.reason;
+    const ledger = this.loadCurationLedger(descriptor.scopeId);
+    let record: CurationOverlayRecord;
+    if (kind === "soft_edit") {
+      const displayText =
+        raw.displayText ??
+        raw.annotation ??
+        nestedEdit?.displayText ??
+        nestedEdit?.annotation ??
+        descriptor.content ??
+        raw.originalQuote;
+      const originalQuote =
+        raw.originalQuote ??
+        nestedEdit?.originalQuote ??
+        descriptor.content ??
+        displayText;
+      if (!displayText || !originalQuote) {
+        throw new CortexError(
+          "invalid_request",
+          "soft_edit requires displayText/annotation and originalQuote",
+        );
+      }
+      record = ledger.softEdit({
+        scopeId: descriptor.scopeId,
+        targetId: descriptor.targetId,
+        targetType: descriptor.targetType,
+        contentHash: descriptor.contentHash,
+        ...(descriptor.claimKey !== undefined ? { claimKey: descriptor.claimKey } : {}),
+        ...(descriptor.content !== undefined ? { content: descriptor.content } : {}),
+        principalId,
+        recordedAt,
+        displayText,
+        originalQuote,
+        ...(eventKey !== undefined ? { eventKey } : {}),
+        ...(reason !== undefined ? { reason } : {}),
+      });
+    } else {
+      record = ledger.softInvalidate({
+        scopeId: descriptor.scopeId,
+        targetId: descriptor.targetId,
+        targetType: descriptor.targetType,
+        contentHash: descriptor.contentHash,
+        ...(descriptor.claimKey !== undefined ? { claimKey: descriptor.claimKey } : {}),
+        ...(descriptor.content !== undefined ? { content: descriptor.content } : {}),
+        principalId,
+        recordedAt,
+        reason: reason ?? "soft_invalidate",
+        ...(eventKey !== undefined ? { eventKey } : {}),
+      });
+    }
+    this.p65EnsureSchema();
+    this.writeGateway.run(
+      `INSERT OR REPLACE INTO p65_curation_overlays
+         (scope_id, overlay_id, sequence, record_json, recorded_at)
+       VALUES (?, ?, ?, ?, ?)`,
+      [
+        descriptor.scopeId,
+        record.id,
+        record.sequence,
+        canonicalize(record),
+        record.recordedAt,
+      ],
+    );
+    const projection = ledger.resolveRecord(descriptor, { gateway: this.writeGateway });
+    return {
+      ...record,
+      ...projection,
+      record,
+      projection,
+      applied: true,
+      status: "applied",
+    };
+  }
+
+  /**
+   * Read-only projection of a (possibly reprocessed/reindexed) target through
+   * its anchor-matched overlays and live tombstones.
+   */
+  resolveCurationOverlay(
+    input: Partial<CurationRecordDescriptor> & {
+      scopeId?: string;
+      targetId?: string;
+      targetType?: CurationTargetType;
+      contentHash?: string;
+      claimKey?: string;
+      content?: string;
+    },
+    options: CurationTombstoneCheckOptions = {},
+  ): CurationProjection {
+    const descriptor = this.resolveCurationDescriptor(input);
+    const ledger = this.loadCurationLedger(descriptor.scopeId);
+    return ledger.resolveRecord(descriptor, {
+      gateway: this.writeGateway,
+      ...options,
+    });
+  }
+
+  /** Read-only overlay history for one scope (ordered by sequence). */
+  listCurationOverlays(scopeId?: string): CurationOverlayRecord[] {
+    return this.readStoredOverlayRecords(scopeId);
+  }
+
+  /**
+   * Restore the exact overlay invalidated for a target. Tombstones dominate:
+   * a permanently forgotten target (by target id, value key or claim+value
+   * key) is rejected as `target_tombstoned` with zero ledger writes.
+   */
+  restoreCurationOverlay(
+    inputOrOverlayId: RestoreCurationInput | string,
+    maybeOptionsOrPrincipal?:
+      | Omit<RestoreCurationInput, "overlayId">
+      | string,
+    maybeOptions?: Omit<RestoreCurationInput, "overlayId">,
+  ): CurationRestoreOutcome {
+    let raw: RestoreCurationInput;
+    if (typeof inputOrOverlayId === "string") {
+      if (typeof maybeOptionsOrPrincipal === "string") {
+        raw = {
+          overlayId: inputOrOverlayId,
+          principalId: maybeOptionsOrPrincipal,
+          ...(maybeOptions ?? {}),
+        };
+      } else {
+        const opts = (maybeOptionsOrPrincipal ??
+          {}) as Omit<RestoreCurationInput, "overlayId">;
+        raw = {
+          overlayId: inputOrOverlayId,
+          ...opts,
+          principalId:
+            opts.principalId ||
+            this.listPrincipals()[0]?.principalId ||
+            "curator:local",
+        };
+      }
+    } else {
+      raw = { ...inputOrOverlayId };
+    }
+    if (!raw.principalId || raw.principalId.trim().length === 0) {
+      raw = {
+        ...raw,
+        principalId: this.listPrincipals()[0]?.principalId ?? "curator:local",
+      };
+    }
+    let scopeId = typeof raw.scopeId === "string" && raw.scopeId.trim().length > 0
+      ? raw.scopeId.trim()
+      : undefined;
+    const rawTargetId =
+      typeof raw.targetId === "string" && raw.targetId.trim().length > 0
+        ? raw.targetId.trim()
+        : undefined;
+    const rawHash =
+      typeof raw.contentHash === "string" && raw.contentHash.trim().length > 0
+        ? raw.contentHash.trim()
+        : undefined;
+    const rawClaimKey =
+      typeof raw.claimKey === "string" && raw.claimKey.trim().length > 0
+        ? raw.claimKey.trim()
+        : undefined;
+    if (!scopeId && raw.overlayId !== undefined) {
+      try {
+        const row = this.writeGateway.get<{ scope_id: string }>(
+          "SELECT scope_id FROM p65_curation_overlays WHERE overlay_id = ? LIMIT 1",
+          [raw.overlayId],
+        );
+        if (row?.scope_id) scopeId = row.scope_id;
+      } catch {
+        // Missing additive table; fall back to target resolution below.
+      }
+    }
+    if (!scopeId && rawTargetId !== undefined) {
+      const target = this.getBelief(rawTargetId) ?? this.getEvidence(rawTargetId);
+      if (target?.scopeId) scopeId = target.scopeId;
+    }
+    let content = raw.content ?? raw.value;
+    let resolvedTargetId = rawTargetId;
+    let resolvedTargetType = raw.targetType;
+    let resolvedContentHash = rawHash;
+    let resolvedClaimKey = rawClaimKey;
+    let resolvedValueKey =
+      typeof raw.valueKey === "string" && raw.valueKey.trim().length > 0
+        ? raw.valueKey.trim()
+        : undefined;
+    let resolvedClaimValueKey =
+      typeof raw.claimValueKey === "string" && raw.claimValueKey.trim().length > 0
+        ? raw.claimValueKey.trim()
+        : undefined;
+    const ledger = this.loadCurationLedger(scopeId);
+    let overlayEntry: CurationOverlayRecord | undefined;
+    if (raw.overlayId !== undefined) {
+      overlayEntry = ledger.entries.find((entry) => entry.id === raw.overlayId);
+    }
+    if (overlayEntry !== undefined) {
+      if (!scopeId) scopeId = overlayEntry.scopeId;
+      if (resolvedTargetType === undefined) resolvedTargetType = overlayEntry.targetType;
+      if (resolvedContentHash === undefined) resolvedContentHash = overlayEntry.contentHash;
+      if (resolvedClaimKey === undefined) resolvedClaimKey = overlayEntry.claimKey;
+      if (resolvedValueKey === undefined) resolvedValueKey = overlayEntry.valueKey;
+      if (resolvedClaimValueKey === undefined) {
+        resolvedClaimValueKey = overlayEntry.claimValueKey;
+      }
+    }
+    if (!scopeId && overlayEntry?.scopeId) scopeId = overlayEntry.scopeId;
+    const lookupTargetId = resolvedTargetId ?? overlayEntry?.targetId;
+    const persisted = this.findPersistedCurationTarget(scopeId ?? "", {
+      ...(lookupTargetId !== undefined ? { targetId: lookupTargetId } : {}),
+      ...(resolvedTargetType !== undefined ? { targetType: resolvedTargetType } : {}),
+      ...(resolvedContentHash !== undefined
+        ? { contentHash: resolvedContentHash }
+        : {}),
+      ...(resolvedClaimKey !== undefined ? { claimKey: resolvedClaimKey } : {}),
+    });
+    if (persisted !== undefined) {
+      if (!scopeId) scopeId = persisted.scopeId;
+      if (resolvedTargetId === undefined) resolvedTargetId = persisted.targetId;
+      if (resolvedTargetType === undefined) resolvedTargetType = persisted.targetType;
+      if (resolvedContentHash === undefined) resolvedContentHash = persisted.contentHash;
+      if (resolvedClaimKey === undefined) resolvedClaimKey = persisted.claimKey;
+      if (content === undefined) content = persisted.content;
+    }
+    if (
+      scopeId !== undefined &&
+      (resolvedContentHash !== undefined ||
+        resolvedClaimKey !== undefined ||
+        resolvedTargetId !== undefined)
+    ) {
+      const anchorMatchedEntries = ledger.entries.filter((entry) => {
+        if (entry.scopeId !== scopeId) return false;
+        if (resolvedContentHash === undefined && resolvedClaimKey === undefined) {
+          return resolvedTargetId !== undefined && entry.targetId === resolvedTargetId;
+        }
+        if (
+          resolvedContentHash !== undefined &&
+          entry.contentHash.toLowerCase() !== resolvedContentHash.toLowerCase()
+        ) {
+          return false;
+        }
+        if (
+          resolvedClaimKey !== undefined &&
+          entry.claimKey !== resolvedClaimKey
+        ) {
+          return false;
+        }
+        return true;
+      });
+      const latestOverlay =
+        anchorMatchedEntries[anchorMatchedEntries.length - 1] ?? overlayEntry;
+      if (latestOverlay !== undefined) {
+        if (resolvedTargetType === undefined) resolvedTargetType = latestOverlay.targetType;
+        if (resolvedContentHash === undefined) {
+          resolvedContentHash = latestOverlay.contentHash;
+        }
+        if (resolvedClaimKey === undefined) resolvedClaimKey = latestOverlay.claimKey;
+        if (resolvedValueKey === undefined) resolvedValueKey = latestOverlay.valueKey;
+        if (resolvedClaimValueKey === undefined) {
+          resolvedClaimValueKey = latestOverlay.claimValueKey;
+        }
+        if (content === undefined) {
+          const target =
+            this.getBelief(latestOverlay.targetId) ??
+            this.getEvidence(latestOverlay.targetId);
+          if (
+            target !== undefined &&
+            "content" in target &&
+            typeof target.content === "string"
+          ) {
+            content = target.content;
+          }
+        }
+      }
+    }
+    if (resolvedValueKey === undefined && content !== undefined) {
+      resolvedValueKey = normalizeValueKey(content);
+    }
+    if (
+      resolvedClaimValueKey === undefined &&
+      content !== undefined &&
+      resolvedClaimKey !== undefined
+    ) {
+      resolvedClaimValueKey = normalizeClaimValueKey(resolvedClaimKey, content);
+    }
+    const restoreInput: RestoreCurationInput = {
+      ...raw,
+      ...(scopeId !== undefined ? { scopeId } : {}),
+      ...(resolvedTargetId !== undefined && raw.targetId === undefined
+        ? { targetId: resolvedTargetId }
+        : {}),
+      ...(content !== undefined ? { content } : {}),
+      ...(resolvedContentHash !== undefined && raw.contentHash === undefined
+        ? { contentHash: resolvedContentHash }
+        : {}),
+      ...(resolvedTargetType !== undefined && raw.targetType === undefined
+        ? { targetType: resolvedTargetType }
+        : {}),
+      ...(resolvedClaimKey !== undefined && raw.claimKey === undefined
+        ? { claimKey: resolvedClaimKey }
+        : {}),
+      ...(resolvedValueKey !== undefined && raw.valueKey === undefined
+        ? { valueKey: resolvedValueKey }
+        : {}),
+      ...(resolvedClaimValueKey !== undefined && raw.claimValueKey === undefined
+        ? { claimValueKey: resolvedClaimValueKey }
+        : {}),
+      gateway: this.writeGateway,
+    };
+    const outcome = ledger.restore(restoreInput);
+    if (outcome.status === "restored" || outcome.status === "duplicate") {
+      const record = outcome.record;
+      this.p65EnsureSchema();
+      this.writeGateway.run(
+        `INSERT OR REPLACE INTO p65_curation_overlays
+           (scope_id, overlay_id, sequence, record_json, recorded_at)
+         VALUES (?, ?, ?, ?, ?)`,
+        [
+          record.scopeId,
+          record.id,
+          record.sequence,
+          canonicalize(record),
+          record.recordedAt,
+        ],
+      );
+    }
+    return outcome;
+  }
+
+  private p65PortableSnapshotForScope(
+    scopeId: string,
+    extra: {
+      archiveId?: string;
+      createdAt?: number;
+      exportedAt?: number;
+      sourceCursors?: readonly unknown[];
+    } = {},
+  ): PortableArchiveSnapshot {
+    const evidence = this.listEvidence(scopeId, true, true).map(
+      (record) => ({ ...record }) as Record<string, unknown>,
+    );
+    const beliefs = this.listBeliefs(scopeId, true).map(
+      (record) => ({ ...record }) as Record<string, unknown>,
+    );
+    const derivations = this.writeGateway
+      .all<{
+        child_id: string;
+        parent_type: string;
+        parent_id: string;
+        edge_strength: string;
+        scope_id: string;
+        created_at: number;
+        attached_after_sign: number;
+      }>(
+        `SELECT child_id, parent_type, parent_id, edge_strength, scope_id,
+                created_at, attached_after_sign
+           FROM derivations WHERE scope_id = ?
+          ORDER BY child_id ASC, parent_id ASC`,
+        [scopeId],
+      )
+      .map((row) => ({
+        childId: row.child_id,
+        parentType: row.parent_type,
+        parentId: row.parent_id,
+        edgeStrength: row.edge_strength,
+        scopeId: row.scope_id,
+        createdAt: row.created_at,
+        attachedAfterSign: row.attached_after_sign === 1,
+      }));
+    const tombstones = this.writeGateway.listTombstones(scopeId).map((record) => ({
+      ...record,
+    }));
+    const curationOverlays = this.readStoredOverlayRecords(scopeId).map((record) => ({
+      ...record,
+    }));
+    const feedbackState = this.readPresentationFeedbackState(scopeId);
+    const feedback = feedbackState.entries.map((entry) => {
+      const stableId = `${entry.event.targetId}:${entry.event.principalId}:${entry.event.eventKey}`;
+      return {
+        ...entry.event,
+        id: stableId,
+        eventId: entry.event.eventKey,
+        feedbackKey: entry.key,
+        ...(entry.review !== undefined ? { review: entry.review } : {}),
+      };
+    });
+    const livingPages = this.readStoredLivingPages(scopeId).map((page) => {
+      const sections = page.blocks.map((block) => ({
+        sectionKey: block.blockId,
+        heading: block.heading,
+        order: block.order,
+        body: block.markdown,
+        derivedFromIds: block.supportIds,
+        quotes: block.citations,
+      }));
+      const pageId = `page:${page.slug}`;
+      return {
+        ...page,
+        id: pageId,
+        pageId,
+        sections,
+      };
+    });
+    const sourceCursors =
+      extra.sourceCursors ?? this.readStoredSourceCursors(scopeId);
+    return {
+      scopeId,
+      sourceScopeId: scopeId,
+      ...(extra.archiveId !== undefined ? { archiveId: extra.archiveId } : {}),
+      ...(extra.createdAt !== undefined ? { createdAt: extra.createdAt } : {}),
+      ...(extra.exportedAt !== undefined ? { exportedAt: extra.exportedAt } : {}),
+      evidence,
+      beliefs,
+      derivations,
+      tombstones,
+      curationOverlays,
+      feedback,
+      livingPages,
+      sourceCursors: [...sourceCursors],
+    };
+  }
+
+  /**
+   * L6 export façade: serialize one scope into a sealed, canonical portable
+   * archive (`cortex/portable-archive@1`) with credential-free cursors.
+   */
+  exportPortableScopeArchive(
+    scopeOrInput: string | ExportPortableScopeArchiveInput,
+    maybeOptions?: ExportPortableScopeArchiveOptions,
+  ): PortableArchive {
+    const input: ExportPortableScopeArchiveInput =
+      typeof scopeOrInput === "string"
+        ? { ...(maybeOptions ?? {}), scopeId: scopeOrInput }
+        : scopeOrInput;
+    const scopeId = input.scopeId;
+    if (!scopeId) {
+      throw new CortexError("invalid_request", "exportPortableScopeArchive requires a scopeId");
+    }
+    if (!this.getScope(scopeId)) {
+      throw new CortexError("scope.not_found", `scope ${scopeId} does not exist`, { scopeId });
+    }
+    const snapshot = this.p65PortableSnapshotForScope(scopeId, {
+      ...(input.archiveId !== undefined ? { archiveId: input.archiveId } : {}),
+      ...(input.createdAt !== undefined ? { createdAt: input.createdAt } : {}),
+      exportedAt: input.exportedAt ?? this.nowFn(),
+      ...(input.sourceCursors !== undefined
+        ? { sourceCursors: input.sourceCursors }
+        : {}),
+    });
+    const archive = exportPortableArchive(snapshot);
+    const markdownDir = input.outDir ?? input.markdownDir;
+    if (markdownDir !== undefined) {
+      writePortableArchiveMarkdown(archive, markdownDir);
+    }
+    return archive;
+  }
+
+  private p65PersistTargetState(
+    state: PortableArchiveTargetState,
+    targetScopeId: string,
+  ): void {
+    const now = this.nowFn();
+    if (!this.getScope(targetScopeId)) {
+      this.createScope(
+        { id: targetScopeId, name: `Portable ${targetScopeId}`, kind: "private" },
+      );
+    }
+    this.p65EnsureSchema();
+    const idMap = this.readImportIdMap(targetScopeId).sourceToTarget;
+    const rememberId = (kind: "evidence" | "belief", sourceId: string, targetId: string): void => {
+      idMap.set(`${kind}:${sourceId}`, targetId);
+      this.writeGateway.run(
+        `INSERT OR REPLACE INTO p65_import_id_map (scope_id, kind, source_id, target_id)
+         VALUES (?, ?, ?, ?)`,
+        [targetScopeId, kind, sourceId, targetId],
+      );
+    };
+    const targetIdFor = (kind: "evidence" | "belief", sourceId: string): string =>
+      idMap.get(`${kind}:${sourceId}`) ?? sourceId;
+    this.writeGateway.transaction(() => {
+      // 1. Tombstones dominate: merged target tombstones land before records.
+      for (const raw of state.tombstones ?? []) {
+        const record = raw as Record<string, unknown>;
+        const valueHash =
+          typeof record.valueHash === "string" && record.valueHash.length > 0
+            ? record.valueHash
+            : sha256Hex(String(record.id ?? ""));
+        let id =
+          typeof record.id === "string" && record.id.length > 0
+            ? record.id
+            : `ts_${sha256Hex(`${targetScopeId}:${valueHash}`).slice(0, 24)}`;
+        const idCollision = this.writeGateway.get<{
+          scope_id: string;
+          value_hash: string;
+        }>("SELECT scope_id, value_hash FROM tombstones WHERE id = ?", [id]);
+        if (
+          idCollision &&
+          (idCollision.scope_id !== targetScopeId || idCollision.value_hash !== valueHash)
+        ) {
+          id = `ts_${sha256Hex(`${targetScopeId}:${valueHash}:${id}`).slice(0, 24)}`;
+        }
+        const seq =
+          typeof record.seq === "number" && Number.isFinite(record.seq)
+            ? Math.trunc(record.seq)
+            : this.writeGateway.listTombstones(targetScopeId).length + 1;
+        this.writeGateway.upsertImportedTombstone({
+          id,
+          scopeId: targetScopeId,
+          valueHash,
+          ...(typeof record.targetId === "string"
+            ? {
+                targetId:
+                  targetIdFor("belief", targetIdFor("evidence", record.targetId)),
+              }
+            : {}),
+          reason:
+            typeof record.reason === "string" && record.reason.length > 0
+              ? record.reason
+              : "portable_archive",
+          signedBy:
+            typeof record.signedBy === "string" && record.signedBy.length > 0
+              ? record.signedBy
+              : "portable_archive",
+          signature:
+            typeof record.signature === "string" && record.signature.length > 0
+              ? record.signature
+              : `portable:${id}`,
+          createdAt:
+            typeof record.createdAt === "number" ? record.createdAt : now,
+          seq,
+        });
+      }
+
+      // 2. Evidence records (import new; demote existing tombstoned rows).
+      for (const raw of state.evidence ?? []) {
+        const record = raw as Record<string, unknown>;
+        const id = typeof record.id === "string" ? record.id : "";
+        if (id.length === 0) continue;
+        let storedId = targetIdFor("evidence", id);
+        let existing = this.getEvidenceRow(storedId);
+        if (existing && existing.scope_id !== targetScopeId) {
+          const mapped = idMap.get(`evidence:${id}`);
+          if (mapped !== undefined) {
+            storedId = mapped;
+          } else {
+            storedId = `ev_${sha256Hex(`${targetScopeId}:${id}`).slice(0, 24)}`;
+          }
+          existing = this.getEvidenceRow(storedId);
+        }
+        const wantedStatus =
+          typeof record.status === "string" ? record.status : "active";
+        if (existing && existing.scope_id === targetScopeId) {
+          if (wantedStatus === "retracted" && existing.status === "active") {
+            this.writeGateway.setEvidenceRetracted(storedId, now);
+            this.writeGateway.deleteEvidenceFts(storedId);
+            this.writeGateway.deleteVector(storedId);
+            this.writeGateway.deleteAutoEntityLinksForOwner(storedId);
+          }
+          if (storedId !== id) rememberId("evidence", id, storedId);
+          continue;
+        }
+        const content =
+          typeof record.content === "string" ? record.content : null;
+        const contentHash =
+          typeof record.contentHash === "string" && record.contentHash.length > 0
+            ? record.contentHash
+            : sha256Hex(content ?? "");
+        const recordedAt =
+          typeof record.recordedAt === "number" ? record.recordedAt : now;
+        const evidence: EvidenceRecord = {
+          id: storedId,
+          scopeId: targetScopeId,
+          content,
+          contentHash,
+          ...(typeof record.sourceUri === "string"
+            ? { sourceUri: record.sourceUri }
+            : {}),
+          sourceClass:
+            typeof record.sourceClass === "string" ? record.sourceClass : "portable_archive",
+          recordedBy:
+            typeof record.recordedBy === "string" ? record.recordedBy : "portable_archive",
+          assertedBy:
+            typeof record.assertedBy === "string" ? record.assertedBy : "portable_archive",
+          retrievedAt:
+            typeof record.retrievedAt === "number" ? record.retrievedAt : recordedAt,
+          ...(typeof record.validAt === "number" ? { validAt: record.validAt } : {}),
+          recordedAt,
+          ...(typeof record.expiredAt === "number" ? { expiredAt: record.expiredAt } : {}),
+          status: wantedStatus === "retracted" ? "retracted" : "active",
+          integrity:
+            record.integrity === "trusted_human" ||
+            record.integrity === "verified_internal" ||
+            record.integrity === "agent_derived" ||
+            record.integrity === "untrusted_external"
+              ? record.integrity
+              : "verified_internal",
+          embedderId:
+            typeof record.embedderId === "string" ? record.embedderId : this.embedder.id,
+          dim: typeof record.dim === "number" ? record.dim : this.embedder.dim,
+          cryptoShred: false,
+          ...(typeof record.keyId === "string" ? { keyId: record.keyId } : {}),
+          signature:
+            typeof record.signature === "string" && record.signature.length > 0
+              ? record.signature
+              : `portable:${storedId}`,
+          seq: this.writeGateway.nextSeq("evidence", targetScopeId),
+          ...(record.metadata !== undefined && typeof record.metadata === "object"
+            ? { metadata: record.metadata as Record<string, unknown> }
+            : {}),
+        };
+        this.writeGateway.insertEvidence(evidence, content ?? "", false);
+        if (wantedStatus === "retracted") {
+          this.writeGateway.setEvidenceRetracted(storedId, now);
+          this.writeGateway.deleteEvidenceFts(storedId);
+        }
+        if (storedId !== id) rememberId("evidence", id, storedId);
+      }
+
+      // 3. Belief records (import new; demote existing tombstoned rows).
+      for (const raw of state.beliefs ?? []) {
+        const record = raw as Record<string, unknown>;
+        const id = typeof record.id === "string" ? record.id : "";
+        if (id.length === 0) continue;
+        let storedId = targetIdFor("belief", id);
+        let existing = this.getBeliefRow(storedId);
+        if (existing && existing.scope_id !== targetScopeId) {
+          const mapped = idMap.get(`belief:${id}`);
+          if (mapped !== undefined) {
+            storedId = mapped;
+          } else {
+            storedId = `bl_${sha256Hex(`${targetScopeId}:${id}`).slice(0, 24)}`;
+          }
+          existing = this.getBeliefRow(storedId);
+        }
+        const wantedStanding =
+          typeof record.standing === "string" ? record.standing : "accepted";
+        if (existing && existing.scope_id === targetScopeId) {
+          if (
+            wantedStanding === "retracted" &&
+            existing.standing !== "retracted" &&
+            existing.standing !== "superseded"
+          ) {
+            this.writeGateway.updateBelief(storedId, { standing: "retracted", expiredAt: now });
+            this.writeGateway.deleteBeliefFts(storedId);
+            this.writeGateway.deleteVector(storedId);
+          }
+          if (storedId !== id) rememberId("belief", id, storedId);
+          continue;
+        }
+        const content = typeof record.content === "string" ? record.content : "";
+        const claimKey = typeof record.claimKey === "string" ? record.claimKey : "";
+        const contentHash =
+          typeof record.contentHash === "string" && record.contentHash.length > 0
+            ? record.contentHash
+            : sha256Hex(content);
+        const recordedAt =
+          typeof record.recordedAt === "number" ? record.recordedAt : now;
+        const standing =
+          wantedStanding === "proposed" ||
+          wantedStanding === "corroborated" ||
+          wantedStanding === "accepted" ||
+          wantedStanding === "contested" ||
+          wantedStanding === "superseded" ||
+          wantedStanding === "retracted"
+            ? wantedStanding
+            : "accepted";
+        const belief: BeliefRecord = {
+          id: storedId,
+          scopeId: targetScopeId,
+          kind: (typeof record.kind === "string" ? record.kind : "fact") as BeliefRecord["kind"],
+          claimKey,
+          content,
+          contentHash,
+          normalizedContent: normalizeValueText(content),
+          normalizedClaim: normalizeValueText(claimKey),
+          integrity:
+            record.integrity === "trusted_human" ||
+            record.integrity === "verified_internal" ||
+            record.integrity === "agent_derived" ||
+            record.integrity === "untrusted_external"
+              ? record.integrity
+              : "verified_internal",
+          standing,
+          authorPrincipalId:
+            typeof record.authorPrincipalId === "string"
+              ? record.authorPrincipalId
+              : "portable_archive",
+          ownerPrincipalId:
+            typeof record.ownerPrincipalId === "string"
+              ? record.ownerPrincipalId
+              : "portable_archive",
+          ...(typeof record.builderModel === "string"
+            ? { builderModel: record.builderModel }
+            : {}),
+          ...(typeof record.builderEndpoint === "string"
+            ? { builderEndpoint: record.builderEndpoint }
+            : {}),
+          ...(typeof record.validAt === "number" ? { validAt: record.validAt } : {}),
+          ...(typeof record.invalidAt === "number" ? { invalidAt: record.invalidAt } : {}),
+          recordedAt,
+          ...(typeof record.expiredAt === "number" ? { expiredAt: record.expiredAt } : {}),
+          ...(typeof record.supersededBy === "string"
+            ? { supersededBy: record.supersededBy }
+            : {}),
+          ...(typeof record.supersedesBeliefId === "string"
+            ? { supersedesBeliefId: record.supersedesBeliefId }
+            : {}),
+          payloadHash:
+            typeof record.payloadHash === "string" &&
+            record.payloadHash.length > 0
+              ? record.payloadHash
+              : sha256Hex(`${storedId}:${content}`),
+          signature:
+            typeof record.signature === "string" && record.signature.length > 0
+              ? record.signature
+              : `portable:${storedId}`,
+          seq: this.writeGateway.nextSeq("beliefs", targetScopeId),
+          ...(record.metadata !== undefined && typeof record.metadata === "object"
+            ? { metadata: record.metadata as Record<string, unknown> }
+            : {}),
+        };
+        this.writeGateway.insertBelief(belief);
+        if (storedId !== id) rememberId("belief", id, storedId);
+      }
+
+      // 4. Derivations (idempotent upsert; only when both endpoints exist).
+      for (const raw of state.derivations ?? []) {
+        const record = raw as Record<string, unknown>;
+        const rawChildId = typeof record.childId === "string" ? record.childId : "";
+        const rawParentId = typeof record.parentId === "string" ? record.parentId : "";
+        const parentType =
+          record.parentType === "belief" ? "belief" : "evidence";
+        if (!rawChildId || !rawParentId) continue;
+        const childId = targetIdFor("belief", rawChildId);
+        const parentId = targetIdFor(parentType, rawParentId);
+        const childExists = Boolean(this.getBeliefRow(childId));
+        const parentExists =
+          parentType === "evidence"
+            ? Boolean(this.getEvidenceRow(parentId))
+            : Boolean(this.getBeliefRow(parentId));
+        if (!childExists || !parentExists) continue;
+        this.writeGateway.insertDerivation({
+          childId,
+          parentType,
+          parentId,
+          edgeStrength: record.edgeStrength === "weak" ? "weak" : "strict",
+          scopeId: targetScopeId,
+          createdAt:
+            typeof record.createdAt === "number" ? record.createdAt : now,
+          attachedAfterSign: record.attachedAfterSign === true,
+        });
+      }
+
+      // 5. Additive learning ledgers: overlays, feedback, living pages, cursors.
+      for (const raw of state.curationOverlays ?? []) {
+        const record = raw as Record<string, unknown>;
+        const id =
+          typeof record.id === "string"
+            ? record.id
+            : typeof record.overlayId === "string"
+              ? record.overlayId
+              : "";
+        if (!id) continue;
+        if (record.schema !== CURATION_OVERLAY_SCHEMA) continue;
+        const full = {
+          ...record,
+          scopeId: targetScopeId,
+          ...(typeof record.targetId === "string"
+            ? {
+                targetId: targetIdFor(
+                  record.targetType === "evidence" ? "evidence" : "belief",
+                  record.targetId,
+                ),
+              }
+            : {}),
+        } as CurationOverlayRecord;
+        this.writeGateway.run(
+          `INSERT OR REPLACE INTO p65_curation_overlays
+             (scope_id, overlay_id, sequence, record_json, recorded_at)
+           VALUES (?, ?, ?, ?, ?)`,
+          [
+            targetScopeId,
+            full.id,
+            typeof full.sequence === "number" ? full.sequence : 1,
+            canonicalize(full),
+            typeof full.recordedAt === "number" ? full.recordedAt : now,
+          ],
+        );
+      }
+      let feedbackState = this.readPresentationFeedbackState(targetScopeId);
+      for (const raw of state.feedback ?? []) {
+        const record = raw as Record<string, unknown>;
+        const kind = record.kind;
+        if (
+          kind !== "used" &&
+          kind !== "known" &&
+          kind !== "irrelevant" &&
+          kind !== "outdated"
+        ) {
+          continue;
+        }
+        const eventKey =
+          typeof record.eventKey === "string" && record.eventKey.length > 0
+            ? record.eventKey
+            : typeof record.eventId === "string"
+              ? record.eventId
+              : typeof record.id === "string"
+                ? record.id
+                : "";
+        const targetId =
+          typeof record.targetId === "string" ? record.targetId : "";
+        if (!eventKey || !targetId) continue;
+        const outcome = recordPresentationFeedbackPure(feedbackState, {
+          scopeId: targetScopeId,
+          targetId,
+          principalId:
+            typeof record.principalId === "string" && record.principalId.length > 0
+              ? record.principalId
+              : typeof record.actor === "string" && record.actor.length > 0
+                ? record.actor
+                : "portable_archive",
+          eventKey,
+          kind,
+          recordedAt:
+            typeof record.recordedAt === "number" ? record.recordedAt : now,
+          ...(record.targetType === "belief" || record.targetType === "evidence"
+            ? { targetType: record.targetType }
+            : {}),
+          ...(typeof record.note === "string" ? { note: record.note } : {}),
+        });
+        if (outcome.status === "accepted") feedbackState = outcome.state;
+      }
+      if (feedbackState.entries.length > 0) {
+        this.writeGateway.run(
+          `INSERT INTO p65_presentation_feedback (scope_id, state_json, updated_at)
+           VALUES (?, ?, ?)
+           ON CONFLICT(scope_id) DO UPDATE SET
+             state_json = excluded.state_json,
+             updated_at = excluded.updated_at`,
+          [targetScopeId, canonicalize(feedbackState), now],
+        );
+      }
+      for (const raw of state.livingPages ?? []) {
+        const record = raw as Record<string, unknown>;
+        const slug =
+          typeof record.slug === "string" && record.slug.length > 0
+            ? record.slug
+            : typeof record.id === "string"
+              ? record.id
+              : "";
+        if (!slug) continue;
+        const page = {
+          ...record,
+          scopeId: targetScopeId,
+          schema:
+            typeof record.schema === "string"
+              ? record.schema
+              : "cortex/living-page@1",
+          slug,
+        };
+        this.writeGateway.run(
+          `INSERT INTO p65_living_pages (scope_id, slug, page_json, updated_at)
+           VALUES (?, ?, ?, ?)
+           ON CONFLICT(scope_id, slug) DO UPDATE SET
+             page_json = excluded.page_json,
+             updated_at = excluded.updated_at`,
+          [targetScopeId, slug, canonicalize(page), now],
+        );
+      }
+      for (const raw of state.sourceCursors ?? []) {
+        const record = raw as Record<string, unknown>;
+        const id =
+          typeof record.id === "string"
+            ? record.id
+            : typeof record.cursorId === "string"
+              ? record.cursorId
+              : "";
+        if (!id) continue;
+        this.writeGateway.run(
+          `INSERT OR REPLACE INTO p65_source_cursors
+             (scope_id, cursor_id, record_json, updated_at)
+           VALUES (?, ?, ?, ?)`,
+          [
+            targetScopeId,
+            id,
+            canonicalize({ ...record, scopeId: targetScopeId, requiresRebind: true }),
+            now,
+          ],
+        );
+      }
+    });
+    this.noteScopeWrite(targetScopeId);
+  }
+
+  /**
+   * L6 apply façade: validate an archive, support an idempotent dry-run and a
+   * real isolated-scope `--apply` through the WriteGateway (tombstones first),
+   * and optionally project a neutral Markdown + OKF v0.2 bundle.
+   */
+  applyPortableScopeArchive(
+    archiveInput: PortableArchive | Record<string, unknown> | string,
+    optionsOrScopeId?:
+      | ApplyPortableScopeArchiveOptions
+      | string,
+    maybeOptions?: ApplyPortableScopeArchiveOptions,
+  ): PortableScopeArchiveApplyResult {
+    const options: ApplyPortableScopeArchiveOptions =
+      typeof optionsOrScopeId === "string"
+        ? { ...(maybeOptions ?? {}), targetScopeId: optionsOrScopeId }
+        : (optionsOrScopeId ?? {});
+    const parsedForTarget = parsePortableArchive(
+      archiveInput as PortableArchive | Record<string, unknown> | string,
+    );
+    const requestedTarget =
+      options.targetScopeId ?? options.scopeId;
+    const targetScopeId =
+      requestedTarget ??
+      derivePortableTargetScopeId(parsedForTarget);
+    const dryRun =
+      options.dryRun !== undefined
+        ? options.dryRun === true
+        : options.apply === true
+          ? false
+          : true;
+    const targetState: PortableArchiveTargetState = this.getScope(targetScopeId)
+      ? this.p65TargetStateForScope(targetScopeId)
+      : {
+          scopeId: targetScopeId,
+          evidence: [],
+          beliefs: [],
+          derivations: [],
+          tombstones: [],
+          curationOverlays: [],
+          feedback: [],
+          livingPages: [],
+          sourceCursors: [],
+        };
+    const applyOptions: PortableArchiveApplyOptions = {
+      targetScopeId,
+      dryRun,
+      rollbackOnError: options.rollbackOnError !== false,
+      throwOnError: options.throwOnError !== false,
+    };
+    const result = applyPortableArchive(archiveInput, targetState, applyOptions);
+    if (!dryRun && result.ok && result.applied) {
+      this.p65PersistTargetState(targetState, targetScopeId);
+      result.state = targetState;
+    }
+    const output: PortableScopeArchiveApplyResult = {
+      ...result,
+      archive: parsePortableArchive(archiveInput) as unknown as PortableArchive,
+    };
+    const markdownDir = options.outDir ?? options.markdownDir;
+    if (options.markdown === true || markdownDir !== undefined) {
+      const bundle = projectArchiveToMarkdown(
+        archiveInput as PortableArchive | Record<string, unknown> | string,
+      );
+      output.markdown = bundle;
+      if (markdownDir !== undefined) {
+        output.markdownOutDir = markdownDir;
+        const files = writePortableArchiveMarkdown(
+          archiveInput as PortableArchive | Record<string, unknown> | string,
+          markdownDir,
+        );
+        output.markdownFiles = files;
+      } else {
+        output.markdownFiles = Object.keys(bundle).sort();
+      }
+    }
+    return output;
+  }
+
+  // ---- Wave 81 procedure efficacy and retirement ----
+
+  private p81EnsureSchema(): void {
+    for (const statement of P81_PROCEDURE_SCHEMA_STATEMENTS) {
+      this.writeGateway.run(statement);
+    }
+  }
+
+  private p81TableExists(
+    table: "p81_procedure_outcomes" | "p81_procedure_retirements",
+  ): boolean {
+    try {
+      const row = this.writeGateway.get<{ name: string }>(
+        "SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?",
+        [table],
+      );
+      return typeof row?.name === "string";
+    } catch {
+      return false;
+    }
+  }
+
+  private p81AuditSigner(signer?: PrincipalKeypair): PrincipalKeypair | undefined {
+    return signer ?? this.writeGateway.listPrincipals()[0];
+  }
+
+  /**
+   * Record a minimal consented procedure outcome through the WriteGateway.
+   *
+   * Refused, revoked and out-of-scope consent decisions return immediately
+   * with zero SQLite writes. Consented records persist idempotently by
+   * `(scopeId, eventKey)` and never retain `rawTranscript`.
+   */
+  recordProcedureOutcome(
+    input: Parameters<typeof recordMinimalConsentedOutcome>[0],
+    signer?: PrincipalKeypair,
+  ): OutcomeConsentDecision {
+    const decision = recordMinimalConsentedOutcome(input);
+    if (!decision.allowed || !decision.record) return decision;
+    const record = decision.record;
+    this.p81EnsureSchema();
+    this.writeGateway.transaction(() => {
+      const inserted = this.writeGateway.run(
+        `INSERT OR IGNORE INTO p81_procedure_outcomes
+         (scope_id, event_key, procedure_id, version, outcome, record_json, recorded_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?)`,
+        [
+          record.scopeId,
+          record.eventKey,
+          record.procedureId,
+          record.version,
+          record.outcome,
+          canonicalize(record),
+          record.recordedAtMs,
+        ],
+      );
+      const auditSigner = this.p81AuditSigner(signer);
+      if (inserted.changes > 0 && auditSigner) {
+        this.writeGateway.appendAudit(auditSigner, {
+          scopeId: record.scopeId,
+          entryType: "procedure.outcome",
+          targetId: record.eventKey,
+          payloadHash: sha256Hex(canonicalize(record)),
+          metadata: {
+            eventKey: record.eventKey,
+            scopeId: record.scopeId,
+            procedureId: record.procedureId,
+            version: record.version,
+            outcome: record.outcome,
+            transcriptRetained: record.transcriptRetained,
+            recordedAtMs: record.recordedAtMs,
+          },
+          createdAt: record.recordedAtMs,
+        });
+      }
+    });
+    return decision;
+  }
+
+  /**
+   * Append a procedure retirement/review trigger event idempotently by eventId
+   * through the WriteGateway.
+   */
+  recordProcedureRetirementEvent(
+    event: RetirementTriggerEvent,
+    signer?: PrincipalKeypair,
+  ): { recorded: boolean; eventId: string } {
+    this.p81EnsureSchema();
+    const storedEvent: RetirementTriggerEvent = {
+      eventId: event.eventId,
+      kind: event.kind,
+      recordedAtMs: event.recordedAtMs,
+      ...(event.procedureId !== undefined ? { procedureId: event.procedureId } : {}),
+      ...(event.sourceId !== undefined ? { sourceId: event.sourceId } : {}),
+      ...(event.reviewedReactivationEvidenceId !== undefined
+        ? { reviewedReactivationEvidenceId: event.reviewedReactivationEvidenceId }
+        : {}),
+    };
+    let recorded = false;
+    this.writeGateway.transaction(() => {
+      const inserted = this.writeGateway.run(
+        `INSERT OR IGNORE INTO p81_procedure_retirements
+         (event_id, procedure_id, source_id, kind, record_json, recorded_at)
+         VALUES (?, ?, ?, ?, ?, ?)`,
+        [
+          storedEvent.eventId,
+          storedEvent.procedureId ?? null,
+          storedEvent.sourceId ?? null,
+          storedEvent.kind,
+          canonicalize(storedEvent),
+          storedEvent.recordedAtMs,
+        ],
+      );
+      recorded = inserted.changes > 0;
+      const auditSigner = this.p81AuditSigner(signer);
+      if (recorded && auditSigner) {
+        let auditScopeId = DEFAULT_PRIVATE_SCOPE_ID;
+        if (storedEvent.procedureId !== undefined) {
+          const scopeRow = this.writeGateway.get<{ scope_id: string }>(
+            `SELECT scope_id FROM p81_procedure_outcomes
+             WHERE procedure_id = ? ORDER BY recorded_at ASC, event_key ASC LIMIT 1`,
+            [storedEvent.procedureId],
+          );
+          if (scopeRow?.scope_id) auditScopeId = scopeRow.scope_id;
+        }
+        this.writeGateway.appendAudit(auditSigner, {
+          scopeId: auditScopeId,
+          entryType: "procedure.retirement",
+          targetId: storedEvent.eventId,
+          payloadHash: sha256Hex(canonicalize(storedEvent)),
+          metadata: {
+            eventId: storedEvent.eventId,
+            procedureId: storedEvent.procedureId ?? null,
+            sourceId: storedEvent.sourceId ?? null,
+            kind: storedEvent.kind,
+            recordedAtMs: storedEvent.recordedAtMs,
+            reviewedReactivationEvidenceId:
+              storedEvent.reviewedReactivationEvidenceId ?? null,
+          },
+          createdAt: storedEvent.recordedAtMs,
+        });
+      }
+    });
+    return { recorded, eventId: storedEvent.eventId };
+  }
+
+  /** Read-only persisted minimal procedure outcomes (zero SQLite writes). */
+  listProcedureOutcomes(
+    procedureId: string,
+    scopeId?: string,
+  ): MinimalOutcomeRecord[] {
+    if (!this.p81TableExists("p81_procedure_outcomes")) return [];
+    try {
+      const rows =
+        scopeId !== undefined
+          ? this.writeGateway.all<{ record_json: string }>(
+              `SELECT record_json FROM p81_procedure_outcomes
+               WHERE procedure_id = ? AND scope_id = ?
+               ORDER BY recorded_at ASC, event_key ASC`,
+              [procedureId, scopeId],
+            )
+          : this.writeGateway.all<{ record_json: string }>(
+              `SELECT record_json FROM p81_procedure_outcomes
+               WHERE procedure_id = ?
+               ORDER BY recorded_at ASC, event_key ASC`,
+              [procedureId],
+            );
+      const records: MinimalOutcomeRecord[] = [];
+      for (const row of rows) {
+        try {
+          const parsed = JSON.parse(row.record_json) as Partial<MinimalOutcomeRecord>;
+          if (
+            parsed &&
+            typeof parsed === "object" &&
+            !Array.isArray(parsed) &&
+            typeof parsed.eventKey === "string" &&
+            typeof parsed.scopeId === "string" &&
+            typeof parsed.procedureId === "string" &&
+            typeof parsed.version === "number" &&
+            (parsed.outcome === "success" ||
+              parsed.outcome === "failure" ||
+              parsed.outcome === "harm") &&
+            parsed.transcriptRetained === false &&
+            typeof parsed.recordedAtMs === "number"
+          ) {
+            records.push({
+              eventKey: parsed.eventKey,
+              scopeId: parsed.scopeId,
+              procedureId: parsed.procedureId,
+              version: parsed.version,
+              outcome: parsed.outcome,
+              transcriptRetained: false,
+              recordedAtMs: parsed.recordedAtMs,
+            });
+          }
+        } catch {
+          // Ignore malformed additive rows; the ledger remains readable.
+        }
+      }
+      return records;
+    } catch {
+      return [];
+    }
+  }
+
+  /** Read-only persisted retirement/review trigger events (zero SQLite writes). */
+  listProcedureRetirementEvents(procedureId: string): RetirementTriggerEvent[] {
+    if (!this.p81TableExists("p81_procedure_retirements")) return [];
+    try {
+      const rows = this.writeGateway.all<{ record_json: string }>(
+        `SELECT record_json FROM p81_procedure_retirements
+         WHERE procedure_id = ? ORDER BY recorded_at ASC, event_id ASC`,
+        [procedureId],
+      );
+      const events: RetirementTriggerEvent[] = [];
+      for (const row of rows) {
+        try {
+          const parsed = JSON.parse(row.record_json) as Partial<RetirementTriggerEvent>;
+          if (
+            parsed &&
+            typeof parsed === "object" &&
+            !Array.isArray(parsed) &&
+            typeof parsed.eventId === "string" &&
+            (parsed.kind === "source_drift" ||
+              parsed.kind === "contested" ||
+              parsed.kind === "source_removed" ||
+              parsed.kind === "harm" ||
+              parsed.kind === "precondition_changed") &&
+            typeof parsed.recordedAtMs === "number"
+          ) {
+            events.push({
+              eventId: parsed.eventId,
+              kind: parsed.kind,
+              recordedAtMs: parsed.recordedAtMs,
+              ...(typeof parsed.procedureId === "string"
+                ? { procedureId: parsed.procedureId }
+                : {}),
+              ...(typeof parsed.sourceId === "string"
+                ? { sourceId: parsed.sourceId }
+                : {}),
+              ...(parsed.reviewedReactivationEvidenceId !== undefined
+                ? {
+                    reviewedReactivationEvidenceId:
+                      parsed.reviewedReactivationEvidenceId,
+                  }
+                : {}),
+            });
+          }
+        } catch {
+          // Ignore malformed additive rows; the ledger remains readable.
+        }
+      }
+      return events;
+    } catch {
+      return [];
+    }
+  }
+
+  /** Read-only post-restart retirement persistence check (zero SQLite writes). */
+  getProcedureRestartPersistence(procedureId: string): RestartPersistenceCheck {
+    return verifyPostRestartRetirementPersistence(
+      this.listProcedureRetirementEvents(procedureId),
+      procedureId,
+    );
+  }
+
   // ---- v1.0 importer ----
 
   async importV1Library(
@@ -26566,6 +38273,111 @@ export class CortexEngine {
   ): Promise<V1ImportSummary> {
     return runStreamingV1Import(this, zipOrNdjsonDir, scopeId, signer, options);
   }
+}
+
+export interface ConsolidateScopeObservationsInput {
+  scopeId: string;
+  candidates?: readonly ObservationCandidate[];
+  existingObservations?: readonly ExistingObservation[];
+  proposals?: readonly ModelConsolidationProposal[];
+  evidence?: readonly StoredEvidence[];
+  options?: ConsolidationOptions;
+  minDistinctEvidenceRoots?: number;
+  minDistinctPrincipals?: number;
+  persist?: boolean;
+}
+
+export interface RefreshLivingPageOptions
+  extends Omit<
+    RefreshLivingPageDeltaInput,
+    "scopeId" | "slug" | "observations" | "engine" | "previous"
+  > {
+  engine?: CortexEngine;
+  observations?: readonly LivingPageObservation[];
+  previous?: LivingPageSnapshot | null;
+  includeBeliefs?: boolean;
+  includeEvidence?: boolean;
+  standings?: readonly Standing[];
+  asOfRecorded?: number;
+  asOfSeq?: number;
+  defaultTopic?: string;
+  persist?: boolean;
+}
+
+export interface RefreshLivingPageInput extends RefreshLivingPageOptions {
+  scopeId: string;
+  slug: string;
+}
+
+export interface ReadLivingPageOptions {
+  page?: LivingPageSnapshot;
+  invalidatedIds?: readonly string[];
+  invalidations?: readonly LivingPageInvalidation[];
+  invalidatedRevision?: string;
+  repairPaused?: boolean;
+  procedures?: readonly ProceduralCard[];
+}
+
+export interface ApplyCurationOverlayInput {
+  scopeId?: string;
+  targetId?: string;
+  targetType?: CurationTargetType;
+  contentHash?: string;
+  claimKey?: string;
+  content?: string;
+  principalId?: string;
+  kind?: CurationOverlayRecord["kind"] | string;
+  action?: string;
+  displayText?: string;
+  annotation?: string;
+  originalQuote?: string;
+  reason?: string;
+  recordedAt?: number;
+  eventKey?: string;
+  descriptor?: CurationRecordDescriptor;
+  record?: CurationRecordDescriptor;
+  target?: CurationRecordDescriptor;
+  softEdit?: Partial<SoftEditInput>;
+  softInvalidate?: Partial<SoftInvalidateInput>;
+}
+
+export interface ApplyCurationOverlayResult extends CurationOverlayRecord {
+  record: CurationOverlayRecord;
+  projection: CurationProjection;
+  applied: true;
+  status: "applied";
+}
+
+export interface ExportPortableScopeArchiveOptions {
+  archiveId?: string;
+  createdAt?: number;
+  exportedAt?: number;
+  sourceCursors?: readonly unknown[];
+  markdown?: boolean;
+  outDir?: string;
+  markdownDir?: string;
+}
+
+export interface ExportPortableScopeArchiveInput
+  extends ExportPortableScopeArchiveOptions {
+  scopeId?: string;
+}
+
+export interface ApplyPortableScopeArchiveOptions
+  extends PortableArchiveApplyOptions {
+  apply?: boolean;
+  markdown?: boolean;
+  outDir?: string;
+  markdownDir?: string;
+  scopeId?: string;
+}
+
+export interface PortableScopeArchiveApplyResult
+  extends PortableArchiveApplyResult {
+  archive?: PortableArchive;
+  markdown?: Record<string, string>;
+  markdownFiles?: string[];
+  markdownOutDir?: string;
 }
 
 function isRecordLike(value: unknown): value is Record<string, unknown> {

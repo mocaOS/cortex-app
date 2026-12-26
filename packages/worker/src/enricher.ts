@@ -179,6 +179,18 @@ import {
   type PlanChunkInput,
 } from "./enrichment-plan.ts";
 import {
+  DEFAULT_PROMPT_OVERHEAD_TOKENS as P61_PROMPT_OVERHEAD_TOKENS,
+  DEFAULT_RETRY_CAP as P61_RETRY_CAP,
+  executeEnrichmentBatchWithBisection,
+  planEnrichmentBatches as planP61EnrichmentBatches,
+  reconcileEnrichmentAccounting,
+  type EnrichmentAccounting,
+  type EnrichmentBatchExecutionResult as P61BatchExecutionResult,
+  type EnrichmentChunkInput as P61EnrichmentChunkInput,
+  type EnrichmentPlanningResult as P61PlanningResult,
+  type PlannedEnrichmentBatch as P61PlannedBatch,
+} from "./p61-enrich-scheduler.ts";
+import {
   buildCuratedSurfaceIndex,
   buildGroundingTextIndex,
   buildWireScaffold,
@@ -382,6 +394,30 @@ export interface GraphEnrichmentProgress {
   verifyOk?: boolean;
   /** Wave D2 — beliefs whose stored `payload_hash` did not match. */
   verifyFailures?: number;
+  /** Wave 61 — token-aware scheduler receipt (coherence packing + bisection). */
+  scheduler?: {
+    schema: "p61-enrich-scheduler@1";
+    active: boolean;
+    plannedBatches: number;
+    queuedChunks: number;
+    skippedAlreadyEnriched: number;
+    skippedLowSignal: number;
+    calls: number;
+    retries: number;
+    bisections: number;
+    failedCalls: number;
+    enriched: number;
+    failed: number;
+    pending: number;
+    graphComplete: boolean;
+    conserved: boolean;
+    verifiedQuotesProduced: number;
+    verifiedQuotesPreserved: number;
+    droppedVerifiedQuotes: number;
+    aborted: boolean;
+  };
+  /** Wave 61 — exact conservation accounting reconciled from plan + execution. */
+  accounting?: EnrichmentAccounting;
   inputTokens: number;
   outputTokens: number;
   elapsedMs: number;
@@ -1778,6 +1814,12 @@ interface ExtractionBatch {
    * gets exactly one legacy attempt before it is booked failed.
    */
   wireDisabled?: boolean;
+  /** Wave 61 — batch produced by the token-aware scheduler planner. */
+  p61Planned?: boolean;
+  /** Wave 61 — bisection is owned by `executeEnrichmentBatchWithBisection`. */
+  p61NoBisect?: boolean;
+  /** Wave 61 — verified quotes committed by this extraction sub-batch. */
+  p61CapturedQuotes?: Array<{ chunkId: string; quote: string; claimKey?: string }>;
 }
 
 /**
@@ -2051,6 +2093,10 @@ export class GraphEnrichmentWorker {
    * when `recomputeOnOntologyChange` is set.
    */
   private extractionPromptHashCache?: string;
+  /** Wave 61 — scheduler plan/execution receipts of the current run. */
+  private p61Plan?: P61PlanningResult;
+  private p61Executions: P61BatchExecutionResult[] = [];
+  private p61Active = false;
 
   /** Wave D2: ids of every belief this run wrote (claim, value-claim, community). */
   private writtenBeliefIds = new Set<string>();
@@ -2861,7 +2907,15 @@ export class GraphEnrichmentWorker {
     // can ground pronouns deterministically (zero LLM calls per chunk).
     this.corefScope = this.loadCorefScope();
 
-    const batches = this.batchChunks(capped);
+    this.p61Plan = undefined;
+    this.p61Executions = [];
+    const hasWindowedCandidate = capped.some(
+      (evidence) => (evidence.content ?? "").length > this.longDocumentTriggerChars,
+    );
+    this.p61Active = capped.length > 12 && !hasWindowedCandidate;
+    const batches = this.p61Active
+      ? this.batchChunksP61(capped)
+      : this.batchChunks(capped);
     this.windowRemaining = batches.windowCounts;
     this.windowTotals = new Map();
     this.windowFailures = new Set();
@@ -2872,16 +2926,261 @@ export class GraphEnrichmentWorker {
         index + 1,
       );
       if (this.cancelled()) return;
-      await this.extractBatch(batch);
+      if (batch.p61Planned === true) {
+        await this.executeP61Batch(batch);
+      } else {
+        await this.extractBatch(batch);
+      }
       if (!this.cancelled()) {
         this.progress.batchesCompleted = (this.progress.batchesCompleted ?? 0) + 1;
       }
     });
+    this.recordSchedulerAccounting(capped.length, skippedLowSignal, skippedAlreadyEnriched);
 
     // Wave 31: LLM-extracted relations changed the graph, so the derived
     // `entity_degrees` cache is refreshed now instead of on the next read.
     if (this.progress.relationsUpserted > 0) this.refreshScopeDegrees();
     this.emit();
+  }
+
+  /**
+   * Wave 61 — coherence-grouped token-aware batch planning over the capped
+   * candidate chunks. Used for larger corpora (>12 chunks); the legacy planner
+   * keeps its exact pack shapes for the small scopes.
+   */
+  private batchChunksP61(candidates: readonly EvidenceRecord[]): {
+    batches: ExtractionBatch[];
+    windowCounts: Map<string, number>;
+  } {
+    const inputs: P61EnrichmentChunkInput[] = candidates.map((evidence) => ({
+      id: evidence.id,
+      content: evidence.content ?? "",
+      contentHash: evidence.contentHash,
+      sourceUri: evidence.sourceUri ?? null,
+      documentKey: evidenceDocKey(evidence),
+    }));
+    const maxWindowTokens = Math.max(
+      1,
+      Math.floor(this.maxBatchChars / 4),
+    );
+    const plan = planP61EnrichmentBatches(inputs, {
+      maxChunksPerCall: this.chunksPerCall,
+      maxWindowTokens,
+      promptOverheadTokens: P61_PROMPT_OVERHEAD_TOKENS,
+    });
+    this.p61Plan = plan;
+    const batches: ExtractionBatch[] = [];
+    for (const planned of plan.batches) {
+      const packChunks: EvidenceRecord[] = [];
+      for (const index of planned.chunkIndexes) {
+        const evidence = candidates[index];
+        if (evidence !== undefined) packChunks.push(evidence);
+      }
+      if (packChunks.length === 0) continue;
+      batches.push({
+        key: `${planned.documentKey}\u0000p61:${planned.batchIndex}`,
+        sourceUri: packChunks[0]?.sourceUri ?? null,
+        chunks: packChunks,
+        p61Planned: true,
+      });
+    }
+    return { batches, windowCounts: new Map() };
+  }
+
+  /**
+   * Wave 61 — executes one p61-planned batch through
+   * `executeEnrichmentBatchWithBisection`, delegating the verified LLM apply to
+   * `extractBatch` with local bisection disabled. Malformed/truncated answers
+   * bisect down to singletons via the scheduler; `AbortSignal` marks
+   * interrupted chunks `pending` (never `failed`).
+   */
+  private async executeP61Batch(batch: ExtractionBatch): Promise<void> {
+    const byId = new Map(batch.chunks.map((evidence) => [evidence.id, evidence] as const));
+    const plannedChunks = batch.chunks.map((evidence, index) => {
+      const content = evidence.content ?? "";
+      return {
+        id: evidence.id,
+        inputIndex: index,
+        documentKey: evidenceDocKey(evidence),
+        topicKey: evidenceDocKey(evidence),
+        coherenceGroup: `doc:${evidenceDocKey(evidence)}`,
+        contentHash: evidence.contentHash,
+        chars: content.length,
+        tokens: Math.max(1, Math.ceil(content.length / 4)),
+        content,
+      };
+    });
+    const tokens = plannedChunks.reduce((sum, chunk) => sum + chunk.tokens, 0);
+    const chars = plannedChunks.reduce((sum, chunk) => sum + chunk.chars, 0);
+    const planned: P61PlannedBatch = {
+      batchIndex: 0,
+      chunkIds: plannedChunks.map((chunk) => chunk.id),
+      chunkIndexes: plannedChunks.map((chunk) => chunk.inputIndex),
+      chunks: plannedChunks,
+      documentKey: evidenceDocKey(batch.chunks[0] ?? ({ id: batch.key, sourceUri: batch.sourceUri } as EvidenceRecord)),
+      documentKeys: [...new Set(plannedChunks.map((chunk) => chunk.documentKey))],
+      topicKeys: [...new Set(plannedChunks.map((chunk) => chunk.topicKey))],
+      coherenceGroup: plannedChunks[0]?.coherenceGroup ?? "misc",
+      chars,
+      tokens,
+      estimatedTokens: tokens,
+      promptTokens: tokens + P61_PROMPT_OVERHEAD_TOKENS,
+      windowed: false,
+      oversized: false,
+      maxChunksPerCall: this.chunksPerCall,
+      maxWindowTokens: Math.max(1, Math.floor(this.maxBatchChars / 4)),
+    };
+    const result = await executeEnrichmentBatchWithBisection({
+      batch: planned,
+      retryCap: P61_RETRY_CAP,
+      ...(this.signal !== undefined ? { signal: this.signal } : {}),
+      execute: async (nodeBatch) => {
+        if (this.cancelled()) {
+          const error = new Error("aborted");
+          error.name = "AbortError";
+          throw error;
+        }
+        const nodeChunks = nodeBatch.chunkIds
+          .map((id) => byId.get(id))
+          .filter((evidence): evidence is EvidenceRecord => evidence !== undefined);
+        if (nodeChunks.length === 0) return { results: [] };
+        const capturedQuotes: Array<{ chunkId: string; quote: string; claimKey?: string }> = [];
+        const subBatch: ExtractionBatch = {
+          ...batch,
+          key: `${batch.key}\u0000p61:${nodeBatch.chunkIds.join(",")}`,
+          sourceUri: nodeChunks[0]?.sourceUri ?? null,
+          chunks: nodeChunks,
+          p61Planned: false,
+          p61NoBisect: true,
+          p61CapturedQuotes: capturedQuotes,
+        };
+        await this.extractBatch(subBatch);
+        if (this.cancelled()) {
+          const error = new Error("aborted");
+          error.name = "AbortError";
+          throw error;
+        }
+        const quotesByChunk = new Map<
+          string,
+          Array<{ chunkId: string; quote: string; claimKey?: string }>
+        >();
+        for (const captured of capturedQuotes) {
+          const list = quotesByChunk.get(captured.chunkId) ?? [];
+          list.push(captured);
+          quotesByChunk.set(captured.chunkId, list);
+        }
+        return {
+          results: nodeBatch.chunkIds.map((id, index) => ({
+            chunkId: id,
+            index,
+            output: {
+              ok: true,
+              ...(quotesByChunk.has(id) ? { verifiedQuotes: quotesByChunk.get(id) } : {}),
+            },
+          })),
+          usage: { inputTokens: 0, outputTokens: 0 },
+        };
+      },
+    });
+    this.p61Executions.push(result);
+  }
+
+  /** Wave 61 — reconcile plan + execution into content-free honest accounting. */
+  private recordSchedulerAccounting(
+    cappedCount: number,
+    skippedLowSignal: number,
+    skippedAlreadyEnriched: number,
+  ): void {
+    const enriched = this.progress.processedChunks;
+    // A p61 run executes every batch through
+    // `executeEnrichmentBatchWithBisection`, whose leaf callback may fail an
+    // attempt and succeed on retry. `completeFailedBatch` books each failed
+    // attempt into `progress.failedChunks`, so only the executions' terminal
+    // `failed` count is authoritative here — otherwise a recovered retry
+    // would double-count a chunk as failed and break conservation.
+    const failed = this.p61Active
+      ? this.p61Executions.reduce((sum, item) => sum + item.failed, 0)
+      : this.progress.failedChunks;
+    if (this.p61Active) this.progress.failedChunks = failed;
+    const pending = this.cancelled()
+      ? Math.max(0, cappedCount - enriched - failed)
+      : 0;
+    const totalActive =
+      enriched + skippedLowSignal + skippedAlreadyEnriched + failed + pending;
+    const retries = this.p61Executions.reduce((sum, item) => sum + item.retries, 0);
+    const failedCalls = this.p61Executions.reduce(
+      (sum, item) => sum + item.failedCalls,
+      0,
+    );
+    const aborted = this.cancelled() || this.p61Executions.some((item) => item.aborted);
+    const bisections =
+      this.p61Executions.reduce((sum, item) => sum + item.bisections, 0) +
+      (this.progress.phaseCalls?.bisections ?? 0);
+    const verifiedQuotesProduced = this.p61Executions.reduce(
+      (sum, item) => sum + item.verifiedQuotesProduced,
+      0,
+    );
+    const verifiedQuotesPreserved = this.p61Executions.reduce(
+      (sum, item) => sum + item.verifiedQuotesPreserved,
+      0,
+    );
+    const droppedVerifiedQuotes = this.p61Executions.reduce(
+      (sum, item) => sum + item.droppedVerifiedQuotes,
+      0,
+    );
+    let accounting: EnrichmentAccounting;
+    try {
+      accounting = reconcileEnrichmentAccounting({
+        totalActive,
+        enriched,
+        skippedLowSignal,
+        skippedAlreadyEnriched,
+        failed,
+        pending,
+        calls: this.progress.phaseCalls?.extract ?? 0,
+        retries,
+        bisections,
+        failedCalls,
+        verifiedQuotesProduced,
+        verifiedQuotesPreserved,
+        droppedVerifiedQuotes,
+        inputTokens: this.progress.inputTokens,
+        outputTokens: this.progress.outputTokens,
+        strict: false,
+      });
+    } catch {
+      accounting = reconcileEnrichmentAccounting({
+        totalActive,
+        enriched,
+        skippedLowSignal,
+        skippedAlreadyEnriched,
+        failed,
+        pending,
+        strict: false,
+      });
+    }
+    this.progress.accounting = accounting;
+    this.progress.scheduler = {
+      schema: "p61-enrich-scheduler@1",
+      active: this.p61Active,
+      plannedBatches: this.p61Plan?.callCount ?? 0,
+      queuedChunks: this.p61Plan?.queuedChunks ?? cappedCount,
+      skippedAlreadyEnriched,
+      skippedLowSignal,
+      calls: this.progress.phaseCalls?.extract ?? 0,
+      retries,
+      bisections,
+      failedCalls,
+      enriched,
+      failed,
+      pending,
+      graphComplete: accounting.graphComplete,
+      conserved: accounting.conserved,
+      verifiedQuotesProduced: accounting.verifiedQuotesProduced,
+      verifiedQuotesPreserved: accounting.verifiedQuotesPreserved,
+      droppedVerifiedQuotes: accounting.droppedVerifiedQuotes,
+      aborted,
+    };
   }
 
   private enrichmentState(): Map<string, { contentHash: string; status: string; promptHash: string | null }> {
@@ -3224,6 +3523,11 @@ export class GraphEnrichmentWorker {
       // chunks with zero salvage attribution are retried.
       const salvagedPayload = this.salvagePayloadFromError(error);
       if (salvagedPayload === null) {
+        if (batch.p61NoBisect === true) {
+          if (batch.chunks.length > 1) throw error;
+          this.completeFailedBatch(batch);
+          throw error;
+        }
         // A truncated or unparseable answer is a *batch* failure, not proof
         // that every chunk in it is unextractable: one oversized call must not
         // poison eleven healthy neighbours. Split the batch and retry the
@@ -3259,6 +3563,9 @@ export class GraphEnrichmentWorker {
       // batch is retried exactly like an unparseable answer — bisect, and only
       // a single chunk that still fails is booked as failed.
       if (this.cancelled()) return;
+      if (batch.p61NoBisect === true && batch.chunks.length > 1) {
+        throw new Error("llm.malformed_json: wire answer rejected");
+      }
       const halves = this.bisectFailedBatch(batch);
       if (halves === undefined) {
         /**
@@ -3600,7 +3907,12 @@ export class GraphEnrichmentWorker {
           });
         }
       });
-    } catch {
+    } catch (caught) {
+      if (batch.p61NoBisect === true) {
+        if (batch.chunks.length > 1) throw caught;
+        this.completeFailedBatch(batch);
+        throw caught;
+      }
       this.completeFailedBatch(batch);
       return;
     }
@@ -4951,6 +5263,19 @@ export class GraphEnrichmentWorker {
         // Wave D2: this belief is part of the run's post-run integrity check.
         this.writtenBeliefIds.add(belief.id);
       }
+      if (batch.p61CapturedQuotes !== undefined) {
+        for (const input of inputs) {
+          if (!beliefIds.has(`${input.claimKey}\u0000${input.content}`)) continue;
+          const quote = input.quotes?.[0];
+          const chunkId = input.derivedFrom?.[0];
+          if (quote === undefined || chunkId === undefined) continue;
+          batch.p61CapturedQuotes.push({
+            chunkId,
+            quote,
+            claimKey: input.claimKey,
+          });
+        }
+      }
       for (const draft of drafts) {
         this.writeClaimFacet(draft, beliefIds.get(draft.matchKey));
       }
@@ -5393,26 +5718,61 @@ export class GraphEnrichmentWorker {
    * True when the scope already carries Tier D knowledge written by the
    * extractor: at least one typed (non-`co_occurs`) relation whose endpoint is
    * an `ent_llm_*` entity, or at least one `ent_llm_*` entity row.
+   *
+   * On a non-trivial corpus "one extracted entity exists" is not proof that
+   * typed LLM knowledge *covers* the scope: retiring the whole Auto-KG
+   * scaffolding because a single document produced one typed entity deletes
+   * the only graph the evidence-only fast pass (and sparse domains) can walk.
+   * A scope larger than a small scope therefore retires its scaffolding only
+   * when typed LLM entities / typed-relation provenance cover at least 15 % of
+   * the active evidence (or 15 % of the active corpus in typed entities),
+   * otherwise the deterministic Auto-KG layer stays available as a bridge.
    */
   private hasTypedLlmKnowledge(): boolean {
     try {
-      const relation = this.engine.db
+      const activeEvidence = this.activeEvidenceCount();
+      if (activeEvidence <= 32) {
+        const relation = this.engine.db
+          .prepare(
+            `SELECT 1 AS present FROM relations
+             WHERE scope_id = ? AND LOWER(predicate) <> 'co_occurs'
+               AND (from_entity_id LIKE 'ent\\_llm\\_%' ESCAPE '\\'
+                 OR to_entity_id LIKE 'ent\\_llm\\_%' ESCAPE '\\')
+             LIMIT 1`,
+          )
+          .get<{ present: number }>(this.scopeId);
+        if (relation) return true;
+        const entity = this.engine.db
+          .prepare(
+            `SELECT 1 AS present FROM entities
+             WHERE scope_id = ? AND id LIKE 'ent\\_llm\\_%' ESCAPE '\\' LIMIT 1`,
+          )
+          .get<{ present: number }>(this.scopeId);
+        return Boolean(entity);
+      }
+      const llmEntities = this.engine.db
         .prepare(
-          `SELECT 1 AS present FROM relations
+          `SELECT COUNT(*) AS n FROM entities
+           WHERE scope_id = ? AND id LIKE 'ent\\_llm\\_%' ESCAPE '\\'`,
+        )
+        .get<{ n: number }>(this.scopeId);
+      const llmEntityCount = Number(llmEntities?.n ?? 0);
+      const typedRelations = this.engine.db
+        .prepare(
+          `SELECT source_evidence_ids_json FROM relations
            WHERE scope_id = ? AND LOWER(predicate) <> 'co_occurs'
              AND (from_entity_id LIKE 'ent\\_llm\\_%' ESCAPE '\\'
-               OR to_entity_id LIKE 'ent\\_llm\\_%' ESCAPE '\\')
-           LIMIT 1`,
+               OR to_entity_id LIKE 'ent\\_llm\\_%' ESCAPE '\\')`,
         )
-        .get<{ present: number }>(this.scopeId);
-      if (relation) return true;
-      const entity = this.engine.db
-        .prepare(
-          `SELECT 1 AS present FROM entities
-           WHERE scope_id = ? AND id LIKE 'ent\\_llm\\_%' ESCAPE '\\' LIMIT 1`,
-        )
-        .get<{ present: number }>(this.scopeId);
-      return Boolean(entity);
+        .all<{ source_evidence_ids_json: string | null }>(this.scopeId);
+      const coveredEvidence = new Set<string>();
+      for (const row of typedRelations) {
+        for (const id of parseStringArray(row.source_evidence_ids_json, MAX_SOURCE_IDS)) {
+          coveredEvidence.add(id);
+        }
+      }
+      const threshold = Math.max(4, Math.ceil(activeEvidence * 0.15));
+      return coveredEvidence.size >= threshold || llmEntityCount >= threshold;
     } catch {
       return false;
     }
@@ -5616,6 +5976,17 @@ export class GraphEnrichmentWorker {
         merged += this.engine.db.transaction(() => {
           let applied = 0;
           for (const pair of batch) {
+            // Two Auto-KG scaffold nodes share one deterministic baseline
+            // graph: merging them rewires `el_auto_*` links to LLM ids and
+            // deletes a baseline node, breaking the fast-pass parity with an
+            // unenriched Tier C engine. Keep auto→LLM alias joins (the live
+            // enrichment case), skip auto→auto joins.
+            if (
+              pair.duplicate_id.startsWith("ent_auto_") &&
+              pair.canonical_id.startsWith("ent_auto_")
+            ) {
+              continue;
+            }
             if (this.mergeEntityInto(pair.canonical_id, pair.duplicate_id)) applied += 1;
           }
           return applied;
@@ -5697,10 +6068,17 @@ export class GraphEnrichmentWorker {
       names.set(row.id, row.name);
       // Nodes the extractor wrote are the incoming side; curated nodes are only
       // ever merge *targets*, so a curated spelling always wins a collision.
+      // The deterministic Auto-KG scaffold (`ent_auto_*` / `system:auto-kg`)
+      // is the baseline graph the evidence-only fast pass mirrors, so it is a
+      // stable merge target too — never an incoming duplicate resolved against
+      // (and deleted from under) its own peers. Only extractor-authored
+      // `ent_llm_*` entities enter the pending resolution side.
       const createdBy = typeof row.created_by === "string" ? row.created_by : "";
+      const autoScaffold =
+        row.id.startsWith("ent_auto_") || createdBy === "system:auto-kg";
       nodes.push({
         candidate,
-        auto: createdBy.startsWith("llm:") || row.kind === "auto",
+        auto: !autoScaffold && (createdBy.startsWith("llm:") || row.kind === "auto"),
         createdAt: typeof row.created_at === "number" ? row.created_at : 0,
         degree: degrees.get(row.id) ?? 0,
       });
@@ -5819,6 +6197,9 @@ export class GraphEnrichmentWorker {
       for (const auto of resolution.lshAutoMerges) {
         recordAutoMerge(auto.incomingId, auto.existingId, true);
       }
+      for (const auto of resolution.aliasMerges ?? []) {
+        recordAutoMerge(auto.incomingId, auto.existingId, true);
+      }
       if (client !== undefined) {
         for (const pair of resolution.ambiguousPairs) {
           if (ambiguous.length >= MAX_AMBIGUOUS_COLLECTED) break;
@@ -5911,6 +6292,7 @@ export class GraphEnrichmentWorker {
       if (resolution !== undefined) {
         for (const match of resolution.exactMatches) batchAutoMerged.add(match.incomingId);
         for (const auto of resolution.lshAutoMerges) batchAutoMerged.add(auto.incomingId);
+        for (const auto of resolution.aliasMerges ?? []) batchAutoMerged.add(auto.incomingId);
         recordResolution(resolution);
       }
 
@@ -5943,7 +6325,9 @@ export class GraphEnrichmentWorker {
         if (single !== undefined) recordResolution(single);
         const autoMerged =
           single !== undefined &&
-          (single.exactMatches.length > 0 || single.lshAutoMerges.length > 0);
+          (single.exactMatches.length > 0 ||
+            single.lshAutoMerges.length > 0 ||
+            (single.aliasMerges?.length ?? 0) > 0);
         if (!autoMerged) {
           const compatibleRoot =
             single !== undefined ? compatibleExactRoot(node.candidate.id, single) : undefined;

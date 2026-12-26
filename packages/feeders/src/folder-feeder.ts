@@ -24,9 +24,14 @@ import {
 import { dirname, join, relative, resolve, sep } from "node:path";
 
 import { sha256Hex, type CortexEngine, type IntegrityLevel, type PrincipalKeypair } from "@mocaos/cortex-core";
-import { parseDocument, SUPPORTED_TEXT_AND_DOCUMENT_EXTENSIONS } from "@mocaos/cortex-parsers";
+import {
+  detectCodeLanguage,
+  parseDocument,
+  SUPPORTED_TEXT_AND_DOCUMENT_EXTENSIONS,
+} from "@mocaos/cortex-parsers";
 
 import { DEFAULT_MAX_CHARS } from "./chunker.ts";
+import { buildProjectedCodeGraphSource } from "./code-projection.ts";
 import { createPathFilter } from "./glob.ts";
 import {
   forgetChunks,
@@ -144,6 +149,11 @@ export interface FolderFeederOptions {
   maxChars?: number;
   /** Enqueue an `extract_graph` work order for each newly added chunk. */
   enqueueWorkOrders?: boolean;
+  /**
+   * Project supported code files through `projectCodeGraphToRows()` and carry
+   * the typed graph in evidence metadata (default `true`).
+   */
+  codeGraph?: boolean;
   /** Overrides the integrity level of recorded evidence. */
   integrity?: IntegrityLevel;
   /** Defaults to `<root>/.cortex/folder-feeder.json`. */
@@ -191,6 +201,7 @@ export class FolderFeeder {
   private readonly scopeId: string;
   private readonly maxChars: number;
   private readonly enqueueWorkOrders: boolean;
+  private readonly codeGraph: boolean;
   private readonly integrity?: IntegrityLevel;
   private readonly filter: ReturnType<typeof createPathFilter>;
   private readonly stateRel: string;
@@ -203,6 +214,7 @@ export class FolderFeeder {
     this.scopeId = options.scopeId;
     this.maxChars = options.maxChars ?? DEFAULT_MAX_CHARS;
     this.enqueueWorkOrders = options.enqueueWorkOrders ?? false;
+    this.codeGraph = options.codeGraph ?? true;
     this.integrity = options.integrity;
     this.statePath = resolve(options.statePath ?? join(this.root, ".cortex", "folder-feeder.json"));
     const relativeState = toPosix(relative(this.root, this.statePath));
@@ -332,6 +344,8 @@ export class FolderFeeder {
       action: FileChangeAction;
       source: IngestSource;
     }
+
+    // (primary chunk metadata is carried per source below)
     const pending: PendingFile[] = [];
 
     // Phase 1 — read, parse and hash every candidate file. Unchanged files
@@ -343,6 +357,8 @@ export class FolderFeeder {
       let hash: string;
       let size: number;
       let metadata: Record<string, unknown>;
+      let primaryChunkMetadata: Record<string, unknown> | undefined;
+      let codeGraphDigest: string | undefined;
       try {
         if (parsed) {
           const bytes = readFileSync(absolute);
@@ -365,6 +381,25 @@ export class FolderFeeder {
           hash = sha256Hex(text);
           size = text.length;
           metadata = { feeder: "folder", filePath: rel, sourceUri: `file://${rel}` };
+          const language = this.codeGraph ? detectCodeLanguage(rel) : "unknown";
+          if (language !== "unknown") {
+            const projected = buildProjectedCodeGraphSource(text, rel, language, {
+              scopeId: this.scopeId,
+              gitRevision: hash,
+              contentHash: hash,
+              knownFiles: files,
+            });
+            text = projected.markdown;
+            const { projectedCodeGraph, ...baseMetadata } = projected.metadata;
+            metadata = { ...metadata, ...baseMetadata };
+            codeGraphDigest = projected.codeGraphDigest;
+            if (projectedCodeGraph !== undefined) {
+              primaryChunkMetadata = {
+                projectedCodeGraph,
+                codeGraphDigest: projected.codeGraphDigest,
+              };
+            }
+          }
         }
       } catch {
         // Unreadable or unparseable files are skipped and retried next sync.
@@ -387,6 +422,8 @@ export class FolderFeeder {
           sourceUri: `file://${rel}`,
           sourceClass: "local_file",
           metadata,
+          ...(primaryChunkMetadata ? { primaryChunkMetadata } : {}),
+          ...(codeGraphDigest !== undefined ? { codeGraphDigest } : {}),
           text,
           ...(previous ? { previous: previous.chunks } : {}),
         },
