@@ -152,9 +152,17 @@ beside every number, and mark `canonicalEligible: false` when the tree is dirty,
 a provider errored or a step was skipped.
 
 **Current status:** the deterministic synthetic workload generator is
-implemented under `evals/ops-scale-bench/` (with a hermetic `tiny` smoke test);
-the full 10k / 60k / 250k measurement receipts are pending publication. No
-operational latency or RSS number is claimed until a verified `production`
-manifest is published. Bounded local measurements already recorded by the
-conformance bench (1k / 10k / 25k records, generated `2026-12-12`) remain
-distinct from this multi-hour lab and are not a substitute for the 250k point.
+implemented under `evals/ops-scale-bench/` (with a hermetic `tiny` smoke test).
+Local multi-process scale measurements (5 independent processes, zero SQLite
+writes on read, active churn and `VACUUM INTO` restore parity checks) have been
+verified at **60k evidence / 160k beliefs (8 scopes)** — 6.3 ms store open,
+1.12 s median cold recall, 171–182 ms warm p95 (stability ratio 1.04–1.06),
+389 MB single-scope RSS and 1.61–1.70 GB all-8-scope steady RSS (631 MB JS heap),
+8/8 churn fresh hits with 0 stale hits and 8/8 restore parity — and stretched to
+**100k evidence / 250k beliefs (16 scopes)** — 7.1 ms store open, 1.13 s median
+cold recall, 259–262 ms warm p95 (stability 1.01), 302 MB single-scope RSS and
+1.43–1.55 GB across 8 hot scopes (525 MB JS heap). Full 250k-evidence /
+650k-belief `large` preset receipts remain pending publication; no unmeasured
+preset is claimed until verified. Bounded local measurements already recorded by
+the conformance bench (1k / 10k / 25k records, generated `2026-12-12`) remain
+distinct from this multi-hour lab and are not a substitute for the `large` preset.

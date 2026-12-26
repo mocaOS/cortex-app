@@ -47,6 +47,43 @@ const cortex = createLocalCortex({ dbPath: ":memory:", identityPath: false });
 There is no server to start, no API key and no model download. This is Tier 0:
 deterministic vectors, FTS5, PPR, full accountability.
 
+### Opt-in offline hybrid ONNX reranking and lossless sufficiency verification
+
+Embedded callers can opt into local offline hybrid ONNX RRF reranking or lossless
+windowed sufficiency verification directly from `@mocaos/cortex-client` without
+changing the zero-model default path:
+
+```ts
+import {
+  createLocalCortex,
+  createOfflineHybridRrfReranker,
+} from "@mocaos/cortex-client";
+
+// Offline local ONNX + lexical RRF reranker (never downloads models implicitly)
+const reranker = createOfflineHybridRrfReranker({
+  mode: "rrf50", // Apache-2.0 preset; or "tri_rrf"
+  deadlineMs: 250,
+});
+
+const cortex = createLocalCortex({
+  dbPath: "./my-app.cortex.db",
+  reranker,
+});
+
+// Per-call opt-in rerank and optional lossless sufficiency verifier
+const res = await cortex.recall({
+  query: "What is our current wire-fee rounding rule?",
+  rerank: true,
+  sufficiencyVerifier: {
+    minAbstainConfidence: 0.75,
+    judge: async ({ query, windows }) => {
+      // Inspect full overlapping evidence windows with zero middle truncation
+      return { route: "answer", confidence: 0.9, reason: "supported" };
+    },
+  },
+});
+```
+
 ## Correct, don't delete
 
 ```ts
