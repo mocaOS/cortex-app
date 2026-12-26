@@ -681,3 +681,6 @@ export * from "./p81-counterfactual-eval.ts";
 export * from "./p81-harm-estimation.ts";
 export * from "./p81-procedure-promotion.ts";
 export * from "./p81-procedure-retirement.ts";
+
+// ---- Wave 84 opt-in lossless sufficiency verification & preference routing ----
+export * from "./p84-sufficiency-verifier.ts";
