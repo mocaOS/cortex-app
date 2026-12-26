@@ -712,15 +712,19 @@ def sign_ed25519(payload_obj, private_pem):
         with tempfile.NamedTemporaryFile("w", suffix=".pem", delete=False) as handle:
             handle.write(private_pem)
             key_path = handle.name
+        with tempfile.NamedTemporaryFile("wb", suffix=".bin", delete=False) as data_handle:
+            data_handle.write(data)
+            data_path = data_handle.name
         try:
             proc = subprocess.run(
-                ["openssl", "pkeyutl", "-sign", "-rawin", "-inkey", key_path],
-                input=data, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True,
+                ["openssl", "pkeyutl", "-sign", "-rawin", "-inkey", key_path, "-in", data_path],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True,
             )
             return proc.stdout.hex()
         finally:
-            try: os.unlink(key_path)
-            except OSError: pass
+            for path in (key_path, data_path):
+                try: os.unlink(path)
+                except OSError: pass
 
 def build_signed_checkpoint(input, now_ms):
     principal = payload["principal"]
