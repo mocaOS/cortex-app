@@ -1539,13 +1539,82 @@ export function buildScopedMemoryFtsIndex(
 }
 
 /**
+ * Prepares an O(log N) INTEGER PRIMARY KEY keyset-pagination query against the
+ * FTS5 shadow content table (`${table}_content`).
+ *
+ * SQLite's FTS5 virtual table executes `WHERE rowid > ?` as a linear scan from
+ * rowid 1 on every chunk (`SCAN ... VIRTUAL TABLE INDEX 64:>`), turning a
+ * 160k-row chunked build into O(N² / chunkRows) (~50M row reads). Reading
+ * `${table}_content` via `WHERE id > ? ORDER BY id ASC LIMIT ?` uses
+ * `SEARCH ${table}_content USING INTEGER PRIMARY KEY (rowid>?)` — strictly
+ * O(log N) seek per chunk and O(N) total rows across the whole build. Falls
+ * back to the virtual table automatically if the shadow table is absent.
+ */
+function prepareChunkedFtsContentReader(
+  db: DatabaseHandle,
+  table: MemoryFtsTable,
+): {
+  readChunk: (
+    scopeId: string,
+    afterRowid: number,
+    limit: number,
+  ) => Array<{ rowid: number; doc_id: string; scope_id: string; content: string | null }>;
+  usesShadowContent: boolean;
+} {
+  try {
+    const cols = db.prepare(`PRAGMA table_info(${table})`).all<{ cid: number; name: string }>();
+    const hasExpectedLayout =
+      cols.length >= 3 &&
+      cols[0]?.name === "id" &&
+      cols[1]?.name === "scope_id" &&
+      cols[2]?.name === "content";
+    if (hasExpectedLayout) {
+      const contentStmt = db.prepare(
+        `SELECT id AS rowid, c0 AS doc_id, c1 AS scope_id,
+                CASE WHEN c1 = ? THEN c2 ELSE NULL END AS content
+           FROM ${table}_content
+          WHERE id > ?
+          ORDER BY id ASC
+          LIMIT ?`,
+      );
+      return {
+        readChunk: (scopeId, afterRowid, limit) =>
+          contentStmt.all<{
+            rowid: number;
+            doc_id: string;
+            scope_id: string;
+            content: string | null;
+          }>(scopeId, afterRowid, limit),
+        usesShadowContent: true,
+      };
+    }
+  } catch {
+    // Contentless FTS5 or mock handle without shadow tables: fall back cleanly.
+  }
+  const fallbackStmt = db.prepare(
+    `SELECT rowid, id AS doc_id, scope_id, content FROM ${table} WHERE scope_id = ? AND rowid > ? ORDER BY rowid LIMIT ?`,
+  );
+  return {
+    readChunk: (scopeId, afterRowid, limit) =>
+      fallbackStmt.all<{
+        rowid: number;
+        doc_id: string;
+        scope_id: string;
+        content: string | null;
+      }>(scopeId, afterRowid, limit),
+    usesShadowContent: false,
+  };
+}
+
+/**
  * Builds one deterministic single-scope `MemoryFtsIndex` cooperatively in
  * bounded event-loop slices so `/health`, concurrent writes and live SQLite
  * FTS5 recalls stay responsive throughout cold materialisation of 60k–250k
  * row scopes.
  *
- * Strictly SELECT-only (`WHERE scope_id = ? AND rowid > ? ORDER BY rowid LIMIT ?`):
- * zero SQLite writes, zero DDL, and cleanly abortable via `options.signal`.
+ * Strictly SELECT-only: zero SQLite writes, zero DDL, O(N) total row visits
+ * via `${table}_content` INTEGER PRIMARY KEY seeks, and cleanly abortable via
+ * `options.signal`.
  */
 export async function buildScopedMemoryFtsIndexChunked(
   db: DatabaseHandle,
@@ -1553,16 +1622,14 @@ export async function buildScopedMemoryFtsIndexChunked(
   scopeId: string,
   options: ChunkedMemoryFtsBuildOptions = {},
 ): Promise<MemoryFtsIndex | undefined> {
-  const chunkRows = Math.max(16, Math.min(2_000, Math.floor(options.chunkRows ?? 250)));
+  const chunkRows = Math.max(16, Math.min(2_000, Math.floor(options.chunkRows ?? 500)));
   const sliceBudgetMs = Math.max(1, Math.min(50, Number(options.sliceBudgetMs ?? 8)));
   const signal = options.signal;
   const yieldLoop = options.yieldFn ?? defaultEventLoopYield;
   if (signal?.aborted) return undefined;
 
   try {
-    const stmt = db.prepare(
-      `SELECT rowid, id, scope_id, content FROM ${table} WHERE scope_id = ? AND rowid > ? ORDER BY rowid LIMIT ?`,
-    );
+    const reader = prepareChunkedFtsContentReader(db, table);
     const docIds: string[] = [];
     const docLengthsTemp: number[] = [];
     const docRowidsTemp: number[] = [];
@@ -1574,20 +1641,16 @@ export async function buildScopedMemoryFtsIndexChunked(
 
     for (;;) {
       if (signal?.aborted) return undefined;
-      const chunk = stmt.all<{
-        rowid: number;
-        id: string;
-        scope_id: string;
-        content: string | null;
-      }>(scopeId, lastRowid, chunkRows);
+      const chunk = reader.readChunk(scopeId, lastRowid, chunkRows);
       if (chunk.length === 0) break;
 
       for (let i = 0; i < chunk.length; i += 1) {
         const row = chunk[i]!;
         const rid = Number(row.rowid);
         if (rid > lastRowid) lastRowid = rid;
+        if (String(row.scope_id) !== scopeId) continue;
         const docIndex = docIds.length;
-        docIds.push(String(row.id));
+        docIds.push(String(row.doc_id));
         docRowidsTemp.push(rid);
         const content = typeof row.content === "string" ? row.content : "";
         const tokens = tokenizeFtsContent(content);

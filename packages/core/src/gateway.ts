@@ -864,8 +864,11 @@ export class WriteGateway {
         const events = this.ftsTxEvents;
         this.ftsTxEvents = [];
         if (committed) {
-          if (events.length > 0) this.ftsListener?.onCommit(events);
-          else this.ftsListener?.onRollback?.();
+          // Always notify on commit (even when `events` is empty) so warm FTS
+          // and lexical caches can advance their table epoch across governed
+          // non-FTS column updates (e.g. belief standing/metadata or evidence
+          // status updates) without triggering full-scope rebuilds.
+          this.ftsListener?.onCommit(events);
         } else {
           this.ftsListener?.onRollback?.();
         }

@@ -562,12 +562,13 @@ function baseStats(query: string, k: number): RecallStats {
   };
 }
 
-/** The 14 millisecond fields of {@link RecallPhaseStats}, in report order. */
+/** The 16 millisecond fields of {@link RecallPhaseStats}, in report order. */
 const RECALL_PHASE_MS_FIELDS = [
   "visibilityMs",
   "embedMs",
   "ftsMs",
   "ftsIndexBuildMs",
+  "lexicalCorpusBuildMs",
   "vectorMs",
   "contextMs",
   "tripleMs",
@@ -589,7 +590,7 @@ function roundPhaseMs(value: number): number {
 
 /**
  * Zeroed `stats.phases` (doc 21 §1.3) — the breakdown a pass that did no work
- * honestly reports, so every multi-scope response carries the same 16 fields.
+ * honestly reports, so every multi-scope response carries the same fields.
  */
 export function emptyRecallPhases(): RecallPhaseStats {
   return {
@@ -597,6 +598,7 @@ export function emptyRecallPhases(): RecallPhaseStats {
     embedMs: 0,
     ftsMs: 0,
     ftsIndexBuildMs: 0,
+    lexicalCorpusBuildMs: 0,
     vectorMs: 0,
     contextMs: 0,
     tripleMs: 0,
@@ -649,6 +651,10 @@ export function mergeRecallPhases(
   let sawBuilding = false;
   let sawWarm = false;
   let sawSqlite = false;
+  let sawCorpusBuilt = false;
+  let sawCorpusSkippedLarge = false;
+  let sawCorpusWarm = false;
+  let sawCorpusIneligible = false;
   for (const response of perScopeResponses) {
     const phases = response.stats.phases;
     if (phases === undefined) continue;
@@ -662,6 +668,10 @@ export function mergeRecallPhases(
     if (phases.ftsIndexState === "building") sawBuilding = true;
     else if (phases.ftsIndexState === "warm") sawWarm = true;
     else if (phases.ftsIndexState === "sqlite_fallback") sawSqlite = true;
+    if (phases.lexicalCorpusState === "built") sawCorpusBuilt = true;
+    else if (phases.lexicalCorpusState === "skipped_large_scope") sawCorpusSkippedLarge = true;
+    else if (phases.lexicalCorpusState === "warm") sawCorpusWarm = true;
+    else if (phases.lexicalCorpusState === "ineligible") sawCorpusIneligible = true;
   }
 
   merged.embedMs = (merged.embedMs ?? 0) + (extra.queryEmbedMs ?? 0);
@@ -682,6 +692,10 @@ export function mergeRecallPhases(
   if (sawBuilding) merged.ftsIndexState = "building";
   else if (sawWarm && !sawSqlite) merged.ftsIndexState = "warm";
   else if (sawSqlite || sawWarm) merged.ftsIndexState = "sqlite_fallback";
+  if (sawCorpusBuilt) merged.lexicalCorpusState = "built";
+  else if (sawCorpusSkippedLarge) merged.lexicalCorpusState = "skipped_large_scope";
+  else if (sawCorpusWarm) merged.lexicalCorpusState = "warm";
+  else if (sawCorpusIneligible) merged.lexicalCorpusState = "ineligible";
   return merged;
 }
 

@@ -352,6 +352,294 @@ describe("Wave 85: lazy startup, compact typed-array FTS, slab vectors, and zero
       const prewarmed = await engine.prewarmScope(scopeId);
       expect(prewarmed.warmed).toBe(true);
       expect(internals.scopeDictionaryCache.has(scopeId)).toBe(true);
+
+      // 6. Governed non-FTS base-table updates (e.g. evidence status / belief metadata)
+      //    advance the scoped FTS epoch instead of forcing a full-scope rebuild.
+      engine.writeGateway.transaction(() => {
+        engine.writeGateway.setEvidenceArchived("ev_seed_00001");
+      });
+      const afterNonFtsTxRecall = await engine.recall({
+        scopeId,
+        query: "obsidian observatory calibration marker 1234",
+        k: 5,
+      });
+      expect(afterNonFtsTxRecall.status).toBe("ok");
+      expect(afterNonFtsTxRecall.stats.phases?.ftsIndexBuildMs).toBe(0);
+      expect(afterNonFtsTxRecall.stats.phases?.ftsIndexState).toBe("warm");
+    } finally {
+      engine.close();
+    }
+  });
+
+  test("lexicalCorpus is evidence-epoch isolated, incrementally updated on writes, and cost-gated on >15k scopes", async () => {
+    const NOW = 1_760_000_000_000;
+    // Part A: medium scope (300 long docs -> eligible for lexicalCorpus)
+    const medium = new CortexEngine({ dbPath: ":memory:" });
+    try {
+      const signer = generateKeypair("human:lex-med", "human");
+      medium.registerPrincipal(signer);
+      const scopeId = "scope:lex-medium";
+      medium.createScope({ id: scopeId, name: "Lex Medium", kind: "team" }, signer);
+      const longBody = Array.from(
+        { length: 180 },
+        (_, j) => `architecture telemetry observation segment${j % 29}`,
+      ).join(" ");
+      medium.writeGateway.transaction(() => {
+        const insEv = medium.db.prepare(
+          `INSERT INTO evidence
+             (id, scope_id, content, content_hash, source_uri, source_class,
+              recorded_by, asserted_by, retrieved_at, recorded_at, status,
+              integrity, embedder_id, dim, crypto_shred, signature, seq)
+           VALUES (?, ?, ?, ?, ?, 'bench', ?, ?, ?, ?, 'active',
+                   'verified_internal', ?, ?, 0, 'sig', ?)`,
+        );
+        const insFts = medium.db.prepare(
+          `INSERT INTO evidence_fts (id, scope_id, content) VALUES (?, ?, ?)`,
+        );
+        for (let i = 0; i < 300; i += 1) {
+          const id = `ev_med_${String(i).padStart(4, "0")}`;
+          const text =
+            i === 150
+              ? `Meridian Spectrophotometer Report\n\nSapphire optical calibration baseline verified on Meridian spectrometer.\n\n${longBody}`
+              : `Archive Entry ${i}\n\n${longBody} batch ${i % 19}`;
+          insEv.run(
+            id,
+            scopeId,
+            text,
+            `h_${i}`,
+            `doc://med/${i}`,
+            signer.principalId,
+            signer.principalId,
+            NOW,
+            NOW,
+            medium.embedder.id,
+            medium.embedder.dim,
+            i + 1,
+          );
+          insFts.run(id, scopeId, text);
+        }
+      });
+
+      // Cold recall builds lexicalCorpus once.
+      const first = await medium.recall({
+        scopeId,
+        query: "sapphire optical calibration baseline",
+        k: 5,
+      });
+      expect(first.status).toBe("ok");
+      expect(first.stats.phases?.lexicalCorpusState).toBe("built");
+
+      // Warm repeat hits cache with 0 ms build time.
+      const second = await medium.recall({
+        scopeId,
+        query: "meridian spectrophotometer report",
+        k: 5,
+      });
+      expect(second.status).toBe("ok");
+      expect(second.stats.phases?.lexicalCorpusState).toBe("warm");
+      expect(second.stats.phases?.lexicalCorpusBuildMs).toBe(0);
+
+      // Belief assertion must NOT invalidate lexicalCorpus (evidence-table-only epoch!).
+      await medium.assertBelief(
+        {
+          scopeId,
+          kind: "fact",
+          claimKey: "meridian.status",
+          content: "Meridian spectrophotometer passed annual optical calibration.",
+          derivedFrom: ["ev_med_0150"],
+        },
+        signer,
+      );
+      const afterBelief = await medium.recall({
+        scopeId,
+        query: "sapphire optical calibration baseline",
+        k: 5,
+      });
+      expect(afterBelief.status).toBe("ok");
+      expect(afterBelief.stats.phases?.lexicalCorpusState).toBe("warm");
+      expect(afterBelief.stats.phases?.lexicalCorpusBuildMs).toBe(0);
+
+      // Additive evidence write updates lexicalCorpus incrementally in <1 ms (zero rebuild)
+      // and surfaces immediately in the very next recall.
+      const added = await medium.recordEvidence(
+        {
+          scopeId,
+          content: `Helios Cryostat Addendum\n\nZirconium cryostat valve override documented for Helios unit.\n\n${longBody}`,
+          sourceUri: "doc://med/added",
+          sourceClass: "hermes_note",
+          integrity: "agent_derived",
+        },
+        signer,
+      );
+      const afterEvidence = await medium.recall({
+        scopeId,
+        query: "zirconium cryostat valve override",
+        k: 5,
+      });
+      expect(afterEvidence.status).toBe("ok");
+      expect(afterEvidence.items.some((item) => item.id === added.id)).toBe(true);
+      expect(afterEvidence.stats.phases?.lexicalCorpusState).toBe("warm");
+      expect(afterEvidence.stats.phases?.lexicalCorpusBuildMs).toBe(0);
+    } finally {
+      medium.close();
+    }
+
+    // Part B: large scope (>15,000 docs -> cost-gated off lexicalCorpus, zero 60 s rebuild!)
+    const large = new CortexEngine({ dbPath: ":memory:" });
+    try {
+      const signer = generateKeypair("human:lex-large", "human");
+      large.registerPrincipal(signer);
+      const scopeId = "scope:lex-large";
+      large.createScope({ id: scopeId, name: "Lex Large", kind: "team" }, signer);
+      const filler = "telemetry archive passage ".repeat(55); // >150 weighted tokens
+      large.writeGateway.transaction(() => {
+        const insEv = large.db.prepare(
+          `INSERT INTO evidence
+             (id, scope_id, content, content_hash, source_uri, source_class,
+              recorded_by, asserted_by, retrieved_at, recorded_at, status,
+              integrity, embedder_id, dim, crypto_shred, signature, seq)
+           VALUES (?, ?, ?, ?, ?, 'bench', ?, ?, ?, ?, 'active',
+                   'verified_internal', ?, ?, 0, 'sig', ?)`,
+        );
+        const insFts = large.db.prepare(
+          `INSERT INTO evidence_fts (id, scope_id, content) VALUES (?, ?, ?)`,
+        );
+        for (let i = 0; i < 15_100; i += 1) {
+          const id = `ev_lg_${String(i).padStart(5, "0")}`;
+          const text =
+            i === 7500
+              ? `Large Scope Marker\n\nCobalt pulsar anchor 7500 verified in telemetry log.\n\n${filler}`
+              : `Entry ${i}\n\n${filler} partition ${i % 50}`;
+          insEv.run(
+            id,
+            scopeId,
+            text,
+            `lh_${i}`,
+            `doc://lg/${i}`,
+            signer.principalId,
+            signer.principalId,
+            NOW,
+            NOW,
+            large.embedder.id,
+            large.embedder.dim,
+            i + 1,
+          );
+          insFts.run(id, scopeId, text);
+        }
+      });
+
+      const cold = await large.recall({
+        scopeId,
+        query: "cobalt pulsar anchor 7500",
+        k: 5,
+      });
+      expect(cold.status).toBe("ok");
+      expect(cold.items.some((item) => item.id === "ev_lg_07500")).toBe(true);
+      expect(cold.stats.phases?.lexicalCorpusState).toBe("skipped_large_scope");
+      expect(cold.stats.phases?.lexicalCorpusBuildMs).toBe(0);
+      expect(cold.stats.phases?.ftsIndexBuildMs).toBe(0);
+
+      // Background O(N) shadow-table chunked build completes cleanly to "warm".
+      const internals = large as unknown as {
+        scopedMemoryFtsBuilds: Map<string, { promise: Promise<void> }>;
+      };
+      await Promise.all([...internals.scopedMemoryFtsBuilds.values()].map((b) => b.promise));
+
+      const fresh = await large.recordEvidence(
+        {
+          scopeId,
+          content: `Fresh Operator Note\n\nTitanium equinox postwrite token recorded live.\n\n${filler}`,
+          sourceUri: "doc://lg/fresh",
+          sourceClass: "hermes_note",
+          integrity: "agent_derived",
+        },
+        signer,
+      );
+      const t0 = performance.now();
+      const postWrite = await large.recall({
+        scopeId,
+        query: "titanium equinox postwrite token",
+        k: 5,
+      });
+      const postWriteMs = performance.now() - t0;
+      expect(postWrite.status).toBe("ok");
+      expect(postWrite.items.some((item) => item.id === fresh.id)).toBe(true);
+      expect(postWrite.stats.phases?.lexicalCorpusState).toBe("skipped_large_scope");
+      expect(postWrite.stats.phases?.lexicalCorpusBuildMs).toBe(0);
+      expect(postWrite.stats.phases?.ftsIndexBuildMs).toBe(0);
+      expect(postWrite.stats.phases?.ftsIndexState).toBe("warm");
+      expect(postWriteMs).toBeLessThan(5_000);
+    } finally {
+      large.close();
+    }
+  }, 60_000);
+
+  test("unbudgeted recall deadline safety net preserves verified FTS results while explicit deadlineMs stays strict", async () => {
+    const NOW = 1_760_000_000_000;
+    let clockMs = NOW;
+    let jumpOnNextEmbed = false;
+    const baseVec = new Float32Array(8);
+    baseVec[0] = 1;
+    const engine = new CortexEngine({
+      dbPath: ":memory:",
+      now: () => clockMs,
+      embedder: {
+        id: "test:deadline-safety@8",
+        dim: 8,
+        async embed() {
+          return baseVec;
+        },
+        async embedBatch(texts: string[]) {
+          return texts.map(() => baseVec);
+        },
+        async embedQuery() {
+          if (jumpOnNextEmbed) {
+            // Simulate crossing the 60 s default safety ceiling mid-recall.
+            clockMs += 65_000;
+          }
+          return baseVec;
+        },
+      },
+    });
+    try {
+      const signer = generateKeypair("human:dl-safe", "human");
+      engine.registerPrincipal(signer);
+      const scopeId = "scope:dl-safe";
+      engine.createScope({ id: scopeId, name: "Deadline Safety", kind: "team" }, signer);
+      const ev = await engine.recordEvidence(
+        {
+          scopeId,
+          content: "Vespera turbine shutdown sequence requires manual coolant purge.",
+          sourceClass: "runbook",
+        },
+        signer,
+      );
+
+      // 1. Default unbudgeted recall crossing 60 s returns verified FTS results
+      //    with `status: "ok"`, `degraded: true`, `incompleteReason: "deadline_exceeded"`.
+      jumpOnNextEmbed = true;
+      const unbudgeted = await engine.recall({
+        scopeId,
+        query: "Vespera turbine shutdown coolant purge",
+        k: 3,
+      });
+      expect(unbudgeted.status).toBe("ok");
+      expect(unbudgeted.degraded).toBe(true);
+      expect(unbudgeted.incompleteReason).toBe("deadline_exceeded");
+      expect(unbudgeted.items.some((item) => item.id === ev.id)).toBe(true);
+      expect(unbudgeted.stats.elapsedMs).toBeGreaterThan(0);
+
+      // 2. Explicit `deadlineMs` preserves strict Wave 61 degraded abstention contract.
+      const explicit = await engine.recall({
+        scopeId,
+        query: "Vespera turbine manual coolant purge sequence",
+        k: 3,
+        deadlineMs: 5_000,
+      });
+      expect(explicit.status).toBe("nothing_known");
+      expect(explicit.degraded).toBe(true);
+      expect(explicit.incompleteReason).toBe("deadline_exceeded");
+      expect(explicit.items).toEqual([]);
     } finally {
       engine.close();
     }

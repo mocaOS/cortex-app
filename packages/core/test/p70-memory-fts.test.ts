@@ -1053,4 +1053,48 @@ describe("MemoryFtsIndex v2.3.2 — incremental overlay & cooperative chunked bu
       db.close();
     }
   });
+
+  test("buildScopedMemoryFtsIndexChunked shadow-table keyset scan handles interleaved scopes and rowid gaps identically to sync builder", async () => {
+    const db = openDatabase(":memory:");
+    const gateway = new WriteGateway({ db, now: () => NOW });
+    gateway.initSchema();
+    try {
+      gateway.transaction(() => {
+        for (let i = 0; i < 400; i += 1) {
+          const scopeId = i % 3 === 0 ? "scope:target" : "scope:noise";
+          const content =
+            i === 390
+              ? "tail-rowid emerald beacon calibration marker"
+              : `interleaved doc ${i} scope marker ${scopeId} bucket ${i % 13}`;
+          gateway.insertEvidenceFts(`ev:mix:${i}`, scopeId, content, { isNew: true });
+        }
+        // Create rowid gaps across chunk boundaries by deleting every 4th row.
+        for (let i = 0; i < 400; i += 4) {
+          gateway.deleteEvidenceFts(`ev:mix:${i}`);
+        }
+      });
+
+      const syncIdx = buildScopedMemoryFtsIndex(db, "evidence_fts", "scope:target");
+      const chunkedIdx = await buildScopedMemoryFtsIndexChunked(
+        db,
+        "evidence_fts",
+        "scope:target",
+        { chunkRows: 37, sliceBudgetMs: 1 },
+      );
+      expect(syncIdx).toBeDefined();
+      expect(chunkedIdx).toBeDefined();
+      expect(chunkedIdx!.size).toBe(syncIdx!.size);
+
+      for (const expr of ["emerald beacon", "interleaved", "bucket", "noise"]) {
+        const expected = syncIdx!.query("scope:target", expr, undefined, 20);
+        const actual = chunkedIdx!.query("scope:target", expr, undefined, 20);
+        expect(actual?.map((h) => h.id)).toEqual(expected?.map((h) => h.id));
+        for (let i = 0; i < (expected?.length ?? 0); i += 1) {
+          expect(actual![i]!.score).toBeCloseTo(expected![i]!.score, 6);
+        }
+      }
+    } finally {
+      db.close();
+    }
+  });
 });
