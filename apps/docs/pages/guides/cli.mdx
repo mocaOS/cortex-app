@@ -39,13 +39,13 @@ how harnesses hand Cortex a structured payload.
 | `install <agent\|all>` | Wire Cortex into a local agent harness, idempotently | `--home`, `--project`, `--cortex-url`, `--scope`, `--api-key`, `--dry-run` |
 | `uninstall <agent\|all>` | Remove only the Cortex-owned harness entries | `--home`, `--project`, `--dry-run` |
 | `serve` | Start the local HTTP + MCP daemon and the `/ui` Inspector | `--port`, `--host`, `--api-key`, `--curator-token`, `--curator-id` |
-| `service [install\|status\|uninstall]` | Write, inspect or remove the platform user unit (`systemd --user` on Linux, `launchd` on macOS) that keeps `cortex serve` running | — |
+| `service [install\|status\|uninstall]` | Write, inspect or remove the platform user unit (`systemd --user` on Linux, `launchd` on macOS, Windows Task Scheduler on Windows) that keeps `cortex serve` running | — |
 | `showcase` | Seed a rich demo swarm and launch the Inspector | `--port`, `--host`, `--seed-only`, `--curator-token` |
 | `record <text>` | Record immutable, signed Evidence | `--source-uri`, `--source-class`, `--idempotency-key`, `--valid-at`, `--metadata`, `--integrity` |
 | `recall <query>` | Evidence-first, fenced recall across every authorized scope by default | `--k`, `--max-tokens`, `--min-standing`, `--as-of`, `--include-history`, `--scope`, `--scopes`, `--all-scopes` |
 | `assert` | Assert, corroborate, supersede or contest a belief | `--claim-key`, `--content`, `--kind`, `--operation`, `--derived-from`, `--quote`, `--entity`, `--relation` |
 | `forget` | Retract with a value-keyed tombstone | `--evidence`, `--belief`, `--value`, `--reason`, `--shred` |
-| `archive <sourceUri>` | Hide a document (or one `--evidence` row) from recall while it stays a citation anchor; reversible, zero cascade | `--evidence`, `--scope`, `--reason`, `--limit` |
+| `archive <sourceUri>` | Hide a document (or one `--evidence` row) from recall while it stays a citation anchor; reversible, zero cascade. `archive export [scope] [--out <file>] [--markdown [dir]]` and `archive import <file> [--dry-run \| --apply] [--markdown [dir]]` move portable scope archives | `--evidence`, `--scope`, `--reason`, `--limit`, `--out`, `--markdown`, `--dry-run`, `--apply`, `--target-scope` |
 | `unarchive <sourceUri>` | Return archived evidence to the active set; a value-tombstoned row is never resurrected | `--evidence`, `--scope`, `--limit` |
 | `graph [query]` | Inspect entities, contested beliefs and `why` lineage | positional query, `--entity`, `--belief-id`, `--depth`, `--scope` |
 | `work [list\|add\|claim\|submit]` | Coordinate work orders and knowledge leases | `--status`, `--kind`, `--lease-owner`, `--operation`, `--ttl-ms`, `--result` |
@@ -72,6 +72,9 @@ how harnesses hand Cortex a structured payload.
 | `vision [status\|abort]` | Caption the images a document import registered, so recall can cite a diagram — dry run, live backfill, status or abort | `--scope`, `--source`, `--dry-run`, `--retry-failed`, `--concurrency`, `--max-images`, `--model`, `--daemon`, `--api-key`, `--job`, `--no-wait`, `--job-timeout-ms` |
 | `compile-skill` | Compile a scope's beliefs into a traceable `SKILL.md` | `--name`, `--description`, `--scope`, `--out`, `--check`, `--category`, `--skill-version`, `--max-beliefs`, `--include-contested`, `--claim-key` |
 | `sync` | Live bidirectional HTTP sync with a peer daemon | `--peer`, `--direction`, `--since-seq`, `--api-key` |
+| `doctor` | Content-free target health and activation diagnostic (`cortex/doctor-report@1`); optional isolated disposable round-trip and offline zero-egress verification | `--disposable`, `--offline`, `--scope`, `--daemon`, `--local`, `--timeout-ms`, `--json` |
+| `decision-author [policy set\|register set\|rule add\|grant add\|revoke add]` | Author signed decision policies, registers, rules, grants and revocations from verbatim evidence quotes (alias `decision`) | `--scope`, `--setting`, `--revision`, `--subject`, `--role`, `--value`, `--unit`, `--evidence`, `--quote`, `--valid-from`, `--approve`, `--curator-id`, `--json` |
+| `impact [preview\|confirm\|cancel]` | Strict generic impact guard for governed mutations (explicit target, value/unit, revision/digest) | `--scope`, `--kind`, `--target`, `--subject`, `--setting`, `--value`, `--unit`, `--expected-revision`, `--expected-digest`, `--preview-id`, `--approve`, `--json` |
 | `health` | One-shot daemon health check | `--json` |
 
 `export` is accepted as an alias for `export-md` by the dispatcher.
@@ -308,6 +311,29 @@ cortex verify --scope team:docs
 `approve` signs with the separate curator keypair at `<dataDir>/curator.json`, so
 the agent principal can never claim human authority. `verify` recomputes the
 hash chain offline.
+
+### Diagnostics, decision authoring, impact guard & portable archives
+
+```bash
+# Content-free activation diagnostic with optional disposable probe and offline check
+cortex doctor --disposable --offline --json
+
+# Author a decision rule from a verbatim source quote (author cannot self-approve)
+cortex decision-author rule add --scope team:docs --subject deploy.day --setting batch.window \
+  --role default --value "Tuesday 14:00 UTC" \
+  --evidence ev_abc --quote "Deploys ship Tuesday at 14:00 UTC." \
+  --valid-from 2026-01-01 --approve --curator-id human:rene --json
+
+# Strict generic impact guard: preview, confirm or cancel a governed mutation
+cortex impact preview --scope team:docs --kind archiving --target ev_abc --json
+
+# Portable scope archive: export, then preview and apply into an isolated target scope
+cortex archive export team:docs --out team-docs.archive.json --markdown ./team-docs.okf
+cortex archive import team-docs.archive.json --dry-run
+cortex archive import team-docs.archive.json --apply --target-scope team:docs-restored
+```
+
+`doctor` verifies one canonical target across CLI, MCP and adapter surfaces, prints the effective embedder/reranker stack without silent fallbacks, probes the platform supervisor backend (`systemd-user` on Linux, `launchd-user` on macOS, `Windows Task Scheduler` on Windows), and exits `1` on a failed required check with plain-language recovery steps. `decision-author` accepts `policy set`, `register set`, `rule add`, `grant add` and `revoke add` (`--role` is `default`, `request`, `grant`, `deny` or `revoke`), validates the quote verbatim against live parent evidence, and binds a distinct human/curator principal for `--approve`. `impact preview|confirm|cancel` wraps the governed `cortex/impact-preview@1` guard. `archive export` serializes one scope into a portable archive (optional OKF Markdown); `archive import` previews by default and only writes with `--apply` to a single isolated target scope.
 
 ### Deletion certificates
 

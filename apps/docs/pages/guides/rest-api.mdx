@@ -102,6 +102,10 @@ separate `X-Curator-Token` credential.
 | `POST` | `/v1/work` | Create, claim or submit a work order |
 | `POST` | `/v1/scopes` | Create a scope |
 | `POST` | `/v1/approve` | Approve one exact `payloadHash` with a curator credential |
+| `POST` | `/v1/decisions/author` | Author a signed decision belief (policy, register, rule or grant) with optional curator approval |
+| `POST` | `/v1/decisions/revoke` | Author a signed decision-grant revocation with optional curator approval |
+| `GET` | `/v1/continuity/grants` | List per-recipient continuity grants or validate one serialized grant |
+| `POST` | `/v1/continuity/grants` | Create a scoped recipient continuity grant |
 | `POST` | `/v1/sync/import` | Import a signed bundle from a peer |
 | `POST` | `/v1/verify` | Recompute the audit hash chain |
 
@@ -135,6 +139,35 @@ Scoped-key roles for these routes are graded per action: enrichment and re-embed
 abort are `ingest`, deletion certificates and timelines are `read`, conflict
 resolution and pruning are `write`, and webhook mutation and the test ping are
 `admin`.
+
+## Decisions, continuity grants and impact guard
+
+`POST /v1/decisions/author` and `POST /v1/decisions/revoke` author signed
+decision records from live parent evidence: pass an exact `evidenceId` and
+verbatim `quote`, plus `subject`, `setting`, `value` / `unit` or
+`targetReference`, and `validFrom` (`validUntil` optional). `role` selects
+`default`, `request`, `grant`, `deny` or `revoke` for `/v1/decisions/author`
+(the CLI exposes the same contracts via `cortex decision-author`).
+`approve: true` (or an `approverId`) signs a distinct human/curator approval
+bound to the authored `payloadHash` — an author can never self-approve.
+Responses return `beliefId`, `belief`, `statement`, `role`, `claimKey`,
+`payloadHash`, `evidenceId`, `standing`, `requiresApproval`, `approved`,
+`approvalPending` and `approval` when present.
+
+`GET /v1/continuity/grants?scope=...` lists per-recipient delivery grants
+(`{ scopeId, principal, recipientPrincipalId, active, grantedAt, revokedAt? }`),
+filterable by `recipientPrincipalId` / `senderPrincipalId`. With
+`?grant=<json>&now=<ms>` it validates one serialized `cortex/recipient-grant@1`
+grant against optional `scope`, `taskKey` and `recipientPrincipalId` checks
+without writing. `POST /v1/continuity/grants` creates a recipient grant scoped
+to the authenticated sender using `recipientPrincipalId`, optional `taskKey`,
+`ttlMs`, `expiresAt` and `issuedAt`; approval authority always stays with the
+sender (`approvalAuthorityTransferred: false`, `purpose: "handoff_delivery_only"`).
+
+Governed mutation previews use `POST /v1/impact/preview`, `/v1/impact/confirm`,
+`/v1/impact/cancel`, `/v1/impact/first-read` (alias `/v1/impact/read`) and
+`GET /v1/impact/freshness`; the same guard is available locally as
+`cortex impact preview|confirm|cancel`.
 
 ## Source lifecycle, filters and operational telemetry
 
