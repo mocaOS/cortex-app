@@ -71,10 +71,16 @@ and fails the Gate G3 target on both dev and held-out test:
   45.3%–93.7%) on held-out test.
 - Zero forbidden, archived or cross-scope leaks on both splits.
 
-These rates are published as observed, not threshold-tuned away. The 90-query
-baseline shows the same Tier 0 hard-negative weakness at 100% / 100%, with
-answerable Recall@5 100%, false abstention 0%, contested 100%, temporal 100%
-and 45.5% correct abstention overall.
+These rates are published as observed for the frozen v2.0.1 canonical receipt,
+not threshold-tuned away. Subsequent default packed-sufficiency verification
+closed the held-out `evals/abstention-bench` Tier 0 G3 calibration gate (held-out
+test correct abstention 100%, false abstention 0%, hard-negative false answers 0%,
+dev AURC 0.0053) while long-transcript conversational abstention (LongMemEval-S
+`_abs`) still requires the opt-in lossless windowed sufficiency verifier to exceed
+50% abstention recall without external models. The 90-query baseline shows the
+same historical Tier 0 hard-negative weakness at 100% / 100%, with answerable
+Recall@5 100%, false abstention 0%, contested 100%, temporal 100% and 45.5%
+correct abstention overall.
 
 ### Small samples and wide intervals
 

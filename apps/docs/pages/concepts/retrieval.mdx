@@ -127,6 +127,16 @@ Rerank is opt-in per call (`rerank: true`) and needs a configured reranker. When
 - bridge items may rise into slots 2–5 but never dethrone the direct evidence that round one ranked first;
 - a reranker outage sets `reranked: false` and leaves the RRF order untouched — correctness never depends on an optional model.
 
+For fully local, zero-API-key reranking, `@mocaos/cortex-core` and `@mocaos/cortex-client` also ship an opt-in offline hybrid ONNX RRF reranker (`createOfflineHybridRrfReranker` / `HybridRrfReranker`) with two modes — `rrf50` (Apache-2.0 lexical + local ONNX cross-encoder reciprocal rank fusion) and `tri_rrf` (dual local cross-encoders + lexical RRF). Remote downloads are disabled (`allowRemoteModels = false`), the input candidate pool is preserved verbatim, and any per-query deadline overrun falls back to lexical order without throwing.
+
+## Lazy scale architecture
+
+Opening a store performs no eager corpus hydration. On-demand per-scope caches hydrate only the scopes touched by a query:
+
+- a compact typed-array in-memory FTS index handles high-throughput lexical queries with bounded LRU eviction across scopes;
+- binary and float vectors live in contiguous per-scope slabs hydrated lazily on first access;
+- read paths emit zero SQLite writes (`total_changes() === 0`) and bound SQLite `mmap_size` and `cache_size` so large multi-scope databases open in milliseconds with predictable memory footprints.
+
 ## Multi-Scope Search
 
 One scope per unit of trust: a repository, a project, a team, a private brain.
@@ -199,6 +209,8 @@ If nothing clears the floor, the response is:
 with the watch deltas still included — a scope can know nothing and still have changed. No low-similarity guess, no apology paragraph, no fabricated citation.
 
 Lexical relevance is sharpened before fusion by weighting BM25 with **distinct query-term coverage** (optionally IDF-weighted), so a document that contains one rare query term once does not outrank a document that covers the whole question. On calibrated dense embedders (`minCosine` configured), ungrounded dense-only probes (`fts.candidates === 0` with no claim-key or triple grounding) also pass through a calibrated abstention gate (`evaluateAbstentionGate`) so out-of-domain queries refuse cleanly instead of surfacing low-similarity nearest neighbors. Tune the floor per scope with a gold set; report false-abstention and false-answer rates separately, because a floor that is too high and one that is too low fail differently.
+
+**Packed evidence sufficiency and optional lossless verification.** Before returning an answer, Cortex evaluates the final packed visible evidence (validity windows, exact entity/code identity with near-homonym mismatch detection, and requested-fact support) so stale records, near-homonym collisions, and ungrounded premises abstain honestly instead of leaking into prompts. Callers running long conversational transcripts can additionally attach an opt-in `sufficiencyVerifier` callback on `recall()` (`verifyPackedRecallSufficiency`), which splits long packed evidence into overlapping lossless character windows with zero middle truncation and preserves open-preference / recommendation questions without over-abstaining. The offline zero-model default path is unchanged when `sufficiencyVerifier` is omitted.
 
 ## The envelope, excerpts & structured locators
 
