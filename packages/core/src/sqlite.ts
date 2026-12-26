@@ -22,6 +22,8 @@ export interface Statement {
   run(...params: SqlValue[]): RunResult;
   get<T = Record<string, unknown>>(...params: SqlValue[]): T | undefined;
   all<T = Record<string, unknown>>(...params: SqlValue[]): T[];
+  /** Optional streaming cursor forwarding to native `bun:sqlite` / `node:sqlite` `.iterate()`. */
+  iterate?<T = Record<string, unknown>>(...params: SqlValue[]): Iterable<T>;
   finalize(): void;
 }
 
@@ -82,6 +84,7 @@ type DatabaseCtor = new (path: string) => {
     run(...params: unknown[]): { changes: number | bigint; lastInsertRowid: number | bigint };
     get(...params: unknown[]): unknown;
     all(...params: unknown[]): unknown[];
+    iterate?(...params: unknown[]): Iterable<unknown>;
     finalize?(): void;
   };
   close(): void;
@@ -358,6 +361,18 @@ class UniversalDatabase implements DatabaseHandle {
       all: <T = Record<string, unknown>>(...params: SqlValue[]) => {
         this.totalStatements += 1;
         try {
+          return raw.all(...params) as T[];
+        } catch (err) {
+          this.noteStatementError(err);
+          throw err;
+        }
+      },
+      iterate: <T = Record<string, unknown>>(...params: SqlValue[]): Iterable<T> => {
+        this.totalStatements += 1;
+        try {
+          if (typeof raw.iterate === "function") {
+            return raw.iterate(...params) as Iterable<T>;
+          }
           return raw.all(...params) as T[];
         } catch (err) {
           this.noteStatementError(err);

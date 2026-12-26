@@ -56,6 +56,96 @@ export interface ScopedVectorRecord {
   binary?: Uint32Array;
 }
 
+export interface RawScopedVectorBlobRow {
+  id: string;
+  scopeId: string;
+  itemType?: ShortlistItemType;
+  floatBytes: Uint8Array;
+  binaryBytes?: Uint8Array;
+}
+
+interface FlatVectorSlab {
+  readonly scopeId: string;
+  readonly dim: number;
+  readonly words: number;
+  count: number;
+  readonly ids: string[];
+  itemTypes: Uint8Array;
+  normSqs: Float64Array;
+  vectorSlab: Float32Array;
+  binarySlab: Uint32Array;
+}
+
+function encodeItemType(itemType: ShortlistItemType | undefined): number {
+  if (itemType === "evidence") return 1;
+  if (itemType === "belief") return 2;
+  return 0;
+}
+
+function decodeItemType(code: number): ShortlistItemType | undefined {
+  if (code === 1) return "evidence";
+  if (code === 2) return "belief";
+  return undefined;
+}
+
+function copyFloat32BytesInto(
+  bytes: Uint8Array,
+  dest: Float32Array,
+  destOffset: number,
+  dim: number,
+): number {
+  let norm = 0;
+  if ((bytes.byteOffset & 3) === 0) {
+    const src = new Float32Array(bytes.buffer, bytes.byteOffset, dim);
+    for (let i = 0; i < dim; i += 1) {
+      const value = src[i] as number;
+      dest[destOffset + i] = value;
+      norm += value * value;
+    }
+    return norm;
+  }
+  const view = new DataView(bytes.buffer, bytes.byteOffset, dim * 4);
+  for (let i = 0; i < dim; i += 1) {
+    const value = view.getFloat32(i * 4, true);
+    dest[destOffset + i] = value;
+    norm += value * value;
+  }
+  return norm;
+}
+
+function copyUint32BytesInto(
+  bytes: Uint8Array,
+  dest: Uint32Array,
+  destOffset: number,
+  words: number,
+): void {
+  if ((bytes.byteOffset & 3) === 0) {
+    const src = new Uint32Array(bytes.buffer, bytes.byteOffset, words);
+    dest.set(src, destOffset);
+    return;
+  }
+  const view = new DataView(bytes.buffer, bytes.byteOffset, words * 4);
+  for (let i = 0; i < words; i += 1) {
+    dest[destOffset + i] = view.getUint32(i * 4, true);
+  }
+}
+
+function quantizeIntoSlab(
+  vectorSlab: Float32Array,
+  vOff: number,
+  dim: number,
+  binarySlab: Uint32Array,
+  bOff: number,
+  words: number,
+): void {
+  for (let w = 0; w < words; w += 1) binarySlab[bOff + w] = 0;
+  for (let i = 0; i < dim; i += 1) {
+    if ((vectorSlab[vOff + i] as number) >= 0) {
+      binarySlab[bOff + (i >>> 5)] = ((binarySlab[bOff + (i >>> 5)] as number) | (1 << (i & 31))) >>> 0;
+    }
+  }
+}
+
 interface IndexedVectorRecord {
   readonly id: string;
   readonly scopeId: string;
@@ -78,62 +168,65 @@ function squaredNorm(vector: Float32Array): number {
 /**
  * Snapshot index partitioned by `scopeId`.
  *
- * Scope filtering happens inside {@link eligibleCandidates} before any scan,
- * so unauthorized scopes never consume shortlist or top-k slots. Storage keeps
- * a copied Float32 vector, its sign-bit binary code and its squared norm
- * (computed in the same loop order as `cosineFloat32`, so exact scores are
- * bit-identical to the brute-force control).
+ * Scope filtering happens inside {@link eligibleCandidates} / flat slab scans
+ * before any shortlist, so unauthorized scopes never consume shortlist or
+ * top-k slots. Uniform-dimension scopes live in contiguous flat typed-array
+ * slabs (5 objects per scope instead of 3N per-row objects/subarrays).
  */
 export class ScopedVectorIndex {
   private readonly buckets = new Map<string, IndexedVectorRecord[]>();
+  private readonly flatSlabs = new Map<string, FlatVectorSlab>();
   private total = 0;
 
   constructor(records: Iterable<ScopedVectorRecord> = []) {
     const list = Array.isArray(records) ? records : [...records];
     if (list.length === 0) return;
-    // Fast contiguous slab allocation when all records share one dimension:
-    // eliminates tens of thousands of individual ArrayBuffer headers (~8x less native RSS).
+    // Fast contiguous flat-slab allocation per scope when all records share one dimension.
     const firstDim = list[0]!.vector.length;
     let uniformDim = firstDim > 0;
     for (let i = 1; i < list.length && uniformDim; i += 1) {
       if (list[i]!.vector.length !== firstDim) uniformDim = false;
     }
     if (uniformDim) {
-      const words = Math.ceil(firstDim / 32);
-      const vectorSlab = new Float32Array(list.length * firstDim);
-      const binarySlab = new Uint32Array(list.length * words);
-      for (let i = 0; i < list.length; i += 1) {
-        const record = list[i]!;
+      const countsByScope = new Map<string, number>();
+      for (const record of list) {
         if (typeof record.id !== "string" || record.id.length === 0) {
           throw new Error("ScopedVectorIndex: record id must be a non-empty string");
         }
         if (typeof record.scopeId !== "string" || record.scopeId.length === 0) {
           throw new Error("ScopedVectorIndex: record scopeId must be a non-empty string");
         }
-        const vOff = i * firstDim;
-        const bOff = i * words;
-        const vector = vectorSlab.subarray(vOff, vOff + firstDim);
-        vector.set(record.vector);
-        const binary = binarySlab.subarray(bOff, bOff + words);
-        if (record.binary !== undefined && record.binary.length === words) {
-          binary.set(record.binary);
-        } else {
-          binary.set(quantizeBinary(vector));
-        }
-        let bucket = this.buckets.get(record.scopeId);
-        if (!bucket) {
-          bucket = [];
-          this.buckets.set(record.scopeId, bucket);
-        }
-        bucket.push({
-          id: record.id,
-          scopeId: record.scopeId,
-          itemType: record.itemType,
-          vector,
-          binary,
-          normSq: squaredNorm(vector),
+        countsByScope.set(record.scopeId, (countsByScope.get(record.scopeId) ?? 0) + 1);
+      }
+      const words = Math.ceil(firstDim / 32);
+      for (const [scopeId, cap] of countsByScope) {
+        this.flatSlabs.set(scopeId, {
+          scopeId,
           dim: firstDim,
+          words,
+          count: 0,
+          ids: new Array<string>(cap),
+          itemTypes: new Uint8Array(cap),
+          normSqs: new Float64Array(cap),
+          vectorSlab: new Float32Array(cap * firstDim),
+          binarySlab: new Uint32Array(cap * words),
         });
+      }
+      for (const record of list) {
+        const slab = this.flatSlabs.get(record.scopeId)!;
+        const idx = slab.count;
+        slab.count = idx + 1;
+        slab.ids[idx] = record.id;
+        slab.itemTypes[idx] = encodeItemType(record.itemType);
+        const vOff = idx * firstDim;
+        const bOff = idx * words;
+        slab.vectorSlab.set(record.vector, vOff);
+        slab.normSqs[idx] = squaredNorm(record.vector);
+        if (record.binary !== undefined && record.binary.length === words) {
+          slab.binarySlab.set(record.binary, bOff);
+        } else {
+          quantizeIntoSlab(slab.vectorSlab, vOff, firstDim, slab.binarySlab, bOff, words);
+        }
         this.total += 1;
       }
       return;
@@ -141,16 +234,122 @@ export class ScopedVectorIndex {
     for (const record of list) this.add(record);
   }
 
+  /**
+   * Stream raw SQLite vector BLOB rows directly into one contiguous flat slab
+   * per scope with zero intermediate per-row `Float32Array`/`Uint32Array` or
+   * record object allocations.
+   */
+  static fromRawBlobs(
+    rows: Iterable<RawScopedVectorBlobRow>,
+    dim: number,
+    expectedCount = 256,
+  ): ScopedVectorIndex {
+    const index = new ScopedVectorIndex();
+    if (!Number.isInteger(dim) || dim <= 0) return index;
+    const words = Math.ceil(dim / 32);
+    const minFloatBytes = dim * 4;
+    const minBinaryBytes = words * 4;
+    const initialCap = Math.max(16, Math.trunc(expectedCount));
+
+    const getOrGrowSlab = (scopeId: string): FlatVectorSlab => {
+      let slab = index.flatSlabs.get(scopeId);
+      if (!slab) {
+        slab = {
+          scopeId,
+          dim,
+          words,
+          count: 0,
+          ids: [],
+          itemTypes: new Uint8Array(initialCap),
+          normSqs: new Float64Array(initialCap),
+          vectorSlab: new Float32Array(initialCap * dim),
+          binarySlab: new Uint32Array(initialCap * words),
+        };
+        index.flatSlabs.set(scopeId, slab);
+        return slab;
+      }
+      if (slab.count >= slab.itemTypes.length) {
+        const nextCap = Math.max(slab.itemTypes.length * 2, slab.count + 64);
+        const nextTypes = new Uint8Array(nextCap);
+        nextTypes.set(slab.itemTypes);
+        slab.itemTypes = nextTypes;
+
+        const nextNorms = new Float64Array(nextCap);
+        nextNorms.set(slab.normSqs);
+        slab.normSqs = nextNorms;
+
+        const nextVec = new Float32Array(nextCap * dim);
+        nextVec.set(slab.vectorSlab);
+        slab.vectorSlab = nextVec;
+
+        const nextBin = new Uint32Array(nextCap * words);
+        nextBin.set(slab.binarySlab);
+        slab.binarySlab = nextBin;
+      }
+      return slab;
+    };
+
+    for (const row of rows) {
+      if (typeof row.id !== "string" || row.id.length === 0) continue;
+      if (typeof row.scopeId !== "string" || row.scopeId.length === 0) continue;
+      if (!(row.floatBytes instanceof Uint8Array) || row.floatBytes.byteLength < minFloatBytes) {
+        continue;
+      }
+      const slab = getOrGrowSlab(row.scopeId);
+      const idx = slab.count;
+      slab.count = idx + 1;
+      slab.ids.push(row.id);
+      slab.itemTypes[idx] = encodeItemType(row.itemType);
+      const vOff = idx * dim;
+      const bOff = idx * words;
+      slab.normSqs[idx] = copyFloat32BytesInto(row.floatBytes, slab.vectorSlab, vOff, dim);
+      if (row.binaryBytes instanceof Uint8Array && row.binaryBytes.byteLength >= minBinaryBytes) {
+        copyUint32BytesInto(row.binaryBytes, slab.binarySlab, bOff, words);
+      } else {
+        quantizeIntoSlab(slab.vectorSlab, vOff, dim, slab.binarySlab, bOff, words);
+      }
+      index.total += 1;
+    }
+
+    // Trim any over-allocated tail so long-lived cached slabs hold exact bytes.
+    for (const slab of index.flatSlabs.values()) {
+      if (slab.count < slab.itemTypes.length) {
+        slab.itemTypes = slab.itemTypes.slice(0, slab.count);
+        slab.normSqs = slab.normSqs.slice(0, slab.count);
+        slab.vectorSlab = slab.vectorSlab.slice(0, slab.count * dim);
+        slab.binarySlab = slab.binarySlab.slice(0, slab.count * words);
+      }
+    }
+    return index;
+  }
+
   get size(): number {
     return this.total;
   }
 
   get scopeCount(): number {
-    return this.buckets.size;
+    const scopes = new Set<string>(this.buckets.keys());
+    for (const scopeId of this.flatSlabs.keys()) scopes.add(scopeId);
+    return scopes.size;
   }
 
   scopeSize(scopeId: string): number {
-    return this.buckets.get(scopeId)?.length ?? 0;
+    return (this.buckets.get(scopeId)?.length ?? 0) + (this.flatSlabs.get(scopeId)?.count ?? 0);
+  }
+
+  /** Internal helper exposing uniform flat slabs for zero-allocation search. */
+  matchingFlatSlabs(targetScopes: readonly string[], dim: number): FlatVectorSlab[] {
+    if (this.buckets.size > 0) return [];
+    const matched: FlatVectorSlab[] = [];
+    for (const scopeId of targetScopes) {
+      const slab = this.flatSlabs.get(scopeId);
+      if (slab && slab.dim === dim && slab.count > 0) matched.push(slab);
+    }
+    return matched;
+  }
+
+  hasLegacyBuckets(): boolean {
+    return this.buckets.size > 0;
   }
 
   add(record: ScopedVectorRecord): void {
@@ -192,7 +391,26 @@ export class ScopedVectorIndex {
     itemType: ShortlistItemType | undefined,
   ): IndexedVectorRecord[] {
     const candidates: IndexedVectorRecord[] = [];
+    const wantedTypeCode = itemType === undefined ? -1 : encodeItemType(itemType);
     for (const scopeId of targetScopes) {
+      const slab = this.flatSlabs.get(scopeId);
+      if (slab && slab.dim === dim) {
+        for (let i = 0; i < slab.count; i += 1) {
+          const code = slab.itemTypes[i] as number;
+          if (wantedTypeCode !== -1 && code !== wantedTypeCode) continue;
+          const vOff = i * dim;
+          const bOff = i * slab.words;
+          candidates.push({
+            id: slab.ids[i] as string,
+            scopeId: slab.scopeId,
+            itemType: decodeItemType(code),
+            vector: slab.vectorSlab.subarray(vOff, vOff + dim),
+            binary: slab.binarySlab.subarray(bOff, bOff + slab.words),
+            normSq: slab.normSqs[i] as number,
+            dim,
+          });
+        }
+      }
       const bucket = this.buckets.get(scopeId);
       if (!bucket) continue;
       for (const record of bucket) {
@@ -210,6 +428,15 @@ export function buildScopedVectorIndex(
   records: Iterable<ScopedVectorRecord>,
 ): ScopedVectorIndex {
   return new ScopedVectorIndex(records);
+}
+
+/** Stream raw SQLite vector BLOB rows directly into a flat-slab ScopedVectorIndex. */
+export function buildScopedVectorIndexFromRawBlobs(
+  rows: Iterable<RawScopedVectorBlobRow>,
+  dim: number,
+  expectedCount?: number,
+): ScopedVectorIndex {
+  return ScopedVectorIndex.fromRawBlobs(rows, dim, expectedCount);
 }
 
 export interface TwoStageScopedVectorSearchQuery {
@@ -503,6 +730,191 @@ export function twoStageScopedVectorSearch(
   const minScore = normaliseMinScore(query.minScore);
   const queryVector = query.vector;
   const queryNormSq = squaredNorm(queryVector);
+
+  // Zero-allocation fast path over flat per-scope slabs (no 3N subarray objects).
+  if (!index.hasLegacyBuckets()) {
+    const dim = queryVector.length;
+    const slabs = index.matchingFlatSlabs(targetScopes, dim);
+    const wantedTypeCode = query.itemType === undefined ? -1 : encodeItemType(query.itemType);
+    let scanned = 0;
+    for (const slab of slabs) {
+      if (wantedTypeCode === -1) {
+        scanned += slab.count;
+      } else {
+        for (let i = 0; i < slab.count; i += 1) {
+          if (slab.itemTypes[i] === wantedTypeCode) scanned += 1;
+        }
+      }
+    }
+    if (scanned === 0) {
+      const totalMs = performance.now() - startedAt;
+      return {
+        hits: [],
+        scanned: 0,
+        shortlisted: 0,
+        exactScored: 0,
+        usedExactFallback: true,
+        targetScopes,
+        shortlistCap,
+        exactThreshold,
+        stage1Ms: totalMs,
+        stage2Ms: 0,
+        totalMs,
+      };
+    }
+
+    const usedExactFallback = scanned <= exactThreshold || scanned <= shortlistCap;
+    const exactCosineSlab = (slab: FlatVectorSlab, idx: number): number => {
+      const normSq = slab.normSqs[idx] as number;
+      if (queryNormSq === 0 || normSq === 0) return 0;
+      const vec = slab.vectorSlab;
+      const vOff = idx * dim;
+      let dot = 0;
+      for (let d = 0; d < dim; d += 1) {
+        dot += (queryVector[d] as number) * (vec[vOff + d] as number);
+      }
+      const score = dot / Math.sqrt(queryNormSq * normSq);
+      return Number.isFinite(score) ? score : 0;
+    };
+
+    if (usedExactFallback) {
+      const stage1Ms = performance.now() - startedAt;
+      const stage2Start = performance.now();
+      const hits: ScopedVectorHit[] = [];
+      for (const slab of slabs) {
+        for (let i = 0; i < slab.count; i += 1) {
+          const code = slab.itemTypes[i] as number;
+          if (wantedTypeCode !== -1 && code !== wantedTypeCode) continue;
+          const score = exactCosineSlab(slab, i);
+          if (score < minScore) continue;
+          const hit: ScopedVectorHit = {
+            id: slab.ids[i] as string,
+            scopeId: slab.scopeId,
+            score,
+            hammingDistance: null,
+            rescoreSource: "exact_scan",
+          };
+          const itemType = decodeItemType(code);
+          if (itemType !== undefined) hit.itemType = itemType;
+          hits.push(hit);
+        }
+      }
+      hits.sort(compareHits);
+      const topHits = hits.slice(0, topK);
+      const stage2Ms = performance.now() - stage2Start;
+      const totalMs = performance.now() - startedAt;
+      return {
+        hits: topHits,
+        scanned,
+        shortlisted: scanned,
+        exactScored: scanned,
+        usedExactFallback: true,
+        targetScopes,
+        shortlistCap,
+        exactThreshold,
+        stage1Ms,
+        stage2Ms,
+        totalMs,
+      };
+    }
+
+    // Stage 1: bounded max-heap over `(slab, slotIdx, distance)` — zero per-candidate objects except kept shortlist.
+    interface FlatShortlistEntry {
+      readonly slab: FlatVectorSlab;
+      readonly idx: number;
+      readonly id: string;
+      readonly distance: number;
+    }
+    const compareFlat = (a: FlatShortlistEntry, b: FlatShortlistEntry): number =>
+      a.distance - b.distance ||
+      compareStrings(a.id, b.id) ||
+      compareStrings(a.slab.scopeId, b.slab.scopeId);
+
+    const queryBits = quantizeBinary(queryVector);
+    const words = queryBits.length;
+    const heap: FlatShortlistEntry[] = [];
+    for (const slab of slabs) {
+      const bin = slab.binarySlab;
+      for (let i = 0; i < slab.count; i += 1) {
+        if (wantedTypeCode !== -1 && slab.itemTypes[i] !== wantedTypeCode) continue;
+        const bOff = i * words;
+        let distance = 0;
+        for (let w = 0; w < words; w += 1) {
+          distance += popcount32((bin[bOff + w] as number) ^ (queryBits[w] as number));
+        }
+        if (heap.length < shortlistCap) {
+          heap.push({ slab, idx: i, id: slab.ids[i] as string, distance });
+          let pos = heap.length - 1;
+          while (pos > 0) {
+            const parent = (pos - 1) >> 1;
+            const pEntry = heap[parent] as FlatShortlistEntry;
+            const cur = heap[pos] as FlatShortlistEntry;
+            if (compareFlat(pEntry, cur) >= 0) break;
+            heap[parent] = cur;
+            heap[pos] = pEntry;
+            pos = parent;
+          }
+        } else {
+          const root = heap[0] as FlatShortlistEntry;
+          if (distance > root.distance) continue;
+          const cand: FlatShortlistEntry = { slab, idx: i, id: slab.ids[i] as string, distance };
+          if (compareFlat(cand, root) >= 0) continue;
+          heap[0] = cand;
+          let pos = 0;
+          for (;;) {
+            const left = pos * 2 + 1;
+            if (left >= heap.length) break;
+            const right = left + 1;
+            let worstIdx = left;
+            if (right < heap.length && compareFlat(heap[right] as FlatShortlistEntry, heap[left] as FlatShortlistEntry) > 0) {
+              worstIdx = right;
+            }
+            const worst = heap[worstIdx] as FlatShortlistEntry;
+            const cur = heap[pos] as FlatShortlistEntry;
+            if (compareFlat(worst, cur) <= 0) break;
+            heap[worstIdx] = cur;
+            heap[pos] = worst;
+            pos = worstIdx;
+          }
+        }
+      }
+    }
+    const stage1Ms = performance.now() - startedAt;
+    const stage2Start = performance.now();
+    const hits: ScopedVectorHit[] = [];
+    for (const entry of heap) {
+      const score = exactCosineSlab(entry.slab, entry.idx);
+      if (score < minScore) continue;
+      const hit: ScopedVectorHit = {
+        id: entry.id,
+        scopeId: entry.slab.scopeId,
+        score,
+        hammingDistance: entry.distance,
+        rescoreSource: "binary_shortlist",
+      };
+      const itemType = decodeItemType(entry.slab.itemTypes[entry.idx] as number);
+      if (itemType !== undefined) hit.itemType = itemType;
+      hits.push(hit);
+    }
+    hits.sort(compareHits);
+    const topHits = hits.slice(0, topK);
+    const stage2Ms = performance.now() - stage2Start;
+    const totalMs = performance.now() - startedAt;
+    return {
+      hits: topHits,
+      scanned,
+      shortlisted: heap.length,
+      exactScored: heap.length,
+      usedExactFallback: false,
+      targetScopes,
+      shortlistCap,
+      exactThreshold,
+      stage1Ms,
+      stage2Ms,
+      totalMs,
+    };
+  }
+
   const eligible = index.eligibleCandidates(
     targetScopes,
     queryVector.length,

@@ -3,7 +3,12 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { CortexEngine, generateKeypair } from "../src/index.ts";
-import { buildScopedVectorIndex, twoStageScopedVectorSearch } from "../src/p61-shortlist-batch.ts";
+import {
+  buildScopedVectorIndex,
+  buildScopedVectorIndexFromRawBlobs,
+  exactScopedVectorSearch,
+  twoStageScopedVectorSearch,
+} from "../src/p61-shortlist-batch.ts";
 import { buildScopedMemoryFtsIndex } from "../src/p70-memory-fts.ts";
 
 describe("Wave 85: lazy startup, compact typed-array FTS, slab vectors, and zero-closure visibility rows", () => {
@@ -106,5 +111,115 @@ describe("Wave 85: lazy startup, compact typed-array FTS, slab vectors, and zero
     expect(result.hits.length).toBeGreaterThan(0);
     expect(result.hits[0]!.scopeId).toBe("scope:a");
     expect(result.hits[0]!.score).toBeCloseTo(1, 6);
+  });
+
+  test("buildScopedVectorIndexFromRawBlobs matches exact cosine & binary shortlist parity with zero SQLite read writes", () => {
+    const dim = 32;
+    const count = 400;
+    const records = Array.from({ length: count }, (_, i) => {
+      const vec = new Float32Array(dim);
+      vec[i % dim] = 1;
+      vec[(i * 7 + 3) % dim] = -0.5;
+      vec[(i * 11 + 5) % dim] = 0.25;
+      return {
+        id: `vec-${String(i).padStart(4, "0")}`,
+        scopeId: i < 300 ? "scope:a" : "scope:b",
+        itemType: (i % 2 === 0 ? "evidence" : "belief") as "evidence" | "belief",
+        vector: vec,
+      };
+    });
+    const refIndex = buildScopedVectorIndex(records);
+    const rawIndex = buildScopedVectorIndexFromRawBlobs(
+      records.map((r) => ({
+        id: r.id,
+        scopeId: r.scopeId,
+        itemType: r.itemType,
+        floatBytes: new Uint8Array(r.vector.buffer, r.vector.byteOffset, r.vector.byteLength),
+      })),
+      dim,
+      count,
+    );
+    expect(rawIndex.size).toBe(refIndex.size);
+    expect(rawIndex.scopeCount).toBe(2);
+    expect(rawIndex.scopeSize("scope:a")).toBe(300);
+
+    const query = new Float32Array(dim);
+    query[5] = 1;
+    query[10] = -0.4;
+    query[17] = 0.3;
+
+    const refTwoStage = twoStageScopedVectorSearch(refIndex, {
+      authorizedScopes: ["scope:a"],
+      scopeIds: ["scope:a"],
+      vector: query,
+      topK: 10,
+      exactThreshold: 64,
+      shortlistCap: 96,
+    });
+    const rawTwoStage = twoStageScopedVectorSearch(rawIndex, {
+      authorizedScopes: ["scope:a"],
+      scopeIds: ["scope:a"],
+      vector: query,
+      topK: 10,
+      exactThreshold: 64,
+      shortlistCap: 96,
+    });
+    expect(rawTwoStage.usedExactFallback).toBe(false);
+    expect(rawTwoStage.hits.map((h) => h.id)).toEqual(refTwoStage.hits.map((h) => h.id));
+    for (let i = 0; i < rawTwoStage.hits.length; i += 1) {
+      expect(rawTwoStage.hits[i]!.score).toBeCloseTo(refTwoStage.hits[i]!.score, 6);
+    }
+
+    const rawExact = exactScopedVectorSearch(rawIndex, {
+      authorizedScopes: ["scope:a"],
+      scopeIds: ["scope:a"],
+      vector: query,
+      topK: 10,
+    });
+    expect(rawExact.hits[0]!.id).toBe(rawTwoStage.hits[0]!.id);
+  });
+
+  test("Statement.iterate streams rows cleanly with zero SQLite writes and bounded lazy row cache invalidates on write", async () => {
+    const engine = new CortexEngine({ dbPath: ":memory:" });
+    try {
+      const signer = generateKeypair("human:w85-stream", "human");
+      engine.registerPrincipal(signer);
+      engine.createScope({ id: "scope:stream", name: "stream", kind: "team" }, signer);
+      const ev1 = await engine.recordEvidence(
+        {
+          scopeId: "scope:stream",
+          content: "Initial streaming policy cap is 1200 cents.",
+          sourceUri: "doc://stream/1",
+          sourceClass: "human_document",
+          integrity: "trusted_human",
+        },
+        signer,
+      );
+
+      const changesBefore = Number(
+        (engine.db.prepare("SELECT total_changes() AS n").get() as { n: number }).n,
+      );
+      const writesBefore = engine.db.busyMetrics?.().totalWrites ?? 0;
+      const stmt = engine.db.prepare("SELECT id, content FROM evidence WHERE scope_id = ?");
+      expect(typeof stmt.iterate).toBe("function");
+      const streamed = [...stmt.iterate!<{ id: string; content: string }>("scope:stream")];
+      expect(streamed.length).toBe(1);
+      expect(streamed[0]!.id).toBe(ev1.id);
+      const changesAfter = Number(
+        (engine.db.prepare("SELECT total_changes() AS n").get() as { n: number }).n,
+      );
+      const writesAfter = engine.db.busyMetrics?.().totalWrites ?? 0;
+      expect(changesAfter - changesBefore).toBe(0);
+      expect(writesAfter - writesBefore).toBe(0);
+
+      // Recall once (populates bounded lazy full-row LRU), then forget and confirm fresh visibility
+      const r1 = await engine.recall({ scopeId: "scope:stream", query: "streaming policy cap", k: 5 });
+      expect(r1.status).toBe("ok");
+      await engine.forget({ evidenceId: ev1.id, reason: "superseded" }, signer);
+      const r2 = await engine.recall({ scopeId: "scope:stream", query: "streaming policy cap", k: 5 });
+      expect(r2.items.length).toBe(0);
+    } finally {
+      engine.close();
+    }
   });
 });

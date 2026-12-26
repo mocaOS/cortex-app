@@ -630,11 +630,10 @@ import {
 } from "./p61-deadline-router.ts";
 import {
   batchRerankCandidates,
-  buildScopedVectorIndex,
+  buildScopedVectorIndexFromRawBlobs,
   DEFAULT_EXACT_SCAN_THRESHOLD,
   twoStageScopedVectorSearch,
   type ScopedVectorIndex,
-  type ScopedVectorRecord,
 } from "./p61-shortlist-batch.ts";
 import {
   buildRevisionSafeCacheKey,
@@ -1792,9 +1791,13 @@ const BATCH_EMBED_CHUNK = 32;
  * rows are evicted, instead of the pre-Wave-4 `clear()` that dropped every
  * cached plaintext the moment the cap was reached.
  */
-const MAX_EVIDENCE_PLAINTEXT_CACHE = 20_000;
-/** Fraction of the plaintext cache evicted when the cap is reached. */
+const MAX_EVIDENCE_PLAINTEXT_CACHE = 4_096;
+/** Total UTF-16 code-unit / byte budget for cached decrypted evidence plaintexts (~16 MiB). */
+const MAX_EVIDENCE_PLAINTEXT_BYTES = 16 * 1024 * 1024;
+/** Fraction of the plaintext cache evicted when the entry cap is reached. */
 const EVIDENCE_PLAINTEXT_EVICT_FRACTION = 0.1;
+/** Bounded per-engine LRU for lazy full-row hydration behind visibility prototypes. */
+const MAX_LAZY_VISIBILITY_FULL_ROWS = 2_048;
 /** Query-embedding LRU bound (doc 21 §1.2). */
 const MAX_QUERY_EMBEDDING_CACHE = 256;
 /** Rerank-score LRU bound (doc 21 §1.2). */
@@ -3425,28 +3428,35 @@ type LightBeliefRow = Omit<
 function createLazyVisibilityRowProto<TRow extends { id: string }>(
   columns: readonly string[],
   loadFull: (row: TRow) => Record<string, unknown>,
-): object {
+  maxCachedRows = MAX_LAZY_VISIBILITY_FULL_ROWS,
+): { proto: object; clearCache: () => void } {
+  const fullRowLru = new Map<TRow, Record<string, unknown>>();
   const proto = Object.create(null) as Record<string, unknown>;
   for (const column of columns) {
     Object.defineProperty(proto, column, {
       enumerable: true,
       configurable: true,
-      get(this: TRow & { __full?: Record<string, unknown> }) {
-        let full = this.__full;
-        if (full === undefined) {
-          full = loadFull(this);
-          Object.defineProperty(this, "__full", {
-            enumerable: false,
-            configurable: true,
-            writable: true,
-            value: full,
-          });
+      get(this: TRow) {
+        let full = fullRowLru.get(this);
+        if (full !== undefined) {
+          fullRowLru.delete(this);
+          fullRowLru.set(this, full);
+          return full[column];
         }
+        full = loadFull(this);
+        if (fullRowLru.size >= maxCachedRows) {
+          const oldest = fullRowLru.keys().next().value;
+          if (oldest !== undefined) fullRowLru.delete(oldest);
+        }
+        fullRowLru.set(this, full);
         return full[column];
       },
     });
   }
-  return proto;
+  return {
+    proto,
+    clearCache: () => fullRowLru.clear(),
+  };
 }
 
 interface DerivationRow {
@@ -4868,6 +4878,7 @@ export class CortexEngine {
    * forget, rebuild, sync import) drops this cache next to the token cache.
    */
   private readonly evidencePlaintextCache = new Map<string, string>();
+  private evidencePlaintextCacheBytes = 0;
   /**
    * Query-embedding LRU (doc 21 §1.2), keyed by `embedder.id + "\0" + text`.
    *
@@ -5145,9 +5156,11 @@ export class CortexEngine {
     string,
     { watermark: string; ids: string[] }
   >();
-  /** Wave 85: one shared lazy-hydration prototype per table per engine (zero per-row closures). */
+  /** Wave 85: one shared lazy-hydration prototype per table per engine (zero per-row closures, bounded full-row LRU). */
   private readonly lazyEvidenceRowProto: object;
   private readonly lazyBeliefRowProto: object;
+  private readonly clearLazyEvidenceRowCache: () => void;
+  private readonly clearLazyBeliefRowCache: () => void;
   /** Wave 85: tracks whether the in-memory vector index was eagerly hydrated or lazily hydrated per scope. */
   private vectorIndexFullyHydrated = false;
   private readonly hydratedVectorScopes = new Set<string>();
@@ -5203,7 +5216,7 @@ export class CortexEngine {
       typeof rawAlpha === "number" && Number.isFinite(rawAlpha) ? rawAlpha : DEFAULT_CONFORMAL_ALPHA;
     this.defaultConformalCalibration = options.conformalCalibration;
     this.writeGateway = new WriteGateway({ db: this.db, now: this.nowFn, vectorIndex: this.vectorIndex });
-    this.lazyEvidenceRowProto = createLazyVisibilityRowProto<LightEvidenceRow>(
+    const lazyEv = createLazyVisibilityRowProto<LightEvidenceRow>(
       ["content", "media_json", "metadata_json", "signature"],
       (light) =>
         (this.writeGateway.get<EvidenceRow>("SELECT * FROM evidence WHERE id = ?", [light.id]) ?? {
@@ -5214,7 +5227,9 @@ export class CortexEngine {
           signature: "",
         }) as unknown as Record<string, unknown>,
     );
-    this.lazyBeliefRowProto = createLazyVisibilityRowProto<LightBeliefRow>(
+    this.lazyEvidenceRowProto = lazyEv.proto;
+    this.clearLazyEvidenceRowCache = lazyEv.clearCache;
+    const lazyBl = createLazyVisibilityRowProto<LightBeliefRow>(
       [
         "content",
         "normalized_content",
@@ -5244,6 +5259,8 @@ export class CortexEngine {
           builder_endpoint: null,
         }) as unknown as Record<string, unknown>,
     );
+    this.lazyBeliefRowProto = lazyBl.proto;
+    this.clearLazyBeliefRowCache = lazyBl.clearCache;
     this.writeGateway.initSchema();
     this.writeGateway.ensureScaleFastpathIndexes();
     this.recallAdmission =
@@ -5519,25 +5536,34 @@ export class CortexEngine {
         this.hydratedVectorScopes.delete(oldest);
       }
     }
-    const rows = this.writeGateway.all<{
-      owner_id: string;
-      owner_type: "evidence" | "belief";
-      scope_id: string;
-      embedder_id: string;
-      dim: number;
-      binary: Uint8Array;
-    }>(
-      `SELECT v.owner_id, v.owner_type, v.scope_id, v.embedder_id, v.dim, v.binary
+    const sql = `SELECT v.owner_id, v.owner_type, v.scope_id, v.embedder_id, v.dim, v.binary
          FROM vectors v
          LEFT JOIN evidence e ON e.id = v.owner_id AND v.owner_type = 'evidence'
          LEFT JOIN beliefs b ON b.id = v.owner_id AND v.owner_type = 'belief'
         WHERE v.scope_id = ?
           AND ((v.owner_type = 'evidence' AND e.status = 'active' AND e.expired_at IS NULL)
             OR (v.owner_type = 'belief' AND b.standing NOT IN ('retracted','superseded')
-                AND b.expired_at IS NULL))`,
-      [scopeId],
-    );
-    for (const row of rows) {
+                AND b.expired_at IS NULL))`;
+    const stmt = this.db.prepare(sql);
+    const iter =
+      typeof stmt.iterate === "function"
+        ? stmt.iterate<{
+            owner_id: string;
+            owner_type: "evidence" | "belief";
+            scope_id: string;
+            embedder_id: string;
+            dim: number;
+            binary: Uint8Array;
+          }>(scopeId)
+        : this.writeGateway.all<{
+            owner_id: string;
+            owner_type: "evidence" | "belief";
+            scope_id: string;
+            embedder_id: string;
+            dim: number;
+            binary: Uint8Array;
+          }>(sql, [scopeId]);
+    for (const row of iter) {
       this.vectorIndex.upsert({
         ownerId: row.owner_id,
         ownerType: row.owner_type,
@@ -5567,6 +5593,8 @@ export class CortexEngine {
    */
   private noteScopeWrite(scopeId?: string): void {
     this.recallWatermarkMemo = undefined;
+    this.clearLazyEvidenceRowCache();
+    this.clearLazyBeliefRowCache();
     if (typeof scopeId === "string" && scopeId.length > 0) {
       this.recallCache.invalidateScope(scopeId);
       this.recallNextExpiryCache.delete(scopeId);
@@ -5932,28 +5960,30 @@ export class CortexEngine {
     const cached = this.liveBeliefMapCache.get(scopeId);
     if (cached && cached.watermark === watermark) return cached.map;
     const map = new Map<string, BeliefRow>();
-    let rows: LightBeliefRow[] = [];
+    let streamedCount = 0;
     try {
-      rows = this.writeGateway.all<LightBeliefRow>(
-        `SELECT id, scope_id, kind, claim_key,
+      const sql = `SELECT id, scope_id, kind, claim_key,
                 integrity, standing,
                 valid_at, invalid_at, recorded_at, expired_at,
                 superseded_by, supersedes_belief_id, seq
            FROM beliefs
           WHERE scope_id = ? AND standing NOT IN ('retracted', 'superseded')
-            AND expired_at IS NULL`,
-        [scopeId],
-      );
-    } catch {
-      rows = [];
-    }
-    if (rows.length > 0) {
-      for (const light of rows) {
+            AND expired_at IS NULL`;
+      const stmt = this.db.prepare(sql);
+      const iter =
+        typeof stmt.iterate === "function"
+          ? stmt.iterate<LightBeliefRow>(scopeId)
+          : this.writeGateway.all<LightBeliefRow>(sql, [scopeId]);
+      for (const light of iter) {
+        streamedCount += 1;
         if (!this.standingAllowed(light.standing, undefined)) continue;
         if (!temporalBeliefOk(light, undefined, undefined)) continue;
         map.set(light.id, this.materializeBeliefVisibilityRow(light));
       }
-    } else {
+    } catch {
+      streamedCount = 0;
+    }
+    if (streamedCount === 0) {
       for (const light of this.scopeBeliefVisibilityRows(scopeId, watermark)) {
         if (light.standing === "retracted") continue;
         if (light.standing === "superseded") continue;
@@ -7092,7 +7122,7 @@ export class CortexEngine {
   }
 
   async recordEvidence(input: EvidenceInput, signer: PrincipalKeypair): Promise<EvidenceRecord> {
-    this.evidencePlaintextCache.clear();
+    this.clearEvidencePlaintextCache();
     this.noteScopeWrite(input.scopeId);
     const principal = this.requirePrincipal(signer);
     const scope = this.requireScope(input.scopeId);
@@ -7284,7 +7314,7 @@ export class CortexEngine {
     inputs: readonly EvidenceInput[],
     signer: PrincipalKeypair,
   ): Promise<EvidenceBatchResult> {
-    this.evidencePlaintextCache.clear();
+    this.clearEvidencePlaintextCache();
     this.noteScopeWrite();
     const principal = this.requirePrincipal(signer);
     const result: EvidenceBatchResult = { records: [], blocked: [], duplicates: [], embedBatches: 0 };
@@ -9126,7 +9156,7 @@ export class CortexEngine {
     inputs: readonly BeliefInput[],
     signer: PrincipalKeypair,
   ): Promise<BeliefBatchResult> {
-    this.evidencePlaintextCache.clear();
+    this.clearEvidencePlaintextCache();
     this.noteScopeWrite();
     const principal = this.requirePrincipal(signer);
     const result: BeliefBatchResult = { beliefs: [], failed: [], embedBatches: 0 };
@@ -9685,7 +9715,7 @@ export class CortexEngine {
     const reason = typeof input.reason === "string" ? input.reason.trim() : "";
     const result: ArchiveEvidenceResult = { scopeId: scope.id, archived: 0, evidenceIds: [], auditHash: "" };
     if (ids.length === 0) return result;
-    this.evidencePlaintextCache.clear();
+    this.clearEvidencePlaintextCache();
     this.noteScopeWrite(scope.id);
     result.auditHash = this.writeGateway.transaction(() => {
       let lastAudit = "";
@@ -9757,7 +9787,7 @@ export class CortexEngine {
       auditHash: "",
     };
     if (ids.length === 0) return result;
-    this.evidencePlaintextCache.clear();
+    this.clearEvidencePlaintextCache();
     this.noteScopeWrite(scope.id);
     const decodedRows: Array<{ id: string; content: string | null; media?: EvidenceMedia }> = [];
     result.auditHash = this.writeGateway.transaction(() => {
@@ -9823,7 +9853,7 @@ export class CortexEngine {
   }
 
   forget(input: ForgetInput, signer: PrincipalKeypair): ForgetResult {
-    this.evidencePlaintextCache.clear();
+    this.clearEvidencePlaintextCache();
     this.noteScopeWrite(input.scopeId);
     this.requirePrincipal(signer);
     if (!input.evidenceId && !input.beliefId && !input.value) {
@@ -10142,7 +10172,7 @@ export class CortexEngine {
     }
     if (targets.length === 0) return result;
 
-    this.evidencePlaintextCache.clear();
+    this.clearEvidencePlaintextCache();
     this.noteScopeWrite(scope.id);
     this.invalidateScopeDictionary(scope.id);
     const now = this.nowFn();
@@ -10410,7 +10440,7 @@ export class CortexEngine {
     input: SupersedeEvidenceInput,
     signer: PrincipalKeypair,
   ): SupersedeEvidenceResult {
-    this.evidencePlaintextCache.clear();
+    this.clearEvidencePlaintextCache();
     this.noteScopeWrite(input.scopeId);
     this.requirePrincipal(signer);
     if (!input.evidenceId) {
@@ -10691,7 +10721,7 @@ export class CortexEngine {
   }
 
   async rebuildFromEvidence(scopeId?: string, signer?: PrincipalKeypair): Promise<RebuildResult> {
-    this.evidencePlaintextCache.clear();
+    this.clearEvidencePlaintextCache();
     this.noteScopeWrite(scopeId);
     const scopes = scopeId ? [this.requireScope(scopeId)] : this.listScopes();
     const auditSigner = signer ?? this.writeGateway.listPrincipals()[0];
@@ -10952,16 +10982,7 @@ export class CortexEngine {
       this.scopedVectorSnapshotCache.set(cacheKey, cached);
       return cached.index;
     }
-    let rows: Array<{
-      owner_id: string;
-      owner_type: "evidence" | "belief";
-      scope_id: string;
-      float: Uint8Array;
-      binary: Uint8Array;
-    }> = [];
-    try {
-      rows = this.writeGateway.all(
-        `SELECT v.owner_id, v.owner_type, v.scope_id, v.float, v.binary
+    const sql = `SELECT v.owner_id, v.owner_type, v.scope_id, v.float, v.binary
            FROM vectors v
           WHERE v.scope_id = ? AND v.embedder_id = ? AND v.dim = ?
             AND (
@@ -10975,33 +10996,43 @@ export class CortexEngine {
                   WHERE b.id = v.owner_id AND b.scope_id = v.scope_id
                     AND b.standing NOT IN ('retracted', 'superseded')
                     AND b.expired_at IS NULL))
-            )`,
+            )`;
+    let expectedCount = 256;
+    try {
+      const cRow = this.writeGateway.get<{ n: number }>(
+        `SELECT COUNT(*) AS n FROM vectors WHERE scope_id = ? AND embedder_id = ? AND dim = ?`,
         [scopeId, embedderId, dim],
       );
+      if (typeof cRow?.n === "number" && cRow.n > 0) expectedCount = cRow.n;
     } catch {
-      return undefined;
+      expectedCount = 256;
     }
-    if (rows.length === 0) return undefined;
     try {
-      const records: ScopedVectorRecord[] = [];
-      const binaryWords = Math.ceil(dim / 32);
-      for (const row of rows) {
-        const vector = bytesToFloat32(row.float);
-        if (vector.length !== dim) continue;
-        const storedBinary =
-          row.binary !== undefined && row.binary.byteLength >= binaryWords * 4
-            ? bytesToUint32(row.binary)
-            : undefined;
-        records.push({
-          id: row.owner_id,
-          scopeId: row.scope_id,
-          itemType: row.owner_type,
-          vector,
-          ...(storedBinary !== undefined ? { binary: storedBinary } : {}),
-        });
+      const stmt = this.db.prepare(sql);
+      type RawVecRow = {
+        owner_id: string;
+        owner_type: "evidence" | "belief";
+        scope_id: string;
+        float: Uint8Array;
+        binary: Uint8Array;
+      };
+      const iter: Iterable<RawVecRow> =
+        typeof stmt.iterate === "function"
+          ? stmt.iterate<RawVecRow>(scopeId, embedderId, dim)
+          : this.writeGateway.all<RawVecRow>(sql, [scopeId, embedderId, dim]);
+      function* rawBlobRows() {
+        for (const row of iter) {
+          yield {
+            id: row.owner_id,
+            scopeId: row.scope_id,
+            itemType: row.owner_type,
+            floatBytes: row.float,
+            binaryBytes: row.binary,
+          };
+        }
       }
-      if (records.length === 0) return undefined;
-      const index = buildScopedVectorIndex(records);
+      const index = buildScopedVectorIndexFromRawBlobs(rawBlobRows(), dim, expectedCount);
+      if (index.size === 0) return undefined;
       this.scopedVectorSnapshotCache.delete(cacheKey);
       this.scopedVectorSnapshotCache.set(cacheKey, { watermark, index });
       while (this.scopedVectorSnapshotCache.size > MAX_SCOPED_VECTOR_SNAPSHOT_ENTRIES) {
@@ -11176,33 +11207,45 @@ export class CortexEngine {
         const decryptStartedAt = performance.now();
         text = this.evidenceFromRow(row).content ?? "";
         this.decryptTotalMs += performance.now() - decryptStartedAt;
-        if (this.evidencePlaintextCache.size >= MAX_EVIDENCE_PLAINTEXT_CACHE) {
-          this.evictEvidencePlaintextCache();
+        const textBytes = text.length * 2;
+        if (textBytes <= MAX_EVIDENCE_PLAINTEXT_BYTES) {
+          if (
+            this.evidencePlaintextCache.size >= MAX_EVIDENCE_PLAINTEXT_CACHE ||
+            this.evidencePlaintextCacheBytes + textBytes > MAX_EVIDENCE_PLAINTEXT_BYTES
+          ) {
+            this.evictEvidencePlaintextCache(textBytes);
+          }
+          this.evidencePlaintextCache.set(id, text);
+          this.evidencePlaintextCacheBytes += textBytes;
         }
-        this.evidencePlaintextCache.set(id, text);
       }
     }
     if (cache) cache.set(id, text);
     return text;
   }
 
+  private clearEvidencePlaintextCache(): void {
+    this.evidencePlaintextCache.clear();
+    this.evidencePlaintextCacheBytes = 0;
+  }
+
   /**
-   * Evicts only the oldest slice of the plaintext LRU when the cap is reached.
-   *
-   * The pre-Wave-4 behaviour cleared *every* cached plaintext at the cap, so
-   * the next recall after a bulk ingest re-decrypted the whole corpus. Evicting
-   * the oldest 10 % keeps the working set warm and bounds the memory.
+   * Evicts the oldest slice of the plaintext LRU when the entry or byte cap is
+   * reached, keeping hot decrypted plaintexts warm while bounding heap bytes.
    */
-  private evictEvidencePlaintextCache(): void {
-    const evictCount = Math.max(
+  private evictEvidencePlaintextCache(incomingBytes = 0): void {
+    const minEvictCount = Math.max(
       1,
       Math.ceil(this.evidencePlaintextCache.size * EVIDENCE_PLAINTEXT_EVICT_FRACTION),
     );
     let removed = 0;
-    for (const key of this.evidencePlaintextCache.keys()) {
+    for (const [key, val] of this.evidencePlaintextCache.entries()) {
       this.evidencePlaintextCache.delete(key);
+      this.evidencePlaintextCacheBytes = Math.max(0, this.evidencePlaintextCacheBytes - val.length * 2);
       removed += 1;
-      if (removed >= evictCount) break;
+      const underCount = this.evidencePlaintextCache.size < MAX_EVIDENCE_PLAINTEXT_CACHE;
+      const underBytes = this.evidencePlaintextCacheBytes + incomingBytes <= MAX_EVIDENCE_PLAINTEXT_BYTES;
+      if (removed >= minEvictCount && underCount && underBytes) break;
     }
   }
 
@@ -35561,7 +35604,7 @@ export class CortexEngine {
   }
 
   async importSyncBundle(bundle: SyncBundle, signer?: PrincipalKeypair): Promise<SyncImportResult> {
-    this.evidencePlaintextCache.clear();
+    this.clearEvidencePlaintextCache();
     this.noteScopeWrite(bundle?.scopeId);
     if (!bundle || !bundle.scopeId) {
       throw new CortexError("sync.invalid_bundle", "bundle.scopeId is required");
@@ -36006,7 +36049,7 @@ export class CortexEngine {
 
   /** Drop warm visibility/recall caches after an impact commit. */
   invalidateAfterImpactWrite(scopeId: string): void {
-    this.evidencePlaintextCache.clear();
+    this.clearEvidencePlaintextCache();
     this.tokenDocFreqCache.clear();
     this.queryEmbeddingCache.clear();
     this.evidenceVisibilityCache.delete(scopeId);
