@@ -16,6 +16,8 @@ export type {
 } from "./extension.ts";
 
 export * from "./continuity.ts";
+export * from "./p58-installed-continuity.ts";
+export * from "./p75-pi-proof.ts";
 
 export {
   CORTEX_MCP_DEFAULT_ARGS,

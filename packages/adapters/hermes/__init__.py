@@ -107,6 +107,9 @@ __all__ = [
     "CONTINUITY_EVENT_TYPES",
     "ContinuityWireTransport",
     "ClientContinuityBackend",
+    "HermesContinuityConfig",
+    "HermesContinuityManager",
+    "HttpContinuityTransport",
     "continuity_capabilities_v1",
     "negotiate_continuity_capabilities",
 ]
@@ -329,6 +332,66 @@ def _load_config_schema() -> Any:
 
 
 _config_schema_module = _load_config_schema()
+
+
+def _load_continuity_module() -> Any:
+    """Load ``p58_continuity.py`` both as a sibling and flat plugin file."""
+    try:
+        from . import p58_continuity as continuity_module  # type: ignore
+
+        return continuity_module
+    except Exception:
+        path = PLUGIN_DIR / "p58_continuity.py"
+        if not path.exists():
+            return None
+        try:
+            spec = importlib.util.spec_from_file_location(
+                "cortex_hermes_p58_continuity", path
+            )
+            if spec is None or spec.loader is None:
+                return None
+            module = importlib.util.module_from_spec(spec)
+            sys.modules.setdefault(spec.name, module)
+            spec.loader.exec_module(module)
+            return module
+        except Exception:
+            return None
+
+
+_continuity_module = _load_continuity_module()
+HermesContinuityConfig = getattr(_continuity_module, "HermesContinuityConfig", None)
+HermesContinuityManager = getattr(_continuity_module, "HermesContinuityManager", None)
+HttpContinuityTransport = getattr(_continuity_module, "HttpContinuityTransport", None)
+
+
+def _load_proof_module() -> Any:
+    """Load ``p75_proof.py`` both as a sibling and flat plugin file."""
+    try:
+        from . import p75_proof as proof_module  # type: ignore
+
+        return proof_module
+    except Exception:
+        path = PLUGIN_DIR / "p75_proof.py"
+        if not path.exists():
+            return None
+        try:
+            spec = importlib.util.spec_from_file_location(
+                "cortex_hermes_p75_proof", path
+            )
+            if spec is None or spec.loader is None:
+                return None
+            module = importlib.util.module_from_spec(spec)
+            sys.modules.setdefault(spec.name, module)
+            spec.loader.exec_module(module)
+            return module
+        except Exception:
+            return None
+
+
+_proof_module = _load_proof_module()
+project_hermes_recall_proof = getattr(
+    _proof_module, "project_hermes_recall_proof", None
+)
 
 
 def _resolve_hermes_home(explicit: str = "") -> str:
@@ -726,6 +789,29 @@ def _extract_field(
                 if value is not None:
                     return value
     return _MISSING
+
+
+def _is_continuity_handoff_turn(
+    user_text: str,
+    assistant_text: str,
+    messages: Optional[Sequence[Any]] = None,
+) -> bool:
+    """Detect an explicit refs-only handoff marker in one captured turn."""
+    parts = [user_text, assistant_text]
+    if isinstance(messages, Sequence) and not isinstance(messages, (str, bytes)):
+        for message in messages:
+            if isinstance(message, Mapping):
+                parts.append(_content_text(message.get("content", "")))
+    combined = "\n".join(part for part in parts if part)
+    if not combined:
+        return False
+    return bool(_CONTINUITY_HANDOFF_MARKER_RE.search(combined))
+
+
+_CONTINUITY_HANDOFF_MARKER_RE = re.compile(
+    r"(?i)(?:\[\[?\s*(?:cortex[\s_-]?)?handoff(?:\s+marker)?\s*\]?\]|"
+    r"\bhandoff[_-]?marker\b|\bcortex[\s_-]?handoff\b|\bcontinuity[\s_-]?handoff\b)"
+)
 
 
 def _iso_now() -> str:
@@ -1151,6 +1237,18 @@ class CortexMemoryProvider(MemoryProvider):
         self._continuity_cursors: Dict[Tuple[str, str, str], Dict[str, Any]] = {}
         self.last_continuity_resume: Optional[Dict[str, Any]] = None
         self.last_continuity_append: Optional[Dict[str, Any]] = None
+        self.last_continuity_ack: Optional[Dict[str, Any]] = None
+        self.last_continuity_turn_handoff: Optional[Dict[str, Any]] = None
+        self._continuity_manager: Any = None
+        self._continuity_config: Any = None
+        self._continuity_sidecar: Dict[str, Any] = {}
+        self._continuity_explicit_transport: bool = continuity_transport is not None
+        self._continuity_explicit_scope: str = ""
+        self._continuity_explicit_principal: str = ""
+        self._continuity_explicit_recipient: str = ""
+        self._continuity_explicit_task_key: str = ""
+        self._continuity_handoff_recipient: str = ""
+        self._continuity_signer: Any = None
         self._session_id = ""
         self._hermes_home = ""
         self._agent_context = "primary"
@@ -1239,6 +1337,316 @@ class CortexMemoryProvider(MemoryProvider):
         if self._client is None:
             self._client = CortexClient(self._config())
         return self._client
+
+    # -- installed continuity profile (Wave 58) ------------------------------
+
+    def _read_hermes_sidecar(self) -> Dict[str, Any]:
+        """Read ``$HERMES_HOME/cortex.json`` without clobbering any user key."""
+        home = _resolve_hermes_home(self._hermes_home)
+        path = Path(home) / "cortex.json"
+        try:
+            raw = path.read_text(encoding="utf-8")
+        except (OSError, ValueError):
+            return {}
+        if not raw.strip():
+            return {}
+        try:
+            parsed = json.loads(raw)
+        except ValueError:
+            return {}
+        return dict(parsed) if isinstance(parsed, Mapping) else {}
+
+    def _continuity_identity_signer(
+        self,
+        kwargs: Mapping[str, Any],
+        sidecar: Mapping[str, Any],
+    ) -> Any:
+        explicit = kwargs.get("continuity_signer") or kwargs.get("signer")
+        if callable(explicit):
+            return explicit
+        identity: Any = (
+            kwargs.get("continuity_identity")
+            or kwargs.get("continuity_principal_keypair")
+            or kwargs.get("principal_keypair")
+            or kwargs.get("continuity_principal_key")
+        )
+        if not isinstance(identity, Mapping):
+            for key in ("continuity_principal", "principal"):
+                candidate = kwargs.get(key)
+                if isinstance(candidate, Mapping):
+                    identity = candidate
+                    break
+        if not isinstance(identity, Mapping):
+            identity = (
+                sidecar.get("continuity_identity")
+                or sidecar.get("principal_identity")
+                or sidecar.get("identity")
+                or (
+                    sidecar.get("principal")
+                    if isinstance(sidecar.get("principal"), Mapping)
+                    else None
+                )
+            )
+        if not isinstance(identity, Mapping):
+            raw_path = (
+                kwargs.get("continuity_identity_path")
+                or sidecar.get("continuity_identity_path")
+                or sidecar.get("identity_path")
+            )
+            if not raw_path:
+                candidate = (
+                    Path(_resolve_hermes_home(self._hermes_home))
+                    / "principals"
+                    / "hermes-ed25519.json"
+                )
+                if candidate.exists():
+                    raw_path = str(candidate)
+            if raw_path:
+                path = Path(str(raw_path)).expanduser()
+                if not path.is_absolute():
+                    path = Path(_resolve_hermes_home(self._hermes_home)) / path
+                try:
+                    parsed = json.loads(path.read_text(encoding="utf-8"))
+                    if isinstance(parsed, Mapping):
+                        identity = parsed
+                except (OSError, ValueError):
+                    identity = None
+        if isinstance(identity, Mapping):
+            pem = str(
+                identity.get("privateKeyPem")
+                or identity.get("private_key_pem")
+                or identity.get("private_key")
+                or ""
+            ).strip()
+            if pem and _continuity_module is not None:
+                factory = getattr(
+                    _continuity_module, "make_ed25519_checkpoint_signer", None
+                )
+                if callable(factory):
+                    try:
+                        return factory(pem)
+                    except Exception as exc:  # pragma: no cover - defensive
+                        logger.debug("continuity signer build failed: %s", exc)
+        return None
+
+    def _reset_continuity_manager(
+        self,
+        session_id: str,
+        kwargs: Mapping[str, Any],
+    ) -> None:
+        self._continuity_manager = None
+        self._continuity_config = None
+        if _continuity_module is None:
+            return
+        config_cls = getattr(_continuity_module, "HermesContinuityConfig", None)
+        manager_cls = getattr(_continuity_module, "HermesContinuityManager", None)
+        if config_cls is None or manager_cls is None:
+            return
+        home = _resolve_hermes_home(self._hermes_home)
+        sidecar = self._read_hermes_sidecar()
+        self._continuity_sidecar = sidecar
+        explicit_scope = str(
+            kwargs.get("continuity_scope_id")
+            or kwargs.get("continuity_scope")
+            or ""
+        ).strip()
+        explicit_principal = str(kwargs.get("continuity_principal") or "").strip()
+        explicit_recipient = str(kwargs.get("continuity_recipient") or "").strip()
+        explicit_task_key = str(kwargs.get("continuity_task_key") or "").strip()
+        self._continuity_explicit_scope = explicit_scope
+        self._continuity_explicit_principal = explicit_principal
+        self._continuity_explicit_recipient = explicit_recipient
+        self._continuity_explicit_task_key = explicit_task_key
+        enabled_override: Optional[bool] = None
+        if "continuity_enabled" in kwargs and kwargs.get("continuity_enabled") is not None:
+            raw_enabled = kwargs.get("continuity_enabled")
+            if isinstance(raw_enabled, bool):
+                enabled_override = raw_enabled
+            elif isinstance(raw_enabled, str):
+                normalized = raw_enabled.strip().lower()
+                if normalized in {"1", "true", "yes", "on"}:
+                    enabled_override = True
+                elif normalized in {"0", "false", "no", "off"}:
+                    enabled_override = False
+        try:
+            config = config_cls.from_sidecar(
+                home,
+                sidecar=sidecar,
+                enabled=enabled_override,
+                task_key=explicit_task_key,
+                recipient=explicit_recipient,
+                cursor_path=str(kwargs.get("continuity_cursor_path") or "").strip(),
+                scope_id=explicit_scope,
+                principal=(
+                    explicit_principal
+                    or self._agent_identity
+                    or self._user_id
+                    or ""
+                ).strip(),
+            )
+        except Exception as exc:  # pragma: no cover - defensive
+            logger.debug("continuity config resolution failed: %s", exc)
+            return
+        self._continuity_config = config
+        self._continuity_handoff_recipient = str(
+            kwargs.get("continuity_handoff_recipient")
+            or kwargs.get("handoff_recipient")
+            or sidecar.get("continuity_handoff_recipient")
+            or sidecar.get("handoff_recipient")
+            or sidecar.get("target_recipient")
+            or ""
+        ).strip()
+        self._continuity_signer = self._continuity_identity_signer(kwargs, sidecar)
+        client: Any = None
+        try:
+            client = self._bind_client()
+        except Exception as exc:  # pragma: no cover - client config may be absent
+            logger.debug("continuity client bind failed: %s", exc)
+            client = None
+        try:
+            self._continuity_manager = manager_cls(
+                config,
+                client=client,
+                clock=lambda: self._continuity_now_ms(),
+                signer=self._continuity_signer,
+            )
+        except Exception as exc:  # pragma: no cover - defensive
+            logger.debug("continuity manager build failed: %s", exc)
+            self._continuity_manager = None
+
+    def _continuity_manager_kwargs(self) -> Dict[str, Any]:
+        kwargs: Dict[str, Any] = {}
+        if self._continuity_explicit_scope:
+            kwargs["continuity_scope_id"] = self._continuity_explicit_scope
+        principal = (
+            self._continuity_explicit_principal
+            or self._continuity_principal
+            or self._agent_identity
+            or self._user_id
+        ).strip()
+        if principal:
+            kwargs["continuity_principal"] = principal
+            # Resume/ack are always made as the authenticated recipient itself;
+            # outgoing handoff targets come from continuity_recipient/handoff.
+            kwargs["continuity_recipient"] = principal
+        elif self._continuity_explicit_recipient:
+            kwargs["continuity_recipient"] = self._continuity_explicit_recipient
+        if self._continuity_explicit_task_key:
+            kwargs["continuity_task_key"] = self._continuity_explicit_task_key
+        if self._continuity_now is not None:
+            kwargs["continuity_now"] = self._continuity_now
+        return kwargs
+
+    def _continuity_manager_enabled(self) -> bool:
+        manager = self._continuity_manager
+        return manager is not None and bool(getattr(manager, "enabled", False))
+
+    def _continuity_manager_auto_surface(self) -> bool:
+        """True when the provider itself drives installed prefetch/handoff.
+
+        When a caller injected a legacy W54 transport (`continuity_transport`)
+        the provider preserves the exact W54 wire seam for manual `continuity_*`
+        calls and lets that caller drive the manager explicitly; a sidecar-only
+        install gets automatic prefetch, acknowledgment and checkpoint append.
+        """
+        return (
+            self._continuity_manager_enabled()
+            and not self._continuity_explicit_transport
+        )
+
+    def _manager_prefetch_block(
+        self,
+        max_tokens: int = 1200,
+        action: str = "prefetch",
+    ) -> str:
+        if not self._continuity_manager_enabled():
+            return ""
+        manager = self._continuity_manager
+        try:
+            block = manager.render_prefetch_block(
+                max_tokens=max_tokens, action=action
+            )
+        except Exception as exc:  # pragma: no cover - defensive boundary
+            logger.debug("cortex continuity prefetch render failed: %s", exc)
+            return ""
+        if not isinstance(block, str) or not block:
+            return ""
+        # Explicit post-surface acknowledgment: only after a rendered block and
+        # only when the provider (not a legacy explicit caller) owns the surface.
+        if not self._continuity_explicit_transport:
+            try:
+                ack = manager.acknowledge_delivered()
+                self.last_continuity_ack = ack
+            except Exception as exc:  # pragma: no cover - defensive boundary
+                logger.debug("cortex continuity acknowledge failed: %s", exc)
+        return block
+
+    def _continuity_handoff_target(self, explicit: Any = None) -> str:
+        value = str(explicit or "").strip()
+        if value:
+            return value
+        if self._continuity_handoff_recipient:
+            return self._continuity_handoff_recipient
+        config = self._continuity_config
+        if config is not None:
+            recipient = str(getattr(config, "recipient", "") or "").strip()
+            if recipient:
+                return recipient
+        return str(self._continuity_recipient or self._continuity_principal or "").strip()
+
+    def _append_continuity_precompress(
+        self,
+        messages: Sequence[Any],
+        target_scope: str,
+        evidence_id: str,
+        content_hash: str,
+        kwargs: Mapping[str, Any],
+    ) -> Optional[Dict[str, Any]]:
+        """Append a refs-only Hermes -> Pi checkpoint for this compaction.
+
+        Distinct from the signed ``hermes_checkpoint`` evidence above; failures
+        stay in the typed outcome/diagnostics and never undo the local capture.
+        """
+        if not self._continuity_manager_auto_surface():
+            return None
+        scope_id = (
+            str(target_scope or "").strip()
+            or self._continuity_explicit_scope
+            or self._scope()
+            or self._effective_write_scope(self._bind_client())
+        )
+        digest = str(content_hash or "").strip()
+        if len(digest) != 64:
+            digest = hashlib.sha256(
+                f"{scope_id}\x1f{evidence_id}".encode("utf-8")
+            ).hexdigest()
+        recipient = self._continuity_handoff_target(
+            kwargs.get("recipient") or kwargs.get("handoff_recipient")
+        )
+        try:
+            outcome = self._continuity_manager.on_pre_compress(
+                list(messages or []),
+                source_refs=[
+                    {
+                        "scopeId": scope_id,
+                        "evidenceId": evidence_id,
+                        "contentHash": digest,
+                    }
+                ],
+                unresolved_settings=(
+                    kwargs.get("unresolved_settings")
+                    or kwargs.get("unresolvedSettings")
+                ),
+                recipient=recipient,
+                session_id=self._session_id,
+                now=self._continuity_now_ms(),
+                require_checkpoint=False,
+            )
+            self.last_continuity_append = outcome
+            return outcome
+        except Exception as exc:  # pragma: no cover - defensive boundary
+            logger.debug("cortex continuity pre-compress append failed: %s", exc)
+            return None
 
     def _redact(self, text: Any) -> str:
         api_key = ""
@@ -1401,12 +1809,35 @@ class CortexMemoryProvider(MemoryProvider):
         self._continuity_cursors = {}
         self.last_continuity_resume = None
         self.last_continuity_append = None
+        self.last_continuity_ack = None
+        self.last_continuity_turn_handoff = None
+        self._continuity_explicit_transport = (
+            self._continuity_constructor_transport is not None
+        )
+        if "continuity_transport" in kwargs and kwargs.get("continuity_transport") is not None:
+            self._continuity_explicit_transport = True
         self._reset_erasure_state()
         self._bind_client()
         if "continuity_transport" in kwargs:
             self.set_continuity_transport(kwargs.get("continuity_transport"))
         elif self._continuity_constructor_transport is not None:
             self.set_continuity_transport(self._continuity_constructor_transport)
+        self._reset_continuity_manager(self._session_id, kwargs)
+        manager = self._continuity_manager
+        if (
+            manager is not None
+            and getattr(manager, "enabled", False)
+            and self._continuity_auto_resume
+        ):
+            try:
+                outcome = manager.on_initialize(
+                    self._session_id,
+                    **self._continuity_manager_kwargs(),
+                )
+                if outcome is not None:
+                    self.last_continuity_resume = outcome
+            except Exception as exc:  # pragma: no cover - defensive boundary
+                logger.debug("cortex installed continuity initialize failed: %s", exc)
         self._load_checkpoints()
         logger.info(
             "cortex memory provider: context=%s scope=%s transport=%s",
@@ -1434,8 +1865,33 @@ class CortexMemoryProvider(MemoryProvider):
                 self._prefetch_cache.clear()
                 self._prefetch_order.clear()
             self._status["state"] = "idle"
+        manager_outcome: Optional[Dict[str, Any]] = None
+        manager = self._continuity_manager
+        if (
+            manager is not None
+            and getattr(manager, "enabled", False)
+            and self._continuity_auto_resume
+        ):
+            now_fn = kwargs.get("continuity_now") or kwargs.get("clock")
+            if callable(now_fn):
+                self._continuity_now = now_fn
+            try:
+                manager_outcome = manager.on_session_switch(
+                    self._session_id,
+                    **self._continuity_manager_kwargs(),
+                )
+                if manager_outcome is not None:
+                    self.last_continuity_resume = manager_outcome
+            except Exception as exc:  # pragma: no cover - defensive boundary
+                logger.debug("cortex installed continuity switch failed: %s", exc)
+                manager_outcome = None
         if self._continuity_transport is not None and self._continuity_auto_resume:
-            return self.continuity_resume_session(self._session_id)
+            legacy_outcome = self.continuity_resume_session(self._session_id)
+            if manager_outcome is None:
+                return legacy_outcome
+            return manager_outcome
+        if manager_outcome is not None:
+            return manager_outcome
         return None
 
     # -- W54 §6.1 continuity transport (cortex/continuity@1) -----------------
@@ -1657,7 +2113,9 @@ class CortexMemoryProvider(MemoryProvider):
             return ""
         query = _normalize_text(query)
         if len(query) < PREFETCH_MIN_QUERY_LEN:
-            return ""
+            # A pending continuity change still surfaces on a short query.
+            continuity_block = self._manager_prefetch_block()
+            return continuity_block
         key = self._cache_key(query, session_id)
         with self._lock:
             cached = self._prefetch_cache.get(key)
@@ -1668,9 +2126,17 @@ class CortexMemoryProvider(MemoryProvider):
                 except ValueError:  # pragma: no cover - ledger invariant
                     pass
                 self._prefetch_order.append(key)
-        if cached is not None:
-            return cached
-        return self._recall_fenced(query, k=5, max_tokens=1200, cache_key=key)
+        base = (
+            cached
+            if cached is not None
+            else self._recall_fenced(query, k=5, max_tokens=1200, cache_key=key)
+        )
+        continuity_block = self._manager_prefetch_block()
+        if continuity_block:
+            if base:
+                return f"{base}\n{continuity_block}"
+            return continuity_block
+        return base
 
     def queue_prefetch(self, query: str, *, session_id: str = "") -> None:
         if self._agent_context != "primary":
@@ -1807,6 +2273,7 @@ class CortexMemoryProvider(MemoryProvider):
         session_id: str = "",
         messages: Optional[List[dict]] = None,
         turn_author: Optional[dict] = None,
+        **kwargs: Any,
     ) -> None:
         """Non-blocking local evidence capture — primary context only."""
         if self._agent_context != "primary":
@@ -1829,6 +2296,22 @@ class CortexMemoryProvider(MemoryProvider):
         if not self._should_auto_sync():
             logger.info("cortex sync_turn skipped: read-only / sync_turns off")
             return
+        handoff_marker = (
+            kwargs.get("handoff")
+            or kwargs.get("handoff_marker")
+            or kwargs.get("continuity_handoff")
+            or kwargs.get("is_handoff")
+        )
+        handoff_source_refs = (
+            kwargs.get("source_refs")
+            or kwargs.get("sourceRefs")
+            or kwargs.get("refs")
+        )
+        handoff_recipient = kwargs.get("handoff_recipient") or kwargs.get("recipient")
+        handoff_unresolved = kwargs.get("unresolved_settings") or kwargs.get("unresolvedSettings")
+        should_handoff = bool(handoff_marker) or _is_continuity_handoff_turn(
+            user_text, assistant_text, messages
+        )
         sid = str(session_id or self._session_id or "")
         digest = hashlib.sha256(
             f"{sid}\x1f{user_text}\x1f{assistant_text}".encode("utf-8")
@@ -1861,11 +2344,13 @@ class CortexMemoryProvider(MemoryProvider):
         }
         recorded_by = self._recorded_by()
         idempotency_key = _idempotency_key("hermes_turn", digest)
+        handoff_now_ms = self._continuity_now_ms()
 
         def _sync() -> None:
+            recorded_response: Any = None
             try:
                 client = self._bind_client()
-                self._record_with_integrity(
+                recorded_response = self._record_with_integrity(
                     client,
                     transcript,
                     integrity="agent_derived",
@@ -1875,6 +2360,50 @@ class CortexMemoryProvider(MemoryProvider):
                     idempotency_key=idempotency_key,
                     metadata=metadata,
                 )
+                if should_handoff and self._continuity_manager_auto_surface():
+                    try:
+                        evidence_id = _extract_id(
+                            recorded_response if isinstance(recorded_response, Mapping) else {},
+                            "evidence",
+                            ("evidenceId", "evidence_id", "id"),
+                        )
+                        raw_hash = _extract_field(
+                            recorded_response if isinstance(recorded_response, Mapping) else {},
+                            "evidence",
+                            ("contentHash", "content_hash"),
+                        )
+                        content_hash = "" if raw_hash is _MISSING else str(raw_hash or "").strip()
+                        if not content_hash:
+                            content_hash = hashlib.sha256(transcript.encode("utf-8")).hexdigest()
+                        explicit_refs = handoff_source_refs
+                        if isinstance(explicit_refs, Sequence) and not isinstance(
+                            explicit_refs, (str, bytes)
+                        ) and len(explicit_refs) > 0:
+                            refs = list(explicit_refs)
+                        elif evidence_id:
+                            refs = [
+                                {
+                                    "scopeId": self._continuity_explicit_scope
+                                    or self._scope()
+                                    or self._effective_write_scope(client),
+                                    "evidenceId": evidence_id,
+                                    "contentHash": content_hash,
+                                }
+                            ]
+                        else:
+                            refs = []
+                        recipient = self._continuity_handoff_target(handoff_recipient)
+                        outcome = self._continuity_manager.on_turn_handoff(
+                            refs,
+                            recipient=recipient,
+                            session_id=sid,
+                            unresolved_settings=handoff_unresolved,
+                            now=handoff_now_ms,
+                        )
+                        self.last_continuity_turn_handoff = outcome
+                        self.last_continuity_append = outcome
+                    except Exception as exc:  # pragma: no cover - defensive boundary
+                        logger.debug("cortex continuity turn handoff failed: %s", exc)
             except CortexError as exc:
                 self._record_write_error(exc)
                 with self._lock:
@@ -1941,12 +2470,20 @@ class CortexMemoryProvider(MemoryProvider):
 
     # -- fail-closed pre-compress checkpoint (API v2) -------------------------
 
-    def on_pre_compress(self, messages: List[dict], *, require_checkpoint: bool = False) -> str:
+    def on_pre_compress(
+        self,
+        messages: List[dict],
+        *,
+        require_checkpoint: bool = False,
+        **kwargs: Any,
+    ) -> str:
         """Durably archive the transcript, then confirm; idempotent by content.
 
         Success means the write is committed. With ``require_checkpoint=True``
         any failure raises ``BLOCKED_MISSING_PREREQUISITE`` so Hermes keeps the
-        uncompressed transcript instead of performing a lossy rewrite.
+        uncompressed transcript instead of performing a lossy rewrite. When the
+        sidecar opted into cross-harness continuity, a refs-only Hermes -> Pi
+        handoff checkpoint is also appended (distinct from this local evidence).
         """
         # Erasure gate before digest / empty check: forgotten turns and values
         # must never be re-archived into hermes_checkpoint evidence.
@@ -2007,6 +2544,13 @@ class CortexMemoryProvider(MemoryProvider):
             ]
             if cached_ids:
                 self._status["last_checkpoint_id"] = checkpoint_id
+                self._append_continuity_precompress(
+                    messages,
+                    target_scope,
+                    cached_ids[0],
+                    str(cached.get("digest") or ""),
+                    kwargs,
+                )
                 return self._checkpoint_line(checkpoint_id, cached_ids, len(rows))
 
         transcript = "\n".join(f"{role}: {text}" for role, text in rows)
@@ -2079,6 +2623,19 @@ class CortexMemoryProvider(MemoryProvider):
         }
         self._checkpoint_put(ledger_key, entry)
         self._status["last_checkpoint_id"] = checkpoint_id
+        raw_hash = _extract_field(response, "evidence", ("contentHash", "content_hash"))
+        content_hash = (
+            str(raw_hash or "").strip() if raw_hash is not _MISSING else ""
+        )
+        if not content_hash:
+            content_hash = hashlib.sha256(transcript.encode("utf-8")).hexdigest()
+        self._append_continuity_precompress(
+            messages,
+            target_scope,
+            evidence_id,
+            content_hash,
+            kwargs,
+        )
         return self._checkpoint_line(checkpoint_id, evidence_ids, len(rows))
 
     # -- tools ----------------------------------------------------------------
@@ -2376,6 +2933,20 @@ class CortexMemoryProvider(MemoryProvider):
             abstention_reason = response.get("abstention_reason")
         if abstention_reason is not None:
             result["abstention_reason"] = abstention_reason
+        projector = project_hermes_recall_proof or getattr(
+            _proof_module, "project_hermes_recall_proof", None
+        )
+        if callable(projector):
+            projected = projector(response)
+            clarification_needed = projected.get("clarification_needed")
+            if clarification_needed is not None:
+                result["clarification_needed"] = clarification_needed
+            living_blocks = projected.get("living_blocks")
+            if living_blocks is not None:
+                result["living_blocks"] = living_blocks
+            verified_quotes = projected.get("verified_quotes")
+            if verified_quotes:
+                result["verified_quotes"] = verified_quotes
         return result
 
     @staticmethod

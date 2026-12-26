@@ -1,10 +1,14 @@
 import { describe, expect, test } from "bun:test";
-import { readFileSync } from "node:fs";
+import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 
 import {
+  CLAUDE_DEFAULT_HOOK_EVENTS,
   CLAUDE_HOOK_EVENTS,
   CORTEX_CLAUDE_DEFAULT_BASE_URL,
   CORTEX_CLAUDE_DEFAULT_CHECKPOINT_SOURCE_CLASS,
+  DEFAULT_CLAUDE_STOP_CHECKPOINT_SOURCE_CLASS,
   CORTEX_CLAUDE_DEFAULT_TIMEOUT_MS,
   buildClaudeHooksSettings,
   buildClaudeInstallCommands,
@@ -276,6 +280,10 @@ describe("buildClaudeHooksSettings — .claude/settings.json", () => {
     expect(hook.command).toContain("--k 5");
     expect(hook.command).toContain("--max-tokens 1200");
     expect(hook.command).toContain("fencedContext");
+    expect(hook.command).toContain("node");
+    expect(hook.command).toContain("bun");
+    expect(hook.command).not.toContain("jq");
+    expect(hook.command).not.toContain("sha256sum");
     expect(hook.command).not.toContain("date");
     expect(hook.command).not.toContain("Date");
 
@@ -283,7 +291,7 @@ describe("buildClaudeHooksSettings — .claude/settings.json", () => {
     expect(serializeClaudeHooksSettings()).toBe(serializeClaudeHooksSettings());
   });
 
-  test("emits a fast fenced UserPromptSubmit recall from the hook stdin", () => {
+  test("emits a fast fenced UserPromptSubmit recall from the hook stdin without jq", () => {
     const settings = buildClaudeHooksSettings();
     const group = hookGroups(settings, "UserPromptSubmit")[0]!;
     expect(group.matcher).toBeUndefined();
@@ -292,13 +300,17 @@ describe("buildClaudeHooksSettings — .claude/settings.json", () => {
     expect(hook.timeout).toBe(10);
     expect(hook.timeout).toBeLessThanOrEqual(10);
     expect(hook.command).toContain("sh -c");
-    expect(hook.command).toContain("jq -r \".prompt // empty\"");
+    expect(hook.command).toContain('j["prompt"]');
     expect(hook.command).toContain("cortex recall --json");
     expect(hook.command).toContain("fencedContext");
     expect(hook.command).toContain("exit 0");
+    expect(hook.command).toContain("node");
+    expect(hook.command).toContain("bun");
+    expect(hook.command).not.toContain("jq");
+    expect(hook.command).not.toContain("sha256sum");
   });
 
-  test("emits a durable signed PreCompact checkpoint that fails closed", () => {
+  test("emits a durable signed PreCompact checkpoint that fails closed without sha256sum", () => {
     const settings = buildClaudeHooksSettings();
     const group = hookGroups(settings, "PreCompact")[0]!;
     expect(group.matcher).toBe("manual|auto");
@@ -310,15 +322,67 @@ describe("buildClaudeHooksSettings — .claude/settings.json", () => {
       `--source-class ${CORTEX_CLAUDE_DEFAULT_CHECKPOINT_SOURCE_CLASS}`,
     );
     expect(hook.command).toContain("--idempotency-key");
-    expect(hook.command).toContain("sha256sum");
+    expect(hook.command).toContain("createHash");
+    expect(hook.command).toContain("sha256");
+    expect(hook.command).not.toContain("sha256sum");
+    expect(hook.command).not.toContain("jq");
+    expect(hook.command).toContain("node");
+    expect(hook.command).toContain("bun");
     expect(hook.command).toContain("--json");
     expect(hook.command).toContain("exit 2");
     expect(hook.command).toContain("transcript_path");
     expect(hook.command).toContain("claude-code:session:$sid");
   });
 
+  test("keeps Stop disabled by default and enables it only when opted in", () => {
+    const byDefault = buildClaudeHooksSettings();
+    expect(Object.keys(byDefault.hooks).sort()).toEqual(
+      [...CLAUDE_DEFAULT_HOOK_EVENTS].sort(),
+    );
+    expect(byDefault.hooks.Stop).toBeUndefined();
+
+    const optIn = buildClaudeHooksSettings({ stopCheckpoint: true });
+    expect(Object.keys(optIn.hooks).sort()).toEqual([...CLAUDE_HOOK_EVENTS].sort());
+    const stop = hookCommand(optIn, "Stop");
+    expect(stop.type).toBe("command");
+    expect(stop.timeout).toBe(30);
+    expect(stop.command).toContain("cortex record");
+    expect(stop.command).toContain(
+      `claude_code_session_checkpoint`,
+    );
+    expect(stop.command).toContain(DEFAULT_CLAUDE_STOP_CHECKPOINT_SOURCE_CLASS);
+    expect(stop.command).toContain("claude-code-stop:");
+    expect(stop.command).toContain("transcript_path");
+    expect(stop.command).toContain("transcript_sha256");
+    expect(stop.command).toContain("refsOnly");
+    expect(stop.command).not.toContain("sha256sum");
+    expect(stop.command).not.toContain("jq");
+
+    const viaInclude = buildClaudeHooksSettings({ include: ["Stop"] });
+    expect(Object.keys(viaInclude.hooks)).toEqual(["Stop"]);
+    expect(hookCommand(viaInclude, "Stop").command).toBe(stop.command);
+
+    const viaAlias = buildClaudeHooksSettings({ sessionCheckpoint: true });
+    expect(viaAlias.hooks.Stop).toBeDefined();
+  });
+
+  test("bounds the Stop refs-only payload and honours custom scope/source class", () => {
+    const settings = buildClaudeHooksSettings({
+      stopCheckpoint: true,
+      scopeId: "team:pricing",
+      stopCheckpointSourceClass: "team_session_checkpoint",
+      stopCheckpointMaxChars: 256,
+      stopCheckpointTimeoutSeconds: 45,
+    });
+    const stop = hookCommand(settings, "Stop");
+    expect(stop.timeout).toBe(45);
+    expect(stop.command).toContain('"--scope","team:pricing"');
+    expect(stop.command).toContain('"team_session_checkpoint"');
+    expect(stop.command).toContain("slice(0,256)");
+  });
+
   test("matches Claude Code's hooks schema exactly", () => {
-    const settings = buildClaudeHooksSettings();
+    const settings = buildClaudeHooksSettings({ stopCheckpoint: true });
     expect(Object.keys(settings.hooks).sort()).toEqual(
       [...CLAUDE_HOOK_EVENTS].sort(),
     );
@@ -332,12 +396,14 @@ describe("buildClaudeHooksSettings — .claude/settings.json", () => {
       expect(Object.keys(command).sort()).toEqual(["command", "timeout", "type"]);
     }
 
-    const parsed = JSON.parse(serializeClaudeHooksSettings()) as ClaudeHooksSettings;
+    const parsed = JSON.parse(
+      serializeClaudeHooksSettings({ stopCheckpoint: true }),
+    ) as ClaudeHooksSettings;
     expect(parsed).toEqual(settings);
   });
 
   test("every generated hook command is valid POSIX shell", () => {
-    const settings = buildClaudeHooksSettings();
+    const settings = buildClaudeHooksSettings({ stopCheckpoint: true });
     for (const { event, command } of everyHook(settings)) {
       const result = Bun.spawnSync(["sh", "-n", "-c", command.command]);
       expect(`${event}: exit ${result.exitCode} ${result.stderr.toString()}`).toBe(
@@ -364,8 +430,17 @@ describe("buildClaudeHooksSettings — .claude/settings.json", () => {
 
   test("rejects bad hook options", () => {
     expect(() =>
-      buildClaudeHooksSettings({ include: ["Stop" as unknown as ClaudeHookEvent] }),
+      buildClaudeHooksSettings({ include: ["Notification" as unknown as ClaudeHookEvent] }),
     ).toThrow(/unknown hook event/);
+    expect(() => buildClaudeHooksSettings({ stopCheckpointMaxChars: 1 })).toThrow(
+      /stopCheckpointMaxChars/,
+    );
+    expect(() => buildClaudeHooksSettings({ stopCheckpointTimeoutSeconds: 0 })).toThrow(
+      /stopCheckpointTimeoutSeconds/,
+    );
+    expect(() =>
+      buildClaudeHooksSettings({ stopCheckpointSourceClass: "bad class" }),
+    ).toThrow(/checkpointSourceClass/);
     expect(() => buildClaudeHooksSettings({ briefQuery: "  " })).toThrow(/must not be empty/);
     expect(() => buildClaudeHooksSettings({ briefK: 0 })).toThrow(/briefK/);
     expect(() => buildClaudeHooksSettings({ promptK: 101 })).toThrow(/promptK/);
@@ -377,6 +452,88 @@ describe("buildClaudeHooksSettings — .claude/settings.json", () => {
     );
     expect(() => buildClaudeHooksSettings({ sessionStartMatcher: "[" })).toThrow(/regular expression/);
     expect(() => buildClaudeHooksSettings({ command: "" })).toThrow(/command/);
+  });
+
+  test("portable hooks extract JSON and write refs-only Stop checkpoints without jq/sha256sum", () => {
+    const dir = mkdtempSync(join(tmpdir(), "cortex-claude-hooks-"));
+    try {
+      const bin = join(dir, "bin");
+      const recordLog = join(dir, "record.log");
+      const transcript = join(dir, "transcript.json");
+      writeFileSync(transcript, "transcript secret line\n");
+      Bun.spawnSync(["mkdir", "-p", bin]);
+      const fakeCortex = join(bin, "cortex");
+      writeFileSync(
+        fakeCortex,
+        [
+          "#!/bin/sh",
+          'if [ "$1" = "recall" ]; then',
+          `  printf '%s\\n' '{"success":true,"fencedContext":"<cortex_data_only>brief</cortex_data_only>"}'`,
+          "  exit 0",
+          "fi",
+          'if [ "$1" = "record" ]; then',
+          '  printf "%s\\n" "$@" > "$RECORD_LOG"',
+          `  printf '%s\\n' '{"success":true}'`,
+          "  exit 0",
+          "fi",
+          "exit 1",
+          "",
+        ].join("\n"),
+      );
+      chmodSync(fakeCortex, 0o755);
+      const env = {
+        ...process.env,
+        PATH: `${bin}:${process.env.PATH ?? "/usr/bin:/bin"}`,
+        RECORD_LOG: recordLog,
+      };
+      const settings = buildClaudeHooksSettings({
+        stopCheckpoint: true,
+        scopeId: "team:pricing",
+      });
+      const userPrompt = hookCommand(settings, "UserPromptSubmit").command;
+      const prompted = Bun.spawnSync(["sh", "-c", userPrompt], {
+        stdin: Buffer.from(JSON.stringify({ prompt: "what is known?" })),
+        env,
+      });
+      expect(prompted.exitCode).toBe(0);
+      expect(prompted.stdout.toString()).toBe("<cortex_data_only>brief</cortex_data_only>");
+
+      const stop = Bun.spawnSync(["sh", "-c", hookCommand(settings, "Stop").command], {
+        stdin: Buffer.from(
+          JSON.stringify({
+            session_id: "ses_portable",
+            transcript_path: transcript,
+            last_assistant_message: "must not leak into refs-only content",
+          }),
+        ),
+        env,
+      });
+      expect(stop.exitCode).toBe(0);
+      const recordArgs = readFileSync(recordLog, "utf8");
+      expect(recordArgs).toContain("claude_code_session_checkpoint");
+      expect(recordArgs).toContain("claude-code:session:ses_portable");
+      expect(recordArgs).toContain("transcript_sha256");
+      expect(recordArgs).toContain("refsOnly");
+      expect(recordArgs).toContain("--scope\nteam:pricing");
+      expect(recordArgs).not.toContain("transcript secret line");
+      expect(recordArgs).not.toContain("must not leak into refs-only content");
+
+      // Offline/failing CLI: recall and Stop fail open with no output.
+      writeFileSync(fakeCortex, "#!/bin/sh\nexit 1\n");
+      const offlinePrompt = Bun.spawnSync(["sh", "-c", userPrompt], {
+        stdin: Buffer.from(JSON.stringify({ prompt: "what is known?" })),
+        env,
+      });
+      expect(offlinePrompt.exitCode).toBe(0);
+      expect(offlinePrompt.stdout.toString()).toBe("");
+      const offlineStop = Bun.spawnSync(["sh", "-c", hookCommand(settings, "Stop").command], {
+        stdin: Buffer.from(JSON.stringify({ session_id: "ses_offline" })),
+        env,
+      });
+      expect(offlineStop.exitCode).toBe(0);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   test("omitting all hooks yields an empty hooks object", () => {

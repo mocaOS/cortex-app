@@ -11,7 +11,8 @@
  *   without touching other MCP servers and repairs `url` entries that lost
  *   their `type`.
  * - {@link buildClaudeHooksSettings} writes the `SessionStart`,
- *   `UserPromptSubmit` and `PreCompact` hooks into `.claude/settings.json`.
+ *   `UserPromptSubmit` and `PreCompact` hooks (plus the opt-in `Stop`
+ *   session-checkpoint hook) into `.claude/settings.json`.
  * - {@link buildClaudeInstallCommands} returns the exact `claude mcp add`
  *   and `npx skills add` lines.
  *
@@ -31,11 +32,15 @@
  */
 
 export {
+  CLAUDE_DEFAULT_HOOK_EVENTS,
   CLAUDE_HOOK_EVENTS,
   CORTEX_CLAUDE_DEFAULT_BASE_URL,
   CORTEX_CLAUDE_DEFAULT_BRIEF_QUERY,
   CORTEX_CLAUDE_DEFAULT_CHECKPOINT_SOURCE_CLASS,
   CORTEX_CLAUDE_DEFAULT_SCOPE,
+  DEFAULT_CLAUDE_STOP_CHECKPOINT_SOURCE_CLASS,
+  DEFAULT_CLAUDE_STOP_MAX_CHARS,
+  DEFAULT_CLAUDE_STOP_TIMEOUT_SECONDS,
   CORTEX_CLAUDE_DEFAULT_SERVER_NAME,
   CORTEX_CLAUDE_DEFAULT_SKILLS,
   CORTEX_CLAUDE_DEFAULT_SKILLS_REPO,

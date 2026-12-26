@@ -43,6 +43,8 @@ export interface InspectorOptions {
   translations?: WorkshopUiTranslations;
   /** Optional acting principal seeded into the workshop preview request. */
   actorId?: string;
+  /** Optional current scope revision stamped into workshop preview requests. */
+  workshopRevision?: string;
 }
 
 export interface ResolvedInspectorOptions {
@@ -55,6 +57,7 @@ export interface ResolvedInspectorOptions {
   locale: WorkshopUiLocale;
   translations: WorkshopUiTranslations;
   actorId: string;
+  workshopRevision: string;
 }
 
 /**
@@ -162,6 +165,8 @@ export function resolveInspectorOptions(
     locale: normalizeWorkshopUiLocale(options.locale),
     translations,
     actorId: typeof options.actorId === "string" ? options.actorId.trim() : "",
+    workshopRevision:
+      typeof options.workshopRevision === "string" ? options.workshopRevision.trim() : "",
   };
 }
 
@@ -176,7 +181,12 @@ export function renderInspectorHtml(options: InspectorOptions = {}): string {
     title: resolved.title,
     version: resolved.version,
     locale: resolved.locale,
-    workshopUi: workshopUiConfig(resolved.locale, resolved.translations, resolved.actorId),
+    workshopUi: workshopUiConfig(
+      resolved.locale,
+      resolved.translations,
+      resolved.actorId,
+      resolved.workshopRevision,
+    ),
   });
   const version = escapeHtml(resolved.version);
   const workshopUiMarkup = renderWorkshopUiShell({

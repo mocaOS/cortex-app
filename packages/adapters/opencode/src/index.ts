@@ -8,6 +8,9 @@
  *   `npx skills add … -a opencode` lines.
  * - `createOpenCodeCortexPlugin` — `prompt` recall injection, durable signed
  *   `compaction` checkpoints and `shutdown` cleanup, backed by `CortexEngine`.
+ * - Default export — a ready-to-load OpenCode V2 `{ id, setup }` plugin
+ *   definition (`plugins: ["@mocaos/cortex-opencode"]`) that registers prompt
+ *   recall and compaction checkpoint hooks automatically.
  */
 
 export {
@@ -45,8 +48,17 @@ export type {
 export {
   CORTEX_DATA_FENCE_CLOSE,
   CORTEX_DATA_FENCE_OPEN,
+  MEMORY_POLICY,
+  MEMORY_POLICY_COMPACT,
+  MEMORY_POLICY_FULL,
+  OPENCODE_V2_PLUGIN_ID,
+  buildCacheSplitSystemContext,
   createOpenCodeCortexPlugin,
+  createOpenCodeV2Plugin,
+  openCodeCortexV2Plugin,
+  resolveOpenCodeStorePaths,
 } from "./plugin.ts";
+export { default } from "./plugin.ts";
 export type {
   OpenCodeCheckpointSummary,
   OpenCodeCompactionInput,
@@ -59,4 +71,8 @@ export type {
   OpenCodeSessionStartInput,
   OpenCodeSessionStartResult,
   OpenCodeShutdownInput,
+  OpenCodeStorePaths,
+  OpenCodeStorePathOptions,
+  OpenCodeV2PluginContext,
+  OpenCodeV2PluginDefinition,
 } from "./plugin.ts";

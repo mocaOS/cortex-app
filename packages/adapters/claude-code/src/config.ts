@@ -12,7 +12,7 @@
  * `${CORTEX_API_KEY}` placeholders in a committed `.mcp.json`.
  *
  * Claude Code also exposes lifecycle hooks in `.claude/settings.json`. Cortex
- * uses three of them:
+ * uses three default hooks plus one explicit opt-in hook:
  * - `SessionStart`: a deterministic, cache-stable brief (fixed query and
  *   budget, fenced context only, no timestamps) so prompt caching stays warm.
  * - `UserPromptSubmit`: a fast fenced `cortex recall --json` for the user's
@@ -21,6 +21,15 @@
  *   through `cortex record` before the transcript is rewritten. A failed
  *   checkpoint exits 2, so compaction fails closed instead of silently losing
  *   evidence.
+ * - `Stop` (opt-in via `stopCheckpoint: true` / `include: ["Stop"]`): a small,
+ *   refs-only session checkpoint written through `cortex record` with the
+ *   transcript path and digest. It is bounded, only writes in the configured
+ *   scope, and fails open when the CLI/daemon is offline.
+ *
+ * Generated hooks use a portable `node` (or `bun`) JSON/crypto one-liner
+ * instead of external `jq` / `sha256sum` binaries, so a fresh Claude Code
+ * install works without extra shell tools. Recall hooks exit 0 with no output
+ * when the CLI or daemon is offline.
  *
  * Everything is plain data plus exact CLI strings — no network, no filesystem
  * writes, no clock — so the package is hermetic to test and safe to call from
@@ -86,8 +95,16 @@ export interface ClaudeMcpJsonPatch {
 
 export type ClaudeMcpJsonInput = string | Record<string, unknown> | null | undefined;
 
-/** Events Cortex installs; listed in the order they fire over a session. */
+/** Events Cortex knows how to install; listed in the order they fire over a session. */
 export const CLAUDE_HOOK_EVENTS = [
+  "SessionStart",
+  "UserPromptSubmit",
+  "PreCompact",
+  "Stop",
+] as const;
+
+/** Default events emitted when no opt-in/`include` narrows the set. */
+export const CLAUDE_DEFAULT_HOOK_EVENTS = [
   "SessionStart",
   "UserPromptSubmit",
   "PreCompact",
@@ -140,7 +157,20 @@ export interface ClaudeHooksOptions {
   promptTimeoutSeconds?: number;
   /** PreCompact budget. Defaults to 120 seconds. */
   preCompactTimeoutSeconds?: number;
-  /** Subset of hooks to emit. Defaults to all three. */
+  /**
+   * Opt in to the refs-only `Stop` session-checkpoint hook. Defaults to
+   * `false`; `include: ["Stop"]` also enables it.
+   */
+  stopCheckpoint?: boolean;
+  /** Alias for {@link stopCheckpoint}. */
+  sessionCheckpoint?: boolean;
+  /** Evidence source class for the Stop session checkpoint. */
+  stopCheckpointSourceClass?: string;
+  /** Bounded serialized size of the Stop refs-only checkpoint. Defaults to 1024 chars. */
+  stopCheckpointMaxChars?: number;
+  /** Stop checkpoint budget. Defaults to 30 seconds. */
+  stopCheckpointTimeoutSeconds?: number;
+  /** Subset of hooks to emit. Defaults to SessionStart, UserPromptSubmit and PreCompact. */
   include?: ClaudeHookEvent[];
 }
 
@@ -181,6 +211,10 @@ export const CORTEX_CLAUDE_DEFAULT_SKILLS = ["cortex", "mcp"] as const;
 export const CORTEX_CLAUDE_DEFAULT_BRIEF_QUERY = "project standing brief";
 export const CORTEX_CLAUDE_DEFAULT_CHECKPOINT_SOURCE_CLASS =
   "claude_code_compaction_checkpoint";
+export const DEFAULT_CLAUDE_STOP_CHECKPOINT_SOURCE_CLASS =
+  "claude_code_session_checkpoint";
+export const DEFAULT_CLAUDE_STOP_MAX_CHARS = 1024;
+export const DEFAULT_CLAUDE_STOP_TIMEOUT_SECONDS = 30;
 
 const SERVER_NAME_PATTERN = /^[A-Za-z0-9_-]+$/;
 const ENV_NAME_PATTERN = /^[A-Za-z_][A-Za-z0-9_]*$/;
@@ -294,8 +328,24 @@ export function buildClaudeHooksSettings(
   options: ClaudeHooksOptions = {},
 ): ClaudeHooksSettings {
   const command = normalizeCommandName(options.command ?? "cortex");
-  const include = normalizeIncludedEvents(options.include);
+  const stopOptIn = options.stopCheckpoint === true || options.sessionCheckpoint === true;
+  const include = normalizeIncludedEvents(options.include, stopOptIn);
   const scopeId = normalizeScopeId(options.scopeId, "buildClaudeHooksSettings");
+  const stopSourceClass = normalizeSourceClass(
+    options.stopCheckpointSourceClass ?? DEFAULT_CLAUDE_STOP_CHECKPOINT_SOURCE_CLASS,
+  );
+  const stopMaxChars = normalizeBudget(
+    options.stopCheckpointMaxChars,
+    DEFAULT_CLAUDE_STOP_MAX_CHARS,
+    "stopCheckpointMaxChars",
+    64,
+    100_000,
+  );
+  const stopTimeoutSeconds = normalizeTimeoutSeconds(
+    options.stopCheckpointTimeoutSeconds,
+    DEFAULT_CLAUDE_STOP_TIMEOUT_SECONDS,
+    "stopCheckpointTimeoutSeconds",
+  );
 
   const hooks: ClaudeHooksSettings["hooks"] = {};
 
@@ -388,6 +438,26 @@ export function buildClaudeHooksSettings(
               120,
               "preCompactTimeoutSeconds",
             ),
+          },
+        ],
+      },
+    ];
+  }
+
+  if (include.includes("Stop")) {
+    hooks.Stop = [
+      {
+        hooks: [
+          {
+            type: "command",
+            command: buildStopCheckpointCommand({
+              command,
+              scopeId,
+              sourceClass: stopSourceClass,
+              maxChars: stopMaxChars,
+              timeoutSeconds: stopTimeoutSeconds,
+            }),
+            timeout: stopTimeoutSeconds,
           },
         ],
       },
@@ -537,9 +607,36 @@ function buildStdioEntry(
 // ---------------------------------------------------------------------------
 
 /**
+ * Pick the first available JavaScript runtime (`node`, then `bun`) without
+ * relying on `jq` or other external tools. `exitCode` controls fail-open vs
+ * fail-closed behaviour when neither runtime exists.
+ */
+function portableRuntimePrelude(exitCode: 0 | 2): string {
+  return (
+    `J=node; command -v node >/dev/null 2>&1 || J=bun; ` +
+    `command -v "$J" >/dev/null 2>&1 || exit ${exitCode};`
+  );
+}
+
+/** Read one string field from a JSON object on stdin; silent on malformed input. */
+function jsonStringFieldScript(field: string): string {
+  return (
+    `let s="";process.stdin.on("data",d=>s+=d).on("end",()=>{try{` +
+    `const j=JSON.parse(s);const v=j&&j[${JSON.stringify(field)}];` +
+    `if(typeof v==="string")process.stdout.write(v)}catch{}})`
+  );
+}
+
+function portableExtractor(field: string, exitCode: 0 | 2 = 0): string {
+  const script = `${portableRuntimePrelude(exitCode)} "$J" -e ${shellQuote(jsonStringFieldScript(field))}`;
+  return `sh -c ${shellQuote(script)}`;
+}
+
+/**
  * Deterministic brief: fixed query, fixed budget, only `fencedContext` is
  * printed (no counts, no elapsed time), so repeated sessions produce identical
- * text and the provider's prompt cache keeps the prefix warm.
+ * text and the provider's prompt cache keeps the prefix warm. A missing CLI or
+ * offline daemon exits 0 with empty output.
  */
 function buildSessionStartCommand(input: {
   command: string;
@@ -551,13 +648,14 @@ function buildSessionStartCommand(input: {
   const parts = [input.command, "recall", "--json", "--query", shellQuote(input.query)];
   if (input.scopeId !== undefined) parts.push("--scope", shellQuote(input.scopeId));
   parts.push("--k", String(input.k), "--max-tokens", String(input.maxTokens));
-  return `${parts.join(" ")} 2>/dev/null | jq -r ".fencedContext // empty"`;
+  return `${parts.join(" ")} 2>/dev/null | ${portableExtractor("fencedContext")}`;
 }
 
 /**
  * Fast fenced recall for the submitted prompt. Claude Code delivers
- * `{ "prompt": ... }` on stdin, so the script extracts it with `jq` and skips
- * recall when the prompt is empty. A short timeout keeps the turn snappy.
+ * `{ "prompt": ... }` on stdin, so the script extracts it with a portable
+ * `node`/`bun` one-liner and skips recall when the prompt is empty. A short
+ * timeout keeps the turn snappy; offline failures still exit 0.
  */
 function buildUserPromptSubmitCommand(input: {
   command: string;
@@ -567,9 +665,12 @@ function buildUserPromptSubmitCommand(input: {
 }): string {
   const scope = input.scopeId === undefined ? "" : ` --scope ${shellQuote(input.scopeId)}`;
   const script = [
-    `q=$(jq -r ".prompt // empty");`,
+    portableRuntimePrelude(0),
+    "in=$(cat);",
+    `q=$(printf %s "$in" | "$J" -e ${shellQuote(jsonStringFieldScript("prompt"))});`,
     `[ -z "$q" ] && exit 0;`,
-    `${input.command} recall --json --query "$q"${scope} --k ${input.k} --max-tokens ${input.maxTokens} 2>/dev/null | jq -r ".fencedContext // empty"`,
+    `${input.command} recall --json --query "$q"${scope} --k ${input.k} --max-tokens ${input.maxTokens} 2>/dev/null | "$J" -e ${shellQuote(jsonStringFieldScript("fencedContext"))};`,
+    "exit 0",
   ].join(" ");
   return shellJoin(["sh", "-c", script]);
 }
@@ -579,9 +680,10 @@ function buildUserPromptSubmitCommand(input: {
  *
  * The transcript file is recorded as immutable evidence through
  * `cortex record` (the engine signs it with the local principal). The
- * idempotency key is the transcript digest, so a retried hook deduplicates
- * instead of creating a second checkpoint. Any failure exits 2, which blocks
- * compaction in Claude Code — fail closed, never a lossy rewrite.
+ * idempotency key is the transcript SHA-256 digest computed with `node`/`bun`
+ * crypto, so a retried hook deduplicates instead of creating a second
+ * checkpoint. Any failure exits 2, which blocks compaction in Claude Code —
+ * fail closed, never a lossy rewrite.
  */
 function buildPreCompactCommand(input: {
   command: string;
@@ -589,19 +691,63 @@ function buildPreCompactCommand(input: {
   sourceClass: string;
 }): string {
   const scope = input.scopeId === undefined ? "" : ` --scope ${shellQuote(input.scopeId)}`;
+  const digestScript =
+    'const fs=require("fs"),c=require("crypto");' +
+    'process.stdout.write(c.createHash("sha256").update(fs.readFileSync(process.argv[1])).digest("hex"))';
   const script = [
+    portableRuntimePrelude(2),
     `in=$(cat);`,
-    `tp=$(printf %s "$in" | jq -r ".transcript_path // empty");`,
-    `sid=$(printf %s "$in" | jq -r ".session_id // empty");`,
-    `trg=$(printf %s "$in" | jq -r ".trigger // empty");`,
+    `tp=$(printf %s "$in" | "$J" -e ${shellQuote(jsonStringFieldScript("transcript_path"))});`,
+    `sid=$(printf %s "$in" | "$J" -e ${shellQuote(jsonStringFieldScript("session_id"))});`,
+    `trg=$(printf %s "$in" | "$J" -e ${shellQuote(jsonStringFieldScript("trigger"))});`,
     `[ -n "$tp" ] && [ -f "$tp" ] || exit 2;`,
-    `ck=$(sha256sum "$tp" | cut -d" " -f1);`,
+    `ck=$("$J" -e ${shellQuote(digestScript)} "$tp") || exit 2;`,
     `${input.command} record "$(cat "$tp")" --source-class ${shellQuote(input.sourceClass)}` +
       ` --source-uri "claude-code:session:$sid"` +
       ` --idempotency-key "claude-code-precompact:$sid:$ck"` +
       ` --metadata "{\\"hook\\":\\"PreCompact\\",\\"trigger\\":\\"$trg\\"}"${scope} --json || exit 2`,
   ].join(" ");
   return shellJoin(["sh", "-c", script]);
+}
+
+/**
+ * Explicit opt-in `Stop` hook: write a bounded, refs-only session checkpoint
+ * (session id, transcript path, transcript digest) through `cortex record`.
+ * No transcript text is stored, nothing is written outside the configured
+ * scope, and a missing CLI / offline daemon exits 0 so stopping never stalls.
+ */
+function buildStopCheckpointCommand(input: {
+  command: string;
+  scopeId: string | undefined;
+  sourceClass: string;
+  maxChars: number;
+  timeoutSeconds: number;
+}): string {
+  const scopeArgs =
+    input.scopeId === undefined ? "" : `,"--scope",${JSON.stringify(input.scopeId)}`;
+  const script = [
+    "/* cortex record --json: refs-only bounded Stop checkpoint */",
+    'let s="";',
+    'process.stdin.on("data",d=>s+=d).on("end",()=>{',
+    "let j={};try{j=JSON.parse(s)||{}}catch{}",
+    'const fs=require("fs"),crypto=require("crypto"),cp=require("child_process");',
+    'const sid=typeof j.session_id==="string"?j.session_id.trim().slice(0,200):"";',
+    `const tp=typeof j.transcript_path==="string"?j.transcript_path.trim().slice(0,${input.maxChars}):"";`,
+    "if(!sid&&!tp)return;",
+    'let ck="";',
+    "if(tp){try{ck=crypto.createHash(\"sha256\").update(fs.readFileSync(tp)).digest(\"hex\")}catch{}}",
+    "if(!ck){try{ck=crypto.createHash(\"sha256\").update(sid+\"\\n\"+tp).digest(\"hex\")}catch{}}",
+    'const ref={hook:"Stop",session_id:sid,transcript_path:tp,transcript_sha256:ck};',
+    `const content=JSON.stringify(ref).slice(0,${input.maxChars});`,
+    `const args=["record",content,"--source-class",${JSON.stringify(input.sourceClass)},` +
+      `"--source-uri","claude-code:session:"+sid,` +
+      `"--idempotency-key","claude-code-stop:"+sid+":"+ck,` +
+      `"--metadata",JSON.stringify({hook:"Stop",refsOnly:true})${scopeArgs},"--json"];`,
+    `try{cp.spawnSync(${JSON.stringify(input.command)},args,{stdio:["ignore","ignore","ignore"],timeout:${Math.max(500, input.timeoutSeconds * 1000 - 500)}})}catch{}`,
+    "});",
+  ].join("");
+  const runtimeScript = `${portableRuntimePrelude(0)} exec "$J" -e ${shellQuote(script)}`;
+  return shellJoin(["sh", "-c", runtimeScript]);
 }
 
 // ---------------------------------------------------------------------------
@@ -785,8 +931,13 @@ function normalizeCommandName(value: string): string {
   return command;
 }
 
-function normalizeIncludedEvents(value: ClaudeHookEvent[] | undefined): ClaudeHookEvent[] {
-  if (value === undefined) return [...CLAUDE_HOOK_EVENTS];
+function normalizeIncludedEvents(
+  value: ClaudeHookEvent[] | undefined,
+  stopOptIn: boolean,
+): ClaudeHookEvent[] {
+  if (value === undefined) {
+    return stopOptIn ? [...CLAUDE_HOOK_EVENTS] : [...CLAUDE_DEFAULT_HOOK_EVENTS];
+  }
   const seen = new Set<ClaudeHookEvent>();
   for (const event of value) {
     if (!(CLAUDE_HOOK_EVENTS as readonly string[]).includes(event)) {
@@ -796,6 +947,7 @@ function normalizeIncludedEvents(value: ClaudeHookEvent[] | undefined): ClaudeHo
     }
     seen.add(event);
   }
+  if (stopOptIn) seen.add("Stop");
   return CLAUDE_HOOK_EVENTS.filter((event) => seen.has(event));
 }
 

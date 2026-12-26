@@ -15,7 +15,8 @@
  */
 
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { basename, dirname, resolve } from "node:path";
+import { homedir } from "node:os";
+import { basename, dirname, join, resolve } from "node:path";
 
 import {
   ALL_SCOPES_WILDCARD,
@@ -116,8 +117,24 @@ export type OpenCodeCortexLogger = (message: string, error?: unknown) => void;
 export interface OpenCodeCortexPluginOptions {
   /** Use an existing engine instead of opening a local SQLite database. */
   engine?: CortexEngine;
-  /** Local SQLite file. Defaults to `CORTEX_DB_PATH` or `.cortex/scope.db` under `cwd`. */
+  /**
+   * Local SQLite file. Defaults to `CORTEX_DB` / `CORTEX_DB_PATH`, then
+   * `CORTEX_DATA_DIR/cortex.db`, then the shared `$HOME/.cortex/cortex.db`
+   * (matching the CLI/daemon and installer). Set {@link isolatedProject} (or
+   * `projectMode: "isolated"`) to keep the legacy `<cwd>/.cortex/scope.db`.
+   */
   dbPath?: string;
+  /**
+   * Store mode: `"shared"` (default, `$HOME/.cortex/cortex.db`) or
+   * `"isolated"` (project-local `<cwd>/.cortex/scope.db`).
+   */
+  projectMode?: "shared" | "isolated" | "project";
+  /** Shorthand for `projectMode: "isolated"`. Defaults to `false`. */
+  isolatedProject?: boolean;
+  /** Alias for {@link isolatedProject}. */
+  isolated?: boolean;
+  /** Home directory used for the shared default store and identity. */
+  homeDir?: string;
   /**
    * Concrete scope for writes and compaction checkpoints, and the default
    * recall scope when {@link recallScopeIds} is not set. Defaults to
@@ -154,7 +171,11 @@ export interface OpenCodeCortexPluginOptions {
    * and `abstentionReason: "scope_empty"`.
    */
   allowedScopes?: readonly string[];
-  /** Injected identity. Defaults to a persisted `.cortex/principals/opencode-ed25519.json`. */
+  /**
+   * Injected identity. Defaults to a persisted
+   * `<home>/.cortex/principals/opencode-ed25519.json` (or the project
+   * `.cortex/principals/` directory in isolated mode).
+   */
   principal?: PrincipalKeypair;
   /** Principal id for a newly generated identity. Defaults to `"opencode:agent"`. */
   principalId?: string;
@@ -747,8 +768,368 @@ export function createOpenCodeCortexPlugin(
 }
 
 // ---------------------------------------------------------------------------
-// binding, identity and scopes
+// OpenCode V2 host entrypoint (default export)
 // ---------------------------------------------------------------------------
+
+export const OPENCODE_V2_PLUGIN_ID = "cortex";
+
+export interface OpenCodeV2PluginContext {
+  /** Object-form plugin options from `opencode.json` `plugins`. */
+  options?: Record<string, unknown>;
+  location?: {
+    directory?: string;
+    project?: unknown;
+    [key: string]: unknown;
+  };
+  session?: {
+    hook?: (
+      name: string,
+      callback: (event: Record<string, unknown>) => unknown | Promise<unknown>,
+      options?: unknown,
+    ) => unknown | Promise<unknown>;
+  };
+  [key: string]: unknown;
+}
+
+export interface OpenCodeV2PluginDefinition {
+  id: string;
+  setup: (
+    ctx?: OpenCodeV2PluginContext,
+  ) => Promise<void | (() => void | Promise<void>)>;
+}
+
+const V2_HOST_OPTION_KEYS = [
+  "engine",
+  "dbPath",
+  "projectMode",
+  "isolatedProject",
+  "isolated",
+  "homeDir",
+  "scopeId",
+  "recallScopeIds",
+  "allowedScopes",
+  "cwd",
+  "identityPath",
+  "principal",
+  "principalId",
+  "recallK",
+  "recallMaxTokens",
+  "minStanding",
+  "minRelevance",
+  "failClosedOnCompaction",
+  "cryptoShred",
+  "memoryIngestDelayMs",
+  "debounceIngest",
+  "emitWorkOrderOnCompact",
+  "autoSeedRepo",
+  "autoSeedInclude",
+  "autoSeedExclude",
+  "logger",
+  "now",
+] as const;
+
+function mergeHostPluginOptions(
+  base: OpenCodeCortexPluginOptions,
+  ctx: OpenCodeV2PluginContext,
+): OpenCodeCortexPluginOptions {
+  const merged: Record<string, unknown> = { ...base };
+  const host = isRecord(ctx.options) ? ctx.options : {};
+  for (const key of V2_HOST_OPTION_KEYS) {
+    if (host[key] !== undefined) merged[key] = host[key];
+  }
+  if (host.isolated === true) merged.isolatedProject = true;
+  if (
+    typeof merged.cwd !== "string" &&
+    typeof ctx.location?.directory === "string" &&
+    ctx.location.directory.trim().length > 0
+  ) {
+    merged.cwd = ctx.location.directory.trim();
+  }
+  if (typeof merged.logger !== "function") merged.logger = undefined;
+  if (typeof merged.now !== "function") merged.now = undefined;
+  if (merged.logger === undefined) delete merged.logger;
+  if (merged.now === undefined) delete merged.now;
+  return merged as OpenCodeCortexPluginOptions;
+}
+
+function v2SessionKey(event: Record<string, unknown>): string {
+  const sessionID = event["sessionID"];
+  return typeof sessionID === "string" && sessionID.trim().length > 0
+    ? sessionID.trim()
+    : "unknown";
+}
+
+function extractV2PromptText(event: Record<string, unknown>): string {
+  const direct = event["prompt"];
+  if (typeof direct === "string") return direct.trim();
+  if (isRecord(direct) && typeof direct["text"] === "string") {
+    return direct["text"].trim();
+  }
+  const messages = event["messages"];
+  if (!Array.isArray(messages)) return "";
+  for (let index = messages.length - 1; index >= 0; index -= 1) {
+    const entry = messages[index];
+    if (typeof entry === "string" && entry.trim().length > 0) return entry.trim();
+    if (!isRecord(entry)) continue;
+    const role =
+      typeof entry["role"] === "string"
+        ? entry["role"]
+        : typeof entry["type"] === "string"
+          ? entry["type"]
+          : "";
+    const text = textOf(entry).trim();
+    if (text.length > 0 && (role === "user" || role === "human" || role === "prompt")) {
+      return text;
+    }
+  }
+  return "";
+}
+
+function appendV2SystemContext(
+  event: Record<string, unknown>,
+  text: string,
+): void {
+  const system = event["system"];
+  if (Array.isArray(system)) {
+    const alreadyPresent = system.some(
+      (part) => isRecord(part) && part["text"] === text,
+    );
+    if (!alreadyPresent) system.push({ type: "text", text });
+    return;
+  }
+  if (typeof system === "string" && system.length > 0) {
+    event["system"] = `${system}\n\n${text}`;
+    return;
+  }
+  event["system"] = [{ type: "text", text }];
+}
+
+/**
+ * Create an OpenCode V2 plugin definition (`{ id, setup }`) that wires the
+ * Cortex prompt-recall and compaction-checkpoint hooks without any host
+ * boilerplate. OpenCode loads the package default export directly from
+ * `plugins: ["@mocaos/cortex-opencode"]`.
+ */
+export function createOpenCodeV2Plugin(
+  options: OpenCodeCortexPluginOptions = {},
+): OpenCodeV2PluginDefinition {
+  return {
+    id: OPENCODE_V2_PLUGIN_ID,
+    async setup(ctx: OpenCodeV2PluginContext = {}) {
+      const resolvedOptions = mergeHostPluginOptions(options, ctx);
+      const plugin = createOpenCodeCortexPlugin(resolvedOptions);
+      const promptsBySession = new Map<string, string>();
+      const recallCache = new Map<string, OpenCodePromptResult | null>();
+      const session = ctx.session;
+      const hook = session?.hook;
+
+      if (typeof hook === "function") {
+        await hook.call(session, "prompt", (event) => {
+          const text = extractV2PromptText(event);
+          if (text.length === 0) return;
+          const sid = v2SessionKey(event);
+          promptsBySession.set(sid, text);
+          recallCache.clear();
+        });
+
+        await hook.call(session, "context", async (event) => {
+          const sid = v2SessionKey(event);
+          const prompt =
+            promptsBySession.get(sid) ?? extractV2PromptText(event) ?? "";
+          if (prompt.trim().length === 0) return;
+          const cacheKey = `${sid}\u0000${prompt}`;
+          let result = recallCache.get(cacheKey);
+          if (result === undefined) {
+            const sessionID = sid === "unknown" ? undefined : sid;
+            const recalled = await plugin.prompt({
+              ...(sessionID !== undefined ? { sessionID } : {}),
+              prompt,
+            });
+            result = recalled ?? null;
+            if (recalled) {
+              if (recallCache.size > 32) recallCache.clear();
+              recallCache.set(cacheKey, recalled);
+            }
+          }
+          if (!result) return;
+          const text = result.systemContext ?? result.context;
+          if (text.trim().length > 0) appendV2SystemContext(event, text);
+        });
+
+        await hook.call(session, "compaction", async (event) => {
+          const sid = v2SessionKey(event);
+          const messages = Array.isArray(event["messages"])
+            ? [...(event["messages"] as readonly unknown[])]
+            : [];
+          const result = await plugin.compaction({
+            ...(sid !== "unknown" ? { sessionID: sid } : {}),
+            messages,
+            reason: "compaction",
+          });
+          if (result?.cancel === true) {
+            throw new Error("cortex: compaction checkpoint failed closed");
+          }
+          if (
+            result?.summary !== undefined &&
+            (event["result"] === undefined || event["result"] === null)
+          ) {
+            event["result"] = {
+              summary: result.summary,
+              ...(result.checkpoint !== undefined
+                ? {
+                    metadata: {
+                      cortexEvidenceId: result.checkpoint.evidenceId,
+                      cortexScopeId: result.checkpoint.scopeId,
+                    },
+                  }
+                : {}),
+            };
+          }
+        });
+      }
+
+      if (resolvedOptions.autoSeedRepo === true) {
+        try {
+          await plugin.sessionStart({
+            ...(resolvedOptions.cwd !== undefined ? { cwd: resolvedOptions.cwd } : {}),
+          });
+        } catch (error) {
+          (resolvedOptions.logger ?? (() => {}))(
+            "cortex-opencode: v2 auto-seed skipped",
+            error,
+          );
+        }
+      }
+
+      let disposed = false;
+      return async () => {
+        if (disposed) return;
+        disposed = true;
+        try {
+          await plugin.shutdown({ reason: "plugin_unload" });
+        } catch (error) {
+          (resolvedOptions.logger ?? (() => {}))(
+            "cortex-opencode: v2 shutdown failed",
+            error,
+          );
+        }
+      };
+    },
+  };
+}
+
+/** Ready-to-load OpenCode V2 plugin definition (`plugins: ["@mocaos/cortex-opencode"]`). */
+export const openCodeCortexV2Plugin = createOpenCodeV2Plugin();
+
+export default openCodeCortexV2Plugin;
+
+// ---------------------------------------------------------------------------
+// store paths, binding, identity and scopes
+// ---------------------------------------------------------------------------
+
+export interface OpenCodeStorePathOptions {
+  dbPath?: string;
+  cwd?: string;
+  homeDir?: string;
+  identityPath?: string;
+  projectMode?: "shared" | "isolated" | "project";
+  isolatedProject?: boolean;
+  isolated?: boolean;
+  /** Injected environment (defaults to `process.env`). */
+  env?: Record<string, string | undefined>;
+}
+
+export interface OpenCodeStorePaths {
+  /** Absolute SQLite store path used by a locally opened engine. */
+  dbPath: string;
+  /** Absolute Ed25519 identity sidecar path. */
+  identityPath: string;
+  /** Resolved home directory used for the shared default. */
+  homeDir: string;
+  /** True when project-local `<cwd>/.cortex/scope.db` isolation is active. */
+  isolatedProject: boolean;
+}
+
+function nonEmptyEnv(
+  env: Record<string, string | undefined>,
+  name: string,
+): string | undefined {
+  const value = env[name];
+  return typeof value === "string" && value.trim().length > 0 ? value.trim() : undefined;
+}
+
+function defaultHomeDir(options: OpenCodeStorePathOptions, env: Record<string, string | undefined>): string {
+  const explicit = options.homeDir?.trim();
+  if (explicit && explicit.length > 0) return resolve(expandHomePath(explicit, resolve(homedir())));
+  const envHome = nonEmptyEnv(env, "HOME") ?? nonEmptyEnv(env, "USERPROFILE");
+  return envHome ? resolve(envHome) : resolve(homedir());
+}
+
+function expandHomePath(raw: string, home: string): string {
+  if (raw === "~") return home;
+  if (raw.startsWith("~/") || raw.startsWith("~\\")) return join(home, raw.slice(2));
+  return raw;
+}
+
+function resolveUserPath(raw: string, cwd: string, home: string): string {
+  return resolve(cwd, expandHomePath(raw, home));
+}
+
+/**
+ * Resolve the OpenCode plugin's local store and identity paths.
+ *
+ * Shared mode (default) matches the CLI/daemon and installer:
+ * `$HOME/.cortex/cortex.db` with keys beside it. Explicit `dbPath` wins, then
+ * `CORTEX_DB`, `CORTEX_DB_PATH`, and `CORTEX_DATA_DIR/cortex.db`. Isolated
+ * project mode keeps the legacy `<cwd>/.cortex/scope.db` layout.
+ */
+export function resolveOpenCodeStorePaths(
+  options: OpenCodeStorePathOptions = {},
+): OpenCodeStorePaths {
+  const cwd = resolve(options.cwd ?? process.cwd());
+  const env = options.env ?? process.env;
+  const homeDir = defaultHomeDir(options, env);
+  const mode = options.projectMode;
+  if (mode !== undefined && mode !== "shared" && mode !== "isolated" && mode !== "project") {
+    throw new CortexError(
+      "opencode.invalid_options",
+      `projectMode must be "shared" or "isolated", got "${String(mode)}"`,
+    );
+  }
+  const isolatedProject =
+    options.isolatedProject === true ||
+    options.isolated === true ||
+    mode === "isolated" ||
+    mode === "project";
+
+  const explicitDb = options.dbPath?.trim();
+  const envDb = nonEmptyEnv(env, "CORTEX_DB") ?? nonEmptyEnv(env, "CORTEX_DB_PATH");
+  const envDataDir = nonEmptyEnv(env, "CORTEX_DATA_DIR");
+  const configuredDb =
+    explicitDb && explicitDb.length > 0
+      ? explicitDb
+      : envDb !== undefined
+        ? envDb
+        : envDataDir !== undefined
+          ? join(resolveUserPath(envDataDir, cwd, homeDir), "cortex.db")
+          : undefined;
+  const dbPath =
+    configuredDb !== undefined
+      ? resolveUserPath(configuredDb, cwd, homeDir)
+      : isolatedProject
+        ? resolve(cwd, ".cortex/scope.db")
+        : resolve(homeDir, ".cortex/cortex.db");
+
+  const identityBase = isolatedProject
+    ? resolve(cwd, ".cortex/principals")
+    : resolve(homeDir, ".cortex/principals");
+  const identityPath =
+    options.identityPath !== undefined && options.identityPath.trim().length > 0
+      ? resolveUserPath(options.identityPath.trim(), cwd, homeDir)
+      : resolve(identityBase, "opencode-ed25519.json");
+
+  return { dbPath, identityPath, homeDir, isolatedProject };
+}
 
 function normalizeOptions(options: OpenCodeCortexPluginOptions): BoundOptions {
   const cwd = resolve(options.cwd ?? process.cwd());
@@ -764,12 +1145,21 @@ function normalizeOptions(options: OpenCodeCortexPluginOptions): BoundOptions {
     "recallScopeIds",
   );
   const allowedScopes = normalizeScopeAllowlist(options.allowedScopes);
+  const storePaths = resolveOpenCodeStorePaths({
+    ...(options.dbPath !== undefined ? { dbPath: options.dbPath } : {}),
+    ...(options.homeDir !== undefined ? { homeDir: options.homeDir } : {}),
+    ...(options.projectMode !== undefined ? { projectMode: options.projectMode } : {}),
+    ...(options.isolatedProject !== undefined
+      ? { isolatedProject: options.isolatedProject }
+      : {}),
+    ...(options.isolated !== undefined ? { isolated: options.isolated } : {}),
+    ...(options.identityPath !== undefined ? { identityPath: options.identityPath } : {}),
+    cwd,
+  });
 
   return {
     ...(options.engine ? { engine: options.engine } : {}),
-    dbPath: resolve(
-      options.dbPath ?? process.env.CORTEX_DB_PATH ?? resolve(cwd, ".cortex/scope.db"),
-    ),
+    dbPath: storePaths.dbPath,
     scopeId: pinnedScopeId ?? DEFAULT_PRIVATE_SCOPE_ID,
     scopePinned: pinnedScopeId !== undefined,
     ...(recallScopeIds !== undefined ? { recallScopeIds } : {}),
@@ -777,9 +1167,7 @@ function normalizeOptions(options: OpenCodeCortexPluginOptions): BoundOptions {
     cwd,
     ...(options.principal ? { principal: options.principal } : {}),
     principalId: options.principalId ?? "opencode:agent",
-    identityPath: resolve(
-      options.identityPath ?? resolve(cwd, ".cortex/principals/opencode-ed25519.json"),
-    ),
+    identityPath: storePaths.identityPath,
     recallK: options.recallK ?? DEFAULT_RECALL_K,
     recallMaxTokens: options.recallMaxTokens ?? DEFAULT_RECALL_MAX_TOKENS,
     minStanding: options.minStanding ?? "proposed",

@@ -83,6 +83,8 @@ export interface OpenCodeConfig {
   mcp: OpenCodeConfigMcp;
   skills?: string[];
   permissions?: OpenCodePermission[];
+  /** OpenCode V2 plugin packages/paths (e.g. `@mocaos/cortex-opencode`). */
+  plugins?: string[];
   [key: string]: unknown;
 }
 
@@ -96,6 +98,7 @@ export interface OpenCodeConfigPatch {
   mcp?: Record<string, unknown>;
   skills?: string[];
   permissions?: OpenCodePermission[];
+  plugins?: string[];
   [key: string]: unknown;
 }
 
@@ -133,6 +136,8 @@ export interface OpenCodeConfigOptions {
   skills?: string[] | false;
   /** Permission rules, or `true` for the Cortex defaults; `false` omits the key. */
   permissions?: OpenCodePermission[] | boolean;
+  /** OpenCode V2 `plugins` entries to include (for example `@mocaos/cortex-opencode`). */
+  plugins?: string[];
 }
 
 export interface OpenCodeInstallCommandsOptions {
@@ -218,6 +223,9 @@ export function buildOpenCodeConfig(options: OpenCodeConfigOptions = {}): OpenCo
 
   const permissions = normalizePermissions(options.permissions, serverName);
   if (permissions && permissions.length > 0) config.permissions = permissions;
+
+  const plugins = normalizePlugins(options.plugins);
+  if (plugins && plugins.length > 0) config.plugins = plugins;
 
   return config;
 }
@@ -464,6 +472,15 @@ function normalizeSkills(value: string[] | false | undefined): string[] | undefi
   return dedupe(cleaned);
 }
 
+function normalizePlugins(value: string[] | undefined): string[] | undefined {
+  if (value === undefined) return undefined;
+  if (!Array.isArray(value)) {
+    throw new Error("buildOpenCodeConfig: plugins must be an array of package names or paths");
+  }
+  const cleaned = value.map((entry) => String(entry).trim()).filter(Boolean);
+  return dedupe(cleaned);
+}
+
 function normalizePermissions(
   value: OpenCodePermission[] | boolean | undefined,
   serverName: string,
@@ -558,7 +575,11 @@ function deepMerge(
     if (key === "$schema" && typeof existing === "string" && existing.length > 0) {
       continue;
     }
-    if (key === "skills" && Array.isArray(existing) && Array.isArray(value)) {
+    if (
+      (key === "skills" || key === "plugins") &&
+      Array.isArray(existing) &&
+      Array.isArray(value)
+    ) {
       merged[key] = dedupe([...existing, ...value].map(String));
       continue;
     }

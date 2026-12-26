@@ -11,8 +11,10 @@ category: memory
 description: >-
   Cortex v2 institutional memory — accountable, evidence-first recall with
   standing and citations, fail-closed pre-compress checkpoints that archive the
-  transcript as signed evidence before any lossy rewrite, and native
-  recall/record/assert/forget/watch tools backed by a local Cortex v2 server.
+  transcript as signed evidence before any lossy rewrite, native
+  recall/record/assert/forget/watch tools backed by a local Cortex v2 server,
+  and explicit sidecar-opt-in cross-harness continuity handoffs (refs-only,
+  revalidated under the recipient's own permissions).
 repo: https://github.com/mocaOS/cortex-app
 subdir: packages/adapters/hermes
 entry: __init__.py
@@ -53,7 +55,16 @@ network_notes:
 files:
   - "$HERMES_HOME/cortex.json"
   - "$HERMES_HOME/cortex/checkpoints.json"
+  - "$HERMES_HOME/cortex/continuity-cursor.json"
   - "$HERMES_HOME/plugins/cortex/status.json"
+  - "$HERMES_HOME/plugins/cortex/__init__.py"
+  - "$HERMES_HOME/plugins/cortex/client.py"
+  - "$HERMES_HOME/plugins/cortex/p58_continuity.py"
+  - "$HERMES_HOME/plugins/cortex/p75_proof.py"
+  - "$HERMES_HOME/plugins/cortex/config_schema.py"
+  - "$HERMES_HOME/plugins/cortex/cli.py"
+  - "$HERMES_HOME/plugins/cortex/plugin.yaml"
+  - "$HERMES_HOME/plugins/cortex/README.md"
 pre_compress_checkpoint_api_version: 2
 python_dependencies: []
 

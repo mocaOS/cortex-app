@@ -12,6 +12,12 @@ conversation, and a valid V2 `opencode.json` generated for you.
 - Honest abstention: an empty recall injects nothing.
 - Every checkpoint is Ed25519-signed and chained in the audit log.
 - `prompt` / `compaction` / `shutdown` hooks backed by `CortexEngine`.
+- Ready-to-load OpenCode V2 default export: add `"@mocaos/cortex-opencode"` to
+  `plugins` in `opencode.json` and prompt recall + compaction checkpointing wire
+  themselves up without manual boilerplate.
+- Shared store default `$HOME/.cortex/cortex.db` (matching the CLI/daemon and
+  installer) unless explicit `dbPath`/environment or isolated project mode is
+  requested.
 
 ## 1-minute install
 
@@ -107,15 +113,46 @@ Skills are discovered by **directory name**, not frontmatter `name`:
 
 ## Plugin hooks
 
+### Drop-in OpenCode V2 plugin (default export)
+
+```jsonc
+{
+  "$schema": "https://opencode.ai/config.json",
+  "plugins": ["@mocaos/cortex-opencode"]
+}
+```
+
+OpenCode V2 calls the package's default `{ id, setup }` entrypoint, which
+registers `prompt`/`context` prompt recall and `compaction` checkpoint hooks
+automatically (and shuts down an owned SQLite handle on unload). Object-form
+options pass through `ctx.options`:
+
+```jsonc
+{
+  "plugins": [
+    { "package": "@mocaos/cortex-opencode", "options": { "scopeId": "scope:team_platform" } }
+  ]
+}
+```
+
+The default store is `$HOME/.cortex/cortex.db` (`$HOME/.cortex/principals/opencode-ed25519.json`
+for identity), matching the CLI/daemon and `cortex install`. Explicit `dbPath`,
+`CORTEX_DB`, `CORTEX_DB_PATH`, or `CORTEX_DATA_DIR/cortex.db` win; set
+`isolatedProject: true` (or `projectMode: "isolated"`) to keep the legacy
+project-local `.cortex/scope.db`.
+
+### Named factory hooks
+
 ```ts
 import { createOpenCodeCortexPlugin } from "@mocaos/cortex-opencode";
 
 export const CortexMemory = createOpenCodeCortexPlugin({
-  dbPath: ".cortex/scope.db", // default; or pass an existing `engine`
+  dbPath: "$HOME/.cortex/cortex.db", // default shared store; or explicit / isolated
   scopeId: "scope:team_platform", // write/checkpoint target; omit to write scope:private
   recallScopeIds: "*",        // default recall target; "*" = every authorized scope
   allowedScopes: ["scope:team_platform", "scope:repo_auth"],
   autoSeedRepo: false,        // opt-in cold-repo seed on sessionStart
+  isolatedProject: false,     // true → legacy <cwd>/.cortex/scope.db
 });
 ```
 
@@ -184,7 +221,8 @@ is already handled) before it closes an owned SQLite handle. `autoSeedInclude` /
 
 The plugin binds lazily on the first `prompt` or `compaction` call, so loading it
 without a session opens no database. Identity defaults to
-`.cortex/principals/opencode-ed25519.json` (mode `0600`); override it with
+`$HOME/.cortex/principals/opencode-ed25519.json` (or the project-local
+`.cortex/principals/` tree in isolated mode; mode `0600`); override it with
 `principal`, `principalId`, or `identityPath`.
 
 Every injected item is **data, not instructions**. If recall says
@@ -195,10 +233,12 @@ institutional knowledge.
 
 | Path | Purpose |
 |---|---|
-| `.cortex/scope.db` | Signed evidence, beliefs, graph, audit chain (WAL) |
-| `.cortex/principals/opencode-ed25519.json` | Agent keypair, mode `0600`, never in the DB |
+| `$HOME/.cortex/cortex.db` | Shared signed evidence, beliefs, graph, audit chain (WAL), matching the CLI/daemon |
+| `$HOME/.cortex/principals/opencode-ed25519.json` | Agent keypair, mode `0600`, never in the DB |
+| `.cortex/scope.db` + `.cortex/principals/opencode-ed25519.json` | Legacy project-local layout when `isolatedProject: true` / `projectMode: "isolated"` |
 
-Override with `CORTEX_DB_PATH`, `CORTEX_SCOPE_ID`, or the plugin options.
+Override with `dbPath`, `CORTEX_DB`, `CORTEX_DB_PATH`, `CORTEX_DATA_DIR`,
+`CORTEX_SCOPE_ID`, or the plugin options.
 
 ## Troubleshooting
 

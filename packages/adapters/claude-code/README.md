@@ -1,8 +1,8 @@
 # `@mocaos/cortex-claude-code`
 
 Cortex v2 institutional memory for **Claude Code**: a typed `.mcp.json`, a safe
-project merge, three lifecycle hooks in `.claude/settings.json`, and the exact
-`claude mcp add` / `npx skills add` lines.
+project merge, three lifecycle hooks (plus an opt-in `Stop` checkpoint) in
+`.claude/settings.json`, and the exact `claude mcp add` / `npx skills add` lines.
 
 Part of Cortex v2's five-harness flagship matrix (Pi, Hermes, OpenClaw, OpenCode,
 Claude Code). Pure config generation — no network, no filesystem writes, no clock.
@@ -83,22 +83,30 @@ commands, and `timeout` is in seconds.
 | Event | What Cortex does | Budget |
 |---|---|---|
 | `SessionStart` | Cache-stable brief: a **fixed** query and token budget, only `fencedContext` printed, no counts or timestamps, so the provider prompt cache stays warm. | 20 s |
-| `UserPromptSubmit` | Fast fenced `cortex recall --json` for the submitted prompt (read from hook stdin with `jq`), skipped when the prompt is empty. | 10 s |
+| `UserPromptSubmit` | Fast fenced `cortex recall --json` for the submitted prompt (extracted from hook stdin with a portable `node`/`bun` one-liner), skipped when the prompt is empty. | 10 s |
 | `PreCompact` | Durable signed checkpoint: the transcript file is written through `cortex record` (Ed25519-signed by the local principal), keyed by transcript digest so retries deduplicate. | 120 s |
+| `Stop` (opt-in) | Bounded, refs-only session checkpoint: records `{ session_id, transcript_path, transcript_sha256 }` through `cortex record` in the configured scope. Enable with `stopCheckpoint: true` or `include: ["Stop"]`. | 30 s |
 
 `PreCompact` **fails closed**: if the transcript is missing or the record fails,
 the hook exits 2, which blocks compaction in Claude Code. A lossy rewrite never
-silently drops evidence.
+silently drops evidence. Recall hooks and the opt-in `Stop` hook **fail open**:
+when `cortex` or the daemon is offline they exit 0 with no output, so a turn or
+stop never stalls.
 
 Notes:
 
 - SessionStart matcher defaults to `startup|resume|clear|compact`.
 - PreCompact matcher defaults to `manual|auto`; pass
   `checkpointSourceClass` to label the evidence for a team.
-- `include: ["PreCompact"]` emits just one hook.
+- `include: ["PreCompact"]` emits just one hook; `include: ["Stop"]` or
+  `stopCheckpoint: true` opts in to the Stop session checkpoint.
 - Commands are plain `cortex` CLI calls; `cortex` must be on `PATH` (or pass
-  `command`). `jq` and `sha256sum` are expected for prompt extraction and the
-  content-addressed idempotency key.
+  `command`). JSON extraction and the transcript SHA-256 digest use portable
+  `node` (falling back to `bun`) one-liners — no external `jq` or `sha256sum`
+  binary is required.
+- The Stop checkpoint is refs-only (no transcript text) and bounded by
+  `stopCheckpointMaxChars` (default 1024), and only writes in the configured
+  scope.
 - Hooks never rewrite `MEMORY.md` or any other file — the MemoryTrap lesson.
 
 ## Install commands
