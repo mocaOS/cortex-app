@@ -233,7 +233,7 @@ class _ContinuityHandler(BaseHTTPRequestHandler):
                 200,
                 {
                     "ok": True,
-                    "version": "2.3.2",
+                    "version": "2.3.3",
                     "capabilities": {
                         "tier": "basic",
                         "continuity": continuity_capabilities_v1(capture=False),

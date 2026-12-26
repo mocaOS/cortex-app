@@ -1,3 +1,23 @@
+# Run checkpoint — Release v2.3.3 (2026-12-27)
+
+- **Status:** VERIFIED & PR OPEN (`release/v2.3.3` -> `main`) — fixes the post-`v2.3.2` self-host observations on the 60.3k-evidence / 160.8k-belief Tier D store (60–73 s post-write `lexicalCorpus` rebuilds + `ftsIndexState: "building"` stuck behind O(N²) FTS5 virtual-table keyset scans + unbudgeted deadline `nothing_known` discard).
+- **Changes:**
+  - **Core (`packages/core/src/{p70-memory-fts.ts,gateway.ts,engine.ts,types.ts,multi-scope.ts}`):**
+    - Switched `buildScopedMemoryFtsIndexChunked()` from SQLite FTS5 virtual-table `WHERE rowid > ?` (O(N²) linear scan from rowid 1 on every chunk) to O(log N) `INTEGER PRIMARY KEY` seeks on `${table}_content` (`WHERE id > ? ORDER BY id ASC LIMIT 500`, with automatic virtual-table fallback). Measured on Node v22.22.3: 60,000 rows in `882.7 ms` (139 yields, max slice `23.11 ms`) so `ftsIndexState` reaches `"warm"` in seconds instead of stalling indefinitely.
+    - Updated `WriteGateway.transaction()` to invoke `ftsListener.onCommit(events)` on every committed transaction (including 0-event non-FTS column updates like belief standing/metadata or evidence archive status) so warm `MemoryFtsIndex` and lexical caches advance their epochs instead of rebuilding.
+    - Keyed `lexicalCorpusCache`, `lexicalAvgLengthCache`, and `lexicalDocumentCache` strictly on `scopedMemoryFtsEpoch(scopeId, "evidence_fts")` (belief assertions never invalidate them), added O(doc) incremental updates (`applyIncrementalLexicalCorpusUpsert` + `charOverlayDocs` for `lexicalCharLeg`) on committed `evidence_fts` writes, cost-gated `lexicalCorpus` above `15,000` docs (`64 MiB` raw text cap) with O(1) `memoryTokenDocFreqs` fallback, bounded cold `lexicalAverageWeightedLength` sampling to `512` rows (`< 2 ms`) above `15,000` docs, and warmed `lexicalAverageWeightedLength` in `prewarmScope()`.
+    - Added additive `lexicalCorpusBuildMs` and `lexicalCorpusState` (`"warm" | "built" | "skipped_large_scope" | "ineligible"`) to `RecallPhaseStats` (`types.ts`, `multi-scope.ts`, `openapi.yaml`, `benchmarks/operations.mdx`).
+    - Added unbudgeted recall deadline safety net: default recalls (no explicit `deadlineMs`/`budget`/`signal`) crossing 60 s preserve already-completed verified responses or FTS5 fallback candidates with `status: "ok"`, `degraded: true`, `incompleteReason: "deadline_exceeded"`, and honest `stats.elapsedMs`, while explicit `deadlineMs`/`budget`/`signal` callers retain strict Wave 61 degraded abstention.
+- **Verification gates (all PASS on v2.3.3):**
+  - `bun run typecheck`: `0` errors
+  - `packages/{core,mcp,sdk,cli}/test` + `scripts/release/test` (`426` files): **`5,863+` pass / `1` skip / `0` fail** (`scripts/release/test`: `45/45`)
+  - `bun run test:conformance`: **`37/37`** · `bun run test:e2e`: **`172/172`**
+  - `bun run test:py`: **`900/900` OK** · `bun run test:hermes-onboarding`: **`71/71` OK**
+  - `validate-docs`: **`1,038/1,038`** (`validate-docs.test.mjs`: **`37/37`**) · `build-manifest.mjs --check`: synced · `p71-license-audit`: `ok: true` · `bun install --frozen-lockfile`: OK
+  - `scripts/release/pack-and-smoke.ts` (poisoned `CORTEX_URL=http://127.0.0.1:1`): **PASS** (5 `2.3.3` tarballs, Node v22.22.3 + Bun 1.2.22)
+
+---
+
 # Run checkpoint — Release v2.3.2 (2026-12-26)
 
 - **Status:** VERIFIED & PR OPEN (`release/v2.3.2` -> `main`) — fixes post-write 68–76 s blocking `MemoryFtsIndex` rebuilds reported after `v2.3.1` deployment on a 60k-evidence / 160k-belief Tier D store.
