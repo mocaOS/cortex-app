@@ -1382,5 +1382,118 @@ class TestHermesToPiHandoff(HermesContinuityTestBase):
         self.assertEqual("rejected", manager.last_append["status"])
 
 
+class TestEd25519CheckpointSignerFallback(unittest.TestCase):
+    def test_openssl_fallback_signs_ed25519_with_file_input(self) -> None:
+        import builtins
+        import shutil
+        import subprocess
+        from unittest import mock
+
+        if shutil.which("openssl") is None:
+            self.skipTest("openssl CLI not installed")
+        with TemporaryDirectory(prefix="cortex-ed25519-fallback-") as tmp:
+            root = Path(tmp)
+            key_path = root / "key.pem"
+            pub_path = root / "pub.pem"
+            subprocess.run(
+                ["openssl", "genpkey", "-algorithm", "ED25519", "-out", str(key_path)],
+                check=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                timeout=10,
+            )
+            subprocess.run(
+                [
+                    "openssl",
+                    "pkey",
+                    "-in",
+                    str(key_path),
+                    "-pubout",
+                    "-out",
+                    str(pub_path),
+                ],
+                check=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                timeout=10,
+            )
+            real_import = builtins.__import__
+
+            def _block_cryptography(name: str, *args: Any, **kwargs: Any) -> Any:
+                if name == "cryptography" or name.startswith("cryptography."):
+                    raise ModuleNotFoundError("No module named 'cryptography'")
+                return real_import(name, *args, **kwargs)
+
+            unsigned = {
+                "schema": CONTINUITY_SCHEMA,
+                "checkpointId": "chk_hermes_fallback",
+                "scopeId": SCOPE,
+                "sessionId": TASK_KEY,
+                "turnId": "hermes-pre-compress-fallback",
+                "sender": HERMES_PRINCIPAL,
+                "recipient": PI_PRINCIPAL,
+                "sequence": 1,
+                "priorSequence": 0,
+                "sourceRefs": [
+                    {
+                        "scopeId": SCOPE,
+                        "evidenceId": "ev_compaction_decision",
+                        "contentHash": HASH_A,
+                    }
+                ],
+                "unresolvedSettings": [],
+                "lastAcknowledgedRevision": None,
+                "actor": HERMES_PRINCIPAL,
+                "createdAt": NOW,
+                "captureCommitment": None,
+            }
+            with mock.patch("builtins.__import__", side_effect=_block_cryptography):
+                signer = continuity.make_ed25519_checkpoint_signer(
+                    key_path.read_text(encoding="utf-8")
+                )
+            signature = signer(copy.deepcopy(unsigned))
+            self.assertEqual(128, len(signature))
+            self.assertEqual(signature.lower(), signature)
+            payload = {
+                "actor": unsigned["actor"],
+                "scopeId": unsigned["scopeId"],
+                "checkpoint": unsigned,
+            }
+            data_path = root / "payload.bin"
+            sig_path = root / "sig.bin"
+            data_path.write_bytes(
+                json.dumps(
+                    payload,
+                    sort_keys=True,
+                    separators=(",", ":"),
+                    ensure_ascii=False,
+                ).encode("utf-8")
+            )
+            sig_path.write_bytes(bytes.fromhex(signature))
+            verify = subprocess.run(
+                [
+                    "openssl",
+                    "pkeyutl",
+                    "-verify",
+                    "-rawin",
+                    "-pubin",
+                    "-inkey",
+                    str(pub_path),
+                    "-in",
+                    str(data_path),
+                    "-sigfile",
+                    str(sig_path),
+                ],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                timeout=10,
+            )
+            self.assertEqual(
+                0,
+                verify.returncode,
+                verify.stderr.decode("utf-8", "replace"),
+            )
+
+
 if __name__ == "__main__":  # pragma: no cover - manual invocation
     unittest.main()
