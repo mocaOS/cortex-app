@@ -684,3 +684,6 @@ export * from "./p81-procedure-retirement.ts";
 
 // ---- Wave 84 opt-in lossless sufficiency verification & preference routing ----
 export * from "./p84-sufficiency-verifier.ts";
+
+// ---- Wave 86 opt-in hybrid lexical + offline local ONNX RRF reranker ----
+export * from "./p86-hybrid-rerank.ts";
