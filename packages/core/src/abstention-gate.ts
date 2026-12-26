@@ -411,13 +411,40 @@ interface HardAnchors {
 /**
  * Strict code/version identifier: ASCII letters, optional separator, digits,
  * optional decimal version. Trailing noun suffixes (`p95-Latenz`,
- * `DSGVO-17-Prüfung`) are deliberately NOT absorbed.
+ * `DSGVO-17-Prüfung`) are deliberately NOT absorbed, while snake_case compound
+ * identifiers (`TURN1_PLAN`, `README_V2`) are not sliced across `_`.
  */
 const CODE_IDENTIFIER_PATTERN =
-  /(?<![A-Za-z0-9])[A-Za-z]{1,16}[-_]?\d+(?:\.\d+)*(?![A-Za-z0-9])/gu;
+  /(?<![A-Za-z0-9_])[A-Za-z]{1,16}[-_]?\d+(?:\.\d+)*(?![A-Za-z0-9_])/gu;
 /** Bare multi-dot numeric versions (`2.1.5`, `2.1.50`, `2.1.5.1`). */
 const NUMERIC_VERSION_PATTERN =
   /(?<![\p{L}\p{N}._-])\d+(?:\.\d+){2,}(?![\p{L}\p{N}._-])/gu;
+
+/**
+ * Common workspace source/documentation/configuration file extensions.
+ * Used to avoid treating repo filenames (`docs/HISTORY.md`, `handoff/TURN1_PLAN.md`,
+ * `src/AuthHandler.ts`) as institutional proper-noun entity anchors while keeping
+ * framework names such as `Node.js` / `Next.js` intact in ordinary prose.
+ */
+const WORKSPACE_FILE_EXTENSION_PATTERN =
+  /^\.(ts|tsx|mts|cts|js|jsx|mjs|cjs|py|md|mdx|json|jsonl|ya?ml|toml|sql|sh|bash|zsh|css|scss|html|xml|csv|tsv|txt|go|rs|java|kt|rb|php|c|h|cpp|hpp|cs|swift|lock|env|ini|cfg|conf|log|proto|graphql|prisma|tf)(?![\p{L}\p{N}_])/iu;
+
+export function isWorkspaceFilenameStem(
+  stem: string,
+  trailingText: string,
+  precededBySlash: boolean,
+): boolean {
+  const match = WORKSPACE_FILE_EXTENSION_PATTERN.exec(trailingText);
+  if (!match) return false;
+  const ext = (match[1] ?? "").toLowerCase();
+  // Preserve brand/framework names like `Node.js`, `Next.js`, `Vue.js` in prose
+  // unless explicitly part of a slash-delimited path (`src/App.js`) or an
+  // all-caps/snake-upper filename (`BUILD_V2.js`).
+  if (ext === "js" && !precededBySlash && !/^[\p{Lu}\p{N}_-]+$/u.test(stem)) {
+    return false;
+  }
+  return true;
+}
 
 function splitCodeIdentifier(value: string): { base: string; suffix: string } | undefined {
   if (/^\d+(?:\.\d+)+$/u.test(value)) return { base: "", suffix: value };
@@ -501,11 +528,14 @@ function scanQueryTokens(query: string): QueryToken[] {
     const between = normalized.slice(previousEnd, start);
     const sentenceStart = first || SENTENCE_BREAK_PATTERN.test(between);
     const lower = raw.toLowerCase();
-    // All-caps acronyms ("SLA", "RFC") are identifiers, not proper-name
-    // phrases; treating them as entity words would wrongly exclude the asked
-    // attribute from the premise-support check.
+    // All-caps acronyms ("SLA", "RFC") and workspace filenames (`docs/HISTORY.md`,
+    // `handoff/TURN1_PLAN.md`, `docs/README_V2.md`) are not institutional
+    // proper-name phrases; treating them as entity words would force false
+    // abstentions whenever a coding-agent prompt names a local workspace file.
     const allCaps = raw.length >= 2 && /^\p{Lu}+$/u.test(raw);
-    const capitalized = CAPITALIZED_PATTERN.test(raw) && !allCaps;
+    const precededBySlash = start > 0 && (normalized[start - 1] === "/" || normalized[start - 1] === "\\");
+    const workspaceFile = isWorkspaceFilenameStem(raw, normalized.slice(end), precededBySlash);
+    const capitalized = CAPITALIZED_PATTERN.test(raw) && !allCaps && !workspaceFile;
     tokens.push({ raw, lower, start, end, sentenceStart, capitalized });
     previousEnd = end;
     first = false;
@@ -1349,7 +1379,7 @@ export interface QueryEvidenceProfile {
 
 /** Exact punctuation-bearing code/version surfaces (`POL-04.2.1`, `2.1.5`, `v4.2`, `POL 04 2 1`). */
 const CODE_SURFACE_PATTERN =
-  /(?<![\p{L}\p{N}_])(?:[A-Za-z]{1,16}[-_.]?\d+(?:[.\-_]\d+)*|[A-Za-z]{1,5}(?:\s+\d+){3,}|\d+(?:\.\d+){2,})(?![\p{L}\p{N}])/gu;
+  /(?<![\p{L}\p{N}_])(?:[A-Za-z]{1,16}[-_.]?\d+(?:[.\-_]\d+)*|[A-Za-z]{1,5}(?:\s+\d+){3,}|\d+(?:\.\d+){2,})(?![\p{L}\p{N}_])/gu;
 
 /** Explicit natural-language version phrases (`version 1`, `v2`). */
 const EXPLICIT_VERSION_PATTERN =

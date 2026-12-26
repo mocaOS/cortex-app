@@ -16,6 +16,7 @@ import {
   isCrossLingualQuery,
   isSiblingCode,
   isSiblingCodeSurface,
+  isWorkspaceFilenameStem,
   normalizeWordToken,
   tokenMorphologicalRoots,
   tokensAreMorphologicallyEqual,
@@ -766,7 +767,7 @@ function isFramingToken(token: string): boolean {
 function extractEnglishCapitalizedEntities(text: string): { phrases: string[][]; tokens: string[] } {
   const raw = text.normalize("NFKC");
   const pattern = /[\p{L}\p{N}]+(?:[-_.][\p{L}\p{N}]+)*/gu;
-  const entries: Array<{ raw: string; lead: boolean; sentenceInitial: boolean }> = [];
+  const entries: Array<{ raw: string; lead: boolean; sentenceInitial: boolean; workspaceFile: boolean }> = [];
   let previousEnd = 0;
   for (const match of raw.matchAll(pattern)) {
     const value = match[0];
@@ -775,9 +776,15 @@ function extractEnglishCapitalizedEntities(text: string): { phrases: string[][];
     const sentenceInitial =
       entries.length === 0 || /[.!?\n;:]/u.test(between);
     const lower = value.toLowerCase();
+    const precededBySlash = index > 0 && (raw[index - 1] === "/" || raw[index - 1] === "\\");
+    const lastDot = value.lastIndexOf(".");
+    const workspaceFile =
+      lastDot > 0 &&
+      isWorkspaceFilenameStem(value.slice(0, lastDot), value.slice(lastDot), precededBySlash);
     entries.push({
       raw: value,
       sentenceInitial,
+      workspaceFile,
       lead:
         isQuestionWord(lower) || isRetrievalStopword(lower) ||
         COMMON_CAPITALIZED.has(lower) || ARTICLES.has(lower),
@@ -786,7 +793,8 @@ function extractEnglishCapitalizedEntities(text: string): { phrases: string[][];
   }
   const phrases: string[][] = [];
   const tokens: string[] = [];
-  const eligible = (entry: { raw: string }): boolean => {
+  const eligible = (entry: { raw: string; workspaceFile: boolean }): boolean => {
+    if (entry.workspaceFile) return false;
     if (entry.raw.length < 2 || !/^\p{Lu}/u.test(entry.raw)) return false;
     if (/^\p{Lu}+$/u.test(entry.raw)) return false;
     const lower = entry.raw.toLowerCase();
