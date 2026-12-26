@@ -21,7 +21,7 @@ import {
 } from "./p53-ui.ts";
 import { INSPECTOR_CSS } from "./styles.ts";
 
-export const INSPECTOR_VERSION = "2.2.0";
+export const INSPECTOR_VERSION = "2.3.0";
 export const INSPECTOR_TITLE = "Cortex Inspector";
 
 export interface InspectorOptions {

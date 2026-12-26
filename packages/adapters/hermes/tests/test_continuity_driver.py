@@ -137,7 +137,7 @@ class OfflineTransport:
                 ],
             }
         if route == "/health":
-            return {"status": "ok", "version": "2.2.0"}
+            return {"status": "ok", "version": "2.3.0"}
         return {"status": "ok"}
 
 
@@ -2034,7 +2034,7 @@ class TestContinuityUnsupported(ContinuityProviderDriverTest):
         for payload in (
             None,
             {},
-            {"service": "cortex", "version": "2.2.0", "tools": ["recall", "record"]},
+            {"service": "cortex", "version": "2.3.0", "tools": ["recall", "record"]},
         ):
             self.assertEqual(
                 {
@@ -2103,7 +2103,7 @@ class TestContinuityClientBackend(ContinuityProviderDriverTest):
     def test_client_backend_old_daemon_is_typed_unsupported_without_extra_calls(self) -> None:
         self.transport.respond(
             "/v1/continuity/capabilities",
-            {"service": "cortex", "version": "2.2.0", "tools": ["recall", "record"]},
+            {"service": "cortex", "version": "2.3.0", "tools": ["recall", "record"]},
         )
         provider = self.driver.start(
             A23_SESSION,

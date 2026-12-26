@@ -1361,7 +1361,7 @@ export function buildReproductionBundle(
   const generatedAt = options.generatedAt ?? "2026-12-17T12:34:56.789Z";
   const gitCommit =
     options.gitCommit ?? "d2bcf9f0123456789abcdef0123456789abcdef0";
-  const cortexVersion = options.cortexVersion ?? "2.2.0";
+  const cortexVersion = options.cortexVersion ?? "2.3.0";
   const gitDirty = options.gitDirty ?? false;
   const runtime = options.runtime ?? `bun ${process.versions.bun ?? "1.4.4"}`;
   const externalDatasetAvailable =

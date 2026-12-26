@@ -525,7 +525,7 @@ describe("BEIR loader", () => {
       manifest: {
         gitCommit: "test-commit-cqadupstack",
         gitDirty: false,
-        cortexVersion: "2.2.0",
+        cortexVersion: "2.3.0",
         executedAt: "2026-12-17T00:00:00.000Z",
         profile: "external",
         status: "complete",
@@ -602,7 +602,7 @@ describe("BEIR fair baseline arms and manifest", () => {
       manifest: {
         gitCommit: "abcdef0123456789abcdef0123456789abcdef01",
         gitDirty: false,
-        cortexVersion: "2.2.0",
+        cortexVersion: "2.3.0",
         executedAt: "2026-12-17T12:34:56.789Z",
         profile: "external",
         status: "complete",
@@ -752,7 +752,7 @@ describe("BEIR fair baseline arms and manifest", () => {
       manifest: {
         gitCommit: "factory-test-commit",
         gitDirty: false,
-        cortexVersion: "2.2.0",
+        cortexVersion: "2.3.0",
         executedAt: "2026-12-17T12:34:56.789Z",
         profile: "external",
         status: "complete",

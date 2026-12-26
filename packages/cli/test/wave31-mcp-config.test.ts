@@ -883,13 +883,13 @@ describe("wave31 /mcp — pages, compiled skills and scope ontology", () => {
       scopeId: runtime.scopeId,
       name: "Wave31 MCP Skill",
       description: "Compiled over MCP from signed evidence so every rule cites its provenance.",
-      version: "2.2.0",
+      version: "2.3.0",
       claimKeys: ["answer.abstention"],
       compiledAt: 1_700_000_000_000,
     });
     expect(compiled.isError).toBe(false);
     const artifact = compiled.payload.artifact as Json;
-    expect(artifact.version).toBe("2.2.0");
+    expect(artifact.version).toBe("2.3.0");
     expect(artifact.counts.rules).toBe(1);
     expect(artifact.rules[0].beliefId).toBe(belief.id);
     expect(artifact.provenance.evidenceIds).toContain(evidence.id);
