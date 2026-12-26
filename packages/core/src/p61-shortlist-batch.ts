@@ -89,7 +89,56 @@ export class ScopedVectorIndex {
   private total = 0;
 
   constructor(records: Iterable<ScopedVectorRecord> = []) {
-    for (const record of records) this.add(record);
+    const list = Array.isArray(records) ? records : [...records];
+    if (list.length === 0) return;
+    // Fast contiguous slab allocation when all records share one dimension:
+    // eliminates tens of thousands of individual ArrayBuffer headers (~8x less native RSS).
+    const firstDim = list[0]!.vector.length;
+    let uniformDim = firstDim > 0;
+    for (let i = 1; i < list.length && uniformDim; i += 1) {
+      if (list[i]!.vector.length !== firstDim) uniformDim = false;
+    }
+    if (uniformDim) {
+      const words = Math.ceil(firstDim / 32);
+      const vectorSlab = new Float32Array(list.length * firstDim);
+      const binarySlab = new Uint32Array(list.length * words);
+      for (let i = 0; i < list.length; i += 1) {
+        const record = list[i]!;
+        if (typeof record.id !== "string" || record.id.length === 0) {
+          throw new Error("ScopedVectorIndex: record id must be a non-empty string");
+        }
+        if (typeof record.scopeId !== "string" || record.scopeId.length === 0) {
+          throw new Error("ScopedVectorIndex: record scopeId must be a non-empty string");
+        }
+        const vOff = i * firstDim;
+        const bOff = i * words;
+        const vector = vectorSlab.subarray(vOff, vOff + firstDim);
+        vector.set(record.vector);
+        const binary = binarySlab.subarray(bOff, bOff + words);
+        if (record.binary !== undefined && record.binary.length === words) {
+          binary.set(record.binary);
+        } else {
+          binary.set(quantizeBinary(vector));
+        }
+        let bucket = this.buckets.get(record.scopeId);
+        if (!bucket) {
+          bucket = [];
+          this.buckets.set(record.scopeId, bucket);
+        }
+        bucket.push({
+          id: record.id,
+          scopeId: record.scopeId,
+          itemType: record.itemType,
+          vector,
+          binary,
+          normSq: squaredNorm(vector),
+          dim: firstDim,
+        });
+        this.total += 1;
+      }
+      return;
+    }
+    for (const record of list) this.add(record);
   }
 
   get size(): number {

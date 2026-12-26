@@ -1806,14 +1806,18 @@ const MAX_RERANK_SCORE_CACHE = 512;
  * from growing without bound; the least recently memoized scope is dropped.
  */
 const MAX_SCOPE_MEMO_ENTRIES = 32;
+const MAX_SCOPE_MEMO_TOTAL_ROWS = 240_000;
+const MAX_SCOPED_VECTOR_SNAPSHOT_ENTRIES = 8;
+const MAX_BRIDGE_GRAPH_ENTRIES = 8;
+const MAX_EAGER_VECTOR_HYDRATION_ROWS = 10_000;
 const MAX_PREWARM_EVIDENCE_PER_SCOPE = 8_192;
 /** Visible evidence + belief rows at or below which ordinary keyword recalls
  * get partial-overlap tolerance from default packed sufficiency. */
 const SMALL_CORPUS_VISIBLE_ROWS = 128;
-const MAX_FTS_SHORTLIST_CACHE_ENTRIES = 1_024;
-const MAX_FTS_SHORTLIST_CACHE_ENTRIES_PER_SCOPE = 256;
-const MAX_SCOPED_MEMORY_FTS_SCOPES = 16;
-const MAX_SCOPED_MEMORY_FTS_TOTAL_ROWS = 200_000;
+const MAX_FTS_SHORTLIST_CACHE_ENTRIES = 128;
+const MAX_FTS_SHORTLIST_CACHE_ENTRIES_PER_SCOPE = 32;
+const MAX_SCOPED_MEMORY_FTS_SCOPES = 8;
+const MAX_SCOPED_MEMORY_FTS_TOTAL_ROWS = 240_000;
 const LEGACY_MEMORY_FTS_MAX_ROWS: Record<MemoryFtsTable, number> = {
   evidence_fts: 15_000,
   belief_fts: 40_000,
@@ -3398,31 +3402,52 @@ export function buildGraphInspectResponseFromRawRows(
  * PK for the handful of items a pass actually returns.
  */
 type LightEvidenceRow = Omit<EvidenceRow, "content" | "media_json" | "metadata_json" | "signature">;
-type LightBeliefRow = Omit<BeliefRow, "content" | "metadata_json" | "signature">;
+type LightBeliefRow = Omit<
+  BeliefRow,
+  | "content"
+  | "normalized_content"
+  | "normalized_claim"
+  | "content_hash"
+  | "author_principal_id"
+  | "owner_principal_id"
+  | "metadata_json"
+  | "signature"
+  | "payload_hash"
+  | "builder_model"
+  | "builder_endpoint"
+>;
 
 /**
- * Prototype shared by every lazily hydrated visibility row.
- *
- * The four heavy payload columns resolve through the row's own `__load()`
- * (one PK read per id, per recall). Sharing one prototype keeps the per-row
- * cost to a single `Object.assign` — defining four accessors on each of 68k
- * rows would cost more than the reads it saves.
+ * Factory for a per-engine lazy visibility prototype shared across every row
+ * in a scope visibility map (Wave 85: one prototype per engine instead of one
+ * closure + lexical environment + Object.assign copy per row).
  */
-const LAZY_VISIBILITY_ROW_PROTO: object = (() => {
+function createLazyVisibilityRowProto<TRow extends { id: string }>(
+  columns: readonly string[],
+  loadFull: (row: TRow) => Record<string, unknown>,
+): object {
   const proto = Object.create(null) as Record<string, unknown>;
-  for (const column of ["content", "media_json", "metadata_json", "signature"]) {
+  for (const column of columns) {
     Object.defineProperty(proto, column, {
       enumerable: true,
       configurable: true,
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      get(this: { __load?: () => Record<string, any> }) {
-        const load = this.__load;
-        return load === undefined ? undefined : load()[column];
+      get(this: TRow & { __full?: Record<string, unknown> }) {
+        let full = this.__full;
+        if (full === undefined) {
+          full = loadFull(this);
+          Object.defineProperty(this, "__full", {
+            enumerable: false,
+            configurable: true,
+            writable: true,
+            value: full,
+          });
+        }
+        return full[column];
       },
     });
   }
   return proto;
-})();
+}
 
 interface DerivationRow {
   child_id: string;
@@ -5120,6 +5145,12 @@ export class CortexEngine {
     string,
     { watermark: string; ids: string[] }
   >();
+  /** Wave 85: one shared lazy-hydration prototype per table per engine (zero per-row closures). */
+  private readonly lazyEvidenceRowProto: object;
+  private readonly lazyBeliefRowProto: object;
+  /** Wave 85: tracks whether the in-memory vector index was eagerly hydrated or lazily hydrated per scope. */
+  private vectorIndexFullyHydrated = false;
+  private readonly hydratedVectorScopes = new Set<string>();
   /** Bounded recall admission gate (429/503 backpressure under overload). */
   readonly recallAdmission: RecallAdmissionController | null;
   /** Recall-scoped memo for O(1) visibility watermarks + memory-FTS epoch. */
@@ -5172,6 +5203,47 @@ export class CortexEngine {
       typeof rawAlpha === "number" && Number.isFinite(rawAlpha) ? rawAlpha : DEFAULT_CONFORMAL_ALPHA;
     this.defaultConformalCalibration = options.conformalCalibration;
     this.writeGateway = new WriteGateway({ db: this.db, now: this.nowFn, vectorIndex: this.vectorIndex });
+    this.lazyEvidenceRowProto = createLazyVisibilityRowProto<LightEvidenceRow>(
+      ["content", "media_json", "metadata_json", "signature"],
+      (light) =>
+        (this.writeGateway.get<EvidenceRow>("SELECT * FROM evidence WHERE id = ?", [light.id]) ?? {
+          ...light,
+          content: null,
+          media_json: null,
+          metadata_json: null,
+          signature: "",
+        }) as unknown as Record<string, unknown>,
+    );
+    this.lazyBeliefRowProto = createLazyVisibilityRowProto<LightBeliefRow>(
+      [
+        "content",
+        "normalized_content",
+        "normalized_claim",
+        "content_hash",
+        "author_principal_id",
+        "owner_principal_id",
+        "metadata_json",
+        "signature",
+        "payload_hash",
+        "builder_model",
+        "builder_endpoint",
+      ],
+      (light) =>
+        (this.writeGateway.get<BeliefRow>("SELECT * FROM beliefs WHERE id = ?", [light.id]) ?? {
+          ...light,
+          content: "",
+          normalized_content: "",
+          normalized_claim: "",
+          content_hash: "",
+          author_principal_id: "",
+          owner_principal_id: "",
+          metadata_json: null,
+          signature: "",
+          payload_hash: "",
+          builder_model: null,
+          builder_endpoint: null,
+        }) as unknown as Record<string, unknown>,
+    );
     this.writeGateway.initSchema();
     this.writeGateway.ensureScaleFastpathIndexes();
     this.recallAdmission =
@@ -5204,10 +5276,7 @@ export class CortexEngine {
     this.hydrateVectorIndex();
     const storeOpenMs = Math.max(0, performance.now() - storeOpenStartedAt);
     let constructorPrewarmMs = 0;
-    if (
-      options.warmScaleFastpath === true ||
-      (options.warmScaleFastpath !== false && this.shouldAutoWarmScaleFastpath())
-    ) {
+    if (options.warmScaleFastpath === true) {
       const prewarmStartedAt = performance.now();
       this.warmScaleFastpathCaches();
       constructorPrewarmMs = Math.max(0, performance.now() - prewarmStartedAt);
@@ -5392,6 +5461,18 @@ export class CortexEngine {
    * this is a read-through cache that every gateway write keeps in sync.
    */
   private hydrateVectorIndex(): void {
+    try {
+      const countRow = this.writeGateway.get<{ n: number }>(`SELECT COUNT(*) AS n FROM vectors`);
+      if (Number(countRow?.n ?? 0) > MAX_EAGER_VECTOR_HYDRATION_ROWS) {
+        // Wave 85: large stores hydrate vectors lazily per scope on first vectorIndex.search()
+        // so opening a 60k-250k store stays sub-100ms with bounded steady-state RSS.
+        this.vectorIndexFullyHydrated = false;
+        this.hydratedVectorScopes.clear();
+        return;
+      }
+    } catch {
+      // Fall through to full hydration on minimal/mocked tables.
+    }
     const rows = this.writeGateway.all<{
       owner_id: string;
       owner_type: "evidence" | "belief";
@@ -5424,6 +5505,49 @@ export class CortexEngine {
         binary: bytesToUint32(row.binary),
       });
     }
+    this.vectorIndexFullyHydrated = true;
+  }
+
+  /** Lazily hydrates `this.vectorIndex` for one scope (strictly SELECT-only, zero writes). */
+  private ensureVectorIndexScopeHydrated(scopeId: string): void {
+    if (this.vectorIndexFullyHydrated || this.hydratedVectorScopes.has(scopeId)) return;
+    // Evict oldest hydrated scope before adding when bounding large-store RAM.
+    if (this.hydratedVectorScopes.size >= MAX_SCOPED_VECTOR_SNAPSHOT_ENTRIES) {
+      const oldest = this.hydratedVectorScopes.values().next().value;
+      if (oldest !== undefined) {
+        this.vectorIndex.clear(oldest);
+        this.hydratedVectorScopes.delete(oldest);
+      }
+    }
+    const rows = this.writeGateway.all<{
+      owner_id: string;
+      owner_type: "evidence" | "belief";
+      scope_id: string;
+      embedder_id: string;
+      dim: number;
+      binary: Uint8Array;
+    }>(
+      `SELECT v.owner_id, v.owner_type, v.scope_id, v.embedder_id, v.dim, v.binary
+         FROM vectors v
+         LEFT JOIN evidence e ON e.id = v.owner_id AND v.owner_type = 'evidence'
+         LEFT JOIN beliefs b ON b.id = v.owner_id AND v.owner_type = 'belief'
+        WHERE v.scope_id = ?
+          AND ((v.owner_type = 'evidence' AND e.status = 'active' AND e.expired_at IS NULL)
+            OR (v.owner_type = 'belief' AND b.standing NOT IN ('retracted','superseded')
+                AND b.expired_at IS NULL))`,
+      [scopeId],
+    );
+    for (const row of rows) {
+      this.vectorIndex.upsert({
+        ownerId: row.owner_id,
+        ownerType: row.owner_type,
+        scopeId: row.scope_id,
+        embedderId: row.embedder_id,
+        dim: row.dim,
+        binary: bytesToUint32(row.binary),
+      });
+    }
+    this.hydratedVectorScopes.add(scopeId);
   }
 
   // ---- scope visibility memoization (doc 21 §1.2) ----
@@ -5474,6 +5598,10 @@ export class CortexEngine {
       this.recallCache.invalidateAll();
       this.recallNextExpiryCache.clear();
       this.globalWriteEpoch += 1;
+      if (!this.vectorIndexFullyHydrated) {
+        this.vectorIndex.clear();
+        this.hydratedVectorScopes.clear();
+      }
       this.evidenceVisibilityCache.clear();
       this.beliefVisibilityCache.clear();
       this.liveEvidenceMapCache.clear();
@@ -5533,13 +5661,29 @@ export class CortexEngine {
     }
   }
 
-  /** Stores one memoized scope view under the bounded per-scope memo cap. */
+  /** Estimates row weight of a memoized scope view so large stores stay memory-bounded. */
+  private scopeMemoRowWeight(value: unknown): number {
+    if (value !== null && typeof value === "object") {
+      const v = value as { rows?: { length?: number }; map?: { size?: number } };
+      if (Array.isArray(v.rows)) return Math.max(1, v.rows.length);
+      if (v.map instanceof Map) return Math.max(1, v.map.size);
+    }
+    return 1;
+  }
+
+  /** Stores one memoized scope view under bounded entry and total-row LRU caps. */
   private setBoundedScopeMemo<T>(cache: Map<string, T>, key: string, value: T): T {
     cache.delete(key);
     cache.set(key, value);
-    while (cache.size > MAX_SCOPE_MEMO_ENTRIES) {
+    let totalRows = 0;
+    for (const entry of cache.values()) totalRows += this.scopeMemoRowWeight(entry);
+    while (
+      cache.size > 1 &&
+      (cache.size > MAX_SCOPE_MEMO_ENTRIES || totalRows > MAX_SCOPE_MEMO_TOTAL_ROWS)
+    ) {
       const oldest = cache.keys().next().value;
       if (oldest === undefined) break;
+      totalRows -= this.scopeMemoRowWeight(cache.get(oldest));
       cache.delete(oldest);
     }
     return value;
@@ -5693,10 +5837,10 @@ export class CortexEngine {
     let rows: LightBeliefRow[];
     try {
       rows = this.writeGateway.all<LightBeliefRow>(
-        `SELECT id, scope_id, kind, claim_key, content_hash, normalized_content,
-                normalized_claim, integrity, standing, author_principal_id, owner_principal_id,
-                builder_model, builder_endpoint, valid_at, invalid_at, recorded_at, expired_at,
-                superseded_by, supersedes_belief_id, payload_hash, seq
+        `SELECT id, scope_id, kind, claim_key,
+                integrity, standing,
+                valid_at, invalid_at, recorded_at, expired_at,
+                superseded_by, supersedes_belief_id, seq
            FROM beliefs WHERE scope_id = ?`,
         [scopeId],
       );
@@ -5753,6 +5897,7 @@ export class CortexEngine {
         epoch: watermark,
         mode: "light",
         liveOnly: true,
+        useMemo: false,
       });
       for (const row of hydrated.rows) {
         const light = row as unknown as LightEvidenceRow;
@@ -5790,10 +5935,10 @@ export class CortexEngine {
     let rows: LightBeliefRow[] = [];
     try {
       rows = this.writeGateway.all<LightBeliefRow>(
-        `SELECT id, scope_id, kind, claim_key, content_hash, normalized_content,
-                normalized_claim, integrity, standing, author_principal_id, owner_principal_id,
-                builder_model, builder_endpoint, valid_at, invalid_at, recorded_at, expired_at,
-                superseded_by, supersedes_belief_id, payload_hash, seq
+        `SELECT id, scope_id, kind, claim_key,
+                integrity, standing,
+                valid_at, invalid_at, recorded_at, expired_at,
+                superseded_by, supersedes_belief_id, seq
            FROM beliefs
           WHERE scope_id = ? AND standing NOT IN ('retracted', 'superseded')
             AND expired_at IS NULL`,
@@ -5833,38 +5978,10 @@ export class CortexEngine {
    * per id.
    */
   private materializeEvidenceVisibilityRow(light: LightEvidenceRow): EvidenceRow {
-    // Legacy fallback (`SELECT *`): the row already carries every heavy column,
-    // so hand it straight through. Mutating it onto the getter-only lazy
-    // prototype would throw on the accessor-only columns.
     if (Object.prototype.hasOwnProperty.call(light, "content")) {
       return light as unknown as EvidenceRow;
     }
-    const row = Object.create(LAZY_VISIBILITY_ROW_PROTO) as EvidenceRow & {
-      __load(): EvidenceRow;
-    };
-    Object.assign(row, light);
-    // The closure caches the full row on first read, so a per-recall map would
-    // only duplicate it.
-    let full: EvidenceRow | undefined;
-    Object.defineProperty(row, "__load", {
-      enumerable: false,
-      configurable: true,
-      writable: true,
-      value: (): EvidenceRow => {
-        if (full !== undefined) return full;
-        full =
-          this.writeGateway.get<EvidenceRow>("SELECT * FROM evidence WHERE id = ?", [light.id]) ??
-          ({
-            ...light,
-            content: null,
-            media_json: null,
-            metadata_json: null,
-            signature: "",
-          } as EvidenceRow);
-        return full;
-      },
-    });
-    return row;
+    return Object.setPrototypeOf(light, this.lazyEvidenceRowProto) as unknown as EvidenceRow;
   }
 
   /** Belief counterpart of {@link materializeEvidenceVisibilityRow}. */
@@ -5872,24 +5989,7 @@ export class CortexEngine {
     if (Object.prototype.hasOwnProperty.call(light, "content")) {
       return light as unknown as BeliefRow;
     }
-    const row = Object.create(LAZY_VISIBILITY_ROW_PROTO) as BeliefRow & {
-      __load(): BeliefRow;
-    };
-    Object.assign(row, light);
-    let full: BeliefRow | undefined;
-    Object.defineProperty(row, "__load", {
-      enumerable: false,
-      configurable: true,
-      writable: true,
-      value: (): BeliefRow => {
-        if (full !== undefined) return full;
-        full =
-          this.writeGateway.get<BeliefRow>("SELECT * FROM beliefs WHERE id = ?", [light.id]) ??
-          ({ ...light, content: "", metadata_json: null, signature: "" } as BeliefRow);
-        return full;
-      },
-    });
-    return row;
+    return Object.setPrototypeOf(light, this.lazyBeliefRowProto) as unknown as BeliefRow;
   }
 
   /**
@@ -8233,6 +8333,7 @@ export class CortexEngine {
     } catch {
       return undefined;
     }
+    this.ensureVectorIndexScopeHydrated(scopeId);
     const result = this.vectorIndex.search({
       scopeId,
       embedderId: this.embedder.id,
@@ -10846,7 +10947,11 @@ export class CortexEngine {
     const watermark = `${this.globalWriteEpoch}:${this.scopeWriteGeneration.get(scopeId) ?? 0}:${this.dbDataVersion()}:${tuple}`;
     const cacheKey = `${scopeId}\u0000${embedderId}\u0000${dim}`;
     const cached = this.scopedVectorSnapshotCache.get(cacheKey);
-    if (cached !== undefined && cached.watermark === watermark) return cached.index;
+    if (cached !== undefined && cached.watermark === watermark) {
+      this.scopedVectorSnapshotCache.delete(cacheKey);
+      this.scopedVectorSnapshotCache.set(cacheKey, cached);
+      return cached.index;
+    }
     let rows: Array<{
       owner_id: string;
       owner_type: "evidence" | "belief";
@@ -10897,7 +11002,13 @@ export class CortexEngine {
       }
       if (records.length === 0) return undefined;
       const index = buildScopedVectorIndex(records);
+      this.scopedVectorSnapshotCache.delete(cacheKey);
       this.scopedVectorSnapshotCache.set(cacheKey, { watermark, index });
+      while (this.scopedVectorSnapshotCache.size > MAX_SCOPED_VECTOR_SNAPSHOT_ENTRIES) {
+        const oldest = this.scopedVectorSnapshotCache.keys().next().value;
+        if (oldest === undefined) break;
+        this.scopedVectorSnapshotCache.delete(oldest);
+      }
       return index;
     } catch {
       return undefined;
@@ -11657,7 +11768,7 @@ export class CortexEngine {
       this.bridgeGraphTransform !== undefined
         ? this.bridgeGraphTransform(scopeId, builtIndex)
         : builtIndex;
-    if (this.bridgeGraphCache.size >= 16) {
+    if (this.bridgeGraphCache.size >= MAX_BRIDGE_GRAPH_ENTRIES) {
       const oldest = this.bridgeGraphCache.keys().next().value;
       if (oldest !== undefined) this.bridgeGraphCache.delete(oldest);
     }
@@ -14086,6 +14197,7 @@ export class CortexEngine {
 
       const denseById = new Map<string, number>();
       try {
+        this.ensureVectorIndexScopeHydrated(scopeId);
         const scanned = this.vectorIndex.search({
           scopeId,
           embedderId: this.embedder.id,
@@ -14338,6 +14450,7 @@ export class CortexEngine {
       if (!chained) {
         try {
           const vector = await this.embedQueryOne(searchText);
+          this.ensureVectorIndexScopeHydrated(scopeId);
           const scanned = this.vectorIndex.search({
             scopeId,
             embedderId: this.embedder.id,
@@ -14389,6 +14502,7 @@ export class CortexEngine {
         const perSeedHits: Array<Array<{ id: string; score: number }>> = [];
         for (const seedResidual of hopResidual.seedResiduals) {
           try {
+            this.ensureVectorIndexScopeHydrated(scopeId);
             const scanned = this.vectorIndex.search({
               scopeId,
               embedderId: this.embedder.id,
@@ -14512,6 +14626,7 @@ export class CortexEngine {
       }
       try {
         const vector = await this.embedQueryOne(searchText);
+        this.ensureVectorIndexScopeHydrated(scopeId);
         const scanned = this.vectorIndex.search({
           scopeId,
           embedderId: this.embedder.id,
@@ -18255,17 +18370,23 @@ export class CortexEngine {
           nextExpiry = cached.nextExpiry;
         } else {
           let minExpiry = Number.POSITIVE_INFINITY;
-          for (const row of this.scopeEvidenceVisibilityRows(scopeId)) {
-            if (row.status !== "active") continue;
-            if (row.expired_at !== null && row.expired_at > now && row.expired_at < minExpiry) {
-              minExpiry = row.expired_at;
-            }
+          const evMinRow = this.writeGateway.get<{ m: number | null }>(
+            `SELECT MIN(expired_at) AS m FROM evidence
+              WHERE scope_id = ? AND status = 'active'
+                AND expired_at IS NOT NULL AND expired_at > ?`,
+            [scopeId, now],
+          );
+          if (evMinRow?.m != null && Number.isFinite(evMinRow.m) && evMinRow.m < minExpiry) {
+            minExpiry = evMinRow.m;
           }
-          for (const row of this.scopeBeliefVisibilityRows(scopeId)) {
-            if (row.standing === "retracted" || row.standing === "superseded") continue;
-            if (row.expired_at !== null && row.expired_at > now && row.expired_at < minExpiry) {
-              minExpiry = row.expired_at;
-            }
+          const blMinRow = this.writeGateway.get<{ m: number | null }>(
+            `SELECT MIN(expired_at) AS m FROM beliefs
+              WHERE scope_id = ? AND standing NOT IN ('retracted', 'superseded')
+                AND expired_at IS NOT NULL AND expired_at > ?`,
+            [scopeId, now],
+          );
+          if (blMinRow?.m != null && Number.isFinite(blMinRow.m) && blMinRow.m < minExpiry) {
+            minExpiry = blMinRow.m;
           }
           nextExpiry = Number.isFinite(minExpiry) ? minExpiry : null;
           this.recallNextExpiryCache.set(scopeId, { watermark, nextExpiry });
@@ -18785,6 +18906,7 @@ export class CortexEngine {
     if (queryVector !== undefined) {
       for (const scopeId of ids) {
         try {
+          this.ensureVectorIndexScopeHydrated(scopeId);
           const result = this.vectorIndex.search({
             scopeId,
             embedderId: this.embedder.id,
@@ -21153,6 +21275,7 @@ export class CortexEngine {
       // On a large scope use the binary bit-vector Hamming stage as a bounded
       // shortlist before exact Float32 rescoring, so a k=100 query never loads
       // and rescales every stored vector on the way to the top-100.
+      this.ensureVectorIndexScopeHydrated(scope.id);
       const scanned = this.vectorIndex.search({
         scopeId: scope.id,
         embedderId: this.embedder.id,
@@ -21950,6 +22073,7 @@ export class CortexEngine {
     ) {
       try {
         const aliasVector = await this.embedQueryOne(aliasExpandedQuery);
+        this.ensureVectorIndexScopeHydrated(scope.id);
         const scanned = this.vectorIndex.search({
           scopeId: scope.id,
           embedderId: this.embedder.id,
@@ -22690,6 +22814,7 @@ export class CortexEngine {
             if (calibrated && queryVector && gate.seedResiduals.length > 0) {
               for (const seedResidual of gate.seedResiduals) {
                 try {
+                  this.ensureVectorIndexScopeHydrated(scope.id);
                   const scanned = this.vectorIndex.search({
                     scopeId: scope.id,
                     embedderId: this.embedder.id,

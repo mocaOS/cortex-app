@@ -281,8 +281,8 @@ class UniversalDatabase implements DatabaseHandle {
     // and the 256 MiB memory map removes the per-page read syscall on the
     // covering-index scans the recall legs issue. Both are per-connection and
     // purely additive — no schema, no data and no query semantics change.
-    this.exec("PRAGMA cache_size = -65536");
-    this.exec("PRAGMA mmap_size = 268435456");
+    this.exec("PRAGMA cache_size = -16384");
+    this.exec("PRAGMA mmap_size = 67108864");
     // A larger WAL autocheckpoint interval turns 1,000-page checkpoint bursts
     // into one 2,000-page burst: fewer fsync stalls on a write-heavy import
     // while the WAL still stays bounded at the default journal size limit.
