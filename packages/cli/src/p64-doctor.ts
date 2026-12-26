@@ -25,10 +25,12 @@
 
 import { createHash, randomUUID } from "node:crypto";
 import { existsSync, mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
+import { createRequire } from "node:module";
 import { homedir, tmpdir } from "node:os";
-import { isAbsolute, join, resolve } from "node:path";
+import { dirname, isAbsolute, join, resolve } from "node:path";
 
 import {
+  CORTEX_CORE_VERSION,
   CortexEngine,
   CortexError,
   generateKeypair,
@@ -37,6 +39,7 @@ import {
 } from "@mocaos/cortex-core";
 
 import { normalizeDaemonUrl } from "./daemon-client.ts";
+import { smokeCheckHermesPlugin } from "./installer.ts";
 import { createModelsFromEnv, type ModelStack } from "./model-config.ts";
 import {
   defaultCliEntrypoint,
@@ -52,6 +55,7 @@ import {
   type CortexTargetResolution,
   type TargetDiagnostic,
 } from "./target-resolver.ts";
+import { CORTEX_VERSION } from "./version.ts";
 
 // ---------------------------------------------------------------------------
 // public constants and types
@@ -66,7 +70,10 @@ export type DoctorCheckId =
   | "model-stack"
   | "disposable-roundtrip"
   | "offline-zero-egress"
-  | "service-backend";
+  | "service-backend"
+  | "harness-hermes";
+
+export type DoctorHarnessFilter = "hermes" | "all";
 
 export type DoctorCheckStatus = "pass" | "fail" | "skipped";
 
@@ -109,6 +116,8 @@ export interface DoctorOptions {
   fetchImpl?: typeof fetch;
   /** Daemon probe timeout in milliseconds. */
   timeoutMs?: number;
+  /** Optional harness preflight selector (`--harness hermes` or `all`). */
+  harness?: DoctorHarnessFilter;
 }
 
 export interface DoctorConfigSourceHint {
@@ -247,6 +256,38 @@ export interface DoctorTargetReport {
   errors: TargetDiagnostic[];
 }
 
+export interface DoctorVersionReport {
+  cli: string;
+  core: string;
+  corePath: string | null;
+  prefixCoreVersion: string | null;
+  versionDrift: boolean;
+}
+
+export interface DoctorHermesSidecarStatus {
+  path: string;
+  exists: boolean;
+  validJson: boolean;
+  hasPromptNote: boolean;
+  hasRecallToolNote: boolean;
+  hasToolNotes: boolean;
+}
+
+export interface DoctorHermesHarnessReport {
+  installed: boolean;
+  compiles: boolean;
+  imports: boolean;
+  version: string | null;
+  pluginDir: string;
+  sidecar: DoctorHermesSidecarStatus;
+  detail: string;
+  error?: string;
+}
+
+export interface DoctorHarnessesReport {
+  hermes?: DoctorHermesHarnessReport;
+}
+
 export interface DoctorReport {
   schema: typeof DOCTOR_REPORT_SCHEMA;
   contentFree: true;
@@ -254,6 +295,7 @@ export interface DoctorReport {
   exitCode: 0 | 1;
   platform: NodeJS.Platform;
   serviceBackend: DoctorServiceBackend;
+  versions: DoctorVersionReport;
   target: DoctorTargetReport;
   checks: DoctorCheck[];
   recovery: string[];
@@ -261,6 +303,7 @@ export interface DoctorReport {
   configConsistency: DoctorConfigConsistencyReport;
   modelStack: DoctorModelStackReport;
   service: DoctorServiceReport;
+  harnesses?: DoctorHarnessesReport;
   disposable?: DoctorDisposableReport;
   offline?: DoctorOfflineReport;
 }
@@ -1972,6 +2015,168 @@ function isLoopbackUrlList(hosts: readonly string[]): boolean {
   return hosts.every((host) => isLoopbackUrl(host));
 }
 
+function readPackageVersion(pkgPath: string, expectedName: string): string | null {
+  try {
+    if (!existsSync(pkgPath)) return null;
+    const parsed = JSON.parse(readFileSync(pkgPath, "utf8")) as unknown;
+    if (!isRecord(parsed)) return null;
+    if (parsed.name !== expectedName) return null;
+    return typeof parsed.version === "string" && parsed.version.trim().length > 0
+      ? parsed.version.trim()
+      : null;
+  } catch {
+    return null;
+  }
+}
+
+function locateCorePackageJson(): string | null {
+  try {
+    const req = createRequire(import.meta.url);
+    const entry = req.resolve("@mocaos/cortex-core");
+    let cursor = dirname(entry);
+    for (let depth = 0; depth < 5; depth += 1) {
+      const candidate = join(cursor, "package.json");
+      if (readPackageVersion(candidate, "@mocaos/cortex-core") !== null) {
+        return candidate;
+      }
+      const parent = dirname(cursor);
+      if (parent === cursor) break;
+      cursor = parent;
+    }
+  } catch {
+    // Non-fatal: bundled or unusual runtimes still report CORTEX_CORE_VERSION.
+  }
+  return null;
+}
+
+/**
+ * Report resolved CLI and `@mocaos/cortex-core` versions and detect when a
+ * nested `@mocaos/cortex/node_modules/@mocaos/cortex-core` shadows an older
+ * top-level `@mocaos/cortex-core` on the same npm prefix.
+ */
+export function resolveRuntimeVersions(overrideCorePkgPath?: string): DoctorVersionReport {
+  const corePath = overrideCorePkgPath ?? locateCorePackageJson();
+  const coreFromPkg = corePath ? readPackageVersion(corePath, "@mocaos/cortex-core") : null;
+  const core = coreFromPkg ?? CORTEX_CORE_VERSION;
+  let prefixCoreVersion: string | null = null;
+  if (corePath !== null) {
+    const normalized = corePath.replace(/\\/gu, "/");
+    const nestedMarker = "/node_modules/@mocaos/cortex/node_modules/@mocaos/cortex-core/package.json";
+    if (normalized.endsWith(nestedMarker)) {
+      const prefixPkgPath = `${normalized.slice(0, -nestedMarker.length)}/node_modules/@mocaos/cortex-core/package.json`;
+      const topVersion = readPackageVersion(prefixPkgPath, "@mocaos/cortex-core");
+      if (topVersion !== null && topVersion !== core) {
+        prefixCoreVersion = topVersion;
+      }
+    }
+  }
+  const versionDrift =
+    core !== CORTEX_VERSION || (prefixCoreVersion !== null && prefixCoreVersion !== core);
+  return {
+    cli: CORTEX_VERSION,
+    core,
+    corePath,
+    prefixCoreVersion,
+    versionDrift,
+  };
+}
+
+function resolveDoctorHermesHome(
+  homeDir: string,
+  env: Record<string, string | undefined>,
+): string {
+  const raw = nonEmpty(env.HERMES_HOME);
+  if (raw !== undefined) return resolve(expandHome(raw, homeDir));
+  return join(homeDir, ".hermes");
+}
+
+function inspectHermesSidecar(sidecarPath: string): DoctorHermesSidecarStatus {
+  if (!existsSync(sidecarPath)) {
+    return {
+      path: sidecarPath,
+      exists: false,
+      validJson: false,
+      hasPromptNote: false,
+      hasRecallToolNote: false,
+      hasToolNotes: false,
+    };
+  }
+  try {
+    const parsed = JSON.parse(readFileSync(sidecarPath, "utf8")) as unknown;
+    if (!isRecord(parsed)) {
+      return {
+        path: sidecarPath,
+        exists: true,
+        validJson: false,
+        hasPromptNote: false,
+        hasRecallToolNote: false,
+        hasToolNotes: false,
+      };
+    }
+    const hasPromptNote =
+      typeof parsed.prompt_note === "string" && parsed.prompt_note.trim().length > 0;
+    const hasRecallToolNote =
+      typeof parsed.recall_tool_note === "string" && parsed.recall_tool_note.trim().length > 0;
+    const hasToolNotes =
+      isRecord(parsed.tool_notes) &&
+      Object.values(parsed.tool_notes).some(
+        (entry) => typeof entry === "string" && entry.trim().length > 0,
+      );
+    return {
+      path: sidecarPath,
+      exists: true,
+      validJson: true,
+      hasPromptNote,
+      hasRecallToolNote,
+      hasToolNotes,
+    };
+  } catch {
+    return {
+      path: sidecarPath,
+      exists: true,
+      validJson: false,
+      hasPromptNote: false,
+      hasRecallToolNote: false,
+      hasToolNotes: false,
+    };
+  }
+}
+
+export function inspectHermesHarness(
+  homeDir: string,
+  env: Record<string, string | undefined>,
+): DoctorHermesHarnessReport {
+  const hermesHome = resolveDoctorHermesHome(homeDir, env);
+  const pluginDir = join(hermesHome, "plugins", "cortex");
+  const sidecar = inspectHermesSidecar(join(hermesHome, "cortex.json"));
+  const installed = existsSync(pluginDir) && existsSync(join(pluginDir, "__init__.py"));
+  if (!installed) {
+    return {
+      installed: false,
+      compiles: false,
+      imports: false,
+      version: null,
+      pluginDir,
+      sidecar,
+      detail: "plugin_not_installed",
+      error: `Hermes Cortex provider not found at ${pluginDir}`,
+    };
+  }
+  const smoke = smokeCheckHermesPlugin(pluginDir);
+  const compiles = smoke.compiled === true;
+  const imports = smoke.imported === true;
+  return {
+    installed: true,
+    compiles,
+    imports,
+    version: smoke.version ?? null,
+    pluginDir,
+    sidecar,
+    detail: smoke.detail,
+    ...(smoke.error !== undefined ? { error: smoke.error } : {}),
+  };
+}
+
 function modelRecoveryCommand(): string {
   return "Run `cortex doctor --local --json` (or `cortex doctor --disposable --json`) to re-check target resolution and the effective model stack.";
 }
@@ -2226,6 +2431,58 @@ export async function runCortexDoctor(
       },
     };
 
+    const versions = resolveRuntimeVersions();
+
+    const hermesHome = resolveDoctorHermesHome(homeDir, env);
+    const hermesPluginDir = join(hermesHome, "plugins", "cortex");
+    const hermesRequested = options.harness === "hermes" || options.harness === "all";
+    const hermesDetected = existsSync(hermesPluginDir);
+    let harnesses: DoctorHarnessesReport | undefined;
+    let hermesCheck: DoctorCheck | undefined;
+    if (hermesRequested || hermesDetected) {
+      const hermesReport = inspectHermesHarness(homeDir, env);
+      harnesses = { hermes: hermesReport };
+      const sidecarOk = !hermesReport.sidecar.exists || hermesReport.sidecar.validJson;
+      const pythonUnavailable = hermesReport.detail === "python3_unavailable";
+      const hermesOk =
+        hermesReport.installed &&
+        sidecarOk &&
+        ((hermesReport.compiles && hermesReport.imports) || pythonUnavailable);
+      const hermesRecovery: string[] = [];
+      if (!hermesReport.installed) {
+        hermesRecovery.push("Run `cortex install hermes` to copy the Hermes Cortex provider files.");
+      } else if (!hermesReport.compiles || !hermesReport.imports) {
+        hermesRecovery.push(
+          `Run \`python3 -m py_compile "${hermesReport.pluginDir}"/*.py\` to inspect the syntax/import error, or reinstall with \`cortex install hermes\`.`,
+        );
+      }
+      if (!sidecarOk) {
+        hermesRecovery.push(
+          `Repair invalid JSON in ${hermesReport.sidecar.path} (move operator notes into valid JSON strings under "prompt_note" / "recall_tool_note").`,
+        );
+      }
+      hermesCheck = {
+        id: "harness-hermes",
+        required: true,
+        ok: hermesOk,
+        status: hermesOk ? "pass" : "fail",
+        summary: hermesOk
+          ? `hermes plugin installed (${hermesReport.version ?? "unknown"}) — py_compile & import ok`
+          : !sidecarOk
+            ? `hermes sidecar JSON invalid at ${hermesReport.sidecar.path}`
+            : hermesReport.error ?? `hermes plugin preflight failed (${hermesReport.detail})`,
+        recovery: hermesRecovery,
+        details: {
+          installed: hermesReport.installed,
+          compiles: hermesReport.compiles,
+          imports: hermesReport.imports,
+          version: hermesReport.version,
+          pluginDir: hermesReport.pluginDir,
+          sidecar: hermesReport.sidecar,
+        },
+      };
+    }
+
     const checks = [
       targetCheck,
       consistencyCheck,
@@ -2233,12 +2490,20 @@ export async function runCortexDoctor(
       disposableCheck,
       offlineCheck,
       serviceCheck,
+      ...(hermesCheck !== undefined ? [hermesCheck] : []),
     ];
     const ok = checks.filter((check) => check.required).every((check) => check.ok);
     const recovery = uniqueStrings(
       checks.flatMap((check) => (check.ok ? [] : check.recovery)),
     );
-    const warnings = [...target.warnings];
+    const warnings: TargetDiagnostic[] = [...target.warnings];
+    if (versions.versionDrift) {
+      const driftDetail =
+        versions.prefixCoreVersion !== null
+          ? `top-level @mocaos/cortex-core@${versions.prefixCoreVersion} on the same npm prefix differs from CLI-resolved @mocaos/cortex-core@${versions.core}; pin both with \`npm install @mocaos/cortex@${versions.cli} @mocaos/cortex-core@${versions.cli}\``
+          : `CLI version ${versions.cli} differs from resolved @mocaos/cortex-core@${versions.core}; align both packages to the same release`;
+      warnings.push({ code: "core_version_drift", message: driftDetail });
+    }
 
     return {
       schema: DOCTOR_REPORT_SCHEMA,
@@ -2247,6 +2512,7 @@ export async function runCortexDoctor(
       exitCode: ok ? 0 : 1,
       platform,
       serviceBackend,
+      versions,
       target: targetReport,
       checks,
       recovery,
@@ -2254,6 +2520,7 @@ export async function runCortexDoctor(
       configConsistency: consistency,
       modelStack,
       service: serviceReport,
+      ...(harnesses !== undefined ? { harnesses } : {}),
       ...(disposable !== undefined ? { disposable } : {}),
       ...(offlineRequested ? { offline } : {}),
     };

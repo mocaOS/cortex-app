@@ -315,8 +315,8 @@ hash chain offline.
 ### Diagnostics, decision authoring, impact guard & portable archives
 
 ```bash
-# Content-free activation diagnostic with optional disposable probe and offline check
-cortex doctor --disposable --offline --json
+# Content-free activation diagnostic with optional disposable probe, offline check and Hermes preflight
+cortex doctor --disposable --offline --harness hermes --json
 
 # Author a decision rule from a verbatim source quote (author cannot self-approve)
 cortex decision-author rule add --scope team:docs --subject deploy.day --setting batch.window \
@@ -333,7 +333,7 @@ cortex archive import team-docs.archive.json --dry-run
 cortex archive import team-docs.archive.json --apply --target-scope team:docs-restored
 ```
 
-`doctor` verifies one canonical target across CLI, MCP and adapter surfaces, prints the effective embedder/reranker stack without silent fallbacks, probes the platform supervisor backend (`systemd-user` on Linux, `launchd-user` on macOS, `Windows Task Scheduler` on Windows), and exits `1` on a failed required check with plain-language recovery steps. `decision-author` accepts `policy set`, `register set`, `rule add`, `grant add` and `revoke add` (`--role` is `default`, `request`, `grant`, `deny` or `revoke`), validates the quote verbatim against live parent evidence, and binds a distinct human/curator principal for `--approve`. `impact preview|confirm|cancel` wraps the governed `cortex/impact-preview@1` guard. `archive export` serializes one scope into a portable archive (optional OKF Markdown); `archive import` previews by default and only writes with `--apply` to a single isolated target scope.
+`doctor` verifies one canonical target across CLI, MCP and adapter surfaces, prints the resolved CLI and `@mocaos/cortex-core` versions (flagging top-level npm prefix version drift when present), checks the effective embedder/reranker stack without silent fallbacks, verifies installed Hermes provider compilation and import (`--harness hermes`, or automatically when `$HERMES_HOME/plugins/cortex` exists), probes the platform supervisor backend (`systemd-user` on Linux, `launchd-user` on macOS, `Windows Task Scheduler` on Windows), and exits `1` on a failed required check with plain-language recovery steps. `decision-author` accepts `policy set`, `register set`, `rule add`, `grant add` and `revoke add` (`--role` is `default`, `request`, `grant`, `deny` or `revoke`), validates the quote verbatim against live parent evidence, and binds a distinct human/curator principal for `--approve`. `impact preview|confirm|cancel` wraps the governed `cortex/impact-preview@1` guard. `archive export` serializes one scope into a portable archive (optional OKF Markdown); `archive import` previews by default and only writes with `--apply` to a single isolated target scope.
 
 ### Deletion certificates
 

@@ -5,6 +5,7 @@
  * correction, scope-filtered hybrid recall, replica sync and OKF projection.
  */
 
+export * from "./version.ts";
 export * from "./types.ts";
 export * from "./sqlite.ts";
 export * from "./crypto.ts";

@@ -101,6 +101,20 @@ export interface SentencePairPromotionOptions {
   maxPairsPerEvidence?: number;
   /** Bound on relevant pairs reconciled per scope (optional). */
   maxPairsPerScope?: number;
+  /**
+   * Optional write-proportional filter: when supplied (as governed writes and
+   * single-evidence helpers do), weak projection reconciliation inspects only
+   * these touched evidence rows, pair keys and mention names plus currently
+   * promoted weak edges — staying O(write) rather than O(scope).
+   */
+  affectedEvidenceIds?: readonly string[];
+  affectedPairKeys?: readonly string[];
+  affectedMentionNames?: readonly string[];
+  /**
+   * Internal flag used only when `syncVisible: true` and an external SQL
+   * trigger may have scrubbed `sentence_pair_stats` before cleanup ran.
+   */
+  allowVisibleOrphanSweep?: boolean;
 }
 
 interface ResolvedMentionOptions {
@@ -269,6 +283,8 @@ export interface UpsertProjectedEdgesResult {
   promotedEntities: number;
   promotedEdges: number;
   bindings: number;
+  affectedPairKeys?: string[];
+  affectedMentionNames?: string[];
 }
 
 export interface DeleteProjectedEdgesResult {
@@ -278,6 +294,8 @@ export interface DeleteProjectedEdgesResult {
   edges: number;
   sentenceStats: number;
   promotedEdges: number;
+  affectedPairKeys?: string[];
+  affectedMentionNames?: string[];
 }
 
 export interface DeleteProjectedBindingsResult {
@@ -505,6 +523,8 @@ CREATE INDEX IF NOT EXISTS idx_sentence_stats_scope_pair
   ON sentence_pair_stats(scope_id, stat_kind, pair_key);
 CREATE INDEX IF NOT EXISTS idx_sentence_stats_scope_mention
   ON sentence_pair_stats(scope_id, stat_kind, left_name);
+CREATE INDEX IF NOT EXISTS idx_sentence_stats_scope_kind_count
+  ON sentence_pair_stats(scope_id, stat_kind, sentence_count);
 CREATE INDEX IF NOT EXISTS idx_sentence_stats_evidence
   ON sentence_pair_stats(scope_id, evidence_id);
 `;
@@ -1565,9 +1585,11 @@ function writeSentenceStats(
   ctx: EvidenceContext,
   content: string,
   options: ResolvedMentionOptions,
-): { statRows: number; mentionNames: string[] } {
+): { statRows: number; mentionNames: string[]; emittedMentionNames: string[]; pairKeys: string[] } {
   const spans = splitIntoSentences(content);
-  if (spans.length === 0) return { statRows: 0, mentionNames: [] };
+  if (spans.length === 0) {
+    return { statRows: 0, mentionNames: [], emittedMentionNames: [], pairKeys: [] };
+  }
 
   const locatorBase = ctx.locator ?? `evidence:${ctx.evidenceId}`;
   const windows: Array<{
@@ -1594,7 +1616,9 @@ function writeSentenceStats(
       entities,
     });
   }
-  if (windows.length === 0) return { statRows: 0, mentionNames: [] };
+  if (windows.length === 0) {
+    return { statRows: 0, mentionNames: [], emittedMentionNames: [], pairKeys: [] };
+  }
 
   const mentions = new Map<string, MentionAccumulator>();
   const pairs = new Map<string, PairAccumulator>();
@@ -1749,28 +1773,134 @@ function writeSentenceStats(
     statRows += 1;
   }
 
-  return { statRows, mentionNames };
+  return { statRows, mentionNames, emittedMentionNames: emittedMentions, pairKeys };
 }
 
-function syncEntityDegree(db: DatabaseHandle, scopeId: string, entityId: string): void {
+const SQL_IN_CHUNK_SIZE = 200;
+
+function readEvidenceWeakTouch(
+  db: DatabaseHandle,
+  scopeId: string,
+  evidenceId: string,
+): { pairKeys: string[]; mentionNames: string[] } {
+  const pairKeys = new Set<string>();
+  const mentionNames = new Set<string>();
+  const ready = projectedTablesReady.has(db);
+  if (ready || tableExists(db, "sentence_pair_stats")) {
+    const statRows = db
+      .prepare(
+        `SELECT stat_kind, left_name, right_name, pair_key
+         FROM sentence_pair_stats
+         WHERE scope_id = ? AND evidence_id = ?`,
+      )
+      .all<{ stat_kind: string; left_name: string; right_name: string; pair_key: string }>(
+        scopeId,
+        evidenceId,
+      );
+    for (const row of statRows) {
+      if (row.stat_kind === "mention" && row.left_name) {
+        mentionNames.add(row.left_name);
+      } else if (row.stat_kind === "pair" && row.pair_key) {
+        pairKeys.add(row.pair_key);
+        if (row.left_name) mentionNames.add(row.left_name);
+        if (row.right_name) mentionNames.add(row.right_name);
+      }
+    }
+  }
+  // Query strictly by `(scope_id, evidence_id)` (the leading PRIMARY KEY
+  // columns) and filter `edge_class` / `entity_class` in JS so SQLite never
+  // chooses the scope-wide `(scope_id, edge_class)` / `(scope_id, entity_class)`
+  // index and scans O(scope) rows on every write.
+  if (ready || tableExists(db, "projected_code_edges")) {
+    const edgeRows = db
+      .prepare(
+        `SELECT edge_class, pair_key
+         FROM projected_code_edges
+         WHERE scope_id = ? AND evidence_id = ?`,
+      )
+      .all<{ edge_class: string; pair_key: string | null }>(scopeId, evidenceId);
+    for (const row of edgeRows) {
+      if (row.edge_class !== "weak_cooccurrence") continue;
+      if (row.pair_key) {
+        pairKeys.add(row.pair_key);
+        const parsed = parsePairKey(row.pair_key);
+        if (parsed) {
+          mentionNames.add(parsed[0]);
+          mentionNames.add(parsed[1]);
+        }
+      }
+    }
+  }
+  if (ready || tableExists(db, "projected_code_entities")) {
+    const entityRows = db
+      .prepare(
+        `SELECT entity_class, qualified_name
+         FROM projected_code_entities
+         WHERE scope_id = ? AND evidence_id = ?`,
+      )
+      .all<{ entity_class: string; qualified_name: string }>(scopeId, evidenceId);
+    for (const row of entityRows) {
+      if (row.entity_class === "auto_entity" && row.qualified_name) {
+        mentionNames.add(row.qualified_name);
+      }
+    }
+  }
+  return {
+    pairKeys: [...pairKeys].sort(),
+    mentionNames: [...mentionNames].sort(),
+  };
+}
+
+/**
+ * Recomputes `entity_degrees` once per sweep for all affected entities using
+ * one `UNION ALL` + `GROUP BY` query per chunk over the two covering indexes
+ * `(scope_id, from_entity_id)` and `(scope_id, to_entity_id)` instead of
+ * issuing two `COUNT(*)` queries per relation row.
+ */
+function syncEntityDegreesBatch(
+  db: DatabaseHandle,
+  scopeId: string,
+  entityIds: ReadonlySet<string>,
+): void {
+  if (entityIds.size === 0) return;
   if (!tableExists(db, "relations") || !tableExists(db, "entity_degrees")) return;
-  const row = db
-    .prepare(
-      `SELECT COUNT(*) AS degree FROM relations
-       WHERE scope_id = ? AND (from_entity_id = ? OR to_entity_id = ?)`,
-    )
-    .get<{ degree: number }>(scopeId, entityId, entityId);
-  const degree = Number(row?.degree ?? 0);
-  if (degree > 0) {
-    db.prepare(
-      `INSERT INTO entity_degrees (scope_id, entity_id, degree)
-       VALUES (?, ?, ?)
-       ON CONFLICT(scope_id, entity_id) DO UPDATE SET degree = excluded.degree`,
-    ).run(...bindParams([scopeId, entityId, degree]));
-  } else {
-    db.prepare("DELETE FROM entity_degrees WHERE scope_id = ? AND entity_id = ?").run(
-      ...bindParams([scopeId, entityId]),
-    );
+  const ids = [...entityIds].filter((id) => id.length > 0).sort();
+  if (ids.length === 0) return;
+  const upsert = db.prepare(
+    `INSERT INTO entity_degrees (scope_id, entity_id, degree)
+     VALUES (?, ?, ?)
+     ON CONFLICT(scope_id, entity_id) DO UPDATE SET degree = excluded.degree`,
+  );
+  const remove = db.prepare(
+    "DELETE FROM entity_degrees WHERE scope_id = ? AND entity_id = ?",
+  );
+  for (let start = 0; start < ids.length; start += SQL_IN_CHUNK_SIZE) {
+    const chunk = ids.slice(start, start + SQL_IN_CHUNK_SIZE);
+    const marks = placeholders(chunk.length);
+    const rows = db
+      .prepare(
+        `SELECT entity_id, COUNT(*) AS degree FROM (
+           SELECT from_entity_id AS entity_id FROM relations
+            WHERE scope_id = ? AND from_entity_id IN (${marks})
+           UNION ALL
+           SELECT to_entity_id AS entity_id FROM relations
+            WHERE scope_id = ? AND to_entity_id IN (${marks})
+         )
+         GROUP BY entity_id`,
+      )
+      .all<{ entity_id: string; degree: number }>(scopeId, ...chunk, scopeId, ...chunk);
+    const counts = new Map<string, number>();
+    for (const row of rows) {
+      counts.set(row.entity_id, Number(row.degree ?? 0));
+    }
+    for (const entityId of chunk) {
+      const degree = counts.get(entityId) ?? 0;
+      if (degree > 0) {
+        upsert.run(...bindParams([scopeId, entityId, degree]));
+      } else {
+        remove.run(...bindParams([scopeId, entityId]));
+      }
+    }
   }
 }
 
@@ -1790,22 +1920,32 @@ function removeWeakPair(
   pairKey: string,
   leftName: string,
   rightName: string,
+  syncVisible = true,
+  affectedDegreeIds?: Set<string>,
 ): void {
   db.prepare(
     `DELETE FROM projected_code_edges
      WHERE scope_id = ? AND edge_class = 'weak_cooccurrence' AND pair_key = ?`,
   ).run(...bindParams([scopeId, pairKey]));
-  if (!tableExists(db, "relations")) return;
+  if (!syncVisible || !tableExists(db, "relations")) return;
   const leftId = resolveAutoEntityId(db, scopeId, leftName);
   const rightId = resolveAutoEntityId(db, scopeId, rightName);
   const relationId = autoRelationId(scopeId, leftName, rightName);
-  db.prepare(
-    `DELETE FROM relations
-     WHERE scope_id = ? AND predicate = 'co_occurs'
-       AND ((from_entity_id = ? AND to_entity_id = ?) OR id = ?)`,
-  ).run(...bindParams([scopeId, leftId, rightId, relationId]));
-  syncEntityDegree(db, scopeId, leftId);
-  syncEntityDegree(db, scopeId, rightId);
+  const deleted = db
+    .prepare(
+      `DELETE FROM relations
+       WHERE scope_id = ? AND predicate = 'co_occurs'
+         AND ((from_entity_id = ? AND to_entity_id = ?) OR id = ?)`,
+    )
+    .run(...bindParams([scopeId, leftId, rightId, relationId]));
+  if (Number(deleted.changes ?? 0) > 0) {
+    if (affectedDegreeIds) {
+      affectedDegreeIds.add(leftId);
+      affectedDegreeIds.add(rightId);
+    } else {
+      syncEntityDegreesBatch(db, scopeId, new Set([leftId, rightId]));
+    }
+  }
 }
 
 function syncQualifiedWeakPair(
@@ -1819,24 +1959,81 @@ function syncQualifiedWeakPair(
   pairCount: number,
   pmi: number,
   syncVisible = true,
+  affectedDegreeIds?: Set<string>,
+  incremental?: {
+    alreadyQualified: boolean;
+    affectedEvidenceIds: readonly string[];
+    firstTs: number | null;
+  },
 ): void {
-  db.prepare(
-    `DELETE FROM projected_code_edges
-     WHERE scope_id = ? AND edge_class = 'weak_cooccurrence' AND pair_key = ?`,
-  ).run(...bindParams([scopeId, pairKey]));
-  const rows = db
-    .prepare(
-      `SELECT evidence_id, sentence_count, first_sentence_index, file_path,
-              revision, locator, updated_at
-       FROM sentence_pair_stats
-       WHERE scope_id = ? AND stat_kind = 'pair' AND pair_key = ?
-       ORDER BY evidence_id ASC`,
-    )
-    .all<WeakPairRow>(scopeId, pairKey);
-  if (rows.length === 0) return;
-
   const leftId = resolveAutoEntityId(db, scopeId, leftName);
   const rightId = resolveAutoEntityId(db, scopeId, rightName);
+  const fromDisplay = leftDisplay || leftName;
+  const toDisplay = rightDisplay || rightName;
+  const useIncremental =
+    incremental !== undefined && incremental.alreadyQualified;
+
+  let rows: WeakPairRow[];
+  if (useIncremental) {
+    // Pair is already materialized in `projected_code_edges`: update shared
+    // aggregate fields in place (zero secondary-index churn) and only insert
+    // rows for the newly touched evidence records.
+    db.prepare(
+      `UPDATE projected_code_edges
+          SET weight = ?, pmi = ?, sentence_count = ?,
+              from_qualified_name = ?, to_qualified_name = ?
+        WHERE scope_id = ? AND edge_class = 'weak_cooccurrence' AND pair_key = ?
+          AND (weight IS NOT ? OR pmi IS NOT ? OR sentence_count IS NOT ?
+               OR from_qualified_name IS NOT ? OR to_qualified_name IS NOT ?)`,
+    ).run(
+      ...bindParams([
+        pairCount,
+        pmi,
+        pairCount,
+        fromDisplay,
+        toDisplay,
+        scopeId,
+        pairKey,
+        pairCount,
+        pmi,
+        pairCount,
+        fromDisplay,
+        toDisplay,
+      ]),
+    );
+    rows = [];
+    const evIds = incremental.affectedEvidenceIds;
+    for (let start = 0; start < evIds.length; start += SQL_IN_CHUNK_SIZE) {
+      const chunk = evIds.slice(start, start + SQL_IN_CHUNK_SIZE);
+      const chunkRows = db
+        .prepare(
+          `SELECT evidence_id, sentence_count, first_sentence_index, file_path,
+                  revision, locator, updated_at
+           FROM sentence_pair_stats
+           WHERE scope_id = ? AND evidence_id IN (${placeholders(chunk.length)})
+             AND +stat_kind = 'pair' AND +pair_key = ?
+           ORDER BY evidence_id ASC`,
+        )
+        .all<WeakPairRow>(scopeId, ...chunk, pairKey);
+      rows.push(...chunkRows);
+    }
+  } else {
+    db.prepare(
+      `DELETE FROM projected_code_edges
+       WHERE scope_id = ? AND edge_class = 'weak_cooccurrence' AND pair_key = ?`,
+    ).run(...bindParams([scopeId, pairKey]));
+    rows = db
+      .prepare(
+        `SELECT evidence_id, sentence_count, first_sentence_index, file_path,
+                revision, locator, updated_at
+         FROM sentence_pair_stats
+         WHERE scope_id = ? AND stat_kind = 'pair' AND pair_key = ?
+         ORDER BY evidence_id ASC`,
+      )
+      .all<WeakPairRow>(scopeId, pairKey);
+    if (rows.length === 0) return;
+  }
+
   for (const row of rows) {
     const edgeId = `pe_weak_${sha256Hex(
       `${scopeId}\u0000${row.evidence_id}\u0000${leftName}\u0000${rightName}`,
@@ -1849,8 +2046,8 @@ function syncQualifiedWeakPair(
       predicate: WEAK_COOCCURRENCE_PREDICATE,
       fromEntityId: leftId,
       toEntityId: rightId,
-      fromQualifiedName: leftDisplay || leftName,
-      toQualifiedName: rightDisplay || rightName,
+      fromQualifiedName: fromDisplay,
+      toQualifiedName: toDisplay,
       resolution: "unresolved",
       weight: pairCount,
       pmi,
@@ -1873,7 +2070,12 @@ function syncQualifiedWeakPair(
   }
 
   if (syncVisible && tableExists(db, "relations")) {
-    const createdAt = Math.min(...rows.map((row) => Number(row.updated_at)));
+    const createdAt =
+      incremental?.firstTs !== undefined && incremental.firstTs !== null
+        ? Number(incremental.firstTs)
+        : rows.length > 0
+          ? Math.min(...rows.map((row) => Number(row.updated_at)))
+          : 0;
     const relationId = autoRelationId(scopeId, leftName, rightName);
     db.prepare(
       `INSERT OR IGNORE INTO relations
@@ -1884,15 +2086,182 @@ function syncQualifiedWeakPair(
       `UPDATE relations SET weight = ?
        WHERE scope_id = ? AND from_entity_id = ? AND to_entity_id = ? AND predicate = 'co_occurs'`,
     ).run(...bindParams([pairCount, scopeId, leftId, rightId]));
-    syncEntityDegree(db, scopeId, leftId);
-    syncEntityDegree(db, scopeId, rightId);
+    if (affectedDegreeIds) {
+      affectedDegreeIds.add(leftId);
+      affectedDegreeIds.add(rightId);
+    } else {
+      syncEntityDegreesBatch(db, scopeId, new Set([leftId, rightId]));
+    }
   }
 }
 
+interface MentionAggregateRow {
+  name: string;
+  display: string | null;
+  count: number;
+  first_ts: number | null;
+}
+
+interface PairAggregateRow {
+  pair_key: string;
+  left_name: string;
+  right_name: string;
+  left_display: string | null;
+  right_display: string | null;
+  pair_count: number;
+  first_ts: number | null;
+}
+
+function loadMentionAggregatesForNames(
+  db: DatabaseHandle,
+  scopeId: string,
+  names: readonly string[],
+): MentionAggregateRow[] {
+  if (names.length === 0) return [];
+  const out: MentionAggregateRow[] = [];
+  for (let start = 0; start < names.length; start += SQL_IN_CHUNK_SIZE) {
+    const chunk = names.slice(start, start + SQL_IN_CHUNK_SIZE);
+    const rows = db
+      .prepare(
+        `SELECT left_name AS name, MAX(left_display) AS display,
+                SUM(sentence_count) AS count, MIN(updated_at) AS first_ts
+         FROM sentence_pair_stats
+         WHERE scope_id = ? AND stat_kind = 'mention' AND left_name IN (${placeholders(chunk.length)})
+         GROUP BY left_name
+         ORDER BY left_name ASC`,
+      )
+      .all<MentionAggregateRow>(scopeId, ...chunk);
+    out.push(...rows);
+  }
+  return out;
+}
+
+function loadPairAggregatesForKeys(
+  db: DatabaseHandle,
+  scopeId: string,
+  keys: readonly string[],
+): PairAggregateRow[] {
+  if (keys.length === 0) return [];
+  const out: PairAggregateRow[] = [];
+  for (let start = 0; start < keys.length; start += SQL_IN_CHUNK_SIZE) {
+    const chunk = keys.slice(start, start + SQL_IN_CHUNK_SIZE);
+    const rows = db
+      .prepare(
+        `SELECT pair_key, left_name, right_name,
+                MAX(left_display) AS left_display, MAX(right_display) AS right_display,
+                SUM(sentence_count) AS pair_count, MIN(updated_at) AS first_ts
+         FROM sentence_pair_stats
+         WHERE scope_id = ? AND stat_kind = 'pair' AND pair_key IN (${placeholders(chunk.length)})
+         GROUP BY pair_key, left_name, right_name
+         ORDER BY pair_key ASC`,
+      )
+      .all<PairAggregateRow>(scopeId, ...chunk);
+    out.push(...rows);
+  }
+  return out;
+}
+
+function pruneProjectedAutoEntities(
+  db: DatabaseHandle,
+  scopeId: string,
+  affectedEvidenceIds?: readonly string[],
+): void {
+  if (affectedEvidenceIds !== undefined) {
+    if (affectedEvidenceIds.length === 0) return;
+    for (let start = 0; start < affectedEvidenceIds.length; start += SQL_IN_CHUNK_SIZE) {
+      const chunk = affectedEvidenceIds.slice(start, start + SQL_IN_CHUNK_SIZE);
+      db.prepare(
+        `DELETE FROM projected_code_entities
+         WHERE scope_id = ? AND evidence_id IN (${placeholders(chunk.length)})
+           AND +entity_class = 'auto_entity'
+           AND NOT EXISTS (
+             SELECT 1 FROM sentence_pair_stats s
+             WHERE s.scope_id = projected_code_entities.scope_id
+               AND s.evidence_id = projected_code_entities.evidence_id
+               AND s.stat_kind = 'mention'
+               AND s.left_name = projected_code_entities.qualified_name
+           )`,
+      ).run(...bindParams([scopeId, ...chunk]));
+    }
+    return;
+  }
+  db.prepare(
+    `DELETE FROM projected_code_entities
+     WHERE scope_id = ? AND entity_class = 'auto_entity'
+       AND NOT EXISTS (
+         SELECT 1 FROM sentence_pair_stats s
+         WHERE s.scope_id = projected_code_entities.scope_id
+           AND s.evidence_id = projected_code_entities.evidence_id
+           AND s.stat_kind = 'mention'
+           AND s.left_name = projected_code_entities.qualified_name
+       )`,
+  ).run(...bindParams([scopeId]));
+}
+
+function pruneOrphanVisibleAutoEntities(
+  db: DatabaseHandle,
+  scopeId: string,
+  autoEntities: ReadonlyArray<{ id: string; normalized_name: string }>,
+  mentionCounts: ReadonlyMap<string, number>,
+): void {
+  if (autoEntities.length === 0) return;
+  const hasAutoLinks = tableExists(db, "auto_entity_links");
+  const hasEntityLinks = tableExists(db, "entity_links");
+  const hasRelations = tableExists(db, "relations");
+  const hasDegrees = tableExists(db, "entity_degrees");
+  const checkAutoLink = hasAutoLinks
+    ? db.prepare(
+        "SELECT 1 AS present FROM auto_entity_links WHERE scope_id = ? AND normalized_name = ? LIMIT 1",
+      )
+    : undefined;
+  const checkRelFrom = hasRelations
+    ? db.prepare(
+        "SELECT 1 AS present FROM relations WHERE scope_id = ? AND from_entity_id = ? LIMIT 1",
+      )
+    : undefined;
+  const checkRelTo = hasRelations
+    ? db.prepare(
+        "SELECT 1 AS present FROM relations WHERE scope_id = ? AND to_entity_id = ? LIMIT 1",
+      )
+    : undefined;
+  const checkEntityLink = hasEntityLinks
+    ? db.prepare(
+        "SELECT 1 AS present FROM entity_links WHERE scope_id = ? AND entity_id = ? LIMIT 1",
+      )
+    : undefined;
+  const delDegree = hasDegrees
+    ? db.prepare("DELETE FROM entity_degrees WHERE scope_id = ? AND entity_id = ?")
+    : undefined;
+  const delEntity = db.prepare("DELETE FROM entities WHERE scope_id = ? AND id = ?");
+  for (const entity of autoEntities) {
+    if ((mentionCounts.get(entity.normalized_name) ?? 0) > 0) continue;
+    if (checkAutoLink?.get<{ present: number }>(scopeId, entity.normalized_name)) continue;
+    if (
+      checkRelFrom?.get<{ present: number }>(scopeId, entity.id) ||
+      checkRelTo?.get<{ present: number }>(scopeId, entity.id)
+    ) {
+      continue;
+    }
+    if (checkEntityLink?.get<{ present: number }>(scopeId, entity.id)) continue;
+    delDegree?.run(...bindParams([scopeId, entity.id]));
+    delEntity.run(...bindParams([scopeId, entity.id]));
+  }
+}
+
+function hasAnyRowInScope(db: DatabaseHandle, sql: string, scopeId: string): boolean {
+  return Boolean(db.prepare(sql).get<{ present: number }>(scopeId));
+}
+
 /**
- * Rebuilds the weak co-occurrence projection of one scope from the stored
- * sentence statistics. Called only on the write path (after an evidence delta,
- * delete, or full rebuild) — never from a read helper.
+ * Reconciles the weak co-occurrence projection of one scope from stored
+ * sentence statistics. Called only on the write path — never from a read
+ * helper.
+ *
+ * When `affectedEvidenceIds` / `affectedPairKeys` / `affectedMentionNames` are
+ * provided (as on every governed write, batch write, forget and supersede),
+ * reconciliation is strictly proportional to the write rather than to the
+ * scope, and `syncVisible: false` never reads or mutates `relations`,
+ * `entities`, or `entity_degrees`.
  */
 export function reconcileWeakProjectionForScope(
   target: ProjectionTarget,
@@ -1902,72 +2271,162 @@ export function reconcileWeakProjectionForScope(
   const db = resolveDb(target);
   if (!tableExists(db, "sentence_pair_stats")) return { qualifiedPairs: 0, promotedEdges: 0 };
   const resolved = resolveMentionOptions(options);
-  const totalRow = db
-    .prepare(
-      `SELECT COALESCE(SUM(sentence_count), 0) AS n
-       FROM sentence_pair_stats WHERE scope_id = ? AND stat_kind = 'sentence'`,
-    )
-    .get<{ n: number }>(scopeId);
-  const totalUnits = Number(totalRow?.n ?? 0);
+  const isIncremental =
+    options?.affectedPairKeys !== undefined ||
+    options?.affectedMentionNames !== undefined ||
+    options?.affectedEvidenceIds !== undefined;
 
-  const mentionRows = db
-    .prepare(
-      `SELECT left_name AS name, MAX(left_display) AS display,
-              SUM(sentence_count) AS count, MIN(updated_at) AS first_ts
-       FROM sentence_pair_stats
-       WHERE scope_id = ? AND stat_kind = 'mention'
-       GROUP BY left_name ORDER BY left_name ASC`,
-    )
-    .all<{ name: string; display: string | null; count: number; first_ts: number | null }>(scopeId);
-  const mentionCounts = new Map<string, number>();
-  for (const row of mentionRows) {
-    mentionCounts.set(row.name, Number(row.count ?? 0));
-    if (resolved.syncVisible) {
-      ensureAutoEntityPromoted(
-        db,
-        scopeId,
-        row.name,
-        readString(row.display) ?? row.name,
-        Number(row.first_ts ?? 0),
-      );
+  const affectedEvidenceIds =
+    options?.affectedEvidenceIds !== undefined
+      ? [...new Set(options.affectedEvidenceIds.filter((id) => id.length > 0))].sort()
+      : undefined;
+  const affectedPairSet = new Set(
+    (options?.affectedPairKeys ?? []).filter((key) => key.length > 0),
+  );
+  const affectedMentionSet = new Set(
+    (options?.affectedMentionNames ?? []).filter((name) => name.length > 0),
+  );
+
+  const hasLegacyAutoKg =
+    resolved.syncVisible &&
+    tableExists(db, "auto_entity_links") &&
+    hasAnyRowInScope(
+      db,
+      "SELECT 1 AS present FROM auto_entity_links WHERE scope_id = ? LIMIT 1",
+      scopeId,
+    );
+
+  if (!isIncremental) {
+    const hasStats = hasAnyRowInScope(
+      db,
+      "SELECT 1 AS present FROM sentence_pair_stats WHERE scope_id = ? LIMIT 1",
+      scopeId,
+    );
+    const hasWeakEdges = hasAnyRowInScope(
+      db,
+      "SELECT 1 AS present FROM projected_code_edges WHERE scope_id = ? AND edge_class = 'weak_cooccurrence' LIMIT 1",
+      scopeId,
+    );
+    const hasAutoProjected = hasAnyRowInScope(
+      db,
+      "SELECT 1 AS present FROM projected_code_entities WHERE scope_id = ? AND entity_class = 'auto_entity' LIMIT 1",
+      scopeId,
+    );
+    if (!hasStats && !hasWeakEdges && !hasAutoProjected) {
+      if (!resolved.syncVisible || options?.allowVisibleOrphanSweep !== true || hasLegacyAutoKg) {
+        return { qualifiedPairs: 0, promotedEdges: 0 };
+      }
     }
   }
 
-  const pairRows = db
-    .prepare(
-      `SELECT pair_key, left_name, right_name,
-              MAX(left_display) AS left_display, MAX(right_display) AS right_display,
-              SUM(sentence_count) AS pair_count, MIN(updated_at) AS first_ts
-       FROM sentence_pair_stats
-       WHERE scope_id = ? AND stat_kind = 'pair'
-       GROUP BY pair_key, left_name, right_name
-       ORDER BY pair_key ASC`,
-    )
-    .all<{
-      pair_key: string;
-      left_name: string;
-      right_name: string;
-      left_display: string | null;
-      right_display: string | null;
-      pair_count: number;
-      first_ts: number | null;
-    }>(scopeId);
-  const pairByKey = new Map(pairRows.map((row) => [row.pair_key, row]));
-
   const existingEdges = db
     .prepare(
-      `SELECT DISTINCT pair_key, left_name, right_name
-       FROM (SELECT pair_key, from_qualified_name AS left_name, to_qualified_name AS right_name
-             FROM projected_code_edges
-             WHERE scope_id = ? AND edge_class = 'weak_cooccurrence' AND pair_key IS NOT NULL)`,
+      `SELECT DISTINCT pair_key, from_qualified_name AS left_name, to_qualified_name AS right_name
+       FROM projected_code_edges
+       WHERE scope_id = ? AND edge_class = 'weak_cooccurrence' AND pair_key IS NOT NULL`,
     )
     .all<{ pair_key: string; left_name: string | null; right_name: string | null }>(scopeId);
   const existingKeys = new Map(existingEdges.map((row) => [row.pair_key, row]));
-  const allKeys = new Set<string>([...pairByKey.keys(), ...existingKeys.keys()]);
+
+  const affectedDegreeIds = new Set<string>();
+  const mentionCounts = new Map<string, number>();
+  let pairByKey: Map<string, PairAggregateRow>;
+  let allKeys: Set<string>;
+
+  if (isIncremental) {
+    allKeys = new Set<string>([...affectedPairSet, ...existingKeys.keys()]);
+    if (allKeys.size === 0 && affectedMentionSet.size === 0) {
+      pruneProjectedAutoEntities(db, scopeId, affectedEvidenceIds);
+      return { qualifiedPairs: 0, promotedEdges: 0 };
+    }
+    const neededMentions = new Set<string>(affectedMentionSet);
+    for (const key of allKeys) {
+      const names = parsePairKey(key);
+      if (names) {
+        neededMentions.add(names[0]);
+        neededMentions.add(names[1]);
+      } else {
+        const existing = existingKeys.get(key);
+        if (existing?.left_name) neededMentions.add(existing.left_name);
+        if (existing?.right_name) neededMentions.add(existing.right_name);
+      }
+    }
+    const mentionRows = loadMentionAggregatesForNames(db, scopeId, [...neededMentions].sort());
+    for (const row of mentionRows) {
+      const count = Number(row.count ?? 0);
+      mentionCounts.set(row.name, count);
+      if (resolved.syncVisible && count > 0) {
+        ensureAutoEntityPromoted(
+          db,
+          scopeId,
+          row.name,
+          readString(row.display) ?? row.name,
+          Number(row.first_ts ?? 0),
+        );
+      }
+    }
+    const pairRows = loadPairAggregatesForKeys(db, scopeId, [...allKeys].sort());
+    pairByKey = new Map(pairRows.map((row) => [row.pair_key, row]));
+    for (const row of pairRows) {
+      if (!mentionCounts.has(row.left_name) || !mentionCounts.has(row.right_name)) {
+        const missing = [row.left_name, row.right_name].filter((name) => !mentionCounts.has(name));
+        for (const extra of loadMentionAggregatesForNames(db, scopeId, missing)) {
+          mentionCounts.set(extra.name, Number(extra.count ?? 0));
+        }
+      }
+    }
+  } else {
+    const mentionRows = db
+      .prepare(
+        `SELECT left_name AS name, MAX(left_display) AS display,
+                SUM(sentence_count) AS count, MIN(updated_at) AS first_ts
+         FROM sentence_pair_stats
+         WHERE scope_id = ? AND stat_kind = 'mention'
+         GROUP BY left_name ORDER BY left_name ASC`,
+      )
+      .all<MentionAggregateRow>(scopeId);
+    for (const row of mentionRows) {
+      mentionCounts.set(row.name, Number(row.count ?? 0));
+      if (resolved.syncVisible) {
+        ensureAutoEntityPromoted(
+          db,
+          scopeId,
+          row.name,
+          readString(row.display) ?? row.name,
+          Number(row.first_ts ?? 0),
+        );
+      }
+    }
+    const pairRows = db
+      .prepare(
+        `SELECT pair_key, left_name, right_name,
+                MAX(left_display) AS left_display, MAX(right_display) AS right_display,
+                SUM(sentence_count) AS pair_count, MIN(updated_at) AS first_ts
+         FROM sentence_pair_stats
+         WHERE scope_id = ? AND stat_kind = 'pair'
+         GROUP BY pair_key, left_name, right_name
+         ORDER BY pair_key ASC`,
+      )
+      .all<PairAggregateRow>(scopeId);
+    pairByKey = new Map(pairRows.map((row) => [row.pair_key, row]));
+    allKeys = new Set<string>([...pairByKey.keys(), ...existingKeys.keys()]);
+  }
+
+  let totalUnits = 0;
+  if (pairByKey.size > 0) {
+    const totalRow = db
+      .prepare(
+        `SELECT COALESCE(SUM(sentence_count), 0) AS n
+         FROM sentence_pair_stats WHERE scope_id = ? AND stat_kind = 'sentence'`,
+      )
+      .get<{ n: number }>(scopeId);
+    totalUnits = Number(totalRow?.n ?? 0);
+  }
 
   const updatePmi = db.prepare(
     `UPDATE sentence_pair_stats SET pmi = ?
-     WHERE scope_id = ? AND stat_kind = 'pair' AND pair_key = ?`,
+     WHERE scope_id = ? AND stat_kind = 'pair' AND pair_key = ?
+       AND pmi IS NOT ?`,
   );
   let qualifiedPairs = 0;
   const qualifiedKeys = new Set<string>();
@@ -1992,7 +2451,9 @@ export function reconcileWeakProjectionForScope(
       const names = parsePairKey(key);
       const left = names?.[0] ?? existing?.left_name ?? "";
       const right = names?.[1] ?? existing?.right_name ?? "";
-      if (left && right) removeWeakPair(db, scopeId, key, left, right);
+      if (left && right) {
+        removeWeakPair(db, scopeId, key, left, right, resolved.syncVisible, affectedDegreeIds);
+      }
     }
     processKeys = ranked.sort();
   }
@@ -2004,7 +2465,9 @@ export function reconcileWeakProjectionForScope(
       const names = parsePairKey(key);
       const left = names?.[0] ?? existing?.left_name ?? "";
       const right = names?.[1] ?? existing?.right_name ?? "";
-      if (left && right) removeWeakPair(db, scopeId, key, left, right);
+      if (left && right) {
+        removeWeakPair(db, scopeId, key, left, right, resolved.syncVisible, affectedDegreeIds);
+      }
       continue;
     }
     const leftName = aggregate.left_name;
@@ -2021,7 +2484,7 @@ export function reconcileWeakProjectionForScope(
     ) {
       pmi = round6(Math.log((pairCount * totalUnits) / (leftCount * rightCount)));
     }
-    updatePmi.run(...bindParams([pmi, scopeId, key]));
+    updatePmi.run(...bindParams([pmi, scopeId, key, pmi]));
     const qualified =
       pairCount >= resolved.minCooccurrence &&
       pmi >= resolved.minPmi &&
@@ -2041,105 +2504,110 @@ export function reconcileWeakProjectionForScope(
         pairCount,
         pmi,
         resolved.syncVisible,
+        affectedDegreeIds,
+        isIncremental && affectedEvidenceIds !== undefined
+          ? {
+              alreadyQualified: existingKeys.has(key),
+              affectedEvidenceIds,
+              firstTs: aggregate.first_ts,
+            }
+          : undefined,
       );
     } else {
-      removeWeakPair(db, scopeId, key, leftName, rightName);
-    }
-  }
-
-  // Remove any stale weak relation left behind by trigger-only scrub or a
-  // previous differently-thresholded build.
-  if (tableExists(db, "relations") && tableExists(db, "entities")) {
-    const weakRelations = db
-      .prepare(
-        `SELECT r.id AS id, r.from_entity_id AS from_id, r.to_entity_id AS to_id,
-                ef.normalized_name AS from_name, et.normalized_name AS to_name
-         FROM relations r
-         LEFT JOIN entities ef ON ef.id = r.from_entity_id AND ef.scope_id = r.scope_id
-         LEFT JOIN entities et ON et.id = r.to_entity_id AND et.scope_id = r.scope_id
-         WHERE r.scope_id = ? AND r.predicate = 'co_occurs' AND r.id LIKE 'rel_auto_%'
-         ORDER BY r.id ASC`,
-      )
-      .all<{
-        id: string;
-        from_id: string;
-        to_id: string;
-        from_name: string | null;
-        to_name: string | null;
-      }>(scopeId);
-    for (const row of weakRelations) {
-      const left = readString(row.from_name);
-      const right = readString(row.to_name);
-      const key = left && right ? pairKeyFor(left, right) : undefined;
-      if (key && qualifiedKeys.has(key)) continue;
-      db.prepare("DELETE FROM relations WHERE scope_id = ? AND id = ?").run(
-        ...bindParams([scopeId, row.id]),
+      removeWeakPair(
+        db,
+        scopeId,
+        key,
+        leftName,
+        rightName,
+        resolved.syncVisible,
+        affectedDegreeIds,
       );
-      syncEntityDegree(db, scopeId, row.from_id);
-      syncEntityDegree(db, scopeId, row.to_id);
     }
   }
 
   // Drop projected auto entities whose owning evidence no longer has a mention
-  // stat, then prune visible auto entities with no surviving support.
-  db.prepare(
-    `DELETE FROM projected_code_entities
-     WHERE scope_id = ? AND entity_class = 'auto_entity'
-       AND NOT EXISTS (
-         SELECT 1 FROM sentence_pair_stats s
-         WHERE s.scope_id = projected_code_entities.scope_id
-           AND s.evidence_id = projected_code_entities.evidence_id
-           AND s.stat_kind = 'mention'
-           AND s.left_name = projected_code_entities.qualified_name
-       )`,
-  ).run(...bindParams([scopeId]));
+  // stat (bounded to affected evidence rows in incremental mode).
+  pruneProjectedAutoEntities(db, scopeId, isIncremental ? affectedEvidenceIds : undefined);
 
-  if (tableExists(db, "entities")) {
-    const autoEntities = db
-      .prepare(
-        `SELECT id, normalized_name FROM entities
-         WHERE scope_id = ? AND COALESCE(kind, '') = 'auto' AND created_by = ?
-         ORDER BY normalized_name ASC, id ASC`,
-      )
-      .all<{ id: string; normalized_name: string }>(scopeId, AUTO_ENTITY_CREATED_BY);
-    const hasAutoLinks = tableExists(db, "auto_entity_links");
-    const hasEntityLinks = tableExists(db, "entity_links");
-    const hasRelations = tableExists(db, "relations");
-    for (const entity of autoEntities) {
-      if (mentionCounts.has(entity.normalized_name)) continue;
-      if (hasAutoLinks) {
-        const linked = db
+  // Visible graph cleanup runs ONLY when `syncVisible: true`. Governed engine
+  // writes pass `syncVisible: false` and must never touch legacy Auto-KG
+  // `relations`, `entities`, or `entity_degrees`.
+  if (resolved.syncVisible) {
+    if (
+      !isIncremental &&
+      !hasLegacyAutoKg &&
+      tableExists(db, "relations") &&
+      tableExists(db, "entities")
+    ) {
+      // Remove any stale weak relation left behind by a trigger-only scrub or
+      // a differently-thresholded pure-p60 build; batch degree updates once.
+      const weakRelations = db
+        .prepare(
+          `SELECT r.id AS id, r.from_entity_id AS from_id, r.to_entity_id AS to_id,
+                  ef.normalized_name AS from_name, et.normalized_name AS to_name
+           FROM relations r
+           LEFT JOIN entities ef ON ef.id = r.from_entity_id AND ef.scope_id = r.scope_id
+           LEFT JOIN entities et ON et.id = r.to_entity_id AND et.scope_id = r.scope_id
+           WHERE r.scope_id = ? AND r.predicate = 'co_occurs' AND r.id LIKE 'rel_auto_%'
+           ORDER BY r.id ASC`,
+        )
+        .all<{
+          id: string;
+          from_id: string;
+          to_id: string;
+          from_name: string | null;
+          to_name: string | null;
+        }>(scopeId);
+      const delRelation = db.prepare("DELETE FROM relations WHERE scope_id = ? AND id = ?");
+      for (const row of weakRelations) {
+        const left = readString(row.from_name);
+        const right = readString(row.to_name);
+        const key = left && right ? pairKeyFor(left, right) : undefined;
+        if (key && qualifiedKeys.has(key)) continue;
+        delRelation.run(...bindParams([scopeId, row.id]));
+        affectedDegreeIds.add(row.from_id);
+        affectedDegreeIds.add(row.to_id);
+      }
+    }
+
+    syncEntityDegreesBatch(db, scopeId, affectedDegreeIds);
+
+    if (tableExists(db, "entities")) {
+      if (isIncremental) {
+        const droppedNames = [...affectedMentionSet]
+          .filter((name) => (mentionCounts.get(name) ?? 0) === 0)
+          .sort();
+        if (droppedNames.length > 0) {
+          const candidates: Array<{ id: string; normalized_name: string }> = [];
+          for (let start = 0; start < droppedNames.length; start += SQL_IN_CHUNK_SIZE) {
+            const chunk = droppedNames.slice(start, start + SQL_IN_CHUNK_SIZE);
+            const rows = db
+              .prepare(
+                `SELECT id, normalized_name FROM entities
+                 WHERE scope_id = ? AND COALESCE(kind, '') = 'auto' AND created_by = ?
+                   AND normalized_name IN (${placeholders(chunk.length)})
+                 ORDER BY normalized_name ASC, id ASC`,
+              )
+              .all<{ id: string; normalized_name: string }>(
+                scopeId,
+                AUTO_ENTITY_CREATED_BY,
+                ...chunk,
+              );
+            candidates.push(...rows);
+          }
+          pruneOrphanVisibleAutoEntities(db, scopeId, candidates, mentionCounts);
+        }
+      } else if (!hasLegacyAutoKg) {
+        const autoEntities = db
           .prepare(
-            "SELECT 1 AS present FROM auto_entity_links WHERE scope_id = ? AND normalized_name = ? LIMIT 1",
+            `SELECT id, normalized_name FROM entities
+             WHERE scope_id = ? AND COALESCE(kind, '') = 'auto' AND created_by = ?
+             ORDER BY normalized_name ASC, id ASC`,
           )
-          .get<{ present: number }>(scopeId, entity.normalized_name);
-        if (linked) continue;
+          .all<{ id: string; normalized_name: string }>(scopeId, AUTO_ENTITY_CREATED_BY);
+        pruneOrphanVisibleAutoEntities(db, scopeId, autoEntities, mentionCounts);
       }
-      if (hasRelations) {
-        const rel = db
-          .prepare(
-            `SELECT 1 AS present FROM relations
-             WHERE scope_id = ? AND (from_entity_id = ? OR to_entity_id = ?) LIMIT 1`,
-          )
-          .get<{ present: number }>(scopeId, entity.id, entity.id);
-        if (rel) continue;
-      }
-      if (hasEntityLinks) {
-        const link = db
-          .prepare(
-            "SELECT 1 AS present FROM entity_links WHERE scope_id = ? AND entity_id = ? LIMIT 1",
-          )
-          .get<{ present: number }>(scopeId, entity.id);
-        if (link) continue;
-      }
-      if (tableExists(db, "entity_degrees")) {
-        db.prepare("DELETE FROM entity_degrees WHERE scope_id = ? AND entity_id = ?").run(
-          ...bindParams([scopeId, entity.id]),
-        );
-      }
-      db.prepare("DELETE FROM entities WHERE scope_id = ? AND id = ?").run(
-        ...bindParams([scopeId, entity.id]),
-      );
     }
   }
 
@@ -2567,19 +3035,25 @@ function countEvidenceRows(
     Number(
       db.prepare(sql).get<{ n: number }>(scopeId, evidenceId)?.n ?? 0,
     );
+  // Query strictly by `(scope_id, evidence_id)` (PRIMARY KEY prefix) so SQLite
+  // never picks `idx_projected_edges_scope_class(scope_id, edge_class)`.
+  const edgeRow = db
+    .prepare(
+      `SELECT COUNT(*) AS total,
+              COALESCE(SUM(CASE WHEN edge_class = 'weak_cooccurrence' THEN 1 ELSE 0 END), 0) AS weak
+       FROM projected_code_edges
+       WHERE scope_id = ? AND evidence_id = ?`,
+    )
+    .get<{ total: number; weak: number }>(scopeId, evidenceId);
   return {
     entities: count(
       "SELECT COUNT(*) AS n FROM projected_code_entities WHERE scope_id = ? AND evidence_id = ?",
     ),
-    edges: count(
-      "SELECT COUNT(*) AS n FROM projected_code_edges WHERE scope_id = ? AND evidence_id = ?",
-    ),
+    edges: Number(edgeRow?.total ?? 0),
     sentenceStats: count(
       "SELECT COUNT(*) AS n FROM sentence_pair_stats WHERE scope_id = ? AND evidence_id = ?",
     ),
-    weakEdges: count(
-      "SELECT COUNT(*) AS n FROM projected_code_edges WHERE scope_id = ? AND evidence_id = ? AND edge_class = 'weak_cooccurrence'",
-    ),
+    weakEdges: Number(edgeRow?.weak ?? 0),
   };
 }
 
@@ -2603,8 +3077,24 @@ function upsertEvidenceInternal(
     }
     if (evidenceRow.status === "retracted") {
       return db.transaction(() => {
-        deleteEvidenceRows(db, scopeId, evidenceId);
-        reconcileWeakProjectionForScope(db, scopeId, input.mentionOptions);
+        const oldTouch = readEvidenceWeakTouch(db, scopeId, evidenceId);
+        const removed = deleteEvidenceRows(db, scopeId, evidenceId);
+        const triggerAlreadyScrubbed =
+          removed.entities === 0 &&
+          removed.edges === 0 &&
+          removed.sentenceStats === 0 &&
+          oldTouch.pairKeys.length === 0 &&
+          oldTouch.mentionNames.length === 0;
+        const reconcileOpts: SentencePairPromotionOptions =
+          triggerAlreadyScrubbed && input.mentionOptions?.syncVisible !== false
+            ? { ...(input.mentionOptions ?? {}), allowVisibleOrphanSweep: true }
+            : {
+                ...(input.mentionOptions ?? {}),
+                affectedEvidenceIds: [evidenceId],
+                affectedPairKeys: oldTouch.pairKeys,
+                affectedMentionNames: oldTouch.mentionNames,
+              };
+        reconcileWeakProjectionForScope(db, scopeId, reconcileOpts);
         return {
           scopeId,
           evidenceId,
@@ -2615,6 +3105,8 @@ function upsertEvidenceInternal(
           promotedEntities: 0,
           promotedEdges: 0,
           bindings: 0,
+          affectedPairKeys: oldTouch.pairKeys,
+          affectedMentionNames: oldTouch.mentionNames,
         };
       });
     }
@@ -2669,11 +3161,14 @@ function upsertEvidenceInternal(
   };
 
   return db.transaction(() => {
+    const oldTouch = readEvidenceWeakTouch(db, scopeId, evidenceId);
     deleteEvidenceRows(db, scopeId, evidenceId);
     let codeEntities = 0;
     let codeEdges = 0;
     let sentenceStats = 0;
     let promotedEntities = 0;
+    const touchedPairKeys = new Set<string>(oldTouch.pairKeys);
+    const touchedMentionNames = new Set<string>(oldTouch.mentionNames);
 
     if (graph) {
       const projected = projectCodeGraph(db, ctx, graph, recordedAt);
@@ -2687,9 +3182,18 @@ function upsertEvidenceInternal(
       const stats = writeSentenceStats(db, ctx, content, mentionOptions);
       sentenceStats = stats.statRows;
       promotedEntities = stats.mentionNames.length;
+      for (const key of stats.pairKeys) touchedPairKeys.add(key);
+      for (const name of stats.emittedMentionNames) touchedMentionNames.add(name);
     }
+    const affectedPairKeys = [...touchedPairKeys].sort();
+    const affectedMentionNames = [...touchedMentionNames].sort();
     if (options.syncWeak) {
-      reconcileWeakProjectionForScope(db, scopeId, input.mentionOptions);
+      reconcileWeakProjectionForScope(db, scopeId, {
+        ...(input.mentionOptions ?? {}),
+        affectedEvidenceIds: [evidenceId],
+        affectedPairKeys,
+        affectedMentionNames,
+      });
     }
     let bindings = 0;
     if (options.bindGroundings && input.bindGroundings !== false) {
@@ -2719,6 +3223,8 @@ function upsertEvidenceInternal(
       promotedEntities,
       promotedEdges: finalCounts.weakEdges,
       bindings,
+      affectedPairKeys,
+      affectedMentionNames,
     };
   });
 }
@@ -2807,26 +3313,36 @@ export function promoteIncrementalMentions(
   };
 
   return db.transaction(() => {
+    const oldTouch = readEvidenceWeakTouch(db, scopeId, evidenceId);
     db.prepare("DELETE FROM sentence_pair_stats WHERE scope_id = ? AND evidence_id = ?").run(
       ...bindParams([scopeId, evidenceId]),
     );
     db.prepare(
       `DELETE FROM projected_code_entities
-       WHERE scope_id = ? AND evidence_id = ? AND entity_class = 'auto_entity'`,
+       WHERE scope_id = ? AND evidence_id = ? AND +entity_class = 'auto_entity'`,
     ).run(...bindParams([scopeId, evidenceId]));
     db.prepare(
       `DELETE FROM projected_code_edges
-       WHERE scope_id = ? AND evidence_id = ? AND edge_class = 'weak_cooccurrence'`,
+       WHERE scope_id = ? AND evidence_id = ? AND +edge_class = 'weak_cooccurrence'`,
     ).run(...bindParams([scopeId, evidenceId]));
 
     let sentenceStats = 0;
     let promotedEntities = 0;
+    const touchedPairKeys = new Set<string>(oldTouch.pairKeys);
+    const touchedMentionNames = new Set<string>(oldTouch.mentionNames);
     if (content.length > 0) {
       const stats = writeSentenceStats(db, ctx, content, resolved);
       sentenceStats = stats.statRows;
       promotedEntities = stats.mentionNames.length;
+      for (const key of stats.pairKeys) touchedPairKeys.add(key);
+      for (const name of stats.emittedMentionNames) touchedMentionNames.add(name);
     }
-    const reconciled = reconcileWeakProjectionForScope(db, scopeId, input.options);
+    const reconciled = reconcileWeakProjectionForScope(db, scopeId, {
+      ...(input.options ?? {}),
+      affectedEvidenceIds: [evidenceId],
+      affectedPairKeys: [...touchedPairKeys].sort(),
+      affectedMentionNames: [...touchedMentionNames].sort(),
+    });
     const counts = countEvidenceRows(db, scopeId, evidenceId);
     return {
       scopeId,
@@ -2860,6 +3376,7 @@ export function deleteProjectedEdgesForEvidence(
     throw new ProjectedProjectionError("invalid_input", "scopeId and evidenceId are required");
   }
   return db.transaction(() => {
+    const oldTouch = readEvidenceWeakTouch(db, normalizedScope, normalizedEvidence);
     const counts = countEvidenceRows(db, normalizedScope, normalizedEvidence);
     db.prepare("DELETE FROM projected_code_entities WHERE scope_id = ? AND evidence_id = ?").run(
       ...bindParams([normalizedScope, normalizedEvidence]),
@@ -2870,10 +3387,25 @@ export function deleteProjectedEdgesForEvidence(
     db.prepare("DELETE FROM sentence_pair_stats WHERE scope_id = ? AND evidence_id = ?").run(
       ...bindParams([normalizedScope, normalizedEvidence]),
     );
+    const triggerAlreadyScrubbed =
+      counts.entities === 0 &&
+      counts.edges === 0 &&
+      counts.sentenceStats === 0 &&
+      oldTouch.pairKeys.length === 0 &&
+      oldTouch.mentionNames.length === 0;
+    const reconcileOpts: SentencePairPromotionOptions =
+      triggerAlreadyScrubbed && options?.syncVisible !== false
+        ? { ...(options ?? {}), allowVisibleOrphanSweep: true }
+        : {
+            ...(options ?? {}),
+            affectedEvidenceIds: [normalizedEvidence],
+            affectedPairKeys: oldTouch.pairKeys,
+            affectedMentionNames: oldTouch.mentionNames,
+          };
     const reconciled =
       options?.reconcileWeak === false
         ? { promotedEdges: countEvidenceRows(db, normalizedScope, normalizedEvidence).weakEdges }
-        : reconcileWeakProjectionForScope(db, normalizedScope, options);
+        : reconcileWeakProjectionForScope(db, normalizedScope, reconcileOpts);
     return {
       scopeId: normalizedScope,
       evidenceId: normalizedEvidence,
@@ -2881,6 +3413,8 @@ export function deleteProjectedEdgesForEvidence(
       edges: counts.edges,
       sentenceStats: counts.sentenceStats,
       promotedEdges: reconciled.promotedEdges,
+      affectedPairKeys: oldTouch.pairKeys,
+      affectedMentionNames: oldTouch.mentionNames,
     };
   });
 }

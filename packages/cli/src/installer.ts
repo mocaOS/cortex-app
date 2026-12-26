@@ -36,6 +36,7 @@ import { fileURLToPath } from "node:url";
 import { DEFAULT_PRIVATE_SCOPE_ID } from "@mocaos/cortex-core";
 
 import { buildHarnessMcpTargetConfig } from "./target-resolver.ts";
+import { CORTEX_VERSION } from "./version.ts";
 
 /** Harnesses the installer knows how to wire. */
 export const SUPPORTED_HARNESSES = [
@@ -107,6 +108,16 @@ export interface HarnessInstallOptions {
 export interface HarnessSmokeResult {
   ok: boolean;
   detail: string;
+  /** True when every `.py` file under the installed plugin dir passed `py_compile`. */
+  compiled?: boolean;
+  /** True when the installed package and sibling modules imported cleanly. */
+  imported?: boolean;
+  /** Reported provider `__version__` after import, when available. */
+  version?: string | null;
+  /** Exact first `SyntaxError` / import error (`<Type>: <file>:<line>: <msg>`). */
+  error?: string;
+  /** Sorted `.py` filenames checked by `py_compile`. */
+  files?: string[];
 }
 
 export type HarnessFileAction = "create" | "update" | "unchanged" | "remove";
@@ -748,33 +759,83 @@ function installPi(paths: HarnessPaths, config: ResolvedConfig): HarnessFilePlan
   return plans;
 }
 
-function hermesProviderSourceDir(): string {
-  return resolve(dirname(fileURLToPath(import.meta.url)), "..", "..", "adapters", "hermes");
+export function hermesProviderSourceDir(): string {
+  const here = dirname(fileURLToPath(import.meta.url));
+  const candidates = [
+    // Published npm tarball layout: `<pkg>/dist/cortex.js` -> `<pkg>/adapters/hermes`
+    resolve(here, "..", "adapters", "hermes"),
+    // Workspace monorepo layout: `packages/cli/src/installer.ts` -> `packages/adapters/hermes`
+    resolve(here, "..", "..", "adapters", "hermes"),
+  ];
+  for (const candidate of candidates) {
+    if (existsSync(join(candidate, "__init__.py"))) return candidate;
+  }
+  return candidates[candidates.length - 1] as string;
 }
 
 /**
- * Import the copied Hermes plugin in a clean Python process (stdlib only) and
- * assert the provider + installed continuity manager are reachable.
+ * Compile every `.py` file under `pluginDir` with `py_compile` (into a
+ * temporary `.pyc` directory so `pluginDir` stays clean) and import the
+ * installed Hermes provider + sibling modules in a clean Python process
+ * (stdlib only). Returns exact `SyntaxError: <file>:<line>: <msg>` details on
+ * failure so broken local edits never look like "Plugin: NOT installed".
  */
 export function smokeCheckHermesPlugin(
   pluginDir: string,
 ): HarnessSmokeResult {
-  const required = ["__init__.py", "client.py", "p58_continuity.py", "p75_proof.py", "plugin.yaml", "config_schema.py"];
+  const required = [
+    "__init__.py",
+    "client.py",
+    "p58_continuity.py",
+    "p75_proof.py",
+    "plugin.yaml",
+    "config_schema.py",
+    "cli.py",
+  ];
   const missing = required.filter((file) => !existsSync(join(pluginDir, file)));
   if (missing.length > 0) {
-    return { ok: false, detail: `missing:${missing.join(",")}` };
+    const detail = `missing:${missing.join(",")}`;
+    return { ok: false, detail, compiled: false, imported: false, error: detail };
   }
   const parent = dirname(pluginDir);
   const moduleName = basename(pluginDir);
   const script = [
-    "import importlib, sys",
-    `sys.path.insert(0, ${JSON.stringify(parent)})`,
-    `m = importlib.import_module(${JSON.stringify(moduleName)})`,
-    "assert hasattr(m, 'CortexMemoryProvider')",
-    "assert hasattr(m, 'HermesContinuityManager')",
-    "assert callable(getattr(m, 'register', None))",
-    "print('cortex-hermes-smoke-ok')",
-  ].join("; ");
+    "import importlib, json, os, pathlib, py_compile, sys, tempfile",
+    `plugin_dir = pathlib.Path(${JSON.stringify(pluginDir)})`,
+    `parent_dir = ${JSON.stringify(parent)}`,
+    `module_name = ${JSON.stringify(moduleName)}`,
+    "py_files = sorted(p for p in plugin_dir.iterdir() if p.is_file() and p.suffix == '.py')",
+    "checked = [p.name for p in py_files]",
+    "with tempfile.TemporaryDirectory(prefix='cortex-hermes-pyc-') as tmp:",
+    "    for idx, p in enumerate(py_files):",
+    "        try:",
+    "            py_compile.compile(str(p), cfile=os.path.join(tmp, f'{idx}.pyc'), doraise=True)",
+    "        except py_compile.PyCompileError as exc:",
+    "            inner = exc.exc_value",
+    "            lineno = getattr(inner, 'lineno', None)",
+    "            msg = getattr(inner, 'msg', None) or str(inner) or exc.msg",
+    "            loc = f'{p}:{lineno}' if lineno is not None else str(p)",
+    "            err = f'{exc.exc_type_name}: {loc}: {msg}'",
+    "            print(json.dumps({'ok': False, 'stage': 'py_compile', 'compiled': False, 'imported': False, 'error': err, 'files': checked}))",
+    "            sys.exit(1)",
+    "sys.path.insert(0, parent_dir)",
+    "try:",
+    "    m = importlib.import_module(module_name)",
+    "    assert hasattr(m, 'CortexMemoryProvider'), 'missing CortexMemoryProvider'",
+    "    assert hasattr(m, 'HermesContinuityManager'), 'missing HermesContinuityManager'",
+    "    assert callable(getattr(m, 'register', None)), 'missing callable register'",
+    "    for sibling in ('client', 'config_schema', 'cli', 'p58_continuity', 'p75_proof'):",
+    "        importlib.import_module(f'{module_name}.{sibling}')",
+    "except Exception as exc:",
+    "    lineno = getattr(exc, 'lineno', None)",
+    "    filename = getattr(exc, 'filename', None)",
+    "    loc = f'{filename}:{lineno}: ' if filename and lineno else ''",
+    "    err = f'{type(exc).__name__}: {loc}{exc}'",
+    "    print(json.dumps({'ok': False, 'stage': 'import', 'compiled': True, 'imported': False, 'error': err, 'files': checked}))",
+    "    sys.exit(1)",
+    "version = getattr(m, '__version__', None)",
+    "print(json.dumps({'ok': True, 'stage': 'ok', 'compiled': True, 'imported': True, 'version': version, 'files': checked}))",
+  ].join("\n");
   const result = spawnSync("python3", ["-c", script], {
     encoding: "utf8",
     timeout: 15_000,
@@ -791,17 +852,55 @@ export function smokeCheckHermesPlugin(
     return {
       ok: code === "ENOENT",
       detail: code === "ENOENT" ? "python3_unavailable" : `spawn_failed:${result.error.message}`,
+      compiled: false,
+      imported: false,
+      ...(code === "ENOENT" ? {} : { error: `spawn_failed:${result.error.message}` }),
     };
   }
-  if (result.status !== 0) {
-    const stderr = (result.stderr ?? "").trim().replace(/\s+/gu, " ").slice(0, 160);
-    return { ok: false, detail: `exit_${String(result.status)}:${stderr || "no_stderr"}` };
+  const stdoutLines = (result.stdout ?? "")
+    .split(/\r?\n/u)
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0);
+  const lastLine = stdoutLines[stdoutLines.length - 1] ?? "";
+  let parsed:
+    | {
+        ok?: boolean;
+        compiled?: boolean;
+        imported?: boolean;
+        version?: string | null;
+        error?: string;
+        files?: string[];
+      }
+    | undefined;
+  if (lastLine.startsWith("{")) {
+    try {
+      parsed = JSON.parse(lastLine) as typeof parsed;
+    } catch {
+      parsed = undefined;
+    }
+  }
+  if (result.status !== 0 || parsed?.ok !== true) {
+    const stderr = (result.stderr ?? "").trim().replace(/\s+/gu, " ").slice(0, 240);
+    const error =
+      typeof parsed?.error === "string" && parsed.error.length > 0
+        ? parsed.error
+        : `exit_${String(result.status)}:${stderr || "no_stderr"}`;
+    return {
+      ok: false,
+      detail: error,
+      compiled: parsed?.compiled === true,
+      imported: false,
+      error,
+      ...(Array.isArray(parsed?.files) ? { files: parsed.files } : {}),
+    };
   }
   return {
-    ok: (result.stdout ?? "").includes("cortex-hermes-smoke-ok"),
-    detail: (result.stdout ?? "").includes("cortex-hermes-smoke-ok")
-      ? "provider_import_ok"
-      : "missing_ok_marker",
+    ok: true,
+    detail: "provider_import_ok",
+    compiled: true,
+    imported: true,
+    version: typeof parsed.version === "string" ? parsed.version : null,
+    ...(Array.isArray(parsed.files) ? { files: parsed.files } : {}),
   };
 }
 
@@ -879,7 +978,7 @@ function installHermes(
   const statusPath = join(paths.hermesPluginDir, "status.json");
   const status: JsonObject = {
     provider: "cortex",
-    version: "2.3.0",
+    version: CORTEX_VERSION,
     url: config.baseUrl,
     ...(config.scopeExplicit ? { scope: config.scopeId } : {}),
     entry: "__init__.py",

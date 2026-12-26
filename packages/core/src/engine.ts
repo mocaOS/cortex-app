@@ -7528,7 +7528,10 @@ export class CortexEngine {
     });
 
     this.writeGateway.transaction(() => {
-      const projectedScopes = new Set<string>();
+      const projectedScopes = new Map<
+        string,
+        { evidenceIds: string[]; pairKeys: Set<string>; mentionNames: Set<string> }
+      >();
       for (let index = 0; index < prepared.length; index += 1) {
         const entry = prepared[index] as PreparedEvidence;
         const record = records[index] as EvidenceRecord;
@@ -7538,7 +7541,7 @@ export class CortexEngine {
         entry.seq = nextSeq;
         this.writeGateway.insertEvidence(record, entry.content, !entry.cryptoShred);
         this.writeGateway.insertAutoEntityLinks(entry.scope.id, entry.id, entry.autoEntities);
-        upsertProjectedEdgesForEvidence(this.writeGateway, {
+        const projected = upsertProjectedEdgesForEvidence(this.writeGateway, {
           scopeId: entry.scope.id,
           evidenceId: entry.id,
           content: entry.content.length > 1536 ? entry.content.slice(0, 1536) : entry.content,
@@ -7549,7 +7552,14 @@ export class CortexEngine {
           mentionOptions: { syncVisible: false, maxWindowsPerEvidence: 3, maxMentionsPerWindow: 6, maxMentionsPerEvidence: 3, maxPairsPerEvidence: 3, maxPairsPerScope: 8 },
           reconcileWeak: false,
         });
-        projectedScopes.add(entry.scope.id);
+        let scopeTouch = projectedScopes.get(entry.scope.id);
+        if (!scopeTouch) {
+          scopeTouch = { evidenceIds: [], pairKeys: new Set(), mentionNames: new Set() };
+          projectedScopes.set(entry.scope.id, scopeTouch);
+        }
+        scopeTouch.evidenceIds.push(entry.id);
+        for (const key of projected.affectedPairKeys ?? []) scopeTouch.pairKeys.add(key);
+        for (const name of projected.affectedMentionNames ?? []) scopeTouch.mentionNames.add(name);
         this.writeGateway.insertVector({
           ownerType: "evidence",
           ownerId: entry.id,
@@ -7593,8 +7603,18 @@ export class CortexEngine {
           entry.now,
         );
       }
-      for (const projectedScope of projectedScopes) {
-        reconcileWeakProjectionForScope(this.writeGateway, projectedScope, { syncVisible: false, maxWindowsPerEvidence: 3, maxMentionsPerWindow: 6, maxMentionsPerEvidence: 3, maxPairsPerEvidence: 3, maxPairsPerScope: 8 });
+      for (const [projectedScope, scopeTouch] of projectedScopes) {
+        reconcileWeakProjectionForScope(this.writeGateway, projectedScope, {
+          syncVisible: false,
+          maxWindowsPerEvidence: 3,
+          maxMentionsPerWindow: 6,
+          maxMentionsPerEvidence: 3,
+          maxPairsPerEvidence: 3,
+          maxPairsPerScope: 8,
+          affectedEvidenceIds: scopeTouch.evidenceIds,
+          affectedPairKeys: [...scopeTouch.pairKeys],
+          affectedMentionNames: [...scopeTouch.mentionNames],
+        });
       }
     });
 
@@ -10052,11 +10072,15 @@ export class CortexEngine {
 
       // Wave 60: scrub every projected code/weak edge owned by a retracted
       // evidence row atomically, then reconcile weak co-occurrence once.
+      const forgottenPairKeys = new Set<string>();
+      const forgottenMentionNames = new Set<string>();
       for (const retractedId of result.retractedEvidenceIds) {
-        deleteProjectedEdgesForEvidence(this.writeGateway, scope.id, retractedId, {
+        const deleted = deleteProjectedEdgesForEvidence(this.writeGateway, scope.id, retractedId, {
           reconcileWeak: false,
           syncVisible: false,
         });
+        for (const key of deleted.affectedPairKeys ?? []) forgottenPairKeys.add(key);
+        for (const name of deleted.affectedMentionNames ?? []) forgottenMentionNames.add(name);
       }
       if (result.retractedBeliefIds.length > 0) {
         deleteProjectedBindingsForBeliefs(
@@ -10066,7 +10090,17 @@ export class CortexEngine {
         );
       }
       if (result.retractedEvidenceIds.length > 0) {
-        reconcileWeakProjectionForScope(this.writeGateway, scope.id, { syncVisible: false, maxWindowsPerEvidence: 3, maxMentionsPerWindow: 6, maxMentionsPerEvidence: 3, maxPairsPerEvidence: 3, maxPairsPerScope: 8 });
+        reconcileWeakProjectionForScope(this.writeGateway, scope.id, {
+          syncVisible: false,
+          maxWindowsPerEvidence: 3,
+          maxMentionsPerWindow: 6,
+          maxMentionsPerEvidence: 3,
+          maxPairsPerEvidence: 3,
+          maxPairsPerScope: 8,
+          affectedEvidenceIds: result.retractedEvidenceIds,
+          affectedPairKeys: [...forgottenPairKeys],
+          affectedMentionNames: [...forgottenMentionNames],
+        });
       }
 
       // Provenance conservation: deleting evidence scrubs its id from every
@@ -10326,11 +10360,15 @@ export class CortexEngine {
 
       // Wave 60: scrub projected rows for every retracted evidence row, then
       // reconcile the scope's weak projection once after the whole batch.
+      const batchForgottenPairs = new Set<string>();
+      const batchForgottenMentions = new Set<string>();
       for (const retractedId of result.retractedEvidenceIds) {
-        deleteProjectedEdgesForEvidence(this.writeGateway, scope.id, retractedId, {
+        const deleted = deleteProjectedEdgesForEvidence(this.writeGateway, scope.id, retractedId, {
           reconcileWeak: false,
           syncVisible: false,
         });
+        for (const key of deleted.affectedPairKeys ?? []) batchForgottenPairs.add(key);
+        for (const name of deleted.affectedMentionNames ?? []) batchForgottenMentions.add(name);
       }
       if (result.retractedBeliefIds.length > 0) {
         deleteProjectedBindingsForBeliefs(
@@ -10340,7 +10378,17 @@ export class CortexEngine {
         );
       }
       if (result.retractedEvidenceIds.length > 0) {
-        reconcileWeakProjectionForScope(this.writeGateway, scope.id, { syncVisible: false, maxWindowsPerEvidence: 3, maxMentionsPerWindow: 6, maxMentionsPerEvidence: 3, maxPairsPerEvidence: 3, maxPairsPerScope: 8 });
+        reconcileWeakProjectionForScope(this.writeGateway, scope.id, {
+          syncVisible: false,
+          maxWindowsPerEvidence: 3,
+          maxMentionsPerWindow: 6,
+          maxMentionsPerEvidence: 3,
+          maxPairsPerEvidence: 3,
+          maxPairsPerScope: 8,
+          affectedEvidenceIds: result.retractedEvidenceIds,
+          affectedPairKeys: [...batchForgottenPairs],
+          affectedMentionNames: [...batchForgottenMentions],
+        });
       }
 
       // Provenance conservation ONCE for the whole batch; degrees rebuilt once
@@ -10584,11 +10632,15 @@ export class CortexEngine {
         targetEvidence.id,
         ...derivedEvidence.map((row) => row.id),
       ];
+      const supersededPairKeys = new Set<string>();
+      const supersededMentionNames = new Set<string>();
       for (const retractedId of supersededEvidenceIds) {
-        deleteProjectedEdgesForEvidence(this.writeGateway, scope.id, retractedId, {
+        const deleted = deleteProjectedEdgesForEvidence(this.writeGateway, scope.id, retractedId, {
           reconcileWeak: false,
           syncVisible: false,
         });
+        for (const key of deleted.affectedPairKeys ?? []) supersededPairKeys.add(key);
+        for (const name of deleted.affectedMentionNames ?? []) supersededMentionNames.add(name);
       }
       if (result.retractedBeliefIds.length > 0) {
         deleteProjectedBindingsForBeliefs(
@@ -10597,7 +10649,17 @@ export class CortexEngine {
           result.retractedBeliefIds,
         );
       }
-      reconcileWeakProjectionForScope(this.writeGateway, scope.id, { syncVisible: false, maxWindowsPerEvidence: 3, maxMentionsPerWindow: 6, maxMentionsPerEvidence: 3, maxPairsPerEvidence: 3, maxPairsPerScope: 8 });
+      reconcileWeakProjectionForScope(this.writeGateway, scope.id, {
+        syncVisible: false,
+        maxWindowsPerEvidence: 3,
+        maxMentionsPerWindow: 6,
+        maxMentionsPerEvidence: 3,
+        maxPairsPerEvidence: 3,
+        maxPairsPerScope: 8,
+        affectedEvidenceIds: supersededEvidenceIds,
+        affectedPairKeys: [...supersededPairKeys],
+        affectedMentionNames: [...supersededMentionNames],
+      });
 
       // Provenance conservation, identical to `forget()`: the superseded id (and
       // every derived evidence row it took with it) is scrubbed from every

@@ -50,6 +50,9 @@ DEFAULT_SCOPE = "private"
 DEFAULT_TIMEOUT_S = 5
 DEFAULT_READ_ONLY = False
 DEFAULT_SYNC_TURNS = True
+DEFAULT_PROMPT_NOTE = ""
+DEFAULT_RECALL_TOOL_NOTE = ""
+PROMPT_NOTE_MAX_CHARS = 600
 
 #: Single authoritative panel descriptor. Field vocabulary is the one Hermes
 #: documents for ``get_config_schema()``: key, description, secret, required,
@@ -114,6 +117,28 @@ PANEL_SCHEMA: List[Dict[str, Any]] = [
         "type": "boolean",
         "default": DEFAULT_SYNC_TURNS,
         "required": False,
+    },
+    {
+        "key": "prompt_note",
+        "description": (
+            "Optional static operator note appended after SYSTEM_PROMPT_BLOCK "
+            "(<= 600 chars; survives upgrades without editing __init__.py)"
+        ),
+        "type": "string",
+        "default": DEFAULT_PROMPT_NOTE,
+        "required": False,
+        "max_length": PROMPT_NOTE_MAX_CHARS,
+    },
+    {
+        "key": "recall_tool_note",
+        "description": (
+            "Optional static operator note appended to the cortex_recall tool "
+            "description (<= 600 chars; survives upgrades without editing __init__.py)"
+        ),
+        "type": "string",
+        "default": DEFAULT_RECALL_TOOL_NOTE,
+        "required": False,
+        "max_length": PROMPT_NOTE_MAX_CHARS,
     },
     {
         "key": "api_key",
@@ -203,6 +228,8 @@ _FIELD_KINDS = {
     "timeout_s": KIND_NUMBER,
     "read_only": KIND_BOOL,
     "sync_turns": KIND_BOOL,
+    "prompt_note": KIND_TEXT,
+    "recall_tool_note": KIND_TEXT,
     "api_key": KIND_SECRET,
 }
 
@@ -213,6 +240,8 @@ _FIELD_LABELS = {
     "timeout_s": "Timeout (seconds)",
     "read_only": "Read-only role",
     "sync_turns": "Sync turns",
+    "prompt_note": "Operator prompt note",
+    "recall_tool_note": "Recall tool note",
     "api_key": "API key",
 }
 
@@ -312,6 +341,22 @@ _NUMERIC_FIELDS = {
     field["key"]: field for field in PANEL_SCHEMA if field.get("type") == "number"
 }
 
+#: Bounded string note keys validated on save (blank drops the override).
+_NOTE_FIELDS = {
+    field["key"]: field for field in PANEL_SCHEMA if isinstance(field.get("max_length"), int)
+}
+
+#: Non-secret sidecar-only keys preserved across panel saves (never secrets or unknown keys).
+_PRESERVED_SIDECAR_KEYS = frozenset(
+    {
+        "tool_notes",
+        "continuity_enabled",
+        "continuity_task_key",
+        "continuity_recipient",
+        "continuity_cursor_path",
+    }
+)
+
 _TRUE_WORDS = frozenset({"1", "true", "yes", "on"})
 _FALSE_WORDS = frozenset({"0", "false", "no", "off"})
 
@@ -365,6 +410,19 @@ def coerce_value(name: str, value: Any) -> Any:
         if not math.isfinite(number) or number < minimum or number > maximum:
             raise ValueError(message)
         return int(number) if number.is_integer() else number
+    note_field = _NOTE_FIELDS.get(key)
+    if note_field is not None:
+        if _is_blank(value):
+            return ""
+        if not isinstance(value, str):
+            raise ValueError(f"Invalid value for '{key}': expected a string")
+        cleaned = value.replace("\r\n", "\n").replace("\r", "\n").strip()
+        max_len = int(note_field.get("max_length", PROMPT_NOTE_MAX_CHARS))
+        if len(cleaned) > max_len:
+            raise ValueError(
+                f"Invalid value for '{key}': maximum length is {max_len} characters"
+            )
+        return cleaned
     return value
 
 
@@ -447,6 +505,14 @@ def save_config(
         for key, value in load_config(hermes_home).items()
         if key in CONFIG_KEYS and key not in SECRET_KEYS
     }
+    try:
+        raw_existing = json.loads(path.read_text(encoding="utf-8"))
+        if isinstance(raw_existing, Mapping):
+            for key in _PRESERVED_SIDECAR_KEYS:
+                if key in raw_existing and key not in SECRET_KEYS:
+                    existing[key] = raw_existing[key]
+    except (OSError, ValueError):
+        pass
     for key, value in (values or {}).items():
         name = str(key)
         if name in SECRET_KEYS or name not in CONFIG_KEYS:
@@ -455,7 +521,9 @@ def save_config(
             if clear_none:
                 existing.pop(name, None)
             continue
-        if (name in BOOLEAN_KEYS or name in _NUMERIC_FIELDS) and _is_blank(value):
+        if (name in BOOLEAN_KEYS or name in _NUMERIC_FIELDS or name in _NOTE_FIELDS) and _is_blank(
+            value
+        ):
             existing.pop(name, None)
             continue
         existing[name] = coerce_value(name, value)

@@ -121,6 +121,7 @@ __all__ = [
     "CortexClient",
     "DEFAULT_URL",
     "CLIENT_VERSION",
+    "PROMPT_NOTE_MAX_CHARS",
     "ALL_SCOPES_WILDCARD",
     "LOOPBACK_HOSTS",
     "CIRCUIT_BACKOFF_S",
@@ -138,13 +139,27 @@ __all__ = [
     "negotiate_continuity_capabilities",
 ]
 
-CLIENT_VERSION = "2.3.0"
+CLIENT_VERSION = "2.3.1"
 DEFAULT_URL = "http://127.0.0.1:8787"
 DEFAULT_SCOPE = "private"
 #: Read-side wildcard: search every scope the caller is authorized to read.
 ALL_SCOPES_WILDCARD = "*"
 DEFAULT_TIMEOUT_S = 5.0
 MIN_TIMEOUT_S = 0.1
+#: Maximum character budget for operator-local prompt / tool notes in
+#: ``$HERMES_HOME/cortex.json`` (keeps system prompts and tool schemas compact
+#: and cache-stable).
+PROMPT_NOTE_MAX_CHARS = 600
+_KNOWN_TOOL_NAMES = frozenset(
+    {
+        "cortex_recall",
+        "cortex_record",
+        "cortex_assert",
+        "cortex_forget",
+        "cortex_watch",
+    }
+)
+_CTRL_CHARS_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
 
 #: Per-instance HTTP circuit breaker (doc 21 §3).
 #: Backoff steps after consecutive transport failures, in order; the last one
@@ -519,6 +534,47 @@ def _sidecar_bool(value: Any, default: bool) -> bool:
     return raw not in {"0", "false", "no", "off"}
 
 
+def _normalize_operator_note(
+    value: Any,
+    *,
+    max_chars: int = PROMPT_NOTE_MAX_CHARS,
+) -> str:
+    """Normalize an optional operator prompt/tool note from ``cortex.json``.
+
+    Non-string or blank values collapse to ``""``. Control characters other
+    than newline are stripped, line endings are normalized to ``\\n``, and
+    long notes are cleanly bounded to ``max_chars`` characters.
+    """
+    if not isinstance(value, str):
+        return ""
+    cleaned = value.replace("\r\n", "\n").replace("\r", "\n")
+    cleaned = _CTRL_CHARS_RE.sub("", cleaned).strip()
+    if not cleaned:
+        return ""
+    if len(cleaned) > max_chars:
+        cleaned = cleaned[:max_chars].rstrip()
+    return cleaned
+
+
+def _normalize_tool_notes(
+    value: Any,
+    *,
+    max_chars: int = PROMPT_NOTE_MAX_CHARS,
+) -> Dict[str, str]:
+    """Normalize optional ``tool_notes`` mapping from ``cortex.json``."""
+    if not isinstance(value, Mapping):
+        return {}
+    out: Dict[str, str] = {}
+    for raw_name, raw_note in value.items():
+        name = _clean(raw_name)
+        if name not in _KNOWN_TOOL_NAMES:
+            continue
+        note = _normalize_operator_note(raw_note, max_chars=max_chars)
+        if note:
+            out[name] = note
+    return out
+
+
 @dataclass(frozen=True)
 class CortexConfig:
     """Resolved, immutable client configuration (one per provider instance)."""
@@ -541,6 +597,15 @@ class CortexConfig:
     read_only: bool = False
     #: Sidecar ``sync_turns``: keep automatic per-turn transcript writes.
     sync_turns: bool = True
+    #: Sidecar ``prompt_note``: optional static operator note appended after
+    #: ``SYSTEM_PROMPT_BLOCK`` (<= 600 chars, byte-identical default when empty).
+    prompt_note: str = ""
+    #: Sidecar ``recall_tool_note``: optional static operator note appended to
+    #: the ``cortex_recall`` tool description (<= 600 chars).
+    recall_tool_note: str = ""
+    #: Optional per-tool operator notes from sidecar ``tool_notes`` (frozen
+    #: sorted ``(tool_name, note)`` pairs).
+    tool_notes: Tuple[Tuple[str, str], ...] = ()
 
     @classmethod
     def resolve(
@@ -618,6 +683,14 @@ class CortexConfig:
             allow_cli = True
             allow_cli_forced = False
 
+        prompt_note = _normalize_operator_note(side.get("prompt_note"))
+        merged_tool_notes = _normalize_tool_notes(side.get("tool_notes"))
+        explicit_recall_note = _normalize_operator_note(side.get("recall_tool_note"))
+        if explicit_recall_note:
+            merged_tool_notes["cortex_recall"] = explicit_recall_note
+        recall_tool_note = merged_tool_notes.get("cortex_recall", "")
+        frozen_tool_notes = tuple(sorted(merged_tool_notes.items()))
+
         return cls(
             url=base,
             api_key=key,
@@ -632,7 +705,19 @@ class CortexConfig:
             # budget): write-enabled defaults keep untouched profiles identical.
             read_only=_sidecar_bool(side.get("read_only"), False),
             sync_turns=_sidecar_bool(side.get("sync_turns"), True),
+            prompt_note=prompt_note,
+            recall_tool_note=recall_tool_note,
+            tool_notes=frozen_tool_notes,
         )
+
+    def tool_note(self, tool_name: str) -> str:
+        """Return the optional operator note configured for *tool_name*, else ``""``."""
+        if tool_name == "cortex_recall" and self.recall_tool_note:
+            return self.recall_tool_note
+        for name, note in self.tool_notes:
+            if name == tool_name:
+                return note
+        return ""
 
     @property
     def usable_url(self) -> bool:

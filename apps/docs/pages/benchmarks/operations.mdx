@@ -153,16 +153,29 @@ a provider errored or a step was skipped.
 
 **Current status:** the deterministic synthetic workload generator is
 implemented under `evals/ops-scale-bench/` (with a hermetic `tiny` smoke test).
-Local multi-process scale measurements (5 independent processes, zero SQLite
-writes on read, active churn and `VACUUM INTO` restore parity checks) have been
-verified at **60k evidence / 160k beliefs (8 scopes)** — 6.3 ms store open,
-1.12 s median cold recall, 171–182 ms warm p95 (stability ratio 1.04–1.06),
-389 MB single-scope RSS and 1.61–1.70 GB all-8-scope steady RSS (631 MB JS heap),
-8/8 churn fresh hits with 0 stale hits and 8/8 restore parity — and stretched to
-**100k evidence / 250k beliefs (16 scopes)** — 7.1 ms store open, 1.13 s median
-cold recall, 259–262 ms warm p95 (stability 1.01), 302 MB single-scope RSS and
-1.43–1.55 GB across 8 hot scopes (525 MB JS heap). Full 250k-evidence /
-650k-belief `large` preset receipts remain pending publication; no unmeasured
-preset is claimed until verified. Bounded local measurements already recorded by
-the conformance bench (1k / 10k / 25k records, generated `2026-12-12`) remain
-distinct from this multi-hour lab and are not a substitute for the `large` preset.
+Local multi-process scale measurements below are **Tier A zero-model** receipts
+(built-in deterministic hash embedder, no remote embedder, reranker, or LLM
+enrichment roles; 5 independent processes, zero SQLite writes on read, active
+churn and `VACUUM INTO` restore parity checks):
+
+- **60k evidence / 160k beliefs (8 scopes, Tier A zero-model):** 6.3 ms store
+  open, 1.12 s median cold recall, 171–182 ms warm p95 (stability ratio
+  1.04–1.06), 389 MB single-scope RSS and 1.61–1.70 GB all-8-scope steady RSS
+  (631 MB JS heap), 8/8 churn fresh hits with 0 stale hits and 8/8 restore
+  parity.
+- **100k evidence / 250k beliefs (16 scopes, Tier A zero-model):** 7.1 ms store
+  open, 1.13 s median cold recall, 259–262 ms warm p95 (stability 1.01), 302 MB
+  single-scope RSS and 1.43–1.55 GB across 8 hot scopes (525 MB JS heap).
+- **Tier C/D expectation:** self-hosted Tier C and Tier D deployments at the
+  same 60k–100k evidence scale carry remote dense vector dimensions (e.g.
+  2048-d), GPU/proxy reranker round-trips, larger enriched relation graphs, and
+  optional multi-round LLM query escalation; expect higher memory footprint and
+  multi-second warm recall rather than Tier A local scan timings, and use
+  `RecallStats.phases` (`embedMs`, `rerankHttpMs`, `pprMs`, `vectorMs`) to
+  attribute time per model role.
+
+Full 250k-evidence / 650k-belief `large` preset receipts remain pending
+publication; no unmeasured preset is claimed until verified. Bounded local
+measurements already recorded by the conformance bench (1k / 10k / 25k records,
+generated `2026-12-12`) remain distinct from this multi-hour lab and are not a
+substitute for the `large` preset.

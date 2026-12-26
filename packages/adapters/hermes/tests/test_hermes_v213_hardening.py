@@ -346,10 +346,10 @@ class TestConfigSchemaCompatibility(unittest.TestCase):
         self.assertTrue(dataclasses.is_dataclass(schema))
         self.assertEqual("provider", schema.storage)
         self.assertEqual("cortex", schema.name)
-        self.assertEqual(7, len(schema.fields))
+        self.assertEqual(9, len(schema.fields))
         panel = list(schema)
-        self.assertEqual(7, len(panel))
-        self.assertEqual(7, len(schema))
+        self.assertEqual(9, len(panel))
+        self.assertEqual(9, len(schema))
         self.assertTrue(all(isinstance(field, dict) for field in panel))
         provider_panel = plugin.CortexMemoryProvider().get_config_schema()
         self.assertEqual(

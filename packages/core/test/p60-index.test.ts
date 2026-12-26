@@ -21,7 +21,8 @@
 import { afterEach, describe, expect, test } from "bun:test";
 
 import { extractCodeGraph } from "../../parsers/src/code-graph.ts";
-import { canonicalize, sha256Hex } from "../src/crypto.ts";
+import { canonicalize, generateKeypair, sha256Hex } from "../src/crypto.ts";
+import { CortexEngine } from "../src/engine.ts";
 import { WriteGateway } from "../src/gateway.ts";
 import {
   DECISION_BINDING_PREDICATE,
@@ -35,6 +36,7 @@ import {
   projectedEdgeSetDigest,
   projectedProjectionDigest,
   rebuildProjectedEdgesFromRetained,
+  reconcileWeakProjectionForScope,
   snapshotProjectedProjection,
   upsertProjectedEdgesForEvidence,
   type ProjectedEdgeRow,
@@ -1045,5 +1047,232 @@ describe("p60 read path — zero writes and no lazy schema creation", () => {
     const metricsAfter = fixture.db.busyMetrics?.();
     expect(metricsAfter?.totalWrites ?? 0).toBe(writesBefore);
     expect(metricsAfter?.totalStatements ?? 0).toBeGreaterThan(statementsBefore);
+  });
+});
+
+describe("p60 v2.3.1 — write-proportional weak reconcile & legacy Auto-KG preservation", () => {
+  function seedLegacyAutoKg(
+    db: DatabaseHandle,
+    scopeId: string,
+    entityCount: number,
+    relationCount: number,
+  ): void {
+    db.transaction(() => {
+      const insEntity = db.prepare(
+        `INSERT OR IGNORE INTO entities
+         (id, scope_id, name, normalized_name, kind, created_at, created_by)
+         VALUES (?, ?, ?, ?, 'auto', ?, 'system:auto-kg')`,
+      );
+      const insAutoLink = db.prepare(
+        `INSERT OR IGNORE INTO auto_entity_links
+         (scope_id, owner_id, normalized_name, display_name, weight)
+         VALUES (?, ?, ?, ?, 2.0)`,
+      );
+      const insRelation = db.prepare(
+        `INSERT OR IGNORE INTO relations
+         (id, scope_id, from_entity_id, to_entity_id, predicate, belief_id, weight, created_at)
+         VALUES (?, ?, ?, ?, 'co_occurs', NULL, 2, ?)`,
+      );
+      const insDegree = db.prepare(
+        `INSERT OR REPLACE INTO entity_degrees (scope_id, entity_id, degree)
+         VALUES (?, ?, ?)`,
+      );
+      const degrees = new Map<string, number>();
+      for (let i = 0; i < entityCount; i += 1) {
+        const name = `legacy node ${i}`;
+        const id = `ent_auto_legacy_${i}`;
+        insEntity.run(id, scopeId, `Legacy Node ${i}`, name, NOW);
+        insAutoLink.run(scopeId, `ev_legacy_${i % 100}`, name, `Legacy Node ${i}`);
+      }
+      let inserted = 0;
+      for (let i = 0; i < entityCount && inserted < relationCount; i += 1) {
+        for (let j = i + 1; j < entityCount && inserted < relationCount; j += 1) {
+          const fromId = `ent_auto_legacy_${i}`;
+          const toId = `ent_auto_legacy_${j}`;
+          insRelation.run(`rel_auto_legacy_${inserted}`, scopeId, fromId, toId, NOW);
+          degrees.set(fromId, (degrees.get(fromId) ?? 0) + 1);
+          degrees.set(toId, (degrees.get(toId) ?? 0) + 1);
+          inserted += 1;
+        }
+      }
+      for (const [entityId, degree] of degrees) {
+        insDegree.run(scopeId, entityId, degree);
+      }
+    });
+  }
+
+  test("governed recordEvidence, batch, forget & supersede stay O(write) and preserve legacy rel_auto_% relations", async () => {
+    const engine = new CortexEngine({ dbPath: ":memory:", now: () => NOW });
+    try {
+      const signer = generateKeypair("human:p60-legacy", "human");
+      engine.registerPrincipal(signer);
+      const scopeId = "scope:legacy-scale";
+      engine.createScope({ id: scopeId, name: "legacy-scale", kind: "private" }, signer);
+
+      // Reproduce an upgraded pre-2.3.0 store: thousands of legacy Auto-KG
+      // `rel_auto_%` relations + `entities` + `entity_degrees`, with an empty
+      // `sentence_pair_stats` table.
+      ensureProjectedEdgeTables(engine.db);
+      const LEGACY_ENTITIES = 200;
+      const LEGACY_RELATIONS = 5_000;
+      seedLegacyAutoKg(engine.db, scopeId, LEGACY_ENTITIES, LEGACY_RELATIONS);
+
+      const relCount = (): number =>
+        Number(
+          engine.db
+            .prepare(
+              "SELECT COUNT(*) AS n FROM relations WHERE scope_id = ? AND predicate = 'co_occurs' AND id LIKE 'rel_auto_%'",
+            )
+            .get<{ n: number }>(scopeId)?.n ?? 0,
+        );
+      const entityCount = (): number =>
+        Number(
+          engine.db
+            .prepare(
+              "SELECT COUNT(*) AS n FROM entities WHERE scope_id = ? AND COALESCE(kind, '') = 'auto' AND created_by = 'system:auto-kg'",
+            )
+            .get<{ n: number }>(scopeId)?.n ?? 0,
+        );
+      expect(relCount()).toBe(LEGACY_RELATIONS);
+      expect(entityCount()).toBe(LEGACY_ENTITIES);
+
+      // 1. Direct empty-table reconcile with default syncVisible=true returns in O(1)
+      //    and never deletes legacy Auto-KG relations.
+      const tEmpty0 = performance.now();
+      const emptyReconcile = reconcileWeakProjectionForScope(engine.db, scopeId);
+      const emptyMs = performance.now() - tEmpty0;
+      expect(emptyReconcile).toEqual({ qualifiedPairs: 0, promotedEdges: 0 });
+      expect(relCount()).toBe(LEGACY_RELATIONS);
+      expect(entityCount()).toBe(LEGACY_ENTITIES);
+      expect(emptyMs).toBeLessThan(100);
+
+      // 2. Governed `recordEvidence` commits rapidly without sweeping legacy relations.
+      const tWrite0 = performance.now();
+      const ev1 = await engine.recordEvidence(
+        {
+          scopeId,
+          content: "Aurora Team coordinates with Bravo Group on the telemetry rollout.",
+          sourceClass: "hermes_note",
+          integrity: "agent_derived",
+        },
+        signer,
+      );
+      const writeMs = performance.now() - tWrite0;
+      expect(writeMs).toBeLessThan(1_000);
+      expect(relCount()).toBe(LEGACY_RELATIONS);
+      expect(entityCount()).toBe(LEGACY_ENTITIES);
+
+      // 3. Second evidence brings (aurora team, bravo group) to pair_count=2
+      //    in projected_code_edges (syncVisible=false -> visible relations untouched).
+      const ev2 = await engine.recordEvidence(
+        {
+          scopeId,
+          content:
+            "Aurora Team reviews Bravo Group telemetry metrics. Cobalt Bank publishes notes.",
+          sourceClass: "hermes_note",
+          integrity: "agent_derived",
+        },
+        signer,
+      );
+      expect(relCount()).toBe(LEGACY_RELATIONS);
+      expect(entityCount()).toBe(LEGACY_ENTITIES);
+      expect(
+        listProjectedEdges(engine.db, { scopeId, edgeClass: "weak_cooccurrence" }).length,
+      ).toBeGreaterThanOrEqual(2);
+
+      // 4. Forgetting ev2 drops (aurora team, bravo group) below minCooccurrence=2
+      //    and removes ev1's stale projected weak edge without touching legacy relations.
+      engine.forget({ evidenceId: ev2.id, reason: "retract second witness" }, signer);
+      expect(
+        listProjectedEdges(engine.db, { scopeId, edgeClass: "weak_cooccurrence" }),
+      ).toEqual([]);
+      expect(relCount()).toBe(LEGACY_RELATIONS);
+      expect(entityCount()).toBe(LEGACY_ENTITIES);
+
+      // 5. Batch record + supersede preserve every legacy relation and entity.
+      const batch = await engine.recordEvidenceBatch(
+        [
+          {
+            scopeId,
+            content: MENTION_DOC,
+            sourceClass: "hermes_note",
+            integrity: "agent_derived",
+          },
+          {
+            scopeId,
+            content: NEIGHBOR_DOC,
+            sourceClass: "hermes_note",
+            integrity: "agent_derived",
+          },
+        ],
+        signer,
+      );
+      expect(batch.records).toHaveLength(2);
+      expect(relCount()).toBe(LEGACY_RELATIONS);
+      expect(entityCount()).toBe(LEGACY_ENTITIES);
+
+      engine.supersedeEvidence(
+        {
+          scopeId,
+          evidenceId: ev1.id,
+          reason: "updated status",
+        },
+        signer,
+      );
+      expect(relCount()).toBe(LEGACY_RELATIONS);
+      expect(entityCount()).toBe(LEGACY_ENTITIES);
+
+      // 6. Direct `promoteIncrementalMentions` (syncVisible=true) adds only the
+      //    touched pair to visible relations and updates degrees cleanly without
+      //    wiping the 5,000 legacy rel_auto_% relations.
+      const ev3 = await engine.recordEvidence(
+        {
+          scopeId,
+          content:
+            "Helios Labs partners with Orion Guild on routing. Helios Labs audits Orion Guild latency. Zenith Port logs metrics.",
+          sourceClass: "hermes_note",
+          integrity: "agent_derived",
+        },
+        signer,
+      );
+      const tPromote0 = performance.now();
+      const promoted = promoteIncrementalMentions(engine.db, {
+        scopeId,
+        evidenceId: ev3.id,
+        content:
+          "Helios Labs partners with Orion Guild on routing. Helios Labs audits Orion Guild latency. Zenith Port logs metrics.",
+        recordedAt: NOW + 100,
+      });
+      const promoteMs = performance.now() - tPromote0;
+      expect(promoteMs).toBeLessThan(500);
+      expect(promoted.qualifiedPairs).toBeGreaterThanOrEqual(1);
+      expect(relCount()).toBeGreaterThanOrEqual(LEGACY_RELATIONS + 1);
+      expect(entityCount()).toBeGreaterThanOrEqual(LEGACY_ENTITIES);
+      const heliosEntity = engine.db
+        .prepare("SELECT id FROM entities WHERE scope_id = ? AND normalized_name = 'helios labs'")
+        .get<{ id: string }>(scopeId);
+      expect(heliosEntity).toBeDefined();
+      const heliosDegree = engine.db
+        .prepare("SELECT degree FROM entity_degrees WHERE scope_id = ? AND entity_id = ?")
+        .get<{ degree: number }>(scopeId, heliosEntity?.id as string)?.degree;
+      const expectedHeliosDegree = Number(
+        engine.db
+          .prepare(
+            "SELECT COUNT(*) AS n FROM relations WHERE scope_id = ? AND (from_entity_id = ? OR to_entity_id = ?)",
+          )
+          .get<{ n: number }>(scopeId, heliosEntity?.id as string, heliosEntity?.id as string)?.n ??
+          0,
+      );
+      expect(expectedHeliosDegree).toBeGreaterThanOrEqual(1);
+      expect(heliosDegree).toBe(expectedHeliosDegree);
+
+      // Untouched legacy node degree stays intact.
+      const legacyDegree = engine.db
+        .prepare("SELECT degree FROM entity_degrees WHERE scope_id = ? AND entity_id = ?")
+        .get<{ degree: number }>(scopeId, "ent_auto_legacy_0")?.degree;
+      expect(legacyDegree).toBe(LEGACY_ENTITIES - 1);
+    } finally {
+      engine.close();
+    }
   });
 });

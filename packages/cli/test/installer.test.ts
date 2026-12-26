@@ -26,6 +26,7 @@ import {
   SUPPORTED_HARNESSES,
   detectHarness,
   installHarness,
+  smokeCheckHermesPlugin,
   uninstallHarness,
   type HarnessInstallReport,
 } from "../src/installer.ts";
@@ -940,5 +941,52 @@ describe("cortex install CLI", () => {
     );
     expect(result.exitCode).toBe(2);
     expect(result.stderr).toContain("install target must be one of");
+  });
+
+  test("hermes py_compile + import preflight catches SyntaxError with file:line and exits non-zero", async () => {
+    const home = tempDir("cortex-install-hermes-preflight-home-");
+    const project = tempDir("cortex-install-hermes-preflight-project-");
+    const okRun = await runCli(
+      ["install", "hermes", "--home", home, "--project", project, "--json"],
+      { env: { PATH: process.env.PATH } },
+    );
+    expect(okRun.exitCode).toBe(0);
+    const pluginDir = join(home, ".hermes", "plugins", "cortex");
+    const okSmoke = smokeCheckHermesPlugin(pluginDir);
+    expect(okSmoke.ok).toBe(true);
+    expect(okSmoke.compiled).toBe(true);
+    expect(okSmoke.imported).toBe(true);
+    expect(typeof okSmoke.version).toBe("string");
+    // Preflight must never leave a __pycache__ directory inside the plugin dir.
+    expect(existsSync(join(pluginDir, "__pycache__"))).toBe(false);
+
+    // Inject the exact failure mode reported in the field (unescaped double quotes
+    // inside __init__.py -> SyntaxError at a known line).
+    const initPath = join(pluginDir, "__init__.py");
+    const original = readFileSync(initPath, "utf8");
+    const lines = original.split("\n");
+    const brokenLineNumber = 134;
+    lines[brokenLineNumber - 1] =
+      '    "for "Library"/"in der Library" questions call external_mcp"';
+    writeFileSync(initPath, lines.join("\n"), "utf8");
+    const brokenSmoke = smokeCheckHermesPlugin(pluginDir);
+    expect(brokenSmoke.ok).toBe(false);
+    expect(brokenSmoke.compiled).toBe(false);
+    expect(brokenSmoke.imported).toBe(false);
+    expect(brokenSmoke.error).toContain("SyntaxError");
+    expect(brokenSmoke.error).toContain(`__init__.py:${brokenLineNumber}`);
+
+    // An extra stray `.py` file with a syntax error inside plugins/cortex/ survives
+    // copy and causes `cortex install hermes` itself to fail preflight with exitCode 1.
+    const strayBroken = join(pluginDir, "local_routing_broken.py");
+    writeFileSync(strayBroken, 'NOTE = "bad "quote" here"\n', "utf8");
+    const failRun = await runCli(
+      ["install", "hermes", "--home", home, "--project", project],
+      { env: { PATH: process.env.PATH } },
+    );
+    expect(failRun.exitCode).toBe(1);
+    expect(failRun.stdout).toContain("preflight FAIL:");
+    expect(failRun.stdout).toContain("local_routing_broken.py:1");
+    expect(failRun.stderr).toContain("SyntaxError");
   });
 });

@@ -855,7 +855,7 @@ Commands:
   watch [list|add|intent|handoff] Local watches, intents and handoffs
   scopes [list|create]        Inspect or create scopes (proxies to --daemon / the daemon URL env)
   jobs [list|get <id>]        Inspect background ingest/enrich/reembed/forget jobs on a daemon
-  doctor                      Content-free target health (--disposable probe, --offline zero egress, --json)
+  doctor                      Content-free target health (--disposable, --offline, --harness hermes, --json)
   decision [policy|register|rule|grant|revoke]  Author decisions from source quotes (no hand JSON)
   impact preview|confirm|cancel  Strict generic impact guard (explicit target, value/unit, revision)
   verify                      Verify the Ed25519 audit hash chain offline
@@ -7622,6 +7622,9 @@ function formatHarnessReport(
     for (const change of file.diff.slice(0, 8)) lines.push(`      ${change}`);
     if (file.diff.length > 8) lines.push(`      … ${file.diff.length - 8} more`);
   }
+  if (!dryRun && report.smoke !== undefined && !report.smoke.ok) {
+    lines.push(`  preflight FAIL: ${report.smoke.error ?? report.smoke.detail}`);
+  }
   return lines.join("\n");
 }
 
@@ -7640,9 +7643,16 @@ function commandHarnessInstall(
   const reports =
     mode === "install" ? installHarness(target, options) : uninstallHarness(target, options);
   const dryRun = Boolean(options.dryRun);
+  let preflightFailed = false;
   for (const report of reports) {
     for (const warning of report.warnings) {
       warn(`cortex: warning (${report.harness}): ${warning}\n`);
+    }
+    if (mode === "install" && !dryRun && report.smoke !== undefined && !report.smoke.ok) {
+      preflightFailed = true;
+      warn(
+        `cortex: preflight failed (${report.harness}): ${report.smoke.error ?? report.smoke.detail}\n`,
+      );
     }
   }
   const text = reports.map((report) => formatHarnessReport(report, dryRun, mode)).join("\n");
@@ -7651,11 +7661,13 @@ function commandHarnessInstall(
       command: mode,
       target,
       dryRun,
+      ok: !preflightFailed,
       detected: reports.filter((report) => report.detected).length,
       installed: reports.filter((report) => report.installed).length,
       harnesses: reports,
     },
     text: text.length > 0 ? text : "no harnesses detected on this machine",
+    ...(preflightFailed ? { exitCode: 1 } : {}),
   };
 }
 
@@ -7845,8 +7857,13 @@ function formatDoctorReportText(report: DoctorReport): string {
     report.target.mode === "daemon"
       ? `daemon=${report.target.daemonUrl ?? "(missing)"}`
       : `db=${report.target.dbPath ?? "(missing)"}`;
+  const versionSuffix =
+    report.versions.versionDrift && report.versions.prefixCoreVersion !== null
+      ? ` (prefix drift: top-level @mocaos/cortex-core=${report.versions.prefixCoreVersion})`
+      : "";
   const lines = [
     `doctor: ${report.ok ? "ok" : "fail"} (${passed}/${report.checks.length} checks passed)`,
+    `versions: cli=${report.versions.cli} core=${report.versions.core}${versionSuffix}`,
     `target: mode=${report.target.mode} source=${report.target.source} scope=${report.target.scopeId} ${targetLocation}` +
       `${report.target.storeFingerprint !== null ? ` fingerprint=${report.target.storeFingerprint}` : ""}`,
     `service: platform=${report.platform} backend=${report.serviceBackend}`,
@@ -7855,6 +7872,7 @@ function formatDoctorReportText(report: DoctorReport): string {
     const marker = check.status === "pass" ? "ok" : check.status === "fail" ? "fail" : "skip";
     lines.push(`${marker} ${check.id}: ${check.summary}`);
   }
+  for (const warning of report.warnings) lines.push(`warning (${warning.code}): ${warning.message}`);
   for (const line of report.recovery) lines.push(`recovery: ${line}`);
   return lines.join("\n");
 }
@@ -7865,6 +7883,10 @@ async function commandDoctor(
 ): Promise<CommandOutcome> {
   const apiKey = flag(args, "api-key", "apiKey") ?? env.CORTEX_API_KEY;
   const timeoutRaw = integerFlag(args, "timeout-ms");
+  const rawHarness = flag(args, "harness")?.trim().toLowerCase();
+  if (rawHarness !== undefined && rawHarness !== "hermes" && rawHarness !== "all") {
+    throw new UsageError(`doctor: unknown --harness "${rawHarness}" (expected hermes or all)`);
+  }
   const report = await runCortexDoctor({
     disposable: bool(args, "disposable"),
     offline: bool(args, "offline"),
@@ -7876,6 +7898,8 @@ async function commandDoctor(
       ? { daemonUrl: flag(args, "daemon", "url") }
       : {}),
     ...(flag(args, "scope") !== undefined ? { scopeId: flag(args, "scope") } : {}),
+    ...(flag(args, "home") !== undefined ? { homeDir: flag(args, "home") } : {}),
+    ...(rawHarness !== undefined ? { harness: rawHarness } : {}),
     ...(bool(args, "local") ? { local: true } : {}),
     ...(apiKey ? { apiKey } : {}),
     ...(timeoutRaw !== undefined ? { timeoutMs: Math.max(1, timeoutRaw) } : {}),
