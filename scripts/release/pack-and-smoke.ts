@@ -19,7 +19,7 @@
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
-import { renderMarkdown, runPipeline } from "./lib.ts";
+import { TMP_ROOT, renderMarkdown, runPipeline } from "./lib.ts";
 
 const verbose = !process.argv.includes("--quiet");
 const log = verbose ? (line: string) => process.stdout.write(`[release] ${line}\n`) : () => undefined;
@@ -28,7 +28,7 @@ const report = await runPipeline({ onLog: log });
 
 process.stdout.write(`\n${renderMarkdown(report)}\n`);
 
-const outDir = join("/tmp/opencode", `cortex-pack-${report.runId}`, "report");
+const outDir = join(TMP_ROOT, `cortex-pack-${report.runId}`, "report");
 mkdirSync(outDir, { recursive: true });
 writeFileSync(join(outDir, "report.json"), `${JSON.stringify(report, null, 2)}\n`);
 writeFileSync(join(outDir, "report.md"), renderMarkdown(report));

@@ -29,6 +29,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { builtinModules } from "node:module";
+import { tmpdir } from "node:os";
 import { dirname, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -36,7 +37,13 @@ export const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..", "..")
 export const VERSION = "2.2.0";
 export const REPOSITORY = "https://github.com/mocaOS/cortex-app.git";
 export const RELEASE_DIR = join(ROOT, "scripts", "release");
-export const TMP_ROOT = "/tmp/opencode";
+export function resolveDefaultTmpRoot(): string {
+  const envTmp = process.env.TMPDIR?.trim();
+  if (envTmp && envTmp.length > 0) return envTmp;
+  if (existsSync("/tmp/opencode")) return "/tmp/opencode";
+  return tmpdir();
+}
+export const TMP_ROOT = resolveDefaultTmpRoot();
 export const BUN = process.env.CORTEX_BUN ?? "bun";
 export const NODE = process.env.CORTEX_NODE ?? "node";
 export const NPM = process.env.CORTEX_NPM ?? "npm";

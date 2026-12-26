@@ -9249,11 +9249,11 @@ components:
         includeNeighbors:
           type: boolean
           default: false
-          description: Opt-in: include adjacent sibling passages from the same document with verified locators inside the token budget.
+          description: "Opt-in: include adjacent sibling passages from the same document with verified locators inside the token budget."
         explain:
           type: boolean
           default: false
-          description: Opt-in: include bounded, content-free stage and sufficiency diagnostics on the recall response.
+          description: "Opt-in: include bounded, content-free stage and sufficiency diagnostics on the recall response."
         ablation:
           type: object
           additionalProperties: true
