@@ -49,9 +49,8 @@ accept the V1 shape; pick one form per machine and do not mix them.
         "type": "local",
         "command": ["npx", "-y", "@mocaos/cortex-mcp"],
         "environment": {
-          "CORTEX_URL": "{env:CORTEX_URL}",
-          "CORTEX_SCOPE": "{env:CORTEX_SCOPE}",
-          "CORTEX_API_KEY": "{env:CORTEX_API_KEY}"
+          "CORTEX_DB": "{env:CORTEX_DB}",
+          "CORTEX_SCOPE": "scope:private"
         },
         "codemode": false
       }
@@ -74,7 +73,7 @@ CLI equivalents:
 ```bash
 opencode mcp add cortex --url http://127.0.0.1:8787/mcp \
   --header 'X-API-Key={env:CORTEX_API_KEY}'
-opencode mcp add cortex-local --env CORTEX_SCOPE=private -- npx -y @mocaos/cortex-mcp
+opencode mcp add cortex-local --env CORTEX_SCOPE=scope:private -- npx -y @mocaos/cortex-mcp
 opencode mcp list
 opencode mcp auth cortex
 ```
@@ -88,26 +87,17 @@ backs up a rewritten file to `<file>.cortex.bak`, stays byte-identical on re-run
 `cortex uninstall opencode` removes only the Cortex-owned servers and plugin entry.
 
 ```bash
-cortex install opencode                     # or --dry-run for the plan and key diff
-cortex install opencode --cortex-url https://cortex.example.org --scope scope:team:platform
+cortex install opencode --dry-run
+cortex install opencode                     # after checking target and plugin behavior
 opencode mcp list                           # cortex + cortex-local should appear
 ```
 
-**Probe before you ask:** `GET <baseUrl>/health` (daemon up? `capabilities.tier`? the three
-lights — Tier A needs no key), `cortex_sources({ action: "catalog" })` or
-`GET /v1/connectors` (installed connector plugins and their live `configSchema`), and
-`cortex install all --dry-run` (which harnesses exist here). Then ask only for what cannot be
-detected:
-
-- A remote daemon: `baseUrl` + a scoped `X-API-Key`; loopback needs none.
-- A tier upgrade above Tier A: OpenAI-compatible `baseUrl` + API key + model id per role.
-- A git repository: vendor, optional self-hosted Instance URL (`http://` LAN or `https://`),
-  repository URL — or browse their repos after a token — and a least-privilege PAT.
-  `read_user` / *User: Read* is **never** required: GitHub `Contents: Read-only` +
-  `Metadata: Read-only`, GitLab `read_api` + `read_repository` (or *Code: Download* +
-  *Project: Read* + *Repository: Read*), Gitea `Repository: Read`.
-- A connector: each `required: true` field from its `configSchema` (Paperless-ngx: instance URL
-  + read-only API token, optional tag/correspondent/document-type/storage-path filters).
+Choose one connection per action. For stdio, set `CORTEX_DB` to the intended
+absolute SQLite path. For HTTP, verify `GET /health` at the intended daemon.
+Recall a known phrase from this project through the advertised tool and check
+the citation. Keep keys in the host's secret settings. For a new source, use
+`GET /v1/connectors` and its live `configSchema`. Confirm consent before
+automatic ingestion, compaction writes or repository seeding.
 
 For a project that is already a git checkout, `createOpenCodeCortexPlugin({ autoSeedRepo: true })`
 seeds the local repo on `session_start` — no remote forge and no token. The complete source

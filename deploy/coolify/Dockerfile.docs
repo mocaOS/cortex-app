@@ -78,6 +78,9 @@ LABEL org.opencontainers.image.title="cortex-docs" \
 # Drop the image's demo page. The dist directory is entirely self-contained.
 RUN rm -rf /usr/share/nginx/html/*
 
+COPY LICENSE /usr/share/nginx/html/LICENSE
+COPY THIRD-PARTY-NOTICES.md /usr/share/nginx/html/THIRD-PARTY-NOTICES.md
+
 COPY --from=builder /app/apps/docs/dist /usr/share/nginx/html
 
 # Static serving contract:

@@ -9242,6 +9242,30 @@ components:
         resolution:
           $ref: "#/components/schemas/ResolutionRequest"
           description: Opt-in `cortex/resolution@1` request; omitted keeps ordinary recall unchanged.
+        evidenceOnly:
+          type: boolean
+          default: false
+          description: When true, return only verified evidence items (omitting belief items).
+        includeNeighbors:
+          type: boolean
+          default: false
+          description: Opt-in: include adjacent sibling passages from the same document with verified locators inside the token budget.
+        explain:
+          type: boolean
+          default: false
+          description: Opt-in: include bounded, content-free stage and sufficiency diagnostics on the recall response.
+        ablation:
+          type: object
+          additionalProperties: true
+          description: Optional per-request retrieval-stage ablation flags for controlled diagnostics.
+        budget:
+          type: string
+          enum: [low, mid, high]
+          description: Optional latency/depth budget preset (`low`, `mid`, `high`).
+        deadlineMs:
+          type: integer
+          minimum: 1
+          description: Optional end-to-end monotonic deadline in milliseconds; overrun degrades honestly without serving stale data.
       additionalProperties: false
     RecallCitation:
       type: object
@@ -9450,6 +9474,53 @@ components:
             $ref: "#/components/schemas/RecallGateRule"
         sufficiency:
           $ref: "#/components/schemas/RecallSufficiencyDiagnostic"
+        neighborsIncluded:
+          type: integer
+          minimum: 0
+          description: Number of adjacent sibling passages attached when `includeNeighbors` is true.
+        clarificationNeeded:
+          type: object
+          additionalProperties: true
+          description: Structured disambiguation guidance emitted when an ambiguous query is withheld.
+        defaultSufficiency:
+          type: object
+          additionalProperties: true
+          description: Content-free default sufficiency evaluation diagnostic when requested or triggered.
+        stageTrace:
+          type: array
+          items:
+            type: object
+            additionalProperties: true
+          description: Bounded content-free per-stage retrieval trace snapshots when `explain` or `recordTrace` is set.
+        pprSkipped:
+          type: string
+          description: Typed reason when personalized PageRank was skipped (for example `graph_starved` or `deadline_budget`).
+        recallCache:
+          type: object
+          additionalProperties: true
+          description: Revision-safe recall response cache telemetry (`hit`, `entries`, `hits`, `misses`).
+        deadline:
+          type: object
+          additionalProperties: true
+          description: Monotonic deadline allocation and remaining-budget telemetry.
+        degraded:
+          type: boolean
+          description: True when recall degraded cleanly due to deadline expiry or cancellation.
+        incompleteReason:
+          type: string
+          description: Typed reason code explaining why a degraded recall stopped early.
+        queueWaitMs:
+          type: number
+          minimum: 0
+          description: Milliseconds spent waiting in bounded admission before execution started.
+        stagesCompleted:
+          type: array
+          items:
+            type: string
+          description: Ordered list of recall stages completed before returning.
+        servedStale:
+          type: boolean
+          description: Always false on deadline degradation — Cortex never returns an expired answer to meet a deadline.
       additionalProperties: false
     RecallGateEligibility:
       type: object

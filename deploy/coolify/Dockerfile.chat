@@ -9,8 +9,11 @@ RUN bun install
 RUN bun build demos/cortex-chat/src/server.ts --target bun --outfile /out/chat.js --external "@huggingface/transformers" --external "onnxruntime-node"
 
 FROM docker.io/oven/bun:1.2.22-slim
+LABEL org.opencontainers.image.licenses="Apache-2.0"
 RUN apt-get update && apt-get install -y --no-install-recommends curl && rm -rf /var/lib/apt/lists/*
 WORKDIR /app
+COPY LICENSE /app/LICENSE
+COPY THIRD-PARTY-NOTICES.md /app/THIRD-PARTY-NOTICES.md
 COPY --from=build /out/chat.js /app/chat.js
 EXPOSE 3030
 ENV PORT=3030

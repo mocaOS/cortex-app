@@ -9,17 +9,19 @@ license: Apache-2.0
 
 # Setup — Install and Operate Cortex
 
-```bash
-npx @mocaos/cortex init
-```
-
-One command, no Docker, no Neo4j, no API key. Local SQLite (WAL, FTS5) with signed evidence, beliefs, tombstones, audit log and deterministic embedder; nothing leaves the machine. Bun and Node 22+ are both first-class (`bun:sqlite`/`node:sqlite`, no native addon). v1's Compose stack (Neo4j, FastAPI, Next.js, 9 GB containers) is **not** v2.
+Check the configured target first. Reuse an existing store. For a local smoke
+test on a recent installed CLI, `cortex doctor --disposable --offline --json`
+exercises a temporary store without project data. Check `ok`, individual check
+statuses and recovery instructions. For a new persistent store, Tier A works
+locally without model keys or Docker. `npx` may download packages; use an
+installed `cortex` binary offline. For an existing daemon check `GET /health`
+and the active roles before ingesting anything. Keep credentials out of chat.
 
 ## Operations & Setup Quick-Decision Table
 
 | Need to… | Run / read |
 |---|---|
-| Fresh install | `npx @mocaos/cortex init [--dir ~/.cortex]` (idempotent, offline; `cortex.db`, `identity.json`, `scope:private`) |
+| Fresh install | `cortex init [--dir ~/.cortex]` (idempotent, offline; `cortex.db`, `identity.json`, `scope:private`) |
 | Existing daemon | `cortex health --json`; `<dataDir>/daemon.json`; CLI auto-proxies a matching daemon |
 | Service install | `cortex service install` (Linux systemd / macOS LaunchAgent); `cortex service status`; `/health` via `cortex health` |
 | Hot backup/restore | `cortex backup --dir <d> --out <b>`; `cortex restore --from <b> --target <d>` (fail-closed; `--force` non-empty) |
@@ -33,17 +35,18 @@ One command, no Docker, no Neo4j, no API key. Local SQLite (WAL, FTS5) with sign
 
 ## Install, verify, scopes
 
+Example for an authorized new local store and a user-selected document. Use
+the installed CLI throughout, or replace `cortex` with `npx @mocaos/cortex`.
+
 ```bash
-npx @mocaos/cortex init --dir ~/.cortex    # default ~/.cortex
+cortex init --dir ~/.cortex                # default ~/.cortex
 cortex health                              # status/version/scope/counts (+ --json = full /health)
 cortex verify                              # offline Ed25519 audit-chain check
-cortex ingest-file README.md --scope scope:private
-cortex record "Decision: annual-first pricing page ships 2026-12-15." \
-  --source-uri "meeting://2026-12-08/pricing" --source-class human_document
-cortex recall "pricing page decision" --k 3
+cortex ingest-file notes.md --scope scope:private
+cortex recall "release checklist owner" --scope scope:private --k 3  # use a phrase in the file
 ```
 
-`record` takes text positionally (no `--from`). `init` creates `cortex.db` (+`-wal`/`-shm`), `identity.json` (0600 Ed25519 principal), `scope:private`; `--scope` is the later-command default (`init` always creates `scope:private`). `cortex approve` adds a separate `curator.json`. No `status`/`doctor`/`migrate`/`reindex`/`bench`/`models`; use `health`, `verify`, `export-md`, idempotent `init`, `backup`/`restore`, `jobs`, `diagnose`; `cortex --help` is authority. `nothing_known` after `record` = scope/db mismatch.
+`record` takes text positionally. `init` creates `cortex.db` (+`-wal`/`-shm`), `identity.json` (0600 Ed25519 principal) and `scope:private`. `cortex approve` adds a separate `curator.json`. Repeat the query in the connected host and check its citation. For older installs consult `cortex --help` for available diagnostics.
 
 **Verify:** `cortex verify` walks the full hash chain. `cortex verify --incremental` checks from the last persisted `verify_checkpoints` checkpoint to head and persists a new one on success (`--since-seq N` implies incremental); missing/mismatched row fails closed `checkpoint_hash_mismatch`. Honest caveat `coverage.fullVerificationRequiredForHistoricalTamper: true`: incremental never claims historical rows were re-scanned; full `cortex verify` is still required for historical tamper (full reports `false`).
 
@@ -74,7 +77,7 @@ cortex serve --port 8788 --host 127.0.0.1 --dir ~/.cortex
 
 **HTTP surface:** `/health`, `/v1/recall`, `/v1/record`, `/v1/assert`, `/v1/forget`, `/v1/forget/by-source`, `/v1/graph` (`?mode=why|neighborhood|entity|contested|stats|audit|full&limit=&offset=`, `core`/`neighborhood`/`entity`/`communities/search`/`build`), `/v1/graph/entity/:id/timeline`, `GET /v1/graph/communities/diagnose`, `/v1/enrich`+`/status`+`/abort`, `/v1/reembed`+`/status`+`/abort`, `/v1/jobs`+`/:id`, `/v1/vision`+`/status`, `/v1/ingest/batch|dir`, `/v1/evidence` (`?id=`, `/:id`, `/by-source`), `/v1/documents`, `/v1/sources/git` (`verify`, `browse`, `:id/sync`, `:id/abort`; `/v1/sources/github` aliases), `/v1/connectors`+`/v1/sources/connectors`, `/v1/archive` (+ unarchive), `/v1/pages` (`:slug/freshness`), `/v1/skills/compile`, `/v1/webhooks` (`:id`, `:id/test`), `/v1/conflicts` (`resolve`), `/v1/audit/deletion-certificate/:tombstoneId`, `/v1/stats`, `/v1/verify`, `/v1/warmup/status`, `/v1/curator/pending`, `/v1/approve`, `/mcp`, `/ui`.
 
-**`/mcp` exposes 23 tools:** 14 legacy/core + 9 operator/read (`cortex_sources`, `cortex_pages`, `cortex_compile_skill`, `cortex_scope_ontology`, `cortex_conflicts`, `cortex_entity_timeline`, `cortex_evidence`, `cortex_deletion_cert`, `cortex_prune`); canonical eight-tool `cortex-mcp` is separate (`/mcp/SKILL.md`).
+**MCP discovery:** current daemon `/mcp` and standalone `cortex-mcp` default to eight canonical tools. Check `tools/list`. Operator tools mentioned below, such as `cortex_sources`, require a listing that includes them (older daemons or `x-cortex-mcp-surface: legacy-extended`, 23 tools). Prefer the matching REST route for operator work. See `/mcp/SKILL.md`.
 
 **Jobs:** `GET /v1/jobs?kind=&status=&scopeId=&limit=&offset=` + `/v1/jobs/:id` merge durable ledger and live jobs, scope-clipped (out-of-scope `404`); after restart running jobs read `interrupted`; summary `busy`/`running`/`queued`/`interrupted`. `cortex jobs [list|get]` requires a daemon.
 
@@ -132,9 +135,9 @@ npx @mocaos/cortex uninstall opencode        # remove only Cortex-owned entries
 | `opencode` | `<project>/opencode.json` — `mcp.servers.cortex` + `cortex-local`, `codemode:false` |
 | `openclaw` | `~/.openclaw/openclaw.json` — `mcp.servers` + `skills.entries.cortex` env |
 | `pi` | `<project>/.pi/settings.json` extension + `<project>/.pi/mcp.json` (`"exposure":"direct"`) |
-| `hermes` | `$HERMES_HOME/cortex.json` (`url` only by default; `scope` only with `--scope <id>`) + `$HERMES_HOME/plugins/cortex/status.json` (0600) |
+| `hermes` | `$HERMES_HOME/cortex.json`, provider files when bundled, and `$HERMES_HOME/plugins/cortex/status.json` (0600) |
 
-**Hermes:** writes only the sidecar (`url`; keeps OB-17 multi-scope recall unpinned, `scope` only on explicit `--scope <id>`, pre-existing user keys preserved) + `status.json`. The **six Python/YAML/MD provider files** are copied separately into `$HERMES_HOME/plugins/cortex/` and activated via `hermes memory setup`. `$HERMES_HOME` honoured (`~` expanded); `--home /x` isolates from ambient `$HERMES_HOME` (`/x/.hermes`).
+**Hermes:** check `files` and `install_smoke` in the plugin status, activate via `hermes memory setup`, then run `hermes cortex verify`. If only a sidecar was installed see `/hermes/SKILL.md`. A new profile leaves reads unpinned unless given `--scope <id>`. `--home /x` uses `/x/.hermes`. Confirm capture preferences separately; cross-harness continuity is opt-in.
 
 **Rules:** deep-merge beside unrelated providers/agents/servers/hooks; `<file>.cortex.bak` (0600) written **only when rewriting an existing file**, never overwritten later; reruns report `unchanged`; `uninstall` removes only Cortex-owned keys. `all` skips undetected harnesses with a reason; explicit targets always install. Flags: `--home`, `--project`, `--cortex-url`, `--scope`, `--api-key`, `--dry-run`. Order: auto-detect (`GET /health`, catalog/`GET /v1/connectors`, `install all --dry-run`) → install → ask only undetectable values (remote baseUrl + key; tier endpoint/key/model; git vendor/repo + least-privilege PAT; connector `required:true` fields). Detail: `/mcp/SKILL.md`, `/pi`, `/hermes`, `/openclaw`, `/opencode`, `/claude-code`.
 
@@ -180,21 +183,22 @@ Cursors are opaque (Paperless-ngx `modified__gt`); source dates become `validAt`
 
 - **Files/dirs:** `POST /v1/ingest/batch` (Markdown, PDF, DOCX, PPTX, XLSX, EPUB, HTML, XML, CSV, JSON, YAML + Code-as-Graph TS/JS/Py/Go/Rust), `POST /v1/ingest/dir`; CLI `ingest-file`, `ingest-dir` (`<dir|zip>`, `--checkpoint`, `--reconcile`, `--ocr`), `watch-dir --once`, `ingest-git`; `autoSeedRepo:true` Pi/OpenCode.
 - **Importers** (`--scope`, `--dry-run`, `--json`; replay-safe): `import-cogx` (checksummed; `--no-verify-checksums`, `--require-checksums`, `--on-tamper`), `import-mem0`, `import-v1` (`--env-file`, `--reset-phase`, `--force-reimport`), `import-letta`, `import-openclaw` (retractions tombstone), `import-okf` (OKF v0.2 trust tiers/`stale_after`/retractions).
-- **Harnesses/SDKs/webhooks:** `cortex-mcp` (eight canonical tools, stdio/HTTP), daemon `/mcp` (23 tools), `@mocaos/cortex-client` (TS + Vercel AI `createCortexTools`), `mocaos-cortex` Python SDK (OpenAI Agents, LangGraph, LiteLLM, CrewAI, Pydantic AI), `cortex install`; signed `GET|POST /v1/webhooks` (+`:id`, `:id/test`) for `watch.delta`, `conflict.detected`, `sync.completed`, `sync.failed` (`X-Cortex-Signature-256`).
+- **Harnesses/SDKs/webhooks:** `cortex-mcp` (stdio/HTTP), daemon `/mcp`, `@mocaos/cortex-client` (TS + Vercel AI `createCortexTools`), `mocaos-cortex` Python SDK, `cortex install`; signed `GET|POST /v1/webhooks` (+`:id`, `:id/test`) for `watch.delta`, `conflict.detected`, `sync.completed`, `sync.failed` (`X-Cortex-Signature-256`).
 - **Outputs/policy:** pages (`cortex_pages`, `/v1/pages`, `:slug/freshness`); `compile-skill` (`cortex_compile_skill`, `/v1/skills/compile`, `--name --description --category --max-beliefs --include-contested --claim-key --out --check`); `ScopeOntology` (`cortex_scope_ontology`, `POST|PATCH /v1/scopes` `ontology`/`null`); `task` kind (FTS-only). Curator `cortex approve <beliefId> --curator-id human:curator` uses `<dataDir>/curator.json` + exact `payloadHash` (only path to `accepted` in `org`). Feeders (`GitFeeder`/`FolderFeeder`) chunk structurally, hash-dedupe, detect deletes/renames, sign evidence.
 
 ## The modular ladder — four rungs, three tier lights, optional Vision
 
-Shipped **Tier A (Basic)**: zero keys, zero sockets, zero model files. Higher rungs are env edits — never migrations, re-uploads or re-indexes (same schema, five retrieval arms, `WriteGateway`, `/v1/*`). `/health` → `capabilities` is the source of truth.
+**Tier A (Basic)** requires no model keys, network calls or model files. Check `/health` → `capabilities` for the active roles. A local ONNX model still needs its weights; for offline use check that they're already cached. A change of embedding model requires matching vectors, not another upload.
 
 `CORTEX_LLM_BASE_URL` + `CORTEX_LLM_API_KEY` set **once**, inherited by `CORTEX_EMBEDDING_MODEL`, `CORTEX_RERANK_MODEL`, `CORTEX_INGEST_MODEL`; strict: role-specific `CORTEX_<ROLE>_BASE_URL`/`_API_KEY` wins, else shared pair, else **OFF** (absent = off, no vendor fallback/empty bearer; model without endpoint = `role_endpoint_missing`; keys env-only, never echoed). Legacy `CORTEX_RERANK=on|off`, `CORTEX_BUILDER_*` accepted.
 
 | Variable | Purpose | Default |
 |---|---|---|
 | `CORTEX_LLM_BASE_URL` / `CORTEX_LLM_API_KEY` | shared pair for every role | unset — all off |
-| `CORTEX_RERANK_MODEL` | `cpu`, `off`, ONNX preset (`onnx:hs-rerank-1`/`onnx:ms-marco-minilm`), or HTTP `POST {base}/rerank` | `cpu` |
-| `CORTEX_EMBEDDING_MODEL` (+ `_DIM`) | dense/multimodal embeddings; dim learned unless pinned | unset — hash embedder |
-| `CORTEX_INGEST_MODEL` | LLM graph/belief/alias/community enrichment | unset — no graph |
+| `CORTEX_RERANK_MODEL` | `cpu`, `off`, local `onnx:ms-marco-minilm`, or a rerank endpoint model | `cpu` |
+| `CORTEX_EMBEDDING_ONNX_PRESET` | `granite-97m` for local embeddings; takes precedence over the endpoint model | unset |
+| `CORTEX_EMBEDDING_MODEL` (+ `_DIM`) | compatible embedding endpoint model | unset — hash embedder without a local preset |
+| `CORTEX_INGEST_MODEL` | LLM graph/belief/alias/community enrichment | unset — no LLM enrichment |
 | `CORTEX_INGEST_CONCURRENCY` | worker pool `1..64` (`16`+ local GPU) | `2` |
 | `CORTEX_AUTO_ENRICH` | bounded `enrich` after writes commit | off |
 
@@ -261,9 +265,9 @@ cortex vision status --daemon http://127.0.0.1:8787 --job <id>   # or: cortex vi
 
 ### Progressive onboarding & verified ladder
 
-Never block first upload on a model: `init` → `serve` → probe `GET /health` + `GET {base}/v1/models` → **upload immediately on Tier A** (`/ui → Documents`, `ingest-file`, `watch-dir`) → configure highest rung that probes clean (shared pair + roles; `POST /v1/reembed` if embeddings appear; background `POST /v1/enrich`). Offline → stay Tier A. Upgrades = env edits + background backfill, never re-upload.
+Never block the first local upload on a model. Use Tier A immediately. When asked to optimize, inspect `GET /health` and check `/v1/models` only at approved provider endpoints. Configure the highest working tier within the requested data boundary and budget. Preview enrichment with `POST /v1/enrich {"dryRun":true}`. Upgrades can need a background backfill (`POST /v1/reembed` or `/v1/enrich`), never a re-upload.
 
-Verified ladder (1,776 docs, 280 queries, 7 suites, 0 forbidden hits, 0 provider errors; `--scale standard --cache-off --rerank-prefix`, `Qwen/Qwen3-VL-Reranker-2B`, `Qwen/Qwen3-VL-Embedding-2B`, `jcartu/WARMIND-1017-DUO-FLARE-gb202`): 5-core composite **A 72.71 → B 75.37 (+2.66) → C 88.66 (+15.95) → D 93.29 (+20.58)**; all-suite 67.59 → 88.63. `--cache-off` disables disk L2; in-run L1 dedupe `2,277` hits (`7` in C, `2,270` in D). Full per-suite/hop tables: `/cortex/SKILL.md#tiers-verified-benchmarks--progressive-setup`. Optimize via `/health` + `/v1/reembed/status` + `/v1/enrich/status`: B zero ingest cost, C cross-lingual `0.493→0.938`, D +15.40 pp multi-hop (`82.62` vs `67.22`) and community summaries `0→58.3%`; stay A for zero keys/offline/sub-400 ms p95. No re-upload/tombstone loss. Receipts `evals/v1-comparison/`, `/v1-vs-v2`.
+Use the [published four-tier ladder](https://cortexskills.org/cortex/SKILL.md#tiers-verified-benchmarks--progressive-setup) for measured tradeoffs. Its GPU and endpoint results do not predict local ONNX performance. Check `/health`, `/v1/reembed/status` and `/v1/enrich/status`, then compare cited answers and latency on the user's own queries.
 
 ## Backup, restore, export, upgrade
 
@@ -283,7 +287,7 @@ Fallback with no writer: `cp -a ~/.cortex ~/backups/cortex-$(date +%F)` (`cortex
 |---|---|
 | Install size | under 60 MB (no native addons, no default model download) |
 | Cold start / evidence write / write-to-readable | <300 ms / <5 ms / <10 ms |
-| Recall p95 | <50 ms local SQLite store at 100k–1M rows on a laptop (single-query floor); measured 7-suite Tier A query p95 `387.5 ms` (`61.2 ms` p50) — see `/cortex/SKILL.md#tiers-verified-benchmarks--progressive-setup` |
+| Recall p95 | Measure on the target corpus and hardware. The published seven-suite Tier A run measured `387.5 ms` (`61.2 ms` p50). |
 
 Hub (`@mocaos/cortex-hub`) is the shared always-on instance:
 
@@ -300,12 +304,12 @@ Flags win over `CORTEX_HUB_*` env. Hub identity is an Ed25519 keypair at `--iden
 |---|---|
 | `FTS5 missing` | Node lacks FTS5 → Node 22+ official build or Bun |
 | `database is locked` | Two writers / WAL copy → one writer; stop daemon before copying |
-| Recall `nothing_known` | Scope/db mismatch → compare `cortex health`; align `--scope`/`--dir`/`--all-scopes` |
+| Recall `nothing_known` | Inspect the reason, scope, filters and target. Check a known phrase without broadening access. |
 | `scope.not_found`/`scope_unknown` | Missing scope → `cortex scopes list`; `cortex scopes create <name> --kind team --id scope:team:x` |
 | `embedder_mismatch` | Other embedder vectors → `POST /v1/reembed` for scope |
 | `checkpoint_hash_mismatch` | Checkpoint missing/changed → run full `cortex verify` to audit history (then inspect/repair checkpoint state) |
 | `401` after enabling auth | No/wrong key → issue scoped key (`/auth/SKILL.md`) |
-| `403 scope_forbidden`/`scope_violation` | Key allowlist excludes scope → allowed scope or wider key |
+| `403 scope_forbidden`/`scope_violation` | Stop and report the missing grant to the operator. |
 | `EADDRINUSE` | Port occupied → `cortex serve --port 8788` or `CORTEX_PORT` |
 | `daemon.unreachable`/`mismatch`/`auth_required` | `--daemon` failed → fix URL/principal/key; `--local` only when stopped |
 | `service status` lacks `/health` | Never calls `/health` → `cortex health --json` |

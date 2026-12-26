@@ -63,26 +63,18 @@ is backed up to `<file>.cortex.bak`, a second run is byte-identical, and `cortex
 removes only Cortex-owned entries.
 
 ```bash
-cortex install pi                       # or --dry-run to see the plan and key diff
-cortex install pi --cortex-url https://cortex.example.org --scope scope:team:platform
+cortex install pi --dry-run
+cortex install pi                       # after confirming capture and target
 pi list                                 # the extension should be listed
 ```
 
-**Probe before you ask:** `GET <baseUrl>/health` (daemon up? `capabilities.tier`? the three
-lights — Tier A needs no key), `cortex_sources({ action: "catalog" })` or
-`GET /v1/connectors` (installed connector plugins and their live `configSchema`), and
-`cortex install all --dry-run` (which harnesses exist here). Then ask only for what cannot be
-detected:
-
-- A remote daemon: `baseUrl` + a scoped `X-API-Key`; loopback needs none.
-- A tier upgrade above Tier A: OpenAI-compatible `baseUrl` + API key + model id per role.
-- A git repository: vendor, optional self-hosted Instance URL (`http://` LAN or `https://`),
-  repository URL — or browse their repos after a token — and a least-privilege PAT.
-  `read_user` / *User: Read* is **never** required: GitHub `Contents: Read-only` +
-  `Metadata: Read-only`, GitLab `read_api` + `read_repository` (or *Code: Download* +
-  *Project: Read* + *Repository: Read*), Gitea `Repository: Read`.
-- A connector: each `required: true` field from its `configSchema` (Paperless-ngx: instance URL
-  + read-only API token, optional tag/correspondent/document-type/storage-path filters).
+Check `GET /health` for HTTP or the database path for stdio. Confirm a known
+phrase returns the expected source and evidence ID through Pi. Avoid duplicate
+writes through native and MCP tools. For tools alone, choose MCP without turn
+capture. The extension can record turns and checkpoints: confirm the intended
+scope and consent first. `--continuity` opts into cross-host handoffs. On resume,
+re-read the current evidence before acting. For connector setup use the live
+`configSchema` from `GET /v1/connectors`.
 
 A project that is already a git checkout can seed itself with no remote forge at all:
 pass `autoSeedRepo: true` to the extension, and a detached cold repo is ingested on
@@ -111,7 +103,7 @@ const resourceLoader = new DefaultResourceLoader({
     // and the session hooks below.
     cortexExtension({
       url: process.env.CORTEX_URL ?? "http://127.0.0.1:8787",
-      scope: process.env.CORTEX_SCOPE ?? "private",
+      scope: process.env.CORTEX_SCOPE ?? "scope:private",
       principalKeyFile: process.env.CORTEX_PRINCIPAL_KEY,
     }),
     // Optional: also connect the same instance over MCP (config from ~/.pi/agent/mcp.json

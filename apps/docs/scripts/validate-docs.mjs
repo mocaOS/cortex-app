@@ -355,6 +355,9 @@ function deriveRecallAcceptedFields(serverSource) {
     for (const match of body.matchAll(/(?:pick[A-Za-z]*|firstDefined)\(\s*payload\s*,\s*\[([^\]]*)\]/gu)) {
       for (const alias of match[1].matchAll(/"([^"]+)"/gu)) accepted.add(alias[1]);
     }
+    for (const match of body.matchAll(/\bpayload\[\s*"([^"]+)"\s*\]/gu)) {
+      accepted.add(match[1]);
+    }
     for (const match of body.matchAll(/\b(?:SINGULAR_SCOPE_KEYS|PLURAL_SCOPE_KEYS)\b/gu)) {
       const constMatch = new RegExp(`const\\s+${match[0]}\\s*(?::[^=]+)?=\\s*\\[([^\\]]*)\\]`, "u").exec(serverSource);
       if (constMatch) {
@@ -713,7 +716,9 @@ function checkOpenApiSchemaParity(root, openapiSource, serverSource, failures) {
   const forwarded = deriveRecallForwardedFields(serverSource);
   if (recallRequest && forwarded.size > 0) {
     const documented = new Set(recallRequest.properties.keys());
+    const runtimeOnlyForwarded = new Set(["signal"]);
     for (const field of forwarded) {
+      if (runtimeOnlyForwarded.has(field)) continue;
       checks += 1;
       const name = REQUEST_FIELD_ALIASES[field] ?? field;
       if (!documented.has(name)) {

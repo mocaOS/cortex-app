@@ -46,12 +46,12 @@ Pin an exact version in CI. `2.2.0` is a minor release: keep the lockfile plus a
 ## Initialize a state directory
 
 ```bash
-cortex init                 # → ./.cortex
+cortex init                 # → ~/.cortex (shared across project cwds)
 cortex init --dir ~/.cortex # explicit location
 ```
 
 ```text
-.cortex/
+~/.cortex/
 ├── cortex.db          # scopes, evidence, beliefs, derivations, tombstones, audit chain
 ├── cortex.db-wal      # write-ahead log
 ├── cortex.db-shm      # shared-memory index
@@ -71,8 +71,8 @@ The CLI and daemon read a small set of environment variables. The complete, vali
 
 | Variable | Purpose |
 | --- | --- |
-| `CORTEX_DATA_DIR` | state directory (default `./.cortex`) |
-| `CORTEX_DB` | explicit database path, overrides the data dir |
+| `CORTEX_DATA_DIR` | state directory (default `$HOME/.cortex`) |
+| `CORTEX_DB` | explicit database path (default `$HOME/.cortex/cortex.db`), overrides the data dir |
 | `CORTEX_SCOPE` | default scope for CLI and MCP calls |
 | `CORTEX_API_KEY` | bearer credential for non-loopback HTTP and MCP |
 | `CORTEX_CURATOR_TOKEN` | curator credential for `/v1/approve` and the `/ui` queue |
@@ -87,13 +87,13 @@ Model roles (`CORTEX_EMBEDDING_*`, `CORTEX_RERANK_*`, `CORTEX_DECISION_*`, `CORT
 cortex export ./backup-vault
 
 # or, with the server stopped, copy the whole directory
-cp -a .cortex .cortex.bak
+cp -a ~/.cortex ~/.cortex.bak
 ```
 
 Restore by putting the directory back and running `cortex health`. Then prove the chain:
 
 ```bash
-cortex verify --dir .cortex
+cortex verify --dir ~/.cortex
 # Audit chain OK: 1284 entries, … (head 9f3c…)
 ```
 
@@ -104,14 +104,14 @@ cortex verify --dir .cortex
 ```bash
 bun add -g @mocaos/cortex@2.2.0
 cortex health
-cortex verify --dir .cortex
+cortex verify --dir ~/.cortex
 ```
 
 Record schema version is `cortex/record@2`. An engine refuses a record whose `schemaVersion` it does not understand instead of silently coercing it, so a downgrade is a loud failure, not a corrupt store.
 
 ## Uninstall
 
-Deleting the binary leaves your data untouched. Delete `.cortex/` only when you mean it — and export first if any of it must survive.
+Deleting the binary leaves your data untouched. Delete `~/.cortex/` only when you mean it — and export first if any of it must survive.
 
 ## Next
 

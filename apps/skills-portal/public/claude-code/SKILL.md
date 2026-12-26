@@ -43,16 +43,17 @@ paths are simple; both have one rule that silently breaks if you skip it.
       "command": "npx",
       "args": ["-y", "@mocaos/cortex-mcp"],
       "env": {
-        "CORTEX_URL": "${CORTEX_URL:-http://127.0.0.1:8787}",
-        "CORTEX_SCOPE": "${CORTEX_SCOPE:-private}"
+        "CORTEX_DB": "${CORTEX_DB}",
+        "CORTEX_SCOPE": "${CORTEX_SCOPE:-scope:private}"
       }
     }
   }
 }
 ```
 
-Commit `.mcp.json` when the whole team should share it; keep secrets in the environment,
-never in the file.
+Choose the entry matching the actual target. For local stdio set `CORTEX_DB`
+to the absolute database path; use the HTTP entry for a daemon. Keep secrets
+in the environment, never in the file.
 
 ## CLI flows
 
@@ -64,10 +65,10 @@ claude mcp add --transport http cortex http://127.0.0.1:8787/mcp \
 # Project scope (writes .mcp.json)
 claude mcp add --scope project --transport http cortex http://127.0.0.1:8787/mcp
 
-# stdio bridge
+# Embedded stdio (choose this instead of HTTP for the default local database)
 claude mcp add cortex \
-  --env CORTEX_URL=http://127.0.0.1:8787 \
-  --env CORTEX_SCOPE=private \
+  --env CORTEX_DB="$HOME/.cortex/cortex.db" \
+  --env CORTEX_SCOPE=scope:private \
   -- npx -y @mocaos/cortex-mcp
 
 # Import a JSON block into user scope
@@ -87,38 +88,24 @@ deep graph traversals, confusing if you expect a blocking result.
 
 ## Self-service setup (agent-driven)
 
-`cortex install claude-code` (`npx @mocaos/cortex install claude-code` without a global CLI) writes `<project>/.mcp.json` with `cortex` (`"type": "http"`, so it
-is never mistaken for stdio) and `cortex-local` (stdio), and adds the Cortex hook groups to
-`~/.claude/settings.json` — a `UserPromptSubmit` recall that runs `cortex recall --json` and
-injects the fenced context, and a `PreCompact` checkpoint that records the transcript before
-compaction. It deep-merges beside your existing servers and hooks, backs a rewritten file up to
-`<file>.cortex.bak`, stays byte-identical on re-run, and `cortex uninstall claude-code` removes
-only Cortex-owned entries.
+For tool access alone, use one manual MCP entry above. The full installer adds
+both HTTP and stdio entries to `<project>/.mcp.json` and user-wide hooks to
+`~/.claude/settings.json`. Review the target and obtain consent for capture:
+`SessionStart` and `UserPromptSubmit` recall context; **`PreCompact` records the
+transcript**. The optional `--stop-checkpoint` adds a references-only `Stop`
+hook; it does not replace `PreCompact`. `cortex uninstall claude-code` removes
+Cortex-owned wiring.
 
 ```bash
-cortex install claude-code                   # or --dry-run for the plan and key diff
-cortex install claude-code --cortex-url https://cortex.example.org --scope scope:team:platform
+cortex install claude-code --dry-run
+cortex install claude-code                   # only for the intended target and hooks
 claude mcp list                              # approve the project server once
 ```
 
-**Probe before you ask:** `GET <baseUrl>/health` (daemon up? `capabilities.tier`? the three
-lights — Tier A needs no key), `cortex_sources({ action: "catalog" })` or
-`GET /v1/connectors` (installed connector plugins and their live `configSchema`), and
-`cortex install all --dry-run` (which harnesses exist here). Then ask only for what cannot be
-detected:
-
-- A remote daemon: `baseUrl` + a scoped `X-API-Key`; loopback needs none.
-- A tier upgrade above Tier A: OpenAI-compatible `baseUrl` + API key + model id per role.
-- A git repository: vendor, optional self-hosted Instance URL (`http://` LAN or `https://`),
-  repository URL — or browse their repos after a token — and a least-privilege PAT.
-  `read_user` / *User: Read* is **never** required: GitHub `Contents: Read-only` +
-  `Metadata: Read-only`, GitLab `read_api` + `read_repository` (or *Code: Download* +
-  *Project: Read* + *Repository: Read*), Gitea `Repository: Read`.
-- A connector: each `required: true` field from its `configSchema` (Paperless-ngx: instance URL
-  + read-only API token, optional tag/correspondent/document-type/storage-path filters).
-
-The complete source menu with every MCP action and HTTP route is in `/setup/SKILL.md` and
-`/mcp/SKILL.md`.
+Verify from the host: use one advertised recall tool with a known phrase and
+scope. Check the returned evidence ID and source. If the hook and tool disagree,
+compare the CLI's local target with the MCP connection before writing. For a
+requested connector, check `GET /v1/connectors` and follow `/setup/SKILL.md`.
 
 ## Install the skills
 

@@ -1,7 +1,7 @@
 ---
 name: graph
 version: "2.0.0"
-description: Use this skill when exploring or reasoning over the Cortex v2 knowledge graph — bipartite Evidence and Entity and Belief structure, HippoRAG-2 personalized PageRank, six-state standing, uncapped Auto-KG promotion, fast core/neighborhood/entity/community reads, bi-temporal as_of, derivation lineage, MemoRepair cascades, and parallel three-phase LLM graph enrichment with descriptions, aliases, claim-set provenance and human-readable community summaries.
+description: Trace a Cortex claim to its sources, find an evidence path between entities, inspect competing beliefs, or preview which conclusions survive a correction. Use for graph exploration, lineage and enrichment.
 category: features
 status: active
 license: Apache-2.0
@@ -24,7 +24,23 @@ Evidence ──mentions──▶ Entity ◀──mentions── Evidence
                 Belief / Evidence (lineage)
 ```
 
-## What you probably got wrong
+## Trace a relationship
+
+Use `cortex_recall` first for a factual question. If the user asks how two
+entities connect, check for `paths` in `cortex_graph` and pass both endpoints
+in a single scope:
+
+```text
+cortex_graph({"mode":"paths","scope_id":"scope:private","from":"Build","to":"Release","max_hops":2,"max_paths":3})
+```
+
+Compare `shortest_path` with `highest_support_paths`. For each edge cite its
+`evidenceId`, `quote` and `locator` where available. State the weakest link.
+Co-occurrence alone establishes neither a dependency nor decision authority.
+If the mode is unavailable, report the limitation; a `neighborhood` can suggest
+leads but does not verify a path. A bounded search can miss a connection.
+
+## Graph concepts
 
 1. **There is no `Document`/`Chunk`/`Community` node family any more.** Communities are a
    belief kind (`community`), summaries are a belief kind (`summary`), and chunks are
@@ -48,95 +64,32 @@ Evidence ──mentions──▶ Entity ◀──mentions── Evidence
    id; a write never waits on an ingest model, and forgetting one document does not delete
    a shared entity — it removes only that evidence id from the entity's claim set.
 
-## Node and edge shapes
-
-### Evidence
-
-```json
-{
-  "evidence_id": "ev_01H...",
-  "sha256": "…",
-  "recorded_by": "principal_agent_researcher",
-  "asserted_by": "principal_human_rene",
-  "source_uri": "https://example.com/postmortem",
-  "source_class": "untrusted_external",
-  "retrieved_at": "2026-12-08T09:00:00Z",
-  "valid_at": "2026-12-07T00:00:00Z",
-  "integrity_level": "untrusted_external",
-  "scope_id": "team_platform",
-  "crypto_shredded": false
-}
-```
-
-### Belief
-
-```json
-{
-  "belief_id": "blf_01H...",
-  "kind": "relation",
-  "claim_key": "service.checkout.depends_on.service.pricing",
-  "subject": "service.checkout",
-  "predicate": "DEPENDS_ON",
-  "object": "service.pricing",
-  "standing": "corroborated",
-  "derived_from": ["ev_01H...", "ev_01J..."],
-  "valid_at": "2026-12-01T00:00:00Z",
-  "invalid_at": null,
-  "recorded_at": "2026-12-02T10:00:00Z",
-  "expired_at": null,
-  "integrity_level": "verified_internal",
-  "builder_model": "qwen-4-35b-a3b",
-  "builder_endpoint": "local"
-}
-```
-
-Six-state standing: `proposed`, `corroborated`, `accepted`, `contested`, `superseded`,
-`retracted`.
-
 ## Read the graph
 
+Use the intended scope and the exact belief ID from recall. For a local CLI:
+
 ```bash
-# Neighbourhood from seeds (evidence, belief, or entity ids)
-cortex graph --seed ev_01H --seed ent_checkout --depth 2 --as-of 2026-12-01
-
-# Lineage for one belief
-cortex graph why blf_01H --format json
+cortex graph checkout --depth 2 --scope scope:private --json
+cortex graph --why "$BELIEF_ID" --scope scope:private --json
 ```
 
-```ts
-const subgraph = await cortex.graph({
-  seeds: ["ent_checkout"],
-  depth: 2,
-  asOf: "2026-12-01T00:00:00Z",
-  includeEvidence: true,
-});
+For canonical MCP:
+
+```text
+cortex_graph({"mode":"neighborhood","entity":"checkout","scope_id":"scope:private","depth":2,"limit":20})
 ```
 
-Response:
-
-```json
-{
-  "nodes": [
-    { "id": "ent_checkout", "type": "entity", "name": "checkout", "kind": "service" },
-    { "id": "blf_01H", "type": "belief", "standing": "corroborated", "edge_strength": "strict" },
-    { "id": "ev_01H", "type": "evidence", "source_class": "verified_internal" }
-  ],
-  "edges": [
-    { "from": "blf_01H", "to": "ev_01H", "type": "derived_from", "edge_strength": "strict" },
-    { "from": "blf_01H", "to": "ent_checkout", "type": "about" }
-  ],
-  "truncated": false
-}
-```
-
-Rules for consumers: render `standing` on every belief, `source_class` on every evidence
-node, and `edge_strength` on derivation edges. A UI that hides contention is worse than
-no UI.
+`nodes` carry IDs, types and labels; `edges` identify the endpoints and relation.
+Check `truncated` before claiming complete coverage. Use the **Lineage** step
+below for a belief's supporting records. In recall results, `source_class`
+describes the source (e.g. `web_page`), `integrity_level` its trust (e.g.
+`untrusted_external`), and `standing` the policy status of a belief. Report
+contested alternatives together. A graph label is not an evidence quote.
 
 ## Interactive graph surfaces
 
-The full graph is promoted; the explorer never loads it all at once. Five reads back the
-`/ui` Graph step and the matching MCP tools:
+The explorer loads a bounded graph. Building it is a write; the other four
+routes below are reads. For inspection, start with the read routes.
 
 - **Uncapped Auto-KG promotion — `POST /v1/graph/build`.** Lifts every clean
   auto-extracted entity name and every co-occurrence pair at or above
@@ -158,10 +111,8 @@ The full graph is promoted; the explorer never loads it all at once. Five reads 
   thematic clusters with `id`, `label`, `size`, `cohesion`, `entityNames`, `evidenceIds`.
 
 ```bash
-curl "http://127.0.0.1:8787/v1/graph/core?scope=team_platform&connectedOnly=true&limit=120"
-curl "http://127.0.0.1:8787/v1/graph/neighborhood?scope=team_platform&entity=checkout"
-curl -X POST http://127.0.0.1:8787/v1/graph/build \
-  -H "X-API-Key: $CORTEX_API_KEY" -d '{"scope":"team_platform"}'
+curl "http://127.0.0.1:8787/v1/graph/core?scope=scope:private&connectedOnly=true&limit=120"
+curl "http://127.0.0.1:8787/v1/graph/neighborhood?scope=scope:private&entity=checkout"
 ```
 
 The core response targets `< 60 KB` and `< 100 ms` on a 50k-entity / 500k-relation
@@ -170,15 +121,15 @@ crosses the JS bridge just to be sorted in memory.
 
 ## Parallel LLM enrichment (Tier D)
 
-Auto-KG is deterministic and zero-LLM. LLM enrichment is the additive step: set
-`CORTEX_INGEST_MODEL` (endpoint inherited from `CORTEX_LLM_BASE_URL`/`CORTEX_LLM_API_KEY`) and
-`CORTEX_INGEST_CONCURRENCY` (`2..32`, default `2`), then start a job after writes have committed:
+Auto-KG is deterministic and zero-LLM. For requested LLM enrichment, check the
+configured `CORTEX_INGEST_MODEL`, approved endpoint and cost. Preview with
+`POST /v1/enrich {"scope":"scope:private","dryRun":true}` before starting a job:
 
 ```bash
 # non-blocking: returns { jobId, scopeId, concurrency, mode, status: "running" }
 curl -X POST http://127.0.0.1:8787/v1/enrich \
   -H "X-API-Key: $CORTEX_API_KEY" \
-  -d '{"scope":"team_platform","mode":"full","concurrency":16}'
+  -H "Content-Type: application/json" -d '{"scope":"scope:private","mode":"full"}'
 
 # poll by job id (or ?scope= for the latest job)
 curl "http://127.0.0.1:8787/v1/enrich/status?jobId=enrich_01H"
@@ -330,15 +281,16 @@ Resolution is a human supersede or approval, never a model opinion.
 
 ## Lineage ("why")
 
-`cortex_graph({ seeds: [beliefId] })` with `why` semantics returns the derivation DAG
-edges. Use it to answer:
+Use `cortex_graph({ mode: "why", belief_id: beliefId, scope_id: scopeId })`
+with the returned belief ID and its scope. Read `why.chain` for the parent
+IDs and check `truncated`. If `evidence_quote` is null, verify against the
+matching source text before quoting it. A lineage link alone cannot prove
+the claim. To preview the impact of a requested withdrawal, use
+`cortex_forget` with one target, a reason and `dry_run: true` where supported;
+inspect the retracted and surviving IDs without applying the withdrawal.
 
-- Which evidence supports this belief, and is every quote still `cited: true`?
-- Which summaries inherit this belief, and at what edge strength?
-- If I retract one parent, what survives on independent support?
-
-Depth defaults to 3; raise it deliberately. A depth-10 lineage on a mature team scope is
-thousands of edges and rarely answers a human question.
+Keep graph requests bounded. Canonical MCP accepts `depth` from 1 to 3;
+`paths` uses a separate `max_hops` from 1 to 4.
 
 ## MemoRepair cascades
 
@@ -351,15 +303,9 @@ thousands of edges and rarely answers a human question.
 3. **republish predecessor-closed** — rebuilt beliefs get a new `recorded_at`, keep their
    `valid_at`, and cite the surviving parents only.
 
-Observable result:
-
-```json
-{
-  "tombstone_seq": 412,
-  "invalidated": ["blf_01H", "blf_01K"],
-  "survived": ["blf_01M"]
-}
-```
+Read `dry_run` before reporting any effect. The canonical result separates
+`retracted_evidence_ids`, `retracted_belief_ids`, `surviving_independent_ids`
+and `rebuild_work_order_ids`. A pending rebuild is not a completed repair.
 
 If a dependent cannot be rebuilt, it becomes `retracted` rather than silently keeping a
 dangling citation. Report that to the user — it is information, not an error.

@@ -8,8 +8,8 @@
     "entry": "/SKILL.md",
     "url": "https://cortexskills.org/SKILL.md",
     "path": "/SKILL.md",
-    "sha256": "190bcb127c0b99c8e03b00c7c5b4e91c30d87b482354979bf3b49b3494606a34",
-    "bytes": 29875
+    "sha256": "35b631b823aca3a541a22529acb077bc0c89dfde8d795ed969262f5487aeb95e",
+    "bytes": 5769
   },
   "skills": [
     {
@@ -41,8 +41,8 @@
       "files": [
         {
           "path": "/claude-code/SKILL.md",
-          "sha256": "c60796408c3973b847188486686c466f88993fbfe9b71189ba6e6663800061ae",
-          "bytes": 8869
+          "sha256": "bb13a7ac25de14860d39b658515afd78f95449c2709ed9a1e0aeb3d1e9714b4e",
+          "bytes": 7859
         }
       ]
     },
@@ -66,7 +66,7 @@
     {
       "slug": "cortex",
       "name": "cortex",
-      "description": "Use this skill for everyday work against a Cortex v2.2.0 instance — recording evidence, asserting and corroborating beliefs, recalling with citations, forgetting with tombstones, reading standing honestly, wiring your harness with cortex install, and connecting git, connector, file and memory sources.",
+      "description": "Use Cortex to answer “what did we decide?”, resume a handoff, trace a dependency, or remember, correct or forget project knowledge. Use for cited answers from a connected Cortex store and for Cortex setup or tier advice.",
       "version": "2.2.0",
       "category": "core",
       "status": "active",
@@ -75,8 +75,8 @@
       "files": [
         {
           "path": "/cortex/SKILL.md",
-          "sha256": "6486138f863754c2897e835161481ee8687dd057a3ee243f0eca11ec1df2708d",
-          "bytes": 39713
+          "sha256": "88421b37de846f033d971f5bdddb3e480a6bcc5efcbaed6b8b24900d32c37c7f",
+          "bytes": 13251
         }
       ]
     },
@@ -100,7 +100,7 @@
     {
       "slug": "graph",
       "name": "graph",
-      "description": "Use this skill when exploring or reasoning over the Cortex v2 knowledge graph — bipartite Evidence and Entity and Belief structure, HippoRAG-2 personalized PageRank, six-state standing, uncapped Auto-KG promotion, fast core/neighborhood/entity/community reads, bi-temporal as_of, derivation lineage, MemoRepair cascades, and parallel three-phase LLM graph enrichment with descriptions, aliases, claim-set provenance and human-readable community summaries.",
+      "description": "Trace a Cortex claim to its sources, find an evidence path between entities, inspect competing beliefs, or preview which conclusions survive a correction. Use for graph exploration, lineage and enrichment.",
       "version": "2.0.0",
       "category": "features",
       "status": "active",
@@ -109,8 +109,8 @@
       "files": [
         {
           "path": "/graph/SKILL.md",
-          "sha256": "55a9fe47c9fbb3e6b6b18c277863f5ac39c1f1d7a17b989dca97d8f1e375a5d4",
-          "bytes": 21758
+          "sha256": "1631685a123fc2f5d5d7c9a1ea5abea3aa10e469539380f904bd3171fb376cb6",
+          "bytes": 20993
         }
       ]
     },
@@ -126,15 +126,15 @@
       "files": [
         {
           "path": "/hermes/SKILL.md",
-          "sha256": "4f80ec6c2f2be24367a746aead415a24589c4a20f013c2fb63b6adf27f73fc70",
-          "bytes": 19468
+          "sha256": "d0a7c0c478ebb0aa64c78dce30c482262990a8fb5edf6ebdb1dd61837a17cb83",
+          "bytes": 19113
         }
       ]
     },
     {
       "slug": "mcp",
       "name": "mcp",
-      "description": "Use this skill when connecting any MCP client to Cortex v2 — the canonical eight-tool server over stdio or stateless Streamable HTTP (protocol 2026-07-28), the daemon's convenience /mcp endpoint with its 23 tools (14 legacy/core plus 9 operator/read: source, page, compiled-skill, ontology, conflict, timeline, evidence, deletion-certificate and prune), exact input/output schemas, scoped X-API-Key headers, the full connectable-sources catalogue (git forges, thirteen zero-dependency built-in connectors, files, imports, knowledge outputs, signed webhooks), and verified configs for Pi, Hermes, OpenClaw, OpenCode, Claude Code and generic clients.",
+      "description": "Connect an MCP client to Cortex or debug tool discovery, compact responses, transport, arguments and permissions. Use for stdio, daemon or hub HTTP, including older clients with a different tool list.",
       "version": "2.2.0",
       "category": "core",
       "status": "active",
@@ -143,8 +143,8 @@
       "files": [
         {
           "path": "/mcp/SKILL.md",
-          "sha256": "f1bbed97b7fd34f8532d66886f76157530738de60c085cc84cd2fdc83fa80afd",
-          "bytes": 50939
+          "sha256": "a55455dc27651019a188a78eecbd37a389bb038898f187263588a2df216d7b06",
+          "bytes": 49738
         }
       ]
     },
@@ -177,8 +177,8 @@
       "files": [
         {
           "path": "/migrate-v1/SKILL.md",
-          "sha256": "94e1368704ec471bc32f3abcb2f6f31ca7990c5ecd4ef977a73cac6f9b4d93b2",
-          "bytes": 13780
+          "sha256": "120c6a4ed9981b58c27f12e7f7fb0ea26e1c0624e91ecd1cdaa7388dc0a0486c",
+          "bytes": 13871
         }
       ]
     },
@@ -194,8 +194,8 @@
       "files": [
         {
           "path": "/openclaw/SKILL.md",
-          "sha256": "1819ec37ef42383132a29a78ffa5582c7f9ccbb675ee8ed76f6b435935455e2f",
-          "bytes": 9537
+          "sha256": "be0c2f3702a36bf3f146e7e4f94b39753e765ac8b6ff4ec01e54aa0cae352418",
+          "bytes": 8736
         }
       ]
     },
@@ -211,8 +211,8 @@
       "files": [
         {
           "path": "/opencode/SKILL.md",
-          "sha256": "5335d90db8ae9bd1eec7e246e4059371b8e4483cb4388a8b733cb096424078ea",
-          "bytes": 8635
+          "sha256": "83cecb2d034abb17c02dcbb6b002dce064412970b2440393d03f1598beb4490d",
+          "bytes": 7846
         }
       ]
     },
@@ -228,8 +228,8 @@
       "files": [
         {
           "path": "/pi/SKILL.md",
-          "sha256": "8113c3a88c50237173ec25485013085dd2d046b9bbcf5871221aedad9a6c25bf",
-          "bytes": 9564
+          "sha256": "037c480db04c0d545c155a672f444d11eb34b54dc0f77463c80fe2c91b21cafd",
+          "bytes": 8894
         }
       ]
     },
@@ -262,8 +262,8 @@
       "files": [
         {
           "path": "/setup/SKILL.md",
-          "sha256": "36c025edfdc0ba95af1e9df4ba393a399c7dc8d30a6b9d75f1090ffee842b9b5",
-          "bytes": 32624
+          "sha256": "74770ba528ea296ed37503e7bd366f027eecd4d766f3fc0a0107e2d848fc6d61",
+          "bytes": 32043
         }
       ]
     },
@@ -289,6 +289,6 @@
     "active": 16,
     "archived": 0,
     "files": 17,
-    "bytes": 311333
+    "bytes": 254684
   }
 }
