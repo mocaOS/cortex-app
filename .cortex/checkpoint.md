@@ -1,17 +1,26 @@
-# Run checkpoint — Waves 56–88 SEALED & RELEASE-READY (2026-12-26 — LOCAL COMMITS, NOT PUSHED)
+# Run checkpoint — Waves 56–88 + Pre-Release Hardening SEALED (2026-12-26 — LOCAL COMMITS, NOT PUSHED)
 
-- **Status:** COMPLETED & VERIFIED IN LIVE REPOSITORY (`11` clean thematic local commits on `main` above `a0f4b523`; zero pushes, tags, releases, or changelog edits pending user sign-off).
+- **Status:** COMPLETED & VERIFIED IN LIVE REPOSITORY (`16` clean thematic local commits on `main` above `a0f4b523`; zero pushes, tags, releases, or changelog edits pending user sign-off).
 - **Qualification Bundle v3 (`.cortex/runs/w83-88/qualification-v3.json`):** `integrityPassed: true`, `canonicalPromotionEligible: true`, **`12` qualified tracks**, **`0` open tracks**, `3` honestly rejected tracks.
-- **Full Workspace Gates (all PASS on `ff328dd3`):**
-  - `git diff --check`: `0` warnings
+- **Full Workspace + Release Gates (all PASS on `c19b9b84`):**
+  - `git diff --check`: `0` warnings (`CHANGELOG.md` & `apps/docs/pages/changelog.mdx` untouched)
   - `bun run typecheck`: `0` errors
-  - `bun run test:ts`: **`9,744` pass / `17` skip / `0` fail** (`735` files, `227,328` assertions)
+  - `bun run test:ts`: **`9,753` pass / `17` skip / `0` fail** (`737` files, `227,403` assertions)
+  - `bun run test:e2e`: **`172` pass / `0` fail** (`12` files, `5,286` assertions)
   - `bun run test:py`: **`897` OK / `0` fail**
   - `bun run test:hermes-onboarding`: **`71/71` OK**
-  - `node apps/docs/scripts/validate-docs.mjs`: **`1,030/1,030` PASS** (`36` pages)
-  - `node apps/docs/scripts/check-receipt-parity.mjs --strict`: **`395/395` PASS**
-  - `scripts/release/p71-license-audit.ts --json`: `ok: true`
-  - MCP contract: **`8` canonical tools**, zero `packages/cli` imports in `packages/mcp/src/`
+  - `scripts/release/quickstart-smoke.ts --require`: **PASS** (Node v24.24.0 + Bun 1.4.4)
+  - `scripts/release/pack-and-smoke.ts`: **PASS** (`5` tarballs, `--offline` consumer install, Node v24.24.0 + Bun 1.4.4)
+  - `apps/docs`: `validate-docs` **`1,030/1,030`**, `validate-docs.test.mjs` **`37/37`**, `check-receipt-parity --strict` **`395/395`**, `zudoku build` **PASS** (`70` routes prerendered, OpenAPI YAML fixed)
+  - `apps/skills-portal`: `check:manifest` synced + `next build` **PASS**; `apps/inspector`: `typecheck` 0 + **`330/330`** tests
+  - `scripts/release/p71-license-audit.ts --json`: `ok: true`; MCP contract: **`8` canonical tools**, zero `packages/cli` imports in `packages/mcp/src/`
+- **Pre-Release Polish & Full-Corpus Upgrades (`2e8cd7bc..c19b9b84`):**
+  - **`2e8cd7bc` (release & docs):** Fixed unquoted YAML colons in `apps/docs/apis/openapi.yaml` that broke `zudoku build`; replaced hardcoded `"/tmp/opencode"` defaults in `scripts/release/` & `p71-license-audit.test.ts` with portable `TMPDIR` / `os.tmpdir()` fallback.
+  - **`9bee1b1f` (coding-agent recall fix):** Fixed asymmetric `_` boundary in `CODE_IDENTIFIER_PATTERN`/`CODE_SURFACE_PATTERN` (`abstention-gate.ts`) and excluded workspace filenames (`docs/HISTORY.md`, `handoff/TURN1_PLAN.md`, `docs/README_V2.md`, `src/AuthHandler.ts`) from proper-noun anchors while keeping `Node.js`/`Next.js`/`Vue.js` and all code/entity/API-version negative controls intact (`LongMemEval-ORACLE` unchanged at `SR@5 = 0.943972`, `_abs = 15/30`; `abstention-bench` `1.0 / 1.0 / 0.0`; `4/4` `ho-midtask` worlds now recall `status: ok` with revocation #1).
+  - **`ccfc9ae1` (SDK & public docs):** Re-exported opt-in lossless sufficiency verifier & offline hybrid ONNX RRF helpers/types from `@mocaos/cortex-client` (`244/244` SDK tests); refreshed `concepts/retrieval.mdx`, `guides/sdk.mdx`, `benchmarks/operations.mdx`, and `benchmarks/known-limitations.mdx`.
+  - **`c19b9b84` (streaming hydration, flat-slab vectors & bounded LRUs):** Wired native `Statement.iterate` in `sqlite.ts`, flat parallel-array `ScopedVectorIndex` + `buildScopedVectorIndexFromRawBlobs` in `p61-shortlist-batch.ts`, bounded `2,048`-row lazy visibility LRU and `16 MiB` `evidencePlaintextCache` in `engine.ts` -> **60k/160k (5 procs):** cold **`954.9 ms`**, warm `p50 = 38.3 ms` / **`p95 = 73.8 ms`**, `0` read writes; **100k/250k (3 procs):** cold **`916.3 ms`**, warm `p50 = 42.3 ms` / **`p95 = 83.5 ms`**, 8-hot-scope RSS **`1,206 MB`**.
+  - **4th BEIR domain (`FiQA`, 57,638 financial docs, 648 test queries -> 2,677 total BEIR queries verified offline, `.cortex/runs/w83-88/wave86-beir-fiqa.json`):** Tier A BM25 `0.2360` -> Apache-2.0 `rrf50` **`0.2950`** (`+0.0591`, CI `[+0.0500, +0.0686]`, `W/L/T = 227/28/393`, `p = 6.69e-40`) & `tri_rrf` **`0.3091`** (`+0.0732`, CI `[+0.0599, +0.0855]`, `W/L/T = 229/41/378`, `p = 7.56e-33`), `100%` exact pool permutation & `Recall@100` (`0.5094`) preserved.
+  - **Full 500/500 LongMemEval-S live receipt (`.cortex/runs/w83-88/wave84-longmemeval-s-500q.json`):** Zero-model baseline `SR@5 = 0.9737` (`n = 470`), `_abs = 14/30`; opt-in lossless sufficiency verifier (`conf >= 0.75`) reaches **`27/30 (90.0%)` `_abs`** (`28/30 = 93.3%` at `conf >= 0.70`) with `2.660 pp` full-population `SR@5` loss (`2.234 pp` at `conf >= 0.80`; **`0.000 pp` loss on `single-session-preference`** across all `30/30` items).
 - **Waves 83–87 Measured Highlights (`.cortex/runs/w83-88/` & `.cortex/runs/w73-82-2612/track-b/`):**
   - **Wave 83 (`6d357714`):** Imperative work-order recall + sentence-initial near-homonym fix -> live 37-world action oracle jumped **`81.08% (30/37)` -> `97.30% (36/37)`** (`+81.08 pp` vs all 3 baselines, `Holm p < 1e-6`, `0` regressions on LongMemEval-ORACLE `0.943972`, LongMemEval-S `13/30`, `abstention-bench` `1.0 / 1.0 / 0.0`).
   - **Wave 84 (`8e0c989a`):** Opt-in lossless sufficiency verifier & preference router (`p84-sufficiency-verifier.ts`) -> blind 130q LongMemEval-S achieved **`27/30 (90.0%)` `_abs`** (`28/30` at `conf >= 0.70`) with **`0.333 pp` SR@5 loss** (`0/95` false abstains on full-support answerables) + **`102/102`** on `p76-sufficiency-eval` matched-negative controls.
