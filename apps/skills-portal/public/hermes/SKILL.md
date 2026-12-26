@@ -1,6 +1,6 @@
 ---
 name: hermes
-version: "2.3.0"
+version: "2.3.1"
 description: Install and operate Cortex for Hermes Agent v1.0.7 — the native five-tool MemoryProvider, the cortex install self-service path, the hermes cortex CLI, multi-scope recall with citations, fail-closed checkpoints, and pairing with the canonical MCP server.
 category: harnesses
 status: active
@@ -94,8 +94,12 @@ for corrections. Use `cortex uninstall hermes` to remove Cortex-owned wiring.
 
 **Precedence:** explicit override → environment (`CORTEX_URL`, alias `CORTEX_BASE_URL`;
 `CORTEX_SCOPE`, `CORTEX_API_KEY`, `CORTEX_TIMEOUT_S`, `CORTEX_CLI`) → `$HERMES_HOME/cortex.json`
-(`url`, `scope`, `cli`, `timeout_s`, `read_only`, `sync_turns`; mode `0600`) → default
-(`http://127.0.0.1:8787`, `scope:private`). Secrets live in `$HERMES_HOME/.env` and are read
+(`url`, `scope`, `cli`, `timeout_s`, `read_only`, `sync_turns`, `prompt_note`,
+`recall_tool_note`, `tool_notes`; mode `0600`) → default
+(`http://127.0.0.1:8787`, `scope:private`). Put local routing notes (≤ 600 chars) in
+`prompt_note` / `recall_tool_note` instead of editing `__init__.py`. If `hermes memory status`
+reports `NOT installed` while files exist, run `python3 -m py_compile "$HERMES_HOME"/plugins/cortex/*.py`
+or `cortex doctor --harness hermes`. Secrets live in `$HERMES_HOME/.env` and are read
 through Hermes' fail-closed `agent.secret_scope.get_secret`. **`CORTEX_API_KEY` is never
 written to `cortex.json`**, which strips `api_key`/`password`/`token`/`secret`/`authorization`/
 `bearer` atomically at mode `0600`.

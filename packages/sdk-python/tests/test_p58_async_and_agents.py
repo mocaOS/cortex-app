@@ -333,7 +333,7 @@ class _Handler(BaseHTTPRequestHandler):
                     "ok": True,
                     "status": "ok",
                     "mode": "http",
-                    "version": "2.3.0",
+                    "version": "2.3.1",
                     "capabilities": {
                         "resolution": {
                             "schema": "cortex/resolution@1",
@@ -1239,7 +1239,7 @@ class AsyncClientTest(_ServerMixin, unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("cortex_test_key", repr(self.async_client))
         health = await self.async_client.ahealth()
         self.assertTrue(health["ok"])
-        self.assertEqual(health["version"], "2.3.0")
+        self.assertEqual(health["version"], "2.3.1")
         capability = await self.async_client.aresolution_capability()
         self.assertTrue(capability["supported"])
         self.assertTrue(await self.async_client.asupports_resolution())

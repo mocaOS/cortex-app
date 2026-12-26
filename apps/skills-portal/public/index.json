@@ -3,12 +3,12 @@
   "manifest_version": 2,
   "root": {
     "name": "cortex-skills",
-    "version": "2.3.0",
+    "version": "2.3.1",
     "status": "active",
     "entry": "/SKILL.md",
     "url": "https://cortexskills.org/SKILL.md",
     "path": "/SKILL.md",
-    "sha256": "685813a6e2fe67d79cb7f71faaaee6e9ea738a40c5d4ae7291469a26c482e1a4",
+    "sha256": "bc0455e0fd5bef8feab5b85b0404eae0991db98a42449ed1479847e3a4b39355",
     "bytes": 5769
   },
   "skills": [
@@ -67,7 +67,7 @@
       "slug": "cortex",
       "name": "cortex",
       "description": "Use Cortex to answer “what did we decide?”, resume a handoff, trace a dependency, or remember, correct or forget project knowledge. Use for cited answers from a connected Cortex store and for Cortex setup or tier advice.",
-      "version": "2.3.0",
+      "version": "2.3.1",
       "category": "core",
       "status": "active",
       "entry": "/cortex/SKILL.md",
@@ -75,7 +75,7 @@
       "files": [
         {
           "path": "/cortex/SKILL.md",
-          "sha256": "65d86c3e60d69d9b1f67329b8346069fcead7b68afe245c1b036cf6ca7722b23",
+          "sha256": "52a928ac99add7bd89657c4921fa75b1a50d9799cf40b734f27dacd71262bba5",
           "bytes": 14503
         }
       ]
@@ -118,7 +118,7 @@
       "slug": "hermes",
       "name": "hermes",
       "description": "Install and operate Cortex for Hermes Agent v1.0.7 — the native five-tool MemoryProvider, the cortex install self-service path, the hermes cortex CLI, multi-scope recall with citations, fail-closed checkpoints, and pairing with the canonical MCP server.",
-      "version": "2.3.0",
+      "version": "2.3.1",
       "category": "harnesses",
       "status": "active",
       "entry": "/hermes/SKILL.md",
@@ -126,8 +126,8 @@
       "files": [
         {
           "path": "/hermes/SKILL.md",
-          "sha256": "4226d2c6fc62cd0aaa8ebb5c4df8a03cd17860f2a3174ba57cd8386747ae7723",
-          "bytes": 19113
+          "sha256": "6ef451b9497356cf1070e7bd7424dbfc2d743e20d4798c3fa54151cac0864de6",
+          "bytes": 19443
         }
       ]
     },
@@ -135,7 +135,7 @@
       "slug": "mcp",
       "name": "mcp",
       "description": "Connect an MCP client to Cortex or debug tool discovery, compact responses, transport, arguments and permissions. Use for stdio, daemon or hub HTTP, including older clients with a different tool list.",
-      "version": "2.3.0",
+      "version": "2.3.1",
       "category": "core",
       "status": "active",
       "entry": "/mcp/SKILL.md",
@@ -143,7 +143,7 @@
       "files": [
         {
           "path": "/mcp/SKILL.md",
-          "sha256": "1cf00c56d6f0ab2a4563cb7fd2357388a1bf8b8c4d32d78f9f6d748b33a81b53",
+          "sha256": "da044833f040d5e276c4275147a6c4b2373c42a8c2da9d764dfb4003d18e64f2",
           "bytes": 49738
         }
       ]
@@ -253,8 +253,8 @@
     {
       "slug": "setup",
       "name": "setup",
-      "description": "Install and operate Cortex v2.3.0 locally — npx init, health/verify and incremental audit, scoped recall, Linux systemd and macOS launchd services, harness wiring, sources, the four-rung ladder with three tier lights and optional Vision, Vision triage, durable jobs, backup/restore, hub mode and troubleshooting.",
-      "version": "2.3.0",
+      "description": "Install and operate Cortex v2.3.1 locally — npx init, health/verify and incremental audit, scoped recall, Linux systemd and macOS launchd services, harness wiring, sources, the four-rung ladder with three tier lights and optional Vision, Vision triage, durable jobs, backup/restore, hub mode and troubleshooting.",
+      "version": "2.3.1",
       "category": "core",
       "status": "active",
       "entry": "/setup/SKILL.md",
@@ -262,7 +262,7 @@
       "files": [
         {
           "path": "/setup/SKILL.md",
-          "sha256": "abccc7cd3892ccbca1bb32d20475923ddfa8049445e62ee79b27ad688a1c98ad",
+          "sha256": "209a5780663cec633e40fc1401efb01583213bbcff6ff982d3d1072ea3716bfa",
           "bytes": 32043
         }
       ]
@@ -289,6 +289,6 @@
     "active": 16,
     "archived": 0,
     "files": 17,
-    "bytes": 255936
+    "bytes": 256266
   }
 }

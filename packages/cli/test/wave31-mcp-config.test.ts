@@ -883,13 +883,13 @@ describe("wave31 /mcp — pages, compiled skills and scope ontology", () => {
       scopeId: runtime.scopeId,
       name: "Wave31 MCP Skill",
       description: "Compiled over MCP from signed evidence so every rule cites its provenance.",
-      version: "2.3.0",
+      version: "2.3.1",
       claimKeys: ["answer.abstention"],
       compiledAt: 1_700_000_000_000,
     });
     expect(compiled.isError).toBe(false);
     const artifact = compiled.payload.artifact as Json;
-    expect(artifact.version).toBe("2.3.0");
+    expect(artifact.version).toBe("2.3.1");
     expect(artifact.counts.rules).toBe(1);
     expect(artifact.rules[0].beliefId).toBe(belief.id);
     expect(artifact.provenance.evidenceIds).toContain(evidence.id);
@@ -1136,7 +1136,7 @@ describe("wave31 GET /v1/skills/compile — claimKey, standings and compiledAt",
       scope: runtime.scopeId,
       name: "Wave31 Query Skill",
       description: "Compiled from query parameters with claim keys, standings and a fixed clock.",
-      version: "2.3.0",
+      version: "2.3.1",
     };
 
     // CSV `claimKeys`: exactly one claim key.

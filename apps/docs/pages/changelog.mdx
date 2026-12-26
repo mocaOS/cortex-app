@@ -7,9 +7,33 @@ All notable changes to Cortex are documented here, organized by date.
 
 ---
 
+## December 26, 2026 (v2.3.1)
+
+**Release [`v2.3.1`](https://github.com/mocaOS/cortex-app/releases/tag/v2.3.1)** — fixes an evidence-write event-loop hang on large upgraded stores with legacy Auto-KG relations, adds a sidecar prompt/tool-note seam and compile+import preflight for the Hermes Agent provider, bundles Hermes adapter files in the npm CLI tarball, adds resolved core version + Hermes diagnostics to `cortex doctor`, and clarifies tier labels on operational scale receipts:
+
+### Write-proportional weak-projection reconciliation & legacy graph safety
+
+- **Fixed daemon event-loop hang on `POST /v1/record` on large upgraded stores:** `reconcileWeakProjectionForScope()` previously scanned and deleted all `rel_auto_%` `co_occurs` rows in `relations` (and called per-row `COUNT(*)` degree recomputation twice per row) even when governed writes passed `syncVisible: false` and `sentence_pair_stats` was empty — stalling single-threaded HTTP handling and write-locking stores carrying hundreds of thousands of legacy Auto-KG relations.
+- **Strictly O(write) incremental reconciliation:** governed write, batch-write, forget and supersede paths (`recordEvidence`, `recordEvidenceBatch`, `forget`, `forgetEvidenceBatch`, `supersedeEvidence`, `upsertProjectedEdgesForEvidence`, `promoteIncrementalMentions`, `deleteProjectedEdgesForEvidence`) now pass only the touched evidence IDs, pair keys and mention names to `reconcileWeakProjectionForScope()`, paired with an additive covering index on `sentence_pair_stats(scope_id, stat_kind, sentence_count)` and an O(1) empty-scope early return.
+- **Strict `syncVisible` isolation & batched degree recomputation:** `syncVisible: false` (every governed engine write) never reads or mutates `relations`, `entities`, or `entity_degrees`, preserving existing legacy Auto-KG graphs immediately on upgrade with no destructive migration required. When `syncVisible: true` updates visible relations, per-row `COUNT(*)` degree updates are replaced by a single batched `UNION ALL` + `GROUP BY` pass (`syncEntityDegreesBatch`) over the indexed endpoints, and legacy Auto-KG relations backed by `auto_entity_links` are protected from orphan sweeps.
+
+### Hermes Agent operator prompt/tool notes & compile+import preflight
+
+- **Supported sidecar seam for local routing notes (`$HERMES_HOME/cortex.json`):** operators can now set optional static `"prompt_note"` (appended after `SYSTEM_PROMPT_BLOCK` by `system_prompt_block()`), `"recall_tool_note"` (appended to `cortex_recall`'s description), and optional per-tool `"tool_notes"` in `$HERMES_HOME/cortex.json` (≤ 600 chars each, zero new `CORTEX_*` environment variables, panel-supported in `config_schema.py`, static/cache-stable, and byte-identical to defaults when absent) instead of patching `__init__.py`.
+- **`py_compile` + import preflight in `cortex install hermes` & npm tarball bundling:** `cortex install hermes` now bundles the Hermes provider files inside `@mocaos/cortex`, compiles every installed `.py` file under `$HERMES_HOME/plugins/cortex/` with `py_compile` (into a temporary directory so no `__pycache__` is left behind), imports the package and sibling modules, prints the exact first `SyntaxError: <file>:<line>: <msg>` on failure, and exits non-zero.
+- **Troubleshooting for misreported `Plugin: NOT installed ✗`:** documented in the Hermes adapter README, harness wiring guide and Hermes skill that syntax/import failures inside `$HERMES_HOME/plugins/cortex/*.py` cause `hermes memory status` to report `NOT installed` even when all files exist, along with `python3 -m py_compile ~/.hermes/plugins/cortex/*.py` and `cortex doctor --harness hermes`.
+
+### Diagnostics, resolved core versions & operational scale labels
+
+- **Resolved `@mocaos/cortex-core` version & prefix drift detection in `cortex doctor`:** `@mocaos/cortex-core` now exports `CORTEX_CORE_VERSION`, and `cortex doctor` (both text and `--json`) prints `versions: { cli, core, corePath, prefixCoreVersion, versionDrift }`, warning operators when a nested `@mocaos/cortex/node_modules/@mocaos/cortex-core` shadows an older top-level `@mocaos/cortex-core` on the same npm prefix.
+- **Hermes harness check in `cortex doctor` (`--harness hermes`):** `cortex doctor` now accepts `--harness hermes` (and auto-checks Hermes whenever `$HERMES_HOME/plugins/cortex` is present), reporting content-free `harnesses.hermes = { installed, compiles, imports, version, pluginDir, sidecar, detail, error }` and failing with exact `file:line` diagnostics and recovery commands if any installed provider file cannot compile or import.
+- **Tier labels on scale receipts:** labeled the 60k–250k sub-second operational scale receipts explicitly as **Tier A zero-model** (hash embedder, no remote model roles) and added Tier C/D latency/memory expectations in the operational benchmark guide.
+
+---
+
 ## December 26, 2026 (v2.3.0)
 
-**Release [`v2.3.0`](https://github.com/mocaOS/cortex-app/releases/tag/v2.3.0)** — correction-aware agent recall, sub-second 60k–250k scale, opt-in offline local ONNX hybrid reranking, lossless long-transcript sufficiency verification, expanded zero-dependency Python SDK, and multi-harness continuity:
+**Release [`v2.3.0`](https://github.com/mocaOS/cortex-app/releases/tag/v2.3.0)** — correction-aware agent recall, sub-second Tier A 60k–250k scale, opt-in offline local ONNX hybrid reranking, lossless long-transcript sufficiency verification, expanded zero-dependency Python SDK, and multi-harness continuity:
 
 ### Correction-aware recall, honest abstention & coding-agent accuracy
 
@@ -21,7 +45,7 @@ All notable changes to Cortex are documented here, organized by date.
 
 - **Lazy per-scope startup & streaming SQLite hydration:** eliminated eager constructor prewarm and forwarded native `Statement.iterate()` on both `bun:sqlite` and `node:sqlite`, streaming per-scope lexical and vector caches on demand into a compact typed-array `MemoryFtsIndex` and zero-object flat-slab `ScopedVectorIndex` (`buildScopedVectorIndexFromRawBlobs`).
 - **Bounded long-running daemon caches:** replaced per-row lazy hydration closures with shared prototypes backed by a bounded `2,048`-entry full-row LRU and capped `evidencePlaintextCache` at `4,096` entries / `16 MiB`, preventing heap creep across long-running workloads while preserving zero SQLite writes on read (`total_changes() === 0`).
-- **Multi-process operational scale receipts:** verified across 5 independent processes with active churn and `VACUUM INTO` restore parity:
+- **Multi-process operational scale receipts (Tier A zero-model — built-in hash embedder, no remote embedder/reranker/LLM):** verified across 5 independent processes with active churn and `VACUUM INTO` restore parity (Tier C/D deployments with 2048-d remote embeddings, GPU/proxy rerankers, and LLM graph escalation carry additional model-role latency and memory; see [Self-hosting operations](/benchmarks/operations)):
   - **60k evidence / 160k beliefs (`8` scopes, `1 GB` DB):** store open **6.7 ms** (down from 704 ms), median cold recall **955 ms** (down from 43,000 ms, **45×** faster), warm recall **p50 38.3 ms / p95 73.8 ms**, single-scope RSS **392 MB** (down from 9,317 MB, **23×** lower), all-8-scope cold RSS **1,338 MB** (`1,091 MB` post-GC), `8/8` churn fresh hits with `0` stale hits, and `8/8` restore parity.
   - **100k evidence / 250k beliefs (`16` scopes, `1.73 GB` DB):** store open **7.7 ms**, median cold recall **916 ms**, warm recall **p50 42.3 ms / p95 83.5 ms**, and **1,206 MB** steady RSS across 8 hot scopes.
 

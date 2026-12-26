@@ -1188,7 +1188,7 @@ export function buildAbstentionManifest(options: BuildAbstentionManifestOptions)
   const body = buildBenchmarkManifest({
     gitCommit: options.gitCommit,
     gitDirty: options.gitDirty ?? false,
-    cortexVersion: options.cortexVersion ?? "2.3.0",
+    cortexVersion: options.cortexVersion ?? "2.3.1",
     executedAt: options.executedAt ?? run.generatedAt,
     profile: options.profile ?? "reproduce",
     status,

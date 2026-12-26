@@ -956,12 +956,12 @@ describe("wave31 /v1/skills/compile", () => {
           scope: runtime.scopeId,
           name: "Wave31 Skill",
           description: "Compiled from signed evidence so every rule cites its provenance.",
-          version: "2.3.0",
+          version: "2.3.1",
         }).toString(),
     );
     expect(compiled.status).toBe(200);
     const artifact = compiled.json.artifact as Json;
-    expect(artifact.version).toBe("2.3.0");
+    expect(artifact.version).toBe("2.3.1");
     expect(artifact.counts.rules).toBe(1);
     expect(artifact.rules[0].beliefId).toBe(belief.id);
     expect(artifact.provenance.evidenceIds).toContain(evidence.id);
@@ -1177,7 +1177,7 @@ describe("wave31 CLI wiring", () => {
       "--name",
       "Wave31 CLI Skill",
       "--skill-version",
-      "2.3.0",
+      "2.3.1",
       "--include-contested",
       "--json",
     ]);
@@ -1185,7 +1185,7 @@ describe("wave31 CLI wiring", () => {
     const compiledData = JSON.parse(compiled.stdout.trim()) as Json;
     expect(compiledData.command).toBe("compile-skill");
     const artifact = compiledData.artifact as Json;
-    expect(artifact.version).toBe("2.3.0");
+    expect(artifact.version).toBe("2.3.1");
     expect(artifact.counts.rules).toBeGreaterThan(0);
 
     // `--check` accepts the exact `--json` output envelope.

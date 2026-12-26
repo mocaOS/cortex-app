@@ -371,7 +371,7 @@ A plain `threading.Thread` starts with empty contextvars and silently writes to 
 
 ```yaml
 name: cortex
-version: 2.3.0
+version: 2.3.1
 description: >-
   Cortex v2 institutional memory for Hermes Agent — accountable, evidence-first
   recall with standing and citations, fail-closed pre-compress checkpoints that
@@ -409,7 +409,7 @@ pre_compress_checkpoint_api_version: 2
 python_dependencies: []
 ```
 
-Zero-warning Hermes v1.0.7 schema: `version: 2.3.0`; `capabilities: []` is a **list** (the old descriptive ids triggered "unknown capability … ignoring"); `hooks:` carries the 8 `MemoryProvider` lifecycle methods and there is **no** `provides_hooks:` (Hermes v1.0.7 warns on it for a memory provider); the 5 tools live under `provides_tools:`; `pre_compress_checkpoint_api_version: 2`; `python_dependencies: []`. The sibling `plugin-catalog-entry.yaml` uses the Hermes v1.0.7 catalog mapping: `repo`/`sha` (not `repository`/`commit`), `tier: community`, `readme: true`, and a `capabilities` mapping (`provides_tools`, `provides_hooks: []`, `provides_middleware: []`, `requires_env`) mirroring what actually registers.
+Zero-warning Hermes v1.0.7 schema: `version: 2.3.1`; `capabilities: []` is a **list** (the old descriptive ids triggered "unknown capability … ignoring"); `hooks:` carries the 8 `MemoryProvider` lifecycle methods and there is **no** `provides_hooks:` (Hermes v1.0.7 warns on it for a memory provider); the 5 tools live under `provides_tools:`; `pre_compress_checkpoint_api_version: 2`; `python_dependencies: []`. The sibling `plugin-catalog-entry.yaml` uses the Hermes v1.0.7 catalog mapping: `repo`/`sha` (not `repository`/`commit`), `tier: community`, `readme: true`, and a `capabilities` mapping (`provides_tools`, `provides_hooks: []`, `provides_middleware: []`, `requires_env`) mirroring what actually registers.
 
 ### 4.7 Catalog submission checklist
 
@@ -580,7 +580,7 @@ CI jobs: `manifest` idempotency, TypeScript typecheck + workspace tests, Python 
 - **Build and migrate:** `vibecode`, `cortex-design`, `migrate-v1`.
 - **Dropped (v1 only):** `apps`, `x402`, `trainings`, `videogen` — removed from the catalogue, so the manifest ships strictly the 16 active skills, `totals.archived` stays `0` and there is no `skills/archive/` directory.
 
-Every active skill carries `name`, a semver `version` (e.g. `"2.3.0"` on the core/Hermes skills), `description`, `category`, `status: "active"` — no exceptions; the manifest gate enforces it.
+Every active skill carries `name`, a semver `version` (e.g. `"2.3.1"` on the core/Hermes skills), `description`, `category`, `status: "active"` — no exceptions; the manifest gate enforces it.
 
 ### 9.5 Decommission
 

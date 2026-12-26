@@ -2096,7 +2096,7 @@ describe("w54 real loopback continuity E2E (Pi + Hermes + SQLite)", () => {
       if (url.pathname === "/health" && request.method === "GET") {
         send(200, {
           ok: true,
-          version: "2.3.0",
+          version: "2.3.1",
           capabilities: {
             tier: "basic",
             tierLabel: "Basic",

@@ -31,7 +31,7 @@ export const skills: Skill[] = [
     slug: "cortex",
     name: "cortex",
     description: "Use Cortex to answer “what did we decide?”, resume a handoff, trace a dependency, or remember, correct or forget project knowledge. Use for cited answers from a connected Cortex store and for Cortex setup or tier advice.",
-    version: "2.3.0",
+    version: "2.3.1",
     category: "core",
     status: "active",
     entry: "/cortex/SKILL.md",
@@ -41,7 +41,7 @@ export const skills: Skill[] = [
     slug: "mcp",
     name: "mcp",
     description: "Connect an MCP client to Cortex or debug tool discovery, compact responses, transport, arguments and permissions. Use for stdio, daemon or hub HTTP, including older clients with a different tool list.",
-    version: "2.3.0",
+    version: "2.3.1",
     category: "core",
     status: "active",
     entry: "/mcp/SKILL.md",
@@ -50,8 +50,8 @@ export const skills: Skill[] = [
   {
     slug: "setup",
     name: "setup",
-    description: "Install and operate Cortex v2.3.0 locally — npx init, health/verify and incremental audit, scoped recall, Linux systemd and macOS launchd services, harness wiring, sources, the four-rung ladder with three tier lights and optional Vision, Vision triage, durable jobs, backup/restore, hub mode and troubleshooting.",
-    version: "2.3.0",
+    description: "Install and operate Cortex v2.3.1 locally — npx init, health/verify and incremental audit, scoped recall, Linux systemd and macOS launchd services, harness wiring, sources, the four-rung ladder with three tier lights and optional Vision, Vision triage, durable jobs, backup/restore, hub mode and troubleshooting.",
+    version: "2.3.1",
     category: "core",
     status: "active",
     entry: "/setup/SKILL.md",
@@ -111,7 +111,7 @@ export const skills: Skill[] = [
     slug: "hermes",
     name: "hermes",
     description: "Install and operate Cortex for Hermes Agent v1.0.7 — the native five-tool MemoryProvider, the cortex install self-service path, the hermes cortex CLI, multi-scope recall with citations, fail-closed checkpoints, and pairing with the canonical MCP server.",
-    version: "2.3.0",
+    version: "2.3.1",
     category: "harnesses",
     status: "active",
     entry: "/hermes/SKILL.md",
@@ -171,10 +171,10 @@ export const skills: Skill[] = [
 
 export const catalogueMeta = {
   manifestVersion: MANIFEST_VERSION,
-  rootVersion: "2.3.0",
+  rootVersion: "2.3.1",
   active: 16,
   files: 17,
-  bytes: 255936,
+  bytes: 256266,
 } as const;
 
 export const skillCounts = {
