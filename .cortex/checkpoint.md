@@ -1,3 +1,28 @@
+# Run checkpoint — Release v2.3.2 (2026-12-26)
+
+- **Status:** VERIFIED & PR OPEN (`release/v2.3.2` -> `main`) — fixes post-write 68–76 s blocking `MemoryFtsIndex` rebuilds reported after `v2.3.1` deployment on a 60k-evidence / 160k-belief Tier D store.
+- **Changes:**
+  - **Core (`packages/core/src/{p70-memory-fts.ts,p80-scope-epoch-lru.ts,gateway.ts,engine.ts,types.ts,multi-scope.ts}`):**
+    - Added incremental overlay (`upsertDocument`, `removeDocument`, `hasDocument`, `deltaCount`, `shouldCompact`) to `MemoryFtsIndex` + atomic commit/rollback `FtsMutationListener` on `WriteGateway` (`insertEvidenceFts`, `insertBeliefFts`, `deleteEvidenceFts`, `deleteBeliefFts`, `clearIndexes`). Governed writes update warm `MemoryFtsIndex` in < 1 ms; rolled-back transactions never mutate memory; external/raw-SQL writes remain caught by `scope_change_epochs` + `PRAGMA data_version`.
+    - Keyed `scopedMemoryFtsEpoch(scopeId, table)` strictly on each table's own `scope_change_epochs` (`evidence` vs `beliefs`) so evidence writes never invalidate 160k-row `belief_fts`, and fixed unscoped `noteScopeWrite()` wipes in `forget({ evidenceId })`, `recordEvidenceBatch()`, and `assertBeliefBatch()`.
+    - Added cooperative `buildScopedMemoryFtsIndexChunked()` (keyset chunks, 8 ms event-loop slices, `AbortSignal`, zero SQLite writes); large scopes (`> 4,000` rows) serve cold recalls immediately via SQLite FTS5 (no `/health` freeze, no 60 s `deadline_exceeded` `nothing_known`) while building `MemoryFtsIndex` off-loop and replaying concurrent writes.
+    - Extended `prewarmScope()` (`--warmup`) to also warm `loadScopeEntityDictionary()` (write path) and cooperatively warm large-scope `evidence_fts` / `belief_fts`.
+    - Added additive `ftsIndexBuildMs` and `ftsIndexState` (`"warm" | "building" | "sqlite_fallback"`) to `RecallPhaseStats` (`types.ts`, `multi-scope.ts`, `openapi.yaml`).
+  - **CLI & Hermes (`packages/cli/src/daemon-client.ts`, `packages/adapters/hermes/cli.py`):**
+    - Relaxed `DEFAULT_HEALTH_TIMEOUT_MS` `500 -> 2,000 ms` (`DEFAULT_LOCK_HEALTH_TIMEOUT_MS` `1,500 -> 3,000 ms`) with one short-backoff retry on timeout (ECONNREFUSED still fails fast), distinguishing `daemon busy / timed out` (`busy: true`) from stopped daemon.
+  - **Release smoke (`scripts/release/lib.ts`):**
+    - Added `isolatedSmokeEnv()` stripping all ambient `CORTEX_*` vars + pinning `HOME` to the disposable consumer dir + `--local` on CLI smoke steps + explicit isolated-target reporting so `pack-and-smoke.ts` never touches a live self-hosted daemon.
+  - **Docs:** Consolidated `v2.3.1` + `v2.3.2` into one clean `## December 26, 2026 (v2.3.2)` entry in `apps/docs/pages/changelog.mdx` and documented `ftsIndexBuildMs` / `ftsIndexState` in `benchmarks/operations.mdx` + `openapi.yaml`.
+- **Verification gates (all PASS on v2.3.2):**
+  - `bun run typecheck`: `0` errors
+  - `packages/{core,mcp,sdk,cli}/test` + `scripts/release/test` (`426` files): **`5,860` pass / `1` skip / `0` fail** (`92,987` assertions)
+  - `bun run test:conformance`: **`37/37`** · `bun run test:e2e`: **`172/172`**
+  - `bun run test:py`: **`900/900` OK** · `bun run test:hermes-onboarding`: **`71/71` OK**
+  - `validate-docs`: **`1,037/1,037`** (`validate-docs.test.mjs`: **`37/37`**) · `build-manifest.mjs --check`: synced · `p71-license-audit`: `ok: true`
+  - `scripts/release/pack-and-smoke.ts` (tested with poisoned `CORTEX_URL=http://127.0.0.1:1 CORTEX_SCOPE=scope:poisoned CORTEX_API_KEY=bad_key`): **PASS** (5 tarballs, Node v22.22.3 + Bun 1.2.22)
+
+---
+
 # Run checkpoint — Release v2.3.1 (2026-12-26)
 
 - **Status:** VERIFIED & RELEASED (`v2.3.1`) — addresses Hermes self-host production feedback on upgraded 60k-evidence / 1M-relation Tier D stores.
