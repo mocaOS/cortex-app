@@ -36,6 +36,7 @@
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -2135,7 +2136,9 @@ function toRecallDiagnostics(input: {
 export async function runRouteParityProbe(
   options: RunRouteParityProbeOptions = {},
 ): Promise<ProbeReport> {
-  const tmpRoot = options.tmpRoot ?? "/tmp/opencode";
+  const defaultTmpRoot =
+    process.env.TMPDIR?.trim() || (existsSync("/tmp/opencode") ? "/tmp/opencode" : tmpdir());
+  const tmpRoot = options.tmpRoot ?? defaultTmpRoot;
   mkdirSync(tmpRoot, { recursive: true });
   const root = mkdtempSync(join(tmpRoot, "cortex-route-parity-"));
   const home = join(root, "home");

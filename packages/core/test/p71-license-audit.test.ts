@@ -5,7 +5,8 @@
  */
 
 import { afterAll, describe, expect, test } from "bun:test";
-import { mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 
 import {
@@ -24,7 +25,9 @@ import {
 import { ONNX_EMBEDDER_PRESETS } from "../src/onnx-embedder.ts";
 import { ONNX_RERANKER_PRESETS } from "../src/cpu-reranker.ts";
 
-const SCRATCH = join("/tmp/opencode", `p71-license-audit-test-${process.pid}`);
+const DEFAULT_TMP_ROOT =
+  process.env.TMPDIR?.trim() || (existsSync("/tmp/opencode") ? "/tmp/opencode" : tmpdir());
+const SCRATCH = join(DEFAULT_TMP_ROOT, `p71-license-audit-test-${process.pid}`);
 const ROOTS: string[] = [];
 let caseNumber = 0;
 
