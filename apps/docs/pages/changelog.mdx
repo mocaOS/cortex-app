@@ -7,6 +7,24 @@ All notable changes to Cortex are documented here, organized by date.
 
 ---
 
+## December 27, 2026 (v2.3.3)
+
+**Release [`v2.3.3`](https://github.com/mocaOS/cortex-app/releases/tag/v2.3.3)** — eliminates the remaining post-write 60–73 s recall stall on large self-hosted stores (60k+ evidence / 160k+ beliefs), fixes an O(N²) FTS5 virtual-table scan that prevented background FTS builds from reaching `warm`, adds `lexicalCorpus` recall phase telemetry, and adds an unbudgeted deadline safety net so default recalls never discard verified hits for `nothing_known`:
+
+### Cost-gated & incremental `lexicalCorpus` and `lexicalAverageWeightedLength`
+
+- **Evidence-table-only epoch isolation:** keyed `lexicalCorpusCache`, `lexicalAvgLengthCache`, and `lexicalDocumentCache` strictly on the evidence-table epoch (`evidence_fts`) instead of the scope-wide visibility watermark, so belief assertions and entity writes never invalidate evidence lexical caches.
+- **Sub-millisecond incremental maintenance & large-scope cost gate:** added O(doc) incremental updates to `lexicalAvgLengthCache` and `lexicalCorpusCache` (with a lazy char-gram overlay for `lexicalCharLeg`) on committed `evidence_fts` writes for medium scopes (`256–15,000` docs), cost-gated full-corpus in-memory `lexicalCorpus` builds above `15,000` documents (`64 MiB` raw text cap), and bounded cold `lexicalAverageWeightedLength` sampling to `512` rows (`< 2 ms`) above `15,000` documents — eliminating 60–73 s event-loop freezes, `/health` blackouts, and multi-GB heap churn on 60k–250k stores while keeping fielded BM25+ candidate rescoring, O(1) in-memory DF lookups, and full dense/reranker/graph recall intact.
+- **Recall phase telemetry & `--warmup` parity:** added optional `lexicalCorpusBuildMs` and `lexicalCorpusState` (`"warm" | "built" | "skipped_large_scope" | "ineligible"`) to `RecallStats.phases` (`RecallPhaseStats` and OpenAPI) and warmed `lexicalAverageWeightedLength` inside `prewarmScope()` (`--warmup`).
+
+### O(N) shadow-table background FTS builds & unbudgeted deadline safety net
+
+- **O(N) shadow-table keyset seeks for `buildScopedMemoryFtsIndexChunked()`:** switched cooperative background FTS builds from SQLite FTS5 virtual-table `WHERE rowid > ?` pagination (which scanned linearly from rowid 1 on every chunk — O(N²) across 160k rows) to O(log N) `INTEGER PRIMARY KEY` seeks on `${table}_content` (`WHERE id > ? ORDER BY id ASC LIMIT ?`), cutting 60k–160k background builds from tens of minutes to seconds so `ftsIndexState` reaches `"warm"` reliably on Node 22 and Bun while keeping `/health` responsive.
+- **Epoch preservation across governed non-FTS transactions:** updated `WriteGateway.transaction()` to notify the FTS commit listener on every committed transaction (even when zero FTS rows changed) so governed non-FTS updates (such as belief standing/metadata or evidence archive status updates) advance warm `MemoryFtsIndex` and lexical epochs instead of triggering needless rebuilds.
+- **Unbudgeted recall deadline safety net:** when a caller omits an explicit `deadlineMs`, `budget`, or `signal` and a default recall still crosses the 60 s soft safety ceiling, Cortex now preserves already-verified completed results or FTS5 fallback candidates with `status: "ok"`, `degraded: true`, `incompleteReason: "deadline_exceeded"`, and honest `stats.elapsedMs` rather than discarding them for an empty `nothing_known` response. Callers that pass an explicit `deadlineMs`, `budget`, or `signal` keep strict degraded abstention unchanged.
+
+---
+
 ## December 26, 2026 (v2.3.2)
 
 **Release [`v2.3.2`](https://github.com/mocaOS/cortex-app/releases/tag/v2.3.2)** — bundles today's `v2.3.1` → `v2.3.2` self-hosting production hardening: eliminates post-write FTS rebuild stalls with atomic incremental `MemoryFtsIndex` maintenance and off-event-loop chunked building, fixes an evidence-write event-loop hang on large upgraded stores with legacy Auto-KG relations, adds a sidecar prompt/tool-note seam and compile+import preflight for the Hermes Agent provider, extends `--warmup` and CLI `/health` probes, adds resolved core version + Hermes checks to `cortex doctor`, and isolates the release-gate CLI smoke from live daemons:
