@@ -37,6 +37,13 @@
  */
 
 import { normalizeValueText } from "./crypto.ts";
+import {
+  BoundedAliasIndex,
+  damerauLevenshteinDistance,
+  matchConservativeAliasOrTypo,
+  type AliasMatchChannel,
+  type AliasResolvableEntity,
+} from "./p60-alias-resolution.ts";
 
 // ---------------------------------------------------------------------------
 // 1. Shannon entropy and the fuzzy-eligibility gate
@@ -532,6 +539,12 @@ export const DEFAULT_AMBIGUOUS_JACCARD_FLOOR = 0.65;
 export const DEFAULT_MAX_AMBIGUOUS_PER_INCOMING = 3;
 
 export interface EntityResolutionOptions {
+  /** Window for the overflow-safe conservative alias index. Default `5000`. */
+  aliasWindowSize?: number;
+  /** Deterministic cap on alias candidates per lookup. Default `256`. */
+  maxAliasCandidatesPerLookup?: number;
+  /** Disable the conservative alias/typo fallback channel (default enabled). */
+  conservativeAliases?: boolean;
   /** Jaccard at or above which a pair merges without an LLM. Default `0.9`. */
   lshJaccardThreshold?: number;
   /**
@@ -571,7 +584,8 @@ export type AmbiguousReason =
   | "kind_incompatible"
   | "moderate_jaccard"
   | "embedding_similarity"
-  | "multiple_lsh_winners";
+  | "multiple_lsh_winners"
+  | "multiple_alias_winners";
 
 /** A deterministic merge: one incoming id ↦ one existing id. */
 export interface ExactMatch {
@@ -597,6 +611,26 @@ export interface LshAutoMerge {
   jaccard: number;
   /** How many of the 4 LSH bands the two signatures shared. */
   sharedBands: number;
+  /** Conservative alias channel when the merge came from the alias fallback. */
+  aliasChannel?: AliasMatchChannel;
+  /** Conservative alias match score when `aliasChannel` is present. */
+  aliasScore?: number;
+}
+
+/**
+ * A deterministic conservative alias/typo merge from the Wave 60 fallback
+ * channel (`matchConservativeAliasOrTypo`). Kept separate from
+ * {@link LshAutoMerge} so pre-alias callers that inspect LSH merges keep the
+ * exact historic shape while the alias channel remains auditable.
+ */
+export interface AliasAutoMerge {
+  incomingId: string;
+  existingId: string;
+  channel: AliasMatchChannel;
+  score: number;
+  matchedValue: string;
+  identityKey?: string;
+  editDistance?: number;
 }
 
 /** A pair the deterministic channels cannot settle; ask an LLM or a human. */
@@ -621,6 +655,8 @@ export interface EntityResolutionStats {
   existingCount: number;
   exactMatches: number;
   lshAutoMerges: number;
+  aliasMerges: number;
+  aliasLookups: number;
   ambiguousPairs: number;
   novelEntities: number;
   /** Existing entities that cleared the entropy gate and entered the LSH index. */
@@ -641,6 +677,7 @@ export interface EntityResolutionStats {
 export interface EntityResolutionResult {
   exactMatches: ExactMatch[];
   lshAutoMerges: LshAutoMerge[];
+  aliasMerges: AliasAutoMerge[];
   ambiguousPairs: AmbiguousPair[];
   /**
    * Ids of incoming entities with no deterministic and no ambiguous match.
@@ -771,6 +808,12 @@ export interface EntityBlockingIndexOptions {
   identityKeys?: readonly string[];
   /** Sign-bit shortlist width before exact cosine. Default `32`. */
   vectorShortlistSize?: number;
+  /** Window for the overflow-safe conservative alias index. Default `5000`. */
+  aliasWindowSize?: number;
+  /** Deterministic cap on alias candidates per lookup. Default `256`. */
+  maxAliasCandidatesPerLookup?: number;
+  /** Skip ultra-common alias blocking buckets above this size. */
+  maxAliasBlockBucketSize?: number;
 }
 
 export interface EntityIdentityHit {
@@ -832,6 +875,10 @@ export class EntityBlockingIndex {
   private readonly fuzzyFeaturesById = new Map<string, Set<string>>();
   private readonly embeddingIds: string[] = [];
   private readonly embeddingBits: Uint32Array[] = [];
+  private readonly aliasWindowSize: number | undefined;
+  private readonly maxAliasCandidatesPerLookup: number;
+  private readonly maxAliasBlockBucketSize: number;
+  private aliasIndex: BoundedAliasIndex | undefined;
   private fuzzyEligibleCount = 0;
 
   constructor(
@@ -846,6 +893,12 @@ export class EntityBlockingIndex {
     this.vectorShortlistSize = Number.isFinite(requestedShortlist)
       ? Math.max(1, Math.trunc(requestedShortlist))
       : DEFAULT_VECTOR_SHORTLIST_SIZE;
+    this.aliasWindowSize = options.aliasWindowSize;
+    this.maxAliasCandidatesPerLookup = options.maxAliasCandidatesPerLookup ?? 32;
+    this.maxAliasBlockBucketSize = options.maxAliasBlockBucketSize ?? 512;
+    this.allowedIdentityKeys = new Set(
+      (options.identityKeys ?? DEFAULT_IDENTITY_KEYS).map(normalizeIdentityKey),
+    );
     for (const entity of existing) this.add(entity);
   }
 
@@ -879,6 +932,7 @@ export class EntityBlockingIndex {
   add(entity: EntityCandidate): boolean {
     if (this.entityById.has(entity.id)) return false;
     this.entityById.set(entity.id, entity);
+    if (this.aliasIndex !== undefined) this.aliasIndex.add(entity as AliasResolvableEntity);
 
     const primaryNormalized = normalizeValueText(entity.name);
     for (const [key, value] of identityEntries(entity, this.allowedIdentityKeys)) {
@@ -1057,6 +1111,38 @@ export class EntityBlockingIndex {
     }
     return shortlist;
   }
+
+  /**
+   * Conservative alias/typo candidates for one incoming entity, including
+   * entries beyond the newest-first window via the overflow-safe alias index.
+   */
+  lookupAliasCandidates(entity: EntityCandidate): EntityCandidate[] {
+    if (this.aliasIndex === undefined) {
+      this.aliasIndex = new BoundedAliasIndex(this.values(), {
+        ...(this.aliasWindowSize !== undefined ? { windowSize: this.aliasWindowSize } : {}),
+        maxCandidatesPerLookup: this.maxAliasCandidatesPerLookup,
+        maxBlockBucketSize: this.maxAliasBlockBucketSize,
+        identityKeys: [...this.allowedIdentityKeys],
+      });
+    }
+    const lookup = this.aliasIndex.lookup(entity as AliasResolvableEntity, entity.id);
+    const out: EntityCandidate[] = [];
+    for (const id of lookup.candidateIds) {
+      const indexed = this.entityById.get(id);
+      if (indexed) {
+        out.push(indexed);
+        continue;
+      }
+      const alias = this.aliasIndex.get(id) as EntityCandidate | undefined;
+      if (alias) out.push(alias);
+    }
+    return out;
+  }
+
+  /** Snapshot of all indexed candidates in insertion order. */
+  values(): EntityCandidate[] {
+    return [...this.entityById.values()];
+  }
 }
 
 function pushIndex(index: Map<string, string[]>, key: string, id: string): void {
@@ -1084,6 +1170,8 @@ export function resolveEntityCandidates(
   const index = buildEntityBlockingIndex(existing, {
     identityKeys: options.identityKeys,
     vectorShortlistSize: options.vectorShortlistSize,
+    aliasWindowSize: options.aliasWindowSize,
+    maxAliasCandidatesPerLookup: options.maxAliasCandidatesPerLookup,
   });
   return resolveWithIndex(incoming, index, options, existing.length, 1);
 }
@@ -1114,6 +1202,165 @@ export function resolveEntityCandidatesWithIndex(
  * order, and every per-entity ranking breaks ties on id, so two calls with the
  * same arrays produce deeply equal results.
  */
+const ALIAS_LEGAL_SUFFIXES: ReadonlySet<string> = new Set([
+  "ag",
+  "aktiengesellschaft",
+  "as",
+  "bv",
+  "co",
+  "company",
+  "corp",
+  "corporation",
+  "gmbh",
+  "incorporated",
+  "inc",
+  "kg",
+  "limited",
+  "llc",
+  "llp",
+  "lp",
+  "ltd",
+  "nv",
+  "oy",
+  "plc",
+  "pte",
+  "pty",
+  "sa",
+  "sas",
+  "spa",
+  "srl",
+  "ug",
+]);
+
+const ALIAS_ACRONYM_STOPWORDS: ReadonlySet<string> = new Set([
+  "a", "an", "and", "da", "de", "del", "den", "der", "do", "e", "for", "la", "of", "the", "van", "von", "y",
+]);
+
+function aliasSurfaces(entity: AliasResolvableEntity): string[][] {
+  const out: string[][] = [];
+  const seen = new Set<string>();
+  const add = (value: string): void => {
+    const normalized = normalizeValueText(value);
+    if (normalized.length === 0 || seen.has(normalized)) return;
+    seen.add(normalized);
+    out.push(normalized.split(" ").filter((token) => token.length > 0));
+  };
+  if (typeof entity.name === "string") add(entity.name);
+  for (const alias of entity.aliases ?? []) if (typeof alias === "string") add(alias);
+  return out;
+}
+
+function stripAliasLegalSuffix(tokens: readonly string[]): string[] {
+  const out = [...tokens];
+  while (out.length > 1 && ALIAS_LEGAL_SUFFIXES.has(out[out.length - 1] ?? "")) out.pop();
+  return out;
+}
+
+function isAliasPluralEquivalent(a: string, b: string): boolean {
+  if (a === b) return false;
+  const [short, long] = a.length <= b.length ? [a, b] : [b, a];
+  if (short.length < 3) return false;
+  if (long === `${short}s`) return true;
+  if (short.endsWith("y") && long === `${short.slice(0, -1)}ies`) return true;
+  if (short.endsWith("x") && long === `${short}es`) return true;
+  return false;
+}
+
+function aliasAcronym(tokens: readonly string[]): string | undefined {
+  if (tokens.length < 2) return undefined;
+  const significant = tokens.filter((token) => token.length > 0 && !ALIAS_ACRONYM_STOPWORDS.has(token));
+  const source = significant.length >= 2 ? significant : tokens;
+  if (source.length < 2) return undefined;
+  let out = "";
+  for (const token of source) out += token.charAt(0);
+  return out.length >= 3 ? out : undefined;
+}
+
+/** Cheap necessary-condition prefilter before the conservative p60 matcher. */
+function likelyConservativeAlias(
+  existing: AliasResolvableEntity,
+  incoming: AliasResolvableEntity,
+): boolean {
+  if (
+    existing.identityProperties &&
+    incoming.identityProperties &&
+    Object.keys(existing.identityProperties).length > 0 &&
+    Object.keys(incoming.identityProperties).length > 0
+  ) {
+    return true;
+  }
+  const leftSurfaces = aliasSurfaces(existing);
+  const rightSurfaces = aliasSurfaces(incoming);
+  if (leftSurfaces.length === 0 || rightSurfaces.length === 0) return false;
+  for (const rawLeft of leftSurfaces) {
+    for (const rawRight of rightSurfaces) {
+      if (
+        rawLeft.length === rawRight.length &&
+        rawLeft.every((token, index) => token === rawRight[index])
+      ) {
+        return true;
+      }
+      const left = stripAliasLegalSuffix(rawLeft);
+      const right = stripAliasLegalSuffix(rawRight);
+      if (left.length === 1 && right.length >= 2) {
+        const acronym = aliasAcronym(right);
+        if (acronym && left[0] === acronym) return true;
+      }
+      if (right.length === 1 && left.length >= 2) {
+        const acronym = aliasAcronym(left);
+        if (acronym && right[0] === acronym) return true;
+      }
+      if (left.length !== right.length) continue;
+      let exactCount = 0;
+      let changedCount = 0;
+      let possible = true;
+      for (let index = 0; index < left.length; index += 1) {
+        const tokenA = left[index] ?? "";
+        const tokenB = right[index] ?? "";
+        if (tokenA === tokenB) {
+          exactCount += 1;
+          continue;
+        }
+        if (isAliasPluralEquivalent(tokenA, tokenB)) {
+          changedCount += 1;
+          continue;
+        }
+        const minLength = Math.min(tokenA.length, tokenB.length);
+        const maxLength = Math.max(tokenA.length, tokenB.length);
+        if (minLength < 5) {
+          possible = false;
+          break;
+        }
+        let prefix = 0;
+        while (prefix < minLength && tokenA.charCodeAt(prefix) === tokenB.charCodeAt(prefix)) prefix += 1;
+        if (prefix < 2) {
+          possible = false;
+          break;
+        }
+        if (tokenA.charAt(tokenA.length - 1) !== tokenB.charAt(tokenB.length - 1)) {
+          possible = false;
+          break;
+        }
+        if (maxLength - minLength > 2) {
+          possible = false;
+          break;
+        }
+        const allowance = minLength >= 10 ? 2 : 1;
+        if (damerauLevenshteinDistance(tokenA, tokenB) > allowance) {
+          possible = false;
+          break;
+        }
+        changedCount += 1;
+      }
+      if (!possible) continue;
+      if (changedCount === 0) return true;
+      if (left.length >= 2 && exactCount < 1) continue;
+      return true;
+    }
+  }
+  return false;
+}
+
 function resolveWithIndex(
   incoming: readonly EntityCandidate[],
   index: EntityBlockingIndex,
@@ -1150,6 +1397,8 @@ function resolveWithIndex(
     existingCount,
     exactMatches: 0,
     lshAutoMerges: 0,
+    aliasMerges: 0,
+    aliasLookups: 0,
     ambiguousPairs: 0,
     novelEntities: 0,
     fuzzyEligibleExisting: index.fuzzyEligibleExisting,
@@ -1165,6 +1414,7 @@ function resolveWithIndex(
 
   const exactMatches: ExactMatch[] = [];
   const lshAutoMerges: LshAutoMerge[] = [];
+  const aliasMerges: AliasAutoMerge[] = [];
   const ambiguousPairs: AmbiguousPair[] = [];
   const novelEntities: string[] = [];
   const seenIncoming = new Set<string>();
@@ -1182,9 +1432,13 @@ function resolveWithIndex(
     // produced so far; `settle` is called before every channel exit and falls
     // back to `novelEntities` when the channel had nothing to emit (e.g. an
     // ambiguous cap of 0).
-    const emittedBefore = exactMatches.length + lshAutoMerges.length + ambiguousPairs.length;
+    const emittedBefore =
+      exactMatches.length + lshAutoMerges.length + aliasMerges.length + ambiguousPairs.length;
     const settle = (): void => {
-      if (exactMatches.length + lshAutoMerges.length + ambiguousPairs.length === emittedBefore) {
+      if (
+        exactMatches.length + lshAutoMerges.length + aliasMerges.length + ambiguousPairs.length ===
+        emittedBefore
+      ) {
         novelEntities.push(entity.id);
       }
     };
@@ -1433,13 +1687,87 @@ function resolveWithIndex(
     for (const merge of autoMerges) lshAutoMerges.push(merge);
     for (const pair of capped) pushAmbiguous(pair);
 
+    // --- Channel 4: conservative alias / typo fallback --------------------
+    // Runs only when the exact, identity, LSH and embedding channels produced
+    // no decision. Uses the overflow-safe index so older canonicals beyond the
+    // newest-first window remain reachable deterministically.
+    if (
+      options.conservativeAliases !== false &&
+      exactMatches.length + lshAutoMerges.length + aliasMerges.length + ambiguousPairs.length ===
+        emittedBefore
+    ) {
+      stats.aliasLookups += 1;
+      const aliasCandidates = index.lookupAliasCandidates(entity);
+      const aliasMatches: Array<{
+        existingId: string;
+        other: EntityCandidate;
+        channel: AliasMatchChannel;
+        score: number;
+        matchedValue: string;
+        identityKey?: string;
+        editDistance?: number;
+      }> = [];
+      for (const other of aliasCandidates) {
+        stats.nameComparisons += 1;
+        const otherAlias = other as AliasResolvableEntity;
+        const incomingAlias = entity as AliasResolvableEntity;
+        if (!likelyConservativeAlias(otherAlias, incomingAlias)) continue;
+        const match = matchConservativeAliasOrTypo(otherAlias, incomingAlias, {
+          ...(options.identityKeys !== undefined ? { identityKeys: options.identityKeys } : {}),
+        });
+        if (!match.matched) continue;
+        aliasMatches.push({
+          existingId: other.id,
+          other,
+          channel: match.channel ?? "exact_name",
+          score: match.score,
+          matchedValue: match.matchedValue,
+          ...(match.identityKey !== undefined ? { identityKey: match.identityKey } : {}),
+          ...(match.editDistance !== undefined ? { editDistance: match.editDistance } : {}),
+        });
+      }
+      if (aliasMatches.length > 0) {
+        stats.candidatesProcessed += aliasMatches.length;
+        aliasMatches.sort(
+          (left, right) =>
+            right.score - left.score ||
+            (left.existingId < right.existingId ? -1 : left.existingId > right.existingId ? 1 : 0),
+        );
+        const top = aliasMatches[0] as (typeof aliasMatches)[number];
+        const tied = aliasMatches.filter(
+          (entry) => Math.abs(entry.score - top.score) < 1e-9,
+        );
+        if (tied.length > 1) {
+          for (const entry of tied.slice(0, maxAmbiguous)) {
+            pushAmbiguous({
+              incomingId: entity.id,
+              existingId: entry.existingId,
+              score: round(entry.score),
+              reasons: ["multiple_alias_winners"],
+            });
+          }
+        } else {
+          aliasMerges.push({
+            incomingId: entity.id,
+            existingId: top.existingId,
+            channel: top.channel,
+            score: round(top.score),
+            matchedValue: top.matchedValue,
+            ...(top.identityKey !== undefined ? { identityKey: top.identityKey } : {}),
+            ...(top.editDistance !== undefined ? { editDistance: top.editDistance } : {}),
+          });
+        }
+      }
+    }
+
     settle();
   }
 
   stats.exactMatches = exactMatches.length;
   stats.lshAutoMerges = lshAutoMerges.length;
+  stats.aliasMerges = aliasMerges.length;
   stats.ambiguousPairs = ambiguousPairs.length;
   stats.novelEntities = novelEntities.length;
 
-  return { exactMatches, lshAutoMerges, ambiguousPairs, novelEntities, stats };
+  return { exactMatches, lshAutoMerges, aliasMerges, ambiguousPairs, novelEntities, stats };
 }

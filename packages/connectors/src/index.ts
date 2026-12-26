@@ -24,6 +24,8 @@ export * from "./notion.ts";
 export * from "./slack.ts";
 export * from "./s3.ts";
 export * from "./linear.ts";
+export * from "./p70-source-freshness.ts";
+export * from "./p77-sync-reconcile.ts";
 
 /**
  * SharePoint is re-exported by name, not by `export *`.

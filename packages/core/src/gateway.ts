@@ -10,6 +10,12 @@ import type { AutoEntityMention } from "./auto-graph.ts";
 import { bytesToUint32 } from "./embedder.ts";
 import type { InMemoryVectorIndex } from "./vector-index.ts";
 import { ensureScopeEpochTriggers } from "./scope-epochs.ts";
+import { ensureProjectedEdgeTables } from "./p60-edge-projection.ts";
+import { multilingualFtsContent } from "./p66-multilingual-tokenizer.ts";
+import {
+  ensureScaleFastpathIndexes,
+  type ScaleFastpathIndexReport,
+} from "./p70-scale-fastpath.ts";
 import {
   type AuditEntry,
   type AuditEntryType,
@@ -686,6 +692,14 @@ export class WriteGateway {
     return this.nowFn();
   }
 
+  /**
+   * Installs the additive Wave 70 scale covering/partial indexes through the
+   * shared fast-path helper. Idempotent; callable after `initSchema()`.
+   */
+  ensureScaleFastpathIndexes(): ScaleFastpathIndexReport {
+    return ensureScaleFastpathIndexes(this.db);
+  }
+
   initSchema(): void {
     if (this.schemaReady) return;
     this.db.exec(SCHEMA);
@@ -713,6 +727,12 @@ export class WriteGateway {
     this.ensureFtsTokenizer();
     // Additive, migration-safe indexes for databases created before Wave 7.
     this.ensureContestedSurfaceIndexes();
+    // Wave 60: strictly additive rebuildable graph projection tables/triggers.
+    try {
+      ensureProjectedEdgeTables(this.db);
+    } catch {
+      // Read-only or legacy handles keep the identical core schema semantics.
+    }
     this.schemaReady = true;
   }
 
@@ -1208,6 +1228,7 @@ export class WriteGateway {
   }
 
   insertEvidence(record: EvidenceRecord, ftsContent: string, persistMedia = true): void {
+    const searchableContent = multilingualFtsContent(ftsContent);
     this.run(
       `INSERT INTO evidence
        (id, scope_id, content_hash, content, source_uri, source_class, recorded_by, asserted_by,
@@ -1242,7 +1263,7 @@ export class WriteGateway {
     this.run("INSERT INTO evidence_fts (id, scope_id, content) VALUES (?, ?, ?)", [
       record.id,
       record.scopeId,
-      ftsContent,
+      searchableContent,
     ]);
   }
 
@@ -1321,7 +1342,7 @@ export class WriteGateway {
     this.run("INSERT INTO belief_fts (id, scope_id, content) VALUES (?, ?, ?)", [
       record.id,
       record.scopeId,
-      beliefFtsText(record.claimKey, record.content),
+      multilingualFtsContent(beliefFtsText(record.claimKey, record.content)),
     ]);
   }
 

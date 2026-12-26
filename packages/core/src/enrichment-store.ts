@@ -596,6 +596,7 @@ export function ensureEnrichmentSchema(db: DatabaseHandle): void {
     "evidence_context",
     "triple_vectors",
     "synonym_edges",
+    "subject_mentions",
   ]);
 }
 

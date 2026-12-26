@@ -36,6 +36,7 @@ export * from "./auto-graph.ts";
 export * from "./decompose.ts";
 export * from "./communities.ts";
 export * from "./temporal.ts";
+export * from "./conversation.ts";
 export * from "./engine.ts";
 export {
   queryGraphCore,
@@ -354,6 +355,24 @@ export * from "./value-claims.ts";
 // coverage (`predicate-scan.ts`). `export *` above already carries
 // `selectCoverageAwareHopWindow` from `hop-chain.ts`.
 export * from "./bilingual-anchor.ts";
+export * from "./stopwords.ts";
+export * from "./p66-adaptive-router.ts";
+export * from "./p66-multilingual-tokenizer.ts";
+export * from "./p66-structure-maxp.ts";
+export {
+  classifyConversationalCoverageNeed,
+  selectComplementarySessions,
+  extractEventTimelineAnchors,
+  eventDateBucketFromTimestamp,
+  DEFAULT_COMPLEMENTARY_TOP_K,
+  DEFAULT_MAX_PER_SESSION,
+  DEFAULT_DIVERSITY_LAMBDA,
+  type ConversationalCoverageNeed,
+  type EventTimelineGranularity,
+  type EventTimelineAnchorSource,
+  type EventTimelineAnchor,
+  type ComplementarySessionOptions,
+} from "./p66-multisession-coverage.ts";
 export * from "./residual-hop.ts";
 export * from "./anchor-binding.ts";
 export * from "./comparative-fairness.ts";
@@ -445,3 +464,220 @@ export {
   type ImpactPreview as P53ImpactPreview,
   type ImpactRecheckResult,
 } from "./p53-impact.ts";
+
+// ---- Wave 57 shared target, decisions and evidence paths ----
+export {
+  resolveModelStackFromEnv,
+  type ModelStackEnv,
+  type ModelStackEnvOptions,
+  type EmbedderMode,
+  type RerankerMode as ModelStackRerankerMode,
+  type RoleResolutionDiagnostics,
+  type EmbedderDiagnostics,
+  type RerankerDiagnostics,
+  type ModelStackDiagnostics,
+  type ResolvedModelStack,
+} from "./model-stack-env.ts";
+export * from "./p57-coverage.ts";
+export * from "./decision-author.ts";
+export * from "./p57-impact-guard.ts";
+
+// ---- Wave 58 cross-harness handoff protocol (spec 24 §5) ----
+//
+// Portable task keys, scoped recipient grants, resumable delivery cursors and
+// old-daemon capability negotiation. `p58-handoff-protocol.ts` declares its
+// own `negotiateContinuityCapabilities` with a handoff-specific return shape
+// (`{supported, capabilities}`); the contract-level capability negotiator
+// (`ContinuityCapabilitiesOutcome`) keeps the public `negotiateContinuityCapabilities`
+// name, so the handoff variant is exported under explicit aliases.
+export {
+  PORTABLE_TASK_KEY_SCHEMA,
+  PORTABLE_TASK_KEY_PREFIX,
+  normalizePortableTaskKeyParts,
+  derivePortableTaskKey,
+  RECIPIENT_GRANT_SCHEMA,
+  RECIPIENT_GRANT_MAX_ID_LENGTH,
+  RECIPIENT_GRANT_DEFAULT_TTL_MS,
+  RECIPIENT_GRANT_MAX_TTL_MS,
+  createRecipientGrantRequest,
+  validateRecipientGrant,
+  HANDOFF_DELIVERY_SCHEMA,
+  HANDOFF_DELIVERY_STATE_VERSION,
+  HANDOFF_MAX_SOURCE_REFS,
+  handoffWarningDedupKey,
+  createHandoffDeliveryState,
+  shouldEmitChangeWarning,
+  handoffDeliveryDigest,
+  readHandoffCursor,
+  advanceDeliveryCursor,
+  planRedeliveryOnCrash,
+  LEGACY_DAEMON_UNSUPPORTED_REASON,
+  negotiateContinuityCapabilities as negotiateContinuityHandoffCapabilities,
+  negotiateContinuityCapabilities as negotiateHandoffCapabilities,
+  type PortableTaskKeyInput,
+  type NormalizedPortableTaskKeyParts,
+  type RecipientGrantApprovalAuthority,
+  type RecipientGrant,
+  type RecipientGrantRequestInput,
+  type RecipientGrantRejectionReason,
+  type RecipientGrantValidationResult,
+  type RecipientGrantVerificationContext,
+  type HandoffSourceRef,
+  type HandoffWarningQuery,
+  type HandoffDeliveryRecord,
+  type HandoffCursorEntry,
+  type HandoffDeliveryState,
+  type HandoffDeliverEvent,
+  type HandoffAcknowledgeEvent,
+  type HandoffDismissWarningEvent,
+  type HandoffDeliveryEvent,
+  type HandoffDeliveryOutcome,
+  type HandoffDeliveryRejection,
+  type HandoffAcknowledgment,
+  type HandoffDeliveryTransitionResult,
+  type HandoffCursorView,
+  type HandoffCursorSelector,
+  type CrashRedeliverySelector,
+  type CrashRedeliveryEntryPlan,
+  type CrashRedeliveryPlan,
+  type HandoffCapabilityNegotiation,
+  type ContinuityCapabilityResponseMeta,
+} from "./p58-handoff-protocol.ts";
+
+// ---- Wave 59 retrieval quality levers (Spec 24 §6) ----
+export * from "./p59-lexical.ts";
+export * from "./p59-dense-fusion.ts";
+export * from "./p59-chain-rerank.ts";
+export * from "./p59-evidence-bundle.ts";
+export * from "./neighbor-passages.ts";
+export * from "./p59-default-sufficiency.ts";
+// `p59-stage-trace.ts` declares `EmbedderMode` / `RerankerMode`, which already
+// exist on the public surface (model stack env and fusion). Export the trace
+// enums under explicit aliases so the two shapes stay distinguishable and
+// `export *` stays unambiguous.
+export {
+  STAGE_TRACE_SCHEMA,
+  RETRIEVAL_STAGE_TRACE_SCHEMA,
+  TRACE_STAGES,
+  STAGE_REASON_CODES,
+  EMBEDDER_MODES,
+  RERANKER_MODES,
+  LOSS_STAGES,
+  normalizeEmbedderMode,
+  normalizeRerankerMode,
+  pseudonymizeEvidenceId,
+  pseudonymizeScopeId,
+  StageTraceRecorder,
+  sanitizeStageTrace,
+  classifyFirstLossStage,
+  classifyStageLosses,
+  type TraceStage,
+  type StageReasonCode,
+  type EmbedderMode as StageTraceEmbedderMode,
+  type RerankerMode as StageTraceRerankerMode,
+  type LossStage,
+  type StageScoreRange,
+  type StageScopeCount,
+  type StageSnapshot,
+  type RetrievalStageTrace,
+  type StageItemInput,
+  type StageDropInput,
+  type StageRecordInput,
+  type StageTraceRecorderOptions,
+  type SanitizeStageTraceOptions,
+  type RequiredLossDetail,
+  type FirstLossClassification,
+} from "./p59-stage-trace.ts";
+
+// ---- Wave 60 persistent typed code graph, conservative alias resolution, evidence paths & living briefs ----
+export * from "./p60-edge-projection.ts";
+export * from "./p60-alias-resolution.ts";
+export * from "./p60-evidence-paths.ts";
+export * from "./p60-brief-refresh.ts";
+
+// ---- Wave 61 performance, revision-safe caching, deadlines/adaptive escalation & bounded shortlist/rerank ----
+export * from "./p61-deadline-router.ts";
+export * from "./p61-shortlist-batch.ts";
+export * from "./p61-revision-cache.ts";
+
+// ---- Wave 63 single-authority recall response finalizer ----
+export { DEFAULT_UNTOUCHED_MIN_RELEVANCE_CEILING } from "./p59-default-sufficiency.ts";
+export * from "./p63-recall-finalizer.ts";
+
+// ---- Wave 64 single canonical target resolver ----
+export * from "./p64-target-resolver.ts";
+
+// ---- Wave 65 persistent L0–L6 learning lifecycle ----
+export * from "./p65-session-capture.ts";
+export * from "./p65-consolidation.ts";
+export * from "./p65-living-pages.ts";
+export * from "./p65-curation-overlay.ts";
+export * from "./p65-portable-archive.ts";
+
+// ---- Wave 67 knowledge-graph reasoning: closure, meet & candidate forest ----
+export * from "./p67-closure-meet.ts";
+export * from "./p67-candidate-forest.ts";
+export * from "./p67-window-ranker.ts";
+
+// ---- Wave 68 grounded evidence packets, ambiguity clarification & synthesis verification ----
+export * from "./p68-grounded-packet.ts";
+
+// ---- Wave 70 scale fast-path: additive indexes, bounded shortlists, epoch hydration, admission & chunked restore ----
+export * from "./p70-scale-fastpath.ts";
+export * from "./p70-memory-fts.ts";
+
+// ---- Wave 76 evidence sufficiency & question-conditioned facet routing ----
+export * from "./p76-subject-binding.ts";
+export * from "./p76-requested-fact.ts";
+export * from "./p76-count-completeness.ts";
+export * from "./p76-bitemporal-sufficiency.ts";
+export * from "./p76-authority-sufficiency.ts";
+export * from "./p76-clarification-policy.ts";
+export * from "./p76-qfsr-router.ts";
+
+// ---- Wave 74 evidence, correction & learning ----
+export * from "./p74-atomic-proof-packer.ts";
+export * from "./p74-consented-capture.ts";
+export * from "./p74-governed-consolidation.ts";
+export * from "./p74-legacy-quotes.ts";
+export * from "./p74-living-recall.ts";
+export * from "./p74-preaction-revalidate.ts";
+export * from "./p74-quote-binding.ts";
+export * from "./p74-unified-finalizer.ts";
+
+// ---- Wave 77 versioned documents, revision-aware citations & withdrawal cascade ----
+export * from "./p77-withdrawal-cascade.ts";
+export * from "./p77-revision-citations.ts";
+
+// ---- Wave 78 production graph utility: PACT planning, support units, bounded traversal, provenance & proof packing ----
+export * from "./p78-pact-planner.ts";
+export * from "./p78-support-units.ts";
+export * from "./p78-bounded-traversal.ts";
+export * from "./p78-binding-uncertainty.ts";
+export * from "./p78-proof-packing.ts";
+export * from "./p78-ranker-governance.ts";
+export {
+  P67_CANDIDATE_FOREST_FEATURE_NAMES,
+  P67_CANDIDATE_FOREST_PROVENANCE,
+} from "./p67-candidate-forest.ts";
+
+// ---- Wave 79 fixed-pool ranking, truthful rerank routing & real-engine multilingual evaluation ----
+export * from "./p79-long-query-pooling.ts";
+export * from "./p79-passage-aggregation.ts";
+export * from "./p79-late-interaction.ts";
+export * from "./p79-vector-compression.ts";
+export * from "./p79-rerank-routing.ts";
+export * from "./p79-code-identifier-ranking.ts";
+export * from "./p80-scoped-shortlist.ts";
+export * from "./p80-global-comparable-ranking.ts";
+export * from "./p80-scope-epoch-lru.ts";
+
+// ---- Wave 81 procedure efficacy and retirement ----
+export * from "./p81-procedure-eligibility.ts";
+export * from "./p81-procedure-versioning.ts";
+export * from "./p81-outcome-consent.ts";
+export * from "./p81-outcome-independence.ts";
+export * from "./p81-counterfactual-eval.ts";
+export * from "./p81-harm-estimation.ts";
+export * from "./p81-procedure-promotion.ts";
+export * from "./p81-procedure-retirement.ts";

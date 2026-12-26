@@ -259,6 +259,11 @@ function normalizedCursor(cursor: ConnectorSyncCursor | undefined): ConnectorSyn
     if (typeof hash === "string" && hash.length > 0) itemHashes[externalId] = hash;
   }
   const out: ConnectorSyncCursor = { itemHashes };
+  const itemSourceUris: Record<string, string> = {};
+  for (const [externalId, uri] of Object.entries(cursor?.itemSourceUris ?? {})) {
+    if (typeof uri === "string" && uri.length > 0) itemSourceUris[externalId] = uri;
+  }
+  if (Object.keys(itemSourceUris).length > 0) out.itemSourceUris = itemSourceUris;
   if (typeof cursor?.cursor === "string" && cursor.cursor.length > 0) out.cursor = cursor.cursor;
   return out;
 }

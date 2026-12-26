@@ -37,6 +37,8 @@
  * Pure and deterministic: no model, no network, no clock, no randomness.
  */
 
+import { isRetrievalStopword } from "./stopwords.ts";
+
 /** Minimum arms a comparative window must see before balancing makes sense. */
 const MIN_COMPARATIVE_ARMS = 2;
 /** Exclusive upper bound of a usable arm index (keeps counts dense and small). */
@@ -246,5 +248,242 @@ export function selectComparativeFairWindow<T extends { id: string }>(
     balanced: starvedArms.length === 0,
     activeArms,
     starvedArms,
+  };
+}
+
+/** One evidence candidate considered by the synthesis diversity selector. */
+export interface SynthesisDiversityCandidate {
+  id: string;
+  text: string;
+  /** Position in the retrieval order (0 = best); absent candidates use a large rank. */
+  baseRank: number;
+}
+
+export interface SynthesisDiversityOptions {
+  candidates: readonly SynthesisDiversityCandidate[];
+  query: string;
+  /** Number of window slots to select (e.g. 8). */
+  slots: number;
+  /** Candidate pinned into rank 0 when present (the retrieval head). */
+  pinId?: string;
+  /** Redundancy floor / weights; defaults are the tuned general values. */
+  weights?: {
+    rel: number;
+    qcov: number;
+    qcos: number;
+    red: number;
+    redCos: number;
+    dupFloor: number;
+    dupCosFloor: number;
+    rankScale: number;
+  };
+}
+
+export interface SynthesisDiversityResult {
+  /** Selected ids first (descending greedy order), then every other candidate id. */
+  order: string[];
+  /** The selected window ids in selection order. */
+  selectedIds: string[];
+}
+
+function diversityStem(word: string): string {
+  let stem = word;
+  if (stem.length > 5 && stem.endsWith("ing")) stem = stem.slice(0, -3);
+  else if (stem.length > 4 && stem.endsWith("ed")) stem = stem.slice(0, -2);
+  else if (stem.length > 4 && stem.endsWith("es")) stem = stem.slice(0, -2);
+  else if (stem.length > 3 && stem.endsWith("s")) stem = stem.slice(0, -1);
+  else if (stem.length > 3 && stem.endsWith("e")) stem = stem.slice(0, -1);
+  return stem;
+}
+
+function diversityTokens(text: string): string[] {
+  const out: string[] = [];
+  const normalized = text
+    .normalize("NFKC")
+    .toLowerCase()
+    .replace(/[^\p{L}\p{N}\s-]+/gu, " ")
+    .replace(/\s+/gu, " ")
+    .trim();
+  for (const word of normalized.match(/[\p{L}\p{N}]+/gu) ?? []) {
+    if (word.length < 3 || isRetrievalStopword(word)) continue;
+    const stem = diversityStem(word);
+    if (stem.length >= 2) out.push(stem);
+  }
+  return out;
+}
+
+function cosineMaps(left: ReadonlyMap<string, number>, right: ReadonlyMap<string, number>): number {
+  if (left.size === 0 || right.size === 0) return 0;
+  const [small, large] = left.size <= right.size ? [left, right] : [right, left];
+  let dot = 0;
+  for (const [token, weight] of small) {
+    const other = large.get(token);
+    if (other !== undefined) dot += weight * other;
+  }
+  return dot;
+}
+
+/**
+ * Entity/topic-aware synthesis diversity window.
+ *
+ * Long multi-facet questions need complementary passages from one topic
+ * cluster, not near-duplicate paraphrases or off-topic lexical neighbours.
+ * Every candidate is represented by its TF-IDF token vector; selection is a
+ * deterministic greedy pass maximizing relevance, IDF-weighted query coverage
+ * and cosine similarity to the query / retrieval head, while penalizing token
+ * containment and cosine redundancy against already-selected passages. The
+ * retrieval head is pinned; ties break by base rank then id. Pure and
+ * deterministic: no model, clock, randomness or network.
+ */
+export function selectSynthesisDiverseWindow(
+  options: SynthesisDiversityOptions,
+): SynthesisDiversityResult {
+  const candidates = options.candidates ?? [];
+  const allIds = candidates.map((candidate) => candidate.id);
+  if (candidates.length === 0 || options.slots <= 0) {
+    return { order: [...allIds], selectedIds: [] };
+  }
+  const weights = {
+    rel: 0.6,
+    qcov: 0.7,
+    qcos: 0.3,
+    red: 1.0,
+    redCos: 0.6,
+    dupFloor: 0.25,
+    dupCosFloor: 0.25,
+    rankScale: 0.09,
+    ...(options.weights ?? {}),
+  };
+  const tokenLists = candidates.map((candidate) => diversityTokens(candidate.text));
+  const tfMaps = tokenLists.map((tokens) => {
+    const map = new Map<string, number>();
+    for (const token of tokens) map.set(token, (map.get(token) ?? 0) + 1);
+    return map;
+  });
+  const docFreq = new Map<string, number>();
+  for (const tokens of tokenLists) {
+    for (const token of new Set(tokens)) docFreq.set(token, (docFreq.get(token) ?? 0) + 1);
+  }
+  const total = Math.max(1, candidates.length);
+  const idfOf = (token: string): number => Math.log(1 + total / (docFreq.get(token) ?? 1));
+  const vectors: Array<Map<string, number>> = tfMaps.map((tf) => {
+    const vec = new Map<string, number>();
+    let norm = 0;
+    for (const [token, count] of tf) {
+      const weight = (1 + Math.log(count)) * idfOf(token);
+      if (weight > 0) {
+        vec.set(token, weight);
+        norm += weight * weight;
+      }
+    }
+    const inverse = 1 / (Math.sqrt(norm) || 1);
+    for (const [token, weight] of vec) vec.set(token, weight * inverse);
+    return vec;
+  });
+  const queryTokens = [...new Set(diversityTokens(options.query))];
+  const queryVec = new Map<string, number>();
+  let queryNorm = 0;
+  for (const token of queryTokens) {
+    const weight = idfOf(token);
+    queryVec.set(token, weight);
+    queryNorm += weight * weight;
+  }
+  const qInverse = 1 / (Math.sqrt(queryNorm) || 1);
+  for (const [token, weight] of queryVec) queryVec.set(token, weight * qInverse);
+  const queryWeightTotal = queryTokens.reduce((sum, token) => sum + idfOf(token), 0);
+  const uniqueTokenSets = tokenLists.map((tokens) => new Set(tokens));
+  const rankById = new Map<string, number>();
+  candidates.forEach((candidate, index) => rankById.set(candidate.id, candidate.baseRank ?? index));
+  const qcovById = new Map<string, number>();
+  const qcosById = new Map<string, number>();
+  for (let index = 0; index < candidates.length; index += 1) {
+    const id = candidates[index]!.id;
+    const tokens = uniqueTokenSets[index]!;
+    let hit = 0;
+    for (const token of new Set(queryTokens)) {
+      if (tokens.has(token)) hit += idfOf(token);
+    }
+    qcovById.set(id, queryWeightTotal > 0 ? hit / queryWeightTotal : 0);
+    qcosById.set(id, cosineMaps(vectors[index]!, queryVec));
+  }
+  const pinned =
+    options.pinId !== undefined && candidates.some((candidate) => candidate.id === options.pinId)
+      ? options.pinId
+      : candidates[0]!.id;
+  // Precompute containment + cosine similarity lazily via token sets / vectors.
+  const selected: string[] = [pinned];
+  const slots = Math.min(Math.max(1, Math.floor(options.slots)), candidates.length);
+  const indexById = new Map<string, number>();
+  candidates.forEach((candidate, index) => indexById.set(candidate.id, index));
+  const relOf = (id: string): number => {
+    const rank = rankById.get(id) ?? 999;
+    if (rank > 60) return 0;
+    return 1 / (1 + weights.rankScale * rank);
+  };
+  const containment = (indexA: number, indexB: number): number => {
+    const setA = uniqueTokenSets[indexA]!;
+    const setB = uniqueTokenSets[indexB]!;
+    let inter = 0;
+    for (const token of setA) if (setB.has(token)) inter += idfOf(token);
+    let totalA = 0;
+    for (const token of setA) totalA += idfOf(token);
+    return totalA > 0 ? inter / totalA : 0;
+  };
+  const eligible = new Set<string>();
+  for (let index = 0; index < candidates.length; index += 1) {
+    const id = candidates[index]!.id;
+    if (
+      (rankById.get(id) ?? 999) < 999 ||
+      (qcovById.get(id) ?? 0) > 0.0001 ||
+      (qcosById.get(id) ?? 0) > 0.0001
+    ) {
+      eligible.add(id);
+    }
+  }
+  if (eligible.size === 0) for (const candidate of candidates) eligible.add(candidate.id);
+  while (selected.length < slots) {
+    let bestScore = Number.NEGATIVE_INFINITY;
+    let bestId: string | null = null;
+    for (let index = 0; index < candidates.length; index += 1) {
+      const candidate = candidates[index]!;
+      if (selected.includes(candidate.id)) continue;
+      if (!eligible.has(candidate.id)) continue;
+      let maxContainment = 0;
+      let maxCosine = 0;
+      for (const selectedId of selected) {
+        const selectedIndex = indexById.get(selectedId);
+        if (selectedIndex === undefined) continue;
+        const cont = containment(index, selectedIndex);
+        if (cont > maxContainment) maxContainment = cont;
+        const cos = cosineMaps(vectors[index]!, vectors[selectedIndex]!);
+        if (cos > maxCosine) maxCosine = cos;
+      }
+      const penalty =
+        weights.red * Math.max(0, maxContainment - weights.dupFloor) +
+        weights.redCos * Math.max(0, maxCosine - weights.dupCosFloor);
+      const score =
+        weights.rel * relOf(candidate.id) +
+        weights.qcov * (qcovById.get(candidate.id) ?? 0) +
+        weights.qcos * (qcosById.get(candidate.id) ?? 0) -
+        penalty;
+      if (
+        score > bestScore ||
+        (score === bestScore &&
+          (bestId === null ||
+            (rankById.get(candidate.id) ?? 999) < (rankById.get(bestId) ?? 999) ||
+            ((rankById.get(candidate.id) ?? 999) === (rankById.get(bestId) ?? 999) &&
+              candidate.id < bestId)))
+      ) {
+        bestScore = score;
+        bestId = candidate.id;
+      }
+    }
+    if (bestId === null) break;
+    selected.push(bestId);
+  }
+  const selectedSet = new Set(selected);
+  return {
+    order: [...selected, ...allIds.filter((id) => !selectedSet.has(id))],
+    selectedIds: selected,
   };
 }

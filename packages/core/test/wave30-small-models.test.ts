@@ -225,17 +225,20 @@ describe("Wave 30 hs-embed-1 ONNX embedder preset", () => {
     expect(embedder.documentPrefix).toBe("");
   });
 
-  test("keeps existing presets byte-identical: no dtype override, q8 default", async () => {
-    // Positive control for the red-first concern: a preset without `dtype`
-    // still resolves to the historical `q8` load, so nothing shipped changes.
-    for (const name of ["granite-97m", "mozilla-en-de"] as const) {
-      expect(ONNX_EMBEDDER_PRESETS[name]?.dtype).toBeUndefined();
-      expect(ONNX_EMBEDDER_PRESETS[name]?.pooling).toBeUndefined();
-    }
+  test("pins granite fp32 (repo ships only onnx/model.onnx) and keeps mozilla q8 default", async () => {
+    // `granite-embedding-97m-multilingual-r2` ships `onnx/model.onnx` (plus a
+    // `model_quint8_avx2.onnx` transformers.js does not map to q8), so its
+    // preset must pin fp32 instead of the default `model_quantized.onnx` 404.
+    expect(ONNX_EMBEDDER_PRESETS["granite-97m"]?.dtype).toBe("fp32");
+    expect(ONNX_EMBEDDER_PRESETS["granite-97m"]?.pooling).toBeUndefined();
+    // Positive control: a preset without `dtype` still resolves to the
+    // historical `q8` load, so nothing else shipped changes.
+    expect(ONNX_EMBEDDER_PRESETS["mozilla-en-de"]?.dtype).toBeUndefined();
+    expect(ONNX_EMBEDDER_PRESETS["mozilla-en-de"]?.pooling).toBeUndefined();
     const granite = recordingEmbedderFactory(384);
     const embedder = new OnnxLocalEmbedder({ preset: "granite-97m", pipelineFactory: granite.factory });
     await embedder.embed("hello world");
-    expect(granite.loads[0]?.options).toEqual({ device: "cpu", dtype: "q8" });
+    expect(granite.loads[0]?.options).toEqual({ device: "cpu", dtype: "fp32" });
     expect(granite.calls[0]).toEqual({ pooling: "mean", normalize: true });
 
     const mozilla = recordingEmbedderFactory(256);

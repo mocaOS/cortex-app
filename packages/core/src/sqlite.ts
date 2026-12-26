@@ -9,6 +9,8 @@ import { createRequire } from "node:module";
 import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 
+import { ensureProjectedEdgeTables } from "./p60-edge-projection.ts";
+
 export type SqlValue = null | number | string | bigint | Uint8Array;
 
 export interface RunResult {
@@ -62,6 +64,13 @@ export interface DatabaseHandle {
   exec(sql: string): void;
   prepare(sql: string): Statement;
   transaction<T>(fn: () => T): T;
+  /**
+   * Async-safe exclusive transaction (BEGIN IMMEDIATE) that keeps the
+   * connection's nesting depth so sync `transaction()` calls inside the
+   * callback become savepoints. Used by chunked restore/rebuild loops that
+   * await embedder promises between writes.
+   */
+  transactionAsync?<T>(fn: () => Promise<T>): Promise<T>;
   close(): void;
   /** Zero-syscall statement/busy counters; see {@link BusyMetrics}. */
   busyMetrics?(): BusyMetrics;
@@ -398,6 +407,41 @@ class UniversalDatabase implements DatabaseHandle {
     }
   }
 
+  async transactionAsync<T>(fn: () => Promise<T>): Promise<T> {
+    if (this.depth > 0) {
+      const savepoint = `cortex_asp_${this.depth}`;
+      this.exec(`SAVEPOINT ${savepoint}`);
+      this.depth += 1;
+      try {
+        const result = await fn();
+        this.exec(`RELEASE SAVEPOINT ${savepoint}`);
+        return result;
+      } catch (err) {
+        this.exec(`ROLLBACK TO SAVEPOINT ${savepoint}`);
+        this.exec(`RELEASE SAVEPOINT ${savepoint}`);
+        throw err;
+      } finally {
+        this.depth -= 1;
+      }
+    }
+    this.exec("BEGIN IMMEDIATE");
+    this.depth = 1;
+    try {
+      const result = await fn();
+      this.exec("COMMIT");
+      return result;
+    } catch (err) {
+      try {
+        this.exec("ROLLBACK");
+      } catch {
+        // transaction may already be rolled back by SQLite
+      }
+      throw err;
+    } finally {
+      this.depth = 0;
+    }
+  }
+
   close(): void {
     if (this.closed) return;
     this.closed = true;
@@ -420,7 +464,17 @@ class UniversalDatabase implements DatabaseHandle {
 }
 
 export function openDatabase(path = ":memory:"): DatabaseHandle {
-  return new UniversalDatabase(path);
+  const db = new UniversalDatabase(path);
+  // Additive only: create the Wave 60 rebuildable projection tables/triggers
+  // when the evidence table is already present. Read helpers remain pure
+  // SELECTs; old v2.2.0 readers ignore the extra tables.
+  try {
+    ensureProjectedEdgeTables(db);
+  } catch {
+    // Missing evidence table is created by WriteGateway.initSchema() later;
+    // ensureProjectedEdgeTables() will then install the additive triggers.
+  }
+  return db;
 }
 
 /** Bind helper that turns undefined/boolean/Date/object into legal SQLite values. */

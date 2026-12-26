@@ -30,6 +30,7 @@ import {
   type ResolutionAuthorityPolicy,
   type ResolutionRegisterConfig,
 } from "../src/index.ts";
+import { signCoverageSnapshot } from "../src/p57-coverage.ts";
 import {
   RESOLUTION_COVERAGE_REVISIONS,
   RESOLUTION_FIXED_CLOCK,
@@ -180,15 +181,37 @@ async function seedWorkshopScenario(
     authorized: true,
     configured: true,
   };
+  const snapshotSigner = keypairs.get(fixture.principals.approver) as PrincipalKeypair;
+  const snapshotSigned = signCoverageSnapshot(
+    {
+      scopeId: fixture.scopes.handbook,
+      subject: "workshop",
+      setting: scenario.request.setting,
+      registerId: "handbook-snapshot",
+      revision: R.handbookSnapshot,
+      coveredFrom: C.handbookValidFrom,
+      coveredUntil: C.handbookSnapshotCoveredTo,
+      recordHashes: [],
+      exhaustive: true,
+    },
+    snapshotSigner,
+  );
   const snapshotConfig: ResolutionRegisterConfig = {
     sourceId: "handbook-snapshot",
+    scopeId: snapshotSigned.scopeId,
     settings: [scenario.request.setting],
     subjects: ["workshop"],
     method: "snapshot",
     revision: R.handbookSnapshot,
     coveredFrom: C.handbookValidFrom,
     coveredTo: C.handbookSnapshotCoveredTo,
-    signed: true,
+    coveredUntil: C.handbookSnapshotCoveredTo,
+    exhaustive: true,
+    signed: snapshotSigned.signed,
+    payloadHash: snapshotSigned.payloadHash,
+    signerPrincipalId: snapshotSigned.signerPrincipalId,
+    signature: snapshotSigned.signature,
+    recordHashes: [...snapshotSigned.recordHashes],
     authorized: true,
     configured: true,
   };

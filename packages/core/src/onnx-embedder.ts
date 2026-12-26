@@ -16,6 +16,15 @@ export type OnnxQuantization = "fp32" | "fp16" | "q8" | "q4";
 /** Pooling strategy applied to the token matrix before normalization. */
 export type OnnxPooling = "mean" | "cls";
 
+/**
+ * Default character cap per embedded text. transformers.js `feature-extraction`
+ * truncates only at the tokenizer's `model_max_length` (32,768 for Granite
+ * ModernBERT), so one long session document would otherwise become a multi-
+ * thousand-token forward pass. 1,200 characters (~300 tokens) keeps the dense
+ * representation bounded and CPU ingestion predictable.
+ */
+const DEFAULT_ONNX_EMBED_MAX_CHARS = 1_200;
+
 export interface OnnxEmbedderPreset {
   model: string;
   dim: number;
@@ -31,6 +40,8 @@ export interface OnnxEmbedderPreset {
   dtype?: OnnxQuantization;
   /** Pooling strategy for this preset. Default when omitted: `mean`. */
   pooling?: OnnxPooling;
+  /** Calibrated cosine floor for dense hits (default 0.5, like HTTP embedders). */
+  minCosine?: number;
   license?: string;
   note?: string;
 }
@@ -39,6 +50,9 @@ export const ONNX_EMBEDDER_PRESETS: Record<string, OnnxEmbedderPreset> = {
   "granite-97m": {
     model: "ibm-granite/granite-embedding-97m-multilingual-r2",
     dim: 384,
+    // The HF repo ships `onnx/model.onnx` (and `model_quint8_avx2.onnx`), no
+    // `onnx/model_quantized.onnx`; the default `q8` fetch would 404. Pin fp32.
+    dtype: "fp32",
     license: "Apache-2.0",
     note: "Multilingual 97M-parameter embedding model.",
   },
@@ -48,6 +62,14 @@ export const ONNX_EMBEDDER_PRESETS: Record<string, OnnxEmbedderPreset> = {
     queryPrefix: "query:",
     license: "MIT",
     note: "Distilled English/German retrieval embedding model.",
+  },
+  "multilingual-e5-small": {
+    model: "Xenova/multilingual-e5-small",
+    dim: 384,
+    queryPrefix: "query: ",
+    documentPrefix: "passage: ",
+    license: "MIT",
+    note: "Zero-key multilingual E5-small retrieval embedder (384-d, query:/passage: prefixes).",
   },
   "hs-embed-1": {
     model: "hindsight-ai/hs-embed-1",
@@ -76,6 +98,37 @@ export type OnnxPipelineFactory = (
   options: Record<string, unknown>,
 ) => Promise<OnnxFeaturePipeline>;
 
+/** Minimal slice of the transformers.js `env` object used for cache config. */
+export interface OnnxTransformersEnvironment {
+  cacheDir?: string;
+}
+
+/** Minimal module shape returned by the dynamic `@huggingface/transformers` import. */
+export interface OnnxTransformersModule<
+  Factory extends (...args: never[]) => unknown = OnnxPipelineFactory,
+> {
+  pipeline?: Factory;
+  env?: OnnxTransformersEnvironment;
+}
+
+/**
+ * Honour the standard Hugging Face cache environment variables when the
+ * optional transformers.js stack is loaded.
+ *
+ * transformers.js itself defaults `env.cacheDir` to a package-local
+ * `node_modules/@huggingface/transformers/.cache` directory and ignores
+ * `HF_HOME` / `TRANSFORMERS_CACHE`. Pointing it at the operator-selected cache
+ * keeps downloaded weights out of `node_modules` and lets repeated runs reuse
+ * the same weights without re-downloading.
+ */
+export function configureTransformersEnvironment(
+  module: { env?: OnnxTransformersEnvironment } | undefined,
+  env: Record<string, string | undefined> = process.env,
+): void {
+  const cacheDir = env.TRANSFORMERS_CACHE?.trim() || env.HF_HOME?.trim();
+  if (cacheDir && module?.env) module.env.cacheDir = cacheDir;
+}
+
 export interface OnnxLocalEmbedderOptions {
   /** Named preset or a custom model id. Default: `granite-97m`. */
   preset?: string;
@@ -85,16 +138,24 @@ export interface OnnxLocalEmbedderOptions {
   dim?: number;
   /** Override the query prefix (presets define their own). */
   queryPrefix?: string;
+  /** Override the document prefix (presets define their own). */
+  documentPrefix?: string;
   device?: string;
   /** Overrides the weight precision (presets may pin their own, e.g. `fp32`). */
   dtype?: string;
   /** Pooling strategy passed to the pipeline. Presets may pin their own. */
   pooling?: OnnxPooling;
   normalize?: boolean;
+  /** Max characters per text before tokenization (default 1,200 for CPU predictability). */
+  maxChars?: number;
+  /** Optional ONNX Runtime session options (e.g. intraOpNumThreads). */
+  sessionOptions?: Record<string, unknown>;
+  /** Calibrated cosine floor for dense hits (default 0.5). */
+  minCosine?: number;
   /** Injectable pipeline factory for hermetic tests. */
   pipelineFactory?: OnnxPipelineFactory;
   /** Injectable dynamic module loader for hermetic missing-dependency tests. */
-  loadModule?: (specifier: string) => Promise<{ pipeline?: OnnxPipelineFactory }>;
+  loadModule?: (specifier: string) => Promise<{ pipeline?: OnnxPipelineFactory; env?: OnnxTransformersEnvironment }>;
 }
 
 export const ONNX_MISSING_DEPENDENCY_MESSAGE =
@@ -115,7 +176,8 @@ function resolvePreset(options: OnnxLocalEmbedderOptions): OnnxEmbedderPreset {
   return {
     model: customModel,
     dim: options.dim,
-    ...(options.queryPrefix ? { queryPrefix: options.queryPrefix } : {}),
+    ...(options.queryPrefix !== undefined ? { queryPrefix: options.queryPrefix } : {}),
+    ...(options.documentPrefix !== undefined ? { documentPrefix: options.documentPrefix } : {}),
   };
 }
 
@@ -126,6 +188,7 @@ function resolvePreset(options: OnnxLocalEmbedderOptions): OnnxEmbedderPreset {
 export class OnnxLocalEmbedder implements Embedder {
   readonly id: string;
   readonly dim: number;
+  readonly minCosine: number;
   readonly model: string;
   readonly preset?: string;
   readonly queryPrefix?: string;
@@ -134,8 +197,10 @@ export class OnnxLocalEmbedder implements Embedder {
   private readonly dtype: string;
   private readonly pooling: "mean" | "cls";
   private readonly normalize: boolean;
+  private readonly maxChars: number;
+  private readonly sessionOptions?: Record<string, unknown>;
   private readonly pipelineFactory?: OnnxPipelineFactory;
-  private readonly loadModule?: (specifier: string) => Promise<{ pipeline?: OnnxPipelineFactory }>;
+  private readonly loadModule?: (specifier: string) => Promise<{ pipeline?: OnnxPipelineFactory; env?: OnnxTransformersEnvironment }>;
   private pipeline?: Promise<OnnxFeaturePipeline>;
 
   constructor(options: OnnxLocalEmbedderOptions = {}) {
@@ -144,18 +209,35 @@ export class OnnxLocalEmbedder implements Embedder {
     this.model = preset.model;
     if (presetName) this.preset = presetName;
     this.dim = options.dim ?? preset.dim;
+    // Publishing a calibrated floor makes the engine treat an ONNX embedder as
+    // Tier C/D calibrated dense (not the uncalibrated Tier A/B default), the
+    // same contract `HttpOpenAIEmbedder` exposes with its 0.5 default.
+    this.minCosine = options.minCosine ?? preset.minCosine ?? 0.5;
     if (options.queryPrefix !== undefined) this.queryPrefix = options.queryPrefix;
     else if (preset.queryPrefix !== undefined) this.queryPrefix = preset.queryPrefix;
-    this.documentPrefix = preset.documentPrefix;
+    this.documentPrefix =
+      options.documentPrefix !== undefined ? options.documentPrefix : preset.documentPrefix;
     this.device = options.device ?? "cpu";
     // A preset that ships only `onnx/model.onnx` pins fp32; every preset
     // without an explicit dtype keeps the historical `q8` default.
     this.dtype = preset.dtype ?? options.dtype ?? "q8";
     this.pooling = preset.pooling ?? options.pooling ?? "mean";
     this.normalize = options.normalize ?? true;
+    this.maxChars =
+      typeof options.maxChars === "number" &&
+      Number.isFinite(options.maxChars) &&
+      options.maxChars >= 1
+        ? Math.floor(options.maxChars)
+        : DEFAULT_ONNX_EMBED_MAX_CHARS;
+    this.sessionOptions = options.sessionOptions;
     this.pipelineFactory = options.pipelineFactory;
     this.loadModule = options.loadModule;
     this.id = `onnx:${this.model}@${this.dim}`;
+  }
+
+  /** The embedder has no silent fallback: a load/scoring failure throws. */
+  get effectiveMode(): "onnx" {
+    return "onnx";
   }
 
   private async loadPipeline(): Promise<OnnxFeaturePipeline> {
@@ -164,6 +246,7 @@ export class OnnxLocalEmbedder implements Embedder {
       this.pipeline = factory("feature-extraction", this.model, {
         device: this.device,
         dtype: this.dtype,
+        ...(this.sessionOptions ? { session_options: this.sessionOptions } : {}),
       });
     }
     return this.pipeline;
@@ -179,10 +262,15 @@ export class OnnxLocalEmbedder implements Embedder {
     return text.startsWith(this.documentPrefix) ? text : `${this.documentPrefix}${text}`;
   }
 
+  private boundText(text: string): string {
+    return text.length > this.maxChars ? text.slice(0, this.maxChars) : text;
+  }
+
   private async embedTexts(texts: string[]): Promise<Float32Array[]> {
     if (texts.length === 0) return [];
     const pipeline = await this.loadPipeline();
-    const output = await pipeline(texts, {
+    const bounded = texts.map((text) => this.boundText(text));
+    const output = await pipeline(bounded, {
       pooling: this.pooling,
       normalize: this.normalize,
     });
@@ -231,7 +319,10 @@ export class OnnxLocalEmbedder implements Embedder {
 }
 
 async function loadTransformersFactory(
-  loader?: (specifier: string) => Promise<{ pipeline?: OnnxPipelineFactory }>,
+  loader?: (specifier: string) => Promise<{
+    pipeline?: OnnxPipelineFactory;
+    env?: OnnxTransformersEnvironment;
+  }>,
 ): Promise<OnnxPipelineFactory> {
   const moduleName = "@huggingface/transformers";
   try {
@@ -239,9 +330,13 @@ async function loadTransformersFactory(
       loader ??
       (new Function("specifier", "return import(specifier)") as (
         specifier: string,
-      ) => Promise<{ pipeline?: OnnxPipelineFactory }>);
+      ) => Promise<{
+        pipeline?: OnnxPipelineFactory;
+        env?: OnnxTransformersEnvironment;
+      }>);
     const module = await dynamicImport(moduleName);
     if (!module.pipeline) throw new Error("module has no `pipeline` export");
+    configureTransformersEnvironment(module);
     return module.pipeline;
   } catch {
     throw new Error(ONNX_MISSING_DEPENDENCY_MESSAGE);

@@ -56,12 +56,36 @@ export interface ConnectorDocument {
 export interface ConnectorSyncCursor {
   cursor?: string;
   itemHashes: Record<string, string>;
+  /** Optional `externalId → sourceUri` memory for move/rename reconciliation. */
+  itemSourceUris?: Record<string, string>;
+}
+
+/**
+ * Optional conservative sweep completion/truncation metadata carried by a
+ * delta event.
+ *
+ * An event without `sweep_status`/`truncated` is an ordinary incremental
+ * delta: unmentioned prior documents remain live and only explicit delete
+ * events apply. `sweepStatus: "complete"` (or `sweep_status`) explicitly
+ * declares a complete full-inventory sweep; any non-complete status or
+ * `truncated: true` defers all inferred withdrawals.
+ */
+export interface ConnectorSweepEventMetadata {
+  sweep_status?: "complete" | "partial" | "aborted" | "auth_revoked" | "error";
+  sweepStatus?: "complete" | "partial" | "aborted" | "auth_revoked" | "error";
+  truncated?: boolean;
+  metadata?: Record<string, unknown>;
 }
 
 /** One delta event emitted by a plugin. */
 export type ConnectorDeltaEvent =
-  | { kind: "upsert"; doc: ConnectorDocument }
-  | { kind: "delete"; externalId: string; sourceUri: string };
+  | ({ kind: "upsert"; doc: ConnectorDocument } & ConnectorSweepEventMetadata)
+  | ({
+      kind: "delete";
+      externalId: string;
+      sourceUri: string;
+      contentHash?: string;
+    } & ConnectorSweepEventMetadata);
 
 /** Result of a "Test connection" call from the operator UI. */
 export interface ConnectorVerifyResult {

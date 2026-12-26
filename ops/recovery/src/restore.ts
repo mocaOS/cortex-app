@@ -21,7 +21,13 @@ import {
 } from "node:fs";
 import { basename, dirname, join, resolve, sep } from "node:path";
 
-import { CortexEngine, type RebuildResult, type VerifyAuditResult } from "@mocaos/cortex-core";
+import {
+  CortexEngine,
+  planFastRestoreBatches,
+  type FastRestorePlan,
+  type RebuildResult,
+  type VerifyAuditResult,
+} from "@mocaos/cortex-core";
 
 import {
   countsEqual,
@@ -52,6 +58,8 @@ export interface RestoreResult {
   targetDir: string;
   manifest: BackupManifest;
   verification: RestoreVerification;
+  /** Deterministic chunked restore plan used for the archive publish + rebuild. */
+  plan?: FastRestorePlan;
 }
 
 export class RestoreError extends Error {
@@ -197,13 +205,27 @@ export async function restoreBackup(
   const source = resolve(backupDir);
   const target = resolve(targetDir);
   const manifest = readBackupManifest(source);
+  const plan = planFastRestoreBatches(
+    {
+      databaseFile: manifest.databaseFile,
+      auditHeadHash: manifest.auditHeadHash,
+      counts: { ...manifest.counts },
+      files: manifest.files,
+    },
+    { batchSize: 2_048 },
+  );
   await verifyArchive(source, manifest);
   ensureEmpty(target, options.force);
 
   mkdirSync(target, { recursive: true, mode: 0o700 });
   chmodSync(target, 0o700);
+  const planByPath = new Map(plan.files.map((file) => [file.path, file]));
   for (const entry of manifest.files) {
     const relativePath = safeRelativePath(entry.path);
+    const planned = planByPath.get(entry.path);
+    if (planned === undefined) {
+      throw new RestoreError("restore.plan_mismatch", `${entry.path} missing from restore plan`);
+    }
     atomicRestore(join(source, relativePath), join(target, relativePath), entry.mode);
   }
 
@@ -217,8 +239,15 @@ export async function restoreBackup(
   for (const suffix of ["-wal", "-shm", "-journal"]) {
     rmSync(`${dbPath}${suffix}`, { force: true });
   }
-  const engine = new CortexEngine({ dbPath });
+  const engine = new CortexEngine({ dbPath, warmScaleFastpath: false });
   try {
+    for (const pragma of plan.pragmas) {
+      try {
+        engine.db.exec(pragma);
+      } catch {
+        // Connection-level tuning pragmas are best-effort.
+      }
+    }
     const chain = engine.verifyAuditChain();
     const snapshot = readSnapshot(engine.db);
     const issues: string[] = [];
@@ -242,7 +271,13 @@ export async function restoreBackup(
     };
     if (options.rebuild !== false) {
       verification.rebuild = await engine.rebuildFromEvidence();
-      verification.postRebuild = engine.verifyAuditChain();
+      verification.postRebuild =
+        verification.rebuild.tombstoneBlocked === 0
+          ? engine.verifyAuditChain({
+              mode: "incremental",
+              sinceSeq: chain.auditEntries,
+            })
+          : engine.verifyAuditChain();
       if (!verification.postRebuild.ok) {
         throw new RestoreError(
           "restore.rebuild_invalid",
@@ -253,7 +288,7 @@ export async function restoreBackup(
         throw new RestoreError("restore.rebuild_invalid", "rebuild did not append an audit entry");
       }
     }
-    return { targetDir: target, manifest, verification };
+    return { targetDir: target, manifest, verification, plan };
   } finally {
     engine.close();
   }

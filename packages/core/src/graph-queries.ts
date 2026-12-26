@@ -15,6 +15,18 @@
 
 import { isNoiseAutoEntity } from "./auto-graph.ts";
 import { normalizeValueText, sha256Hex } from "./crypto.ts";
+import type { EvidenceLocator } from "./evidence-locator.ts";
+import { listProjectedEdges } from "./p60-edge-projection.ts";
+import {
+  classifyEvidenceEdgeClass,
+  findBoundedEvidencePaths,
+  type BoundedEvidencePathOptions,
+  type BoundedEvidencePathsResult,
+  type EvidenceEdgeCitation,
+  type EvidenceEdgeClass,
+  type EvidenceGraphEdge,
+  type EvidenceGraphInput,
+} from "./p60-evidence-paths.ts";
 import type { WriteGateway } from "./gateway.ts";
 import { bindParams, type DatabaseHandle, type SqlValue } from "./sqlite.ts";
 import {
@@ -3139,4 +3151,471 @@ export function promoteAutoGraphUncapped(
   });
 
   return { ...counts, elapsedMs: Math.max(0, Date.now() - startedAt) };
+}
+
+// ---------------------------------------------------------------------------
+// Wave 60 — persistent citation-backed evidence paths
+// ---------------------------------------------------------------------------
+
+export interface EvidencePathQuery
+  extends Omit<BoundedEvidencePathOptions, "from" | "to"> {
+  from: string | readonly string[];
+  to: string | readonly string[];
+}
+
+export interface ScopeEvidencePathsResult extends BoundedEvidencePathsResult {
+  scopeId: string;
+  resolvedFrom: string[];
+  resolvedTo: string[];
+  graphNodeCount: number;
+  graphEdgeCount: number;
+  edgeClassCounts: Record<EvidenceEdgeClass, number>;
+}
+
+interface EvidencePathEvidenceRow {
+  id: string;
+  content: string | null;
+  sourceUri?: string;
+  contentHash: string;
+  metadata: Record<string, unknown>;
+}
+
+interface EvidencePathRelationRow {
+  id: string;
+  fromEntityId: string;
+  toEntityId: string;
+  predicate: string;
+  weight: number | null;
+  beliefId: string | null;
+  sourceEvidenceIdsJson: string | null;
+}
+
+function parseJsonRecord(raw: string | null | undefined): Record<string, unknown> {
+  if (!raw) return {};
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    return parsed !== null && typeof parsed === "object" && !Array.isArray(parsed)
+      ? (parsed as Record<string, unknown>)
+      : {};
+  } catch {
+    return {};
+  }
+}
+
+function parseStringArray(raw: string | null | undefined): string[] {
+  if (!raw) return [];
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    return Array.isArray(parsed)
+      ? parsed.filter((value): value is string => typeof value === "string" && value.length > 0)
+      : [];
+  } catch {
+    return [];
+  }
+}
+
+function lineFromLocatorString(locator: string): number | undefined {
+  const match = /#L(\d+)/u.exec(locator);
+  if (!match) return undefined;
+  const value = Number(match[1]);
+  return Number.isFinite(value) && value > 0 ? value : undefined;
+}
+
+function relationQuote(
+  content: string | null | undefined,
+  fromName: string,
+  toName: string,
+): { quote: string; startLine: number } {
+  if (typeof content !== "string" || content.length === 0) return { quote: "", startLine: 1 };
+  const normalized = content.replace(/\r\n?/g, "\n");
+  const sentences = normalized.split(/(?<=[.!?])\s+|\n+/u);
+  const fromLower = fromName.toLowerCase();
+  const toLower = toName.toLowerCase();
+  let offset = 0;
+  let fallback: { quote: string; startLine: number } | undefined;
+  for (const sentence of sentences) {
+    const trimmed = sentence.trim();
+    const lower = trimmed.toLowerCase();
+    const line = normalized.slice(0, offset).split("\n").length;
+    if (trimmed.length > 0) {
+      if (
+        (fromLower.length > 0 && lower.includes(fromLower)) &&
+        (toLower.length > 0 && lower.includes(toLower))
+      ) {
+        return { quote: trimmed.slice(0, 240), startLine: line };
+      }
+      if (fallback === undefined && (lower.includes(fromLower) || lower.includes(toLower))) {
+        fallback = { quote: trimmed.slice(0, 240), startLine: line };
+      }
+    }
+    offset += sentence.length;
+  }
+  return fallback ?? { quote: normalized.trim().slice(0, 240), startLine: 1 };
+}
+
+/**
+ * Builds the cited, scoped evidence graph for `engine.findEvidencePaths()`.
+ * Reads only: projection rows from all four edge classes plus ontology /
+ * co-occurrence `relations` rows, each carrying the complete citation tuple.
+ */
+export function buildScopeEvidenceGraph(
+  db: DatabaseHandle,
+  scopeId: string,
+  options: { resolveContent?: (evidenceId: string, raw: string | null) => string | null } = {},
+): {
+  input: EvidenceGraphInput;
+  nodeCount: number;
+  edgeCount: number;
+  edgeClassCounts: Record<EvidenceEdgeClass, number>;
+  projectedEntityLookup: Array<{ entityId: string; qualifiedName: string; displayName: string }>;
+  entityLookup: Array<{ id: string; name: string; normalizedName: string }>;
+} {
+  const edgeClassCounts: Record<EvidenceEdgeClass, number> = {
+    explicit_decision_binding: 0,
+    typed_code: 0,
+    typed_ontology: 0,
+    weak_cooccurrence: 0,
+  };
+  const evidenceById = new Map<string, EvidencePathEvidenceRow>();
+  try {
+    const evidenceRows = db
+      .prepare(
+        `SELECT id, content, source_uri, content_hash, metadata_json
+         FROM evidence WHERE scope_id = ? AND status IN ('active', 'archived')
+         ORDER BY id ASC`,
+      )
+      .all<{
+        id: string;
+        content: string | null;
+        source_uri: string | null;
+        content_hash: string;
+        metadata_json: string | null;
+      }>(scopeId);
+    for (const row of evidenceRows) {
+      const resolved = options.resolveContent
+        ? options.resolveContent(row.id, row.content)
+        : row.content;
+      evidenceById.set(row.id, {
+        id: row.id,
+        content: resolved,
+        ...(row.source_uri ? { sourceUri: row.source_uri } : {}),
+        contentHash: row.content_hash,
+        metadata: parseJsonRecord(row.metadata_json),
+      });
+    }
+  } catch {
+    // Evidence table absent: graph will be empty and starved honestly.
+  }
+
+  const edges: EvidenceGraphEdge[] = [];
+  const nodeIds = new Set<string>();
+  const nodeLabels = new Map<string, string>();
+  const projectedEntities = listProjectedEntitiesForPaths(db, scopeId);
+  for (const entity of projectedEntities) {
+    nodeIds.add(entity.entityId);
+    nodeLabels.set(entity.entityId, entity.displayName || entity.qualifiedName);
+  }
+  const entityRows: Array<{ id: string; name: string; normalizedName: string }> = [];
+  try {
+    const rows = db
+      .prepare(
+        `SELECT id, name, normalized_name FROM entities WHERE scope_id = ? ORDER BY id ASC`,
+      )
+      .all<{ id: string; name: string; normalized_name: string }>(scopeId);
+    for (const row of rows) {
+      entityRows.push({ id: row.id, name: row.name, normalizedName: row.normalized_name });
+      nodeIds.add(row.id);
+      if (!nodeLabels.has(row.id)) nodeLabels.set(row.id, row.name);
+    }
+  } catch {
+    // Entities table absent.
+  }
+
+  const projectedEdges = listProjectedEdges(db, { scopeId, limit: 50_000 });
+  for (const row of projectedEdges) {
+    const evidence = evidenceById.get(row.evidenceId);
+    const startLine = row.startLine ?? lineFromLocatorString(row.locator);
+    const endLine = row.endLine ?? startLine;
+    const fromName = row.fromQualifiedName ?? nodeLabels.get(row.fromEntityId) ?? row.fromEntityId;
+    const toName = row.toQualifiedName ?? nodeLabels.get(row.toEntityId) ?? row.toEntityId;
+    // Prefer the persisted verbatim `projected_code_edges.quote` directly.
+    // Only when it is absent fall back to a real metadata/content excerpt — never
+    // raw source-line slicing of rendered Markdown and never a synthetic quote.
+    let quote = typeof row.quote === "string" && row.quote.trim().length > 0 ? row.quote : "";
+    if (quote.length === 0) {
+      const metadata = (row.metadata ?? {}) as Record<string, unknown>;
+      if (typeof metadata.quote === "string" && metadata.quote.trim().length > 0) {
+        quote = metadata.quote.trim().slice(0, 240);
+      }
+    }
+    if (
+      quote.length === 0 &&
+      row.edgeClass !== "typed_code" &&
+      typeof evidence?.content === "string" &&
+      evidence.content.trim().length > 0
+    ) {
+      quote = relationQuote(evidence.content, fromName, toName).quote;
+    }
+    const sourceUri = evidence?.sourceUri ?? row.filePath;
+    const locator: EvidenceLocator =
+      startLine !== undefined
+        ? {
+            kind: "lines",
+            ...(sourceUri ? { sourceUri } : {}),
+            headingPath: [row.filePath],
+            startLine,
+            endLine: endLine ?? startLine,
+            ...(row.contentHash ? { contentHash: row.contentHash } : {}),
+          }
+        : {
+            kind: "section",
+            ...(sourceUri ? { sourceUri } : {}),
+            section: row.filePath,
+            ...(row.contentHash ? { contentHash: row.contentHash } : {}),
+          };
+    const edgeClass = row.edgeClass;
+    edges.push({
+      from: row.fromEntityId,
+      predicate: row.predicate,
+      to: row.toEntityId,
+      edgeClass,
+      evidenceId: row.evidenceId,
+      locator,
+      quote,
+      ...(typeof row.weight === "number" ? { weight: row.weight } : {}),
+      scopeId,
+      revision: row.revision,
+      filePath: row.filePath,
+    });
+    edgeClassCounts[edgeClass] += 1;
+    nodeIds.add(row.fromEntityId);
+    nodeIds.add(row.toEntityId);
+    if (!nodeLabels.has(row.fromEntityId)) nodeLabels.set(row.fromEntityId, fromName);
+    if (!nodeLabels.has(row.toEntityId)) nodeLabels.set(row.toEntityId, toName);
+  }
+
+  let relationRows: EvidencePathRelationRow[] = [];
+  try {
+    relationRows = db
+      .prepare(
+        `SELECT id, from_entity_id AS fromEntityId, to_entity_id AS toEntityId,
+                predicate, weight, belief_id AS beliefId,
+                source_evidence_ids_json AS sourceEvidenceIdsJson
+         FROM relations WHERE scope_id = ? ORDER BY id ASC`,
+      )
+      .all<EvidencePathRelationRow>(scopeId);
+  } catch {
+    try {
+      relationRows = db
+        .prepare(
+          `SELECT id, from_entity_id AS fromEntityId, to_entity_id AS toEntityId,
+                  predicate, weight, belief_id AS beliefId, NULL AS sourceEvidenceIdsJson
+           FROM relations WHERE scope_id = ? ORDER BY id ASC`,
+        )
+        .all<EvidencePathRelationRow>(scopeId);
+    } catch {
+      relationRows = [];
+    }
+  }
+  const linksByRelation = new Map<string, Array<{ srcEvidenceId: string; dstEvidenceId: string }>>();
+  try {
+    const linkRows = db
+      .prepare(
+        `SELECT relation_id AS relationId, src_evidence_id AS srcEvidenceId,
+                dst_evidence_id AS dstEvidenceId
+         FROM evidence_links
+         WHERE scope_id = ? AND kind = 'relation_grounded'
+         ORDER BY relation_id ASC, src_evidence_id ASC, dst_evidence_id ASC`,
+      )
+      .all<{ relationId: string; srcEvidenceId: string; dstEvidenceId: string }>(scopeId);
+    for (const link of linkRows) {
+      if (!link.relationId) continue;
+      const list = linksByRelation.get(link.relationId) ?? [];
+      list.push({ srcEvidenceId: link.srcEvidenceId, dstEvidenceId: link.dstEvidenceId });
+      linksByRelation.set(link.relationId, list);
+    }
+  } catch {
+    // evidence_links absent.
+  }
+  const beliefEvidenceCache = new Map<string, string[]>();
+  const evidenceForBelief = (beliefId: string): string[] => {
+    const cached = beliefEvidenceCache.get(beliefId);
+    if (cached !== undefined) return cached;
+    let ids: string[] = [];
+    try {
+      const rows = db
+        .prepare(
+          `SELECT parent_id AS id FROM derivations
+           WHERE scope_id = ? AND child_id = ? AND parent_type = 'evidence'
+           ORDER BY parent_id ASC`,
+        )
+        .all<{ id: string }>(scopeId, beliefId);
+      ids = rows.map((row) => row.id).filter((id) => evidenceById.has(id));
+    } catch {
+      ids = [];
+    }
+    beliefEvidenceCache.set(beliefId, ids);
+    return ids;
+  };
+
+  for (const relation of relationRows) {
+    const fromName = nodeLabels.get(relation.fromEntityId) ?? relation.fromEntityId;
+    const toName = nodeLabels.get(relation.toEntityId) ?? relation.toEntityId;
+    let evidenceIds = parseStringArray(relation.sourceEvidenceIdsJson).filter((id) =>
+      evidenceById.has(id),
+    );
+    if (evidenceIds.length === 0) {
+      evidenceIds = (linksByRelation.get(relation.id) ?? [])
+        .flatMap((link) => [link.srcEvidenceId, link.dstEvidenceId])
+        .filter((id) => evidenceById.has(id));
+    }
+    if (evidenceIds.length === 0 && relation.beliefId) {
+      evidenceIds = evidenceForBelief(relation.beliefId);
+    }
+    evidenceIds = [...new Set(evidenceIds)].sort();
+    const evidenceId = evidenceIds[0];
+    if (!evidenceId) continue;
+    const evidence = evidenceById.get(evidenceId);
+    const predicate = relation.predicate;
+    const lower = predicate.toLowerCase();
+    const implicitClass = classifyEvidenceEdgeClass(predicate);
+    const edgeClass: EvidenceEdgeClass =
+      implicitClass === "weak_cooccurrence" && lower !== "co_occurs" && lower !== "co_occurrence"
+        ? "typed_ontology"
+        : implicitClass;
+    const picked = relationQuote(evidence?.content, fromName, toName);
+    const quote = picked.quote;
+    const locator: EvidenceLocator = {
+      kind: "lines",
+      ...(evidence?.sourceUri ? { sourceUri: evidence.sourceUri } : {}),
+      headingPath: [predicate],
+      startLine: picked.startLine,
+      endLine: picked.startLine,
+      ...(evidence?.contentHash ? { contentHash: evidence.contentHash } : {}),
+    };
+    edges.push({
+      from: relation.fromEntityId,
+      predicate,
+      to: relation.toEntityId,
+      edgeClass,
+      evidenceId,
+      locator,
+      quote: quote.slice(0, 240),
+      ...(typeof relation.weight === "number" ? { weight: relation.weight } : {}),
+      scopeId,
+    });
+    edgeClassCounts[edgeClass] += 1;
+    nodeIds.add(relation.fromEntityId);
+    nodeIds.add(relation.toEntityId);
+  }
+
+  const mentionCovered = new Set<string>();
+  for (const edge of edges) mentionCovered.add(edge.evidenceId);
+  const input: EvidenceGraphInput = {
+    nodes: [...nodeIds].sort().map((id) => ({ id })),
+    edges,
+    evidenceCount: evidenceById.size,
+    mentionCoveredEvidenceCount: mentionCovered.size,
+  };
+  return {
+    input,
+    nodeCount: nodeIds.size,
+    edgeCount: edges.length,
+    edgeClassCounts,
+    projectedEntityLookup: projectedEntities.map((entity) => ({
+      entityId: entity.entityId,
+      qualifiedName: entity.qualifiedName,
+      displayName: entity.displayName,
+    })),
+    entityLookup: entityRows,
+  };
+}
+
+function listProjectedEntitiesForPaths(
+  db: DatabaseHandle,
+  scopeId: string,
+): Array<{ entityId: string; qualifiedName: string; displayName: string }> {
+  try {
+    const rows = db
+      .prepare(
+        `SELECT DISTINCT entity_id AS entityId, qualified_name AS qualifiedName,
+                display_name AS displayName
+         FROM projected_code_entities WHERE scope_id = ?
+         ORDER BY entity_id ASC`,
+      )
+      .all<{ entityId: string; qualifiedName: string; displayName: string }>(scopeId);
+    return rows;
+  } catch {
+    return [];
+  }
+}
+
+function resolveEvidencePathNode(
+  raw: string,
+  nodeSet: ReadonlySet<string>,
+  projected: readonly { entityId: string; qualifiedName: string; displayName: string }[],
+  entities: readonly { id: string; name: string; normalizedName: string }[],
+): string {
+  const trimmed = raw.trim();
+  if (nodeSet.has(trimmed)) return trimmed;
+  const normalized = normalizeValueText(trimmed);
+  for (const entity of projected) {
+    if (entity.entityId === trimmed) return entity.entityId;
+    if (entity.qualifiedName === trimmed) return entity.entityId;
+    if (
+      normalizeValueText(entity.qualifiedName) === normalized ||
+      normalizeValueText(entity.displayName) === normalized
+    ) {
+      return entity.entityId;
+    }
+  }
+  for (const entity of entities) {
+    if (entity.id === trimmed) return entity.id;
+    if (entity.normalizedName === normalized || normalizeValueText(entity.name) === normalized) {
+      return entity.id;
+    }
+  }
+  return trimmed;
+}
+
+/**
+ * Bounded citation-backed proof paths over the scope's persistent projected
+ * graph plus ontology/co-occurrence relations. Reads only; no writes.
+ */
+export function queryEvidencePaths(
+  db: DatabaseHandle,
+  scopeId: string,
+  options: EvidencePathQuery,
+  resolveContent?: (evidenceId: string, raw: string | null) => string | null,
+): ScopeEvidencePathsResult {
+  const graph = buildScopeEvidenceGraph(
+    db,
+    scopeId,
+    resolveContent ? { resolveContent } : {},
+  );
+  const nodeSet = new Set((graph.input.nodes ?? []).map((node) => node.id));
+  const rawFrom = typeof options.from === "string" ? [options.from] : [...options.from];
+  const rawTo = typeof options.to === "string" ? [options.to] : [...options.to];
+  const resolvedFrom = rawFrom.map((id) =>
+    resolveEvidencePathNode(id, nodeSet, graph.projectedEntityLookup, graph.entityLookup),
+  );
+  const resolvedTo = rawTo.map((id) =>
+    resolveEvidencePathNode(id, nodeSet, graph.projectedEntityLookup, graph.entityLookup),
+  );
+  const result = findBoundedEvidencePaths(graph.input, {
+    ...options,
+    from: resolvedFrom,
+    to: resolvedTo,
+    evidenceCount: graph.input.evidenceCount,
+    mentionCoveredEvidenceCount: graph.input.mentionCoveredEvidenceCount,
+  });
+  return {
+    ...result,
+    scopeId,
+    resolvedFrom,
+    resolvedTo,
+    graphNodeCount: graph.nodeCount,
+    graphEdgeCount: graph.edgeCount,
+    edgeClassCounts: graph.edgeClassCounts,
+  };
 }

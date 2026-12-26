@@ -23,14 +23,13 @@ import {
 } from "@mocaos/cortex-core";
 import {
   detectCodeLanguage,
-  extractCodeGraph,
-  renderCodeGraphMarkdown,
   type CodeLanguage,
 } from "@mocaos/cortex-parsers";
 
 import { DEFAULT_MAX_CHARS, chunkMarkdown, verifyChunkTiling } from "./chunker.ts";
 import { DEFAULT_EXCLUDE_GLOBS, DEFAULT_INCLUDE_GLOBS } from "./folder-feeder.ts";
 import { createPathFilter } from "./glob.ts";
+import { buildProjectedCodeGraphSource } from "./code-projection.ts";
 import { forgetChunks, ingestText, type ChunkEvidenceMap } from "./ingest.ts";
 
 export interface GitFileState {
@@ -144,6 +143,7 @@ export class GitFeeder {
   private readonly codeGraph: boolean;
   private readonly filter: ReturnType<typeof createPathFilter>;
   private readonly authorCache = new Map<string, string>();
+  private currentTrackedPaths: readonly string[] = [];
   private running?: Promise<GitSyncStats>;
 
   constructor(options: GitFeederOptions) {
@@ -298,26 +298,38 @@ export class GitFeeder {
     text: string,
     path: string,
     language: CodeLanguage,
-  ): { markdown: string; metadata: Record<string, unknown> } | undefined {
-    const extraction = extractCodeGraph(text, path, language);
-    const rendered = renderCodeGraphMarkdown(extraction);
+    commit: string,
+  ): {
+    markdown: string;
+    codeGraphDigest: string;
+    metadata: Record<string, unknown>;
+    primaryChunkMetadata?: Record<string, unknown>;
+  } | undefined {
+    const projected = buildProjectedCodeGraphSource(text, path, language, {
+      scopeId: this.scopeId,
+      gitRevision: commit,
+      contentHash: sha256Hex(text),
+      knownFiles: this.currentTrackedPaths,
+    });
     const sourceUri = `git://${this.repoName}/${path}`;
     const tiling = verifyChunkTiling(
-      rendered.markdown,
-      chunkMarkdown(sourceUri, rendered.markdown, { maxChars: this.maxChars }),
+      projected.markdown,
+      chunkMarkdown(sourceUri, projected.markdown, { maxChars: this.maxChars }),
     );
     if (!tiling.ok) return undefined;
+    const { projectedCodeGraph, ...baseMetadata } = projected.metadata;
     return {
-      markdown: rendered.markdown,
-      metadata: {
-        codeLanguage: extraction.language,
-        codeSymbolCount: extraction.symbols.length,
-        codeEdgeCount: extraction.edges.length,
-        codeImportCount: extraction.imports.length,
-        codeSymbols: extraction.symbols.map(
-          (symbol) => `${symbol.kind}:${symbol.name}:${symbol.startLine}-${symbol.endLine}`,
-        ),
-      },
+      markdown: projected.markdown,
+      codeGraphDigest: projected.codeGraphDigest,
+      metadata: baseMetadata,
+      ...(projectedCodeGraph !== undefined
+        ? {
+            primaryChunkMetadata: {
+              projectedCodeGraph,
+              codeGraphDigest: projected.codeGraphDigest,
+            },
+          }
+        : {}),
     };
   }
 
@@ -349,7 +361,7 @@ export class GitFeeder {
       return;
     }
     const sourceUri = `git://${this.repoName}/${path}`;
-    const codeGraph = useCodeGraph ? this.codeGraphSource(text, path, language) : undefined;
+    const codeGraph = useCodeGraph ? this.codeGraphSource(text, path, language, commit) : undefined;
     const outcome = await ingestText(
       this.engine,
       this.signer,
@@ -367,6 +379,12 @@ export class GitFeeder {
           gitAuthor: this.authorFor(path),
           ...(codeGraph?.metadata ?? {}),
         },
+        ...(codeGraph?.primaryChunkMetadata
+          ? { primaryChunkMetadata: codeGraph.primaryChunkMetadata }
+          : {}),
+        ...(codeGraph?.codeGraphDigest !== undefined
+          ? { codeGraphDigest: codeGraph.codeGraphDigest }
+          : {}),
         maxChars: this.maxChars,
         ...(this.integrity ? { integrity: this.integrity } : {}),
         enqueueWorkOrders: this.enqueueWorkOrders,
@@ -404,6 +422,7 @@ export class GitFeeder {
       (path) => this.filter.isIncluded(path) && !this.filter.isExcluded(path),
     );
     const trackedSet = new Set(tracked);
+    this.currentTrackedPaths = tracked;
     stats.filesScanned = tracked.length;
 
     const incremental =

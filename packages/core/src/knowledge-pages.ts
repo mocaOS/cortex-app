@@ -1063,7 +1063,10 @@ export async function createKnowledgePage(
     await writeSection(engine, signer, page, section, undefined);
   }
   await writePageManifest(engine, signer, page);
-  return loadKnowledgePage(engine, input.scopeId, slug);
+  const created = loadKnowledgePage(engine, input.scopeId, slug);
+  (engine as unknown as { noteKnowledgePageSnapshot?: (page: KnowledgePage) => void })
+    .noteKnowledgePageSnapshot?.(created);
+  return created;
 }
 
 // ---------------------------------------------------------------------------
@@ -1467,6 +1470,8 @@ export async function applyPageDelta(
     await writePageManifest(engine, signer, { scopeId, slug, title });
     page = loadKnowledgePage(engine, scopeId, slug);
   }
+  (engine as unknown as { noteKnowledgePageSnapshot?: (page: KnowledgePage) => void })
+    .noteKnowledgePageSnapshot?.(page);
   return page;
 }
 

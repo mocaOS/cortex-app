@@ -1,0 +1,100 @@
+{
+  "schema": "cortex/models-lock@1",
+  "productLicense": "Apache-2.0",
+  "weightsBundled": false,
+  "models": [
+    {
+      "id": "BAAI/bge-reranker-base",
+      "revision": "main",
+      "precision": "q8",
+      "license": "MIT",
+      "lineage": "Optional external reranker ONNX weights; loaded on demand and never bundled with Apache-2.0 product code. BGE-base cross-encoder reranker (single-logit sequence classification). License: MIT; optional external weights fetched on demand, verify the upstream model card and artifact checksum before redistribution.",
+      "sha256": "5c84856e140deecef8f0a662ee5184ce3e4e73cd98f76ecffadc9565757d3a1d",
+      "role": "reranker",
+      "optional": true,
+      "bundled": false
+    },
+    {
+      "id": "ibm-granite/granite-embedding-97m-multilingual-r2",
+      "revision": "main",
+      "precision": "fp32",
+      "license": "Apache-2.0",
+      "lineage": "Optional external embedding ONNX weights; loaded on demand and never bundled with Apache-2.0 product code. Multilingual 97M-parameter embedding model. License: Apache-2.0; optional external weights fetched on demand, verify the upstream model card and artifact checksum before redistribution.",
+      "sha256": "a0c1e10a8c46f255f6d9884230b84c5ccc2c5576ae5e180c26e7df67f76e75a0",
+      "role": "embedding",
+      "dim": 384,
+      "optional": true,
+      "bundled": false
+    },
+    {
+      "id": "intfloat/multilingual-e5-small",
+      "revision": "main",
+      "precision": "q8",
+      "license": "MIT",
+      "lineage": "Optional external embedding ONNX weights; loaded on demand and never bundled with Apache-2.0 product code. Zero-key multilingual E5-small retrieval embedder (384-d, query:/passage: prefixes). License: MIT; optional external weights fetched on demand, verify the upstream model card and artifact checksum before redistribution.",
+      "sha256": "a1aa3841d29a8b6a0aea5c1e523b17f6b362dcb69d208725d273ab05d5b3f7da",
+      "role": "embedding",
+      "dim": 384,
+      "optional": true,
+      "bundled": false
+    },
+    {
+      "id": "Mozilla/en-de-embedding-distilled",
+      "revision": "main",
+      "precision": "q8",
+      "license": "MIT",
+      "lineage": "Optional external embedding ONNX weights; loaded on demand and never bundled with Apache-2.0 product code. Distilled English/German retrieval embedding model. License: MIT; optional external weights fetched on demand, verify the upstream model card and artifact checksum before redistribution.",
+      "sha256": "990ca4823172beec1225da2908bc0fec80e195f21bcc8a390c5234849164b4eb",
+      "role": "embedding",
+      "dim": 256,
+      "optional": true,
+      "bundled": false
+    },
+    {
+      "id": "Xenova/bge-reranker-base",
+      "revision": "main",
+      "precision": "q8",
+      "license": "MIT",
+      "lineage": "Optional external reranker ONNX weights; loaded on demand and never bundled with Apache-2.0 product code. BGE-base cross-encoder reranker (single-logit sequence classification). License: MIT; optional external weights fetched on demand, verify the upstream model card and artifact checksum before redistribution.",
+      "sha256": "ed05ac706be26a25c4ffd5eb19a021e982ece0da2381a62ead37592e959c3b91",
+      "role": "reranker",
+      "optional": true,
+      "bundled": false
+    },
+    {
+      "id": "Xenova/bge-small-en-v1.5",
+      "revision": "main",
+      "precision": "q8",
+      "license": "MIT",
+      "lineage": "Optional external embedding ONNX weights; loaded on demand and never bundled with Apache-2.0 product code. Compact English BGE-small retrieval embedder (384-d). License: MIT; optional external weights fetched on demand, verify the upstream model card and artifact checksum before redistribution.",
+      "sha256": "ae179688bbb2e77987f068739097178f22dd27e302e874ea0e2ec039f83f7e4b",
+      "role": "embedding",
+      "dim": 384,
+      "optional": true,
+      "bundled": false
+    },
+    {
+      "id": "Xenova/ms-marco-MiniLM-L-6-v2",
+      "revision": "main",
+      "precision": "q8",
+      "license": "Apache-2.0",
+      "lineage": "Optional external reranker ONNX weights; loaded on demand and never bundled with Apache-2.0 product code. Compact English MS MARCO cross-encoder (sequence classification). License: Apache-2.0; optional external weights fetched on demand, verify the upstream model card and artifact checksum before redistribution.",
+      "sha256": "1d278be24043f618243e563a0f09c2ddf2895eb2edf90df03275648f1c1a9871",
+      "role": "reranker",
+      "optional": true,
+      "bundled": false
+    },
+    {
+      "id": "Xenova/multilingual-e5-small",
+      "revision": "main",
+      "precision": "q8",
+      "license": "MIT",
+      "lineage": "Optional external embedding ONNX weights; loaded on demand and never bundled with Apache-2.0 product code. Zero-key multilingual E5-small retrieval embedder (384-d, query:/passage: prefixes). License: MIT; optional external weights fetched on demand, verify the upstream model card and artifact checksum before redistribution.",
+      "sha256": "bed58c5d039a713cd2e4788e041c985154761bec9935d8577b529bccf5ac8c37",
+      "role": "embedding",
+      "dim": 384,
+      "optional": true,
+      "bundled": false
+    }
+  ]
+}

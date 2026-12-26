@@ -34,6 +34,24 @@ export type EvidenceLocatorKind =
   | "image"
   | "document";
 
+/** Revision-aware verification state for a locator. */
+export type EvidenceLocatorRevisionStatus =
+  | "verified_same_revision"
+  | "reanchored"
+  | "value_changed"
+  | "moved"
+  | "removed"
+  | "source_missing";
+
+const EVIDENCE_LOCATOR_REVISION_STATUSES: readonly EvidenceLocatorRevisionStatus[] = [
+  "verified_same_revision",
+  "reanchored",
+  "value_changed",
+  "moved",
+  "removed",
+  "source_missing",
+];
+
 /**
  * A verified-where-possible coordinate for one piece of evidence.
  *
@@ -45,6 +63,10 @@ export interface EvidenceLocator {
   kind: EvidenceLocatorKind;
   sourceUri?: string;
   contentHash?: string;
+  /** Immutable source revision (content digest or revision hash) of the evidence. */
+  revision?: string;
+  /** Optional revision-aware verification status. */
+  revisionStatus?: EvidenceLocatorRevisionStatus;
   /** 1-based PDF/OCR page number. */
   page?: number;
   /** 1-based last page when a chunk spans multiple pages. */
@@ -59,12 +81,24 @@ export interface EvidenceLocator {
   endLine?: number;
   /** Spreadsheet sheet name, e.g. `"Forecast 2027"`. */
   sheet?: string;
-  /** 1-based spreadsheet row. */
+  /** 1-based table row. */
   row?: number;
+  /** 1-based numeric table column when the source uses row/col tuples. */
+  col?: number;
   /** Column letter (`"D"`) or header name. */
   column?: string;
   /** Cell reference (`"D38"`) or rectangular range (`"B4:D12"`). */
   cellRange?: string;
+  /** Column header for the table cell. */
+  header?: string;
+  /** Header hierarchy for nested/multi-level table headers. */
+  headerPath?: string[];
+  /** Exact cell text value as extracted from the source. */
+  value?: string;
+  /** Cell bounding box in source page coordinates. */
+  bbox?: EvidenceLocatorBBox;
+  /** Zero-based index of the table within the source document. */
+  tableIndex?: number;
   /** XML hierarchy path, e.g. `/erp/order[@id='ORD-7781']`. */
   xmlPath?: string;
   /** Parent document URI for a derived multimodal evidence record. */
@@ -79,6 +113,14 @@ export interface EvidenceLocator {
   derivedCaption?: boolean;
   validAt?: number;
   recordedAt?: number;
+}
+
+/** Axis-aligned page coordinate box for a table cell or figure. */
+export interface EvidenceLocatorBBox {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
 }
 
 /** Input accepted by {@link extractEvidenceLocator}. */
@@ -223,6 +265,8 @@ interface GfmTableInfo {
   heading?: string;
   /** Trimmed header cell texts. */
   header: string[];
+  /** All parsed rows in order (header row first, then body rows). */
+  rows: string[][];
   /** Number of non-header body rows actually present. */
   dataRowCount: number;
   /** Header row plus body rows (1-based spreadsheet row bound). */
@@ -324,6 +368,7 @@ function inspectContent(content: string): ContentInspection {
     const next = lines[index + 1];
     if (next === undefined || !isGfmTableSeparator(next)) continue;
     const header = splitGfmTableRow(line);
+    const rows: string[][] = [header.slice()];
     let columnCount = header.length;
     let dataRowCount = 0;
     let cursor = index + 2;
@@ -331,7 +376,10 @@ function inspectContent(content: string): ContentInspection {
       const rowLine = lines[cursor] as string;
       if (!rowLine.trimStart().startsWith("|")) break;
       const cells = splitGfmTableRow(rowLine);
-      if (cells.some((cell) => cell.length > 0)) dataRowCount += 1;
+      if (cells.some((cell) => cell.length > 0)) {
+        dataRowCount += 1;
+        rows.push(cells);
+      }
       if (cells.length > columnCount) columnCount = cells.length;
       cursor += 1;
     }
@@ -340,6 +388,7 @@ function inspectContent(content: string): ContentInspection {
     tables.push({
       ...(headingForTable !== undefined ? { heading: headingForTable } : {}),
       header,
+      rows,
       dataRowCount,
       totalRowCount: 1 + dataRowCount,
       columnCount,
@@ -399,19 +448,344 @@ function normalizeColumn(raw: string): string | undefined {
 interface CellCoordinates {
   cellRange?: string;
   row?: number;
+  col?: number;
   column?: string;
+}
+
+interface TableCellMetadata {
+  present: boolean;
+  row?: number;
+  col?: number;
+  column?: string;
+  cellRange?: string;
+  header?: string;
+  headerPath?: string[];
+  value?: string;
+  bbox?: EvidenceLocatorBBox;
+  tableIndex?: number;
+  page?: number;
+  sheet?: string;
+  headingPath?: string[];
+}
+
+function isRecordLike(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function asRecord(value: unknown): Record<string, unknown> | undefined {
+  if (isRecordLike(value)) return value;
+  if (typeof value === "string" && value.trim().startsWith("{")) {
+    try {
+      const parsed: unknown = JSON.parse(value);
+      return isRecordLike(parsed) ? parsed : undefined;
+    } catch {
+      return undefined;
+    }
+  }
+  return undefined;
+}
+
+function readCellValueString(value: unknown): string | undefined {
+  if (typeof value === "string") {
+    const trimmed = value.trim();
+    return trimmed.length > 0 ? trimmed : undefined;
+  }
+  if (typeof value === "number" && Number.isFinite(value)) return String(value);
+  if (typeof value === "boolean") return value ? "true" : "false";
+  return undefined;
+}
+
+function readLocatorBBoxValue(value: unknown): EvidenceLocatorBBox | undefined {
+  const parsed = asRecord(value);
+  if (Array.isArray(value)) {
+    if (value.length !== 4) return undefined;
+    const x0 = readFiniteNumber(value[0]);
+    const y0 = readFiniteNumber(value[1]);
+    const x1 = readFiniteNumber(value[2]);
+    const y1 = readFiniteNumber(value[3]);
+    if (x0 === undefined || y0 === undefined || x1 === undefined || y1 === undefined) {
+      return undefined;
+    }
+    const width = Math.abs(x1 - x0);
+    const height = Math.abs(y1 - y0);
+    if (width <= 0 || height <= 0) return undefined;
+    return { x: Math.min(x0, x1), y: Math.min(y0, y1), width, height };
+  }
+  if (parsed === undefined) return undefined;
+  const x = readFiniteNumber(parsed.x);
+  const y = readFiniteNumber(parsed.y);
+  const width = readFiniteNumber(parsed.width ?? parsed.w);
+  const height = readFiniteNumber(parsed.height ?? parsed.h);
+  if (x !== undefined && y !== undefined && width !== undefined && height !== undefined) {
+    const absWidth = Math.abs(width);
+    const absHeight = Math.abs(height);
+    if (absWidth <= 0 || absHeight <= 0) return undefined;
+    return { x: Math.min(x, x + width), y: Math.min(y, y + height), width: absWidth, height: absHeight };
+  }
+  const x0 = readFiniteNumber(parsed.x0 ?? parsed.left ?? parsed.l);
+  const y0 = readFiniteNumber(parsed.y0 ?? parsed.top ?? parsed.t);
+  const x1 = readFiniteNumber(parsed.x1 ?? parsed.right ?? parsed.r);
+  const y1 = readFiniteNumber(parsed.y1 ?? parsed.bottom ?? parsed.b);
+  if (x0 !== undefined && y0 !== undefined && x1 !== undefined && y1 !== undefined) {
+    const absWidth = Math.abs(x1 - x0);
+    const absHeight = Math.abs(y1 - y0);
+    if (absWidth <= 0 || absHeight <= 0) return undefined;
+    return { x: Math.min(x0, x1), y: Math.min(y0, y1), width: absWidth, height: absHeight };
+  }
+  return undefined;
+}
+
+function bboxesEqual(left: EvidenceLocatorBBox, right: EvidenceLocatorBBox): boolean {
+  const epsilon = 1e-6;
+  return (
+    Math.abs(left.x - right.x) <= epsilon &&
+    Math.abs(left.y - right.y) <= epsilon &&
+    Math.abs(left.width - right.width) <= epsilon &&
+    Math.abs(left.height - right.height) <= epsilon
+  );
+}
+
+function readFirstString(
+  sources: readonly (Record<string, unknown> | undefined)[],
+  keys: readonly string[],
+): string | undefined {
+  for (const source of sources) {
+    if (source === undefined) continue;
+    for (const key of keys) {
+      const value = readString(source[key]);
+      if (value !== undefined) return value;
+    }
+  }
+  return undefined;
+}
+
+function readFirstPositiveInt(
+  sources: readonly (Record<string, unknown> | undefined)[],
+  keys: readonly string[],
+): number | undefined {
+  for (const source of sources) {
+    if (source === undefined) continue;
+    for (const key of keys) {
+      const value = readPositiveInt(source[key]);
+      if (value !== undefined) return value;
+    }
+  }
+  return undefined;
+}
+
+function readFirstNonNegativeInt(
+  sources: readonly (Record<string, unknown> | undefined)[],
+  keys: readonly string[],
+): number | undefined {
+  for (const source of sources) {
+    if (source === undefined) continue;
+    for (const key of keys) {
+      const raw = source[key];
+      let num: number | undefined;
+      if (typeof raw === "number") num = raw;
+      else if (typeof raw === "string" && /^\d+$/.test(raw.trim())) num = Number.parseInt(raw.trim(), 10);
+      if (num !== undefined && Number.isFinite(num) && Number.isInteger(num) && num >= 0) return num;
+    }
+  }
+  return undefined;
+}
+
+function readFirstStringArray(
+  sources: readonly (Record<string, unknown> | undefined)[],
+  keys: readonly string[],
+): string[] | undefined {
+  for (const source of sources) {
+    if (source === undefined) continue;
+    for (const key of keys) {
+      const value = readStringArray(source[key]);
+      if (value !== undefined) return value;
+    }
+  }
+  return undefined;
+}
+
+function readFirstCellValue(
+  sources: readonly (Record<string, unknown> | undefined)[],
+  keys: readonly string[],
+): string | undefined {
+  for (const source of sources) {
+    if (source === undefined) continue;
+    for (const key of keys) {
+      const value = readCellValueString(source[key]);
+      if (value !== undefined) return value;
+    }
+  }
+  return undefined;
+}
+
+function readFirstBBox(
+  sources: readonly (Record<string, unknown> | undefined)[],
+  keys: readonly string[],
+): EvidenceLocatorBBox | undefined {
+  for (const source of sources) {
+    if (source === undefined) continue;
+    for (const key of keys) {
+      const bbox = readLocatorBBoxValue(source[key]);
+      if (bbox !== undefined) return bbox;
+    }
+  }
+  return undefined;
+}
+
+function findTableCellRecord(metadata: Record<string, unknown>): Record<string, unknown> | undefined {
+  for (const key of [
+    "table_cell",
+    "tableCell",
+    "tableCellLocator",
+    "table_cell_locator",
+    "cellLocator",
+  ]) {
+    const record = asRecord(metadata[key]);
+    if (record !== undefined) return record;
+  }
+  const tableRecord = asRecord(metadata.table);
+  if (tableRecord !== undefined) {
+    for (const key of ["table_cell", "tableCell", "cell"]) {
+      const record = asRecord(tableRecord[key]);
+      if (record !== undefined) return record;
+    }
+  }
+  for (const key of ["structuredLocator", "locator"]) {
+    const record = asRecord(metadata[key]);
+    if (record !== undefined && readString(record.kind) === "table_cell") return record;
+  }
+  if (readString(metadata.kind) === "table_cell") return metadata;
+  return undefined;
+}
+
+const TABLE_CELL_SIGNAL_KEYS = [
+  "row",
+  "rowIndex",
+  "rowNumber",
+  "col",
+  "colIndex",
+  "columnIndex",
+  "columnNumber",
+  "column",
+  "cellRange",
+  "cell",
+  "range",
+  "header",
+  "columnHeader",
+  "headerLabel",
+  "headerPath",
+  "header_path",
+  "value",
+  "rawValue",
+  "cellValue",
+  "cellText",
+  "tableIndex",
+  "table_index",
+] as const;
+
+const FLAT_TABLE_CELL_SIGNAL_KEYS = [
+  "row",
+  "rowIndex",
+  "rowNumber",
+  "col",
+  "colIndex",
+  "columnIndex",
+  "columnNumber",
+  "cellRange",
+  "cell",
+  "header",
+  "columnHeader",
+  "headerLabel",
+  "headerPath",
+  "header_path",
+  "value",
+  "rawValue",
+  "cellValue",
+  "cellText",
+  "tableIndex",
+  "table_index",
+] as const;
+
+function hasTableCellSignal(record: Record<string, unknown>, includeBBox: boolean): boolean {
+  for (const key of TABLE_CELL_SIGNAL_KEYS) {
+    if (record[key] !== undefined && record[key] !== null) return true;
+  }
+  if (includeBBox) {
+    for (const key of ["bbox", "cellBBox", "cell_bbox", "bounds", "rect"]) {
+      if (record[key] !== undefined && record[key] !== null) return true;
+    }
+  }
+  return false;
+}
+
+function hasFlatTableCellSignal(record: Record<string, unknown>): boolean {
+  for (const key of FLAT_TABLE_CELL_SIGNAL_KEYS) {
+    if (record[key] !== undefined && record[key] !== null) return true;
+  }
+  return false;
+}
+
+function readTableCellMetadata(metadata: Record<string, unknown>): TableCellMetadata {
+  const nested = findTableCellRecord(metadata);
+  const sources =
+    nested !== undefined && nested !== metadata
+      ? [nested, metadata]
+      : [metadata];
+  const row = readFirstPositiveInt(sources, ["row", "rowIndex", "rowNumber"]);
+  let col = readFirstPositiveInt(sources, ["col", "colIndex", "columnIndex", "columnNumber"]);
+  let column = readFirstString(sources, ["column", "columnLetter", "colLetter"]);
+  if (col === undefined && column !== undefined) {
+    const numericColumn = readPositiveInt(column);
+    if (numericColumn !== undefined) col = numericColumn;
+  }
+  if (column !== undefined && /^\d+$/.test(column)) column = undefined;
+  const rawCellRange = readFirstString(sources, ["cellRange", "cell", "range"]);
+  const cellRange = rawCellRange !== undefined ? normalizeCellRange(rawCellRange) : undefined;
+  const header = readFirstString(sources, ["header", "columnHeader", "headerLabel"]);
+  const headerPath = readFirstStringArray(sources, ["headerPath", "header_path"]);
+  const value = readFirstCellValue(sources, [
+    "value",
+    "rawValue",
+    "cellValue",
+    "cellText",
+    "text",
+  ]);
+  const bbox = readFirstBBox(sources, ["bbox", "cellBBox", "cell_bbox", "bounds", "rect"]);
+  const tableIndex = readFirstNonNegativeInt(sources, ["tableIndex", "table_index"]);
+  const page = readFirstPositiveInt(sources, ["pageNumber", "page"]);
+  const sheet = readFirstString(sources, ["sheet", "sheetName"]);
+  const headingPath = readFirstStringArray(sources, ["headingPath", "heading_path"]);
+  const nestedPresent =
+    nested !== undefined &&
+    (readString(nested.kind) === "table_cell" || hasTableCellSignal(nested, true));
+  const flatPresent =
+    hasFlatTableCellSignal(metadata) ||
+    (nested === metadata && hasTableCellSignal(metadata, true));
+  return {
+    present: nestedPresent || flatPresent,
+    ...(row !== undefined ? { row } : {}),
+    ...(col !== undefined ? { col } : {}),
+    ...(column !== undefined ? { column } : {}),
+    ...(cellRange !== undefined ? { cellRange } : {}),
+    ...(header !== undefined ? { header } : {}),
+    ...(headerPath !== undefined ? { headerPath } : {}),
+    ...(value !== undefined ? { value } : {}),
+    ...(bbox !== undefined ? { bbox } : {}),
+    ...(tableIndex !== undefined ? { tableIndex } : {}),
+    ...(page !== undefined ? { page } : {}),
+    ...(sheet !== undefined ? { sheet } : {}),
+    ...(headingPath !== undefined ? { headingPath } : {}),
+  };
 }
 
 function readCellCoordinates(metadata: Record<string, unknown>): CellCoordinates {
   const result: CellCoordinates = {};
-  const rawRange = readString(metadata.cellRange) ?? readString(metadata.cell);
-  if (rawRange !== undefined) {
-    const normalized = normalizeCellRange(rawRange);
-    if (normalized !== undefined) result.cellRange = normalized;
-  }
-  let row = readPositiveInt(metadata.row);
-  let column = readString(metadata.column);
+  const cell = readTableCellMetadata(metadata);
+  let cellRange = cell.cellRange;
+  let row = cell.row;
+  let column = cell.column;
   if (column !== undefined) column = normalizeColumn(column);
+  if (cellRange !== undefined) result.cellRange = cellRange;
   if (result.cellRange !== undefined) {
     const single = CELL_RE.exec(result.cellRange);
     if (single !== null) {
@@ -421,13 +795,13 @@ function readCellCoordinates(metadata: Record<string, unknown>): CellCoordinates
   }
   if (row !== undefined) result.row = row;
   if (column !== undefined) result.column = column;
-  if (
-    result.cellRange === undefined &&
-    row !== undefined &&
-    column !== undefined &&
-    /^[A-Z]{1,3}$/.test(column)
-  ) {
-    result.cellRange = `${column}${row}`;
+  if (row !== undefined && column !== undefined && /^[A-Z]{1,3}$/.test(column)) {
+    if (result.cellRange === undefined) result.cellRange = `${column}${row}`;
+  }
+  if (cell.col !== undefined) result.col = cell.col;
+  else if (column !== undefined && /^[A-Z]{1,3}$/.test(column)) {
+    const index = columnLettersToIndex(column);
+    if (index >= 1) result.col = index;
   }
   return result;
 }
@@ -693,6 +1067,16 @@ export function extractEvidenceLocator(input: EvidenceLocatorInput): EvidenceLoc
   const locator: EvidenceLocator = { kind: "document" };
   if (sourceUri !== undefined) locator.sourceUri = sourceUri;
   if (contentHash !== undefined) locator.contentHash = contentHash;
+  const revision =
+    readString(metadata.revision) ?? readString(metadata.revisionHash);
+  if (revision !== undefined) locator.revision = revision;
+  const rawRevisionStatus = readString(metadata.revisionStatus);
+  if (
+    rawRevisionStatus !== undefined &&
+    (EVIDENCE_LOCATOR_REVISION_STATUSES as readonly string[]).includes(rawRevisionStatus)
+  ) {
+    locator.revisionStatus = rawRevisionStatus as EvidenceLocatorRevisionStatus;
+  }
   const validAt = readFiniteNumber(input.validAt) ?? readFiniteNumber(metadata.validAt);
   if (validAt !== undefined) locator.validAt = validAt;
   const recordedAt = readFiniteNumber(input.recordedAt) ?? readFiniteNumber(metadata.recordedAt);
@@ -742,16 +1126,16 @@ export function extractEvidenceLocator(input: EvidenceLocatorInput): EvidenceLoc
     const metadataHeadingText = readString(metadata.heading);
     if (metadataHeadingText !== undefined) metadataPageFromHeading = parsePageTitle(metadataHeadingText);
   }
+  const tableCellMeta = readTableCellMetadata(metadata);
   const metaPage =
     readPositiveInt(metadata.pageNumber) ??
     readPositiveInt(metadata.page) ??
-    metadataPageFromHeading;
+    metadataPageFromHeading ??
+    tableCellMeta.page;
   const metaPageEnd = readPositiveInt(metadata.pageEnd);
   const firstMarkerPage = info.pages[0];
   const page = metaPage ?? firstMarkerPage;
   if (page !== undefined) {
-    locator.kind = "page";
-    locator.page = page;
     const lastMarkerPage = info.pages[info.pages.length - 1];
     let pageEndCandidate: number | undefined;
     if (metaPageEnd !== undefined && metaPageEnd > page) pageEndCandidate = metaPageEnd;
@@ -759,22 +1143,55 @@ export function extractEvidenceLocator(input: EvidenceLocatorInput): EvidenceLoc
       pageEndCandidate =
         pageEndCandidate === undefined ? lastMarkerPage : Math.max(pageEndCandidate, lastMarkerPage);
     }
-    if (pageEndCandidate !== undefined) locator.pageEnd = pageEndCandidate;
 
     const metaPath = readStringArray(metadata.headingPath);
     let headingPath = metaPath !== undefined ? stripPageHeadings(metaPath) : undefined;
+    if (
+      (headingPath === undefined || headingPath.length === 0) &&
+      tableCellMeta.headingPath !== undefined
+    ) {
+      headingPath = stripPageHeadings(tableCellMeta.headingPath);
+    }
     if ((headingPath === undefined || headingPath.length === 0) && info.nonPageLastHeadingPath.length > 0) {
       headingPath = info.nonPageLastHeadingPath.slice();
     }
     if ((headingPath === undefined || headingPath.length === 0) && info.breadcrumbPath !== undefined) {
       headingPath = info.breadcrumbPath.slice();
     }
-    if (headingPath !== undefined && headingPath.length > 0) locator.headingPath = headingPath;
     const section =
       readMetadataSection(metadata) ??
       (headingPath !== undefined && headingPath.length > 0
         ? headingPath[headingPath.length - 1]
         : undefined);
+
+    if (tableCellMeta.present) {
+      locator.kind = "table_cell";
+      locator.page = page;
+      if (pageEndCandidate !== undefined) locator.pageEnd = pageEndCandidate;
+      if (headingPath !== undefined && headingPath.length > 0) locator.headingPath = headingPath;
+      if (section !== undefined) locator.section = section;
+      const sheetCandidate =
+        readString(metadata.sheet) ??
+        readString(metadata.sheetName) ??
+        tableCellMeta.sheet;
+      if (sheetCandidate !== undefined) locator.sheet = sheetCandidate;
+      const coords = readCellCoordinates(metadata);
+      if (coords.cellRange !== undefined) locator.cellRange = coords.cellRange;
+      if (coords.row !== undefined) locator.row = coords.row;
+      if (coords.col !== undefined) locator.col = coords.col;
+      if (coords.column !== undefined) locator.column = coords.column;
+      if (tableCellMeta.header !== undefined) locator.header = tableCellMeta.header;
+      if (tableCellMeta.headerPath !== undefined) locator.headerPath = tableCellMeta.headerPath.slice();
+      if (tableCellMeta.value !== undefined) locator.value = tableCellMeta.value;
+      if (tableCellMeta.bbox !== undefined) locator.bbox = { ...tableCellMeta.bbox };
+      if (tableCellMeta.tableIndex !== undefined) locator.tableIndex = tableCellMeta.tableIndex;
+      return locator;
+    }
+
+    locator.kind = "page";
+    locator.page = page;
+    if (pageEndCandidate !== undefined) locator.pageEnd = pageEndCandidate;
+    if (headingPath !== undefined && headingPath.length > 0) locator.headingPath = headingPath;
     if (section !== undefined) locator.section = section;
     return locator;
   }
@@ -799,13 +1216,23 @@ export function extractEvidenceLocator(input: EvidenceLocatorInput): EvidenceLoc
   const sheetCandidate =
     metaSheet ??
     (info.hasTable ? (contentSheet ?? headingPathLast ?? metadataHeadingSafe) : undefined);
-  if (metaSheet !== undefined || (info.hasTable && sheetCandidate !== undefined)) {
+  if (
+    metaSheet !== undefined ||
+    (info.hasTable && sheetCandidate !== undefined) ||
+    tableCellMeta.present
+  ) {
     locator.kind = "table_cell";
     if (sheetCandidate !== undefined) locator.sheet = sheetCandidate;
     const coords = readCellCoordinates(metadata);
     if (coords.cellRange !== undefined) locator.cellRange = coords.cellRange;
     if (coords.row !== undefined) locator.row = coords.row;
+    if (coords.col !== undefined) locator.col = coords.col;
     if (coords.column !== undefined) locator.column = coords.column;
+    if (tableCellMeta.header !== undefined) locator.header = tableCellMeta.header;
+    if (tableCellMeta.headerPath !== undefined) locator.headerPath = tableCellMeta.headerPath.slice();
+    if (tableCellMeta.value !== undefined) locator.value = tableCellMeta.value;
+    if (tableCellMeta.bbox !== undefined) locator.bbox = { ...tableCellMeta.bbox };
+    if (tableCellMeta.tableIndex !== undefined) locator.tableIndex = tableCellMeta.tableIndex;
     return locator;
   }
 
@@ -943,6 +1370,8 @@ function collectPageCandidates(
     const parsed = parsePageTitle(metadataHeading);
     if (parsed !== undefined) pages.add(parsed);
   }
+  const tableCellMeta = readTableCellMetadata(metadata);
+  if (tableCellMeta.page !== undefined) pages.add(tableCellMeta.page);
   return pages;
 }
 
@@ -1095,6 +1524,18 @@ function columnLettersToIndex(letters: string): number {
   return index;
 }
 
+function columnIndexToLetters(index: number): string | undefined {
+  if (!isPositiveInt(index)) return undefined;
+  let remaining = index;
+  let letters = "";
+  while (remaining > 0) {
+    const remainder = (remaining - 1) % 26;
+    letters = String.fromCharCode(65 + remainder) + letters;
+    remaining = Math.floor((remaining - 1) / 26);
+  }
+  return letters;
+}
+
 function parseCellReference(reference: string): { row: number; column: number } | undefined {
   const match = /^([A-Za-z]{1,3})(\d+)$/.exec(reference);
   if (match === null) return undefined;
@@ -1142,6 +1583,33 @@ function selectTableForSheet(info: ContentInspection, sheet: string | undefined)
   return info.tables[0];
 }
 
+function tableCellTextAt(table: GfmTableInfo, row: number, col: number): string | undefined {
+  if (!isPositiveInt(row) || !isPositiveInt(col)) return undefined;
+  const rowCells = table.rows[row - 1];
+  if (rowCells === undefined) return undefined;
+  const value = rowCells[col - 1];
+  return typeof value === "string" ? value : undefined;
+}
+
+function numericColumnIndex(column: string | undefined): number | undefined {
+  if (column === undefined) return undefined;
+  if (!/^[A-Z]{1,3}$/.test(column)) return undefined;
+  const index = columnLettersToIndex(column);
+  return index >= 1 ? index : undefined;
+}
+
+function readRangeBounds(range: string | undefined): { row?: number; col?: number } {
+  if (range === undefined) return {};
+  const single = CELL_RE.exec(range);
+  if (single === null) return {};
+  const row = readPositiveInt(single[2]);
+  const col = columnLettersToIndex(single[1] as string);
+  return {
+    ...(row !== undefined ? { row } : {}),
+    ...(col >= 1 ? { col } : {}),
+  };
+}
+
 function verifyCell(
   locator: EvidenceLocator,
   evidence: EvidenceLocatorEvidence,
@@ -1149,10 +1617,30 @@ function verifyCell(
 ): boolean {
   const rangeClaimed = locator.cellRange !== undefined;
   const rowClaimed = locator.row !== undefined;
+  const colClaimed = locator.col !== undefined;
   const columnClaimed = locator.column !== undefined;
-  if (!rangeClaimed && !rowClaimed && !columnClaimed) return true;
+  const headerClaimed = locator.header !== undefined;
+  const headerPathClaimed = locator.headerPath !== undefined;
+  const valueClaimed = locator.value !== undefined;
+  const bboxClaimed = locator.bbox !== undefined;
+  const tableIndexClaimed = locator.tableIndex !== undefined;
+  if (
+    !rangeClaimed &&
+    !rowClaimed &&
+    !colClaimed &&
+    !columnClaimed &&
+    !headerClaimed &&
+    !headerPathClaimed &&
+    !valueClaimed &&
+    !bboxClaimed &&
+    !tableIndexClaimed
+  ) {
+    return true;
+  }
 
-  const metadataCoords = readCellCoordinates(evidence.metadata ?? {});
+  const metadata = evidence.metadata ?? {};
+  const tableCellMeta = readTableCellMetadata(metadata);
+  const metadataCoords = readCellCoordinates(metadata);
   let claimedRange: string | undefined;
   if (rangeClaimed) {
     claimedRange = normalizeCellRange(locator.cellRange as string);
@@ -1167,6 +1655,21 @@ function verifyCell(
     claimedRow = locator.row;
     if (metadataCoords.row !== undefined && metadataCoords.row !== claimedRow) return false;
   }
+  let claimedCol: number | undefined;
+  if (colClaimed) {
+    if (!isPositiveInt(locator.col)) return false;
+    claimedCol = locator.col;
+    if (metadataCoords.col !== undefined && metadataCoords.col !== claimedCol) return false;
+    if (metadataCoords.column !== undefined) {
+      const metadataCol = numericColumnIndex(normalizeColumn(metadataCoords.column));
+      if (metadataCol !== undefined && metadataCol !== claimedCol) return false;
+    }
+    if (claimedRow !== undefined && metadataCoords.cellRange !== undefined) {
+      const bounds = readRangeBounds(metadataCoords.cellRange);
+      if (bounds.row !== undefined && bounds.row !== claimedRow) return false;
+      if (bounds.col !== undefined && bounds.col !== claimedCol) return false;
+    }
+  }
   let claimedColumn: string | undefined;
   if (columnClaimed) {
     const rawColumn = readString(locator.column);
@@ -1179,14 +1682,118 @@ function verifyCell(
     ) {
       return false;
     }
+    const claimedColumnIndex = numericColumnIndex(claimedColumn);
+    if (claimedColumnIndex !== undefined && metadataCoords.col !== undefined) {
+      if (claimedColumnIndex !== metadataCoords.col) return false;
+    }
+    if (
+      claimedCol !== undefined &&
+      claimedColumnIndex !== undefined &&
+      claimedColumnIndex !== claimedCol
+    ) {
+      return false;
+    }
+  }
+  if (tableIndexClaimed) {
+    if (
+      typeof locator.tableIndex !== "number" ||
+      !Number.isInteger(locator.tableIndex) ||
+      locator.tableIndex < 0
+    ) {
+      return false;
+    }
+    if (
+      tableCellMeta.tableIndex !== undefined &&
+      tableCellMeta.tableIndex !== locator.tableIndex
+    ) {
+      return false;
+    }
+  }
+
+  const table = selectTableForSheet(info, locator.sheet);
+  const rangeBounds = readRangeBounds(claimedRange ?? metadataCoords.cellRange);
+  const resolvedRow = claimedRow ?? metadataCoords.row ?? rangeBounds.row;
+  let resolvedCol = claimedCol ?? metadataCoords.col ?? rangeBounds.col;
+  if (resolvedCol === undefined) {
+    resolvedCol = numericColumnIndex(claimedColumn ?? metadataCoords.column);
+  }
+
+  if (valueClaimed) {
+    if (typeof locator.value !== "string") return false;
+    let truthFound = false;
+    if (tableCellMeta.value !== undefined) {
+      truthFound = true;
+      if (locator.value !== tableCellMeta.value) return false;
+    }
+    if (table !== undefined && resolvedRow !== undefined && resolvedCol !== undefined) {
+      const actual = tableCellTextAt(table, resolvedRow, resolvedCol);
+      if (actual !== undefined) {
+        truthFound = true;
+        if (locator.value !== actual) return false;
+      }
+    }
+    if (!truthFound) return false;
+  }
+
+  if (headerClaimed) {
+    if (typeof locator.header !== "string") return false;
+    let truthFound = false;
+    if (tableCellMeta.header !== undefined) {
+      truthFound = true;
+      if (locator.header !== tableCellMeta.header) return false;
+    }
+    if (table !== undefined && resolvedCol !== undefined) {
+      const actualHeader = table.header[resolvedCol - 1];
+      if (actualHeader !== undefined) {
+        truthFound = true;
+        if (locator.header !== actualHeader) return false;
+      }
+    }
+    if (!truthFound) return false;
+  }
+
+  if (headerPathClaimed) {
+    if (
+      !Array.isArray(locator.headerPath) ||
+      locator.headerPath.some((segment) => typeof segment !== "string")
+    ) {
+      return false;
+    }
+    const claimedHeaderPath = locator.headerPath as string[];
+    let truthFound = false;
+    if (tableCellMeta.headerPath !== undefined) {
+      truthFound = true;
+      if (claimedHeaderPath.length !== tableCellMeta.headerPath.length) return false;
+      for (let index = 0; index < claimedHeaderPath.length; index += 1) {
+        if (claimedHeaderPath[index] !== tableCellMeta.headerPath[index]) return false;
+      }
+    }
+    if (!truthFound && tableCellMeta.header !== undefined) {
+      truthFound = true;
+      if (claimedHeaderPath[claimedHeaderPath.length - 1] !== tableCellMeta.header) return false;
+    }
+    if (!truthFound && table !== undefined && resolvedCol !== undefined) {
+      const actualHeader = table.header[resolvedCol - 1];
+      if (actualHeader !== undefined) {
+        truthFound = true;
+        if (claimedHeaderPath[claimedHeaderPath.length - 1] !== actualHeader) return false;
+      }
+    }
+    if (!truthFound) return false;
+  }
+
+  if (bboxClaimed) {
+    const claimedBBox = readLocatorBBoxValue(locator.bbox);
+    if (claimedBBox === undefined) return false;
+    if (tableCellMeta.bbox === undefined) return false;
+    if (!bboxesEqual(claimedBBox, tableCellMeta.bbox)) return false;
   }
 
   const rangeNeedsTable = rangeClaimed && metadataCoords.cellRange === undefined;
   const rowNeedsTable = rowClaimed && metadataCoords.row === undefined;
   const columnNeedsTable = columnClaimed && metadataCoords.column === undefined;
-  if (!rangeNeedsTable && !rowNeedsTable && !columnNeedsTable) return true;
-
-  const table = selectTableForSheet(info, locator.sheet);
+  const colNeedsTable = colClaimed && metadataCoords.col === undefined;
+  if (!rangeNeedsTable && !rowNeedsTable && !columnNeedsTable && !colNeedsTable) return true;
   if (table === undefined) return false;
   if (rangeNeedsTable && claimedRange !== undefined && !cellRangeWithinTable(claimedRange, table)) {
     return false;
@@ -1195,6 +1802,13 @@ function verifyCell(
     return false;
   }
   if (columnNeedsTable && claimedColumn !== undefined && !columnWithinTable(claimedColumn, table)) {
+    return false;
+  }
+  if (
+    colNeedsTable &&
+    claimedCol !== undefined &&
+    (claimedCol < 1 || claimedCol > table.columnCount)
+  ) {
     return false;
   }
   return true;
@@ -1462,10 +2076,18 @@ function formatCellLabel(locator: EvidenceLocator): string | undefined {
       return `${column}${locator.row}`;
     }
   }
+  if (isPositiveInt(locator.row) && isPositiveInt(locator.col)) {
+    const letters = columnIndexToLetters(locator.col);
+    if (letters !== undefined) return `${letters}${locator.row}`;
+    return `row ${locator.row} col ${locator.col}`;
+  }
   if (isPositiveInt(locator.row)) return `row ${locator.row}`;
   if (typeof locator.column === "string") {
     const column = sanitizeText(locator.column);
     if (column.length > 0) return column;
+  }
+  if (isPositiveInt(locator.col)) {
+    return columnIndexToLetters(locator.col) ?? `col ${locator.col}`;
   }
   return undefined;
 }
@@ -1510,6 +2132,8 @@ export function formatEvidenceLocator(locator: EvidenceLocator): string {
       }
     }
   } else if (locator.kind === "table_cell") {
+    const pageLabel = formatPageLabel(locator);
+    if (pageLabel !== undefined) parts.push(pageLabel);
     if (typeof locator.sheet === "string") {
       const sheet = sanitizeText(locator.sheet);
       if (sheet.length > 0) parts.push(sheet);

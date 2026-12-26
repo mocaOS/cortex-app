@@ -356,17 +356,36 @@ const PHRASE_PATTERN = new RegExp(
 const ACRONYM_PATTERN = /[A-Z]{2,}[0-9]*/gu;
 const CODE_PATTERN = /[\p{L}]{1,8}-[\p{L}\p{N}]{1,10}/gu;
 
+/** Bounded pure-function memo for the hot entity-hygiene helpers. */
+function memoizeString<T>(cache: Map<string, T>, limit: number, key: string, compute: () => T): T {
+  const cached = cache.get(key);
+  if (cached !== undefined) return cached;
+  const value = compute();
+  if (cache.size >= limit) {
+    const oldest = cache.keys().next().value;
+    if (oldest !== undefined) cache.delete(oldest);
+  }
+  cache.set(key, value);
+  return value;
+}
+
+const NORMALIZE_AUTO_ENTITY_CACHE = new Map<string, string>();
+const CONTRACTION_AUTO_ENTITY_CACHE = new Map<string, boolean>();
+const NOISE_AUTO_ENTITY_CACHE = new Map<string, boolean>();
+
 /**
  * Canonical storage key. `normalizedName` is what query n-grams match and what
  * `auto_entity_links` is indexed on; `displayName` keeps the surface form.
  */
 export function normalizeAutoEntityName(displayName: string): string {
-  return displayName
-    .normalize("NFKC")
-    .toLowerCase()
-    .replace(/[^\p{L}\p{N}\s-]+/gu, " ")
-    .replace(/\s+/gu, " ")
-    .trim();
+  return memoizeString(NORMALIZE_AUTO_ENTITY_CACHE, 32_768, displayName, () =>
+    displayName
+      .normalize("NFKC")
+      .toLowerCase()
+      .replace(/[^\p{L}\p{N}\s-]+/gu, " ")
+      .replace(/\s+/gu, " ")
+      .trim(),
+  );
 }
 
 /**
@@ -417,14 +436,16 @@ const CONTRACTION_NOISE: ReadonlySet<string> = new Set([
  * `ent_auto_*` rows on rebuild.
  */
 export function isNoiseAutoEntity(displayOrNormalized: string): boolean {
-  const raw = String(displayOrNormalized ?? "").normalize("NFKC").trim();
-  if (raw.length === 0) return true;
-  if (isContractionAutoEntity(raw)) return true;
-  const normalizedName = normalizeAutoEntityName(raw);
-  if (normalizedName.length < 2) return true;
-  const words = normalizedName.split(" ").filter((word) => word.length > 0);
-  if (words.length === 1) return UNIVERSAL_SINGLE_WORD_NOISE.has(words[0] as string);
-  return false;
+  return memoizeString(NOISE_AUTO_ENTITY_CACHE, 32_768, String(displayOrNormalized ?? ""), () => {
+    const raw = String(displayOrNormalized ?? "").normalize("NFKC").trim();
+    if (raw.length === 0) return true;
+    if (isContractionAutoEntity(raw)) return true;
+    const normalizedName = normalizeAutoEntityName(raw);
+    if (normalizedName.length < 2) return true;
+    const words = normalizedName.split(" ").filter((word) => word.length > 0);
+    if (words.length === 1) return UNIVERSAL_SINGLE_WORD_NOISE.has(words[0] as string);
+    return false;
+  });
 }
 
 /**
@@ -438,15 +459,17 @@ export function isNoiseAutoEntity(displayOrNormalized: string): boolean {
  * apply exactly one definition.
  */
 export function isContractionAutoEntity(displayOrNormalized: string): boolean {
-  const raw = String(displayOrNormalized ?? "").normalize("NFKC").trim();
-  if (raw.length === 0) return false;
-  if (CONTRACTION_NOISE.has(raw.toLowerCase())) return true;
-  const normalizedName = normalizeAutoEntityName(raw);
-  if (CONTRACTION_NOISE.has(normalizedName)) return true;
-  const words = normalizedName.split(" ").filter((word) => word.length > 0);
-  // A span that opens with a contraction is a clause, not a name:
-  // "Don't Forget" → "don t forget", "We're Going to Frankfurt" → "we re …".
-  return words.length >= 2 && CONTRACTION_NOISE.has(`${words[0]} ${words[1]}`);
+  return memoizeString(CONTRACTION_AUTO_ENTITY_CACHE, 32_768, String(displayOrNormalized ?? ""), () => {
+    const raw = String(displayOrNormalized ?? "").normalize("NFKC").trim();
+    if (raw.length === 0) return false;
+    if (CONTRACTION_NOISE.has(raw.toLowerCase())) return true;
+    const normalizedName = normalizeAutoEntityName(raw);
+    if (CONTRACTION_NOISE.has(normalizedName)) return true;
+    const words = normalizedName.split(" ").filter((word) => word.length > 0);
+    // A span that opens with a contraction is a clause, not a name:
+    // "Don't Forget" → "don t forget", "We're Going to Frankfurt" → "we re …".
+    return words.length >= 2 && CONTRACTION_NOISE.has(`${words[0]} ${words[1]}`);
+  });
 }
 
 /**
@@ -567,7 +590,21 @@ function isClauseHeadNoise(word: string): boolean {
  * does not start with a contraction, so `O'Reilly`, `McDonald's`,
  * `Tiffany's`, `D'Angelo` and `St. John's` are untouched.
  */
+const STRIP_CONTRACTION_CACHE = new Map<string, string | null>();
+
 function stripContractionHead(display: string): string | null {
+  const cached = STRIP_CONTRACTION_CACHE.get(display);
+  if (cached !== undefined) return cached;
+  const value = computeStripContractionHead(display);
+  if (STRIP_CONTRACTION_CACHE.size >= 32_768) {
+    const oldest = STRIP_CONTRACTION_CACHE.keys().next().value;
+    if (oldest !== undefined) STRIP_CONTRACTION_CACHE.delete(oldest);
+  }
+  STRIP_CONTRACTION_CACHE.set(display, value);
+  return value;
+}
+
+function computeStripContractionHead(display: string): string | null {
   const words = display.split(/[ \t]+/u).filter((word) => word.length > 0);
   if (words.length === 0) return null;
   let start = 0;
@@ -779,6 +816,7 @@ export function extractAutoEntities(content: string): AutoEntityMention[] {
 
   const found = new Map<string, AutoEntityMention>();
   const transcript = looksLikeTranscript(text);
+  const midSentenceCountCache = new Map<string, number>();
   const consider = (display: string, weight: number, isTitle: boolean): void => {
     // Stray punctuation dragged in from the surrounding prose is not part of
     // the name: "Art'" → "Art", "NFTs'" → "NFTs", "[Twitter]" → "Twitter",
@@ -874,7 +912,12 @@ export function extractAutoEntities(content: string): AutoEntityMention[] {
       // identifier. (The old rule kept any sentence-initial word that merely
       // appeared again in lowercase, which inverted the signal.)
       if (word.length > 2 && isSentenceStartAt(text, start) && !isDistinctiveSingleWord(word)) {
-        if (countMidSentenceCapitalized(text, word) === 0) {
+        let midSentenceCount = midSentenceCountCache.get(word);
+        if (midSentenceCount === undefined) {
+          midSentenceCount = countMidSentenceCapitalized(text, word);
+          midSentenceCountCache.set(word, midSentenceCount);
+        }
+        if (midSentenceCount === 0) {
           // A `Name:` turn label (real meeting transcript) is a name even when
           // the body never repeats it mid-sentence.
           if (!(transcript && isSpeakerTurnLabel(text, word))) continue;

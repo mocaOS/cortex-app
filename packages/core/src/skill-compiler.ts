@@ -583,7 +583,7 @@ export function compileSkillFromGraph(
     ...(truncationNote !== undefined ? { truncationNote } : {}),
   });
 
-  return {
+  const artifact: CompiledSkillArtifact = {
     slug: slugify(name),
     name,
     version,
@@ -603,6 +603,19 @@ export function compileSkillFromGraph(
     },
     warnings,
   };
+  // Wave 60: register the compiled snapshot so commit-time invalidation can
+  // mark dependent rules stale and zero-LLM reads can withhold them.
+  const registrar = (engine as unknown as {
+    registerCompiledSkillArtifact?: (compiled: CompiledSkillArtifact) => void;
+  }).registerCompiledSkillArtifact;
+  if (typeof registrar === "function") {
+    try {
+      registrar.call(engine, artifact);
+    } catch {
+      // Registration is additive; the compiled artifact is already complete.
+    }
+  }
+  return artifact;
 }
 
 // ---------------------------------------------------------------------------

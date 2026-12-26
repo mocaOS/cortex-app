@@ -53,6 +53,76 @@ import {
   conflictVisibleForQuery,
   evaluatePackedSufficiency,
 } from "./sufficiency.ts";
+import {
+  evaluateDefaultPackedSufficiency,
+  isUntouchedDefaultThreshold,
+  type DefaultPackedSufficiencyVerdict,
+  type DefaultRetrievalProfile,
+} from "./p59-default-sufficiency.ts";
+import { filterEvidenceOnlyItems } from "./p59-evidence-bundle.ts";
+import { StageTraceRecorder, type RetrievalStageTrace } from "./p59-stage-trace.ts";
+
+function multiScopeDefaultProfile(
+  adapter: MultiScopeRecallAdapter,
+  request: RecallRequest,
+  multiHopLikely: boolean,
+): DefaultRetrievalProfile {
+  if (request.rerank === true && !adapter.isCalibratedEmbedder()) {
+    return "hash_neural_rerank";
+  }
+  if (adapter.isCalibratedEmbedder()) {
+    return multiHopLikely || request.rerank === true ? "graph_enriched" : "dense_neural";
+  }
+  return "hash_cpu";
+}
+
+function applyMultiScopeDefaultSufficiency(
+  adapter: MultiScopeRecallAdapter,
+  query: string,
+  items: readonly RecallItem[],
+  request: RecallRequest,
+): DefaultPackedSufficiencyVerdict | undefined {
+  if (request.ablation?.defaultPackedSufficiency === false) return undefined;
+  if (
+    request.minRelevance === undefined ||
+    !isUntouchedDefaultThreshold(request.minRelevance)
+  ) {
+    return undefined;
+  }
+  if (adapter.isCalibratedEmbedder()) return undefined;
+  if (request.rerank === true && adapter.hasReranker()) return undefined;
+  const multiHopLikely = isMultiHopOrClauseQuery(query);
+  return evaluateDefaultPackedSufficiency({
+    query,
+    profile: multiScopeDefaultProfile(adapter, request, multiHopLikely),
+    items: items.map((item) => ({
+      id: item.id,
+      type: item.type,
+      content: item.content,
+      standing: item.standing,
+      contestedAlternatives: item.contestedAlternatives,
+      derivedFrom: item.derivedFrom,
+      citations: item.citations,
+      sourceUri: item.sourceUri,
+      validAt: item.validAt,
+      invalidAt: item.invalidAt,
+    })),
+    conflictVisible: conflictVisibleForQuery(query, items),
+    multiHopLikely,
+    ...(request.asOfValid !== undefined ? { asOfValid: request.asOfValid } : {}),
+    ...(request.asOfRecorded !== undefined ? { now: request.asOfRecorded } : {}),
+  });
+}
+
+function applyEvidenceOnlyProjection(
+  items: readonly RecallItem[],
+  request: RecallRequest,
+): RecallItem[] {
+  if (request.evidenceOnly !== true) return [...items];
+  return filterEvidenceOnlyItems(items, {
+    deriveLocator: true,
+  });
+}
 
 /** Above this many candidate scopes a zero-LLM probe narrows the active set. */
 export const MULTI_SCOPE_PRESCREEN_THRESHOLD = 6;
@@ -283,6 +353,10 @@ export interface MultiScopeRecallAdapter {
   ): Promise<Map<string, number>>;
   /** Injected clock so multi-scope telemetry is deterministic in tests. */
   now(): number;
+  /** Optional safe embedder mode label for the content-free stage trace. */
+  embedderMode?(): string;
+  /** Optional safe reranker mode label for the content-free stage trace. */
+  rerankerMode?(): string;
 }
 
 /** Stable candidate identity used for de-duplication and score maps. */
@@ -766,6 +840,23 @@ export async function recallAcrossScopes(
   const k = Math.max(1, Math.min(100, request.k ?? 8));
   const maxTokens = request.maxTokens ?? 2000;
   const perScopeK = Math.min(MULTI_SCOPE_PER_SCOPE_K, Math.max(k, 8));
+  const wantsStageTrace =
+    (request.explain === true || request.recordTrace === true) &&
+    request.ablation?.stageTrace !== false;
+  const coordinatorTrace = wantsStageTrace
+    ? new StageTraceRecorder({
+        authorizedScopeIds: targetScopeIds,
+        query,
+        maxTokens,
+        embedderMode:
+          adapter.embedderMode?.() ??
+          (adapter.isCalibratedEmbedder() ? "calibrated_dense" : "deterministic"),
+        rerankerMode:
+          request.rerank === true && adapter.hasReranker()
+            ? (adapter.rerankerMode?.() ?? "neural")
+            : "none",
+      })
+    : undefined;
   const sourceFilter = options?.sourceFilter;
   const activeFilter =
     sourceFilter !== undefined &&
@@ -830,18 +921,37 @@ export async function recallAcrossScopes(
       conflictVisible: conflictVisibleForQuery(query, filteredItems),
       multiHopLikely: isMultiHopOrClauseQuery(query),
     });
+    const defaultSufficiency = applyMultiScopeDefaultSufficiency(
+      adapter,
+      query,
+      filteredItems,
+      request,
+    );
     const demotedBySufficiency =
-      filteredItems.length > 0 && !sufficiency.sufficient;
-    const selected = demotedBySufficiency ? [] : filteredItems;
+      filteredItems.length > 0 &&
+      (!sufficiency.sufficient || defaultSufficiency?.sufficient === false);
+    const selected = applyEvidenceOnlyProjection(
+      demotedBySufficiency ? [] : filteredItems,
+      request,
+    );
+    const demotedByEvidenceOnly =
+      demotedBySufficiency === false &&
+      filteredItems.length > 0 &&
+      selected.length === 0;
     const abstained = selected.length === 0;
-    const filteredBySource = abstained && preFilterCount > 0 && !demotedBySufficiency;
+    const filteredBySource =
+      abstained && preFilterCount > 0 && !demotedBySufficiency && !demotedByEvidenceOnly;
     const abstentionReason = demotedBySufficiency
-      ? (sufficiency.reason ?? "insufficient_premise_support")
-      : filteredBySource
-        ? "filtered_by_source"
-        : abstained
-          ? (response.abstentionReason ?? "no_candidates")
-          : undefined;
+      ? (!sufficiency.sufficient
+          ? (sufficiency.reason ?? "insufficient_premise_support")
+          : (defaultSufficiency?.reasonCode ?? "insufficient_premise_support"))
+      : demotedByEvidenceOnly
+        ? "insufficient_premise_support"
+        : filteredBySource
+          ? "filtered_by_source"
+          : abstained
+            ? (response.abstentionReason ?? "no_candidates")
+            : undefined;
     const explanation: RecallExplanation = {
       ...(response.explanation?.gateEligibility !== undefined
         ? { gateEligibility: response.explanation.gateEligibility }
@@ -850,6 +960,10 @@ export async function recallAcrossScopes(
         ? { gateRules: response.explanation.gateRules }
         : {}),
       sufficiency: sufficiency.diagnostics,
+      ...(defaultSufficiency !== undefined
+        ? { defaultSufficiency: defaultSufficiency.diagnostic }
+        : {}),
+      ...(response.stageTrace !== undefined ? { stageTrace: response.stageTrace } : {}),
     };
     const next: RecallResponse = {
       ...response,
@@ -859,6 +973,9 @@ export async function recallAcrossScopes(
       scopesQueried: [scopeId],
       scopeFacets: computeScopeFacets(selected),
       explanation,
+      ...(defaultSufficiency !== undefined
+        ? { defaultSufficiency: defaultSufficiency.diagnostic }
+        : {}),
       stats: {
         ...response.stats,
         returned: selected.length,
@@ -866,6 +983,9 @@ export async function recallAcrossScopes(
         scopesQueried: [scopeId],
         ...(demotedBySufficiency ? { usedTokens: 0, excerptedItems: 0 } : {}),
         sufficiency: sufficiency.diagnostics,
+        ...(defaultSufficiency !== undefined
+          ? { defaultSufficiency: defaultSufficiency.diagnostic }
+          : {}),
         phases: response.stats.phases ?? emptyRecallPhases(),
       },
     };
@@ -1146,6 +1266,29 @@ export async function recallAcrossScopes(
     }
   }
   const candidates = [...merged.values()];
+  if (coordinatorTrace !== undefined) {
+    const candidateTraceItems = candidates.map((item) => ({
+      id: item.id,
+      scopeId: item.scopeId,
+      score: item.score,
+    }));
+    coordinatorTrace.recordStage("candidate_lexical", {
+      items: candidateTraceItems,
+      elapsedMs: 0,
+    });
+    coordinatorTrace.recordStage("candidate_dense", {
+      items: candidateTraceItems,
+      elapsedMs: 0,
+    });
+    coordinatorTrace.recordStage("candidate_graph", {
+      items: candidateTraceItems,
+      elapsedMs: 0,
+    });
+    coordinatorTrace.recordStage("fused", {
+      items: candidateTraceItems,
+      elapsedMs: 0,
+    });
+  }
   if (candidates.length === 0) {
     const abstentionReason =
       activeFilter !== undefined && hadPreFilterHits ? "filtered_by_source" : "no_candidates";
@@ -1171,10 +1314,23 @@ export async function recallAcrossScopes(
 
   if (willGlobalRerank) {
     // Regime 1 — one cross-encoder pass over a scope-diverse window.
+    const rerankBudgetCaps =
+      request.budget !== undefined
+        ? (
+            request as RecallRequest & {
+              __recallDeadline?: { caps?: { rerankCap?: number } };
+            }
+          ).__recallDeadline?.caps
+        : undefined;
+    const rerankWindowLimit =
+      typeof rerankBudgetCaps?.rerankCap === "number" &&
+      Number.isFinite(rerankBudgetCaps.rerankCap)
+        ? Math.max(1, Math.min(MULTI_SCOPE_RERANK_WINDOW, Math.floor(rerankBudgetCaps.rerankCap)))
+        : MULTI_SCOPE_RERANK_WINDOW;
     const window: RecallItem[] = [];
     const seen = new Set<string>();
     const depth = groups.reduce((best, group) => Math.max(best, group.items.length), 0);
-    for (let rank = 0; rank < depth && window.length < MULTI_SCOPE_RERANK_WINDOW; rank += 1) {
+    for (let rank = 0; rank < depth && window.length < rerankWindowLimit; rank += 1) {
       for (const group of groups) {
         const item = group.items[rank];
         if (item === undefined) continue;
@@ -1182,7 +1338,7 @@ export async function recallAcrossScopes(
         if (seen.has(key)) continue;
         seen.add(key);
         window.push(item);
-        if (window.length >= MULTI_SCOPE_RERANK_WINDOW) break;
+        if (window.length >= rerankWindowLimit) break;
       }
     }
     const rerankStartedAt = adapter.now();
@@ -1342,6 +1498,25 @@ export async function recallAcrossScopes(
     }
   }
 
+  if (coordinatorTrace !== undefined) {
+    coordinatorTrace.recordStage("reranked", {
+      items: ranked.map((entry) => ({
+        id: entry.item.id,
+        scopeId: entry.item.scopeId,
+        score: entry.score,
+      })),
+      elapsedMs: rerankMs,
+    });
+    coordinatorTrace.recordStage("selected_topk", {
+      items: ranked.slice(0, k).map((entry) => ({
+        id: entry.item.id,
+        scopeId: entry.item.scopeId,
+        score: entry.score,
+      })),
+      elapsedMs: 0,
+    });
+  }
+
   // (f) `k` upper bound + the exact fair token packer single-scope recall uses.
   const excerptStartedAt = adapter.now();
   const packed = packRecallItems(
@@ -1351,9 +1526,39 @@ export async function recallAcrossScopes(
       k,
       maxTokens,
       fullContent: request.fullContent === true,
+      evidenceBundlePack: request.ablation?.evidenceBundlePack !== false,
+      locatorsById: new Map(
+        ranked
+          .map((entry) => entry.item)
+          .filter((item) => item.locator !== undefined)
+          .map((item) => [item.id, item.locator!] as const),
+      ),
+      sourceUriById: new Map(
+        ranked
+          .map((entry) => entry.item)
+          .filter((item) => item.sourceUri !== undefined)
+          .map((item) => [item.id, item.sourceUri!] as const),
+      ),
+      contentHashById: new Map(
+        ranked
+          .map((entry) => entry.item)
+          .filter((item) => item.contentHash.length > 0)
+          .map((item) => [item.id, item.contentHash] as const),
+      ),
     },
   );
   excerptMs += Math.max(0, adapter.now() - excerptStartedAt);
+  if (coordinatorTrace !== undefined) {
+    coordinatorTrace.recordStage("packed_serialized", {
+      items: packed.items.map((item) => ({
+        id: item.id,
+        scopeId: item.scopeId,
+        score: item.score,
+      })),
+      tokensUsed: packed.usedTokens,
+      elapsedMs: excerptMs,
+    });
+  }
   // (f.2) W51 final sufficiency on the globally ranked, permitted, packed
   // evidence. A required span/entity lost during token packing (e.g. `QX-42`
   // dropped by a tight excerpt budget) or a weak merged match demotes to an
@@ -1364,15 +1569,30 @@ export async function recallAcrossScopes(
     conflictVisible: conflictVisibleForQuery(query, packed.items),
     multiHopLikely: isMultiHopOrClauseQuery(query),
   });
+  const defaultSufficiency = applyMultiScopeDefaultSufficiency(
+    adapter,
+    query,
+    packed.items,
+    request,
+  );
   const demotedByGate = globalGateReason !== undefined;
-  const demotedBySufficiency = packed.items.length > 0 && !sufficiency.sufficient;
+  const demotedBySufficiency =
+    packed.items.length > 0 &&
+    (!sufficiency.sufficient || defaultSufficiency?.sufficient === false);
   const demoted = demotedByGate || demotedBySufficiency;
-  const selected = demoted ? [] : packed.items;
+  const projected = applyEvidenceOnlyProjection(demoted ? [] : packed.items, request);
+  const demotedByEvidenceOnly =
+    !demoted && packed.items.length > 0 && projected.length === 0;
+  const selected = demoted ? [] : projected;
   const demotionReason = demotedByGate
     ? globalGateReason
     : demotedBySufficiency
-      ? (sufficiency.reason ?? "insufficient_premise_support")
-      : undefined;
+      ? (!sufficiency.sufficient
+          ? (sufficiency.reason ?? "insufficient_premise_support")
+          : (defaultSufficiency?.reasonCode ?? "insufficient_premise_support"))
+      : demotedByEvidenceOnly
+        ? "insufficient_premise_support"
+        : undefined;
 
   // (g) Fencing, facets and aggregated stats.
   const scopeFacets = computeScopeFacets(selected);
@@ -1385,10 +1605,31 @@ export async function recallAcrossScopes(
     ppr = mergeLegStats(ppr, group.response.stats.ppr);
   }
   const abstained = selected.length === 0;
+  let stageTrace: RetrievalStageTrace | undefined;
+  if (coordinatorTrace !== undefined) {
+    coordinatorTrace.recordStage("sufficiency_gate", {
+      items: selected.map((item) => ({
+        id: item.id,
+        scopeId: item.scopeId,
+        score: item.score,
+      })),
+      tokensUsed: demoted || demotedByEvidenceOnly ? 0 : packed.usedTokens,
+      elapsedMs: 0,
+      withheld: demoted || demotedByEvidenceOnly || abstained,
+      ...(demoted || demotedByEvidenceOnly || abstained
+        ? { reasons: ["withheld_by_sufficiency" as const] }
+        : {}),
+    });
+    stageTrace = coordinatorTrace.toTrace();
+  }
   const explanation: RecallExplanation = {
     ...(gateEligibility !== undefined ? { gateEligibility } : {}),
     ...(gateRules !== undefined ? { gateRules } : {}),
     sufficiency: sufficiency.diagnostics,
+    ...(defaultSufficiency !== undefined
+      ? { defaultSufficiency: defaultSufficiency.diagnostic }
+      : {}),
+    ...(stageTrace !== undefined ? { stageTrace } : {}),
   };
   const response: RecallResponse = {
     status: abstained ? "nothing_known" : "ok",
@@ -1396,7 +1637,7 @@ export async function recallAcrossScopes(
     watchDeltas,
     fencedContext: fenceMultiScopeItems(selected),
     instruction: false,
-    ...(demoted
+    ...(demoted || demotedByEvidenceOnly
       ? { abstentionReason: demotionReason }
       : abstained
         ? { abstentionReason: "no_candidates" }
@@ -1404,6 +1645,10 @@ export async function recallAcrossScopes(
     scopesQueried: [...activeScopeIds],
     scopeFacets,
     explanation,
+    ...(stageTrace !== undefined ? { stageTrace } : {}),
+    ...(defaultSufficiency !== undefined
+      ? { defaultSufficiency: defaultSufficiency.diagnostic }
+      : {}),
     stats: {
       ...baseStats(query, k),
       fts,
@@ -1415,13 +1660,17 @@ export async function recallAcrossScopes(
       elapsedMs: Math.max(0, adapter.now() - startedAt),
       reranked,
       rerankMs,
-      usedTokens: demoted ? 0 : packed.usedTokens,
-      excerptedItems: demoted ? 0 : packed.excerptedCount,
+      usedTokens: demoted || demotedByEvidenceOnly ? 0 : packed.usedTokens,
+      excerptedItems: demoted || demotedByEvidenceOnly ? 0 : packed.excerptedCount,
       scopesQueried: [...activeScopeIds],
       ...(scopesScreened !== undefined ? { scopesScreened } : {}),
       ...(gateEligibility !== undefined ? { gateEligibility } : {}),
       ...(gateRules !== undefined ? { gateRules } : {}),
       sufficiency: sufficiency.diagnostics,
+      ...(defaultSufficiency !== undefined
+        ? { defaultSufficiency: defaultSufficiency.diagnostic }
+        : {}),
+      ...(stageTrace !== undefined ? { stageTrace } : {}),
       crossScopeScoring,
       // Doc 21 §1.3 symmetry: cross-scope recall reports the same aggregated
       // breakdown a single-scope pass does, including the coordinator's own

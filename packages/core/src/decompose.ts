@@ -22,7 +22,11 @@
  * for extra micro-queries. Nothing fires when it is unset.
  */
 
-import { isRetrievalStopword, splitGermanCompound } from "./stopwords.ts";
+import {
+  RETRIEVAL_STOPWORDS,
+  isRetrievalStopword,
+  splitGermanCompound,
+} from "./stopwords.ts";
 
 export type QueryDecompositionKind = "simple" | "comparison" | "nested_multihop";
 
@@ -704,6 +708,698 @@ export function decomposeQuery(query: string): QueryDecomposition {
   }
   const nested = decomposePossessive(text) ?? decomposeNested(text);
   if (nested) return nested;
+  return { kind: "simple", subQueries: [], anchorEntities };
+}
+
+// ---------------------------------------------------------------------------
+// Deterministic grammatical decomposition (zero-LLM, every tier)
+// ---------------------------------------------------------------------------
+
+const DETERMINISTIC_MAX_SUB_QUERIES = 3;
+const DETERMINISTIC_FRAME_WORD =
+  /^(?:what|which|who|whom|whose|where|when|why|how|is|are|was|were|do|does|did|can|could|will|would|should|has|have|had|compare|contrast|between|the|a|an|and|or|both|please|of|for|in|on|at|to|from|by|with)\b\s*/iu;
+const DETERMINISTIC_COMPARE_WITH =
+  /\bcompare(?:s|d|ing)?\s+(?:with|to)\b/iu;
+const DETERMINISTIC_VS = /\s+(?:vs\.?|versus)\s+/iu;
+const DETERMINISTIC_COMPARE_LEAD = /^(?:please\s+)?(?:compare|contrast)\b/iu;
+const DETERMINISTIC_BOTH_LEAD =
+  /^(?:are|is|were|was|do|does|did)\s+both\b/iu;
+const DETERMINISTIC_AND = /\s+and\s+/iu;
+const DETERMINISTIC_BETWEEN_CUE =
+  /\b(?:differ(?:s|ed|ence|ences)?|compar(?:e|es|ed|ison)|contrast)\s+between\b/iu;
+const DETERMINISTIC_ATTRIBUTE_STOP = new Set([
+  "compare",
+  "compares",
+  "compared",
+  "comparing",
+  "contrast",
+  "contrasts",
+  "contrasted",
+  "contrasting",
+  "difference",
+  "differences",
+  "differ",
+  "differs",
+  "differed",
+  "differing",
+  "between",
+  "versus",
+  "vs",
+  "please",
+]);
+const DETERMINISTIC_ARM_BREAK =
+  /\b(?:in|as|for|on|at|over|under|before|after|during|through|across|between)\b/iu;
+const DETERMINISTIC_LIST_SEPARATOR = /\s*,\s*(?:and\s+)?|\s+and\s+/iu;
+const COORDINATE_WH_SPLIT =
+  /\s*,?\s+\band\b\s+(?=(?:who|whom|whose|what|which|where|when|why|how)\b)/iu;
+const DETERMINISTIC_RELATIVE_MARKER =
+  /\b(scored\s+by|directed\s+by|written\s+by|produced\s+by|performed\s+by|named\s+after|featured\s+in|known\s+for|known\s+as|called\s+after|in\s+which|located\s+in|born\s+in|of\s+the|from\s+the|by\s+the|in\s+the|of|by|whose|whom|who|which|that|where)\b/giu;
+const DETERMINISTIC_RELATIVE_CUE =
+  /\b(?:that|which|who|whom|whose|where|in\s+which|named\s+after|featured\s+in|known\s+for|known\s+as|called\s+after|scored\s+by|directed\s+by|written\s+by|produced\s+by|performed\s+by|located\s+in|born\s+in)\b/giu;
+const DETERMINISTIC_RELATIVE_PARTICIPLE =
+  /^(?:(?:named|known|featured|called|located|born|founded|created|made|released|published|built|written|directed|produced|performed|scored|situated|shown|used|found)\s+(?:in|on|at|by|after|before|from|for|as|with|to|of))\s+/iu;
+
+/** True when a clause still carries at least one non-function word. */
+function hasDeterministicSignal(text: string): boolean {
+  const tokens =
+    clampText(text)
+      .toLowerCase()
+      .normalize("NFKC")
+      .match(/[\p{L}\p{N}]+(?:[-_][\p{L}\p{N}]+)*/gu) ?? [];
+  return tokens.some((token) => !RETRIEVAL_STOPWORDS.has(token));
+}
+
+/** Bounded, order-preserving, token-set-deduplicated micro-query list. */
+function limitDeterministicSubQueries(subQueries: readonly string[]): string[] {
+  const out: string[] = [];
+  const seenText = new Set<string>();
+  const seenTokens = new Set<string>();
+  for (const raw of subQueries) {
+    const text = clampText(raw).replace(/^[,;:]+|[,;:?.!]+$/gu, "").trim();
+    if (text.length === 0 || !hasDeterministicSignal(text)) continue;
+    const rawTokens =
+      text.toLowerCase().normalize("NFKC").match(/[\p{L}\p{N}]+(?:[-_][\p{L}\p{N}]+)*/gu) ?? [];
+    if (rawTokens.length === 0) continue;
+    const contentTokens = rawTokens.filter((token) => !RETRIEVAL_STOPWORDS.has(token));
+    const tokenKey = [...(contentTokens.length > 0 ? contentTokens : rawTokens)]
+      .sort()
+      .join(" ");
+    const textKey = text.toLowerCase();
+    if (seenText.has(textKey) || seenTokens.has(tokenKey)) continue;
+    seenText.add(textKey);
+    seenTokens.add(tokenKey);
+    out.push(text);
+    if (out.length >= DETERMINISTIC_MAX_SUB_QUERIES) break;
+  }
+  return out;
+}
+
+/** Remove question / comparison framing words from the front of an arm. */
+function stripDeterministicFrame(text: string): string {
+  let out = clampText(text).replace(/^[,;:]+|[,;:?.!]+$/gu, "").trim();
+  for (let i = 0; i < 8; i += 1) {
+    const next = out.replace(DETERMINISTIC_FRAME_WORD, "").trim();
+    if (next === out) break;
+    out = next;
+  }
+  return out;
+}
+
+function isMeaningfulArmEntity(entity: string): boolean {
+  const stripped = stripDeterministicFrame(entity);
+  if (stripped.length === 0) return false;
+  const tokens = stripped.toLowerCase().normalize("NFKC").match(/[\p{L}\p{N}]+/gu) ?? [];
+  if (tokens.length === 0) return false;
+  return tokens.some(
+    (token) => !RETRIEVAL_STOPWORDS.has(token) && !COMPARISON_STOPWORDS.has(token),
+  );
+}
+
+/**
+ * Entity of one deterministic comparison arm: the existing proper-noun rule
+ * first, then a lowercase content-token fallback so `"compare cats and dogs"`
+ * and `"x vs y"` decompose exactly like their capitalized forms.
+ */
+function deterministicArm(rawArm: string, mode: "first" | "last"): string {
+  const entity = comparisonArmEntity(rawArm, mode);
+  if (entity.length > 0 && isMeaningfulArmEntity(entity)) return entity;
+  const tokens = clauseTokens(stripDeterministicFrame(rawArm));
+  if (tokens.length === 0) return "";
+  const selected = mode === "last" ? tokens.slice(-4) : tokens.slice(0, 4);
+  return selected.join(" ");
+}
+
+/** Shared attribute tokens of a deterministic comparison. */
+function deterministicAttributeTokens(
+  query: string,
+  arms: readonly string[],
+): string[] {
+  const armTokens = new Set<string>();
+  for (const arm of arms) for (const token of clauseTokens(arm)) armTokens.add(token);
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const token of clauseTokens(query)) {
+    if (armTokens.has(token) || seen.has(token)) continue;
+    if (isRetrievalStopword(token)) continue;
+    if (COMPARISON_STOPWORDS.has(token) || DETERMINISTIC_ATTRIBUTE_STOP.has(token)) continue;
+    seen.add(token);
+    out.push(token);
+    if (out.length >= 4) break;
+  }
+  return out;
+}
+
+function buildArmSubQueries(
+  arms: readonly string[],
+  attributeTokens: readonly string[],
+): string[] {
+  const suffix = attributeTokens.length > 0 ? ` ${attributeTokens.join(" ")}` : "";
+  const out: string[] = [];
+  for (const arm of arms) {
+    const armQuery = clauseTokens(arm).join(" ");
+    if (armQuery.length === 0) continue;
+    out.push(`${armQuery}${suffix}`.trim());
+  }
+  return limitDeterministicSubQueries(out);
+}
+
+/** Split a comma / `and` list of compared arms into its pieces. */
+function splitDeterministicArmList(raw: string): string[] {
+  const pieces = raw
+    .split(DETERMINISTIC_LIST_SEPARATOR)
+    .map((piece) => clampText(piece))
+    .filter((piece) => piece.length > 0 && hasDeterministicSignal(piece));
+  return pieces;
+}
+
+function deterministicComparisonFromParts(
+  text: string,
+  leftRaw: string,
+  rightRaw: string,
+  options: {
+    leftMode?: "first" | "last";
+    rightMode?: "first" | "last";
+    leftList?: boolean;
+  } = {},
+): string[] | null {
+  const leftPieces = options.leftList
+    ? splitDeterministicArmList(leftRaw)
+    : [clampText(leftRaw)];
+  let arms: string[];
+  if (leftPieces.length >= 2) {
+    arms = leftPieces
+      .map((piece) => deterministicArm(piece, "last"))
+      .filter((arm) => arm.length > 0);
+  } else {
+    const leftArm = deterministicArm(leftRaw, options.leftMode ?? "last");
+    const rightArm = deterministicArm(rightRaw, options.rightMode ?? "first");
+    if (leftArm.length === 0 || rightArm.length === 0) return null;
+    if (leftArm.toLowerCase() === rightArm.toLowerCase()) return null;
+    arms = [leftArm, rightArm];
+  }
+  const uniqueArms = arms.filter(
+    (arm, index) =>
+      arm.length > 0 &&
+      arms.findIndex((other) => other.toLowerCase() === arm.toLowerCase()) === index,
+  );
+  if (uniqueArms.length < 2) return null;
+  const attributeTokens = deterministicAttributeTokens(text, uniqueArms);
+  const subQueries = buildArmSubQueries(uniqueArms, attributeTokens);
+  return subQueries.length >= 2 ? subQueries : null;
+}
+
+function deterministicComparison(
+  text: string,
+  questionForm: boolean,
+): string[] | null {
+  // "How does A compare with/to B?" and comma lists of compared arms.
+  if (questionForm) {
+    const compareWith = DETERMINISTIC_COMPARE_WITH.exec(text);
+    if (compareWith) {
+      const leftRaw = clampText(text.slice(0, compareWith.index));
+      let rightRaw = clampText(text.slice(compareWith.index + compareWith[0].length));
+      const tail = DETERMINISTIC_ARM_BREAK.exec(rightRaw);
+      if (tail && tail.index > 0) {
+        rightRaw = clampText(rightRaw.slice(0, tail.index));
+      }
+      const leftList = splitDeterministicArmList(leftRaw);
+      const result = deterministicComparisonFromParts(text, leftRaw, rightRaw, {
+        leftList: leftList.length >= 2,
+      });
+      if (result !== null) return result;
+    }
+  }
+  // "How do X and Y differ?" — never absorb the trailing verb into arm 2.
+  const howLead = comparisonHowLead(text);
+  if (howLead !== null) {
+    const leftRaw = clampText(howLead.armText.slice(0, howLead.andIndex));
+    const rightRaw = clampText(
+      howLead.armText
+        .slice(howLead.andIndex + howLead.andLength)
+        .replace(/\b(?:differ(?:s|ed|ing)?|compare|contrast)\b[\s\S]*$/iu, ""),
+    );
+    const result = deterministicComparisonFromParts(text, leftRaw, rightRaw);
+    if (result !== null) return result;
+  }
+  // "difference between X and Y" (the cue sits directly before `between`).
+  if (
+    DETERMINISTIC_BETWEEN_CUE.test(text) ||
+    (questionForm &&
+      /\bbetween\b/iu.test(text) &&
+      /\b(?:differ(?:ence|ences)?|compar(?:e|ison)|contrast)\b/iu.test(text))
+  ) {
+    const between = /\bbetween\b/iu.exec(text);
+    if (between) {
+      const rest = clampText(text.slice(between.index + between[0].length));
+      const separator = DETERMINISTIC_AND.exec(rest) ?? DETERMINISTIC_VS.exec(rest);
+      if (separator && separator.index !== 0) {
+        const result = deterministicComparisonFromParts(
+          text,
+          rest.slice(0, separator.index),
+          rest.slice(separator.index + separator[0].length),
+        );
+        if (result !== null) return result;
+      }
+    }
+  }
+  // "X vs Y" / "X versus Y" — explicit separator, question mark optional.
+  const versus = DETERMINISTIC_VS.exec(text);
+  if (versus) {
+    const result = deterministicComparisonFromParts(
+      text,
+      text.slice(0, versus.index),
+      text.slice(versus.index + versus[0].length),
+    );
+    if (result !== null) return result;
+  }
+  // "Compare X and Y" / "Contrast X and Y".
+  if (DETERMINISTIC_COMPARE_LEAD.test(text)) {
+    const andMatch = DETERMINISTIC_AND.exec(text);
+    if (andMatch) {
+      const result = deterministicComparisonFromParts(
+        text,
+        text.slice(0, andMatch.index),
+        text.slice(andMatch.index + andMatch[0].length),
+      );
+      if (result !== null) return result;
+    }
+  }
+  // "Are both X and Y ...?" / "Do both X and Y ...?"
+  if (DETERMINISTIC_BOTH_LEAD.test(text)) {
+    const andMatch = DETERMINISTIC_AND.exec(text);
+    if (andMatch) {
+      const result = deterministicComparisonFromParts(
+        text,
+        text.slice(0, andMatch.index),
+        text.slice(andMatch.index + andMatch[0].length),
+      );
+      if (result !== null) return result;
+    }
+  }
+  return null;
+}
+
+const WH_WORDS = new Set([
+  "who",
+  "whom",
+  "whose",
+  "what",
+  "which",
+  "where",
+  "when",
+  "why",
+  "how",
+]);
+const DETERMINISTIC_DETERMINERS = new Set([
+  "the",
+  "a",
+  "an",
+  "its",
+  "their",
+  "his",
+  "her",
+  "our",
+  "your",
+  "this",
+  "that",
+  "these",
+  "those",
+]);
+
+interface DeterministicWord {
+  raw: string;
+  lower: string;
+  punctuation: boolean;
+  content: boolean;
+}
+
+function tokenizeDeterministicWords(text: string): DeterministicWord[] {
+  const tokens: DeterministicWord[] = [];
+  for (const match of clampText(text).matchAll(
+    /[\p{L}\p{N}]+(?:[-_][\p{L}\p{N}]+)*|[,;]/gu,
+  )) {
+    const raw = match[0] as string;
+    const punctuation = raw === "," || raw === ";";
+    const lower = raw.toLowerCase();
+    tokens.push({
+      raw,
+      lower,
+      punctuation,
+      content: !punctuation && !RETRIEVAL_STOPWORDS.has(lower),
+    });
+  }
+  return tokens;
+}
+
+function takeLeftArm(
+  tokens: readonly DeterministicWord[],
+  boundary: number,
+): string[] {
+  const arm: string[] = [];
+  let index = boundary - 1;
+  while (index >= 0 && arm.length < 2) {
+    const token = tokens[index] as DeterministicWord;
+    if (token.punctuation) break;
+    if (token.lower === "and" || token.lower === "or") break;
+    if (token.content) {
+      arm.push(token.raw);
+      index -= 1;
+      continue;
+    }
+    if (arm.length === 0 && DETERMINISTIC_DETERMINERS.has(token.lower)) {
+      index -= 1;
+      continue;
+    }
+    break;
+  }
+  return arm.reverse();
+}
+
+function takeRightArm(
+  tokens: readonly DeterministicWord[],
+  boundary: number,
+): string[] {
+  const arm: string[] = [];
+  let index = boundary + 1;
+  while (index < tokens.length && arm.length < 2) {
+    const token = tokens[index] as DeterministicWord;
+    if (token.punctuation) break;
+    if (token.lower === "and" || token.lower === "or") break;
+    if (token.content) {
+      arm.push(token.raw);
+      index += 1;
+      continue;
+    }
+    if (arm.length === 0 && DETERMINISTIC_DETERMINERS.has(token.lower)) {
+      index += 1;
+      continue;
+    }
+    break;
+  }
+  return arm;
+}
+
+/**
+ * Conjunctive multi-aspect decomposition (`"What are the X and Y for Z?"`).
+ *
+ * A coordinated noun-phrase pair adjacent to `and` (or a 3-item comma list)
+ * names two/three facets of one question. Each facet is paired with the shared
+ * context tokens so neither facet's lexical mass drowns the other out.
+ */
+function decomposeConjunctiveSubQueries(text: string): string[] | null {
+  const tokens = tokenizeDeterministicWords(text);
+  const andIndices: number[] = [];
+  const commaIndices: number[] = [];
+  for (let index = 0; index < tokens.length; index += 1) {
+    const token = tokens[index] as DeterministicWord;
+    if (token.lower === "and") andIndices.push(index);
+    if (token.raw === ",") commaIndices.push(index);
+  }
+  if (andIndices.length === 0) return null;
+  const boundaries: number[] = [];
+  for (const index of andIndices) {
+    const next = tokens.slice(index + 1).find((token) => !token.punctuation);
+    if (next && WH_WORDS.has(next.lower)) continue;
+    boundaries.push(index);
+  }
+  if (commaIndices.length > 0) boundaries.push(...commaIndices);
+  boundaries.sort((left, right) => left - right);
+  if (boundaries.length === 0) return null;
+  const arms: string[][] = [];
+  for (const boundary of boundaries) {
+    const left = takeLeftArm(tokens, boundary);
+    const right = takeRightArm(tokens, boundary);
+    if (left.length > 0) arms.push(left.map((word) => word.toLowerCase()));
+    if (right.length > 0) arms.push(right.map((word) => word.toLowerCase()));
+  }
+  const uniqueArms: string[][] = [];
+  const seenArmKeys = new Set<string>();
+  for (const arm of arms) {
+    if (arm.length === 0) continue;
+    const key = [...arm].sort().join(" ");
+    if (seenArmKeys.has(key)) continue;
+    seenArmKeys.add(key);
+    uniqueArms.push(arm);
+    if (uniqueArms.length >= DETERMINISTIC_MAX_SUB_QUERIES) break;
+  }
+  if (uniqueArms.length < 2) return null;
+  const armTokens = new Set<string>();
+  for (const arm of uniqueArms) for (const token of arm) armTokens.add(token);
+  const shared: string[] = [];
+  const seenShared = new Set<string>();
+  for (const token of tokens) {
+    if (token.punctuation || token.lower === "and") continue;
+    if (RETRIEVAL_STOPWORDS.has(token.lower)) continue;
+    if (armTokens.has(token.lower) || seenShared.has(token.lower)) continue;
+    seenShared.add(token.lower);
+    shared.push(token.lower);
+    if (shared.length >= 12) break;
+  }
+  const subQueries = uniqueArms.map((arm) => [...arm, ...shared].join(" "));
+  const limited = limitDeterministicSubQueries(subQueries);
+  return limited.length >= 2 ? limited : null;
+}
+
+function decomposeCoordinateClauses(text: string): string[] | null {
+  const parts: string[] = [];
+  let rest = text;
+  for (let guard = 0; guard < 2; guard += 1) {
+    const match = COORDINATE_WH_SPLIT.exec(rest);
+    if (!match) break;
+    const before = clampText(rest.slice(0, match.index))
+      .replace(/[,;?.!]+$/gu, "")
+      .trim();
+    const after = clampText(rest.slice(match.index + match[0].length));
+    if (!hasDeterministicSignal(before) || !hasDeterministicSignal(after)) break;
+    parts.push(before);
+    rest = after;
+  }
+  if (parts.length === 0) return null;
+  const tail = clampText(rest).replace(/[,;?.!]+$/gu, "").trim();
+  if (tail.length > 0) parts.push(tail);
+  if (parts.length < 2) return null;
+  const subQueries: string[] = [];
+  for (const part of parts) {
+    if (part.length === 0) continue;
+    const compared = deterministicComparison(part, true);
+    if (compared !== null && compared.length > 0) {
+      subQueries.push(...compared);
+      continue;
+    }
+    const conjunctive = decomposeConjunctiveSubQueries(part);
+    if (conjunctive !== null && conjunctive.length > 0) {
+      subQueries.push(...conjunctive);
+      continue;
+    }
+    const clause = clauseQuery(part);
+    if (clause.length > 0) subQueries.push(clause);
+  }
+  const limited = limitDeterministicSubQueries(subQueries);
+  return limited.length >= 2 ? limited : null;
+}
+
+function hasDeterministicRelativeCue(text: string): boolean {
+  DETERMINISTIC_RELATIVE_CUE.lastIndex = 0;
+  for (const match of text.matchAll(DETERMINISTIC_RELATIVE_CUE)) {
+    const index = match.index ?? 0;
+    if (index === 0) continue;
+    const cue = (match[0] as string).toLowerCase();
+    const before = text.slice(0, index);
+    if (
+      (cue === "who" || cue === "whom") &&
+      INDIRECT_WHO_COMPLEMENT.test(`${before.slice(-24)}${cue}`)
+    ) {
+      continue;
+    }
+    if (hasDeterministicSignal(before)) return true;
+  }
+  return false;
+}
+
+function cleanDeterministicClause(clause: string): string {
+  let text = clampText(clause).replace(/^[,;:]+|[,;:?.!]+$/gu, "").trim();
+  for (let i = 0; i < 4; i += 1) {
+    const next = text
+      .replace(CLAUSE_LEAD, "")
+      .replace(DETERMINISTIC_RELATIVE_PARTICIPLE, "")
+      .replace(CLAUSE_TAIL, "")
+      .trim();
+    if (next === text) break;
+    text = next;
+  }
+  return text;
+}
+
+function splitDeterministicClauses(text: string): string[] {
+  const pieces: string[] = [];
+  let cursor = 0;
+  DETERMINISTIC_RELATIVE_MARKER.lastIndex = 0;
+  for (const match of text.matchAll(DETERMINISTIC_RELATIVE_MARKER)) {
+    const index = match.index ?? 0;
+    if (index > cursor) pieces.push(text.slice(cursor, index));
+    cursor = index;
+  }
+  if (cursor < text.length) pieces.push(text.slice(cursor));
+  return pieces;
+}
+
+function decomposeRelativeDeterministic(
+  text: string,
+  anchors: readonly string[],
+): QueryDecomposition | null {
+  if (!hasDeterministicRelativeCue(text)) return null;
+  const rawPieces = splitDeterministicClauses(text);
+  if (rawPieces.length < 2) return null;
+  const cleaned = rawPieces
+    .map((piece) => ({ raw: piece, cleaned: cleanDeterministicClause(piece) }))
+    .filter((item) => hasDeterministicSignal(item.cleaned));
+  if (cleaned.length < 2) return null;
+  const reversed = [...cleaned].reverse();
+  const inner = reversed[0] as { raw: string; cleaned: string };
+  const innerTokens = clauseTokens(inner.cleaned);
+  const passiveInner =
+    /^(?:scored\s+by|directed\s+by|written\s+by|produced\s+by|performed\s+by|located\s+in|born\s+in)\b/u;
+  const innerIsPassive =
+    passiveInner.test(inner.raw.trim().toLowerCase()) ||
+    passiveInner.test(inner.cleaned.toLowerCase());
+  let clauses: string[] = reversed.map((item) => item.cleaned);
+  if (innerIsPassive && clauses.length > 1 && innerTokens.length > 0) {
+    const nounTokens = clauseTokens(clauses[1] as string);
+    if (nounTokens.length > 0) {
+      clauses[0] = [...nounTokens, ...innerTokens].join(" ");
+      clauses.splice(1, 1);
+    }
+  }
+  // A single word in the middle ("state", "director") is a bridge fragment:
+  // attach it to the next clause so it carries context instead of firing a
+  // bare one-token OR pass.
+  const merged: string[] = [];
+  for (let index = 0; index < clauses.length; index += 1) {
+    const current = clauses[index] as string;
+    const tokens = clauseTokens(current);
+    if (tokens.length === 1 && index + 1 < clauses.length) {
+      clauses[index + 1] = `${current} ${clauses[index + 1] as string}`;
+      continue;
+    }
+    merged.push(current);
+  }
+  clauses = merged;
+  if (clauses.length > DETERMINISTIC_MAX_SUB_QUERIES) {
+    const first = clauses[0] as string;
+    const last = clauses[clauses.length - 1] as string;
+    const middle = clauses.slice(1, -1).join(" ");
+    clauses = [first, middle, last];
+  }
+  if (anchors.length > 0 && clauses.length > 1) {
+    const loweredAnchors = anchors.map((anchor) => anchor.toLowerCase());
+    const anchorIndex = clauses.findIndex((clause) =>
+      loweredAnchors.some((anchor) => clause.toLowerCase().includes(anchor)),
+    );
+    if (anchorIndex > 0) {
+      const anchored = clauses[anchorIndex] as string;
+      clauses = [anchored, ...clauses.slice(0, anchorIndex), ...clauses.slice(anchorIndex + 1)];
+    }
+  }
+  const subQueries: string[] = [];
+  for (const clause of clauses) {
+    const tokens = clauseTokens(clause);
+    if (tokens.length === 0) continue;
+    subQueries.push(tokens.join(" "));
+  }
+  const limited = limitDeterministicSubQueries(subQueries);
+  if (limited.length < 2) return null;
+  return {
+    kind: "nested_multihop",
+    subQueries: limited,
+    anchorEntities: [...anchors],
+  };
+}
+
+function isDeterministicQuestionForm(text: string): boolean {
+  if (isQuestionForm(text)) return true;
+  return /^(?:please\s+)?(?:summari[sz]e|describe|explain|give|outline|state|define|list|name|tell|compare|contrast)\b/iu.test(
+    text,
+  );
+}
+
+function capDeterministicDecomposition(
+  decomposition: QueryDecomposition,
+): QueryDecomposition {
+  const limited = limitDeterministicSubQueries(decomposition.subQueries);
+  if (limited.length === 0) {
+    return {
+      kind: "simple",
+      subQueries: [],
+      anchorEntities: decomposition.anchorEntities,
+    };
+  }
+  return {
+    kind: decomposition.kind,
+    subQueries: limited,
+    anchorEntities: decomposition.anchorEntities,
+  };
+}
+
+/**
+ * Zero-LLM deterministic grammatical query decomposer.
+ *
+ * Pure string work, deterministic and well under a millisecond. Covers:
+ *
+ * - comparisons (`"Compare X and Y"`, `"difference between X and Y"`,
+ *   `"X vs Y"`, `"How do X and Y differ?"`, `"A compared with B"`);
+ * - conjunctive multi-aspect questions (`"What are the X and Y for Z?"`,
+ *   `"Which X and Y surround Z?"`) and coordinate multi-clause questions
+ *   (`"Where does X come from and how is Y controlled?"`);
+ * - nested relative / possessive chains (`"Who founded the company that
+ *   acquired Z?"`, `"Where does the university that X attended rank?"`).
+ *
+ * Every result is bounded to at most three deduplicated micro-queries.
+ * Declarative claims (no question form and no explicit `vs`/`difference
+ * between` frame) and first-person memory questions stay `"simple"`.
+ */
+export function decomposeQueryDeterministic(query: string): QueryDecomposition {
+  const text = clampText(query);
+  const anchorEntities = extractAnchorEntities(text);
+  if (text.length === 0) {
+    return { kind: "simple", subQueries: [], anchorEntities };
+  }
+  const base = decomposeQuery(text);
+  if (base.kind === "comparison") {
+    return capDeterministicDecomposition(base);
+  }
+  if (isFirstPersonPersonal(text)) {
+    return { kind: "simple", subQueries: [], anchorEntities };
+  }
+  const questionForm = isDeterministicQuestionForm(text);
+  const coordinate = decomposeCoordinateClauses(text);
+  if (coordinate !== null) {
+    return { kind: "comparison", subQueries: coordinate, anchorEntities };
+  }
+  const comparison = deterministicComparison(text, questionForm);
+  if (comparison !== null) {
+    return { kind: "comparison", subQueries: comparison, anchorEntities };
+  }
+  if (questionForm) {
+    if (hasDeterministicRelativeCue(text)) {
+      if (base.kind === "nested_multihop") {
+        return capDeterministicDecomposition(base);
+      }
+      const relative = decomposeRelativeDeterministic(text, anchorEntities);
+      if (relative !== null) return relative;
+    }
+    const conjunctive = decomposeConjunctiveSubQueries(text);
+    if (conjunctive !== null) {
+      return { kind: "comparison", subQueries: conjunctive, anchorEntities };
+    }
+    if (base.kind === "nested_multihop") {
+      return capDeterministicDecomposition(base);
+    }
+    const relative = decomposeRelativeDeterministic(text, anchorEntities);
+    if (relative !== null) return relative;
+  }
+  if (base.kind === "nested_multihop") {
+    return capDeterministicDecomposition(base);
+  }
   return { kind: "simple", subQueries: [], anchorEntities };
 }
 
