@@ -425,15 +425,32 @@ def make_ed25519_checkpoint_signer(
 
         data = _signing_payload(unsigned)
         key_path = ""
+        data_path = ""
         try:
             with tempfile.NamedTemporaryFile(
                 "w", suffix=".pem", delete=False, encoding="utf-8"
             ) as handle:
                 handle.write(pem)
                 key_path = handle.name
+            # Ed25519 is a one-shot algorithm in OpenSSL: ``-rawin`` requires
+            # a seekable ``-in`` file, so piping the payload over stdin fails
+            # with "unable to determine file size for oneshot operation".
+            with tempfile.NamedTemporaryFile(
+                "wb", suffix=".bin", delete=False
+            ) as data_handle:
+                data_handle.write(data)
+                data_path = data_handle.name
             proc = subprocess.run(
-                ["openssl", "pkeyutl", "-sign", "-rawin", "-inkey", key_path],
-                input=data,
+                [
+                    "openssl",
+                    "pkeyutl",
+                    "-sign",
+                    "-rawin",
+                    "-inkey",
+                    key_path,
+                    "-in",
+                    data_path,
+                ],
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 check=True,
@@ -441,11 +458,12 @@ def make_ed25519_checkpoint_signer(
             )
             return proc.stdout.hex()
         finally:
-            if key_path:
-                try:
-                    os.unlink(key_path)
-                except OSError:
-                    pass
+            for path in (key_path, data_path):
+                if path:
+                    try:
+                        os.unlink(path)
+                    except OSError:
+                        pass
 
     return _sign
 
