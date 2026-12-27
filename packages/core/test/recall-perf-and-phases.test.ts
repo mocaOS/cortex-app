@@ -1013,7 +1013,7 @@ type PrescreenEngine = {
     scopeIds: readonly string[],
     query: string,
     queryVector: Float32Array | undefined,
-  ): ScopeSignal[];
+  ): Promise<ScopeSignal[]>;
 };
 
 /**
@@ -1084,7 +1084,7 @@ describe("W4-P1 multi-scope dense prescreen after reopen (doc 21 §1.2)", () => 
       const reopened = new CortexEngine({ dbPath, now: () => NOW, embedder });
       try {
         const queryVector = embedder.embedSync(query);
-        const signals = (reopened as unknown as PrescreenEngine).prescreenRecallScopes(
+        const signals = await (reopened as unknown as PrescreenEngine).prescreenRecallScopes(
           scopeIds,
           query,
           queryVector,
