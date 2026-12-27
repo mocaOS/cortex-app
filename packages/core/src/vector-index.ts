@@ -48,6 +48,10 @@ export interface VectorIndexQuery {
   shortlistK?: number;
   /** Minimum exact cosine to be returned. Defaults to 0. */
   minCosine?: number;
+  /** Eligible count <= this gets all exact-scored; defaults to 0 (shortlist-only). */
+  exactThreshold?: number;
+  /** Optional per-item filter applied before shortlisting; defaults to all items. */
+  isEligible?: (itemId: string) => boolean;
   /**
    * Batch resolver for exact Float32 vectors (typically one indexed SQLite
    * read for the whole shortlist). Missing entries fall back to Int8 cosine.
@@ -84,6 +88,10 @@ export interface VectorIndexStats {
 
 export function vectorIndexKey(itemType: VectorIndexItemType, itemId: string): string {
   return `${itemType}:${itemId}`;
+}
+
+function compareItemIds(a: string, b: string): number {
+  return a < b ? -1 : a > b ? 1 : 0;
 }
 
 interface Slot {
@@ -230,22 +238,40 @@ class ScopePartition {
     }
     const words = this.wordsPerVec;
     const queryBits = quantizeBinary(query.vector);
-    const shortlistK = Math.max(1, Math.min(count, query.shortlistK ?? Math.max(64, (query.topK ?? 8) * 12)));
+    const shortlistK = Math.max(1, Math.min(count, Math.floor(query.shortlistK ?? Math.max(64, (query.topK ?? 8) * 12))));
+    const exactThreshold =
+      query.exactThreshold !== undefined && Number.isFinite(query.exactThreshold)
+        ? Math.max(0, Math.floor(query.exactThreshold))
+        : 0;
+    const heapCap = Math.max(1, Math.min(count, Math.max(shortlistK, exactThreshold)));
     const bits = this.bits;
 
-    // Bounded max-heap over Hamming distance: O(n log shortlistK).
-    const heapDistance = new Int32Array(shortlistK);
-    const heapSlot = new Int32Array(shortlistK);
+    // Bounded max-heap over (Hamming distance, itemId): O(n log heapCap).
+    // Smaller distance wins; equal distances keep smaller itemId first so a
+    // boundary tie behaves like p61's deterministic shortlist regardless of
+    // insertion/slot order. The heap root is always the worst kept candidate.
+    const heapDistance = new Int32Array(heapCap);
+    const heapSlot = new Int32Array(heapCap);
     let heapSize = 0;
+    const compareSlots = (slotA: number, distanceA: number, slotB: number, distanceB: number): number =>
+      distanceA - distanceB ||
+      compareItemIds((this.slots[slotA] as Slot).itemId, (this.slots[slotB] as Slot).itemId);
+    const compareHeap = (i: number, j: number): number =>
+      compareSlots(
+        heapSlot[i] as number,
+        heapDistance[i] as number,
+        heapSlot[j] as number,
+        heapDistance[j] as number,
+      );
     const push = (slot: number, distance: number): void => {
-      if (heapSize < shortlistK) {
+      if (heapSize < heapCap) {
         let i = heapSize;
         heapDistance[i] = distance;
         heapSlot[i] = slot;
         heapSize += 1;
         while (i > 0) {
           const parent = (i - 1) >> 1;
-          if ((heapDistance[parent] as number) >= (heapDistance[i] as number)) break;
+          if (compareHeap(i, parent) <= 0) break;
           const d = heapDistance[parent] as number;
           const s = heapSlot[parent] as number;
           heapDistance[parent] = heapDistance[i] as number;
@@ -256,7 +282,7 @@ class ScopePartition {
         }
         return;
       }
-      if (distance >= (heapDistance[0] as number)) return;
+      if (compareSlots(slot, distance, heapSlot[0] as number, heapDistance[0] as number) >= 0) return;
       heapDistance[0] = distance;
       heapSlot[0] = slot;
       let i = 0;
@@ -264,24 +290,27 @@ class ScopePartition {
         const left = i * 2 + 1;
         if (left >= heapSize) break;
         const right = left + 1;
-        let largest = left;
-        if (right < heapSize && (heapDistance[right] as number) > (heapDistance[left] as number)) {
-          largest = right;
-        }
-        if ((heapDistance[largest] as number) <= (heapDistance[i] as number)) break;
-        const d = heapDistance[largest] as number;
-        const s = heapSlot[largest] as number;
-        heapDistance[largest] = heapDistance[i] as number;
-        heapSlot[largest] = heapSlot[i] as number;
+        let worst = left;
+        if (right < heapSize && compareHeap(right, left) > 0) worst = right;
+        if (compareHeap(worst, i) <= 0) break;
+        const d = heapDistance[worst] as number;
+        const s = heapSlot[worst] as number;
+        heapDistance[worst] = heapDistance[i] as number;
+        heapSlot[worst] = heapSlot[i] as number;
         heapDistance[i] = d;
         heapSlot[i] = s;
-        i = largest;
+        i = worst;
       }
     };
 
     const filterType = query.itemType;
+    const isEligible = query.isEligible;
+    let eligibleCount = 0;
     for (let slot = 0; slot < count; slot += 1) {
-      if (filterType && this.slots[slot]?.itemType !== filterType) continue;
+      const meta = this.slots[slot] as Slot;
+      if (filterType && meta.itemType !== filterType) continue;
+      if (isEligible && !isEligible(meta.itemId)) continue;
+      eligibleCount += 1;
       const base = slot * words;
       let distance = 0;
       for (let w = 0; w < words; w += 1) {
@@ -294,7 +323,11 @@ class ScopePartition {
     for (let i = 0; i < heapSize; i += 1) {
       shortlisted.push({ slot: heapSlot[i] as number, distance: heapDistance[i] as number });
     }
-    shortlisted.sort((a, b) => a.distance - b.distance || a.slot - b.slot);
+    shortlisted.sort((a, b) => compareSlots(a.slot, a.distance, b.slot, b.distance));
+    // <= threshold: exact-score all eligible; above: only shortlistK best.
+    if (eligibleCount > exactThreshold && shortlisted.length > shortlistK) {
+      shortlisted.length = shortlistK;
+    }
     const stage1Ms = performance.now() - startedAt;
 
     const stage2Start = performance.now();
@@ -320,7 +353,7 @@ class ScopePartition {
       if (score < minCosine) continue;
       hits.push({ ...meta, distance: entry.distance, score });
     }
-    hits.sort((a, b) => b.score - a.score || (a.itemId < b.itemId ? -1 : a.itemId > b.itemId ? 1 : 0));
+    hits.sort((a, b) => b.score - a.score || compareItemIds(a.itemId, b.itemId));
     const topK = Math.max(1, query.topK ?? shortlistK);
     return {
       hits: hits.slice(0, topK),
@@ -368,17 +401,38 @@ export class InMemoryVectorIndex {
     return removed;
   }
 
+  /**
+   * Atomically replaces `scopeId` with a staged index's partitions/owner refs
+   * by reference transfer (no per-vector copy). Other scopes are preserved;
+   * staged entries for other scopes remain in `staged`. Same-instance is a no-op.
+   */
+  replaceScope(scopeId: string, staged: InMemoryVectorIndex): void {
+    if (!scopeId || staged === this) return;
+    this.clear(scopeId);
+    for (const [key, partition] of staged.partitions) {
+      if (partition.scopeId !== scopeId) continue;
+      staged.partitions.delete(key);
+      this.partitions.set(key, partition);
+    }
+    for (const [ownerId, partition] of staged.ownerPartition) {
+      if (partition.scopeId !== scopeId) continue;
+      staged.ownerPartition.delete(ownerId);
+      const previous = this.ownerPartition.get(ownerId);
+      if (previous && previous !== partition) previous.remove(ownerId);
+      this.ownerPartition.set(ownerId, partition);
+    }
+  }
+
   clear(scopeId?: string): void {
     if (!scopeId) {
       this.partitions.clear();
       this.ownerPartition.clear();
       return;
     }
-    for (const [key, partition] of [...this.partitions]) {
-      if (partition.scopeId !== scopeId) continue;
-      this.partitions.delete(key);
+    for (const [key, partition] of this.partitions) {
+      if (partition.scopeId === scopeId) this.partitions.delete(key);
     }
-    for (const [ownerId, partition] of [...this.ownerPartition]) {
+    for (const [ownerId, partition] of this.ownerPartition) {
       if (partition.scopeId === scopeId) this.ownerPartition.delete(ownerId);
     }
   }

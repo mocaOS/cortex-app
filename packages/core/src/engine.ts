@@ -16,7 +16,13 @@ import {
   signPayload,
   verifySignature,
 } from "./crypto.ts";
-import { beliefFtsText, ZERO_HASH, WriteGateway, type FtsMutationEvent } from "./gateway.ts";
+import {
+  beliefFtsText,
+  ZERO_HASH,
+  WriteGateway,
+  type FtsMutationEvent,
+  type VectorMutationEvent,
+} from "./gateway.ts";
 import {
   computeScopeFacets,
   fenceMultiScopeItems,
@@ -493,7 +499,6 @@ import {
   DeterministicMultilingualEmbedder,
   expandMultilingualLexicalTerms,
   float32ToBytes,
-  hammingDistance,
   int8ToBytes,
   quantizeBinary,
   quantizeInt8,
@@ -633,6 +638,7 @@ import {
   batchRerankCandidates,
   buildScopedVectorIndexFromRawBlobs,
   DEFAULT_EXACT_SCAN_THRESHOLD,
+  scopedVectorSlabBytes,
   twoStageScopedVectorSearch,
   type ScopedVectorIndex,
 } from "./p61-shortlist-batch.ts";
@@ -812,6 +818,26 @@ const RECALL_CACHE_EPOCH_TABLES: readonly string[] = [
   "vision_images",
   "subject_mentions",
 ];
+
+interface VectorBinaryRow {
+  owner_id: string;
+  owner_type: "evidence" | "belief";
+  scope_id: string;
+  embedder_id: string;
+  dim: number;
+  binary: Uint8Array;
+}
+
+interface ScopeBinaryVectorRow extends VectorBinaryRow {
+  rowid: number | bigint;
+}
+
+interface PendingVectorScopeHydration {
+  promise: Promise<void>;
+  expectedEpoch: string;
+  pendingDeltas: VectorMutationEvent[];
+  invalidated: boolean;
+}
 
 type RecallDeadlineCarrier = RecallRequest & {
   __recallDeadline?: RecallDeadlineContext;
@@ -1374,8 +1400,8 @@ const RRF_WEIGHT_BILINGUAL_LEXICAL_HEAD = 1.2;
  * verified anchor entity climbs, a hub neighbour cannot outvote the chain.
  */
 const RRF_WEIGHT_RESIDUAL = 1.1;
-/** Wave 36A-1: evidence rows one Tier A/B bilingual scan may read. */
-const MAX_BILINGUAL_SCAN_EVIDENCE = 2_000;
+/** Max evidence text read attempts for scope sampling and the Tier A/B bilingual scan. */
+const MAX_EVIDENCE_TEXT_SAMPLE_ATTEMPTS = 2_000;
 /**
  * Wave 36A-1: the bilingual leg only runs when the lexical pass is genuinely
  * starved — fewer than three FTS hits, or a lexical head covering less than
@@ -1812,6 +1838,17 @@ const MAX_RERANK_SCORE_CACHE = 512;
 const MAX_SCOPE_MEMO_ENTRIES = 32;
 const MAX_SCOPE_MEMO_TOTAL_ROWS = 240_000;
 const MAX_SCOPED_VECTOR_SNAPSHOT_ENTRIES = 8;
+/**
+ * Cost gate for the exact Float32 scope snapshot used by two-stage vector
+ * recall. Above either cap, recall falls back to the bounded binary index
+ * (`ensureVectorIndexScopeHydrated`) and exact-scores only the shortlist via
+ * SQLite (`loadExactVectors`).
+ */
+const MAX_SCOPED_VECTOR_SNAPSHOT_ROWS = 4_096;
+const MAX_SCOPED_VECTOR_SNAPSHOT_BYTES = 64 * 1024 * 1024;
+const VECTOR_SCOPE_BINARY_PAGE_SIZE = 512;
+const VECTOR_SCOPE_HYDRATION_YIELD_MS = 8;
+const MAX_COOPERATIVE_VECTOR_HYDRATION_ATTEMPTS = 3;
 const MAX_BRIDGE_GRAPH_ENTRIES = 8;
 const MAX_EAGER_VECTOR_HYDRATION_ROWS = 10_000;
 const MAX_PREWARM_EVIDENCE_PER_SCOPE = 8_192;
@@ -5208,7 +5245,16 @@ export class CortexEngine {
   private readonly clearLazyBeliefRowCache: () => void;
   /** Wave 85: tracks whether the in-memory vector index was eagerly hydrated or lazily hydrated per scope. */
   private vectorIndexFullyHydrated = false;
-  private readonly hydratedVectorScopes = new Set<string>();
+  /** Bounded (8) map of hydrated scope -> the `vectors`/`evidence`/`beliefs` epochs it was built at. */
+  private readonly hydratedVectorScopes = new Map<string, string>();
+  /** Single-flight cooperative cold scope hydrations; cleaned up in `finally`. */
+  private readonly pendingVectorScopeHydrations = new Map<
+    string,
+    PendingVectorScopeHydration
+  >();
+  /** Serializes staged cooperative builds to at most one in memory globally. */
+  private vectorHydrationQueue: Promise<void> = Promise.resolve();
+  private vectorTxPreEpochs: Map<string, string> | undefined;
   /** Bounded recall admission gate (429/503 backpressure under overload). */
   readonly recallAdmission: RecallAdmissionController | null;
   /** Recall-scoped memo for O(1) visibility watermarks + memory-FTS epoch. */
@@ -5333,6 +5379,13 @@ export class CortexEngine {
         this.ftsTxPreCountWatermarks = undefined;
         this.ftsTxPreEvidenceEpochs = undefined;
         this.ftsTxPreMemoryWatermark = undefined;
+      },
+    });
+    this.writeGateway.setVectorMutationListener({
+      onBegin: () => this.capturePreVectorTxEpochs(),
+      onCommit: (events) => this.applyCommittedVectorMutations(events),
+      onRollback: () => {
+        this.vectorTxPreEpochs = undefined;
       },
     });
     this.recallAdmission =
@@ -5563,8 +5616,7 @@ export class CortexEngine {
     try {
       const countRow = this.writeGateway.get<{ n: number }>(`SELECT COUNT(*) AS n FROM vectors`);
       if (Number(countRow?.n ?? 0) > MAX_EAGER_VECTOR_HYDRATION_ROWS) {
-        // Wave 85: large stores hydrate vectors lazily per scope on first vectorIndex.search()
-        // so opening a 60k-250k store stays sub-100ms with bounded steady-state RSS.
+        // Large stores hydrate vectors lazily per scope on first vectorIndex.search().
         this.vectorIndexFullyHydrated = false;
         this.hydratedVectorScopes.clear();
         return;
@@ -5572,14 +5624,7 @@ export class CortexEngine {
     } catch {
       // Fall through to full hydration on minimal/mocked tables.
     }
-    const rows = this.writeGateway.all<{
-      owner_id: string;
-      owner_type: "evidence" | "belief";
-      scope_id: string;
-      embedder_id: string;
-      dim: number;
-      binary: Uint8Array;
-    }>(
+    const rows = this.writeGateway.all<VectorBinaryRow>(
       // Doc 21 §1.2: the `int8` mirror exists purely for the Int8-cosine
       // fallback used when no exact vector can be resolved. Recall always
       // resolves exact Float32 vectors from `vectors`, so decoding the mirror
@@ -5588,65 +5633,31 @@ export class CortexEngine {
       // a caller supplies it explicitly.
       `SELECT v.owner_id, v.owner_type, v.scope_id, v.embedder_id, v.dim, v.binary
          FROM vectors v
-         LEFT JOIN evidence e ON e.id = v.owner_id AND v.owner_type = 'evidence'
-         LEFT JOIN beliefs b ON b.id = v.owner_id AND v.owner_type = 'belief'
+         LEFT JOIN evidence e
+           ON e.id = v.owner_id AND e.scope_id = v.scope_id AND v.owner_type = 'evidence'
+         LEFT JOIN beliefs b
+           ON b.id = v.owner_id AND b.scope_id = v.scope_id AND v.owner_type = 'belief'
         WHERE (v.owner_type = 'evidence' AND e.status = 'active' AND e.expired_at IS NULL)
            OR (v.owner_type = 'belief' AND b.standing NOT IN ('retracted','superseded')
                AND b.expired_at IS NULL)`,
     );
-    for (const row of rows) {
-      this.vectorIndex.upsert({
-        ownerId: row.owner_id,
-        ownerType: row.owner_type,
-        scopeId: row.scope_id,
-        embedderId: row.embedder_id,
-        dim: row.dim,
-        binary: bytesToUint32(row.binary),
-      });
+    this.upsertBinaryVectorRows(this.vectorIndex, rows);
+    const scopes = new Set<string>();
+    for (const row of rows) scopes.add(row.scope_id);
+    if (scopes.size <= MAX_SCOPED_VECTOR_SNAPSHOT_ENTRIES) {
+      for (const scopeId of scopes) {
+        this.hydratedVectorScopes.set(scopeId, this.vectorScopeEpochs(scopeId));
+      }
     }
     this.vectorIndexFullyHydrated = true;
   }
 
-  /** Lazily hydrates `this.vectorIndex` for one scope (strictly SELECT-only, zero writes). */
-  private ensureVectorIndexScopeHydrated(scopeId: string): void {
-    if (this.vectorIndexFullyHydrated || this.hydratedVectorScopes.has(scopeId)) return;
-    // Evict oldest hydrated scope before adding when bounding large-store RAM.
-    if (this.hydratedVectorScopes.size >= MAX_SCOPED_VECTOR_SNAPSHOT_ENTRIES) {
-      const oldest = this.hydratedVectorScopes.values().next().value;
-      if (oldest !== undefined) {
-        this.vectorIndex.clear(oldest);
-        this.hydratedVectorScopes.delete(oldest);
-      }
-    }
-    const sql = `SELECT v.owner_id, v.owner_type, v.scope_id, v.embedder_id, v.dim, v.binary
-         FROM vectors v
-         LEFT JOIN evidence e ON e.id = v.owner_id AND v.owner_type = 'evidence'
-         LEFT JOIN beliefs b ON b.id = v.owner_id AND v.owner_type = 'belief'
-        WHERE v.scope_id = ?
-          AND ((v.owner_type = 'evidence' AND e.status = 'active' AND e.expired_at IS NULL)
-            OR (v.owner_type = 'belief' AND b.standing NOT IN ('retracted','superseded')
-                AND b.expired_at IS NULL))`;
-    const stmt = this.db.prepare(sql);
-    const iter =
-      typeof stmt.iterate === "function"
-        ? stmt.iterate<{
-            owner_id: string;
-            owner_type: "evidence" | "belief";
-            scope_id: string;
-            embedder_id: string;
-            dim: number;
-            binary: Uint8Array;
-          }>(scopeId)
-        : this.writeGateway.all<{
-            owner_id: string;
-            owner_type: "evidence" | "belief";
-            scope_id: string;
-            embedder_id: string;
-            dim: number;
-            binary: Uint8Array;
-          }>(sql, [scopeId]);
-    for (const row of iter) {
-      this.vectorIndex.upsert({
+  private upsertBinaryVectorRows(
+    target: InMemoryVectorIndex,
+    rows: Iterable<VectorBinaryRow>,
+  ): void {
+    for (const row of rows) {
+      target.upsert({
         ownerId: row.owner_id,
         ownerType: row.owner_type,
         scopeId: row.scope_id,
@@ -5655,7 +5666,263 @@ export class CortexEngine {
         binary: bytesToUint32(row.binary),
       });
     }
-    this.hydratedVectorScopes.add(scopeId);
+  }
+
+  private vectorScopeEpochs(scopeId: string): string {
+    return (
+      readScopeEpochTuple(this.db, scopeId, ["vectors", "evidence", "beliefs"], "vector-index") ??
+      `changes=${this.dbTotalChanges()}:data=${this.dbDataVersion()}`
+    );
+  }
+
+  private capturePreVectorTxEpochs(): void {
+    if (
+      this.hydratedVectorScopes.size === 0 &&
+      this.pendingVectorScopeHydrations.size === 0
+    ) {
+      this.vectorTxPreEpochs = undefined;
+      return;
+    }
+    const pre = new Map<string, string>();
+    for (const scopeId of this.hydratedVectorScopes.keys()) {
+      pre.set(scopeId, this.vectorScopeEpochs(scopeId));
+    }
+    for (const scopeId of this.pendingVectorScopeHydrations.keys()) {
+      if (!pre.has(scopeId)) pre.set(scopeId, this.vectorScopeEpochs(scopeId));
+    }
+    this.vectorTxPreEpochs = pre;
+  }
+
+  private applyCommittedVectorMutations(events: readonly VectorMutationEvent[]): void {
+    const pre = this.vectorTxPreEpochs;
+    this.vectorTxPreEpochs = undefined;
+
+    if (events.some((ev) => ev.kind === "clear")) {
+      this.exactVectorCache.clear();
+    } else {
+      for (const ev of events) {
+        if (ev.kind === "upsert") {
+          this.exactVectorCache.delete(`${ev.row.ownerType}:${ev.row.ownerId}`);
+        } else if (ev.kind === "remove") {
+          this.exactVectorCache.delete(`evidence:${ev.ownerId}`);
+          this.exactVectorCache.delete(`belief:${ev.ownerId}`);
+        }
+      }
+    }
+
+    if (!pre || pre.size === 0) return;
+
+    for (const [scopeId, inflight] of this.pendingVectorScopeHydrations) {
+      const preEpoch = pre.get(scopeId);
+      if (
+        preEpoch === undefined ||
+        inflight.invalidated ||
+        inflight.expectedEpoch !== preEpoch
+      ) {
+        if (this.vectorScopeEpochs(scopeId) !== inflight.expectedEpoch) {
+          inflight.invalidated = true;
+        }
+        continue;
+      }
+      if (
+        events.some(
+          (ev) =>
+            ev.kind === "clear" && (!ev.scopeId || ev.scopeId === scopeId),
+        )
+      ) {
+        inflight.invalidated = true;
+        continue;
+      }
+      for (const ev of events) {
+        if (
+          (ev.kind === "upsert" && ev.row.scopeId === scopeId) ||
+          ev.kind === "remove"
+        ) {
+          inflight.pendingDeltas.push(ev);
+        }
+      }
+      inflight.expectedEpoch = this.vectorScopeEpochs(scopeId);
+    }
+
+    for (const [scopeId, preEpoch] of pre) {
+      if (this.hydratedVectorScopes.get(scopeId) !== preEpoch) continue;
+      this.hydratedVectorScopes.set(scopeId, this.vectorScopeEpochs(scopeId));
+    }
+  }
+
+  private evictHydratedVectorScopesFor(scopeId: string): void {
+    this.hydratedVectorScopes.delete(scopeId);
+    while (this.hydratedVectorScopes.size >= MAX_SCOPED_VECTOR_SNAPSHOT_ENTRIES) {
+      const oldest = this.hydratedVectorScopes.keys().next().value;
+      if (oldest === undefined) break;
+      this.vectorIndex.clear(oldest);
+      this.hydratedVectorScopes.delete(oldest);
+    }
+  }
+
+  /**
+   * Shared SELECT-only paged binary scope reader: per embedder, keyset-paged
+   * by rowid (no OFFSET, no statement held across a page boundary).
+   */
+  private *vectorScopeBinaryPages(scopeId: string): Generator<ScopeBinaryVectorRow[]> {
+    const embedders = this.writeGateway.all<{ embedder_id: string }>(
+      `SELECT DISTINCT embedder_id FROM vectors WHERE scope_id = ? ORDER BY embedder_id`,
+      [scopeId],
+    );
+    const sql = `SELECT v.rowid AS rowid, v.owner_id, v.owner_type, v.scope_id,
+                v.embedder_id, v.dim, v.binary
+         FROM vectors v
+         LEFT JOIN evidence e
+           ON e.id = v.owner_id AND e.scope_id = v.scope_id AND v.owner_type = 'evidence'
+         LEFT JOIN beliefs b
+           ON b.id = v.owner_id AND b.scope_id = v.scope_id AND v.owner_type = 'belief'
+        WHERE v.scope_id = ? AND v.embedder_id = ? AND v.rowid > ?
+          AND ((v.owner_type = 'evidence' AND e.status = 'active' AND e.expired_at IS NULL)
+            OR (v.owner_type = 'belief' AND b.standing NOT IN ('retracted','superseded')
+                AND b.expired_at IS NULL))
+        ORDER BY v.rowid
+        LIMIT ?`;
+    for (const { embedder_id } of embedders) {
+      let lastRowId = -1; // include rowid 0 and every auto-inserted (positive) rowid
+      for (;;) {
+        const page = this.writeGateway.all<ScopeBinaryVectorRow>(sql, [
+          scopeId,
+          embedder_id,
+          lastRowId,
+          VECTOR_SCOPE_BINARY_PAGE_SIZE,
+        ]);
+        if (page.length === 0) break;
+        const nextRowId = Number(page[page.length - 1]!.rowid);
+        if (!Number.isSafeInteger(nextRowId) || nextRowId <= lastRowId) {
+          throw new Error("vector scope binary page rowid did not advance");
+        }
+        lastRowId = nextRowId;
+        yield page;
+        if (page.length < VECTOR_SCOPE_BINARY_PAGE_SIZE) break;
+      }
+    }
+  }
+
+  /**
+   * Keeps `this.vectorIndex` hydrated and fresh for one scope before search.
+   * Per-scope `vectors`/`evidence`/`beliefs` epochs detect raw/out-of-band
+   * changes; unseen or changed scopes are staged cooperatively (bounded to 8).
+   */
+  private async ensureVectorIndexScopeHydrated(scopeId: string): Promise<void> {
+    if (this.closed) {
+      throw new Error("vector scope hydration aborted: engine closed");
+    }
+    const epochs = this.vectorScopeEpochs(scopeId);
+    if (this.hydratedVectorScopes.get(scopeId) === epochs) return;
+
+    const existing = this.pendingVectorScopeHydrations.get(scopeId);
+    if (existing !== undefined) {
+      await existing.promise;
+      if (this.closed) {
+        throw new Error("vector scope hydration aborted: engine closed");
+      }
+      return;
+    }
+
+    let releaseQueue: () => void = () => {};
+    const queueTurn = new Promise<void>((resolve) => {
+      releaseQueue = resolve;
+    });
+    const previous = this.vectorHydrationQueue;
+    this.vectorHydrationQueue = previous.then(() => queueTurn);
+    const inflight: PendingVectorScopeHydration = {
+      promise: Promise.resolve(),
+      expectedEpoch: epochs,
+      pendingDeltas: [],
+      invalidated: false,
+    };
+    const task = (async () => {
+      try {
+        await previous;
+        if (this.closed) {
+          throw new Error("vector scope hydration aborted: engine closed");
+        }
+        if (this.hydratedVectorScopes.get(scopeId) === this.vectorScopeEpochs(scopeId)) {
+          return;
+        }
+        await this.hydrateVectorScopeCooperatively(scopeId, inflight);
+      } finally {
+        releaseQueue();
+      }
+    })();
+    inflight.promise = task;
+    this.pendingVectorScopeHydrations.set(scopeId, inflight);
+    try {
+      await task;
+    } finally {
+      if (this.pendingVectorScopeHydrations.get(scopeId) === inflight) {
+        this.pendingVectorScopeHydrations.delete(scopeId);
+      }
+    }
+    if (this.closed) {
+      throw new Error("vector scope hydration aborted: engine closed");
+    }
+  }
+
+  private async hydrateVectorScopeCooperatively(
+    scopeId: string,
+    inflight: PendingVectorScopeHydration,
+  ): Promise<void> {
+    for (
+      let attempt = 0;
+      attempt < MAX_COOPERATIVE_VECTOR_HYDRATION_ATTEMPTS;
+      attempt += 1
+    ) {
+      inflight.expectedEpoch = this.vectorScopeEpochs(scopeId);
+      inflight.pendingDeltas = [];
+      inflight.invalidated = false;
+      const staged = new InMemoryVectorIndex();
+      let lastYield = performance.now();
+      let retry = false;
+      for (const page of this.vectorScopeBinaryPages(scopeId)) {
+        this.upsertBinaryVectorRows(staged, page);
+        if (performance.now() - lastYield >= VECTOR_SCOPE_HYDRATION_YIELD_MS) {
+          await prewarmYieldToEventLoop();
+          lastYield = performance.now();
+          if (this.closed) {
+            staged.clear();
+            throw new Error("vector scope hydration aborted: engine closed");
+          }
+          if (
+            inflight.invalidated ||
+            this.vectorScopeEpochs(scopeId) !== inflight.expectedEpoch
+          ) {
+            staged.clear();
+            retry = true;
+            break;
+          }
+        }
+      }
+      if (retry) continue;
+      for (const ev of inflight.pendingDeltas) {
+        if (ev.kind === "upsert") {
+          if (ev.row.scopeId === scopeId) staged.upsert(ev.row);
+        } else if (ev.kind === "remove") {
+          staged.remove(ev.ownerId);
+        } else {
+          staged.clear(ev.scopeId);
+        }
+      }
+      if (
+        !inflight.invalidated &&
+        this.vectorScopeEpochs(scopeId) === inflight.expectedEpoch
+      ) {
+        this.exactVectorCache.clear();
+        this.evictHydratedVectorScopesFor(scopeId);
+        this.vectorIndex.replaceScope(scopeId, staged);
+        this.hydratedVectorScopes.set(scopeId, inflight.expectedEpoch);
+        return;
+      }
+      staged.clear();
+    }
+    throw new Error(
+      "vector scope hydration invalidated by concurrent external writes",
+    );
   }
 
   // ---- scope visibility memoization (doc 21 §1.2) ----
@@ -8473,7 +8740,7 @@ export class CortexEngine {
     } catch {
       return undefined;
     }
-    this.ensureVectorIndexScopeHydrated(scopeId);
+    await this.ensureVectorIndexScopeHydrated(scopeId);
     const result = this.vectorIndex.search({
       scopeId,
       embedderId: this.embedder.id,
@@ -10812,22 +11079,7 @@ export class CortexEngine {
 
   /** Runs an async write body inside one exclusive transaction (savepoint-safe). */
   private async runInTransactionAsync<T>(fn: () => Promise<T>): Promise<T> {
-    if (typeof this.db.transactionAsync === "function") {
-      return this.db.transactionAsync(fn);
-    }
-    this.db.exec("BEGIN IMMEDIATE");
-    try {
-      const result = await fn();
-      this.db.exec("COMMIT");
-      return result;
-    } catch (error) {
-      try {
-        this.db.exec("ROLLBACK");
-      } catch {
-        // ignore if already rolled back
-      }
-      throw error;
-    }
+    return this.writeGateway.transactionAsync(fn);
   }
 
   /** Restores a pre-existing same-embedder vector row or re-embeds the text. */
@@ -11136,6 +11388,32 @@ export class CortexEngine {
       this.scopedVectorSnapshotCache.set(cacheKey, cached);
       return cached.index;
     }
+    // Drop a stale snapshot once before probing/allocating its replacement.
+    if (cached !== undefined) this.scopedVectorSnapshotCache.delete(cacheKey);
+
+    let expectedCount: number;
+    try {
+      const cRow = this.writeGateway.get<{ n: number | bigint }>(
+        `SELECT COUNT(*) AS n FROM (
+           SELECT 1 FROM vectors
+            WHERE scope_id = ? AND embedder_id = ? AND dim = ?
+            LIMIT ?
+         )`,
+        [scopeId, embedderId, dim, MAX_SCOPED_VECTOR_SNAPSHOT_ROWS + 1],
+      );
+      const n = Number(cRow?.n);
+      if (!Number.isInteger(n) || n <= 0) return undefined;
+      expectedCount = n;
+    } catch {
+      return undefined;
+    }
+    if (
+      expectedCount > MAX_SCOPED_VECTOR_SNAPSHOT_ROWS ||
+      scopedVectorSlabBytes(dim, expectedCount) > MAX_SCOPED_VECTOR_SNAPSHOT_BYTES
+    ) {
+      return undefined;
+    }
+
     const sql = `SELECT v.owner_id, v.owner_type, v.scope_id, v.float, v.binary
            FROM vectors v
           WHERE v.scope_id = ? AND v.embedder_id = ? AND v.dim = ?
@@ -11150,17 +11428,8 @@ export class CortexEngine {
                   WHERE b.id = v.owner_id AND b.scope_id = v.scope_id
                     AND b.standing NOT IN ('retracted', 'superseded')
                     AND b.expired_at IS NULL))
-            )`;
-    let expectedCount = 256;
-    try {
-      const cRow = this.writeGateway.get<{ n: number }>(
-        `SELECT COUNT(*) AS n FROM vectors WHERE scope_id = ? AND embedder_id = ? AND dim = ?`,
-        [scopeId, embedderId, dim],
-      );
-      if (typeof cRow?.n === "number" && cRow.n > 0) expectedCount = cRow.n;
-    } catch {
-      expectedCount = 256;
-    }
+            )
+          LIMIT ?`;
     try {
       const stmt = this.db.prepare(sql);
       type RawVecRow = {
@@ -11170,12 +11439,20 @@ export class CortexEngine {
         float: Uint8Array;
         binary: Uint8Array;
       };
+      const limit = expectedCount + 1;
       const iter: Iterable<RawVecRow> =
         typeof stmt.iterate === "function"
-          ? stmt.iterate<RawVecRow>(scopeId, embedderId, dim)
-          : this.writeGateway.all<RawVecRow>(sql, [scopeId, embedderId, dim]);
+          ? stmt.iterate<RawVecRow>(scopeId, embedderId, dim, limit)
+          : this.writeGateway.all<RawVecRow>(sql, [scopeId, embedderId, dim, limit]);
+      let overflow = false;
       function* rawBlobRows() {
+        let seen = 0;
         for (const row of iter) {
+          seen += 1;
+          if (seen > expectedCount) {
+            overflow = true;
+            return;
+          }
           yield {
             id: row.owner_id,
             scopeId: row.scope_id,
@@ -11186,8 +11463,7 @@ export class CortexEngine {
         }
       }
       const index = buildScopedVectorIndexFromRawBlobs(rawBlobRows(), dim, expectedCount);
-      if (index.size === 0) return undefined;
-      this.scopedVectorSnapshotCache.delete(cacheKey);
+      if (overflow || index.size === 0) return undefined;
       this.scopedVectorSnapshotCache.set(cacheKey, { watermark, index });
       while (this.scopedVectorSnapshotCache.size > MAX_SCOPED_VECTOR_SNAPSHOT_ENTRIES) {
         const oldest = this.scopedVectorSnapshotCache.keys().next().value;
@@ -14394,7 +14670,7 @@ export class CortexEngine {
 
       const denseById = new Map<string, number>();
       try {
-        this.ensureVectorIndexScopeHydrated(scopeId);
+        await this.ensureVectorIndexScopeHydrated(scopeId);
         const scanned = this.vectorIndex.search({
           scopeId,
           embedderId: this.embedder.id,
@@ -14647,7 +14923,7 @@ export class CortexEngine {
       if (!chained) {
         try {
           const vector = await this.embedQueryOne(searchText);
-          this.ensureVectorIndexScopeHydrated(scopeId);
+          await this.ensureVectorIndexScopeHydrated(scopeId);
           const scanned = this.vectorIndex.search({
             scopeId,
             embedderId: this.embedder.id,
@@ -14699,7 +14975,7 @@ export class CortexEngine {
         const perSeedHits: Array<Array<{ id: string; score: number }>> = [];
         for (const seedResidual of hopResidual.seedResiduals) {
           try {
-            this.ensureVectorIndexScopeHydrated(scopeId);
+            await this.ensureVectorIndexScopeHydrated(scopeId);
             const scanned = this.vectorIndex.search({
               scopeId,
               embedderId: this.embedder.id,
@@ -14823,7 +15099,7 @@ export class CortexEngine {
       }
       try {
         const vector = await this.embedQueryOne(searchText);
-        this.ensureVectorIndexScopeHydrated(scopeId);
+        await this.ensureVectorIndexScopeHydrated(scopeId);
         const scanned = this.vectorIndex.search({
           scopeId,
           embedderId: this.embedder.id,
@@ -19922,11 +20198,11 @@ export class CortexEngine {
    * plus one `top-3` vector probe per scope using the single query vector. No
    * model call, no per-scope pipeline run.
    */
-  private prescreenRecallScopes(
+  private async prescreenRecallScopes(
     scopeIds: readonly string[],
     query: string,
     queryVector: Float32Array | undefined,
-  ): MultiScopeScopeSignal[] {
+  ): Promise<MultiScopeScopeSignal[]> {
     const signals = new Map<string, MultiScopeScopeSignal>();
     for (const scopeId of scopeIds) {
       signals.set(scopeId, { scopeId, lexical: 0, dense: 0, nonEmpty: false });
@@ -19946,7 +20222,7 @@ export class CortexEngine {
     if (queryVector !== undefined) {
       for (const scopeId of ids) {
         try {
-          this.ensureVectorIndexScopeHydrated(scopeId);
+          await this.ensureVectorIndexScopeHydrated(scopeId);
           const result = this.vectorIndex.search({
             scopeId,
             embedderId: this.embedder.id,
@@ -22000,8 +22276,11 @@ export class CortexEngine {
     let conversationalTranscriptScope = false;
     if (evidenceVisible.size > 0) {
       let sampled = 0;
+      let attempted = 0;
       let dialogueSamples = 0;
       for (const id of evidenceVisible.keys()) {
+        if (attempted >= MAX_EVIDENCE_TEXT_SAMPLE_ATTEMPTS) break;
+        attempted += 1;
         const text = this.readEvidenceText(id, evidenceVisible, evidenceTextCache);
         if (text.length > 0) {
           sampled += 1;
@@ -22428,12 +22707,12 @@ export class CortexEngine {
      * pools and only merged afterwards, so 60 beliefs can never crowd out the
      * evidence they describe.
      */
-    const collectDensePool = (
+    const collectDensePool = async (
       queryVector: Float32Array,
       itemType: "evidence" | "belief",
       poolSize: number,
       minCosineOverride?: number,
-    ): Array<{ id: string; score: number }> => {
+    ): Promise<Array<{ id: string; score: number }>> => {
       const poolMinCosine = minCosineOverride ?? vectorMinCosine;
       const budgetPoolSize = budgetCaps
         ? Math.max(1, Math.min(poolSize, Math.max(k, budgetCaps.candidateCap)))
@@ -22470,7 +22749,7 @@ export class CortexEngine {
       // On a large scope use the binary bit-vector Hamming stage as a bounded
       // shortlist before exact Float32 rescoring, so a k=100 query never loads
       // and rescales every stored vector on the way to the top-100.
-      this.ensureVectorIndexScopeHydrated(scope.id);
+      await this.ensureVectorIndexScopeHydrated(scope.id);
       const scanned = this.vectorIndex.search({
         scopeId: scope.id,
         embedderId: this.embedder.id,
@@ -22480,46 +22759,14 @@ export class CortexEngine {
         topK: budgetPoolSize,
         shortlistK: budgetPoolSize,
         minCosine: poolMinCosine,
+        exactThreshold: DEFAULT_EXACT_SCAN_THRESHOLD,
+        isEligible: (id) =>
+          itemType === "evidence" ? evidenceVisible.has(id) : beliefsVisible.has(id),
         exactVectors: (candidates) => this.loadExactVectors(candidates),
       });
-      if (scanned.scanned > 0) {
-        for (const hit of scanned.hits) {
-          if (hit.itemType !== itemType) continue;
-          out.push({ id: hit.itemId, score: hit.score });
-        }
-        return out;
-      }
-      // Fallback for vectors written outside the gateway (foreign replicas).
-      const rows = this.writeGateway.all<{
-        owner_id: string;
-        owner_type: "evidence" | "belief";
-        embedder_id: string;
-        dim: number;
-        binary: Uint8Array;
-        float: Uint8Array;
-      }>(
-        `SELECT owner_id, owner_type, embedder_id, dim, binary, float FROM vectors
-         WHERE scope_id = ? AND embedder_id = ? AND dim = ? AND owner_type = ?`,
-        [scope.id, this.embedder.id, queryVector.length, itemType],
-      );
-      const queryBinary = quantizeBinary(queryVector);
-      const shortlist: Array<{
-        id: string;
-        distance: number;
-        floatBytes: Uint8Array;
-      }> = [];
-      for (const row of rows) {
-        shortlist.push({
-          id: row.owner_id,
-          distance: hammingDistance(queryBinary, bytesToUint32(row.binary)),
-          floatBytes: row.float,
-        });
-      }
-      shortlist.sort((a, b) => a.distance - b.distance || (a.id < b.id ? -1 : 1));
-      for (const hit of shortlist.slice(0, budgetPoolSize)) {
-        const cosine = cosineFloat32(queryVector, bytesToFloat32(hit.floatBytes));
-        if (cosine < poolMinCosine) continue;
-        out.push({ id: hit.id, score: cosine });
+      for (const hit of scanned.hits) {
+        if (hit.itemType !== itemType) continue;
+        out.push({ id: hit.itemId, score: hit.score });
       }
       return out;
     };
@@ -22588,7 +22835,7 @@ export class CortexEngine {
       queryVector = pipeline.precomputedQueryVector ?? (await this.embedQueryOne(query));
       embedElapsedMs += performance.now() - embedStartedAt;
       telemetry.queryVector = queryVector;
-      for (const hit of collectDensePool(queryVector, "evidence", shortlistK)) {
+      for (const hit of await collectDensePool(queryVector, "evidence", shortlistK)) {
         if (!evidenceVisible.has(hit.id)) continue;
         vectorEvidenceHits.push({ id: hit.id, type: "evidence", score: hit.score });
         denseScores.set(hit.id, hit.score);
@@ -22599,7 +22846,7 @@ export class CortexEngine {
       // primary grounding, so the query is not an ungrounded fallback-band
       // probe (Wave 40D).
       if (!fastEvidenceOnly) {
-        for (const hit of collectDensePool(
+        for (const hit of await collectDensePool(
           queryVector,
           "belief",
           Math.min(shortlistK, 64),
@@ -22635,7 +22882,7 @@ export class CortexEngine {
           ...ftsEvidence.map((hit) => hit.id),
           ...ftsRareEvidence.map((hit) => hit.id),
         ]);
-        for (const hit of collectDensePool(
+        for (const hit of await collectDensePool(
           queryVector,
           "evidence",
           shortlistK,
@@ -22752,7 +22999,7 @@ export class CortexEngine {
           });
           if (blendedQuery.applied) {
             const alreadyRanked = new Set(vectorEvidenceHits.map((hit) => hit.id));
-            for (const hit of collectDensePool(blendedQuery.vector, "evidence", shortlistK)) {
+            for (const hit of await collectDensePool(blendedQuery.vector, "evidence", shortlistK)) {
               if (alreadyRanked.has(hit.id)) continue;
               if (!evidenceVisible.has(hit.id)) continue;
               alreadyRanked.add(hit.id);
@@ -23268,7 +23515,7 @@ export class CortexEngine {
     ) {
       try {
         const aliasVector = await this.embedQueryOne(aliasExpandedQuery);
-        this.ensureVectorIndexScopeHydrated(scope.id);
+        await this.ensureVectorIndexScopeHydrated(scope.id);
         const scanned = this.vectorIndex.search({
           scopeId: scope.id,
           embedderId: this.embedder.id,
@@ -24009,7 +24256,7 @@ export class CortexEngine {
             if (calibrated && queryVector && gate.seedResiduals.length > 0) {
               for (const seedResidual of gate.seedResiduals) {
                 try {
-                  this.ensureVectorIndexScopeHydrated(scope.id);
+                  await this.ensureVectorIndexScopeHydrated(scope.id);
                   const scanned = this.vectorIndex.search({
                     scopeId: scope.id,
                     embedderId: this.embedder.id,
@@ -24168,8 +24415,10 @@ export class CortexEngine {
           } else {
             const scanIds = [...evidenceVisible.keys()].sort();
             scanItems = [];
+            let scanAttempts = 0;
             for (const id of scanIds) {
-              if (scanItems.length >= MAX_BILINGUAL_SCAN_EVIDENCE) break;
+              if (scanAttempts >= MAX_EVIDENCE_TEXT_SAMPLE_ATTEMPTS) break;
+              scanAttempts += 1;
               const text = this.readEvidenceText(id, evidenceVisible, evidenceTextCache);
               if (text.length === 0) continue;
               scanItems.push({ id, content: text });
@@ -26960,8 +27209,15 @@ export class CortexEngine {
       } else {
         const adaptiveCorpusLanguageCounts = new Map<string, number>();
         let adaptiveCorpusSampled = 0;
+        let adaptiveCorpusAttempted = 0;
         for (const id of evidenceVisible.keys()) {
-          if (adaptiveCorpusSampled >= 32) break;
+          if (
+            adaptiveCorpusSampled >= 32 ||
+            adaptiveCorpusAttempted >= MAX_EVIDENCE_TEXT_SAMPLE_ATTEMPTS
+          ) {
+            break;
+          }
+          adaptiveCorpusAttempted += 1;
           const text = this.readEvidenceText(id, evidenceVisible, evidenceTextCache);
           if (text.length === 0) continue;
           const language = detectQueryLanguage(text.slice(0, 600));

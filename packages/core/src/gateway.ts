@@ -8,7 +8,7 @@ import type { DatabaseHandle, SqlValue } from "./sqlite.ts";
 import { canonicalize, normalizeValueKey, sha256Hex, signPayload } from "./crypto.ts";
 import type { AutoEntityMention } from "./auto-graph.ts";
 import { bytesToUint32 } from "./embedder.ts";
-import type { InMemoryVectorIndex } from "./vector-index.ts";
+import type { InMemoryVectorIndex, VectorIndexRow } from "./vector-index.ts";
 import { ensureScopeEpochTriggers } from "./scope-epochs.ts";
 import { ensureProjectedEdgeTables } from "./p60-edge-projection.ts";
 import { multilingualFtsContent } from "./p66-multilingual-tokenizer.ts";
@@ -692,6 +692,17 @@ export interface FtsMutationListener {
   onRollback?: () => void;
 }
 
+export type VectorMutationEvent =
+  | { kind: "upsert"; row: VectorIndexRow }
+  | { kind: "remove"; ownerId: string }
+  | { kind: "clear"; scopeId?: string };
+
+export interface VectorMutationListener {
+  onBegin?: () => void;
+  onCommit: (events: readonly VectorMutationEvent[]) => void;
+  onRollback?: () => void;
+}
+
 export class WriteGateway {
   readonly db: DatabaseHandle;
   private readonly nowFn: () => number;
@@ -700,6 +711,8 @@ export class WriteGateway {
   private ftsTxDepth = 0;
   private ftsTxEvents: FtsMutationEvent[] = [];
   private ftsListener?: FtsMutationListener;
+  private vectorTxEvents: VectorMutationEvent[] = [];
+  private vectorListener?: VectorMutationListener;
   /**
    * Zero-syscall `corrections_per_100_writes` (doc 08 §12.1, the single most
    * important instrumented number, and doc 11 §8.5's "no counter may be added
@@ -726,6 +739,45 @@ export class WriteGateway {
   /** Registers an atomic commit/rollback listener for `evidence_fts` / `belief_fts` writes. */
   setFtsMutationListener(listener: FtsMutationListener | undefined): void {
     this.ftsListener = listener;
+  }
+
+  /** Registers an atomic commit/rollback listener for vector index mutations. */
+  setVectorMutationListener(listener: VectorMutationListener | undefined): void {
+    this.vectorListener = listener;
+  }
+
+  private applyVectorEvents(events: readonly VectorMutationEvent[]): void {
+    for (const event of events) {
+      if (event.kind === "upsert") this.vectorIndex?.upsert(event.row);
+      else if (event.kind === "remove") this.vectorIndex?.remove(event.ownerId);
+      else this.vectorIndex?.clear(event.scopeId);
+    }
+  }
+
+  private runWithVectorEvent(
+    sql: string,
+    params: unknown[],
+    buildEvent?: () => VectorMutationEvent | undefined,
+  ): { changes: number; lastInsertRowid: number | bigint } {
+    if (this.ftsTxDepth > 0) {
+      const res = this.run(sql, params);
+      const ev = buildEvent?.();
+      if (ev) this.vectorTxEvents.push(ev);
+      return res;
+    }
+    this.vectorListener?.onBegin?.();
+    let res: { changes: number; lastInsertRowid: number | bigint };
+    try {
+      res = this.run(sql, params);
+    } catch (error) {
+      this.vectorListener?.onRollback?.();
+      throw error;
+    }
+    const ev = buildEvent?.();
+    const events = ev ? [ev] : [];
+    this.applyVectorEvents(events);
+    this.vectorListener?.onCommit(events);
+    return res;
   }
 
   private runWithFtsEvent(
@@ -850,8 +902,12 @@ export class WriteGateway {
     const outermost = this.ftsTxDepth === 0;
     if (outermost) {
       this.ftsTxEvents = [];
+      this.vectorTxEvents = [];
       this.ftsListener?.onBegin?.();
+      this.vectorListener?.onBegin?.();
     }
+    const ftsMark = this.ftsTxEvents.length;
+    const vectorMark = this.vectorTxEvents.length;
     this.ftsTxDepth += 1;
     let committed = false;
     try {
@@ -863,15 +919,80 @@ export class WriteGateway {
       if (outermost) {
         const events = this.ftsTxEvents;
         this.ftsTxEvents = [];
+        const vectorEvents = this.vectorTxEvents;
+        this.vectorTxEvents = [];
         if (committed) {
           // Always notify on commit (even when `events` is empty) so warm FTS
           // and lexical caches can advance their table epoch across governed
           // non-FTS column updates (e.g. belief standing/metadata or evidence
           // status updates) without triggering full-scope rebuilds.
+          this.applyVectorEvents(vectorEvents);
           this.ftsListener?.onCommit(events);
+          this.vectorListener?.onCommit(vectorEvents);
         } else {
           this.ftsListener?.onRollback?.();
+          this.vectorListener?.onRollback?.();
         }
+      } else if (!committed) {
+        // Nested savepoint rolled back: drop its queued events so they never
+        // leak into the outer transaction's commit.
+        this.ftsTxEvents.length = ftsMark;
+        this.vectorTxEvents.length = vectorMark;
+      }
+    }
+  }
+
+  async transactionAsync<T>(fn: () => Promise<T>): Promise<T> {
+    const outermost = this.ftsTxDepth === 0;
+    if (outermost) {
+      this.ftsTxEvents = [];
+      this.vectorTxEvents = [];
+      this.ftsListener?.onBegin?.();
+      this.vectorListener?.onBegin?.();
+    }
+    const ftsMark = this.ftsTxEvents.length;
+    const vectorMark = this.vectorTxEvents.length;
+    this.ftsTxDepth += 1;
+    let committed = false;
+    try {
+      const result =
+        typeof this.db.transactionAsync === "function"
+          ? await this.db.transactionAsync(fn)
+          : await (async () => {
+              this.db.exec("BEGIN IMMEDIATE");
+              try {
+                const out = await fn();
+                this.db.exec("COMMIT");
+                return out;
+              } catch (error) {
+                try {
+                  this.db.exec("ROLLBACK");
+                } catch {
+                  /* ignore */
+                }
+                throw error;
+              }
+            })();
+      committed = true;
+      return result;
+    } finally {
+      this.ftsTxDepth -= 1;
+      if (outermost) {
+        const events = this.ftsTxEvents;
+        this.ftsTxEvents = [];
+        const vectorEvents = this.vectorTxEvents;
+        this.vectorTxEvents = [];
+        if (committed) {
+          this.applyVectorEvents(vectorEvents);
+          this.ftsListener?.onCommit(events);
+          this.vectorListener?.onCommit(vectorEvents);
+        } else {
+          this.ftsListener?.onRollback?.();
+          this.vectorListener?.onRollback?.();
+        }
+      } else if (!committed) {
+        this.ftsTxEvents.length = ftsMark;
+        this.vectorTxEvents.length = vectorMark;
       }
     }
   }
@@ -1313,7 +1434,7 @@ export class WriteGateway {
 
   insertEvidence(record: EvidenceRecord, ftsContent: string, persistMedia = true): void {
     const searchableContent = multilingualFtsContent(ftsContent);
-    this.run(
+    this.runWithVectorEvent(
       `INSERT INTO evidence
        (id, scope_id, content_hash, content, source_uri, source_class, recorded_by, asserted_by,
         retrieved_at, valid_at, recorded_at, expired_at, status, integrity, embedder_id, dim,
@@ -1369,10 +1490,11 @@ export class WriteGateway {
   }
 
   setEvidenceRetracted(evidenceId: string, expiredAt: number): void {
-    this.run("UPDATE evidence SET status = 'retracted', expired_at = ? WHERE id = ?", [
-      expiredAt,
-      evidenceId,
-    ]);
+    this.runWithVectorEvent(
+      "UPDATE evidence SET status = 'retracted', expired_at = ? WHERE id = ?",
+      [expiredAt, evidenceId],
+      () => ({ kind: "remove", ownerId: evidenceId }),
+    );
   }
 
   /**
@@ -1382,18 +1504,23 @@ export class WriteGateway {
    * exact row without re-ingesting.
    */
   setEvidenceArchived(evidenceId: string): void {
-    this.run("UPDATE evidence SET status = 'archived' WHERE id = ?", [evidenceId]);
+    this.runWithVectorEvent(
+      "UPDATE evidence SET status = 'archived' WHERE id = ?",
+      [evidenceId],
+      () => ({ kind: "remove", ownerId: evidenceId }),
+    );
   }
 
   /** Restores an archived row. A retracted row is never resurrected here. */
   setEvidenceActive(evidenceId: string): void {
-    this.run("UPDATE evidence SET status = 'active' WHERE id = ? AND status = 'archived'", [
-      evidenceId,
-    ]);
+    this.runWithVectorEvent(
+      "UPDATE evidence SET status = 'active' WHERE id = ? AND status = 'archived'",
+      [evidenceId],
+    );
   }
 
   wipeEvidencePayload(evidenceId: string): void {
-    this.run(
+    this.runWithVectorEvent(
       "UPDATE evidence SET content = NULL, media_json = NULL, expired_at = COALESCE(expired_at, ?) WHERE id = ?",
       [this.now(), evidenceId],
     );
@@ -1414,7 +1541,7 @@ export class WriteGateway {
   }
 
   insertBelief(record: BeliefRecord): void {
-    this.run(
+    this.runWithVectorEvent(
       `INSERT INTO beliefs
        (id, scope_id, kind, claim_key, content, content_hash, normalized_content, normalized_claim,
         integrity, standing, author_principal_id, owner_principal_id, builder_model, builder_endpoint,
@@ -1507,7 +1634,15 @@ export class WriteGateway {
     }
     if (sets.length === 0) return;
     params.push(beliefId);
-    this.run(`UPDATE beliefs SET ${sets.join(", ")} WHERE id = ?`, params);
+    const retireVector =
+      patch.standing === "retracted" ||
+      patch.standing === "superseded" ||
+      (patch.expiredAt !== undefined && patch.expiredAt !== null);
+    this.runWithVectorEvent(
+      `UPDATE beliefs SET ${sets.join(", ")} WHERE id = ?`,
+      params,
+      retireVector ? () => ({ kind: "remove", ownerId: beliefId }) : undefined,
+    );
   }
 
   deleteBeliefFts(beliefId: string, scopeId?: string): void {
@@ -1524,7 +1659,7 @@ export class WriteGateway {
   }
 
   insertVector(input: VectorInput): void {
-    this.run(
+    this.runWithVectorEvent(
       `INSERT OR REPLACE INTO vectors
        (owner_id, owner_type, scope_id, embedder_id, dim, binary, int8, float)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
@@ -1538,21 +1673,27 @@ export class WriteGateway {
         input.int8,
         input.float,
       ],
+      () => ({
+        kind: "upsert",
+        row: {
+          ownerId: input.ownerId,
+          ownerType: input.ownerType,
+          scopeId: input.scopeId,
+          embedderId: input.embedderId,
+          dim: input.dim,
+          binary: bytesToUint32(input.binary),
+          int8: input.int8,
+        },
+      }),
     );
-    this.vectorIndex?.upsert({
-      ownerId: input.ownerId,
-      ownerType: input.ownerType,
-      scopeId: input.scopeId,
-      embedderId: input.embedderId,
-      dim: input.dim,
-      binary: bytesToUint32(input.binary),
-      int8: input.int8,
-    });
   }
 
   deleteVector(ownerId: string): void {
-    this.run("DELETE FROM vectors WHERE owner_id = ?", [ownerId]);
-    this.vectorIndex?.remove(ownerId);
+    this.runWithVectorEvent(
+      "DELETE FROM vectors WHERE owner_id = ?",
+      [ownerId],
+      () => ({ kind: "remove", ownerId }),
+    );
   }
 
   clearIndexes(scopeId?: string): void {
@@ -1567,12 +1708,15 @@ export class WriteGateway {
         kind: "clear",
         scopeId,
       }));
-      this.run("DELETE FROM vectors WHERE scope_id = ?", [scopeId]);
+      this.runWithVectorEvent(
+        "DELETE FROM vectors WHERE scope_id = ?",
+        [scopeId],
+        () => ({ kind: "clear", scopeId }),
+      );
       // The degree cache is derived from `relations`; a rebuild drops it and
       // the next `queryGraphCore` repopulates it lazily.
       this.run("DELETE FROM entity_degrees WHERE scope_id = ?", [scopeId]);
       this.deleteAutoEntityLinksForScope(scopeId);
-      this.vectorIndex?.clear(scopeId);
     } else {
       this.runWithFtsEvent("DELETE FROM evidence_fts", [], () => ({
         table: "evidence_fts",
@@ -1582,11 +1726,10 @@ export class WriteGateway {
         table: "belief_fts",
         kind: "clear",
       }));
-      this.run("DELETE FROM vectors");
+      this.runWithVectorEvent("DELETE FROM vectors", [], () => ({ kind: "clear" }));
       this.run("DELETE FROM auto_entity_links");
       this.run("DELETE FROM auto_entity_stats");
       this.run("DELETE FROM entity_degrees");
-      this.vectorIndex?.clear();
     }
   }
 
