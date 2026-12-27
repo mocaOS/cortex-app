@@ -551,11 +551,21 @@ export function ensureEnrichmentSchema(db: DatabaseHandle): void {
   // database keeps answering the same count. `reason_codes_json` stays the
   // source of truth for the full reason list.
   ensureColumn(db, "traversal_traces", "beyond_reachability", "INTEGER NOT NULL DEFAULT 0");
-  db.exec(
-    `UPDATE traversal_traces SET beyond_reachability = 1
-      WHERE beyond_reachability = 0
-        AND reason_codes_json LIKE '%beyond_reachability%'`,
-  );
+  const needsBeyondBackfill = db
+    .prepare(
+      `SELECT 1 AS hit FROM traversal_traces
+        WHERE beyond_reachability = 0
+          AND reason_codes_json LIKE '%beyond_reachability%'
+        LIMIT 1`,
+    )
+    .get<{ hit: number }>();
+  if (needsBeyondBackfill !== undefined) {
+    db.exec(
+      `UPDATE traversal_traces SET beyond_reachability = 1
+        WHERE beyond_reachability = 0
+          AND reason_codes_json LIKE '%beyond_reachability%'`,
+    );
+  }
   db.exec(
     `CREATE INDEX IF NOT EXISTS idx_traversal_traces_beyond
        ON traversal_traces(beyond_reachability)`,
@@ -584,11 +594,25 @@ export function ensureEnrichmentSchema(db: DatabaseHandle): void {
   // transactionally fresh (including the old side of any scope move). The
   // legacy Wave 5 alias trigger names are replaced by the canonical set so an
   // alias mutation bumps its epoch exactly once.
-  db.exec(
-    `DROP TRIGGER IF EXISTS trg_scope_epoch_aliases_ins;
-     DROP TRIGGER IF EXISTS trg_scope_epoch_aliases_upd;
-     DROP TRIGGER IF EXISTS trg_scope_epoch_aliases_del;`,
-  );
+  const hasLegacyAliasTrigger = db
+    .prepare(
+      `SELECT 1 AS hit FROM sqlite_master
+        WHERE type = 'trigger'
+          AND name IN (
+            'trg_scope_epoch_aliases_ins',
+            'trg_scope_epoch_aliases_upd',
+            'trg_scope_epoch_aliases_del'
+          )
+        LIMIT 1`,
+    )
+    .get<{ hit: number }>();
+  if (hasLegacyAliasTrigger !== undefined) {
+    db.exec(
+      `DROP TRIGGER IF EXISTS trg_scope_epoch_aliases_ins;
+       DROP TRIGGER IF EXISTS trg_scope_epoch_aliases_upd;
+       DROP TRIGGER IF EXISTS trg_scope_epoch_aliases_del;`,
+    );
+  }
   ensureScopeEpochTriggers(db, [
     "entity_aliases",
     "enrichment_state",

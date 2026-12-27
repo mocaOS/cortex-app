@@ -163,6 +163,10 @@ export function ensureContinuitySchema(
   now: () => number = () => Date.now(),
 ): void {
   db.exec(CONTINUITY_SCHEMA_SQL);
+  const existing = db
+    .prepare("SELECT value FROM continuity_schema_meta WHERE key = 'schema'")
+    .get<{ value: string }>();
+  if (existing?.value === CONTINUITY_STORAGE_SCHEMA) return;
   db.prepare(
     "INSERT OR IGNORE INTO continuity_schema_meta (key, value) VALUES (?, ?)",
   ).run("schema", CONTINUITY_STORAGE_SCHEMA);
