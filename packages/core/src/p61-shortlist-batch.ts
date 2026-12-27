@@ -38,6 +38,23 @@ export const DEFAULT_SHORTLIST_CAP_MULTIPLIER = 12;
 /** Authorized candidate counts at or below this exact-scan without a shortlist. */
 export const DEFAULT_EXACT_SCAN_THRESHOLD = 256;
 export const DEFAULT_MAX_RERANK_BATCH_SIZE = 32;
+/** Minimum initial capacity (rows) for one per-scope flat vector slab. */
+const SCOPED_VECTOR_SLAB_MIN_CAPACITY = 16;
+
+/** Initial row capacity for a flat slab, floored at the minimum and truncated. */
+function scopedVectorSlabCapacity(expectedCount: number): number {
+  return Number.isFinite(expectedCount)
+    ? Math.max(SCOPED_VECTOR_SLAB_MIN_CAPACITY, Math.trunc(expectedCount))
+    : SCOPED_VECTOR_SLAB_MIN_CAPACITY;
+}
+
+/** Bytes one initial flat slab allocates for `expectedCount` rows of width `dim`. */
+export function scopedVectorSlabBytes(dim: number, expectedCount: number): number {
+  const safeDim = Number.isFinite(dim) ? Math.max(0, Math.trunc(dim)) : 0;
+  const words = Math.ceil(safeDim / 32);
+  // Float32 vectors + Uint32 binary bits + Float64 norms + Uint8 item types.
+  return scopedVectorSlabCapacity(expectedCount) * (safeDim * 4 + words * 4 + 8 + 1);
+}
 
 // ---------------------------------------------------------------------------
 // Scoped vector index
@@ -249,7 +266,7 @@ export class ScopedVectorIndex {
     const words = Math.ceil(dim / 32);
     const minFloatBytes = dim * 4;
     const minBinaryBytes = words * 4;
-    const initialCap = Math.max(16, Math.trunc(expectedCount));
+    const initialCap = scopedVectorSlabCapacity(expectedCount);
 
     const getOrGrowSlab = (scopeId: string): FlatVectorSlab => {
       let slab = index.flatSlabs.get(scopeId);
@@ -311,13 +328,26 @@ export class ScopedVectorIndex {
       index.total += 1;
     }
 
-    // Trim any over-allocated tail so long-lived cached slabs hold exact bytes.
+    // Trim over-allocated tails with zero-copy subarray views by default; only
+    // when a multi-MiB backing slab is mostly unused do we compact with
+    // `.slice()` so the dead tail is freed instead of pinned.
     for (const slab of index.flatSlabs.values()) {
-      if (slab.count < slab.itemTypes.length) {
-        slab.itemTypes = slab.itemTypes.slice(0, slab.count);
-        slab.normSqs = slab.normSqs.slice(0, slab.count);
-        slab.vectorSlab = slab.vectorSlab.slice(0, slab.count * dim);
-        slab.binarySlab = slab.binarySlab.slice(0, slab.count * words);
+      const capacity = slab.itemTypes.length;
+      if (slab.count < capacity) {
+        const compact =
+          slab.vectorSlab.byteLength > 4 * 1024 * 1024 && slab.count * 4 <= capacity;
+        slab.itemTypes = compact
+          ? slab.itemTypes.slice(0, slab.count)
+          : slab.itemTypes.subarray(0, slab.count);
+        slab.normSqs = compact
+          ? slab.normSqs.slice(0, slab.count)
+          : slab.normSqs.subarray(0, slab.count);
+        slab.vectorSlab = compact
+          ? slab.vectorSlab.slice(0, slab.count * dim)
+          : slab.vectorSlab.subarray(0, slab.count * dim);
+        slab.binarySlab = compact
+          ? slab.binarySlab.slice(0, slab.count * words)
+          : slab.binarySlab.subarray(0, slab.count * words);
       }
     }
     return index;
