@@ -1394,7 +1394,7 @@ export function buildLongMemEvalManifest(
   const manifest = buildBenchmarkManifest({
     gitCommit: options.gitCommit,
     gitDirty: options.gitDirty ?? false,
-    cortexVersion: options.cortexVersion ?? "2.3.3",
+    cortexVersion: options.cortexVersion ?? "2.3.4",
     executedAt: options.executedAt ?? run.executedAt,
     profile: "external",
     status,
