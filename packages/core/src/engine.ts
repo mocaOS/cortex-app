@@ -5306,8 +5306,25 @@ export class CortexEngine {
     );
     this.lazyBeliefRowProto = lazyBl.proto;
     this.clearLazyBeliefRowCache = lazyBl.clearCache;
-    this.writeGateway.initSchema();
-    this.writeGateway.ensureScaleFastpathIndexes();
+    const runSchemaBootstrapStep = <T>(step: () => T): T => {
+      for (let attempt = 0; attempt < 6; attempt += 1) {
+        try {
+          return step();
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          if (
+            attempt < 5 &&
+            /SQLITE_BUSY|SQLITE_SCHEMA|database is locked|database schema has changed/iu.test(msg)
+          ) {
+            continue;
+          }
+          throw err;
+        }
+      }
+      return step();
+    };
+    runSchemaBootstrapStep(() => this.writeGateway.initSchema());
+    runSchemaBootstrapStep(() => this.writeGateway.ensureScaleFastpathIndexes());
     this.writeGateway.setFtsMutationListener({
       onBegin: () => this.capturePreFtsTxEpochs(),
       onCommit: (events) => this.applyCommittedFtsMutations(events),
@@ -5330,11 +5347,13 @@ export class CortexEngine {
       }
       this.scopedVectorSnapshotCache.clear();
     });
-    this.ensureVerificationSchema();
-    ensureContinuitySchema(this.db, this.nowFn);
+    runSchemaBootstrapStep(() => this.ensureVerificationSchema());
+    runSchemaBootstrapStep(() => ensureContinuitySchema(this.db, this.nowFn));
     this.continuity = new ContinuityEngineTransport(this, options.continuity ?? {});
     // Runs `ensureEnrichmentSchema()` and adds the additive enrichment tables.
-    this.enrichmentStore = new EnrichmentStore(this.db, { now: this.nowFn });
+    this.enrichmentStore = runSchemaBootstrapStep(
+      () => new EnrichmentStore(this.db, { now: this.nowFn }),
+    );
     // Side-effect free: the additive vision tables are created by the first
     // vision *write*, never by constructing an engine or reading `/health`.
     this.visionStore = new VisionStore(this.db, { now: this.nowFn });
@@ -5344,7 +5363,9 @@ export class CortexEngine {
         : {}),
       ...(options.curatorSigner ? { curatorSigner: options.curatorSigner } : {}),
     });
-    if (options.ensureDefaultScope !== false) this.ensureDefaultScope();
+    if (options.ensureDefaultScope !== false) {
+      runSchemaBootstrapStep(() => this.ensureDefaultScope());
+    }
     this.hydrateVectorIndex();
     const storeOpenMs = Math.max(0, performance.now() - storeOpenStartedAt);
     let constructorPrewarmMs = 0;
@@ -5524,7 +5545,13 @@ export class CortexEngine {
       createdAt: this.nowFn(),
       createdBy: "system",
     };
-    this.writeGateway.insertScope(scope);
+    try {
+      this.writeGateway.insertScope(scope);
+    } catch (err) {
+      // Another process opening the brand-new DB simultaneously may win the insert.
+      if (this.writeGateway.getScope(DEFAULT_PRIVATE_SCOPE_ID)) return;
+      throw err;
+    }
   }
 
   /**

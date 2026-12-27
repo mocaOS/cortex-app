@@ -95,9 +95,10 @@ describe("concurrent multi-writer probe", () => {
         recordsPerProcess: 3,
         workerTimeoutMs: 20_000,
       });
-      expect(result.ok).toBe(true);
       expect(result.inProcessErrors).toEqual([]);
       expect(result.processWorkerErrors).toEqual([]);
+      expect(result.checks.filter((check) => !check.ok)).toEqual([]);
+      expect(result.ok).toBe(true);
       expect(result.inProcessCommitted).toBe(12);
       expect(result.processCommitted).toBe(6);
       expect(result.totalExpectedRecords).toBe(18);

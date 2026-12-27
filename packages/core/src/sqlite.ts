@@ -277,7 +277,24 @@ class UniversalDatabase implements DatabaseHandle {
     // Set busy_timeout FIRST so concurrent processes opening the same WAL file
     // wait on `PRAGMA journal_mode = WAL` instead of throwing SQLITE_BUSY at 0 ms.
     this.exec("PRAGMA busy_timeout = 5000");
-    this.exec("PRAGMA journal_mode = WAL");
+    // Only issue the WAL-mode write PRAGMA when the file is not already in WAL
+    // mode; reading `PRAGMA journal_mode` avoids unnecessary exclusive-lock
+    // contention when multiple processes open an existing WAL database together.
+    const currentModeRow = this.db
+      .prepare("PRAGMA journal_mode")
+      .get() as { journal_mode?: string } | undefined;
+    if (String(currentModeRow?.journal_mode ?? "").toLowerCase() !== "wal") {
+      for (let attempt = 0; attempt < 5; attempt += 1) {
+        try {
+          this.exec("PRAGMA journal_mode = WAL");
+          break;
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          if (attempt < 4 && /SQLITE_BUSY|database is locked/iu.test(msg)) continue;
+          throw err;
+        }
+      }
+    }
     this.exec("PRAGMA foreign_keys = ON");
     this.exec("PRAGMA synchronous = NORMAL");
     this.exec("PRAGMA temp_store = MEMORY");

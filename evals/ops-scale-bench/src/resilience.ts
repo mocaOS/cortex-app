@@ -316,8 +316,24 @@ async function writerWorkerMain(args: string[]): Promise<void> {
     throw new Error("writer worker requires --db --identity --scope");
   }
   const signer = readPrincipalFile(identityPath);
-  const engine = new CortexEngine({ dbPath });
+  let engine: CortexEngine | undefined;
   try {
+    for (let attempt = 0; attempt < 8 && !engine; attempt += 1) {
+      try {
+        engine = new CortexEngine({ dbPath });
+      } catch (error) {
+        const msg = errorMessage(error);
+        if (
+          /SQLITE_BUSY|SQLITE_SCHEMA|database is locked|database schema has changed/iu.test(msg) &&
+          attempt < 7
+        ) {
+          await sleep(40 * (attempt + 1));
+          continue;
+        }
+        throw error;
+      }
+    }
+    if (!engine) throw new Error(`writer ${prefix} could not open ${dbPath}`);
     engine.db.exec("PRAGMA busy_timeout = 30000");
     if (!engine.getPrincipal(signer.principalId)) engine.registerPrincipal(signer);
     if (!engine.getScope(scopeId)) {
@@ -364,7 +380,7 @@ async function writerWorkerMain(args: string[]): Promise<void> {
     );
     process.exitCode = 1;
   } finally {
-    engine.close();
+    engine?.close();
   }
 }
 
@@ -911,12 +927,13 @@ export async function runConcurrentWriterProbe(
           parsed?.["ok"] !== true ||
           committedIds.length !== recordsPerProcess;
         if (failed) {
+          const stderrSnippet = worker.stderr().trim().slice(0, 300);
           const reason =
             typeof parsed?.["error"] === "string"
               ? (parsed["error"] as string)
               : exit?.timedOut
                 ? "worker timed out"
-                : `exit code ${String(exit?.code)} signal ${String(exit?.signal)}`;
+                : `exit code ${String(exit?.code)} signal ${String(exit?.signal)}${stderrSnippet ? ` (${stderrSnippet})` : ""}`;
           processWorkerErrors.push(`proc${writerIndex}: ${reason}`);
         }
       }
