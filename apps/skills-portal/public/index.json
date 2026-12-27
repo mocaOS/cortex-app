@@ -3,12 +3,12 @@
   "manifest_version": 2,
   "root": {
     "name": "cortex-skills",
-    "version": "2.3.3",
+    "version": "2.3.4",
     "status": "active",
     "entry": "/SKILL.md",
     "url": "https://cortexskills.org/SKILL.md",
     "path": "/SKILL.md",
-    "sha256": "a44d70b194238aadf3260361b8a05d9cd21562ab773355f9e71af2a73594bfc0",
+    "sha256": "97a0fa42df5f4ce41efad42959ec251820148234fc1860d8cdc3c71695620a18",
     "bytes": 5769
   },
   "skills": [
@@ -67,7 +67,7 @@
       "slug": "cortex",
       "name": "cortex",
       "description": "Use Cortex to answer “what did we decide?”, resume a handoff, trace a dependency, or remember, correct or forget project knowledge. Use for cited answers from a connected Cortex store and for Cortex setup or tier advice.",
-      "version": "2.3.3",
+      "version": "2.3.4",
       "category": "core",
       "status": "active",
       "entry": "/cortex/SKILL.md",
@@ -75,7 +75,7 @@
       "files": [
         {
           "path": "/cortex/SKILL.md",
-          "sha256": "faf5052cce8553245e36621853a6822ad5db5418c701c599869e4c63222e2a7b",
+          "sha256": "1b1c9ffbd567dbd9b3cbc94d9f429bfc3eb02964cc1d7d273c48f018a069a501",
           "bytes": 14503
         }
       ]
@@ -118,7 +118,7 @@
       "slug": "hermes",
       "name": "hermes",
       "description": "Install and operate Cortex for Hermes Agent v1.0.7 — the native five-tool MemoryProvider, the cortex install self-service path, the hermes cortex CLI, multi-scope recall with citations, fail-closed checkpoints, and pairing with the canonical MCP server.",
-      "version": "2.3.3",
+      "version": "2.3.4",
       "category": "harnesses",
       "status": "active",
       "entry": "/hermes/SKILL.md",
@@ -126,7 +126,7 @@
       "files": [
         {
           "path": "/hermes/SKILL.md",
-          "sha256": "9ed5db52418bb1b7ae6f4802339766991e708b6eaf45f6a0c53e73c65b2681b2",
+          "sha256": "ffc3ba07f87f663babf0492c7e97efc5716b02c0de0b1f82994d3d82273ded04",
           "bytes": 19443
         }
       ]
@@ -135,7 +135,7 @@
       "slug": "mcp",
       "name": "mcp",
       "description": "Connect an MCP client to Cortex or debug tool discovery, compact responses, transport, arguments and permissions. Use for stdio, daemon or hub HTTP, including older clients with a different tool list.",
-      "version": "2.3.3",
+      "version": "2.3.4",
       "category": "core",
       "status": "active",
       "entry": "/mcp/SKILL.md",
@@ -143,7 +143,7 @@
       "files": [
         {
           "path": "/mcp/SKILL.md",
-          "sha256": "873dfb27a0b7c920402cf6e7edea7a5525ba7e3b643e5a8e154d997832f181ba",
+          "sha256": "6b0db2c74b63883b3e291466e468f62a05c2cebe05b5db753aa209191651fa8c",
           "bytes": 49738
         }
       ]
@@ -253,8 +253,8 @@
     {
       "slug": "setup",
       "name": "setup",
-      "description": "Install and operate Cortex v2.3.3 locally — npx init, health/verify and incremental audit, scoped recall, Linux systemd and macOS launchd services, harness wiring, sources, the four-rung ladder with three tier lights and optional Vision, Vision triage, durable jobs, backup/restore, hub mode and troubleshooting.",
-      "version": "2.3.3",
+      "description": "Install and operate Cortex v2.3.4 locally — npx init, health/verify and incremental audit, scoped recall, Linux systemd and macOS launchd services, harness wiring, sources, the four-rung ladder with three tier lights and optional Vision, Vision triage, durable jobs, backup/restore, hub mode and troubleshooting.",
+      "version": "2.3.4",
       "category": "core",
       "status": "active",
       "entry": "/setup/SKILL.md",
@@ -262,7 +262,7 @@
       "files": [
         {
           "path": "/setup/SKILL.md",
-          "sha256": "77943f37dee246d1c84e992b12ade4406d35e80028d63d0fba140fc905c5ba5d",
+          "sha256": "da5fbdf0e5a27f850f8001a726842cd1dad433508e5691196754dea4a04c31f2",
           "bytes": 32043
         }
       ]

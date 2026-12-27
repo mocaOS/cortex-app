@@ -1,3 +1,26 @@
+# Run checkpoint — Release v2.3.4 (2026-12-27)
+
+- **Status:** VERIFIED & RELEASED (`v2.3.4` on `main`) — fixes multi-GB dense-recall heap spikes / OOMs and cold `/health` stalls on large high-dimensional scopes (`352k × 2048`), keeps warm binary indexes incremental across governed writes, bounds empty-text scope sampling, and includes the post-`v2.3.3` SQLite open-contention, WAL-close and version-parity hardening.
+- **Changes:**
+  - **Core (`packages/core/src/{engine.ts,gateway.ts,p61-shortlist-batch.ts,vector-index.ts}` + `packages/core/test/{p86-vector-snapshot-cost-gate.test.ts,p86-vector-index-parity.test.ts,recall-perf-and-phases.test.ts}`):**
+    - Cost-gated `scopedVectorSnapshotFor()` at `4,096` rows and `64 MiB` (`scopedVectorSlabBytes` including minimum slab capacity and auxiliary typed arrays) via a bounded covering-index probe (`LIMIT 4097`, fail-closed on SQL error, overflow-checked during raw-blob streaming), replaced `.slice()` tail trimming with zero-copy `.subarray()` while compacting large sparse backing slabs (`> 4 MiB` and `≤ 25%` filled).
+    - Unified all 9 `ensureVectorIndexScopeHydrated()` call sites (dense recall, multi-scope prescreen, sub-query/multihop/residual/alias legs, implicit conflict detection) onto one cooperative keyset-paged loader (`~8 ms` event-loop yields, globally serialized to at most 1 staged `InMemoryVectorIndex` at a time, single-flight per scope, atomic publication via `InMemoryVectorIndex.replaceScope()`, bounded 8-scope eviction).
+    - Added atomic `VectorMutationListener` on `WriteGateway` (supporting nested savepoint and `transactionAsync` rollback truncation) so governed writes update warm binary indexes and replay onto in-flight builds without triggering full-scope reloads, while raw/external SQLite mutations remain caught via per-scope `vectors`/`evidence`/`beliefs` epochs.
+    - Removed the unbounded full-table Float32 SQL fallback in `collectDensePool()`, added pre-shortlist `isEligible` filtering, deterministic `(distance ASC, itemId ASC)` Hamming tie-breaking and `exactThreshold` parity (`≤ 256`) in `ScopePartition.search()`, and capped scope text-sampling read attempts at `2,000` (`MAX_EVIDENCE_TEXT_SAMPLE_ATTEMPTS`).
+  - **Synthetic 6 GiB cgroup verification (`352,342 × 2,048` vectors, `MemoryMax=6G`, `MemorySwapMax=2G`):**
+    - Calibrated cold HTTP probe (dropped OS page cache): `1,005 MiB` peak RSS (`2,732 MiB` cgroup peak, `0` swap, `0` OOM, `0` snapshots, `128` exact-cache rows), cold recall `25.0 s` (`degraded: false`), warm recalls `353–366 ms`, `/health` `85/85` responses with `0` timeouts `≥ 5 s` (max `4,415 ms`).
+    - Uncalibrated HTTP probe: `1,051 MiB` peak RSS (`955 MiB` cgroup peak, `0` swap, `0` OOM), cold recall `6.6 s`, warm recalls `240–263 ms`, `/health` `22/22` responses (max `1,640 ms`, `0` timeouts `≥ 5 s`).
+    - Differential parity: `175/175` paired comparisons vs unmodified `9a16531f` snapshot (exact candidate counts, identical hit order, score delta `< 1e-6`); red-proof `0/10` pass on unmodified `9a16531f`, `10/10` pass on candidate.
+- **Verification gates (all PASS on v2.3.4):**
+  - `NODE_OPTIONS=--max-old-space-size=4096 bun run typecheck`: `0` errors
+  - `packages/{core,mcp,sdk,cli}/test` + `scripts/release/test` (`428` files): **`5,874` pass / `1` skip / `0` fail**
+  - `bun run test:conformance`: **`37/37`** · `bun run test:e2e`: **`172/172`** · `bun run test:agent-self-setup`: **`38/38`**
+  - `bun run test:py`: **`901` tests OK** (`6` skipped) · `bun run test:hermes-onboarding`: **`71/71` OK**
+  - `validate-docs`: **`1,039/1,039`** (`validate-docs.test.mjs`: **`37/37`**) · `build-manifest.mjs --check`: synced · `p71-license-audit`: `ok: true` · `bun install --frozen-lockfile`: OK
+  - `scripts/release/pack-and-smoke.ts` (poisoned `CORTEX_URL=http://127.0.0.1:1`): **PASS** (5 `2.3.4` tarballs, Node v22.22.3 + Bun 1.2.22)
+
+---
+
 # Run checkpoint — Release v2.3.3 (2026-12-27)
 
 - **Status:** VERIFIED & PR OPEN (`release/v2.3.3` -> `main`) — fixes the post-`v2.3.2` self-host observations on the 60.3k-evidence / 160.8k-belief Tier D store (60–73 s post-write `lexicalCorpus` rebuilds + `ftsIndexState: "building"` stuck behind O(N²) FTS5 virtual-table keyset scans + unbudgeted deadline `nothing_known` discard).

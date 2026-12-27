@@ -7,6 +7,22 @@ All notable changes to Cortex are documented here, organized by date.
 
 ---
 
+## December 27, 2026 (v2.3.4)
+
+**Release [`v2.3.4`](https://github.com/mocaOS/cortex-app/releases/tag/v2.3.4)** — bounds dense-recall memory on large high-dimensional scopes, keeps `/health` responsive during cold binary-index hydration, preserves warm binary indexes across governed writes, and hardens multi-process SQLite open and WAL checkpointing:
+
+### Bounded memory & non-blocking dense recall on large high-dimensional scopes
+
+- **Cost-gated Float32 scope snapshots:** capped the per-scope in-memory Float32 vector snapshot (`4,096` rows and `64 MiB` slab bytes) via a bounded covering-index sizing probe with overflow detection, zero-copy tail trimming (`subarray`), and automatic compaction of large sparse slabs — preventing multi-gigabyte heap spikes and container out-of-memory kills on large high-dimensional stores while keeping small scopes on the fast exact-snapshot path.
+- **Cooperative binary index hydration & exact shortlist rescoring:** scopes above the snapshot gate hydrate their compact binary index cooperatively in ~8 ms keyset-paged slices (serialized globally to one staged build at a time, single-flight per scope, and published atomically via `replaceScope`) across dense recall, multi-scope prescreen, sub-query, and conflict-detection paths so `/health` stays responsive during cold starts. Removed the unbounded full-table Float32 SQL fallback and added pre-shortlist visibility filtering, deterministic Hamming tie-breaking, and exact-scan parity for small eligible pools (`≤ 256`).
+- **Incremental governed vector epochs & bounded text sampling:** added an atomic commit/rollback vector mutation listener on `WriteGateway` (with nested savepoint and async transaction rollback safety) so governed writes update warm binary indexes and replay onto in-flight builds without triggering full-scope reloads, while out-of-band SQLite writes remain detected via per-scope epochs. Capped scope-level text-sampling read attempts (`2,000`) so scopes with many empty or redacted payloads never stall recall.
+
+### SQLite concurrency, WAL checkpointing & version parity
+
+- **Multi-process open & clean WAL close:** eliminated redundant DDL and PRAGMA contention when multiple processes open the same SQLite store concurrently, finalized the `PRAGMA journal_mode` probe statement so `bun:sqlite` checkpoints the WAL cleanly on `close()`, and enforced monorepo version parity (including Hermes provider version constants) in CI.
+
+---
+
 ## December 27, 2026 (v2.3.3)
 
 **Release [`v2.3.3`](https://github.com/mocaOS/cortex-app/releases/tag/v2.3.3)** — eliminates the remaining post-write 60–73 s recall stall on large self-hosted stores (60k+ evidence / 160k+ beliefs), fixes an O(N²) FTS5 virtual-table scan that prevented background FTS builds from reaching `warm`, adds `lexicalCorpus` recall phase telemetry, and adds an unbudgeted deadline safety net so default recalls never discard verified hits for `nothing_known`:

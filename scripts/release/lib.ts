@@ -34,7 +34,7 @@ import { dirname, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 export const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..", "..");
-export const VERSION = "2.3.3";
+export const VERSION = "2.3.4";
 export const REPOSITORY = "https://github.com/mocaOS/cortex-app.git";
 export const RELEASE_DIR = join(ROOT, "scripts", "release");
 export function resolveDefaultTmpRoot(): string {
@@ -1304,7 +1304,7 @@ export function renderMarkdown(report: ReleaseReport): string {
       '`exports` / `types` -> `./dist/index.js` / `./dist/index.d.ts`',
       '`files` -> `["dist", "README.md", "LICENSE"]`',
       "`repository` + `homepage` + `bugs`",
-      '`"workspace:*"` -> exact `2.3.3`',
+      '`"workspace:*"` -> exact `2.3.4`',
       "a `prepack`/`build` script that emits `dist/`",
     ];
     if (Object.keys(pkg.dependencies).length > 0) {
