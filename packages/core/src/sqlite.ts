@@ -280,9 +280,16 @@ class UniversalDatabase implements DatabaseHandle {
     // Only issue the WAL-mode write PRAGMA when the file is not already in WAL
     // mode; reading `PRAGMA journal_mode` avoids unnecessary exclusive-lock
     // contention when multiple processes open an existing WAL database together.
-    const currentModeRow = this.db
-      .prepare("PRAGMA journal_mode")
-      .get() as { journal_mode?: string } | undefined;
+    const modeStmt = this.db.prepare("PRAGMA journal_mode") as {
+      get: () => unknown;
+      finalize?: () => void;
+    };
+    let currentModeRow: { journal_mode?: string } | undefined;
+    try {
+      currentModeRow = modeStmt.get() as { journal_mode?: string } | undefined;
+    } finally {
+      modeStmt.finalize?.();
+    }
     if (String(currentModeRow?.journal_mode ?? "").toLowerCase() !== "wal") {
       for (let attempt = 0; attempt < 5; attempt += 1) {
         try {
