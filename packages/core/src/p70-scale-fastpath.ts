@@ -1231,7 +1231,22 @@ export function queryBoundedFtsShortlist(
     return makeShortlistResult([], emptyMeta());
   }
 
-  const querySql = `SELECT id, content, bm25(${table}, 0.0, 0.0, 1.0) AS rank FROM ${table}
+  // Eligibility allow/exclude sets must constrain the SQL query itself so an
+  // ineligible arm head can never consume the bounded FTS LIMIT before the JS
+  // visibility filter runs. The default unfiltered path keeps the exact SQL.
+  const hasAllowedIds = allowedIds !== undefined;
+  const hasExcludedIds = excludedIds.size > 0;
+  const allowedIdsJson = hasAllowedIds ? JSON.stringify([...allowedIds]) : undefined;
+  const excludedIdsJson = hasExcludedIds ? JSON.stringify([...excludedIds]) : undefined;
+  const querySql =
+    hasAllowedIds || hasExcludedIds
+      ? `SELECT id, content, bm25(${table}, 0.0, 0.0, 1.0) AS rank FROM ${table}
+        WHERE ${table} MATCH ? AND scope_id = ?${
+          hasAllowedIds ? " AND id IN (SELECT value FROM json_each(?))" : ""
+        }${
+          hasExcludedIds ? " AND id NOT IN (SELECT value FROM json_each(?))" : ""
+        } ORDER BY rank LIMIT ?`
+      : `SELECT id, content, bm25(${table}, 0.0, 0.0, 1.0) AS rank FROM ${table}
     WHERE ${table} MATCH ? AND scope_id = ? ORDER BY rank LIMIT ?`;
   const collectExpression = (
     matchExpression: string,
@@ -1242,7 +1257,11 @@ export function queryBoundedFtsShortlist(
     let rows: RawFtsRow[];
     try {
       const { statement } = preparedStatement(db, querySql);
-      rows = statement.all<RawFtsRow>(matchExpression, scopeId, cap);
+      const params: Array<string | number> = [matchExpression, scopeId];
+      if (allowedIdsJson !== undefined) params.push(allowedIdsJson);
+      if (excludedIdsJson !== undefined) params.push(excludedIdsJson);
+      params.push(cap);
+      rows = statement.all<RawFtsRow>(...params);
     } catch {
       return 0;
     }

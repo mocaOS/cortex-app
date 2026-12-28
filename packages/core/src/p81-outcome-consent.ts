@@ -30,7 +30,12 @@ export interface OutcomeConsentDecision {
     | "scope_not_allowed";
 }
 
-export function recordMinimalConsentedOutcome(input: {
+export interface ProcedureOutcomeSourceVersion {
+  sourceId: string;
+  revisionHash?: string;
+}
+
+export interface RecordMinimalConsentedOutcomeInput {
   policy: OutcomeCollectionPolicy;
   scopeId: string;
   procedureId: string;
@@ -38,7 +43,17 @@ export function recordMinimalConsentedOutcome(input: {
   outcome: "success" | "failure" | "harm";
   rawTranscript?: string;
   nowMs?: number;
-}): OutcomeConsentDecision {
+  /** Optional additive source bindings used for withdrawal-triggered retirement. */
+  sourceId?: string;
+  sourceUri?: string;
+  sourceIds?: readonly string[];
+  supportSourceIds?: readonly string[];
+  sourceVersions?: readonly ProcedureOutcomeSourceVersion[];
+}
+
+export function recordMinimalConsentedOutcome(
+  input: RecordMinimalConsentedOutcomeInput,
+): OutcomeConsentDecision {
   const denied = (
     reason: "consent_revoked" | "consent_refused" | "scope_not_allowed",
   ): OutcomeConsentDecision => ({

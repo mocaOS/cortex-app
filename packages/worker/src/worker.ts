@@ -16,6 +16,7 @@
 import {
   CortexError,
   sha256Hex,
+  type BeliefInput,
   type BeliefKind,
   type BeliefRecord,
   type CortexEngine,
@@ -39,6 +40,7 @@ import {
   type PromptContestedBelief,
   type PromptEvidence,
 } from "./prompts.ts";
+import { WORKER_ORDER_KINDS } from "./types.ts";
 import type {
   OperationRejection,
   PoisonFinding,
@@ -149,6 +151,69 @@ interface OrderOutcome {
   relationsLinked: number;
   findings?: PoisonFinding[];
   rejections: OperationRejection[];
+}
+
+/** Optional Spec 27 §90 recovery fields and methods on the Core engine. */
+interface VersionedWorkOrder extends WorkOrder {
+  generation?: number;
+  attempt?: number;
+  nextEligibleAt?: number;
+  failureCode?: string;
+}
+
+type PublishedItem = { belief: BeliefRecord } | { code: string; message: string };
+
+interface RecoveryEngine {
+  claimWorkOrder(
+    workOrderId: string,
+    signer: PrincipalKeypair,
+    ttlMs?: number,
+  ): VersionedWorkOrder;
+  failWorkOrder(
+    workOrderId: string,
+    signer: PrincipalKeypair,
+    code: string,
+    retryable: boolean,
+    generation?: number,
+  ): VersionedWorkOrder;
+  cancelWorkOrder(
+    workOrderId: string,
+    signer: PrincipalKeypair,
+    generation?: number,
+  ): VersionedWorkOrder;
+  listEligibleWorkOrders(
+    scopeId: string,
+    limit: number,
+    kinds?: readonly string[],
+  ): WorkOrder[];
+  publishWorkOrderBeliefs(
+    workOrderId: string,
+    signer: PrincipalKeypair,
+    generation: number | undefined,
+    inputs: readonly BeliefInput[],
+    resultFor: (items: readonly PublishedItem[]) => Record<string, unknown>,
+  ): Promise<WorkOrder>;
+}
+
+interface PreparedBeliefEntry {
+  operationIndex: number;
+  input: BeliefInput;
+  entityCount: number;
+  relationCount: number;
+  unmatchedQuotes: string[];
+  derivedFrom: string[];
+}
+
+/**
+ * Model output that has been fully collected but not yet written. Belief
+ * operations stay as inputs until `publishWorkOrderBeliefs` applies them in
+ * one guarded transaction; `fixedOutcome` carries the non-belief poison audit.
+ */
+interface OperationBatch {
+  operationsProposed: number;
+  entries: PreparedBeliefEntry[];
+  localRejections: OperationRejection[];
+  fixedOutcome?: OrderOutcome;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -365,7 +430,7 @@ export class SwarmCompilerWorker {
    */
   async runOnce(): Promise<WorkerRunSummary> {
     const startedAt = Date.now();
-    const pending = this.engine.listWorkOrders(this.scopeId, { status: "open" });
+    const pending = this.listEligibleOrders();
     const receipts: WorkOrderReceipt[] = [];
 
     let cursor = 0;
@@ -423,7 +488,13 @@ export class SwarmCompilerWorker {
             receipts.push(claim.receipt);
             continue;
           }
-          const receipt = await this.processOrder(order, prepared, maxOutput, attempts);
+          const receipt = await this.processOrder(
+            order,
+            prepared,
+            maxOutput,
+            attempts,
+            claim.generation,
+          );
           receipts.push(receipt);
           tokensUsed += receipt.tokens.totalTokens;
         } finally {
@@ -617,12 +688,52 @@ export class SwarmCompilerWorker {
       .slice(0, this.maxEvidencePerPrompt);
   }
 
+  private recoveryEngine(): RecoveryEngine {
+    return this.engine as unknown as RecoveryEngine;
+  }
+
+  /**
+   * Fetch at most one order beyond the run cap so a full page can report
+   * `max_orders` without draining an unbounded queue.
+   */
+  private listEligibleOrders(): WorkOrder[] {
+    const supported = new Set<string>(WORKER_ORDER_KINDS);
+    const eligible = (order: WorkOrder): boolean =>
+      order.scopeId === this.scopeId &&
+      supported.has(order.kind) &&
+      !order.kind.startsWith("learning.");
+    const view = this.recoveryEngine();
+    if (typeof view.listEligibleWorkOrders === "function") {
+      const page = view.listEligibleWorkOrders(
+        this.scopeId,
+        this.maxOrdersPerRun + 1,
+        WORKER_ORDER_KINDS,
+      );
+      return (Array.isArray(page) ? page : [])
+        .filter(eligible)
+        .slice(0, this.maxOrdersPerRun + 1);
+    }
+    return this.engine
+      .listWorkOrders(this.scopeId, { status: "open" })
+      .filter(eligible)
+      .slice(0, this.maxOrdersPerRun + 1);
+  }
+
   private tryClaim(
     order: WorkOrder,
-  ): { claimed: true } | { claimed: false; receipt: WorkOrderReceipt } {
+  ):
+    | { claimed: true; generation?: number }
+    | { claimed: false; receipt: WorkOrderReceipt } {
     try {
-      this.engine.claimWorkOrder(order.id, this.signer, this.leaseTtlMs);
-      return { claimed: true };
+      const claimed = this.recoveryEngine().claimWorkOrder(
+        order.id,
+        this.signer,
+        this.leaseTtlMs,
+      );
+      const generation = claimed?.generation;
+      return typeof generation === "number"
+        ? { claimed: true, generation }
+        : { claimed: true };
     } catch (error) {
       const code = error instanceof CortexError ? error.code : "worker.claim_failed";
       const message = error instanceof Error ? error.message : String(error);
@@ -656,18 +767,9 @@ export class SwarmCompilerWorker {
     const claim = this.tryClaim(order);
     if (!claim.claimed) return claim.receipt;
 
-    try {
-      this.engine.submitWorkOrder(order.id, this.signer, {
-        worker: "cortex-worker",
-        workOrderId: order.id,
-        kind: order.kind,
-        status: "failed",
-        error: { code, message },
-        tokens: zeroTokens(),
-      });
-    } catch {
-      // The receipt below still records the failure honestly.
-    }
+    // An unsupported kind or invalid order payload cannot be fixed by
+    // retrying the same order: fail it terminally and never schedule backoff.
+    this.recordOrderFailure(order.id, claim.generation, code, message, false);
 
     return {
       workOrderId: order.id,
@@ -688,17 +790,50 @@ export class SwarmCompilerWorker {
     };
   }
 
+  private recordOrderFailure(
+    workOrderId: string,
+    generation: number | undefined,
+    code: string,
+    message: string,
+    retryable: boolean,
+  ): void {
+    try {
+      this.recoveryEngine().failWorkOrder(
+        workOrderId,
+        this.signer,
+        code,
+        retryable,
+        generation,
+      );
+    } catch {
+      // Lease loss or an already-terminal row: the receipt still records it.
+    }
+  }
+
+  private recordOrderCancellation(
+    workOrderId: string,
+    generation: number | undefined,
+  ): void {
+    try {
+      this.recoveryEngine().cancelWorkOrder(workOrderId, this.signer, generation);
+    } catch {
+      // Lease loss or an already-terminal row: cancellation is best-effort.
+    }
+  }
+
   private async processOrder(
     order: WorkOrder,
     prepared: PreparedOrder,
     maxOutputTokens: number,
     attemptsAllowed: number,
+    generation: number | undefined,
   ): Promise<WorkOrderReceipt> {
     const startedAt = Date.now();
     let inputTokens = 0;
     let outputTokens = 0;
     let attempts = 0;
     let lastError: Error | undefined;
+    let cancelled = false;
 
     for (let attempt = 0; attempt < attemptsAllowed; attempt += 1) {
       attempts += 1;
@@ -710,9 +845,10 @@ export class SwarmCompilerWorker {
         );
         inputTokens += completion.usage.inputTokens;
         outputTokens += completion.usage.outputTokens;
-        const outcome = await this.execute(order, prepared, completion.json);
         const tokens = makeTokens(inputTokens, outputTokens);
-        const receipt: WorkOrderReceipt = {
+        const batch = this.collectOperations(order, prepared, completion.json);
+        const outcome = await this.publishBatch(order, generation, batch, tokens);
+        return {
           workOrderId: order.id,
           kind: order.kind,
           status: outcome.status,
@@ -729,46 +865,34 @@ export class SwarmCompilerWorker {
           tokens,
           durationMs: Date.now() - startedAt,
         };
-        try {
-          this.submitOutcome(order, outcome, tokens);
-        } catch (error) {
-          return {
-            ...receipt,
-            status: "failed",
-            error: {
-              code: error instanceof CortexError ? error.code : "worker.submit_failed",
-              message: error instanceof Error ? error.message : String(error),
-            },
-            durationMs: Date.now() - startedAt,
-          };
-        }
-        return receipt;
       } catch (error) {
         lastError = error instanceof Error ? error : new Error(String(error));
-        const retryable =
-          error instanceof CompilerLlmError || error instanceof WorkerOutputError;
+        if (isCancellationError(error)) {
+          cancelled = true;
+          break;
+        }
+        const retryable = isTransientWorkerError(error);
         if (!retryable) break;
       }
     }
 
     const tokens = makeTokens(inputTokens, outputTokens);
     const errorCode =
-      lastError instanceof CompilerLlmError || lastError instanceof WorkerOutputError
+      lastError instanceof CompilerLlmError ||
+      lastError instanceof WorkerOutputError ||
+      lastError instanceof CortexError
         ? lastError.code
-        : "worker.order_failed";
+        : isCancellationError(lastError)
+          ? "llm.aborted"
+          : "worker.order_failed";
     const errorMessage = lastError?.message ?? "unknown compiler failure";
-    try {
-      this.engine.submitWorkOrder(order.id, this.signer, {
-        worker: "cortex-worker",
-        workOrderId: order.id,
-        kind: order.kind,
-        status: "failed",
-        error: { code: errorCode, message: errorMessage },
-        tokens,
-        attempts,
-      });
-    } catch {
-      // Keep the failure receipt even if the lease was lost.
+    if (cancelled) {
+      this.recordOrderCancellation(order.id, generation);
+    } else {
+      const retryable = lastError !== undefined && isTransientWorkerError(lastError);
+      if (lastError === undefined || retryable || !isLeaseLoss(lastError)) {
+        this.recordOrderFailure(order.id, generation, errorCode, errorMessage, retryable);
+      }
     }
 
     return {
@@ -790,11 +914,97 @@ export class SwarmCompilerWorker {
     };
   }
 
-  private submitOutcome(
+  private async publishBatch(
+    order: WorkOrder,
+    generation: number | undefined,
+    batch: OperationBatch,
+    tokens: WorkerTokenUsage,
+  ): Promise<OrderOutcome> {
+    const inputs = batch.entries.map((entry) => entry.input);
+    let mapped: OrderOutcome | undefined;
+    const resultFor = (items: readonly PublishedItem[]): Record<string, unknown> => {
+      const outcome = this.mapPublishedOutcome(batch, items);
+      mapped = outcome;
+      return this.buildSubmitResult(order, outcome, tokens);
+    };
+    await this.recoveryEngine().publishWorkOrderBeliefs(
+      order.id,
+      this.signer,
+      generation,
+      inputs,
+      resultFor,
+    );
+    if (!mapped) {
+      throw new CortexError(
+        "worker.publish_incomplete",
+        "publishWorkOrderBeliefs returned without resolving an outcome",
+      );
+    }
+    return mapped;
+  }
+
+  private mapPublishedOutcome(
+    batch: OperationBatch,
+    items: readonly PublishedItem[],
+  ): OrderOutcome {
+    if (batch.fixedOutcome) return batch.fixedOutcome;
+    const rejections = [...batch.localRejections];
+    const beliefsCreated: string[] = [];
+    let entitiesLinked = 0;
+    let relationsLinked = 0;
+
+    batch.entries.forEach((entry, index) => {
+      const item = items[index];
+      if (item && "belief" in item) {
+        beliefsCreated.push(item.belief.id);
+        entitiesLinked += entry.entityCount;
+        relationsLinked += entry.relationCount;
+        return;
+      }
+      const code = item && "code" in item ? item.code : "worker.publish_missing";
+      const message =
+        item && "message" in item
+          ? item.message
+          : "publishWorkOrderBeliefs returned no result for operation";
+      rejections.push({
+        operationIndex: entry.operationIndex,
+        code,
+        message,
+        ...(entry.unmatchedQuotes.length > 0
+          ? { unverifiedQuotes: entry.unmatchedQuotes }
+          : {}),
+        evidenceIds: entry.derivedFrom,
+      });
+    });
+
+    rejections.sort((a, b) => a.operationIndex - b.operationIndex);
+    const operationsAccepted = beliefsCreated.length;
+    const operationsRejected = rejections.length;
+    const status: OrderOutcome["status"] =
+      batch.operationsProposed === 0
+        ? "succeeded"
+        : operationsAccepted === 0
+          ? "rejected"
+          : operationsRejected > 0
+            ? "partial"
+            : "succeeded";
+    return {
+      status,
+      operationsProposed: batch.operationsProposed,
+      operationsAccepted,
+      operationsRejected,
+      beliefsCreated,
+      entitiesLinked,
+      relationsLinked,
+      rejections,
+    };
+  }
+
+  private buildSubmitResult(
     order: WorkOrder,
     outcome: OrderOutcome,
     tokens: WorkerTokenUsage,
-  ): void {
+  ): Record<string, unknown> {
     const result: Record<string, unknown> = {
       worker: "cortex-worker",
       workOrderId: order.id,
@@ -812,14 +1022,14 @@ export class SwarmCompilerWorker {
       tokens,
     };
     if (outcome.findings) result.findings = outcome.findings;
-    this.engine.submitWorkOrder(order.id, this.signer, result);
+    return result;
   }
 
-  private async execute(
+  private collectOperations(
     order: WorkOrder,
     prepared: PreparedOrder,
     json: unknown,
-  ): Promise<OrderOutcome> {
+  ): OperationBatch {
     switch (order.kind) {
       case "extract_graph":
         return this.applyOperations(order, this.parseOperationSlots(json), prepared);
@@ -828,7 +1038,12 @@ export class SwarmCompilerWorker {
       case "reconcile_conflict":
         return this.executeReconcileConflict(order, prepared, json);
       case "poison_audit":
-        return this.executePoisonAudit(prepared, json);
+        return {
+          operationsProposed: 0,
+          entries: [],
+          localRejections: [],
+          fixedOutcome: this.executePoisonAudit(prepared, json),
+        };
       default:
         throw new WorkerOutputError(
           "worker.unsupported_order_kind",
@@ -851,11 +1066,11 @@ export class SwarmCompilerWorker {
     return operations.map((raw, index) => parseOperation(raw, index));
   }
 
-  private async executeRebuildSummary(
+  private executeRebuildSummary(
     order: WorkOrder,
     prepared: PreparedOrder,
     json: unknown,
-  ): Promise<OrderOutcome> {
+  ): OperationBatch {
     if (!isRecord(json)) {
       throw new WorkerOutputError("worker.invalid_llm_output", "expected a JSON object");
     }
@@ -901,11 +1116,11 @@ export class SwarmCompilerWorker {
     });
   }
 
-  private async executeReconcileConflict(
+  private executeReconcileConflict(
     order: WorkOrder,
     prepared: PreparedOrder,
     json: unknown,
-  ): Promise<OrderOutcome> {
+  ): OperationBatch {
     if (!isRecord(json)) {
       throw new WorkerOutputError("worker.invalid_llm_output", "expected a JSON object");
     }
@@ -1061,62 +1276,52 @@ export class SwarmCompilerWorker {
     };
   }
 
-  private async applyOperations(
+  private applyOperations(
     order: WorkOrder,
     slots: ParsedSlot[],
     prepared: PreparedOrder,
     extraMetadata: Record<string, unknown> = {},
-  ): Promise<OrderOutcome> {
-    const rejections: OperationRejection[] = [];
-    const beliefsCreated: string[] = [];
-    let entitiesLinked = 0;
-    let relationsLinked = 0;
+  ): OperationBatch {
+    const localRejections: OperationRejection[] = [];
+    const entries: PreparedBeliefEntry[] = [];
 
     for (const [index, slot] of slots.entries()) {
       if (!slot.ok) {
-        rejections.push(slot.rejection);
+        localRejections.push(slot.rejection);
         continue;
       }
-      const applied = await this.applyOperation(order, slot.value, prepared, index, extraMetadata);
-      if (applied.ok) {
-        beliefsCreated.push(applied.belief.id);
-        entitiesLinked += slot.value.entities.length;
-        relationsLinked += slot.value.relations.length;
+      const preparedEntry = this.prepareBeliefEntry(
+        order,
+        slot.value,
+        prepared,
+        index,
+        extraMetadata,
+      );
+      if ("rejection" in preparedEntry) {
+        localRejections.push(preparedEntry.rejection);
       } else {
-        rejections.push(applied.rejection);
+        entries.push(preparedEntry);
       }
     }
 
-    const operationsAccepted = beliefsCreated.length;
-    const operationsRejected = rejections.length;
-    const status: OrderOutcome["status"] =
-      slots.length === 0
-        ? "succeeded"
-        : operationsAccepted === 0
-          ? "rejected"
-          : operationsRejected > 0
-            ? "partial"
-            : "succeeded";
-
     return {
-      status,
       operationsProposed: slots.length,
-      operationsAccepted,
-      operationsRejected,
-      beliefsCreated,
-      entitiesLinked,
-      relationsLinked,
-      rejections,
+      entries,
+      localRejections,
     };
   }
 
-  private async applyOperation(
+  /**
+   * Build one gateway input without touching the store. Every mutation waits
+   * for `publishWorkOrderBeliefs` to apply the whole batch atomically.
+   */
+  private prepareBeliefEntry(
     order: WorkOrder,
     operation: ParsedOperation,
     prepared: PreparedOrder,
     operationIndex: number,
     extraMetadata: Record<string, unknown>,
-  ): Promise<{ ok: true; belief: BeliefRecord } | { ok: false; rejection: OperationRejection }> {
+  ): PreparedBeliefEntry | { rejection: OperationRejection } {
     const citations = resolveCitations(operation.quotes, prepared.evidence);
     // Local pre-verification decides which evidence may be cited. Unmatched
     // quotes are still offered to the WriteGateway so its `quote_not_found`
@@ -1128,7 +1333,6 @@ export class SwarmCompilerWorker {
 
     if (derivedFrom.length === 0) {
       return {
-        ok: false,
         rejection: {
           operationIndex,
           code: "worker.no_evidence",
@@ -1138,51 +1342,91 @@ export class SwarmCompilerWorker {
       };
     }
 
-    try {
-      const belief = await this.engine.assertBelief(
-        {
-          scopeId: this.scopeId,
-          operation: operation.operation,
-          kind: operation.kind,
-          claimKey: operation.claimKey,
-          content: operation.content,
-          derivedFrom,
-          quotes: operation.quotes,
-          entities: operation.entities,
-          relations: operation.relations,
-          ...(operation.validAt !== undefined ? { validAt: operation.validAt } : {}),
-          builderModel: this.llm.model,
-          builderEndpoint: this.llm.endpointLabel,
-          metadata: {
-            worker: "cortex-worker",
-            workOrderId: order.id,
-            locallyVerifiedCitations: citations.unmatched.length === 0,
-            ...(citations.unmatched.length > 0
-              ? { locallyUnverifiedQuotes: citations.unmatched }
-              : {}),
-            ...extraMetadata,
-          },
-        },
-        this.signer,
-      );
-      return { ok: true, belief };
-    } catch (error) {
-      const code = error instanceof CortexError ? error.code : "worker.assert_failed";
-      const message = error instanceof Error ? error.message : String(error);
-      return {
-        ok: false,
-        rejection: {
-          operationIndex,
-          code,
-          message,
-          ...(citations.unmatched.length > 0
-            ? { unverifiedQuotes: citations.unmatched }
-            : {}),
-          evidenceIds: derivedFrom,
-        },
-      };
-    }
+    const input: BeliefInput = {
+      scopeId: this.scopeId,
+      operation: operation.operation,
+      kind: operation.kind,
+      claimKey: operation.claimKey,
+      content: operation.content,
+      derivedFrom,
+      quotes: operation.quotes,
+      entities: operation.entities,
+      relations: operation.relations,
+      ...(operation.validAt !== undefined ? { validAt: operation.validAt } : {}),
+      builderModel: this.llm.model,
+      builderEndpoint: this.llm.endpointLabel,
+      metadata: {
+        worker: "cortex-worker",
+        workOrderId: order.id,
+        locallyVerifiedCitations: citations.unmatched.length === 0,
+        ...(citations.unmatched.length > 0
+          ? { locallyUnverifiedQuotes: citations.unmatched }
+          : {}),
+        ...extraMetadata,
+      },
+    };
+    return {
+      operationIndex,
+      input,
+      entityCount: operation.entities.length,
+      relationCount: operation.relations.length,
+      unmatchedQuotes: citations.unmatched,
+      derivedFrom,
+    };
   }
+}
+
+const PERMANENT_LLM_CODES: ReadonlySet<string> = new Set([
+  "llm.invalid_model",
+  "llm.auth_error",
+  "llm.content_policy",
+  "llm.invalid_config",
+]);
+
+function isCancellationError(error: unknown): boolean {
+  if (error instanceof CompilerLlmError && error.code === "llm.aborted") return true;
+  if (typeof error !== "object" || error === null) return false;
+  const candidate = error as { name?: unknown; code?: unknown };
+  return (
+    candidate.name === "AbortError" ||
+    candidate.code === "llm.aborted" ||
+    candidate.code === "ABORT_ERR"
+  );
+}
+
+function compilerHttpStatus(error: CompilerLlmError): number | undefined {
+  const raw = error.details?.status;
+  if (typeof raw === "number" && Number.isFinite(raw)) return raw;
+  if (typeof raw === "string" && raw.trim().length > 0) {
+    const parsed = Number(raw);
+    if (Number.isFinite(parsed)) return parsed;
+  }
+  return undefined;
+}
+
+function isPermanentCompilerLlmError(error: CompilerLlmError): boolean {
+  if (PERMANENT_LLM_CODES.has(error.code)) return true;
+  const status = compilerHttpStatus(error);
+  if (status === undefined) return false;
+  return status >= 400 && status < 500 && status !== 429 && status !== 408;
+}
+
+function isTransientWorkerError(error: unknown): boolean {
+  if (error instanceof WorkerOutputError) return true;
+  if (error instanceof CompilerLlmError) {
+    if (isCancellationError(error)) return false;
+    return !isPermanentCompilerLlmError(error);
+  }
+  return false;
+}
+
+function isLeaseLoss(error: unknown): boolean {
+  return (
+    error instanceof CortexError &&
+    (error.code === "work_order.stale_lease" ||
+      error.code === "work_order.not_lease_owner" ||
+      error.code === "work_order.already_claimed")
+  );
 }
 
 function nonceFor(order: WorkOrder, evidence: readonly EvidenceRecord[]): string {

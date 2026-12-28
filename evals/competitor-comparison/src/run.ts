@@ -1,7 +1,7 @@
 /**
  * Runs the accountability benchmark live against Cortex v2 and the naive
  * append-only baseline, then records the documented-only public capability
- * matrix for Hindsight, Zep/Graphiti, Cognee, Mem0 and Cloudflare Agent Memory.
+ * matrix using the source ledger in public-capabilities.ts.
  *
  * Outputs `results/accountability-matrix.json` and `.md`. Every competitor cell
  * is either a live run (`basis: "live"`) or explicitly labelled
@@ -142,7 +142,6 @@ function httpFactory(): AdapterFactory | undefined {
 }
 
 const SHORT_REF: Record<string, string> = {
-  "Hindsight 2.0": "H",
   "Zep / Graphiti + Agent Skills": "Z",
   "Cognee v1.6.12": "C",
   "Mem0 v3": "M",
@@ -215,7 +214,7 @@ function renderMarkdown(result: ComparisonResult): string {
   lines.push("## Documented public capability matrix");
   lines.push("");
   lines.push(
-    "**No competitor in this table was executed by this harness.** Every cell is explicitly labelled `documented from public docs/issues [source]` and records a reading of public material, not a measured result. The source refs `[H]`, `[Z]`, `[C]`, `[M]`, `[CF]` resolve in the legend below. `UNKNOWN` means the reviewed public material does not state the behaviour — it is not a fail.",
+    "**No competitor in this table was executed by this harness.** Every cell is explicitly labelled `documented from public docs/issues [source]` and records a reading of public material, not a measured result. Source references resolve in the legend below. `UNKNOWN` means the reviewed public material does not state the behaviour — it is not a fail.",
   );
   lines.push("");
   const header = ["Capability", ...result.competitorMatrix.map((row) => row.system)];

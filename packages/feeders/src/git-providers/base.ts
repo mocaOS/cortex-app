@@ -44,6 +44,14 @@ export interface WikiPage {
   content: string;
 }
 
+/** Completeness-aware wiki listing (pagination caps and failures defer retraction). */
+export interface WikiPageListing {
+  pages: WikiPage[] | null;
+  complete: boolean;
+  truncated?: boolean;
+  failed?: boolean;
+}
+
 /** A forge failure translated into a title, a concrete fix and the raw text. */
 export interface ExplainedGitError {
   title: string;
@@ -78,6 +86,12 @@ export interface GitForgeProvider {
   listRepos(page?: number, signal?: AbortSignal): Promise<GitRepoRef[]>;
   defaultBranch(owner: string, name: string, signal?: AbortSignal): Promise<string | null>;
   listWikiPages(owner: string, name: string, signal?: AbortSignal): Promise<WikiPage[] | null>;
+  /** Optional listing with explicit completeness for paginated providers. */
+  listWikiPagesListing?(
+    owner: string,
+    name: string,
+    signal?: AbortSignal,
+  ): Promise<WikiPageListing>;
   wikiCloneUrl(repoUrl: string): string | null;
   cloneAuthHeader(): string | undefined;
   scrub(text: string): string;

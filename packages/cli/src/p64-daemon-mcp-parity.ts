@@ -817,6 +817,16 @@ export function pruneDaemonMcpSchemaDefs(schema: JsonSchema): JsonSchema {
   };
 }
 
+function compactListingDescription(description: string): string {
+  const singleLine = description.replace(/\s+/g, " ").trim();
+  const firstSentence = singleLine.split(/(?<=[.!?])\s+/u)[0] ?? singleLine;
+  if (firstSentence.length <= 120) return firstSentence;
+  const cut = firstSentence.slice(0, 117);
+  const lastSpace = cut.lastIndexOf(" ");
+  const bounded = lastSpace > 60 ? cut.slice(0, lastSpace) : cut;
+  return `${bounded.replace(/[,;:\-]+$/u, "")}...`;
+}
+
 function listingFromDefinition(
   definition: ToolDefinition,
   compact: boolean,
@@ -832,7 +842,9 @@ function listingFromDefinition(
   return {
     name: definition.name,
     title: definition.title,
-    description: definition.description,
+    description: compact
+      ? compactListingDescription(definition.description)
+      : definition.description,
     annotations: definition.annotations,
     inputSchema,
     ...(outputSchema !== undefined ? { outputSchema } : {}),

@@ -39,6 +39,30 @@ export * from "./communities.ts";
 export * from "./temporal.ts";
 export * from "./conversation.ts";
 export * from "./engine.ts";
+export { enqueueWorkIntent } from "./p90-work-intent.ts";
+export {
+  listEligibleWorkOrders,
+  listLearningWorkOrders,
+  listLearningWorkOrderScopeIds,
+  type LearningWorkOrderScopePage,
+} from "./p90-work-queue.ts";
+export { replaySubmission, requireCurrentLease } from "./p90-work-lease.ts";
+export * from "./learning-profile.ts";
+export * from "./learning-admission.ts";
+export * from "./learning-events.ts";
+export * from "./learning-input.ts";
+export * from "./learning-turn.ts";
+export * from "./learning-privacy.ts";
+export * from "./learning-promotion.ts";
+export * from "./learning-group.ts";
+export * from "./question-definition.ts";
+export * from "./question-members.ts";
+export * from "./question-support.ts";
+export * from "./question-preview.ts";
+export * from "./question-publish.ts";
+export * from "./question-read.ts";
+export * from "./question-deadlines.ts";
+export * from "./learning-drain.ts";
 export {
   queryGraphCore,
   queryGraphNeighborhood,
@@ -386,13 +410,36 @@ export * from "./predicate-scan.ts";
 // or from how a belief is attributed through its citations.
 export {
   MAX_SOURCE_FILTER_ENTRIES,
+  MAX_LABEL_PREDICATES,
+  RECALL_RESTRICTION_FIELDS,
+  RECALL_RESTRICTION_RECEIPT_SCHEMA,
+  matchesLabels,
   matchesSourceFilter,
   matchesSourcePrefix,
+  normalizeRecallLabels,
+  normalizeRecallRestrictions,
   parseSourceFilter,
   recallItemMatchesSourceFilter,
+  recallRestrictionReceipt,
+  recallRestrictionReceiptMatches,
+  requestedRecallRestrictionFields,
+  validateLabels,
+  type LabelFilter,
+  type RecallRestrictionField,
+  type RecallRestrictionReceipt,
   type SourceFilter,
   type SourceFilterInput,
 } from "./source-filter.ts";
+
+// ---- Wave 93 proof packing, request clocks and bounded side fields ----
+export { quoteWindows, type QuoteSpanInput, type QuoteWindow } from "./quote-windows.ts";
+export {
+  occursInInterval,
+  resolveRequestTime,
+  type EventInterval,
+  type ResolvedRequestTime,
+} from "./request-time.ts";
+export { scopeRecallSideFields } from "./recall-side-fields.ts";
 
 // ---- Wave 41 structured evidence locators ----
 export * from "./evidence-locator.ts";
@@ -683,8 +730,23 @@ export * from "./p81-harm-estimation.ts";
 export * from "./p81-procedure-promotion.ts";
 export * from "./p81-procedure-retirement.ts";
 
+// ---- Wave 95 shadow-first interventions, feedback review & reversible practices ----
+export * from "./p95-shadow-notice.ts";
+export * from "./p95-attention-budget.ts";
+export * from "./p95-preaction-guard.ts";
+export * from "./p95-feedback-review.ts";
+export * from "./p95-outcome-ledger.ts";
+export * from "./p95-procedure-serving.ts";
+export * from "./p95-retirement-hook.ts";
+
 // ---- Wave 84 opt-in lossless sufficiency verification & preference routing ----
 export * from "./p84-sufficiency-verifier.ts";
 
 // ---- Wave 86 opt-in hybrid lexical + offline local ONNX RRF reranker ----
 export * from "./p86-hybrid-rerank.ts";
+
+// ---- Wave 97 operational readiness, churn telemetry, sync invalidation & erasure ----
+export * from "./p97-vector-delta.ts";
+export * from "./p97-sync-invalidation.ts";
+export * from "./p97-derived-erasure.ts";
+export * from "./p97-rollback-guard.ts";

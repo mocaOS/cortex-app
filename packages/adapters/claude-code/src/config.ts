@@ -186,6 +186,12 @@ export interface ClaudeInstallCommandsOptions extends ClaudeMcpOptions {
   skills?: string[];
   /** Install skills into `~/.claude/skills` instead of `.claude/skills`. */
   global?: boolean;
+  /**
+   * Opt in to writing the Claude Code lifecycle hooks into
+   * `.claude/settings.json`. Defaults to `false` so tools-only installs stay
+   * tools-only.
+   */
+  enableHooks?: boolean;
 }
 
 export interface ClaudeInstallCommands {
@@ -193,6 +199,8 @@ export interface ClaudeInstallCommands {
   addStdio: string;
   list: string;
   skillsAdd: string;
+  /** Lifecycle hooks merge command, present only when `enableHooks` is true. */
+  hooksCommand?: string;
   /** Ordered, copy-pasteable install sequence. */
   commands: string[];
 }
@@ -548,12 +556,27 @@ export function buildClaudeInstallCommands(
     )
     .join(" && ");
 
+  const commands = [addHttp, addStdio, "claude mcp list", skillsAdd];
+  let hooksCommand: string | undefined;
+  if (options.enableHooks === true) {
+    const hooks = buildClaudeHooksSettings(scopeId !== undefined ? { scopeId } : {});
+    const script =
+      'const fs=require("fs"),p=".claude/settings.json";' +
+      "let j={};try{j=JSON.parse(fs.readFileSync(p,\"utf8\"))}catch{}" +
+      `j.hooks=Object.assign({},j.hooks||{},${JSON.stringify(hooks)}.hooks);` +
+      'fs.mkdirSync(".claude",{recursive:true});' +
+      'fs.writeFileSync(p,JSON.stringify(j,null,2)+"\\n");';
+    hooksCommand = shellJoin(["node", "-e", script]);
+    commands.push(hooksCommand);
+  }
+
   return {
     addHttp,
     addStdio,
     list: "claude mcp list",
     skillsAdd,
-    commands: [addHttp, addStdio, "claude mcp list", skillsAdd],
+    ...(hooksCommand !== undefined ? { hooksCommand } : {}),
+    commands,
   };
 }
 

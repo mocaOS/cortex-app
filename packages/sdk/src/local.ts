@@ -90,13 +90,20 @@ import type {
   IntentRecord,
   KnowledgePage,
   KnowledgePageFreshness,
+  LearningAppendResult,
+  LearningBatch,
+  LearningProfile,
+  LearningPromotionInput,
+  LearningPromotionResult,
   MarkdownExportResult,
   PrincipalKeypair,
   PruneExpiredOptions,
   PruneExpiredReport,
+  QuestionDefinition,
+  QuestionPreview,
+  QuestionView,
   RecallRequest,
   RecallItem,
-  RecallResponse,
   RebuildResult,
   ReembedProgress,
   ResolveConflictInput,
@@ -129,6 +136,8 @@ import {
   type RevokeDecisionResult,
   type CommunitySearchOptions,
   type CompileSkillRequest,
+  type ConfigureLearningOptions,
+  type ConfigureLearningResult,
   type CortexClientInterface,
   type CortexHealth,
   type CortexProfile,
@@ -147,6 +156,7 @@ import {
   type ProfileOptions,
   type RecallInput,
   type RecallResolutionOutcome,
+  type RecallResponse,
   type ReadScopeResolution,
   type ResolutionRecallInput,
   type RecordInput,
@@ -161,6 +171,20 @@ import {
   type WatchInput,
 } from "./types.ts";
 import { CortexProfileFacade } from "./facade.ts";
+import { questionUnsupported } from "./question.ts";
+import { resolveResolutionOutcome } from "./resolution.ts";
+import {
+  RECALL_RESTRICTION_ALIAS_KEYS,
+  attachRecallRestrictionReceipt,
+  normalizeRecallRestrictionFields,
+} from "./recall-restrictions.ts";
+import {
+  learningUnsupported,
+  normalizeConfigureLearningOptions,
+  normalizeLearningBatch,
+  normalizeLearningProfile,
+  normalizeLearningPromotion,
+} from "./learning.ts";
 
 const IDENTITY_VERSION = 1;
 const DEFAULT_IDENTITY_PATH = join(homedir(), ".cortex", "identity.json");
@@ -624,15 +648,44 @@ export class LocalCortexClient implements CortexClientInterface {
   async recall(request: ResolutionRecallInput): Promise<RecallResolutionOutcome>;
   async recall(request: RecallInput): Promise<RecallResponse>;
   async recall(request: RecallInput): Promise<RecallResolutionOutcome> {
-    const resolved = this.resolveReadTargets(request.scopeId, request.scopeIds);
-    const filter = parseSourceFilter(request);
+    const allowedRecallKeys = new Set([
+      "scopeId", "scopeIds", "query", "k", "maxTokens", "minStanding",
+      "includeHistory", "asOfValid", "asOfRecorded", "embedderId", "minRelevance",
+      "rerank", "recognitionMemory", "useDecomposer", "fullContent",
+      "useRecognitionFilter", "ablation", "routerTau", "evidenceBudget",
+      "conformalAlpha", "conformalCalibration", "recordTrace", "evidenceOnly",
+      "includeNeighbors", "explain", "dedupCosineThreshold", "sourceFilter",
+      "labels", "referenceTime", "timeZone", "eventInterval", "pageSlug",
+      "sourceContextTokens", "resolution", "budget", "deadlineMs", "signal",
+      "sufficiencyVerifier", "sourcePrefix", "includeSourcePrefixes",
+      "excludeSourcePrefixes", "include_source_prefixes", "exclude_source_prefixes",
+      ...RECALL_RESTRICTION_ALIAS_KEYS,
+    ]);
+    const requestRecord = request as unknown as Record<string, unknown>;
+    for (const key of Object.keys(requestRecord)) {
+      if (!allowedRecallKeys.has(key)) {
+        throw new CortexError("invalid_request", `unsupported recall option '${key}'`, {
+          option: key,
+        });
+      }
+    }
+    const normalizedRestrictions = normalizeRecallRestrictionFields(requestRecord);
+    const restrictionValues = normalizedRestrictions.fields;
+    const normalizedRequest = { ...request } as unknown as Record<string, unknown>;
+    for (const alias of RECALL_RESTRICTION_ALIAS_KEYS) delete normalizedRequest[alias];
+    for (const [field, value] of Object.entries(restrictionValues)) {
+      if (value !== undefined) normalizedRequest[field] = value;
+    }
+    const engineInput = normalizedRequest as unknown as RecallInput;
+    const resolved = this.resolveReadTargets(engineInput.scopeId, engineInput.scopeIds);
+    const filter = parseSourceFilter(engineInput);
     const hasSourceFilter = filter.include.length > 0 || filter.exclude.length > 0;
     // A source filter runs after ranking, so ask the engine for a wider
     // candidate window (bounded at 100) or a narrowing filter could starve the
     // page while matching chunks sat just below the cut. This mirrors the
     // daemon's own recall handler exactly.
-    const requestedK = Math.max(1, Math.min(100, Math.trunc(request.k ?? 8)));
-    const engineRequest = hasSourceFilter ? { ...request, k: requestedK } : request;
+    const requestedK = Math.max(1, Math.min(100, Math.trunc(engineInput.k ?? 8)));
+    const engineRequest = hasSourceFilter ? { ...engineInput, k: requestedK } : engineInput;
     const response =
       resolved.kind === "single"
         ? await this.engine.recall({
@@ -648,10 +701,19 @@ export class LocalCortexClient implements CortexClientInterface {
             ...(hasSourceFilter ? { sourceFilter: filter } : {}),
           });
     const filtered = this.applySourceFilter(response, filter, requestedK, resolved.kind !== "single");
-    if (request.resolution !== undefined && !filtered.resolution) {
-      return resolutionUnsupported();
+    if (engineInput.resolution !== undefined) {
+      const outcome = resolveResolutionOutcome(filtered, {
+        resolution: engineInput.resolution,
+        ...(engineInput.asOfValid !== undefined ? { asOfValid: engineInput.asOfValid } : {}),
+        ...(restrictionValues.asOfRecorded !== undefined
+          ? { asOfRecorded: restrictionValues.asOfRecorded }
+          : {}),
+        ...(engineInput.scopeId !== undefined ? { scopeId: engineInput.scopeId } : {}),
+        ...(engineInput.scopeIds !== undefined ? { scopeIds: engineInput.scopeIds } : {}),
+      });
+      if (outcome.kind === "unsupported") return resolutionUnsupported();
     }
-    return filtered;
+    return attachRecallRestrictionReceipt(filtered, normalizedRestrictions.requested);
   }
 
   /**
@@ -1094,6 +1156,105 @@ export class LocalCortexClient implements CortexClientInterface {
     return inspectPageFreshness(this.engine, scopeId ?? this.defaultScopeId, slug);
   }
 
+  // ---- maintained questions (Spec 27 §92) ----
+
+  /** Define one maintained question; resolves with its preview revision. */
+  async defineQuestion(
+    def: QuestionDefinition,
+    signer?: PrincipalKeypair,
+  ): Promise<{ revision: string }> {
+    const method = (this.engine as Partial<Pick<CortexEngine, "defineQuestion">>).defineQuestion;
+    if (typeof method !== "function") throw questionUnsupported("defineQuestion");
+    return method.call(this.engine, def, this.signer(signer));
+  }
+
+  /** Read the current revisioned question view (no writes). */
+  async readQuestion(scopeId: string, slug: string): Promise<QuestionView> {
+    const method = (this.engine as Partial<Pick<CortexEngine, "readQuestion">>).readQuestion;
+    if (typeof method !== "function") throw questionUnsupported("readQuestion");
+    return method.call(this.engine, scopeId ?? this.defaultScopeId, slug);
+  }
+
+  /** Preview changed section keys for the next refresh (no writes). */
+  async previewQuestion(scopeId: string, slug: string): Promise<QuestionPreview> {
+    const method = (this.engine as Partial<Pick<CortexEngine, "previewQuestion">>).previewQuestion;
+    if (typeof method !== "function") throw questionUnsupported("previewQuestion");
+    return method.call(this.engine, scopeId ?? this.defaultScopeId, slug);
+  }
+
+  /** Apply a guarded refresh against `expectedRevision` and return the new view. */
+  async refreshQuestion(
+    scopeId: string,
+    slug: string,
+    expectedRevision: string,
+    signer?: PrincipalKeypair,
+  ): Promise<QuestionView> {
+    const method = (this.engine as Partial<Pick<CortexEngine, "refreshQuestion">>).refreshQuestion;
+    if (typeof method !== "function") throw questionUnsupported("refreshQuestion");
+    return await method.call(
+      this.engine,
+      scopeId ?? this.defaultScopeId,
+      slug,
+      expectedRevision,
+      this.signer(signer),
+    );
+  }
+
+  // ---- continuous-learning profile, events and promotion (Spec 28 §3A) ----
+
+  /** Preview (`dryRun`) or apply one scope learning profile through Core compare-and-set. */
+  async configureLearning(
+    scopeId: string,
+    profile: LearningProfile,
+    options: ConfigureLearningOptions = {},
+  ): Promise<ConfigureLearningResult> {
+    const scope = this.writeScope(scopeId, "configureLearning");
+    const opts = normalizeConfigureLearningOptions(options);
+    const normalizedProfile = normalizeLearningProfile(profile);
+    const method = (this.engine as Partial<Pick<CortexEngine, "configureLearning">>).configureLearning;
+    if (typeof method !== "function") throw learningUnsupported("configureLearning");
+    const result = method.call(this.engine, scope, normalizedProfile, this.identity, {
+      ...(opts.dryRun !== undefined ? { dryRun: opts.dryRun } : {}),
+      ...(opts.expectedRevision !== undefined
+        ? { expectedRevision: opts.expectedRevision }
+        : {}),
+    });
+    const updatedScope = this.engine.getScope(scope);
+    return {
+      profile: result.profile,
+      revision: result.revision,
+      changed: result.changed,
+      dryRun: opts.dryRun === true,
+      ...(updatedScope !== undefined ? { scope: updatedScope } : {}),
+    };
+  }
+
+  /** Append one bounded final-turn batch to the staged learning event stream. */
+  async appendLearningEvents(input: LearningBatch): Promise<LearningAppendResult> {
+    const normalized = normalizeLearningBatch(input);
+    const scope = this.writeScope(normalized.scopeId, "appendLearningEvents");
+    const method = (this.engine as Partial<Pick<CortexEngine, "appendLearningEvents">>).appendLearningEvents;
+    if (typeof method !== "function") throw learningUnsupported("appendLearningEvents");
+    return method.call(
+      this.engine,
+      { ...normalized, scopeId: scope },
+      this.identity,
+    );
+  }
+
+  /** Explicitly promote one staged learning event to evidence and work intent. */
+  async promoteLearningEvent(input: LearningPromotionInput): Promise<LearningPromotionResult> {
+    const normalized = normalizeLearningPromotion(input);
+    const scope = this.writeScope(normalized.scopeId, "promoteLearningEvent");
+    const method = (this.engine as Partial<Pick<CortexEngine, "promoteLearningEvent">>).promoteLearningEvent;
+    if (typeof method !== "function") throw learningUnsupported("promoteLearningEvent");
+    return await method.call(
+      this.engine,
+      { ...normalized, scopeId: scope },
+      this.identity,
+    );
+  }
+
   /** Compile the scope's belief graph into a ready-to-write `SKILL.md` artifact. */
   async compileSkill(options: CompileSkillRequest): Promise<CompiledSkillArtifact> {
     const { scopeId, ...rest } = options;
@@ -1395,12 +1556,67 @@ export class LocalCortexClient implements CortexClientInterface {
     return this.engine.claimWorkOrder(workOrderId, this.signer(signer), ttlMs);
   }
 
+  private splitSignerGeneration(
+    signerOrGeneration?: PrincipalKeypair | number,
+    generation?: number,
+  ): { signer?: PrincipalKeypair; generation?: number } {
+    if (typeof signerOrGeneration === "number") {
+      return { generation: generation ?? signerOrGeneration };
+    }
+    return {
+      ...(signerOrGeneration !== undefined ? { signer: signerOrGeneration } : {}),
+      ...(generation !== undefined ? { generation } : {}),
+    };
+  }
+
+  async releaseWorkOrder(
+    workOrderId: string,
+    signerOrGeneration?: PrincipalKeypair | number,
+    generation?: number,
+  ): Promise<WorkOrder> {
+    const args = this.splitSignerGeneration(signerOrGeneration, generation);
+    return this.engine.releaseWorkOrder(workOrderId, this.signer(args.signer), args.generation);
+  }
+
+  async cancelWorkOrder(
+    workOrderId: string,
+    signerOrGeneration?: PrincipalKeypair | number,
+    generation?: number,
+  ): Promise<WorkOrder> {
+    const args = this.splitSignerGeneration(signerOrGeneration, generation);
+    return this.engine.cancelWorkOrder(workOrderId, this.signer(args.signer), args.generation);
+  }
+
+  async failWorkOrder(
+    workOrderId: string,
+    code: string,
+    retryable: boolean,
+    signerOrGeneration?: PrincipalKeypair | number,
+    generation?: number,
+  ): Promise<WorkOrder> {
+    const args = this.splitSignerGeneration(signerOrGeneration, generation);
+    return this.engine.failWorkOrder(
+      workOrderId,
+      this.signer(args.signer),
+      code,
+      retryable,
+      args.generation,
+    );
+  }
+
   async submitWorkOrder(
     workOrderId: string,
     result: Record<string, unknown> = {},
-    signer?: PrincipalKeypair,
+    signerOrGeneration?: PrincipalKeypair | number,
+    generation?: number,
   ): Promise<WorkOrder> {
-    return this.engine.submitWorkOrder(workOrderId, this.signer(signer), result);
+    const args = this.splitSignerGeneration(signerOrGeneration, generation);
+    return this.engine.submitWorkOrder(
+      workOrderId,
+      this.signer(args.signer),
+      result,
+      args.generation,
+    );
   }
 
   // ---- integrity & export ----

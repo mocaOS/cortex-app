@@ -13,7 +13,7 @@
  *    while never removing the single most discriminative token and never
  *    emptying the query.
  *
- * 2. **Gated RM3 pseudo-relevance feedback** (Hindsight, Lavrenko & Croft's
+ * 2. **Gated RM3 pseudo-relevance feedback** (Lavrenko & Croft's
  *    relevance model). RM3 expands a query with the highest-scoring terms of
  *    the top-`m` head:
  *

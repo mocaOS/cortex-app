@@ -16,6 +16,7 @@ import {
 import {
   createMountedAccessibleReviewRouter,
   type MountedReviewActionInput,
+  type MountedReviewSnapshot,
 } from "./p75-mounted-review.ts";
 
 export {
@@ -132,6 +133,8 @@ export interface InspectorReviewOptions {
   captureConsent?: boolean;
   /** Initial model-egress consent flag. */
   modelEgressConsent?: boolean;
+  /** Optional live snapshot bound to mounted review responses. */
+  snapshot?: MountedReviewSnapshot;
 }
 
 export interface InspectorHandlerOptions extends InspectorOptions {
@@ -146,6 +149,11 @@ const MOUNTED_REVIEW_PATHS = new Set([
   "/ui/review",
   "/ui/consent",
   "/ui/deletion-notice",
+  "/ui/review/refresh-preview",
+  "/ui/review/refresh_preview",
+  "/ui/review/open_evidence",
+  "/ui/review/open-evidence",
+  "/ui/review/evidence",
 ]);
 
 /**
@@ -317,6 +325,7 @@ export function createInspectorHandler(
       subjectLabel,
       captureConsent: options.review?.captureConsent === true,
       modelEgressConsent: options.review?.modelEgressConsent === true,
+      ...(options.review?.snapshot !== undefined ? { snapshot: options.review.snapshot } : {}),
     });
 
   return async function inspectorHandler(request: Request): Promise<Response> {
@@ -325,9 +334,11 @@ export function createInspectorHandler(
     const path = url.pathname;
     const normalizedPath =
       path.length > 1 ? path.replace(/\/+$/u, "") : path;
-    const mountedPath = MOUNTED_REVIEW_PATHS.has(normalizedPath)
-      ? normalizedPath
-      : undefined;
+    const mountedPath =
+      MOUNTED_REVIEW_PATHS.has(normalizedPath) ||
+      normalizedPath.startsWith("/ui/review/evidence/")
+        ? normalizedPath
+        : undefined;
 
     if (method === "OPTIONS") {
       const allowMountedPost = mountedPath === "/ui/consent";
@@ -351,10 +362,30 @@ export function createInspectorHandler(
         (typeof options.locale === "string" ? options.locale : undefined);
       const body =
         method === "POST" ? await readMountedReviewBody(request) : null;
+      const query: Record<string, string | undefined> = {};
+      for (const [key, value] of url.searchParams.entries()) query[key] = value;
+      const view =
+        url.searchParams.get("view") ?? url.searchParams.get("mode") ?? undefined;
+      const selected =
+        url.searchParams.get("selected") ??
+        url.searchParams.get("selectedId") ??
+        url.searchParams.get("evidenceId") ??
+        url.searchParams.get("itemId") ??
+        undefined;
+      const rawFormat = url.searchParams.get("format");
+      const format = rawFormat === "json" || rawFormat === "html" ? rawFormat : undefined;
+      const accept = request.headers.get("accept") ?? undefined;
       const result = reviewRouter.handle({
         path: mountedPath as MountedReviewActionInput["path"],
         method: method === "HEAD" ? "GET" : (method as "GET" | "POST"),
         ...(locale !== undefined ? { locale } : {}),
+        ...(view !== undefined ? { view } : {}),
+        ...(selected !== undefined
+          ? { selectedId: selected, selected, evidenceId: selected }
+          : {}),
+        ...(format !== undefined ? { format } : {}),
+        ...(accept !== undefined ? { accept } : {}),
+        query,
         ...(body !== null ? { body } : {}),
       });
       const resolved = resolveInspectorOptions({
@@ -362,6 +393,7 @@ export function createInspectorHandler(
         ...(locale !== undefined ? { locale } : {}),
       });
       const headers = securityHeaders(options, resolved.nonce);
+      headers["content-type"] = result.contentType;
       if (result.errorCode !== undefined) {
         headers["x-cortex-error-code"] = result.errorCode;
       }

@@ -182,6 +182,26 @@ export function httpStatusForCode(code: string): number {
   if (code === "continuity.interrupted") return 503;
   if (code.startsWith("continuity.")) return 400;
   if (
+    code === "scope.revision_conflict" ||
+    code === "learning.revision_conflict" ||
+    code === "learning.expired" ||
+    code === "learning.promotion_stale" ||
+    code === "learning.forgotten" ||
+    code === "learning.source_missing" ||
+    code === "learning.source_unavailable"
+  ) {
+    return 409;
+  }
+  if (code === "learning.event_not_found") return 404;
+  if (
+    /^(learning\.(consent_required|grant_required|grant_missing|purpose_denied|identity_required|identity_unregistered|capture_denied|human_signer_required|unauthorized)|scope\.forbidden)$/u.test(
+      code,
+    )
+  ) {
+    return 403;
+  }
+  if (code.startsWith("learning.")) return 400;
+  if (
     code === "impact.invalid_request" ||
     code === "impact.mutation_unsupported" ||
     code === "impact.consent_required"
@@ -202,6 +222,23 @@ export function httpStatusForCode(code: string): number {
     return 400;
   }
   if (code === "page.not_found" || code === "skill.scope_not_found") return 404;
+  if (code === "question.not_found") return 404;
+  if (
+    code === "question.stale_preview" ||
+    code === "question.base_conflict" ||
+    code === "question.definition_conflict" ||
+    code === "question.definition_mismatch"
+  ) {
+    return 409;
+  }
+  if (
+    /^question\.(owner_required|signer_required|human_signer_required|signer_unregistered|signer_key_mismatch)$/u.test(
+      code,
+    )
+  ) {
+    return 403;
+  }
+  if (code.startsWith("question.")) return 400;
   // Conflict resolution: an unknown claim is a 404, every malformed or losing
   // resolution input is a caller error.
   if (code === "conflict.not_found") return 404;

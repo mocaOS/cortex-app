@@ -38,11 +38,11 @@ how harnesses hand Cortex a structured payload.
 | `init` | Create `identity.json`, `cortex.db` and `scope:private` | `--principal`, `--dir`, `--json` |
 | `install <agent\|all>` | Wire Cortex into a local agent harness, idempotently | `--home`, `--project`, `--cortex-url`, `--scope`, `--api-key`, `--dry-run` |
 | `uninstall <agent\|all>` | Remove only the Cortex-owned harness entries | `--home`, `--project`, `--dry-run` |
-| `serve` | Start the local HTTP + MCP daemon and the `/ui` Inspector | `--port`, `--host`, `--api-key`, `--curator-token`, `--curator-id` |
+| `serve` | Start the local HTTP + MCP daemon and the `/ui` Inspector | `--port`, `--host`, `--api-key`, `--curator-token`, `--curator-id`, `--learning-worker` |
 | `service [install\|status\|uninstall]` | Write, inspect or remove the platform user unit (`systemd --user` on Linux, `launchd` on macOS, Windows Task Scheduler on Windows) that keeps `cortex serve` running | — |
 | `showcase` | Seed a rich demo swarm and launch the Inspector | `--port`, `--host`, `--seed-only`, `--curator-token` |
 | `record <text>` | Record immutable, signed Evidence | `--source-uri`, `--source-class`, `--idempotency-key`, `--valid-at`, `--metadata`, `--integrity` |
-| `recall <query>` | Evidence-first, fenced recall across every authorized scope by default | `--k`, `--max-tokens`, `--min-standing`, `--as-of`, `--include-history`, `--scope`, `--scopes`, `--all-scopes` |
+| `recall <query>` | Evidence-first, fenced recall across every authorized scope by default | `--k`, `--max-tokens`, `--min-standing`, `--as-of`, `--as-of-recorded`, `--reference-time`, `--time-zone`, `--event-interval`, `--labels`, `--page-slug`, `--source-context-tokens`, `--source-prefix`, `--include-history`, `--scope`, `--scopes`, `--all-scopes` |
 | `assert` | Assert, corroborate, supersede or contest a belief | `--claim-key`, `--content`, `--kind`, `--operation`, `--derived-from`, `--quote`, `--entity`, `--relation` |
 | `forget` | Retract with a value-keyed tombstone | `--evidence`, `--belief`, `--value`, `--reason`, `--shred` |
 | `archive <sourceUri>` | Hide a document (or one `--evidence` row) from recall while it stays a citation anchor; reversible, zero cascade. `archive export [scope] [--out <file>] [--markdown [dir]]` and `archive import <file> [--dry-run \| --apply] [--markdown [dir]]` move portable scope archives | `--evidence`, `--scope`, `--reason`, `--limit`, `--out`, `--markdown`, `--dry-run`, `--apply`, `--target-scope` |
@@ -172,6 +172,22 @@ When `--host` and `--port` are omitted, `serve` honours `CORTEX_HOST` and
 already in use fails with a clear `EADDRINUSE` message naming the host and port
 rather than a bare stack trace.
 
+### Optional learning worker
+
+`--learning-worker` opts `cortex serve` into a bounded background worker that
+drains already-promoted `learning.*` work intents (for example after explicit
+event promotion) in rotated scope and job pages. It never captures events,
+promotes work or changes a learning grant on its own; without the flag promoted
+learning jobs stay open until an operator or another worker processes them.
+There is no environment switch for it. The worker starts only after the daemon
+listens, backs off while no eligible work is due, and stops with the daemon:
+`SIGINT`/`SIGTERM` shutdown waits for the bounded in-flight page before closing
+the store.
+
+```bash
+cortex serve --dir ./.cortex --port 8787 --learning-worker
+```
+
 ### `service`
 
 ```bash
@@ -231,7 +247,33 @@ cortex recall "who approved the Q3 price" --scopes scope:repo-auth,scope:repo-bi
 cortex recall "deploy day" --all-scopes
 
 cortex recall "deploy day" --as-of 2026-01-01T00:00:00Z --include-history
+
+# read restrictions: labels, clocks, occurrence window, page and side-field cap
+cortex recall "who approved the exception" \
+  --labels '{"all":{"team":"ops"}}' \
+  --reference-time 2026-01-02T09:00:00Z --time-zone America/New_York \
+  --event-interval '{"start":"2026-01-01T00:00:00Z","end":"2026-01-03T00:00:00Z"}' \
+  --page-slug deployment --source-context-tokens 64 \
+  --as-of-recorded 2026-01-03T00:00:00Z
 ```
+
+All seven recall restrictions (`--labels`, `--reference-time`, `--time-zone`,
+`--event-interval`, `--page-slug`, `--source-context-tokens`,
+`--as-of-recorded`) accept either flags or JSON stdin with camelCase or
+snake_case names. The CLI normalizes them once — using the same validation as
+the daemon — before selecting a local or remote target and before choosing a
+single or plural scope read; treating `labels` as `all`/`any`/`none` groups or
+predicate lists produces the same canonical filter, while conflicting aliases,
+invalid zones, malformed intervals and non-positive token limits fail with
+`invalid_request`. `--labels` and `--event-interval` take JSON objects
+(`eventInterval` is half-open `start < end`, with epoch milliseconds or ISO
+timestamps). With `--json`, a restricted recall returns the applied
+`recallRestrictions` receipt (`cortex/recall-restrictions@1`) for the requested
+fields in both local and proxied modes; a daemon that does not echo every
+requested field fails with `recall.unsupported` instead of returning a less
+restricted answer. A resolution envelope that pins the same `asOfRecorded`
+clock satisfies that clock check. Ordinary recall without restrictions keeps
+its existing output shape and works with older daemons.
 
 `cortex recall` reads one scope, a subset, or — with no scope flag — every scope
 the calling principal may read; that is the same default as `POST /v1/recall`.

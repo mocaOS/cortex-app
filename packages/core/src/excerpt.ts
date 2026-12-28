@@ -45,6 +45,83 @@ const BOUNDARY_SNAP_CHARS = 32;
 const MIN_EXCERPT_WINDOW = 32;
 const MAX_STRUCTURED_SEEDS = 64;
 
+function splitsSurrogatePair(text: string, index: number): boolean {
+  if (index <= 0 || index >= text.length) return false;
+  const before = text.charCodeAt(index - 1);
+  const after = text.charCodeAt(index);
+  return (
+    before >= 0xd800 &&
+    before <= 0xdbff &&
+    after >= 0xdc00 &&
+    after <= 0xdfff
+  );
+}
+
+function safeBoundaryIndex(text: string, index: number, delta: -1 | 1): number {
+  const clamped = Math.max(0, Math.min(text.length, Math.floor(index)));
+  return splitsSurrogatePair(text, clamped) ? clamped + delta : clamped;
+}
+
+function safeEndIndex(text: string, index: number): number {
+  return safeBoundaryIndex(text, index, -1);
+}
+
+function safeStartIndex(text: string, index: number): number {
+  return safeBoundaryIndex(text, index, 1);
+}
+
+function safeSlice(text: string, start: number, end = text.length): string {
+  const from = safeStartIndex(text, start);
+  return text.slice(from, Math.max(from, safeEndIndex(text, end)));
+}
+
+interface FoldedText {
+  folded: string;
+  startAt: number[];
+  endAt: number[];
+  toFolded: number[];
+}
+
+/** Case-folded lookup view with offsets back to native code-point spans. */
+function foldLookup(text: string): FoldedText {
+  const lowers: string[] = [];
+  let expectedLength = 0;
+  for (const char of text) {
+    const lower = char.toLowerCase();
+    lowers.push(lower);
+    expectedLength += lower.length;
+  }
+  const wholeLower = text.toLowerCase();
+  const folded =
+    wholeLower.length === expectedLength ? wholeLower : lowers.join("");
+  const startAt: number[] = [];
+  const endAt: number[] = [];
+  const toFolded = new Array<number>(text.length + 1).fill(0);
+  let original = 0;
+  let foldedIndex = 0;
+  let charIndex = 0;
+  for (const char of text) {
+    const lowerLength = (lowers[charIndex] ?? "").length;
+    charIndex += 1;
+    const nextOriginal = original + char.length;
+    toFolded[original] = foldedIndex;
+    for (let unit = original + 1; unit < nextOriginal; unit += 1) {
+      toFolded[unit] = foldedIndex;
+    }
+    for (let offset = 0; offset < lowerLength; offset += 1) {
+      startAt.push(original);
+      endAt.push(offset === 0 ? original : nextOriginal);
+    }
+    foldedIndex += lowerLength;
+    original = nextOriginal;
+    toFolded[original] = foldedIndex;
+  }
+  startAt.push(text.length);
+  endAt.push(text.length);
+  toFolded[text.length] = foldedIndex;
+  return { folded, startAt, endAt, toFolded };
+}
+
 /**
  * Coarse token estimate used for packing decisions: four characters per token,
  * never less than one token for a non-empty-or-empty string. Deliberately
@@ -93,18 +170,18 @@ function extractHeader(
 ): HeaderSlice {
   const budget = Math.min(headerMaxChars, Math.floor(maxChars * 0.14));
   if (budget <= 0) return { header: "", headerEnd: 0 };
-  let headerEnd = budget;
-  const headerSlice = document.slice(0, budget);
+  let headerEnd = safeEndIndex(document, budget);
+  const headerSlice = document.slice(0, headerEnd);
   const lastBreak = Math.max(
     headerSlice.lastIndexOf("\n"),
     headerSlice.lastIndexOf(" "),
   );
   if (lastBreak >= HEADER_SNAP_MIN_CHARS) headerEnd = lastBreak;
-  return { header: document.slice(0, headerEnd).trimEnd(), headerEnd };
+  return { header: safeSlice(document, 0, headerEnd).trimEnd(), headerEnd };
 }
 
 function extractQueryTerms(query: string): string[] {
-  const words = query.toLowerCase().match(/[\p{L}\p{N}]{3,}/gu) ?? [];
+  const words = foldLookup(query).folded.match(/[\p{L}\p{N}]{3,}/gu) ?? [];
   const terms: string[] = [];
   const seen = new Set<string>();
   for (const word of words) {
@@ -120,30 +197,48 @@ function findQuoteAnchor(
   document: string,
   quotes: readonly string[] | undefined,
   fromIndex: number,
+  foldedDocument?: FoldedText,
 ): QuoteAnchor | null {
   if (!quotes || quotes.length === 0) return null;
-  const lowerDocument = document.toLowerCase();
+  const folded = foldedDocument ?? foldLookup(document);
   let best: QuoteAnchor | null = null;
   for (const raw of quotes) {
     const quote = raw.trim();
     if (quote.length === 0) continue;
-    let index = document.indexOf(quote, fromIndex);
-    if (index === -1) index = lowerDocument.indexOf(quote.toLowerCase(), fromIndex);
-    if (index === -1) continue;
-    if (best === null || quote.length > best.length) {
-      best = { start: index, length: quote.length };
+    const foldedQuote = foldLookup(quote).folded;
+    if (foldedQuote.length === 0) continue;
+    let searchFrom = 0;
+    let index = folded.folded.indexOf(foldedQuote, searchFrom);
+    while (index !== -1) {
+      const start = folded.startAt[index] ?? 0;
+      const end =
+        folded.endAt[index + foldedQuote.length] ?? document.length;
+      if (start >= fromIndex && end > start) {
+        const length = end - start;
+        if (best === null || length > best.length) {
+          best = { start, length };
+        }
+        break;
+      }
+      searchFrom = index + 1;
+      index = folded.folded.indexOf(foldedQuote, searchFrom);
     }
   }
   return best;
 }
 
 function scoreWindow(
-  lowerDocument: string,
+  foldedDocument: FoldedText,
   start: number,
   size: number,
   terms: readonly string[],
 ): { score: number; hits: Set<string> } {
-  const window = lowerDocument.slice(start, start + size);
+  const maxIndex = foldedDocument.toFolded.length - 1;
+  const from =
+    foldedDocument.toFolded[Math.max(0, Math.min(maxIndex, start))] ?? 0;
+  const to =
+    foldedDocument.toFolded[Math.max(0, Math.min(maxIndex, start + size))] ?? 0;
+  const window = foldedDocument.folded.slice(from, Math.max(from, to));
   const hits = new Set<string>();
   let total = 0;
   for (const term of terms) {
@@ -156,6 +251,52 @@ function scoreWindow(
     }
   }
   return { score: hits.size * 10 + Math.min(total, 20), hits };
+}
+
+function findQuoteRanges(
+  text: string,
+  quotes: readonly string[] | undefined,
+): Array<{ start: number; end: number }> {
+  if (!quotes || quotes.length === 0) return [];
+  const folded = foldLookup(text);
+  const ranges: Array<{ start: number; end: number }> = [];
+  for (const raw of quotes) {
+    const quote = raw.trim();
+    if (quote.length === 0) continue;
+    const foldedQuote = foldLookup(quote).folded;
+    if (foldedQuote.length === 0) continue;
+    let from = 0;
+    while (from <= folded.folded.length - foldedQuote.length) {
+      const index = folded.folded.indexOf(foldedQuote, from);
+      if (index === -1) break;
+      const start = folded.startAt[index] ?? 0;
+      const end = folded.endAt[index + foldedQuote.length] ?? text.length;
+      if (end > start) ranges.push({ start, end });
+      from = index + Math.max(1, foldedQuote.length);
+    }
+  }
+  return ranges;
+}
+
+function trimExcerptToBudget(
+  text: string,
+  maxChars: number,
+  quotes?: readonly string[],
+): string {
+  if (maxChars <= 0) return "";
+  if (text.length <= maxChars) return text;
+  let end = safeEndIndex(text, maxChars);
+  if (quotes && quotes.length > 0) {
+    const ranges = findQuoteRanges(text, quotes).sort(
+      (left, right) => right.start - left.start,
+    );
+    for (const range of ranges) {
+      if (range.start < end && end < range.end) {
+        end = safeEndIndex(text, range.start);
+      }
+    }
+  }
+  return text.slice(0, end);
 }
 
 function windowsOverlap(a: ScannedWindow, b: ScannedWindow): boolean {
@@ -221,17 +362,18 @@ export function extractMultiWindowExcerpt(
   );
   let header = headerSlice.header;
   let headerEnd = headerSlice.headerEnd;
-  let anchor = findQuoteAnchor(document, options.quotes, 0);
+  const foldedDocument = foldLookup(document);
+  let anchor = findQuoteAnchor(document, options.quotes, 0, foldedDocument);
   if (anchor && anchor.start + anchor.length <= headerEnd) {
     // A quote wholly inside the retained header is already preserved; look for
     // a body quote instead.
-    anchor = findQuoteAnchor(document, options.quotes, headerEnd);
+    anchor = findQuoteAnchor(document, options.quotes, headerEnd, foldedDocument);
   }
   if (anchor && anchor.start < headerEnd) {
     // A quote straddling the header boundary ends the header before it so the
     // verbatim quote is never split across the header and a window.
     headerEnd = anchor.start;
-    header = document.slice(0, headerEnd).trimEnd();
+    header = safeSlice(document, 0, headerEnd).trimEnd();
   }
   const requestedWindows = Math.max(
     1,
@@ -245,20 +387,23 @@ export function extractMultiWindowExcerpt(
       ? header.length + WINDOW_SEPARATOR.length * count
       : WINDOW_SEPARATOR.length * Math.max(0, count - 1);
 
+  const singleWindowBudget = maxChars - fixedCost(1);
+  if (singleWindowBudget < MIN_EXCERPT_WINDOW) {
+    return trimExcerptToBudget(document, maxChars, options.quotes);
+  }
+  if (anchor && anchor.length > singleWindowBudget) anchor = null;
   let plannedWindows = requestedWindows;
   let perWindow = Math.floor(
     (maxChars - fixedCost(plannedWindows)) / plannedWindows,
   );
-  while (plannedWindows > 1 && perWindow < 120) {
+  while (
+    plannedWindows > 1 &&
+    (perWindow < 120 || (anchor !== null && anchor.length > perWindow))
+  ) {
     plannedWindows -= 1;
     perWindow = Math.floor((maxChars - fixedCost(plannedWindows)) / plannedWindows);
   }
-  const singleWindowBudget = maxChars - fixedCost(1);
-  if (singleWindowBudget < MIN_EXCERPT_WINDOW) {
-    return document.slice(0, maxChars);
-  }
 
-  const lowered = document.toLowerCase();
   const chosen: ScannedWindow[] = [];
 
   if (anchor) {
@@ -266,7 +411,7 @@ export function extractMultiWindowExcerpt(
     let start = anchor.start - half;
     if (start < headerEnd) start = headerEnd;
     if (start > anchor.start) start = anchor.start;
-    const scored = scoreWindow(lowered, start, perWindow, terms);
+    const scored = scoreWindow(foldedDocument, start, perWindow, terms);
     chosen.push({
       start,
       size: perWindow,
@@ -283,14 +428,14 @@ export function extractMultiWindowExcerpt(
   const scan: ScannedWindow[] = [];
   let start = headerEnd;
   while (start <= lastStart) {
-    const scored = scoreWindow(lowered, start, perWindow, terms);
+    const scored = scoreWindow(foldedDocument, start, perWindow, terms);
     if (scored.score > 0) {
       scan.push({ start, size: perWindow, score: scored.score, hits: scored.hits });
     }
     start += stride;
   }
   if (lastStart >= headerEnd) {
-    const scored = scoreWindow(lowered, lastStart, perWindow, terms);
+    const scored = scoreWindow(foldedDocument, lastStart, perWindow, terms);
     if (scored.score > 0) {
       scan.push({
         start: lastStart,
@@ -312,7 +457,9 @@ export function extractMultiWindowExcerpt(
     chosen.push(next);
   }
 
-  if (chosen.length === 0) return document.slice(0, maxChars);
+  if (chosen.length === 0) {
+    return trimExcerptToBudget(document, maxChars, options.quotes);
+  }
 
   // A lone window (nothing else scored, or only one window fits) is expanded
   // to use the full remaining body budget instead of leaving a gap.
@@ -355,11 +502,13 @@ export function extractMultiWindowExcerpt(
       if (start > anchorStart) start = anchorStart;
     }
     start = Math.max(lowerBound, Math.min(start, Math.max(lowerBound, upperBound - 1)));
+    start = safeStartIndex(document, start);
 
     let end = Math.min(start + finalBudget, document.length, upperBound);
     if (anchorEnd !== undefined && end < anchorEnd) {
       end = Math.min(Math.max(anchorEnd, lowerBound + 1), document.length, upperBound);
     }
+    end = Math.max(start, safeEndIndex(document, end));
 
     // Snap forward to a clean word start, but never across a quote anchor.
     let snappedStart = start;
@@ -378,7 +527,7 @@ export function extractMultiWindowExcerpt(
     }
 
     // Snap the end back to a clean word boundary without losing a quote tail.
-    let snappedEnd = Math.max(snappedStart + 1, end);
+    let snappedEnd = Math.max(snappedStart + 1, safeEndIndex(document, end));
     if (snappedEnd <= document.length) {
       const breakIndex = findPreviousWhitespace(
         document,
@@ -393,28 +542,30 @@ export function extractMultiWindowExcerpt(
         snappedEnd = breakIndex;
       }
     }
-    snappedEnd = Math.min(document.length, snappedEnd);
+    snappedEnd = safeEndIndex(document, Math.min(document.length, snappedEnd));
 
-    let body = document.slice(snappedStart, snappedEnd).trim();
+    let body = safeSlice(document, snappedStart, snappedEnd).trim();
     if (anchorStart !== undefined && anchorEnd !== undefined) {
       if (!(snappedStart <= anchorStart && snappedEnd >= anchorEnd)) {
         // Safety net: never drop the anchored quote.
         const paddedStart = Math.max(headerEnd, Math.min(anchorStart, snappedStart));
         const paddedEnd = Math.min(document.length, Math.max(anchorEnd, snappedEnd));
-        body = document.slice(paddedStart, paddedEnd).trim();
-        snappedEnd = paddedEnd;
+        snappedEnd = safeEndIndex(document, paddedEnd);
+        body = safeSlice(document, paddedStart, snappedEnd).trim();
       }
     }
     if (body.length > 0) pieces.push(body);
     previousEnd = Math.max(previousEnd, snappedEnd);
   }
 
-  if (pieces.length === 0) return document.slice(0, maxChars);
+  if (pieces.length === 0) {
+    return trimExcerptToBudget(document, maxChars, options.quotes);
+  }
   const combined =
     header.length > 0
       ? `${header}${WINDOW_SEPARATOR}${pieces.join(WINDOW_SEPARATOR)}`
       : pieces.join(WINDOW_SEPARATOR);
-  return combined.length <= maxChars ? combined : combined.slice(0, maxChars);
+  return trimExcerptToBudget(combined, maxChars, options.quotes);
 }
 
 function isWhitespaceChar(char: string | undefined): boolean {
@@ -511,11 +662,11 @@ function scoreStructuredLine(
 function truncateStructuredHeader(line: string, limit: number): string {
   if (limit <= 0) return "";
   if (line.length <= limit) return line;
-  let cut = limit;
+  let cut = safeEndIndex(line, limit);
   const slice = line.slice(0, cut);
   const breakIndex = Math.max(slice.lastIndexOf(" "), slice.lastIndexOf("\t"));
   if (breakIndex >= Math.floor(limit * 0.6)) cut = breakIndex;
-  return line.slice(0, cut).trimEnd();
+  return safeSlice(line, 0, cut).trimEnd();
 }
 
 function clipStructuredLine(
@@ -525,15 +676,18 @@ function clipStructuredLine(
 ): string {
   if (budget <= 0) return "";
   if (line.length <= budget) return line;
-  const lower = line.toLowerCase();
+  const foldedLine = foldLookup(line);
   let matchIndex = -1;
   let matchLength = 0;
   for (const { stem } of stemWeights) {
-    const index = lower.indexOf(stem);
+    const index = foldedLine.folded.indexOf(stem);
     if (index === -1) continue;
-    if (matchIndex === -1 || index < matchIndex) {
-      matchIndex = index;
-      matchLength = stem.length;
+    const originalIndex = foldedLine.startAt[index] ?? 0;
+    if (matchIndex === -1 || originalIndex < matchIndex) {
+      matchIndex = originalIndex;
+      const originalEnd =
+        foldedLine.endAt[index + stem.length] ?? originalIndex;
+      matchLength = Math.max(0, originalEnd - originalIndex);
     }
   }
   let start =
@@ -547,11 +701,14 @@ function clipStructuredLine(
     if (matchIndex < start) start = Math.max(0, matchIndex);
   }
   if (start + budget > line.length) start = Math.max(0, line.length - budget);
-  let end = Math.min(line.length, start + budget);
+  start = safeStartIndex(line, start);
+  let end = safeEndIndex(line, Math.min(line.length, start + budget));
   if (start > 0 && !isWhitespaceChar(line[start - 1]) && !isWhitespaceChar(line[start])) {
     for (let index = start; index < Math.min(end, start + 16); index += 1) {
       if (isWhitespaceChar(line[index])) {
-        if (matchIndex === -1 || index + 1 <= matchIndex) start = index + 1;
+        if (matchIndex === -1 || index + 1 <= matchIndex) {
+          start = safeStartIndex(line, index + 1);
+        }
         break;
       }
     }
@@ -560,12 +717,12 @@ function clipStructuredLine(
     const matchEnd = matchIndex === -1 ? -1 : matchIndex + matchLength;
     for (let index = end - 1; index > Math.max(start, end - 16); index -= 1) {
       if (isWhitespaceChar(line[index])) {
-        if (index >= matchEnd) end = index;
+        if (index >= matchEnd) end = safeEndIndex(line, index);
         break;
       }
     }
   }
-  return line.slice(start, end).trim();
+  return safeSlice(line, start, end).trim();
 }
 
 function renderStructuredLines(
@@ -930,7 +1087,7 @@ export function packRecallItems<T extends { id: string; content: string }>(
             : Math.max(0, options.maxTokens * 4);
         let content: string;
         if (options.fullContent === true) {
-          content = item.content.slice(0, charBudget);
+          content = safeSlice(item.content, 0, charBudget);
         } else {
           content = excerptItemContent(
             options.query,
@@ -1078,16 +1235,27 @@ export function packRecallItems<T extends { id: string; content: string }>(
         content = anchored;
       } else {
         // Prefer a word/sentence boundary over slicing inside a word/quote.
-        const slice = item.content.slice(0, targetChars);
+        const slice = trimExcerptToBudget(
+          item.content,
+          targetChars,
+          options.quotesById?.get(item.id),
+        );
         const boundary = Math.max(
           slice.lastIndexOf("\n"),
           slice.lastIndexOf(" "),
           slice.lastIndexOf("."),
         );
-        content = boundary >= Math.floor(targetChars * 0.6) ? slice.slice(0, boundary) : slice;
+        content =
+          boundary >= Math.floor(targetChars * 0.6)
+            ? safeSlice(slice, 0, boundary)
+            : slice;
       }
     } else {
-      content = item.content.slice(0, targetChars);
+      content = trimExcerptToBudget(
+        item.content,
+        targetChars,
+        options.quotesById?.get(item.id),
+      );
     }
     if (content !== item.content) excerptedCount += protectedIds.has(item.id) ? 0 : 1;
     items[index] = {

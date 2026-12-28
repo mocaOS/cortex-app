@@ -42,6 +42,9 @@ export const CORTEX_ENV_API_KEY = "CORTEX_API_KEY";
 /** Skills directories OpenCode reads without extra wiring. */
 export const CORTEX_DEFAULT_SKILLS_DIRS = [".opencode/skills"] as const;
 
+/** OpenCode V2 lifecycle plugin package; loaded only when explicitly requested. */
+export const OPENCODE_LIFECYCLE_PLUGIN = "@mocaos/cortex-opencode";
+
 /** Skills source base; every skill installs from `<base>/<skill>`. */
 export const CORTEX_DEFAULT_SKILLS_REPO = "https://cortexskills.org";
 
@@ -138,6 +141,11 @@ export interface OpenCodeConfigOptions {
   permissions?: OpenCodePermission[] | boolean;
   /** OpenCode V2 `plugins` entries to include (for example `@mocaos/cortex-opencode`). */
   plugins?: string[];
+  /**
+   * Opt in to the Cortex lifecycle plugin (`@mocaos/cortex-opencode`).
+   * Defaults to `false`, keeping tools-only installs tools-only.
+   */
+  enableLifecyclePlugin?: boolean;
 }
 
 export interface OpenCodeInstallCommandsOptions {
@@ -159,6 +167,11 @@ export interface OpenCodeInstallCommandsOptions {
   skills?: string[];
   /** Add `-g` for the global skill root. */
   global?: boolean;
+  /**
+   * Opt in to the Cortex lifecycle plugin (`@mocaos/cortex-opencode`).
+   * Defaults to `false`, keeping tools-only installs tools-only.
+   */
+  enableLifecyclePlugin?: boolean;
 }
 
 export interface OpenCodeInstallCommands {
@@ -224,10 +237,47 @@ export function buildOpenCodeConfig(options: OpenCodeConfigOptions = {}): OpenCo
   const permissions = normalizePermissions(options.permissions, serverName);
   if (permissions && permissions.length > 0) config.permissions = permissions;
 
-  const plugins = normalizePlugins(options.plugins);
+  const requestedPlugins = options.plugins ?? [];
+  const plugins = normalizePlugins(
+    options.enableLifecyclePlugin
+      ? [...requestedPlugins, OPENCODE_LIFECYCLE_PLUGIN]
+      : requestedPlugins,
+  );
   if (plugins && plugins.length > 0) config.plugins = plugins;
 
   return config;
+}
+
+export interface OpenCodeLifecycleProbe {
+  mcpConfigured: boolean;
+  pluginLoaded: boolean;
+  toolsOnly: boolean;
+}
+
+/**
+ * Inspect an OpenCode config for MCP wiring and the opt-in lifecycle plugin.
+ * Tolerates arbitrary JSON-shaped input and never mutates it.
+ */
+export function probeOpenCodeLifecycleConfig(config: unknown): OpenCodeLifecycleProbe {
+  const root = isPlainObject(config) ? config : {};
+  const mcp = isPlainObject(root.mcp) ? root.mcp : undefined;
+  const servers = mcp && isPlainObject(mcp.servers) ? mcp.servers : undefined;
+  const mcpConfigured = servers !== undefined && Object.keys(servers).length > 0;
+
+  const plugins = Array.isArray(root.plugins) ? root.plugins : [];
+  const pluginLoaded = plugins.some((entry) => {
+    if (typeof entry === "string") return entry.trim() === OPENCODE_LIFECYCLE_PLUGIN;
+    if (isPlainObject(entry) && typeof entry.package === "string") {
+      return entry.package.trim() === OPENCODE_LIFECYCLE_PLUGIN;
+    }
+    return false;
+  });
+
+  return {
+    mcpConfigured,
+    pluginLoaded,
+    toolsOnly: mcpConfigured && !pluginLoaded,
+  };
 }
 
 /** Serialize the generated config for `opencode.json`. */
@@ -330,6 +380,9 @@ export function buildOpenCodeInstallCommands(
     .join(" && ");
 
   const commands = [remoteAdd, localAdd, "opencode mcp list", skillsAdd];
+  if (options.enableLifecyclePlugin) {
+    commands.push(`opencode plugin add ${OPENCODE_LIFECYCLE_PLUGIN}`);
+  }
   return { remoteAdd, localAdd, list: "opencode mcp list", skillsAdd, commands };
 }
 

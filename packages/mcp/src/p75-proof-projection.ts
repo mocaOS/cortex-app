@@ -11,6 +11,8 @@ export const P75_MCP_PROOF_SCHEMA = "cortex/p75-mcp-proof@1" as const;
 export interface CanonicalRecallProofFields {
   clarification_needed?: Record<string, unknown> | null;
   living_blocks?: Record<string, unknown> | null;
+  recall_restrictions?: Record<string, unknown> | null;
+  time_interpretation?: Record<string, unknown> | null;
 }
 
 export interface CanonicalScopeCheck {
@@ -122,6 +124,10 @@ export function attachCanonicalRecallProofFields(
     clarificationNeeded?: unknown;
     livingBlocks?: unknown;
     explanation?: { clarificationNeeded?: unknown };
+    recallRestrictions?: unknown;
+    timeInterpretation?: unknown;
+    recall_restrictions?: unknown;
+    time_interpretation?: unknown;
   },
 ): Record<string, unknown> {
   const next: Record<string, unknown> = { ...structuredContent };
@@ -136,6 +142,22 @@ export function attachCanonicalRecallProofFields(
   const livingBlocks = response?.livingBlocks;
   if (livingBlocks !== undefined) {
     next.living_blocks = livingBlocks;
+  }
+
+  const recallRestrictions =
+    response?.recallRestrictions !== undefined
+      ? response.recallRestrictions
+      : response?.recall_restrictions;
+  if (recallRestrictions !== undefined) {
+    next.recall_restrictions = recallRestrictions;
+  }
+
+  const timeInterpretation =
+    response?.timeInterpretation !== undefined
+      ? response.timeInterpretation
+      : response?.time_interpretation;
+  if (timeInterpretation !== undefined) {
+    next.time_interpretation = timeInterpretation;
   }
 
   return next;

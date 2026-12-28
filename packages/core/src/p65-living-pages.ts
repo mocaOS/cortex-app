@@ -1797,7 +1797,16 @@ export function readLivingPageSafe(input: ReadLivingPageSafeInput): SafeLivingPa
   }
   const repairPaused = input.repairPaused === true;
   const fallbackRevision = cleanString(input.invalidatedRevision) ?? page.revision;
-  const supportIds = uniqueSorted(page.blocks.flatMap((block) => block.supportIds));
+  const storedInvalidatedSupportIds = (block: unknown): string[] => {
+    if (block === null || typeof block !== "object") return [];
+    const raw = (block as { invalidatedSupportIds?: unknown }).invalidatedSupportIds;
+    return Array.isArray(raw)
+      ? raw.filter((id): id is string => typeof id === "string" && id.length > 0)
+      : [];
+  };
+  const supportIds = uniqueSorted(
+    page.blocks.flatMap((block) => [...block.supportIds, ...storedInvalidatedSupportIds(block)]),
+  );
   const explicit = normalizeInvalidations(
     input.invalidations,
     input.invalidatedIds,
@@ -1815,7 +1824,10 @@ export function readLivingPageSafe(input: ReadLivingPageSafeInput): SafeLivingPa
   const withheldNotices: WithheldPendingRepairNotice[] = [];
 
   for (const block of page.blocks) {
-    const matched = matchingInvalidations(block.supportIds, invalidations);
+    const matched = matchingInvalidations(
+      [...block.supportIds, ...storedInvalidatedSupportIds(block)],
+      invalidations,
+    );
     if (matched.length === 0) {
       blocks.push(block);
       freshBlockIds.push(block.blockId);

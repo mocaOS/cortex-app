@@ -589,6 +589,160 @@ export function verifyFinalizedResponseConsistency(
   };
 }
 
+interface VerifiedQuoteSpan {
+  start: number;
+  end: number;
+}
+
+/**
+ * Verbatim spans of already-verified citation quotes that occur inside the
+ * delivered content. Reads only existing item proof fields and never creates a
+ * synthetic quote.
+ */
+function verifiedCitationSpans(
+  item: RecallItem,
+  content: string,
+): VerifiedQuoteSpan[] {
+  const citations = Array.isArray(item.citations) ? item.citations : [];
+  const spans: VerifiedQuoteSpan[] = [];
+  for (const citation of citations) {
+    if (citation === null || typeof citation !== "object") continue;
+    if (
+      citation.quoteStatus !== undefined &&
+      citation.quoteStatus !== "verified"
+    ) {
+      continue;
+    }
+    if (typeof citation.quote !== "string") continue;
+    if (citation.quote.trim().length === 0) continue;
+    let quote = citation.quote;
+    let start = content.indexOf(quote);
+    if (start < 0) {
+      quote = quote.trim();
+      start = content.indexOf(quote);
+    }
+    if (start < 0 || quote.length === 0) continue;
+    spans.push({ start, end: start + quote.length });
+  }
+  spans.sort((left, right) => left.start - right.start || left.end - right.end);
+  // Merge overlapping/nested verified spans so firstStart/lastEnd always
+  // cover the true minimum and maximum protected offsets (outer quotes that
+  // wrap inner quotes must never leave a sliceable hole).
+  const merged: VerifiedQuoteSpan[] = [];
+  for (const span of spans) {
+    const last = merged[merged.length - 1];
+    if (last !== undefined && span.start <= last.end) {
+      if (span.end > last.end) last.end = span.end;
+    } else {
+      merged.push({ start: span.start, end: span.end });
+    }
+  }
+  return merged;
+}
+
+function isHighSurrogate(code: number): boolean {
+  return code >= 0xd800 && code <= 0xdbff;
+}
+function isLowSurrogate(code: number): boolean {
+  return code >= 0xdc00 && code <= 0xdfff;
+}
+function splitsSurrogatePair(content: string, index: number): boolean {
+  return (
+    index > 0 &&
+    index < content.length &&
+    isHighSurrogate(content.charCodeAt(index - 1)) &&
+    isLowSurrogate(content.charCodeAt(index))
+  );
+}
+function hasLoneSurrogate(text: string): boolean {
+  for (let index = 0; index < text.length; index += 1) {
+    const code = text.charCodeAt(index);
+    if (isHighSurrogate(code)) {
+      if (index + 1 >= text.length || !isLowSurrogate(text.charCodeAt(index + 1))) {
+        return true;
+      }
+      index += 1;
+    } else if (isLowSurrogate(code)) {
+      return true;
+    }
+  }
+  return false;
+}
+/** End boundary moved left when it splits a surrogate pair. */
+function safeEndBoundary(content: string, end: number): number {
+  const clamped = Math.max(0, Math.min(content.length, Math.trunc(end)));
+  return splitsSurrogatePair(content, clamped) ? clamped - 1 : clamped;
+}
+/** Start boundary moved right when it splits a surrogate pair. */
+function safeStartBoundary(content: string, start: number): number {
+  const clamped = Math.max(0, Math.min(content.length, Math.trunc(start)));
+  return splitsSurrogatePair(content, clamped) ? clamped + 1 : clamped;
+}
+/** Slice a protected span, expanding one code unit outward if needed. */
+function sliceProtectedRange(content: string, start: number, end: number): string | null {
+  let safeStart = Math.max(0, Math.min(content.length, Math.trunc(start)));
+  let safeEnd = Math.max(0, Math.min(content.length, Math.trunc(end)));
+  if (splitsSurrogatePair(content, safeStart)) safeStart -= 1;
+  if (splitsSurrogatePair(content, safeEnd)) safeEnd += 1;
+  if (safeStart > safeEnd) return null;
+  const candidate = content.slice(safeStart, safeEnd);
+  return hasLoneSurrogate(candidate) ? null : candidate;
+}
+
+/**
+ * Shrink content to at most `targetLength` characters without cutting a
+ * verified citation quote or splitting UTF-16 surrogate pairs. Returns null
+ * when no valid trimmed representation exists (withhold the whole item).
+ * Trims tail then head around merged protected spans.
+ */
+function trimContentPreservingQuotes(
+  item: RecallItem,
+  content: string,
+  targetLength: number,
+): string | null {
+  const spans = verifiedCitationSpans(item, content);
+  if (spans.length === 0) {
+    if (!Number.isFinite(targetLength)) return hasLoneSurrogate(content) ? null : content;
+    const limit = Math.max(0, Math.min(content.length, Math.trunc(targetLength)));
+    if (limit >= content.length) return hasLoneSurrogate(content) ? null : content;
+    const candidate = content.slice(0, safeEndBoundary(content, limit));
+    return hasLoneSurrogate(candidate) ? null : candidate;
+  }
+  const firstStart = spans[0]!.start;
+  const lastEnd = spans[spans.length - 1]!.end;
+  const minimumLength = lastEnd - firstStart;
+  if (!Number.isFinite(targetLength) || targetLength <= minimumLength) {
+    const protectedSlice = sliceProtectedRange(content, firstStart, lastEnd);
+    if (protectedSlice === null) return null;
+    return protectedSlice;
+  }
+  const clampedTarget = Math.min(content.length, Math.max(0, Math.trunc(targetLength)));
+  if (clampedTarget >= content.length) return hasLoneSurrogate(content) ? null : content;
+  let start = 0;
+  let end = content.length;
+  let remove = content.length - clampedTarget;
+  const trimTail = Math.min(end - lastEnd, remove);
+  end -= trimTail;
+  remove -= trimTail;
+  if (remove > 0) {
+    start += Math.min(firstStart - start, remove);
+  }
+  // Snap both cut points to UTF-16 scalar boundaries without crossing the
+  // protected verified span window.
+  const snappedStart = safeStartBoundary(content, start);
+  start = snappedStart <= firstStart ? snappedStart : firstStart;
+  if (splitsSurrogatePair(content, start)) start -= 1;
+  const snappedEnd = safeEndBoundary(content, end);
+  end = snappedEnd >= lastEnd ? snappedEnd : lastEnd;
+  if (splitsSurrogatePair(content, end)) end += 1;
+  if (start > end) return null;
+  for (const span of spans) {
+    if (span.start < start || span.end > end) return null;
+  }
+  const candidate = content.slice(start, end);
+  return hasLoneSurrogate(candidate) ? null : candidate;
+}
+
 /**
  * Finalize a recall response from any route into the single authoritative
  * synchronized shape.
@@ -657,8 +811,16 @@ export function finalizeAnyRecallResponse(
         let longestIndex = -1;
         let longestLength = 0;
         for (let index = 0; index < candidate.length; index += 1) {
-          const content = String(candidate[index]?.content ?? "");
-          if (content.length > longestLength) {
+          const item = candidate[index]!;
+          const content = String(item.content ?? "");
+          const spans = verifiedCitationSpans(item, content);
+          const minimumLength =
+            spans.length > 0
+              ? spans[spans.length - 1]!.end - spans[0]!.start
+              : 0;
+          // Only choose a span whose content can still shrink without cutting
+          // a verified citation quote.
+          if (content.length > minimumLength && content.length > longestLength) {
             longestLength = content.length;
             longestIndex = index;
           }
@@ -671,16 +833,14 @@ export function finalizeAnyRecallResponse(
           current.content.length,
           Math.max(1, overTokens * 4),
         );
+        const nextContent = trimContentPreservingQuotes(
+          current,
+          current.content,
+          current.content.length - cutChars,
+        );
+        if (nextContent === null || nextContent === current.content) break;
         candidate = candidate.map((item, index) =>
-          index === longestIndex
-            ? {
-                ...item,
-                content: item.content.slice(
-                  0,
-                  item.content.length - cutChars,
-                ),
-              }
-            : item,
+          index === longestIndex ? { ...item, content: nextContent } : item,
         );
         candidateFence = renderAuthoritativeFence(
           candidate,

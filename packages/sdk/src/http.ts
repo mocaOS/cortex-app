@@ -19,6 +19,12 @@ import {
   parseContinuityCapabilitiesResponse,
 } from "./continuity.ts";
 import { resolveResolutionOutcome } from "./resolution.ts";
+import {
+  parseQuestionDefinePayload,
+  parseQuestionPreviewPayload,
+  parseQuestionViewPayload,
+  questionUnsupported,
+} from "./question.ts";
 import type {
   ApiKeyRecord,
   ApprovalResult,
@@ -61,10 +67,17 @@ import type {
   ImpactPreviewRequest,
   KnowledgePage,
   KnowledgePageFreshness,
+  LearningAppendResult,
+  LearningBatch,
+  LearningProfile,
+  LearningPromotionInput,
+  LearningPromotionResult,
   PrincipalKeypair,
   PruneExpiredOptions,
   PruneExpiredReport,
-  RecallResponse,
+  QuestionDefinition,
+  QuestionPreview,
+  QuestionView,
   ResolveConflictInput,
   ResolveConflictResult,
   ScopeConflictGroup,
@@ -97,6 +110,8 @@ import {
   type RevokeDecisionResult,
   type CommunitySearchOptions,
   type CompileSkillRequest,
+  type ConfigureLearningOptions,
+  type ConfigureLearningResult,
   type ConnectGitSourceInput,
   type ConnectGithubSourceInput,
   type ConnectorPluginDescriptor,
@@ -166,6 +181,7 @@ import {
   type ProfileOptions,
   type RecallInput,
   type RecallResolutionOutcome,
+  type RecallResponse,
   type RecordInput,
   type ResolutionRecallInput,
   type ReembedJobResponse,
@@ -192,6 +208,25 @@ import {
   type WorkOrderInput,
 } from "./types.ts";
 import { CortexProfileFacade } from "./facade.ts";
+import {
+  RECALL_RESTRICTION_ALIAS_KEYS,
+  missingRecallRestrictionFields,
+  normalizeRecallRestrictionFields,
+  recallClockProofMissing,
+  recallUnsupportedError,
+} from "./recall-restrictions.ts";
+import {
+  learningPromoteBody,
+  learningRequestBody,
+  learningUnsupported,
+  normalizeConfigureLearningOptions,
+  normalizeLearningBatch,
+  normalizeLearningProfile,
+  normalizeLearningPromotion,
+  parseAppendLearningPayload,
+  parseConfigureLearningPayload,
+  parsePromoteLearningPayload,
+} from "./learning.ts";
 
 /** Typed failure raised by the remote client. */
 export class CortexHttpError extends Error {
@@ -225,6 +260,36 @@ export class CortexHttpError extends Error {
   }
 }
 
+function assertNoFunctionRemoteOptions(
+  value: unknown,
+  skipTopKeys: readonly string[] = [],
+): void {
+  const seen = new WeakSet<object>();
+  const visit = (entry: unknown, path: string, depth: number): void => {
+    if (typeof entry === "function") {
+      throw new CortexError(
+        "unsupported_capability",
+        `option '${path}' is a local callback and cannot cross HTTP`,
+        { option: path, capability: "local_callback", transport: "http" },
+      );
+    }
+    if (entry === null || typeof entry !== "object") return;
+    if (seen.has(entry)) return;
+    seen.add(entry);
+    if (depth > 12) return;
+    if (Array.isArray(entry)) {
+      entry.forEach((item, index) => visit(item, `${path}[${index}]`, depth + 1));
+      return;
+    }
+    if (entry instanceof AbortSignal) return;
+    for (const [key, nested] of Object.entries(entry as Record<string, unknown>)) {
+      if (depth === 0 && skipTopKeys.includes(key)) continue;
+      visit(nested, path.length > 0 ? `${path}.${key}` : key, depth + 1);
+    }
+  };
+  visit(value, "", 0);
+}
+
 const DEFAULT_TIMEOUT_MS = 15_000;
 const DEFAULT_MAX_RETRIES = 2;
 const DEFAULT_RETRY_BASE_DELAY_MS = 100;
@@ -244,6 +309,166 @@ function asObject(value: unknown): Record<string, unknown> | undefined {
   return value !== null && typeof value === "object" && !Array.isArray(value)
     ? (value as Record<string, unknown>)
     : undefined;
+}
+
+function answerStringToken(value: unknown): boolean {
+  if (typeof value !== "string") return false;
+  const token = value.trim().toLowerCase();
+  return [
+    "answer", "answer@1", "cortex/answer@1", "sufficiency",
+    "remote_sufficiency", "remote-sufficiency",
+    "sufficiency_verifier", "remote_sufficiency_verifier",
+  ].includes(token);
+}
+
+function remoteSufficiencyAdvertised(record: Record<string, unknown>, depth = 0): boolean {
+  if (depth > 3) return false;
+  const direct = explicitBooleanField(record, ["remoteSufficiency", "remote_sufficiency"]);
+  if (direct !== undefined) return direct;
+  if (answerStringToken(record["schema"]) || answerStringToken(record["supportedSchema"])) {
+    return true;
+  }
+  for (const key of ["answer", "answers", "sufficiency"]) {
+    const value = record[key];
+    if (typeof value === "boolean") return value;
+    if (answerStringToken(value)) return true;
+    const nested = asObject(value);
+    if (nested === undefined) continue;
+    if (
+      answerStringToken(nested["schema"]) ||
+      answerStringToken(nested["supportedSchema"])
+    ) {
+      return true;
+    }
+    const supported = explicitBooleanField(nested, ["supported", "remote", "enabled", "active"]);
+    if (supported !== undefined) return supported;
+  }
+  for (const key of [
+    "supportedSchemas", "supported_schemas", "schemas",
+    "operations", "features", "capabilities",
+  ]) {
+    const value = record[key];
+    if (answerStringToken(value) || (Array.isArray(value) && value.some(answerStringToken))) {
+      return true;
+    }
+    const nested = asObject(value);
+    if (nested === undefined) continue;
+    for (const [operation, flag] of Object.entries(nested)) {
+      const name = operation.toLowerCase();
+      if (
+        name !== "answer" && name !== "answers" && name !== "answersession" &&
+        name !== "sufficiency" && name !== "remotesufficiency" && name !== "remote_sufficiency"
+      ) {
+        continue;
+      }
+      if (typeof flag === "boolean") return flag;
+      if (answerStringToken(flag)) return true;
+      const flagObject = asObject(flag);
+      if (flagObject === undefined) continue;
+      const supported = explicitBooleanField(flagObject, ["supported", "remote", "enabled", "active"]);
+      if (supported !== undefined) return supported;
+    }
+  }
+  for (const key of ["answer", "answers", "sufficiency", "learning", "capabilities"]) {
+    const nested = asObject(record[key]);
+    if (nested !== undefined && remoteSufficiencyAdvertised(nested, depth + 1)) return true;
+  }
+  return false;
+}
+
+function normalizeAnswerTransportMode(value: unknown): "local" | "remote" | undefined {
+  if (typeof value !== "string") return undefined;
+  const mode = value.trim().toLowerCase();
+  if (
+    mode === "local" ||
+    mode === "embedded" ||
+    mode === "in-process" ||
+    mode === "in_process" ||
+    mode === "offline"
+  ) {
+    return "local";
+  }
+  if (mode === "http" || mode === "remote" || mode === "daemon" || mode === "network") {
+    return "remote";
+  }
+  return undefined;
+}
+
+function localAnswerTransport(
+  record: Record<string, unknown>,
+  depth = 0,
+): boolean | undefined {
+  if (depth > 3) return undefined;
+  for (const key of ["mode", "transport", "clientMode", "effectiveMode"]) {
+    const mode = normalizeAnswerTransportMode(record[key]);
+    if (mode === "local") return true;
+    if (mode === "remote") return false;
+  }
+  for (const key of ["local", "embedded", "inProcess", "in_process"]) {
+    const value = record[key];
+    if (typeof value === "boolean") return value;
+  }
+  for (const key of ["capabilities", "client", "transport", "modes", "answerModes"]) {
+    const nested = asObject(record[key]);
+    if (nested === undefined) continue;
+    const declared = localAnswerTransport(nested, depth + 1);
+    if (declared !== undefined) return declared;
+  }
+  return undefined;
+}
+
+function explicitBooleanField(
+  record: Record<string, unknown>,
+  keys: readonly string[],
+  depth = 0,
+): boolean | undefined {
+  if (depth > 3) return undefined;
+  for (const key of keys) {
+    const value = record[key];
+    if (typeof value === "boolean") return value;
+  }
+  for (const container of [
+    "capabilities", "answer", "answers", "client", "sufficiency", "modes", "answerModes",
+  ]) {
+    const nested = asObject(record[container]);
+    if (nested === undefined) continue;
+    const found = explicitBooleanField(nested, keys, depth + 1);
+    if (found !== undefined) return found;
+  }
+  return undefined;
+}
+
+/**
+ * Negotiate effective answer capabilities: local extractive always works,
+ * remote sufficiency requires explicit advertisement, and local verifier
+ * callbacks are allowed only on a local/embedded (never HTTP) transport.
+ */
+export function resolveAnswerCapabilities(capabilities: unknown): {
+  localExtractive: true;
+  remoteSufficiency: boolean;
+  localVerifierAllowed: boolean;
+} {
+  const record = asObject(capabilities);
+  if (record === undefined) {
+    return {
+      localExtractive: true,
+      remoteSufficiency: false,
+      localVerifierAllowed: false,
+    };
+  }
+  const remoteSufficiency = remoteSufficiencyAdvertised(record);
+  const localTransport = localAnswerTransport(record);
+  const declaredAllowed = explicitBooleanField(record, [
+    "localVerifierAllowed",
+    "local_verifier_allowed",
+    "localVerifier",
+    "local_verifier",
+    "sufficiencyVerifier",
+    "sufficiency_verifier",
+  ]);
+  const localVerifierAllowed =
+    localTransport === false ? false : (declaredAllowed ?? localTransport === true);
+  return { localExtractive: true, remoteSufficiency, localVerifierAllowed };
 }
 
 function parseJsonObjectText(text: string | undefined): Record<string, unknown> | undefined {
@@ -1142,6 +1367,18 @@ function daemonJobViewFrom(value: unknown): DaemonJobView | undefined {
   if (finishedAt !== undefined) view.finishedAt = finishedAt;
   if (typeof obj.durable === "boolean") view.durable = obj.durable;
   if (typeof obj.live === "boolean") view.live = obj.live;
+  const updatedAt = numberField(obj.updatedAt);
+  if (updatedAt !== undefined) view.updatedAt = updatedAt;
+  const leaseExpiresAt = numberField(obj.leaseExpiresAt);
+  if (leaseExpiresAt !== undefined) view.leaseExpiresAt = leaseExpiresAt;
+  const generation = numberField(obj.generation);
+  if (generation !== undefined) view.generation = generation;
+  const attempt = numberField(obj.attempt);
+  if (attempt !== undefined) view.attempt = attempt;
+  const nextEligibleAt = numberField(obj.nextEligibleAt);
+  if (nextEligibleAt !== undefined) view.nextEligibleAt = nextEligibleAt;
+  const failureCode = firstString(obj.failureCode);
+  if (failureCode !== undefined) view.failureCode = failureCode;
   return view;
 }
 
@@ -1537,6 +1774,62 @@ export class CortexHttpClient implements CortexClientInterface {
   async recall(request: ResolutionRecallInput): Promise<RecallResolutionOutcome>;
   async recall(request: RecallInput): Promise<RecallResponse>;
   async recall(request: RecallInput): Promise<RecallResolutionOutcome> {
+    const allowedRecallKeys = new Set([
+      "scopeId", "scopeIds", "query", "k", "maxTokens", "minStanding",
+      "includeHistory", "asOfValid", "asOfRecorded", "embedderId", "minRelevance",
+      "rerank", "recognitionMemory", "useDecomposer", "fullContent",
+      "useRecognitionFilter", "ablation", "routerTau", "evidenceBudget",
+      "conformalAlpha", "conformalCalibration", "recordTrace", "evidenceOnly",
+      "includeNeighbors", "explain", "dedupCosineThreshold", "sourceFilter",
+      "labels", "referenceTime", "timeZone", "eventInterval", "pageSlug",
+      "sourceContextTokens", "resolution", "budget", "deadlineMs", "signal",
+      "sourcePrefix", "includeSourcePrefixes", "excludeSourcePrefixes",
+      "include_source_prefixes", "exclude_source_prefixes",
+      ...RECALL_RESTRICTION_ALIAS_KEYS,
+    ]);
+    const requestRecord = request as unknown as Record<string, unknown>;
+    if (
+      Object.prototype.hasOwnProperty.call(requestRecord, "sufficiencyVerifier") ||
+      Object.prototype.hasOwnProperty.call(requestRecord, "sufficiency_verifier") ||
+      requestRecord["sufficiencyVerifier"] !== undefined ||
+      requestRecord["sufficiency_verifier"] !== undefined
+    ) {
+      const option = Object.prototype.hasOwnProperty.call(requestRecord, "sufficiencyVerifier")
+        ? "sufficiencyVerifier"
+        : requestRecord["sufficiencyVerifier"] !== undefined
+          ? "sufficiencyVerifier"
+          : "sufficiency_verifier";
+      throw new CortexError(
+        "unsupported_capability",
+        "sufficiencyVerifier is a local-only callback and cannot cross HTTP",
+        { option, capability: "local_sufficiency_verifier", transport: "http" },
+      );
+    }
+    assertNoFunctionRemoteOptions(requestRecord, ["signal"]);
+    for (const key of Object.keys(requestRecord)) {
+      if (!allowedRecallKeys.has(key)) {
+        throw new CortexError("invalid_request", `unsupported recall option '${key}'`, {
+          option: key,
+        });
+      }
+    }
+    const normalizedRestrictions = normalizeRecallRestrictionFields(requestRecord);
+    const restrictionValues = normalizedRestrictions.fields;
+    const sourceFilter = request.sourceFilter;
+    const sourceAliases = request as RecallInput & {
+      include_source_prefixes?: readonly string[];
+      exclude_source_prefixes?: readonly string[];
+    };
+    const includeSourcePrefixes = sourcePrefixList([
+      ...(request.includeSourcePrefixes ?? []),
+      ...(sourceAliases.include_source_prefixes ?? []),
+      ...(sourceFilter?.include ?? []),
+    ]);
+    const excludeSourcePrefixes = sourcePrefixList([
+      ...(request.excludeSourcePrefixes ?? []),
+      ...(sourceAliases.exclude_source_prefixes ?? []),
+      ...(sourceFilter?.exclude ?? []),
+    ]);
     const body = withoutUndefined({
       ...this.recallScopeFields(request),
       query: request.query,
@@ -1545,7 +1838,13 @@ export class CortexHttpClient implements CortexClientInterface {
       min_standing: request.minStanding,
       include_history: request.includeHistory,
       as_of_valid: request.asOfValid,
-      as_of_recorded: request.asOfRecorded,
+      as_of_recorded: restrictionValues.asOfRecorded,
+      page_slug: restrictionValues.pageSlug,
+      reference_time: restrictionValues.referenceTime,
+      time_zone: restrictionValues.timeZone,
+      event_interval: restrictionValues.eventInterval,
+      labels: restrictionValues.labels,
+      source_context_tokens: restrictionValues.sourceContextTokens,
       embedder_id: request.embedderId,
       min_relevance: request.minRelevance,
       rerank: request.rerank,
@@ -1554,8 +1853,8 @@ export class CortexHttpClient implements CortexClientInterface {
       explain: request.explain,
       ablation: request.ablation,
       sourcePrefix: request.sourcePrefix,
-      includeSourcePrefixes: sourcePrefixList(request.includeSourcePrefixes),
-      excludeSourcePrefixes: sourcePrefixList(request.excludeSourcePrefixes),
+      includeSourcePrefixes,
+      excludeSourcePrefixes,
       resolution: request.resolution,
       budget: request.budget,
       deadline_ms: request.deadlineMs,
@@ -1568,13 +1867,55 @@ export class CortexHttpClient implements CortexClientInterface {
       request.signal,
     );
     const response = unwrapOne<RecallResponse>(payload, ["recall", "result"]);
-    if (request.resolution === undefined) return response;
+    const restrictionFields = normalizedRestrictions.requested;
+    const missingFields = missingRecallRestrictionFields(restrictionFields, response);
+    if (missingFields.length > 0) {
+      const resolutionProvesClock =
+        request.resolution !== undefined &&
+        missingFields.every((field) => field === "asOfRecorded");
+      if (!resolutionProvesClock) {
+        throw recallUnsupportedError(restrictionFields, missingFields);
+      }
+    }
+    if (request.resolution === undefined) {
+      if (
+        restrictionFields.length > 0 &&
+        recallClockProofMissing(
+          {
+            ...(request.asOfValid !== undefined ? { asOfValid: request.asOfValid } : {}),
+            ...(restrictionValues.asOfRecorded !== undefined
+              ? { asOfRecorded: restrictionValues.asOfRecorded }
+              : {}),
+            ...(restrictionValues.referenceTime !== undefined
+              ? { referenceTime: restrictionValues.referenceTime }
+              : {}),
+            ...(restrictionValues.timeZone !== undefined
+              ? { timeZone: restrictionValues.timeZone }
+              : {}),
+            ...(restrictionValues.eventInterval !== undefined
+              ? { eventInterval: restrictionValues.eventInterval }
+              : {}),
+          },
+          response,
+        )
+      ) {
+        throw new CortexError(
+          "recall.unsupported",
+          "recall endpoint did not acknowledge the requested clock interpretation",
+          { clockProof: true, fields: restrictionFields },
+        );
+      }
+      return response;
+    }
     // A legacy daemon ignores the extension and returns ordinary recall (even
-    // with `status: "ok"`). Never mistake that payload for a verified answer.
+    // with `status: "ok"`). Never mistake that payload for a verified answer;
+    // the validated resolution envelope must also pin the requested clock.
     const outcome = resolveResolutionOutcome(response, {
       resolution: request.resolution,
       ...(request.asOfValid !== undefined ? { asOfValid: request.asOfValid } : {}),
-      ...(request.asOfRecorded !== undefined ? { asOfRecorded: request.asOfRecorded } : {}),
+      ...(restrictionValues.asOfRecorded !== undefined
+        ? { asOfRecorded: restrictionValues.asOfRecorded }
+        : {}),
       ...(request.scopeId !== undefined ? { scopeId: request.scopeId } : {}),
       ...(request.scopeIds !== undefined ? { scopeIds: request.scopeIds } : {}),
       ...(this.strictResolutionQuoteMinimization ? { strictMinimization: true } : {}),
@@ -2609,17 +2950,77 @@ export class CortexHttpClient implements CortexClientInterface {
     return unwrapOne<WorkOrder>(payload, ["workOrder", "work_order", "result"]);
   }
 
+  private workOrderGenerationArg(
+    signerOrGeneration?: PrincipalKeypair | number,
+    generation?: number,
+  ): number | undefined {
+    return typeof signerOrGeneration === "number"
+      ? generation ?? signerOrGeneration
+      : generation;
+  }
+
+  async releaseWorkOrder(
+    workOrderId: string,
+    signerOrGeneration?: PrincipalKeypair | number,
+    generation?: number,
+  ): Promise<WorkOrder> {
+    const body = withoutUndefined({
+      action: "release",
+      scope: this.defaultScopeId,
+      work_order_id: workOrderId,
+      generation: this.workOrderGenerationArg(signerOrGeneration, generation),
+    });
+    const payload = await this.request<unknown>("POST", "/v1/work", body);
+    return unwrapOne<WorkOrder>(payload, ["workOrder", "work_order", "result"]);
+  }
+
+  async cancelWorkOrder(
+    workOrderId: string,
+    signerOrGeneration?: PrincipalKeypair | number,
+    generation?: number,
+  ): Promise<WorkOrder> {
+    const body = withoutUndefined({
+      action: "cancel",
+      scope: this.defaultScopeId,
+      work_order_id: workOrderId,
+      generation: this.workOrderGenerationArg(signerOrGeneration, generation),
+    });
+    const payload = await this.request<unknown>("POST", "/v1/work", body);
+    return unwrapOne<WorkOrder>(payload, ["workOrder", "work_order", "result"]);
+  }
+
+  async failWorkOrder(
+    workOrderId: string,
+    code: string,
+    retryable: boolean,
+    signerOrGeneration?: PrincipalKeypair | number,
+    generation?: number,
+  ): Promise<WorkOrder> {
+    const body = withoutUndefined({
+      action: "fail",
+      scope: this.defaultScopeId,
+      work_order_id: workOrderId,
+      code,
+      retryable,
+      generation: this.workOrderGenerationArg(signerOrGeneration, generation),
+    });
+    const payload = await this.request<unknown>("POST", "/v1/work", body);
+    return unwrapOne<WorkOrder>(payload, ["workOrder", "work_order", "result"]);
+  }
+
   async submitWorkOrder(
     workOrderId: string,
     result: Record<string, unknown> = {},
-    _signer?: PrincipalKeypair,
+    signerOrGeneration?: PrincipalKeypair | number,
+    generation?: number,
   ): Promise<WorkOrder> {
-    const body = {
+    const body = withoutUndefined({
       action: "submit",
       scope: this.defaultScopeId,
       work_order_id: workOrderId,
       result,
-    };
+      generation: this.workOrderGenerationArg(signerOrGeneration, generation),
+    });
     const payload = await this.request<unknown>("POST", "/v1/work", body);
     return unwrapOne<WorkOrder>(payload, ["workOrder", "work_order", "result"]);
   }
@@ -3087,6 +3488,161 @@ export class CortexHttpClient implements CortexClientInterface {
     return unwrapOne<KnowledgePageFreshness>(payload, ["freshness", "result"]);
   }
 
+  // ---- maintained questions (Spec 27 §92) ----
+
+  /** `POST /v1/pages` with a question definition — resolves `{ revision }`. */
+  async defineQuestion(
+    def: QuestionDefinition,
+    _signer?: PrincipalKeypair,
+  ): Promise<{ revision: string }> {
+    const scopeId = this.writeScope(def.scopeId, "defineQuestion");
+    const body = {
+      scopeId,
+      question: { ...def, scopeId },
+    };
+    const payload = await this.questionRequest("defineQuestion", () =>
+      this.request<unknown>("POST", "/v1/pages", body),
+    );
+    return parseQuestionDefinePayload(payload, "defineQuestion");
+  }
+
+  /** `GET /v1/pages/:slug?scope=` — read the current revisioned question view. */
+  async readQuestion(scopeId: string, slug: string): Promise<QuestionView> {
+    const query = queryString({ scope: scopeId ?? this.defaultScopeId });
+    const payload = await this.questionRequest("readQuestion", () =>
+      this.request<unknown>(
+        "GET",
+        `/v1/pages/${encodeURIComponent(slug)}${query}`,
+      ),
+    );
+    return parseQuestionViewPayload(payload, "readQuestion");
+  }
+
+  /** `GET /v1/pages/:slug/preview?scope=` — preview changed keys with zero writes. */
+  async previewQuestion(scopeId: string, slug: string): Promise<QuestionPreview> {
+    const query = queryString({ scope: scopeId ?? this.defaultScopeId });
+    const payload = await this.questionRequest("previewQuestion", () =>
+      this.request<unknown>(
+        "GET",
+        `/v1/pages/${encodeURIComponent(slug)}/preview${query}`,
+      ),
+    );
+    return parseQuestionPreviewPayload(payload, "previewQuestion");
+  }
+
+  /** `POST /v1/pages/:slug/refresh` — guarded refresh against `expectedRevision`. */
+  async refreshQuestion(
+    scopeId: string,
+    slug: string,
+    expectedRevision: string,
+    _signer?: PrincipalKeypair,
+  ): Promise<QuestionView> {
+    const body = {
+      scopeId: this.writeScope(scopeId, "refreshQuestion"),
+      expectedRevision,
+    };
+    const payload = await this.questionRequest("refreshQuestion", () =>
+      this.request<unknown>(
+        "POST",
+        `/v1/pages/${encodeURIComponent(slug)}/refresh`,
+        body,
+      ),
+    );
+    return parseQuestionViewPayload(payload, "refreshQuestion");
+  }
+
+  // ---- continuous-learning profile, events and promotion (Spec 28 §3A) ----
+
+  /** Preview (`dryRun`) or apply one scope learning profile through Core compare-and-set. */
+  async configureLearning(
+    scopeId: string,
+    profile: LearningProfile,
+    options: ConfigureLearningOptions = {},
+  ): Promise<ConfigureLearningResult> {
+    const scope = this.writeScope(scopeId, "configureLearning");
+    const opts = normalizeConfigureLearningOptions(options);
+    const normalizedProfile = normalizeLearningProfile(profile);
+    const body = withoutUndefined({
+      learning_profile: normalizedProfile,
+      ...(opts.dryRun === true ? { dry_run: true } : {}),
+      ...(opts.expectedRevision !== undefined
+        ? { expected_revision: opts.expectedRevision }
+        : {}),
+    });
+    let payload: unknown;
+    try {
+      payload = await this.request<unknown>(
+        "PATCH",
+        `/v1/scopes/${encodeURIComponent(scope)}`,
+        body,
+      );
+    } catch (error) {
+      if (
+        error instanceof CortexHttpError &&
+        (error.status === 404 ||
+          error.status === 405 ||
+          error.status === 501 ||
+          (error.status === 400 && (error.detail ?? "").includes("learning_profile")))
+      ) {
+        throw learningUnsupported("configureLearning", {
+          status: error.status,
+          code: error.code,
+          path: error.path,
+        });
+      }
+      throw error;
+    }
+    return parseConfigureLearningPayload(payload, "configureLearning", opts.dryRun === true);
+  }
+
+  /** Append one bounded final-turn batch to the staged learning event stream. */
+  async appendLearningEvents(input: LearningBatch): Promise<LearningAppendResult> {
+    const normalized = normalizeLearningBatch(input);
+    const scope = this.writeScope(normalized.scopeId, "appendLearningEvents");
+    const body = learningRequestBody({ ...normalized, scopeId: scope });
+    let payload: unknown;
+    try {
+      payload = await this.request<unknown>("POST", "/v1/continuity/events", body);
+    } catch (error) {
+      if (
+        error instanceof CortexHttpError &&
+        (error.status === 404 || error.status === 405 || error.status === 501)
+      ) {
+        throw learningUnsupported("appendLearningEvents", {
+          status: error.status,
+          code: error.code,
+          path: error.path,
+        });
+      }
+      throw error;
+    }
+    return parseAppendLearningPayload(payload);
+  }
+
+  /** Explicitly promote one staged learning event to evidence and work intent. */
+  async promoteLearningEvent(input: LearningPromotionInput): Promise<LearningPromotionResult> {
+    const normalized = normalizeLearningPromotion(input);
+    const scope = this.writeScope(normalized.scopeId, "promoteLearningEvent");
+    const body = learningPromoteBody({ ...normalized, scopeId: scope });
+    let payload: unknown;
+    try {
+      payload = await this.request<unknown>("POST", "/v1/continuity/promote", body);
+    } catch (error) {
+      if (
+        error instanceof CortexHttpError &&
+        (error.status === 404 || error.status === 405 || error.status === 501)
+      ) {
+        throw learningUnsupported("promoteLearningEvent", {
+          status: error.status,
+          code: error.code,
+          path: error.path,
+        });
+      }
+      throw error;
+    }
+    return parsePromoteLearningPayload(payload);
+  }
+
   /** `GET /v1/skills/compile?...` — compile the scope graph into a `SKILL.md` artifact. */
   async compileSkill(options: CompileSkillRequest): Promise<CompiledSkillArtifact> {
     // `claimKeys` is emitted as repeated `claimKey=<k>` entries, matching the
@@ -3389,6 +3945,72 @@ export class CortexHttpClient implements CortexClientInterface {
     return resolved.kind === "single" ? resolved.scopeId : ALL_SCOPES_WILDCARD;
   }
 
+  /**
+   * Run one maintained-question request. A responder without the extension
+   * (missing route or a legacy page-shaped answer) becomes explicit typed
+   * `question.unsupported`; genuine question errors keep their server code.
+   */
+  private async questionRequest<T>(operation: string, run: () => Promise<T>): Promise<T> {
+    try {
+      return await run();
+    } catch (error) {
+      if (error instanceof CortexHttpError) {
+        let detailCode: string | undefined;
+        if (typeof error.detail === "string" && error.detail.length > 0) {
+          try {
+            const parsed = JSON.parse(error.detail) as { code?: unknown };
+            if (typeof parsed.code === "string" && parsed.code.length > 0) {
+              detailCode = parsed.code;
+            }
+          } catch {
+            /* keep the generic transport code */
+          }
+        }
+        const code = error.code.startsWith("question.")
+          ? error.code
+          : detailCode ?? error.code;
+        if (
+          operation === "readQuestion" &&
+          error.status === 404 &&
+          (code === "page.not_found" || code === "question.not_found")
+        ) {
+          throw new CortexError("question.not_found", "learning question was not found", {
+            operation,
+            status: error.status,
+          });
+        }
+        if (
+          (error.status === 404 || error.status === 405 || error.status === 501) &&
+          !code.startsWith("question.")
+        ) {
+          throw questionUnsupported(operation, {
+            status: error.status,
+            code,
+            path: error.path,
+          });
+        }
+        if (operation === "defineQuestion" && error.status === 400 && code.startsWith("page.")) {
+          throw questionUnsupported(operation, {
+            status: error.status,
+            code,
+            path: error.path,
+          });
+        }
+        if (code.startsWith("question.") && code !== error.code) {
+          throw new CortexHttpError(error.message, {
+            code,
+            method: error.method,
+            path: error.path,
+            status: error.status,
+            detail: error.detail,
+            retryable: error.retryable,
+          });
+        }
+      }
+      throw error;
+    }
+  }
+
   // ---- transport ----
 
   private async request<T>(
@@ -3398,11 +4020,51 @@ export class CortexHttpClient implements CortexClientInterface {
     extraHeaders?: Record<string, string>,
     signal?: AbortSignal,
   ): Promise<T> {
+    if (body !== undefined && !isFormData(body)) {
+      assertNoFunctionRemoteOptions(body as Record<string, unknown>);
+    }
+    const abortedError = (): CortexHttpError =>
+      new CortexHttpError(`Cortex ${method} ${path} was aborted`, {
+        code: "aborted",
+        method,
+        path,
+        retryable: false,
+      });
+    const timeoutError = (): CortexHttpError =>
+      new CortexHttpError(`Cortex ${method} ${path} timed out after ${this.timeoutMs}ms`, {
+        code: "timeout",
+        method,
+        path,
+        retryable: false,
+      });
+    const deadlineAt = Date.now() + this.timeoutMs;
     let lastError: CortexHttpError | undefined;
     for (let attempt = 0; attempt <= this.maxRetries; attempt += 1) {
-      if (attempt > 0) await delay(this.retryBaseDelayMs * 2 ** (attempt - 1));
+      if (signal?.aborted) throw abortedError();
+      if (attempt > 0) {
+        const backoff = this.retryBaseDelayMs * 2 ** (attempt - 1);
+        const remaining = deadlineAt - Date.now();
+        if (remaining <= 0) throw timeoutError();
+        if (backoff >= remaining) {
+          try {
+            await abortableDelay(remaining, signal, `Cortex ${method} ${path}`);
+          } catch (error) {
+            if (error instanceof CortexError && error.code === "aborted") throw abortedError();
+            throw error;
+          }
+          throw timeoutError();
+        }
+        try {
+          await abortableDelay(backoff, signal, `Cortex ${method} ${path}`);
+        } catch (error) {
+          if (error instanceof CortexError && error.code === "aborted") throw abortedError();
+          throw error;
+        }
+      }
+      const remaining = deadlineAt - Date.now();
+      if (remaining <= 0) throw timeoutError();
       try {
-        return await this.attempt<T>(method, path, body, extraHeaders, signal);
+        return await this.attempt<T>(method, path, body, extraHeaders, signal, remaining);
       } catch (error) {
         const httpError =
           error instanceof CortexHttpError
@@ -3413,6 +4075,7 @@ export class CortexHttpClient implements CortexClientInterface {
                 path,
                 cause: error,
               });
+        if (httpError.code === "aborted" || httpError.code === "timeout") throw httpError;
         if (!httpError.retryable || attempt === this.maxRetries) throw httpError;
         lastError = httpError;
       }
@@ -3429,29 +4092,55 @@ export class CortexHttpClient implements CortexClientInterface {
     body?: Record<string, unknown> | FormData,
     extraHeaders?: Record<string, string>,
     callerSignal?: AbortSignal,
+    timeoutMs: number = this.timeoutMs,
   ): Promise<T> {
     const url = `${this.baseUrl}${path}`;
     const controller = new AbortController();
-    const onCallerAbort = (): void => controller.abort();
-    if (callerSignal !== undefined) {
-      if (callerSignal.aborted) controller.abort();
-      else callerSignal.addEventListener("abort", onCallerAbort, { once: true });
-    }
+    let timedOut = false;
+    let abortedByCaller = false;
+    const abortedError = (): CortexHttpError =>
+      new CortexHttpError(`Cortex ${method} ${path} was aborted`, {
+        code: "aborted",
+        method,
+        path,
+        retryable: false,
+      });
+    const timeoutError = (): CortexHttpError =>
+      new CortexHttpError(`Cortex ${method} ${path} timed out after ${this.timeoutMs}ms`, {
+        code: "timeout",
+        method,
+        path,
+        retryable: false,
+      });
+
     let timeoutHandle: ReturnType<typeof setTimeout> | undefined;
     const timeout = new Promise<never>((_resolve, reject) => {
       timeoutHandle = setTimeout(() => {
+        timedOut = true;
         controller.abort();
-        reject(
-          new CortexHttpError(`Cortex ${method} ${path} timed out after ${this.timeoutMs}ms`, {
-            code: "timeout",
-            method,
-            path,
-          }),
-        );
-      }, this.timeoutMs);
+        reject(timeoutError());
+      }, Math.max(0, timeoutMs));
     });
+    let rejectAbortPromise: ((reason: unknown) => void) | undefined;
+    const abortPromise = new Promise<never>((_resolve, reject) => {
+      rejectAbortPromise = reject;
+    });
+    let callerListenerAdded = false;
+    const onCallerAbort = (): void => {
+      abortedByCaller = true;
+      controller.abort();
+      rejectAbortPromise?.(abortedError());
+    };
+    if (callerSignal !== undefined) {
+      if (callerSignal.aborted) onCallerAbort();
+      else {
+        callerSignal.addEventListener("abort", onCallerAbort, { once: true });
+        callerListenerAdded = true;
+      }
+    }
 
     let response: Response;
+    let text: string;
     try {
       // A multipart body keeps `fetch` in charge of the Content-Type header, so
       // the boundary matches the bytes it actually encoded.
@@ -3464,22 +4153,30 @@ export class CortexHttpClient implements CortexClientInterface {
         signal: controller.signal,
       };
       if (body !== undefined) init.body = form ? body : JSON.stringify(body);
-      response = await Promise.race([this.fetchImpl(url, init), timeout]);
+      response = await Promise.race([
+        this.fetchImpl(url, init),
+        timeout,
+        abortPromise,
+      ]);
+      // The deadline and caller cancellation stay active until the whole body
+      // has been consumed, not only until response headers arrive.
+      text = await Promise.race([response.text(), timeout, abortPromise]);
     } catch (error) {
       if (error instanceof CortexHttpError) throw error;
+      if (abortedByCaller || callerSignal?.aborted) throw abortedError();
+      if (timedOut) throw timeoutError();
       throw new CortexHttpError(`Cortex ${method} ${path} unreachable`, {
-        code: controller.signal.aborted ? "timeout" : "network_error",
+        code: "network_error",
         method,
         path,
-        retryable: !controller.signal.aborted,
+        retryable: true,
         cause: error,
       });
     } finally {
       if (timeoutHandle !== undefined) clearTimeout(timeoutHandle);
-      callerSignal?.removeEventListener("abort", onCallerAbort);
+      if (callerListenerAdded) callerSignal?.removeEventListener("abort", onCallerAbort);
     }
 
-    const text = await response.text();
     if (response.status >= 500) {
       throw new CortexHttpError(`Cortex ${method} ${path} returned HTTP ${response.status}`, {
         code: "server_error",
@@ -3492,10 +4189,27 @@ export class CortexHttpClient implements CortexClientInterface {
     }
     if (!response.ok) {
       let code = "http_error";
-      if (path.startsWith("/v1/impact/") || path.startsWith("/v1/continuity/")) {
+      if (
+        path.startsWith("/v1/impact/") ||
+        path.startsWith("/v1/continuity/") ||
+        path.startsWith("/v1/pages") ||
+        path.startsWith("/v1/scopes/")
+      ) {
         try {
           const parsed = JSON.parse(text) as { code?: unknown; statusKey?: unknown };
-          if (typeof parsed.code === "string" && parsed.code.length > 0) code = parsed.code;
+          if (typeof parsed.code === "string" && parsed.code.length > 0) {
+            const serverCode = parsed.code;
+            if (
+              path.startsWith("/v1/impact/") ||
+              path.startsWith("/v1/continuity/") ||
+              serverCode.startsWith("question.") ||
+              (path.startsWith("/v1/scopes/") &&
+                (serverCode === "scope.revision_conflict" ||
+                  serverCode.startsWith("learning.")))
+            ) {
+              code = serverCode;
+            }
+          }
         } catch {
           /* keep the generic HTTP error code */
         }

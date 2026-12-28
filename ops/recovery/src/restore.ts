@@ -39,17 +39,29 @@ import {
   type BackupCounts,
   type BackupManifest,
 } from "./backup.ts";
+import {
+  readLearningParityCounts,
+  verifyDerivedRestoreParity,
+  type DerivedRestoreParityResult,
+} from "./p97-derived-parity.ts";
 
 export interface RestoreOptions {
   /** Overwrite a non-empty target directory. Default: refuse. */
   force?: boolean;
   /** Run the rebuild-from-evidence cross-check after the audit replay. Default: true. */
   rebuild?: boolean;
+  /** Derived tables whose counts may legitimately rebuild after restore. */
+  disposableTables?: readonly string[];
+  /** Tombstone ids created after the backup snapshot. */
+  laterTombstoneIds?: readonly string[];
+  /** Ids active in the restored snapshot for tombstone reconciliation. */
+  restoredActiveIds?: readonly string[];
 }
 
 export interface RestoreVerification {
   verifyAuditChain: VerifyAuditResult;
   counts: BackupCounts;
+  derivedParity?: DerivedRestoreParityResult;
   rebuild?: RebuildResult;
   postRebuild?: VerifyAuditResult;
 }
@@ -269,6 +281,33 @@ export async function restoreBackup(
       verifyAuditChain: chain,
       counts: snapshot.counts,
     };
+    if (manifest.learningCounts !== undefined) {
+      const parity = verifyDerivedRestoreParity(
+        manifest.learningCounts,
+        readLearningParityCounts(engine.db),
+        {
+          ...(options.disposableTables !== undefined
+            ? { disposableTables: options.disposableTables }
+            : {}),
+          ...(options.laterTombstoneIds !== undefined
+            ? { laterTombstoneIds: options.laterTombstoneIds }
+            : {}),
+          ...(options.restoredActiveIds !== undefined
+            ? { restoredActiveIds: options.restoredActiveIds }
+            : {}),
+        },
+      );
+      verification.derivedParity = parity;
+      if (!parity.ok) {
+        throw new RestoreError(
+          "restore.parity_failed",
+          `restored learning state failed parity check: ${[
+            ...parity.mismatches,
+            ...parity.resurrectedTombstones.map((id) => `resurrected tombstone ${id}`),
+          ].join("; ")}`,
+        );
+      }
+    }
     if (options.rebuild !== false) {
       verification.rebuild = await engine.rebuildFromEvidence();
       verification.postRebuild =
@@ -286,6 +325,34 @@ export async function restoreBackup(
       }
       if (verification.rebuild.auditHash.length === 0) {
         throw new RestoreError("restore.rebuild_invalid", "rebuild did not append an audit entry");
+      }
+      if (manifest.learningCounts !== undefined) {
+        const postParity = verifyDerivedRestoreParity(
+          manifest.learningCounts,
+          readLearningParityCounts(engine.db),
+          {
+            disposableTables: [
+              ...(options.disposableTables ?? []),
+              "p65_living_pages",
+            ],
+            ...(options.laterTombstoneIds !== undefined
+              ? { laterTombstoneIds: options.laterTombstoneIds }
+              : {}),
+            ...(options.restoredActiveIds !== undefined
+              ? { restoredActiveIds: options.restoredActiveIds }
+              : {}),
+          },
+        );
+        verification.derivedParity = postParity;
+        if (!postParity.ok) {
+          throw new RestoreError(
+            "restore.parity_failed",
+            `learning parity failed after rebuild: ${[
+              ...postParity.mismatches,
+              ...postParity.resurrectedTombstones.map((id) => `resurrected tombstone ${id}`),
+            ].join("; ")}`,
+          );
+        }
       }
     }
     return { targetDir: target, manifest, verification, plan };

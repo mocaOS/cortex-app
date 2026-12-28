@@ -41,10 +41,12 @@ from .client import (
     CortexError,
     _structured_error,
 )
+from .restrictions import UNSET
 from .profile import (
     CortexProfile,
     MAX_QUOTE_LENGTH,
     RESERVED_METADATA_KEYS,
+    _profile_restriction_kwargs,
     as_profile,
     normalize_recall,
     recall_for_tool,
@@ -608,6 +610,68 @@ class AsyncCortexClient:
         )
         return ForgetResultModel.from_dict(payload)
 
+    # -- learning profile and staged events ---------------------------------
+
+    async def aconfigure_learning(
+        self,
+        scope_id: Any = None,
+        profile: Optional[Mapping[str, Any]] = None,
+        *,
+        dry_run: Optional[bool] = None,
+        expected_revision: Optional[str] = None,
+        **kwargs: Any,
+    ) -> Dict[str, Any]:
+        return await asyncio.to_thread(
+            self._client.configure_learning,
+            scope_id,
+            profile,
+            dry_run=dry_run,
+            expected_revision=expected_revision,
+            **kwargs,
+        )
+
+    async def aappend_learning_events(
+        self,
+        scope_id: Any = None,
+        events: Any = None,
+        session_id: Any = None,
+        *,
+        consent: Optional[bool] = None,
+        purpose: Optional[str] = None,
+        **kwargs: Any,
+    ) -> Dict[str, Any]:
+        return await asyncio.to_thread(
+            self._client.append_learning_events,
+            scope_id,
+            events,
+            session_id,
+            consent=consent,
+            purpose=purpose,
+            **kwargs,
+        )
+
+    async def apromote_learning_event(
+        self,
+        scope_id: Any = None,
+        session_id: Any = None,
+        event_id: Any = None,
+        revision: Any = None,
+        *,
+        consent: Optional[bool] = None,
+        expected_revision: Any = None,
+        **kwargs: Any,
+    ) -> Dict[str, Any]:
+        return await asyncio.to_thread(
+            self._client.promote_learning_event,
+            scope_id,
+            session_id,
+            event_id,
+            revision,
+            consent=consent,
+            expected_revision=expected_revision,
+            **kwargs,
+        )
+
     async def agrant_continuity(
         self,
         scope_id: Any = None,
@@ -634,17 +698,47 @@ class AsyncCortexClient:
         max_tokens: Optional[int] = None,
         rerank: Optional[bool] = None,
         as_of_valid: Any = None,
-        as_of_recorded: Any = None,
+        as_of_recorded: Any = UNSET,
         include_history: Optional[bool] = None,
         source_prefix: Optional[str] = None,
         include_source_prefixes: Optional[Union[Sequence[str], str]] = None,
         exclude_source_prefixes: Optional[Union[Sequence[str], str]] = None,
         resolution: Optional[Mapping[str, Any]] = None,
+        page_slug: Any = UNSET,
+        reference_time: Any = UNSET,
+        time_zone: Any = UNSET,
+        event_interval: Any = UNSET,
+        labels: Any = UNSET,
+        source_context_tokens: Any = UNSET,
+        pageSlug: Any = UNSET,
+        referenceTime: Any = UNSET,
+        timeZone: Any = UNSET,
+        eventInterval: Any = UNSET,
+        sourceContextTokens: Any = UNSET,
+        asOfRecorded: Any = UNSET,
+        recall_restrictions: Optional[Mapping[str, Any]] = None,
     ) -> RecallResultModel:
         params = resolve_budget(budget, k=k, max_tokens=max_tokens, rerank=rerank)
         resolution_body = resolution
         if hasattr(resolution_body, "to_dict") and callable(resolution_body.to_dict):
             resolution_body = resolution_body.to_dict()
+        restrictions = _profile_restriction_kwargs(
+            as_of_recorded=as_of_recorded,
+            page_slug=page_slug,
+            reference_time=reference_time,
+            time_zone=time_zone,
+            event_interval=event_interval,
+            labels=labels,
+            source_context_tokens=source_context_tokens,
+            asOfRecorded=asOfRecorded,
+            pageSlug=pageSlug,
+            referenceTime=referenceTime,
+            timeZone=timeZone,
+            eventInterval=eventInterval,
+            sourceContextTokens=sourceContextTokens,
+        )
+        if recall_restrictions is not None:
+            restrictions["recall_restrictions"] = recall_restrictions
         payload = await asyncio.to_thread(
             self._client.recall,
             query,
@@ -655,12 +749,12 @@ class AsyncCortexClient:
             max_tokens=params["max_tokens"],
             rerank=params["rerank"],
             as_of_valid=as_of_valid,
-            as_of_recorded=as_of_recorded,
             include_history=include_history,
             source_prefix=source_prefix,
             include_source_prefixes=include_source_prefixes,
             exclude_source_prefixes=exclude_source_prefixes,
             resolution=resolution_body,
+            **restrictions,
         )
         return RecallResultModel.from_dict(payload)
 
@@ -685,8 +779,21 @@ class AsyncCortexClient:
         max_tokens: Optional[int] = None,
         rerank: Optional[bool] = None,
         as_of_valid: Any = None,
-        as_of_recorded: Any = None,
+        as_of_recorded: Any = UNSET,
         source_prefix: Optional[str] = None,
+        page_slug: Any = UNSET,
+        reference_time: Any = UNSET,
+        time_zone: Any = UNSET,
+        event_interval: Any = UNSET,
+        labels: Any = UNSET,
+        source_context_tokens: Any = UNSET,
+        pageSlug: Any = UNSET,
+        referenceTime: Any = UNSET,
+        timeZone: Any = UNSET,
+        eventInterval: Any = UNSET,
+        sourceContextTokens: Any = UNSET,
+        asOfRecorded: Any = UNSET,
+        recall_restrictions: Optional[Mapping[str, Any]] = None,
     ) -> RecallResultModel:
         """Opt-in ``cortex/resolution@1`` recall with a typed result."""
         resolution_body = _resolution_request(
@@ -704,6 +811,23 @@ class AsyncCortexClient:
         topic = str(query) if query is not None else str(
             resolution_body.get("setting") or resolution_body.get("subject") or ""
         )
+        restrictions = _profile_restriction_kwargs(
+            as_of_recorded=as_of_recorded,
+            page_slug=page_slug,
+            reference_time=reference_time,
+            time_zone=time_zone,
+            event_interval=event_interval,
+            labels=labels,
+            source_context_tokens=source_context_tokens,
+            asOfRecorded=asOfRecorded,
+            pageSlug=pageSlug,
+            referenceTime=referenceTime,
+            timeZone=timeZone,
+            eventInterval=eventInterval,
+            sourceContextTokens=sourceContextTokens,
+        )
+        if recall_restrictions is not None:
+            restrictions["recall_restrictions"] = recall_restrictions
         payload = await asyncio.to_thread(
             self._client.recall,
             topic,
@@ -714,9 +838,9 @@ class AsyncCortexClient:
             max_tokens=params["max_tokens"],
             rerank=params["rerank"],
             as_of_valid=as_of_valid,
-            as_of_recorded=as_of_recorded,
             source_prefix=source_prefix,
             resolution=resolution_body,
+            **restrictions,
         )
         return RecallResultModel.from_dict(payload)
 
@@ -1066,10 +1190,41 @@ class AsyncCortexProfile:
         max_tokens: Optional[int] = None,
         rerank: Optional[bool] = None,
         as_of_valid: Any = None,
-        as_of_recorded: Any = None,
+        as_of_recorded: Any = UNSET,
+        include_history: Optional[bool] = None,
         scope_ids: Optional[Union[Sequence[str], str]] = None,
+        page_slug: Any = UNSET,
+        reference_time: Any = UNSET,
+        time_zone: Any = UNSET,
+        event_interval: Any = UNSET,
+        labels: Any = UNSET,
+        source_context_tokens: Any = UNSET,
+        pageSlug: Any = UNSET,
+        referenceTime: Any = UNSET,
+        timeZone: Any = UNSET,
+        eventInterval: Any = UNSET,
+        sourceContextTokens: Any = UNSET,
+        asOfRecorded: Any = UNSET,
+        recall_restrictions: Optional[Mapping[str, Any]] = None,
     ) -> RecallResultModel:
         params = resolve_budget(budget, k=k, max_tokens=max_tokens, rerank=rerank)
+        restrictions = _profile_restriction_kwargs(
+            as_of_recorded=as_of_recorded,
+            page_slug=page_slug,
+            reference_time=reference_time,
+            time_zone=time_zone,
+            event_interval=event_interval,
+            labels=labels,
+            source_context_tokens=source_context_tokens,
+            asOfRecorded=asOfRecorded,
+            pageSlug=pageSlug,
+            referenceTime=referenceTime,
+            timeZone=timeZone,
+            eventInterval=eventInterval,
+            sourceContextTokens=sourceContextTokens,
+        )
+        if recall_restrictions is not None:
+            restrictions["recall_restrictions"] = recall_restrictions
 
         def _sync() -> Dict[str, Any]:
             if scope_ids is not None:
@@ -1080,25 +1235,17 @@ class AsyncCortexProfile:
                     max_tokens=params["max_tokens"],
                     rerank=params["rerank"],
                     scope_ids=scope_ids,
+                    **restrictions,
                 )
                 return payload
-            if as_of_recorded is None:
-                return self._profile.recall(
-                    str(query or ""),
-                    k=params["k"],
-                    max_tokens=params["max_tokens"],
-                    rerank=params["rerank"],
-                    as_of_valid=as_of_valid,
-                )
-            self._profile._ensure_scope()
-            return self.sync_client.recall(
+            return self._profile.recall(
                 str(query or ""),
-                scope=self.scope_id,
                 k=params["k"],
                 max_tokens=params["max_tokens"],
                 rerank=params["rerank"],
                 as_of_valid=as_of_valid,
-                as_of_recorded=as_of_recorded,
+                include_history=include_history,
+                **restrictions,
             )
 
         return RecallResultModel.from_dict(await asyncio.to_thread(_sync))
@@ -1121,8 +1268,21 @@ class AsyncCortexProfile:
         max_tokens: Optional[int] = None,
         rerank: Optional[bool] = None,
         as_of_valid: Any = None,
-        as_of_recorded: Any = None,
+        as_of_recorded: Any = UNSET,
         scope_ids: Optional[Union[Sequence[str], str]] = None,
+        page_slug: Any = UNSET,
+        reference_time: Any = UNSET,
+        time_zone: Any = UNSET,
+        event_interval: Any = UNSET,
+        labels: Any = UNSET,
+        source_context_tokens: Any = UNSET,
+        pageSlug: Any = UNSET,
+        referenceTime: Any = UNSET,
+        timeZone: Any = UNSET,
+        eventInterval: Any = UNSET,
+        sourceContextTokens: Any = UNSET,
+        asOfRecorded: Any = UNSET,
+        recall_restrictions: Optional[Mapping[str, Any]] = None,
     ) -> RecallResultModel:
         resolution_body = _resolution_request(
             subject,
@@ -1139,6 +1299,23 @@ class AsyncCortexProfile:
         topic = str(query) if query is not None else str(
             resolution_body.get("setting") or resolution_body.get("subject") or ""
         )
+        restrictions = _profile_restriction_kwargs(
+            as_of_recorded=as_of_recorded,
+            page_slug=page_slug,
+            reference_time=reference_time,
+            time_zone=time_zone,
+            event_interval=event_interval,
+            labels=labels,
+            source_context_tokens=source_context_tokens,
+            asOfRecorded=asOfRecorded,
+            pageSlug=pageSlug,
+            referenceTime=referenceTime,
+            timeZone=timeZone,
+            eventInterval=eventInterval,
+            sourceContextTokens=sourceContextTokens,
+        )
+        if recall_restrictions is not None:
+            restrictions["recall_restrictions"] = recall_restrictions
 
         def _sync() -> Dict[str, Any]:
             if scope_ids is None:
@@ -1150,8 +1327,8 @@ class AsyncCortexProfile:
                     max_tokens=params["max_tokens"],
                     rerank=params["rerank"],
                     as_of_valid=as_of_valid,
-                    as_of_recorded=as_of_recorded,
                     resolution=resolution_body,
+                    **restrictions,
                 )
             return self.sync_client.recall(
                 topic,
@@ -1160,8 +1337,8 @@ class AsyncCortexProfile:
                 max_tokens=params["max_tokens"],
                 rerank=params["rerank"],
                 as_of_valid=as_of_valid,
-                as_of_recorded=as_of_recorded,
                 resolution=resolution_body,
+                **restrictions,
             )
 
         return RecallResultModel.from_dict(await asyncio.to_thread(_sync))
@@ -1196,6 +1373,90 @@ class AsyncCortexProfile:
         if "scope" not in kwargs and "scope_id" not in kwargs:
             kwargs["scope_id"] = self.scope_id
         return await self.async_client.aimpact_confirm(preview, **kwargs)
+
+    async def aconfigure_learning(
+        self,
+        profile: Mapping[str, Any],
+        *,
+        dry_run: Optional[bool] = None,
+        expected_revision: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        return await asyncio.to_thread(
+            self._profile.configure_learning,
+            profile,
+            dry_run=dry_run,
+            expected_revision=expected_revision,
+        )
+
+    async def configure_learning(
+        self,
+        profile: Mapping[str, Any],
+        *,
+        dry_run: Optional[bool] = None,
+        expected_revision: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        return await self.aconfigure_learning(
+            profile, dry_run=dry_run, expected_revision=expected_revision
+        )
+
+    async def aappend_learning_events(
+        self,
+        events: Sequence[Mapping[str, Any]],
+        *,
+        session_id: Optional[str] = None,
+        consent: Optional[bool] = None,
+        purpose: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        return await asyncio.to_thread(
+            self._profile.append_learning_events,
+            events,
+            session_id=session_id,
+            consent=consent,
+            purpose=purpose,
+        )
+
+    async def append_learning_events(
+        self,
+        events: Sequence[Mapping[str, Any]],
+        *,
+        session_id: Optional[str] = None,
+        consent: Optional[bool] = None,
+        purpose: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        return await self.aappend_learning_events(
+            events, session_id=session_id, consent=consent, purpose=purpose
+        )
+
+    async def apromote_learning_event(
+        self,
+        *,
+        session_id: Optional[str] = None,
+        event_id: Optional[str] = None,
+        revision: Optional[str] = None,
+        consent: Optional[bool] = None,
+    ) -> Dict[str, Any]:
+        return await asyncio.to_thread(
+            self._profile.promote_learning_event,
+            session_id=session_id,
+            event_id=event_id,
+            revision=revision,
+            consent=consent,
+        )
+
+    async def promote_learning_event(
+        self,
+        *,
+        session_id: Optional[str] = None,
+        event_id: Optional[str] = None,
+        revision: Optional[str] = None,
+        consent: Optional[bool] = None,
+    ) -> Dict[str, Any]:
+        return await self.apromote_learning_event(
+            session_id=session_id,
+            event_id=event_id,
+            revision=revision,
+            consent=consent,
+        )
 
     async def ahealth(self) -> Dict[str, Any]:
         return await self.async_client.ahealth()

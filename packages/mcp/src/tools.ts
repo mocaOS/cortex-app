@@ -197,8 +197,9 @@ export const SHARED_DEFS: JsonSchema = {
   },
   Resolution: {
     type: "object",
-    required: ["state", "basis", "alternatives", "missing", "instruction"],
+    required: ["schema", "state", "basis", "alternatives", "missing", "instruction"],
     properties: {
+      schema: { type: "string" },
       state: { enum: ["supported", "partial", "contested", "unknown"] },
       reason: { type: "string" },
       asOfValid: { type: "integer" },
@@ -410,7 +411,7 @@ const readScopeIdSchema: JsonSchema = {
 
 const readScopeIdsSchema: JsonSchema = {
   oneOf: [
-    { type: "string", const: "*" },
+    { const: "*" },
     {
       type: "array",
       minItems: 1,
@@ -577,7 +578,6 @@ const evidencePathSchema = {
     supportScore: { type: "number" },
     minEdgeWeight: { type: "number" },
     weakestEdgeClass: {
-      type: ["string", "null"],
       enum: [
         "explicit_decision_binding",
         "typed_code",
@@ -668,6 +668,25 @@ const recallInput = z
     include_history: z.boolean().optional(),
     as_of_valid: z.string().nullable().optional(),
     as_of_recorded: z.string().nullable().optional(),
+    page_slug: z.string().min(1).optional(),
+    reference_time: z.union([z.number().finite(), z.string().min(1)]).optional(),
+    time_zone: z.string().min(1).optional(),
+    event_interval: z
+      .object({
+        start: z.union([z.number().finite(), z.string().min(1)]),
+        end: z.union([z.number().finite(), z.string().min(1)]),
+      })
+      .strict()
+      .optional(),
+    labels: z
+      .object({
+        all: z.record(z.string()).optional(),
+        any: z.record(z.string()).optional(),
+        none: z.record(z.string()).optional(),
+      })
+      .strict()
+      .optional(),
+    source_context_tokens: z.number().int().min(1).optional(),
     include_evidence: z.boolean().optional(),
     include_beliefs: z.boolean().optional(),
     watch_cursor: z.string().optional(),
@@ -815,7 +834,17 @@ const watchInput = z
 
 const workInput = z
   .object({
-    action: z.enum(["create", "list", "get", "claim", "release", "submit"]),
+    action: z.enum([
+      "create",
+      "list",
+      "get",
+      "claim",
+      "release",
+      "cancel",
+      "submit",
+      "fail",
+      "retry",
+    ]),
     scope_id: scopeId.optional(),
     id: z.string().optional(),
     kind: z
@@ -829,6 +858,9 @@ const workInput = z
       .enum(["open", "claimed", "submitted", "accepted", "rejected", "expired"])
       .optional(),
     result: z.record(z.unknown()).optional(),
+    generation: z.number().int().min(0).optional(),
+    code: z.string().min(1).max(200).optional(),
+    retryable: z.boolean().optional(),
     limit: z.number().int().min(1).max(200).optional(),
     idempotency_key: z.string().max(128).optional(),
   })
@@ -1433,6 +1465,45 @@ export const TOOL_DEFINITIONS: readonly ToolDefinition[] = [
           format: "date-time",
           description: "System-time filter: only knowledge known at this ISO 8601 instant.",
         },
+        page_slug: {
+          type: "string",
+          minLength: 1,
+          description: "Living-page slug selector for side-field projections.",
+        },
+        reference_time: {
+          type: ["number", "string"],
+          description: "Request-clock anchor: epoch milliseconds or ISO 8601 timestamp.",
+        },
+        time_zone: {
+          type: "string",
+          minLength: 1,
+          description: "IANA time zone for relative calendar windows (default UTC).",
+        },
+        event_interval: {
+          type: "object",
+          required: ["start", "end"],
+          additionalProperties: false,
+          description: "Half-open [start,end) event occurrence interval; undated events excluded.",
+          properties: {
+            start: { type: ["number", "string"] },
+            end: { type: ["number", "string"] },
+          },
+        },
+        labels: {
+          type: "object",
+          additionalProperties: false,
+          description: "Exact metadata.labels selector; all/any/none groups ANDed, max 16 predicates.",
+          properties: {
+            all: { type: "object", additionalProperties: { type: "string" } },
+            any: { type: "object", additionalProperties: { type: "string" } },
+            none: { type: "object", additionalProperties: { type: "string" } },
+          },
+        },
+        source_context_tokens: {
+          type: "integer",
+          minimum: 1,
+          description: "Token sublimit for side-field projections inside max_tokens.",
+        },
         include_evidence: {
           type: "boolean",
           default: true,
@@ -1635,6 +1706,16 @@ export const TOOL_DEFINITIONS: readonly ToolDefinition[] = [
             provenance: { const: "caller_simulation" },
             callerOverrides: { type: "array", items: { type: "string" } },
           },
+        },
+        recall_restrictions: {
+          type: "object",
+          description:
+            "Applied request-restriction receipt echoed from recall: schema and canonical applied field names.",
+        },
+        time_interpretation: {
+          type: "object",
+          description:
+            "Bound request-clock interpretation echoed from recall: referenceTime, timeZone, anchorSource and any event or relative window.",
         },
       },
     }),
@@ -2057,7 +2138,7 @@ export const TOOL_DEFINITIONS: readonly ToolDefinition[] = [
     name: "cortex_work",
     title: "Work orders and knowledge leases",
     description:
-      "`action` selects the operation and its companions: create (needs `kind`, plus optional `title`, `operation`, `cites`); list (optional `status`, `kind`, `limit`); get (needs `id`); claim (needs `id`, optional `lease_seconds` 30–86400, default 900); release (needs `id`, lease owner only); submit (needs `id` and `result`). A claim is an atomic lease; a second claimant is refused with claim_conflict, and an expired lease with lease_expired. Submissions carry operation-JSON and are routed through the write gateway. Retry with the same `idempotency_key` to return the identical prior result instead of creating a second order or a second claim.",
+      "`action` selects the operation and its companions: create (needs `kind`, plus optional `title`, `operation`, `cites`); list (optional `status`, `kind`, `limit`); get (needs `id`); claim (needs `id`, optional `lease_seconds` 30–86400, default 900); release (needs `id`, lease owner only); submit (needs `id` and `result`); fail (needs `id` and `code`, optional `retryable`, `generation`); retry (needs `id` of a terminal failed order, original creator only). A claim is an atomic lease; a second claimant is refused with claim_conflict, and an expired lease with lease_expired. Submissions carry operation-JSON and are routed through the write gateway. Fail and retry return generation, attempt, failure_code, next_eligible_at and retry_of metadata; retry creates one idempotent successor preserving the parent. Retry with the same `idempotency_key` to return the identical prior result instead of creating a second order or a second claim.",
     annotations: {
       title: "Work orders and knowledge leases",
       readOnlyHint: false,
@@ -2071,12 +2152,22 @@ export const TOOL_DEFINITIONS: readonly ToolDefinition[] = [
       additionalProperties: false,
       properties: {
         action: {
-          enum: ["create", "list", "get", "claim", "release", "submit"],
+          enum: [
+            "create",
+            "list",
+            "get",
+            "claim",
+            "release",
+            "cancel",
+            "submit",
+            "fail",
+            "retry",
+          ],
           description:
-            "create (kind, title?, operation?, cites?) | list (status?, kind?, limit?) | get (id) | claim (id, lease_seconds?) | release (id) | submit (id, result).",
+            "create|list|get|claim|release|cancel|submit|fail|retry; generation fences release/cancel/submit/fail.",
         },
         scope_id: scopeIdSchema,
-        id: { type: "string", description: "Work order id for get/claim/release/submit." },
+        id: { type: "string", description: "Work order id for get/claim/release/submit/fail/retry." },
         kind: {
           enum: ["compile", "repair", "rebuild_summary", "verify", "review", "review_poison", "handoff"],
           description:
@@ -2109,6 +2200,22 @@ export const TOOL_DEFINITIONS: readonly ToolDefinition[] = [
           type: "object",
           additionalProperties: true,
           description: "Submission payload for action=submit (e.g. { belief_ids, operation }).",
+        },
+        generation: {
+          type: "integer",
+          minimum: 0,
+          description: "Optional lease generation fence for release/cancel/submit/fail.",
+        },
+        code: {
+          type: "string",
+          minLength: 1,
+          maxLength: 200,
+          description: "Failure code for action=fail.",
+        },
+        retryable: {
+          type: "boolean",
+          default: false,
+          description: "Whether action=fail schedules a retry (default false, terminal).",
         },
         limit: {
           type: "integer",
@@ -2146,6 +2253,12 @@ export const TOOL_DEFINITIONS: readonly ToolDefinition[] = [
               created_at: { type: "string", format: "date-time" },
               claimed_by: { type: ["string", "null"] },
               lease_expires_at: { type: ["string", "null"], format: "date-time" },
+              generation: { type: "integer" },
+              attempt: { type: "integer" },
+              next_eligible_at: { type: ["string", "null"], format: "date-time" },
+              failure_code: { type: ["string", "null"] },
+              retryable: { type: ["boolean", "null"] },
+              retry_of: { type: ["string", "null"] },
               cites: { type: "array", items: { type: "string" } },
               operation: { type: "object" },
               result: { type: ["object", "null"] },
@@ -2155,6 +2268,8 @@ export const TOOL_DEFINITIONS: readonly ToolDefinition[] = [
         },
         claimed: { type: ["object", "null"] },
         submission: { type: ["object", "null"] },
+        failure: { type: ["object", "null"] },
+        retry: { type: ["object", "null"] },
       },
     }),
     input: workInput,

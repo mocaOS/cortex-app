@@ -51,6 +51,17 @@ Status vocabulary: `accepted` (a promise this version must honour), `observed`
 | OB-16 | Sync and import preserve identity, provenance and tombstones; both are idempotent and resumable. | Replication that duplicates or resurrects data is corruption. | `packages/sync` (`@mocaos/cortex-sync`) + streaming checkpointed `import-v1` (`packages/core/src/v1-importer.ts`, `import_checkpoints`, `docs/v2/21-PERFORMANCE-AND-OPERATIONS.md` §2) | accepted |
 | OB-17 | Multi-scope reads default to the caller's full authorized scope set, accept explicit scope subsets or `"*"`, clip wildcards strictly to the API-key allowlist, fail closed (`403 scope_forbidden`) on any unauthorized explicit scope, rank across scopes on globally comparable signals, and keep all writes and graph derivations strictly single-scope. | Operators organize repos one per scope and need both focused subset search and full-Cortex search without reintroducing leaky collections. | `multi-scope.ts`, `auth.ts`, `docs/v2/20-MULTI-SCOPE-SEARCH.md` | accepted |
 
+### Proposed additions · 28 December 2026
+
+These obligations belong to the [continuous learning proposal](../v2/27-CONTINUOUS-LEARNING.md). They are not claims about released behavior.
+
+| ID | Obligation | Why it exists | Source of truth | Status |
+| --- | --- | --- | --- | --- |
+| OB-18 | A host event may be saved, promoted, shared or sent for inference only under the current grant for that purpose. Retrying a delivery cannot produce another logical effect. | A transcript is neither permission nor independent evidence. | Core admission, session capture and continuity grants | proposed |
+| OB-19 | Interrupted learning work is recoverable and bounded. Only a current lease generation may publish an effect, once, against the intended inputs. | A crashed or late worker must neither strand nor overwrite a correction. | WriteGateway work orders and worker publication | proposed |
+| OB-20 | An answer or maintained brief exposes only relevant, current support permitted by the request. Changes to either existing support or membership invalidate affected conclusions before reuse. | New exceptions can invalidate a complete answer without deleting any old source. | Core page projection, recall finalization and pre-action validation | proposed |
+| OB-21 | A learned recommendation is advisory, version-bound and reversible. Its measured utility, current applicability and policy approval must each hold independently. | Repetition or a positive rating cannot authorize an action. | Core procedure eligibility, outcome ledger and retirement | proposed |
+
 ## 3. Units and boundaries
 
 Each row names what a consumer may rely on, what is free inside, and the

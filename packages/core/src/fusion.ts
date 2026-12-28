@@ -731,7 +731,7 @@ export function computeConvexHybridBonus(input: ConvexPreRerankInput): Map<strin
   return out;
 }
 
-// ---- Wave 36: Hindsight rank-space arm boosting ----
+// ---- Wave 36: rank-space arm boosting ----
 
 /** One retrieval arm: an ordered item list and an optional confidence weight. */
 export interface RankSpaceRrfLeg {
@@ -745,7 +745,7 @@ export interface RankSpaceRrfLeg {
 }
 
 export interface RankSpaceRrfOptions {
-  /** RRF rank constant; defaults to `60` (the standard Hindsight value). */
+  /** RRF rank constant; defaults to `60`. */
   k?: number;
   /** Drops rows below this fused score; defaults to `0` (keep everything). */
   minScore?: number;
@@ -761,7 +761,7 @@ export interface RankSpaceRrfRow {
 const RANK_SPACE_DEFAULT_K = 60;
 
 /**
- * Hindsight rank-space RRF: boost an arm by *compressing its ranks* instead of
+ * Rank-space RRF: boost an arm by *compressing its ranks* instead of
  * scaling its score.
  *
  * The score-space weighted variant `w / (k + r)` looks equivalent but is not:

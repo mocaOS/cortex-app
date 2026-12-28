@@ -252,11 +252,27 @@ served stale.
 | `forget` barrier-first cascade | ported (single-scope, single-thread) |
 | Deterministic `cortex-ngram-hash-v2@256` embedder | ported bit-for-bit against TypeScript fixture digests |
 | `cortex_record`, `cortex_assert`, `cortex_forget`, `cortex_scopes`, `cortex_work`, `cortex_watch` | ported through the gateway; R5 wildcard/list write guards |
-| `cortex_recall` | 5-arm RRF (FTS, claim-key, dense, PPR, recency), bi-temporal `as_of`, honest abstention |
+| `cortex_recall` | 5-arm RRF (FTS, claim-key, dense, PPR, recency), bi-temporal `as_of`, honest abstention; malformed `asOfValid`/`asOfRecorded` clocks refuse `invalid_argument`; a supported knowledge clock echoes the `asOfRecorded` restriction receipt |
+| Recall restriction extensions (`labels`, `referenceTime`, `timeZone`, `eventInterval`, `pageSlug`, `sourceContextTokens`) | not ported; any request carrying one in camelCase or snake_case is refused with `unsupported_action` before scope resolution, never downgraded to plain recall; old plain reads and both existing `as_of` clocks still work |
 | Multi-scope `cortex_recall` / `cortex_graph {stats,entity}` | ported with `"*"`/`scope_ids`, `scopesQueried`, `scopeFacets` |
 | `cortex_graph {why,neighborhood,entity,contested,audit}` | ported; no `unsupported_action` stubs remain |
 | `cortexd-full` ONNX path | compiled and type-checked against `ort` 2.0.0-rc.15 locally; the model load itself is gated by the `ort` feature |
 | 13-step deletion (both `crypto_shred` modes) + 20 acceptance subset | ported in `tests/conformance.rs` and `tests/retrieval.rs`; `verify --self-check` runs the native subset |
+
+### Work-order store compatibility
+
+The native writer keeps the legacy `work_orders` schema and behavior on
+native-only stores. A store opened by the TypeScript engine is upgraded
+additively with work-order recovery columns (`generation`, `attempt`,
+`next_eligible_at`, ...; `packages/core/src/gateway.ts:899`). `cortexd` detects
+that upgrade by the presence of the `work_orders.generation` column and
+exposes it as `WriteGateway::work_store_compatibility`. Because the native
+writer has no generation/attempt fencing, `cortex_work` `create`, `claim` and
+`submit` together with `Engine::run_background_jobs` return the typed
+`unsupported_action` refusal (reason names the incompatible store and
+generation column) before any work row or rebuild effect; reads such as
+`cortex_work` `list` remain available. Native-only stores continue unchanged,
+and no signed record format changes.
 
 Local verification on the authoring machine: `cargo test` (62 unit + 43
 integration tests: conformance, retrieval and schema parity),

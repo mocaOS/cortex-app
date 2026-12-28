@@ -35,6 +35,7 @@ import {
   ZERO_HASH,
   type DatabaseHandle,
 } from "@mocaos/cortex-core";
+import { readLearningParityCounts } from "./p97-derived-parity.ts";
 
 export const BACKUP_SCHEMA = "cortex/backup@2";
 export const MANIFEST_FILE = "backup-manifest.json";
@@ -90,6 +91,8 @@ export interface BackupManifest {
   databaseFile: string;
   auditHeadHash: string;
   counts: BackupCounts;
+  /** Durable learning-table counts captured for restore parity (optional for older manifests). */
+  learningCounts?: Record<string, number>;
   files: BackupFileEntry[];
 }
 
@@ -234,6 +237,22 @@ export function parseBackupManifest(raw: unknown): BackupManifest {
       `manifest does not checksum its database file ${String(raw.databaseFile)}`,
     );
   }
+  let learningCounts: Record<string, number> | undefined;
+  if (raw.learningCounts !== undefined) {
+    if (!isPlainObject(raw.learningCounts)) {
+      throw new BackupError("backup.manifest_invalid", "manifest learningCounts is invalid");
+    }
+    learningCounts = {};
+    for (const [table, value] of Object.entries(raw.learningCounts)) {
+      if (typeof value !== "number" || !Number.isInteger(value) || value < 0) {
+        throw new BackupError(
+          "backup.manifest_invalid",
+          `manifest learningCounts.${table} is invalid`,
+        );
+      }
+      learningCounts[table] = value;
+    }
+  }
   return {
     schema: BACKUP_SCHEMA,
     createdAt: raw.createdAt,
@@ -242,6 +261,7 @@ export function parseBackupManifest(raw: unknown): BackupManifest {
     databaseFile: raw.databaseFile,
     auditHeadHash: raw.auditHeadHash,
     counts,
+    ...(learningCounts !== undefined ? { learningCounts } : {}),
     files,
   };
 }
@@ -398,8 +418,10 @@ export async function createBackup(
   // even while the source writer keeps committing.
   const copyDb = openDatabase(dbCopy);
   let snapshot: SnapshotSummary;
+  let learningCounts: Record<string, number>;
   try {
     snapshot = readSnapshot(copyDb);
+    learningCounts = readLearningParityCounts(copyDb);
     copyDb.exec("PRAGMA wal_checkpoint(TRUNCATE)");
   } finally {
     copyDb.close();
@@ -416,6 +438,7 @@ export async function createBackup(
     databaseFile: DATABASE_FILE,
     auditHeadHash: snapshot.auditHeadHash,
     counts: snapshot.counts,
+    learningCounts,
     files,
   };
   const manifestPath = join(destination, MANIFEST_FILE);

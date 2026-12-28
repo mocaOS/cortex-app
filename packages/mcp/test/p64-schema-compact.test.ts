@@ -114,7 +114,8 @@ function expandLocalRefs(schema: JsonSchema): JsonSchema {
   return expand(schema, new Set()) as JsonSchema;
 }
 
-// Mirrors the documented annotation/soft-bound omissions in compact mode.
+// Mirrors compact-mode omissions: metadata/soft bounds plus noncritical
+// numeric bounds except recall k and source_context_tokens.
 const COMPACT_OMITTED = new Set([
   "description",
   "default",
@@ -127,14 +128,32 @@ const COMPACT_OMITTED = new Set([
   "minItems",
 ]);
 
-function stripCompactOmitted(value: unknown): unknown {
-  if (Array.isArray(value)) return value.map(stripCompactOmitted);
+function stripCompactOmitted(value: unknown, propertyName?: string): unknown {
+  if (Array.isArray(value)) {
+    return value.map((entry) => stripCompactOmitted(entry, propertyName));
+  }
   if (!isRecord(value)) return value;
   const out: Record<string, unknown> = {};
   for (const [key, item] of Object.entries(value)) {
     if (COMPACT_OMITTED.has(key)) continue;
+    if (
+      (key === "minimum" || key === "maximum") &&
+      propertyName !== "k" &&
+      propertyName !== "source_context_tokens"
+    ) {
+      continue;
+    }
     if (key === "additionalProperties" && item === true) continue;
-    out[key] = stripCompactOmitted(item);
+    if (key === "properties" && isRecord(item)) {
+      const properties: Record<string, unknown> = {};
+      for (const [name, schema] of Object.entries(item)) {
+        if (COMPACT_OMITTED.has(name)) continue;
+        properties[name] = stripCompactOmitted(schema, name);
+      }
+      out[key] = properties;
+      continue;
+    }
+    out[key] = stripCompactOmitted(item, propertyName);
   }
   return out;
 }

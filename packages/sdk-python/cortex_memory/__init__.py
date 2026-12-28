@@ -40,6 +40,11 @@ from __future__ import annotations
 
 from .client import (
     ALL_SCOPES_WILDCARD,
+    ANSWER_MAX_COMPOSITION_CALLS,
+    ANSWER_MAX_RECALL_CALLS,
+    ANSWER_OUTCOMES,
+    ANSWER_SCHEMA,
+    ANSWER_STOP_REASONS,
     CONTINUITY_CURSOR_MAX_AGE_MS,
     CONTINUITY_DEFAULT_MAX_REVALIDATION_CHECKPOINTS,
     CONTINUITY_ERROR_CODES,
@@ -70,8 +75,18 @@ from .client import (
     resolution_capability,
     resolution_capability_from_health,
     resolution_unsupported,
+    validate_answer,
+    validate_cortex_answer,
     validate_forget_reason,
     validate_resolution,
+)
+from .restrictions import (
+    RECALL_RESTRICTION_FIELDS,
+    RECALL_RESTRICTION_RECEIPT_SCHEMA,
+    decode_recall_restrictions,
+    recall_restriction_receipt,
+    recall_restriction_receipt_matches,
+    requested_recall_restriction_fields,
 )
 from .profile import (
     PROFILE_SCOPE_PREFIX,
@@ -130,13 +145,20 @@ from .integrations.openai_agents_native import (
     memory_instructions,
     openai_agents_available,
 )
+from .session import AsyncCortexSession, CortexSession, SessionOutcome
 
 __version__ = SDK_VERSION
 
 __all__ = [
     "ALL_SCOPES_WILDCARD",
+    "ANSWER_MAX_COMPOSITION_CALLS",
+    "ANSWER_MAX_RECALL_CALLS",
+    "ANSWER_OUTCOMES",
+    "ANSWER_SCHEMA",
+    "ANSWER_STOP_REASONS",
     "AsyncCortexClient",
     "AsyncCortexProfile",
+    "AsyncCortexSession",
     "AssertResultModel",
     "BUDGETS",
     "BUDGET_PRESETS",
@@ -154,6 +176,8 @@ __all__ = [
     "CortexError",
     "CortexProfile",
     "CortexScopeError",
+    "CortexSession",
+    "SessionOutcome",
     "DAEMON_EXECUTABLE_CANDIDATES",
     "DEFAULT_BASE_URL",
     "DEFAULT_LOCAL_BASE_URL",
@@ -171,6 +195,8 @@ __all__ = [
     "MAX_REASON_LENGTH",
     "MIN_REASON_LENGTH",
     "PROFILE_SCOPE_PREFIX",
+    "RECALL_RESTRICTION_FIELDS",
+    "RECALL_RESTRICTION_RECEIPT_SCHEMA",
     "RESERVED_METADATA_KEYS",
     "RESOLUTION_REASONS",
     "RESOLUTION_SCHEMA",
@@ -188,6 +214,7 @@ __all__ = [
     "continuity_capabilities_v1",
     "continuity_unsupported",
     "create_openai_agent_tools",
+    "decode_recall_restrictions",
     "default_local_db_path",
     "discover_local_daemon",
     "discover_local_daemon_command",
@@ -205,6 +232,9 @@ __all__ = [
     "openai_agents_native",
     "probe_local_daemon",
     "profile_scope_id",
+    "recall_restriction_receipt",
+    "recall_restriction_receipt_matches",
+    "requested_recall_restriction_fields",
     "resolution_capability",
     "resolution_capability_from_health",
     "resolution_unsupported",
@@ -213,6 +243,8 @@ __all__ = [
     "resolve_local_db_path",
     "resolve_local_scope",
     "sanitize_profile_name",
+    "validate_answer",
+    "validate_cortex_answer",
     "validate_forget_reason",
     "validate_resolution",
 ]

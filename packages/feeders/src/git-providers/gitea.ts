@@ -20,6 +20,7 @@ import {
   type GitRepoRef,
   type VerifyResult,
   type WikiPage,
+  type WikiPageListing,
   validateForgeBaseUrl,
 } from "./base.ts";
 
@@ -77,43 +78,91 @@ export class GiteaGitForgeProvider extends BaseGitForgeProvider {
     return asString(record?.default_branch);
   }
 
-  async listWikiPages(owner: string, name: string, signal?: AbortSignal): Promise<WikiPage[] | null> {
+  private async collectWikiPages(
+    owner: string,
+    name: string,
+    signal?: AbortSignal,
+  ): Promise<{ listing: WikiPageListing; error?: unknown }> {
     const repo = this.repoPath(owner, name);
     const titles: string[] = [];
+    const seenTitles = new Set<string>();
+    let complete = true;
+    let truncated = false;
+    let failed: unknown;
 
-    try {
-      for (let page = 1; page <= WIKI_PAGE_MAX_PAGES; page++) {
+    for (let page = 1; page <= WIKI_PAGE_MAX_PAGES; page++) {
+      let batch: ReturnType<typeof asRepoArray>;
+      try {
         this.assertActive("GET", `/repos/${repo}/wiki/pages`, signal);
         const json = await this.requestJsonOrThrow(
           `/repos/${repo}/wiki/pages?page=${page}&limit=${WIKI_PAGE_LIMIT}`,
           {},
           signal,
         );
-        const batch = asRepoArray(json);
-        for (const entry of batch) {
-          const title = asString(entry.title);
-          if (title) titles.push(title);
+        batch = asRepoArray(json);
+      } catch (error) {
+        // A repository with the wiki feature disabled answers 404; that is "no
+        // wiki pages", not a missing repository (mirrors the GitLab provider).
+        if (error instanceof GitForgeError && error.statusCode === 404) {
+          return { listing: { pages: null, complete: true } };
         }
-        if (batch.length < WIKI_PAGE_LIMIT) break;
+        complete = false;
+        failed = error;
+        break;
       }
-    } catch (error) {
-      // A repository with the wiki feature disabled answers 404; that is "no
-      // wiki pages", not a missing repository (mirrors the GitLab provider).
-      if (error instanceof GitForgeError && error.statusCode === 404) return null;
-      throw error;
+      for (const entry of batch) {
+        const title = asString(entry.title);
+        if (title && !seenTitles.has(title)) {
+          seenTitles.add(title);
+          titles.push(title);
+        }
+      }
+      if (batch.length < WIKI_PAGE_LIMIT) break;
+      if (page === WIKI_PAGE_MAX_PAGES && batch.length === WIKI_PAGE_LIMIT) {
+        truncated = true;
+        complete = false;
+      }
     }
 
     const pages: WikiPage[] = [];
     for (const title of titles) {
-      this.assertActive("GET", `/repos/${repo}/wiki/page/${encodeURIComponent(title)}`, signal);
-      const path = `/repos/${repo}/wiki/page/${encodeURIComponent(title)}`;
-      const response = await this._requestJson(path, {}, signal);
-      if (!(response.status >= 200 && response.status < 300)) {
-        throw this.errorFromResponse("GET", path, response);
+      try {
+        const path = `/repos/${repo}/wiki/page/${encodeURIComponent(title)}`;
+        this.assertActive("GET", path, signal);
+        const response = await this._requestJson(path, {}, signal);
+        if (!(response.status >= 200 && response.status < 300)) {
+          throw this.errorFromResponse("GET", path, response);
+        }
+        pages.push(this.toWikiPage(title, response));
+      } catch (error) {
+        complete = false;
+        failed = error;
+        break;
       }
-      pages.push(this.toWikiPage(title, response));
     }
-    return pages;
+    return {
+      listing: {
+        pages,
+        complete,
+        ...(truncated ? { truncated: true } : {}),
+        ...(failed !== undefined ? { failed: true } : {}),
+      },
+      ...(failed !== undefined ? { error: failed } : {}),
+    };
+  }
+
+  async listWikiPagesListing(
+    owner: string,
+    name: string,
+    signal?: AbortSignal,
+  ): Promise<WikiPageListing> {
+    return (await this.collectWikiPages(owner, name, signal)).listing;
+  }
+
+  async listWikiPages(owner: string, name: string, signal?: AbortSignal): Promise<WikiPage[] | null> {
+    const collected = await this.collectWikiPages(owner, name, signal);
+    if (collected.error !== undefined) throw collected.error;
+    return collected.listing.pages;
   }
 
   wikiCloneUrl(_repoUrl: string): string | null {

@@ -14,4 +14,5 @@ export * from "./p73-action-oracle.ts";
 export * from "./p73-action-worlds.ts";
 export * from "./p73-budget-meter.ts";
 export * from "./p73-paired-stats.ts";
+export * from "./p95-procedure-trial.ts";
 export * from "./p73-split-custody.ts";

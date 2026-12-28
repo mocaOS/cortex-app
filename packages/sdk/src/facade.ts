@@ -20,6 +20,7 @@ import { dirname, join } from "node:path";
 
 import { CortexError, sha256Hex } from "./types.ts";
 import { normalizeSdkRecallProof } from "./p75-sdk-proof.ts";
+import { normalizeRecallRestrictionFields } from "./recall-restrictions.ts";
 import type {
   BeliefRecord,
   CortexClientInterface,
@@ -35,6 +36,7 @@ import type {
   ProfileRecallResult,
   ProfileRememberOptions,
   ProfileRememberResult,
+  RecallInput,
   ScopeDocumentsResult,
 } from "./types.ts";
 
@@ -74,6 +76,54 @@ const RESERVED_METADATA_KEYS = [
   "decisionScreening",
   "approvedByHuman",
 ] as const;
+
+/**
+ * Additive read restrictions (spec 27 §93) forwarded by the convenience path.
+ * Shared SDK types are owned by the binder; these local shapes keep every
+ * restriction verbatim instead of silently dropping an unsupported option.
+ */
+interface ProfileRecallRestrictions {
+  asOfRecorded?: number;
+  evidenceOnly?: boolean;
+  pageSlug?: string;
+  referenceTime?: number;
+  timeZone?: string;
+  eventInterval?: { start: number; end: number };
+  labels?: unknown;
+  sourceContextTokens?: number;
+}
+
+type ExtendedRecallInput = Omit<RecallInput, "labels"> & ProfileRecallRestrictions;
+
+const PROFILE_RECALL_OPTION_KEYS = new Set<string>([
+  "budget", "k", "maxTokens", "rerank", "asOfValid", "asOfRecorded", "includeHistory",
+  "evidenceOnly", "pageSlug", "referenceTime", "timeZone", "eventInterval", "labels",
+  "sourceContextTokens", "resolution", "as_of_recorded", "page_slug", "reference_time",
+  "time_zone", "event_interval", "source_context_tokens",
+]);
+
+function profileRecallRestrictions(opts: ProfileRecallRestrictions): ProfileRecallRestrictions {
+  if (opts.evidenceOnly !== undefined && typeof opts.evidenceOnly !== "boolean") {
+    throw new CortexError("invalid_request", "evidenceOnly must be a boolean");
+  }
+  const fields = normalizeRecallRestrictionFields(opts as unknown as Record<string, unknown>).fields;
+  return {
+    ...(fields.asOfRecorded !== undefined ? { asOfRecorded: fields.asOfRecorded } : {}),
+    ...(opts.evidenceOnly !== undefined ? { evidenceOnly: opts.evidenceOnly } : {}),
+    ...(fields.pageSlug !== undefined ? { pageSlug: fields.pageSlug } : {}),
+    ...(fields.referenceTime !== undefined ? { referenceTime: fields.referenceTime } : {}),
+    ...(fields.timeZone !== undefined ? { timeZone: fields.timeZone } : {}),
+    ...(fields.eventInterval !== undefined ? { eventInterval: fields.eventInterval } : {}),
+    ...(opts.labels !== undefined
+      ? { labels: opts.labels }
+      : fields.labels !== undefined
+        ? { labels: fields.labels }
+        : {}),
+    ...(fields.sourceContextTokens !== undefined
+      ? { sourceContextTokens: fields.sourceContextTokens }
+      : {}),
+  };
+}
 
 /**
  * Deterministically sanitize a profile name into a filesystem- and
@@ -319,31 +369,54 @@ export class CortexProfileFacade implements CortexProfile {
     options: ProfileRecallOptions = {},
   ): Promise<ProfileRecallResult> {
     await this.ensureScope();
-    let k = options.k;
-    let maxTokens = options.maxTokens;
-    let rerank = options.rerank;
-    if (options.budget !== undefined) {
+    const opts = (options ?? {}) as ProfileRecallOptions & ProfileRecallRestrictions;
+    for (const key of Object.keys(opts)) {
+      if (!PROFILE_RECALL_OPTION_KEYS.has(key)) {
+        throw new CortexError("invalid_request", `unsupported profile recall option '${key}'`, {
+          option: key,
+        });
+      }
+    }
+    let k = opts.k;
+    let maxTokens = opts.maxTokens;
+    let rerank = opts.rerank;
+    if (opts.budget !== undefined) {
       const preset =
-        PROFILE_RECALL_BUDGETS[options.budget as keyof typeof PROFILE_RECALL_BUDGETS];
+        PROFILE_RECALL_BUDGETS[opts.budget as keyof typeof PROFILE_RECALL_BUDGETS];
       if (preset === undefined) {
         throw new CortexError(
           "invalid_request",
-          `budget must be one of low|mid|high, got ${JSON.stringify(options.budget)}`,
+          `budget must be one of low|mid|high, got ${JSON.stringify(opts.budget)}`,
         );
       }
       if (k === undefined) k = preset.k;
       if (maxTokens === undefined) maxTokens = preset.maxTokens;
       if (rerank === undefined) rerank = preset.rerank;
     }
-    const response = await this.client.recall({
+    const resolution = (opts as { resolution?: ExtendedRecallInput["resolution"] }).resolution;
+    const request: ExtendedRecallInput = {
       scopeId: this.scopeId,
       query: String(query ?? ""),
       ...(k !== undefined ? { k } : {}),
       ...(maxTokens !== undefined ? { maxTokens } : {}),
       ...(rerank !== undefined ? { rerank } : {}),
-      ...(options.asOfValid !== undefined ? { asOfValid: options.asOfValid } : {}),
-      ...(options.includeHistory !== undefined ? { includeHistory: options.includeHistory } : {}),
-    });
+      ...(opts.asOfValid !== undefined ? { asOfValid: opts.asOfValid } : {}),
+      ...(opts.includeHistory !== undefined ? { includeHistory: opts.includeHistory } : {}),
+      ...profileRecallRestrictions(opts),
+      ...(resolution !== undefined ? { resolution } : {}),
+    };
+    const response = await this.client.recall(request as unknown as RecallInput);
+    const responseRecord = response as unknown as Record<string, unknown>;
+    if (
+      responseRecord["status"] === "unsupported" ||
+      (responseRecord["unsupported"] !== undefined && Boolean(responseRecord["unsupported"]))
+    ) {
+      throw new CortexError(
+        "recall.unsupported",
+        "client does not support the requested recall restrictions",
+        { reason: responseRecord["reason"] ?? responseRecord["abstentionReason"] ?? null },
+      );
+    }
     const proof = normalizeSdkRecallProof(
       response as unknown as Record<string, unknown>,
     );
@@ -357,6 +430,21 @@ export class CortexProfileFacade implements CortexProfile {
         : {}),
       clarificationNeeded: proof.clarificationNeeded as ProfileRecallResult["clarificationNeeded"],
       livingBlocks: proof.livingBlocks as ProfileRecallResult["livingBlocks"],
+      ...(response.timeInterpretation !== undefined
+        ? { timeInterpretation: response.timeInterpretation }
+        : {}),
+      ...(responseRecord["recallRestrictions"] !== undefined
+        ? {
+            recallRestrictions:
+              responseRecord["recallRestrictions"] as ProfileRecallResult["recallRestrictions"],
+          }
+        : {}),
+      ...(responseRecord["resolution"] !== undefined
+        ? { resolution: responseRecord["resolution"] as ProfileRecallResult["resolution"] }
+        : {}),
+      ...(typeof responseRecord["resolutionSubject"] === "string"
+        ? { resolutionSubject: responseRecord["resolutionSubject"] }
+        : {}),
       legacyServerMode: proof.legacyServerMode,
       stats: response.stats,
     };

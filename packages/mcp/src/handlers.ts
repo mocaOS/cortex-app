@@ -20,7 +20,6 @@ import {
   CortexError,
   DEFAULT_PRIVATE_SCOPE_ID,
   authoritySetting,
-  canonicalize,
   effectiveAuthorityPolicy,
   extractEvidenceLocator,
   formatEvidenceLocator,
@@ -29,6 +28,10 @@ import {
   parseSourceFilter,
   projectQfsrEnvelope,
   recallItemMatchesSourceFilter,
+  recallRestrictionReceipt,
+  requestedRecallRestrictionFields,
+  resolveRelativeTemporalWindow,
+  resolveRequestTime,
   sanitizeResolutionRequestOptions,
   sha256Hex,
   type BeliefKind,
@@ -45,9 +48,15 @@ import {
   type WorkOrder,
   type WorkOrderStatus,
   type ScopeKind,
+  validateLabels,
 } from "@mocaos/cortex-core";
 
-import { CITATION_CAUSE_CODES, ToolError, toToolError } from "./errors.ts";
+import {
+  CITATION_CAUSE_CODES,
+  ToolError,
+  toToolError,
+  type ToolErrorCode,
+} from "./errors.ts";
 import {
   resolveEffectiveMcpRerank,
   type McpRerankDefaultState,
@@ -446,6 +455,46 @@ function requireString(args: Args, key: string): string {
     throw new ToolError("invalid_argument", `${key} is required`, { details: { field: key } });
   }
   return value;
+}
+
+/** Epoch milliseconds from an epoch-ms number or a numeric/ISO-8601 timestamp string. */
+function restrictionEpochMs(value: unknown): number | undefined {
+  if (typeof value === "number" && Number.isFinite(value)) return value;
+  if (typeof value === "string" && value.trim().length > 0) {
+    const asNumber = Number(value);
+    if (Number.isFinite(asNumber)) return asNumber;
+    const parsed = Date.parse(value);
+    if (Number.isFinite(parsed)) return parsed;
+  }
+  return undefined;
+}
+
+function requireRestrictionTimestamp(value: unknown, field: string): number {
+  const parsed = restrictionEpochMs(value);
+  if (parsed === undefined) {
+    throw new ToolError(
+      "invalid_argument",
+      `${field} must be a finite epoch-ms timestamp or ISO 8601 timestamp string`,
+      { details: { field } },
+    );
+  }
+  return parsed;
+}
+
+function optionalExplicitTime(value: unknown, field: string): number | undefined {
+  if (value === undefined || value === null) return undefined;
+  if (typeof value !== "string" || value.trim().length === 0) {
+    throw new ToolError("invalid_argument", `${field} must be an ISO 8601 timestamp`, {
+      details: { field },
+    });
+  }
+  const parsed = Date.parse(value);
+  if (!Number.isFinite(parsed)) {
+    throw new ToolError("invalid_argument", `${field} must be an ISO 8601 timestamp`, {
+      details: { field },
+    });
+  }
+  return parsed;
 }
 
 function wireStanding(standing: Standing): Standing {
@@ -886,12 +935,121 @@ async function recall(ctx: ToolContext, args: Args): Promise<ToolOutcome> {
     sanitizedResolution !== undefined
       ? ((sanitizedResolution.request ?? rawResolution) as Record<string, unknown>)
       : undefined;
+  // Wave 93 / Spec 28 C — parse the additive read restrictions strictly
+  // before scope resolution or any empty-scope early return can emit a
+  // receipt or time interpretation for malformed or unacknowledged input.
+  const explicitAsOfValid = optionalExplicitTime(args.as_of_valid, "as_of_valid");
+  const explicitAsOfRecorded = optionalExplicitTime(args.as_of_recorded, "as_of_recorded");
+  const asOfRecordedMs = explicitAsOfRecorded ?? ctx.engine.now();
+  let pageSlug: string | undefined;
+  if (args.page_slug !== undefined) {
+    if (typeof args.page_slug !== "string" || args.page_slug.trim().length === 0) {
+      throw new ToolError("invalid_argument", "page_slug must be a non-empty string", {
+        details: { field: "page_slug" },
+      });
+    }
+    pageSlug = args.page_slug.trim();
+  }
+  let referenceTime: number | undefined;
+  if (args.reference_time !== undefined) {
+    referenceTime = requireRestrictionTimestamp(args.reference_time, "reference_time");
+  }
+  let timeZone: string | undefined;
+  if (args.time_zone !== undefined) {
+    if (typeof args.time_zone !== "string" || args.time_zone.trim().length === 0) {
+      throw new ToolError("invalid_argument", "time_zone must be a non-empty IANA time zone", {
+        details: { field: "time_zone" },
+      });
+    }
+    timeZone = args.time_zone.trim();
+    try {
+      new Intl.DateTimeFormat("en-US", { timeZone }).format(0);
+    } catch {
+      throw new ToolError("invalid_argument", `time_zone '${timeZone}' is not supported`, {
+        details: { field: "time_zone", time_zone: timeZone },
+      });
+    }
+  }
+  let eventInterval: { start: number; end: number } | undefined;
+  if (args.event_interval !== undefined) {
+    const raw = args.event_interval;
+    if (raw === null || typeof raw !== "object" || Array.isArray(raw)) {
+      throw new ToolError("invalid_argument", "event_interval must be { start, end }", {
+        details: { field: "event_interval" },
+      });
+    }
+    const record = raw as Record<string, unknown>;
+    const start = requireRestrictionTimestamp(record.start, "event_interval.start");
+    const end = requireRestrictionTimestamp(record.end, "event_interval.end");
+    if (!(start < end)) {
+      throw new ToolError("invalid_argument", "event_interval requires start < end", {
+        details: { field: "event_interval" },
+      });
+    }
+    eventInterval = { start, end };
+  }
+  let labels: ReturnType<typeof validateLabels> | undefined;
+  if (args.labels !== undefined) {
+    if (args.labels === null || typeof args.labels !== "object" || Array.isArray(args.labels)) {
+      throw new ToolError("invalid_argument", "labels must be an object with all/any/none groups", {
+        details: { field: "labels" },
+      });
+    }
+    try {
+      labels = validateLabels(args.labels);
+    } catch (error) {
+      throw toToolError(error);
+    }
+  }
+  let sourceContextTokens: number | undefined;
+  if (args.source_context_tokens !== undefined) {
+    const parsed = args.source_context_tokens;
+    if (typeof parsed !== "number" || !Number.isSafeInteger(parsed) || parsed <= 0) {
+      throw new ToolError("invalid_argument", "source_context_tokens must be a positive integer", {
+        details: { field: "source_context_tokens" },
+      });
+    }
+    sourceContextTokens = parsed;
+  }
+  const appliedRestrictionFields = requestedRecallRestrictionFields({
+    ...(explicitAsOfRecorded !== undefined ? { asOfRecorded: explicitAsOfRecorded } : {}),
+    ...(pageSlug !== undefined ? { pageSlug } : {}),
+    ...(referenceTime !== undefined ? { referenceTime } : {}),
+    ...(timeZone !== undefined ? { timeZone } : {}),
+    ...(eventInterval !== undefined ? { eventInterval } : {}),
+    ...(labels !== undefined ? { labels } : {}),
+    ...(sourceContextTokens !== undefined ? { sourceContextTokens } : {}),
+  });
+  const restrictionReceipt =
+    appliedRestrictionFields.length > 0
+      ? recallRestrictionReceipt(appliedRestrictionFields)
+      : undefined;
+  if (resolution !== undefined) {
+    // The established resolution envelope pins equivalent validated clocks
+    // (asOfValid/asOfRecorded); every other recall restriction has no proof in
+    // that envelope, so fail explicitly instead of returning a less restricted
+    // plain recall.
+    const unsupportedFields = requestedRecallRestrictionFields({
+      ...(pageSlug !== undefined ? { pageSlug } : {}),
+      ...(referenceTime !== undefined ? { referenceTime } : {}),
+      ...(timeZone !== undefined ? { timeZone } : {}),
+      ...(eventInterval !== undefined ? { eventInterval } : {}),
+      ...(labels !== undefined ? { labels } : {}),
+      ...(sourceContextTokens !== undefined ? { sourceContextTokens } : {}),
+    });
+    if (unsupportedFields.length > 0) {
+      throw new ToolError(
+        "recall.unsupported" as unknown as ToolErrorCode,
+        "resolution does not acknowledge the requested recall restrictions",
+        { details: { fields: unsupportedFields, reason: "recall.unsupported" } },
+      );
+    }
+  }
   const rerankDecision = resolveEffectiveMcpRerank(
     typeof args.rerank === "boolean" ? args.rerank : undefined,
     ctx.rerankDefault ?? { active: Boolean(ctx.engine.reranker) },
   );
   const scopes = resolveMcpReadScopes(ctx, args, resolution !== undefined);
-  const asOfRecordedMs = parseTime(args.as_of_recorded as string | null | undefined) ?? ctx.engine.now();
   let resolutionScopeIds = scopes.scopeIds;
   let resolutionWildcard = false;
   if (resolution !== undefined && scopes.isWildcard) {
@@ -913,6 +1071,66 @@ async function recall(ctx: ToolContext, args: Args): Promise<ToolOutcome> {
   const includeBeliefs = (args.include_beliefs as boolean | undefined) ?? true;
   const kinds = args.kinds as string[] | undefined;
   const recallQuery = typeof args.entity === "string" ? `${query} ${args.entity}` : query;
+  let resolvedRequestTime: ReturnType<typeof resolveRequestTime>;
+  try {
+    resolvedRequestTime = resolveRequestTime(
+      {
+        query: recallQuery,
+        ...(explicitAsOfValid !== undefined ? { asOfValid: explicitAsOfValid } : {}),
+        ...(explicitAsOfRecorded !== undefined ? { asOfRecorded: explicitAsOfRecorded } : {}),
+        ...(referenceTime !== undefined ? { referenceTime } : {}),
+        ...(timeZone !== undefined ? { timeZone } : {}),
+        ...(eventInterval !== undefined ? { eventInterval } : {}),
+      },
+      ctx.engine.now(),
+    );
+  } catch (error) {
+    throw new ToolError(
+      "invalid_argument",
+      error instanceof Error ? error.message : String(error),
+      { details: { field: "requestTime", cortex_code: "invalid_request" } },
+    );
+  }
+  const relativeInterpretation = resolveRelativeTemporalWindow(
+    recallQuery,
+    resolvedRequestTime.referenceTime,
+    resolvedRequestTime.timeZone,
+  );
+  const hasExplicitTimeOption =
+    referenceTime !== undefined ||
+    timeZone !== undefined ||
+    eventInterval !== undefined ||
+    explicitAsOfValid !== undefined ||
+    explicitAsOfRecorded !== undefined;
+  const timeInterpretation = {
+    referenceTime: resolvedRequestTime.referenceTime,
+    timeZone: resolvedRequestTime.timeZone,
+    anchorSource:
+      referenceTime !== undefined
+        ? ("referenceTime" as const)
+        : explicitAsOfValid !== undefined
+          ? ("asOfValid" as const)
+          : ("requestNow" as const),
+    ...(resolvedRequestTime.eventInterval !== undefined
+      ? { eventInterval: { ...resolvedRequestTime.eventInterval } }
+      : {}),
+    ...(relativeInterpretation !== undefined
+      ? {
+          relativeWindow: {
+            start: relativeInterpretation.startMs,
+            end: relativeInterpretation.endMs,
+          },
+        }
+      : {}),
+  };
+  const emitTimeInterpretation =
+    hasExplicitTimeOption || relativeInterpretation !== undefined;
+  const recallEvidence = (): Record<string, unknown> => ({
+    ...(restrictionReceipt !== undefined
+      ? { recall_restrictions: restrictionReceipt }
+      : {}),
+    ...(emitTimeInterpretation ? { time_interpretation: timeInterpretation } : {}),
+  });
 
   // Unified source-prefix filter (`@mocaos/cortex-core`'s `parseSourceFilter`):
   // `source_prefix` is the single-include shorthand; include/exclude lists
@@ -939,7 +1157,7 @@ async function recall(ctx: ToolContext, args: Args): Promise<ToolOutcome> {
     !resolutionWildcard &&
     resolutionScopeIds.length === 0
   ) {
-    const asOfValidMs = parseTime(args.as_of_valid as string | null | undefined) ?? ctx.engine.now();
+    const asOfValidMs = explicitAsOfValid ?? ctx.engine.now();
     const resolutionObj = {
       schema: "cortex/resolution@1",
       state: "unknown",
@@ -978,6 +1196,7 @@ async function recall(ctx: ToolContext, args: Args): Promise<ToolOutcome> {
       fused_with: ["rrf_k60", "recency_pm10", "standing_pm5"],
       scopes_queried: [] as string[],
     };
+    const earlyEvidence = recallEvidence();
     let structuredContent: Record<string, unknown> = {
       status: "nothing_known" as const,
       k,
@@ -994,11 +1213,20 @@ async function recall(ctx: ToolContext, args: Args): Promise<ToolOutcome> {
       ...(typeof resolution?.["subject"] === "string"
         ? { resolutionSubject: resolution["subject"] }
         : {}),
+      ...earlyEvidence,
     };
     if (sanitizedResolution !== undefined) {
       structuredContent = sanitizedResolution.stampResult(structuredContent);
     }
-    return { structuredContent, text: renderJson({ status: structuredContent.status, stats, resolution: structuredContent.resolution }) };
+    return {
+      structuredContent,
+      text: renderJson({
+        status: structuredContent.status,
+        stats,
+        resolution: structuredContent.resolution,
+        ...earlyEvidence,
+      }),
+    };
   }
 
   // R3 — an authorized set that is empty is answered honestly, never widened.
@@ -1029,6 +1257,7 @@ async function recall(ctx: ToolContext, args: Args): Promise<ToolOutcome> {
       fused_with: ["rrf_k60", "recency_pm10", "standing_pm5"],
       scopes_queried: [] as string[],
     };
+    const earlyEvidence = recallEvidence();
     const structuredContent = {
       status: "nothing_known" as const,
       k,
@@ -1041,8 +1270,12 @@ async function recall(ctx: ToolContext, args: Args): Promise<ToolOutcome> {
       scope_facets: [] as Array<{ scope_id: string; count: number }>,
       stats,
       next_watch_cursor: "w:0",
+      ...earlyEvidence,
     };
-    return { structuredContent, text: renderJson({ status: structuredContent.status, stats }) };
+    return {
+      structuredContent,
+      text: renderJson({ status: structuredContent.status, stats, ...earlyEvidence }),
+    };
   }
 
   // A source filter runs after ranking, so ask the engine for a wider
@@ -1056,8 +1289,14 @@ async function recall(ctx: ToolContext, args: Args): Promise<ToolOutcome> {
     maxTokens,
     minStanding: (args.min_standing as Standing | undefined) ?? "proposed",
     includeHistory: (args.include_history as boolean | undefined) ?? false,
-    asOfValid: parseTime(args.as_of_valid as string | null | undefined),
-    asOfRecorded: parseTime(args.as_of_recorded as string | null | undefined),
+    ...(explicitAsOfValid !== undefined ? { asOfValid: explicitAsOfValid } : {}),
+    ...(explicitAsOfRecorded !== undefined ? { asOfRecorded: explicitAsOfRecorded } : {}),
+    ...(pageSlug !== undefined ? { pageSlug } : {}),
+    ...(referenceTime !== undefined ? { referenceTime } : {}),
+    ...(timeZone !== undefined ? { timeZone } : {}),
+    ...(eventInterval !== undefined ? { eventInterval } : {}),
+    ...(labels !== undefined ? { labels } : {}),
+    ...(sourceContextTokens !== undefined ? { sourceContextTokens } : {}),
     rerank: rerankDecision.rerank,
     ...(args.evidence_only === true ? { evidenceOnly: true } : {}),
     ...(args.include_neighbors === true ? { includeNeighbors: true } : {}),
@@ -1387,7 +1626,22 @@ async function recall(ctx: ToolContext, args: Args): Promise<ToolOutcome> {
       compact: false,
     });
   }
-  structuredContent = attachCanonicalRecallProofFields(structuredContent, response);
+  const engineRestrictionReceipt = (
+    response as { recallRestrictions?: unknown }
+  ).recallRestrictions;
+  structuredContent = attachCanonicalRecallProofFields(structuredContent, {
+    ...response,
+    ...(engineRestrictionReceipt !== undefined
+      ? { recallRestrictions: engineRestrictionReceipt }
+      : restrictionReceipt !== undefined
+        ? { recallRestrictions: restrictionReceipt }
+        : {}),
+    ...(response.timeInterpretation !== undefined
+      ? { timeInterpretation: response.timeInterpretation }
+      : emitTimeInterpretation
+        ? { timeInterpretation }
+        : {}),
+  });
   return {
     structuredContent,
     text:
@@ -1403,6 +1657,12 @@ async function recall(ctx: ToolContext, args: Args): Promise<ToolOutcome> {
           : {}),
         ...(structuredContent.living_blocks !== undefined
           ? { living_blocks: structuredContent.living_blocks }
+          : {}),
+        ...(structuredContent.recall_restrictions !== undefined
+          ? { recall_restrictions: structuredContent.recall_restrictions }
+          : {}),
+        ...(structuredContent.time_interpretation !== undefined
+          ? { time_interpretation: structuredContent.time_interpretation }
           : {}),
       }),
   };
@@ -2193,9 +2453,68 @@ function forget(ctx: ToolContext, args: Args): ToolOutcome {
 // cortex_work
 // ---------------------------------------------------------------------------
 
+/** Durable fencing/generation fields added to `WorkOrder` by spec 27 §90. */
+type FencingWorkOrder = WorkOrder & { generation?: number };
+
+/**
+ * Engine surface with the spec 27 §90 generation-guarded work transitions.
+ * Declared structurally so this module compiles before the core engine lands.
+ */
+type FencedWorkEngine = CortexEngine & {
+  submitWorkOrder(
+    workOrderId: string,
+    signer: PrincipalKeypair,
+    result?: Record<string, unknown>,
+    generation?: number,
+  ): WorkOrder;
+  releaseWorkOrder(
+    workOrderId: string,
+    signer: PrincipalKeypair,
+    generation?: number,
+  ): WorkOrder;
+  cancelWorkOrder(
+    workOrderId: string,
+    signer: PrincipalKeypair,
+    generation?: number,
+  ): WorkOrder;
+  failWorkOrder(
+    workOrderId: string,
+    signer: PrincipalKeypair,
+    code: string,
+    retryable: boolean,
+    generation?: number,
+  ): WorkOrder;
+  retryWorkOrder(workOrderId: string, signer: PrincipalKeypair): WorkOrder;
+};
+
+function fencedWorkEngine(engine: CortexEngine): FencedWorkEngine {
+  return engine as FencedWorkEngine;
+}
+
+function workOrderGeneration(order: WorkOrder): number {
+  return (order as FencingWorkOrder).generation ?? 0;
+}
+
+/** Optional generation argument: absent stays legacy, present must be a non-negative integer. */
+function optionalGeneration(args: Args): number | undefined {
+  const raw = args.generation;
+  if (raw === undefined || raw === null) return undefined;
+  if (typeof raw !== "number" || !Number.isInteger(raw) || raw < 0) {
+    throw new ToolError("invalid_argument", "generation must be a non-negative integer", {
+      details: { field: "generation" },
+    });
+  }
+  return raw;
+}
+
 function workOrderView(order: WorkOrder): Record<string, unknown> {
   const operation = order.operation ?? {};
   const title = typeof operation.title === "string" ? operation.title : undefined;
+  const attempt = typeof order.attempt === "number" ? order.attempt : 0;
+  const failureCode = order.failureCode ?? null;
+  const retryOf = typeof operation.retryOf === "string" ? operation.retryOf : null;
+  const retryable =
+    order.status === "failed" ? false : failureCode !== null ? true : null;
   return {
     id: order.id,
     kind: order.kind,
@@ -2205,10 +2524,16 @@ function workOrderView(order: WorkOrder): Record<string, unknown> {
     created_at: iso(order.createdAt),
     claimed_by: order.leaseOwner ?? null,
     lease_expires_at: iso(order.leaseExpiresAt),
+    generation: workOrderGeneration(order),
+    attempt,
+    next_eligible_at: iso(order.nextEligibleAt ?? null),
+    failure_code: failureCode,
+    retryable,
+    retry_of: retryOf,
     cites: Array.isArray(operation.cites) ? (operation.cites as string[]) : [],
     operation,
     result: order.result ?? null,
-    attempts: typeof operation.attempts === "number" ? operation.attempts : 0,
+    attempts: attempt,
   };
 }
 
@@ -2314,37 +2639,108 @@ function workAction(ctx: ToolContext, args: Args, scopeId: string): ToolOutcome 
     if (!existing) throw new ToolError("not_found", "work order not found");
     assertWorkOrderScope(ctx, existing, scopeId, args);
     const order = ctx.engine.claimWorkOrder(id, ctx.signer, Math.max(30, seconds) * 1000);
+    const generation = workOrderGeneration(order);
     return {
       structuredContent: {
         work_orders: [workOrderView(order)],
         claimed: {
           id: order.id,
           lease_until: iso(order.leaseExpiresAt),
-          claim_token: digest({ work_order_id: order.id, lease_owner: order.leaseOwner }),
+          generation,
+          attempt: order.attempt ?? 0,
+          claim_token: digest({
+            work_order_id: order.id,
+            lease_owner: order.leaseOwner,
+            generation,
+          }),
         },
         submission: null,
       },
     };
   }
 
-  if (action === "release") {
+  if (action === "release" || action === "cancel") {
     const id = requireString(args, "id");
     const order = ctx.engine.getWorkOrder(id);
     if (!order) throw new ToolError("not_found", "work order not found");
     assertWorkOrderScope(ctx, order, scopeId, args);
-    if (order.leaseOwner && order.leaseOwner !== ctx.signer.principalId) {
-      throw new ToolError("lease_expired", "only the lease owner may release", {
-        details: { lease_owner: order.leaseOwner },
+    const generation = optionalGeneration(args);
+    const transitioned =
+      action === "release"
+        ? fencedWorkEngine(ctx.engine).releaseWorkOrder(id, ctx.signer, generation)
+        : fencedWorkEngine(ctx.engine).cancelWorkOrder(id, ctx.signer, generation);
+    return {
+      structuredContent: {
+        work_orders: [workOrderView(transitioned)],
+        claimed: null,
+        submission: null,
+      },
+    };
+  }
+
+  if (action === "fail") {
+    const id = requireString(args, "id");
+    const existing = ctx.engine.getWorkOrder(id);
+    if (!existing) throw new ToolError("not_found", "work order not found");
+    assertWorkOrderScope(ctx, existing, scopeId, args);
+    const rawCode = requireString(args, "code");
+    const code = rawCode.trim();
+    if (code.length === 0) {
+      throw new ToolError("invalid_argument", "code must be a non-empty failure code", {
+        details: { field: "code" },
       });
     }
-    ctx.engine.writeGateway.run(
-      `UPDATE work_orders SET status = 'open', lease_owner = NULL, lease_expires_at = NULL, updated_at = ?
-       WHERE id = ?`,
-      [ctx.engine.now(), id],
+    if (args.retryable !== undefined && typeof args.retryable !== "boolean") {
+      throw new ToolError("invalid_argument", "retryable must be a boolean", {
+        details: { field: "retryable" },
+      });
+    }
+    const retryable = args.retryable === true;
+    const generation = optionalGeneration(args);
+    const transitioned = fencedWorkEngine(ctx.engine).failWorkOrder(
+      id,
+      ctx.signer,
+      code,
+      retryable,
+      generation,
     );
-    const released = ctx.engine.getWorkOrder(id) ?? order;
     return {
-      structuredContent: { work_orders: [workOrderView(released)], claimed: null, submission: null },
+      structuredContent: {
+        work_orders: [workOrderView(transitioned)],
+        claimed: null,
+        submission: null,
+        failure: {
+          work_order_id: id,
+          code,
+          retryable,
+          generation: workOrderGeneration(transitioned),
+          attempt: transitioned.attempt ?? 0,
+          terminal: transitioned.status === "failed",
+          next_eligible_at: iso(transitioned.nextEligibleAt ?? null),
+        },
+      },
+    };
+  }
+
+  if (action === "retry") {
+    const id = requireString(args, "id");
+    const existing = ctx.engine.getWorkOrder(id);
+    if (!existing) throw new ToolError("not_found", "work order not found");
+    assertWorkOrderScope(ctx, existing, scopeId, args);
+    const successor = fencedWorkEngine(ctx.engine).retryWorkOrder(id, ctx.signer);
+    return {
+      structuredContent: {
+        work_orders: [workOrderView(successor)],
+        claimed: null,
+        submission: null,
+        retry: {
+          parent_id: id,
+          successor_id: successor.id,
+          retry_of: id,
+          generation: workOrderGeneration(successor),
+          attempt: successor.attempt ?? 0,
+        },
+      },
     };
   }
 
@@ -2353,7 +2749,8 @@ function workAction(ctx: ToolContext, args: Args, scopeId: string): ToolOutcome 
   const existing = ctx.engine.getWorkOrder(id);
   if (!existing) throw new ToolError("not_found", "work order not found");
   assertWorkOrderScope(ctx, existing, scopeId, args);
-  const order = ctx.engine.submitWorkOrder(id, ctx.signer, result);
+  const generation = optionalGeneration(args);
+  const order = fencedWorkEngine(ctx.engine).submitWorkOrder(id, ctx.signer, result, generation);
   const beliefIds = Array.isArray(result.belief_ids) ? (result.belief_ids as string[]) : [];
   return {
     structuredContent: {
@@ -2684,24 +3081,27 @@ function scopes(ctx: ToolContext, args: Args): ToolOutcome {
       const scope = ctx.engine.getScope(id);
       if (!scope) throw new ToolError("not_found", "scope not found");
       const policy = (args.policy as Record<string, unknown> | undefined) ?? {};
-      const updated: ScopeRecord = {
-        ...scope,
-        minDistinctPrincipals:
-          (policy.min_distinct_principals as number | undefined) ?? scope.minDistinctPrincipals,
-        minDistinctEvidenceRoots:
-          (policy.min_distinct_evidence_roots as number | undefined) ??
-          scope.minDistinctEvidenceRoots,
-        requireHumanApproval:
-          (policy.require_human_approval as boolean | undefined) ?? scope.requireHumanApproval,
-        ...(policy.allowed_models ? { allowedModels: policy.allowed_models as string[] } : {}),
-        ...(policy.allowed_endpoints
-          ? { allowedEndpoints: policy.allowed_endpoints as string[] }
-          : {}),
-      };
-      ctx.engine.writeGateway.run("UPDATE scopes SET policy_json = ? WHERE id = ?", [
-        canonicalize(updated),
+      const updated = ctx.engine.updateScope(
         id,
-      ]);
+        {
+          ...(policy.min_distinct_principals !== undefined
+            ? { minDistinctPrincipals: policy.min_distinct_principals as number }
+            : {}),
+          ...(policy.min_distinct_evidence_roots !== undefined
+            ? { minDistinctEvidenceRoots: policy.min_distinct_evidence_roots as number }
+            : {}),
+          ...(policy.require_human_approval !== undefined
+            ? { requireHumanApproval: policy.require_human_approval as boolean }
+            : {}),
+          ...(policy.allowed_models
+            ? { allowedModels: policy.allowed_models as string[] }
+            : {}),
+          ...(policy.allowed_endpoints
+            ? { allowedEndpoints: policy.allowed_endpoints as string[] }
+            : {}),
+        },
+        ctx.signer,
+      );
       return {
         structuredContent: {
           scopes: [

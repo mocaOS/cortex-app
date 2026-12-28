@@ -13,6 +13,7 @@ are read, and their values are never printed or written into a manifest.
 | File | Purpose |
 | --- | --- |
 | `README.md` | This guide: smoke, canonical reproduce, offline manifest verification and submission. |
+| `continuous-learning.md` | Wave 89 evaluator-only replay CLI (`src/p89-replay.ts`) and control limits. |
 | `REPRODUCTION-SUBMISSION.md` | Fill-in template for a structured third-party submission. |
 | `verify-submission.ts` | Offline CLI and library validating a submission directory (`submission.json` plus `manifest.json`). |
 | `test/verify-submission.test.ts` | Hermetic tests for the directory verifier. |

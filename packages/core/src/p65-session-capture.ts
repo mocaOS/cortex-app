@@ -22,6 +22,8 @@ import { canonicalize, sha256Hex, verifySignature } from "./crypto.ts";
 import type { CortexEngine } from "./engine.ts";
 import {
   CortexError,
+  isEvidenceStatusAlive,
+  type EvidencePublishHooks,
   type EvidenceRecord,
   type PrincipalKeypair,
 } from "./types.ts";
@@ -124,7 +126,7 @@ export type TaskBoundaryDetail =
   | "compaction_checkpoint"
   | "explicit_handoff_marker";
 
-export type SavedTurnDropReason = "max_turns" | "ttl_expired" | "promoted_to_l1";
+export type SavedTurnDropReason = "max_turns" | "ttl_expired" | "promoted_to_l1" | "forgotten";
 
 export interface CapturedSessionTurn {
   idempotencyKey: string;
@@ -315,6 +317,10 @@ export interface PromotionInput {
   sourceUri?: string;
   cryptoShred?: boolean;
   now?: number;
+  /** Internal (non-wire) learning provenance and publication hooks. */
+  learning?: { role: string; speakerId?: string; revision?: string };
+  beforePublish?: () => void;
+  onPublished?: (record: EvidenceRecord) => void;
 }
 
 export interface SessionCapturePromotionResult {
@@ -1430,6 +1436,8 @@ export function verifyCapturedTurnProvenance(
       reasons: ["evidence_missing"],
     };
   }
+  const alive = isEvidenceStatusAlive(evidence.status);
+  if (!alive) reasons.push("evidence_not_live");
   const scopeMatches = evidence.scopeId === turn.scopeId;
   if (!scopeMatches) reasons.push("scope_mismatch");
   const contentHashMatches =
@@ -1458,7 +1466,7 @@ export function verifyCapturedTurnProvenance(
   const signatureValid = signature.valid;
   return {
     verified:
-      scopeMatches && contentHashMatches && metadataBound && signatureValid,
+      alive && scopeMatches && contentHashMatches && metadataBound && signatureValid,
     evidenceId,
     exists: true,
     scopeMatches,
@@ -2626,7 +2634,7 @@ export class SessionCaptureManager {
     if (row.promoted_evidence_id !== null) {
       const check = verifyCapturedTurnProvenance(this.engine, turn);
       const evidence = this.engine.getEvidence(row.promoted_evidence_id);
-      if (check.verified && evidence) {
+      if (check.verified && evidence && isEvidenceStatusAlive(evidence.status)) {
         return {
           status: "ok",
           result: {
@@ -2675,6 +2683,33 @@ export class SessionCaptureManager {
     const existingEvidence = this.engine.getEvidence(evidenceId);
     let evidence: EvidenceRecord;
     let duplicate = false;
+    const markPromoted = (record: EvidenceRecord): void => {
+      this.engine.writeGateway.run(
+        `UPDATE session_capture_turns
+         SET promoted_evidence_id = ?,
+             promoted_evidence_content_hash = ?,
+             promoted_at = ?,
+             provenance_verified = 1
+         WHERE idempotency_key = ? AND scope_id = ?`,
+        [
+          record.id,
+          record.contentHash,
+          now,
+          turn.idempotencyKey,
+          scopeId,
+        ],
+      );
+    };
+    let publishedByThisCall = false;
+    const hooks: EvidencePublishHooks = {
+      ...(input.learning ? { learning: input.learning } : {}),
+      ...(input.beforePublish ? { beforePublish: input.beforePublish } : {}),
+      onPublished: (record: EvidenceRecord) => {
+        publishedByThisCall = true;
+        markPromoted(record);
+        input.onPublished?.(record);
+      },
+    };
     if (existingEvidence) {
       const existingCapture = isJsonObject(existingEvidence.metadata)
         ? existingEvidence.metadata.capture
@@ -2696,6 +2731,23 @@ export class SessionCaptureManager {
       }
       evidence = existingEvidence;
       duplicate = true;
+      try {
+        this.engine.writeGateway.transaction(() => {
+          input.beforePublish?.();
+          markPromoted(existingEvidence);
+          input.onPublished?.(existingEvidence);
+        });
+      } catch (error) {
+        return rejected(
+          "evidence_promotion_failed",
+          error instanceof Error ? error.message : String(error),
+          {
+            scopeId,
+            idempotencyKey: turn.idempotencyKey,
+            ...(error instanceof CortexError ? { causeCode: error.code } : {}),
+          },
+        );
+      }
     } else {
       try {
         evidence = await this.engine.recordEvidence(
@@ -2711,7 +2763,9 @@ export class SessionCaptureManager {
             metadata,
           },
           signer,
+          hooks,
         );
+        if (!publishedByThisCall) duplicate = true;
       } catch (error) {
         return rejected(
           "evidence_promotion_failed",
@@ -2724,21 +2778,6 @@ export class SessionCaptureManager {
         );
       }
     }
-    this.engine.writeGateway.run(
-      `UPDATE session_capture_turns
-       SET promoted_evidence_id = ?,
-           promoted_evidence_content_hash = ?,
-           promoted_at = ?,
-           provenance_verified = 1
-       WHERE idempotency_key = ? AND scope_id = ?`,
-      [
-        evidence.id,
-        evidence.contentHash,
-        now,
-        turn.idempotencyKey,
-        scopeId,
-      ],
-    );
     const updatedTurn = this.getTurnByKey(scopeId, turn.idempotencyKey);
     if (!updatedTurn) {
       return rejected(

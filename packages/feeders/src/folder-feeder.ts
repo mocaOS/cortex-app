@@ -287,8 +287,9 @@ export class FolderFeeder {
     return { version: 1, scopeId: this.scopeId, root: this.root, files: {}, updatedAt: 0 };
   }
 
-  private walk(): string[] {
+  private walk(): { files: string[]; complete: boolean } {
     const files: string[] = [];
+    let complete = true;
     const stack: string[] = [""];
     while (stack.length > 0) {
       const relDir = stack.pop() as string;
@@ -297,6 +298,9 @@ export class FolderFeeder {
       try {
         entries = readdirSync(absDir, { withFileTypes: true });
       } catch {
+        // An unreadable or temporarily missing directory makes the listing
+        // partial: unseen paths must not be inferred deleted.
+        complete = false;
         continue;
       }
       for (const entry of entries) {
@@ -312,7 +316,7 @@ export class FolderFeeder {
       }
     }
     files.sort();
-    return files;
+    return { files, complete };
   }
 
   private async forgetFile(
@@ -333,9 +337,26 @@ export class FolderFeeder {
     const state = this.loadState();
     const stats = emptyStats(this.root);
     const seen = new Set<string>();
-    const files = this.walk();
+    const listing = this.walk();
+    const files = listing.files;
     stats.filesScanned = files.length;
     let dirty = false;
+
+    // A skipped path (read/parse failure, capped or missing content) keeps its
+    // previously verified state; it is neither replaced nor inferred deleted.
+    const retainPrevious = (rel: string): void => {
+      const previous = state.files[rel];
+      if (!previous) return;
+      stats.filesUnchanged += 1;
+      stats.chunksRetained += Object.keys(previous.chunks).length;
+      stats.changes.push({ path: rel, action: "unchanged" });
+    };
+    const isCapped = (document: { warnings: string[]; metadata: Record<string, unknown> }): boolean =>
+      document.metadata["truncated"] === true ||
+      document.metadata["valid"] === false ||
+      document.warnings.some((warning) =>
+        /truncat|limit|cap|exceed|maxnodes|maxdepth|stopped|invalid|malformed|parse/i.test(warning),
+      );
 
     interface PendingFile {
       rel: string;
@@ -351,6 +372,7 @@ export class FolderFeeder {
     // Phase 1 — read, parse and hash every candidate file. Unchanged files
     // short-circuit before any chunking or embedding work.
     for (const rel of files) {
+      seen.add(rel);
       const absolute = join(this.root, rel);
       const parsed = PARSED_DOCUMENT_EXTENSIONS.includes(extensionOf(rel));
       let text: string;
@@ -365,6 +387,10 @@ export class FolderFeeder {
           hash = sha256Hex(bytes);
           size = bytes.byteLength;
           const document = await parseDocument(bytes, rel);
+          if (isCapped(document)) {
+            retainPrevious(rel);
+            continue;
+          }
           text = document.markdown;
           metadata = {
             feeder: "folder",
@@ -402,10 +428,15 @@ export class FolderFeeder {
           }
         }
       } catch {
-        // Unreadable or unparseable files are skipped and retried next sync.
+        // Unreadable or unparseable files retain prior state and are retried.
+        retainPrevious(rel);
         continue;
       }
-      seen.add(rel);
+      if (text.trim().length === 0) {
+        // Missing extracted content is not evidence of deletion.
+        retainPrevious(rel);
+        continue;
+      }
       const previous = state.files[rel];
       if (previous && previous.hash === hash) {
         stats.filesUnchanged += 1;
@@ -462,10 +493,14 @@ export class FolderFeeder {
       });
     }
 
-    for (const rel of Object.keys(state.files)) {
-      if (seen.has(rel)) continue;
-      await this.forgetFile(state, rel, "source_file_deleted", stats);
-      dirty = true;
+    // Only a complete listing can prove genuine absence; a partial listing
+    // defers deletion inference and retains prior evidence.
+    if (listing.complete) {
+      for (const rel of Object.keys(state.files)) {
+        if (seen.has(rel)) continue;
+        await this.forgetFile(state, rel, "source_file_deleted", stats);
+        dirty = true;
+      }
     }
 
     if (dirty) {

@@ -74,6 +74,16 @@ import urllib.request
 from datetime import date, datetime, timezone
 from typing import Any, Dict, Mapping, Optional, Sequence, Union
 
+from .restrictions import (
+    RECALL_RESTRICTION_FIELDS,
+    RECALL_RESTRICTION_RECEIPT_SCHEMA,
+    UNSET,
+    decode_recall_restrictions,
+    recall_restriction_receipt,
+    recall_restriction_receipt_matches,
+    requested_recall_restriction_fields,
+)
+
 __all__ = [
     "ALL_SCOPES_WILDCARD",
     "AuthStrippingRedirectHandler",
@@ -86,9 +96,14 @@ __all__ = [
     "DEFAULT_TIMEOUT_S",
     "MAX_REASON_LENGTH",
     "MIN_REASON_LENGTH",
+    "RECALL_RESTRICTION_FIELDS",
+    "RECALL_RESTRICTION_RECEIPT_SCHEMA",
     "SDK_VERSION",
     "format_evidence_locator",
     "normalize_recall_item",
+    "recall_restriction_receipt",
+    "recall_restriction_receipt_matches",
+    "requested_recall_restriction_fields",
     "validate_forget_reason",
 ]
 
@@ -116,6 +131,24 @@ RESOLUTION_REASONS = (
     "conflict",
     "budget",
 )
+
+#: Wave 94 client-owned cited answer schema (`cortex/answer@1`).
+ANSWER_SCHEMA = "cortex/answer@1"
+ANSWER_OUTCOMES = ("supported", "partial", "clarify", "contested", "unknown")
+ANSWER_STOP_REASONS = (
+    "covered",
+    "repeated_support",
+    "missing_authority",
+    "contested",
+    "no_gain",
+    "deadline",
+    "cancelled",
+    "budget_exhausted",
+    "unsupported_capability",
+    "invalid_generation",
+)
+ANSWER_MAX_RECALL_CALLS = 3
+ANSWER_MAX_COMPOSITION_CALLS = 1
 
 #: Wave 54 continuity lifecycle schema (`cortex/continuity@1`).
 CONTINUITY_SCHEMA = "cortex/continuity@1"
@@ -277,6 +310,40 @@ def _timestamp(value: Any) -> Any:
     return text
 
 
+def _clock_epoch_ms(value: Any) -> Optional[int]:
+    """Best-effort epoch-ms conversion for request/response clock binding."""
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        if isinstance(value, float) and (not math.isfinite(value) or not value.is_integer()):
+            return None
+        return int(value)
+    if isinstance(value, datetime):
+        stamp = value if value.tzinfo is not None else value.replace(tzinfo=timezone.utc)
+        return int(round(stamp.timestamp() * 1000))
+    if isinstance(value, date):
+        return int(
+            round(
+                datetime(value.year, value.month, value.day, tzinfo=timezone.utc).timestamp()
+                * 1000
+            )
+        )
+    if isinstance(value, str):
+        text = value.strip()
+        if not text:
+            return None
+        if re.fullmatch(r"-?\d+", text):
+            return int(text)
+        try:
+            parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+        except ValueError:
+            return None
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=timezone.utc)
+        return int(round(parsed.timestamp() * 1000))
+    return None
+
+
 def _clean_id(value: Any) -> str:
     return str(value or "").strip()
 
@@ -428,18 +495,63 @@ def _nonempty(value: Any) -> bool:
     return isinstance(value, str) and bool(value.strip())
 
 
+def _resolution_clock_valid(value: Any) -> bool:
+    """A resolution clock is a safe integer (JSON 1.0 allowed, bool/fraction not)."""
+    if isinstance(value, bool):
+        return False
+    if isinstance(value, int):
+        return abs(value) <= _ANSWER_MAX_SAFE_INTEGER
+    if isinstance(value, float):
+        return (
+            math.isfinite(value)
+            and value.is_integer()
+            and abs(int(value)) <= _ANSWER_MAX_SAFE_INTEGER
+        )
+    return False
+
+
+def _looks_like_resolution_context(value: Any) -> bool:
+    return (
+        isinstance(value, Mapping)
+        and "items" not in value
+        and "status" not in value
+        and any(
+            key in value
+            for key in ("request", "strictMinimization", "strict_minimization")
+        )
+    )
+
+
 def validate_resolution(
-    resolution: Any, response: Optional[Mapping[str, Any]] = None
+    resolution: Any,
+    response: Optional[Mapping[str, Any]] = None,
+    context: Optional[Mapping[str, Any]] = None,
+    *,
+    strict_minimization: Optional[bool] = None,
 ) -> "list[str]":
     """Runtime structural/state validation for ``cortex/resolution@1``.
 
     Mirrors the core state constraints (all four states, finite missing fields,
-    approval receipt on authorized grants, and ordinary status compatibility)
-    without third-party dependencies.
+    approval receipt on authorized grants, ordinary status compatibility) and
+    the transport context (pinned request clocks, requested scope visibility
+    and optional strict quote minimization) without third-party dependencies.
     """
     issues: "list[str]" = []
     if not isinstance(resolution, Mapping):
         return ["extension_missing"]
+    if context is None and _looks_like_resolution_context(response):
+        context = response
+        response = None
+    ctx: Mapping[str, Any] = context if isinstance(context, Mapping) else {}
+    if response is None and isinstance(ctx.get("response"), Mapping):
+        response = ctx.get("response")
+    request_ctx = ctx.get("request") if isinstance(ctx.get("request"), Mapping) else {}
+    strict = (
+        ctx.get("strictMinimization") is True
+        or ctx.get("strict_minimization") is True
+    )
+    if strict_minimization is not None:
+        strict = bool(strict_minimization)
     if resolution.get("schema") != RESOLUTION_SCHEMA:
         issues.append("schema_invalid")
     state = resolution.get("state")
@@ -458,10 +570,22 @@ def validate_resolution(
         issues.append("reason_inconsistent")
     if resolution.get("instruction") is not False:
         issues.append("instruction_not_false")
-    if not isinstance(resolution.get("asOfValid"), (int, float)) or not isinstance(
-        resolution.get("asOfRecorded"), (int, float)
+    if not _resolution_clock_valid(resolution.get("asOfValid")) or not _resolution_clock_valid(
+        resolution.get("asOfRecorded")
     ):
         issues.append("clock_pinned")
+    for clock in ("asOfValid", "asOfRecorded"):
+        if clock not in request_ctx:
+            continue
+        requested_clock = request_ctx.get(clock)
+        resolved_clock = resolution.get(clock)
+        same_clock = (
+            not isinstance(requested_clock, bool)
+            and not isinstance(resolved_clock, bool)
+            and requested_clock == resolved_clock
+        )
+        if not same_clock and "clock_pinned" not in issues:
+            issues.append("clock_pinned")
     if not _nonempty(resolution.get("policyRevision")):
         issues.append("policy_revision_required")
     coverage = resolution.get("coverage")
@@ -520,10 +644,21 @@ def validate_resolution(
             issues.append("conclusion_forbidden")
         if basis_list or alt_list:
             issues.append("answer_material_forbidden")
-    results: "list[str]" = []
     seen_spans = set()
     items = response.get("items") if isinstance(response, Mapping) else None
     items_list = items if isinstance(items, list) else []
+
+    def scope_visible(scope_id: Any) -> bool:
+        if not request_ctx:
+            return True
+        req_scope = request_ctx.get("scopeId")
+        if req_scope is not None and req_scope != ALL_SCOPES_WILDCARD:
+            return scope_id == req_scope
+        req_scopes = request_ctx.get("scopeIds")
+        if isinstance(req_scopes, (list, tuple)):
+            return scope_id in req_scopes
+        return True
+
     for ref in [*basis_list, *alt_list]:
         if not isinstance(ref, Mapping):
             continue
@@ -531,6 +666,13 @@ def validate_resolution(
         if span in seen_spans:
             issues.append("citation_duplicate")
         seen_spans.add(span)
+        if not all(
+            _nonempty(ref.get(field)) for field in ("scopeId", "evidenceId", "contentHash", "quote")
+        ):
+            continue
+        if not scope_visible(ref.get("scopeId")):
+            issues.append("citation_scope_not_permitted")
+            continue
         if isinstance(response, Mapping):
             quote = ref.get("quote")
             matching = [
@@ -552,7 +694,7 @@ def validate_resolution(
                 content = str(hash_matches[0].get("content") or "")
                 if not isinstance(quote, str) or quote not in content:
                     issues.append("citation_quote_not_verbatim")
-                elif len(quote) > len(content):
+                elif strict and len(quote) >= len(content):
                     issues.append("citation_not_minimized")
     if isinstance(response, Mapping):
         status = response.get("status")
@@ -577,6 +719,229 @@ def validate_resolution(
             if not _nonempty(response.get("abstentionReason")):
                 issues.append("abstention_reason_missing")
     return issues
+
+
+_ANSWER_WORDS = "one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve"
+_ANSWER_COUNT = rf"(?:\d+|{_ANSWER_WORDS})"
+_ANSWER_EXACT_TOTAL_PATTERNS = (
+    re.compile(rf"\bexactly\s+{_ANSWER_COUNT}\b", re.IGNORECASE),
+    re.compile(
+        rf"\btotal\s*(?:is|of|:|=)?\s*{_ANSWER_COUNT}\b|\b{_ANSWER_COUNT}\s+(?:in\s+)?total\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        rf"\bonly\s+{_ANSWER_COUNT}\b|\bthere\s+(?:is|are)\s+(?:exactly\s+)?{_ANSWER_COUNT}\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        rf"\b(?:all|count\s+of)\s+{_ANSWER_COUNT}\b",
+        re.IGNORECASE,
+    ),
+)
+
+
+def _answer_nonempty(value: Any) -> bool:
+    return isinstance(value, str) and bool(value.strip())
+
+
+_ANSWER_MAX_SAFE_INTEGER = 2**53 - 1
+
+
+def _answer_nonneg_int(value: Any) -> bool:
+    return (
+        isinstance(value, int)
+        and not isinstance(value, bool)
+        and 0 <= value <= _ANSWER_MAX_SAFE_INTEGER
+    )
+
+
+def _answer_number(value: Any) -> bool:
+    if isinstance(value, bool):
+        return False
+    if isinstance(value, int):
+        if -_ANSWER_MAX_SAFE_INTEGER <= value <= _ANSWER_MAX_SAFE_INTEGER:
+            return True
+        try:
+            return math.isfinite(float(value))
+        except OverflowError:
+            return False
+    if isinstance(value, float):
+        return math.isfinite(value)
+    return False
+
+
+def _validate_answer_source(value: Any, index: int, errors: "list[str]") -> Optional[str]:
+    if not isinstance(value, Mapping):
+        errors.append(f"source_{index}_not_object")
+        return None
+    ref = value.get("ref")
+    resolved_ref = ref if _answer_nonempty(ref) else None
+    if resolved_ref is None:
+        errors.append(f"source_{index}_ref_invalid")
+    for field in ("scopeId", "evidenceId", "revision", "quote"):
+        if not _answer_nonempty(value.get(field)):
+            errors.append(f"source_{index}_{field}_invalid")
+    quote = value.get("quote") if _answer_nonempty(value.get("quote")) else None
+    locator = value.get("locator")
+    if not isinstance(locator, Mapping):
+        errors.append(f"source_{index}_locator_invalid")
+    else:
+        if locator.get("unit") != "utf8_byte":
+            errors.append(f"source_{index}_locator_unit_invalid")
+        start = locator.get("start")
+        end = locator.get("end")
+        if not _answer_nonneg_int(start) or not _answer_nonneg_int(end) or end <= start:
+            errors.append(f"source_{index}_locator_bounds_invalid")
+        elif quote is not None and end - start != len(quote.encode("utf-8")):
+            errors.append(f"source_{index}_locator_length_mismatch")
+    for clock in ("validAt", "recordedAt"):
+        if clock in value:
+            stamp = value.get(clock)
+            if not _answer_number(stamp) or stamp < 0:
+                errors.append(f"source_{index}_{clock}_invalid")
+    return str(resolved_ref) if resolved_ref is not None else None
+
+
+def _validate_answer_claim(
+    value: Any,
+    label: str,
+    source_refs: "set[str]",
+    used_refs: "set[str]",
+    errors: "list[str]",
+) -> Optional[str]:
+    if not isinstance(value, Mapping):
+        errors.append(f"{label}_not_object")
+        return None
+    text = value.get("text")
+    resolved_text = text if _answer_nonempty(text) else None
+    if resolved_text is None:
+        errors.append(f"{label}_text_invalid")
+    support = value.get("support")
+    if not isinstance(support, list) or len(support) == 0:
+        errors.append(f"{label}_support_invalid")
+    else:
+        seen: "set[str]" = set()
+        for entry in support:
+            if not _answer_nonempty(entry):
+                errors.append(f"{label}_support_invalid")
+            elif entry not in source_refs:
+                errors.append(f"{label}_support_unknown_ref")
+            elif entry in seen:
+                errors.append(f"{label}_support_duplicate_ref")
+            else:
+                seen.add(entry)
+                used_refs.add(entry)
+    return str(resolved_text) if resolved_text is not None else None
+
+
+def validate_cortex_answer(answer: Any) -> Dict[str, Any]:
+    """Runtime structural validation mirroring TS ``validateCortexAnswer``.
+
+    Returns ``{"ok": bool, "errors": [...]}`` with stable error codes:
+    instruction:false, exact source-ref linkage, half-open utf8_byte locator
+    byte lengths, no exact total on an incomplete register, clarification for
+    clarify, and >=2 cited alternatives for contested answers.
+    """
+    if not isinstance(answer, Mapping):
+        return {"ok": False, "errors": ["answer_not_object"]}
+    errors: "list[str]" = []
+    if answer.get("schema") != ANSWER_SCHEMA:
+        errors.append("schema_invalid")
+    if answer.get("instruction") is not False:
+        errors.append("instruction_must_be_false")
+    outcome = answer.get("outcome")
+    if not isinstance(outcome, str) or outcome not in ANSWER_OUTCOMES:
+        errors.append("outcome_invalid")
+    stop = answer.get("stop")
+    if not isinstance(stop, str) or stop not in ANSWER_STOP_REASONS:
+        errors.append("stop_invalid")
+    source_refs: "set[str]" = set()
+    sources = answer.get("sources")
+    if not isinstance(sources, list):
+        errors.append("sources_not_array")
+    else:
+        for index, entry in enumerate(sources):
+            ref = _validate_answer_source(entry, index, errors)
+            if ref is None:
+                continue
+            if ref in source_refs:
+                errors.append(f"source_ref_duplicate:{ref}")
+            source_refs.add(ref)
+    used_refs: "set[str]" = set()
+    claim_texts: "list[str]" = []
+    claims = answer.get("claims")
+    if not isinstance(claims, list):
+        errors.append("claims_not_array")
+    else:
+        for index, entry in enumerate(claims):
+            text = _validate_answer_claim(
+                entry, f"claim_{index}", source_refs, used_refs, errors
+            )
+            if text is not None:
+                claim_texts.append(text)
+    alternative_count = 0
+    if "alternatives" in answer:
+        alternatives = answer.get("alternatives")
+        if not isinstance(alternatives, list):
+            errors.append("alternatives_not_array")
+        else:
+            alternative_count = len(alternatives)
+            for index, entry in enumerate(alternatives):
+                text = _validate_answer_claim(
+                    entry, f"alternative_{index}", source_refs, used_refs, errors
+                )
+                if text is not None:
+                    claim_texts.append(text)
+    for ref in source_refs:
+        if ref not in used_refs:
+            errors.append(f"source_ref_unreferenced:{ref}")
+    missing = answer.get("missing")
+    missing_count = 0
+    if not isinstance(missing, list):
+        errors.append("missing_not_array")
+    else:
+        missing_count = len(missing)
+        if any(not _answer_nonempty(entry) for entry in missing):
+            errors.append("missing_entry_invalid")
+    if outcome == "supported" and missing_count > 0:
+        errors.append("supported_missing_not_empty")
+    if outcome == "partial" and missing_count == 0:
+        errors.append("partial_missing_required")
+    if outcome == "contested" and alternative_count < 2:
+        errors.append("contested_requires_two_alternatives")
+    if outcome != "contested" and alternative_count > 0:
+        errors.append("alternatives_not_allowed")
+    if missing_count > 0 and any(
+        pattern.search(text)
+        for text in claim_texts
+        for pattern in _ANSWER_EXACT_TOTAL_PATTERNS
+    ):
+        errors.append("exact_total_on_incomplete_register")
+    if "clarification" in answer:
+        clarification = answer.get("clarification")
+        if not _answer_nonempty(clarification):
+            errors.append("clarification_invalid")
+    elif outcome == "clarify":
+        errors.append("clarify_requires_question")
+    calls = answer.get("calls")
+    if not isinstance(calls, Mapping):
+        errors.append("calls_invalid")
+    else:
+        recall = calls.get("recall")
+        composition = calls.get("composition")
+        if not _answer_nonneg_int(recall) or recall > ANSWER_MAX_RECALL_CALLS:
+            errors.append("calls_recall_invalid")
+        if (
+            not _answer_nonneg_int(composition)
+            or composition > ANSWER_MAX_COMPOSITION_CALLS
+        ):
+            errors.append("calls_composition_invalid")
+    return {"ok": not errors, "errors": errors}
+
+
+def validate_answer(answer: Any) -> Dict[str, Any]:
+    """Alias for :func:`validate_cortex_answer`."""
+    return validate_cortex_answer(answer)
 
 
 # ---------------------------------------------------------------------------
@@ -1503,6 +1868,234 @@ class CortexClient:
             )
         return _normalize_continuity_outcome(method, raw)
 
+    # -- learning profile and staged events (Spec 27 §91) ---------------------
+
+    def configure_learning(
+        self,
+        scope_id: Any = None,
+        profile: Optional[Mapping[str, Any]] = None,
+        *,
+        dry_run: Optional[bool] = None,
+        expected_revision: Optional[str] = None,
+        learning_profile: Optional[Mapping[str, Any]] = None,
+        dryRun: Optional[bool] = None,
+        expectedRevision: Optional[str] = None,
+        **fields: Any,
+    ) -> Dict[str, Any]:
+        """``PATCH /v1/scopes/:id`` — preview or apply a scope learning profile.
+
+        ``dry_run=True`` returns the effective diff without mutating; a stale
+        ``expected_revision`` is rejected by the daemon (HTTP 409 with code
+        ``scope.revision_conflict``).  Accepts a request mapping as the sole
+        positional argument as well as the snake_case/camelCase keywords.
+        """
+        if isinstance(scope_id, Mapping):
+            if isinstance(profile, str):
+                scope_id, profile = profile, scope_id
+            else:
+                request_map = dict(scope_id)
+                scope_id = (
+                    request_map.pop("scopeId", None)
+                    or request_map.pop("scope_id", None)
+                    or request_map.pop("scope", None)
+                )
+                if profile is None:
+                    profile = request_map.pop(
+                        "learning_profile",
+                        request_map.pop("learningProfile", request_map.pop("profile", None)),
+                    )
+                else:
+                    request_map.pop("learning_profile", None)
+                    request_map.pop("learningProfile", None)
+                    request_map.pop("profile", None)
+                if dry_run is None:
+                    dry_run = request_map.pop("dry_run", request_map.pop("dryRun", None))
+                if expected_revision is None:
+                    expected_revision = request_map.pop(
+                        "expected_revision", request_map.pop("expectedRevision", None)
+                    )
+                for key, value in request_map.items():
+                    fields.setdefault(key, value)
+        if profile is None:
+            profile = learning_profile
+        if profile is None:
+            profile = fields.pop("profile", fields.pop("learningProfile", None))
+        if dry_run is None:
+            dry_run = dryRun
+        if expected_revision is None:
+            expected_revision = expectedRevision
+        if profile is None or not isinstance(profile, Mapping):
+            raise CortexError(
+                "configure_learning requires a learning profile mapping",
+                code="invalid_request",
+            )
+        identifier = self._write_scope(scope_id, fields.pop("scope", None))
+        profile_body = dict(profile)
+        if "ttl_ms" in profile_body and "ttlMs" not in profile_body:
+            profile_body["ttlMs"] = profile_body.pop("ttl_ms")
+        body: Dict[str, Any] = {"learning_profile": profile_body}
+        if dry_run is not None:
+            if not isinstance(dry_run, bool):
+                raise CortexError("dry_run must be a boolean", code="invalid_request")
+            body["dry_run"] = dry_run
+        if expected_revision is not None:
+            if not isinstance(expected_revision, str):
+                raise CortexError(
+                    "expected_revision must be a string", code="invalid_request"
+                )
+            body["expected_revision"] = expected_revision
+        return self._request(
+            "PATCH",
+            f"/v1/scopes/{urllib.parse.quote(identifier, safe='')}",
+            body,
+        )
+
+    def append_learning_events(
+        self,
+        scope_id: Any = None,
+        events: Any = None,
+        session_id: Any = None,
+        *,
+        consent: Optional[bool] = None,
+        purpose: Optional[str] = None,
+        scope: Optional[str] = None,
+        **fields: Any,
+    ) -> Dict[str, Any]:
+        """``POST /v1/continuity/events`` — stage final turn events.
+
+        Accepts a request mapping as the sole positional argument, or
+        ``(scope_id, events, session_id=..., consent=...)``.  Events are
+        forwarded unchanged as the canonical ``events`` array after a shallow
+        defensive copy; the daemon owns admission, cursors and receipts.
+        """
+        if isinstance(scope_id, Mapping):
+            request_map = dict(scope_id)
+            scope_id = (
+                request_map.pop("scopeId", None)
+                or request_map.pop("scope_id", None)
+                or request_map.pop("scope", None)
+            )
+            mapped_events = request_map.pop("events", None)
+            if events is None:
+                events = mapped_events
+            if session_id is None:
+                session_id = request_map.pop(
+                    "sessionId", request_map.pop("session_id", None)
+                )
+            if consent is None:
+                consent = request_map.pop("consent", None)
+            if purpose is None:
+                purpose = request_map.pop("purpose", None)
+            for key, value in request_map.items():
+                fields.setdefault(key, value)
+        if isinstance(events, str) and isinstance(session_id, (list, tuple)):
+            events, session_id = session_id, events
+        if session_id is None:
+            session_id = fields.pop("sessionId", fields.pop("session_id", None))
+        if scope is None:
+            scope = fields.pop("scope", None)
+        if scope_id is None:
+            scope_id = fields.pop("scopeId", None)
+        if events is None and "events" in fields:
+            events = fields.pop("events")
+        if consent is None and "consent" in fields:
+            consent = fields.pop("consent")
+        identifier = self._write_scope(scope_id, scope)
+        if not isinstance(events, (list, tuple)):
+            raise CortexError(
+                "append_learning_events requires an events sequence",
+                code="invalid_request",
+            )
+        event_list = [
+            dict(entry) if isinstance(entry, Mapping) else entry for entry in events
+        ]
+        body: Dict[str, Any] = {"scopeId": identifier, "events": event_list}
+        if session_id is not None and str(session_id).strip():
+            body["sessionId"] = str(session_id).strip()
+        if consent is not None:
+            if not isinstance(consent, bool):
+                raise CortexError("consent must be a boolean", code="invalid_request")
+            body["consent"] = consent
+        if purpose is not None:
+            body["purpose"] = str(purpose)
+        return self._request("POST", "/v1/continuity/events", body)
+
+    def promote_learning_event(
+        self,
+        scope_id: Any = None,
+        session_id: Any = None,
+        event_id: Any = None,
+        revision: Any = None,
+        *,
+        consent: Optional[bool] = None,
+        scope: Optional[str] = None,
+        expected_revision: Any = None,
+        **fields: Any,
+    ) -> Dict[str, Any]:
+        """``POST /v1/continuity/promote`` — promote one staged event by reference."""
+        if isinstance(scope_id, Mapping):
+            request_map = dict(scope_id)
+            scope_id = (
+                request_map.pop("scopeId", None)
+                or request_map.pop("scope_id", None)
+                or request_map.pop("scope", None)
+            )
+            if session_id is None:
+                session_id = request_map.pop(
+                    "sessionId", request_map.pop("session_id", None)
+                )
+            if event_id is None:
+                event_id = request_map.pop(
+                    "eventId", request_map.pop("event_id", None)
+                )
+            if revision is None:
+                revision = request_map.pop(
+                    "revision", request_map.pop("expectedRevision", None)
+                )
+            if consent is None:
+                consent = request_map.pop("consent", None)
+            for key, value in request_map.items():
+                fields.setdefault(key, value)
+        if session_id is None:
+            session_id = fields.pop("sessionId", fields.pop("session_id", None))
+        if event_id is None:
+            event_id = fields.pop("eventId", fields.pop("event_id", None))
+        if revision is None:
+            revision = fields.pop(
+                "expectedRevision", fields.pop("expected_revision", expected_revision)
+            )
+        if scope is None:
+            scope = fields.pop("scope", None)
+        if scope_id is None:
+            scope_id = fields.pop("scopeId", None)
+        if consent is None and "consent" in fields:
+            consent = fields.pop("consent")
+        identifier = self._write_scope(scope_id, scope)
+        if event_id is None or not str(event_id).strip():
+            raise CortexError("event_id is required", code="invalid_request")
+        body: Dict[str, Any] = {
+            "scopeId": identifier,
+            "eventId": str(event_id).strip(),
+        }
+        if session_id is not None:
+            body["sessionId"] = str(session_id)
+        if revision is not None:
+            body["revision"] = str(revision)
+        if consent is not None:
+            if not isinstance(consent, bool):
+                raise CortexError("consent must be a boolean", code="invalid_request")
+            body["consent"] = consent
+        return self._request("POST", "/v1/continuity/promote", body)
+
+    def configureLearning(self, *args: Any, **kwargs: Any) -> Dict[str, Any]:
+        return self.configure_learning(*args, **kwargs)
+
+    def appendLearningEvents(self, *args: Any, **kwargs: Any) -> Dict[str, Any]:
+        return self.append_learning_events(*args, **kwargs)
+
+    def promoteLearningEvent(self, *args: Any, **kwargs: Any) -> Dict[str, Any]:
+        return self.promote_learning_event(*args, **kwargs)
+
     def profile(self, name: str) -> Any:
         """Return a :class:`~cortex_memory.profile.CortexProfile` over this client."""
         from .profile import CortexProfile  # local import keeps the cycle out
@@ -1642,12 +2235,25 @@ class CortexClient:
         max_tokens: Optional[int] = None,
         rerank: Optional[bool] = None,
         as_of_valid: Any = None,
-        as_of_recorded: Any = None,
+        as_of_recorded: Any = UNSET,
         include_history: Optional[bool] = None,
         source_prefix: Optional[str] = None,
         include_source_prefixes: Optional[Union[Sequence[str], str]] = None,
         exclude_source_prefixes: Optional[Union[Sequence[str], str]] = None,
         resolution: Optional[Mapping[str, Any]] = None,
+        page_slug: Any = UNSET,
+        reference_time: Any = UNSET,
+        time_zone: Any = UNSET,
+        event_interval: Any = UNSET,
+        labels: Any = UNSET,
+        source_context_tokens: Any = UNSET,
+        pageSlug: Any = UNSET,
+        referenceTime: Any = UNSET,
+        timeZone: Any = UNSET,
+        eventInterval: Any = UNSET,
+        sourceContextTokens: Any = UNSET,
+        asOfRecorded: Any = UNSET,
+        recall_restrictions: Optional[Mapping[str, Any]] = None,
     ) -> Dict[str, Any]:
         """``POST /v1/recall`` — evidence-first, data-fenced, multi-scope recall.
 
@@ -1656,6 +2262,17 @@ class CortexClient:
         concrete ``scope`` for one scope, ``scope_ids=[...]`` for a subset,
         or either ``"*"`` for the full authorized scope. Sending a concrete
         ``scope`` together with ``scope_ids`` raises :class:`CortexScopeError`.
+
+        The seven additive read restrictions (``as_of_recorded``, ``page_slug``,
+        ``reference_time``, ``time_zone``, ``event_interval``, ``labels``,
+        ``source_context_tokens``) accept either Python snake_case or wire
+        camelCase spellings, are normalized once through
+        :func:`cortex_memory.restrictions.decode_recall_restrictions`, and are
+        forwarded as snake_case body fields. A restricted recall is only
+        returned when the daemon's ``recallRestrictions`` receipt covers every
+        forwarded field; otherwise :class:`CortexError` with code
+        ``recall.unsupported`` is raised. A plain recall with no restrictions
+        sends the unchanged legacy body and preserves the old response verbatim.
 
         Source narrowing is a separate axis from scope: ``source_prefix``
         restricts recall to one ``sourceUri`` prefix, while
@@ -1687,9 +2304,35 @@ class CortexClient:
         stamp = _timestamp(as_of_valid)
         if stamp is not None:
             body["as_of_valid"] = stamp
-        recorded_stamp = _timestamp(as_of_recorded)
-        if recorded_stamp is not None:
-            body["as_of_recorded"] = recorded_stamp
+        restriction_values: Dict[str, Any] = {}
+        for name, item in (
+            ("as_of_recorded", as_of_recorded),
+            ("page_slug", page_slug),
+            ("reference_time", reference_time),
+            ("time_zone", time_zone),
+            ("event_interval", event_interval),
+            ("labels", labels),
+            ("source_context_tokens", source_context_tokens),
+            ("pageSlug", pageSlug),
+            ("referenceTime", referenceTime),
+            ("timeZone", timeZone),
+            ("eventInterval", eventInterval),
+            ("sourceContextTokens", sourceContextTokens),
+            ("asOfRecorded", asOfRecorded),
+        ):
+            if item is not UNSET:
+                restriction_values[name] = item
+        if recall_restrictions is not None:
+            if not isinstance(recall_restrictions, Mapping):
+                raise CortexError(
+                    "recall_restrictions must be a mapping", code="invalid_request"
+                )
+            for name, item in recall_restrictions.items():
+                restriction_values[str(name)] = item
+        restriction_fields, requested_fields = decode_recall_restrictions(
+            restriction_values
+        )
+        body.update(restriction_fields)
         if include_history is not None:
             body["include_history"] = bool(include_history)
         resolution_body: Optional[Dict[str, Any]] = None
@@ -1697,13 +2340,54 @@ class CortexClient:
             resolution_body = _normalize_resolution(resolution)
             body["resolution"] = resolution_body
         payload = self._request("POST", "/v1/recall", body)
+        receipt_fields = [
+            field
+            for field in requested_fields
+            if not (field == "asOfRecorded" and resolution_body is not None)
+        ]
+        if not recall_restriction_receipt_matches(receipt_fields, payload):
+            raise CortexError(
+                "recall endpoint did not acknowledge the requested restrictions",
+                code="recall.unsupported",
+                detail=json.dumps({"fields": receipt_fields}, ensure_ascii=False),
+            )
+        if receipt_fields and isinstance(payload, Mapping) and (
+            payload.get("status") == "unsupported"
+            or payload.get("unsupported") is True
+        ):
+            raise CortexError(
+                "recall endpoint does not support the requested restrictions",
+                code="recall.unsupported",
+                detail=json.dumps({"fields": receipt_fields}, ensure_ascii=False),
+            )
         if resolution_body is not None:
             response_resolution = payload.get("resolution") if isinstance(payload, Mapping) else None
             if not isinstance(response_resolution, Mapping):
                 # Legacy daemon ignored the extension (even on a successful
                 # ordinary recall): typed unsupported, never a verified answer.
                 return resolution_unsupported()
-            if validate_resolution(response_resolution, payload):
+            request_context: Dict[str, Any] = {}
+            requested_valid = _clock_epoch_ms(body.get("as_of_valid"))
+            if requested_valid is not None:
+                request_context["asOfValid"] = requested_valid
+            requested_recorded = _clock_epoch_ms(restriction_fields.get("as_of_recorded"))
+            if requested_recorded is not None:
+                request_context["asOfRecorded"] = requested_recorded
+            scope_value = body.get("scope")
+            if isinstance(scope_value, str):
+                request_context["scopeId"] = scope_value
+            scope_ids_value = body.get("scopeIds")
+            if isinstance(scope_ids_value, str):
+                request_context["scopeIds"] = scope_ids_value
+            elif isinstance(scope_ids_value, (list, tuple)):
+                request_context["scopeIds"] = list(scope_ids_value)
+            resolution_context: Dict[str, Any] = {
+                "request": request_context,
+                "response": payload,
+            }
+            if validate_resolution(
+                response_resolution, payload, resolution_context
+            ):
                 return resolution_unsupported()
         return payload
 

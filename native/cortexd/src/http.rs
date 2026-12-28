@@ -21,6 +21,7 @@ use crate::engine::{
 };
 use crate::error::{CortexError, ReasonCode, Result};
 use crate::mcp::{self, McpServer};
+use crate::recall_compat::RecallCompatibility;
 
 /// Shared state for the whole HTTP surface.
 #[derive(Clone)]
@@ -225,6 +226,9 @@ fn record(state: &HttpState, body: &Value) -> Result<(u16, Value)> {
 }
 
 fn recall(state: &HttpState, body: &Value) -> Result<(u16, Value)> {
+    // Refuse unsupported restriction extensions and malformed clocks before
+    // scope resolution or selection, so none of them can become plain recall.
+    let compatibility = RecallCompatibility::parse(body)?;
     let singleton_owned = optional_scope(body, &["scopeId", "scope_id", "scope"])?;
     let singleton = singleton_owned.as_deref();
     let plural = read_scope_list(body)?;
@@ -234,20 +238,15 @@ fn recall(state: &HttpState, body: &Value) -> Result<(u16, Value)> {
         .and_then(Value::as_u64)
         .unwrap_or(8)
         .clamp(1, 50) as usize;
-    let as_of_valid = body
-        .get("asOfValid")
-        .or_else(|| body.get("as_of_valid"))
-        .and_then(Value::as_i64);
-    let as_of_recorded = body
-        .get("asOfRecorded")
-        .or_else(|| body.get("as_of_recorded"))
-        .and_then(Value::as_i64);
     state.with_engine(|engine| {
         let scopes = engine.resolve_scopes(singleton, plural.as_deref())?;
-        let options = RecallOptions::new(k).with_as_of(as_of_valid, as_of_recorded);
-        Ok(ok(engine
-            .recall_scopes(&scopes, &query, &options)?
-            .to_value()))
+        let options = RecallOptions::new(k).with_as_of(
+            compatibility.as_of_valid,
+            compatibility.as_of_recorded,
+        );
+        let mut response = engine.recall_scopes(&scopes, &query, &options)?.to_value();
+        compatibility.attach_restriction_receipt(&mut response);
+        Ok(ok(response))
     })
 }
 

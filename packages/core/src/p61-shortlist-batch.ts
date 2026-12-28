@@ -496,6 +496,12 @@ export interface TwoStageScopedVectorSearchQuery {
   minScore?: number;
   /** Optional filter restricting the scan to evidence or only belief rows. */
   itemType?: ShortlistItemType;
+  /**
+   * Optional request eligibility predicate (label / event-interval filter)
+   * applied before the exact threshold, binary shortlist cap and top-k slice
+   * so ineligible rows can never consume shortlist slots.
+   */
+  isEligible?: (id: string) => boolean;
 }
 
 export interface ScopedVectorHit {
@@ -760,6 +766,7 @@ export function twoStageScopedVectorSearch(
   const minScore = normaliseMinScore(query.minScore);
   const queryVector = query.vector;
   const queryNormSq = squaredNorm(queryVector);
+  const isEligible = query.isEligible;
 
   // Zero-allocation fast path over flat per-scope slabs (no 3N subarray objects).
   if (!index.hasLegacyBuckets()) {
@@ -768,12 +775,10 @@ export function twoStageScopedVectorSearch(
     const wantedTypeCode = query.itemType === undefined ? -1 : encodeItemType(query.itemType);
     let scanned = 0;
     for (const slab of slabs) {
-      if (wantedTypeCode === -1) {
-        scanned += slab.count;
-      } else {
-        for (let i = 0; i < slab.count; i += 1) {
-          if (slab.itemTypes[i] === wantedTypeCode) scanned += 1;
-        }
+      for (let i = 0; i < slab.count; i += 1) {
+        if (wantedTypeCode !== -1 && slab.itemTypes[i] !== wantedTypeCode) continue;
+        if (isEligible && !isEligible(slab.ids[i] as string)) continue;
+        scanned += 1;
       }
     }
     if (scanned === 0) {
@@ -815,6 +820,7 @@ export function twoStageScopedVectorSearch(
         for (let i = 0; i < slab.count; i += 1) {
           const code = slab.itemTypes[i] as number;
           if (wantedTypeCode !== -1 && code !== wantedTypeCode) continue;
+          if (isEligible && !isEligible(slab.ids[i] as string)) continue;
           const score = exactCosineSlab(slab, i);
           if (score < minScore) continue;
           const hit: ScopedVectorHit = {
@@ -867,6 +873,7 @@ export function twoStageScopedVectorSearch(
       const bin = slab.binarySlab;
       for (let i = 0; i < slab.count; i += 1) {
         if (wantedTypeCode !== -1 && slab.itemTypes[i] !== wantedTypeCode) continue;
+        if (isEligible && !isEligible(slab.ids[i] as string)) continue;
         const bOff = i * words;
         let distance = 0;
         for (let w = 0; w < words; w += 1) {
@@ -945,11 +952,13 @@ export function twoStageScopedVectorSearch(
     };
   }
 
-  const eligible = index.eligibleCandidates(
-    targetScopes,
-    queryVector.length,
-    query.itemType,
-  );
+  const eligible = index
+    .eligibleCandidates(
+      targetScopes,
+      queryVector.length,
+      query.itemType,
+    )
+    .filter((record) => isEligible === undefined || isEligible(record.id));
   const scanned = eligible.length;
 
   if (scanned === 0) {
@@ -1050,11 +1059,14 @@ export function exactScopedVectorSearch(
   const minScore = normaliseMinScore(query.minScore);
   const queryVector = query.vector;
   const queryNormSq = squaredNorm(queryVector);
-  const eligible = index.eligibleCandidates(
-    targetScopes,
-    queryVector.length,
-    query.itemType,
-  );
+  const isEligible = query.isEligible;
+  const eligible = index
+    .eligibleCandidates(
+      targetScopes,
+      queryVector.length,
+      query.itemType,
+    )
+    .filter((record) => isEligible === undefined || isEligible(record.id));
   const stage1Ms = performance.now() - startedAt;
   const stage2Start = performance.now();
   const hits: ScopedVectorHit[] = [];

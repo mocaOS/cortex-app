@@ -47,6 +47,21 @@ impl SequenceTable {
     }
 }
 
+/// Compatibility of the native work writer with the opened store.
+///
+/// TypeScript upgrades existing files additively with work-order recovery
+/// columns (`generation`, `attempt`, `next_eligible_at`, ...;
+/// `packages/core/src/gateway.ts:899`). Native cortexd has no generation/attempt
+/// fencing, so it must refuse work mutation on such a store before changing any
+/// row. Native-only stores keep the legacy table and behavior.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WorkStoreCompatibility {
+    /// No `work_orders.generation` column: the native-only legacy store.
+    Native,
+    /// `work_orders.generation` is present: a TypeScript-upgraded store.
+    GenerationUpgraded,
+}
+
 #[derive(Debug, Clone)]
 pub struct AuditInput {
     pub scope_id: String,
@@ -151,6 +166,31 @@ impl WriteGateway {
 
     pub fn now(&self) -> i64 {
         (self.now)()
+    }
+
+    /// Detect whether this store was upgraded by the TypeScript engine through
+    /// the additive `work_orders.generation` column. Native-only stores lack
+    /// the recovery columns.
+    pub fn work_store_compatibility(&self) -> Result<WorkStoreCompatibility> {
+        let columns = schema::column_names(&self.conn, "work_orders")?;
+        Ok(if columns.iter().any(|column| column == "generation") {
+            WorkStoreCompatibility::GenerationUpgraded
+        } else {
+            WorkStoreCompatibility::Native
+        })
+    }
+
+    /// Typed gate for every native work mutation. On a TypeScript-upgraded
+    /// store the native writer cannot honor generation fencing, so refuse
+    /// before any row changes.
+    pub fn ensure_work_store_compatible(&self) -> Result<()> {
+        match self.work_store_compatibility()? {
+            WorkStoreCompatibility::Native => Ok(()),
+            WorkStoreCompatibility::GenerationUpgraded => Err(CortexError::reason(
+                ReasonCode::UnsupportedAction,
+                "incompatible store: work_orders.generation column marks a TypeScript-upgraded store; native work mutation refused before effect",
+            )),
+        }
     }
 
     /// `BEGIN IMMEDIATE` → closure → `COMMIT`, with a rollback on error.
@@ -1030,6 +1070,7 @@ impl WriteGateway {
         operation: serde_json::Value,
         created_by: &str,
     ) -> Result<String> {
+        self.ensure_work_store_compatible()?;
         let now = self.now();
         let id = format!(
             "wo_{}",
@@ -1051,6 +1092,7 @@ impl WriteGateway {
         lease_owner: &str,
         lease_expires_at: i64,
     ) -> Result<bool> {
+        self.ensure_work_store_compatible()?;
         let now = self.now();
         let changes = self.conn.execute(
             "UPDATE work_orders
@@ -1069,6 +1111,7 @@ impl WriteGateway {
         status: &str,
         result: Option<serde_json::Value>,
     ) -> Result<()> {
+        self.ensure_work_store_compatible()?;
         let now = self.now();
         let result_json = result.as_ref().map(serde_json::to_string).transpose()?;
         let changes = self.conn.execute(

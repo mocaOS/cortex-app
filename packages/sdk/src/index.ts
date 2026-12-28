@@ -13,7 +13,37 @@ export {
   createLocalCortex,
   LocalCortexClient,
 } from "./local.ts";
-export { CortexHttpClient, CortexHttpError } from "./http.ts";
+export {
+  CortexHttpClient,
+  CortexHttpError,
+  resolveAnswerCapabilities,
+} from "./http.ts";
+export {
+  ANSWER_SCHEMA,
+  type AnswerClaim,
+  type AnswerOutcome,
+  type AnswerSourceRef,
+  type AnswerStopReason,
+  type CortexAnswer,
+  validateCortexAnswer,
+} from "./answer-contract.ts";
+export {
+  nextFollowUpStep,
+  type AnswerPlanDecision,
+  type AnswerPlanStep,
+  type AnswerPlannerState,
+} from "./answer-planner.ts";
+export {
+  verifyAnswerGrounding,
+  type GroundingAnswer,
+  type GroundingClaim,
+  type ParentContent,
+} from "./answer-grounding.ts";
+export {
+  runAnswerSession,
+  type AnswerReader,
+  type FollowUpStep,
+} from "./answer-session.ts";
 export {
   asCortexProfile,
   CortexProfileFacade,
@@ -59,3 +89,4 @@ export {
   normalizeContinuityOutcome,
 } from "./continuity.ts";
 export * from "./p75-sdk-proof.ts";
+export * from "./p96-session.ts";

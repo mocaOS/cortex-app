@@ -293,6 +293,12 @@ CREATE INDEX IF NOT EXISTS idx_beliefs_scope_seq ON beliefs(scope_id, seq);
 -- filters read only that claim's handful of rows instead of the whole scope.
 CREATE INDEX IF NOT EXISTS idx_beliefs_scope_claim_seq ON beliefs(scope_id, claim_key, seq);
 CREATE INDEX IF NOT EXISTS idx_beliefs_scope_normclaim_seq ON beliefs(scope_id, normalized_claim, seq);
+-- Spec 28 wave 101: bounded page-history lookup by metadata.pageSlug without
+-- scanning every belief in the scope. Both canonical page rows and legacy rows
+-- mapped only through metadata are found by one indexed expression seek; the
+-- JSON validity guard keeps malformed legacy metadata from failing the index.
+CREATE INDEX IF NOT EXISTS idx_beliefs_scope_page_slug
+  ON beliefs(scope_id, (CASE WHEN json_valid(metadata_json) THEN json_extract(metadata_json, '$.pageSlug') END));
 ${CONTESTED_SURFACE_PARTIAL_INDEXES_SQL}
 
 ${ftsTableDDL("belief_fts", true)}
@@ -457,9 +463,289 @@ CREATE TABLE IF NOT EXISTS work_orders (
   lease_owner TEXT,
   lease_expires_at INTEGER,
   result_json TEXT,
-  updated_at INTEGER NOT NULL
+  updated_at INTEGER NOT NULL,
+  -- Spec 27 §90 recovery state. Defaults preserve legacy rows; older files
+  -- gain these through ensureColumn() in initSchema().
+  generation INTEGER NOT NULL DEFAULT 0,
+  attempt INTEGER NOT NULL DEFAULT 0,
+  next_eligible_at INTEGER NOT NULL DEFAULT 0,
+  failure_code TEXT,
+  input_revision TEXT,
+  effect_key TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_work_orders_scope ON work_orders(scope_id, status);
+
+-- Spec 27 §92 learning questions: definitions, indexed selector membership and
+-- per-section publication ledger. Additive and idempotent on every open.
+CREATE TABLE IF NOT EXISTS learning_questions (
+  scope_id TEXT NOT NULL,
+  slug TEXT NOT NULL,
+  definition_json TEXT NOT NULL,
+  revision TEXT NOT NULL,
+  created_by TEXT NOT NULL,
+  PRIMARY KEY (scope_id, slug)
+);
+CREATE TABLE IF NOT EXISTS learning_selectors (
+  scope_id TEXT NOT NULL,
+  claim_key TEXT NOT NULL,
+  slug TEXT NOT NULL,
+  section_key TEXT NOT NULL,
+  PRIMARY KEY (scope_id, claim_key, slug, section_key)
+);
+CREATE INDEX IF NOT EXISTS idx_learning_selectors_scope_claim
+  ON learning_selectors(scope_id, claim_key);
+CREATE TABLE IF NOT EXISTS learning_sections (
+  scope_id TEXT NOT NULL,
+  slug TEXT NOT NULL,
+  section_key TEXT NOT NULL,
+  fingerprint TEXT NOT NULL,
+  belief_id TEXT,
+  PRIMARY KEY (scope_id, slug, section_key)
+);
+
+-- Spec 28 §101 lane 6: scheduled question validity sweep. Per-question clock
+-- watermark plus an additive per-scope due index maintained by triggers on
+-- belief/evidence writes. Sweep reads seek (scope_id, due_at) and write
+-- nothing when no clock boundary is due.
+CREATE TABLE IF NOT EXISTS learning_question_deadline_state (
+  scope_id TEXT NOT NULL,
+  slug TEXT NOT NULL,
+  checked_at INTEGER NOT NULL,
+  PRIMARY KEY (scope_id, slug)
+);
+CREATE TABLE IF NOT EXISTS learning_question_dues (
+  scope_id TEXT NOT NULL,
+  claim_key TEXT NOT NULL,
+  due_at INTEGER NOT NULL,
+  source_table TEXT NOT NULL,
+  source_id TEXT NOT NULL,
+  clock_column TEXT NOT NULL,
+  PRIMARY KEY (scope_id, claim_key, source_table, source_id, clock_column, due_at)
+);
+CREATE INDEX IF NOT EXISTS idx_learning_question_dues_scope_due
+  ON learning_question_dues(scope_id, due_at, claim_key);
+CREATE INDEX IF NOT EXISTS idx_learning_question_dues_source
+  ON learning_question_dues(scope_id, source_table, source_id);
+
+CREATE TRIGGER IF NOT EXISTS trg_learning_due_beliefs_ins
+AFTER INSERT ON beliefs
+BEGIN
+  INSERT OR IGNORE INTO learning_question_dues
+    (scope_id, claim_key, due_at, source_table, source_id, clock_column)
+  SELECT NEW.scope_id, NEW.claim_key, NEW.valid_at, 'belief', NEW.id, 'valid_at'
+  WHERE NEW.valid_at IS NOT NULL
+    AND EXISTS (SELECT 1 FROM learning_selectors s
+                WHERE s.scope_id = NEW.scope_id AND s.claim_key = NEW.claim_key);
+  INSERT OR IGNORE INTO learning_question_dues
+    (scope_id, claim_key, due_at, source_table, source_id, clock_column)
+  SELECT NEW.scope_id, NEW.claim_key, NEW.invalid_at, 'belief', NEW.id, 'invalid_at'
+  WHERE NEW.invalid_at IS NOT NULL
+    AND EXISTS (SELECT 1 FROM learning_selectors s
+                WHERE s.scope_id = NEW.scope_id AND s.claim_key = NEW.claim_key);
+  INSERT OR IGNORE INTO learning_question_dues
+    (scope_id, claim_key, due_at, source_table, source_id, clock_column)
+  SELECT NEW.scope_id, NEW.claim_key, NEW.expired_at, 'belief', NEW.id, 'expired_at'
+  WHERE NEW.expired_at IS NOT NULL
+    AND EXISTS (SELECT 1 FROM learning_selectors s
+                WHERE s.scope_id = NEW.scope_id AND s.claim_key = NEW.claim_key);
+  INSERT OR IGNORE INTO learning_question_dues
+    (scope_id, claim_key, due_at, source_table, source_id, clock_column)
+  SELECT NEW.scope_id, NEW.claim_key, NEW.recorded_at, 'belief', NEW.id, 'recorded_at'
+  WHERE NEW.recorded_at IS NOT NULL
+    AND EXISTS (SELECT 1 FROM learning_selectors s
+                WHERE s.scope_id = NEW.scope_id AND s.claim_key = NEW.claim_key);
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg_learning_due_beliefs_upd
+AFTER UPDATE ON beliefs
+BEGIN
+  DELETE FROM learning_question_dues
+   WHERE scope_id = OLD.scope_id AND claim_key = OLD.claim_key
+     AND source_table = 'belief' AND source_id = OLD.id;
+  INSERT OR IGNORE INTO learning_question_dues
+    (scope_id, claim_key, due_at, source_table, source_id, clock_column)
+  SELECT NEW.scope_id, NEW.claim_key, NEW.valid_at, 'belief', NEW.id, 'valid_at'
+  WHERE NEW.valid_at IS NOT NULL
+    AND EXISTS (SELECT 1 FROM learning_selectors s
+                WHERE s.scope_id = NEW.scope_id AND s.claim_key = NEW.claim_key);
+  INSERT OR IGNORE INTO learning_question_dues
+    (scope_id, claim_key, due_at, source_table, source_id, clock_column)
+  SELECT NEW.scope_id, NEW.claim_key, NEW.invalid_at, 'belief', NEW.id, 'invalid_at'
+  WHERE NEW.invalid_at IS NOT NULL
+    AND EXISTS (SELECT 1 FROM learning_selectors s
+                WHERE s.scope_id = NEW.scope_id AND s.claim_key = NEW.claim_key);
+  INSERT OR IGNORE INTO learning_question_dues
+    (scope_id, claim_key, due_at, source_table, source_id, clock_column)
+  SELECT NEW.scope_id, NEW.claim_key, NEW.expired_at, 'belief', NEW.id, 'expired_at'
+  WHERE NEW.expired_at IS NOT NULL
+    AND EXISTS (SELECT 1 FROM learning_selectors s
+                WHERE s.scope_id = NEW.scope_id AND s.claim_key = NEW.claim_key);
+  INSERT OR IGNORE INTO learning_question_dues
+    (scope_id, claim_key, due_at, source_table, source_id, clock_column)
+  SELECT NEW.scope_id, NEW.claim_key, NEW.recorded_at, 'belief', NEW.id, 'recorded_at'
+  WHERE NEW.recorded_at IS NOT NULL
+    AND EXISTS (SELECT 1 FROM learning_selectors s
+                WHERE s.scope_id = NEW.scope_id AND s.claim_key = NEW.claim_key);
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg_learning_due_beliefs_del
+AFTER DELETE ON beliefs
+BEGIN
+  DELETE FROM learning_question_dues
+   WHERE scope_id = OLD.scope_id AND claim_key = OLD.claim_key
+     AND source_table = 'belief' AND source_id = OLD.id;
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg_learning_due_evidence_ins
+AFTER INSERT ON evidence
+BEGIN
+  INSERT OR IGNORE INTO learning_question_dues
+    (scope_id, claim_key, due_at, source_table, source_id, clock_column)
+  SELECT b.scope_id, b.claim_key, NEW.valid_at, 'evidence', NEW.id, 'valid_at'
+  FROM derivations d
+  JOIN beliefs b ON b.scope_id = d.scope_id AND b.id = d.child_id
+  WHERE d.scope_id = NEW.scope_id AND d.parent_type = 'evidence' AND d.parent_id = NEW.id
+    AND NEW.valid_at IS NOT NULL
+    AND EXISTS (SELECT 1 FROM learning_selectors s
+                WHERE s.scope_id = b.scope_id AND s.claim_key = b.claim_key);
+  INSERT OR IGNORE INTO learning_question_dues
+    (scope_id, claim_key, due_at, source_table, source_id, clock_column)
+  SELECT b.scope_id, b.claim_key, NEW.recorded_at, 'evidence', NEW.id, 'recorded_at'
+  FROM derivations d
+  JOIN beliefs b ON b.scope_id = d.scope_id AND b.id = d.child_id
+  WHERE d.scope_id = NEW.scope_id AND d.parent_type = 'evidence' AND d.parent_id = NEW.id
+    AND NEW.recorded_at IS NOT NULL
+    AND EXISTS (SELECT 1 FROM learning_selectors s
+                WHERE s.scope_id = b.scope_id AND s.claim_key = b.claim_key);
+  INSERT OR IGNORE INTO learning_question_dues
+    (scope_id, claim_key, due_at, source_table, source_id, clock_column)
+  SELECT b.scope_id, b.claim_key, NEW.expired_at, 'evidence', NEW.id, 'expired_at'
+  FROM derivations d
+  JOIN beliefs b ON b.scope_id = d.scope_id AND b.id = d.child_id
+  WHERE d.scope_id = NEW.scope_id AND d.parent_type = 'evidence' AND d.parent_id = NEW.id
+    AND NEW.expired_at IS NOT NULL
+    AND EXISTS (SELECT 1 FROM learning_selectors s
+                WHERE s.scope_id = b.scope_id AND s.claim_key = b.claim_key);
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg_learning_due_evidence_upd
+AFTER UPDATE ON evidence
+BEGIN
+  DELETE FROM learning_question_dues
+   WHERE scope_id = OLD.scope_id AND source_table = 'evidence' AND source_id = OLD.id;
+  INSERT OR IGNORE INTO learning_question_dues
+    (scope_id, claim_key, due_at, source_table, source_id, clock_column)
+  SELECT b.scope_id, b.claim_key, NEW.valid_at, 'evidence', NEW.id, 'valid_at'
+  FROM derivations d
+  JOIN beliefs b ON b.scope_id = d.scope_id AND b.id = d.child_id
+  WHERE d.scope_id = NEW.scope_id AND d.parent_type = 'evidence' AND d.parent_id = NEW.id
+    AND NEW.valid_at IS NOT NULL
+    AND EXISTS (SELECT 1 FROM learning_selectors s
+                WHERE s.scope_id = b.scope_id AND s.claim_key = b.claim_key);
+  INSERT OR IGNORE INTO learning_question_dues
+    (scope_id, claim_key, due_at, source_table, source_id, clock_column)
+  SELECT b.scope_id, b.claim_key, NEW.recorded_at, 'evidence', NEW.id, 'recorded_at'
+  FROM derivations d
+  JOIN beliefs b ON b.scope_id = d.scope_id AND b.id = d.child_id
+  WHERE d.scope_id = NEW.scope_id AND d.parent_type = 'evidence' AND d.parent_id = NEW.id
+    AND NEW.recorded_at IS NOT NULL
+    AND EXISTS (SELECT 1 FROM learning_selectors s
+                WHERE s.scope_id = b.scope_id AND s.claim_key = b.claim_key);
+  INSERT OR IGNORE INTO learning_question_dues
+    (scope_id, claim_key, due_at, source_table, source_id, clock_column)
+  SELECT b.scope_id, b.claim_key, NEW.expired_at, 'evidence', NEW.id, 'expired_at'
+  FROM derivations d
+  JOIN beliefs b ON b.scope_id = d.scope_id AND b.id = d.child_id
+  WHERE d.scope_id = NEW.scope_id AND d.parent_type = 'evidence' AND d.parent_id = NEW.id
+    AND NEW.expired_at IS NOT NULL
+    AND EXISTS (SELECT 1 FROM learning_selectors s
+                WHERE s.scope_id = b.scope_id AND s.claim_key = b.claim_key);
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg_learning_due_evidence_del
+AFTER DELETE ON evidence
+BEGIN
+  DELETE FROM learning_question_dues
+   WHERE scope_id = OLD.scope_id AND source_table = 'evidence' AND source_id = OLD.id;
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg_learning_due_derivations_ins
+AFTER INSERT ON derivations
+WHEN NEW.parent_type = 'evidence'
+BEGIN
+  INSERT OR IGNORE INTO learning_question_dues
+    (scope_id, claim_key, due_at, source_table, source_id, clock_column)
+  SELECT b.scope_id, b.claim_key, e.valid_at, 'evidence', e.id, 'valid_at'
+  FROM derivations d
+  JOIN beliefs b ON b.scope_id = d.scope_id AND b.id = d.child_id
+  JOIN evidence e ON e.scope_id = d.scope_id AND e.id = d.parent_id
+  WHERE d.scope_id = NEW.scope_id AND d.child_id = NEW.child_id
+    AND d.parent_type = 'evidence' AND d.parent_id = NEW.parent_id
+    AND e.valid_at IS NOT NULL
+    AND EXISTS (SELECT 1 FROM learning_selectors s
+                WHERE s.scope_id = b.scope_id AND s.claim_key = b.claim_key);
+  INSERT OR IGNORE INTO learning_question_dues
+    (scope_id, claim_key, due_at, source_table, source_id, clock_column)
+  SELECT b.scope_id, b.claim_key, e.recorded_at, 'evidence', e.id, 'recorded_at'
+  FROM derivations d
+  JOIN beliefs b ON b.scope_id = d.scope_id AND b.id = d.child_id
+  JOIN evidence e ON e.scope_id = d.scope_id AND e.id = d.parent_id
+  WHERE d.scope_id = NEW.scope_id AND d.child_id = NEW.child_id
+    AND d.parent_type = 'evidence' AND d.parent_id = NEW.parent_id
+    AND e.recorded_at IS NOT NULL
+    AND EXISTS (SELECT 1 FROM learning_selectors s
+                WHERE s.scope_id = b.scope_id AND s.claim_key = b.claim_key);
+  INSERT OR IGNORE INTO learning_question_dues
+    (scope_id, claim_key, due_at, source_table, source_id, clock_column)
+  SELECT b.scope_id, b.claim_key, e.expired_at, 'evidence', e.id, 'expired_at'
+  FROM derivations d
+  JOIN beliefs b ON b.scope_id = d.scope_id AND b.id = d.child_id
+  JOIN evidence e ON e.scope_id = d.scope_id AND e.id = d.parent_id
+  WHERE d.scope_id = NEW.scope_id AND d.child_id = NEW.child_id
+    AND d.parent_type = 'evidence' AND d.parent_id = NEW.parent_id
+    AND e.expired_at IS NOT NULL
+    AND EXISTS (SELECT 1 FROM learning_selectors s
+                WHERE s.scope_id = b.scope_id AND s.claim_key = b.claim_key);
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg_learning_due_derivations_del
+AFTER DELETE ON derivations
+WHEN OLD.parent_type = 'evidence'
+BEGIN
+  DELETE FROM learning_question_dues
+   WHERE scope_id = OLD.scope_id AND source_table = 'evidence' AND source_id = OLD.parent_id
+     AND claim_key IN (SELECT b.claim_key FROM beliefs b WHERE b.scope_id = OLD.scope_id AND b.id = OLD.child_id);
+  INSERT OR IGNORE INTO learning_question_dues
+    (scope_id, claim_key, due_at, source_table, source_id, clock_column)
+  SELECT b.scope_id, b.claim_key, e.valid_at, 'evidence', e.id, 'valid_at'
+  FROM derivations d
+  JOIN beliefs b ON b.scope_id = d.scope_id AND b.id = d.child_id
+  JOIN evidence e ON e.scope_id = d.scope_id AND e.id = d.parent_id
+  WHERE d.scope_id = OLD.scope_id AND d.parent_type = 'evidence' AND d.parent_id = OLD.parent_id
+    AND e.valid_at IS NOT NULL
+    AND EXISTS (SELECT 1 FROM learning_selectors s
+                WHERE s.scope_id = b.scope_id AND s.claim_key = b.claim_key);
+  INSERT OR IGNORE INTO learning_question_dues
+    (scope_id, claim_key, due_at, source_table, source_id, clock_column)
+  SELECT b.scope_id, b.claim_key, e.recorded_at, 'evidence', e.id, 'recorded_at'
+  FROM derivations d
+  JOIN beliefs b ON b.scope_id = d.scope_id AND b.id = d.child_id
+  JOIN evidence e ON e.scope_id = d.scope_id AND e.id = d.parent_id
+  WHERE d.scope_id = OLD.scope_id AND d.parent_type = 'evidence' AND d.parent_id = OLD.parent_id
+    AND e.recorded_at IS NOT NULL
+    AND EXISTS (SELECT 1 FROM learning_selectors s
+                WHERE s.scope_id = b.scope_id AND s.claim_key = b.claim_key);
+  INSERT OR IGNORE INTO learning_question_dues
+    (scope_id, claim_key, due_at, source_table, source_id, clock_column)
+  SELECT b.scope_id, b.claim_key, e.expired_at, 'evidence', e.id, 'expired_at'
+  FROM derivations d
+  JOIN beliefs b ON b.scope_id = d.scope_id AND b.id = d.child_id
+  JOIN evidence e ON e.scope_id = d.scope_id AND e.id = d.parent_id
+  WHERE d.scope_id = OLD.scope_id AND d.parent_type = 'evidence' AND d.parent_id = OLD.parent_id
+    AND e.expired_at IS NOT NULL
+    AND EXISTS (SELECT 1 FROM learning_selectors s
+                WHERE s.scope_id = b.scope_id AND s.claim_key = b.claim_key);
+END;
 
 CREATE TABLE IF NOT EXISTS watches (
   id TEXT PRIMARY KEY,
@@ -626,6 +912,28 @@ AFTER DELETE ON entities BEGIN
   ON CONFLICT(scope_id, table_name) DO UPDATE SET epoch = epoch + 1;
 END;
 `;
+
+/**
+ * Spec 27 §90 scope eligibility indexes for work-order claims and reclaims.
+ * They reference columns that a pre-existing `work_orders` table only gains
+ * through `ensureColumn()`, so they cannot live in `SCHEMA` (whose DDL runs
+ * before the additive columns exist on old files). `initSchema()` builds them
+ * after the migration columns, probing sqlite_master first so a warm open
+ * issues no index DDL.
+ */
+export const WORK_ORDER_RECOVERY_INDEXES_SQL = `
+CREATE INDEX IF NOT EXISTS idx_work_orders_scope_eligible
+  ON work_orders(scope_id, status, next_eligible_at, created_at, id);
+CREATE INDEX IF NOT EXISTS idx_work_orders_scope_lease_expiry
+  ON work_orders(scope_id, status, lease_expires_at, created_at, id);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_work_orders_scope_effect_key
+  ON work_orders(scope_id, effect_key) WHERE effect_key IS NOT NULL;
+`;
+const WORK_ORDER_RECOVERY_INDEX_NAMES = [
+  "idx_work_orders_scope_eligible",
+  "idx_work_orders_scope_lease_expiry",
+  "idx_work_orders_scope_effect_key",
+] as const;
 
 /** Audit entry types that always express a correction, never a fresh claim. */
 const CORRECTION_ENTRY_TYPES: ReadonlySet<AuditEntryType> = new Set<AuditEntryType>([
@@ -834,6 +1142,17 @@ export class WriteGateway {
     this.ensureColumn("derivations", "attached_after_sign", "INTEGER NOT NULL DEFAULT 0");
     this.ensureColumn("beliefs", "signed_invalid_at", "INTEGER");
     this.ensureColumn("beliefs", "signed_invalid_at_set", "INTEGER NOT NULL DEFAULT 0");
+    // Spec 27 §90: additive durable recovery state for work orders. Existing
+    // claimed rows are backfilled to attempt=1 so a reassigned legacy order
+    // cannot be completed by an unversioned submission; indexes are built
+    // only after the columns exist.
+    this.ensureColumn("work_orders", "generation", "INTEGER NOT NULL DEFAULT 0");
+    this.ensureColumn("work_orders", "attempt", "INTEGER NOT NULL DEFAULT 0");
+    this.ensureColumn("work_orders", "next_eligible_at", "INTEGER NOT NULL DEFAULT 0");
+    this.ensureColumn("work_orders", "failure_code", "TEXT");
+    this.ensureColumn("work_orders", "input_revision", "TEXT");
+    this.ensureColumn("work_orders", "effect_key", "TEXT");
+    this.ensureWorkOrderRecoveryState();
     this.ensureFtsTokenizer();
     // Additive, migration-safe indexes for databases created before Wave 7.
     this.ensureContestedSurfaceIndexes();
@@ -891,11 +1210,61 @@ export class WriteGateway {
     }
   }
 
-  /** Adds a nullable column when an older database file lacks it. */
+  /**
+   * Adds a column when an older database file lacks it. Re-probes after a
+   * failed ALTER so two connections bootstrapping the same file concurrently
+   * converge on the same additive schema instead of raising duplicate column.
+   */
   private ensureColumn(table: string, column: string, type: string): void {
+    if (this.hasColumn(table, column)) return;
+    try {
+      this.db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${type}`);
+    } catch (error) {
+      if (!this.hasColumn(table, column)) throw error;
+    }
+  }
+
+  private hasColumn(table: string, column: string): boolean {
     const rows = this.all<{ name: string }>(`PRAGMA table_info(${table})`);
-    if (rows.some((row) => row.name === column)) return;
-    this.db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${type}`);
+    return rows.some((row) => row.name === column);
+  }
+
+  /**
+   * Idempotent Spec 27 §90 migration tail. Probes before each write so a warm
+   * open performs none, and tolerates a concurrent bootstrap that finished
+   * the same additive DDL or backfill first.
+   */
+  private ensureWorkOrderRecoveryState(): void {
+    if (!this.workOrderRecoveryIndexesReady()) {
+      try {
+        this.db.exec(WORK_ORDER_RECOVERY_INDEXES_SQL);
+      } catch (error) {
+        if (!this.workOrderRecoveryIndexesReady()) throw error;
+      }
+    }
+    const legacy = this.get<{ present: number }>(
+      "SELECT 1 AS present FROM work_orders WHERE status = 'claimed' AND attempt = 0 LIMIT 1",
+    );
+    if (!legacy) return;
+    try {
+      this.run("UPDATE work_orders SET attempt = 1 WHERE status = 'claimed' AND attempt = 0");
+    } catch (error) {
+      const remaining = this.get<{ present: number }>(
+        "SELECT 1 AS present FROM work_orders WHERE status = 'claimed' AND attempt = 0 LIMIT 1",
+      );
+      if (remaining) throw error;
+    }
+  }
+
+  private workOrderRecoveryIndexesReady(): boolean {
+    const placeholders = WORK_ORDER_RECOVERY_INDEX_NAMES.map(() => "?").join(", ");
+    const row = this.get<{ count: number }>(
+      `SELECT COUNT(*) AS count FROM sqlite_master
+       WHERE type = 'index' AND tbl_name = 'work_orders'
+         AND name IN (${placeholders})`,
+      [...WORK_ORDER_RECOVERY_INDEX_NAMES],
+    );
+    return Number(row?.count ?? 0) === WORK_ORDER_RECOVERY_INDEX_NAMES.length;
   }
 
   transaction<T>(fn: () => T): T {
@@ -1989,8 +2358,9 @@ export class WriteGateway {
     this.run(
       `INSERT INTO work_orders
        (id, scope_id, kind, operation_json, status, created_by, created_at,
-        lease_owner, lease_expires_at, result_json, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        lease_owner, lease_expires_at, result_json, updated_at,
+        input_revision, effect_key)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       [
         order.id,
         order.scopeId,
@@ -2003,6 +2373,8 @@ export class WriteGateway {
         order.leaseExpiresAt ?? null,
         order.result ? JSON.stringify(order.result) : null,
         order.updatedAt,
+        order.inputRevision ?? null,
+        order.effectKey ?? null,
       ],
     );
   }
@@ -2014,12 +2386,34 @@ export class WriteGateway {
     leaseExpiresAt: number,
     now: number,
   ): boolean {
+    // Spec 27 §90 claim/reclaim fencing: one conditional UPDATE takes an
+    // eligible open order (scheduled retry due) or reclaims an expired claimed
+    // lease, advancing generation and attempt atomically while attempt < 3.
+    // Migrated legacy claimed rows have attempt=1, so a reclaim yields
+    // generation 1 / attempt 2; a fresh claim yields generation 1 / attempt 1.
     const result = this.run(
       `UPDATE work_orders
-       SET status = 'claimed', lease_owner = ?, lease_expires_at = ?, updated_at = ?
-       WHERE id = ? AND scope_id = ? AND status = 'open'
-         AND (lease_expires_at IS NULL OR lease_expires_at <= ?)`,
-      [leaseOwner, leaseExpiresAt, now, workOrderId, scopeId, now],
+       SET status = 'claimed',
+           lease_owner = ?,
+           lease_expires_at = ?,
+           updated_at = ?,
+           generation = generation + 1,
+           attempt = CASE
+             WHEN status = 'claimed' AND attempt = 0 THEN 2
+             ELSE attempt + 1
+           END,
+           next_eligible_at = 0,
+           failure_code = NULL
+       WHERE id = ? AND scope_id = ? AND attempt < 3
+         AND (
+           (status = 'open'
+             AND (lease_expires_at IS NULL OR lease_expires_at <= ?)
+             AND (next_eligible_at IS NULL OR next_eligible_at <= ?))
+           OR (status = 'claimed'
+             AND lease_expires_at IS NOT NULL
+             AND lease_expires_at <= ?)
+         )`,
+      [leaseOwner, leaseExpiresAt, now, workOrderId, scopeId, now, now, now],
     );
     return result.changes === 1;
   }

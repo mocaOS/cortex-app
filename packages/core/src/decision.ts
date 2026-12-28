@@ -700,3 +700,170 @@ export function contradictionQuestion(
     context: `new (${candidate.id}, ${candidate.content})\nexisting (${existing.id}, ${existing.claimKey}: ${existing.content})`,
   };
 }
+
+/** Minimum acceptable Youden J (`TPR + TNR - 1`) for calibrated triage. */
+export const DECISION_MIN_YOUDEN_J = 0.05;
+
+/** Canonical refusal reasons for optional typed decision triage. */
+export const DECISION_CALIBRATION_UNKNOWN = "decision_calibration_unknown";
+export const DECISION_CALIBRATION_STALE = "decision_stale_calibration";
+export const DECISION_CALIBRATION_LOW_J = "decision_calibration_low_youden";
+
+export interface DecisionCalibrationPolicy {
+  modelId: string;
+  task: string;
+  calibrationId?: string;
+  calibratedAtMs?: number;
+  maxAgeMs?: number;
+  tpr?: number;
+  tnr?: number;
+}
+
+export interface DecisionCalibrationActual {
+  modelId: string;
+  task: string;
+  calibrationId?: string;
+  nowMs: number;
+}
+
+export interface DecisionCalibrationVerdict {
+  valid: boolean;
+  reason?: string;
+}
+
+function isNonEmptyString(value: unknown): value is string {
+  return typeof value === "string" && value.trim().length > 0;
+}
+
+function isFiniteNumber(value: unknown): value is number {
+  return typeof value === "number" && Number.isFinite(value);
+}
+
+/**
+ * Verifies that an optional typed decision may be used for `(policy.modelId,
+ * policy.task)`. Any mismatch, missing/expired stamp, or Youden J below 0.05
+ * returns `{valid:false}`; callers must fall back to deterministic review.
+ */
+export function verifyDecisionCalibrationStamp(
+  policy: DecisionCalibrationPolicy,
+  actual: DecisionCalibrationActual,
+): DecisionCalibrationVerdict {
+  if (
+    typeof policy !== "object" || policy === null ||
+    typeof actual !== "object" || actual === null
+  ) {
+    return { valid: false, reason: DECISION_CALIBRATION_UNKNOWN };
+  }
+  if (
+    !isNonEmptyString(policy.modelId) ||
+    !isNonEmptyString(actual.modelId) ||
+    !isNonEmptyString(policy.task) ||
+    !isNonEmptyString(actual.task) ||
+    policy.modelId !== actual.modelId ||
+    policy.task !== actual.task
+  ) {
+    return { valid: false, reason: DECISION_CALIBRATION_UNKNOWN };
+  }
+  if (
+    !isNonEmptyString(policy.calibrationId) ||
+    !isNonEmptyString(actual.calibrationId) ||
+    policy.calibrationId !== actual.calibrationId
+  ) {
+    return { valid: false, reason: DECISION_CALIBRATION_UNKNOWN };
+  }
+  if (
+    !isFiniteNumber(policy.calibratedAtMs) ||
+    !isFiniteNumber(policy.maxAgeMs) ||
+    policy.maxAgeMs <= 0 ||
+    !isFiniteNumber(actual.nowMs)
+  ) {
+    return { valid: false, reason: DECISION_CALIBRATION_STALE };
+  }
+  const ageMs = actual.nowMs - policy.calibratedAtMs;
+  if (ageMs < 0 || ageMs > policy.maxAgeMs) {
+    return { valid: false, reason: DECISION_CALIBRATION_STALE };
+  }
+  if (
+    !isFiniteNumber(policy.tpr) ||
+    !isFiniteNumber(policy.tnr) ||
+    policy.tpr < 0 ||
+    policy.tpr > 1 ||
+    policy.tnr < 0 ||
+    policy.tnr > 1
+  ) {
+    return { valid: false, reason: DECISION_CALIBRATION_LOW_J };
+  }
+  const youdenJ = policy.tpr + policy.tnr - 1;
+  if (!Number.isFinite(youdenJ) || youdenJ + 1e-12 < DECISION_MIN_YOUDEN_J) {
+    return { valid: false, reason: DECISION_CALIBRATION_LOW_J };
+  }
+  return { valid: true };
+}
+
+/** Counters for optional typed decision triage and deterministic fallback. */
+export interface DecisionCostMeter {
+  calls: number;
+  inputTokens: number;
+  outputTokens: number;
+  savedCalls: number;
+  fallbacks: number;
+}
+
+function nonNegativeCount(value: number | undefined): number {
+  if (!isFiniteNumber(value) || value <= 0) return 0;
+  return Math.trunc(value);
+}
+
+/**
+ * Mutable cost meter. A structurally plain `DecisionCostMeter` object is
+ * assignable; the constructor/factory seed counters and helpers record calls.
+ */
+export const DecisionCostMeter = class implements DecisionCostMeter {
+  calls: number;
+  inputTokens: number;
+  outputTokens: number;
+  savedCalls: number;
+  fallbacks: number;
+
+  constructor(init: Partial<DecisionCostMeter> = {}) {
+    this.calls = nonNegativeCount(init.calls);
+    this.inputTokens = nonNegativeCount(init.inputTokens);
+    this.outputTokens = nonNegativeCount(init.outputTokens);
+    this.savedCalls = nonNegativeCount(init.savedCalls);
+    this.fallbacks = nonNegativeCount(init.fallbacks);
+  }
+
+  recordCall(usage?: DecisionUsage): this {
+    this.calls += 1;
+    if (usage) {
+      this.inputTokens += nonNegativeCount(usage.promptTokens ?? usage.totalTokens);
+      this.outputTokens += nonNegativeCount(usage.completionTokens);
+    }
+    return this;
+  }
+
+  recordSavedCall(): this {
+    this.savedCalls += 1;
+    return this;
+  }
+
+  recordFallback(): this {
+    this.fallbacks += 1;
+    return this;
+  }
+
+  snapshot(): DecisionCostMeter {
+    return {
+      calls: this.calls,
+      inputTokens: this.inputTokens,
+      outputTokens: this.outputTokens,
+      savedCalls: this.savedCalls,
+      fallbacks: this.fallbacks,
+    };
+  }
+};
+
+/** Creates a zeroed (or seeded) cost meter for one answer session. */
+export function createDecisionCostMeter(init: Partial<DecisionCostMeter> = {}): DecisionCostMeter {
+  return new DecisionCostMeter(init);
+}

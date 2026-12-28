@@ -13,6 +13,7 @@ import type {
   GateRuleDiagnostic,
 } from "./abstention-gate.ts";
 import type { PackedSufficiencyDiagnostic } from "./sufficiency.ts";
+import type { LearningProfile } from "./learning-profile.ts";
 
 /**
  * Honest runtime state on the pluggable `Reranker` contract.
@@ -60,6 +61,8 @@ export interface ScopePolicy {
    * this scope. Persisted inside `policy_json`; ordinary recall ignores it.
    */
   resolutionRegisters?: ResolutionRegisterConfig[];
+  /** Spec 27 §91 scope learning profile: operator ceiling, never consent. */
+  learningProfile?: LearningProfile;
 }
 
 export interface ScopeRecord extends ScopePolicy {
@@ -202,6 +205,18 @@ export interface EvidenceInput {
   evidenceId?: string;
   /** Optional image/PDF-render/audio payload stored encrypted with the text. */
   media?: EvidenceMedia;
+}
+
+/**
+ * Internal publication hooks for `CortexEngine.recordEvidence` (never accepted
+ * from a wire payload). `beforePublish` runs inside the write transaction
+ * before any row is inserted; `onPublished` runs inside the same transaction
+ * after evidence + vector are written; `learning` supplies provenance metadata.
+ */
+export interface EvidencePublishHooks {
+  learning?: { role: string; speakerId?: string; revision?: string };
+  beforePublish?: () => void;
+  onPublished?: (record: EvidenceRecord) => void;
 }
 
 export interface EvidenceRecord {
@@ -415,6 +430,9 @@ export type AuditEntryType =
   | "work_order.create"
   | "work_order.claim"
   | "work_order.submit"
+  | "work_order.release"
+  | "work_order.cancel"
+  | "work_order.fail"
   | "watch.create"
   | "intent.create"
   | "handoff.create"
@@ -423,6 +441,8 @@ export type AuditEntryType =
   | "continuity.ack"
   | "continuity.feedback"
   | "continuity.delete_capture"
+  | "question.define"
+  | "page.section_withhold"
   | "procedure.outcome"
   | "procedure.retirement"
   | "rebuild";
@@ -455,6 +475,13 @@ export interface WorkOrder {
   leaseExpiresAt?: number;
   result?: Record<string, unknown>;
   updatedAt: number;
+  /** Spec 27 §90 durable lease fencing and attempt recovery state. */
+  generation?: number;
+  attempt?: number;
+  nextEligibleAt?: number;
+  failureCode?: string;
+  inputRevision?: string;
+  effectKey?: string;
 }
 
 export interface WatchRecord {
@@ -893,6 +920,11 @@ export interface Resolution {
   missing: string[];
   conclusion?: ResolutionConclusion;
   instruction: false;
+  /** Wave 57 stamped ingress provenance; present only on stamped results. */
+  authoritative?: boolean;
+  provenance?: "authoritative" | "caller_simulation";
+  mode?: "authoritative" | "simulation";
+  simulation?: boolean;
 }
 
 /** Additive capability discovery shape for negotiation with older daemons. */
@@ -1012,6 +1044,31 @@ export interface RecallRequest {
    * multi-scope recall before global rerank windowing and `k` slicing.
    */
   sourceFilter?: import("./source-filter.ts").SourceFilter;
+  /**
+   * Wave 93 — bounded exact metadata-label selector over declared
+   * `metadata.labels` only. Labels narrow retrieval before every arm's
+   * candidate cap and `k` slicing; they never grant access.
+   */
+  labels?:
+    | import("./label-filter.ts").LabelFilter
+    | import("./label-filter.ts").LabelFilterInput;
+  /**
+   * Wave 93 — explicit request-time anchor used for relative temporal
+   * interpretation (prefers explicit referenceTime, then asOfValid, then the
+   * single request instant).
+   */
+  referenceTime?: number;
+  /** Wave 93 — IANA time zone echoed and validated for time interpretation. */
+  timeZone?: string;
+  /**
+   * Wave 93 — explicit half-open `[start, end)` event occurrence interval over
+   * `validAt` only (never `recordedAt`); undated occurrences are excluded.
+   */
+  eventInterval?: { start: number; end: number };
+  /** Wave 93 — explicit living-page slug selector for side-field projections. */
+  pageSlug?: string;
+  /** Wave 93 — sublimit (tokens) for recall side fields inside `maxTokens`. */
+  sourceContextTokens?: number;
   /**
    * Opt-in Wave 52 applicability resolution (`cortex/resolution@1`). Omitted
    * keeps ordinary recall byte-for-byte unchanged; a missing extension on an
@@ -1284,6 +1341,20 @@ export interface RecallExplanation {
   optionalSufficiencyVerification?: import("./p84-sufficiency-verifier.ts").OptionalSufficiencyDiagnostic;
 }
 
+/** Wave 93 additive interpretation of the bound request clock. */
+export interface RecallTimeInterpretation {
+  /** Bound request instant: explicit referenceTime, else asOfValid, else now. */
+  referenceTime: number;
+  /** Validated IANA time zone used for relative calendar windows. */
+  timeZone: string;
+  /** Which input supplied `referenceTime`. */
+  anchorSource: "referenceTime" | "asOfValid" | "requestNow";
+  /** Present only when the request carried an explicit event interval. */
+  eventInterval?: { start: number; end: number };
+  /** Present when relative query language resolved to a concrete window. */
+  relativeWindow?: { start: number; end: number };
+}
+
 export interface RecallResponse {
   status: "ok" | "nothing_known";
   items: RecallItem[];
@@ -1291,6 +1362,8 @@ export interface RecallResponse {
   fencedContext: string;
   stats: RecallStats;
   instruction: false;
+  /** Wave 93 additive request-clock interpretation populated by engine.recall. */
+  timeInterpretation?: RecallTimeInterpretation;
   /**
    * Machine-readable reason for an honest `status === "nothing_known"`
    * abstention (for example `"beyond_reachability"` or
@@ -1645,6 +1718,12 @@ export interface SyncImportResult {
   evidenceRetractedByTombstone: string[];
   skipped: number;
   signatureValid: boolean;
+  /** Local-only record families rejected because replicas never carry them. */
+  rejectedLocalOnlyTypes?: string[];
+  /** Monotonic local projection invalidation generation after replica apply. */
+  projectionGeneration?: number;
+  /** Replica imports never add support votes; recompute counts from roots. */
+  newVotes?: number;
 }
 
 export interface MarkdownExportResult {
@@ -1954,6 +2033,8 @@ export interface CreateWorkOrderInput {
   kind: string;
   operation?: Record<string, unknown>;
   workOrderId?: string;
+  inputRevision?: string;
+  effectKey?: string;
 }
 
 export interface CreateWatchInput {

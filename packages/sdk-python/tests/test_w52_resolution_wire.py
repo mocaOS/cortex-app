@@ -45,7 +45,13 @@ def source_ref(scope: str, evidence: str, digest: str, quote: str, **extra: str)
     }
 
 
-def resolution_for(state: str, *, status: str, abstention: Optional[str] = None) -> Dict[str, Any]:
+def resolution_for(
+    state: str,
+    *,
+    status: str,
+    abstention: Optional[str] = None,
+    scope: str = "scope:handbook",
+) -> Dict[str, Any]:
     base: Dict[str, Any] = {
         "schema": RESOLUTION_SCHEMA,
         "asOfValid": AS_OF,
@@ -97,14 +103,14 @@ def resolution_for(state: str, *, status: str, abstention: Optional[str] = None)
                 "reason": "conflict",
                 "alternatives": [
                     source_ref(
-                        "scope:alpha",
+                        scope,
                         "ev-grant-a",
                         "b" * 64,
                         "workshop for four hours",
                         beliefId="belief-a",
                     ),
                     source_ref(
-                        "scope:alpha",
+                        scope,
                         "ev-grant-b",
                         "c" * 64,
                         "workshop for six hours",
@@ -171,6 +177,7 @@ def _make_handler(state: _DaemonState) -> type[BaseHTTPRequestHandler]:
                 self._send(404, {"code": "not_found", "error": "no route"})
                 return
             query = str(body.get("query") or "")
+            requested_scope = str(body.get("scope") or "scope:handbook")
             state_name = query.split(":", 1)[1] if query.startswith("state:") else "supported"
             if state_name == "malformed":
                 resolution = resolution_for("supported", status="ok")
@@ -189,11 +196,11 @@ def _make_handler(state: _DaemonState) -> type[BaseHTTPRequestHandler]:
                 items = [item_for("scope:handbook", "ev-handbook", "a" * 64, "reserve the workshop for up to two hours now")]
                 abstention = None
             elif state_name == "contested":
-                resolution = resolution_for("contested", status="ok")
+                resolution = resolution_for("contested", status="ok", scope=requested_scope)
                 status = "ok"
                 items = [
-                    item_for("scope:alpha", "ev-grant-a", "b" * 64, "workshop for four hours approved"),
-                    item_for("scope:alpha", "ev-grant-b", "c" * 64, "workshop for six hours approved"),
+                    item_for(requested_scope, "ev-grant-a", "b" * 64, "workshop for four hours approved"),
+                    item_for(requested_scope, "ev-grant-b", "c" * 64, "workshop for six hours approved"),
                 ]
                 abstention = None
             else:

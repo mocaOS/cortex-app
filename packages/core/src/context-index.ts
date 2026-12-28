@@ -51,6 +51,12 @@ export interface SearchContextFtsOptions {
   queryTokens: readonly string[];
   visibleEvidenceIds: ReadonlySet<string>;
   limit?: number;
+  /**
+   * Optional request eligibility set (label / event-interval restricted
+   * reads). When present it is pushed into the SQL WHERE clause before the
+   * bounded LIMIT so ineligible context rows cannot consume the arm cap.
+   */
+  eligibleIds?: ReadonlySet<string>;
 }
 
 export interface SearchContextDenseOptions {
@@ -174,19 +180,38 @@ export function searchEvidenceContextFts(
 
   let rows: ContextFtsRow[];
   try {
-    rows = db
-      .prepare(
-        `SELECT evidence_context_fts.evidence_id AS evidence_id,
-                evidence_context_fts.scope_id AS scope_id,
-                c.context_text AS context_text,
-                bm25(evidence_context_fts) AS raw_bm25
-         FROM evidence_context_fts
-         JOIN evidence_context c ON c.evidence_id = evidence_context_fts.evidence_id
-         WHERE evidence_context_fts.scope_id = ? AND evidence_context_fts MATCH ?
-         ORDER BY bm25(evidence_context_fts) ASC
-         LIMIT ?`,
-      )
-      .all<ContextFtsRow>(scopeId, buildMatchExpression(tokens), fetchLimit);
+    if (options.eligibleIds !== undefined) {
+      if (options.eligibleIds.size === 0) return [];
+      const eligibleJson = JSON.stringify([...options.eligibleIds]);
+      rows = db
+        .prepare(
+          `SELECT evidence_context_fts.evidence_id AS evidence_id,
+                  evidence_context_fts.scope_id AS scope_id,
+                  c.context_text AS context_text,
+                  bm25(evidence_context_fts) AS raw_bm25
+           FROM evidence_context_fts
+           JOIN evidence_context c ON c.evidence_id = evidence_context_fts.evidence_id
+           WHERE evidence_context_fts.scope_id = ? AND evidence_context_fts MATCH ?
+             AND evidence_context_fts.evidence_id IN (SELECT value FROM json_each(?))
+           ORDER BY bm25(evidence_context_fts) ASC
+           LIMIT ?`,
+        )
+        .all<ContextFtsRow>(scopeId, buildMatchExpression(tokens), eligibleJson, fetchLimit);
+    } else {
+      rows = db
+        .prepare(
+          `SELECT evidence_context_fts.evidence_id AS evidence_id,
+                  evidence_context_fts.scope_id AS scope_id,
+                  c.context_text AS context_text,
+                  bm25(evidence_context_fts) AS raw_bm25
+           FROM evidence_context_fts
+           JOIN evidence_context c ON c.evidence_id = evidence_context_fts.evidence_id
+           WHERE evidence_context_fts.scope_id = ? AND evidence_context_fts MATCH ?
+           ORDER BY bm25(evidence_context_fts) ASC
+           LIMIT ?`,
+        )
+        .all<ContextFtsRow>(scopeId, buildMatchExpression(tokens), fetchLimit);
+    }
   } catch {
     return [];
   }

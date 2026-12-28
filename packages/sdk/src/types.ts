@@ -164,13 +164,28 @@ export type {
   PrincipalRecord,
   PruneExpiredOptions,
   PruneExpiredReport,
+  QuestionDefinition,
+  QuestionPreview,
+  QuestionView,
   RebuildResult,
+  LearningAppendResult,
+  LearningBatch,
+  LearningEventRow,
+  LearningProfile,
+  LearningPromotionInput,
+  LearningPromotionResult,
+  LearningPurpose,
+  LearningReceipt,
+  LearningTurn,
+  LearningTurnRole,
   RecallCitation,
   RecallItem,
   RecallLegStats,
   RecallRequest,
-  RecallResponse,
+  RecallRestrictionField,
+  RecallRestrictionReceipt,
   RecallStats,
+  RecallTimeInterpretation,
   ReembedOptions,
   Reranker,
   Resolution,
@@ -234,6 +249,8 @@ export {
   HybridRrfReranker,
   P84_SUFFICIENCY_VERIFIER_SCHEMA,
   P86_HYBRID_RERANK_SCHEMA,
+  RECALL_RESTRICTION_FIELDS,
+  RECALL_RESTRICTION_RECEIPT_SCHEMA,
   RESOLUTION_CAPABILITY,
   RESOLUTION_SCHEMA,
   applyOptionalSufficiencyVerification,
@@ -336,10 +353,21 @@ import type {
   PageDeltaOp,
   PrincipalKeypair,
   PrincipalKind,
+  QuestionDefinition,
+  QuestionPreview,
+  QuestionView,
+  LearningAppendResult,
+  LearningBatch,
+  LearningProfile,
+  LearningPromotionInput,
+  LearningPromotionResult,
   RecallItem,
   RecallRequest,
-  RecallResponse,
+  RecallResponse as CoreRecallResponse,
+  RecallRestrictionField,
+  RecallRestrictionReceipt,
   RecallStats,
+  RecallTimeInterpretation,
   Reranker,
   Resolution,
   RevokeDecisionGrantInput,
@@ -361,6 +389,11 @@ import type {
 } from "@mocaos/cortex-core";
 import type { DatabaseHandle } from "@mocaos/cortex-core";
 import { ALL_SCOPES_WILDCARD, CortexError } from "@mocaos/cortex-core";
+
+/** SDK recall response: the core payload plus the applied-restriction receipt. */
+export type RecallResponse = CoreRecallResponse & {
+  recallRestrictions?: RecallRestrictionReceipt;
+};
 
 /** Version reported by `health()` on both clients. */
 export const SDK_VERSION = "2.3.4";
@@ -527,7 +560,51 @@ export interface ProfileRecallOptions {
   maxTokens?: number;
   rerank?: boolean;
   asOfValid?: number;
+  /** Wave 93 — recorded-time cutoff forwarded verbatim (no client-side drop). */
+  asOfRecorded?: number;
+  /** Wave 93 — evidence-only proof projection. */
+  evidenceOnly?: boolean;
+  /** Wave 93 — explicit living-page slug side-field selector. */
+  pageSlug?: string;
+  /** Wave 93 — explicit relative-time request anchor (epoch ms). */
+  referenceTime?: number;
+  /** Wave 93 — IANA time zone echoed/validated by the request clock. */
+  timeZone?: string;
+  /** Wave 93 — half-open event occurrence interval `[start, end)`. */
+  eventInterval?: { start: number; end: number };
+  /** Wave 93 — bounded exact metadata-label selector over `metadata.labels`. */
+  labels?: RecallRequest["labels"];
+  /** Wave 93 — token sublimit for recall side fields inside `maxTokens`. */
+  sourceContextTokens?: number;
   includeHistory?: boolean;
+  /** Opt-in `cortex/resolution@1` applicability read through the same recall. */
+  resolution?: ResolutionRequest;
+  /** Equivalent snake_case wire spellings of the seven restrictions. */
+  as_of_recorded?: number;
+  page_slug?: string;
+  reference_time?: number;
+  time_zone?: string;
+  event_interval?: { start: number; end: number };
+  source_context_tokens?: number;
+}
+
+/** Options for `configureLearning()` preview and guarded apply. */
+export interface ConfigureLearningOptions {
+  /** Preview against Core policy with zero writes. */
+  dryRun?: boolean;
+  /** Convenience alias for `dryRun`; conflicting values reject. */
+  preview?: boolean;
+  /** Compare-and-set guard on the current canonical profile revision. */
+  expectedRevision?: string;
+}
+
+/** Normalized result of `configureLearning()`. */
+export interface ConfigureLearningResult {
+  profile: LearningProfile;
+  revision: string;
+  changed: boolean;
+  dryRun: boolean;
+  scope?: ScopeRecord;
 }
 
 /** Flexible input accepted by `CortexHttpClient.grantContinuity()`. */
@@ -601,6 +678,13 @@ export interface ProfileRecallResult {
     | Record<string, unknown>
     | null;
   livingBlocks?: RecallResponse["livingBlocks"] | Record<string, unknown> | null;
+  /** Wave 93 bound request-clock interpretation echoed by the responder. */
+  timeInterpretation?: RecallTimeInterpretation;
+  /** Applied restriction receipt preserved through profile compaction. */
+  recallRestrictions?: RecallRestrictionReceipt;
+  /** Resolution envelope when `resolution` was requested and validated. */
+  resolution?: RecallResponse["resolution"];
+  resolutionSubject?: string;
   /** True when an older server omitted all proof extension fields. */
   legacyServerMode?: boolean;
   stats: RecallStats;
@@ -1121,6 +1205,13 @@ export type RecallInput = Omit<RecallRequest, "scopeId"> & {
   includeSourcePrefixes?: readonly string[];
   /** Exclude every `sourceUri` value under one of these prefixes (wins over include). */
   excludeSourcePrefixes?: readonly string[];
+  /** Equivalent snake_case spellings accepted by the shared restriction normalizer. */
+  as_of_recorded?: number;
+  page_slug?: string;
+  reference_time?: number;
+  time_zone?: string;
+  event_interval?: { start: number; end: number };
+  source_context_tokens?: number;
 };
 
 /** Recall input that explicitly opts into `cortex/resolution@1`. */
@@ -1346,7 +1437,7 @@ export interface ForgetJobSnapshot {
  * `DaemonJobKind` names the durable job families; a vision backfill is an
  * `enrich` job with `phase: "vision"`.
  */
-export type DaemonJobKind = "ingest" | "enrich" | "reembed" | "forget";
+export type DaemonJobKind = "ingest" | "enrich" | "reembed" | "forget" | "work";
 
 export type DaemonJobStatus =
   | "queued"
@@ -1379,6 +1470,13 @@ export interface DaemonJobView {
   durable?: boolean;
   /** True when live in-memory progress was merged onto the row. */
   live?: boolean;
+  /** Content-free work-order recovery metadata when kind is "work". */
+  updatedAt?: number;
+  leaseExpiresAt?: number;
+  generation?: number;
+  attempt?: number;
+  nextEligibleAt?: number;
+  failureCode?: string;
 }
 
 /** Filters and pagination for `listJobs()`. */
@@ -2367,6 +2465,36 @@ export interface CortexClientInterface {
   /** Compile the scope's belief graph into a ready-to-write `SKILL.md` artifact. */
   compileSkill?(options: CompileSkillRequest): Promise<CompiledSkillArtifact>;
 
+  // ---- maintained questions (Spec 27 §92; optional on the shared surface) ----
+  /** Define one maintained question; resolves with its preview revision. */
+  defineQuestion?(
+    def: QuestionDefinition,
+    signer?: PrincipalKeypair,
+  ): Promise<{ revision: string }>;
+  /** Read the current revisioned question view (no writes). */
+  readQuestion?(scopeId: string, slug: string): Promise<QuestionView>;
+  /** Preview changed section keys for the next refresh (no writes). */
+  previewQuestion?(scopeId: string, slug: string): Promise<QuestionPreview>;
+  /** Apply a guarded refresh against `expectedRevision` and return the new view. */
+  refreshQuestion?(
+    scopeId: string,
+    slug: string,
+    expectedRevision: string,
+    signer?: PrincipalKeypair,
+  ): Promise<QuestionView>;
+
+  // ---- continuous-learning profile, events and promotion (Spec 28 §3A) ----
+  /** Preview or apply one scope learning profile with typed legacy refusal. */
+  configureLearning(
+    scopeId: string,
+    profile: LearningProfile,
+    options?: ConfigureLearningOptions,
+  ): Promise<ConfigureLearningResult>;
+  /** Append one bounded final-turn batch through Core admission. */
+  appendLearningEvents(input: LearningBatch): Promise<LearningAppendResult>;
+  /** Explicitly promote one staged event to evidence and a work intent. */
+  promoteLearningEvent(input: LearningPromotionInput): Promise<LearningPromotionResult>;
+
   // ---- continuity lifecycle (`cortex/continuity@1`, optional on the surface) ----
   /** Shared `ContinuityTransport` view over this client (embedded or HTTP). */
   continuityTransport?(): ContinuityTransport;
@@ -2429,10 +2557,28 @@ export interface CortexClientInterface {
   listWorkOrders(scopeId?: string, filter?: WorkOrderListFilter): Promise<WorkOrder[]>;
   createWorkOrder(input: WorkOrderInput, signer?: PrincipalKeypair): Promise<WorkOrder>;
   claimWorkOrder(workOrderId: string, ttlMs?: number, signer?: PrincipalKeypair): Promise<WorkOrder>;
+  releaseWorkOrder(
+    workOrderId: string,
+    signerOrGeneration?: PrincipalKeypair | number,
+    generation?: number,
+  ): Promise<WorkOrder>;
+  cancelWorkOrder(
+    workOrderId: string,
+    signerOrGeneration?: PrincipalKeypair | number,
+    generation?: number,
+  ): Promise<WorkOrder>;
+  failWorkOrder(
+    workOrderId: string,
+    code: string,
+    retryable: boolean,
+    signerOrGeneration?: PrincipalKeypair | number,
+    generation?: number,
+  ): Promise<WorkOrder>;
   submitWorkOrder(
     workOrderId: string,
     result?: Record<string, unknown>,
-    signer?: PrincipalKeypair,
+    signerOrGeneration?: PrincipalKeypair | number,
+    generation?: number,
   ): Promise<WorkOrder>;
 
   /** Durable-by-default facade over one `scope:profile:<name>` scope. */

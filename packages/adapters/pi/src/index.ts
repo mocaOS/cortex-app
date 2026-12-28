@@ -18,6 +18,7 @@ export type {
 export * from "./continuity.ts";
 export * from "./p58-installed-continuity.ts";
 export * from "./p75-pi-proof.ts";
+export * from "./p96-handoff-bridge.ts";
 
 export {
   CORTEX_MCP_DEFAULT_ARGS,

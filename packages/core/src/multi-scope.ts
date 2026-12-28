@@ -35,7 +35,12 @@ import {
 } from "./types.ts";
 import { packRecallItems } from "./excerpt.ts";
 import { normalizeRerankScores } from "./fusion.ts";
-import { recallItemMatchesSourceFilter, type SourceFilter } from "./source-filter.ts";
+import {
+  recallItemMatchesSourceFilter,
+  type LabelFilter,
+  type SourceFilter,
+} from "./source-filter.ts";
+import { normalizeRecallLabels } from "./label-filter.ts";
 import { isRetrievalStopword } from "./stopwords.ts";
 import {
   contentSupportsCodeSurface,
@@ -333,6 +338,8 @@ export interface MultiScopeRecallAdapter {
     scopeIds: readonly string[],
     query: string,
     queryVector: Float32Array | undefined,
+    labelFilter?: LabelFilter,
+    eventInterval?: { start: number; end: number },
   ): Promise<MultiScopeScopeSignal[]>;
   /**
    * One cross-encoder pass over the merged candidate window.
@@ -888,6 +895,8 @@ export async function recallAcrossScopes(
     (sourceFilter.include.length > 0 || sourceFilter.exclude.length > 0)
       ? sourceFilter
       : undefined;
+  const labelFilter =
+    request.labels !== undefined ? normalizeRecallLabels(request.labels) : undefined;
 
   // (a) No authorized/existing scope: honest empty answer with bounded
   // content-free diagnostics, never a fallback or adapter probe.
@@ -1063,7 +1072,13 @@ export async function recallAcrossScopes(
     let signals: MultiScopeScopeSignal[] = [];
     const prescreenStartedAt = adapter.now();
     try {
-      signals = await adapter.prescreenScopes(targetScopeIds, query, queryVector);
+      signals = await adapter.prescreenScopes(
+        targetScopeIds,
+        query,
+        queryVector,
+        labelFilter,
+        request.eventInterval,
+      );
     } catch {
       signals = [];
     }
@@ -1091,7 +1106,13 @@ export async function recallAcrossScopes(
         for (const term of tokens) {
           let termSignals: MultiScopeScopeSignal[] = [];
           try {
-            termSignals = await adapter.prescreenScopes(targetScopeIds, term, undefined);
+            termSignals = await adapter.prescreenScopes(
+              targetScopeIds,
+              term,
+              undefined,
+              labelFilter,
+              request.eventInterval,
+            );
           } catch {
             termSignals = [];
           }

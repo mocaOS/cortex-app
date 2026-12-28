@@ -131,54 +131,6 @@ function unknown(): CapabilityCell {
 
 export const DOCUMENTED_COMPETITORS: DocumentedCapabilityRow[] = [
   {
-    system: "Hindsight 2.0",
-    vendor: "Vectorize (MIT, open source)",
-    source: `${LEDGER}, Hindsight row; resolved in source [verified 2026-12-10 in hindsight@1c80461]: dependents are one hop, destructive, then a read-time check (§9.1)`,
-    notes:
-      "Read from the public repo docs/issues summarized in the repository claim ledger and re-read in source on 2026-12-10. Not executed by this harness. Deleting a fact reaches depth-2 knowledge pages through one-hop delete_stale_observations (delete-and-rebuild of the whole observation) plus read-time dangling-citation detection (_has_retracted_grounding), not a derivation DAG; §9.1 is RESOLVED, so the earlier [unverified] transitivity note is replaced by that finding.",
-    cells: {
-      derivation_tracking: documented(
-        "partial",
-        `${LEDGER} (Hindsight) [verified 2026-12-10 in hindsight@1c80461]: deleting a fact reaches depth-2 pages one hop through delete_stale_observations plus read-time _has_retracted_grounding; no derivation edge or followable DAG.`,
-      ),
-      source_delete_cascade: documented(
-        "partial",
-        `${LEDGER} (Hindsight) [verified 2026-12-10 in hindsight@1c80461]: a fact delete reaches depth-2 knowledge pages, but by one-hop delete-and-rebuild of the whole observation; retraction-check errors are swallowed on quiet banks and mental-models sit outside the retraction allowlist.`,
-      ),
-      tombstone_blocks_reingest: unknown(),
-      derived_artifact_absence: documented(
-        "partial",
-        `${LEDGER} (Hindsight) [verified 2026-12-10 in hindsight@1c80461]: deleting one source rewrites the entire observation and a read-time dangling-citation check hides it, but mental-models are outside that allowlist; no documented tombstone denylist on re-ingest.`,
-      ),
-      offline_signed_audit: documented(
-        "fail",
-        `${LEDGER} (Hindsight): authorship is a client-set tag with no signing, and 'receipt_uri is stored as-is'; no hash-chained offline audit is documented.`,
-      ),
-      belief_level_retraction: documented(
-        "fail",
-        `${LEDGER} (Hindsight): 'PATCH on an observation returns 400' — a derived belief cannot be retracted without deleting its source.`,
-      ),
-      contested_state_visible: documented(
-        "fail",
-        `${LEDGER} (Hindsight): 'No contested state'; proof_count counts distinct live source ids and retries inflate it.`,
-      ),
-      sybil_resistant_acceptance: documented(
-        "fail",
-        `${LEDGER} (Hindsight): proof_count counts distinct live source ids rather than distinct human principals, so agent fleets inflate corroboration.`,
-      ),
-      off_agent_human_approval: documented(
-        "fail",
-        `${LEDGER} (Hindsight): 'No team/agent-level authz in OSS' (one key → one schema).`,
-      ),
-      summary_integrity_monotonicity: unknown(),
-      honest_abstention: unknown(),
-      deletion_follows_share: documented(
-        "fail",
-        `${LEDGER} (Hindsight): 'no local-first replication' and no coordination primitives are documented.`,
-      ),
-    },
-  },
-  {
     system: "Zep / Graphiti + Agent Skills",
     vendor: "Zep (Graphiti Apache-2.0)",
     source: `${LEDGER}, Zep/Graphiti row; Graphiti resolved in source [verified 2026-12-10 in graphiti@73499b8 v1.0.0rc1]: as_of is absent in OSS and remove_episode is one hop; Skills deletion transitivity beyond one hop remains [unverified] (§9.3)`,

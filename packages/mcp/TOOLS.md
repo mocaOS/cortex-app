@@ -809,6 +809,7 @@ Propose a belief derived from existing evidence or beliefs. Required: `operation
     "Resolution": {
       "type": "object",
       "required": [
+        "schema",
         "state",
         "basis",
         "alternatives",
@@ -816,6 +817,9 @@ Propose a belief derived from existing evidence or beliefs. Required: `operation
         "instruction"
       ],
       "properties": {
+        "schema": {
+          "type": "string"
+        },
         "state": {
           "enum": [
             "supported",
@@ -1786,6 +1790,7 @@ Retract knowledge by exactly one target, always with a `reason`: `evidence_id` (
     "Resolution": {
       "type": "object",
       "required": [
+        "schema",
         "state",
         "basis",
         "alternatives",
@@ -1793,6 +1798,9 @@ Retract knowledge by exactly one target, always with a `reason`: `evidence_id` (
         "instruction"
       ],
       "properties": {
+        "schema": {
+          "type": "string"
+        },
         "state": {
           "enum": [
             "supported",
@@ -2225,7 +2233,6 @@ Read-only, scope-filtered graph inspection; `mode` picks the view and each mode 
     "scope_ids": {
       "oneOf": [
         {
-          "type": "string",
           "const": "*"
         },
         {
@@ -2626,10 +2633,6 @@ Read-only, scope-filtered graph inspection; `mode` picks the view and each mode 
             "type": "number"
           },
           "weakestEdgeClass": {
-            "type": [
-              "string",
-              "null"
-            ],
             "enum": [
               "explicit_decision_binding",
               "typed_code",
@@ -2741,10 +2744,6 @@ Read-only, scope-filtered graph inspection; `mode` picks the view and each mode 
               "type": "number"
             },
             "weakestEdgeClass": {
-              "type": [
-                "string",
-                "null"
-              ],
               "enum": [
                 "explicit_decision_binding",
                 "typed_code",
@@ -2860,10 +2859,6 @@ Read-only, scope-filtered graph inspection; `mode` picks the view and each mode 
             "type": "number"
           },
           "weakestEdgeClass": {
-            "type": [
-              "string",
-              "null"
-            ],
             "enum": [
               "explicit_decision_binding",
               "typed_code",
@@ -2975,10 +2970,6 @@ Read-only, scope-filtered graph inspection; `mode` picks the view and each mode 
             "type": "number"
           },
           "weakestEdgeClass": {
-            "type": [
-              "string",
-              "null"
-            ],
             "enum": [
               "explicit_decision_binding",
               "typed_code",
@@ -3480,6 +3471,7 @@ Read-only, scope-filtered graph inspection; `mode` picks the view and each mode 
     "Resolution": {
       "type": "object",
       "required": [
+        "schema",
         "state",
         "basis",
         "alternatives",
@@ -3487,6 +3479,9 @@ Read-only, scope-filtered graph inspection; `mode` picks the view and each mode 
         "instruction"
       ],
       "properties": {
+        "schema": {
+          "type": "string"
+        },
         "state": {
           "enum": [
             "supported",
@@ -3912,7 +3907,6 @@ Recall before you answer: call this before stating anything about the codebase o
     "scope_ids": {
       "oneOf": [
         {
-          "type": "string",
           "const": "*"
         },
         {
@@ -3982,6 +3976,76 @@ Recall before you answer: call this before stating anything about the codebase o
       ],
       "format": "date-time",
       "description": "System-time filter: only knowledge known at this ISO 8601 instant."
+    },
+    "page_slug": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Living-page slug selector for side-field projections."
+    },
+    "reference_time": {
+      "type": [
+        "number",
+        "string"
+      ],
+      "description": "Request-clock anchor: epoch milliseconds or ISO 8601 timestamp."
+    },
+    "time_zone": {
+      "type": "string",
+      "minLength": 1,
+      "description": "IANA time zone for relative calendar windows (default UTC)."
+    },
+    "event_interval": {
+      "type": "object",
+      "required": [
+        "start",
+        "end"
+      ],
+      "additionalProperties": false,
+      "description": "Half-open [start,end) event occurrence interval; undated events excluded.",
+      "properties": {
+        "start": {
+          "type": [
+            "number",
+            "string"
+          ]
+        },
+        "end": {
+          "type": [
+            "number",
+            "string"
+          ]
+        }
+      }
+    },
+    "labels": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Exact metadata.labels selector; all/any/none groups ANDed, max 16 predicates.",
+      "properties": {
+        "all": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          }
+        },
+        "any": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          }
+        },
+        "none": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "source_context_tokens": {
+      "type": "integer",
+      "minimum": 1,
+      "description": "Token sublimit for side-field projections inside max_tokens."
     },
     "include_evidence": {
       "type": "boolean",
@@ -4458,6 +4522,14 @@ Recall before you answer: call this before stating anything about the codebase o
           }
         }
       }
+    },
+    "recall_restrictions": {
+      "type": "object",
+      "description": "Applied request-restriction receipt echoed from recall: schema and canonical applied field names."
+    },
+    "time_interpretation": {
+      "type": "object",
+      "description": "Bound request-clock interpretation echoed from recall: referenceTime, timeZone, anchorSource and any event or relative window."
     }
   },
   "$defs": {
@@ -4900,6 +4972,7 @@ Recall before you answer: call this before stating anything about the codebase o
     "Resolution": {
       "type": "object",
       "required": [
+        "schema",
         "state",
         "basis",
         "alternatives",
@@ -4907,6 +4980,9 @@ Recall before you answer: call this before stating anything about the codebase o
         "instruction"
       ],
       "properties": {
+        "schema": {
+          "type": "string"
+        },
         "state": {
           "enum": [
             "supported",
@@ -5958,6 +6034,7 @@ Append one immutable, content-addressed, Ed25519-signed evidence record to a sco
     "Resolution": {
       "type": "object",
       "required": [
+        "schema",
         "state",
         "basis",
         "alternatives",
@@ -5965,6 +6042,9 @@ Append one immutable, content-addressed, Ed25519-signed evidence record to a sco
         "instruction"
       ],
       "properties": {
+        "schema": {
+          "type": "string"
+        },
         "state": {
           "enum": [
             "supported",
@@ -7093,6 +7173,7 @@ Append one immutable, content-addressed, Ed25519-signed evidence record to a sco
     "Resolution": {
       "type": "object",
       "required": [
+        "schema",
         "state",
         "basis",
         "alternatives",
@@ -7100,6 +7181,9 @@ Append one immutable, content-addressed, Ed25519-signed evidence record to a sco
         "instruction"
       ],
       "properties": {
+        "schema": {
+          "type": "string"
+        },
         "state": {
           "enum": [
             "supported",
@@ -8172,6 +8256,7 @@ Append one immutable, content-addressed, Ed25519-signed evidence record to a sco
     "Resolution": {
       "type": "object",
       "required": [
+        "schema",
         "state",
         "basis",
         "alternatives",
@@ -8179,6 +8264,9 @@ Append one immutable, content-addressed, Ed25519-signed evidence record to a sco
         "instruction"
       ],
       "properties": {
+        "schema": {
+          "type": "string"
+        },
         "state": {
           "enum": [
             "supported",
@@ -8577,7 +8665,7 @@ Append one immutable, content-addressed, Ed25519-signed evidence record to a sco
 
 **Behaviour:** mutating · additive · non-idempotent
 
-`action` selects the operation and its companions: create (needs `kind`, plus optional `title`, `operation`, `cites`); list (optional `status`, `kind`, `limit`); get (needs `id`); claim (needs `id`, optional `lease_seconds` 30–86400, default 900); release (needs `id`, lease owner only); submit (needs `id` and `result`). A claim is an atomic lease; a second claimant is refused with claim_conflict, and an expired lease with lease_expired. Submissions carry operation-JSON and are routed through the write gateway. Retry with the same `idempotency_key` to return the identical prior result instead of creating a second order or a second claim.
+`action` selects the operation and its companions: create (needs `kind`, plus optional `title`, `operation`, `cites`); list (optional `status`, `kind`, `limit`); get (needs `id`); claim (needs `id`, optional `lease_seconds` 30–86400, default 900); release (needs `id`, lease owner only); submit (needs `id` and `result`); fail (needs `id` and `code`, optional `retryable`, `generation`); retry (needs `id` of a terminal failed order, original creator only). A claim is an atomic lease; a second claimant is refused with claim_conflict, and an expired lease with lease_expired. Submissions carry operation-JSON and are routed through the write gateway. Fail and retry return generation, attempt, failure_code, next_eligible_at and retry_of metadata; retry creates one idempotent successor preserving the parent. Retry with the same `idempotency_key` to return the identical prior result instead of creating a second order or a second claim.
 
 **Input schema**
 
@@ -8596,9 +8684,12 @@ Append one immutable, content-addressed, Ed25519-signed evidence record to a sco
         "get",
         "claim",
         "release",
-        "submit"
+        "cancel",
+        "submit",
+        "fail",
+        "retry"
       ],
-      "description": "create (kind, title?, operation?, cites?) | list (status?, kind?, limit?) | get (id) | claim (id, lease_seconds?) | release (id) | submit (id, result)."
+      "description": "create|list|get|claim|release|cancel|submit|fail|retry; generation fences release/cancel/submit/fail."
     },
     "scope_id": {
       "type": "string",
@@ -8606,7 +8697,7 @@ Append one immutable, content-addressed, Ed25519-signed evidence record to a sco
     },
     "id": {
       "type": "string",
-      "description": "Work order id for get/claim/release/submit."
+      "description": "Work order id for get/claim/release/submit/fail/retry."
     },
     "kind": {
       "enum": [
@@ -8660,6 +8751,22 @@ Append one immutable, content-addressed, Ed25519-signed evidence record to a sco
       "type": "object",
       "additionalProperties": true,
       "description": "Submission payload for action=submit (e.g. { belief_ids, operation })."
+    },
+    "generation": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "Optional lease generation fence for release/cancel/submit/fail."
+    },
+    "code": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 200,
+      "description": "Failure code for action=fail."
+    },
+    "retryable": {
+      "type": "boolean",
+      "default": false,
+      "description": "Whether action=fail schedules a retry (default false, terminal)."
     },
     "limit": {
       "type": "integer",
@@ -8739,6 +8846,37 @@ Append one immutable, content-addressed, Ed25519-signed evidence record to a sco
             ],
             "format": "date-time"
           },
+          "generation": {
+            "type": "integer"
+          },
+          "attempt": {
+            "type": "integer"
+          },
+          "next_eligible_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "failure_code": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "retryable": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "retry_of": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "cites": {
             "type": "array",
             "items": {
@@ -8767,6 +8905,18 @@ Append one immutable, content-addressed, Ed25519-signed evidence record to a sco
       ]
     },
     "submission": {
+      "type": [
+        "object",
+        "null"
+      ]
+    },
+    "failure": {
+      "type": [
+        "object",
+        "null"
+      ]
+    },
+    "retry": {
       "type": [
         "object",
         "null"
@@ -9213,6 +9363,7 @@ Append one immutable, content-addressed, Ed25519-signed evidence record to a sco
     "Resolution": {
       "type": "object",
       "required": [
+        "schema",
         "state",
         "basis",
         "alternatives",
@@ -9220,6 +9371,9 @@ Append one immutable, content-addressed, Ed25519-signed evidence record to a sco
         "instruction"
       ],
       "properties": {
+        "schema": {
+          "type": "string"
+        },
         "state": {
           "enum": [
             "supported",

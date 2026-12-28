@@ -26,6 +26,7 @@ use crate::crypto::sha256_hex_str;
 use crate::engine::{BeliefInput, Engine, EvidenceInput, RecallOptions};
 use crate::error::{CortexError, ReasonCode, Result};
 use crate::model::{ScopeRecord, Standing};
+use crate::recall_compat::RecallCompatibility;
 
 /// The one advertised protocol revision.
 pub const PROTOCOL_VERSION: &str = "2026-07-28";
@@ -441,6 +442,9 @@ impl McpServer {
     // ---- the eight verbs -------------------------------------------------
 
     fn recall(&self, args: &Value) -> Result<Value> {
+        // Refuse unsupported restriction extensions and malformed clocks before
+        // query/scope resolution, so none of them can become plain recall.
+        let compatibility = RecallCompatibility::parse(args)?;
         let query = required_str(args, "query")?.to_string();
         let k = args
             .get("k")
@@ -449,17 +453,12 @@ impl McpServer {
             .clamp(1, 50) as usize;
         let singular = scope_singular(args)?;
         let plural = scope_plural(args)?;
-        let as_of_valid = args
-            .get("as_of_valid")
-            .or_else(|| args.get("asOfValid"))
-            .and_then(Value::as_i64);
-        let as_of_recorded = args
-            .get("as_of_recorded")
-            .or_else(|| args.get("asOfRecorded"))
-            .and_then(Value::as_i64);
         self.with_gateway(|engine| {
             let scopes = engine.resolve_scopes(singular.as_deref(), plural.as_deref())?;
-            let options = RecallOptions::new(k).with_as_of(as_of_valid, as_of_recorded);
+            let options = RecallOptions::new(k).with_as_of(
+                compatibility.as_of_valid,
+                compatibility.as_of_recorded,
+            );
             let response = engine.recall_scopes(&scopes, &query, &options)?;
             let hits: Vec<Value> = response
                 .items
@@ -483,7 +482,7 @@ impl McpServer {
                 .iter()
                 .map(|facet| facet.to_value())
                 .collect();
-            Ok(json!({
+            let mut structured = json!({
                 "hits": hits,
                 "items": response.items,
                 "fencedContext": response.fenced_context,
@@ -497,7 +496,9 @@ impl McpServer {
                 "scopeFacets": facets,
                 "scope_facets": facets,
                 "stats": response.stats,
-            }))
+            });
+            compatibility.attach_restriction_receipt(&mut structured);
+            Ok(structured)
         })
     }
 

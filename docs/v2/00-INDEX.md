@@ -37,7 +37,9 @@ The one-sentence thesis, which every document below must be able to falsify: **e
 | 23 | [`23-TRUSTWORTHY-ANSWERS-AND-AGENT-CONTINUITY.md`](./23-TRUSTWORTHY-ANSWERS-AND-AGENT-CONTINUITY.md) | Proposed Waves 50–55: when to abstain, which rule applies, how corrections reach the next agent, and how people verify the result | Proposed `cortex/resolution@1`, accessible correction, scoped resumption, qualification gates and [execution plan](../../plans/2026-12-23-trustworthy-answers.md) |
 | 24 | [`24-AGENT-RETRIEVAL-AND-EVIDENCE-PATHS.md`](./24-AGENT-RETRIEVAL-AND-EVIDENCE-PATHS.md) | Proposed Waves 56–62: current evidence for the first agent action, from installed harnesses to typed repository paths | Retrieval and latency targets, correction-aware handoff, independent qualification and [execution plan](../../plans/2026-12-24-agent-retrieval.md) |
 | 25 | [`25-ADAPTIVE-LEARNING-AND-UNIVERSAL-AGENT-MEMORY.md`](./25-ADAPTIVE-LEARNING-AND-UNIVERSAL-AGENT-MEMORY.md) | Proposed Waves 63–72: measurement integrity, compact agent activation, persistent learning, adaptive multilingual retrieval, graph reasoning, document structure, scale and Apache-2.0 distribution | Verified qualification contract, L0–L6 learning seam, adaptive retrieval/graph/scale targets and [execution plan](../../plans/2026-12-25-adaptive-agent-memory.md) |
-| 26 | [`26-CORRECTION-AWARE-AGENTS-AND-VERIFIABLE-RETRIEVAL.md`](./26-CORRECTION-AWARE-AGENTS-AND-VERIFIABLE-RETRIEVAL.md) | Proposed Waves 73–82: correct first actions after revision and restart, verified citations, skill discovery, sufficient evidence, graph utility and scale under change | [Execution plan](../../plans/2026-12-26-correction-aware-agents.md) · [32 slots per wave](../../plans/2026-12-26-correction-aware-agents.slots.md) · [dependency graph](../../plans/2026-12-26-correction-aware-agents.graph.json) · awaiting explicit start |
+| 26 | [`26-CORRECTION-AWARE-AGENTS-AND-VERIFIABLE-RETRIEVAL.md`](./26-CORRECTION-AWARE-AGENTS-AND-VERIFIABLE-RETRIEVAL.md) | Waves 73–82: correct first actions after revision and restart, verified citations, skill discovery, sufficient evidence, graph utility and scale under change | [Execution plan](../../plans/2026-12-26-correction-aware-agents.md) · [32 slots per wave](../../plans/2026-12-26-correction-aware-agents.slots.md) · [dependency graph](../../plans/2026-12-26-correction-aware-agents.graph.json) · [results and follow-up through 88](../../.cortex/checkpoint.md) |
+| 27 | [`27-CONTINUOUS-LEARNING.md`](./27-CONTINUOUS-LEARNING.md) | Proposed Waves 89–98: turn a consented event into a current, cited answer across sessions; recover interrupted work, maintain scoped briefs, measure answer quality and learn from outcomes | [Execution plan](../../plans/2026-12-28-continuous-learning.md) · [32 slots per wave](../../plans/2026-12-28-continuous-learning.slots.md) · [dependency graph](../../plans/2026-12-28-continuous-learning.graph.json) · proposed |
+| 28 | [`28-LIVE-CORRECTNESS.md`](./28-LIVE-CORRECTNESS.md) | From a correction to the first cited action: installed workers, maintained questions, recovery, client parity, proof and bounded replay | [Execution plan](../../plans/2026-12-28-live-correctness.md) · [Assignments](../../plans/2026-12-28-live-correctness.slots.md) · [Graph](../../plans/2026-12-28-live-correctness.graph.json) |
 
 Engineering doctrine lives in `docs/engineering/`; `CLAUDE.md` is the operating contract for the repository; `AGENTS.md` is the thin read-adapter.
 
@@ -93,7 +95,7 @@ evals/competitor-comparison 20-probe judge-free accountability harness, one adap
 evals/lib/stats.py         judge-free statistics: Rogan–Gladen, bootstrap CIs, paired comparisons
 evals/tests, ops/execution/tests        stdlib `unittest` suites (zero third-party dependencies)
 ops/execution/graph_runner.py                       bounded multi-agent compile graphs, CG-01..CG-11
-docs/v2                                             this suite (docs 01–19)
+docs/v2                                             this suite (docs 01–28)
 ```
 
 Dependency rule: `core` depends on nothing but an embedder and a SQLite driver. `mcp`, `sdk`,
@@ -228,4 +230,4 @@ Harness installs, MCP configs and the vibecoding path: doc 06 and `cortexskills.
 - Not "no model involved" — the *server* runs no generative model; the caller's agents do the thinking, on the caller's endpoint, recorded per belief.
 - Not benchmark leadership — vendor-run numbers in this category have spread 30–45 points on the same dataset name. We publish a pass/fail matrix and the harness to reproduce it.
 
-Unverified items carried forward are listed in doc 01 §9 and gated in doc 08; the most consequential is whether the closest competitor tracks *transitive* dependents or only regenerates observations (gated in doc 08).
+Open claims are listed in doc 01 §9 and gated in doc 08. Verify transitive withdrawal through every dependent artifact, including shared copies, with an independent surviving-support control.

@@ -24,15 +24,18 @@ export {
   CORTEX_MCP_DEFAULT_COMMAND,
   CORTEX_MCP_DEFAULT_SERVER_NAME,
   CORTEX_MCP_DEFAULT_TIMEOUT_MS,
+  OPENCODE_LIFECYCLE_PLUGIN,
   OPENCODE_SCHEMA_URL,
   buildOpenCodeConfig,
   buildOpenCodeInstallCommands,
   cortexPermissions,
   mergeOpenCodeConfig,
+  probeOpenCodeLifecycleConfig,
   serializeOpenCodeConfig,
 } from "./config.ts";
 export type {
   OpenCodeConfig,
+  OpenCodeLifecycleProbe,
   OpenCodeConfigMcp,
   OpenCodeConfigOptions,
   OpenCodeConfigPatch,

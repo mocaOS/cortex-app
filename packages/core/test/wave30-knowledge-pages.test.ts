@@ -1,8 +1,7 @@
 /**
  * Wave 30 Slice I — living Knowledge Pages over Cortex's derivation DAG.
  *
- * The contracts pinned here are the ones Hindsight's observation model does
- * not hold:
+ * Contracts for section identity, independent support and repair:
  *
  *  - a page reloads from active beliefs with exact sections, quotes and a
  *    sybil-resistant `proofCount` (two agents under one human count as **one**

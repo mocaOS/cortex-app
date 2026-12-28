@@ -25,9 +25,17 @@ export interface CompactProofParityReport {
   preservedConflictCount: number;
   clarificationPreserved: boolean;
   livingBlocksPreserved: boolean;
+  resolutionPreserved: boolean;
+  recallRestrictionsPreserved: boolean;
+  timeInterpretationPreserved: boolean;
   qfsrPreserved: boolean;
   duplicateBodyDetected: boolean;
   issues: string[];
+}
+
+export interface CompactProofPreservationResult {
+  ok: boolean;
+  droppedFields: string[];
 }
 
 type JsonRecord = Record<string, unknown>;
@@ -186,6 +194,33 @@ function itemAlternatives(item: unknown): unknown[] {
   return [];
 }
 
+function topLevelAlternatives(record: JsonRecord): unknown[] | null {
+  const direct = ownField(record, "contested_alternatives");
+  if (direct.present && Array.isArray(direct.value)) return direct.value;
+  const camel = ownField(record, "contestedAlternatives");
+  if (camel.present && Array.isArray(camel.value)) return camel.value;
+  return null;
+}
+
+function alternativesPreserved(expected: unknown[], actual: unknown[]): boolean {
+  const used = new Set<number>();
+  for (const alternative of expected) {
+    const key = conflictKey(alternative);
+    let matched = -1;
+    for (let index = 0; index < actual.length; index += 1) {
+      if (used.has(index)) continue;
+      const candidate = actual[index];
+      if (conflictKey(candidate) === key && deepEqual(alternative, candidate)) {
+        matched = index;
+        break;
+      }
+    }
+    if (matched < 0) return false;
+    used.add(matched);
+  }
+  return true;
+}
+
 function conflictKey(value: unknown): string {
   if (isRecord(value)) {
     const beliefId = value.belief_id ?? value.beliefId;
@@ -226,17 +261,14 @@ function citationsEquivalentForPreservation(
   }
   const standardId = citationEvidenceId(standardCitation);
   const compactId = citationEvidenceId(compactCitation);
-  if (
-    standardId !== null &&
-    compactId !== null &&
-    standardId !== compactId
-  ) {
+  if (standardId !== null && compactId !== standardId) {
     return false;
   }
   return true;
 }
 
-function unwrapStructured(value: JsonRecord): JsonRecord {
+function unwrapStructured(value: unknown): JsonRecord {
+  if (!isRecord(value)) return {};
   if (
     isRecord(value.structuredContent) &&
     !Array.isArray(value.items) &&
@@ -348,9 +380,201 @@ function projectStandardQfsr(
   return undefined;
 }
 
+const RECALL_REQUIRED_FIELDS = [
+  "status",
+  "k",
+  "recall_id",
+  "items",
+  "fenced_context",
+  "stats",
+];
+
+const RECALL_ITEM_REQUIRED_FIELDS = new Set([
+  "id",
+  "type",
+  "text",
+  "instruction",
+  "score",
+  "citations",
+  "integrity_level",
+]);
+
+const DECISIVE_TOP_FIELDS = new Set([
+  "resolution",
+  "clarification_needed",
+  "clarificationNeeded",
+  "living_blocks",
+  "livingBlocks",
+  "recall_restrictions",
+  "recallRestrictions",
+  "time_interpretation",
+  "timeInterpretation",
+  "contested_alternatives",
+  "contestedAlternatives",
+  "qfsr",
+]);
+
+function readBudgetTokens(structured: JsonRecord): number | null {
+  const stats = isRecord(structured.stats) ? structured.stats : null;
+  const tokens =
+    stats !== null && isRecord(stats.tokens) ? stats.tokens : null;
+  const budget = tokens?.budget;
+  return typeof budget === "number" && Number.isFinite(budget) && budget > 0
+    ? budget
+    : null;
+}
+
+export interface CompactProofPreserveOptions {
+  /** Optional byte ceiling from the caller's serialized token budget. */
+  maxBytes?: number;
+}
+
+/**
+ * True when the standard recall payload carries at least one decisive proof
+ * field that must survive compaction under every budget.
+ */
+export function hasDecisiveProofFields(
+  structuredInput: Record<string, unknown>,
+): boolean {
+  const standard = unwrapStructured(structuredInput);
+  for (const [snake, camel] of [
+    ["resolution", "resolution"],
+    ["clarification_needed", "clarificationNeeded"],
+    ["living_blocks", "livingBlocks"],
+    ["recall_restrictions", "recallRestrictions"],
+    ["time_interpretation", "timeInterpretation"],
+  ] as const) {
+    if (extractDecisiveField(standard, snake, camel).present) return true;
+  }
+  if (ownField(standard, "qfsr").present && standard.qfsr !== null) return true;
+  const topAlternatives = topLevelAlternatives(standard);
+  if (topAlternatives !== null && topAlternatives.length > 0) return true;
+  for (const item of itemsOf(standard)) {
+    if (decisiveCitations(item).length > 0) return true;
+    if (itemAlternatives(item).length > 0) return true;
+  }
+  return false;
+}
+
+/**
+ * Trim only non-decisive overhead when a preserved compact response exceeds
+ * its serialized byte budget. Decisive proof fields are never removed.
+ */
+function fitPreservedToBudget(
+  cloned: JsonRecord,
+  structured: JsonRecord,
+  budgetBytes: number,
+  budgetTokens?: number,
+): void {
+  const limit = Math.max(0, Math.floor(budgetBytes));
+  const fits = (): boolean => utf8Bytes(cloned) <= limit;
+  if (fits()) return;
+  if (!isRecord(structured) || !Array.isArray(structured.items)) return;
+
+  const keepTop = new Set([...RECALL_REQUIRED_FIELDS, ...DECISIVE_TOP_FIELDS]);
+  for (const key of Object.keys(structured)) {
+    if (!keepTop.has(key)) delete structured[key];
+  }
+  if (isRecord(structured.stats)) {
+    const stats = structured.stats;
+    const tokens = isRecord(stats.tokens) ? stats.tokens : {};
+    structured.stats = {
+      candidates: typeof stats.candidates === "number" ? stats.candidates : 0,
+      returned: structured.items.length,
+      arms: {},
+      abstained: typeof stats.abstained === "boolean" ? stats.abstained : false,
+      latency_ms: 0,
+      embedder_id: "e",
+      tokens: {
+        budget:
+          typeof tokens.budget === "number"
+            ? tokens.budget
+            : budgetTokens !== undefined
+              ? Math.floor(budgetTokens)
+              : 0,
+        evidence: 0,
+        beliefs: 0,
+      },
+    };
+  }
+  const items = itemsOf(structured);
+  for (const item of items) {
+    for (const key of Object.keys(item)) {
+      if (
+        !RECALL_ITEM_REQUIRED_FIELDS.has(key) &&
+        key !== "contested_alternatives" &&
+        key !== "contestedAlternatives"
+      ) {
+        delete item[key];
+      }
+    }
+    if (isRecord(item.score)) {
+      item.score = {
+        fused:
+          typeof item.score.fused === "number" ? item.score.fused : 0,
+      };
+    }
+    if (Array.isArray(item.citations)) {
+      item.citations = item.citations.filter(
+        (entry) => isDecisiveCitation(entry),
+      );
+    }
+  }
+  if (fits()) return;
+
+  if (Array.isArray(cloned.content)) {
+    const first = cloned.content[0];
+    if (isRecord(first) && typeof first.text === "string") {
+      first.text = "structuredContent;budgetTruncated=true";
+    }
+  }
+  if (isRecord(cloned._meta)) cloned._meta = { budgetTruncated: true };
+  if (fits()) return;
+
+  while (!fits()) {
+    let longest: JsonRecord | null = null;
+    let longestLength = 0;
+    for (const item of items) {
+      if (typeof item.text !== "string") continue;
+      const length = Array.from(item.text).length;
+      if (length > longestLength) {
+        longest = item;
+        longestLength = length;
+      }
+    }
+    if (longest === null || typeof longest.text !== "string") break;
+    const chars = Array.from(longest.text);
+    if (chars.length <= 1) {
+      longest.text = "";
+      break;
+    }
+    longest.text = chars.slice(0, Math.floor(chars.length / 2)).join("");
+  }
+  if (fits()) return;
+
+  if (typeof structured.fenced_context === "string") {
+    structured.fenced_context = "";
+  }
+  if (typeof structured.recall_id === "string" && structured.recall_id.length > 2) {
+    structured.recall_id = "rc";
+  }
+  if (fits()) return;
+
+  if ("resultType" in cloned) delete cloned.resultType;
+  if (fits()) return;
+
+  if (typeof structured.recall_id === "string" && structured.recall_id.length > 1) {
+    structured.recall_id = "r";
+  }
+  if (isRecord(structured.stats) && typeof structured.stats.embedder_id === "string") {
+    structured.stats.embedder_id = "e";
+  }
+}
+
 export function preserveDecisiveCompactProof(
   compactResult: Record<string, unknown>,
   standardStructured: Record<string, unknown>,
+  options: CompactProofPreserveOptions = {},
 ): Record<string, unknown> {
   const cloned = cloneJson(compactResult);
   const standard = unwrapStructured(standardStructured);
@@ -394,6 +618,52 @@ export function preserveDecisiveCompactProof(
     compactStructured.qfsr = compactQfsr;
   } else {
     delete compactStructured.qfsr;
+  }
+
+  const resolution = extractDecisiveField(
+    standard,
+    "resolution",
+    "resolution",
+  );
+  if (resolution.present) {
+    compactStructured.resolution = cloneJson(resolution.value);
+  } else {
+    delete compactStructured.resolution;
+  }
+
+  const recallRestrictions = extractDecisiveField(
+    standard,
+    "recall_restrictions",
+    "recallRestrictions",
+  );
+  if (recallRestrictions.present) {
+    compactStructured.recall_restrictions = cloneJson(
+      recallRestrictions.value,
+    );
+  } else {
+    delete compactStructured.recall_restrictions;
+    delete compactStructured.recallRestrictions;
+  }
+
+  const timeInterpretation = extractDecisiveField(
+    standard,
+    "time_interpretation",
+    "timeInterpretation",
+  );
+  if (timeInterpretation.present) {
+    compactStructured.time_interpretation = cloneJson(
+      timeInterpretation.value,
+    );
+  } else {
+    delete compactStructured.time_interpretation;
+    delete compactStructured.timeInterpretation;
+  }
+
+  const standardTopAlternatives = topLevelAlternatives(standard);
+  if (standardTopAlternatives !== null) {
+    compactStructured.contested_alternatives = cloneJson(
+      standardTopAlternatives,
+    );
   }
 
   const standardItems = itemsOf(standard);
@@ -461,6 +731,23 @@ export function preserveDecisiveCompactProof(
     }
   }
 
+  const budgetTokens = readBudgetTokens(compactStructured);
+  const explicitBytes =
+    typeof options.maxBytes === "number" &&
+    Number.isFinite(options.maxBytes) &&
+    options.maxBytes > 0
+      ? Math.floor(options.maxBytes)
+      : null;
+  const budgetBytes =
+    explicitBytes ?? (budgetTokens !== null ? Math.floor(budgetTokens) * 4 : null);
+  if (budgetBytes !== null) {
+    fitPreservedToBudget(
+      cloned,
+      compactStructured,
+      budgetBytes,
+      budgetTokens ?? undefined,
+    );
+  }
   return cloned;
 }
 
@@ -601,6 +888,62 @@ export function verifyCompactVsStandardProofParity(
     );
   }
 
+  const standardResolution = normalizedDecisiveValue(
+    standard,
+    "resolution",
+    "resolution",
+  );
+  const compactResolution = normalizedDecisiveValue(
+    compactStructured,
+    "resolution",
+    "resolution",
+  );
+  const resolutionPreserved = deepEqual(
+    standardResolution,
+    compactResolution,
+  );
+  if (!resolutionPreserved) {
+    issues.push(
+      "lost_resolution: resolution not preserved in compact structuredContent",
+    );
+  }
+
+  const recallRestrictionsPreserved = deepEqual(
+    normalizedDecisiveValue(
+      standard,
+      "recall_restrictions",
+      "recallRestrictions",
+    ),
+    normalizedDecisiveValue(
+      compactStructured,
+      "recall_restrictions",
+      "recallRestrictions",
+    ),
+  );
+  if (!recallRestrictionsPreserved) {
+    issues.push(
+      "lost_recall_restrictions: recall_restrictions not preserved in compact structuredContent",
+    );
+  }
+
+  const timeInterpretationPreserved = deepEqual(
+    normalizedDecisiveValue(
+      standard,
+      "time_interpretation",
+      "timeInterpretation",
+    ),
+    normalizedDecisiveValue(
+      compactStructured,
+      "time_interpretation",
+      "timeInterpretation",
+    ),
+  );
+  if (!timeInterpretationPreserved) {
+    issues.push(
+      "lost_time_interpretation: time_interpretation not preserved in compact structuredContent",
+    );
+  }
+
   const standardQfsr = projectStandardQfsr(standard, false);
   const compactQfsrRaw = ownField(compactStructured, "qfsr");
   const compactQfsr =
@@ -698,8 +1041,10 @@ export function verifyCompactVsStandardProofParity(
           alternativeIndex += 1
         ) {
           if (usedAlternativeIndexes.has(alternativeIndex)) continue;
+          const compactAlternative = compactAlternatives[alternativeIndex];
           if (
-            conflictKey(compactAlternatives[alternativeIndex]) === key
+            conflictKey(compactAlternative) === key &&
+            deepEqual(alternative, compactAlternative)
           ) {
             matchedIndex = alternativeIndex;
             break;
@@ -720,6 +1065,20 @@ export function verifyCompactVsStandardProofParity(
     }
   }
 
+  const standardTopAlternatives = topLevelAlternatives(standard);
+  if (
+    standardTopAlternatives !== null &&
+    standardTopAlternatives.length > 0 &&
+    !alternativesPreserved(
+      standardTopAlternatives,
+      topLevelAlternatives(compactStructured) ?? [],
+    )
+  ) {
+    issues.push(
+      "lost_conflict: top-level contested_alternatives not preserved in compact structuredContent",
+    );
+  }
+
   const uniqueIssues = [...new Set(issues)];
   return {
     schema: P75_COMPACT_PROOF_SCHEMA,
@@ -730,8 +1089,278 @@ export function verifyCompactVsStandardProofParity(
     preservedConflictCount,
     clarificationPreserved,
     livingBlocksPreserved,
+    resolutionPreserved,
+    recallRestrictionsPreserved,
+    timeInterpretationPreserved,
     qfsrPreserved,
     duplicateBodyDetected,
     issues: uniqueIssues,
   };
+}
+
+const CANONICAL_OUTPUT_REQUIRED_FIELDS: ReadonlyArray<{
+  match: (record: JsonRecord) => boolean;
+  fields: readonly string[];
+}> = [
+  {
+    match: (record) => "status" in record && "items" in record,
+    fields: ["status", "items", "stats", "fenced_context", "recall_id", "k"],
+  },
+  {
+    match: (record) => "belief_id" in record && "payload_hash" in record,
+    fields: [
+      "belief_id",
+      "standing",
+      "integrity_level",
+      "payload_hash",
+      "verifier",
+      "signature",
+    ],
+  },
+  {
+    match: (record) => "tombstone_id" in record || "retracted_evidence_ids" in record,
+    fields: [
+      "tombstone_id",
+      "retracted_evidence_ids",
+      "retracted_belief_ids",
+      "surviving_independent_ids",
+      "audit_hash",
+      "signature",
+    ],
+  },
+  {
+    match: (record) =>
+      "mode" in record && "scope" in record && "truncated" in record,
+    fields: ["mode", "scope", "truncated"],
+  },
+  {
+    match: (record) =>
+      "evidence_id" in record && "content_hash" in record,
+    fields: [
+      "evidence_id",
+      "content_hash",
+      "signature",
+      "recorded_at",
+      "seq",
+      "inserted",
+    ],
+  },
+  {
+    match: (record) => "scopes" in record && !("status" in record),
+    fields: ["scopes"],
+  },
+  {
+    match: (record) =>
+      "watches" in record || "deltas" in record || "cursor" in record,
+    fields: ["watches", "deltas", "cursor"],
+  },
+  {
+    match: (record) => "work_orders" in record,
+    fields: ["work_orders"],
+  },
+];
+
+function requiredFieldsFor(record: JsonRecord): readonly string[] {
+  for (const entry of CANONICAL_OUTPUT_REQUIRED_FIELDS) {
+    if (entry.match(record)) return entry.fields;
+  }
+  return [];
+}
+
+function fieldPresent(record: JsonRecord, field: string): boolean {
+  return ownField(record, field).present;
+}
+
+export function verifyCompactProofPreservation(
+  full: unknown,
+  compact: unknown,
+): CompactProofPreservationResult {
+  const standard = unwrapStructured(full);
+  const compactStructured = unwrapStructured(compact);
+  const dropped = new Set<string>();
+  const drop = (field: string): void => {
+    dropped.add(field);
+  };
+
+  if (
+    !deepEqual(
+      normalizedDecisiveValue(standard, "resolution", "resolution"),
+      normalizedDecisiveValue(compactStructured, "resolution", "resolution"),
+    )
+  ) {
+    drop("resolution");
+  }
+  if (
+    !deepEqual(
+      normalizedDecisiveValue(
+        standard,
+        "clarification_needed",
+        "clarificationNeeded",
+      ),
+      normalizedDecisiveValue(
+        compactStructured,
+        "clarification_needed",
+        "clarificationNeeded",
+      ),
+    )
+  ) {
+    drop("clarification_needed");
+  }
+  if (
+    !deepEqual(
+      normalizedDecisiveValue(standard, "living_blocks", "livingBlocks"),
+      normalizedDecisiveValue(
+        compactStructured,
+        "living_blocks",
+        "livingBlocks",
+      ),
+    )
+  ) {
+    drop("living_blocks");
+  }
+  if (
+    !deepEqual(
+      normalizedDecisiveValue(
+        standard,
+        "recall_restrictions",
+        "recallRestrictions",
+      ),
+      normalizedDecisiveValue(
+        compactStructured,
+        "recall_restrictions",
+        "recallRestrictions",
+      ),
+    )
+  ) {
+    drop("recall_restrictions");
+  }
+  if (
+    !deepEqual(
+      normalizedDecisiveValue(
+        standard,
+        "time_interpretation",
+        "timeInterpretation",
+      ),
+      normalizedDecisiveValue(
+        compactStructured,
+        "time_interpretation",
+        "timeInterpretation",
+      ),
+    )
+  ) {
+    drop("time_interpretation");
+  }
+
+  const standardQfsr = projectStandardQfsr(standard, false);
+  const compactQfsrRaw = ownField(compactStructured, "qfsr");
+  const compactQfsr =
+    compactQfsrRaw.present && isRecord(compactQfsrRaw.value)
+      ? (compactQfsrRaw.value as JsonRecord)
+      : undefined;
+  if (
+    !deepEqual(
+      standardQfsr === undefined ? null : { ...standardQfsr, compact: false },
+      compactQfsr === undefined ? null : { ...compactQfsr, compact: false },
+    )
+  ) {
+    drop("qfsr");
+  }
+
+  const standardTopAlternatives = topLevelAlternatives(standard);
+  if (
+    standardTopAlternatives !== null &&
+    standardTopAlternatives.length > 0 &&
+    !alternativesPreserved(
+      standardTopAlternatives,
+      topLevelAlternatives(compactStructured) ?? [],
+    )
+  ) {
+    drop("contested_alternatives");
+  }
+
+  const standardItems = itemsOf(standard);
+  const compactItems = itemsOf(compactStructured);
+  const compactById = new Map<string, JsonRecord>();
+  for (const item of compactItems) {
+    if (typeof item.id === "string" && !compactById.has(item.id)) {
+      compactById.set(item.id, item);
+    }
+  }
+
+  for (let index = 0; index < standardItems.length; index += 1) {
+    const standardItem = standardItems[index];
+    if (standardItem === undefined) continue;
+    const compactItem =
+      typeof standardItem.id === "string"
+        ? compactById.get(standardItem.id)
+        : compactItems[index];
+    if (!isRecord(compactItem)) {
+      drop("items");
+    }
+
+    const standardAlternatives = itemAlternatives(standardItem);
+    if (
+      standardAlternatives.length > 0 &&
+      !alternativesPreserved(
+        standardAlternatives,
+        isRecord(compactItem) ? itemAlternatives(compactItem) : [],
+      )
+    ) {
+      drop("contested_alternatives");
+    }
+
+    const standardCitations = decisiveCitations(standardItem);
+    if (standardCitations.length > 0) {
+      const compactCitations =
+        isRecord(compactItem) && Array.isArray(compactItem.citations)
+          ? compactItem.citations.filter((entry): entry is JsonRecord =>
+              isRecord(entry),
+            )
+          : [];
+      const usedCitationIndexes = new Set<number>();
+      for (const standardCitation of standardCitations) {
+        let matched = false;
+        for (
+          let citationIndex = 0;
+          citationIndex < compactCitations.length;
+          citationIndex += 1
+        ) {
+          if (usedCitationIndexes.has(citationIndex)) continue;
+          const compactCitation = compactCitations[citationIndex];
+          if (
+            compactCitation !== undefined &&
+            citationsEquivalentForPreservation(
+              standardCitation,
+              compactCitation,
+            )
+          ) {
+            usedCitationIndexes.add(citationIndex);
+            matched = true;
+            break;
+          }
+        }
+        if (!matched) {
+          drop("citations");
+          drop("verified_quotes");
+        }
+      }
+    }
+
+    if (isRecord(compactItem) && "status" in standard && "items" in standard) {
+      for (const key of ["id", "type", "text", "instruction", "score", "citations", "integrity_level"]) {
+        if (fieldPresent(standardItem, key) && !fieldPresent(compactItem, key)) {
+          drop(key);
+        }
+      }
+    }
+  }
+
+  for (const field of requiredFieldsFor(standard)) {
+    if (fieldPresent(standard, field) && !fieldPresent(compactStructured, field)) {
+      drop(field);
+    }
+  }
+
+  const droppedFields = [...dropped];
+  return { ok: droppedFields.length === 0, droppedFields };
 }

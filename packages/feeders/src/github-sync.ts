@@ -80,6 +80,7 @@ import {
   type GitForgeProvider,
   type GitForgeVendor,
   type WikiPage,
+  type WikiPageListing,
 } from "./git-providers/index.ts";
 
 // ---------------------------------------------------------------------------
@@ -1125,6 +1126,46 @@ function providerFor(
 // Sync
 // ---------------------------------------------------------------------------
 
+export type GitParseFileResult =
+  | string
+  | {
+      markdown?: string;
+      text?: string;
+      warnings?: readonly string[];
+      metadata?: Record<string, unknown>;
+      truncated?: boolean;
+      valid?: boolean;
+    };
+
+function parsedFileText(result: GitParseFileResult): {
+  text: string;
+  warnings: readonly string[];
+  metadata: Record<string, unknown> | undefined;
+} {
+  if (typeof result === "string") return { text: result, warnings: [], metadata: undefined };
+  const text =
+    typeof result.markdown === "string"
+      ? result.markdown
+      : typeof result.text === "string"
+        ? result.text
+        : "";
+  return {
+    text,
+    warnings: Array.isArray(result.warnings) ? result.warnings : [],
+    metadata: result.metadata,
+  };
+}
+
+function isCappedParse(result: GitParseFileResult, text: string): boolean {
+  if (typeof result === "string") return false;
+  const warnings = Array.isArray(result.warnings) ? result.warnings : [];
+  if (result.truncated === true || result.valid === false) return true;
+  if (result.metadata?.["truncated"] === true || result.metadata?.["valid"] === false) return true;
+  return warnings.some((warning) =>
+    /truncat|limit|cap|exceed|maxnodes|maxdepth|stopped|invalid|malformed|parse/i.test(warning),
+  ) || text.length === 0;
+}
+
 export interface SyncGitConnectionOptions {
   engine: CortexEngine;
   signer: PrincipalKeypair;
@@ -1132,8 +1173,12 @@ export interface SyncGitConnectionOptions {
   connectionId: string;
   reposDir: string;
   allowLocalRepo?: boolean;
-  /** Optional parser for non-text formats (e.g. PDF). */
-  parseFile?: (bytes: Uint8Array, filename: string) => Promise<string>;
+  /** Optional parser for non-text formats (e.g. PDF). A structured result may
+   * report truncation/invalid output so capped files retain their prior state. */
+  parseFile?: (
+    bytes: Uint8Array,
+    filename: string,
+  ) => Promise<GitParseFileResult>;
   /** Hermetic tests: replace the global `fetch` used for REST wiki syncs. */
   fetchImpl?: typeof fetch;
   /** External cancellation; forwarded to the per-connection `AbortController`. */
@@ -1476,7 +1521,10 @@ function pushWikiEvidence(
   prior: PriorSourceState | undefined,
 ): { ingested: boolean; skipped: boolean } {
   const normalized = content.replace(/^\uFEFF/, "");
-  if (normalized.trim().length === 0) return { ingested: false, skipped: true };
+  if (normalized.trim().length === 0) {
+    if (prior) active.add(sourceUri);
+    return { ingested: false, skipped: true };
+  }
   const hash = `wiki:${sha256Hex(normalized).slice(0, 16)}`;
   if (isFullyIngested(prior, hash)) {
     active.add(sourceUri);
@@ -1581,18 +1629,26 @@ async function syncWikiClone(
   const pending: EvidenceInput[] = [];
   const active = new Set<string>();
   let ingested = 0;
+  const listing = listMarkdownFiles(wikiDir);
 
-  for (const relPath of listMarkdownFiles(wikiDir)) {
+  for (const relPath of listing.files) {
     assertNotAborted(ctx.signal);
+    const sourceUri = `${ctx.wikiPrefix}${relPath}`;
+    const retainWiki = (): void => {
+      if (existing.has(sourceUri)) active.add(sourceUri);
+    };
     let bytes: Buffer;
     try {
       const stat = statSync(join(wikiDir, relPath));
-      if (!stat.isFile() || stat.size === 0 || stat.size > WIKI_PAGE_MAX_BYTES) continue;
+      if (!stat.isFile() || stat.size === 0 || stat.size > WIKI_PAGE_MAX_BYTES) {
+        retainWiki();
+        continue;
+      }
       bytes = readFileSync(join(wikiDir, relPath));
     } catch {
+      retainWiki();
       continue;
     }
-    const sourceUri = `${ctx.wikiPrefix}${relPath}`;
     const outcome = pushWikiEvidence(
       ctx,
       pending,
@@ -1610,7 +1666,13 @@ async function syncWikiClone(
     await ctx.engine.recordEvidenceBatch(pending, ctx.signer);
   }
   assertNotAborted(ctx.signal);
-  retractOrphanWikiPages(ctx, existing, active);
+  if (listing.complete) {
+    retractOrphanWikiPages(ctx, existing, active);
+  } else {
+    for (const uri of existing.keys()) {
+      if (!active.has(uri)) active.add(uri);
+    }
+  }
   return { ingested, active };
 }
 
@@ -1619,11 +1681,30 @@ async function syncWikiRest(
   existing: Map<string, PriorSourceState>,
 ): Promise<{ ingested: number; active: Set<string> }> {
   const namespace = parseRepoNamespace(ctx.connection.repoUrl, ctx.connection.baseUrl);
-  const pages: WikiPage[] | null = await ctx.provider.listWikiPages(
-    namespace.owner,
-    namespace.name,
-    ctx.signal,
-  );
+  let pages: WikiPage[] | null;
+  let complete = true;
+  const listingProvider = ctx.provider as GitForgeProvider & {
+    listWikiPagesListing?: (
+      owner: string,
+      name: string,
+      signal?: AbortSignal,
+    ) => Promise<WikiPageListing>;
+  };
+  if (typeof listingProvider.listWikiPagesListing === "function") {
+    const listing = await listingProvider.listWikiPagesListing(
+      namespace.owner,
+      namespace.name,
+      ctx.signal,
+    );
+    pages = listing.pages;
+    complete = listing.complete === true && listing.truncated !== true && listing.failed !== true;
+  } else {
+    pages = await ctx.provider.listWikiPages(
+      namespace.owner,
+      namespace.name,
+      ctx.signal,
+    );
+  }
   const active = new Set<string>();
   // `null` means "the wiki feature is unavailable" — fail open, never retract.
   if (pages === null) {
@@ -1635,9 +1716,12 @@ async function syncWikiRest(
   let ingested = 0;
   for (const page of pages) {
     assertNotAborted(ctx.signal);
-    if (typeof page.content !== "string" || page.content.length === 0) continue;
     const relPath = `${page.slug || page.title}`.replace(/\\/g, "/");
     const sourceUri = wikiSourceUri(ctx.prefix, relPath);
+    if (typeof page.content !== "string" || page.content.length === 0) {
+      if (existing.has(sourceUri)) active.add(sourceUri);
+      continue;
+    }
     const outcome = pushWikiEvidence(
       ctx,
       pending,
@@ -1654,13 +1738,20 @@ async function syncWikiRest(
     await ctx.engine.recordEvidenceBatch(pending, ctx.signer);
   }
   assertNotAborted(ctx.signal);
-  retractOrphanWikiPages(ctx, existing, active);
+  if (complete) {
+    retractOrphanWikiPages(ctx, existing, active);
+  } else {
+    for (const uri of existing.keys()) {
+      if (!active.has(uri)) active.add(uri);
+    }
+  }
   return { ingested, active };
 }
 
 /** Enumerate `*.md` files under a wiki worktree, skipping `.git/`. */
-function listMarkdownFiles(root: string): string[] {
+function listMarkdownFiles(root: string): { files: string[]; complete: boolean } {
   const files: string[] = [];
+  let complete = true;
   const walk = (relative: string): void => {
     let entries;
     try {
@@ -1668,6 +1759,7 @@ function listMarkdownFiles(root: string): string[] {
         withFileTypes: true,
       });
     } catch {
+      complete = false;
       return;
     }
     for (const entry of entries) {
@@ -1678,7 +1770,7 @@ function listMarkdownFiles(root: string): string[] {
     }
   };
   walk("");
-  return files.sort();
+  return { files: files.sort(), complete };
 }
 
 /**
@@ -1823,6 +1915,14 @@ export async function syncGitConnection(
     let filesSkipped = 0;
     let filesForgotten = 0;
 
+    // A skipped path in a still-complete repository listing is not proof of
+    // absence: retain its previously verified evidence until a later sweep can
+    // read and parse it. Genuine removals are handled only below.
+    const retainPrior = (sourceUri: string): void => {
+      if (existing.has(sourceUri)) activeUris.add(sourceUri);
+      filesSkipped += 1;
+    };
+
     for (const relPath of selected) {
       assertNotAborted(controller.signal);
       const sourceUri = `${prefix}${posixPath(relPath)}`;
@@ -1830,20 +1930,26 @@ export async function syncGitConnection(
       try {
         const stat = statSync(join(repoDir, relPath));
         if (!stat.isFile()) {
-          filesSkipped += 1;
+          retainPrior(sourceUri);
           continue;
         }
         size = stat.size;
       } catch {
-        filesSkipped += 1;
+        retainPrior(sourceUri);
         continue;
       }
       if (size === 0 || size > MAX_GITHUB_FILE_BYTES) {
-        filesSkipped += 1;
+        retainPrior(sourceUri);
         continue;
       }
 
-      const bytes = readFileSync(join(repoDir, relPath));
+      let bytes: Buffer;
+      try {
+        bytes = readFileSync(join(repoDir, relPath));
+      } catch {
+        retainPrior(sourceUri);
+        continue;
+      }
       const language = detectCodeLanguage(relPath);
       const isCode = language !== "unknown";
 
@@ -1851,18 +1957,24 @@ export async function syncGitConnection(
       try {
         if (isCode) {
           text = Buffer.from(bytes).toString("utf8");
+        } else if (parseFile) {
+          const parsed = await parseFile(bytes, relPath);
+          assertNotAborted(controller.signal);
+          if (!isCode && isCappedParse(parsed, parsedFileText(parsed).text)) {
+            retainPrior(sourceUri);
+            continue;
+          }
+          text = parsedFileText(parsed).text;
         } else {
-          text = parseFile
-            ? await parseFile(bytes, relPath)
-            : Buffer.from(bytes).toString("utf8");
+          text = Buffer.from(bytes).toString("utf8");
         }
       } catch {
-        filesSkipped += 1;
+        retainPrior(sourceUri);
         continue;
       }
       const normalized = text.replace(/^\uFEFF/, "");
       if (normalized.trim().length === 0) {
-        filesSkipped += 1;
+        retainPrior(sourceUri);
         continue;
       }
 
@@ -1919,6 +2031,7 @@ export async function syncGitConnection(
       // retraction churn), replaced sections are SUPERSEDED (edit marker, no
       // `OB-09` tombstone, so a later revert can re-record the text), new
       // sections land.
+      assertNotAborted(controller.signal);
       const diff = applyChunkDiff(
         engine,
         signer,

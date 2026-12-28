@@ -8,7 +8,7 @@
  *
  *  1. `bilingual-anchor.ts` — deterministic surface folding, language-invariant
  *     anchor extraction, cognate character-shingle scoring.
- *  2. `fusion.ts` — additive `fuseRankSpaceRrf`, the Hindsight rank-space arm
+ *  2. `fusion.ts` — additive `fuseRankSpaceRrf`, the rank-space arm
  *     boost whose crossover (`r < w * s`) is independent of `k`.
  *
  * The negative-control, determinism and purity tests below are the point: a
@@ -539,7 +539,7 @@ describe("scoreBilingualCandidates — scoring shape", () => {
 });
 
 // ---------------------------------------------------------------------------
-// 4. Hindsight rank-space RRF
+// 4. Rank-space RRF
 // ---------------------------------------------------------------------------
 
 describe("fuseRankSpaceRrf — formula", () => {

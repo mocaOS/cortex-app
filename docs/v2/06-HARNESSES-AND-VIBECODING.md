@@ -15,7 +15,7 @@ v1 shipped an apps platform (`ENABLE_APPS`, `/apps/*`, 13 routes), a chat produc
 3. **Builders do not want a host; they want an API and a recipe.** The 2026 evidence is unambiguous: the winners are formats and defaults, not destinations. Docker Hub, npm, `ollama pull`, Hugging Face, MCP donated to a foundation (97M monthly SDK downloads at handoff), Agent Skills donated (70+ platforms). A builder with a coding agent and 20 minutes builds the dashboard they actually want against `@mocaos/cortex-client`, on their own deploy target. The app-host era ends at the point where an agent can generate the app.
 4. **Chat as a harness is a losing race.** A chat UI competes with the harness the user already has open, and it makes Cortex responsible for model choice, streaming, citations, threads and tone — all of which the harness does better and for free. v1's researcher/writer loop was real engineering pointed at the wrong surface.
 5. **The measured bar is a folder of Markdown, not a product.** In an 8-system test, a plain self-curated Markdown wiki scored **98.5** and beat every memory product. So Cortex must be *lighter than a folder in setup* and *heavier than a folder in guarantees*: one command, no server to run if you do not want one, no API key, honest "nothing known", loud "contested", visible "why". The wedge is not a destination; it is a layer that makes the harness's own memory accountable.
-6. **Distribution is decided by defaults, not features.** The first-year moat is being the **default memory in two harnesses** (pi and Hermes), then a third. Hindsight already gives away 20+ harness integrations; Supermemory ships free plugins on every plan; Mem0 is exclusive in AWS's Agent SDK. The pi/Hermes niche — local models, fail-closed checkpoints, no memory contract — is the least contested slice, and it is where a small team can be *pre-installed* rather than entrant 37,620 in an MCP registry.
+6. **Distribution depends on working defaults.** Prove local setup, cited recall and fail-closed checkpoint recovery in Pi and Hermes before extending the same lifecycle to a third harness.
 
 What replaces the app host:
 
@@ -66,7 +66,7 @@ CORTEX_SCOPE=scope:team:pricing       # optional: write default on canonical MCP
 | Post-turn | `turn_end`, Hermes `sync_turn` | `cortex_record` (primary context only; skip subagent/cron) | < 10 ms, non-blocking |
 | Pre-compaction | `session_before_compact`, Hermes `on_pre_compress` (API v2) | durable archive + checkpoint id | must complete before the lossy rewrite; fail closed |
 
-Hosts kill hooks at ~30 s (Hindsight budgets 7 s injection / 20 s reflect); Cortex targets sub-100 ms read, single-digit-ms durable write, and a cache-stable brief.
+Hosts may kill hooks at ~30 s. Cortex targets a sub-100 ms read, a single-digit-ms durable write, and a cache-stable brief.
 
 ---
 

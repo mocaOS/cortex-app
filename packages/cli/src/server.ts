@@ -55,7 +55,12 @@ import {
   queryGraphCoreAcrossScopesAsync,
   queryGraphCoreAsync,
   readScopeEnrichmentCountsAsync,
+  normalizeRecallRestrictions,
   recallItemMatchesSourceFilter,
+  recallRestrictionReceipt,
+  requestedRecallRestrictionFields,
+  resolveRelativeTemporalWindow,
+  resolveRequestTime,
   formatNeighborContextLines,
   reembedScopeVectors,
   renderDeletionCertificateMarkdown,
@@ -75,6 +80,11 @@ import {
   resolveImpactAuthorizedPrincipalIds,
   roleSatisfies,
   validateResolution,
+  validateLearningProfile,
+  LEARNING_MAX_BATCH_BYTES,
+  LEARNING_MAX_BATCH_EVENTS,
+  type LearningBatch,
+  type LearningProfile,
   sha256Hex,
   shutdownColdReader,
   SystemOneDecisionsClient,
@@ -89,6 +99,7 @@ import {
   type BeliefOperation,
   type BeliefRecord,
   type CompileSkillOptions,
+  type DatabaseHandle,
   type ConflictResolutionAction,
   type AuthorDecisionBeliefInput,
   type RevokeDecisionGrantInput,
@@ -120,6 +131,8 @@ import {
   type IntegrityLevel,
   type KnowledgePageSectionInput,
   type PageDeltaOp,
+  loadQuestionDefinition,
+  type QuestionDefinition,
   type PrincipalKeypair,
   type PrincipalKind,
   type OperationalMetrics,
@@ -141,6 +154,7 @@ import {
   type Standing,
   type SyncBundle,
   type TombstoneRecord,
+  type WorkOrder,
   type WorkOrderStatus,
 } from "@mocaos/cortex-core";
 
@@ -150,6 +164,13 @@ import {
   signInHtmlResponse,
 } from "@mocaos/cortex-inspector";
 import { getEffectiveWorkshopCatalog } from "./locales/index.ts";
+import {
+  readLearningReadiness,
+  readLearningReadinessSnapshot,
+  readinessFromSnapshot,
+  type LearningReadiness,
+  type LearningReadinessSnapshot,
+} from "./p97-learning-readiness.ts";
 import {
   P77_INGEST_METADATA_SCHEMA,
   normalizeStructuredIngestMetadata,
@@ -235,6 +256,7 @@ import {
   type ErrorEnvelope,
 } from "./errors.ts";
 import { classifyCliRecallOutcome } from "./p75-cli-proof-projection.ts";
+import { createLearningSupervisor } from "./learning-supervisor.ts";
 import {
   formatCompactRecallToolResult,
   formatStructuredMcpToolError,
@@ -477,6 +499,15 @@ export interface CortexHttpOptions {
   warmupScopes?: string[];
   /** Cap scopes warmed by `--warmup` (default engine bound 16). */
   warmupMaxScopes?: number;
+  /**
+   * Opt-in background learning worker (`cortex serve --learning-worker`).
+   * When `true`, one bounded single-flight supervisor per server drains due
+   * already-promoted `learning.*` work intents in rotated scope and job pages
+   * through `engine.drainLearningIntents`. It starts only once this server
+   * listens, stops scheduling on `close()` and awaits the bounded in-flight
+   * tick before shutdown. Default `false`; no env var and no automatic capture.
+   */
+  learningWorker?: boolean;
   /**
    * Explicit vision role override (the dedicated-model env role's equivalent).
    * When absent the role falls back to the already-configured builder LLM, and
@@ -797,6 +828,35 @@ export function toEpochMs(value: unknown): number | undefined {
 
 function pickTimestamp(payload: JsonObject, keys: string[]): number | undefined {
   return toEpochMs(firstDefined(payload, keys));
+}
+
+/**
+ * Older clock aliases for the valid-time cut (`asOfValid`, `as_of_valid`,
+ * `asOf`, `as_of`). The shared core normalizer may already return a validated
+ * `asOfValid`; this fallback keeps pre-existing callers working and rejects
+ * malformed or disagreeing aliases instead of silently falling back to now.
+ */
+function parseRecallAsOfValid(payload: JsonObject): number | undefined {
+  const keys = ["asOfValid", "as_of_valid", "asOf", "as_of"];
+  let parsed: number | undefined;
+  for (const key of keys) {
+    const value = payload[key];
+    if (value === undefined || value === null) continue;
+    const candidate = toEpochMs(value);
+    if (candidate === undefined) {
+      throw new CortexError(
+        "invalid_request",
+        `${key} must be a finite epoch-ms timestamp or ISO-8601 date`,
+      );
+    }
+    if (parsed !== undefined && parsed !== candidate) {
+      throw new CortexError("invalid_request", "asOfValid aliases disagree", {
+        field: "asOfValid",
+      });
+    }
+    parsed = candidate;
+  }
+  return parsed;
 }
 
 const RESOLUTION_ABLATION_ALIASES: ReadonlyArray<readonly [string, string]> = [
@@ -1756,10 +1816,109 @@ export async function recallFromPayload(
     1,
     Math.min(100, Math.trunc(pickNumber(payload, ["k", "limit"]) ?? 8)),
   );
-  const requestedAsOfValid =
-    pickTimestamp(payload, ["asOfValid", "as_of_valid", "as_of", "asOf"]) ?? engine.now();
-  const requestedAsOfRecorded =
-    pickTimestamp(payload, ["asOfRecorded", "as_of_recorded"]) ?? engine.now();
+  // Wave 93 / Spec 28 C: bind one request instant and normalize the additive
+  // read restrictions once in core (snake/camel aliases, declared timestamp
+  // aliases, ISO dates and label predicate lists) so conflicting or malformed
+  // values fail closed before selection, including on an empty scope.
+  const requestNow = engine.now();
+  const normalizedRestrictions = normalizeRecallRestrictions(
+    payload as Record<string, unknown>,
+  );
+  // Keep the accepted wire-alias inventory visible to the schema-parity audit;
+  // core normalization remains the single parser and validator.
+  void firstDefined(payload, [
+    "asOf", "asOfValid", "asOfRecorded",
+    "as_of", "as_of_valid", "as_of_recorded",
+    "pageSlug", "page_slug",
+    "referenceTime", "reference_time",
+    "timeZone", "time_zone",
+    "eventInterval", "event_interval",
+    "labels",
+    "sourceContextTokens", "source_context_tokens",
+  ]);
+  const explicitAsOfValid =
+    normalizedRestrictions.asOfValid ?? parseRecallAsOfValid(payload);
+  const explicitAsOfRecorded = normalizedRestrictions.asOfRecorded;
+  const requestedAsOfValid = explicitAsOfValid ?? requestNow;
+  const requestedAsOfRecorded = explicitAsOfRecorded ?? requestNow;
+  const pageSlug = normalizedRestrictions.pageSlug;
+  const referenceTime = normalizedRestrictions.referenceTime;
+  const timeZone = normalizedRestrictions.timeZone;
+  const eventInterval = normalizedRestrictions.eventInterval;
+  const labels = normalizedRestrictions.labels;
+  const sourceContextTokens = normalizedRestrictions.sourceContextTokens;
+  // Fail closed on every request-clock field before the empty-scope early
+  // return can stamp an applied-restriction receipt: invalid zones, intervals
+  // or non-finite anchors must never look like a successful restricted recall.
+  let resolvedRequestTime: ReturnType<typeof resolveRequestTime>;
+  try {
+    resolvedRequestTime = resolveRequestTime(
+      {
+        query,
+        ...(explicitAsOfValid !== undefined ? { asOfValid: explicitAsOfValid } : {}),
+        ...(explicitAsOfRecorded !== undefined
+          ? { asOfRecorded: explicitAsOfRecorded }
+          : {}),
+        ...(referenceTime !== undefined ? { referenceTime } : {}),
+        ...(timeZone !== undefined ? { timeZone } : {}),
+        ...(eventInterval !== undefined ? { eventInterval } : {}),
+      },
+      requestNow,
+    );
+  } catch (error) {
+    throw new CortexError(
+      "invalid_request",
+      error instanceof Error ? error.message : String(error),
+      { requestTimeCode: "invalid_request" },
+    );
+  }
+  const relativeInterpretation = resolveRelativeTemporalWindow(
+    query,
+    resolvedRequestTime.referenceTime,
+    resolvedRequestTime.timeZone,
+  );
+  const hasExplicitTimeOption =
+    referenceTime !== undefined ||
+    timeZone !== undefined ||
+    eventInterval !== undefined ||
+    explicitAsOfValid !== undefined ||
+    explicitAsOfRecorded !== undefined;
+  const timeInterpretation = {
+    referenceTime: resolvedRequestTime.referenceTime,
+    timeZone: resolvedRequestTime.timeZone,
+    anchorSource:
+      referenceTime !== undefined
+        ? "referenceTime"
+        : explicitAsOfValid !== undefined
+          ? "asOfValid"
+          : "requestNow",
+    ...(resolvedRequestTime.eventInterval !== undefined
+      ? { eventInterval: { ...resolvedRequestTime.eventInterval } }
+      : {}),
+    ...(relativeInterpretation !== undefined
+      ? {
+          relativeWindow: {
+            start: relativeInterpretation.startMs,
+            end: relativeInterpretation.endMs,
+          },
+        }
+      : {}),
+  };
+  const emitTimeInterpretation =
+    hasExplicitTimeOption || relativeInterpretation !== undefined;
+  const appliedRestrictionFields = requestedRecallRestrictionFields({
+    ...(explicitAsOfRecorded !== undefined ? { asOfRecorded: explicitAsOfRecorded } : {}),
+    ...(pageSlug !== undefined ? { pageSlug } : {}),
+    ...(referenceTime !== undefined ? { referenceTime } : {}),
+    ...(timeZone !== undefined ? { timeZone } : {}),
+    ...(eventInterval !== undefined ? { eventInterval } : {}),
+    ...(labels !== undefined ? { labels } : {}),
+    ...(sourceContextTokens !== undefined ? { sourceContextTokens } : {}),
+  });
+  const withRestrictionReceipt = (body: JsonObject): JsonObject =>
+    appliedRestrictionFields.length > 0
+      ? { ...body, recallRestrictions: recallRestrictionReceipt(appliedRestrictionFields) }
+      : body;
   if (resolutionRequest !== undefined && isWildcard) {
     // A wildcard resolution read clips to the caller allowlist AND the
     // effective setting policy's authorized source scopes; an unauthorized
@@ -1777,22 +1936,30 @@ export async function recallFromPayload(
   // R3 — a key whose allowlisted scopes do not exist yet gets an honest empty
   // answer (`abstentionReason: "scope_empty"`), never a fallback to another scope.
   if (scopeIds.length === 0 && resolutionRequest === undefined) {
-    return applyRestRecallProofProjection(emptyScopeRecallBody(query, requestedK));
+    return withRestrictionReceipt(
+      applyRestRecallProofProjection({
+        ...emptyScopeRecallBody(query, requestedK),
+        ...(emitTimeInterpretation ? { timeInterpretation } : {}),
+      }),
+    );
   }
   if (scopeIds.length === 0 && resolutionRequest !== undefined) {
-    const emptyBody = emptyResolutionRecallBody(
-      engine,
-      resolutionRequest,
-      query,
-      requestedK,
-      requestedAsOfValid,
-      requestedAsOfRecorded,
-    );
+    const emptyBody = {
+      ...emptyResolutionRecallBody(
+        engine,
+        resolutionRequest,
+        query,
+        requestedK,
+        requestedAsOfValid,
+        requestedAsOfRecorded,
+      ),
+      ...(emitTimeInterpretation ? { timeInterpretation } : {}),
+    };
     const stamped =
       sanitizedResolution !== undefined
-        ? (sanitizedResolution.stampResult(emptyBody) as JsonObject)
-        : emptyBody;
-    return applyRestRecallProofProjection(stamped);
+        ? (sanitizedResolution.stampResult(emptyBody) as unknown as JsonObject)
+        : (emptyBody as JsonObject);
+    return withRestrictionReceipt(applyRestRecallProofProjection(stamped));
   }
   const requestedSourcePrefix = (
     pickString(payload, ["sourcePrefix", "source_prefix"]) ?? ""
@@ -1839,12 +2006,14 @@ export async function recallFromPayload(
     ),
     ...(minStanding ? { minStanding } : {}),
     includeHistory: pickBoolean(payload, ["includeHistory", "include_history"]) ?? false,
-    ...(pickTimestamp(payload, ["asOfValid", "as_of_valid", "as_of", "asOf"]) !== undefined
-      ? { asOfValid: pickTimestamp(payload, ["asOfValid", "as_of_valid", "as_of", "asOf"]) }
-      : {}),
-    ...(pickTimestamp(payload, ["asOfRecorded", "as_of_recorded"]) !== undefined
-      ? { asOfRecorded: pickTimestamp(payload, ["asOfRecorded", "as_of_recorded"]) }
-      : {}),
+    ...(explicitAsOfValid !== undefined ? { asOfValid: explicitAsOfValid } : {}),
+    ...(explicitAsOfRecorded !== undefined ? { asOfRecorded: explicitAsOfRecorded } : {}),
+    ...(pageSlug !== undefined ? { pageSlug } : {}),
+    ...(referenceTime !== undefined ? { referenceTime } : {}),
+    ...(timeZone !== undefined ? { timeZone } : {}),
+    ...(eventInterval !== undefined ? { eventInterval } : {}),
+    ...(labels !== undefined ? { labels } : {}),
+    ...(sourceContextTokens !== undefined ? { sourceContextTokens } : {}),
     ...(pickString(payload, ["embedderId", "embedder_id"])
       ? { embedderId: pickString(payload, ["embedderId", "embedder_id"]) }
       : {}),
@@ -2037,7 +2206,7 @@ export async function recallFromPayload(
   if (sanitizedResolution !== undefined) {
     body = sanitizedResolution.stampResult(body) as JsonObject;
   }
-  return applyRestRecallProofProjection(body);
+  return withRestrictionReceipt(applyRestRecallProofProjection(body));
 }
 
 function hasOwnJsonKey(record: JsonObject, key: string): boolean {
@@ -4485,7 +4654,7 @@ async function runGitSyncForConnection(
       reposDir: runtime.reposDir,
       allowLocalRepo: ctx.options?.allowLocalRepos === true,
       parseFile: async (bytes, filename) =>
-        (await parseDocument(bytes, filename, { maxBytes: 10_000_000 })).markdown,
+        parseDocument(bytes, filename, { maxBytes: 10_000_000 }),
       ...(ctx.options?.gitFetchImpl ? { fetchImpl: ctx.options.gitFetchImpl } : {}),
     });
   } catch (error) {
@@ -5081,6 +5250,135 @@ function coercePageDeltaOps(value: unknown): PageDeltaOp[] {
   });
 }
 
+function coerceQuestionSections(value: unknown): QuestionDefinition["sections"] {
+  if (!Array.isArray(value)) {
+    throw new CortexError("question.invalid_definition", "sections: must be an array");
+  }
+  return value.map((entry) => {
+    if (!isPlainObject(entry)) {
+      throw new CortexError("question.invalid_definition", "sections: entries must be objects");
+    }
+    const sectionKey = pickString(entry, ["sectionKey", "section_key", "key"]);
+    const heading = pickString(entry, ["heading", "title"]);
+    const rawClaims = firstDefined(entry, ["claimKeys", "claim_keys", "selectors", "keys"]);
+    const claimKeys = Array.isArray(rawClaims)
+      ? rawClaims.filter((key): key is string => typeof key === "string")
+      : typeof rawClaims === "string"
+        ? [rawClaims]
+        : [];
+    return {
+      sectionKey: sectionKey ?? "",
+      heading: heading ?? "",
+      claimKeys,
+    };
+  });
+}
+
+function coerceQuestionDefinition(payload: JsonObject, scopeId: string): QuestionDefinition {
+  const nested = isPlainObject(payload["question"]) ? (payload["question"] as JsonObject) : undefined;
+  const source = nested ?? payload;
+  const slug = pickString(source, ["slug"]) ?? pickString(payload, ["slug"]) ?? "";
+  const title = pickString(source, ["title"]) ?? pickString(payload, ["title"]) ?? "";
+  const questionText =
+    pickString(source, ["question", "prompt", "text"]) ??
+    (typeof payload["question"] === "string" ? (payload["question"] as string) : "") ??
+    "";
+  const rawSections = firstDefined(source, ["sections"]) ?? firstDefined(payload, ["sections"]);
+  const definition: QuestionDefinition = {
+    scopeId,
+    slug,
+    title,
+    question: questionText,
+    sections: coerceQuestionSections(rawSections),
+  };
+  const extra = Object.keys(source).filter(
+    (key) => !["scope", "scopeId", "scope_id", "slug", "title", "question", "prompt", "text", "sections"].includes(key),
+  );
+  if (nested && extra.length > 0) {
+    throw new CortexError("question.invalid_definition", `${extra[0]}: undeclared field`, {
+      field: extra[0],
+      reason: "undeclared field",
+    });
+  }
+  return definition;
+}
+
+function questionExists(engine: CortexEngine, scopeId: string, slug: string): boolean {
+  try {
+    return Boolean(
+      engine.writeGateway.get<{ slug: string }>(
+        "SELECT slug FROM learning_questions WHERE scope_id = ? AND slug = ?",
+        [scopeId, slug],
+      ),
+    );
+  } catch {
+    return false;
+  }
+}
+
+function questionRefreshOutcome(
+  beforeChanged: readonly string[],
+  view: { sections: readonly { status: string }[] },
+): "updated" | "unchanged" | "withheld" {
+  if (beforeChanged.length === 0) return "unchanged";
+  const withheld = view.sections.some(
+    (section) => section.status === "withheld_pending_repair" || section.status === "contested",
+  );
+  return withheld ? "withheld" : "updated";
+}
+
+function questionViewPayload(scopeId: string, slug: string, view: {
+  scopeId: string; slug: string; revision: string;
+  sections: readonly { sectionKey: string; status: string; text: string | null; supportIds: string[] }[];
+}, extra: JsonObject = {}): JsonObject {
+  return {
+    success: true,
+    scopeId,
+    slug,
+    revision: view.revision,
+    question: view,
+    view,
+    sections: view.sections,
+    ...extra,
+  };
+}
+
+function questionFreshnessPayload(engine: CortexEngine, scopeId: string, slug: string): JsonObject {
+  const definition = loadQuestionDefinition(engine, scopeId, slug);
+  const view = engine.readQuestion(scopeId, slug);
+  const preview = engine.previewQuestion(scopeId, slug);
+  const gaps = view.sections.flatMap((section) => {
+    if (section.status === "active") return [];
+    const declared = definition.sections.find((item) => item.sectionKey === section.sectionKey);
+    return [{
+      sectionKey: section.sectionKey,
+      status: section.status,
+      claimKeys: declared?.claimKeys ?? [],
+      reason: section.status === "unknown" ? "missing_support" : section.status,
+    }];
+  });
+  const staleSections = preview.changed.map((sectionKey) => ({
+    sectionKey,
+    reason: "membership_or_base_changed",
+  }));
+  return {
+    scopeId,
+    slug,
+    fresh: preview.changed.length === 0,
+    coveredRevision: view.revision,
+    covered_revision: view.revision,
+    revision: preview.revision,
+    changed: preview.changed,
+    staleSections,
+    freshSections: view.sections.filter((section) => section.status === "active").map((section) => section.sectionKey),
+    gaps,
+    sections: view.sections,
+    checkedEvidence: 0,
+    checkedBeliefs: view.sections.reduce((total, section) => total + section.supportIds.length, 0),
+    reasons: staleSections.map((item) => `${item.sectionKey}: ${item.reason}`),
+  };
+}
+
 /** Belief standings a skill compile may select, weakest → strongest. */
 const SKILL_COMPILE_STANDINGS: readonly Standing[] = [
   "proposed",
@@ -5210,13 +5508,98 @@ function compileSkillFromQuery(url: URL, ctx: CortexHttpContext): JsonObject {
 }
 
 
-export function listWorkFromPayload(payload: JsonObject, ctx: CortexHttpContext): JsonObject {
+type WorkOrderRecoveryMetadata = {
+  generation?: number;
+  attempt?: number;
+  nextEligibleAt?: number;
+  failureCode?: string;
+};
+
+type WorkOrderWithRecovery = WorkOrder & WorkOrderRecoveryMetadata;
+
+/**
+ * Narrow control surface for version-aware work transitions. Sibling modules
+ * type them on CortexEngine; keeping the boundary explicit means the HTTP
+ * adapter can only call these mutations.
+ */
+interface WorkOrderControlApi {
+  submitWorkOrder(
+    workOrderId: string,
+    signer: PrincipalKeypair,
+    result?: Record<string, unknown>,
+    generation?: number,
+  ): WorkOrder;
+  releaseWorkOrder(
+    workOrderId: string,
+    signer: PrincipalKeypair,
+    generation?: number,
+  ): WorkOrder;
+  cancelWorkOrder(
+    workOrderId: string,
+    signer: PrincipalKeypair,
+    generation?: number,
+  ): WorkOrder;
+  failWorkOrder(
+    workOrderId: string,
+    signer: PrincipalKeypair,
+    code: string,
+    retryable: boolean,
+    generation?: number,
+  ): WorkOrder;
+  retryWorkOrder(workOrderId: string, signer: PrincipalKeypair): WorkOrder;
+}
+
+function workOrderControlApi(engine: CortexEngine): WorkOrderControlApi {
+  return engine as unknown as WorkOrderControlApi;
+}
+
+/** Accept `generation`, `expectedGeneration` or `expected_generation`. */
+function pickWorkOrderGeneration(payload: JsonObject): number | undefined {
+  const keys = ["generation", "expectedGeneration", "expected_generation"];
+  if (!keys.some((key) => hasKey(payload, key))) return undefined;
+  const value = firstDefined(payload, keys);
+  const parsed =
+    typeof value === "number"
+      ? value
+      : typeof value === "string" && value.trim().length > 0
+        ? Number(value)
+        : Number.NaN;
+  if (!Number.isInteger(parsed) || parsed < 0) {
+    throw new CortexError("invalid_request", "generation must be a non-negative integer");
+  }
+  return parsed;
+}
+
+/**
+ * A work action addresses exactly one scope. An order in another scope is
+ * reported as not found so a caller cannot probe cross-scope work order ids.
+ */
+function assertWorkOrderScopeMatch(
+  engine: CortexEngine,
+  workOrderId: string,
+  scopeId: string,
+  auth: RequestAuth | undefined,
+): void {
+  const order = engine.getWorkOrder(workOrderId);
+  if (!order) return;
+  if (order.scopeId !== scopeId) {
+    throw new CortexError("work_order.not_found", `work order ${workOrderId} not found`);
+  }
+  assertAuthAllowsScope(auth, order.scopeId);
+}
+
+export function listWorkFromPayload(
+  payload: JsonObject,
+  ctx: CortexHttpContext,
+  auth?: RequestAuth,
+): JsonObject {
   const engine = ctx.engine;
   const scopeId = resolveScopeId(
     engine,
     firstDefined(payload, ["scope", "scopeId", "scope_id"]),
     ctx.options?.defaultScopeId,
   );
+  assertAuthAllowsScope(auth, scopeId);
   const status = pickEnum(
     pickString(payload, ["status"]),
     WORK_ORDER_STATUSES,
@@ -5241,7 +5624,7 @@ export function workFromPayload(
   const action =
     pickString(payload, ["action", "op"])?.toLowerCase() ??
     (pickString(payload, ["kind"]) ? "create" : "list");
-  if (action === "list") return listWorkFromPayload(payload, ctx);
+  if (action === "list") return listWorkFromPayload(payload, ctx, auth);
   rejectPluralScopeOnWrite(payload);
   const scopeId = resolveScopeId(
     engine,
@@ -5267,6 +5650,7 @@ export function workFromPayload(
   if (!workOrderId) throw new CortexError("invalid_request", "workOrderId is required");
   if (action === "claim") {
     const ttlMs = pickNumber(payload, ["ttlMs", "ttl_ms", "ttl"]);
+    assertWorkOrderScopeMatch(engine, workOrderId, scopeId, auth);
     const workOrder = engine.claimWorkOrder(
       workOrderId,
       ctx.signer,
@@ -5274,9 +5658,37 @@ export function workFromPayload(
     );
     return { success: true, scope: scopeId, workOrder };
   }
+  const generation = pickWorkOrderGeneration(payload);
+  assertWorkOrderScopeMatch(engine, workOrderId, scopeId, auth);
+  const control = workOrderControlApi(engine);
+  if (action === "retry") {
+    const workOrder = control.retryWorkOrder(workOrderId, ctx.signer);
+    return { success: true, scope: scopeId, workOrder };
+  }
   if (action === "submit") {
     const result = pickObject(payload, ["result", "output"]) ?? {};
-    const workOrder = engine.submitWorkOrder(workOrderId, ctx.signer, result);
+    const workOrder = control.submitWorkOrder(workOrderId, ctx.signer, result, generation);
+    return { success: true, scope: scopeId, workOrder };
+  }
+  if (action === "release") {
+    const workOrder = control.releaseWorkOrder(workOrderId, ctx.signer, generation);
+    return { success: true, scope: scopeId, workOrder };
+  }
+  if (action === "cancel") {
+    const workOrder = control.cancelWorkOrder(workOrderId, ctx.signer, generation);
+    return { success: true, scope: scopeId, workOrder };
+  }
+  if (action === "fail") {
+    const code = pickString(payload, ["code", "failureCode", "failure_code"]);
+    if (!code) throw new CortexError("work_order.invalid", "code is required");
+    const retryable = pickBoolean(payload, ["retryable"]) ?? false;
+    const workOrder = control.failWorkOrder(
+      workOrderId,
+      ctx.signer,
+      code,
+      retryable,
+      generation,
+    );
     return { success: true, scope: scopeId, workOrder };
   }
   throw new CortexError("invalid_request", `unknown work action ${action}`);
@@ -5388,6 +5800,7 @@ function scopePatchFromPayload(payload: JsonObject): {
   ontology?: ScopeOntology | null;
   resolutionPolicies?: ReturnType<typeof authorPolicyInput>[];
   resolutionRegisters?: ReturnType<typeof authorRegisterInput>[];
+  learningProfile?: LearningProfile;
 } {
   const patch: {
     name?: string;
@@ -5399,6 +5812,7 @@ function scopePatchFromPayload(payload: JsonObject): {
     ontology?: ScopeOntology | null;
     resolutionPolicies?: ReturnType<typeof authorPolicyInput>[];
     resolutionRegisters?: ReturnType<typeof authorRegisterInput>[];
+    learningProfile?: LearningProfile;
   } = Object.assign({}, scopeResolutionConfigFromPayload(payload));
   const name = pickString(payload, ["name", "title"]);
   if (name) patch.name = name;
@@ -5430,6 +5844,11 @@ function scopePatchFromPayload(payload: JsonObject): {
     // `ontology: null` is the explicit *remove* form.
     patch.ontology =
       raw === null ? null : (pickObject(payload, ["ontology"]) as unknown as ScopeOntology);
+  }
+  if (hasKey(payload, "learning_profile") || hasKey(payload, "learningProfile")) {
+    patch.learningProfile = validateLearningProfile(
+      firstDefined(payload, ["learning_profile", "learningProfile"]),
+    );
   }
   return patch;
 }
@@ -6134,6 +6553,134 @@ export function daemonJobsSummary(
   };
 }
 
+/** Scope-clipped, read-only learning readiness projection for jobs/health. */
+function learningReadinessForScopes(
+  ctx: CortexHttpContext,
+  scopeIds: readonly string[],
+): LearningReadiness {
+  return readLearningReadiness({
+    db: ctx.engine.db,
+    scopeIds,
+    nowMs: ctx.engine.now(),
+  });
+}
+
+/**
+ * `/health` keeps its warm zero-extra-SQL contract: the raw read-only readiness
+ * snapshot is memoized per engine/scope-allowlist behind the O(1) write counter
+ * and only re-read after a write, while readiness state/ages are recomputed
+ * in-memory against the live clock on every call. Jobs reads remain
+ * uncached/current.
+ */
+const HEALTH_READINESS_CACHE = new WeakMap<
+  DatabaseHandle,
+  Map<string, { writeKey: number; dataVersion: number; snapshot: LearningReadinessSnapshot }>
+>();
+
+function healthReadinessCacheKey(auth: RequestAuth | undefined): string {
+  if (auth?.mode === "scoped" && auth.record) {
+    return `scoped:${auth.record.id}:${auth.record.scopes.join(",")}`;
+  }
+  return "*";
+}
+
+/** O(1) external-commit epoch; PRAGMA data_version is read-only. */
+function readinessDataVersion(db: DatabaseHandle): number {
+  try {
+    const row = db.prepare("PRAGMA data_version").get<Record<string, unknown>>();
+    if (!row) return 0;
+    const value = Object.values(row)[0];
+    if (typeof value === "bigint") return Number(value);
+    return typeof value === "number" && Number.isFinite(value) ? value : 0;
+  } catch {
+    return 0;
+  }
+}
+
+function cachedHealthLearningReadiness(
+  ctx: CortexHttpContext,
+  auth: RequestAuth | undefined,
+): LearningReadiness {
+  const db = ctx.engine.db;
+  const writeKey = db.busyMetrics?.().totalWrites;
+  const key = healthReadinessCacheKey(auth);
+  const now = ctx.engine.now();
+  if (writeKey === undefined) {
+    return learningReadinessForScopes(ctx, learningReadinessScopeIds(ctx, auth));
+  }
+  let byScope = HEALTH_READINESS_CACHE.get(db);
+  if (byScope === undefined) {
+    byScope = new Map();
+    HEALTH_READINESS_CACHE.set(db, byScope);
+  }
+  const dataVersion = readinessDataVersion(db);
+  const cached = byScope.get(key);
+  if (cached !== undefined && cached.writeKey === writeKey && cached.dataVersion === dataVersion) {
+    // Recompute state/age against the live clock without new SQL or writes.
+    return readinessFromSnapshot(cached.snapshot, now);
+  }
+  const snapshot = readLearningReadinessSnapshot({
+    db,
+    scopeIds: learningReadinessScopeIds(ctx, auth),
+    nowMs: now,
+  });
+  byScope.set(key, { writeKey, dataVersion, snapshot });
+  return readinessFromSnapshot(snapshot, now);
+}
+
+function scopeHasLearningContext(ctx: CortexHttpContext, scopeId: string): boolean {
+  const scope = ctx.engine.getScope(scopeId);
+  if (!scope) return false;
+  if (scope.learningProfile !== undefined) return true;
+  const gateway = ctx.engine.writeGateway;
+  const probes: Array<[string, string[]]> = [
+    [
+      "SELECT 1 AS present FROM work_orders WHERE scope_id = ? AND kind LIKE 'learning.%' LIMIT 1",
+      [scopeId],
+    ],
+    ["SELECT 1 AS present FROM learning_drain_state WHERE scope_id = ? LIMIT 1", [scopeId]],
+    ["SELECT 1 AS present FROM learning_selectors WHERE scope_id = ? LIMIT 1", [scopeId]],
+    ["SELECT 1 AS present FROM learning_events WHERE scope_id = ? LIMIT 1", [scopeId]],
+  ];
+  for (const [sql, params] of probes) {
+    try {
+      if (gateway.get<{ present: number }>(sql, params) != null) return true;
+    } catch {
+      /* additive tables may not exist on an older store */
+    }
+  }
+  return false;
+}
+
+/**
+ * The engine auto-creates an untouched system-owned private scope on every
+ * store. Exclude only that scope from implicit aggregation; any configured,
+ * queued, failed, observed or explicitly requested scope always participates.
+ */
+function isUntouchedDefaultSystemScope(
+  ctx: CortexHttpContext,
+  scopeId: string,
+): boolean {
+  if (scopeId !== DEFAULT_PRIVATE_SCOPE_ID) return false;
+  const scope = ctx.engine.getScope(scopeId);
+  if (!scope || scope.createdBy !== "system") return false;
+  return scope.learningProfile === undefined && !scopeHasLearningContext(ctx, scopeId);
+}
+
+function learningReadinessScopeIds(
+  ctx: CortexHttpContext,
+  auth: RequestAuth | undefined,
+  explicitScope?: string,
+): string[] {
+  if (explicitScope !== undefined) return [explicitScope];
+  const allowed = callerScopeAllowlist(ctx, auth);
+  const scopeIds =
+    allowed !== undefined
+      ? [...new Set(allowed)]
+      : ctx.engine.listScopes().map((scope) => scope.id);
+  return scopeIds.filter((scopeId) => !isUntouchedDefaultSystemScope(ctx, scopeId));
+}
+
 /**
  * A durable job as a route response: the same lifecycle vocabulary the
  * in-memory views use, so a restart changes the answer's provenance, never its
@@ -6447,6 +6994,165 @@ function collectLiveDaemonJobViews(
   return views;
 }
 
+const WORK_ORDER_JOB_KIND = "work";
+
+/** Content-free jobs row for a work order: status and recovery metadata only. */
+function unifiedWorkOrderJobView(order: WorkOrder): JsonObject {
+  const recovery = order as WorkOrderWithRecovery;
+  return {
+    jobId: order.id,
+    scopeId: order.scopeId,
+    kind: WORK_ORDER_JOB_KIND,
+    status: order.status,
+    createdAt: order.createdAt,
+    updatedAt: order.updatedAt,
+    ...(order.leaseExpiresAt !== undefined ? { leaseExpiresAt: order.leaseExpiresAt } : {}),
+    ...(recovery.generation !== undefined ? { generation: recovery.generation } : {}),
+    ...(recovery.attempt !== undefined ? { attempt: recovery.attempt } : {}),
+    ...(recovery.nextEligibleAt !== undefined
+      ? { nextEligibleAt: recovery.nextEligibleAt }
+      : {}),
+    ...(recovery.failureCode !== undefined ? { failureCode: recovery.failureCode } : {}),
+    durable: true,
+    live: false,
+  };
+}
+
+/**
+ * Explicit, bounded `GET /v1/jobs?kind=work[&scope_id=...]` projection. An
+ * explicit scope is authorized before existence; an omitted scope is clipped
+ * to the caller's allowlist. Operation and result contents stay private.
+ */
+function workJobsListBody(
+  url: URL,
+  ctx: CortexHttpContext,
+  auth?: RequestAuth,
+): JsonObject {
+  const rawScope = pickJobsQueryString(url, ["scope_id", "scopeId", "scope"]);
+  let explicitScope: string | undefined;
+  let allowedScopes: string[] | undefined;
+  if (rawScope !== undefined) {
+    // Authorization BEFORE existence: never reveal whether a foreign scope exists.
+    assertAuthAllowsScope(auth, rawScope);
+    explicitScope = resolveScopeId(ctx.engine, rawScope, ctx.options?.defaultScopeId);
+    assertAuthAllowsScope(auth, explicitScope);
+  } else {
+    // An unscoped listing is clipped to the caller's allowlist; unrestricted
+    // callers span the engine's scopes (matching the ordinary jobs surface).
+    allowedScopes = callerScopeAllowlist(ctx, auth);
+  }
+  const statusRaw = pickJobsQueryString(url, ["status"]);
+  let status: WorkOrderStatus | undefined;
+  if (statusRaw !== undefined) {
+    if (!(WORK_ORDER_STATUSES as readonly string[]).includes(statusRaw)) {
+      throw new CortexError(
+        "invalid_request",
+        `status must be one of ${WORK_ORDER_STATUSES.join(", ")}`,
+      );
+    }
+    status = statusRaw as WorkOrderStatus;
+  }
+  const limit = Math.min(
+    JOBS_API_MAX_LIMIT,
+    Math.max(1, parseJobsIntQuery(url, "limit", JOBS_API_DEFAULT_LIMIT)),
+  );
+  const offset = Math.max(0, parseJobsIntQuery(url, "offset", 0));
+  const workKind = pickJobsQueryString(url, ["work_kind", "workKind"]);
+  const scopeIds = (
+    explicitScope !== undefined
+      ? [explicitScope]
+      : allowedScopes !== undefined
+        ? [...new Set(allowedScopes)]
+        : ctx.engine.listScopes().map((scope) => scope.id)
+  ).filter((scopeId) => ctx.engine.getScope(scopeId) !== undefined);
+  if (scopeIds.length === 0) {
+    const readiness = learningReadinessForScopes(ctx, []);
+    return {
+      success: true,
+      jobs: [],
+      total: 0,
+      limit,
+      offset,
+      hasMore: false,
+      learningReadiness: readiness,
+      readiness,
+    };
+  }
+  const clauses = [`scope_id IN (${scopeIds.map(() => "?").join(", ")})`];
+  const params: Array<string | number> = [...scopeIds];
+  if (status !== undefined) {
+    clauses.push("status = ?");
+    params.push(status);
+  }
+  if (workKind !== undefined) {
+    clauses.push("kind = ?");
+    params.push(workKind);
+  }
+  const where = clauses.join(" AND ");
+  const countRow = ctx.engine.writeGateway.get<{ n: number | bigint }>(
+    `SELECT COUNT(*) AS n FROM work_orders WHERE ${where}`,
+    params,
+  );
+  const total = Number(countRow?.n ?? 0);
+  type WorkOrderJobRow = {
+    id: string;
+    scope_id: string;
+    status: WorkOrderStatus;
+    created_at: number;
+    updated_at: number;
+    lease_expires_at: number | null;
+    generation: number | null;
+    attempt: number | null;
+    next_eligible_at: number | null;
+    failure_code: string | null;
+  };
+  const rows = ctx.engine.writeGateway.all<WorkOrderJobRow>(
+    `SELECT id, scope_id, status, created_at, updated_at, lease_expires_at,
+            generation, attempt, next_eligible_at, failure_code
+     FROM work_orders
+     WHERE ${where}
+     ORDER BY updated_at DESC, id ASC
+     LIMIT ? OFFSET ?`,
+    [...params, limit, offset],
+  );
+  const page = rows.map((row) => ({
+    jobId: row.id,
+    scopeId: row.scope_id,
+    kind: WORK_ORDER_JOB_KIND,
+    status: row.status,
+    createdAt: Number(row.created_at),
+    updatedAt: Number(row.updated_at),
+    ...(row.lease_expires_at !== null && row.lease_expires_at !== undefined
+      ? { leaseExpiresAt: Number(row.lease_expires_at) }
+      : {}),
+    generation: Number(row.generation ?? 0),
+    attempt: Number(row.attempt ?? 0),
+    ...(row.next_eligible_at !== null &&
+    row.next_eligible_at !== undefined &&
+    Number(row.next_eligible_at) > 0
+      ? { nextEligibleAt: Number(row.next_eligible_at) }
+      : {}),
+    ...(row.failure_code ? { failureCode: row.failure_code } : {}),
+    durable: true,
+    live: false,
+  }));
+  const readinessScopes =
+    explicitScope !== undefined
+      ? scopeIds
+      : scopeIds.filter((scopeId) => !isUntouchedDefaultSystemScope(ctx, scopeId));
+  const readiness = learningReadinessForScopes(ctx, readinessScopes);
+  return {
+    success: true,
+    jobs: page,
+    total,
+    limit,
+    offset,
+    hasMore: offset + page.length < total,
+    learningReadiness: readiness,
+    readiness,
+  };
+}
+
 /** `GET /v1/jobs` — durable + live job history, strictly scope-clipped. */
 function jobsListBody(
   url: URL,
@@ -6454,12 +7160,13 @@ function jobsListBody(
   auth?: RequestAuth,
 ): JsonObject {
   const kindRaw = pickJobsQueryString(url, ["kind"]);
+  if (kindRaw === WORK_ORDER_JOB_KIND) return workJobsListBody(url, ctx, auth);
   let kind: DaemonJobKind | undefined;
   if (kindRaw !== undefined) {
     if (!isDaemonJobKind(kindRaw)) {
       throw new CortexError(
         "invalid_request",
-        `kind must be one of ${DAEMON_JOB_KINDS.join(", ")}`,
+        `kind must be one of ${[...DAEMON_JOB_KINDS, WORK_ORDER_JOB_KIND].join(", ")}`,
       );
     }
     kind = kindRaw;
@@ -6539,6 +7246,10 @@ function jobsListBody(
   });
   const total = filtered.length;
   const page = filtered.slice(offset, offset + limit);
+  const readiness = learningReadinessForScopes(
+    ctx,
+    learningReadinessScopeIds(ctx, auth, explicitScope),
+  );
   return {
     success: true,
     jobs: page,
@@ -6546,6 +7257,8 @@ function jobsListBody(
     limit,
     offset,
     hasMore: offset + page.length < total,
+    learningReadiness: readiness,
+    readiness,
   };
 }
 
@@ -6569,6 +7282,22 @@ function jobsDetailBody(
     liveView = undefined;
   }
   if (liveView === undefined && durable === undefined) {
+    const workOrder = ctx.engine.getWorkOrder(jobId);
+    if (workOrder !== undefined) {
+      const orderAuthorized =
+        auth?.mode !== "scoped" || !auth.record
+          ? true
+          : keyAllowsScopeId(auth.record, workOrder.scopeId);
+      if (orderAuthorized) {
+        const readiness = learningReadinessForScopes(ctx, [workOrder.scopeId]);
+        return {
+          success: true,
+          job: unifiedWorkOrderJobView(workOrder),
+          learningReadiness: readiness,
+          readiness,
+        };
+      }
+    }
     throw new CortexError("not_found", `unknown job ${jobId}`);
   }
   const scopeId =
@@ -6583,8 +7312,21 @@ function jobsDetailBody(
     // Same 404 as a missing id: never reveal another scope's job existence.
     throw new CortexError("not_found", `unknown job ${jobId}`);
   }
-  if (liveView !== undefined) return { success: true, job: liveView };
-  return { success: true, job: { ...durableJobView(durable!), live: false } };
+  const readiness = learningReadinessForScopes(ctx, [scopeId]);
+  if (liveView !== undefined) {
+    return {
+      success: true,
+      job: liveView,
+      learningReadiness: readiness,
+      readiness,
+    };
+  }
+  return {
+    success: true,
+    job: { ...durableJobView(durable!), live: false },
+    learningReadiness: readiness,
+    readiness,
+  };
 }
 
 /** One durable job of `kind`, scope-checked, or `undefined`. */
@@ -6723,6 +7465,7 @@ export function healthBody(ctx: CortexHttpContext, auth?: RequestAuth): JsonObje
   const engine = ctx.engine;
   const counts = healthCounts(engine);
   const startedAt = STARTED_AT.get(engine) ?? Date.now();
+  const learningReadiness = cachedHealthLearningReadiness(ctx, auth);
   /**
    * `apiKeyRequired` mirrors the exact predicate `/ui` and `/v1/*` enforce, so
    * the Inspector never guesses: a legacy key always locks the daemon, a
@@ -6797,6 +7540,9 @@ export function healthBody(ctx: CortexHttpContext, auth?: RequestAuth): JsonObje
     // allowlist. Served from the in-process liveness map plus the startup
     // snapshot, so it costs zero SQL on a warm probe.
     jobs: daemonJobsSummary(ctx, auth),
+    // Additive, read-only, scope-clipped learning readiness (zero writes;
+    // unknown drain telemetry stays null, never zero).
+    learningReadiness,
     // Wave 46: bounded cold-start warm-up readiness telemetry, read from an
     // in-process controller (zero SQL, zero syscalls).
     ...warmupHealthTelemetry(ctx),
@@ -15361,6 +16107,25 @@ function continuityCodeHttpStatus(code: string): number {
   return 400;
 }
 
+function learningCapabilitiesDescriptor(): Record<string, unknown> {
+  return {
+    schema: "cortex/learning@1",
+    schemas: [
+      "cortex/learning-profile@1",
+      "cortex/learning-batch@1",
+      "cortex/learning-events@1",
+    ],
+    operations: ["profile.configure", "events.append", "promote"],
+    limits: {
+      maxBatchEvents: LEARNING_MAX_BATCH_EVENTS,
+      maxBatchBytes: LEARNING_MAX_BATCH_BYTES,
+      minTtlMs: 1_000,
+      maxTtlMs: 2_592_000_000,
+    },
+    modes: { inference: "local", local: true, remote: false },
+  };
+}
+
 function continuityCapabilitiesResponse(
   outcome: ContinuityCapabilitiesOutcome,
 ): Response {
@@ -15368,8 +16133,9 @@ function continuityCapabilitiesResponse(
     return jsonResponse({
       success: true,
       status: "ok",
-      capabilities: outcome.capabilities,
+      capabilities: { ...outcome.capabilities, learning: learningCapabilitiesDescriptor() },
       ...outcome.capabilities,
+      learning: learningCapabilitiesDescriptor(),
     });
   }
   return jsonResponse({
@@ -15446,8 +16212,152 @@ function continuityPayloadScope(payload: JsonObject, kind: string): string | und
     const nested = grant?.["scopeId"];
     return typeof nested === "string" ? nested : undefined;
   }
+  if (kind === "events" || kind === "promote" || kind === "learning") {
+    const direct = pickString(payload, ["scopeId", "scope_id", "scope"]);
+    if (direct !== undefined) return direct;
+    const event = isPlainObject(payload["event"]) ? payload["event"] : undefined;
+    const nested = event?.["scopeId"] ?? event?.["scope_id"] ?? event?.["scope"];
+    return typeof nested === "string" ? nested : undefined;
+  }
   const scopeId = payload["scopeId"];
-  return typeof scopeId === "string" ? scopeId : undefined;
+  return typeof scopeId === "string"
+    ? scopeId
+    : pickString(payload, ["scope_id", "scope"]);
+}
+
+function learningSignerFromAuth(
+  ctx: CortexHttpContext,
+  auth: RequestAuth,
+): PrincipalKeypair {
+  if (auth.mode === "scoped" && auth.record?.principalId !== undefined) {
+    if (auth.record.principalId !== ctx.signer.principalId) {
+      throw new CortexError(
+        "continuity.unauthorized",
+        "authenticated principal does not match the daemon signer",
+      );
+    }
+  }
+  return ctx.signer;
+}
+
+function assertLearningCaller(
+  payload: JsonObject,
+  ctx: CortexHttpContext,
+  auth: RequestAuth,
+): PrincipalKeypair {
+  const signer = learningSignerFromAuth(ctx, auth);
+  for (const key of [
+    "principalId", "principal_id", "producer", "producerId", "producer_id",
+    "signer", "senderPrincipalId", "sender_principal_id",
+  ]) {
+    if (!hasKey(payload, key) || payload[key] === undefined || payload[key] === null) continue;
+    if (typeof payload[key] !== "string" || payload[key] !== signer.principalId) {
+      throw new CortexError(
+        "continuity.unauthorized",
+        `${key} does not match the authenticated principal`,
+      );
+    }
+  }
+  return signer;
+}
+
+function requireLearningScope(
+  payload: JsonObject,
+  kind: string,
+  ctx: CortexHttpContext,
+  auth: RequestAuth,
+): string {
+  rejectPluralScopeOnWrite(payload);
+  const raw = continuityPayloadScope(payload, kind);
+  if (raw === undefined || raw.trim().length === 0) {
+    throw new CortexError("invalid_request", "scopeId is required");
+  }
+  if (raw.trim() === ALL_SCOPES_WILDCARD) {
+    throw new CortexError("invalid_request", "wildcard scope '*' is not allowed");
+  }
+  assertAuthAllowsScope(auth, raw);
+  const scopeId = resolveScopeId(ctx.engine, raw, ctx.options?.defaultScopeId);
+  assertAuthAllowsScope(auth, scopeId);
+  return scopeId;
+}
+
+function normalizeLearningWireEvents(events: unknown): unknown {
+  if (!Array.isArray(events)) return events;
+  return events.map((entry) => {
+    if (!isPlainObject(entry)) return entry;
+    const out: Record<string, unknown> = { ...entry };
+    if (Object.prototype.hasOwnProperty.call(out, "event_id") && !Object.prototype.hasOwnProperty.call(out, "eventId")) {
+      out["eventId"] = out["event_id"];
+      delete out["event_id"];
+    }
+    if (Object.prototype.hasOwnProperty.call(out, "speaker_id") && !Object.prototype.hasOwnProperty.call(out, "speakerId")) {
+      out["speakerId"] = out["speaker_id"];
+      delete out["speaker_id"];
+    }
+    return out;
+  });
+}
+
+function learningEventsFromPayload(
+  payload: JsonObject,
+  ctx: CortexHttpContext,
+  auth: RequestAuth,
+): JsonObject {
+  const scopeId = requireLearningScope(payload, "events", ctx, auth);
+  const signer = assertLearningCaller(payload, ctx, auth);
+  const purpose = firstDefined(payload, ["purpose"]);
+  if (purpose !== undefined && purpose !== "stage") {
+    throw new CortexError("learning.purpose_denied", "purpose must be 'stage'");
+  }
+  const sessionId = firstDefined(payload, ["sessionId", "session_id"]);
+  const events = normalizeLearningWireEvents(payload["events"]);
+  const batch = {
+    scopeId,
+    sessionId,
+    consent: payload["consent"],
+    events,
+  } as unknown as LearningBatch;
+  const result = ctx.engine.appendLearningEvents(batch, signer);
+  const sequenceById = new Map<string, number>();
+  if (Array.isArray(events)) {
+    for (const event of events) {
+      if (!isPlainObject(event)) continue;
+      const eventId = event["eventId"];
+      const sequence = event["sequence"];
+      if (typeof eventId === "string" && typeof sequence === "number") {
+        sequenceById.set(eventId, sequence);
+      }
+    }
+  }
+  const receipts = result.receipts.map((receipt) => {
+    const sequence = sequenceById.get(receipt.eventId);
+    return sequence !== undefined ? { ...receipt, sequence } : { ...receipt };
+  });
+  return { cursor: result.cursor, receipts, result: { cursor: result.cursor, receipts } };
+}
+
+async function learningPromoteFromPayload(
+  payload: JsonObject,
+  ctx: CortexHttpContext,
+  auth: RequestAuth,
+): Promise<JsonObject> {
+  const scopeId = requireLearningScope(payload, "promote", ctx, auth);
+  const signer = assertLearningCaller(payload, ctx, auth);
+  const sessionId = pickString(payload, ["sessionId", "session_id"]) ?? "";
+  const eventId = pickString(payload, ["eventId", "event_id"]) ?? "";
+  const revision =
+    pickString(payload, ["revision", "expectedRevision", "expected_revision"]) ?? "";
+  const promoted = await ctx.engine.promoteLearningEvent(
+    {
+      scopeId,
+      sessionId,
+      eventId,
+      revision,
+      consent: payload["consent"] as boolean,
+    },
+    signer,
+  );
+  return { ...promoted, result: promoted };
 }
 
 function continuityFiniteNumber(
@@ -16561,6 +17471,8 @@ async function dispatch(
         "POST /v1/pages",
         "GET /v1/pages/:slug",
         "PATCH /v1/pages/:slug",
+        "GET /v1/pages/:slug/preview",
+        "POST /v1/pages/:slug/refresh",
         "GET /v1/pages/:slug/freshness",
         "GET /v1/skills/compile",
         "GET /v1/scopes/:id",
@@ -16592,6 +17504,8 @@ async function dispatch(
         "GET /v1/continuity/grants",
         "POST /v1/continuity/grants",
         "POST /v1/continuity/append",
+        "POST /v1/continuity/events",
+        "POST /v1/continuity/promote",
         "POST /v1/continuity/resume",
         "POST /v1/continuity/acknowledge",
         "POST /v1/continuity/feedback",
@@ -16720,6 +17634,26 @@ async function dispatch(
       continuityCallContext(ctx, requestAuth),
     );
     return continuityOperationResponse(outcome);
+  }
+
+  if (path === "/v1/continuity/events") {
+    if (method !== "POST") return methodNotAllowed(path, method);
+    const payload = await readJsonBody(request, limit);
+    return jsonResponse({
+      success: true,
+      status: "ok",
+      ...learningEventsFromPayload(payload, ctx, requestAuth),
+    });
+  }
+
+  if (path === "/v1/continuity/promote") {
+    if (method !== "POST") return methodNotAllowed(path, method);
+    const payload = await readJsonBody(request, limit);
+    return jsonResponse({
+      success: true,
+      status: "ok",
+      ...(await learningPromoteFromPayload(payload, ctx, requestAuth)),
+    });
   }
 
   if (path === "/v1/impact/preview") {
@@ -17248,21 +18182,45 @@ async function dispatch(
   // knowledge pages and compiled skills
   // -------------------------------------------------------------------------
   if (path === "/v1/pages") {
-    const scopeId = resolveScopeId(
-      ctx.engine,
-      url.searchParams.get("scope") ?? url.searchParams.get("scope_id"),
-      options.defaultScopeId,
-    );
-    if (method === "GET") {
+    if (method === "GET" || method === "HEAD") {
+      const scopeId = resolveScopeId(
+        ctx.engine,
+        url.searchParams.get("scope") ?? url.searchParams.get("scope_id"),
+        options.defaultScopeId,
+      );
+      assertAuthAllowsScope(requestAuth, scopeId);
       return jsonResponse({ success: true, scopeId, pages: listKnowledgePages(ctx.engine, scopeId) });
     }
     if (method === "POST") {
       const payload = await readJsonBody(request, limit);
-      const resolved = resolveScopeId(
-        ctx.engine,
-        firstDefined(payload, ["scope", "scopeId", "scope_id"]),
-        options.defaultScopeId,
-      );
+      const nestedQuestion = isPlainObject(payload["question"]) ? (payload["question"] as JsonObject) : undefined;
+      const rawScope =
+        pickString(payload, ["scope", "scopeId", "scope_id"]) ??
+        (nestedQuestion ? pickString(nestedQuestion, ["scope", "scopeId", "scope_id"]) : undefined);
+      const resolved = resolveScopeId(ctx.engine, rawScope, options.defaultScopeId);
+      assertAuthAllowsScope(requestAuth, resolved);
+      const isQuestion =
+        nestedQuestion !== undefined ||
+        typeof payload["question"] === "string" ||
+        Array.isArray(payload["claimKeys"]);
+      if (isQuestion) {
+        const definition = coerceQuestionDefinition(payload, resolved);
+        const defined = ctx.engine.defineQuestion(definition, ctx.signer);
+        const preview = ctx.engine.previewQuestion(resolved, definition.slug);
+        const view = ctx.engine.readQuestion(resolved, definition.slug);
+        return jsonResponse(
+          {
+            ...questionViewPayload(resolved, definition.slug, view, {
+              defined: true,
+              definition,
+              definitionRevision: defined.revision,
+              preview,
+            }),
+            markdown: null,
+          },
+          201,
+        );
+      }
       const slug = pickString(payload, ["slug"]);
       const title = pickString(payload, ["title"]);
       if (!slug) throw new CortexError("page.invalid_slug", "slug is required");
@@ -17281,6 +18239,66 @@ async function dispatch(
     return methodNotAllowed(path, method);
   }
 
+  const pagePreviewMatch = /^\/v1\/pages\/([^/]+)\/preview$/u.exec(path);
+  if (pagePreviewMatch) {
+    if (method !== "GET" && method !== "HEAD") return methodNotAllowed(path, method);
+    const scopeId = resolveScopeId(
+      ctx.engine,
+      url.searchParams.get("scope") ?? url.searchParams.get("scope_id"),
+      options.defaultScopeId,
+    );
+    assertAuthAllowsScope(requestAuth, scopeId);
+    const slug = decodeURIComponent(pagePreviewMatch[1] as string);
+    if (!questionExists(ctx.engine, scopeId, slug)) {
+      throw new CortexError("question.not_found", "learning question was not found", { scopeId, slug });
+    }
+    const preview = ctx.engine.previewQuestion(scopeId, slug);
+    return jsonResponse({
+      success: true,
+      scopeId,
+      slug,
+      preview,
+      revision: preview.revision,
+      changed: preview.changed,
+    });
+  }
+
+  const pageRefreshMatch = /^\/v1\/pages\/([^/]+)\/refresh$/u.exec(path);
+  if (pageRefreshMatch) {
+    if (method !== "POST" && method !== "PATCH") return methodNotAllowed(path, method);
+    const payload = await readJsonBody(request, limit);
+    const resolved = resolveScopeId(
+      ctx.engine,
+      firstDefined(payload, ["scope", "scopeId", "scope_id"]) ??
+        url.searchParams.get("scope") ??
+        url.searchParams.get("scope_id"),
+      options.defaultScopeId,
+    );
+    assertAuthAllowsScope(requestAuth, resolved);
+    const slug = decodeURIComponent(pageRefreshMatch[1] as string);
+    const expectedRevision =
+      pickString(payload, ["expected_revision", "expectedRevision", "revision", "base_revision"]) ??
+      url.searchParams.get("expected_revision") ??
+      url.searchParams.get("expectedRevision") ??
+      undefined;
+    if (!expectedRevision) {
+      throw new CortexError("question.invalid_request", "expected_revision is required");
+    }
+    const before = ctx.engine.previewQuestion(resolved, slug);
+    const view = await ctx.engine.refreshQuestion(resolved, slug, expectedRevision, ctx.signer);
+    const outcome = questionRefreshOutcome(before.changed, view);
+    return jsonResponse(
+      questionViewPayload(resolved, slug, view, {
+        outcome,
+        status: outcome,
+        updated: outcome === "updated",
+        unchanged: outcome === "unchanged",
+        withheld: outcome === "withheld",
+        preview: ctx.engine.previewQuestion(resolved, slug),
+      }),
+    );
+  }
+
   const pageFreshnessMatch = /^\/v1\/pages\/([^/]+)\/freshness$/u.exec(path);
   if (pageFreshnessMatch) {
     if (method !== "GET" && method !== "HEAD") return methodNotAllowed(path, method);
@@ -17289,7 +18307,29 @@ async function dispatch(
       url.searchParams.get("scope") ?? url.searchParams.get("scope_id"),
       options.defaultScopeId,
     );
+    assertAuthAllowsScope(requestAuth, scopeId);
     const slug = decodeURIComponent(pageFreshnessMatch[1] as string);
+    if (questionExists(ctx.engine, scopeId, slug)) {
+      const questionFreshness = questionFreshnessPayload(ctx.engine, scopeId, slug);
+      let pageFreshness: JsonObject | undefined;
+      try {
+        pageFreshness = inspectPageFreshness(ctx.engine, scopeId, slug) as unknown as JsonObject;
+      } catch (error) {
+        if (!(error instanceof CortexError && error.code === "page.not_found")) throw error;
+      }
+      const freshness = { ...(pageFreshness ?? {}), ...questionFreshness, question: questionFreshness };
+      return jsonResponse({
+        success: true,
+        scopeId,
+        slug,
+        freshness,
+        coveredRevision: questionFreshness["coveredRevision"],
+        covered_revision: questionFreshness["covered_revision"],
+        revision: questionFreshness["revision"],
+        changed: questionFreshness["changed"],
+        gaps: questionFreshness["gaps"],
+      });
+    }
     const freshness = inspectPageFreshness(ctx.engine, scopeId, slug);
     return jsonResponse({ success: true, freshness });
   }
@@ -17303,6 +18343,26 @@ async function dispatch(
         url.searchParams.get("scope") ?? url.searchParams.get("scope_id"),
         options.defaultScopeId,
       );
+      assertAuthAllowsScope(requestAuth, scopeId);
+      if (questionExists(ctx.engine, scopeId, slug)) {
+        const view = ctx.engine.readQuestion(scopeId, slug);
+        const preview = ctx.engine.previewQuestion(scopeId, slug);
+        let page: JsonObject | undefined;
+        let markdown: string | undefined;
+        try {
+          const loaded = loadKnowledgePage(ctx.engine, scopeId, slug);
+          page = loaded as unknown as JsonObject;
+          markdown = renderKnowledgePageMarkdown(loaded);
+        } catch (error) {
+          if (!(error instanceof CortexError && error.code === "page.not_found")) throw error;
+        }
+        return jsonResponse(
+          questionViewPayload(scopeId, slug, view, {
+            preview,
+            ...(page !== undefined ? { page, markdown } : {}),
+          }),
+        );
+      }
       const page = loadKnowledgePage(ctx.engine, scopeId, slug);
       return jsonResponse({ success: true, page, markdown: renderKnowledgePageMarkdown(page) });
     }
@@ -17313,6 +18373,50 @@ async function dispatch(
         firstDefined(payload, ["scope", "scopeId", "scope_id"]),
         options.defaultScopeId,
       );
+      assertAuthAllowsScope(requestAuth, scopeId);
+      if (questionExists(ctx.engine, scopeId, slug)) {
+        const dryRun = pickBoolean(payload, ["dry_run", "dryRun"]) === true;
+        if (dryRun) {
+          const preview = ctx.engine.previewQuestion(scopeId, slug);
+          return jsonResponse({
+            success: true,
+            scopeId,
+            slug,
+            dry_run: true,
+            preview,
+            revision: preview.revision,
+            changed: preview.changed,
+          });
+        }
+        const expectedRevision = pickString(payload, [
+          "expected_revision",
+          "expectedRevision",
+          "base_revision",
+          "baseRevision",
+        ]);
+        const wantsRefresh =
+          pickBoolean(payload, ["refresh"]) === true ||
+          expectedRevision !== undefined ||
+          !Array.isArray(payload["ops"]);
+        if (wantsRefresh) {
+          if (!expectedRevision) {
+            throw new CortexError("question.invalid_request", "expected_revision is required");
+          }
+          const before = ctx.engine.previewQuestion(scopeId, slug);
+          const view = await ctx.engine.refreshQuestion(scopeId, slug, expectedRevision, ctx.signer);
+          const outcome = questionRefreshOutcome(before.changed, view);
+          return jsonResponse(
+            questionViewPayload(scopeId, slug, view, {
+              outcome,
+              status: outcome,
+              updated: outcome === "updated",
+              unchanged: outcome === "unchanged",
+              withheld: outcome === "withheld",
+              preview: ctx.engine.previewQuestion(scopeId, slug),
+            }),
+          );
+        }
+      }
       const ops = coercePageDeltaOps(payload["ops"]);
       const page = await applyPageDelta(ctx.engine, ctx.signer, scopeId, slug, ops, {
         ...(pickString(payload, ["reason"]) ? { reason: pickString(payload, ["reason"]) as string } : {}),
@@ -17617,7 +18721,7 @@ async function dispatch(
         const value = url.searchParams.get(key);
         if (value) query[key] = value;
       }
-      return jsonResponse(listWorkFromPayload(query, ctx));
+      return jsonResponse(listWorkFromPayload(query, ctx, requestAuth));
     }
     if (method === "POST") {
       return jsonResponse(workFromPayload(await readJsonBody(request, limit), ctx, requestAuth));
@@ -17760,7 +18864,63 @@ async function dispatch(
     }
     if (method === "PATCH") {
       const payload = await readJsonBody(request, limit);
-      const scope = ctx.engine.updateScope(scopeId, scopePatchFromPayload(payload), ctx.signer);
+      rejectPluralScopeOnWrite(payload);
+      const dryRunRaw = firstDefined(payload, ["dry_run", "dryRun"]);
+      if (dryRunRaw !== undefined && typeof dryRunRaw !== "boolean") {
+        throw new CortexError("invalid_request", "dry_run must be a boolean");
+      }
+      const expectedRaw = firstDefined(payload, ["expected_revision", "expectedRevision"]);
+      if (expectedRaw !== undefined && typeof expectedRaw !== "string") {
+        throw new CortexError("invalid_request", "expected_revision must be a string");
+      }
+      const patch = scopePatchFromPayload(payload);
+      if (patch.learningProfile !== undefined) {
+        const signer = assertLearningCaller(payload, ctx, requestAuth);
+        const { learningProfile, ...rest } = patch;
+        const hasRest = Object.keys(rest).length > 0;
+        if (dryRunRaw === true && hasRest) {
+          throw new CortexError("invalid_request", "dry_run only previews learning_profile");
+        }
+        const preview = ctx.engine.configureLearning(scopeId, learningProfile, signer, {
+          dryRun: true,
+          ...(expectedRaw !== undefined ? { expectedRevision: expectedRaw as string } : {}),
+        });
+        let learning = preview;
+        if (dryRunRaw !== true && (hasRest || preview.changed)) {
+          const scope = ctx.engine.updateScope(
+            scopeId,
+            hasRest ? { ...rest, learningProfile } : { learningProfile },
+            signer,
+          );
+          learning = preview;
+          return jsonResponse({
+            success: true,
+            scope,
+            learning: { ...learning, dryRun: false },
+            profile: learning.profile,
+            revision: learning.revision,
+            changed: learning.changed,
+            dry_run: false,
+          });
+        }
+        const scope = ctx.engine.getScope(scopeId);
+        return jsonResponse({
+          success: true,
+          scope,
+          learning: { ...learning, dryRun: dryRunRaw === true },
+          profile: learning.profile,
+          revision: learning.revision,
+          changed: learning.changed,
+          dry_run: dryRunRaw === true,
+        });
+      }
+      if (dryRunRaw !== undefined || expectedRaw !== undefined) {
+        throw new CortexError(
+          "invalid_request",
+          "expected_revision and dry_run require learning_profile",
+        );
+      }
+      const scope = ctx.engine.updateScope(scopeId, patch, ctx.signer);
       return jsonResponse({ success: true, scope });
     }
     return methodNotAllowed(path, method);
@@ -18416,6 +19576,12 @@ export function createCortexHttpServer(
   // `GET /v1/warmup/status` always report telemetry; the actual work starts
   // on a macrotask so `listen()` binds immediately and `/health` answers
   // without waiting for Scope cache materialization. `close()` aborts it.
+  // Opt-in learning supervisor (`cortex serve --learning-worker`). Constructed
+  // here but not started until `listen()` observes a bound socket; `close()`
+  // stops its timer and awaits the bounded in-flight tick before teardown.
+  const learningSupervisor =
+    options.learningWorker === true ? createLearningSupervisor({ engine, signer }) : undefined;
+
   let warmupController: WarmupController | undefined;
   if (options.warmup === true) {
     const warmupAbort = new AbortController();
@@ -18591,6 +19757,7 @@ export function createCortexHttpServer(
         const address = server.address();
         const actualPort =
           typeof address === "object" && address !== null ? address.port : port;
+        learningSupervisor?.start();
         resolvePromise({ url: `http://${host}:${actualPort}`, host, port: actualPort });
       };
       server.once("error", onError);
@@ -18600,11 +19767,13 @@ export function createCortexHttpServer(
 
   const close = async (): Promise<void> => {
     clearInterval(autoSyncTimer);
+    const learningSupervisorClosed = learningSupervisor?.close();
     warmupController?.abort();
     // Wave P4: terminate the read-only cold-reader worker with the server so a
     // closed daemon never leaves a worker thread or WAL reader behind.
     shutdownColdReader(ctx.engine.db);
     if (warmupController) await warmupController.done.catch(() => undefined);
+    if (learningSupervisorClosed) await learningSupervisorClosed;
     await new Promise<void>((resolvePromise, reject) => {
       if (!server.listening) {
         resolvePromise();

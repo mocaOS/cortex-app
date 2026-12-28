@@ -15,7 +15,321 @@
  *   check is exact (`org/repo/` never matches `org/repo-old/`).
  */
 
-import { CortexError, type RecallItem } from "./types.ts";
+import { CortexError, type RecallItem, type RecallRequest } from "./types.ts";
+import { normalizeRecallLabels } from "./label-filter.ts";
+
+export {
+  MAX_LABEL_PREDICATES,
+  matchesLabels,
+  normalizeRecallLabels,
+  validateLabels,
+  type LabelFilter,
+} from "./label-filter.ts";
+
+/**
+ * Wave 93 — shared recall-restriction receipt used by HTTP transports.
+ *
+ * A request carrying any of these optional restrictions includes them in the
+ * wire body; a responder that applied them stamps a receipt naming each
+ * applied field. Clients compare the receipt to the request and fail closed
+ * with `recall.unsupported` when a legacy endpoint silently ignored them.
+ */
+export const RECALL_RESTRICTION_RECEIPT_SCHEMA = "cortex/recall-restrictions@1" as const;
+
+export const RECALL_RESTRICTION_FIELDS = [
+  "asOfRecorded",
+  "pageSlug",
+  "referenceTime",
+  "timeZone",
+  "eventInterval",
+  "labels",
+  "sourceContextTokens",
+] as const;
+
+export type RecallRestrictionField = (typeof RECALL_RESTRICTION_FIELDS)[number];
+
+export interface RecallRestrictionReceipt {
+  schema: typeof RECALL_RESTRICTION_RECEIPT_SCHEMA;
+  fields: RecallRestrictionField[];
+}
+
+export function requestedRecallRestrictionFields(
+  request: Partial<Record<RecallRestrictionField, unknown>>,
+): RecallRestrictionField[] {
+  const out: RecallRestrictionField[] = [];
+  for (const field of RECALL_RESTRICTION_FIELDS) {
+    if (request[field] !== undefined) out.push(field);
+  }
+  return out;
+}
+
+export function recallRestrictionReceipt(
+  fields: readonly RecallRestrictionField[],
+): RecallRestrictionReceipt {
+  const unique = [...new Set(fields)];
+  return { schema: RECALL_RESTRICTION_RECEIPT_SCHEMA, fields: unique };
+}
+
+/** True only when `response` carries a receipt covering every requested field. */
+export function recallRestrictionReceiptMatches(
+  requested: readonly RecallRestrictionField[],
+  response: unknown,
+): boolean {
+  if (requested.length === 0) return true;
+  if (response === null || typeof response !== "object") return false;
+  const receipt = (response as { recallRestrictions?: unknown }).recallRestrictions;
+  if (receipt === null || typeof receipt !== "object") return false;
+  const record = receipt as { schema?: unknown; fields?: unknown };
+  if (record.schema !== RECALL_RESTRICTION_RECEIPT_SCHEMA) return false;
+  if (!Array.isArray(record.fields)) return false;
+  const applied = new Set(
+    record.fields.filter((field): field is string => typeof field === "string"),
+  );
+  return requested.every((field) => applied.has(field));
+}
+
+// ---------------------------------------------------------------------------
+// Spec 28 §C — one restriction field manifest and one value validator.
+//
+// The inventory is RECALL_RESTRICTION_FIELDS itself; every field names its
+// accepted wire spellings (camelCase, snake_case and the declared timestamp
+// bound aliases) and one parser validates the value. Normalization is a pure
+// request-shape concern: it never consults scopes, principals or permissions.
+// ---------------------------------------------------------------------------
+
+/** ECMAScript Date's representable epoch-ms range. */
+const MAX_RESTRICTION_EPOCH_MS = 8_640_000_000_000_000;
+
+const RESTRICTION_ALIASES: Readonly<Record<RecallRestrictionField, readonly string[]>> = {
+  asOfRecorded: ["asOfRecorded", "as_of_recorded"],
+  pageSlug: ["pageSlug", "page_slug"],
+  referenceTime: ["referenceTime", "reference_time"],
+  timeZone: ["timeZone", "time_zone"],
+  eventInterval: ["eventInterval", "event_interval"],
+  labels: ["labels"],
+  sourceContextTokens: ["sourceContextTokens", "source_context_tokens"],
+};
+
+function restrictionError(
+  field: string,
+  message: string,
+  details?: Record<string, unknown>,
+): CortexError {
+  return new CortexError("invalid_request", message, { ...(details ?? {}), field });
+}
+
+function parseRestrictionTimestamp(raw: unknown, field: string): number {
+  let epochMs: number | undefined;
+  if (typeof raw === "number") {
+    epochMs = raw;
+  } else if (typeof raw === "string" && raw.trim().length > 0) {
+    const trimmed = raw.trim();
+    const numeric = Number(trimmed);
+    if (Number.isFinite(numeric)) {
+      epochMs = numeric;
+    } else {
+      const parsed = Date.parse(trimmed);
+      if (!Number.isNaN(parsed)) epochMs = parsed;
+    }
+  }
+  if (
+    epochMs === undefined ||
+    !Number.isFinite(epochMs) ||
+    Math.abs(epochMs) > MAX_RESTRICTION_EPOCH_MS
+  ) {
+    throw restrictionError(
+      field,
+      `${field} must be a finite epoch-ms timestamp or ISO-8601 date`,
+    );
+  }
+  return epochMs;
+}
+
+function resolveRestrictionIntervalBound(
+  record: Record<string, unknown>,
+  bound: string,
+  aliases: readonly string[],
+): number | undefined {
+  let resolved: number | undefined;
+  let sourceAlias: string | undefined;
+  for (const alias of aliases) {
+    if (!Object.prototype.hasOwnProperty.call(record, alias)) continue;
+    const raw = record[alias];
+    if (raw === undefined || raw === null) continue;
+    const parsed = parseRestrictionTimestamp(raw, `eventInterval.${bound}`);
+    if (sourceAlias !== undefined) {
+      if (resolved !== parsed) {
+        throw restrictionError(
+          "eventInterval",
+          `conflicting values for eventInterval.${bound} supplied as '${sourceAlias}' and '${alias}'`,
+          { aliases: [sourceAlias, alias] },
+        );
+      }
+      continue;
+    }
+    resolved = parsed;
+    sourceAlias = alias;
+  }
+  return resolved;
+}
+
+function parseRestrictionEventInterval(raw: unknown): { start: number; end: number } {
+  if (raw === null || typeof raw !== "object" || Array.isArray(raw)) {
+    throw restrictionError("eventInterval", "eventInterval must be an object with start and end");
+  }
+  const record = raw as Record<string, unknown>;
+  const start = resolveRestrictionIntervalBound(record, "start", ["start", "startAt", "start_at"]);
+  const end = resolveRestrictionIntervalBound(record, "end", ["end", "endAt", "end_at"]);
+  if (start === undefined || end === undefined || !(start < end)) {
+    throw restrictionError("eventInterval", "eventInterval requires finite start < end");
+  }
+  return { start, end };
+}
+
+function parseRestrictionLabels(raw: unknown): unknown {
+  try {
+    return normalizeRecallLabels(raw);
+  } catch (error) {
+    if (error instanceof CortexError) {
+      throw new CortexError("invalid_request", error.message, {
+        ...(error.details ?? {}),
+        labelsCode: error.code,
+        field: "labels",
+      });
+    }
+    throw new CortexError(
+      "invalid_request",
+      error instanceof Error ? error.message : String(error),
+      { field: "labels" },
+    );
+  }
+}
+
+function parseRestrictionPageSlug(raw: unknown): string {
+  if (typeof raw !== "string" || raw.trim().length === 0) {
+    throw restrictionError("pageSlug", "pageSlug must be a non-empty string");
+  }
+  return raw.trim();
+}
+
+function parseRestrictionTimeZone(raw: unknown): string {
+  if (typeof raw !== "string" || raw.trim().length === 0) {
+    throw restrictionError("timeZone", "timeZone must be a non-empty IANA time zone");
+  }
+  const timeZone = raw.trim();
+  try {
+    new Intl.DateTimeFormat("en-US", { timeZone }).format(0);
+  } catch {
+    throw restrictionError("timeZone", `timeZone '${timeZone}' is not supported`, {
+      timeZone,
+    });
+  }
+  return timeZone;
+}
+
+function parseRestrictionSourceContextTokens(raw: unknown): number {
+  if (typeof raw !== "number" || !Number.isSafeInteger(raw) || raw <= 0) {
+    throw restrictionError(
+      "sourceContextTokens",
+      "sourceContextTokens must be a positive integer",
+    );
+  }
+  return raw;
+}
+
+function parseRestrictionValue(field: RecallRestrictionField, raw: unknown): unknown {
+  switch (field) {
+    case "asOfRecorded":
+    case "referenceTime":
+      return parseRestrictionTimestamp(raw, field);
+    case "pageSlug":
+      return parseRestrictionPageSlug(raw);
+    case "timeZone":
+      return parseRestrictionTimeZone(raw);
+    case "eventInterval":
+      return parseRestrictionEventInterval(raw);
+    case "labels":
+      return parseRestrictionLabels(raw);
+    case "sourceContextTokens":
+      return parseRestrictionSourceContextTokens(raw);
+  }
+}
+
+function restrictionValuesEqual(a: unknown, b: unknown): boolean {
+  if (a === b) return true;
+  if (
+    a === null ||
+    b === null ||
+    typeof a !== "object" ||
+    typeof b !== "object" ||
+    Array.isArray(a) !== Array.isArray(b)
+  ) {
+    return false;
+  }
+  if (Array.isArray(a) && Array.isArray(b)) {
+    return (
+      a.length === b.length &&
+      a.every((value, index) => restrictionValuesEqual(value, b[index]))
+    );
+  }
+  const aRecord = a as Record<string, unknown>;
+  const bRecord = b as Record<string, unknown>;
+  const aKeys = Object.keys(aRecord);
+  const bKeys = Object.keys(bRecord);
+  if (aKeys.length !== bKeys.length) return false;
+  return aKeys.every(
+    (key) =>
+      Object.prototype.hasOwnProperty.call(bRecord, key) &&
+      restrictionValuesEqual(aRecord[key], bRecord[key]),
+  );
+}
+
+/**
+ * Normalize the additive recall restrictions into canonical `RecallRequest`
+ * fields. Snake/camel spellings and declared timestamp aliases are accepted
+ * once; duplicate spellings that disagree reject with `invalid_request`.
+ * Unrelated request keys are ignored. Labels use the existing recall label
+ * normalizer/validator (bounded `all`/`any`/`none` groups, <=16 predicates).
+ * Restrictions are independent from permissions and never grant access.
+ */
+export function normalizeRecallRestrictions(
+  input: Record<string, unknown>,
+): Partial<RecallRequest> {
+  if (input === null || typeof input !== "object" || Array.isArray(input)) {
+    throw new CortexError("invalid_request", "recall restrictions input must be an object", {
+      field: "restrictions",
+    });
+  }
+  const out: Partial<RecallRequest> = {};
+  for (const field of RECALL_RESTRICTION_FIELDS) {
+    const aliases = RESTRICTION_ALIASES[field];
+    let normalized: unknown;
+    let sourceAlias: string | undefined;
+    for (const alias of aliases) {
+      if (!Object.prototype.hasOwnProperty.call(input, alias)) continue;
+      const raw = input[alias];
+      if (raw === undefined) continue;
+      if (raw === null && field !== "labels" && field !== "eventInterval") continue;
+      const parsed = parseRestrictionValue(field, raw);
+      if (sourceAlias !== undefined) {
+        if (!restrictionValuesEqual(normalized, parsed)) {
+          throw restrictionError(
+            field,
+            `conflicting values for recall restriction '${field}' supplied as '${sourceAlias}' and '${alias}'`,
+            { aliases: [sourceAlias, alias] },
+          );
+        }
+        continue;
+      }
+      normalized = parsed;
+      sourceAlias = alias;
+    }
+    if (sourceAlias !== undefined) {
+      (out as Record<string, unknown>)[field] = normalized;
+    }
+  }
+  return out;
+}
 
 export interface SourceFilter {
   include: string[];

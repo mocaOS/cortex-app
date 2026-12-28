@@ -263,7 +263,7 @@ Rules that keep this honest:
 - Boosts are applied **after** fusion, never as ranked inputs. Citation/standing as a *sixth arm* is how a system quietly turns "recent" into "true".
 - Boosts cannot change membership: the abstention gate (§7.4) and the `k` bound are evaluated on fused scores, before boosts. A boost can reorder the returned set; it cannot resurrect an item below threshold.
 - `retracted` items are never boosted — they are absent.
-- The `±5%` is on **distinct principals**, not proof count: Hindsight's `proof_count` counts live source ids and is documented to inflate under retries. Ours counts `ownerPrincipalId`, so five agents under one human move nothing.
+- The `±5%` is on **distinct principals**. Count `ownerPrincipalId` so retries and five agents under one human cannot inflate support.
 
 ### 7.3 `k` is an upper bound
 

@@ -378,28 +378,139 @@ function relativeCount(raw: string): number | undefined {
   return RELATIVE_NUMBER_WORDS[raw];
 }
 
+const RELATIVE_TIME_ZONE_FORMATTERS = new Map<string, Intl.DateTimeFormat>();
+function relativeZoneFormatter(timeZone: string): Intl.DateTimeFormat | undefined {
+  const cached = RELATIVE_TIME_ZONE_FORMATTERS.get(timeZone);
+  if (cached !== undefined) return cached;
+  try {
+    const formatter = new Intl.DateTimeFormat("en-US", {
+      timeZone,
+      hourCycle: "h23",
+      year: "numeric",
+      month: "2-digit",
+      day: "2-digit",
+      hour: "2-digit",
+      minute: "2-digit",
+      second: "2-digit",
+    });
+    RELATIVE_TIME_ZONE_FORMATTERS.set(timeZone, formatter);
+    return formatter;
+  } catch {
+    return undefined;
+  }
+}
+
+interface LocalCalendarParts {
+  year: number;
+  monthIndex: number;
+  day: number;
+  hour: number;
+  minute: number;
+  second: number;
+  weekday: number;
+}
+
+function localCalendarParts(timeZone: string, instant: number): LocalCalendarParts {
+  const formatter = relativeZoneFormatter(timeZone) ?? relativeZoneFormatter("UTC");
+  const parts = formatter!.formatToParts(new Date(instant));
+  let year = 1970;
+  let month = 1;
+  let day = 1;
+  let hour = 0;
+  let minute = 0;
+  let second = 0;
+  for (const part of parts) {
+    if (part.type === "year") year = Number(part.value);
+    else if (part.type === "month") month = Number(part.value);
+    else if (part.type === "day") day = Number(part.value);
+    else if (part.type === "hour") hour = Number(part.value);
+    else if (part.type === "minute") minute = Number(part.value);
+    else if (part.type === "second") second = Number(part.value);
+  }
+  return {
+    year,
+    monthIndex: month - 1,
+    day,
+    hour,
+    minute,
+    second,
+    weekday: new Date(Date.UTC(year, month - 1, day)).getUTCDay(),
+  };
+}
+
+/** Local wall-clock time at `instant` expressed as UTC offset milliseconds. */
+function localOffsetAt(timeZone: string, instant: number): number {
+  const parts = localCalendarParts(timeZone, instant);
+  const wallAsUtc = Date.UTC(
+    parts.year,
+    parts.monthIndex,
+    parts.day,
+    parts.hour,
+    parts.minute,
+    parts.second,
+  );
+  const millis = ((instant % 1000) + 1000) % 1000;
+  return wallAsUtc + millis - instant;
+}
+
+/**
+ * UTC epoch instant of local midnight for `(year, monthIndex, day)` in
+ * `timeZone`. Closed-form two-step offset resolution handles fixed offsets and
+ * DST transitions; with `timeZone === "UTC"` it equals `Date.UTC(...)`.
+ */
+function localMidnightUtc(
+  timeZone: string,
+  year: number,
+  monthIndex: number,
+  day: number,
+): number {
+  const normalized = new Date(Date.UTC(year, monthIndex, day));
+  const y = normalized.getUTCFullYear();
+  const m = normalized.getUTCMonth();
+  const d = normalized.getUTCDate();
+  const wall = Date.UTC(y, m, d, 0, 0, 0, 0);
+  if (timeZone === "UTC") return wall;
+  let guess = wall;
+  for (let attempt = 0; attempt < 4; attempt += 1) {
+    const next = wall - localOffsetAt(timeZone, guess);
+    if (next === guess) return next;
+    guess = next;
+  }
+  return guess;
+}
+
 /**
  * Resolve a relative calendar phrase ("10 days ago", "past two months",
- * "last Saturday", "yesterday") to an inclusive UTC epoch-ms window against a
- * caller-supplied reference instant. Pure, deterministic, no clock read.
+ * "last Saturday", "yesterday", "today") to an inclusive epoch-ms window
+ * against a caller-supplied reference instant in the requested IANA time zone
+ * (`UTC` by default). Calendar boundaries are computed in that time zone;
+ * pure and deterministic, no clock read.
  */
 export function resolveRelativeTemporalWindow(
   query: string,
   referenceMs: number,
+  timeZone = "UTC",
 ): RelativeTemporalWindow | undefined {
   if (!Number.isFinite(referenceMs)) return undefined;
   const text = String(query ?? "").normalize("NFKC").toLowerCase();
   if (text.length === 0) return undefined;
   const reference = Math.trunc(referenceMs);
-  const dayStart = Math.floor(reference / DAY_MS_RELATIVE) * DAY_MS_RELATIVE;
-  const dayEnd = dayStart + DAY_MS_RELATIVE - 1;
+  const zone =
+    typeof timeZone === "string" && timeZone.length > 0 && relativeZoneFormatter(timeZone) !== undefined
+      ? timeZone
+      : "UTC";
+  const parts = localCalendarParts(zone, reference);
+  const localDayStart = (offsetDays: number): number =>
+    localMidnightUtc(zone, parts.year, parts.monthIndex, parts.day + offsetDays);
+  const dayStart = localDayStart(0);
+  const dayEnd = localDayStart(1) - 1;
 
   const pastOrLast = /\b(?:in|during|over)?\s*(?:the\s+)?(?:past|last)\s+([a-z]+|\d+)\s+(day|week|month|year)s?\b/u.exec(text);
   if (pastOrLast) {
     const count = relativeCount(pastOrLast[1] as string);
     const unitDays = RELATIVE_UNIT_DAYS[pastOrLast[2] as string];
     if (count !== undefined && count > 0 && unitDays !== undefined) {
-      const startMs = dayEnd - count * unitDays * DAY_MS_RELATIVE + 1;
+      const startMs = localDayStart(-(count * unitDays - 1));
       return { startMs, endMs: dayEnd, referenceMs: reference };
     }
   }
@@ -407,7 +518,7 @@ export function resolveRelativeTemporalWindow(
   if (singularPast) {
     const unitDays = RELATIVE_UNIT_DAYS[singularPast[1] as string];
     if (unitDays !== undefined) {
-      const startMs = dayEnd - unitDays * DAY_MS_RELATIVE + 1;
+      const startMs = localDayStart(-(unitDays - 1));
       return { startMs, endMs: dayEnd, referenceMs: reference };
     }
   }
@@ -416,18 +527,19 @@ export function resolveRelativeTemporalWindow(
     const count = relativeCount(ago[1] as string);
     const unitDays = RELATIVE_UNIT_DAYS[ago[2] as string];
     if (count !== undefined && count > 0 && unitDays !== undefined) {
-      const targetDay = dayStart - count * unitDays * DAY_MS_RELATIVE;
+      const targetDay = localDayStart(-count * unitDays);
+      const targetDayEnd = localDayStart(-count * unitDays + 1) - 1;
       const tolerance = unitDays >= 30 ? 3 * DAY_MS_RELATIVE : DAY_MS_RELATIVE;
       return {
         startMs: targetDay - tolerance,
-        endMs: targetDay + DAY_MS_RELATIVE - 1 + tolerance,
+        endMs: targetDayEnd + tolerance,
         referenceMs: reference,
       };
     }
   }
   if (/\byesterday\b/u.test(text)) {
     return {
-      startMs: dayStart - DAY_MS_RELATIVE,
+      startMs: localDayStart(-1),
       endMs: dayStart - 1,
       referenceMs: reference,
     };
@@ -439,12 +551,10 @@ export function resolveRelativeTemporalWindow(
   if (weekday) {
     const targetDayOfWeek = RELATIVE_WEEKDAYS[weekday[1] as string];
     if (targetDayOfWeek !== undefined) {
-      const referenceDay = new Date(dayStart).getUTCDay();
-      const delta = (referenceDay - targetDayOfWeek + 7) % 7;
-      const targetStart = dayStart - delta * DAY_MS_RELATIVE;
+      const delta = (parts.weekday - targetDayOfWeek + 7) % 7;
       return {
-        startMs: targetStart,
-        endMs: targetStart + DAY_MS_RELATIVE - 1,
+        startMs: localDayStart(-delta),
+        endMs: localDayStart(-delta + 1) - 1,
         referenceMs: reference,
       };
     }

@@ -3486,6 +3486,7 @@ impl Engine {
         scope_id: &str,
         signer: &PrincipalKeypair,
     ) -> Result<(RebuildResult, usize)> {
+        self.gateway.ensure_work_store_compatible()?;
         let rebuild = self.rebuild_from_evidence(scope_id, signer)?;
         let mut processed = 0;
         for order in self.gateway.list_work_orders(scope_id)? {

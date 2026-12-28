@@ -85,6 +85,13 @@ import {
 import { UsageError, toErrorEnvelope } from "./errors.ts";
 import { classifyCliRecallOutcome } from "./p75-cli-proof-projection.ts";
 import {
+  applyRestrictionsToWirePayload,
+  assertRecallRestrictionsAcknowledged,
+  attachRecallRestrictionReceipt,
+  normalizeRecallRestrictions,
+  type NormalizedRecallRestrictions,
+} from "./p102-recall-restrictions.ts";
+import {
   P77_INGEST_METADATA_SCHEMA,
   normalizeStructuredIngestMetadata,
   type IngestRouteKind,
@@ -244,6 +251,7 @@ const BOOLEAN_FLAGS = new Set([
   "pretty",
   "once",
   "work-orders",
+  "learning",
   "seed-only",
   "chunk",
   "require-receipts",
@@ -258,6 +266,7 @@ const BOOLEAN_FLAGS = new Set([
   "local",
   "insecure-bind",
   "warmup",
+  "learning-worker",
   "dedupe-content",
   "no-dedupe-content",
   "local-parse",
@@ -860,7 +869,7 @@ Commands:
   impact preview|confirm|cancel  Strict generic impact guard (explicit target, value/unit, revision)
   verify                      Verify the Ed25519 audit hash chain offline
   approve <beliefId>          Off-agent human approval of one exact payloadHash
-  worker                      Drain governed work orders with CORTEX_BUILDER_*
+  worker                      Drain governed work orders with CORTEX_BUILDER_* (--learning drains reserved learning intents, no model)
   ingest-git <repoPath>       Feed a git repository into signed evidence
   ingest-file <filePath>      Parse HTML/CSV/DOCX/PPTX/EPUB/PDF/JSON/YAML into evidence
   ingest-dir <dir|zip>        Recursively import a document tree or a .zip corpus as evidence
@@ -908,8 +917,21 @@ Record options:
 
 Recall options:
   --k <n> --max-tokens <n> --min-standing <standing>
-  --as-of <iso|ms> --as-of-recorded <iso|ms> --source-prefix <uri>
+  --as-of <iso|ms> --source-prefix <uri>
   --include-history --explain --include-neighbors
+  --labels <json>             metadata.labels all/any/none predicate filter
+                              (accepts {all:{key:value}} or predicate lists)
+  --reference-time <iso|ms>   Request clock anchor (default --as-of, then now)
+  --time-zone <iana>          IANA time zone for relative time interpretation
+  --event-interval <json>     Occurrence window {"start":<iso|ms>,"end":<iso|ms>}
+                              (half-open, start < end)
+  --page-slug <slug>          Restrict page/side-field projection to one slug
+  --source-context-tokens <n> Positive token sublimit for source context
+  --as-of-recorded <iso|ms>   Historical recorded-time cutoff
+  Recall restrictions accept flags or JSON stdin (camelCase or snake_case
+  names); conflicting spellings and malformed values fail with invalid_request.
+  --json includes recallRestrictions (cortex/recall-restrictions@1) when any
+  restriction is requested; a daemon that omits it fails with recall.unsupported.
   --resolve-subject <id> --resolve-setting <key>  Opt-in cortex/resolution@1
   --resolve-ablation <json> --resolve-project-id <id>
   --resolve-deadline-at <iso|ms> --resolve-ambiguous-subject
@@ -966,6 +988,7 @@ Serve options:
   --warmup                    Warm recall caches asynchronously after listen
   --warmup-scopes <csv>       Restrict warm-up to these scope ids
   --warmup-max-scopes <n>     Cap scopes warmed at startup (default 16)
+  --learning-worker           Opt in to bounded background learning-intent drains
   Defaults come from the existing daemon host/port env vars, then
   127.0.0.1:8787; explicit flags always win.
 
@@ -986,6 +1009,7 @@ Approve options:
 
 Worker / feeder options:
   --concurrency <n> --max-tokens <n> --max-orders <n>
+  --learning                  One bounded drain of reserved learning intents (no model; uses --max-orders, default 20)
   --work-orders               Enqueue extract_graph work orders while feeding
   --once                      Run one folder sync instead of watching
 
@@ -1568,6 +1592,7 @@ function multiScopeRecallRequest(
   stdin: JsonObject,
   query: string,
   scopeIds: readonly string[] | "*",
+  restrictions: NormalizedRecallRestrictions,
 ): RecallRequest {
   const k = Math.max(
     1,
@@ -1588,10 +1613,6 @@ function multiScopeRecallRequest(
     "asOfValid",
     "as_of_valid",
     "as_of",
-  ]);
-  const asOfRecorded = timestampSelector(args, "as-of-recorded", stdin, [
-    "asOfRecorded",
-    "as_of_recorded",
   ]);
   const minRelevance = stdinNumber(stdin, "minRelevance", "min_relevance");
   const routerTau = stdinNumber(stdin, "routerTau", "router_tau");
@@ -1643,7 +1664,21 @@ function multiScopeRecallRequest(
       bool(args, "include-history") ||
       stdinBoolean(stdin, "includeHistory", "include_history") === true,
     ...(asOfValid !== undefined ? { asOfValid } : {}),
-    ...(asOfRecorded !== undefined ? { asOfRecorded } : {}),
+    ...(restrictions.asOfRecorded !== undefined
+      ? { asOfRecorded: restrictions.asOfRecorded }
+      : {}),
+    ...(restrictions.pageSlug !== undefined ? { pageSlug: restrictions.pageSlug } : {}),
+    ...(restrictions.referenceTime !== undefined
+      ? { referenceTime: restrictions.referenceTime }
+      : {}),
+    ...(restrictions.timeZone !== undefined ? { timeZone: restrictions.timeZone } : {}),
+    ...(restrictions.eventInterval !== undefined
+      ? { eventInterval: { ...restrictions.eventInterval } }
+      : {}),
+    ...(restrictions.labels !== undefined ? { labels: restrictions.labels } : {}),
+    ...(restrictions.sourceContextTokens !== undefined
+      ? { sourceContextTokens: restrictions.sourceContextTokens }
+      : {}),
     ...(minRelevance !== undefined ? { minRelevance } : {}),
     ...(routerTau !== undefined && routerTau >= 0 ? { routerTau } : {}),
     ...(evidenceBudget !== undefined && Number.isInteger(evidenceBudget) && evidenceBudget > 0
@@ -1866,6 +1901,9 @@ function applyMultiScopeView(response: RecallResponse, view: RecallView): JsonOb
     ...(livingBlocks !== undefined ? { livingBlocks } : {}),
     ...(response.explanation !== undefined ? { explanation: response.explanation } : {}),
     ...(response.stageTrace !== undefined ? { stageTrace: response.stageTrace } : {}),
+    ...(response.timeInterpretation !== undefined
+      ? { timeInterpretation: response.timeInterpretation }
+      : {}),
     ...(response.defaultSufficiency !== undefined
       ? { defaultSufficiency: response.defaultSufficiency }
       : {}),
@@ -2026,6 +2064,7 @@ async function commandRecall(
   args: ParsedInvocation,
   ctx: CliContext,
   stdin: JsonObject,
+  restrictions: NormalizedRecallRestrictions,
 ): Promise<CommandOutcome> {
   const query =
     args.positionals.join(" ").trim() ||
@@ -2035,16 +2074,29 @@ async function commandRecall(
   const selection = recallScopeSelection(args, ctx, hideScopeIds);
   const explain = bool(args, "explain");
   if (selection.kind === "multi") {
-    const request = multiScopeRecallRequest(args, stdin, query, selection.scopeIds);
+    const request = multiScopeRecallRequest(
+      args,
+      stdin,
+      query,
+      selection.scopeIds,
+      restrictions,
+    );
     const response = await ctx.engine.recall(request);
-    const body = applyMultiScopeView(response, recallViewFrom(args, stdin, request.k ?? 8));
+    const filtered = applyMultiScopeView(response, recallViewFrom(args, stdin, request.k ?? 8));
+    const body = attachRecallRestrictionReceipt(filtered, restrictions);
+    assertRecallRestrictionsAcknowledged(body, restrictions, {
+      resolutionRequested: request.resolution !== undefined,
+    });
     return {
       data: withCliRecallProofOutcome({ command: "recall", ...body }, body),
       text: explain ? [formatMultiScopeRecall(body), ...formatRecallExplanation(body)].join("\n") : formatMultiScopeRecall(body),
     };
   }
-  const payload = recallPayloadFrom(args, stdin, selection.scopeId);
+  const payload = recallPayloadFrom(args, stdin, selection.scopeId, restrictions);
   const body = await recallFromPayload(payload, httpContext(ctx));
+  assertRecallRestrictionsAcknowledged(body, restrictions, {
+    resolutionRequested: payload["resolution"] !== undefined,
+  });
   return singleScopeRecallOutcome(body, selection.scopeId, explain);
 }
 
@@ -2053,25 +2105,26 @@ function recallPayloadFrom(
   args: ParsedInvocation,
   stdin: JsonObject,
   scope: string | undefined,
+  restrictions: NormalizedRecallRestrictions,
 ): JsonObject {
   const query =
     args.positionals.join(" ").trim() ||
     flag(args, "query", "q") ||
     stringField(stdin, "query");
   const resolution = resolutionRequestFrom(args, stdin);
-  return payloadFromFlags(stdin, {
+  const payload = payloadFromFlags(stdin, {
     query,
     ...(scope !== undefined ? { scope } : {}),
     k: integerFlag(args, "k"),
     max_tokens: integerFlag(args, "max-tokens"),
     min_standing: flag(args, "min-standing"),
     as_of: flag(args, "as-of"),
-    as_of_recorded: flag(args, "as-of-recorded"),
     source_prefix: flag(args, "source-prefix"),
     include_history: bool(args, "include-history") ? true : undefined,
     include_neighbors: bool(args, "include-neighbors") ? true : undefined,
     ...(resolution !== undefined ? { resolution } : {}),
   });
+  return applyRestrictionsToWirePayload(payload, restrictions);
 }
 
 /**
@@ -2087,6 +2140,7 @@ function proxyRecallPayload(
   args: ParsedInvocation,
   stdin: JsonObject,
   env: Record<string, string | undefined>,
+  restrictions: NormalizedRecallRestrictions,
 ): { payload: JsonObject; multi: boolean } {
   const rawScope = flag(args, "scope");
   const rawScopes = flag(args, "scopes");
@@ -2114,39 +2168,52 @@ function proxyRecallPayload(
     flag(args, "query", "q") ||
     stringField(stdin, "query");
   const view = recallViewFrom(args, stdin, integerFlag(args, "k") ?? 8);
+  const multiPayload = (
+    scopeIds: readonly string[] | "*",
+  ): JsonObject =>
+    withMultiScopeViewFilters(
+      applyRestrictionsToWirePayload(
+        multiScopeRecallRequest(
+          args,
+          stdin,
+          query,
+          scopeIds,
+          restrictions,
+        ) as unknown as JsonObject,
+        restrictions,
+      ),
+      view,
+    );
 
   if (wantsAll || scopeIsWildcard) {
     return {
       multi: true,
-      payload: withMultiScopeViewFilters(
-        multiScopeRecallRequest(args, stdin, query, ALL_SCOPES_WILDCARD),
-        view,
-      ),
+      payload: multiPayload(ALL_SCOPES_WILDCARD),
     };
   }
   if (rawScopes !== undefined) {
     const entries = rawScopes.split(",").map((entry) => entry.trim());
     return {
       multi: true,
-      payload: withMultiScopeViewFilters(
-        multiScopeRecallRequest(args, stdin, query, entries),
-        view,
-      ),
+      payload: multiPayload(entries),
     };
   }
   if (rawScope !== undefined) {
-    return { multi: false, payload: recallPayloadFrom(args, stdin, rawScope) };
+    return {
+      multi: false,
+      payload: recallPayloadFrom(args, stdin, rawScope, restrictions),
+    };
   }
   const envScope = env.CORTEX_SCOPE?.trim();
   if (envScope !== undefined && envScope.length > 0 && envScope !== ALL_SCOPES_WILDCARD) {
-    return { multi: false, payload: recallPayloadFrom(args, stdin, envScope) };
+    return {
+      multi: false,
+      payload: recallPayloadFrom(args, stdin, envScope, restrictions),
+    };
   }
   return {
     multi: true,
-    payload: withMultiScopeViewFilters(
-      multiScopeRecallRequest(args, stdin, query, ALL_SCOPES_WILDCARD),
-      view,
-    ),
+    payload: multiPayload(ALL_SCOPES_WILDCARD),
   };
 }
 
@@ -2155,8 +2222,8 @@ function proxyRecallPayload(
  * itself (same predicate the local view uses), so the proxy sends them instead
  * of filtering a second time.
  */
-function withMultiScopeViewFilters(payload: RecallRequest, view: RecallView): JsonObject {
-  const next = { ...payload } as JsonObject;
+function withMultiScopeViewFilters(payload: JsonObject, view: RecallView): JsonObject {
+  const next = { ...payload };
   if (view.includeEvidence === false) next["include_evidence"] = false;
   if (view.includeBeliefs === false) next["include_beliefs"] = false;
   if (view.sourcePrefix.length > 0) next["source_prefix"] = view.sourcePrefix;
@@ -2169,10 +2236,12 @@ async function commandRecallOverDaemon(
   target: DaemonTarget,
   stdin: JsonObject,
   env: Record<string, string | undefined>,
+  restrictions: NormalizedRecallRestrictions,
 ): Promise<CommandOutcome> {
-  const { payload, multi } = proxyRecallPayload(args, stdin, env);
+  const { payload, multi } = proxyRecallPayload(args, stdin, env, restrictions);
   const body = await proxyDaemonJson(target, "POST", "/v1/recall", payload);
   const resolutionRequested = payload["resolution"] !== undefined;
+  assertRecallRestrictionsAcknowledged(body, restrictions, { resolutionRequested });
   if (
     resolutionRequested &&
     (!targetAdvertisesResolution(target) || !hasResolutionExtension(body))
@@ -4961,6 +5030,17 @@ async function commandWorker(
   args: ParsedInvocation,
   ctx: CliContext,
 ): Promise<CommandOutcome> {
+  if (bool(args, "learning")) {
+    const limit = integerFlag(args, "max-orders") ?? 20;
+    const summary = await ctx.engine.drainLearningIntents(ctx.scopeId, limit, ctx.identity);
+    return {
+      data: { command: "worker", learning: true, ...summary },
+      text:
+        `Worker learning drain in ${ctx.scopeId}: ${summary.processed} processed, ` +
+        `${summary.proposed} proposed, ${summary.failed.length} failed, ` +
+        `${summary.skipped} skipped (limit ${summary.limit}, no model)`,
+    };
+  }
   const builder = ctx.models.builderLlm;
   if (!builder) {
     throw new UsageError(
@@ -8535,6 +8615,7 @@ async function commandServe(
   });
   ctx.engine.registerPrincipal(curator);
   const curatorToken = flag(args, "curator-token") ?? env.CORTEX_CURATOR_TOKEN;
+  const learningWorker = bool(args, "learning-worker");
   const warmup = bool(args, "warmup");
   const warmupScopesRaw = flag(args, "warmup-scopes");
   const warmupScopes =
@@ -8564,6 +8645,7 @@ async function commandServe(
       ? { decisionClient: models.decisionModel }
       : {}),
     defaultRerank: Boolean(models.reranker),
+    ...(learningWorker ? { learningWorker: true } : {}),
     ...(warmup ? { warmup: true } : {}),
     ...(warmupScopes && warmupScopes.length > 0 ? { warmupScopes } : {}),
     ...(warmupMaxScopes !== undefined ? { warmupMaxScopes } : {}),
@@ -8962,13 +9044,16 @@ export async function runCli(argv: string[], io: CliRunIO = {}): Promise<CliRunR
         return output(await commandRecord(args, ctx, stdin));
       }
       case "recall": {
+        const restrictions = normalizeRecallRestrictions(args, stdin);
         const target = await proxyTarget();
-        if (target) return output(await commandRecallOverDaemon(args, target, stdin, env));
+        if (target) {
+          return output(await commandRecallOverDaemon(args, target, stdin, env, restrictions));
+        }
         const hasResolution = resolutionRequestFrom(args, stdin) !== undefined;
         ctx = openCliContext(
           hasResolution ? { ...contextOptions, deferScopeCheck: true } : contextOptions,
         );
-        return output(await commandRecall(args, ctx, stdin));
+        return output(await commandRecall(args, ctx, stdin, restrictions));
       }
       case "assert": {
         const target = await proxyTarget();

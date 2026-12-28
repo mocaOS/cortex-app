@@ -19,3 +19,6 @@ export * from "./target-resolver.ts";
 export * from "./decision-author-cli.ts";
 export * from "./p75-cli-proof-projection.ts";
 export * from "./p77-ingest-metadata.ts";
+export * from "./p96-setup-plan.ts";
+export * from "./p97-learning-readiness.ts";
+export * from "./p102-recall-restrictions.ts";

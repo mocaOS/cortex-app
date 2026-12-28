@@ -40,6 +40,10 @@ import {
 
 import { normalizeDaemonUrl } from "./daemon-client.ts";
 import { smokeCheckHermesPlugin } from "./installer.ts";
+import {
+  readLearningReadinessFromPath,
+  type LearningReadiness,
+} from "./p97-learning-readiness.ts";
 import { createModelsFromEnv, type ModelStack } from "./model-config.ts";
 import {
   defaultCliEntrypoint,
@@ -306,6 +310,9 @@ export interface DoctorReport {
   harnesses?: DoctorHarnessesReport;
   disposable?: DoctorDisposableReport;
   offline?: DoctorOfflineReport;
+  /** Scope-clipped, content-free learning readiness when a local store is readable. */
+  learningReadiness?: LearningReadiness;
+  readiness?: LearningReadiness;
 }
 
 // ---------------------------------------------------------------------------
@@ -2483,6 +2490,19 @@ export async function runCortexDoctor(
       };
     }
 
+    let learningReadiness: LearningReadiness | undefined;
+    if (target.dbPath !== undefined && existsSync(target.dbPath)) {
+      try {
+        learningReadiness = readLearningReadinessFromPath({
+          dbPath: target.dbPath,
+          scopeIds: [target.scopeId],
+          nowMs: Date.now(),
+        });
+      } catch {
+        learningReadiness = undefined;
+      }
+    }
+
     const checks = [
       targetCheck,
       consistencyCheck,
@@ -2523,6 +2543,9 @@ export async function runCortexDoctor(
       ...(harnesses !== undefined ? { harnesses } : {}),
       ...(disposable !== undefined ? { disposable } : {}),
       ...(offlineRequested ? { offline } : {}),
+      ...(learningReadiness !== undefined
+        ? { learningReadiness, readiness: learningReadiness }
+        : {}),
     };
   } finally {
     guard.restore();

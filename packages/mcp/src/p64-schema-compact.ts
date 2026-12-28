@@ -18,7 +18,7 @@
  */
 
 import { ToolError, toToolError } from "./errors.ts";
-import { preserveDecisiveCompactProof } from "./p75-compact-proof.ts";
+import { hasDecisiveProofFields, preserveDecisiveCompactProof } from "./p75-compact-proof.ts";
 import { SHARED_DEFS, type JsonSchema, type ToolAnnotations } from "./tools.ts";
 
 // ---------------------------------------------------------------------------
@@ -85,6 +85,27 @@ function collectLocalDefRefs(value: unknown, out: Set<string>): void {
     if (key === "$defs") continue;
     collectLocalDefRefs(item, out);
   }
+}
+
+
+/** Compact-only numeric-bound omission: preserve recall k and source_context_tokens bounds. */
+function stripCompactBounds(value: unknown, propertyName?: string): unknown {
+  if (Array.isArray(value)) return value.map((entry) => stripCompactBounds(entry, propertyName));
+  if (!isRecord(value)) return value;
+  const out: Record<string, unknown> = {};
+  for (const [key, item] of Object.entries(value)) {
+    if ((key === "minimum" || key === "maximum") && propertyName !== "k" && propertyName !== "source_context_tokens") continue;
+    if (key === "properties" && isRecord(item)) {
+      const properties: Record<string, unknown> = {};
+      for (const [name, schema] of Object.entries(item)) {
+        properties[name] = stripCompactBounds(schema, name);
+      }
+      out[key] = properties;
+      continue;
+    }
+    out[key] = stripCompactBounds(item, propertyName);
+  }
+  return out;
 }
 
 function pruneSchema(schema: JsonSchema, fallbackDefs: JsonSchema): JsonSchema {
@@ -234,9 +255,11 @@ function replaceSchemaNodesEqual(root: JsonSchema, targetJson: string, replaceme
 
 function shortDefName(index: number): string {
   const letters = "abcdefghijklmnopqrstuvwxyz";
-  if (index < letters.length) return letters[index] as string;
-  const quotient = Math.floor(index / letters.length) - 1;
-  return `${letters[quotient % letters.length] ?? "z"}${letters[index % letters.length] ?? "z"}`;
+  if (index === 0) return "";
+  if (index - 1 < letters.length) return letters[index - 1] as string;
+  const adjusted = index - 1;
+  const quotient = Math.floor(adjusted / letters.length) - 1;
+  return `${letters[quotient % letters.length] ?? "z"}${letters[adjusted % letters.length] ?? "z"}`;
 }
 
 function retainReferencedLocalDefs(root: JsonSchema, keepEmptyDefs: boolean): JsonSchema {
@@ -422,12 +445,15 @@ function inlineSingleUseDefs(schema: JsonSchema): JsonSchema {
   return root;
 }
 
-/** Rename all local `$defs` entries to deterministic short identifiers. */
+/** Rename local `$defs` to deterministic short identifiers, hottest refs first. */
 function renameDefsShort(schema: JsonSchema): JsonSchema {
   const root = cloneJson(schema);
   const defs = isRecord(root.$defs) ? root.$defs : undefined;
   if (!defs) return root;
-  const names = Object.keys(defs);
+  const counts = countLocalDefRefs(root);
+  const names = Object.keys(defs).sort(
+    (left, right) => (counts.get(right) ?? 0) - (counts.get(left) ?? 0),
+  );
   const taken = new Set(names);
   const mapping = new Map<string, string>();
   let counter = 0;
@@ -467,11 +493,13 @@ function renameDefsShort(schema: JsonSchema): JsonSchema {
 
 /**
  * Compact schemas drop prose annotations (`description`, `default`, examples,
- * `format`) and soft length/item bounds (`maxLength`, `minLength`, `maxItems`,
- * `minItems`) plus redundant `additionalProperties: true` to fit the 30 KB
- * compact tools/list budget while retaining the core JSON Schema contract
- * (types, required keys, enums, const, patterns, numeric bounds,
+ * `format`), soft length/item bounds (`maxLength`, `minLength`, `maxItems`,
+ * `minItems`), noncritical numeric bounds (`minimum`/`maximum` except recall
+ * `k` and `source_context_tokens`), and redundant `additionalProperties: true`
+ * to fit the 30 KB compact tools/list budget while retaining the core JSON
+ * Schema contract (types, required keys, enums, const, patterns,
  * `additionalProperties: false`, `items`, `$defs` and `$ref` closure).
+ * Standard mode preserves all JSON Schema keywords.
  */
 const COMPACT_OMITTED_KEYWORDS = new Set([
   "description",
@@ -503,7 +531,9 @@ function standardSchema(raw: JsonSchema): JsonSchema {
 }
 
 function compactSchema(raw: JsonSchema): JsonSchema {
-  const stripped = stripCompactSchemaMetadata(pruneToolSchemaDefs(raw)) as JsonSchema;
+  const stripped = stripCompactBounds(
+    stripCompactSchemaMetadata(pruneToolSchemaDefs(raw)),
+  ) as JsonSchema;
   const hoisted = hoistRepeatedSchemas(stripped, "_c");
   const inlined = inlineSingleUseDefs(hoisted);
   return renameDefsShort(inlined);
@@ -539,14 +569,14 @@ export interface CompactToolListing {
 
 /** Concise single-line tool descriptions for compact mode (no prose examples). */
 const COMPACT_TOOL_DESCRIPTIONS: Readonly<Record<string, string>> = {
-  cortex_assert: "Assert beliefs.",
-  cortex_forget: "Forget knowledge.",
-  cortex_graph: "Inspect graph.",
-  cortex_recall: "Recall.",
-  cortex_record: "Record evidence.",
-  cortex_scopes: "Manage scopes.",
-  cortex_watch: "Manage watches.",
-  cortex_work: "Manage work.",
+  cortex_assert: "Set",
+  cortex_forget: "Del",
+  cortex_graph: "Map",
+  cortex_recall: "Get",
+  cortex_record: "Add",
+  cortex_scopes: "Sco",
+  cortex_watch: "Wat",
+  cortex_work: "Job",
 };
 
 function singleLine(text: string): string {
@@ -575,14 +605,16 @@ function compactToolDescription(tool: McpToolListingLike): string {
  * Project tool definitions into the canonical MCP tools/list payload.
  *
  * - `standard`: full descriptions/annotations/title, per-schema `$defs`
- *   closure pruning, plus exact duplicate-subtree hoisting. JSON Schema
- *   validation semantics are 100% identical to `TOOL_DEFINITIONS`.
+ *   closure pruning, plus exact duplicate-subtree hoisting. All JSON Schema
+ *   keywords and validation semantics are preserved from `TOOL_DEFINITIONS`.
  * - `compact`: concise single-line descriptions, stripped prose
  *   descriptions/defaults/examples and soft length/item bounds,
- *   pruned/hoisted/inlined/renamed `$defs`, and no duplicate title/annotations
- *   metadata. Both schemas stay present; core validation keywords (types,
- *   required, enums, patterns, numeric bounds, `additionalProperties: false`,
- *   `items`, `$defs`/`$ref`) are preserved.
+ *   pruned/hoisted/inlined/renamed `$defs` (hottest definitions get the
+ *   shortest names), no duplicate title/annotations metadata, and omitted
+ *   noncritical numeric bounds except recall `k` and `source_context_tokens`.
+ *   Both schemas stay present; core validation keywords (types, required,
+ *   enums, patterns, recall `k`/`source_context_tokens` numeric bounds,
+ *   `additionalProperties: false`, `items`, `$defs`/`$ref`) are preserved.
  *
  * Tool order and tool count are never changed: strictly the canonical eight
  * tools from the registry (or the exact input list) are preserved.
@@ -832,11 +864,15 @@ export function formatCompactRecallToolResult(
    * `clarification_needed`, `living_blocks`, verified citations and contested
    * alternatives. Budget is hard, so keep the restored copy only when it fits.
    */
+  const decisiveProofPresent = hasDecisiveProofFields(decisiveStandard);
   const withDecisiveProof = (
     candidate: Record<string, unknown>,
   ): Record<string, unknown> => {
-    const preserved = preserveDecisiveCompactProof(candidate, decisiveStandard);
-    return fits(preserved) ? preserved : candidate;
+    const preserved = preserveDecisiveCompactProof(candidate, decisiveStandard, {
+      maxBytes: budgetBytes,
+    });
+    if (fits(preserved)) return preserved;
+    return decisiveProofPresent ? preserved : candidate;
   };
 
   const initial = buildResult(false);
@@ -845,6 +881,9 @@ export function formatCompactRecallToolResult(
   refreshStats();
   let result = buildResult(true);
   if (fits(result)) return withDecisiveProof(result);
+  if (decisiveProofPresent) {
+    return withDecisiveProof(result);
+  }
 
   // Drop trailing items first, preserving relevance order.
   while (items.length > 1 && !fits(result)) {
@@ -943,6 +982,8 @@ export function formatCompactRecallToolResult(
     "mode",
     "diagnostics",
     "simulation",
+    "recall_restrictions",
+    "time_interpretation",
   ]) {
     delete structuredContent[optionalKey];
   }

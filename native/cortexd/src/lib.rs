@@ -23,6 +23,7 @@ pub mod mcp;
 pub mod model;
 pub mod ngram;
 pub mod ppr;
+pub mod recall_compat;
 pub mod schema;
 pub mod vector;
 

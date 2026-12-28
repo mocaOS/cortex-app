@@ -1,3 +1,32 @@
+# Execution checkpoint — Continuous learning (2026-12-28 — COMPLETED, LOCAL UNCOMMITTED)
+
+- **Authorized:** “lets go” for [Spec 27](../docs/v2/27-CONTINUOUS-LEARNING.md) and [execution plan](../plans/2026-12-28-continuous-learning.md). Local execution only; `HEAD` unchanged at `838be72490911a134c9020a334320db5ee42e0c5` (no commit, push, tag, publication, release, or changelog edit).
+- **Completion State:** **10/10 waves sealed (`seal89`..`seal98`, `400/400` graph nodes succeeded, `320/320` worker receipts verified, `0` outstanding leases)**, dual final reviews **`methods98` PASS + `integrity98` PASS** on frozen `24778bec…`, single-writer integration onto the live working tree, 5-file cross-wave integration fix (`post-fix-review` PASS), final live digest **`885e9ebbd5af27efcc230aed23257b77b080df3458bdac8127b1d5f4fce08946`**, zero added Hindsight mentions across the entire cumulative delta (`seals/98-final.patch`). Run record: `.cortex/runs/w89-98-2812/handoff.json`.
+- **Full Workspace Gates (all PASS on isolated clone matching final live digest `885e9ebb…`):**
+  - `bun run typecheck`: `0` errors
+  - `bun run test:ts`: **`10,300` pass / `23` skip / `0` fail** (`905` files, `233,320` assertions)
+  - `bun run test:py`: **`910` pass / `0` fail** (`evals: 61`, `ops/execution: 83`, `hermes: 404`, `sdk-python: 362`)
+  - `scripts/release/p71-license-audit.ts`: **`0` errors, `0` warnings**
+  - `evals/reproduce/src/p89-replay.ts`: **`12/12` `productFindings` true** (`expiredLeaseRecovered: true`, `projectionSafe: true`)
+  - `evals/reproduce/src/p92-rebuild.ts`: **`25,100/25,100` checks, `0` errors**
+  - `evals/reproduce/src/p98-qualify.ts`: **`integrityPassed: true`**, **`localEngineeringHandoffReady: true`**, **`canonicalPromotionEligible: false`** (honest unmeasured tracks: `longmemeval_s_external_dataset`, `pinned_reader_and_human_judge_calibration`, `real_installed_third_party_host_subprocesses`, `dedicated_352k_6gib_stress_hardware`)
+  - `scripts/release/test`: **`46/46` pass** (5-tarball `pack-and-smoke` on Bun + Node 22)
+
+## Next action
+
+Awaiting explicit user review and instruction on local uncommitted changes (optional external dataset/host/stress tracks, or commit/changelog/release steps). Do not commit, push, tag, release, or edit changelogs without explicit user instruction.
+
+---
+
+# Design checkpoint — Continuous learning (2026-12-28)
+
+- **Status:** analysis and design complete on the 2.3.4 baseline `838be724`; implementation proposed. [Spec 27](../docs/v2/27-CONTINUOUS-LEARNING.md) · [execution plan and replay](../plans/2026-12-28-continuous-learning.md) · [assignments](../plans/2026-12-28-continuous-learning.slots.md) · [graph](../plans/2026-12-28-continuous-learning.graph.json). Local design receipt: `.cortex/runs/continuous-learning-design-2812/run.json`.
+- **Slice · planning / rung 1:** 32 read-only analysis assignments; coordinator verified disposable-store observations for expired work, capture replay and unrelated page context on empty recall. Preserve OB-01–17; proposed OB-18–21 cover consent, durable effects, answer freshness and reversible guidance. Terminology and documentation-only matrix selection reconciled; retained live rows and probe definitions verified identical. Core changes are comments only.
+- **Checks:** `bun --no-env-file run typecheck` passed; `test:ts` 9,775 passed / 17 skipped / 0 failed; `test:py` 901 ran / 6 skipped / 0 failed. Public docs 1,041 checks passed; strict receipt parity 395 passed. Graph schema, runner validation and planning passed (400 nodes, 710 edges, 10 × 32 primary assignments); all 11 joins exercised with success, missing result, timeout and disagreement. Static checks establish plan consistency, not implementation or new benchmark scores.
+- **Next:** the first implementation step on authorization is to freeze the installed baseline and independent controls in Wave 89. No implementation run or release started.
+
+---
+
 # Run checkpoint — Release v2.3.4 (2026-12-27)
 
 - **Status:** VERIFIED & RELEASED (`v2.3.4` on `main`) — fixes multi-GB dense-recall heap spikes / OOMs and cold `/health` stalls on large high-dimensional scopes (`352k × 2048`), keeps warm binary indexes incremental across governed writes, bounds empty-text scope sampling, and includes the post-`v2.3.3` SQLite open-contention, WAL-close and version-parity hardening.
@@ -182,6 +211,6 @@ before quoting. The original 9/10 and corrected 10/10 mock results are retained.
 - **Run Ledger:** `.cortex/runs/w73-82-2612/checkpoint.md`, `run.json`, `events.jsonl`, `queue.json`, `briefs/`.
 - **Stage:** **COMPLETED (LOCAL UNCOMMITTED)** — **10/10 waves sealed (`seal73`..`seal82`, `398/398` graph nodes `succeeded`, `peak = 32`, `active = 0`)**, dual final reviews **`methods82`#2 PASS + `integrity82`#2 PASS**, all 377 cumulative files integrated uncommitted into `/home/ubuntu/coding/cortex-app` (`HEAD` unchanged at `a0f4b523ce91`, `CHANGELOG.md` and `apps/docs/pages/changelog.mdx` untouched), all workspace gates green (`typecheck`, `test:ts` `9,728 pass / 17 skip / 0 fail` across 730 files, `test:py` OK, `test:hermes-onboarding` `71/71`, `validate-docs` `1,030/1,030`, `check-receipt-parity --strict` `395/395`, live MCP standalone+daemon `quotePreserved: true`).
 
-## Next action
+## Historical handoff — Waves 73–82
 
 Awaiting user review of the local uncommitted Waves 73–82 workspace and `.cortex/runs/w73-82-2612/handoff.json`. Do not commit, push, tag, release, or edit `CHANGELOG.md` / `apps/docs/pages/changelog.mdx` without explicit user instruction.

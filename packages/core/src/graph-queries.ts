@@ -958,6 +958,34 @@ export function queryGraphCore(
   return { scopeId, connectedOnly, limit, nodes, edges, stats };
 }
 
+/**
+ * Distinct same-scope entities registered under one exact normalized alias.
+ * The alias row must belong to `scopeId` AND its target entity must live in
+ * that same scope. More than one owner is an ambiguous claim that fails closed.
+ */
+function scopedAliasEntityIds(
+  db: DatabaseHandle,
+  scopeId: string,
+  normalizedAlias: string,
+): string[] {
+  try {
+    const rows = queryAll<{ entity_id: string }>(
+      db,
+      `SELECT DISTINCT a.entity_id AS entity_id
+       FROM entity_aliases a
+       JOIN entities e ON e.id = a.entity_id AND e.scope_id = a.scope_id
+       WHERE a.scope_id = ? AND a.normalized_alias = ?
+       ORDER BY a.entity_id ASC
+       LIMIT 2`,
+      [scopeId, normalizedAlias],
+    );
+    return rows.map((row) => row.entity_id);
+  } catch {
+    // A legacy database may predate the additive enrichment schema.
+    return [];
+  }
+}
+
 function resolveCenterEntity(
   db: DatabaseHandle,
   scopeId: string,
@@ -989,21 +1017,14 @@ function resolveCenterEntity(
   if (exact) return exact;
   // Alias surface forms resolve to their canonical entity before the substring
   // fallback, so "MOCA" lands on "Museum of Crypto Art" instead of a name stub.
-  let aliased: NodeRow | undefined;
-  try {
-    aliased = queryOne<NodeRow>(
-      db,
-      `${base} AND e.id IN (
-         SELECT entity_id FROM entity_aliases WHERE scope_id = ? AND normalized_alias = ?
-       )
-       ORDER BY doc_freq DESC LIMIT 1`,
-      [scopeId, scopeId, normalized],
-    );
-  } catch {
-    // A legacy database may predate the additive enrichment schema.
-    aliased = undefined;
+  // Ambiguous or cross-scope alias rows fail closed.
+  const aliasIds = scopedAliasEntityIds(db, scopeId, normalized);
+  if (aliasIds.length > 1) return undefined;
+  const aliasId = aliasIds[0];
+  if (aliasId) {
+    const aliased = queryOne<NodeRow>(db, `${base} AND e.id = ? LIMIT 1`, [scopeId, aliasId]);
+    if (aliased) return aliased;
   }
-  if (aliased) return aliased;
   const pattern = `%${normalized.replace(/[\\%_]/gu, "\\$&")}%`;
   return queryOne<NodeRow>(
     db,
@@ -3268,7 +3289,12 @@ export function buildScopeEvidenceGraph(
   edgeCount: number;
   edgeClassCounts: Record<EvidenceEdgeClass, number>;
   projectedEntityLookup: Array<{ entityId: string; qualifiedName: string; displayName: string }>;
-  entityLookup: Array<{ id: string; name: string; normalizedName: string }>;
+  entityLookup: Array<{
+    id: string;
+    name: string;
+    normalizedName: string;
+    aliases?: string[];
+  }>;
 } {
   const edgeClassCounts: Record<EvidenceEdgeClass, number> = {
     explicit_decision_binding: 0,
@@ -3315,15 +3341,46 @@ export function buildScopeEvidenceGraph(
     nodeIds.add(entity.entityId);
     nodeLabels.set(entity.entityId, entity.displayName || entity.qualifiedName);
   }
-  const entityRows: Array<{ id: string; name: string; normalizedName: string }> = [];
+  const entityRows: Array<{
+    id: string;
+    name: string;
+    normalizedName: string;
+    aliases?: string[];
+  }> = [];
   try {
-    const rows = db
-      .prepare(
-        `SELECT id, name, normalized_name FROM entities WHERE scope_id = ? ORDER BY id ASC`,
-      )
-      .all<{ id: string; name: string; normalized_name: string }>(scopeId);
+    let rows: Array<{
+      id: string;
+      name: string;
+      normalized_name: string;
+      aliases_json?: string | null;
+    }>;
+    try {
+      rows = db
+        .prepare(
+          `SELECT id, name, normalized_name, aliases_json FROM entities WHERE scope_id = ? ORDER BY id ASC`,
+        )
+        .all<{
+          id: string;
+          name: string;
+          normalized_name: string;
+          aliases_json: string | null;
+        }>(scopeId);
+    } catch {
+      // Legacy databases may predate the additive `aliases_json` column.
+      rows = db
+        .prepare(
+          `SELECT id, name, normalized_name FROM entities WHERE scope_id = ? ORDER BY id ASC`,
+        )
+        .all<{ id: string; name: string; normalized_name: string }>(scopeId);
+    }
     for (const row of rows) {
-      entityRows.push({ id: row.id, name: row.name, normalizedName: row.normalized_name });
+      const aliases = parseStringArray(row.aliases_json ?? null);
+      entityRows.push({
+        id: row.id,
+        name: row.name,
+        normalizedName: row.normalized_name,
+        ...(aliases.length > 0 ? { aliases } : {}),
+      });
       nodeIds.add(row.id);
       if (!nodeLabels.has(row.id)) nodeLabels.set(row.id, row.name);
     }
@@ -3551,30 +3608,73 @@ function listProjectedEntitiesForPaths(
 }
 
 function resolveEvidencePathNode(
+  db: DatabaseHandle,
+  scopeId: string,
   raw: string,
   nodeSet: ReadonlySet<string>,
   projected: readonly { entityId: string; qualifiedName: string; displayName: string }[],
-  entities: readonly { id: string; name: string; normalizedName: string }[],
+  entities: readonly {
+    id: string;
+    name: string;
+    normalizedName: string;
+    aliases?: readonly string[];
+  }[],
 ): string {
   const trimmed = raw.trim();
   if (nodeSet.has(trimmed)) return trimmed;
   const normalized = normalizeValueText(trimmed);
-  for (const entity of projected) {
-    if (entity.entityId === trimmed) return entity.entityId;
-    if (entity.qualifiedName === trimmed) return entity.entityId;
-    if (
-      normalizeValueText(entity.qualifiedName) === normalized ||
-      normalizeValueText(entity.displayName) === normalized
-    ) {
-      return entity.entityId;
-    }
-  }
+  if (normalized.length === 0) return trimmed;
+
+  const candidates = new Set<string>();
+  const addCandidate = (id: string): void => {
+    if (nodeSet.has(id)) candidates.add(id);
+  };
+  // Canonical entity rows win over auto-projected duplicates: a single
+  // canonical match is the supported entity even when a projected code-entity
+  // stub repeats the same display name. Multiple canonical matches still fail
+  // closed as an ambiguous homonym.
   for (const entity of entities) {
-    if (entity.id === trimmed) return entity.id;
-    if (entity.normalizedName === normalized || normalizeValueText(entity.name) === normalized) {
-      return entity.id;
+    if (
+      entity.id === trimmed ||
+      entity.normalizedName === normalized ||
+      normalizeValueText(entity.name) === normalized ||
+      (entity.aliases ?? []).some((alias) => normalizeValueText(alias) === normalized)
+    ) {
+      addCandidate(entity.id);
     }
   }
+  if (candidates.size === 0) {
+    for (const entity of projected) {
+      if (
+        entity.entityId === trimmed ||
+        entity.qualifiedName === trimmed ||
+        normalizeValueText(entity.qualifiedName) === normalized ||
+        normalizeValueText(entity.displayName) === normalized
+      ) {
+        addCandidate(entity.entityId);
+      }
+    }
+  }
+  // Ambiguous name/display-alias claims fail closed before any alias lookup.
+  if (candidates.size > 1) return trimmed;
+
+  // Supported aliases: exact scoped entity_aliases rows, joined to same-scope
+  // entities. More than one owner fails closed; no cross-scope row is visible.
+  const aliasIds = scopedAliasEntityIds(db, scopeId, normalized);
+  if (aliasIds.length > 1) return trimmed;
+  const aliasId = aliasIds[0];
+  if (candidates.size === 1) {
+    const candidate = [...candidates][0] as string;
+    // A same-scope alias conflict between name/display alias and entity_aliases
+    // is ambiguous, so neither owner is selected.
+    if (aliasId && aliasId !== candidate) return trimmed;
+    return candidate;
+  }
+  if (!aliasId) return trimmed;
+  // Reuse the existing center-entity resolver for the alias row, then require
+  // exact membership so its substring fallback never binds an unrelated node.
+  const center = resolveCenterEntity(db, scopeId, { entity: trimmed });
+  if (center && center.id === aliasId && nodeSet.has(center.id)) return center.id;
   return trimmed;
 }
 
@@ -3597,10 +3697,24 @@ export function queryEvidencePaths(
   const rawFrom = typeof options.from === "string" ? [options.from] : [...options.from];
   const rawTo = typeof options.to === "string" ? [options.to] : [...options.to];
   const resolvedFrom = rawFrom.map((id) =>
-    resolveEvidencePathNode(id, nodeSet, graph.projectedEntityLookup, graph.entityLookup),
+    resolveEvidencePathNode(
+      db,
+      scopeId,
+      id,
+      nodeSet,
+      graph.projectedEntityLookup,
+      graph.entityLookup,
+    ),
   );
   const resolvedTo = rawTo.map((id) =>
-    resolveEvidencePathNode(id, nodeSet, graph.projectedEntityLookup, graph.entityLookup),
+    resolveEvidencePathNode(
+      db,
+      scopeId,
+      id,
+      nodeSet,
+      graph.projectedEntityLookup,
+      graph.entityLookup,
+    ),
   );
   const result = findBoundedEvidencePaths(graph.input, {
     ...options,

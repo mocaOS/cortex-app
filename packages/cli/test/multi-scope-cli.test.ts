@@ -610,5 +610,47 @@ describe("central wildcard choke point outside recall", () => {
     expect(result.exitCode).not.toBe(0);
     expect(data.code).toBe("invalid_request");
   });
+
+  test("multi-scope recall forwards labels, clock and side-field restrictions", async () => {
+    const dir = tempDir();
+    await initStore(dir);
+    await createScope(dir, "scope:repo-a");
+    await createScope(dir, "scope:repo-b");
+    const t = Date.UTC(2026, 11, 28, 2, 0, 0);
+    const validAt = new Date(t).toISOString();
+    const query = "Zephyr opaque train checklist route today";
+    const sales = await cliJson(["record", `${query} sales copy`, "--dir", dir, "--scope", "scope:repo-a", "--valid-at", validAt, "--metadata", JSON.stringify({ labels: { team: "sales" } })]);
+    expect(sales.result.exitCode).toBe(0);
+    const ops = await cliJson(["record", `${query} ops copy`, "--dir", dir, "--scope", "scope:repo-b", "--valid-at", validAt, "--metadata", JSON.stringify({ labels: { team: "ops" } })]);
+    expect(ops.result.exitCode).toBe(0);
+    const { result, data } = await cliJson(
+      ["recall", query, "--dir", dir, "--scopes", "scope:repo-a,scope:repo-b"],
+      {
+        stdin: JSON.stringify({
+          k: 5,
+          labels: { all: { team: "ops" } },
+          referenceTime: t,
+          timeZone: "America/New_York",
+          eventInterval: { start: t - 1000, end: t + 1000 },
+          asOfRecorded: t + 86_400_000,
+          pageSlug: "ops",
+          sourceContextTokens: 64,
+        }),
+      },
+    );
+    expect(result.exitCode).toBe(0);
+    expect(data.status).toBe("ok");
+    expect((data.items as Json[]).map((item) => item["id"])).toEqual([ops.data["evidenceId"]]);
+    expect(data.timeInterpretation).toEqual({
+      referenceTime: t,
+      timeZone: "America/New_York",
+      anchorSource: "referenceTime",
+      eventInterval: { start: t - 1000, end: t + 1000 },
+      relativeWindow: {
+        start: Date.UTC(2026, 11, 27, 5, 0, 0),
+        end: Date.UTC(2026, 11, 28, 4, 59, 59, 999),
+      },
+    });
+  });
 });
 

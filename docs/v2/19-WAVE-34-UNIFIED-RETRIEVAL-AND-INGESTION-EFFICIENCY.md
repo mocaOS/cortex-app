@@ -138,11 +138,10 @@ positive control that fails without it, and (iii) an ablation flag. Everything e
 
 ### 1.1 Avenue 1 — competitor repositories (source audits)
 
-Audited at the level of *mechanism*, not marketing. "What we take" is bounded by `NORC-1…11`.
+Audited at the level of *mechanism*, not marketing. "What we take" is bounded by `NORC-1…11`. For local retrieval, test temporal coverage across eight buckets, interleaved fusion with per-arm caps, IDF-aware BM25 term selection and cheap triage before expensive legs.
 
 | System | Mechanism audited | Taken into Cortex | Rejected, and why |
 |---|---|---|---|
-| **Hindsight** | 8-bucket temporal window coverage; per-arm caps with interleaved fusion; IDF-aware BM25 token selection; cheap triage before expensive legs | temporal window coverage as a *coverage* objective (Wave 35 `F5`); per-arm caps with interleaved (not concatenated) fusion; IDF-aware token selection in the CPU arm | their hosted-store assumptions (no local SQLite, no signed evidence) |
 | **Zep / Graphiti** | incremental label-propagation communities; deterministic-first entity resolution; combined single-call extraction; greedy MMR | deterministic-first resolution (already L7) extended to a cluster-scoped alias table; combined single-call extraction (Wave 36 compaction); greedy MMR with an **interior λ** — their `λ = 1` collapses to pure relevance and is the bug we fix | their `λ = 1` MMR; unbounded community rebuild |
 | **HippoRAG-2** | query-to-triple PPR over a phrase graph | the PPR formulation we already run (doc 15 L2) | its **query-to-node** objective: it optimises per-node query relevance and is blind to **set completeness** — exactly D6's `allSupport@5 = 6.3 %` at `nDCG@10 = 0.759`. Coverage-shaped selection is Wave 35 `F2`/`F4` |
 | **LinearRAG** (venue label provisional) | zero-LLM Tri-Graph: sentence↔entity semantic bridging, then **coverage-shaped** passage PPR | zero-LLM sentence↔entity bridge edges as a new PPR edge class; coverage-shaped passage selection as the Wave 35 separation lever | its assumption of a clean sentence split at every tier; Cortex keeps `skipped_low_signal` honesty |
@@ -391,7 +390,7 @@ run. Its levers exist because 34 is expected to lift 4-hop `allSupport@5` only t
 | **F2** | **WikiSetRisk `R_G` fragmentation gate** (gold-free) | a query whose support set is structurally fragmented is detectable *before* answering; the router must escalate on `R_G`, not on score | a fragmented-support fixture escalates; a compact-support fixture does not | `--ablate set-risk` |
 | **F3** | **PathRAG flow-pruned paths**, depth 3→4 | explicit paths pruned by flow beat implicit PPR diffusion for chains ≥ 3 hops | the chain-scoring fixture degrades monotonically as depth is cut | `--ablate paths` |
 | **F4** | **LinearRAG Tri-Graph** zero-LLM sentence↔entity bridging + **coverage-shaped** passage PPR | retrieval must optimise **set completeness**, not per-node relevance (HippoRAG-2's gap) | a fixture where per-node ranking is correct and the set is incomplete scores lower than the coverage-shaped selection | `--ablate trigraph` |
-| **F5** | **Temporal window coverage** (8-bucket, Hindsight) | a temporal query needs coverage across the whole asserted window, not the top-scoring bucket | `temporal_evolution` fixture: coverage selection ≥ score selection | `--ablate time-buckets` |
+| **F5** | **Temporal window coverage** (8 buckets) | a temporal query needs coverage across the whole asserted window, not the top-scoring bucket | `temporal_evolution` fixture: coverage selection ≥ score selection | `--ablate time-buckets` |
 | **F6** | **Ingestion Phase 2 — `E1`/`E2` wire encoding + Claim-Key Algebra (`E-8`, `E-9`)** | identifiers the caller already knows must not be paid for twice; `CORROBORATES`/`SUPERSEDES`/`CONTRADICTS`/`COMPARES` are derivable at zero tokens | a `SUPERSEDES` chain plus `forget()` restores the prior value with `staleAnswers = 0`; `CORROBORATES` increments instead of duplicating | `--ablate wire-ids`, `--ablate claim-algebra` |
 
 **Gate (W35).** Block `≥ max(77.24, W34_block)` with ratio **`≥ 1.18×`** and 4-hop `allSupport@5 ≥

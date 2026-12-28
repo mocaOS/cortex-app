@@ -30,6 +30,7 @@ from datetime import datetime, timezone
 from typing import Any, Dict, List, Mapping, Optional, Sequence
 
 from .client import CortexClient, CortexError, validate_forget_reason
+from .restrictions import UNSET
 from .typed_models import _select_proof_response, recall_proof_fields
 
 __all__ = [
@@ -187,7 +188,13 @@ def normalize_recall(payload: Mapping[str, Any]) -> Dict[str, Any]:
         result["abstention_reason"] = abstention
     if isinstance(selected.get("resolution"), Mapping):
         result["resolution"] = dict(selected["resolution"])
-    for key in ("resolutionSubject", "resolutionCandidateIds", "resolutionTelemetry"):
+    for key in (
+        "resolutionSubject",
+        "resolutionCandidateIds",
+        "resolutionTelemetry",
+        "recallRestrictions",
+        "timeInterpretation",
+    ):
         if selected.get(key) is not None:
             result[key] = selected[key]
     clarification_needed, living_blocks, legacy_server_mode = recall_proof_fields(source)
@@ -205,24 +212,63 @@ def recall_for_tool(
     max_tokens: Optional[int] = None,
     rerank: Optional[bool] = None,
     scope_ids: Any = None,
+    **restrictions: Any,
 ) -> Dict[str, Any]:
     """Recall through a profile, widening only when ``scope_ids`` is given.
 
     Without ``scope_ids`` the call stays strictly pinned to the profile's own
     scope. With ``scope_ids`` (a list of scope ids, a comma-separated string or
     ``"*"``) it goes through the client's multi-scope read and the profile scope
-    is *not* silently added — the caller asked for exactly those scopes.
+    is *not* silently added — the caller asked for exactly those scopes. Any
+    read-restriction keyword arguments are forwarded through the same decoder.
     """
     if scope_ids is None:
-        return profile.recall(topic, k=k, max_tokens=max_tokens, rerank=rerank)
+        return profile.recall(
+            topic, k=k, max_tokens=max_tokens, rerank=rerank, **restrictions
+        )
     payload = profile.client.recall(
         topic,
         scope_ids=scope_ids,
         k=k,
         max_tokens=max_tokens,
         rerank=rerank,
+        **restrictions,
     )
     return normalize_recall(payload)
+
+
+def _profile_restriction_kwargs(
+    *,
+    as_of_recorded: Any = UNSET,
+    page_slug: Any = UNSET,
+    reference_time: Any = UNSET,
+    time_zone: Any = UNSET,
+    event_interval: Any = UNSET,
+    labels: Any = UNSET,
+    source_context_tokens: Any = UNSET,
+    asOfRecorded: Any = UNSET,
+    pageSlug: Any = UNSET,
+    referenceTime: Any = UNSET,
+    timeZone: Any = UNSET,
+    eventInterval: Any = UNSET,
+    sourceContextTokens: Any = UNSET,
+) -> Dict[str, Any]:
+    values = {
+        "as_of_recorded": as_of_recorded,
+        "page_slug": page_slug,
+        "reference_time": reference_time,
+        "time_zone": time_zone,
+        "event_interval": event_interval,
+        "labels": labels,
+        "source_context_tokens": source_context_tokens,
+        "asOfRecorded": asOfRecorded,
+        "pageSlug": pageSlug,
+        "referenceTime": referenceTime,
+        "timeZone": timeZone,
+        "eventInterval": eventInterval,
+        "sourceContextTokens": sourceContextTokens,
+    }
+    return {key: value for key, value in values.items() if value is not UNSET}
 
 
 def _iso_from_ms(stamp: float) -> str:
@@ -394,16 +440,32 @@ class CortexProfile:
         max_tokens: Optional[int] = None,
         rerank: Optional[bool] = None,
         as_of_valid: Any = None,
+        as_of_recorded: Any = UNSET,
+        include_history: Optional[bool] = None,
+        page_slug: Any = UNSET,
+        reference_time: Any = UNSET,
+        time_zone: Any = UNSET,
+        event_interval: Any = UNSET,
+        labels: Any = UNSET,
+        source_context_tokens: Any = UNSET,
+        pageSlug: Any = UNSET,
+        referenceTime: Any = UNSET,
+        timeZone: Any = UNSET,
+        eventInterval: Any = UNSET,
+        sourceContextTokens: Any = UNSET,
+        asOfRecorded: Any = UNSET,
+        recall_restrictions: Optional[Mapping[str, Any]] = None,
     ) -> Dict[str, Any]:
         """Recall from this profile scope, preserving ``nothing_known`` verbatim.
 
         A profile is **one named scope**, so the recall is strictly pinned to
         ``self.scope_id``: it never widens to the client's other scopes even when
         the client is unpinned. ``budget`` is the ergonomic ``low|mid|high``
-        preset (explicit ``k`` / ``max_tokens`` / ``rerank`` win). Returns
-        ``{"status", "items", "texts", "fenced_context", "abstention_reason",
-        "stats", "raw"}``; ``status == "nothing_known"`` is never upgraded to
-        an invented answer.
+        preset (explicit ``k`` / ``max_tokens`` / ``rerank`` win). All seven
+        read restrictions are forwarded through the client's one decoder and
+        receipt check. Returns ``{"status", "items", "texts", "fenced_context",
+        "abstention_reason", "stats", "raw"}``; ``status == "nothing_known"`` is
+        never upgraded to an invented answer.
         """
         self._ensure_scope()
         params: Dict[str, Any] = {
@@ -420,6 +482,21 @@ class CortexProfile:
                 max_tokens=max_tokens,
                 rerank=rerank,
             )
+        restrictions = _profile_restriction_kwargs(
+            as_of_recorded=as_of_recorded,
+            page_slug=page_slug,
+            reference_time=reference_time,
+            time_zone=time_zone,
+            event_interval=event_interval,
+            labels=labels,
+            source_context_tokens=source_context_tokens,
+            asOfRecorded=asOfRecorded,
+            pageSlug=pageSlug,
+            referenceTime=referenceTime,
+            timeZone=timeZone,
+            eventInterval=eventInterval,
+            sourceContextTokens=sourceContextTokens,
+        )
         payload = self.client.recall(
             str(query or ""),
             scope=self.scope_id,
@@ -427,8 +504,65 @@ class CortexProfile:
             max_tokens=params["max_tokens"],
             rerank=params["rerank"],
             as_of_valid=as_of_valid,
+            include_history=include_history,
+            recall_restrictions=recall_restrictions,
+            **restrictions,
         )
         return normalize_recall(payload)
+
+    # -- learning profile / staged events ------------------------------------
+
+    def configure_learning(
+        self,
+        profile: Mapping[str, Any],
+        *,
+        dry_run: Optional[bool] = None,
+        expected_revision: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Preview or apply this profile scope's learning profile."""
+        self._ensure_scope()
+        return self.client.configure_learning(
+            self.scope_id,
+            profile,
+            dry_run=dry_run,
+            expected_revision=expected_revision,
+        )
+
+    def append_learning_events(
+        self,
+        events: Sequence[Mapping[str, Any]],
+        *,
+        session_id: Optional[str] = None,
+        consent: Optional[bool] = None,
+        purpose: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Stage final turn events in this profile scope."""
+        self._ensure_scope()
+        return self.client.append_learning_events(
+            self.scope_id,
+            events,
+            session_id=session_id,
+            consent=consent,
+            purpose=purpose,
+        )
+
+    def promote_learning_event(
+        self,
+        *,
+        session_id: Optional[str] = None,
+        event_id: Optional[str] = None,
+        revision: Optional[str] = None,
+        consent: Optional[bool] = None,
+    ) -> Dict[str, Any]:
+        """Promote one staged event in this profile scope by reference."""
+        self._ensure_scope()
+        return self.client.promote_learning_event(
+            self.scope_id,
+            session_id=session_id,
+            event_id=event_id,
+            revision=revision,
+            consent=consent,
+        )
 
     def list(
         self,

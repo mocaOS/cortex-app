@@ -209,7 +209,9 @@ _STATS = {
 }
 
 
-def _resolution_payload(subject: str, state: str = "supported") -> Dict[str, Any]:
+def _resolution_payload(
+    subject: str, state: str = "supported", scope_id: str = HANDBOOK_SCOPE
+) -> Dict[str, Any]:
     if state == "supported":
         return {
             "schema": "cortex/resolution@1",
@@ -221,7 +223,7 @@ def _resolution_payload(subject: str, state: str = "supported") -> Dict[str, Any
             "coverage": {"method": "register", "revision": "register-a@12"},
             "basis": [
                 {
-                    "scopeId": HANDBOOK_SCOPE,
+                    "scopeId": scope_id,
                     "evidenceId": "ev_handbook",
                     "contentHash": "a" * 64,
                     "quote": "Deploys happen on Fridays.",
@@ -244,14 +246,14 @@ def _resolution_payload(subject: str, state: str = "supported") -> Dict[str, Any
             "basis": [],
             "alternatives": [
                 {
-                    "scopeId": HANDBOOK_SCOPE,
+                    "scopeId": scope_id,
                     "evidenceId": "ev_handbook",
                     "contentHash": "a" * 64,
                     "quote": "Deploys happen on Fridays.",
                     "beliefId": "bf_deploy",
                 },
                 {
-                    "scopeId": HANDBOOK_SCOPE,
+                    "scopeId": scope_id,
                     "evidenceId": "ev_handbook",
                     "contentHash": "a" * 64,
                     "quote": "Deploys happen on Fridays.",
@@ -545,14 +547,16 @@ class _Handler(BaseHTTPRequestHandler):
                 }
                 if resolution_requested:
                     body_out["resolution"] = _resolution_payload(
-                        str(payload["resolution"].get("subject") or ""), "unknown"
+                        str(payload["resolution"].get("subject") or ""),
+                        "unknown",
+                        scope_id=scope_id,
                     )
                     body_out["abstentionReason"] = "missing_support"
                     body_out["resolutionSubject"] = payload["resolution"].get("subject")
                 self._send(200, body_out)
                 return
             if query_text == "unknown_resolution":
-                resolution = _resolution_payload("project-a", "unknown")
+                resolution = _resolution_payload("project-a", "unknown", scope_id=scope_id)
                 self._send(
                     200,
                     {
@@ -589,8 +593,12 @@ class _Handler(BaseHTTPRequestHandler):
                 "preservedExtra": {"ok": True},
             }
             if resolution_requested:
+                for item in items:
+                    item["scopeId"] = scope_id
                 resolution = _resolution_payload(
-                    str(payload["resolution"].get("subject") or ""), "supported"
+                    str(payload["resolution"].get("subject") or ""),
+                    "supported",
+                    scope_id=scope_id,
                 )
                 body_out["resolution"] = resolution
                 body_out["resolutionSubject"] = payload["resolution"].get("subject")

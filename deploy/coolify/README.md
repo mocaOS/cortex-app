@@ -22,7 +22,7 @@ PDFs split into two classes, and the deploy shape decides which one is covered:
 | Deploy shape | Bundles | Text and CID-encoded PDFs | Scanned / image-only PDFs |
 |---|---|---|---|
 | Standalone `deploy/coolify/Dockerfile.cortex` | `poppler-utils` (`pdftotext`, `pdfimages`, `pdftoppm`) **and** `tesseract-ocr` (`deu` + `eng`) | Extracted natively, no network | Bounded 10-page-batched local OCR out of the box |
-| `docker-compose.coolify.yml` | `poppler-utils`, `tesseract-ocr` **and** the `docling-serve-cpu` sidecar | Extracted natively | OCR + layout through the sidecar |
+| Either Compose variant below | `poppler-utils`, `tesseract-ocr` **and** the `docling-serve-cpu` sidecar | Extracted natively | OCR + layout through the sidecar |
 | Standalone image + `DOCLING_SERVICE_URL` | `poppler-utils`, `tesseract-ocr`, remote Docling | Extracted natively | OCR + layout on that remote service |
 
 The standalone image deliberately keeps Docling out: the sidecar plus its layout/OCR weights is
@@ -39,7 +39,7 @@ pdf.no_extractable_text`.
 Docling remains the optional high-fidelity path for layout, tables and heavy OCR. For scanned or
 image-only PDFs, pick what fits the deployment:
 
-- **(a) Deploy with `docker-compose.coolify.yml`.** It starts `docling-serve-cpu` beside `cortex` and
+- **(a) Deploy with `deploy/coolify/docker-compose.yml`.** It starts `docling-serve-cpu` beside `cortex` and
   wires `DOCLING_SERVICE_URL` to it; the sidecar section under Option A covers the model cache and
   thread budget.
 - **(b) Point `DOCLING_SERVICE_URL` at an external Docling service** you already operate, for example
@@ -51,16 +51,27 @@ image-only PDFs, pick what fits the deployment:
   rasters.
 - **(d) Use the optional external OCR role** via `CORTEX_OCR_MODEL` + `CORTEX_OCR_BASE_URL` (and
   `CORTEX_OCR_API_KEY` if needed). In Compose, also set `DOCLING_SERVICE_URL=` (explicit empty) to
-  disable the bundled Docling sidecar so scanned/mixed PDFs go through native extraction + external
+  disable calls to Docling so scanned/mixed PDFs go through native extraction + external
   OCR.
 
 Text-native extraction keeps working in every shape, so a text PDF never needs Docling; Docling is
 only for layout/tables and heavy OCR.
 
-## Option A — `docker-compose.coolify.yml` with persistent volumes (recommended)
+## Option A — Compose with persistent volumes
 
-The repository-root `docker-compose.coolify.yml` builds `deploy/coolify/Dockerfile.cortex` as the
-`cortex` service, adds the `docling` sidecar, and keeps state on two named volumes:
+In Coolify, select **Docker Compose** and set the Git-backed Compose file path to **one** of these files:
+
+| Ingress | File | Services |
+|---|---|---|
+| Existing LAN or TLS reverse proxy (default) | [`deploy/coolify/docker-compose.yml`](docker-compose.yml) | `cortex`, `docling` only. No `TS_*` variables, tailnet node, config or state volume. |
+| Tailscale HTTPS | [`deploy/coolify/docker-compose.tailscale.yml`](docker-compose.tailscale.yml) | `cortex`, `docling`, `tailscale`. Supply `TS_AUTHKEY` for enrollment. The file sets `TS_HOSTNAME=cortex`, mounts `ts_serve` and persists `tailscale-state`. |
+
+Both build `deploy/coolify/Dockerfile.cortex` from the repository root. The default file resolves
+`../..` relative to its own directory. Keep the repository checkout available during the build.
+For the existing Tailscale file, use the repository root as the Compose project directory
+(`docker compose --project-directory . -f deploy/coolify/docker-compose.tailscale.yml config`).
+The separate repository-root `docker-compose.coolify.yml` is a legacy option with an unauthenticated
+health probe. Use a variant above for the `CORTEX_HEALTH_KEY` probe.
 
 | Mount | Why |
 |---|---|
@@ -69,10 +80,43 @@ The repository-root `docker-compose.coolify.yml` builds `deploy/coolify/Dockerfi
 | `docling-models:/root/.cache` | Docling sidecar cache (separate `docling` service) — keeps downloaded OCR/layout weights across redeploys |
 | `${CORTEX_PORT_MAPPING:-18788}:8787` | Host port; keep Coolify's proxy (or your own TLS terminator) in front |
 
-The service also ships a healthcheck (`curl -fsS http://127.0.0.1:8787/health` every 10 s) and
-`restart: unless-stopped`. In Coolify: **New Resource → Docker Compose**, point it at this
-repository and branch, set the compose file path to `docker-compose.coolify.yml`, fill the
-environment variables, then deploy.
+### Reverse proxy and switching an existing project
+
+Forward the entire HTTPS origin to the Cortex host's published port (default `18788`). Preserve
+the paths `/`, `/health`, `/v1/*`, `/mcp` and `/ui/*`, request methods, authentication headers,
+cookies and streaming responses. TLS terminates at your proxy. If it already forwards this port,
+no routing or firewall change is needed. Both services use `restart: unless-stopped`.
+
+1. Keep the **same Coolify resource, Compose project name and volume mappings**. Check the actual
+   `/data` mount before switching; Compose normally prefixes `cortex-v2-data` with the project name.
+   A different project can create a new empty volume. No migration or volume recreation is needed.
+2. Change the Git-backed file path to `deploy/coolify/docker-compose.yml` and keep the existing
+   `CORTEX_*` and Docling settings. For a manual deployment from the repository root, use the
+   existing project name explicitly when switching:
+
+   ```sh
+   export COMPOSE_PROJECT_NAME=your-existing-project
+   docker compose -f deploy/coolify/docker-compose.yml config --quiet
+   docker compose -f deploy/coolify/docker-compose.yml config --services
+   docker compose -f deploy/coolify/docker-compose.yml up -d
+   docker compose -f deploy/coolify/docker-compose.yml ps
+   ```
+
+3. Confirm `cortex` and `docling` are healthy and `/data` uses the original volume. The Cortex
+   healthcheck sends `X-API-Key` every 10 seconds. When authentication is required, set
+   `CORTEX_HEALTH_KEY` to an existing active read key; the variable does not create a key.
+   Check for HTTP 200 directly and through your proxy, then sign in to `/ui`, read `/v1/scopes`
+   and run `tools/list` through your MCP client at `/mcp`.
+
+   ```sh
+   curl -fsS -H "X-API-Key: ${CORTEX_HEALTH_KEY}" "http://127.0.0.1:${CORTEX_PORT_MAPPING:-18788}/health"
+   curl -fsS -H "X-API-Key: ${CORTEX_HEALTH_KEY}" "https://cortex.example.org/health"
+   ```
+
+4. A previous sidecar may remain as an orphan. After verifying the proxy, retire only that old
+   service if the platform did not remove it. Optionally remove unused `TS_AUTHKEY` and
+   `TS_HOSTNAME` settings and the old tailnet device. Preserve the data volumes; do not run
+   `down -v`. To retain tailnet ingress, keep the explicit Tailscale file instead.
 
 ### Bundled Docling sidecar
 
@@ -81,7 +125,7 @@ The compose file starts a second service, `docling`
 and layout analysis of scanned or complex PDFs. Cortex calls it over the compose network at
 `DOCLING_SERVICE_URL`, which this compose file defaults to
 `http://docling:5001/v1/convert/file`. Setting `DOCLING_SERVICE_URL=` (explicit empty) disables
-Docling without editing the compose file: scanned and mixed PDFs then use native extraction plus the
+calls to Docling but still starts the service: scanned and mixed PDFs then use native extraction plus the
 external OCR role (`CORTEX_OCR_*`) when configured. Remove the `docling` service and its
 `DOCLING_SERVICE_URL` line to run daemon-only: text-native extraction still works, and scanned PDFs
 fall back to the image's bundled bounded local OCR (`pdftoppm` + `tesseract -l deu+eng`).
@@ -227,9 +271,9 @@ instead of failing silently.
 
 First run is deliberately open: with zero active API keys in SQLite and `CORTEX_API_KEY`
 unset, the daemon answers unauthenticated local/LAN calls so `/ui` onboarding works. Mint a
-key in **Step 3 → API Keys** (or `POST /v1/keys` with an admin token), then add
-`CORTEX_REQUIRE_API_KEY=on` to the `cortex` service environment in the compose file (the
-shipped file forwards only the variables it lists) and redeploy. From then on every `/v1/*`
+key in **Step 3 → API Keys** (or `POST /v1/keys` with an admin token), then set
+`CORTEX_REQUIRE_API_KEY=on` and `CORTEX_HEALTH_KEY` in the deployment environment and
+redeploy. Both variants above forward these settings. From then on every `/v1/*`
 and `/mcp` call must present `X-API-Key` or `Authorization: Bearer …`, and the key's role
 (`cortex_ro_` / `cortex_in_` / `cortex_rw_` / `cortex_ad_`) plus scope allowlist is enforced
 per request. Presenting any key also enables enforcement for that request, even with the

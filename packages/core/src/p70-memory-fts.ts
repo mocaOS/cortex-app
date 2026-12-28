@@ -1272,6 +1272,7 @@ export class MemoryFtsIndex {
     scopeId: string,
     expression: string,
     limit: number,
+    isEligible?: (id: string) => boolean,
   ): MemoryFtsHit[] | null {
     if (limit <= 0 || expression.trim().length === 0) return [];
     const ast = parseFtsExpression(expression);
@@ -1299,6 +1300,7 @@ export class MemoryFtsIndex {
           forEachEntry((docIndex, rawScore) => {
             if (tombstoned !== undefined && tombstoned.has(docIndex)) return;
             if (this.scopeOfDoc(docIndex) !== scopeId) return;
+            if (isEligible !== undefined && !isEligible(docIds[docIndex] as string)) return;
             kept.push({ docIndex, score: Math.max(0, rawScore) });
           });
           if (kept.length === 0) return [];
@@ -1353,6 +1355,7 @@ export class MemoryFtsIndex {
         forEachEntry((docIndex, rawScore) => {
           if (tombstoned !== undefined && tombstoned.has(docIndex)) return;
           if (this.scopeOfDoc(docIndex) !== scopeId) return;
+          if (isEligible !== undefined && !isEligible(docIds[docIndex] as string)) return;
           const score = Math.max(0, rawScore);
           if (size < limit) {
             heapDoc[size] = docIndex;
@@ -1396,6 +1399,7 @@ export class MemoryFtsIndex {
         for (const [docId, rawScore] of overlayScores) {
           const doc = overlayDocs.get(docId);
           if (doc === undefined || doc.scopeId !== scopeId) continue;
+          if (isEligible !== undefined && !isEligible(docId)) continue;
           const score = Math.max(0, rawScore);
           const prior = merged.get(docId);
           if (prior === undefined || score > prior.score) {
@@ -1440,6 +1444,7 @@ export class MemoryFtsIndex {
     expression: string,
     strictExpression: string | undefined,
     limit: number,
+    isEligible?: (id: string) => boolean,
   ): MemoryFtsHit[] | null {
     const raw = new Map<string, MemoryFtsHit>();
     if (strictExpression !== undefined && strictExpression.trim().length > 0) {
@@ -1447,6 +1452,7 @@ export class MemoryFtsIndex {
         scopeId,
         strictExpression,
         Math.min(60, limit),
+        isEligible,
       );
       if (strictHits === null) return null;
       for (const hit of strictHits) {
@@ -1455,7 +1461,7 @@ export class MemoryFtsIndex {
       }
     }
     if (expression.trim().length > 0) {
-      const broadHits = this.queryExpression(scopeId, expression, limit);
+      const broadHits = this.queryExpression(scopeId, expression, limit, isEligible);
       if (broadHits === null) return null;
       for (const hit of broadHits) {
         const prior = raw.get(hit.id);

@@ -1,12 +1,9 @@
 /**
  * Wave 30 Slice I — living, section-structured Knowledge Pages.
  *
- * Hindsight 2.0's "knowledge pages" are the right *shape* (a page is a bundle
- * of grounded observations with a proof count and a version history) but the
- * wrong mechanism: deleting one source rewrites the whole observation, a page
- * can read another page, and `proof_count` counts live source rows, so retries
- * and sibling agents inflate it. This module keeps the shape and replaces the
- * mechanism with Cortex v2's derivation DAG:
+ * A page groups independently supported sections. Cortex's derivation DAG
+ * tracks which sections need repair and keeps retries and sibling agents
+ * from inflating the support count:
  *
  *  - **Every section is an accountable belief.** A section is persisted through
  *    `engine.assertBelief()` as a `kind: "summary"` belief with
@@ -48,11 +45,13 @@
  *    retries cannot inflate it.
  *
  * All mutations go through the engine's WriteGateway (`recordEvidence` /
- * `assertBelief` / `forget`); this module contains zero raw SQL.
+ * `assertBelief` / `forget`). The one read-side indexed lookup is the
+ * metadata.pageSlug history query in `loadKnowledgePage()`.
  */
 
 import { canonicalize, normalizeClaimValueKey, normalizeValueText, sha256Hex } from "./crypto.ts";
 import type { CortexEngine } from "./engine.ts";
+import type { QuestionView } from "./question-definition.ts";
 import {
   CortexError,
   isEvidenceStatusAlive,
@@ -116,6 +115,8 @@ export interface KnowledgePageSectionInput {
   quotes?: KnowledgePageQuote[];
   /** Render order; defaults to the section's create/delta position. */
   order?: number;
+  /** Section ownership: automated refresh sections are managed; authored ones manual. */
+  origin?: "managed" | "manual";
 }
 
 /** A live section, reconstructed from the accountable belief that persists it. */
@@ -159,6 +160,7 @@ export type PageDeltaOp =
       derivedFromIds: string[];
       quotes: Array<{ evidenceId: string; quote: string }>;
       order?: number;
+      origin?: "managed" | "manual";
     }
   | { op: "remove_section"; sectionKey: string; reason: string }
   | { op: "rename_title"; title: string };
@@ -166,6 +168,8 @@ export type PageDeltaOp =
 export interface PageDeltaOptions {
   /** Used as the retraction reason when an op's own reason is blank. */
   reason?: string;
+  /** Use the deterministic local embedder (model-free auto-refresh). */
+  localOnly?: boolean;
 }
 
 /** One stale section: the section key, why it is stale and the ids responsible. */
@@ -363,11 +367,18 @@ function collectSupport(
     }
     return;
   }
-  const why = readWhy(engine, scopeId, belief.id);
-  if (!why) return;
-  for (const edge of why.derivedFrom) {
-    if (!edge.active) continue;
-    collectSupport(engine, scopeId, edge.parentId, accumulator);
+  // Fall back to the belief's direct indexed derivation edges instead of a
+  // full graph inspection; this keeps page loading bounded beside large scopes.
+  const edges = engine.writeGateway.all<{ parent_id: string }>(
+    `SELECT parent_id FROM derivations
+      WHERE scope_id = ? AND child_id = ? AND parent_type IN ('evidence', 'belief')
+      ORDER BY parent_type, parent_id`,
+    [scopeId, belief.id],
+  );
+  for (const edge of edges) {
+    if (typeof edge.parent_id === "string" && edge.parent_id.length > 0) {
+      collectSupport(engine, scopeId, edge.parent_id, accumulator);
+    }
   }
 }
 
@@ -472,6 +483,7 @@ interface NormalizedSection {
   derivedFromIds: string[];
   quotes: KnowledgePageQuote[];
   order: number;
+  origin: "managed" | "manual";
 }
 
 function requireScope(engine: CortexEngine, scopeId: string): void {
@@ -786,7 +798,10 @@ function normalizeSection(
     quotes.push({ evidenceId: raw.evidenceId, quote });
   }
 
-  return { sectionKey, heading, body, derivedFromIds, quotes, order };
+  return {
+    sectionKey, heading, body, derivedFromIds, quotes, order,
+    origin: input.origin === "managed" ? "managed" : "manual",
+  };
 }
 
 function sameStringSet(a: readonly string[], b: readonly string[]): boolean {
@@ -810,6 +825,7 @@ function sectionMatches(
   if (belief.content !== section.body) return false;
   if (belief.metadata?.["heading"] !== section.heading) return false;
   if (belief.metadata?.["pageOrder"] !== section.order) return false;
+  if ((belief.metadata?.["pageOrigin"] ?? "manual") !== section.origin) return false;
   if (!sameStringSet(sectionParentIds(belief), section.derivedFromIds)) return false;
   return sameStringSet(quoteSignature(structuredQuotes(engine, belief)), quoteSignature(section.quotes));
 }
@@ -820,7 +836,9 @@ function mintSectionBeliefId(
 ): string {
   let nonce = 0;
   while (true) {
-    const id = `bl_${sha256Hex(canonicalize({ ...parts, nonce })).slice(0, 24)}`;
+    const id = nonce === 0
+      ? `bl_${sha256Hex(canonicalize(parts)).slice(0, 24)}`
+      : `bl_${sha256Hex(canonicalize({ ...parts, nonce })).slice(0, 24)}`;
     if (!engine.getBelief(id)) return id;
     nonce += 1;
   }
@@ -849,7 +867,9 @@ async function writeSection(
   page: PageContext,
   section: NormalizedSection,
   existing: BeliefRecord | undefined,
+  localOnly = false,
 ): Promise<SectionWriteResult> {
+  const beliefOptions = localOnly ? { localOnly: true } : undefined;
   const claimKey = sectionClaimKey(page.slug, section.sectionKey);
   const metadata: Record<string, unknown> = {
     pageSlug: page.slug,
@@ -858,6 +878,8 @@ async function writeSection(
     heading: section.heading,
     pageOrder: section.order,
     pageSection: true,
+    pageOrigin: section.origin,
+    pageManaged: section.origin === "managed",
     derivedFromIds: [...section.derivedFromIds],
     ...(section.quotes.length > 0 ? { pageQuotes: section.quotes } : {}),
   };
@@ -888,7 +910,7 @@ async function writeSection(
       quotes: quoteSignature(section.quotes),
       now: engine.now(),
     });
-    const belief = await engine.assertBelief({ ...base, beliefId }, signer);
+    const belief = await engine.assertBelief({ ...base, beliefId }, signer, beliefOptions);
     return { belief, changed: true };
   }
 
@@ -898,11 +920,25 @@ async function writeSection(
     const belief = await engine.assertBelief(
       { ...base, operation: "supersede", validAt },
       signer,
+      beliefOptions,
     );
     return { belief, changed: true };
   }
 
-  const belief = await engine.assertBelief(base, signer);
+  // Explicitly mint a non-colliding id for a fresh section row: republishing
+  // identical text at a fixed clock may otherwise reproduce the deterministic
+  // id of an earlier retracted/superseded section row under the same claim key.
+  const recordedAt = engine.now();
+  const beliefId = mintSectionBeliefId(engine, {
+    scopeId: page.scopeId,
+    kind: "summary",
+    claimKey,
+    content: section.body,
+    derivedFrom: [...section.derivedFromIds].sort(),
+    recordedAt,
+    author: signer.principalId,
+  });
+  const belief = await engine.assertBelief({ ...base, beliefId }, signer, beliefOptions);
   return { belief, changed: true };
 }
 
@@ -955,7 +991,9 @@ async function writePageManifest(
   engine: CortexEngine,
   signer: PrincipalKeypair,
   page: PageContext,
+  localOnly = false,
 ): Promise<number | undefined> {
+  const beliefOptions = localOnly ? { localOnly: true } : undefined;
   const history = engine
     .listBeliefs(page.scopeId, true)
     .filter((belief) => pageSlugOf(belief) === page.slug);
@@ -988,6 +1026,7 @@ async function writePageManifest(
         metadata,
       },
       signer,
+      beliefOptions,
     );
     return version;
   }
@@ -1001,6 +1040,7 @@ async function writePageManifest(
       metadata,
     },
     signer,
+    beliefOptions,
   );
   return version;
 }
@@ -1014,6 +1054,7 @@ export async function createKnowledgePage(
   engine: CortexEngine,
   signer: PrincipalKeypair,
   input: CreateKnowledgePageInput,
+  options?: { localOnly?: boolean },
 ): Promise<KnowledgePage> {
   requireScope(engine, input.scopeId);
   const slug = input.slug.trim();
@@ -1060,10 +1101,10 @@ export async function createKnowledgePage(
 
   const page: PageContext = { scopeId: input.scopeId, slug, title };
   for (const section of sections) {
-    await writeSection(engine, signer, page, section, undefined);
+    await writeSection(engine, signer, page, section, undefined, options?.localOnly === true);
   }
-  await writePageManifest(engine, signer, page);
-  const created = loadKnowledgePage(engine, input.scopeId, slug);
+  await writePageManifest(engine, signer, page, options?.localOnly === true);
+  const created = loadKnowledgePageForPublication(engine, input.scopeId, slug);
   (engine as unknown as { noteKnowledgePageSnapshot?: (page: KnowledgePage) => void })
     .noteKnowledgePageSnapshot?.(created);
   return created;
@@ -1093,6 +1134,108 @@ function sectionFromBelief(
   };
 }
 
+interface PageHistoryRow {
+  id: string;
+  scope_id: string;
+  kind: BeliefRecord["kind"];
+  claim_key: string;
+  content: string;
+  content_hash: string;
+  normalized_content: string;
+  normalized_claim: string;
+  integrity: BeliefRecord["integrity"];
+  standing: BeliefRecord["standing"];
+  author_principal_id: string;
+  owner_principal_id: string;
+  builder_model: string | null;
+  builder_endpoint: string | null;
+  valid_at: number | null;
+  invalid_at: number | null;
+  recorded_at: number;
+  expired_at: number | null;
+  superseded_by: string | null;
+  supersedes_belief_id?: string | null;
+  payload_hash: string;
+  signature: string;
+  seq: number;
+  metadata_json: string | null;
+}
+
+function beliefFromPageHistoryRow(row: PageHistoryRow): BeliefRecord {
+  return {
+    id: row.id,
+    scopeId: row.scope_id,
+    kind: row.kind,
+    claimKey: row.claim_key,
+    content: row.content,
+    contentHash: row.content_hash,
+    normalizedContent: row.normalized_content,
+    normalizedClaim: row.normalized_claim,
+    integrity: row.integrity,
+    standing: row.standing,
+    authorPrincipalId: row.author_principal_id,
+    ownerPrincipalId: row.owner_principal_id,
+    ...(row.builder_model ? { builderModel: row.builder_model } : {}),
+    ...(row.builder_endpoint ? { builderEndpoint: row.builder_endpoint } : {}),
+    ...(row.valid_at !== null ? { validAt: row.valid_at } : {}),
+    ...(row.invalid_at !== null ? { invalidAt: row.invalid_at } : {}),
+    recordedAt: row.recorded_at,
+    ...(row.expired_at !== null ? { expiredAt: row.expired_at } : {}),
+    ...(row.superseded_by ? { supersededBy: row.superseded_by } : {}),
+    ...(row.supersedes_belief_id ? { supersedesBeliefId: row.supersedes_belief_id } : {}),
+    payloadHash: row.payload_hash,
+    signature: row.signature,
+    seq: row.seq,
+    ...(row.metadata_json
+      ? { metadata: JSON.parse(row.metadata_json) as Record<string, unknown> }
+      : {}),
+  };
+}
+
+/**
+ * Page history for one slug, read through the expression index on
+ * `metadata.pageSlug`. This replaces a full-scope `listBeliefs` scan while
+ * returning the same rows: canonical `page:<slug>` beliefs and legacy
+ * metadata-mapped beliefs both carry `metadata.pageSlug`, and the final JS
+ * filter keeps the exact old value semantics (non-string/empty slugs excluded).
+ */
+function loadPageHistory(
+  engine: CortexEngine,
+  scopeId: string,
+  slug: string,
+): BeliefRecord[] {
+  const canonical = pageClaimKey(slug);
+  const sectionPrefix = `${canonical}#`;
+  const sectionUpper = `${sectionPrefix}\uffff`;
+  const metadataSlug =
+    "(CASE WHEN json_valid(metadata_json) THEN json_extract(metadata_json, '$.pageSlug') END)";
+  return engine.writeGateway
+    .all<PageHistoryRow>(
+      `SELECT * FROM beliefs
+        WHERE scope_id = ?
+          AND (
+            ${metadataSlug} = ?
+            OR (
+              ${metadataSlug} IS NULL
+              AND (claim_key = ? OR (claim_key >= ? AND claim_key < ?))
+            )
+          )`,
+      [scopeId, slug, canonical, sectionPrefix, sectionUpper],
+    )
+    .map(beliefFromPageHistoryRow)
+    .filter((belief) => {
+      if (pageSlugOf(belief) === slug) return true;
+      if (pageSlugOf(belief) !== undefined) return false;
+      return belief.claimKey === canonical || belief.claimKey.startsWith(sectionPrefix);
+    })
+    .sort((a, b) => a.seq - b.seq);
+}
+
+interface PublicationPageState {
+  page: KnowledgePage;
+  managedSectionBeliefIds: Set<string>;
+}
+
 /**
  * Reconstruct the live page from Cortex's active beliefs.
  *
@@ -1101,16 +1244,14 @@ function sectionFromBelief(
  * fallback to section metadata, and `proofCount` is recomputed from the live
  * parents (never from a stored number).
  */
-export function loadKnowledgePage(
+function loadKnowledgePagePublicationState(
   engine: CortexEngine,
   scopeId: string,
   slug: string,
-): KnowledgePage {
+): PublicationPageState {
   requireScope(engine, scopeId);
   requireSlug(slug);
-  const history = engine
-    .listBeliefs(scopeId, true)
-    .filter((belief) => pageSlugOf(belief) === slug);
+  const history = loadPageHistory(engine, scopeId, slug);
   if (history.length === 0) {
     throw new CortexError("page.not_found", `page '${slug}' does not exist in scope`, {
       scopeId,
@@ -1129,6 +1270,15 @@ export function loadKnowledgePage(
   const sections = sortedSections(
     [...liveSections.values()].map((belief) => sectionFromBelief(engine, belief)),
   );
+  const managedSectionBeliefIds = new Set<string>();
+  for (const belief of liveSections.values()) {
+    if (
+      belief.metadata?.["pageOrigin"] === "managed" ||
+      belief.metadata?.["pageManaged"] === true
+    ) {
+      managedSectionBeliefIds.add(belief.id);
+    }
+  }
 
   const liveManifest = latestBySeq(live.filter(isPageManifest));
   const liveSectionRows = latestBySeq(live.filter((belief) => sectionKeyOf(belief) !== undefined));
@@ -1144,14 +1294,68 @@ export function loadKnowledgePage(
     recorded.length > 0 ? Math.max(...recorded) : Math.max(...history.map((belief) => belief.recordedAt));
 
   return {
-    pageId: pageIdOf(scopeId, slug),
-    scopeId,
-    slug,
-    title,
-    version: Math.max(1, maxPageVersion(history)),
-    updatedAt,
-    sections,
+    managedSectionBeliefIds,
+    page: {
+      pageId: pageIdOf(scopeId, slug),
+      scopeId,
+      slug,
+      title,
+      version: Math.max(1, maxPageVersion(history)),
+      updatedAt,
+      sections,
+    },
   };
+}
+
+export function loadKnowledgePageForPublication(
+  engine: CortexEngine,
+  scopeId: string,
+  slug: string,
+): KnowledgePage {
+  return loadKnowledgePagePublicationState(engine, scopeId, slug).page;
+}
+
+/**
+ * Public page projection.
+ *
+ * When a maintained question owns this slug, managed sections are exposed only
+ * through the question's authoritative read state: a section is served with
+ * the exact active text from `engine.readQuestion()`, and a withheld,
+ * contested or unknown managed section is omitted so stale stored text is
+ * never returned before repair. Manual sections are left untouched, and a
+ * scope/slug without a question returns the stored page unchanged.
+ */
+export function loadKnowledgePage(
+  engine: CortexEngine,
+  scopeId: string,
+  slug: string,
+): KnowledgePage {
+  const state = loadKnowledgePagePublicationState(engine, scopeId, slug);
+  const page = state.page;
+  let question: QuestionView;
+  try {
+    question = engine.readQuestion(scopeId, slug);
+  } catch (error) {
+    if (error instanceof CortexError && error.code === "question.not_found") return page;
+    throw error;
+  }
+  const active = new Map<string, string>();
+  for (const section of question.sections) {
+    if (section.status === "active" && typeof section.text === "string") {
+      active.set(section.sectionKey, section.text);
+    }
+  }
+  const sections: KnowledgePageSection[] = [];
+  for (const section of page.sections) {
+    if (!state.managedSectionBeliefIds.has(section.beliefId)) {
+      sections.push(section);
+      continue;
+    }
+    const activeText = active.get(section.sectionKey);
+    if (activeText === undefined) continue;
+    sections.push(activeText === section.body ? section : { ...section, body: activeText });
+  }
+  return { ...page, sections: sortedSections(sections) };
 }
 
 // ---------------------------------------------------------------------------
@@ -1309,6 +1513,7 @@ function prepareDelta(
         derivedFromIds: op.derivedFromIds,
         quotes: op.quotes,
         ...(op.order !== undefined ? { order: op.order } : {}),
+        ...(op.origin !== undefined ? { origin: op.origin } : {}),
       },
       order,
     );
@@ -1416,7 +1621,7 @@ export async function applyPageDelta(
 ): Promise<KnowledgePage> {
   requireScope(engine, scopeId);
   requireSlug(slug);
-  let page = loadKnowledgePage(engine, scopeId, slug);
+  let page = loadKnowledgePageForPublication(engine, scopeId, slug);
   const prepared = prepareDelta(engine, scopeId, page, ops);
 
   let title = prepared.title ?? page.title;
@@ -1447,7 +1652,7 @@ export async function applyPageDelta(
         );
       }
     }
-    page = loadKnowledgePage(engine, scopeId, slug);
+    page = loadKnowledgePageForPublication(engine, scopeId, slug);
     changed = true;
   }
 
@@ -1461,14 +1666,15 @@ export async function applyPageDelta(
       { scopeId, slug, title },
       section,
       existingBelief,
+      opts.localOnly === true,
     );
     changed = changed || result.changed;
-    page = loadKnowledgePage(engine, scopeId, slug);
+    page = loadKnowledgePageForPublication(engine, scopeId, slug);
   }
 
   if (changed) {
-    await writePageManifest(engine, signer, { scopeId, slug, title });
-    page = loadKnowledgePage(engine, scopeId, slug);
+    await writePageManifest(engine, signer, { scopeId, slug, title }, opts.localOnly === true);
+    page = loadKnowledgePageForPublication(engine, scopeId, slug);
   }
   (engine as unknown as { noteKnowledgePageSnapshot?: (page: KnowledgePage) => void })
     .noteKnowledgePageSnapshot?.(page);

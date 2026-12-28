@@ -1204,12 +1204,20 @@ paths:
           $ref: "#/components/responses/Error"
     post:
       tags: [Work]
-      summary: Create, claim or submit a work order
+      summary: Create, claim, submit, fail, retry or release a work order
       description: |
         `action` selects the mutation: `create` (requires `kind`, optional
         `operation` JSON), `claim` (atomic lease; a second claimant is refused
-        with `claim_conflict`), or `submit` (runs the operation JSON through the
-        write gateway). `action: list` returns the same shape as GET.
+        with `claim_conflict` and exhausted claims terminalize), `submit`
+        (runs the operation JSON through the write gateway under the live
+        `generation`), `fail` (requires `code`, records retryable 1 s/4 s
+        backoff or terminal failure), `retry` (explicit authorized successor of
+        one terminal failed order, replay-idempotent, `work_order.not_creator`
+        /`work_order.not_failed`/`work_order.effect_conflict` on refusal),
+        `release`, `cancel`, or `list` (same shape as GET). `generation` /
+        `expectedGeneration` / `expected_generation` fence stale callers with
+        `work_order.stale_lease`; snake_case aliases of ids, TTL and failures
+        are accepted.
       operationId: work
       x-mcp-tool: cortex_work
       requestBody:
@@ -6654,12 +6662,17 @@ paths:
       summary: Update a scope policy or ontology
       description: |
         Any subset of `name`, `minDistinctPrincipals`, `minDistinctEvidenceRoots`,
-        `requireHumanApproval`, `allowedModels`, `allowedEndpoints` and
-        `ontology`. The id and kind are fixed. `ontology: null` removes the
-        declared ontology and restores the built-in vocabulary; a supplied
-        ontology is validated before the update and rejected as
-        `invalid_request` with the offending `issues` when it is malformed. The
-        policy change and its audit entry commit in one transaction.
+        `requireHumanApproval`, `allowedModels`, `allowedEndpoints`,
+        `ontology` and `learningProfile`. The id and kind are fixed.
+        `ontology: null` removes the declared ontology and restores the
+        built-in vocabulary; a supplied ontology is validated before the update
+        and rejected as `invalid_request` with the offending `issues` when it
+        is malformed. `learningProfile` (or snake_case `learning_profile`)
+        validates strictly, supports `dryRun`/`dry_run` preview and
+        `expectedRevision`/`expected_revision` compare-and-set (409
+        `scope.revision_conflict` on mismatch), and echoes `learning`,
+        `profile`, `revision`, `changed` and `dry_run`. The policy change and
+        its audit entry commit in one transaction.
       operationId: updateScope
       parameters:
         - $ref: "#/components/parameters/ScopeId"
@@ -6712,6 +6725,8 @@ paths:
                 success: false
                 error: scope scope:team-pricing does not exist
                 code: scope.not_found
+        "409":
+          $ref: "#/components/responses/Conflict"
         "422":
           $ref: "#/components/responses/Unprocessable"
         "500":
@@ -7888,6 +7903,82 @@ paths:
           $ref: "#/components/responses/Error"
         "409":
           $ref: "#/components/responses/Conflict"
+  /v1/continuity/events:
+    post:
+      tags: [Continuity]
+      summary: Stage one consented batch of learning turns
+      description: |
+        Appends 1–32 final learning turns to one concrete scope after the
+        scope's `learningProfile` grants the `stage` purpose and the
+        authenticated human signer supplies explicit `consent: true`. A batch
+        is bounded to 32 events and 64 KiB of admitted content. The response
+        echoes `cursor` plus one per-event receipt (`staged`, `duplicate`,
+        `rejected`, or `revision_required`) with the original `sequence`
+        where supplied. `event_id`/`speaker_id` and snake_case scope fields are
+        accepted aliases of the canonical wire fields.
+      operationId: appendLearningEvents
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/LearningEventsRequest"
+      responses:
+        "200":
+          description: Learning batch append result with contiguous cursor and receipts.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/LearningEventsEnvelope"
+        "400":
+          $ref: "#/components/responses/Error"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Error"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/Conflict"
+  /v1/continuity/promote:
+    post:
+      tags: [Continuity]
+      summary: Promote one staged learning event to evidence and work
+      description: |
+        Explicitly promotes one staged learning turn using its exact
+        `scopeId`, `sessionId`, `eventId`, `revision` and `consent: true`.
+        Revalidates purpose, continuity grant, consent, TTL and source
+        liveness, then returns one opaque `evidenceId` and one coalesced
+        consolidation `workOrderId`. Repeating the identical promotion
+        replays the original references with `duplicate: true`; a stale
+        revision returns `409 learning.revision_conflict`, and a conflicting
+        effect returns `409 work_order.effect_conflict`. Snake_case aliases
+        (`scope_id`, `session_id`, `event_id`, `expected_revision`) are
+        accepted.
+      operationId: promoteLearningEvent
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/LearningPromotionRequest"
+      responses:
+        "200":
+          description: Promotion references and duplicate replay indicator.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/LearningPromotionEnvelope"
+        "400":
+          $ref: "#/components/responses/Error"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Error"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/Conflict"
   /v1/continuity/grants:
     get:
       tags: [Continuity]
@@ -8689,6 +8780,23 @@ components:
             - work_order.invalid
             - work_order.already_claimed
             - work_order.not_lease_owner
+            - work_order.not_found
+            - work_order.not_creator
+            - work_order.not_failed
+            - work_order.stale_lease
+            - work_order.effect_conflict
+            - work_order.attempts_exhausted
+            - work_order.exhausted
+            - learning.invalid
+            - learning.invalid_envelope
+            - learning.consent_required
+            - learning.grant_missing
+            - learning.purpose_denied
+            - learning.revision_conflict
+            - learning.expired
+            - learning.event_not_found
+            - learning.forgotten
+            - scope.revision_conflict
             - sync.invalid_bundle
             - sync.invalid_signature
             - quote_not_found
@@ -8962,12 +9070,21 @@ components:
         deadlineAt:
           type: integer
           description: Absolute UTC-ms deadline propagated unchanged.
+        deadline_at:
+          type: integer
+          description: snake_case alias of `deadlineAt`.
         projectId:
           type: string
           description: Opaque ownership/project id (default `cortex:local`).
+        project_id:
+          type: string
+          description: snake_case alias of `projectId`.
         ambiguousSubject:
           type: boolean
           description: Caller assertion of subject ambiguity.
+        ambiguous_subject:
+          type: boolean
+          description: snake_case alias of `ambiguousSubject`.
         aliases:
           type: object
           additionalProperties:
@@ -8979,6 +9096,12 @@ components:
           items:
             type: string
           description: Narrowing evidence-id filter; never grants scope.
+        allowed_evidence_ids:
+          type: array
+          maxItems: 40
+          items:
+            type: string
+          description: snake_case alias of `allowedEvidenceIds`.
         policies:
           type: array
           items:
@@ -8992,14 +9115,19 @@ components:
           items:
             type: object
             additionalProperties: true
-      additionalProperties: true
+        simulation:
+          type: boolean
+          description: Explicit caller simulation marks the result non-authoritative.
+      additionalProperties: false
     ResolutionRequest:
       type: object
       description: |
         Opt-in `cortex/resolution@1` request extension on `RecallRequest`.
         `subject` is an exact registry identity or unambiguous authorized alias;
         `setting` is the versioned local-policy setting key. Snake_case aliases
-        (`deadline_at`, `project_id`, `ambiguous_subject`) are accepted.
+        (`deadline_at`, `project_id`, `ambiguous_subject`) are accepted; top-level
+        caller overrides (`policies`, `coverage`, `registers`, `simulation`) are
+        sanitized and stamped as non-authoritative when supplied.
       required: [subject, setting]
       properties:
         subject:
@@ -9031,6 +9159,23 @@ components:
           type: object
           additionalProperties:
             type: string
+        policies:
+          type: array
+          items:
+            type: object
+            additionalProperties: true
+          description: Caller-supplied overrides stripped and stamped non-authoritative in authoritative mode.
+        coverage:
+          type: object
+          additionalProperties: true
+        registers:
+          type: array
+          items:
+            type: object
+            additionalProperties: true
+        simulation:
+          type: boolean
+          description: Explicit caller simulation marks the result non-authoritative.
       additionalProperties: false
     SourceRef:
       type: object
@@ -9141,6 +9286,44 @@ components:
         instruction:
           type: boolean
           const: false
+        authoritative:
+          type: boolean
+          description: Wave 57 stamped ingress provenance; present only on stamped resolution results.
+        provenance:
+          type: string
+          enum: [authoritative, caller_simulation]
+        mode:
+          type: string
+          enum: [authoritative, simulation]
+        simulation:
+          type: boolean
+          description: Present (true) only when caller overrides made the result non-authoritative.
+      additionalProperties: false
+    ResolutionDiagnostics:
+      type: object
+      description: Content-free ingress sanitization diagnostics stamped on resolution results.
+      required: [mode, simulation, authoritative, provenance, strippedOverrides, simulationOverrides]
+      properties:
+        mode:
+          type: string
+          enum: [authoritative, simulation]
+        simulation:
+          type: boolean
+        authoritative:
+          type: boolean
+        provenance:
+          type: string
+          enum: [authoritative, caller_simulation]
+        strippedOverrides:
+          type: array
+          items:
+            type: string
+        simulationOverrides:
+          type: array
+          items:
+            type: string
+        ingress:
+          type: string
       additionalProperties: false
     ResolutionCapability:
       type: object
@@ -9227,13 +9410,170 @@ components:
           type: boolean
           const: true
       additionalProperties: false
+    RecallTimestamp:
+      description: |
+        Epoch-millisecond number or ISO-8601 date-time string accepted at the
+        REST ingress; core normalizes both to UTC milliseconds. Booleans,
+        fractions and unparsable strings reject with `400 invalid_request`.
+      oneOf:
+        - type: number
+        - type: string
+          format: date-time
+    RecallEventInterval:
+      type: object
+      description: |
+        Half-open `[start, end)` event occurrence interval over `validAt`.
+        `startAt`/`start_at` and `endAt`/`end_at` are accepted aliases for
+        `start` and `end`; disagreement between aliases rejects.
+      required: [start, end]
+      properties:
+        start:
+          $ref: "#/components/schemas/RecallTimestamp"
+        end:
+          $ref: "#/components/schemas/RecallTimestamp"
+        startAt:
+          $ref: "#/components/schemas/RecallTimestamp"
+        start_at:
+          $ref: "#/components/schemas/RecallTimestamp"
+        endAt:
+          $ref: "#/components/schemas/RecallTimestamp"
+        end_at:
+          $ref: "#/components/schemas/RecallTimestamp"
+      additionalProperties: false
+    LabelPredicate:
+      type: object
+      required: [key, value]
+      properties:
+        key:
+          type: string
+          minLength: 1
+          maxLength: 64
+          pattern: "^[A-Za-z][A-Za-z0-9_.-]{0,63}$"
+        value:
+          type: string
+          minLength: 1
+          maxLength: 256
+      additionalProperties: false
+    LabelGroup:
+      description: |
+        One `all` / `any` / `none` metadata-label group. Either a non-empty
+        `{ key: value }` map or the equivalent ordered `{ key, value }`
+        predicate list; both normalize to the map form. Across all groups at
+        most 16 predicates are allowed, and contradictory groups reject.
+      oneOf:
+        - type: object
+          minProperties: 1
+          maxProperties: 16
+          propertyNames:
+            pattern: "^[A-Za-z][A-Za-z0-9_.-]{0,63}$"
+          additionalProperties:
+            type: string
+            minLength: 1
+            maxLength: 256
+        - type: array
+          minItems: 1
+          maxItems: 16
+          items:
+            $ref: "#/components/schemas/LabelPredicate"
+    LabelFilter:
+      type: object
+      description: |
+        Bounded exact metadata-label selector (`all` ANDed, `any` at least
+        one, `none` excluded). Selection, never authorization.
+      properties:
+        all:
+          $ref: "#/components/schemas/LabelGroup"
+        any:
+          $ref: "#/components/schemas/LabelGroup"
+        none:
+          $ref: "#/components/schemas/LabelGroup"
+      additionalProperties: false
+    RecallRestrictionField:
+      type: string
+      enum:
+        - asOfRecorded
+        - pageSlug
+        - referenceTime
+        - timeZone
+        - eventInterval
+        - labels
+        - sourceContextTokens
+    RecallRestrictionReceipt:
+      type: object
+      description: |
+        Applied-restriction receipt stamped on a restricted recall response.
+        Every requested restriction field must be named in `fields`; clients
+        fail closed with `recall.unsupported` when the receipt is missing or
+        incomplete. Omitting the receipt is byte-identical for unrestricted
+        legacy recall.
+      required: [schema, fields]
+      properties:
+        schema:
+          type: string
+          const: cortex/recall-restrictions@1
+        fields:
+          type: array
+          minItems: 1
+          uniqueItems: true
+          items:
+            $ref: "#/components/schemas/RecallRestrictionField"
+      additionalProperties: false
+    RecallTimeInterpretation:
+      type: object
+      description: |
+        Additive interpretation of the single bound request clock. Present only
+        when an explicit time option or relative temporal window resolved.
+      required: [referenceTime, timeZone, anchorSource]
+      properties:
+        referenceTime:
+          type: integer
+          description: Bound UTC-ms instant (explicit referenceTime, else asOfValid, else request start).
+        timeZone:
+          type: string
+          description: Validated IANA time zone.
+        anchorSource:
+          type: string
+          enum: [referenceTime, asOfValid, requestNow]
+        eventInterval:
+          type: object
+          required: [start, end]
+          properties:
+            start:
+              type: integer
+            end:
+              type: integer
+          additionalProperties: false
+        relativeWindow:
+          type: object
+          required: [start, end]
+          properties:
+            start:
+              type: integer
+            end:
+              type: integer
+          additionalProperties: false
+      additionalProperties: false
     RecallRequest:
       type: object
       description: |
         Body for `POST /v1/recall`. Snake_case aliases (`max_tokens`,
         `min_standing`, `include_history`, `as_of_valid`, `as_of_recorded`,
-        `router_tau`, `evidence_budget`, `conformal_alpha`, `record_trace`,
-        `use_decomposer`, `scope_id`, `scope_ids`) are accepted.
+        `page_slug`, `reference_time`, `time_zone`, `event_interval`,
+        `source_context_tokens`, `router_tau`, `evidence_budget`,
+        `conformal_alpha`, `record_trace`, `use_decomposer`, `scope_id`,
+        `scope_ids`) are accepted.
+
+        **Seven additive read restrictions.** `asOfRecorded`, `pageSlug`,
+        `referenceTime`, `timeZone`, `eventInterval`, `labels` and
+        `sourceContextTokens` are normalized once at ingress treating
+        camelCase and snake_case spellings as the same field; conflicting
+        duplicates, malformed limits, unknown time zones and invalid intervals
+        reject with `400 invalid_request` before selection, including when the
+        authorized scope set is empty. Every applied restriction is
+        acknowledged on the response in `recallRestrictions.fields`; omitted
+        restrictions leave the legacy response byte-identical. `asOfValid`
+        (with legacy `asOf` / `as_of_valid` / `as_of` aliases) remains the
+        independent valid-time cut.
 
         Recall reads one scope, a subset of scopes, or every authorized scope.
         A single concrete `scope` executes the byte-identical single-scope
@@ -9268,33 +9608,115 @@ components:
           minimum: 1
           maximum: 100
           default: 8
-          description: Maximum fused results to return (MCP clamps to 50).
+          description: Maximum fused results to return (MCP clamps to 50). `limit` is accepted as an alias.
+        limit:
+          type: integer
+          minimum: 1
+          maximum: 100
+          description: Alias of `k`.
         maxTokens:
           type: integer
           minimum: 1
           default: 2000
           description: Context budget for `fencedContext`.
+        max_tokens:
+          type: integer
+          minimum: 1
+          description: snake_case alias of `maxTokens`.
         minStanding:
           $ref: "#/components/schemas/Standing"
           description: Lowest standing to include.
+        min_standing:
+          $ref: "#/components/schemas/Standing"
+          description: snake_case alias of `minStanding`.
         includeHistory:
           type: boolean
           default: false
           description: Include superseded and retracted beliefs.
+        include_history:
+          type: boolean
+          description: snake_case alias of `includeHistory`.
         asOf:
-          type: [string, "null"]
-          format: date-time
-          description: Valid-time cut (`asOfValid` accepted). Explicit as-of never silently falls back to "now".
+          description: Valid-time cut — string/epoch-ms accepted; `asOfValid` and `as_of_valid`/`as_of` are accepted aliases. Explicit as-of never silently falls back to "now".
+          oneOf:
+            - $ref: "#/components/schemas/RecallTimestamp"
+            - type: "null"
+        asOfValid:
+          description: Valid-time cut independently of the seven restriction fields; string/epoch-ms accepted (aliases `as_of_valid`, `as_of`, `asOf`). Conflicting aliases reject.
+          oneOf:
+            - $ref: "#/components/schemas/RecallTimestamp"
+            - type: "null"
+        as_of_valid:
+          description: snake_case alias of `asOfValid`.
+          oneOf:
+            - $ref: "#/components/schemas/RecallTimestamp"
+            - type: "null"
+        as_of:
+          description: Legacy snake_case alias of `asOfValid`.
+          oneOf:
+            - $ref: "#/components/schemas/RecallTimestamp"
+            - type: "null"
         asOfRecorded:
-          type: [string, "null"]
-          format: date-time
-          description: Recorded-time cut — what the store knew then.
+          description: Recorded-time cut — what the store knew then; one of the seven applied restriction fields. String/epoch-ms accepted.
+          oneOf:
+            - $ref: "#/components/schemas/RecallTimestamp"
+            - type: "null"
+        as_of_recorded:
+          description: snake_case alias of `asOfRecorded`.
+          oneOf:
+            - $ref: "#/components/schemas/RecallTimestamp"
+            - type: "null"
+        pageSlug:
+          type: string
+          minLength: 1
+          description: Explicit living-page slug selector; echoed in the applied-restriction receipt when supplied.
+        page_slug:
+          type: string
+          minLength: 1
+          description: snake_case alias of `pageSlug`.
+        referenceTime:
+          description: Explicit request-time anchor for relative temporal interpretation; string/epoch-ms accepted.
+          $ref: "#/components/schemas/RecallTimestamp"
+        reference_time:
+          description: snake_case alias of `referenceTime`.
+          $ref: "#/components/schemas/RecallTimestamp"
+        timeZone:
+          type: string
+          minLength: 1
+          description: Validated IANA time zone echoed for time interpretation; unknown zones reject with `400 invalid_request`.
+        time_zone:
+          type: string
+          minLength: 1
+          description: snake_case alias of `timeZone`.
+        eventInterval:
+          $ref: "#/components/schemas/RecallEventInterval"
+          description: Half-open `[start, end)` event occurrence interval over `validAt`.
+        event_interval:
+          $ref: "#/components/schemas/RecallEventInterval"
+          description: snake_case alias of `eventInterval`.
+        labels:
+          $ref: "#/components/schemas/LabelFilter"
+          description: Bounded exact metadata-label selector (`all`/`any`/`none`, at most 16 predicates).
+        sourceContextTokens:
+          type: integer
+          minimum: 1
+          description: Sublimit in tokens for recall side fields inside `maxTokens`.
+        source_context_tokens:
+          type: integer
+          minimum: 1
+          description: snake_case alias of `sourceContextTokens`.
         embedderId:
           type: string
           description: Pin the embedder; a mismatch is refused with `embedder_mismatch`.
+        embedder_id:
+          type: string
+          description: snake_case alias of `embedderId`.
         minRelevance:
           type: number
           description: Fused-relevance floor; below it recall abstains honestly.
+        min_relevance:
+          type: number
+          description: snake_case alias of `minRelevance`.
         rerank:
           type: boolean
           default: false
@@ -9348,6 +9770,9 @@ components:
             synonym leg). An explicit boolean wins; when omitted the daemon uses
             the decomposer only if the ingest role is configured, so a Tier 0/1
             daemon never consults a model.
+        use_decomposer:
+          type: boolean
+          description: snake_case alias of `useDecomposer`.
         routerTau:
           type: number
           minimum: 0
@@ -9355,6 +9780,10 @@ components:
             Confidence-router threshold τ. `0` disables escalation (always
             the fast leg); omitted keeps the daemon default (`/health` reports it
             as `router.defaultTau`). A negative value is ignored, not refused.
+        router_tau:
+          type: number
+          minimum: 0
+          description: snake_case alias of `routerTau`.
         evidenceBudget:
           type: integer
           minimum: 1
@@ -9362,6 +9791,10 @@ components:
             Explicit evidence-set budget. Must be a positive integer;
             clamped by `k` and the engine's maximum, and a non-integer or
             non-positive value falls back to the engine default.
+        evidence_budget:
+          type: integer
+          minimum: 1
+          description: snake_case alias of `evidenceBudget`.
         conformalAlpha:
           type: number
           exclusiveMinimum: 0
@@ -9369,6 +9802,11 @@ components:
           description: |
             Conformal (CHASE) significance level α (default `0.20`). Values
             outside `(0, 1)` are ignored so the engine default applies.
+        conformal_alpha:
+          type: number
+          exclusiveMinimum: 0
+          exclusiveMaximum: 1
+          description: snake_case alias of `conformalAlpha`.
         recordTrace:
           type: boolean
           default: false
@@ -9376,6 +9814,9 @@ components:
             Opt-in: persist one `traversal_traces` row for this recall so
             the router/traversal telemetry in `stats` can be audited later. Off by
             default to keep the hot path write-free.
+        record_trace:
+          type: boolean
+          description: snake_case alias of `recordTrace`.
         scopes:
           $ref: "#/components/schemas/ScopeIdOrWildcardList"
           description: |
@@ -9395,10 +9836,28 @@ components:
           type: boolean
           default: false
           description: When true, return only verified evidence items (omitting belief items).
+        evidence_only:
+          type: boolean
+          description: snake_case alias of `evidenceOnly`.
         includeNeighbors:
           type: boolean
           default: false
           description: "Opt-in: include adjacent sibling passages from the same document with verified locators inside the token budget."
+        include_neighbors:
+          type: boolean
+          description: snake_case alias of `includeNeighbors`.
+        includeEvidence:
+          type: boolean
+          description: Honest view filter dropping evidence items; `include_evidence` is accepted.
+        include_evidence:
+          type: boolean
+          description: snake_case alias of `includeEvidence`.
+        includeBeliefs:
+          type: boolean
+          description: Honest view filter dropping belief items; `include_beliefs` is accepted.
+        include_beliefs:
+          type: boolean
+          description: snake_case alias of `includeBeliefs`.
         explain:
           type: boolean
           default: false
@@ -9415,6 +9874,19 @@ components:
           type: integer
           minimum: 1
           description: Optional end-to-end monotonic deadline in milliseconds; overrun degrades honestly without serving stale data.
+        deadline_ms:
+          type: integer
+          minimum: 1
+          description: snake_case alias of `deadlineMs`.
+        lazyEnrichOnEscalation:
+          type: boolean
+          description: Opt-in lazy Tier D enqueue when the confidence router escalates; `lazy_enrich_on_escalation` accepted.
+        lazy_enrich_on_escalation:
+          type: boolean
+          description: snake_case alias of `lazyEnrichOnEscalation`.
+        source_prefix:
+          type: string
+          description: snake_case alias of `sourcePrefix`.
       additionalProperties: false
     RecallCitation:
       type: object
@@ -9495,6 +9967,16 @@ components:
           type: array
           items:
             type: string
+        locator:
+          type: object
+          additionalProperties: true
+          description: Optional structured source coordinates for this item's evidence.
+        neighbors:
+          type: array
+          description: Optional adjacent sibling passage contexts with verified locators.
+          items:
+            type: object
+            additionalProperties: true
       additionalProperties: false
     RecallStats:
       type: object
@@ -9765,6 +10247,33 @@ components:
             $ref: "#/components/schemas/RecallGateRule"
         sufficiency:
           $ref: "#/components/schemas/RecallSufficiencyDiagnostic"
+        clarificationNeeded:
+          type: ["object", "null"]
+          additionalProperties: true
+          description: Structured disambiguation guidance, or null when none.
+        defaultSufficiency:
+          type: object
+          additionalProperties: true
+          description: Content-free default sufficiency evaluation diagnostic when it ran.
+        stageTrace:
+          type: object
+          additionalProperties: true
+          description: Bounded content-free retrieval stage trace when requested.
+        pprSkipped:
+          type: string
+          description: Typed reason when personalized PageRank was skipped for a sparse graph.
+        qfsrDecision:
+          type: object
+          additionalProperties: true
+          description: Bounded question-conditioned facet sufficiency router decision.
+        adaptiveRouting:
+          type: object
+          additionalProperties: true
+          description: Truthful adaptive-routing diagnostics when requested.
+        optionalSufficiencyVerification:
+          type: object
+          additionalProperties: true
+          description: Opt-in lossless sufficiency-verifier diagnostic when requested.
       additionalProperties: false
     RecallPhaseStats:
       type: object
@@ -9836,6 +10345,9 @@ components:
         embedCacheHit:
           type: boolean
           description: True when the query embedding was served from the bounded LRU instead of the embedder.
+        pprSkipped:
+          type: string
+          description: Typed reason when personalized PageRank was skipped for a sparse graph.
         rerankCacheHits:
           type: integer
           minimum: 0
@@ -9994,6 +10506,14 @@ components:
           $ref: "#/components/schemas/RecallStats"
         explanation:
           $ref: "#/components/schemas/RecallExplanation"
+        stageTrace:
+          type: object
+          description: Additive content-free retrieval stage trace when explain/recordTrace ran.
+          additionalProperties: true
+        defaultSufficiency:
+          type: object
+          description: Additive default packed-sufficiency diagnostic when it ran.
+          additionalProperties: true
         abstentionReason:
           type: string
           description: Bounded finite reason code present when `status` is `nothing_known`.
@@ -10038,6 +10558,114 @@ components:
           description: Additive visible admitted candidate-pool evidence ids.
         resolutionTelemetry:
           $ref: "#/components/schemas/ResolutionFetchTelemetry"
+        reachability:
+          type: string
+          enum: [connected, daemon_unreachable, auth_denied, empty_scope]
+          description: Additive proof projection present on proof-bearing, partial/filtered or empty-scope recalls.
+        recallStatus:
+          type: string
+          enum: [ok, nothing_known, partial, error]
+          description: Additive proof projection of the recall outcome.
+        itemCount:
+          type: integer
+          minimum: 0
+          description: Additive proof projection count of returned items.
+        verifiedQuoteCount:
+          type: integer
+          minimum: 0
+          description: Additive proof projection count of byte-verified quotes.
+        authoritative:
+          type: boolean
+          description: Wave 57 ingress provenance stamp; present only when resolution ran.
+        provenance:
+          type: string
+          enum: [authoritative, caller_simulation]
+          description: Present only when resolution ran.
+        mode:
+          type: string
+          enum: [authoritative, simulation]
+          description: Present only when resolution ran.
+        diagnostics:
+          $ref: "#/components/schemas/ResolutionDiagnostics"
+        simulation:
+          type: object
+          description: Present only for caller-simulated resolution; always non-authoritative.
+          required: [nonAuthoritative, provenance, callerOverrides]
+          properties:
+            nonAuthoritative:
+              type: boolean
+              const: true
+            provenance:
+              type: string
+              const: caller_simulation
+            callerOverrides:
+              type: array
+              items:
+                type: string
+          additionalProperties: false
+        clarificationNeeded:
+          description: Structured disambiguation clarification, or null when none.
+          oneOf:
+            - type: object
+              additionalProperties: true
+            - type: "null"
+        livingBlocks:
+          description: Living-page recall projection, or null when none.
+          oneOf:
+            - type: object
+              additionalProperties: true
+            - type: "null"
+        sourceFilters:
+          type: object
+          description: Parsed include/exclude source-prefix lists echoed when a list form was used.
+          required: [include, exclude]
+          properties:
+            include:
+              type: array
+              items:
+                type: string
+            exclude:
+              type: array
+              items:
+                type: string
+          additionalProperties: false
+        partial:
+          type: boolean
+          description: Present (true) when the answer is partial for an additive projection.
+        recallRestrictions:
+          $ref: "#/components/schemas/RecallRestrictionReceipt"
+          description: Present only when at least one of the seven read restrictions was requested and applied.
+        timeInterpretation:
+          $ref: "#/components/schemas/RecallTimeInterpretation"
+          description: Present only when an explicit time option or relative query window resolved.
+        degraded:
+          type: boolean
+          const: true
+          description: Present (true) when a deadline expired or the caller aborted.
+        incompleteReason:
+          type: string
+          enum: [deadline_exceeded, aborted]
+        queueWaitMs:
+          type: number
+          minimum: 0
+        stagesCompleted:
+          type: array
+          items:
+            type: string
+            enum: [candidate, rerank, graph, verify]
+        verifyReserveMs:
+          type: number
+          minimum: 0
+        verifyProtected:
+          type: boolean
+          const: true
+        servedStale:
+          type: boolean
+          const: false
+        deadline:
+          type: object
+          description: Typed honest degradation details when a deadline expired or the caller aborted.
+          additionalProperties: true
       additionalProperties: false
     AssertRequest:
       type: object
@@ -10718,11 +11346,11 @@ components:
           type: string
         kind:
           type: string
-          description: Free string; the CLI/engine emit `compile`, `repair`, `rebuild_summary`, `verify`, `review`, `review_poison`, `handoff`.
+          description: Free string; the CLI/engine emit `compile`, `repair`, `rebuild_summary`, `verify`, `review`, `review_poison`, `handoff`, `learning.consolidate`.
         operation:
           type: object
           additionalProperties: true
-          description: Operation JSON (added/merged/superseded entries with exact prior text).
+          description: Operation JSON (added/merged/superseded entries with exact prior text; retry successors also carry `retryOf` naming the terminal parent).
         status:
           $ref: "#/components/schemas/WorkOrderStatus"
         createdBy:
@@ -10738,16 +11366,54 @@ components:
           additionalProperties: true
         updatedAt:
           type: integer
+        generation:
+          type: integer
+          minimum: 0
+          description: Durable lease-fencing generation advanced atomically on every claim/reclaim.
+        attempt:
+          type: integer
+          minimum: 0
+          description: Claim attempt count (bounded at 3 before terminal exhaustion).
+        nextEligibleAt:
+          type: integer
+          minimum: 0
+          description: Earliest retry instant after a retryable failure (1 s then 4 s backoff); 0 when immediately eligible.
+        failureCode:
+          type: string
+          description: Stable failure code for failed orders (for example `work_order.attempts_exhausted`, `work_order.exhausted`, or the caller-supplied code).
+        inputRevision:
+          type: string
+          description: Optional input revision copied onto a retry successor.
+        effectKey:
+          type: string
+          description: Scoped effect identity published with a completed submission; reused across retries.
       additionalProperties: false
     WorkOp:
       type: object
-      description: Body for `POST /v1/work`.
+      description: |
+        Body for `POST /v1/work`. `action` selects `create`, `list`, `claim`,
+        `submit`, `retry`, `release`, `cancel` or `fail` (`op` is accepted as
+        an alias of `action`). Claimed transitions may carry
+        `generation`/`expectedGeneration`/`expected_generation` to fence a
+        stale caller; mismatch rejects with `work_order.stale_lease`. `retry`
+        links one deterministic successor (`operation.retryOf`) to a terminal
+        failed order; only the original creator may retry and replaying it is
+        idempotent. `fail` requires `code` and records retryable vs terminal
+        failure (`work_order.effect_conflict` on payload conflict).
       required: [action]
       properties:
         action:
           type: string
-          enum: [create, list, claim, submit]
+          enum: [create, list, claim, submit, retry, release, cancel, fail]
+        op:
+          type: string
+          enum: [create, list, claim, submit, retry, release, cancel, fail]
+          description: Alias of `action`.
         scope:
+          type: string
+        scopeId:
+          type: string
+        scope_id:
           type: string
         kind:
           type: string
@@ -10757,15 +11423,57 @@ components:
           additionalProperties: true
         workOrderId:
           type: string
-          description: Required for `claim` and `submit` (`work_order_id`/`id` accepted).
+          description: Required for `claim`, `submit`, `retry`, `release`, `cancel` and `fail` (`work_order_id`/`id` accepted).
+        work_order_id:
+          type: string
+          description: snake_case alias of `workOrderId`.
+        id:
+          type: string
+          description: Alias of `workOrderId`.
         ttlMs:
           type: integer
           minimum: 1000
           description: Lease duration for `claim` (minimum 1000 ms).
+        ttl_ms:
+          type: integer
+          minimum: 1000
+          description: snake_case alias of `ttlMs`.
+        generation:
+          type: integer
+          minimum: 0
+          description: Expected live lease generation for submit/release/cancel/fail.
+        expectedGeneration:
+          type: integer
+          minimum: 0
+          description: Alias of `generation`.
+        expected_generation:
+          type: integer
+          minimum: 0
+          description: snake_case alias of `expectedGeneration`.
+        code:
+          type: string
+          minLength: 1
+          description: Required failure code for `fail`.
+        failureCode:
+          type: string
+          minLength: 1
+          description: Alias of `code`.
+        failure_code:
+          type: string
+          minLength: 1
+          description: snake_case alias of `failureCode`.
+        retryable:
+          type: boolean
+          default: false
+          description: For `fail`; true reopens the order after 1 s/4 s backoff while attempts remain.
         result:
           type: object
           additionalProperties: true
           description: Submission payload for `submit` (`output` accepted).
+        output:
+          type: object
+          additionalProperties: true
+          description: Alias of `result` for `submit`.
       additionalProperties: false
     WorkListResult:
       type: object
@@ -10830,6 +11538,9 @@ components:
           type: string
         ontology:
           $ref: "#/components/schemas/ScopeOntology"
+        learningProfile:
+          $ref: "#/components/schemas/LearningProfile"
+          description: Present when the scope has an explicit learning profile.
       additionalProperties: false
     ScopeListResult:
       type: object
@@ -16419,10 +17130,33 @@ components:
           const: true
         scope:
           $ref: "#/components/schemas/Scope"
+        learning:
+          $ref: "#/components/schemas/LearningProfileState"
+          description: Present when the request configured/read a `learningProfile`.
+        profile:
+          $ref: "#/components/schemas/LearningProfile"
+          description: Convenience echo of `learning.profile`.
+        revision:
+          type: string
+          description: Convenience echo of `learning.revision`.
+        changed:
+          type: boolean
+          description: Convenience echo of `learning.changed`.
+        dry_run:
+          type: boolean
+          description: Convenience echo of `learning.dryRun` for a profile preview/apply.
       additionalProperties: false
     ScopePatch:
       type: object
-      description: Body for `PATCH /v1/scopes/{id}`. The id and kind are fixed.
+      description: |
+        Body for `PATCH /v1/scopes/{id}`. The id and kind are fixed. Any subset
+        of scope-policy fields may be updated. Supplying `learningProfile` (or
+        `learning_profile`) configures the scope learning profile with an
+        optional `expectedRevision`/`expected_revision` compare-and-set and
+        `dryRun`/`dry_run` preview; a stale revision returns `409
+        scope.revision_conflict`, and when only the profile is configured the
+        response also echoes `learning`, `profile`, `revision`, `changed` and
+        `dry_run`.
       properties:
         name:
           type: string
@@ -16451,6 +17185,24 @@ components:
             A complete `ScopeOntology` replaces the declared vocabulary;
             `null` removes it and restores the built-in one. Omitted leaves it
             untouched.
+        learningProfile:
+          $ref: "#/components/schemas/LearningProfile"
+          description: Complete learning profile value; omitted leaves it untouched.
+        learning_profile:
+          $ref: "#/components/schemas/LearningProfile"
+          description: snake_case alias of `learningProfile`.
+        dryRun:
+          type: boolean
+          description: Preview a learning-profile change without writing.
+        dry_run:
+          type: boolean
+          description: snake_case alias of `dryRun`.
+        expectedRevision:
+          type: string
+          description: Compare-and-set revision for the learning profile.
+        expected_revision:
+          type: string
+          description: snake_case alias of `expectedRevision`.
       additionalProperties: false
     EnrichAbortRequest:
       type: object
@@ -17246,6 +17998,262 @@ components:
           description: Why nothing was delivered, when `delivered` is false.
         delivery:
           $ref: "#/components/schemas/WebhookDeliveryResult"
+      additionalProperties: false
+    LearningProfile:
+      type: object
+      description: |
+        Scope learning profile (`cortex/learning-profile@1`). Strict: unknown or
+        grant-bearing fields reject, purposes are canonicalized and ttlMs is
+        bounded to 1000..2592000000 ms.
+      required: [purposes, ttlMs, privacy]
+      properties:
+        purposes:
+          type: array
+          uniqueItems: true
+          items:
+            type: string
+            enum: [stage, promote, outcome, share, inference]
+        ttlMs:
+          type: integer
+          minimum: 1000
+          maximum: 2592000000
+        privacy:
+          type: string
+          enum: [reject, minimize]
+      additionalProperties: false
+    LearningEvent:
+      type: object
+      description: |
+        One learning turn in a consented batch. `event_id`/`speaker_id` are
+        accepted as snake_case aliases at the wire ingress and normalized
+        before strict envelope validation.
+      required: [eventId, sequence, role, content, timestamp, final]
+      properties:
+        eventId:
+          type: string
+          minLength: 1
+          maxLength: 256
+        event_id:
+          type: string
+          minLength: 1
+          maxLength: 256
+          description: snake_case alias of `eventId`.
+        sequence:
+          type: integer
+          minimum: 1
+        role:
+          type: string
+          enum: [user, assistant, tool, unknown]
+        content:
+          type: string
+        timestamp:
+          type: integer
+          minimum: 0
+          description: UTC milliseconds.
+        final:
+          type: boolean
+          description: Only final turns are admitted; an incomplete turn stops the batch.
+        speakerId:
+          type: string
+          minLength: 1
+          maxLength: 256
+        speaker_id:
+          type: string
+          minLength: 1
+          maxLength: 256
+          description: snake_case alias of `speakerId`.
+      additionalProperties: false
+    LearningEventsRequest:
+      type: object
+      description: |
+        Body for `POST /v1/continuity/events`. Requires a current `stage`
+        purpose on the scope profile, explicit true consent, a human signer and
+        1–32 events within 64 KiB of admitted content. `purpose` may only be
+        `"stage"`.
+      required: [scopeId, sessionId, consent, events]
+      properties:
+        scopeId:
+          type: string
+          minLength: 1
+        scope_id:
+          type: string
+          minLength: 1
+          description: snake_case alias of `scopeId`.
+        scope:
+          type: string
+          minLength: 1
+          description: Scope alias accepted by the REST ingress.
+        sessionId:
+          type: string
+          minLength: 1
+          maxLength: 256
+        session_id:
+          type: string
+          minLength: 1
+          maxLength: 256
+          description: snake_case alias of `sessionId`.
+        consent:
+          type: boolean
+          const: true
+          description: Explicit staging consent; false rejects.
+        purpose:
+          type: string
+          const: stage
+        events:
+          type: array
+          minItems: 1
+          maxItems: 32
+          items:
+            $ref: "#/components/schemas/LearningEvent"
+      additionalProperties: false
+    LearningEventReceipt:
+      type: object
+      description: Per-event admission receipt; stays contiguous and stops at first rejection.
+      required: [eventId, status]
+      properties:
+        eventId:
+          type: string
+        status:
+          type: string
+          enum: [staged, duplicate, rejected, revision_required]
+        revision:
+          type: string
+          description: Present for staged, duplicate and revision_required outcomes.
+        reason:
+          type: string
+          description: Bounded machine-readable reason for rejected or revision_required.
+        sequence:
+          type: integer
+          minimum: 1
+          description: Echoed when the input event carried a sequence.
+      additionalProperties: false
+    LearningEventsResult:
+      type: object
+      required: [cursor, receipts]
+      properties:
+        cursor:
+          type: integer
+          minimum: 0
+        receipts:
+          type: array
+          items:
+            $ref: "#/components/schemas/LearningEventReceipt"
+      additionalProperties: false
+    LearningEventsEnvelope:
+      type: object
+      required: [success, status, cursor, receipts, result]
+      properties:
+        success:
+          type: boolean
+          const: true
+        status:
+          type: string
+          const: ok
+        cursor:
+          type: integer
+          minimum: 0
+        receipts:
+          type: array
+          items:
+            $ref: "#/components/schemas/LearningEventReceipt"
+        result:
+          $ref: "#/components/schemas/LearningEventsResult"
+      additionalProperties: false
+    LearningPromotionRequest:
+      type: object
+      description: |
+        Body for `POST /v1/continuity/promote`. Promotes one staged event using
+        its exact revision and explicit consent; other spellings of the
+        revision (`expectedRevision` / `expected_revision`) are accepted.
+      required: [scopeId, sessionId, eventId, revision, consent]
+      properties:
+        scopeId:
+          type: string
+          minLength: 1
+        scope_id:
+          type: string
+          minLength: 1
+          description: snake_case alias of `scopeId`.
+        scope:
+          type: string
+          minLength: 1
+        sessionId:
+          type: string
+          minLength: 1
+          maxLength: 256
+        session_id:
+          type: string
+          minLength: 1
+          maxLength: 256
+          description: snake_case alias of `sessionId`.
+        eventId:
+          type: string
+          minLength: 1
+          maxLength: 256
+        event_id:
+          type: string
+          minLength: 1
+          maxLength: 256
+          description: snake_case alias of `eventId`.
+        revision:
+          type: string
+          minLength: 1
+        expectedRevision:
+          type: string
+          minLength: 1
+        expected_revision:
+          type: string
+          minLength: 1
+        consent:
+          type: boolean
+          const: true
+      additionalProperties: false
+    LearningPromotionResult:
+      type: object
+      required: [evidenceId, workOrderId, duplicate]
+      properties:
+        evidenceId:
+          type: string
+        workOrderId:
+          type: string
+        duplicate:
+          type: boolean
+          description: True when the identical promotion replayed retained references.
+      additionalProperties: false
+    LearningPromotionEnvelope:
+      type: object
+      required: [success, status, evidenceId, workOrderId, duplicate, result]
+      properties:
+        success:
+          type: boolean
+          const: true
+        status:
+          type: string
+          const: ok
+        evidenceId:
+          type: string
+        workOrderId:
+          type: string
+        duplicate:
+          type: boolean
+        result:
+          $ref: "#/components/schemas/LearningPromotionResult"
+      additionalProperties: false
+    LearningProfileState:
+      type: object
+      description: Learning profile preview/apply/readback projection echoed by `PATCH /v1/scopes/{id}`.
+      required: [profile, revision, changed]
+      properties:
+        profile:
+          $ref: "#/components/schemas/LearningProfile"
+        revision:
+          type: string
+          description: Canonical SHA-256 revision of the normalized profile.
+        changed:
+          type: boolean
+        dryRun:
+          type: boolean
+          description: True for a preview (`dryRun`/`dry_run` request); the scope is not mutated.
       additionalProperties: false
     ContinuitySourceRef:
       type: object
