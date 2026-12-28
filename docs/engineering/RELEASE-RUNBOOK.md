@@ -282,6 +282,14 @@ the SDK suite against it, and publishes nothing. npm and PyPI publish only on a 
 
 ### 3.3 Cut the tag
 
+Before tagging, make sure the public release body carries this release's
+highlights: `apps/docs/pages/changelog.mdx` is the source for the public entry,
+and the `Publish the GitHub Release` step in `.github/workflows/release-packages.yml`
+hardcodes the `## Highlights in \`vX.Y.Z\`` blocks (`generate_release_notes`
+only appends the auto-generated "What's Changed" list). Add or condense the new
+release block there so the tag-triggered release page does not fall back to an
+older headline.
+
 ```bash
 git switch main && git pull --ff-only origin main
 git tag -a v2.3.5 -m "Cortex 2.3.5"
