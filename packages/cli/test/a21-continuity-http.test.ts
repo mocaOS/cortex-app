@@ -545,7 +545,7 @@ describe("a21 daemon HTTP /v1/continuity/* with TS HTTP SDK", () => {
       if (method === "GET" && url.pathname === "/health") {
         return Response.json({
           ok: true,
-          version: "2.3.4",
+          version: "2.3.5",
           capabilities: {
             tier: "basic",
             tierLabel: "Basic",

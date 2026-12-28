@@ -1415,7 +1415,7 @@ function createHarness(options: HarnessOptions = {}): Harness {
 
     if (path === "/health") {
       return jsonResponse({
-        version: "2.3.4",
+        version: "2.3.5",
         driver: "sqlite",
         models: { embedder: "cortex-hash", reranker: "off", decisionModel: "off" },
         jobs: { busy: false, running: [], queued: 0, interrupted: 0 },

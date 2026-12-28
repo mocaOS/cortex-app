@@ -1,3 +1,21 @@
+# Run checkpoint — Release v2.3.5 (2026-12-28)
+
+- **Status:** VERIFIED (release commit on `main`; tag `v2.3.5` cut from this commit) — merges `feat/continuous-learning-2.3.5` (`6bde852d`, plus `6121ffd7` checkpoint) onto `main` at `838be724` and additively ships consent-gated continuous learning, recoverable work orders, maintained questions/living pages, the opt-in live learning worker, uniform recall read restrictions across REST/CLI/MCP/TypeScript/Python, app-only Coolify Compose, and the post-seal compact-MCP/SDK page-error gate fixes.
+- **Release commit contents:** public `v2.3.5` entry in `apps/docs/pages/changelog.mdx`; version parity bumped to `2.3.5` across root/workspace manifests, runtime version constants, Python SDK, all five Hermes versioned files, Rust crate/lockfile, OpenAPI, docs/skill templates, eval/test fixtures, and runbooks; skills manifest regenerated and byte-for-byte synced; no source changes beyond the merged branch.
+- **Verification gates (all PASS on the release commit with pinned Bun 1.4.4, Node 22.22.3, Python 3.13.5):**
+  - `bun install --frozen-lockfile`: no changes · `NODE_OPTIONS=--max-old-space-size=4096 bun run typecheck`: `0` errors
+  - `bun run test:ts`: **`10,501` pass / `17` skip / `0` fail** (`964` files, `240,029` assertions)
+  - `bun run test:py`: **`949` OK / `6` skipped** (`77` evals, `94` ops/execution, `404` Hermes, `374` sdk-python)
+  - `bun run test:conformance`: **`37/37`** · `bun run test:e2e`: **`172/172`** · `bun run test:agent-self-setup`: **`42/42`** · `bun run test:hermes-onboarding`: **`71/71` OK**
+  - `validate-docs`: **`1,086/1,086`** (`validate-docs.test.mjs`: **`37/37`**) · `check-receipt-parity --strict`: **`395/395`** · `build-manifest.mjs --check`: synced · `p71-license-audit.ts`: **`0` errors / `0` warnings**
+  - `apps/docs` Zudoku build: **PASS** (`71` routes prerendered, `llms.txt`/`llms-full.txt`/sitemap) · `apps/skills-portal` build: **PASS**
+  - `bun test scripts/release/test`: **`46/46` pass** (incl. `2.3.5` 5-tarball pack-and-smoke on Bun 1.4.4 + Node 22.22.3) · standalone `pack-and-smoke.ts`: **PASS** (`5` `2.3.5` tarballs) · `quickstart-smoke.ts --require`: **PASS**
+- **Toolchain note:** host default Bun is `1.2.22`, which has a `bun -e` `require(...)` exception-swallowing bug that failed one pre-existing action-world hidden-check test; re-ran all Bun gates under the repository/CI-pinned Bun `1.4.4` (`0` failures, matching the branch verification total `10,518` checks with `6` previously skipped checks now passing).
+- **Not run locally:** PyPI clean-venv wheel gate (`python3` lacks `ensurepip` on this host; covered by `.github/workflows/release-packages.yml`); Docker daemon is reachable again but the deploy/Coolify runtime matrix was not re-exercised on the release commit (branch evidence remains config parity + disposable local HTTPS proxy).
+- **Unchanged caveats:** Spec 28 Waves 103–110 remain deferred; native Rust changes remain source-reviewed only (no `cargo`/`rustc` on host); external dataset, pinned-judge, third-party host and stress-hardware tracks remain unmeasured/unclaimed.
+
+---
+
 # Release branch handoff checkpoint — v2.3.5 workload (2026-12-28 — VERIFIED & PUSHED)
 
 - **Branch:** `feat/continuous-learning-2.3.5` pushed to `origin` from `main` base `838be72490911a134c9020a334320db5ee42e0c5` (`main` untouched; first source commit `6bde852da71be155265f2a3cee7080f11d790841`; this checkpoint is a `.cortex/`-only successor commit).

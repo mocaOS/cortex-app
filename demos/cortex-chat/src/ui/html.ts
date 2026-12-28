@@ -14,7 +14,7 @@ import { PRESETS, SUGGESTED_QUESTIONS } from "./presets.ts";
 import { CHAT_CSS } from "./styles.ts";
 
 export const CHAT_TITLE = "Cortex Chat — accountable institutional memory";
-export const CHAT_VERSION = "2.3.4";
+export const CHAT_VERSION = "2.3.5";
 
 export interface ChatScopeView {
   id: string;

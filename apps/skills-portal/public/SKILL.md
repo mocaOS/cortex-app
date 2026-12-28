@@ -1,6 +1,6 @@
 ---
 name: cortex-skills
-version: "2.3.4"
+version: "2.3.5"
 description: Set up Cortex for an agent, connect a source, or find the right Cortex skill. Use when asked to wire a harness, check an existing installation, or get the first cited answer from project memory.
 category: core
 status: active

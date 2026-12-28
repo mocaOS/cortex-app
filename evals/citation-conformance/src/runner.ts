@@ -1084,7 +1084,7 @@ export function buildCitationConformanceManifest(
   const body = buildBenchmarkManifest({
     gitCommit: options.gitCommit ?? "0000000000000000000000000000000000000000",
     gitDirty: options.gitDirty ?? false,
-    cortexVersion: options.cortexVersion ?? "2.3.4",
+    cortexVersion: options.cortexVersion ?? "2.3.5",
     executedAt: options.generatedAt,
     profile: options.profile ?? "smoke",
     status: "complete",
