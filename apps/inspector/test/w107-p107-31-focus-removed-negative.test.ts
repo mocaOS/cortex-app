@@ -508,7 +508,7 @@ const servers: Array<ReturnType<typeof Bun.serve>> = [];
 
 beforeAll(async () => {
   page = await ChromiumPage.launch();
-});
+}, { timeout: 30_000 });
 
 afterAll(async () => {
   for (const server of servers) {
@@ -519,7 +519,7 @@ afterAll(async () => {
     }
   }
   if (page) await page.close();
-});
+}, { timeout: 30_000 });
 
 function startHarness(snapshot: MountedReviewSnapshot): Harness {
   const router = makeRouter(snapshot);
