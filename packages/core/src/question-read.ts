@@ -1,8 +1,18 @@
 /** Wave 92 — safe synchronous read projection for maintained questions (no model, writes or scope scans). */
 import type { CortexEngine } from "./engine.ts";
 import { sectionClaimKey } from "./knowledge-pages.ts";
+import {
+  isManagedPageSectionMetadata,
+  managedSectionRefFromPageClaim,
+  questionSectionIsActive,
+} from "./internal/page-projection-seam.ts";
 import type { QuestionView } from "./question-definition.ts";
 import { isEvidenceStatusAlive, type RecallItem } from "./types.ts";
+import {
+  isBeliefEligibleAt,
+  isBeliefWindowEligibleAt,
+  isExpiredAt,
+} from "./internal/visibility-seam.ts";
 import { hasObservedQuestionSection, inspectQuestion, isSectionIntentionallyRemoved, noteObservedQuestionSections } from "./question-preview.ts";
 import { resolveQuestionSupport } from "./question-support.ts";
 
@@ -42,9 +52,8 @@ function hasStaleFence(row: BindingRow): boolean {
   return false;
 }
 function liveAccepted(belief: { scopeId: string; standing: string; expiredAt?: number; validAt?: number; invalidAt?: number; supersededBy?: string } | undefined, scopeId: string, now: number): boolean {
-  if (!belief || belief.scopeId !== scopeId || belief.standing !== "accepted" || belief.expiredAt !== undefined) return false;
-  if (belief.validAt !== undefined && belief.validAt > now) return false;
-  return !(belief.invalidAt !== undefined && belief.invalidAt <= now);
+  if (!belief || belief.scopeId !== scopeId || belief.standing !== "accepted" || isExpiredAt(belief.expiredAt)) return false;
+  return isBeliefWindowEligibleAt(belief, now);
 }
 function sortedUnique(ids: readonly unknown[]): string[] {
   const out = new Set<string>();
@@ -60,8 +69,7 @@ function verifyClaimKey(engine: CortexEngine, scopeId: string, claimKey: string,
   for (const row of rows) {
     const belief = engine.getBelief(row.id);
     if (!belief || belief.scopeId !== scopeId) continue;
-    if (belief.standing === "retracted" || belief.standing === "superseded" || belief.expiredAt !== undefined) continue;
-    if ((belief.validAt !== undefined && belief.validAt > now) || (belief.invalidAt !== undefined && belief.invalidAt <= now)) continue;
+    if (!isBeliefEligibleAt(belief, now)) continue;
     if (belief.standing === "contested") contested = true;
     else if (belief.standing === "accepted") ids.push(belief.id);
   }
@@ -252,19 +260,10 @@ export function staleManagedPageRecallSelection(
     } catch {
       metadata = undefined;
     }
-    const managed =
-      metadata?.["pageOrigin"] === "managed" ||
-      metadata?.["pageManaged"] === true;
-    if (!managed) continue;
-    const suffix = row.claim_key.slice("page:".length);
-    const hash = suffix.indexOf("#");
-    if (hash <= 0) continue;
-    const slug = suffix.slice(0, hash);
-    const rawSectionKey = metadata?.["sectionKey"];
-    const sectionKey =
-      typeof rawSectionKey === "string" && rawSectionKey.length > 0
-        ? rawSectionKey
-        : suffix.slice(hash + 1);
+    if (!isManagedPageSectionMetadata(metadata)) continue;
+    const managedRef = managedSectionRefFromPageClaim(row.claim_key, metadata);
+    if (managedRef === undefined) continue;
+    const { slug, sectionKey } = managedRef;
     let questionExists = false;
     try {
       questionExists = Boolean(engine.writeGateway.get<{ slug: string }>(
@@ -285,8 +284,7 @@ export function staleManagedPageRecallSelection(
       }
       views.set(viewKey, view);
     }
-    const section = view?.sections.find((entry) => entry.sectionKey === sectionKey);
-    let active = section?.status === "active";
+    let active = questionSectionIsActive(view, sectionKey);
     if (active) {
       const bindingKey = `${viewKey}\u0000${sectionKey}`;
       let boundBeliefId = bindings.get(bindingKey);

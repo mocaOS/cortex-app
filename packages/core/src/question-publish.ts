@@ -7,6 +7,10 @@ import { resolveQuestionSupport } from "./question-support.ts";
 import { readQuestion } from "./question-read.ts";
 import { noteQuestionDeadlineBaseline } from "./question-deadlines.ts";
 import { applyPageDelta, createKnowledgePage, loadKnowledgePageForPublication, type KnowledgePage, type PageDeltaOp } from "./knowledge-pages.ts";
+import {
+  isManagedPageSectionMetadata,
+  isManualPageSectionMetadata,
+} from "./internal/page-projection-seam.ts";
 
 // Spec 27 §92 row 6 / Spec 28 §3.B — atomically validate and publish question section operations.
 const DEFAULT_PRIVATE_SCOPE_ID = "scope:private"; // avoids an import cycle through engine.ts
@@ -160,12 +164,10 @@ function stageQuestionDelta(
     if (existing) {
       const existingBelief = engine.getBelief(existing.beliefId);
       const existingMetadata = existingBelief?.metadata;
-      if (existingMetadata?.["pageOrigin"] === "manual") {
+      if (isManualPageSectionMetadata(existingMetadata)) {
         throw new CortexError("question.manual_section", `section '${section.sectionKey}' is manually authored`, { scopeId, slug });
       }
-      const existingManaged =
-        existingMetadata?.["pageOrigin"] === "managed" ||
-        existingMetadata?.["pageManaged"] === true;
+      const existingManaged = isManagedPageSectionMetadata(existingMetadata);
       const base = readRow(engine, scopeId, slug, section.sectionKey);
       if (!base) {
         // Historical or interrupted marker state can leave a genuine managed

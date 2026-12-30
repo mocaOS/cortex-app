@@ -29,6 +29,14 @@
  * bounds at all.
  */
 
+import {
+  parseCivilWallTime,
+  resolveLocalCivilTime,
+  type CivilTimeCandidate,
+  type CivilWallTime,
+  type LocalCivilTimeClarification,
+} from "./temporal.ts";
+
 const DAY_MS = 86_400_000;
 
 /** Inclusive-but-bounded epoch-ms window; both ends optional. */
@@ -45,9 +53,24 @@ export interface NormalizedTemporalBounds extends TemporalBounds {
   futureBoundNormalized: boolean;
 }
 
+export interface TemporalLocalTimeIssue {
+  code: "ambiguous_local_time" | "nonexistent_local_time";
+  expression: string;
+  timeZone: string;
+  wall: CivilWallTime;
+  candidates: CivilTimeCandidate[];
+  clarificationNeeded: LocalCivilTimeClarification;
+}
+
+export interface WriteTemporalResolveOptions {
+  timeZone?: string;
+  explicitOffsetMinutes?: number;
+}
+
 export interface ResolvedTemporalBounds extends NormalizedTemporalBounds {
   /** Verbatim expression substrings that produced the bounds. */
   matchedExpressions: string[];
+  localTimeIssue?: TemporalLocalTimeIssue;
 }
 
 // ---------------------------------------------------------------------------
@@ -444,8 +467,11 @@ interface DateAnchor {
   start: number;
   end: number;
   at: number;
-  granularity: "day" | "month";
+  granularity: "day" | "month" | "instant";
 }
+
+const LOCAL_DATETIME_PATTERN =
+  /\b\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d{1,3})?)?(?:[Zz]|[+-]\d{2}:?\d{2}(?::?\d{2})?)?\b/g;
 
 const ANCHOR_PATTERNS: RegExp[] = [
   /\b\d{4}[-/]\d{1,2}[-/]\d{1,2}\b/gi,
@@ -454,12 +480,78 @@ const ANCHOR_PATTERNS: RegExp[] = [
   new RegExp(`\\b${MONTH_RE}\\s+\\d{4}\\b`, "gi"),
 ];
 
-/** Collects non-overlapping explicit date anchors, left to right. */
-function collectDateAnchors(text: string): DateAnchor[] {
+/** Collects non-overlapping explicit date anchors and local-time issues. */
+function collectDateAnchors(
+  text: string,
+  timeZone = "UTC",
+  explicitOffsetMinutes?: number,
+): { anchors: DateAnchor[]; issues: TemporalLocalTimeIssue[] } {
   const anchors: DateAnchor[] = [];
+  const issues: TemporalLocalTimeIssue[] = [];
   const occupied: Array<{ start: number; end: number }> = [];
   const overlaps = (start: number, end: number): boolean =>
     occupied.some((span) => start < span.end && end > span.start);
+
+  // Local date-time tokens are most specific and consume their date prefix so
+  // date-only scanning cannot reinterpret the date as UTC midnight.
+  LOCAL_DATETIME_PATTERN.lastIndex = 0;
+  let localMatch = LOCAL_DATETIME_PATTERN.exec(text);
+  while (localMatch !== null) {
+    const start = localMatch.index;
+    const end = start + localMatch[0].length;
+    if (!overlaps(start, end)) {
+      const token = localMatch[0];
+      const parsed = parseCivilWallTime(token);
+      if (parsed !== undefined) {
+        occupied.push({ start, end });
+        const embedded = parsed.explicitOffsetMinutes;
+        if (
+          embedded !== undefined &&
+          explicitOffsetMinutes !== undefined &&
+          embedded !== explicitOffsetMinutes
+        ) {
+          const wall = parsed.wall;
+          issues.push({
+            code: "nonexistent_local_time",
+            expression: token,
+            timeZone,
+            wall,
+            candidates: [],
+            clarificationNeeded: {
+              code: "nonexistent_local_time",
+              wall,
+              local: token,
+              timeZone,
+              candidates: [],
+              candidateOffsets: [],
+              explicitOffset: token.slice(-6),
+            },
+          });
+        } else {
+          const explicit = embedded ?? explicitOffsetMinutes;
+          const resolution = resolveLocalCivilTime(parsed.wall, timeZone, explicit);
+          if (resolution.ok) {
+            anchors.push({
+              start,
+              end,
+              at: resolution.instantMs,
+              granularity: "instant",
+            });
+          } else {
+            issues.push({
+              code: resolution.code,
+              expression: token,
+              timeZone,
+              wall: resolution.wall,
+              candidates: resolution.candidates,
+              clarificationNeeded: resolution.clarificationNeeded,
+            });
+          }
+        }
+      }
+    }
+    localMatch = LOCAL_DATETIME_PATTERN.exec(text);
+  }
 
   for (const pattern of ANCHOR_PATTERNS) {
     pattern.lastIndex = 0;
@@ -477,7 +569,7 @@ function collectDateAnchors(text: string): DateAnchor[] {
       match = pattern.exec(text);
     }
   }
-  return anchors.sort((a, b) => a.start - b.start);
+  return { anchors: anchors.sort((a, b) => a.start - b.start), issues };
 }
 
 interface ExplicitRange {
@@ -517,6 +609,7 @@ function startOfAnchor(anchor: DateAnchor): number {
 }
 
 function endOfAnchor(anchor: DateAnchor): number {
+  if (anchor.granularity === "instant") return anchor.at;
   return anchor.granularity === "day" ? endOfUtcDay(anchor.at) : endOfUtcMonth(anchor.at);
 }
 
@@ -618,12 +711,21 @@ export function normalizeFutureTemporalBounds(
 export function resolveWriteTemporalBounds(
   text: string,
   referenceTimeMs: number,
+  options: WriteTemporalResolveOptions = {},
 ): ResolvedTemporalBounds {
   const raw = String(text ?? "");
   const reference = Number.isFinite(referenceTimeMs) ? Math.trunc(referenceTimeMs) : undefined;
   if (reference === undefined || raw.trim().length === 0) {
     return { matchedExpressions: [], futureBoundNormalized: false };
   }
+  if (
+    options.explicitOffsetMinutes !== undefined &&
+    (!Number.isFinite(options.explicitOffsetMinutes) || !Number.isInteger(options.explicitOffsetMinutes))
+  ) {
+    throw new RangeError("explicitOffsetMinutes must be a finite integer");
+  }
+  const localTimeZone = options.timeZone ?? "UTC";
+  const localExplicitOffset = options.explicitOffsetMinutes;
 
   // Normalize **once** and match the patterns case-insensitively against this
   // exact string. `toLowerCase()` would break the 1:1 index mapping the
@@ -662,7 +764,9 @@ export function resolveWriteTemporalBounds(
 
   // 3. Explicit anchors, classified by their clause-local cue words.
   let previousEnd = 0;
-  for (const anchor of collectDateAnchors(normalized)) {
+  const anchorScan = collectDateAnchors(normalized, localTimeZone, localExplicitOffset);
+  const localTimeIssue = anchorScan.issues[0];
+  for (const anchor of anchorScan.anchors) {
     if (inRange(anchor.start)) {
       previousEnd = Math.max(previousEnd, anchor.end);
       continue;
@@ -688,5 +792,9 @@ export function resolveWriteTemporalBounds(
     .filter((expression, index, all) => all.indexOf(expression) === index);
 
   const guarded = normalizeFutureTemporalBounds({ validAt, invalidAt }, normalized, reference);
-  return { ...guarded, matchedExpressions: ordered };
+  return {
+    ...guarded,
+    matchedExpressions: ordered,
+    ...(localTimeIssue !== undefined ? { localTimeIssue } : {}),
+  };
 }

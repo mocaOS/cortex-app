@@ -127,6 +127,9 @@ export function requiredRoleForHttp(method: string, path: string): ApiKeyRole {
   if (route === "/v1/pages" || route.startsWith("/v1/pages/")) {
     return verb === "GET" || verb === "HEAD" ? "read" : "write";
   }
+  if (route === "/v1/questions" || route.startsWith("/v1/questions/")) {
+    return verb === "GET" || verb === "HEAD" ? "read" : "write";
+  }
   if (route === "/v1/skills/compile") return "read";
 
   // Continuity capabilities and resume are read-only; every other lifecycle

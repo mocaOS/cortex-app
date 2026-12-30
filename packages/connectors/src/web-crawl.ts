@@ -1179,6 +1179,17 @@ async function* fetchWebCrawlDelta(
     }
   }
 
+  if (truncated || incomplete) {
+    yield {
+      kind: "sweep",
+      sweepStatus: "partial",
+      truncated: true,
+      enumerationComplete: false,
+      partialSweep: true,
+      uncertaintyReason: truncated ? "max_pages" : "incomplete_crawl",
+    };
+  }
+
   // Reconciliation: retract pages that vanished (404/410) or — only after a
   // COMPLETE crawl — pages that are no longer part of the active crawl set.
   // A crawl cut short by `maxPages` or by a transient upstream failure never

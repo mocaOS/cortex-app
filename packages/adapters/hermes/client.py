@@ -139,7 +139,7 @@ __all__ = [
     "negotiate_continuity_capabilities",
 ]
 
-CLIENT_VERSION = "2.3.5"
+CLIENT_VERSION = "2.3.6"
 DEFAULT_URL = "http://127.0.0.1:8787"
 DEFAULT_SCOPE = "private"
 #: Read-side wildcard: search every scope the caller is authorized to read.
@@ -597,6 +597,10 @@ class CortexConfig:
     read_only: bool = False
     #: Sidecar ``sync_turns``: keep automatic per-turn transcript writes.
     sync_turns: bool = True
+    #: Sidecar ``require_grant`` / alias ``requireGrant``: require an explicit
+    #: ``cortex/recipient-grant@1`` envelope for every memory mutation.
+    #: Defaults to False (100% backward compatible).
+    require_grant: bool = False
     #: Sidecar ``prompt_note``: optional static operator note appended after
     #: ``SYSTEM_PROMPT_BLOCK`` (<= 600 chars, byte-identical default when empty).
     prompt_note: str = ""
@@ -617,6 +621,7 @@ class CortexConfig:
         scope: Optional[str] = None,
         cli: Optional[str] = None,
         allow_cli_fallback: Optional[bool] = None,
+        require_grant: Optional[bool] = None,
         env: Optional[Mapping[str, str]] = None,
         sidecar: Optional[Mapping[str, Any]] = None,
     ) -> "CortexConfig":
@@ -705,6 +710,16 @@ class CortexConfig:
             # budget): write-enabled defaults keep untouched profiles identical.
             read_only=_sidecar_bool(side.get("read_only"), False),
             sync_turns=_sidecar_bool(side.get("sync_turns"), True),
+            require_grant=(
+                bool(require_grant)
+                if require_grant is not None
+                else _sidecar_bool(
+                    side.get("require_grant")
+                    if "require_grant" in side
+                    else side.get("requireGrant"),
+                    False,
+                )
+            ),
             prompt_note=prompt_note,
             recall_tool_note=recall_tool_note,
             tool_notes=frozen_tool_notes,
@@ -1043,6 +1058,74 @@ class CortexClient:
             return DEFAULT_SCOPE
         return configured
 
+    def _enforce_mutation_grant(
+        self,
+        *,
+        grant: Any = None,
+        principal: Optional[str] = None,
+        now_ms: Optional[int] = None,
+        scope_id: str = "",
+        task_key: str = "",
+        revoked: Any = None,
+        revoked_at: Any = None,
+        revoked_grant_ids: Any = None,
+        revoked_principal_ids: Any = None,
+    ) -> None:
+        if not self._config.require_grant:
+            return
+        validator: Any = None
+        try:
+            import importlib
+
+            module_name = (
+                f"{__package__}.p58_continuity" if __package__ else "p58_continuity"
+            )
+            try:
+                _p58 = importlib.import_module(module_name)
+            except Exception:
+                _p58 = importlib.import_module("p58_continuity")
+            validator = getattr(_p58, "validate_mutation_grant", None)
+        except Exception:
+            validator = None
+        if not callable(validator):
+            raise CortexError(
+                "insufficient grant: grant_policy_unavailable (grant validator unavailable)",
+                code="insufficient_grant",
+                detail="grant_policy_unavailable",
+            )
+        if not scope_id:
+            reason = "invalid_context"
+            raise CortexError(
+                f"insufficient grant: {reason} (a concrete target scope is required in strict grant mode)",
+                code="insufficient_grant",
+                detail=reason,
+            )
+        effective_principal = _clean(principal) or "hermes"
+        clock = (
+            int(now_ms)
+            if isinstance(now_ms, (int, float)) and not isinstance(now_ms, bool)
+            else int(time.time() * 1000)
+        )
+        outcome = validator(
+            grant,
+            now_ms=clock,
+            scope_id=scope_id,
+            recipient_principal_id=effective_principal,
+            task_key=task_key,
+            revoked=revoked,
+            revoked_at=revoked_at,
+            revoked_grant_ids=revoked_grant_ids,
+            revoked_principal_ids=revoked_principal_ids,
+        )
+        if not isinstance(outcome, dict) or not outcome.get("ok"):
+            reason = _clean(outcome.get("reason") if isinstance(outcome, dict) else "") or "invalid_grant"
+            message = _clean(outcome.get("message") if isinstance(outcome, dict) else "") or "grant rejected"
+            raise CortexError(
+                f"insufficient grant: {reason} ({message})",
+                code="insufficient_grant",
+                detail=reason,
+            )
+
     # -- operations ----------------------------------------------------------
 
     def record(
@@ -1057,14 +1140,32 @@ class CortexClient:
         metadata: Optional[Mapping[str, Any]] = None,
         valid_at: str = "",
         integrity: Optional[str] = None,
+        grant: Any = None,
+        principal: Optional[str] = None,
+        now_ms: Optional[int] = None,
+        revoked: Any = None,
+        revoked_at: Any = None,
+        revoked_grant_ids: Any = None,
+        revoked_principal_ids: Any = None,
     ) -> Dict[str, Any]:
         """Record immutable evidence. ``idempotency_key`` makes retries upsert."""
+        resolved_scope = self._write_scope(scope)
+        self._enforce_mutation_grant(
+            grant=grant,
+            principal=principal,
+            now_ms=now_ms,
+            scope_id=resolved_scope,
+            revoked=revoked,
+            revoked_at=revoked_at,
+            revoked_grant_ids=revoked_grant_ids,
+            revoked_principal_ids=revoked_principal_ids,
+        )
         payload: Dict[str, Any] = {
             "content": content,
             "source_class": source_class,
             "source_uri": source_uri or "hermes://transcript",
             "recorded_by": recorded_by,
-            "scope": self._write_scope(scope),
+            "scope": resolved_scope,
         }
         if idempotency_key:
             payload["idempotency_key"] = idempotency_key
@@ -1169,12 +1270,30 @@ class CortexClient:
         valid_at: str = "",
         builder_model: str = "",
         builder_endpoint: str = "",
+        grant: Any = None,
+        principal: Optional[str] = None,
+        now_ms: Optional[int] = None,
+        revoked: Any = None,
+        revoked_at: Any = None,
+        revoked_grant_ids: Any = None,
+        revoked_principal_ids: Any = None,
     ) -> Dict[str, Any]:
+        resolved_scope = self._write_scope(scope)
+        self._enforce_mutation_grant(
+            grant=grant,
+            principal=principal,
+            now_ms=now_ms,
+            scope_id=resolved_scope,
+            revoked=revoked,
+            revoked_at=revoked_at,
+            revoked_grant_ids=revoked_grant_ids,
+            revoked_principal_ids=revoked_principal_ids,
+        )
         payload: Dict[str, Any] = {
             "content": content,
             "kind": kind,
             "operation": operation,
-            "scope": self._write_scope(scope),
+            "scope": resolved_scope,
             "derived_from": list(derived_from or []),
             "quotes": list(quotes or []),
         }
@@ -1197,6 +1316,13 @@ class CortexClient:
         value: str = "",
         scope: Optional[str] = None,
         crypto_shred: bool = True,
+        grant: Any = None,
+        principal: Optional[str] = None,
+        now_ms: Optional[int] = None,
+        revoked: Any = None,
+        revoked_at: Any = None,
+        revoked_grant_ids: Any = None,
+        revoked_principal_ids: Any = None,
     ) -> Dict[str, Any]:
         if not (evidence_id or belief_id or value):
             raise CortexError("forget requires evidence_id, belief_id or value", code="invalid_request")
@@ -1205,14 +1331,27 @@ class CortexClient:
             "crypto_shred": bool(crypto_shred),
         }
         has_id_target = bool(evidence_id or belief_id)
+        resolved_scope = ""
         if scope is not None:
-            payload["scope"] = self._write_scope(scope)
+            resolved_scope = self._write_scope(scope)
+            payload["scope"] = resolved_scope
         elif has_id_target and not self._config.scope_pinned:
             # Let the server resolve the target record's owning scope when the
             # caller forgot by id and the profile is not pinned to one scope.
-            pass
+            resolved_scope = ""
         else:
-            payload["scope"] = self._write_scope(None)
+            resolved_scope = self._write_scope(None)
+            payload["scope"] = resolved_scope
+        self._enforce_mutation_grant(
+            grant=grant,
+            principal=principal,
+            now_ms=now_ms,
+            scope_id=resolved_scope,
+            revoked=revoked,
+            revoked_at=revoked_at,
+            revoked_grant_ids=revoked_grant_ids,
+            revoked_principal_ids=revoked_principal_ids,
+        )
         if evidence_id:
             payload["evidence_id"] = evidence_id
         if belief_id:
@@ -2021,6 +2160,8 @@ def format_tier_advice(health: Optional[Mapping[str, Any]]) -> Dict[str, Any]:
 # ---------------------------------------------------------------------------
 
 CONTINUITY_SCHEMA = "cortex/continuity@1"
+
+CROSS_HOST_HANDOFF_STATE_SCHEMA = "cortex/cross-host-handoff-state@1"
 CONTINUITY_EVENT_TYPES: Tuple[str, ...] = (
     "checkpoint.append",
     "handoff.resume",

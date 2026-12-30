@@ -83,7 +83,18 @@ function singleFencedContext(
     fencedContext: result.fencedContext,
   }).trim();
   if (block.length === 0) return "";
-  if (isSingleFencedContext(block)) return block;
+  const itemHasRawFenceMarker = items.some((item) =>
+    /<\s*\/?\s*cortex_data_only\b/i.test(
+      JSON.stringify({
+        id: (item as { id?: unknown }).id,
+        content: (item as { content?: unknown }).content,
+        integrity: (item as { integrity?: unknown }).integrity,
+        locatorLabel: (item as { locatorLabel?: unknown }).locatorLabel,
+        locator: (item as { locator?: unknown }).locator,
+      }),
+    ),
+  );
+  if (!itemHasRawFenceMarker && isSingleFencedContext(block)) return block;
   const rebuilt = buildCortexContextBlock({
     status: result.status,
     items,

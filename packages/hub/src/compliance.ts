@@ -459,6 +459,13 @@ export class HubComplianceStore {
     const deadlineAt = this.now() + hours * HOUR_MS;
     const createdAt = new Date(this.now()).toISOString();
     const existing = this.getErasureRequest(requestId);
+    if (existing && existing.scopeId !== input.scopeId) {
+      throw new HubAuthError(
+        409,
+        "erasure.request_id_conflict",
+        "requestId already exists for another scope",
+      );
+    }
     this.db.transaction(() => {
       if (!existing) {
         this.db

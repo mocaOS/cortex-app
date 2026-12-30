@@ -38,7 +38,7 @@ export interface AttentionBudgetSnapshot {
   shown: AttentionNoticeKey[];
   dismissed: AttentionNoticeKey[];
 }
-const MAX_FIELD_LENGTH = 256;
+const MAX_FIELD_LENGTH = 1024;
 function requireField(value: unknown, name: string): AttentionNoticeRevision {
   if (typeof value === "number") {
     if (!Number.isFinite(value)) throw new TypeError(`Invalid attention key field: ${name}`);

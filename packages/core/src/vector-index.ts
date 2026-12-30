@@ -20,6 +20,19 @@ import {
   quantizeBinary,
   quantizeInt8,
 } from "./embedder.ts";
+import {
+  VectorSlabAccountant,
+  type VectorSlabCategory,
+  type VectorSlabReservationToken,
+  type VectorSlabStats,
+} from "./vector-slab-accountant.ts";
+
+export type { VectorSlabCategory, VectorSlabStats } from "./vector-slab-accountant.ts";
+
+export interface VectorSlabOptions {
+  accountant?: VectorSlabAccountant;
+  defaultCategory?: VectorSlabCategory;
+}
 
 export type VectorIndexItemType = "evidence" | "belief";
 
@@ -77,6 +90,7 @@ export interface VectorIndexSearchResult {
   shortlisted: number;
   stage1Ms: number;
   stage2Ms: number;
+  refused?: boolean;
 }
 
 export interface VectorIndexStats {
@@ -84,6 +98,7 @@ export interface VectorIndexStats {
   vectors: number;
   /** Approximate resident bytes for binary codes only. */
   binaryBytes: number;
+  slab?: VectorSlabStats;
 }
 
 export function vectorIndexKey(itemType: VectorIndexItemType, itemId: string): string {
@@ -108,13 +123,40 @@ class ScopePartition {
   private int8: Int8Array | null = null;
   private slots: Slot[] = [];
   private readonly slotOf = new Map<string, number>();
+  private accountant?: VectorSlabAccountant;
+  private defaultCategory: VectorSlabCategory = "binaryPartitions";
+  private bitsToken?: VectorSlabReservationToken;
+  private int8Token?: VectorSlabReservationToken;
+  admitted = true;
 
-  constructor(scopeId: string, embedderId: string, dim: number) {
+  constructor(
+    scopeId: string,
+    embedderId: string,
+    dim: number,
+    accountant?: VectorSlabAccountant,
+    category: VectorSlabCategory = "binaryPartitions",
+  ) {
     this.scopeId = scopeId;
     this.embedderId = embedderId;
     this.dim = dim;
     this.wordsPerVec = Math.max(1, Math.ceil(dim / 32));
+    this.accountant = accountant;
+    this.defaultCategory = category;
+    const initialBytes = 8 * this.wordsPerVec * 4;
+    const token = accountant?.reserve({
+      category,
+      bytes: initialBytes,
+      scopeId,
+      label: "binary-partition-initial",
+    });
+    if (accountant && token === undefined) {
+      this.admitted = false;
+      this.bits = new Uint32Array(0);
+      return;
+    }
+    this.bitsToken = token;
     this.bits = new Uint32Array(8 * this.wordsPerVec);
+    if (token && accountant) accountant.bindBuffer(token, this.bits.buffer);
   }
 
   get size(): number {
@@ -125,6 +167,53 @@ class ScopePartition {
     return this.slots.length * this.wordsPerVec * 4;
   }
 
+  reservationTokens(): VectorSlabReservationToken[] {
+    const out: VectorSlabReservationToken[] = [];
+    if (this.bitsToken) out.push(this.bitsToken);
+    if (this.int8Token) out.push(this.int8Token);
+    return out;
+  }
+
+  reclassifyLive(accountant: VectorSlabAccountant): void {
+    if (this.bitsToken) accountant.reclassify([this.bitsToken], "binaryPartitions");
+    if (this.int8Token) accountant.reclassify([this.int8Token], "auxiliaryTypedArrays");
+  }
+
+  releaseReservations(): void {
+    if (!this.accountant) return;
+    if (this.bitsToken) this.accountant.release(this.bitsToken);
+    if (this.int8Token) this.accountant.release(this.int8Token);
+    this.bitsToken = undefined;
+    this.int8Token = undefined;
+  }
+
+  adopt(accountant: VectorSlabAccountant, category: VectorSlabCategory): boolean {
+    this.accountant = accountant;
+    this.defaultCategory = category;
+    if (this.bitsToken || !this.admitted) return this.admitted;
+    const bitsBytes = this.bits.byteLength;
+    const int8Bytes = this.int8 ? this.int8.byteLength : 0;
+    const tokens = accountant.reserveMany([
+      { category, bytes: bitsBytes, scopeId: this.scopeId, label: "binary-partition-adopt" },
+      {
+        category: int8Bytes > 0 ? "auxiliaryTypedArrays" : category,
+        bytes: int8Bytes,
+        scopeId: this.scopeId,
+        label: "binary-partition-int8-adopt",
+      },
+    ]);
+    if (tokens === undefined) {
+      this.admitted = false;
+      return false;
+    }
+    this.bitsToken = tokens[0];
+    if (this.int8) this.int8Token = tokens[1];
+    else accountant.release(tokens[1]);
+    if (this.bitsToken) accountant.bindBuffer(this.bitsToken, this.bits.buffer);
+    if (this.int8 && this.int8Token) accountant.bindBuffer(this.int8Token, this.int8.buffer);
+    return true;
+  }
+
   locate(itemId: string): number | undefined {
     return (
       this.slotOf.get(vectorIndexKey("evidence", itemId)) ??
@@ -132,22 +221,66 @@ class ScopePartition {
     );
   }
 
-  private grow(minSlots: number): void {
+  private grow(minSlots: number): boolean {
     const current = this.bits.length / this.wordsPerVec;
-    if (minSlots <= current) return;
+    if (minSlots <= current) return true;
     let capacity = Math.max(8, current);
     while (capacity < minSlots) capacity *= 2;
+    const nextBitsBytes = capacity * this.wordsPerVec * 4;
+    const nextInt8Bytes = this.int8 ? capacity * this.dim : 0;
+    const tokens = this.accountant?.reserveMany([
+      {
+        category: "compactionCopies",
+        bytes: nextBitsBytes,
+        scopeId: this.scopeId,
+        label: "binary-partition-grow",
+      },
+      {
+        category: "compactionCopies",
+        bytes: nextInt8Bytes,
+        scopeId: this.scopeId,
+        label: "binary-partition-int8-grow",
+      },
+    ]);
+    if (this.accountant && tokens === undefined) return false;
     const nextBits = new Uint32Array(capacity * this.wordsPerVec);
     nextBits.set(this.bits);
-    this.bits = nextBits;
+    let nextInt8: Int8Array | null = null;
     if (this.int8) {
-      const nextInt8 = new Int8Array(capacity * this.dim);
+      nextInt8 = new Int8Array(capacity * this.dim);
       nextInt8.set(this.int8);
-      this.int8 = nextInt8;
     }
+    if (this.accountant) {
+      this.accountant.release(this.bitsToken);
+      this.accountant.release(this.int8Token);
+    }
+    this.bits = nextBits;
+    this.int8 = nextInt8;
+    this.bitsToken = tokens?.[0];
+    this.int8Token = tokens?.[1] ?? undefined;
+    if (this.accountant && this.bitsToken) {
+      this.accountant.reclassify([this.bitsToken], this.defaultCategory);
+      this.accountant.bindBuffer(this.bitsToken, this.bits.buffer);
+    }
+    if (this.accountant && this.int8Token) {
+      if (nextInt8) {
+        this.accountant.reclassify(
+          [this.int8Token],
+          this.defaultCategory === "stagingBuffers" ? "stagingBuffers" : "auxiliaryTypedArrays",
+        );
+        this.accountant.bindBuffer(this.int8Token, nextInt8.buffer);
+      } else {
+        this.accountant.release(this.int8Token);
+        this.int8Token = undefined;
+      }
+    } else if (this.accountant && tokens?.[1] !== undefined) {
+      this.accountant.release(tokens[1]);
+    }
+    return true;
   }
 
-  upsert(row: VectorIndexRow): void {
+  upsert(row: VectorIndexRow): boolean {
+    if (!this.admitted) return false;
     const key = vectorIndexKey(row.ownerType, row.ownerId);
     const existing = this.slotOf.get(key);
     let slot: number;
@@ -155,7 +288,7 @@ class ScopePartition {
       slot = existing;
       this.slots[slot] = { itemType: row.ownerType, itemId: row.ownerId };
     } else {
-      this.grow(this.slots.length + 1);
+      if (!this.grow(this.slots.length + 1)) return false;
       slot = this.slots.length;
       this.slots.push({ itemType: row.ownerType, itemId: row.ownerId });
       this.slotOf.set(key, slot);
@@ -166,29 +299,48 @@ class ScopePartition {
       this.bits[base + w] = row.binary[w] ?? 0;
     }
     if (row.int8) {
-      this.writeInt8(slot, row.int8);
+      if (!this.writeInt8(slot, row.int8)) {
+        // Int8 is optional; binary row still exists.
+      }
     } else if (this.int8) {
       // A replaced slot without Int8 must not keep stale bytes.
       this.int8.fill(0, slot * this.dim, (slot + 1) * this.dim);
     }
+    return true;
   }
 
-  private ensureInt8(): Int8Array {
+  private ensureInt8(): Int8Array | null {
     if (!this.int8) {
-      this.int8 = new Int8Array(this.bits.length / this.wordsPerVec * this.dim);
+      const capacity = this.bits.length / this.wordsPerVec;
+      const bytes = capacity * this.dim;
+      const token = this.accountant?.reserve({
+        category:
+          this.defaultCategory === "stagingBuffers"
+            ? "stagingBuffers"
+            : "auxiliaryTypedArrays",
+        bytes,
+        scopeId: this.scopeId,
+        label: "binary-partition-int8",
+      });
+      if (this.accountant && token === undefined) return null;
+      this.int8 = new Int8Array(bytes);
+      this.int8Token = token;
+      if (token && this.accountant) this.accountant.bindBuffer(token, this.int8.buffer);
     }
     return this.int8;
   }
 
-  private writeInt8(slot: number, source: Uint8Array | Int8Array): void {
+  private writeInt8(slot: number, source: Uint8Array | Int8Array): boolean {
     const target = this.ensureInt8();
+    if (!target) return false;
     const offset = slot * this.dim;
     if (source instanceof Int8Array) {
       target.set(source.subarray(0, this.dim), offset);
-      return;
+      return true;
     }
     const decoded = bytesToInt8(source);
     target.set(decoded.subarray(0, this.dim), offset);
+    return true;
   }
 
   private readInt8(slot: number): Int8Array | null {
@@ -226,7 +378,28 @@ class ScopePartition {
   clear(): void {
     this.slots = [];
     this.slotOf.clear();
+    if (this.accountant) {
+      this.accountant.release(this.bitsToken);
+      this.accountant.release(this.int8Token);
+      this.bitsToken = undefined;
+      this.int8Token = undefined;
+    }
+    const initialBytes = 8 * this.wordsPerVec * 4;
+    const token = this.accountant?.reserve({
+      category: this.defaultCategory,
+      bytes: initialBytes,
+      scopeId: this.scopeId,
+      label: "binary-partition-clear",
+    });
+    if (this.accountant && token === undefined) {
+      this.admitted = false;
+      this.bits = new Uint32Array(0);
+      this.int8 = null;
+      return;
+    }
+    this.bitsToken = token;
     this.bits = new Uint32Array(8 * this.wordsPerVec);
+    if (token && this.accountant) this.accountant.bindBuffer(token, this.bits.buffer);
     this.int8 = null;
   }
 
@@ -237,6 +410,49 @@ class ScopePartition {
       return { hits: [], scanned: 0, shortlisted: 0, stage1Ms: 0, stage2Ms: 0 };
     }
     const words = this.wordsPerVec;
+    const requestedShortlistK = Math.max(
+      1,
+      Math.min(count, Math.floor(query.shortlistK ?? Math.max(64, (query.topK ?? 8) * 12))),
+    );
+    const requestedExactThreshold =
+      query.exactThreshold !== undefined && Number.isFinite(query.exactThreshold)
+        ? Math.max(0, Math.floor(query.exactThreshold))
+        : 0;
+    const requestedHeapCap = Math.max(
+      1,
+      Math.min(count, Math.max(requestedShortlistK, requestedExactThreshold)),
+    );
+    const transientTokens = this.accountant?.reserveMany([
+      {
+        category: "auxiliaryTypedArrays",
+        bytes: requestedHeapCap * 4 * 2,
+        scopeId: this.scopeId,
+        label: "vector-search-heap",
+      },
+      {
+        category: "auxiliaryTypedArrays",
+        bytes: words * 4,
+        scopeId: this.scopeId,
+        label: "vector-search-query-bits",
+      },
+      {
+        category: "auxiliaryTypedArrays",
+        bytes: this.int8 ? this.dim : 0,
+        scopeId: this.scopeId,
+        label: "vector-search-query-int8",
+      },
+    ]);
+    if (this.accountant && transientTokens === undefined) {
+      return {
+        hits: [],
+        scanned: 0,
+        shortlisted: 0,
+        stage1Ms: 0,
+        stage2Ms: 0,
+        refused: true,
+      };
+    }
+    try {
     const queryBits = quantizeBinary(query.vector);
     const shortlistK = Math.max(1, Math.min(count, Math.floor(query.shortlistK ?? Math.max(64, (query.topK ?? 8) * 12))));
     const exactThreshold =
@@ -362,6 +578,9 @@ class ScopePartition {
       stage1Ms,
       stage2Ms: performance.now() - stage2Start,
     };
+    } finally {
+      this.accountant?.releaseMany(transientTokens);
+    }
   }
 }
 
@@ -369,6 +588,29 @@ class ScopePartition {
 export class InMemoryVectorIndex {
   private readonly partitions = new Map<string, ScopePartition>();
   private readonly ownerPartition = new Map<string, ScopePartition>();
+  private accountant?: VectorSlabAccountant;
+  private defaultCategory: VectorSlabCategory = "binaryPartitions";
+
+  constructor(options: VectorSlabOptions = {}) {
+    this.accountant = options.accountant;
+    this.defaultCategory = options.defaultCategory ?? "binaryPartitions";
+  }
+
+  attachSlabAccountant(
+    accountant: VectorSlabAccountant,
+    category: VectorSlabCategory = "binaryPartitions",
+  ): void {
+    this.accountant = accountant;
+    this.defaultCategory = category;
+    for (const [key, partition] of this.partitions) {
+      if (!partition.adopt(accountant, category)) {
+        for (const [ownerId, ownerPart] of this.ownerPartition) {
+          if (ownerPart === partition) this.ownerPartition.delete(ownerId);
+        }
+        this.partitions.delete(key);
+      }
+    }
+  }
 
   private partitionKey(scopeId: string, embedderId: string, dim: number): string {
     return `${scopeId}\u0000${embedderId}\u0000${dim}`;
@@ -378,18 +620,36 @@ export class InMemoryVectorIndex {
     return ownerId;
   }
 
-  upsert(row: VectorIndexRow): void {
-    if (!row.ownerId) return;
+  upsert(row: VectorIndexRow): boolean {
+    if (!row.ownerId) return false;
     const key = this.partitionKey(row.scopeId, row.embedderId, row.dim);
     let partition = this.partitions.get(key);
+    let created = false;
     if (!partition) {
-      partition = new ScopePartition(row.scopeId, row.embedderId, row.dim);
+      partition = new ScopePartition(
+        row.scopeId,
+        row.embedderId,
+        row.dim,
+        this.accountant,
+        this.defaultCategory,
+      );
+      if (!partition.admitted) return false;
       this.partitions.set(key, partition);
+      created = true;
     }
     const previous = this.ownerPartition.get(this.ownerKey(row.ownerId));
     if (previous && previous !== partition) previous.remove(row.ownerId);
-    partition.upsert(row);
+    const accepted = partition.upsert(row);
+    if (!accepted) {
+      if (created && partition.size === 0) {
+        this.partitions.delete(key);
+        partition.releaseReservations();
+      }
+      return false;
+    }
     this.ownerPartition.set(this.ownerKey(row.ownerId), partition);
+    if (this.accountant) this.accountant.touchScope(row.scopeId);
+    return true;
   }
 
   /** Evicts an evidence/belief vector immediately (no tombstones, no delay). */
@@ -397,7 +657,10 @@ export class InMemoryVectorIndex {
     const partition = this.ownerPartition.get(this.ownerKey(ownerId));
     if (!partition) return false;
     const removed = partition.remove(ownerId);
-    if (removed) this.ownerPartition.delete(this.ownerKey(ownerId));
+    if (removed) {
+      this.ownerPartition.delete(this.ownerKey(ownerId));
+      if (this.accountant) this.accountant.touchScope(partition.scopeId);
+    }
     return removed;
   }
 
@@ -406,12 +669,20 @@ export class InMemoryVectorIndex {
    * by reference transfer (no per-vector copy). Other scopes are preserved;
    * staged entries for other scopes remain in `staged`. Same-instance is a no-op.
    */
-  replaceScope(scopeId: string, staged: InMemoryVectorIndex): void {
-    if (!scopeId || staged === this) return;
+  replaceScope(
+    scopeId: string,
+    staged: InMemoryVectorIndex,
+    fence?: () => boolean,
+  ): boolean {
+    if (!scopeId || staged === this) return false;
+    if (fence !== undefined && !fence()) return false;
     this.clear(scopeId);
     for (const [key, partition] of staged.partitions) {
       if (partition.scopeId !== scopeId) continue;
       staged.partitions.delete(key);
+      if (this.accountant) {
+        partition.reclassifyLive(this.accountant);
+      }
       this.partitions.set(key, partition);
     }
     for (const [ownerId, partition] of staged.ownerPartition) {
@@ -421,16 +692,22 @@ export class InMemoryVectorIndex {
       if (previous && previous !== partition) previous.remove(ownerId);
       this.ownerPartition.set(ownerId, partition);
     }
+    if (this.accountant) this.accountant.touchScope(scopeId);
+    return true;
   }
 
   clear(scopeId?: string): void {
     if (!scopeId) {
+      for (const partition of this.partitions.values()) partition.releaseReservations();
       this.partitions.clear();
       this.ownerPartition.clear();
       return;
     }
     for (const [key, partition] of this.partitions) {
-      if (partition.scopeId === scopeId) this.partitions.delete(key);
+      if (partition.scopeId === scopeId) {
+        partition.releaseReservations();
+        this.partitions.delete(key);
+      }
     }
     for (const [ownerId, partition] of this.ownerPartition) {
       if (partition.scopeId === scopeId) this.ownerPartition.delete(ownerId);
@@ -458,7 +735,12 @@ export class InMemoryVectorIndex {
       vectors += partition.size;
       binaryBytes += partition.binaryBytes;
     }
-    return { partitions: this.partitions.size, vectors, binaryBytes };
+    return {
+      partitions: this.partitions.size,
+      vectors,
+      binaryBytes,
+      ...(this.accountant ? { slab: this.accountant.snapshot() } : {}),
+    };
   }
 
   search(query: VectorIndexQuery): VectorIndexSearchResult {
@@ -467,6 +749,7 @@ export class InMemoryVectorIndex {
     if (!partition) {
       return { hits: [], scanned: 0, shortlisted: 0, stage1Ms: 0, stage2Ms: 0 };
     }
+    if (this.accountant) this.accountant.touchScope(query.scopeId);
     return partition.search(query);
   }
 }

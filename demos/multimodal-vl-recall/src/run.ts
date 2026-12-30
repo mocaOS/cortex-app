@@ -531,16 +531,6 @@ export async function runDemo(options: RunDemoOptions = {}): Promise<RunDemoResu
       architect,
     );
 
-    // The AES-GCM key and the media payload are gone. Keep only the signed
-    // integrity digest ({mimeType, sha256}) so verifyAuditChain() can still
-    // prove the original record signature without resurrecting any bytes.
-    engine.db
-      .prepare("UPDATE evidence SET media_json = ? WHERE id = ?")
-      .run(
-        JSON.stringify({ mimeType: legacy.mimeType, sha256: legacy.sha256 }),
-        legacy.evidenceId,
-      );
-
     // VACUUM rewrites the file from live pages only, so no stale page can hide
     // the previous plaintext/media; the WAL is then truncated to zero.
     engine.db.exec("VACUUM");

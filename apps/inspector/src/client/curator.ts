@@ -14,6 +14,31 @@ export const CLIENT_CURATOR = `
     curatorLoadSeq += 1;
     conflictSeq += 1;
     conflictOffset = 0;
+    if (state) state.conflictReceipts = [];
+    var conflictsHost = $('conflicts-list');
+    if (conflictsHost) clear(conflictsHost);
+    var curatorHost = $('curator-groups');
+    if (curatorHost) clear(curatorHost);
+    var note = $('conflicts-note');
+    if (note) {
+      note.textContent = '';
+      note.hidden = true;
+      note.setAttribute('hidden', 'hidden');
+      note.setAttribute('data-state', 'ok');
+    }
+  }
+
+  function curatorForgottenTombstones(data) {
+    if (typeof parseForgottenTombstones === 'function') return parseForgottenTombstones(data);
+    var out = [];
+    if (!data || typeof data !== 'object') return out;
+    var raw = data.tombstoneIds || data.tombstone_ids || [];
+    if (!Array.isArray(raw) && data.tombstone_id) raw = [data.tombstone_id];
+    if (Array.isArray(raw)) raw.forEach(function (id) { if (id) out.push(String(id)); });
+    if (!out.length && data.tombstone && typeof data.tombstone === 'object' && data.tombstone.tombstoneId) {
+      out.push(String(data.tombstone.tombstoneId));
+    }
+    return out;
   }
 
   function beliefsFromPayload(payload) {
@@ -467,8 +492,10 @@ export const CLIENT_CURATOR = `
       danger: !isWinner,
       confirmLabel: isWinner ? 'ACCEPT THIS SIDE' : 'RETRACT BOTH',
       onConfirm: function (reason) {
+        var gen = curatorGeneration();
+        var activeScope = group.scopeId || writeScopeValue();
         var payload = {
-          scopeId: group.scopeId || writeScopeValue(),
+          scopeId: activeScope,
           claimKey: group.claimKey,
           action: action,
           reason: reason
@@ -482,6 +509,7 @@ export const CLIENT_CURATOR = `
           note.setAttribute('data-state', 'pending');
         }
         settle('/v1/conflicts/resolve', { body: payload, curator: true }).then(function (result) {
+          if (gen !== curatorGeneration()) return;
           if (!result.ok) {
             if (note) {
               note.textContent = 'RESOLUTION FAILED · ' + group.claimKey;
@@ -563,10 +591,12 @@ export const CLIENT_CURATOR = `
       danger: false,
       confirmLabel: 'APPROVE',
       onConfirm: function () {
+        var gen = curatorGeneration();
         request('/v1/approve', {
           body: { scope: belief.scopeId || belief.scope_id || writeScopeValue(), beliefId: belief.id, payloadHash: belief.payloadHash },
           curator: true
         }).then(function (data) {
+          if (gen !== curatorGeneration()) return;
           var approved = data && data.approvedBy ? data.approvedBy : 'curator';
           notify('ok', 'APPROVED · ' + shortId(belief.id) + ' by ' + approved);
           state.pending = null;
@@ -574,6 +604,7 @@ export const CLIENT_CURATOR = `
           else { state.coreGraph = null; state.graph = null; state.pending = null; }
           loadCurator();
         }).catch(function (error) {
+          if (gen !== curatorGeneration()) return;
           if (error.status === 404 || error.status === 405) {
             notify('error', 'APPROVAL ROUTE MISSING · POST /v1/approve not enabled on this daemon');
           } else if (error.status === 401 || error.status === 403) {
@@ -597,16 +628,22 @@ export const CLIENT_CURATOR = `
       requireReason: true,
       confirmLabel: 'RETRACT',
       onConfirm: function (reason) {
-        request('/v1/forget', { body: { scope: belief.scopeId || belief.scope_id || writeScopeValue(), beliefId: belief.id, reason: reason } }).then(function (data) {
+        var gen = curatorGeneration();
+        var activeScope = belief.scopeId || belief.scope_id || writeScopeValue();
+        request('/v1/forget', { body: { scope: activeScope, beliefId: belief.id, reason: reason } }).then(function (data) {
+          if (gen !== curatorGeneration()) return;
           var retracted = data.retracted_belief_ids || data.retractedBeliefIds || [];
-          var tombstones = data.tombstone_ids || data.tombstoneIds || [];
-          if (typeof governanceRememberTombstones === 'function') governanceRememberTombstones(tombstones);
+          var tombstones = curatorForgottenTombstones(data);
+          if (typeof governanceRememberTombstones === 'function') governanceRememberTombstones(tombstones, activeScope);
           notify('ok', 'RETRACTED · ' + retracted.length + ' beliefs · tombstone ' + shortId(tombstones[0] || ''));
           state.pending = null;
           if (typeof invalidateGraphCaches === 'function') invalidateGraphCaches();
           else { state.coreGraph = null; state.graph = null; state.pending = null; }
           loadCurator();
-        }).catch(function (error) { notify('error', 'RETRACTION FAILED · ' + error.message); });
+        }).catch(function (error) {
+          if (gen !== curatorGeneration()) return;
+          notify('error', 'RETRACTION FAILED · ' + error.message);
+        });
       }
     });
   }

@@ -3353,27 +3353,50 @@ export function buildScopeEvidenceGraph(
       name: string;
       normalized_name: string;
       aliases_json?: string | null;
+      source_evidence_ids_json?: string | null;
     }>;
     try {
       rows = db
         .prepare(
-          `SELECT id, name, normalized_name, aliases_json FROM entities WHERE scope_id = ? ORDER BY id ASC`,
+          `SELECT id, name, normalized_name, aliases_json, source_evidence_ids_json FROM entities WHERE scope_id = ? ORDER BY id ASC`,
         )
         .all<{
           id: string;
           name: string;
           normalized_name: string;
           aliases_json: string | null;
+          source_evidence_ids_json: string | null;
         }>(scopeId);
     } catch {
       // Legacy databases may predate the additive `aliases_json` column.
-      rows = db
-        .prepare(
-          `SELECT id, name, normalized_name FROM entities WHERE scope_id = ? ORDER BY id ASC`,
-        )
-        .all<{ id: string; name: string; normalized_name: string }>(scopeId);
+      try {
+        rows = db
+          .prepare(
+            `SELECT id, name, normalized_name, aliases_json FROM entities WHERE scope_id = ? ORDER BY id ASC`,
+          )
+          .all<{
+            id: string;
+            name: string;
+            normalized_name: string;
+            aliases_json: string | null;
+          }>(scopeId);
+      } catch {
+        rows = db
+          .prepare(
+            `SELECT id, name, normalized_name FROM entities WHERE scope_id = ? ORDER BY id ASC`,
+          )
+          .all<{ id: string; name: string; normalized_name: string }>(scopeId);
+      }
     }
     for (const row of rows) {
+      if (row.source_evidence_ids_json) {
+        const roots = parseStringArray(row.source_evidence_ids_json);
+        if (roots.every((id) => !evidenceById.has(id))) {
+          // Evidence-rooted entity whose bridge evidence was forgotten or
+          // retracted fails closed after reopen: no stale alias/node survives.
+          continue;
+        }
+      }
       const aliases = parseStringArray(row.aliases_json ?? null);
       entityRows.push({
         id: row.id,

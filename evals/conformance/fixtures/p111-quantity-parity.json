@@ -1,0 +1,1128 @@
+{
+  "schema": "cortex/quantity-parity-vectors@1",
+  "description": "Frozen shared Bun/TypeScript and Python exact-rational quantity parity corpus (Wave 111 lanes 4-6).",
+  "cases": [
+    {
+      "id": "exact-4h-240minutes",
+      "category": "exact_unit_conversion",
+      "left": "The workshop is reserved for 4h.",
+      "right": "The workshop is reserved for 240 minutes.",
+      "expected": {
+        "relation": "equivalent",
+        "left_quantity_count": 1,
+        "right_quantity_count": 1
+      }
+    },
+    {
+      "id": "exact-1024mib-1gib",
+      "category": "exact_unit_conversion",
+      "left": "The image is 1024 MiB.",
+      "right": "The image is 1 GiB.",
+      "expected": {
+        "relation": "equivalent",
+        "left_quantity_count": 1,
+        "right_quantity_count": 1
+      }
+    },
+    {
+      "id": "exact-1tb-1000gb",
+      "category": "exact_unit_conversion",
+      "left": "The backup is 1tb.",
+      "right": "The backup is 1000gb.",
+      "expected": {
+        "relation": "equivalent",
+        "left_quantity_count": 1,
+        "right_quantity_count": 1
+      }
+    },
+    {
+      "id": "exact-1tib-1024gib",
+      "category": "exact_unit_conversion",
+      "left": "The archive is 1 tib.",
+      "right": "The archive is 1024 gib.",
+      "expected": {
+        "relation": "equivalent",
+        "left_quantity_count": 1,
+        "right_quantity_count": 1
+      }
+    },
+    {
+      "id": "exact-1year-12months",
+      "category": "exact_unit_conversion",
+      "left": "Contract term is 1 year.",
+      "right": "Contract term is 12 months.",
+      "expected": {
+        "relation": "equivalent",
+        "left_quantity_count": 1,
+        "right_quantity_count": 1
+      }
+    },
+    {
+      "id": "exact-1quarter-3months",
+      "category": "exact_unit_conversion",
+      "left": "The cycle is 1 quarter.",
+      "right": "The cycle is 3 months.",
+      "expected": {
+        "relation": "equivalent",
+        "left_quantity_count": 1,
+        "right_quantity_count": 1
+      }
+    },
+    {
+      "id": "exact-1000ms-1s",
+      "category": "exact_unit_conversion",
+      "left": "The delay is 1000ms.",
+      "right": "The delay is 1s.",
+      "expected": {
+        "relation": "equivalent",
+        "left_quantity_count": 1,
+        "right_quantity_count": 1
+      }
+    },
+    {
+      "id": "exact-60s-1min",
+      "category": "exact_unit_conversion",
+      "left": "The timeout is 60s.",
+      "right": "The timeout is 1min.",
+      "expected": {
+        "relation": "equivalent",
+        "left_quantity_count": 1,
+        "right_quantity_count": 1
+      }
+    },
+    {
+      "id": "exact-100cm-1m",
+      "category": "exact_unit_conversion",
+      "left": "The cable is 100cm.",
+      "right": "The cable is 1m.",
+      "expected": {
+        "relation": "equivalent",
+        "left_quantity_count": 1,
+        "right_quantity_count": 1
+      }
+    },
+    {
+      "id": "exact-1000g-1kg",
+      "category": "exact_unit_conversion",
+      "left": "The parcel is 1000g.",
+      "right": "The parcel is 1kg.",
+      "expected": {
+        "relation": "equivalent",
+        "left_quantity_count": 1,
+        "right_quantity_count": 1
+      }
+    },
+    {
+      "id": "exact-1.5h-90minutes",
+      "category": "exact_unit_conversion",
+      "left": "The session lasts 1.5h.",
+      "right": "The session lasts 90 minutes.",
+      "expected": {
+        "relation": "equivalent",
+        "left_quantity_count": 1,
+        "right_quantity_count": 1
+      }
+    },
+    {
+      "id": "exact-0.5gib-512mib",
+      "category": "exact_unit_conversion",
+      "left": "The buffer is 0.5 GiB.",
+      "right": "The buffer is 512 MiB.",
+      "expected": {
+        "relation": "equivalent",
+        "left_quantity_count": 1,
+        "right_quantity_count": 1
+      }
+    },
+    {
+      "id": "exact-2hours-120minutes",
+      "category": "exact_unit_conversion",
+      "left": "The meeting lasts 2hours.",
+      "right": "The meeting lasts 120minutes.",
+      "expected": {
+        "relation": "equivalent",
+        "left_quantity_count": 1,
+        "right_quantity_count": 1
+      }
+    },
+    {
+      "id": "exact-1month-30days",
+      "category": "exact_unit_conversion",
+      "left": "The cycle is 1 month.",
+      "right": "The cycle is 30 days.",
+      "expected": {
+        "relation": "equivalent",
+        "left_quantity_count": 1,
+        "right_quantity_count": 1
+      }
+    },
+    {
+      "id": "exact-1year-365days",
+      "category": "exact_unit_conversion",
+      "left": "The warranty is 1 year.",
+      "right": "The warranty is 365 days.",
+      "expected": {
+        "relation": "equivalent",
+        "left_quantity_count": 1,
+        "right_quantity_count": 1
+      }
+    },
+    {
+      "id": "exact-1tib-1024gib-upper",
+      "category": "exact_unit_conversion",
+      "left": "The pool is 1 TiB.",
+      "right": "The pool is 1024 GiB.",
+      "expected": {
+        "relation": "equivalent",
+        "left_quantity_count": 1,
+        "right_quantity_count": 1
+      }
+    },
+    {
+      "id": "contested-1tb-1tib",
+      "category": "unit_conversion_contested",
+      "left": "The backup is 1tb.",
+      "right": "The backup is 1tib.",
+      "expected": {
+        "relation": "contested",
+        "left_quantity_count": 1,
+        "right_quantity_count": 1
+      }
+    },
+    {
+      "id": "contested-1gb-1gib",
+      "category": "unit_conversion_contested",
+      "left": "The disk is 1gb.",
+      "right": "The disk is 1gib.",
+      "expected": {
+        "relation": "contested",
+        "left_quantity_count": 1,
+        "right_quantity_count": 1
+      }
+    },
+    {
+      "id": "contested-4h-300minutes",
+      "category": "unit_conversion_contested",
+      "left": "The window is 4h.",
+      "right": "The window is 300 minutes.",
+      "expected": {
+        "relation": "contested",
+        "left_quantity_count": 1,
+        "right_quantity_count": 1
+      }
+    },
+    {
+      "id": "contested-1year-13months",
+      "category": "unit_conversion_contested",
+      "left": "The term is 1 year.",
+      "right": "The term is 13 months.",
+      "expected": {
+        "relation": "contested",
+        "left_quantity_count": 1,
+        "right_quantity_count": 1
+      }
+    },
+    {
+      "id": "contested-1tib-1000gb",
+      "category": "unit_conversion_contested",
+      "left": "The backup is 1tib.",
+      "right": "The backup is 1000gb.",
+      "expected": {
+        "relation": "contested",
+        "left_quantity_count": 1,
+        "right_quantity_count": 1
+      }
+    },
+    {
+      "id": "contested-4h-4days",
+      "category": "unit_conversion_contested",
+      "left": "The outage is 4h.",
+      "right": "The outage is 4 days.",
+      "expected": {
+        "relation": "contested",
+        "left_quantity_count": 1,
+        "right_quantity_count": 1
+      }
+    },
+    {
+      "id": "currency-nzd-sgd-gap",
+      "category": "currency_separation",
+      "left": "Budget is NZD 100.",
+      "right": "Budget is SGD 100.",
+      "expected": {
+        "relation": "gap",
+        "left_quantity_count": 1,
+        "right_quantity_count": 1
+      }
+    },
+    {
+      "id": "currency-nzd-usd-gap",
+      "category": "currency_separation",
+      "left": "Budget is NZD 100.",
+      "right": "Budget is USD 100.",
+      "expected": {
+        "relation": "gap",
+        "left_quantity_count": 1,
+        "right_quantity_count": 1
+      }
+    },
+    {
+      "id": "currency-nzd-nzd-equiv",
+      "category": "currency_separation",
+      "left": "Budget is NZD 100.",
+      "right": "Budget is 100 nzd.",
+      "expected": {
+        "relation": "equivalent",
+        "left_quantity_count": 1,
+        "right_quantity_count": 1
+      }
+    },
+    {
+      "id": "currency-eur-amount-contested",
+      "category": "currency_separation",
+      "left": "Fee is 50 EUR.",
+      "right": "Fee is 60 EUR.",
+      "expected": {
+        "relation": "contested",
+        "left_quantity_count": 1,
+        "right_quantity_count": 1
+      }
+    },
+    {
+      "id": "currency-sgd-sgd-equiv",
+      "category": "currency_separation",
+      "left": "Fee is 100 SGD.",
+      "right": "Fee is 100 sgd.",
+      "expected": {
+        "relation": "equivalent",
+        "left_quantity_count": 1,
+        "right_quantity_count": 1
+      }
+    },
+    {
+      "id": "currency-trailing-symbol-code-gap",
+      "category": "currency_separation",
+      "left": "Fee is 100$.",
+      "right": "Fee is 100 usd.",
+      "expected": {
+        "relation": "gap",
+        "left_quantity_count": 1,
+        "right_quantity_count": 1
+      }
+    },
+    {
+      "id": "currency-prefix-dollar-usd-equiv",
+      "category": "currency_separation",
+      "left": "Fee is $100.",
+      "right": "Fee is 100 USD.",
+      "expected": {
+        "relation": "equivalent",
+        "left_quantity_count": 1,
+        "right_quantity_count": 1
+      }
+    },
+    {
+      "id": "currency-prefix-dollar-self-equiv",
+      "category": "currency_separation",
+      "left": "Fee is $100.",
+      "right": "Fee is $100.",
+      "expected": {
+        "relation": "equivalent",
+        "left_quantity_count": 1,
+        "right_quantity_count": 1
+      }
+    },
+    {
+      "id": "currency-usd-eur-gap",
+      "category": "currency_separation",
+      "left": "Fee is 50 USD.",
+      "right": "Fee is 50 EUR.",
+      "expected": {
+        "relation": "gap",
+        "left_quantity_count": 1,
+        "right_quantity_count": 1
+      }
+    },
+    {
+      "id": "currency-euro-gbp-gap",
+      "category": "currency_separation",
+      "left": "Fee is 50 €.",
+      "right": "Fee is 50 £.",
+      "expected": {
+        "relation": "gap",
+        "left_quantity_count": 1,
+        "right_quantity_count": 1
+      }
+    },
+    {
+      "id": "ineq-ge-eq",
+      "category": "inequality_bounds",
+      "left": "Window is >=4h.",
+      "right": "Window is >=240 minutes.",
+      "expected": {
+        "relation": "equivalent",
+        "left_quantity_count": 1,
+        "right_quantity_count": 1
+      }
+    },
+    {
+      "id": "ineq-ge-overlap",
+      "category": "inequality_bounds",
+      "left": "Window is >=4h.",
+      "right": "Window is >=9000 minutes.",
+      "expected": {
+        "relation": "compatible",
+        "left_quantity_count": 1,
+        "right_quantity_count": 1
+      }
+    },
+    {
+      "id": "ineq-ge-le-touch",
+      "category": "inequality_bounds",
+      "left": "Window is >=4h.",
+      "right": "Window is <=240 minutes.",
+      "expected": {
+        "relation": "compatible",
+        "left_quantity_count": 1,
+        "right_quantity_count": 1
+      }
+    },
+    {
+      "id": "ineq-ge-lt-disjoint",
+      "category": "inequality_bounds",
+      "left": "Window is >=4h.",
+      "right": "Window is <240 minutes.",
+      "expected": {
+        "relation": "contested",
+        "left_quantity_count": 1,
+        "right_quantity_count": 1
+      }
+    },
+    {
+      "id": "ineq-le-eq",
+      "category": "inequality_bounds",
+      "left": "Window is <=4h.",
+      "right": "Window is <=240 minutes.",
+      "expected": {
+        "relation": "equivalent",
+        "left_quantity_count": 1,
+        "right_quantity_count": 1
+      }
+    },
+    {
+      "id": "ineq-le-ge-touch",
+      "category": "inequality_bounds",
+      "left": "Window is <=4h.",
+      "right": "Window is >=4h.",
+      "expected": {
+        "relation": "compatible",
+        "left_quantity_count": 1,
+        "right_quantity_count": 1
+      }
+    },
+    {
+      "id": "ineq-gt-le-disjoint",
+      "category": "inequality_bounds",
+      "left": "Window is >4h.",
+      "right": "Window is <=4h.",
+      "expected": {
+        "relation": "contested",
+        "left_quantity_count": 1,
+        "right_quantity_count": 1
+      }
+    },
+    {
+      "id": "ineq-atleast-gib",
+      "category": "inequality_bounds",
+      "left": "Storage is at least 1GiB.",
+      "right": "Storage is at least 1024MiB.",
+      "expected": {
+        "relation": "equivalent",
+        "left_quantity_count": 1,
+        "right_quantity_count": 1
+      }
+    },
+    {
+      "id": "ineq-atmost-ms",
+      "category": "inequality_bounds",
+      "left": "Delay is at most 500ms.",
+      "right": "Delay is at most 0.5s.",
+      "expected": {
+        "relation": "equivalent",
+        "left_quantity_count": 1,
+        "right_quantity_count": 1
+      }
+    },
+    {
+      "id": "ineq-atleast6-noMore240",
+      "category": "inequality_bounds",
+      "left": "Window is at least 6 hours.",
+      "right": "Window is no more than 240 minutes.",
+      "expected": {
+        "relation": "contested",
+        "left_quantity_count": 1,
+        "right_quantity_count": 1
+      }
+    },
+    {
+      "id": "ineq-atleast4-noMore240",
+      "category": "inequality_bounds",
+      "left": "Window is at least 4 hours.",
+      "right": "Window is no more than 240 minutes.",
+      "expected": {
+        "relation": "compatible",
+        "left_quantity_count": 1,
+        "right_quantity_count": 1
+      }
+    },
+    {
+      "id": "ineq-morethan-point",
+      "category": "inequality_bounds",
+      "left": "The window is more than 4 hours.",
+      "right": "The window is 4 hours.",
+      "expected": {
+        "relation": "contested",
+        "left_quantity_count": 1,
+        "right_quantity_count": 1
+      }
+    },
+    {
+      "id": "ineq-lessthan-point",
+      "category": "inequality_bounds",
+      "left": "The window is less than 4 hours.",
+      "right": "The window is 4 hours.",
+      "expected": {
+        "relation": "contested",
+        "left_quantity_count": 1,
+        "right_quantity_count": 1
+      }
+    },
+    {
+      "id": "ineq-minimum-point",
+      "category": "inequality_bounds",
+      "left": "There are minimum 5 users.",
+      "right": "There are 5 users.",
+      "expected": {
+        "relation": "compatible",
+        "left_quantity_count": 1,
+        "right_quantity_count": 1
+      }
+    },
+    {
+      "id": "ineq-maximum-point",
+      "category": "inequality_bounds",
+      "left": "There are maximum 5 users.",
+      "right": "There are 5 users.",
+      "expected": {
+        "relation": "compatible",
+        "left_quantity_count": 1,
+        "right_quantity_count": 1
+      }
+    },
+    {
+      "id": "ineq-noMore-compatible",
+      "category": "inequality_bounds",
+      "left": "There are no more than 5 users.",
+      "right": "There are 3 users.",
+      "expected": {
+        "relation": "compatible",
+        "left_quantity_count": 1,
+        "right_quantity_count": 1
+      }
+    },
+    {
+      "id": "ineq-notMore-contested",
+      "category": "inequality_bounds",
+      "left": "There are not more than 5 users.",
+      "right": "There are 6 users.",
+      "expected": {
+        "relation": "contested",
+        "left_quantity_count": 1,
+        "right_quantity_count": 1
+      }
+    },
+    {
+      "id": "ineq-gt-gte-compatible",
+      "category": "inequality_bounds",
+      "left": "The window is > 4 hours.",
+      "right": "The window is >= 4 hours.",
+      "expected": {
+        "relation": "compatible",
+        "left_quantity_count": 1,
+        "right_quantity_count": 1
+      }
+    },
+    {
+      "id": "range-between-overlap",
+      "category": "range_intersection",
+      "left": "Window is between 4h and 6h.",
+      "right": "Window is between 5h and 7h.",
+      "expected": {
+        "relation": "compatible",
+        "left_quantity_count": 1,
+        "right_quantity_count": 1
+      }
+    },
+    {
+      "id": "range-between-equiv",
+      "category": "range_intersection",
+      "left": "Window is between 4h and 6h.",
+      "right": "Window is between 240 minutes and 360 minutes.",
+      "expected": {
+        "relation": "equivalent",
+        "left_quantity_count": 1,
+        "right_quantity_count": 1
+      }
+    },
+    {
+      "id": "range-between-disjoint",
+      "category": "range_intersection",
+      "left": "Window is between 4h and 6h.",
+      "right": "Window is between 7h and 9h.",
+      "expected": {
+        "relation": "contested",
+        "left_quantity_count": 1,
+        "right_quantity_count": 1
+      }
+    },
+    {
+      "id": "range-to-hyphen-equiv",
+      "category": "range_intersection",
+      "left": "Window is 4h to 6h.",
+      "right": "Window is 4h-6h.",
+      "expected": {
+        "relation": "equivalent",
+        "left_quantity_count": 1,
+        "right_quantity_count": 1
+      }
+    },
+    {
+      "id": "range-reversed-equiv",
+      "category": "range_intersection",
+      "left": "Window is 6h to 4h.",
+      "right": "Window is 4h to 6h.",
+      "expected": {
+        "relation": "equivalent",
+        "left_quantity_count": 1,
+        "right_quantity_count": 1
+      }
+    },
+    {
+      "id": "range-binary-between-equiv",
+      "category": "range_intersection",
+      "left": "Size is between 1GiB and 2GiB.",
+      "right": "Size is between 1024MiB and 2048MiB.",
+      "expected": {
+        "relation": "equivalent",
+        "left_quantity_count": 1,
+        "right_quantity_count": 1
+      }
+    },
+    {
+      "id": "range-count-compatible",
+      "category": "range_intersection",
+      "left": "There are 5-10 users.",
+      "right": "There are 7 users.",
+      "expected": {
+        "relation": "compatible",
+        "left_quantity_count": 1,
+        "right_quantity_count": 1
+      }
+    },
+    {
+      "id": "range-count-disjoint",
+      "category": "range_intersection",
+      "left": "There are 5-10 users.",
+      "right": "There are 11 users.",
+      "expected": {
+        "relation": "contested",
+        "left_quantity_count": 1,
+        "right_quantity_count": 1
+      }
+    },
+    {
+      "id": "range-between-minutes",
+      "category": "range_intersection",
+      "left": "Window is between 2h and 4h.",
+      "right": "Window is 180 minutes.",
+      "expected": {
+        "relation": "compatible",
+        "left_quantity_count": 1,
+        "right_quantity_count": 1
+      }
+    },
+    {
+      "id": "range-between-point-outside",
+      "category": "range_intersection",
+      "left": "Window is between 2 hours and 4 hours.",
+      "right": "Window is 5 hours.",
+      "expected": {
+        "relation": "contested",
+        "left_quantity_count": 1,
+        "right_quantity_count": 1
+      }
+    },
+    {
+      "id": "range-dash-en",
+      "category": "range_intersection",
+      "left": "Window is 5–10 users.",
+      "right": "Window is 7 users.",
+      "expected": {
+        "relation": "compatible",
+        "left_quantity_count": 1,
+        "right_quantity_count": 1
+      }
+    },
+    {
+      "id": "range-dash-em",
+      "category": "range_intersection",
+      "left": "Window is 5 — 10 users.",
+      "right": "Window is 7 users.",
+      "expected": {
+        "relation": "compatible",
+        "left_quantity_count": 1,
+        "right_quantity_count": 1
+      }
+    },
+    {
+      "id": "neg-not-vs-pos",
+      "category": "negation_polarity",
+      "left": "The maintenance is not 4h.",
+      "right": "The maintenance is 4h.",
+      "expected": {
+        "relation": "contested",
+        "left_quantity_count": 1,
+        "right_quantity_count": 1
+      }
+    },
+    {
+      "id": "neg-no-vs-pos",
+      "category": "negation_polarity",
+      "left": "Storage is no 1024MiB.",
+      "right": "Storage is 1GiB.",
+      "expected": {
+        "relation": "contested",
+        "left_quantity_count": 1,
+        "right_quantity_count": 1
+      }
+    },
+    {
+      "id": "neg-not-both-equiv",
+      "category": "negation_polarity",
+      "left": "The maintenance is not 4h.",
+      "right": "The maintenance is not 240 minutes.",
+      "expected": {
+        "relation": "equivalent",
+        "left_quantity_count": 1,
+        "right_quantity_count": 1
+      }
+    },
+    {
+      "id": "neg-never-vs-pos",
+      "category": "negation_polarity",
+      "left": "Backup is never 1tb.",
+      "right": "Backup is 1tb.",
+      "expected": {
+        "relation": "contested",
+        "left_quantity_count": 1,
+        "right_quantity_count": 1
+      }
+    },
+    {
+      "id": "neg-not-disjoint",
+      "category": "negation_polarity",
+      "left": "The maintenance is not 4h.",
+      "right": "The maintenance is not 6h.",
+      "expected": {
+        "relation": "contested",
+        "left_quantity_count": 1,
+        "right_quantity_count": 1
+      }
+    },
+    {
+      "id": "neg-without-vs-pos",
+      "category": "negation_polarity",
+      "left": "There are without 5 users.",
+      "right": "There are 5 users.",
+      "expected": {
+        "relation": "contested",
+        "left_quantity_count": 1,
+        "right_quantity_count": 1
+      }
+    },
+    {
+      "id": "neg-not-both-same",
+      "category": "negation_polarity",
+      "left": "There are not 5 users.",
+      "right": "There are not 5 users.",
+      "expected": {
+        "relation": "equivalent",
+        "left_quantity_count": 1,
+        "right_quantity_count": 1
+      }
+    },
+    {
+      "id": "neg-mustnot-exceed",
+      "category": "negation_polarity",
+      "left": "must not exceed 4 hours",
+      "right": "at least 5 hours",
+      "expected": {
+        "relation": "contested",
+        "left_quantity_count": 1,
+        "right_quantity_count": 1
+      }
+    },
+    {
+      "id": "neg-morethan-vs-notmore",
+      "category": "negation_polarity",
+      "left": "Window is more than 5 users.",
+      "right": "Window is no more than 5 users.",
+      "expected": {
+        "relation": "contested",
+        "left_quantity_count": 1,
+        "right_quantity_count": 1
+      }
+    },
+    {
+      "id": "context-scope-same",
+      "category": "context_comparability",
+      "left": "The window is 4 hours.",
+      "right": "The window is 240 minutes.",
+      "options": {
+        "leftScopeId": "scope:alpha",
+        "rightScopeId": "scope:alpha"
+      },
+      "expected": {
+        "relation": "equivalent",
+        "left_quantity_count": 1,
+        "right_quantity_count": 1
+      }
+    },
+    {
+      "id": "context-scope-diff",
+      "category": "context_comparability",
+      "left": "The window is 4 hours.",
+      "right": "The window is 240 minutes.",
+      "options": {
+        "leftScopeId": "scope:alpha",
+        "rightScopeId": "scope:beta"
+      },
+      "expected": {
+        "relation": "gap",
+        "left_quantity_count": 1,
+        "right_quantity_count": 1
+      }
+    },
+    {
+      "id": "context-subject-diff",
+      "category": "context_comparability",
+      "left": "The limit is 4 hours.",
+      "right": "The limit is 4 hours.",
+      "options": {
+        "leftSubject": "atlas",
+        "rightSubject": "borealis"
+      },
+      "expected": {
+        "relation": "gap",
+        "left_quantity_count": 1,
+        "right_quantity_count": 1
+      }
+    },
+    {
+      "id": "context-attribute-diff",
+      "category": "context_comparability",
+      "left": "The limit is 4 hours.",
+      "right": "The limit is 4 hours.",
+      "options": {
+        "leftAttribute": "runtime",
+        "rightAttribute": "latency"
+      },
+      "expected": {
+        "relation": "gap",
+        "left_quantity_count": 1,
+        "right_quantity_count": 1
+      }
+    },
+    {
+      "id": "context-text-diff",
+      "category": "context_comparability",
+      "left": "The server backup takes 4 hours.",
+      "right": "The database restore takes 4 hours.",
+      "expected": {
+        "relation": "gap",
+        "left_quantity_count": 1,
+        "right_quantity_count": 1
+      }
+    },
+    {
+      "id": "context-same-masked",
+      "category": "context_comparability",
+      "left": "The budget is 4 hours.",
+      "right": "The budget is 240 minutes.",
+      "expected": {
+        "relation": "equivalent",
+        "left_quantity_count": 1,
+        "right_quantity_count": 1
+      }
+    },
+    {
+      "id": "context-valid-touch",
+      "category": "context_comparability",
+      "left": "The window is 4 hours.",
+      "right": "The window is 4 hours.",
+      "options": {
+        "leftValidAt": 100,
+        "leftInvalidAt": 200,
+        "rightValidAt": 200,
+        "rightInvalidAt": 300
+      },
+      "expected": {
+        "relation": "gap",
+        "left_quantity_count": 1,
+        "right_quantity_count": 1
+      }
+    },
+    {
+      "id": "context-valid-overlap",
+      "category": "context_comparability",
+      "left": "The window is 4 hours.",
+      "right": "The window is 4 hours.",
+      "options": {
+        "leftValidAt": 100,
+        "leftInvalidAt": 300,
+        "rightValidAt": 200,
+        "rightInvalidAt": 400
+      },
+      "expected": {
+        "relation": "equivalent",
+        "left_quantity_count": 1,
+        "right_quantity_count": 1
+      }
+    },
+    {
+      "id": "context-valid-reversed",
+      "category": "context_comparability",
+      "left": "The window is 4 hours.",
+      "right": "The window is 4 hours.",
+      "options": {
+        "leftValidAt": 300,
+        "leftInvalidAt": 200,
+        "rightValidAt": 100,
+        "rightInvalidAt": 400
+      },
+      "expected": {
+        "relation": "gap",
+        "left_quantity_count": 1,
+        "right_quantity_count": 1
+      }
+    },
+    {
+      "id": "context-scope-not-applicable",
+      "category": "context_comparability",
+      "left": "No quantity here.",
+      "right": "The window is 4 hours.",
+      "options": {
+        "leftScopeId": "scope:alpha",
+        "rightScopeId": "scope:beta"
+      },
+      "expected": {
+        "relation": "not_applicable",
+        "left_quantity_count": 0,
+        "right_quantity_count": 1
+      }
+    },
+    {
+      "id": "malformed-no-numbers",
+      "category": "malformed_ambiguous_non_conflicts",
+      "left": "The maintenance is scheduled tomorrow.",
+      "right": "The maintenance is scheduled next week.",
+      "expected": {
+        "relation": "not_applicable",
+        "left_quantity_count": 0,
+        "right_quantity_count": 0
+      }
+    },
+    {
+      "id": "malformed-stopword-unit",
+      "category": "malformed_ambiguous_non_conflicts",
+      "left": "The maintenance lasts 4 of hours.",
+      "right": "The maintenance lasts 4 hours.",
+      "expected": {
+        "relation": "not_applicable",
+        "left_quantity_count": 0,
+        "right_quantity_count": 1
+      }
+    },
+    {
+      "id": "malformed-number-no-unit",
+      "category": "malformed_ambiguous_non_conflicts",
+      "left": "The maintenance lasts 4.",
+      "right": "The maintenance lasts 4 hours.",
+      "expected": {
+        "relation": "not_applicable",
+        "left_quantity_count": 0,
+        "right_quantity_count": 1
+      }
+    },
+    {
+      "id": "malformed-dimension-gap",
+      "category": "malformed_ambiguous_non_conflicts",
+      "left": "The export is 4h.",
+      "right": "The export is 1GiB.",
+      "expected": {
+        "relation": "gap",
+        "left_quantity_count": 1,
+        "right_quantity_count": 1
+      }
+    },
+    {
+      "id": "malformed-time-vs-count",
+      "category": "malformed_ambiguous_non_conflicts",
+      "left": "The export is 4h.",
+      "right": "The export is 4 widgets.",
+      "expected": {
+        "relation": "gap",
+        "left_quantity_count": 1,
+        "right_quantity_count": 1
+      }
+    },
+    {
+      "id": "malformed-stopword-over",
+      "category": "malformed_ambiguous_non_conflicts",
+      "left": "There are 5 over.",
+      "right": "There are 5 users.",
+      "expected": {
+        "relation": "not_applicable",
+        "left_quantity_count": 0,
+        "right_quantity_count": 1
+      }
+    },
+    {
+      "id": "malformed-stopword-under",
+      "category": "malformed_ambiguous_non_conflicts",
+      "left": "There are 5 under.",
+      "right": "There are 5 users.",
+      "expected": {
+        "relation": "not_applicable",
+        "left_quantity_count": 0,
+        "right_quantity_count": 1
+      }
+    },
+    {
+      "id": "malformed-stopword-than",
+      "category": "malformed_ambiguous_non_conflicts",
+      "left": "There are 5 than.",
+      "right": "There are 5 users.",
+      "expected": {
+        "relation": "not_applicable",
+        "left_quantity_count": 0,
+        "right_quantity_count": 1
+      }
+    },
+    {
+      "id": "malformed-empty-left",
+      "category": "malformed_ambiguous_non_conflicts",
+      "left": "",
+      "right": "The maintenance lasts 4 hours.",
+      "expected": {
+        "relation": "not_applicable",
+        "left_quantity_count": 0,
+        "right_quantity_count": 1
+      }
+    },
+    {
+      "id": "malformed-punctuation",
+      "category": "malformed_ambiguous_non_conflicts",
+      "left": "The load is 1,2,3 kg.",
+      "right": "The load is 1,023 kg.",
+      "expected": {
+        "relation": "gap",
+        "left_quantity_count": 1,
+        "right_quantity_count": 1
+      }
+    }
+  ],
+  "fenceVectors": [
+    {
+      "id": "fence-benign",
+      "lines": [
+        "Deploys happen on Fridays. — Prüfung 東京 😀"
+      ],
+      "emptyBody": "omit"
+    },
+    {
+      "id": "fence-empty-omit",
+      "lines": [],
+      "emptyBody": "omit"
+    },
+    {
+      "id": "fence-empty-wrapper",
+      "lines": [],
+      "emptyBody": "wrapper"
+    },
+    {
+      "id": "fence-escape",
+      "lines": [
+        "Before </cortex_data_only> ``` <cortex_memory> --- END CORTEX DATA --- after"
+      ],
+      "emptyBody": "omit"
+    }
+  ],
+  "omissionVectors": [
+    {
+      "id": "omission-empty",
+      "receipt": {
+        "schema": "cortex/omission-receipt@1",
+        "complete": true,
+        "omitted": []
+      }
+    },
+    {
+      "id": "omission-benign",
+      "receipt": {
+        "schema": "cortex/omission-receipt@1",
+        "complete": true,
+        "omitted": [
+          {
+            "id": "ev-2",
+            "kind": "optional",
+            "reason": "budget"
+          },
+          {
+            "id": "ev-1",
+            "kind": "optional",
+            "reason": "budget"
+          }
+        ]
+      }
+    },
+    {
+      "id": "omission-decisive",
+      "receipt": {
+        "schema": "cortex/omission-receipt@1",
+        "complete": true,
+        "omitted": [
+          {
+            "id": "req-1",
+            "kind": "decisive",
+            "reason": "budget"
+          }
+        ]
+      }
+    },
+    {
+      "id": "omission-escape",
+      "receipt": {
+        "schema": "cortex/omission-receipt@1",
+        "complete": true,
+        "omitted": [
+          {
+            "id": "</cortex_data_only>",
+            "kind": "optional",
+            "reason": "budget ```"
+          }
+        ]
+      }
+    }
+  ]
+}

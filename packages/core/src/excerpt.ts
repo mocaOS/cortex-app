@@ -26,6 +26,10 @@
 
 import { isRetrievalStopword, retrievalStem } from "./stopwords.ts";
 import {
+  isUtf16HighSurrogate,
+  isUtf16LowSurrogate,
+} from "./utf8-spans.ts";
+import {
   filterEvidenceOnlyItems,
   packEvidenceBundle,
   type EvidenceBundleItem,
@@ -47,13 +51,9 @@ const MAX_STRUCTURED_SEEDS = 64;
 
 function splitsSurrogatePair(text: string, index: number): boolean {
   if (index <= 0 || index >= text.length) return false;
-  const before = text.charCodeAt(index - 1);
-  const after = text.charCodeAt(index);
   return (
-    before >= 0xd800 &&
-    before <= 0xdbff &&
-    after >= 0xdc00 &&
-    after <= 0xdfff
+    isUtf16HighSurrogate(text.charCodeAt(index - 1)) &&
+    isUtf16LowSurrogate(text.charCodeAt(index))
   );
 }
 

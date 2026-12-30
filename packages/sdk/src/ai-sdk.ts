@@ -11,7 +11,14 @@
  * surface dissent and report `nothing_known` honestly.
  */
 
-import { formatEvidenceLocator, type EvidenceLocator } from "@mocaos/cortex-core";
+import {
+  escapeRecallFenceDelimiters,
+  formatEvidenceLocator,
+  isSingleCanonicalRecallFence,
+  sanitizeFencedRecallContext,
+  verifyCanonicalRecallFence,
+  type EvidenceLocator,
+} from "@mocaos/cortex-core";
 
 import { CortexError } from "./types.ts";
 import type {
@@ -236,9 +243,7 @@ const TRAILING_CLOSE_PATTERN = /<\/\s*cortex_data_only\s*>$/i;
  * the fence early nor spoof a second `<cortex_data_only>` block.
  */
 function escapeClosingFences(text: string): string {
-  return text
-    .replace(CLOSING_FENCE_PATTERN, "&lt;/cortex_data_only")
-    .replace(OPENING_FENCE_PATTERN, "&lt;cortex_data_only");
+  return escapeRecallFenceDelimiters(text);
 }
 
 /** How many closing fences a string contains, including the final one. */
@@ -287,15 +292,8 @@ function formatContextItemLocator(item: CortexContextItem): string | undefined {
  * one canonical `(open, body, close)` triplet.
  */
 function sanitizeFencedContext(fenced: string): string {
-  let body = fenced;
-  if (/^<cortex_data_only[^>]*>/i.test(body)) {
-    body = body.replace(/^<cortex_data_only[^>]*>/i, "");
-  }
-  if (TRAILING_CLOSE_PATTERN.test(body)) {
-    body = body.replace(TRAILING_CLOSE_PATTERN, "");
-  }
-  const escaped = escapeClosingFences(body).trim();
-  return `${DATA_FENCE_OPEN}\n${escaped}\n${DATA_FENCE_CLOSE}`;
+  const sanitized = sanitizeFencedRecallContext(fenced);
+  return sanitized.length > 0 ? sanitized : `${DATA_FENCE_OPEN}\n${DATA_FENCE_CLOSE}`;
 }
 
 /**
@@ -313,15 +311,14 @@ export function buildCortexContextBlock(result: CortexContextSource): string {
   const labels = result.items.map((item) => formatContextItemLocator(item));
   const hasLocator = labels.some((label) => label !== undefined);
   const fenced = typeof result.fencedContext === "string" ? result.fencedContext.trim() : "";
-  if (fenced.startsWith("<cortex_data_only")) {
+  if (/^<\s*cortex_data_only\b/i.test(fenced)) {
     // A pass-through fence wins unless an item carries a locator the fence
     // does not already render: then rebuild from `items` so the prompt still
-    // cites exact pages/sheets/sections. Locator-less items keep the exact
-    // verbatim pass-through (byte-identical to pre-Wave-43).
+    // cites exact pages/sheets/sections. Only a single canonical fence may
+    // pass verbatim; nested/double-wrapped or broken fences are re-wrapped.
     const hasRenderedLocation = /location="/i.test(fenced);
     if (!hasLocator || hasRenderedLocation) {
-      const wellFormed =
-        fenced.endsWith(DATA_FENCE_CLOSE) && countClosingFences(fenced) === 1;
+      const wellFormed = isSingleCanonicalRecallFence(fenced);
       return wellFormed ? fenced : sanitizeFencedContext(fenced);
     }
   }

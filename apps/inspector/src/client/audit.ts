@@ -1,6 +1,18 @@
 /** Client runtime, part 6: cryptographic audit chain and swarm monitor. */
 
 export const CLIENT_AUDIT = `
+  function auditResetClientState() {
+    state.auditRan = false;
+    state.auditProof = null;
+    state.auditScope = '';
+    var host = $('audit-results');
+    if (host) clear(host);
+  }
+
+  function auditDisplayValue(value) {
+    return value === undefined || value === null || value === '' ? '—' : String(value);
+  }
+
   function bindAudit() {
     var run = $('verify-btn');
     if (run) run.addEventListener('click', function () { runAudit(); });
@@ -12,7 +24,7 @@ export const CLIENT_AUDIT = `
     var proof = state.auditProof;
     return JSON.stringify({
       receipt: 'cortex.audit.verifyAuditChain',
-      scope: scopeValue(),
+      scope: (state && state.auditScope) ? state.auditScope : writeScopeValue(),
       verifiedAt: new Date().toISOString(),
       proof: proof || null
     }, null, 2);
@@ -174,12 +186,15 @@ export const CLIENT_AUDIT = `
     if (submit) submit.disabled = true;
     setStatus('busy', 'VERIFYING');
     var scope = writeScopeValue();
+    var gen = typeof currentClientGeneration === 'function' ? currentClientGeneration() : 0;
+    state.auditScope = scope;
     Promise.all([
       settle('/v1/verify', { body: {} }),
       settle('/health'),
       settle('/v1/work?scope=' + enc(scope)),
       settle('/v1/watch?scope=' + enc(scope))
     ]).then(function (results) {
+      if (gen !== (typeof currentClientGeneration === 'function' ? currentClientGeneration() : 0)) return;
       clear(host);
       var verify = results[0];
       var health = results[1];
@@ -190,23 +205,27 @@ export const CLIENT_AUDIT = `
         renderModelTier(health.data && health.data.models);
         renderWave28Telemetry(health.data || {});
       }
+      state.auditScope = scope;
       state.auditProof = verify.ok ? verify.data : { ok: false, failures: [verify.error && verify.error.message ? verify.error.message : 'daemon did not answer'] };
       host.appendChild(renderVerifyHero(verify));
       var grid = el('div', 'card-grid');
       grid.appendChild(renderVerifyDetail(verify));
       grid.appendChild(renderHealthCard(health));
-      grid.appendChild(renderWorkCard(work));
-      grid.appendChild(renderWatchCard(watch));
+      grid.appendChild(renderWorkCard(work, scope));
+      grid.appendChild(renderWatchCard(watch, scope));
       host.appendChild(grid);
 
-      if (!verify.ok || !health.ok) {
+      var verifyStatus = verify.error && verify.error.status;
+      if (verifyStatus === 401 || verifyStatus === 403) {
+        notify('error', 'ADMIN KEY REQUIRED · /v1/verify needs an admin role key');
+      } else if (!verify.ok || !health.ok) {
         notify('error', 'AUDIT INCOMPLETE · one or more daemon endpoints failed');
       } else {
         notify('ok', 'AUDIT COMPLETE · chain head ' + shortId((verify.data && verify.data.headHash) || ''));
       }
     }).then(function () {
       if (submit) submit.disabled = false;
-      setStatus('online', 'CONNECTED');
+      if (gen === (typeof currentClientGeneration === 'function' ? currentClientGeneration() : 0)) setStatus('online', 'CONNECTED');
     });
   }
 
@@ -273,9 +292,13 @@ export const CLIENT_AUDIT = `
     left.appendChild(el('p', 'eyebrow', 'POST /v1/verify · OFFLINE AUDIT CHAIN'));
     left.appendChild(el('h2', 'audit-hero__title ' + (pass ? 'audit-hero__title--ok' : 'audit-hero__title--fail'), pass ? 'CHAIN VERIFIED' : 'VERIFICATION FAILED'));
     var data = result.data || {};
+    var verifyStatus = result.error && result.error.status;
+    var failText = verifyStatus === 401 || verifyStatus === 403
+      ? 'ADMIN KEY REQUIRED · /v1/verify requires an admin role key.'
+      : 'Failures: ' + (Array.isArray(data.failures) && data.failures.length ? data.failures.join(' · ') : (result.error ? result.error.message : 'daemon did not answer'));
     left.appendChild(el('p', 'small muted', pass
-      ? String(data.auditEntries || 0) + ' audit entries · ' + String(data.evidenceChecked || 0) + ' evidence · ' + String(data.beliefChecked || 0) + ' beliefs · ' + String(data.tombstoneChecked || 0) + ' tombstones checked.'
-      : 'Failures: ' + (Array.isArray(data.failures) && data.failures.length ? data.failures.join(' · ') : (result.error ? result.error.message : 'daemon did not answer'))));
+      ? auditDisplayValue(data.auditEntries) + ' audit entries · ' + auditDisplayValue(data.evidenceChecked) + ' evidence · ' + auditDisplayValue(data.beliefChecked) + ' beliefs · ' + auditDisplayValue(data.tombstoneChecked) + ' tombstones checked.'
+      : failText));
     hero.appendChild(left);
     var right = el('div');
     right.appendChild(el('div', 'section-label', 'HEAD HASH'));
@@ -320,16 +343,26 @@ export const CLIENT_AUDIT = `
       return panelNode;
     }
     var data = result.data || {};
+    var jobs = data.jobs && typeof data.jobs === 'object' ? data.jobs : {};
+    var operational = data.operational && typeof data.operational === 'object' ? data.operational : {};
+    var warmup = data.warmup && typeof data.warmup === 'object' ? data.warmup : {};
     panelNode.body.appendChild(kv([
-      ['STATUS', data.status],
-      ['VERSION', data.version],
-      ['ENGINE', data.engine],
-      ['DRIVER', data.driver],
-      ['SCOPES', data.scopes],
-      ['EVIDENCE', data.evidenceCount],
-      ['BELIEFS', data.beliefCount],
-      ['PRINCIPAL', data.principalId],
-      ['API KEY REQUIRED', String(Boolean(data.apiKeyRequired)).toUpperCase()],
+      ['STATUS', auditDisplayValue(data.status)],
+      ['VERSION', auditDisplayValue(data.version)],
+      ['ENGINE', auditDisplayValue(data.engine)],
+      ['DRIVER', auditDisplayValue(data.driver)],
+      ['SCOPES', auditDisplayValue(data.scopes)],
+      ['EVIDENCE', auditDisplayValue(data.evidenceCount)],
+      ['BELIEFS', auditDisplayValue(data.beliefCount)],
+      ['TOMBSTONES', auditDisplayValue(data.tombstoneCount)],
+      ['PRINCIPAL', auditDisplayValue(data.principalId)],
+      ['API KEY REQUIRED', data.apiKeyRequired === undefined ? '—' : String(Boolean(data.apiKeyRequired)).toUpperCase()],
+      ['CURATOR TOKEN REQUIRED', data.curatorTokenRequired === undefined ? '—' : String(Boolean(data.curatorTokenRequired)).toUpperCase()],
+      ['STORE PATH', auditDisplayValue(data.storePath)],
+      ['WARMUP', warmup.state === undefined ? '—' : auditDisplayValue(warmup.state)],
+      ['OPERATIONAL', operational.state === undefined ? '—' : auditDisplayValue(operational.state)],
+      ['JOBS BUSY', jobs.busy === undefined ? '—' : auditDisplayValue(jobs.busy)],
+      ['ROLE', data.session && data.session.role ? auditDisplayValue(data.session.role) : '—'],
       ['UPTIME', formatUptime(data.uptimeMs)]
     ]));
     return panelNode;
@@ -345,13 +378,14 @@ export const CLIENT_AUDIT = `
     return counts;
   }
 
-  function renderWorkCard(result) {
+  function renderWorkCard(result, effectiveScope) {
     var panelNode = panel('WORK ORDERS · SWARM');
     if (!result.ok) {
       panelNode.body.appendChild(errorPanel('WORK QUEUE UNAVAILABLE', result.error));
       return panelNode;
     }
     var orders = (result.data && result.data.workOrders) || [];
+    if (effectiveScope) panelNode.body.appendChild(el('p', 'small muted', 'EFFECTIVE SCOPE · ' + scopeLabel(effectiveScope)));
     var counts = statusCounts(orders);
     var strip = el('div', 'stats-strip');
     [['PENDING (open)', counts.open], ['CLAIMED', counts.claimed], ['COMPLETED (done)', counts.done], ['FAILED', counts.failed], ['CANCELLED', counts.cancelled]].forEach(function (row) {
@@ -383,13 +417,14 @@ export const CLIENT_AUDIT = `
     return panelNode;
   }
 
-  function renderWatchCard(result) {
+  function renderWatchCard(result, effectiveScope) {
     var panelNode = panel('WATCHES · INTENTS · HANDOFFS');
     if (!result.ok) {
       panelNode.body.appendChild(errorPanel('SWARM COORDINATION UNAVAILABLE', result.error));
       return panelNode;
     }
     var data = result.data || {};
+    if (effectiveScope) panelNode.body.appendChild(el('p', 'small muted', 'EFFECTIVE SCOPE · ' + scopeLabel(effectiveScope)));
     var watches = data.watches || [];
     var intents = data.intents || [];
     var handoffs = data.handoffs || [];

@@ -94,7 +94,7 @@ from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 logger = logging.getLogger(__name__)
 
-__version__ = "2.3.5"
+__version__ = "2.3.6"
 __all__ = [
     "CortexMemoryProvider",
     "CortexRecallStatus",
@@ -183,7 +183,7 @@ _ERASURE_MARKER_RE = re.compile(
 )
 
 #: Config keys persisted as JSON booleans by the dashboard save path.
-_BOOLEAN_CONFIG_KEYS = frozenset({"read_only", "sync_turns"})
+_BOOLEAN_CONFIG_KEYS = frozenset({"read_only", "sync_turns", "require_grant", "requireGrant"})
 _TRUE_WORDS = frozenset({"1", "true", "yes", "on"})
 _FALSE_WORDS = frozenset({"0", "false", "no", "off"})
 
@@ -1594,6 +1594,32 @@ class CortexMemoryProvider(MemoryProvider):
                 return recipient
         return str(self._continuity_recipient or self._continuity_principal or "").strip()
 
+    @staticmethod
+    def _continuity_output_canceled(kwargs: Mapping[str, Any]) -> bool:
+        if (
+            kwargs.get("aborted") is True
+            or kwargs.get("cancelled") is True
+            or kwargs.get("canceled") is True
+        ):
+            return True
+        signal = kwargs.get("signal")
+        if isinstance(signal, Mapping) and signal.get("aborted") is True:
+            return True
+        outcome = str(
+            kwargs.get("outcome")
+            or kwargs.get("turn_outcome")
+            or kwargs.get("turnOutcome")
+            or ""
+        ).strip().lower()
+        return outcome in {
+            "cancelled",
+            "canceled",
+            "aborted",
+            "incomplete",
+            "error",
+            "failed",
+        }
+
     def _append_continuity_precompress(
         self,
         messages: Sequence[Any],
@@ -1624,6 +1650,32 @@ class CortexMemoryProvider(MemoryProvider):
             kwargs.get("recipient") or kwargs.get("handoff_recipient")
         )
         try:
+            extra_call: Dict[str, Any] = {}
+            for key in (
+                "grant",
+                "recipient_grant",
+                "recipientGrant",
+                "grant_id",
+                "grantId",
+                "revoked",
+                "revoked_at",
+                "revokedAt",
+                "revoked_grant_ids",
+                "revokedGrantIds",
+                "revoked_principal_ids",
+                "revokedPrincipalIds",
+                "turn_id",
+                "turnId",
+                "aborted",
+                "cancelled",
+                "canceled",
+                "outcome",
+                "turn_outcome",
+                "turnOutcome",
+                "signal",
+            ):
+                if key in kwargs:
+                    extra_call[key] = kwargs.get(key)
             outcome = self._continuity_manager.on_pre_compress(
                 list(messages or []),
                 source_refs=[
@@ -1641,6 +1693,7 @@ class CortexMemoryProvider(MemoryProvider):
                 session_id=self._session_id,
                 now=self._continuity_now_ms(),
                 require_checkpoint=False,
+                **extra_call,
             )
             self.last_continuity_append = outcome
             return outcome
@@ -1752,6 +1805,95 @@ class CortexMemoryProvider(MemoryProvider):
             return bool(self._config().sync_turns)
         except Exception:  # pragma: no cover - defensive
             return True
+
+    def _require_grant(self) -> bool:
+        """True when this profile opted into explicit mutation grants."""
+        try:
+            return bool(self._config().require_grant)
+        except Exception:  # pragma: no cover - defensive
+            return False
+
+    def _mutation_principal_id(self) -> str:
+        return (
+            self._continuity_principal
+            or self._agent_identity
+            or self._user_id
+            or "hermes"
+        ).strip() or "hermes"
+
+    def _mutation_call_kwargs(self, args: Mapping[str, Any]) -> Dict[str, Any]:
+        if not self._require_grant():
+            return {}
+        return {
+            "grant": args.get("grant"),
+            "principal": self._mutation_principal_id(),
+            "now_ms": self._continuity_now_ms(),
+            "revoked": args.get("revoked"),
+            "revoked_at": args.get("revoked_at", args.get("revokedAt")),
+            "revoked_grant_ids": args.get(
+                "revoked_grant_ids", args.get("revokedGrantIds")
+            ),
+            "revoked_principal_ids": args.get(
+                "revoked_principal_ids", args.get("revokedPrincipalIds")
+            ),
+        }
+
+    def _enforce_mutation_grant(
+        self,
+        args: Mapping[str, Any],
+        scope: Optional[str],
+        *,
+        allow_unpinned_forget: bool = False,
+    ) -> None:
+        if not self._require_grant():
+            return
+        client = self._bind_client()
+        resolved_scope = scope
+        if not resolved_scope:
+            if allow_unpinned_forget and not bool(getattr(client, "scope_pinned", False)):
+                reason = "invalid_context"
+                raise CortexError(
+                    f"insufficient grant: {reason} (an explicit or pinned scope is required to forget by id)",
+                    code="insufficient_grant",
+                    detail=reason,
+                )
+            resolved_scope = self._effective_write_scope(client, None)
+        else:
+            resolved_scope = self._effective_write_scope(client, resolved_scope)
+        validator = getattr(_continuity_module, "validate_mutation_grant", None)
+        if not callable(validator):
+            raise CortexError(
+                "insufficient grant: grant_policy_unavailable (grant validator unavailable)",
+                code="insufficient_grant",
+                detail="grant_policy_unavailable",
+            )
+        outcome = validator(
+            args.get("grant"),
+            now_ms=self._continuity_now_ms(),
+            scope_id=resolved_scope,
+            recipient_principal_id=self._mutation_principal_id(),
+            task_key=str(getattr(self, "_continuity_explicit_task_key", "") or ""),
+            revoked=args.get("revoked") is True,
+            revoked_at=args.get("revoked_at", args.get("revokedAt")),
+            revoked_grant_ids=args.get(
+                "revoked_grant_ids", args.get("revokedGrantIds")
+            ),
+            revoked_principal_ids=args.get(
+                "revoked_principal_ids", args.get("revokedPrincipalIds")
+            ),
+        )
+        if not isinstance(outcome, Mapping) or not outcome.get("ok"):
+            reason = _normalize_text(
+                outcome.get("reason") if isinstance(outcome, Mapping) else ""
+            ) or "invalid_grant"
+            message = _normalize_text(
+                outcome.get("message") if isinstance(outcome, Mapping) else ""
+            ) or "grant rejected"
+            raise CortexError(
+                f"insufficient grant: {reason} ({message})",
+                code="insufficient_grant",
+                detail=reason,
+            )
 
     def _note_write_refusal(self, exc: BaseException) -> bool:
         """Latch read-only when the server refuses a write for role reasons."""
@@ -2230,6 +2372,7 @@ class CortexMemoryProvider(MemoryProvider):
             # Read path stays live in both cases; only automatic writes stop.
             "read_only": self._is_read_only(),
             "sync_turns": self._should_auto_sync(),
+            "require_grant": self._require_grant(),
             # Transport / breaker truth (doc 21 §3): a down daemon is visible
             # here instead of only as an empty prefetch string.
             "transport": client_status.get("transport", "none"),
@@ -2293,6 +2436,8 @@ class CortexMemoryProvider(MemoryProvider):
         """Non-blocking local evidence capture — primary context only."""
         if self._agent_context != "primary":
             return
+        if self._continuity_output_canceled(kwargs):
+            return
         user_text = _content_text(user_content)
         assistant_text = _content_text(assistant_content)
         if not user_text and not assistant_text:
@@ -2310,6 +2455,9 @@ class CortexMemoryProvider(MemoryProvider):
             return
         if not self._should_auto_sync():
             logger.info("cortex sync_turn skipped: read-only / sync_turns off")
+            return
+        if self._require_grant():
+            logger.info("cortex sync_turn skipped: explicit grant required")
             return
         handoff_marker = (
             kwargs.get("handoff")
@@ -2408,12 +2556,35 @@ class CortexMemoryProvider(MemoryProvider):
                         else:
                             refs = []
                         recipient = self._continuity_handoff_target(handoff_recipient)
+                        turn_extra: Dict[str, Any] = {}
+                        for key in (
+                            "grant",
+                            "recipient_grant",
+                            "recipientGrant",
+                            "grant_id",
+                            "grantId",
+                            "revoked",
+                            "revoked_at",
+                            "revokedAt",
+                            "revoked_grant_ids",
+                            "revokedGrantIds",
+                            "revoked_principal_ids",
+                            "revokedPrincipalIds",
+                            "turn_id",
+                            "turnId",
+                            "outcome",
+                            "turn_outcome",
+                            "turnOutcome",
+                        ):
+                            if key in kwargs:
+                                turn_extra[key] = kwargs.get(key)
                         outcome = self._continuity_manager.on_turn_handoff(
                             refs,
                             recipient=recipient,
                             session_id=sid,
                             unresolved_settings=handoff_unresolved,
                             now=handoff_now_ms,
+                            **turn_extra,
                         )
                         self.last_continuity_turn_handoff = outcome
                         self.last_continuity_append = outcome
@@ -2439,6 +2610,10 @@ class CortexMemoryProvider(MemoryProvider):
 
     def on_session_end(self, messages: List[dict]) -> None:
         if self._agent_context == "subagent":
+            self._drain_threads(timeout=2.0)
+            return
+        if self._require_grant():
+            logger.info("cortex on_session_end skipped: explicit grant required")
             self._drain_threads(timeout=2.0)
             return
         if not self._should_auto_sync():
@@ -2500,6 +2675,23 @@ class CortexMemoryProvider(MemoryProvider):
         sidecar opted into cross-harness continuity, a refs-only Hermes -> Pi
         handoff checkpoint is also appended (distinct from this local evidence).
         """
+        # Wave 108: canceled/incomplete turn output writes zero checkpoints
+        # (neither local evidence nor continuity handoff).
+        if self._continuity_output_canceled(kwargs):
+            with self._lock:
+                self.last_continuity_append = {
+                    "status": "rejected",
+                    "code": "continuity.invalid_request",
+                    "message": "canceled or incomplete turn output; zero checkpoint writes",
+                    "retryable": False,
+                }
+            return ""
+        if self._require_grant():
+            if require_checkpoint:
+                raise RuntimeError(
+                    "BLOCKED_MISSING_PREREQUISITE: cortex checkpoint requires an explicit grant in strict requireGrant mode"
+                )
+            return ""
         # Erasure gate before digest / empty check: forgotten turns and values
         # must never be re-archived into hermes_checkpoint evidence.
         rows = self._erasable_rows(_evidence_rows(messages))
@@ -2856,6 +3048,37 @@ class CortexMemoryProvider(MemoryProvider):
                 },
             },
         ]
+        if self._require_grant():
+            grant_properties = {
+                "grant": {
+                    "type": "object",
+                    "description": (
+                        "Explicit cortex/recipient-grant@1 object bound to the target "
+                        "write scope and effective principal (requireGrant=true)."
+                    ),
+                    "additionalProperties": True,
+                },
+                "revoked": {"type": "boolean", "description": "Revocation context flag"},
+                "revokedAt": {"type": "integer", "description": "Revocation instant (UTC ms)"},
+                "revokedGrantIds": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Revoked grant ids",
+                },
+                "revokedPrincipalIds": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Revoked principal ids",
+                },
+            }
+            for schema in schemas:
+                if schema.get("name") in {
+                    "cortex_record",
+                    "cortex_assert",
+                    "cortex_forget",
+                }:
+                    props = schema["parameters"]["properties"]
+                    props.update(grant_properties)
         for schema in schemas:
             note = notes_cfg.tool_note(str(schema.get("name", "")))
             if note:
@@ -2886,6 +3109,9 @@ class CortexMemoryProvider(MemoryProvider):
                 "error": error_text,
                 "code": exc.code,
             }
+            detail_reason = _normalize_text(getattr(exc, "detail", "") or "")
+            if detail_reason:
+                envelope["reason"] = detail_reason
             if exc.status is not None:
                 envelope["status"] = int(exc.status)
             if exc.transport:
@@ -3041,6 +3267,7 @@ class CortexMemoryProvider(MemoryProvider):
         scope, scope_error = self._write_scope_from_args(args)
         if scope_error is not None:
             return scope_error
+        self._enforce_mutation_grant(args, scope)
         content = _normalize_text(args.get("content", ""))
         if not content:
             return {"success": False, "error": "content is required"}
@@ -3072,6 +3299,7 @@ class CortexMemoryProvider(MemoryProvider):
                 scope=scope,
                 idempotency_key=idempotency_key,
                 metadata={"kind": "tool_record", "session_id": self._session_id},
+                **self._mutation_call_kwargs(args),
             ),
         )
         if not isinstance(response, Mapping):
@@ -3104,6 +3332,7 @@ class CortexMemoryProvider(MemoryProvider):
         scope, scope_error = self._write_scope_from_args(args)
         if scope_error is not None:
             return scope_error
+        self._enforce_mutation_grant(args, scope)
         content = _normalize_text(args.get("content", ""))
         if not content:
             return {"success": False, "error": "content is required",
@@ -3177,6 +3406,7 @@ class CortexMemoryProvider(MemoryProvider):
                 derived_from=derived_from,
                 quotes=quotes,
                 scope=scope,
+                **self._mutation_call_kwargs(args),
             ),
         )
         if not isinstance(response, Mapping):
@@ -3210,6 +3440,7 @@ class CortexMemoryProvider(MemoryProvider):
         scope, scope_error = self._write_scope_from_args(args)
         if scope_error is not None:
             return scope_error
+        self._enforce_mutation_grant(args, scope, allow_unpinned_forget=True)
         reason = _normalize_text(args.get("reason", ""))
         if not reason:
             return {"success": False, "error": "reason is required"}
@@ -3227,6 +3458,7 @@ class CortexMemoryProvider(MemoryProvider):
                 value=value,
                 scope=scope,
                 crypto_shred=bool(args.get("crypto_shred", True)),
+                **self._mutation_call_kwargs(args),
             ),
         )
         if not isinstance(response, Mapping):
@@ -3346,6 +3578,16 @@ class CortexMemoryProvider(MemoryProvider):
                 ),
                 "type": "boolean",
                 "default": True,
+                "required": False,
+            },
+            {
+                "key": "require_grant",
+                "description": (
+                    "Require an explicit cortex/recipient-grant@1 grant for every "
+                    "memory mutation (default false)"
+                ),
+                "type": "boolean",
+                "default": False,
                 "required": False,
             },
             {

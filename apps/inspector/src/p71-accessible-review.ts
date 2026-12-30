@@ -349,6 +349,8 @@ export interface P71SubjectKnowledgeViewInput {
   entries?: readonly P71SubjectKnowledgeItem[];
   technical?: P71TechnicalFields;
   technicalIds?: P71TechnicalFields;
+  /** When false, omit data-item-id hooks (e.g. summary panels beside a live list). */
+  itemDataIds?: boolean;
 }
 
 /**
@@ -388,7 +390,7 @@ export function renderSubjectKnowledgeView(input: P71SubjectKnowledgeViewInput =
 
   let body = "";
   if (items.length === 0) {
-    body = `<p id="${escapeP71Html(listId)}" class="p71-subject-review__empty" role="status" aria-live="polite" aria-atomic="true">${escapeP71Html(
+    body = `<p id="${escapeP71Html(listId)}" class="p71-subject-review__empty" role="status" aria-live="polite" aria-atomic="true" tabindex="-1">${escapeP71Html(
       t("subject.empty"),
     )}</p>`;
   } else {
@@ -414,7 +416,9 @@ export function renderSubjectKnowledgeView(input: P71SubjectKnowledgeViewInput =
           [["entryId", textOr(item.id, t("common.notSpecified"))]],
           itemTechnical,
         );
-        return `<li class="p71-subject-review__item"><article aria-labelledby="${escapeP71Html(
+        return `<li class="p71-subject-review__item"><article${input.itemDataIds === false ? "" : ` data-item-id="${escapeP71Html(
+          item.id ?? itemPrefix,
+        )}"`} tabindex="0" aria-labelledby="${escapeP71Html(
           itemPrefix,
         )}-label"><h3 id="${escapeP71Html(itemPrefix)}-label" class="p71-subject-review__item-label">${escapeP71Html(
           label,
@@ -433,7 +437,7 @@ export function renderSubjectKnowledgeView(input: P71SubjectKnowledgeViewInput =
         }${renderTechnicalDetails(itemPrefix, t, technicalPairs)}</article></li>`;
       })
       .join("");
-    body = `<p id="${escapeP71Html(countId)}" class="p71-subject-review__count" role="status" aria-live="polite" aria-atomic="true">${escapeP71Html(
+    body = `<p id="${escapeP71Html(countId)}" class="p71-subject-review__count" role="status" aria-live="polite" aria-atomic="true" tabindex="-1">${escapeP71Html(
       countText,
     )}</p><ul id="${escapeP71Html(listId)}" class="p71-subject-review__list" aria-labelledby="${escapeP71Html(
       titleId,
@@ -600,7 +604,7 @@ export function renderModelConsentPanel(input: P71ModelConsentPanelInput = {}): 
     t("consent.intro"),
   )}</p></header><p id="${escapeP71Html(
     statusId,
-  )}" class="p71-model-consent__status" role="status" aria-live="polite" aria-atomic="true"><span class="p71-model-consent__status-label">${escapeP71Html(
+  )}" class="p71-model-consent__status" role="status" aria-live="polite" aria-atomic="true" tabindex="-1"><span class="p71-model-consent__status-label">${escapeP71Html(
     t("consent.statusLabel"),
   )}:</span> <strong>${escapeP71Html(
     t(statusKey),
@@ -746,7 +750,7 @@ export function renderDeletionScopeNotice(input: P71DeletionScopeNoticeInput = {
     introId,
   )}" class="p71-deletion-scope__intro">${escapeP71Html(
     t("deletion.intro"),
-  )}</p></header><p class="p71-deletion-scope__badge" role="status" aria-live="polite" aria-atomic="true">${escapeP71Html(
+  )}</p></header><p class="p71-deletion-scope__badge" role="status" aria-live="polite" aria-atomic="true" tabindex="-1">${escapeP71Html(
     t("deletion.localOnlyBadge"),
   )}</p><section class="p71-deletion-scope__local" aria-labelledby="${escapeP71Html(
     localTitleId,

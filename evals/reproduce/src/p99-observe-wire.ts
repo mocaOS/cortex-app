@@ -14,6 +14,7 @@ import {
 import {
   recallRestrictionReceiptMatches,
   requestedRecallRestrictionFields,
+  verifyCanonicalRecallFence,
 } from "@mocaos/cortex-core";
 
 export type WireObservationFamily =
@@ -154,6 +155,9 @@ function observeFence(wire: unknown): WireObservation {
   );
   if (typeof rendered !== "string") {
     throw new Error("fence renderer returned a non-string result");
+  }
+  if (rendered !== "" && !verifyCanonicalRecallFence(rendered).ok) {
+    return { ok: false, code: "fence_not_single" };
   }
   return { ok: true, rendered };
 }

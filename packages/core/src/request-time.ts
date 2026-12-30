@@ -7,12 +7,21 @@
  * half-open `[start, end)` and exclude events with no event time.
  */
 import type { RecallRequest } from "./types.ts";
+import {
+  parseCivilWallTime,
+  resolveLocalCivilTime,
+  type CivilTimeCandidate,
+  type LocalCivilTimeClarification,
+  type LocalCivilTimeResolution,
+} from "./temporal.ts";
 
 /** Additive RecallRequest clock fields owned by the binder's type wiring. */
 type RequestClockFields = {
   referenceTime?: number;
   timeZone?: string;
   eventInterval?: { start: number; end: number };
+  localTime?: string;
+  utcOffsetMinutes?: number;
 };
 
 export interface EventInterval {
@@ -24,6 +33,65 @@ export interface ResolvedRequestTime {
   referenceTime: number;
   timeZone: string;
   eventInterval?: EventInterval;
+  localCivilTime?: LocalCivilTimeResolution;
+}
+
+export interface LocalWallTimeResolution {
+  kind: "unique" | "ambiguous" | "nonexistent";
+  status: "unique" | "ambiguous" | "nonexistent";
+  instant?: number;
+  offsetMinutes?: number;
+  offset?: string;
+  selectedBy?: "unique" | "explicit_offset";
+  candidates: Array<{ instant: number; offsetMinutes: number; offset?: string }>;
+  clarificationNeeded?: LocalCivilTimeClarification;
+}
+
+/**
+ * Resolve a local wall-clock time in an IANA time zone. Fall-back folds are
+ * ambiguous unless an explicit offset selects a candidate; spring-forward gaps
+ * are typed nonexistent.
+ */
+export function resolveLocalWallTime(
+  wallTime: string,
+  timeZone: string,
+  explicitOffsetMinutes?: number,
+): LocalWallTimeResolution {
+  const resolution = resolveLocalCivilTime(wallTime, timeZone, explicitOffsetMinutes);
+  if (resolution.ok) {
+    return {
+      kind: "unique",
+      status: "unique",
+      instant: resolution.instantMs,
+      offsetMinutes: resolution.offsetMinutes,
+      offset: resolution.offset,
+      selectedBy: resolution.selectedBy,
+      candidates: [],
+    };
+  }
+  if (resolution.status === "ambiguous_local_time") {
+    return {
+      kind: "ambiguous",
+      status: "ambiguous",
+      candidates: resolution.candidates.map((candidate) => ({
+        instant: candidate.instantMs,
+        offsetMinutes: candidate.offsetMinutes,
+      })),
+      clarificationNeeded: resolution.clarificationNeeded,
+    };
+  }
+  return {
+    kind: "nonexistent",
+    status: "nonexistent",
+    candidates: resolution.candidates.map((candidate: CivilTimeCandidate) => ({
+      instant: candidate.instantMs,
+      offsetMinutes: candidate.offsetMinutes,
+    })),
+    ...(resolution.explicitOffsetMinutes !== undefined
+      ? { requestedOffsetMinutes: resolution.explicitOffsetMinutes } as Record<string, unknown>
+      : {}),
+    clarificationNeeded: resolution.clarificationNeeded,
+  };
 }
 
 function finite(value: unknown, field: string): number {
@@ -79,11 +147,51 @@ export function resolveRequestTime(
   const reference = optionalFinite(clock.referenceTime, "referenceTime");
   const timeZone = resolveTimeZone(clock.timeZone);
   const referenceTime = reference ?? asOfValid ?? current;
-  if (clock.eventInterval === undefined) {
-    return { referenceTime, timeZone };
+
+  let localCivilTime: LocalCivilTimeResolution | undefined;
+  const offsetValue = clock.utcOffsetMinutes;
+  if (offsetValue !== undefined) {
+    if (
+      typeof offsetValue !== "number" ||
+      !Number.isFinite(offsetValue) ||
+      !Number.isInteger(offsetValue) ||
+      offsetValue < -12 * 60 ||
+      offsetValue > 14 * 60
+    ) {
+      throw new RangeError("utcOffsetMinutes must be a finite integer between -720 and 840");
+    }
+    if (clock.localTime === undefined) {
+      throw new RangeError("utcOffsetMinutes requires localTime");
+    }
   }
-  const eventInterval = validateInterval(clock.eventInterval, "eventInterval");
-  return { referenceTime, timeZone, eventInterval };
+  if (clock.localTime !== undefined) {
+    if (typeof clock.localTime !== "string" || clock.localTime.trim().length === 0) {
+      throw new RangeError("localTime must be an ISO local wall time");
+    }
+    const parsed = parseCivilWallTime(clock.localTime);
+    if (parsed === undefined) {
+      throw new RangeError("localTime must be an ISO local wall time");
+    }
+    if (
+      parsed.explicitOffsetMinutes !== undefined &&
+      offsetValue !== undefined &&
+      parsed.explicitOffsetMinutes !== offsetValue
+    ) {
+      throw new RangeError("conflicting explicit UTC offsets");
+    }
+    const explicit = parsed.explicitOffsetMinutes ?? offsetValue;
+    localCivilTime = resolveLocalCivilTime(parsed.wall, timeZone, explicit);
+  }
+
+  const eventInterval = clock.eventInterval === undefined
+    ? undefined
+    : validateInterval(clock.eventInterval, "eventInterval");
+  return {
+    referenceTime,
+    timeZone,
+    ...(eventInterval !== undefined ? { eventInterval } : {}),
+    ...(localCivilTime !== undefined ? { localCivilTime } : {}),
+  };
 }
 
 /**

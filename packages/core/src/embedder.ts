@@ -66,16 +66,16 @@ const MAX_GRAM = 5;
  * instead, so recall gains the cognate bridge with zero vector drift.
  */
 const UMLAUT_TRANSLITERATION: Readonly<Record<string, string>> = {
-  ä: "ae",
-  ö: "oe",
-  ü: "ue",
-  ß: "ss",
+  "ä": "ae",
+  "ö": "oe",
+  "ü": "ue",
+  "ß": "ss",
 };
 const UMLAUT_STRIPPED: Readonly<Record<string, string>> = {
-  ä: "a",
-  ö: "o",
-  ü: "u",
-  ß: "ss",
+  "ä": "a",
+  "ö": "o",
+  "ü": "u",
+  "ß": "ss",
 };
 
 /** German linking morphemes and frequent compound suffixes used by FTS expansion. */

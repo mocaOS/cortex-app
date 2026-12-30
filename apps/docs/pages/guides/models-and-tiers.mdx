@@ -76,7 +76,7 @@ correction, tombstones and audit.
 Honest limit: no semantics past character overlap, so a pure paraphrase loses.
 `health` reports `capabilities.embeddings.mode: "hash"` and the built-in embedder
 id rather than pretending otherwise. At standard scale this tier still recalls
-at p50 `42.9 ms` / p95 `299.8 ms` with zero sockets — the envelope the
+at p50 `61.2 ms` / p95 `387.5 ms` with zero sockets — the envelope the
 multi-window CPU reranker has to stay inside.
 
 ## Tier B — Improved: dedicated GPU reranker
@@ -86,8 +86,8 @@ the shared provider. It is the cheapest quality step because it costs **zero
 ingest latency and zero ingest cost**: nothing is embedded, extracted or
 rewritten, so an existing Tier A database upgrades instantly and in place, and
 reverting is deleting one variable. The light flips to `Rerank (GPU)`. The
-measured price is that one hop per opted-in recall: query p50 `42.9 → 782.3 ms`
-and p95 `299.8 → 2170.0 ms` at standard scale, while default recall is
+measured price is that one hop per opted-in recall: query p50 `61.2 → 878.0 ms`
+and p95 `387.5 → 2348.5 ms` at standard scale, while default recall is
 untouched.
 
 - `CORTEX_RERANK_MODEL=cpu` pins the built-in CPU reranker even when a shared
@@ -450,7 +450,7 @@ Only model names are recorded, never a URL, host, IP or key. The run reports
 
 ### What the query-adaptive release changed
 
-High-signal retrieval made Tier D more than run-to-run noise but still paid its graph price on
+The **historical** high-signal receipt made Tier D more than run-to-run noise but still paid its graph price on
 every query: `+2.19` composite over Tier C for 2.4x the latency. The query-adaptive release does two
 jobs at once, and both are gated by a structural property of the request or the
 record — never by a suite, query or fixture name:
@@ -481,9 +481,9 @@ relation-grounded evidence links (arXiv:2609.29695) and conformal evidence sets
 Evidence immutability, scope isolation and the `forget()` cascade are invariants of
 the release, not tradeoffs of it.
 
-### What high-signal retrieval changed
+### What high-signal retrieval changed (historical)
 
-The earlier baseline left Tier D only `+1.12` points above Tier C — inside run-to-run
+The **historical** earlier baseline receipt left Tier D only `+1.12` points above Tier C — inside run-to-run
 spread, and therefore no reason to spend ingest compute. High-signal retrieval shipped nine
 general retrieval and indexing levers instead of a tenth ranker, and every tier
 moved: composite `60.45 → 68.10` (A), `62.24 → 72.81` (B), `75.04 → 85.85` (C)
@@ -515,7 +515,7 @@ matched — never by a suite, query or fixture name:
   retrieve at entity and theme level, and a contested sibling cannot be
   explained away by the summary above it.
 - **Parallel batched embedding.** The enrichment worker embeds in batches across
-  the same pool, which keeps the `2,058` (Tier C) and `16,715` (Tier D) embedded
+  the same pool, which keeps the `2,058` (Tier C) and `22,480` (Tier D) embedded
   texts moving as background work rather than stalling the write path.
 
 The normative form of each lever, its reason codes and the positive control that
@@ -609,9 +609,9 @@ on 6 of 7 suites and holds 100% Recall@5 on cross-lingual:
 - `beir_scifact`: D `0.920` against C `0.857` (`+6.3` pt).
 - `longmemeval`: D `0.911` against C `0.890` (`+2.1` pt).
 - `graphrag_governance`: D `0.969` against C `0.936` (`+3.3` pt).
-- `musique_2wiki`: D `0.911` against C `0.820` (`+9.1` pt).
-- `multihop_hidden_bridge`: D `0.650` against C `0.369` (`+28.1` pt).
-- `crossdoc_synthesis`: D `0.865` against C `0.847` (`+1.8` pt).
+- `musique_2wiki`: D `0.939` against C `0.812` (`+12.7` pt).
+- `multihop_hidden_bridge`: D `0.664` against C `0.362` (`+30.2` pt).
+- `crossdoc_synthesis`: D `0.876` against C `0.842` (`+3.3` pt).
 
 ### The query-adaptive confidence router
 
@@ -659,15 +659,15 @@ query.
 exposed as `routerTau` on `CortexEngineOptions` with a per-request override on
 `RecallRequest`; `routerTau = 0` means "always fast" and reproduces the pre-router
 list exactly, which is the ablation switch. The sweep uses warm snapshots, so it
-isolates the routing decision from embedding cost:
+isolates the routing decision from embedding cost. Only the `0.55` default row is the current canonical clean uncached receipt; the other rows are **historical** calibration-sweep points, not current scores:
 
 | `τ` | 5-core composite | Escalation rate | Note |
 | ---: | ---: | ---: | --- |
-| 0.45 | 91.19 | 32.5% | cheapest escalation rate in the calibration sweep; `musique_2wiki` `0.899` |
-| 0.50 | 91.60 | 38.9% | highest 5-core composite in the initial calibration sweep |
-| **0.55** (default) | **93.29** (clean uncached run) | 59.6% | strongest `multihop_hidden_bridge` (`0.664`), multi-hop block (`82.62`) and all-suite composite (`88.63`) in the clean cold-start unified Tier D run |
-| 0.60 | 91.14 | 41.4% | inside spread of the default on 5-core |
-| 0.65 | 90.91 | 41.4% | **rejected**: `crosslingual_semantic` regresses `0.951 → 0.911` |
+| 0.45 | 91.19 | 32.5% | **historical** calibration sweep: cheapest escalation rate in the calibration sweep; `musique_2wiki` `0.899` |
+| 0.50 | 91.60 | 38.9% | **historical** calibration sweep: highest 5-core composite in the initial calibration sweep |
+| **0.55** (default) | **93.29** (clean uncached run) | 59.6% | current canonical receipt: strongest `multihop_hidden_bridge` (`0.664`), multi-hop block (`82.62`) and all-suite composite (`88.63`) in the clean cold-start unified Tier D run |
+| 0.60 | 91.14 | 41.4% | **historical** calibration sweep: inside spread of the default on 5-core |
+| 0.65 | 90.91 | 41.4% | **historical** calibration sweep: **rejected**: `crosslingual_semantic` regresses `0.951 → 0.911` |
 
 `0.55` is the default because the 5-core composite can be carried by suites the
 graph does not need, while the block and per-hop numbers are not. A τ change is

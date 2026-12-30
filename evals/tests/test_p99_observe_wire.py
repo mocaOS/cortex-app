@@ -28,13 +28,7 @@ from evals.lib.p99_observe_wire import (  # noqa: E402
 from evals.lib.p99_wire import load_wire_cases  # noqa: E402
 
 CORPUS = ROOT / "evals" / "conformance" / "fixtures" / "p99-wire.json"
-KNOWN_DIAGNOSTICS = frozenset(
-    {
-        "answer-float-one",
-        "answer-float-composition-zero",
-        "answer-empty-support",
-    }
-)
+KNOWN_DIAGNOSTICS = frozenset()
 
 
 def assert_expected_shape(case: dict[str, Any]) -> None:
@@ -114,6 +108,8 @@ class P99ObserveWireTest(unittest.TestCase):
         self.assertEqual(dict(counts), {"answer": 26, "fence": 15, "resolution": 19, "restrictions": 24})
         self.assertEqual(unsupported, [])
         self.assertEqual(len(matched) + len(diagnostics), 84)
+        self.assertEqual(diagnostics, [])
+        self.assertEqual(len(matched), 84)
         for row in diagnostics:
             self.assertIn(row[0], KNOWN_DIAGNOSTICS)
         for case in self.cases:

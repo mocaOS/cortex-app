@@ -17,6 +17,10 @@ export interface ProcedureLifecycleState {
 export interface RetirementTriggerEvent {
   eventId: string;
   procedureId?: string;
+  /** Additive Wave 108 scope binding; omitted legacy events stay unscoped. */
+  scopeId?: string;
+  /** Additive Wave 108 version binding; omitted legacy events stay procedure-wide. */
+  version?: number;
   sourceId?: string;
   kind: RetirementTriggerKind;
   recordedAtMs: number;
@@ -83,9 +87,17 @@ function hasReviewedReactivationEvidence(event: RetirementTriggerEvent): boolean
 export function verifyPostRestartRetirementPersistence(
   persistedEvents: readonly RetirementTriggerEvent[],
   procedureId: string,
+  version?: number,
 ): RestartPersistenceCheck {
   const ordered = persistedEvents
     .filter((event) => event.procedureId === procedureId)
+    .filter(
+      (event) =>
+        version === undefined ||
+        event.version === undefined ||
+        !Number.isInteger(event.version) ||
+        event.version === version,
+    )
     .slice()
     .sort((a, b) => {
       if (a.recordedAtMs !== b.recordedAtMs) {

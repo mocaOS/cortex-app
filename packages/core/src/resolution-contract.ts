@@ -16,6 +16,7 @@
  */
 
 import { canonicalize, sha256Hex } from "./crypto.ts";
+import type { RecallVisibilityView } from "./source-filter.ts";
 import {
   RESOLUTION_MISSING_FIELDS,
   RESOLUTION_REASONS,
@@ -434,6 +435,62 @@ function conclusionIssues(value: unknown): string[] {
   if (invalidAt !== undefined && !isFiniteInt(invalidAt)) issues.push("conclusion_invalid_at_invalid");
   if (isFiniteInt(validAt) && isFiniteInt(invalidAt) && invalidAt <= validAt) {
     issues.push("conclusion_interval_invalid");
+  }
+  return issues;
+}
+
+
+/**
+ * Verify a returned resolution stays inside the shared recall visibility view
+ * (eligible evidence/belief ids, allowed scopes and pinned envelope clocks).
+ */
+export function resolutionVisibilityIssues(
+  resolution: Resolution,
+  visibility: RecallVisibilityView,
+  allowedScopes?: readonly string[],
+): string[] {
+  const issues: string[] = [];
+  const allowed = allowedScopes !== undefined ? new Set(allowedScopes) : undefined;
+  const checkRef = (
+    ref: SourceRef,
+    kind: "basis" | "alternative",
+  ): void => {
+    if (!isNonEmptyString(ref.quote)) issues.push(`${kind}_quote_missing`);
+    if (!isNonEmptyString(ref.contentHash)) issues.push(`${kind}_content_hash_missing`);
+    if (allowed !== undefined && !allowed.has(ref.scopeId)) {
+      issues.push(`${kind}_scope_not_allowed`);
+    }
+    if (
+      visibility.eligibleEvidenceIds !== undefined &&
+      !visibility.eligibleEvidenceIds.has(ref.evidenceId)
+    ) {
+      issues.push(`${kind}_evidence_not_eligible`);
+    }
+    if (
+      ref.beliefId !== undefined &&
+      visibility.eligibleBeliefIds !== undefined &&
+      !visibility.eligibleBeliefIds.has(ref.beliefId)
+    ) {
+      issues.push(`${kind}_belief_not_eligible`);
+    }
+  };
+  for (const ref of Array.isArray(resolution.basis) ? resolution.basis : []) {
+    checkRef(ref, "basis");
+  }
+  for (const ref of Array.isArray(resolution.alternatives) ? resolution.alternatives : []) {
+    checkRef(ref, "alternative");
+  }
+  if (
+    visibility.asOfValid !== undefined &&
+    resolution.asOfValid !== visibility.asOfValid
+  ) {
+    issues.push("as_of_valid_mismatch");
+  }
+  if (
+    visibility.asOfRecorded !== undefined &&
+    resolution.asOfRecorded !== visibility.asOfRecorded
+  ) {
+    issues.push("as_of_recorded_mismatch");
   }
   return issues;
 }

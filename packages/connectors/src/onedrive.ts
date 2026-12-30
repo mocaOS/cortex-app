@@ -774,7 +774,7 @@ async function* fetchOneDriveDelta(
         const event = await itemToEvent(item, itemCtx);
         if (event === undefined) continue;
         if (event.kind === "upsert") tracked.add(event.doc.externalId);
-        else tracked.delete(event.externalId);
+        else if (event.kind === "delete") tracked.delete(event.externalId);
         yield event;
       }
 

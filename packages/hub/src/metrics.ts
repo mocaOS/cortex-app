@@ -49,6 +49,9 @@ function countByScope(
 export interface MetricsRenderOptions {
   /** Receipts currently held by this hub (verified on read). */
   syncReceipts?: number;
+  /** Optional scope allowlist for tenant-clipped admin scrapes. */
+  allowedScopes?: readonly string[];
+  scopeMatches?: (allowed: readonly string[], scopeId: string) => boolean;
 }
 
 export class HubMetrics {
@@ -113,21 +116,29 @@ export class HubMetrics {
     lines.push(`cortex_hub_recall_latency_ms_count ${this.recallCount}`);
     lines.push(`cortex_hub_recall_latency_ms_sum ${this.recallSum}`);
 
+    const allowed = options.allowedScopes;
+    const scopeVisible =
+      !allowed || allowed.includes("*")
+        ? (_scopeId: string): boolean => true
+        : (scopeId: string): boolean =>
+            typeof options.scopeMatches === "function"
+              ? options.scopeMatches(allowed, scopeId)
+              : allowed.includes(scopeId);
     lines.push("# HELP cortex_hub_evidence_total Active evidence records per scope.");
     lines.push("# TYPE cortex_hub_evidence_total gauge");
-    for (const row of countByScope(engine, "evidence")) {
+    for (const row of countByScope(engine, "evidence").filter((entry) => scopeVisible(entry.scope))) {
       lines.push(`cortex_hub_evidence_total${labels({ scope: row.scope })} ${row.count}`);
     }
 
     lines.push("# HELP cortex_hub_beliefs_total Live belief records per scope.");
     lines.push("# TYPE cortex_hub_beliefs_total gauge");
-    for (const row of countByScope(engine, "beliefs")) {
+    for (const row of countByScope(engine, "beliefs").filter((entry) => scopeVisible(entry.scope))) {
       lines.push(`cortex_hub_beliefs_total${labels({ scope: row.scope })} ${row.count}`);
     }
 
     lines.push("# HELP cortex_hub_tombstones_total Tombstones per scope.");
     lines.push("# TYPE cortex_hub_tombstones_total gauge");
-    for (const row of countByScope(engine, "tombstones")) {
+    for (const row of countByScope(engine, "tombstones").filter((entry) => scopeVisible(entry.scope))) {
       lines.push(`cortex_hub_tombstones_total${labels({ scope: row.scope })} ${row.count}`);
     }
 

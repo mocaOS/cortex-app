@@ -25,6 +25,7 @@
  * while its commitment still binds consent, content and TTL whenever present.
  */
 
+import { encodeUtf8 } from "./utf8-spans.ts";
 import { canonicalize, sha256Hex, verifySignature } from "./crypto.ts";
 
 /** Wire schema identifier for every continuity v1 request and event. */
@@ -763,7 +764,7 @@ export function validateContinuityCheckpoint(
         "optional raw tool output requires explicit consent",
       );
     }
-    if (new TextEncoder().encode(capture.text).length > CONTINUITY_MAX_CAPTURE_BYTES) {
+    if (encodeUtf8(capture.text).length > CONTINUITY_MAX_CAPTURE_BYTES) {
       return invalid(
         "continuity.invalid_capture",
         "capture.text",

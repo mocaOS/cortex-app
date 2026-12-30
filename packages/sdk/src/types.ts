@@ -396,7 +396,7 @@ export type RecallResponse = CoreRecallResponse & {
 };
 
 /** Version reported by `health()` on both clients. */
-export const SDK_VERSION = "2.3.5";
+export const SDK_VERSION = "2.3.6";
 
 /**
  * Options for the zero-server, in-process client.

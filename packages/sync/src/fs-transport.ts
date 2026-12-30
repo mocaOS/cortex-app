@@ -39,6 +39,8 @@ import {
   type PeerBundle,
   type SyncPushOptions,
   type SyncPushOutcome,
+  type SyncPullAck,
+  type SyncPullOptions,
   type SyncPullOutcome,
   type SyncTransport,
 } from "./types.ts";
@@ -91,6 +93,8 @@ export class FilesystemSyncTransport implements SyncTransport {
   private readonly exchange?: EncryptedSegmentExchange;
   private readonly peerState = new Map<string, { seq: number; hash: string }>();
   private readonly seenReceipts = new Set<string>();
+  private readonly pendingAcks = new Map<string, () => void>();
+  private ackCounter = 0;
 
   constructor(options: FilesystemSyncTransportOptions) {
     if (!options.dir) throw new Error("FilesystemSyncTransport: dir is required");
@@ -190,9 +194,12 @@ export class FilesystemSyncTransport implements SyncTransport {
     return { seq, hash: objectHash };
   }
 
-  async pull(): Promise<SyncPullOutcome> {
-    if (this.exchange) return this.exchange.pull();
+  async pull(options?: SyncPullOptions): Promise<SyncPullOutcome> {
+    if (this.exchange) return this.exchange.pull(options);
+    const staged = options?.staged === true;
     const bundles: PeerBundle[] = [];
+    const pendingPeers: Array<{ replicaId: string; seq: number; hash: string }> = [];
+    const pendingReceiptIds = new Set<string>();
     let watermark = 0;
     for (const entry of readdirSync(this.peersDir)) {
       if (!entry.endsWith(".json")) continue;
@@ -226,11 +233,58 @@ export class FilesystemSyncTransport implements SyncTransport {
         );
       }
       bundles.push({ peerReplicaId: pointer.replicaId, seq: pointer.seq, bundle });
-      this.peerState.set(pointer.replicaId, { seq: pointer.seq, hash: pointer.hash });
+      pendingPeers.push({ replicaId: pointer.replicaId, seq: pointer.seq, hash: pointer.hash });
     }
 
-    const receipts = this.readReceipts();
+    // Receipt ids are staged too: a failed scan cannot consume any receipt.
+    const receipts = this.readReceipts(pendingReceiptIds);
+    if (staged) {
+      const commitPeers = (items: typeof pendingPeers): void => {
+        for (const item of items) {
+          this.peerState.set(item.replicaId, { seq: item.seq, hash: item.hash });
+        }
+      };
+      const bundleAcks = pendingPeers.map((item) => {
+        const token = `fs:${++this.ackCounter}`;
+        this.pendingAcks.set(token, () => commitPeers([item]));
+        return token;
+      });
+      let receiptsAck: string | undefined;
+      if (pendingReceiptIds.size > 0) {
+        receiptsAck = `fs:${++this.ackCounter}`;
+        this.pendingAcks.set(receiptsAck, () => {
+          for (const id of pendingReceiptIds) this.seenReceipts.add(id);
+        });
+      }
+      return {
+        bundles,
+        receipts,
+        watermark,
+        ...(bundleAcks.length > 0 ? { bundleAcks } : {}),
+        ...(receiptsAck !== undefined ? { receiptsAck } : {}),
+      };
+    }
+    for (const item of pendingPeers) {
+      this.peerState.set(item.replicaId, { seq: item.seq, hash: item.hash });
+    }
+    for (const id of pendingReceiptIds) this.seenReceipts.add(id);
     return { bundles, receipts, watermark };
+  }
+
+  acknowledgePull(ack: SyncPullAck | string): void {
+    if (this.exchange) {
+      this.exchange.acknowledgePull(ack);
+      return;
+    }
+    const tokens = typeof ack === "string"
+      ? [ack]
+      : [...(ack.bundleAcks ?? []), ...(ack.receiptsAck !== undefined ? [ack.receiptsAck] : [])];
+    for (const token of tokens) {
+      const action = this.pendingAcks.get(token);
+      if (!action) continue;
+      this.pendingAcks.delete(token);
+      action();
+    }
   }
 
   async publishReceipt(receipt: DeletionReceipt): Promise<boolean> {
@@ -252,7 +306,7 @@ export class FilesystemSyncTransport implements SyncTransport {
   }
 
   /** Receipts this replica has not observed yet (newest drop-ins). */
-  private readReceipts(): DeletionReceipt[] {
+  private readReceipts(pendingSeen: Set<string>): DeletionReceipt[] {
     if (!existsSync(this.receiptsDir)) return [];
     const out: DeletionReceipt[] = [];
     for (const entry of readdirSync(this.receiptsDir)) {
@@ -265,8 +319,8 @@ export class FilesystemSyncTransport implements SyncTransport {
       }
       if (!receipt || receipt.scopeId !== this.scopeId) continue;
       if (receipt.replicaId === this.replicaId) continue;
-      if (this.seenReceipts.has(receipt.receiptId)) continue;
-      this.seenReceipts.add(receipt.receiptId);
+      if (this.seenReceipts.has(receipt.receiptId) || pendingSeen.has(receipt.receiptId)) continue;
+      pendingSeen.add(receipt.receiptId);
       out.push(receipt);
     }
     return out;

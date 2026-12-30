@@ -154,6 +154,10 @@ const MOUNTED_REVIEW_PATHS = new Set([
   "/ui/review/open_evidence",
   "/ui/review/open-evidence",
   "/ui/review/evidence",
+  "/ui/review/refresh",
+  "/ui/review/approve",
+  "/ui/review/reject",
+  "/ui/review/correct",
 ]);
 
 /**
@@ -259,6 +263,11 @@ async function readMountedReviewBody(
     }
   }
 
+  const stringFields = ["selectedId", "selectedItemId", "selected", "evidenceId", "itemId", "id", "content", "text", "newText", "reason", "revision", "expectedRevision", "slug", "sectionKey"] as const;
+  const extra: Record<string, string> = {};
+  for (const key of stringFields) {
+    if (typeof source[key] === "string") extra[key] = source[key] as string;
+  }
   return {
     ...(hasOwn("scopeId") ? { scopeId: source["scopeId"] as string } : {}),
     ...(action !== undefined
@@ -273,6 +282,7 @@ async function readMountedReviewBody(
       : {}),
     ...(hasCapture ? { captureConsent: rawCapture as boolean } : {}),
     ...(hasEgress ? { modelEgressConsent: rawEgress as boolean } : {}),
+    ...extra,
   };
 }
 
@@ -341,7 +351,12 @@ export function createInspectorHandler(
         : undefined;
 
     if (method === "OPTIONS") {
-      const allowMountedPost = mountedPath === "/ui/consent";
+      const allowMountedPost =
+        mountedPath === "/ui/consent" ||
+        mountedPath === "/ui/review/approve" ||
+        mountedPath === "/ui/review/reject" ||
+        mountedPath === "/ui/review/correct" ||
+        mountedPath === "/ui/review/refresh";
       const allow = allowMountedPost
         ? "GET, POST, HEAD, OPTIONS"
         : "GET, HEAD, OPTIONS";
@@ -375,9 +390,14 @@ export function createInspectorHandler(
       const rawFormat = url.searchParams.get("format");
       const format = rawFormat === "json" || rawFormat === "html" ? rawFormat : undefined;
       const accept = request.headers.get("accept") ?? undefined;
+      const resolved = resolveInspectorOptions({
+        ...options,
+        ...(locale !== undefined ? { locale } : {}),
+      });
       const result = reviewRouter.handle({
         path: mountedPath as MountedReviewActionInput["path"],
         method: method === "HEAD" ? "GET" : (method as "GET" | "POST"),
+        nonce: resolved.nonce,
         ...(locale !== undefined ? { locale } : {}),
         ...(view !== undefined ? { view } : {}),
         ...(selected !== undefined
@@ -387,10 +407,6 @@ export function createInspectorHandler(
         ...(accept !== undefined ? { accept } : {}),
         query,
         ...(body !== null ? { body } : {}),
-      });
-      const resolved = resolveInspectorOptions({
-        ...options,
-        ...(locale !== undefined ? { locale } : {}),
       });
       const headers = securityHeaders(options, resolved.nonce);
       headers["content-type"] = result.contentType;

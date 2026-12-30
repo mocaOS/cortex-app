@@ -497,15 +497,26 @@ describe("multimodal evidence", () => {
       [record.id],
     );
     expect(after?.content).toBeNull();
-    expect(after?.media_json).toBeNull();
+    // The gateway preserves ONLY the signed minimal media descriptor
+    // {mimeType, sha256} so verifyAuditChain() still verifies offline.
+    expect(after?.media_json).not.toBeNull();
+    const descriptor = JSON.parse(String(after?.media_json)) as Record<string, unknown>;
+    expect(Object.keys(descriptor).sort()).toEqual(["mimeType", "sha256"]);
+    expect(descriptor.mimeType).toBe("image/png");
+    expect(String(descriptor.sha256)).toMatch(/^[0-9a-f]{64}$/);
+    expect(after?.media_json ?? "").not.toContain("files.example.test");
     const shredded = await engine.getEvidence(record.id);
     expect(shredded?.content).toBeNull();
-    expect(shredded?.media).toBeUndefined();
+    expect(shredded?.media?.mimeType).toBe("image/png");
+    expect(shredded?.media?.sha256).toBe(String(descriptor.sha256));
+    expect(shredded?.media?.uri).toBeUndefined();
+    expect(shredded?.media?.dataBase64).toBeUndefined();
     const keys = engine.writeGateway.get<{ n: number }>(
       "SELECT COUNT(*) AS n FROM encryption_keys WHERE evidence_id = ?",
       [record.id],
     );
     expect(keys?.n).toBe(0);
+    expect(engine.verifyAuditChain().ok).toBe(true);
   });
 
   test("HttpOpenAIEmbedder sends multimodal content parts and falls back to caption", async () => {

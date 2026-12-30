@@ -14,6 +14,10 @@ import type {
 } from "./abstention-gate.ts";
 import type { PackedSufficiencyDiagnostic } from "./sufficiency.ts";
 import type { LearningProfile } from "./learning-profile.ts";
+import {
+  isEvidenceStatusAlive as visibilityStatusAlive,
+  isEvidenceStatusVisible as visibilityStatusVisible,
+} from "./internal/visibility-seam.ts";
 
 /**
  * Honest runtime state on the pluggable `Reranker` contract.
@@ -176,7 +180,7 @@ export type EvidenceStatus = "active" | "archived" | "retracted";
  * recall candidate; retracted evidence is not even alive.
  */
 export function isEvidenceStatusVisible(status: EvidenceStatus | string): boolean {
-  return status === "active";
+  return visibilityStatusVisible(status);
 }
 
 /**
@@ -186,7 +190,7 @@ export function isEvidenceStatusVisible(status: EvidenceStatus | string): boolea
  * comparison.
  */
 export function isEvidenceStatusAlive(status: EvidenceStatus | string): boolean {
-  return status === "active" || status === "archived";
+  return visibilityStatusAlive(status);
 }
 
 export interface EvidenceInput {
@@ -196,6 +200,7 @@ export interface EvidenceInput {
   sourceClass?: string;
   assertedBy?: string;
   validAt?: number;
+  invalidAt?: number;
   retrievedAt?: number;
   recordedAt?: number;
   metadata?: Record<string, unknown>;
@@ -314,6 +319,7 @@ export interface BeliefInput {
   relations?: RelationInput[];
   validAt?: number;
   invalidAt?: number;
+  recordedAt?: number;
   builderModel?: string;
   builderEndpoint?: string;
   /** Caller-supplied standing is refused for agent callers. */
@@ -445,6 +451,7 @@ export type AuditEntryType =
   | "page.section_withhold"
   | "procedure.outcome"
   | "procedure.retirement"
+  | "procedure.approval"
   | "rebuild";
 
 export interface AuditEntry {
@@ -1429,7 +1436,11 @@ export interface RecallResponse {
     strippedOverrides: string[];
     simulationOverrides: string[];
     ingress?: string;
-  };
+    /** Optional machine-envelope omission receipt (never untrusted prompt text). */
+  omissionReceipt?: import("./data-fence.ts").RecallOmissionReceipt;
+  /** Optional recall-packing omission receipt for the single fit decision. */
+  packing?: RecallPackingReceipt;
+};
   simulation?: {
     nonAuthoritative: true;
     provenance: "caller_simulation";
@@ -1626,6 +1637,17 @@ export interface VerifyAuditResult {
   failures: string[];
   headHash: string;
   /**
+   * Rows that are explicitly unverifiable (for example legacy media rows
+   * crypto-shredded before the signed `{ mimeType, sha256 }` descriptor was
+   * preserved) rather than tampered. Additive/optional for out-of-tree
+   * verifiers; CortexEngine.verifyAuditChain() always emits it.
+   */
+  unverifiable?: string[];
+  /** Count of explicitly unverifiable rows (legacy shredded media etc.). */
+  evidenceUnverifiable?: number;
+  /** Overall verification status: verified, unverifiable, or invalid. */
+  verificationStatus?: "verified" | "unverifiable" | "invalid";
+  /**
    * Wave 47 additive timing/mode/coverage telemetry. Optional on the shared
    * interface so older/out-of-tree verifiers (e.g. the Postgres hub adapter)
    * remain assignable; `CortexEngine.verifyAuditChain()` always returns the
@@ -1734,6 +1756,25 @@ export interface MarkdownExportResult {
   beliefCount: number;
 }
 
+
+/** Omission/packing receipt emitted by the single budget fit decision. */
+export interface RecallPackingOmission {
+  kind: string;
+  ids: string[];
+  reason: string;
+  missingFacet?: string;
+  requiredTokens?: number;
+  remainingTokens?: number;
+}
+export interface RecallPackingReceipt {
+  schema: "cortex/recall-packing@1";
+  tokenizer: string;
+  budgetTokens: number;
+  usedTokens: number;
+  fenceTokens: number;
+  omissions: RecallPackingOmission[];
+}
+
 export interface WhyNode {
   beliefId: string;
   claimKey: string;
@@ -1751,6 +1792,7 @@ export interface WhyNode {
       status: string;
       quoteVerified: boolean;
       quote?: string | null;
+      locator?: Record<string, unknown>;
     };
   }>;
 }
@@ -2100,6 +2142,14 @@ export interface CortexEngineOptions {
   queryDecomposer?: import("./decompose.ts").QueryDecomposer;
   /** Optional pre-warmed vector index (one is built on open when omitted). */
   vectorIndex?: import("./vector-index.ts").InMemoryVectorIndex;
+  /**
+   * Optional hard cap on accounted in-memory vector typed-array bytes for this
+   * engine (binary partitions + float snapshots + auxiliary arrays + staging +
+   * compaction copies). Omitted/undefined preserves current unlimited behavior;
+   * 0 refuses all vector-slab allocations and uses bounded SQLite streaming.
+   * Existing per-snapshot 4,096-row and 64 MiB limits remain in force.
+   */
+  maxVectorSlabBytes?: number;
   /**
    * Concurrent in-flight `embedBatch()` calls during `recordEvidenceBatch()`
    * (default 4, clamped 1–64).

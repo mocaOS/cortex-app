@@ -129,7 +129,7 @@ const MONTHS: Readonly<Record<string, number>> = {
   december: 12,
   januar: 1,
   februar: 2,
-  märz: 3,
+  "märz": 3,
   maerz: 3,
   mai: 5,
   juni: 6,
@@ -191,7 +191,7 @@ const UNIT_WORDS: Readonly<Record<string, string>> = {
 
 const SYMBOL_UNITS: Readonly<Record<string, string>> = {
   nm: "nm",
-  µm: "um",
+  "µm": "um",
   um: "um",
   mm: "mm",
   cm: "cm",

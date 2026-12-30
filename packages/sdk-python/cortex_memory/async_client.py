@@ -28,6 +28,7 @@ Example::
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
 import urllib.error
 import urllib.request
@@ -684,6 +685,59 @@ class AsyncCortexClient:
             scope_id,
             recipient_principal_id,
             **kwargs,
+        )
+
+    async def aanswer_session(
+        self,
+        query: str,
+        *,
+        max_tokens: Optional[int] = None,
+        deadline_ms: Optional[float] = None,
+        signal: Any = None,
+        reader: Optional[Any] = None,
+        now: Optional[Any] = None,
+        recall: Optional[Any] = None,
+        **recall_options: Any,
+    ) -> Dict[str, Any]:
+        """Async bounded cited answer session over this client's recall."""
+        from .answer_session import arun_answer_session
+
+        if recall is not None:
+            if not callable(recall):
+                raise CortexError("recall must be callable", code="invalid_options")
+
+            async def custom_adapter(recall_query: str, opts: Optional[Mapping[str, Any]] = None) -> Any:
+                options = dict(opts or {})
+                try:
+                    result = recall(recall_query, options)
+                except TypeError:
+                    result = recall(recall_query)
+                if inspect.isawaitable(result):
+                    result = await result
+                return result
+
+            callback: Any = custom_adapter
+        else:
+            def sync_call(recall_query: str, opts: Optional[Mapping[str, Any]] = None) -> Any:
+                options = dict(opts or {})
+                kwargs: Dict[str, Any] = dict(recall_options)
+                token_budget = options.get("maxTokens")
+                if token_budget is not None:
+                    kwargs["max_tokens"] = token_budget
+                return self._client.recall(recall_query, **kwargs)
+
+            async def default_adapter(recall_query: str, opts: Optional[Mapping[str, Any]] = None) -> Any:
+                return await asyncio.to_thread(sync_call, recall_query, dict(opts or {}))
+
+            callback = default_adapter
+        return await arun_answer_session(
+            query,
+            callback,
+            max_tokens=max_tokens,
+            deadline_ms=deadline_ms,
+            signal=signal,
+            reader=reader,
+            now=now,
         )
 
     async def arecall(

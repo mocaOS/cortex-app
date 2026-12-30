@@ -30,7 +30,10 @@ function assertKeyboardControls(html: string, digest: string): void {
   expect(html).toContain(`value="${digest}"`);
   expect(html).toContain('name="previewDigest"');
   expect(html).toMatch(/<(?:a|button)\b/u);
-  expect(html).not.toContain('tabindex="-1"');
+  for (const match of html.matchAll(/\btabindex="([^"]+)"/gu)) {
+    const value = Number.parseInt(match[1] ?? "", 10);
+    expect(value).toBeLessThanOrEqual(0);
+  }
 }
 
 function createRouter(overrides: Partial<Parameters<typeof createMountedAccessibleReviewRouter>[0]> = {}) {

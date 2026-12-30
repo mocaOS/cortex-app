@@ -1154,6 +1154,7 @@ async function* fetchSlackDelta(
     ...previous.channels.keys(),
     ...Object.keys(cursor.itemHashes).map(channelIdOf),
   ]);
+  let partialEnumeration = discovery.complete === false;
   for (const channelId of [...previouslyKnown].sort()) {
     if (currentChannelIds.has(channelId)) continue;
     // A failed channel listing must not look like "every channel was deleted".
@@ -1503,6 +1504,7 @@ async function* fetchSlackDelta(
     // this pass and did not was deleted upstream. Messages older than `oldest`
     // are never treated as deleted — they simply predate the window. A truncated
     // pass proves nothing about absence, so it never retracts.
+    if (truncated) partialEnumeration = true;
     if (!truncated) {
       for (const externalId of trackedIdsFor(cursor, channel.id)) {
         if (signal.aborted) throw aborted();
@@ -1522,6 +1524,18 @@ async function* fetchSlackDelta(
     else nextChannels.delete(channel.id);
   }
 
+  if (partialEnumeration) {
+    yield {
+      kind: "sweep",
+      sweepStatus: "partial",
+      truncated: true,
+      enumerationComplete: false,
+      partialSweep: true,
+      uncertaintyReason: discovery.complete === false
+        ? "channel_discovery_incomplete"
+        : "max_messages",
+    };
+  }
   cursor.cursor = encodeCursorEnvelope(nextChannels, nextThreads);
 }
 

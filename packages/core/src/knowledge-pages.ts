@@ -51,6 +51,11 @@
 
 import { canonicalize, normalizeClaimValueKey, normalizeValueText, sha256Hex } from "./crypto.ts";
 import type { CortexEngine } from "./engine.ts";
+import { isBeliefRecordLive } from "./internal/visibility-seam.ts";
+import {
+  isManagedPageSectionMetadata,
+  projectLivePageSections,
+} from "./internal/page-projection-seam.ts";
 import type { QuestionView } from "./question-definition.ts";
 import {
   CortexError,
@@ -211,11 +216,7 @@ export function sectionClaimKey(slug: string, sectionKey: string): string {
 // ---------------------------------------------------------------------------
 
 function isLive(belief: BeliefRecord): boolean {
-  return (
-    belief.standing !== "retracted" &&
-    belief.standing !== "superseded" &&
-    belief.expiredAt === undefined
-  );
+  return isBeliefRecordLive(belief.standing, belief.expiredAt);
 }
 
 function pageSlugOf(belief: BeliefRecord): string | undefined {
@@ -1272,10 +1273,7 @@ function loadKnowledgePagePublicationState(
   );
   const managedSectionBeliefIds = new Set<string>();
   for (const belief of liveSections.values()) {
-    if (
-      belief.metadata?.["pageOrigin"] === "managed" ||
-      belief.metadata?.["pageManaged"] === true
-    ) {
+    if (isManagedPageSectionMetadata(belief.metadata)) {
       managedSectionBeliefIds.add(belief.id);
     }
   }
@@ -1339,22 +1337,11 @@ export function loadKnowledgePage(
     if (error instanceof CortexError && error.code === "question.not_found") return page;
     throw error;
   }
-  const active = new Map<string, string>();
-  for (const section of question.sections) {
-    if (section.status === "active" && typeof section.text === "string") {
-      active.set(section.sectionKey, section.text);
-    }
-  }
-  const sections: KnowledgePageSection[] = [];
-  for (const section of page.sections) {
-    if (!state.managedSectionBeliefIds.has(section.beliefId)) {
-      sections.push(section);
-      continue;
-    }
-    const activeText = active.get(section.sectionKey);
-    if (activeText === undefined) continue;
-    sections.push(activeText === section.body ? section : { ...section, body: activeText });
-  }
+  const sections = projectLivePageSections(
+    page,
+    state.managedSectionBeliefIds,
+    question,
+  );
   return { ...page, sections: sortedSections(sections) };
 }
 

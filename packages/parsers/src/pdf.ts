@@ -1543,6 +1543,99 @@ function resolveEffectiveOcrClient(
   }
 }
 
+interface PdfOcrAcceptedPage {
+  page: number;
+  source: "endpoint" | "local";
+}
+
+/**
+ * Derive truthful OCR provenance from the pages whose text was actually
+ * accepted. Local tesseract fallback is never attributed to the external
+ * endpoint's model/profile; `ocrPageSources` carries per-page attribution.
+ */
+function buildPdfOcrProvenance(
+  pages: readonly PdfOcrAcceptedPage[],
+  ocrClient: OcrClient | undefined,
+  options: { endpointDpi?: number; localDpi?: number; fallbackReason?: string } = {},
+): Record<string, unknown> {
+  const sorted = [...pages].sort((left, right) => left.page - right.page);
+  const endpointPages = sorted.filter((entry) => entry.source === "endpoint").map((entry) => entry.page);
+  const localPages = sorted.filter((entry) => entry.source === "local").map((entry) => entry.page);
+  const hasEndpoint = endpointPages.length > 0;
+  const hasLocal = localPages.length > 0;
+  const ocrSource: "endpoint" | "local" | "mixed" = hasEndpoint && hasLocal
+    ? "mixed"
+    : hasEndpoint
+      ? "endpoint"
+      : "local";
+  const endpointDpi = options.endpointDpi ?? ocrClient?.config.dpi;
+  const localDpi = options.localDpi ?? 200;
+  const dpi = !hasEndpoint
+    ? localDpi
+    : !hasLocal
+      ? endpointDpi
+      : endpointDpi === localDpi
+        ? endpointDpi
+        : undefined;
+  const endpointModel = hasEndpoint && ocrClient !== undefined ? ocrClient.config.model : undefined;
+  const endpointProfile = hasEndpoint && ocrClient !== undefined ? ocrClient.config.profile : undefined;
+  const pageSources = sorted.map((entry) => ({
+    page: entry.page,
+    pageNumber: entry.page,
+    source: entry.source,
+    engine: entry.source === "endpoint" ? "external-endpoint" : "local-tesseract",
+    model: entry.source === "endpoint" ? (endpointModel ?? null) : "tesseract",
+    ...(entry.source === "endpoint" && endpointProfile !== undefined
+      ? { profile: endpointProfile }
+      : {}),
+    dpi: entry.source === "endpoint" ? endpointDpi : localDpi,
+  }));
+  return {
+    ocrSource,
+    ocrEngine: hasEndpoint && hasLocal ? "mixed" : hasEndpoint ? "external-endpoint" : "local-tesseract",
+    ocrPageSources: sorted.map((entry) => ({ page: entry.page, source: entry.source })),
+    ocrEndpointPages: endpointPages,
+    ocrLocalPages: localPages,
+    ...(dpi !== undefined ? { ocrDpi: dpi } : {}),
+    ...(hasEndpoint && ocrSource === "endpoint" && ocrClient !== undefined
+      ? { ocrModel: ocrClient.config.model, ocrProfile: ocrClient.config.profile }
+      : {}),
+    ...(hasEndpoint && hasLocal && endpointModel !== undefined
+      ? { ocrEndpointModel: endpointModel, ocrEndpointProfile: endpointProfile }
+      : {}),
+    ...(hasLocal
+      ? { ocrLocalEngine: "tesseract", ocrLocalModel: "tesseract" }
+      : {}),
+    ...(options.fallbackReason !== undefined
+      ? { ocrFallbackReason: options.fallbackReason }
+      : {}),
+    ocrProvenance: {
+      version: 1,
+      documentSource: ocrSource,
+      pages: pageSources.map((entry) => ({
+        pageNumber: entry.pageNumber,
+        source: entry.source,
+        engine: entry.engine,
+        model: entry.model,
+        ...(entry.source === "endpoint" && endpointProfile !== undefined
+          ? { profile: endpointProfile }
+          : {}),
+        dpi: entry.dpi,
+        ...(entry.source === "local" && options.fallbackReason !== undefined
+          ? { fallback: { from: "endpoint", reason: options.fallbackReason } }
+          : {}),
+      })),
+      localFallback: {
+        used: hasLocal,
+        pages: localPages,
+        reasons: Object.fromEntries(
+          localPages.map((page) => [page, options.fallbackReason ?? "local_only"]),
+        ),
+      },
+    },
+  };
+}
+
 /** Split `pdftotext -layout` output into raw page texts on form feeds. */
 function splitPdfTextPages(text: string): string[] {
   const pages = text.split("\f");
@@ -1581,7 +1674,8 @@ async function attemptMixedPdfOcr(
 
   const ocrClient = resolveEffectiveOcrClient(options, warnings);
   const ocrTextByPage = new Map<number, string>();
-  let ocrSource: string;
+  const acceptedPages: PdfOcrAcceptedPage[] = [];
+  let provenance: Record<string, unknown>;
 
   if (ocrClient !== undefined) {
     const result = await runExternalPdfOcr(bytes, ocrClient, {
@@ -1602,9 +1696,17 @@ async function attemptMixedPdfOcr(
       const text = outcome.markdown.trim();
       if (text.length === 0) continue;
       const quality = assessPdfTextQuality(text);
-      if (quality.readable && !quality.garbled) ocrTextByPage.set(outcome.pageNumber, text);
+      if (quality.readable && !quality.garbled) {
+        ocrTextByPage.set(outcome.pageNumber, text);
+        acceptedPages.push({ page: outcome.pageNumber, source: outcome.source });
+      }
     }
-    ocrSource = result.ocrSource === "none" ? "endpoint" : result.ocrSource;
+    const usedLocal = acceptedPages.some((entry) => entry.source === "local");
+    provenance = buildPdfOcrProvenance(acceptedPages, ocrClient, {
+      endpointDpi: ocrClient.config.dpi,
+      localDpi: 200,
+      ...(usedLocal ? { fallbackReason: "endpoint_error" } : {}),
+    });
   } else {
     const localResult = await runLocalPdfOcrPages(bytes, {
       pageNumbers: weakPageNumbers,
@@ -1620,9 +1722,15 @@ async function attemptMixedPdfOcr(
       const text = page.text.trim();
       if (text.length === 0) continue;
       const quality = assessPdfTextQuality(text);
-      if (quality.readable && !quality.garbled) ocrTextByPage.set(page.pageNumber, text);
+      if (quality.readable && !quality.garbled) {
+        ocrTextByPage.set(page.pageNumber, text);
+        acceptedPages.push({ page: page.pageNumber, source: "local" });
+      }
     }
-    ocrSource = "local";
+    provenance = buildPdfOcrProvenance(acceptedPages, undefined, {
+      localDpi: 200,
+      fallbackReason: "local_only",
+    });
     if (localResult.missingBinary) {
       warnings.push("Local OCR unavailable for mixed-PDF rescue (missing pdftoppm or tesseract)");
     } else {
@@ -1633,6 +1741,7 @@ async function attemptMixedPdfOcr(
       }
     }
   }
+  const ocrSource = String(provenance["ocrSource"] ?? "local");
 
   const rescuedCount = weakPageNumbers.filter((pageNumber) => ocrTextByPage.has(pageNumber)).length;
   if (rescuedCount === 0) return { result: null, attempted: true };
@@ -1666,13 +1775,7 @@ async function attemptMixedPdfOcr(
         pdftotext: true,
         ocr: true,
         ocrSource,
-        ...(ocrClient !== undefined
-          ? {
-              ocrModel: ocrClient.config.model,
-              ocrProfile: ocrClient.config.profile,
-              ocrDpi: ocrClient.config.dpi,
-            }
-          : { ocrDpi: 200 }),
+        ...provenance,
         ocrPages: rescuedCount,
         nativeTextPages: readablePages.size,
         streams: 0,
@@ -1909,7 +2012,23 @@ export async function pdfToMarkdown(
       if (ext.stats.pagesRequested > 0) options.onOcrStats?.(ext.stats);
       warnings.push(...ext.warnings);
       const extText = ext.markdown.trim();
-      if (extText.length > 0) {
+      const acceptedPages: PdfOcrAcceptedPage[] = [];
+      for (const outcome of ext.pages) {
+        if (outcome.source !== "endpoint" && outcome.source !== "local") continue;
+        const text = outcome.markdown.trim();
+        if (text.length === 0) continue;
+        const quality = assessPdfTextQuality(text);
+        if (quality.readable && !quality.garbled) {
+          acceptedPages.push({ page: outcome.pageNumber, source: outcome.source });
+        }
+      }
+      const usedLocal = acceptedPages.some((entry) => entry.source === "local");
+      const extProvenance = buildPdfOcrProvenance(acceptedPages, ocrClient, {
+        endpointDpi: ocrClient.config.dpi,
+        localDpi: 200,
+        ...(usedLocal ? { fallbackReason: "endpoint_error" } : {}),
+      });
+      if (extText.length > 0 && acceptedPages.length > 0) {
         const extQuality = assessPdfTextQuality(extText);
         if (!extQuality.garbled && extText.replace(/\s/g, "").length >= MIN_TEXT_LENGTH) {
           const title = metadataTitle || firstContentLine(extText) || baseName;
@@ -1922,11 +2041,8 @@ export async function pdfToMarkdown(
               scanned: true,
               docling: false,
               ocr: true,
-              ocrSource: ext.ocrSource === "none" ? "endpoint" : ext.ocrSource,
-              ocrModel: ocrClient.config.model,
-              ocrProfile: ocrClient.config.profile,
-              ocrDpi: ocrClient.config.dpi,
-              ocrPages: ext.stats.pagesCompleted,
+              ...extProvenance,
+              ocrPages: acceptedPages.length,
               nativeTextPages: 0,
               streams: streams.length,
             },
@@ -1936,8 +2052,10 @@ export async function pdfToMarkdown(
       }
       // Avoid running `pdftoppm` + `tesseract` a second time when the external
       // orchestrator already tried local fallback on every rendered page.
+      const localAlreadyAttempted = ext.pages.some((page) => page.source === "local");
       runLocalFallback =
-        ext.ocrSource === "none" &&
+        acceptedPages.length === 0 &&
+        !localAlreadyAttempted &&
         (options.pdfOcrRunner !== undefined || ext.pages.length === 0);
     }
     if (runLocalFallback) {
@@ -1953,6 +2071,17 @@ export async function pdfToMarkdown(
           const body = /^##\s+Page\s+\d+/m.test(ocrText) ? ocrText : `## Page 1\n\n${ocrText}`;
           const ocrPages = body.match(/^##\s+Page\s+\d+/gm)?.length ?? 0;
           const title = metadataTitle || firstContentLine(ocrText) || baseName;
+          const localPageNumbers: number[] = [];
+          for (const match of body.matchAll(/^##\s+Page\s+(\d+)/gm)) {
+            const pageNumber = Number(match[1]);
+            if (Number.isFinite(pageNumber) && pageNumber > 0) localPageNumbers.push(pageNumber);
+          }
+          const acceptedLocalPages = (localPageNumbers.length > 0 ? [...new Set(localPageNumbers)] : [1])
+            .map((pageNumber) => ({ page: pageNumber, source: "local" as const }));
+          const localProvenance = buildPdfOcrProvenance(acceptedLocalPages, undefined, {
+            localDpi: 200,
+            fallbackReason: ocrClient !== undefined ? "endpoint_error" : "local_only",
+          });
           return {
             title,
             markdown: `# ${title}\n\n${body}`.trim(),
@@ -1962,8 +2091,7 @@ export async function pdfToMarkdown(
               scanned: true,
               docling: false,
               ocr: true,
-              ocrSource: "local",
-              ocrDpi: 200,
+              ...localProvenance,
               ocrPages,
               nativeTextPages: 0,
               streams: streams.length,

@@ -14,6 +14,7 @@ import { CLIENT_RECALL } from "./recall.ts";
 import { CLIENT_AUDIT } from "./audit.ts";
 import { CLIENT_GOVERNANCE } from "./governance.ts";
 import { CLIENT_JOBS } from "./jobs.ts";
+import { CLIENT_QUESTIONS } from "./questions.ts";
 import { CLIENT_INIT } from "./init.ts";
 
 export const INSPECTOR_CLIENT_JS = [
@@ -31,5 +32,6 @@ export const INSPECTOR_CLIENT_JS = [
   CLIENT_AUDIT,
   CLIENT_GOVERNANCE,
   CLIENT_JOBS,
+  CLIENT_QUESTIONS,
   CLIENT_INIT,
 ].join("\n");

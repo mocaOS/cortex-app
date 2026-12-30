@@ -19,12 +19,32 @@
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
-import { TMP_ROOT, renderMarkdown, runPipeline } from "./lib.ts";
+import {
+  TMP_ROOT,
+  renderMarkdown,
+  runPipeline,
+  smokeDaemonStopReopenQuote,
+  smokeServiceLaunch,
+} from "./lib.ts";
 
 const verbose = !process.argv.includes("--quiet");
 const log = verbose ? (line: string) => process.stdout.write(`[release] ${line}\n`) : () => undefined;
 
 const report = await runPipeline({ onLog: log });
+const serviceLaunch = await smokeServiceLaunch({
+  runId: report.runId,
+  consumerDir: report.consumer.consumerDir,
+  onLog: log,
+});
+report.consumer.serviceLaunch = serviceLaunch;
+report.ok = report.ok && serviceLaunch.ok;
+const daemonLifecycle = await smokeDaemonStopReopenQuote({
+  runId: report.runId,
+  consumerDir: report.consumer.consumerDir,
+  onLog: log,
+});
+report.consumer.daemonLifecycle = daemonLifecycle;
+report.ok = report.ok && daemonLifecycle.ok;
 
 process.stdout.write(`\n${renderMarkdown(report)}\n`);
 
@@ -36,6 +56,12 @@ writeFileSync(join(outDir, "report.md"), renderMarkdown(report));
 if (!report.ok) {
   for (const reactor of report.consumer.reactors) {
     for (const failure of reactor.failures) process.stderr.write(`FAIL ${reactor.reactor}: ${failure}\n`);
+  }
+  for (const check of serviceLaunch.checks) {
+    if (!check.ok) process.stderr.write(`FAIL service ${check.reactor}: ${check.error ?? "failed"}\n`);
+  }
+  for (const check of daemonLifecycle.checks) {
+    if (!check.ok) process.stderr.write(`FAIL daemon ${check.reactor}: ${check.error ?? "failed"}\n`);
   }
   process.exit(1);
 }

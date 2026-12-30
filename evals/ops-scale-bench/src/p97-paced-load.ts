@@ -13,9 +13,22 @@ export interface PacedLoadInput {
 }
 
 export interface PacedLoadResult {
-  acknowledged: number; terminal: number; timedOutReads: number;
-  commitToUsableP95Ms: number; drainAfterPauseMs: number; reconciled: boolean;
+  acknowledged: number;
+  terminal: number;
+  timedOutReads: number;
+  commitToUsableP95Ms: number;
+  drainAfterPauseMs: number;
+  reconciled: boolean;
+  readsAttempted: number;
+  readsCompleted: number;
+  readsUnsuccessful: number;
+  fastPreviewOk: boolean;
+  fitClaim: boolean;
+  fitReasons: string[];
 }
+
+const MAX_COMMIT_TO_USABLE_P95_MS = 5_000;
+const MAX_DRAIN_AFTER_PAUSE_MS = 60_000;
 
 interface PendingEvent { eventId: string; revision: string; commitAt: number }
 
@@ -37,7 +50,20 @@ function finiteFloor(value: number, fallback: number): number {
 export async function runPacedLoadProfile(input: PacedLoadInput): Promise<PacedLoadResult> {
   const eventsCount = Number.isFinite(input.eventsCount) ? Math.max(0, Math.floor(input.eventsCount)) : 0;
   if (eventsCount === 0) {
-    return { acknowledged: 0, terminal: 0, timedOutReads: 0, commitToUsableP95Ms: 0, drainAfterPauseMs: 0, reconciled: true };
+    return {
+      acknowledged: 0,
+      terminal: 0,
+      timedOutReads: 0,
+      commitToUsableP95Ms: 0,
+      drainAfterPauseMs: 0,
+      reconciled: true,
+      readsAttempted: 0,
+      readsCompleted: 0,
+      readsUnsuccessful: 0,
+      fastPreviewOk: false,
+      fitClaim: false,
+      fitReasons: ["no_events"],
+    };
   }
   const readEvery = input.readEvery === undefined ? 1 : Math.max(0, finiteFloor(input.readEvery, 0));
   const pauseAtRaw = input.pauseAt === undefined ? undefined : finiteFloor(input.pauseAt, 0);
@@ -144,7 +170,39 @@ export async function runPacedLoadProfile(input: PacedLoadInput): Promise<PacedL
     }
     const reconciled = rejected === 0 && acknowledged === eventsCount && terminal === acknowledged &&
       readsCompleted + timedOutReads === readsAttempted;
-    return { acknowledged, terminal, timedOutReads, commitToUsableP95Ms: p95(latencies), drainAfterPauseMs, reconciled };
+    const fitReasons: string[] = [];
+    if (!reconciled) fitReasons.push("reconciliation_failed");
+    if (rejected > 0) fitReasons.push("rejected_events");
+    if (acknowledged !== eventsCount) fitReasons.push("not_all_events_acknowledged");
+    if (terminal !== acknowledged) fitReasons.push("not_all_acknowledged_terminal");
+    if (readsCompleted + timedOutReads !== readsAttempted) fitReasons.push("reads_unaccounted");
+    if (timedOutReads > 0) fitReasons.push("timed_out_reads");
+    const commitToUsableP95Ms = p95(latencies);
+    if (commitToUsableP95Ms > MAX_COMMIT_TO_USABLE_P95_MS) {
+      fitReasons.push("commit_to_usable_p95_exceeded");
+    }
+    if (drainAfterPauseMs > MAX_DRAIN_AFTER_PAUSE_MS) {
+      fitReasons.push("drain_after_pause_exceeded");
+    }
+    if (eventsCount * PACE_MS < 1_800_000) {
+      fitReasons.push("paced_window_below_contract");
+    }
+    const fitClaim = fitReasons.length === 0;
+    const fastPreviewOk = fitReasons.every((reason) => reason === "paced_window_below_contract");
+    return {
+      acknowledged,
+      terminal,
+      timedOutReads,
+      commitToUsableP95Ms,
+      drainAfterPauseMs,
+      reconciled,
+      readsAttempted,
+      readsCompleted,
+      readsUnsuccessful: timedOutReads,
+      fastPreviewOk,
+      fitClaim,
+      fitReasons,
+    };
   } finally {
     try { engine.close(); } catch { /* disposable store */ }
     rmSync(dir, { recursive: true, force: true });

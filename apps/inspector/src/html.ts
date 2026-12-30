@@ -21,7 +21,7 @@ import {
 } from "./p53-ui.ts";
 import { INSPECTOR_CSS } from "./styles.ts";
 
-export const INSPECTOR_VERSION = "2.3.5";
+export const INSPECTOR_VERSION = "2.3.6";
 export const INSPECTOR_TITLE = "Cortex Inspector";
 
 export interface InspectorOptions {
@@ -863,6 +863,7 @@ export function renderInspectorHtml(options: InspectorOptions = {}): string {
       <button class="subtabs__item is-active" type="button" role="tab" id="subtab-recall" data-subview="recall" aria-controls="subview-recall" aria-selected="true" tabindex="0">Recall Playground</button>
       <button class="subtabs__item" type="button" role="tab" id="subtab-curator" data-subview="curator" aria-controls="subview-curator" aria-selected="false" tabindex="-1">Curator &amp; Claims</button>
       <button class="subtabs__item" type="button" role="tab" id="subtab-audit" data-subview="audit" aria-controls="subview-audit" aria-selected="false" tabindex="-1">Audit &amp; Sync</button>
+      <button class="subtabs__item" type="button" role="tab" id="subtab-questions" data-subview="questions" aria-controls="subview-questions" aria-selected="false" tabindex="-1">Questions &amp; Readiness</button>
     </div>
 
     <section class="subview is-active" id="subview-recall" role="tabpanel" aria-labelledby="subtab-recall" tabindex="0">
@@ -1147,6 +1148,40 @@ export function renderInspectorHtml(options: InspectorOptions = {}): string {
       </section>
 
       <div id="audit-results"></div>
+    </section>
+
+    <section class="subview" id="subview-questions" role="tabpanel" aria-labelledby="subtab-questions" tabindex="0" hidden>
+      <section class="panel" aria-labelledby="questions-title">
+        <div class="panel__head">
+          <h2 class="panel__title" id="questions-title">Questions &amp; learning readiness</h2>
+          <span class="badge badge--type">GET /v1/questions · GET /v1/jobs · POST /v1/pages/:slug/refresh</span>
+          <button class="btn btn--small" type="button" id="questions-refresh-btn">Refresh</button>
+        </div>
+        <div class="panel__body">
+          <p class="small muted">Scope: <span id="questions-scope-label" class="mono">—</span></p>
+          <div id="questions-readiness" class="kv-grid">
+            <div><span class="kv-key">Readiness state</span> <span id="questions-readiness-state" data-state="unknown" class="mono">unknown</span></div>
+            <div id="questions-readiness-details"></div>
+            <div id="questions-readiness-reasons" class="small muted"></div>
+          </div>
+          <div class="toolbar" id="questions-list" role="list" aria-label="Maintained questions"></div>
+          <div class="questions-detail">
+            <h3 id="questions-detail-title">—</h3>
+            <p class="small muted">Scope <span id="questions-detail-scope" class="mono">—</span> · Revision <span id="questions-detail-revision" class="mono">—</span> · Preview <span id="questions-detail-preview-revision" class="mono">—</span> · Status <span id="questions-detail-status">—</span></p>
+            <div class="toolbar">
+              <button class="btn" type="button" id="questions-preview-btn">Preview changes</button>
+              <button class="btn btn--accent" type="button" id="questions-apply-btn" data-requires-write="true" disabled aria-disabled="true">Apply refresh</button>
+            </div>
+            <div id="questions-dirty-region" hidden>
+              <h4>Dirty sections</h4>
+              <ul id="questions-dirty-list"></ul>
+            </div>
+            <div id="questions-sections"></div>
+            <div id="questions-citations" class="citations"></div>
+            <p class="notice" id="questions-status" role="status" aria-live="polite" aria-atomic="true" tabindex="-1"></p>
+          </div>
+        </div>
+      </section>
     </section>
   </section>
 

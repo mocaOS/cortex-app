@@ -15,6 +15,15 @@ export type {
   CortexPiLogger,
 } from "./extension.ts";
 
+/** Opt-in \`requireGrant\` mutation validation surface (default false). */
+export {
+  extractMutationGrantRequest,
+  validateMutationGrant,
+  type MutationGrantContext,
+  type MutationGrantDecision,
+  type MutationGrantRequest,
+} from "./require-grant.ts";
+
 export * from "./continuity.ts";
 export * from "./p58-installed-continuity.ts";
 export * from "./p75-pi-proof.ts";

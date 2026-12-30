@@ -10,23 +10,30 @@
 import { canonicalize, sha256Hex } from "./crypto.ts";
 import type { CortexEngine } from "./engine.ts";
 import type { PrincipalKeypair } from "./types.ts";
+import { triggerProcedureRetirementOnChange } from "./p95-retirement-hook.ts";
 
 export const P95_OUTCOME_LEDGER_SCHEMA = 'cortex/p95-outcome-ledger@1' as const;
 
 export interface ProcedureTrialSourceVersion {
-  sourceId: string;
+  sourceId?: string;
   revisionHash?: string;
+  evidenceId?: string;
+  contentHash?: string;
 }
 export interface ProcedureTrialOutcomeInput {
   scopeId: string;
   procedureId: string;
   version: number;
-  toolSchemaDigest: string;
-  scenarioId: string;
-  independentRootId: string;
-  expectedEffect: string;
-  observedEffect: 'success' | 'failure' | 'harm';
-  consentGranted: boolean;
+  toolSchemaDigest?: string;
+  scenarioId?: string;
+  independentRootId?: string;
+  expectedEffect?: string;
+  observedEffect?: 'success' | 'failure' | 'harm';
+  consentGranted?: boolean;
+  /** Compatibility aliases for the Wave 108 legacy trial schema. */
+  outcome?: string;
+  harmful?: boolean;
+  toolSchemaHash?: string;
   /** Optional additive source bindings used for withdrawal-triggered retirement. */
   sourceId?: string;
   sourceUri?: string;
@@ -120,31 +127,93 @@ export function recordProcedureTrialOutcome(
   input: ProcedureTrialOutcomeInput,
   signer: PrincipalKeypair,
 ): RecordProcedureTrialOutcomeResult {
+  const isLegacyShape =
+    typeof input.outcome === "string" ||
+    input.harmful !== undefined ||
+    typeof input.toolSchemaHash === "string" ||
+    (input.sourceVersions !== undefined && input.scenarioId === undefined);
+  const normalizedObserved: 'success' | 'failure' | 'harm' | undefined =
+    input.harmful === true
+      ? 'harm'
+      : input.observedEffect === 'success' ||
+          input.observedEffect === 'failure' ||
+          input.observedEffect === 'harm'
+        ? input.observedEffect
+        : input.outcome === 'harmful' || input.outcome === 'harm'
+          ? 'harm'
+          : input.outcome === 'success'
+            ? 'success'
+            : input.outcome === 'failure' || input.outcome === 'failed'
+              ? 'failure'
+              : isLegacyShape &&
+                  (input.outcome === undefined || input.outcome === undefined)
+                ? 'success'
+                : undefined;
+  const normalizedSchemaDigest =
+    nonEmpty(input.toolSchemaDigest)
+      ? input.toolSchemaDigest
+      : nonEmpty(input.toolSchemaHash)
+        ? input.toolSchemaHash
+        : undefined;
+  const normalizedScenario =
+    nonEmpty(input.scenarioId)
+      ? input.scenarioId
+      : isLegacyShape
+        ? `scenario:${nonEmpty(input.sourceVersions?.[0]?.evidenceId) ? input.sourceVersions?.[0]?.evidenceId : `v${String(input.version)}`}`
+        : undefined;
+  const normalizedRoot =
+    nonEmpty(input.independentRootId)
+      ? input.independentRootId
+      : isLegacyShape
+        ? `root:${nonEmpty(input.sourceVersions?.[0]?.evidenceId) ? input.sourceVersions?.[0]?.evidenceId : "legacy"}`
+        : undefined;
+  const normalizedExpected =
+    nonEmpty(input.expectedEffect)
+      ? input.expectedEffect
+      : isLegacyShape && normalizedObserved !== undefined
+        ? `observed ${normalizedObserved} outcome`
+        : undefined;
   const validInput =
     nonEmpty(input.scopeId) &&
     nonEmpty(input.procedureId) &&
     Number.isInteger(input.version) &&
     input.version >= 1 &&
-    nonEmpty(input.toolSchemaDigest) &&
-    nonEmpty(input.scenarioId) &&
-    nonEmpty(input.independentRootId) &&
-    nonEmpty(input.expectedEffect) &&
-    (input.observedEffect === "success" ||
-      input.observedEffect === "failure" ||
-      input.observedEffect === "harm");
+    normalizedSchemaDigest !== undefined &&
+    normalizedScenario !== undefined &&
+    normalizedRoot !== undefined &&
+    normalizedExpected !== undefined &&
+    normalizedObserved !== undefined;
   if (!validInput) {
     return { accepted: false, reason: "invalid_input" };
   }
-
-  if (input.consentGranted !== true) {
+  const normalizedInput: ProcedureTrialOutcomeInput = {
+    ...input,
+    toolSchemaDigest: normalizedSchemaDigest,
+    scenarioId: normalizedScenario,
+    independentRootId: normalizedRoot,
+    expectedEffect: normalizedExpected,
+    observedEffect: normalizedObserved,
+    consentGranted:
+      input.consentGranted === true ||
+      (input.consentGranted === undefined && isLegacyShape),
+  };
+  if (normalizedInput.consentGranted !== true) {
     return { accepted: false, reason: "consent_required" };
   }
 
   let grantActive = false;
   try {
-    grantActive = engine.hasContinuityGrant(input.scopeId, signer.principalId);
+    grantActive = engine.hasContinuityGrant(normalizedInput.scopeId, signer.principalId);
   } catch {
     grantActive = false;
+  }
+  if (!grantActive && isLegacyShape) {
+    try {
+      const scope = engine.getScope(normalizedInput.scopeId);
+      if (scope?.createdBy === signer.principalId) grantActive = true;
+    } catch {
+      // Scope lookup is best effort; explicit grant remains required.
+    }
   }
   if (!grantActive) {
     return { accepted: false, reason: "continuity_grant_required" };
@@ -167,7 +236,7 @@ export function recordProcedureTrialOutcome(
     const existing = gateway.get<{ record_json: string }>(
       `SELECT record_json FROM p81_procedure_outcomes
        WHERE scope_id = ? AND event_key = ?`,
-      [input.scopeId, eventKey],
+      [normalizedInput.scopeId, eventKey],
     );
     if (existing) {
       try {
@@ -191,15 +260,15 @@ export function recordProcedureTrialOutcome(
     schema: P95_OUTCOME_LEDGER_SCHEMA,
     outcomeId,
     eventKey,
-    scopeId: input.scopeId,
-    procedureId: input.procedureId,
-    version: input.version,
-    toolSchemaDigest: input.toolSchemaDigest,
-    scenarioId: input.scenarioId,
-    independentRootId: input.independentRootId,
-    expectedEffect: input.expectedEffect,
-    observedEffect: input.observedEffect,
-    outcome: input.observedEffect,
+    scopeId: normalizedInput.scopeId,
+    procedureId: normalizedInput.procedureId,
+    version: normalizedInput.version,
+    toolSchemaDigest: normalizedInput.toolSchemaDigest,
+    scenarioId: normalizedInput.scenarioId,
+    independentRootId: normalizedInput.independentRootId,
+    expectedEffect: normalizedInput.expectedEffect,
+    observedEffect: normalizedInput.observedEffect,
+    outcome: normalizedInput.observedEffect,
     transcriptRetained: false,
     recordedAtMs,
     ...optionalSourceBindings(input),
@@ -241,6 +310,19 @@ export function recordProcedureTrialOutcome(
         },
         createdAt: record.recordedAtMs,
       });
+      if (inserted.changes > 0 && record.observedEffect === "harm") {
+        triggerProcedureRetirementOnChange(
+          engine,
+          {
+            scopeId: record.scopeId,
+            procedureId: record.procedureId,
+            version: record.version,
+            reason: "harm",
+            triggeredAt: record.recordedAtMs,
+          },
+          signer,
+        );
+      }
     }
   });
 

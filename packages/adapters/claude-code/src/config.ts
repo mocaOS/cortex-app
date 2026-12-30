@@ -100,6 +100,7 @@ export const CLAUDE_HOOK_EVENTS = [
   "SessionStart",
   "UserPromptSubmit",
   "PreCompact",
+  "PreToolUse",
   "Stop",
 ] as const;
 
@@ -111,6 +112,11 @@ export const CLAUDE_DEFAULT_HOOK_EVENTS = [
 ] as const;
 
 export type ClaudeHookEvent = (typeof CLAUDE_HOOK_EVENTS)[number];
+
+/** Wave 108 opt-in pre-action hook defaults. */
+export const CLAUDE_PRE_ACTION_EVENT = "PreToolUse" as const;
+export const CLAUDE_PRE_ACTION_DEFAULT_ENVELOPE_PATH =
+  ".cortex/preaction-envelope.json" as const;
 
 /** One command a hook runs. `timeout` is in seconds, per Claude Code hooks. */
 export interface ClaudeHookCommand {
@@ -172,6 +178,18 @@ export interface ClaudeHooksOptions {
   stopCheckpointTimeoutSeconds?: number;
   /** Subset of hooks to emit. Defaults to SessionStart, UserPromptSubmit and PreCompact. */
   include?: ClaudeHookEvent[];
+  /**
+   * Wave 108 explicit opt-in for the pre-action revalidation hook
+   * (`PreToolUse`). Defaults to `false`; tools-only defaults emit no
+   * PreToolUse hook.
+   */
+  preActionGuard?: boolean;
+  /** Lookup-bound envelope file checked before a consequential tool action. */
+  preActionEnvelopePath?: string;
+  /** Regex matcher for the PreToolUse hook group. Defaults to `".*"`. */
+  preActionToolMatcher?: string;
+  /** PreToolUse budget in seconds. Defaults to 10. */
+  preActionTimeoutSeconds?: number;
 }
 
 export interface ClaudeInstallCommandsOptions extends ClaudeMcpOptions {
@@ -192,6 +210,10 @@ export interface ClaudeInstallCommandsOptions extends ClaudeMcpOptions {
    * tools-only.
    */
   enableHooks?: boolean;
+  /** Opt in to the PreToolUse pre-action hook (implies hooks settings). */
+  preActionGuard?: boolean;
+  /** Lookup-bound envelope path for the pre-action hook. */
+  preActionEnvelopePath?: string;
 }
 
 export interface ClaudeInstallCommands {
@@ -337,7 +359,10 @@ export function buildClaudeHooksSettings(
 ): ClaudeHooksSettings {
   const command = normalizeCommandName(options.command ?? "cortex");
   const stopOptIn = options.stopCheckpoint === true || options.sessionCheckpoint === true;
-  const include = normalizeIncludedEvents(options.include, stopOptIn);
+  const preActionGuard =
+    options.preActionGuard === true ||
+    (Array.isArray(options.include) && options.include.includes("PreToolUse"));
+  const include = normalizeIncludedEvents(options.include, stopOptIn, preActionGuard);
   const scopeId = normalizeScopeId(options.scopeId, "buildClaudeHooksSettings");
   const stopSourceClass = normalizeSourceClass(
     options.stopCheckpointSourceClass ?? DEFAULT_CLAUDE_STOP_CHECKPOINT_SOURCE_CLASS,
@@ -472,6 +497,36 @@ export function buildClaudeHooksSettings(
     ];
   }
 
+  if (include.includes("PreToolUse")) {
+    const preActionTimeoutSeconds = normalizeTimeoutSeconds(
+      options.preActionTimeoutSeconds,
+      10,
+      "preActionTimeoutSeconds",
+    );
+    const envelopePath = normalizeEnvelopePath(
+      options.preActionEnvelopePath ?? CLAUDE_PRE_ACTION_DEFAULT_ENVELOPE_PATH,
+    );
+    hooks.PreToolUse = [
+      {
+        matcher: normalizeMatcher(
+          options.preActionToolMatcher ?? ".*",
+          "preActionToolMatcher",
+        ),
+        hooks: [
+          {
+            type: "command",
+            command: buildPreActionToolCommand({
+              command,
+              envelopePath,
+              timeoutSeconds: preActionTimeoutSeconds,
+            }),
+            timeout: preActionTimeoutSeconds,
+          },
+        ],
+      },
+    ];
+  }
+
   return { hooks };
 }
 
@@ -558,12 +613,45 @@ export function buildClaudeInstallCommands(
 
   const commands = [addHttp, addStdio, "claude mcp list", skillsAdd];
   let hooksCommand: string | undefined;
-  if (options.enableHooks === true) {
-    const hooks = buildClaudeHooksSettings(scopeId !== undefined ? { scopeId } : {});
+  if (
+    options.enableHooks === true ||
+    options.preActionGuard === true ||
+    options.preActionGuard === false
+  ) {
+    const hooksOptions: ClaudeHooksOptions = {
+      ...(scopeId !== undefined ? { scopeId } : {}),
+      ...(options.preActionGuard === true ? { preActionGuard: true } : {}),
+      ...(options.preActionEnvelopePath !== undefined
+        ? { preActionEnvelopePath: options.preActionEnvelopePath }
+        : {}),
+    };
+    const hooks = buildClaudeHooksSettings(hooksOptions);
+    const removePreAction = options.preActionGuard === false;
     const script =
       'const fs=require("fs"),p=".claude/settings.json";' +
-      "let j={};try{j=JSON.parse(fs.readFileSync(p,\"utf8\"))}catch{}" +
-      `j.hooks=Object.assign({},j.hooks||{},${JSON.stringify(hooks)}.hooks);` +
+      "let raw=\"\";try{raw=fs.readFileSync(p,\"utf8\")}catch(e){if(!e||e.code!==\"ENOENT\")throw e;}" +
+      "let j={};if(raw.trim().length>0){try{j=JSON.parse(raw)}catch(e){console.error(\"cannot update \"+p+\": existing file is not valid JSON\");process.exit(1);}if(!j||typeof j!==\"object\"||Array.isArray(j)){console.error(\"cannot update \"+p+\": top-level JSON must be an object\");process.exit(1);}}" +
+      "j.hooks=j.hooks||{};" +
+      `const add=${JSON.stringify(hooks)}.hooks;` +
+      "for(const [ev,groups] of Object.entries(add)){" +
+      "const existing=Array.isArray(j.hooks[ev])?j.hooks[ev]:[];" +
+      "const merged=existing.slice();" +
+      "for(const g of groups){" +
+      "const sig=JSON.stringify(g);" +
+      "if(!merged.some(e=>JSON.stringify(e)===sig))merged.push(g);" +
+      "}j.hooks[ev]=merged;}" +
+      (removePreAction
+        ? "if(Array.isArray(j.hooks.PreToolUse)){" +
+          'const isCortex=h=>!!h&&typeof h==="object"&&h.type==="command"&&typeof h.command==="string"&&h.command.includes("preaction check --envelope");' +
+          "const keeps=[];" +
+          "for(const g of j.hooks.PreToolUse){" +
+          "if(!g||typeof g!==\"object\"||Array.isArray(g)||!Array.isArray(g.hooks)){keeps.push(g);continue;}" +
+          "const rem=g.hooks.filter(h=>!isCortex(h));" +
+          "if(rem.length===g.hooks.length){keeps.push(g);continue;}" +
+          "if(rem.length===0)continue;" +
+          "g.hooks=rem;keeps.push(g);}" +
+          "if(keeps.length>0)j.hooks.PreToolUse=keeps;else delete j.hooks.PreToolUse;}"
+        : "") +
       'fs.mkdirSync(".claude",{recursive:true});' +
       'fs.writeFileSync(p,JSON.stringify(j,null,2)+"\\n");';
     hooksCommand = shellJoin(["node", "-e", script]);
@@ -957,21 +1045,56 @@ function normalizeCommandName(value: string): string {
 function normalizeIncludedEvents(
   value: ClaudeHookEvent[] | undefined,
   stopOptIn: boolean,
+  preActionGuard = false,
 ): ClaudeHookEvent[] {
-  if (value === undefined) {
-    return stopOptIn ? [...CLAUDE_HOOK_EVENTS] : [...CLAUDE_DEFAULT_HOOK_EVENTS];
-  }
   const seen = new Set<ClaudeHookEvent>();
-  for (const event of value) {
-    if (!(CLAUDE_HOOK_EVENTS as readonly string[]).includes(event)) {
-      throw new Error(
-        `include contains unknown hook event "${String(event)}" (use ${CLAUDE_HOOK_EVENTS.join(", ")})`,
-      );
+  if (value === undefined) {
+    for (const event of CLAUDE_DEFAULT_HOOK_EVENTS) seen.add(event);
+  } else {
+    for (const event of value) {
+      if (!(CLAUDE_HOOK_EVENTS as readonly string[]).includes(event)) {
+        throw new Error(
+          `include contains unknown hook event "${String(event)}" (use ${CLAUDE_HOOK_EVENTS.join(", ")})`,
+        );
+      }
+      seen.add(event);
     }
-    seen.add(event);
   }
   if (stopOptIn) seen.add("Stop");
+  if (preActionGuard) seen.add("PreToolUse");
   return CLAUDE_HOOK_EVENTS.filter((event) => seen.has(event));
+}
+
+function normalizeEnvelopePath(value: string): string {
+  const path = String(value).trim();
+  if (path.length === 0 || /[\r\n]/.test(path)) {
+    throw new Error("preActionEnvelopePath must be a non-empty single-line path");
+  }
+  return path;
+}
+
+/**
+ * Portable PreToolUse pre-action command. Runs one read-only
+ * `cortex preaction check --envelope <path> --json`; exit 2 blocks the tool
+ * with the oracle decision on stderr, and missing CLI/no envelope exits 0.
+ */
+function buildPreActionToolCommand(input: {
+  command: string;
+  envelopePath: string;
+  timeoutSeconds: number;
+}): string {
+  const spawnTimeout = Math.max(500, input.timeoutSeconds * 1000 - 500);
+  const script = [
+    'let s="";',
+    'process.stdin.on("data",d=>s+=d).on("end",()=>{',
+    'const cp=require("child_process");',
+    `const r=cp.spawnSync(${JSON.stringify(input.command)},"preaction check --envelope".split(" ").concat([${JSON.stringify(input.envelopePath)},"--json"]),{encoding:"utf8",timeout:${spawnTimeout}});`,
+    "if(r&&r.status===2){process.stderr.write(r.stdout||r.stderr||'');process.exit(2);}",
+    "process.exit(0);",
+    "});",
+  ].join("");
+  const wrapper = `${portableRuntimePrelude(0)} "$J" -e ${shellQuote(script)}`;
+  return `sh -c ${shellQuote(wrapper)}`;
 }
 
 function normalizeSkillsRepo(value: string): string {

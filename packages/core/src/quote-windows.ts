@@ -29,19 +29,18 @@ export interface QuoteSpanInput {
   end: number;
 }
 
-const UTF8_ENCODER = new TextEncoder();
+import {
+  encodeUtf8,
+  isUtf16HighSurrogate,
+  isUtf16LowSurrogate,
+} from "./utf8-spans.ts";
 
-/**
- * True when `index` lies on a UTF-16 code-unit boundary, i.e. not between a
- * high surrogate and its following low surrogate.
- */
-function isUtf16Boundary(text: string, index: number): boolean {
-  if (index <= 0 || index >= text.length) return true;
-  const before = text.charCodeAt(index - 1);
-  const after = text.charCodeAt(index);
-  const highBefore = before >= 0xd800 && before <= 0xdbff;
-  const lowAfter = after >= 0xdc00 && after <= 0xdfff;
-  return !(highBefore && lowAfter);
+function splitsUtf16SurrogatePair(text: string, offset: number): boolean {
+  if (offset <= 0 || offset >= text.length) return false;
+  return (
+    isUtf16HighSurrogate(text.charCodeAt(offset - 1)) &&
+    isUtf16LowSurrogate(text.charCodeAt(offset))
+  );
 }
 
 function validateSpan(
@@ -64,8 +63,8 @@ function validateSpan(
     );
   }
   if (
-    !isUtf16Boundary(text, span.start) ||
-    !isUtf16Boundary(text, span.end)
+    splitsUtf16SurrogatePair(text, span.start) ||
+    splitsUtf16SurrogatePair(text, span.end)
   ) {
     throw new RangeError(
       `quoteWindows: span ${index} splits a UTF-16 surrogate pair`,
@@ -116,7 +115,7 @@ export function quoteWindows(
   let usedBytes = 0;
   for (const window of merged) {
     const slice = text.slice(window.start, window.end);
-    usedBytes += UTF8_ENCODER.encode(slice).byteLength;
+    usedBytes += encodeUtf8(slice).length;
     if (usedBytes > budget) return [];
     windows.push({ start: window.start, end: window.end, text: slice });
   }

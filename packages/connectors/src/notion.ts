@@ -969,8 +969,22 @@ async function* fetchNotionDelta(
     startCursor = page.nextCursor;
   }
 
-  if (highest !== undefined && highest !== cursor.cursor) cursor.cursor = highest;
+  // A truncated max-pages walk must not advance the persisted watermark:
+  // the next sync must retry from the previous cursor.
+  if (sweepComplete && highest !== undefined && highest !== cursor.cursor) {
+    cursor.cursor = highest;
+  }
 
+  if (!sweepComplete) {
+    yield {
+      kind: "sweep",
+      sweepStatus: "partial",
+      truncated: true,
+      enumerationComplete: false,
+      partialSweep: true,
+      uncertaintyReason: "max_pages",
+    };
+  }
   // Full-ID reconciliation: anything tracked but not seen as an active page in
   // a complete, non-aborted sweep was deleted, trashed, archived or moved out
   // of the configured root scope.
@@ -984,6 +998,13 @@ async function* fetchNotionDelta(
         sourceUri: `notion://pages/${externalId}`,
       };
     }
+    yield {
+      kind: "sweep",
+      sweepStatus: "complete",
+      truncated: false,
+      enumerationComplete: true,
+      partialSweep: false,
+    };
   }
 }
 

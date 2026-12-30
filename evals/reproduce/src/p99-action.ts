@@ -89,7 +89,7 @@ function writeFlatState(world: string, files: Record<string, string>): void {
  * in the disposable directory and rejects non-file entries rather than
  * trusting an in-memory write log.
  */
-function matchesExpectedState(world: string, expected: Record<string, string>): boolean {
+export function matchesExpectedState(world: string, expected: Record<string, string>): boolean {
   const entries = readdirSync(world, { withFileTypes: true });
   if (entries.length !== Object.keys(expected).length) return false;
   const seen = new Set<string>();
@@ -106,6 +106,23 @@ function matchesExpectedState(world: string, expected: Record<string, string>): 
     if (Buffer.compare(actual, wanted) !== 0) return false;
   }
   return seen.size === Object.keys(expected).length;
+}
+
+export function readFlatFileBytes(world: string, path: string): Buffer {
+  const name = assertFlatPath(path, "readFlatFileBytes");
+  return readFileSync(join(world, name));
+}
+
+export function readFlatFileState(
+  world: string,
+  names: readonly string[],
+): Record<string, Buffer> {
+  const out: Record<string, Buffer> = {};
+  for (const name of names) {
+    const safe = assertFlatPath(name, "readFlatFileState");
+    out[safe] = readFileSync(join(world, safe));
+  }
+  return out;
 }
 
 export async function observeFirstEdit(input: FirstEditInput): Promise<FirstEditObservation> {

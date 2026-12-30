@@ -37,6 +37,10 @@ export type MountedReviewPath =
   | "/ui/review/open_evidence"
   | "/ui/review/open-evidence"
   | "/ui/review/evidence"
+  | "/ui/review/refresh"
+  | "/ui/review/approve"
+  | "/ui/review/reject"
+  | "/ui/review/correct"
   | `/ui/review/evidence/${string}`;
 
 export interface MountedConsentState {
@@ -50,8 +54,17 @@ export interface MountedConsentState {
 
 export type MountedReviewView = "review" | "refresh_preview" | "open_evidence";
 
+export interface MountedReviewCitation {
+  evidenceId?: string;
+  quote?: string;
+  sourceUri?: string;
+  revision?: string | number;
+  scopeId?: string;
+}
+
 export interface MountedReviewItem {
   id?: string;
+  citations?: readonly MountedReviewCitation[];
   evidenceId?: string;
   beliefId?: string;
   kind?: string;
@@ -63,6 +76,7 @@ export interface MountedReviewItem {
   access?: string | boolean;
   allowed?: boolean;
   accessible?: boolean;
+  authorized?: boolean;
   revoked?: boolean;
   accessRevoked?: boolean;
   quote?: string;
@@ -82,9 +96,11 @@ export interface MountedReviewSnapshot {
   scope?: string | { id?: string; scopeId?: string; name?: string };
   scopeId?: string;
   grant?: string | boolean | { status?: string; state?: string };
+  grantState?: string | boolean;
   access?: string | boolean;
   allowed?: boolean;
   accessible?: boolean;
+  authorized?: boolean;
   revoked?: boolean;
   accessRevoked?: boolean;
   items?: readonly MountedReviewItem[];
@@ -98,11 +114,33 @@ export interface MountedReviewSnapshot {
   changeReason?: string;
   affectedSection?: string;
   jobState?: string;
+  questionSlug?: string;
+  questionTitle?: string;
+  coveredRevision?: string | number;
+  previewRevision?: string | number;
+  dirtySections?: readonly string[];
+  citations?: readonly MountedReviewCitation[];
+  readiness?: {
+    state?: string;
+    ready?: boolean;
+    dirtySections?: number | null;
+    queuedJobs?: number | null;
+    oldestQueuedAgeMs?: number | null;
+    terminalFailures?: number | null;
+    nextRetryAtMs?: number | null;
+    reasons?: readonly string[] | string;
+    expiredClaims?: number | null;
+    timeToEvidenceMs?: number | null;
+    timeToUsableMs?: number | null;
+    lastSuccessfulDrainMs?: number | null;
+    schema?: string;
+  } | string;
 }
 
 export interface MountedReviewActionInput {
   path: MountedReviewPath | string;
   method: "GET" | "POST";
+  nonce?: string;
   locale?: string;
   view?: MountedReviewView | string;
   format?: "html" | "json";
@@ -133,6 +171,14 @@ export interface MountedReviewActionInput {
     item?: string;
     id?: string;
     snapshot?: MountedReviewSnapshot;
+    content?: string;
+    text?: string;
+    newText?: string;
+    reason?: string;
+    revision?: string;
+    expectedRevision?: string;
+    slug?: string;
+    sectionKey?: string;
   } | null;
 }
 
@@ -195,6 +241,17 @@ const P75_EN = {
   refreshPreviewAction: "Refresh preview",
   backToReview: "Back to review",
   preservedStatus: "Selected item preserved across refresh.",
+  liveStale: "Selected item was removed or is no longer available; obsolete content was cleared.",
+  quoteDialogTitle: "Citation quote",
+  closeQuote: "Close",
+  quoteEmpty: "No source quote is available.",
+  citationLabel: "Citation",
+  actionApprove: "Approve",
+  actionReject: "Reject",
+  actionCorrect: "Correct",
+  actionRefresh: "Refresh",
+  correctLabel: "Correction",
+  reasonLabel: "Reason",
 } as const;
 
 const P75_DE: Record<keyof typeof P75_EN, string> = {
@@ -238,6 +295,17 @@ const P75_DE: Record<keyof typeof P75_EN, string> = {
   refreshPreviewAction: "Aktualisierungsvorschau",
   backToReview: "Zurück zur Übersicht",
   preservedStatus: "Ausgewähltes Element bleibt bei der Aktualisierung erhalten.",
+  liveStale: "Ausgewähltes Element wurde entfernt oder ist nicht mehr verfügbar; veraltete Inhalte wurden gelöscht.",
+  quoteDialogTitle: "Quellzitat",
+  closeQuote: "Schließen",
+  quoteEmpty: "Kein Quellzitat verfügbar.",
+  citationLabel: "Beleg",
+  actionApprove: "Bestätigen",
+  actionReject: "Ablehnen",
+  actionCorrect: "Korrigieren",
+  actionRefresh: "Aktualisieren",
+  correctLabel: "Korrektur",
+  reasonLabel: "Grund",
 };
 
 function p75Text(locale: P75Locale, key: keyof typeof P75_EN): string {
@@ -285,10 +353,16 @@ interface P75LiveItem {
   affectedSection: string;
   jobState: string;
   accessible: boolean;
+  citations: Array<{ evidenceId: string; quote: string; sourceUri: string; revision: string }>;
+  dirty: boolean;
+  citationHref: string;
 }
 
 function p75Record(value: unknown): Record<string, unknown> {
   return value !== null && typeof value === "object" ? (value as Record<string, unknown>) : {};
+}
+function isRecordLike(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
 }
 
 function p75TextOf(...values: unknown[]): string {
@@ -328,12 +402,58 @@ function p75NormalizeSnapshot(
   raw: MountedReviewSnapshot | undefined,
   fallbackScope: string,
   fallbackGrant: string,
-): { revoked: boolean; items: P75LiveItem[]; selectedId: string; scope: string; grant: string } {
+): {
+  revoked: boolean;
+  items: P75LiveItem[];
+  selectedId: string;
+  scope: string;
+  grant: string;
+  rawScope: string;
+  questionSlug: string;
+  questionTitle: string;
+  coveredRevision: string;
+  previewRevision: string;
+  snapshotRevision: string;
+  dirtySections: string[];
+  readiness: Record<string, unknown> | undefined;
+  citations: Array<{ evidenceId: string; quote: string; sourceUri: string; revision: string }>;
+} {
   const snap = p75Record(raw);
   const scopeRecord = p75Record(snap["scope"]);
+  const rawScope = p75TextOf(
+    scopeRecord["id"],
+    scopeRecord["scopeId"],
+    typeof snap["scope"] === "string" ? snap["scope"] : undefined,
+    snap["scopeId"],
+  );
   const scope =
     p75TextOf(scopeRecord["id"], scopeRecord["scopeId"], scopeRecord["name"], snap["scopeId"], snap["scope"], fallbackScope) ||
     fallbackScope;
+  const dirtySectionsRaw = snap["dirtySections"] ?? snap["dirty_sections"] ?? snap["changed"];
+  const dirtySections = Array.isArray(dirtySectionsRaw)
+    ? dirtySectionsRaw.filter((entry): entry is string => typeof entry === "string")
+    : [];
+  const rawReadiness = snap["readiness"];
+  let readiness: Record<string, unknown> | undefined;
+  if (isRecordLike(rawReadiness)) {
+    readiness = { ...rawReadiness };
+  } else if (typeof rawReadiness === "string") {
+    readiness = { state: rawReadiness };
+  }
+  const parseCitations = (value: unknown, fallbackScopeId: string): Array<{ evidenceId: string; quote: string; sourceUri: string; revision: string }> => {
+    if (!Array.isArray(value)) return [];
+    const out: Array<{ evidenceId: string; quote: string; sourceUri: string; revision: string }> = [];
+    for (const entry of value) {
+      const record = p75Record(entry);
+      const evidenceId = p75TextOf(record["evidenceId"], record["evidence_id"], record["parentId"], record["id"]);
+      const quote = p75TextOf(record["quote"], record["text"], record["sourceQuote"]);
+      const sourceUri = p75TextOf(record["sourceUri"], record["source_uri"]);
+      const revision = p75TextOf(record["revision"], record["contentHash"], record["content_hash"]);
+      if (evidenceId.length === 0 && quote.length === 0) continue;
+      out.push({ evidenceId, quote, sourceUri, revision });
+    }
+    return out;
+  };
   const rawGrant = snap["grant"] ?? snap["grantState"] ?? snap["grant_state"] ?? snap["access"];
   const grant = p75GrantText(rawGrant) || fallbackGrant;
   const revoked =
@@ -368,18 +488,28 @@ function p75NormalizeSnapshot(
       item["authorized"] === false ||
       (ownGrant !== undefined && p75IsRevoked(ownGrant)) ||
       p75IsRevoked(item["grantState"] ?? item["grant_state"] ?? item["accessState"]);
+    const citations = parseCitations(item["citations"] ?? item["quotes"] ?? source["citations"], scope);
+    const affectedSection = p75TextOf(item["affectedSection"], item["affected_section"], item["section"], item["sectionKey"], item["pageSection"], snap["affectedSection"], snap["affected_section"]);
+    const changeReason = p75TextOf(item["changeReason"], item["change_reason"], item["reason"], snap["changeReason"], snap["change_reason"]);
+    const quote = p75TextOf(item["quote"], item["sourceQuote"], item["source_quote"], item["summary"], item["excerpt"], item["text"], source["quote"], source["text"]);
+    const rawCitationHref = p75TextOf(item["citationHref"], item["citationUrl"], item["href"], item["sourceUri"], source["sourceUri"], source["uri"]);
+    const citationHref =
+      rawCitationHref.startsWith("/") || /^https?:\/\//u.test(rawCitationHref) ? rawCitationHref : "";
     return {
       id,
       kind: p75TextOf(item["kind"], item["type"], "evidence"),
       label: p75TextOf(item["label"], item["title"], item["name"], item["heading"], item["section"], id),
       scope: p75TextOf(item["scope"], item["scopeId"], scope) || scope,
       grant: p75GrantText(ownGrant) || grant,
-      quote: p75TextOf(item["quote"], item["sourceQuote"], item["source_quote"], item["summary"], item["excerpt"], item["text"], source["quote"], source["text"]),
+      quote,
       revision: p75TextOf(item["revision"], item["rev"], item["evidenceRevision"], item["sourceRevision"], source["revision"], snap["revision"]),
-      changeReason: p75TextOf(item["changeReason"], item["change_reason"], item["reason"], snap["changeReason"], snap["change_reason"]),
-      affectedSection: p75TextOf(item["affectedSection"], item["affected_section"], item["section"], item["sectionKey"], item["pageSection"], snap["affectedSection"], snap["affected_section"]),
+      changeReason,
+      affectedSection,
       jobState: p75TextOf(item["jobState"], item["job_state"], item["jobStatus"], item["job_status"], snap["jobState"], snap["job_state"]),
       accessible: !itemRevoked,
+      citations,
+      dirty: dirtySections.includes(affectedSection) || item["dirty"] === true || changeReason === "dirty_section",
+      citationHref,
     };
   });
   return {
@@ -388,8 +518,118 @@ function p75NormalizeSnapshot(
     selectedId: p75TextOf(snap["selectedId"], snap["selected"], snap["focusId"], snap["focus"]) || itemSelected,
     scope,
     grant,
+    rawScope,
+    questionSlug: p75TextOf(snap["questionSlug"], snap["slug"]),
+    questionTitle: p75TextOf(snap["questionTitle"], snap["title"]),
+    coveredRevision: p75TextOf(snap["coveredRevision"], snap["covered_revision"]),
+    previewRevision: p75TextOf(snap["previewRevision"], snap["preview_revision"]),
+    snapshotRevision: p75TextOf(snap["revision"]),
+    dirtySections,
+    readiness,
+    citations: parseCitations(snap["citations"], scope),
   };
 }
+
+export const P75_REVIEW_CLIENT_JS = `(function () {
+  if (typeof document === "undefined") return;
+  var lastOrigin = null;
+  function statusNode() {
+    return document.getElementById("p75-live-status") || document.querySelector('#p75-live-section [role="status"]');
+  }
+  function focusOnLoad() {
+    var current = document.querySelector(":focus");
+    if (current && current !== document.body && current !== document.documentElement) return;
+    var target = document.querySelector('#p75-live-section [data-p75-focus-target="true"]');
+    if (!target) target = document.querySelector('#p75-live-section [data-selected="true"]');
+    if (!target) target = document.querySelector('#p75-live-section [role="status"][tabindex]');
+    if (target && typeof target.focus === "function") { try { target.focus(); } catch (err) {} }
+  }
+  function openQuote(origin) {
+    var dlg = document.getElementById("p75-quote-dialog");
+    if (!dlg || !origin) return;
+    lastOrigin = origin;
+    var quote = origin.querySelector('[data-p75-field="quote"]');
+    var quoteText = quote ? quote.textContent : "";
+    var revEl = origin.querySelector('[data-p75-field="revision"]');
+    var secEl = origin.querySelector('[data-p75-field="affectedSection"]');
+    var quoteTarget = dlg.querySelector("[data-p75-quote-text]");
+    if (quoteTarget) quoteTarget.textContent = quoteText || "";
+    var revTarget = dlg.querySelector("[data-p75-quote-revision]");
+    if (revTarget) revTarget.textContent = revEl ? revEl.textContent : "";
+    var secTarget = dlg.querySelector("[data-p75-quote-section]");
+    if (secTarget) secTarget.textContent = secEl ? secEl.textContent : "";
+    var full = dlg.querySelector("[data-p75-quote-full]");
+    if (full) {
+      var anchor = origin.querySelector('[data-p75-action="open_evidence"]');
+      if (anchor && anchor.getAttribute("href")) full.setAttribute("href", anchor.getAttribute("href"));
+    }
+    if (typeof dlg.showModal === "function") { if (!dlg.open) dlg.showModal(); }
+    else { dlg.setAttribute("open", "open"); }
+    var focusInside = dlg.querySelector('[data-p75-action="close-quote"]') || dlg.querySelector("[data-p75-quote-text]") || dlg;
+    if (focusInside && typeof focusInside.focus === "function") { try { focusInside.focus(); } catch (err) {} }
+  }
+  function closeQuote() {
+    var dlg = document.getElementById("p75-quote-dialog");
+    if (dlg) {
+      if (typeof dlg.close === "function" && dlg.open) { try { dlg.close(); } catch (err) { dlg.removeAttribute("open"); } }
+      else dlg.removeAttribute("open");
+    }
+    var target = lastOrigin && lastOrigin.isConnected ? lastOrigin : statusNode();
+    if (target && typeof target.focus === "function") { try { target.focus(); } catch (err) {} }
+  }
+  document.addEventListener("click", function (ev) {
+    var t = ev.target;
+    if (!t || !t.closest) return;
+    var openBtn = t.closest('[data-p75-action="open_evidence"]');
+    if (openBtn) {
+      ev.preventDefault();
+      openQuote(openBtn.closest("[data-item-id]"));
+      return;
+    }
+    var closeBtn = t.closest('[data-p75-action="close-quote"]');
+    if (closeBtn) {
+      ev.preventDefault();
+      closeQuote();
+    }
+  });
+  document.addEventListener("keydown", function (ev) {
+    var key = ev.key;
+    var t = ev.target;
+    var dlg = document.getElementById("p75-quote-dialog");
+    if (dlg && dlg.open && key === "Escape") { ev.preventDefault(); closeQuote(); return; }
+    if (dlg && dlg.open) return;
+    if (key === "Enter" || key === " ") {
+      if (t && t.closest) {
+        if (t.closest('[data-p75-action="refresh_preview"]')) return;
+        var openEl = t.closest('[data-p75-action="open_evidence"]');
+        if (openEl) { ev.preventDefault(); openQuote(openEl.closest("[data-item-id]")); return; }
+        var item = t.closest("[data-item-id]");
+        if (item && t === item) { ev.preventDefault(); openQuote(item); return; }
+      }
+    }
+    if (key === "ArrowDown" || key === "ArrowUp" || key === "Home" || key === "End") {
+      var items = Array.prototype.slice.call(document.querySelectorAll("#p75-live-section [data-item-id]"));
+      if (items.length === 0) return;
+      var active = t && t.closest ? t.closest("[data-item-id]") : document.querySelector(":focus");
+      var idx = items.indexOf(active);
+      if (idx < 0) return;
+      ev.preventDefault();
+      var next = key === "Home" ? 0 : key === "End" ? items.length - 1 : key === "ArrowDown" ? Math.min(items.length - 1, idx + 1) : Math.max(0, idx - 1);
+      if (items[next] && typeof items[next].focus === "function") items[next].focus();
+    }
+  });
+  document.addEventListener("cancel", function (ev) {
+    if (ev.target && ev.target.id === "p75-quote-dialog") { ev.preventDefault(); closeQuote(); }
+  }, true);
+  document.addEventListener("close", function (ev) {
+    if (ev.target && ev.target.id === "p75-quote-dialog") {
+      var target = lastOrigin && lastOrigin.isConnected ? lastOrigin : statusNode();
+      if (target && typeof target.focus === "function") { try { target.focus(); } catch (err) {} }
+    }
+  }, true);
+  if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", focusOnLoad);
+  else focusOnLoad();
+})();`;
 
 export function createMountedAccessibleReviewRouter(initial: {
   scopeId: string;
@@ -397,6 +637,8 @@ export function createMountedAccessibleReviewRouter(initial: {
   captureConsent?: boolean;
   modelEgressConsent?: boolean;
   snapshot?: MountedReviewSnapshot;
+  nonce?: string;
+  persistConsent?: (next: { scopeId: string; captureConsent: boolean; modelEgressConsent: boolean }) => void;
 }): {
   handle(req: MountedReviewActionInput): MountedReviewHttpResult;
   getState(): MountedConsentState;
@@ -422,25 +664,59 @@ export function createMountedAccessibleReviewRouter(initial: {
   const evidenceCache = new Map<string, P75LiveItem>();
   let cachedItems: P75LiveItem[] = [];
   let selectedId: string | null = null;
+  let staleSelectionId: string | null = null;
   let cacheCleared = false;
   let consentRevoked = false;
   let snapshotRevoked = false;
   let liveScope = state.scopeId;
   let liveGrant = state.modelEgressConsent ? "granted" : state.captureConsent ? "local_only" : "pending";
   let currentSnapshot: MountedReviewSnapshot | undefined = initial.snapshot;
+  let currentNonce = initial.nonce ?? "";
+  let meta = {
+    questionSlug: "",
+    questionTitle: "",
+    coveredRevision: "",
+    previewRevision: "",
+    snapshotRevision: "",
+    dirtySections: [] as string[],
+    readiness: undefined as Record<string, unknown> | undefined,
+    citations: [] as Array<{ evidenceId: string; quote: string; sourceUri: string; revision: string }>,
+  };
 
   const applySnapshot = (next: MountedReviewSnapshot | undefined, preserveSelection = true): void => {
+    if (next !== undefined) {
+      const rawNext = p75Record(next);
+      const scopeRecord = p75Record(rawNext["scope"]);
+      const nextScope = p75TextOf(
+        scopeRecord["id"],
+        scopeRecord["scopeId"],
+        typeof rawNext["scope"] === "string" ? rawNext["scope"] : undefined,
+        rawNext["scopeId"],
+      );
+      if (nextScope.length > 0 && nextScope !== state.scopeId) return;
+    }
     currentSnapshot = next;
     const fallbackGrant = state.modelEgressConsent ? "granted" : state.captureConsent ? "local_only" : "pending";
     const normalized = p75NormalizeSnapshot(next, state.scopeId, fallbackGrant);
-    liveScope = normalized.scope;
+    liveScope = state.scopeId;
     liveGrant = normalized.grant;
+    meta = {
+      questionSlug: normalized.questionSlug,
+      questionTitle: normalized.questionTitle,
+      coveredRevision: normalized.coveredRevision,
+      previewRevision: normalized.previewRevision,
+      snapshotRevision: normalized.snapshotRevision,
+      dirtySections: normalized.dirtySections,
+      readiness: normalized.readiness,
+      citations: normalized.citations,
+    };
     evidenceCache.clear();
     cachedItems = [];
     snapshotRevoked = normalized.revoked || consentRevoked;
     if (normalized.revoked || consentRevoked) {
       if (normalized.revoked) cacheCleared = true;
       selectedId = null;
+      staleSelectionId = null;
       return;
     }
     for (const item of normalized.items) {
@@ -448,7 +724,16 @@ export function createMountedAccessibleReviewRouter(initial: {
     }
     cachedItems = [...evidenceCache.values()];
     const requested = preserveSelection ? selectedId ?? normalized.selectedId : normalized.selectedId;
-    selectedId = requested.length > 0 && evidenceCache.has(requested) ? requested : null;
+    if (requested.length > 0 && evidenceCache.has(requested)) {
+      selectedId = requested;
+      staleSelectionId = null;
+    } else {
+      selectedId = null;
+      if (requested.length > 0) {
+        staleSelectionId = requested;
+        cacheCleared = true;
+      }
+    }
   };
   applySnapshot(initial.snapshot);
 
@@ -457,10 +742,12 @@ export function createMountedAccessibleReviewRouter(initial: {
     const found = evidenceCache.get(requested);
     if (found) {
       selectedId = found.id;
+      staleSelectionId = null;
       return found;
     }
-    if (selectedId !== null) cacheCleared = true;
+    if (selectedId !== null || evidenceCache.size > 0) cacheCleared = true;
     selectedId = null;
+    staleSelectionId = snapshotRevoked || consentRevoked ? null : requested;
     return null;
   };
 
@@ -519,9 +806,12 @@ export function createMountedAccessibleReviewRouter(initial: {
     )}:</span> <code data-p75="preview-digest">${escapeP71Html(
       state.previewDigest,
     )}</code></p>${notice}${content}${renderControlsForm(locale)}</main>`;
+    const scriptTag = currentNonce.length > 0
+      ? `<script nonce="${escapeP71Html(currentNonce)}">${P75_REVIEW_CLIENT_JS}</script>`
+      : `<script data-p75-client="true">${P75_REVIEW_CLIENT_JS}</script>`;
     return `<!doctype html><html lang="${locale}"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>${escapeP71Html(
       t("navLabel"),
-    )}</title></head><body>${main}</body></html>`;
+    )}</title></head><body>${main}${scriptTag}</body></html>`;
   };
 
   const renderErrorPage = (
@@ -536,6 +826,19 @@ export function createMountedAccessibleReviewRouter(initial: {
       )}">${escapeP71Html(p75Text(locale, messageKey))}</p>`,
     );
 
+  const statusFor = (locale: P75Locale, view: MountedReviewView, selected: P75LiveItem | undefined, items: P75LiveItem[]): string => {
+    const t = (key: keyof typeof P75_EN): string => p75Text(locale, key);
+    if (snapshotRevoked) return t("liveRevoked");
+    if (staleSelectionId !== null && selectedId === null) return t("liveStale");
+    if (items.length === 0) return t("liveEmpty");
+    if (selectedId) {
+      return view === "refresh_preview"
+        ? t("preservedStatus")
+        : `${t("revisionField")}: ${selected?.revision ?? ""} ${t("jobStateField")}: ${selected?.jobState ?? ""}`.trim();
+    }
+    return "";
+  };
+
   const renderLiveReview = (locale: P75Locale, view: MountedReviewView): string => {
     const t = (key: keyof typeof P75_EN): string => p75Text(locale, key);
     const selected = selectedId ? evidenceCache.get(selectedId) : undefined;
@@ -544,60 +847,80 @@ export function createMountedAccessibleReviewRouter(initial: {
       `<p class="p75-mounted-review__field"><span class="p75-mounted-review__label">${escapeP71Html(
         t(key),
       )}:</span> <span data-p75-field="${name}">${escapeP71Html(value)}</span></p>`;
-    const statusText = snapshotRevoked
-      ? t("liveRevoked")
-      : items.length === 0
-        ? t("liveEmpty")
-        : selectedId
-          ? view === "refresh_preview"
-            ? t("preservedStatus")
-            : `${t("revisionField")}: ${selected?.revision ?? ""} ${t("jobStateField")}: ${selected?.jobState ?? ""}`.trim()
-          : "";
+    const statusText = statusFor(locale, view, selected, items);
+    const focusOnStatus = snapshotRevoked || items.length === 0 || (staleSelectionId !== null && selectedId === null);
     const selectedQuery = selectedId ? `&amp;selected=${encodeURIComponent(selectedId)}` : "";
     const actions = `<p class="p75-mounted-review__live-actions"><a href="/ui/review?view=refresh_preview${selectedQuery}" data-p75-action="refresh_preview" tabindex="0">${escapeP71Html(
       t("refreshPreviewAction"),
     )}</a> <a href="/ui/review" data-p75-action="back" tabindex="0">${escapeP71Html(
       t("backToReview"),
     )}</a></p>`;
-    const rendered =
-      items.length === 0
-        ? `<p class="p75-mounted-review__live-status" role="status" aria-live="polite" aria-atomic="true" data-p75="status-reason">${escapeP71Html(
-            statusText,
-          )}</p>`
-        : items
-            .map((item, index) => {
-              const isSelected = item.id === selectedId;
-              const labelId = `p75-live-label-${index + 1}`;
-              const itemId = `p75-live-item-${index + 1}`;
-              const focusAttrs = isSelected
-                ? ` tabindex="-1" data-selected="true" data-p75-focus="true" data-p75-focus-target="true" aria-current="true"`
-                : "";
-              const openHref = `/ui/review?view=open_evidence&amp;selected=${encodeURIComponent(item.id)}`;
-              return `<article class="p75-mounted-review__live-item" id="${itemId}" aria-labelledby="${labelId}" data-item-id="${escapeP71Html(
-                item.id,
-              )}" data-item-kind="${escapeP71Html(item.kind)}" data-accessible="true"${focusAttrs}><h3 id="${labelId}">${escapeP71Html(
-                item.label,
-              )}</h3>${field("scopeField", "scope", item.scope)}${field(
-                "grantField",
-                "grant",
-                item.grant,
-              )}<p class="p75-mounted-review__field"><span class="p75-mounted-review__label">${escapeP71Html(
-                t("quoteField"),
-              )}:</span></p><blockquote data-p75-field="quote">${escapeP71Html(item.quote)}</blockquote>${field(
-                "revisionField",
-                "revision",
-                item.revision,
-              )}${field("reasonField", "changeReason", item.changeReason)}${field(
-                "sectionField",
-                "affectedSection",
-                item.affectedSection,
-              )}${field("jobStateField", "jobState", item.jobState)}<p><a href="${openHref}" data-p75-action="open_evidence" data-evidence-id="${escapeP71Html(
-                item.id,
-              )}" aria-current="${isSelected ? "true" : "false"}" tabindex="0">${escapeP71Html(
-                t("openEvidenceAction"),
-              )}</a></p></article>`;
-            })
-            .join("");
+    const metaParts: string[] = [];
+    if (meta.questionSlug.length > 0) {
+      metaParts.push(field("scopeField", "question-slug", meta.questionSlug));
+      if (meta.questionTitle.length > 0) metaParts.push(field("scopeField", "question-title", meta.questionTitle));
+    }
+    if (meta.coveredRevision.length > 0) metaParts.push(field("revisionField", "coveredRevision", meta.coveredRevision));
+    if (meta.previewRevision.length > 0) metaParts.push(field("revisionField", "previewRevision", meta.previewRevision));
+    if (meta.snapshotRevision.length > 0) metaParts.push(field("revisionField", "snapshotRevision", meta.snapshotRevision));
+    if (meta.readiness !== undefined) {
+      const stateText = typeof meta.readiness["state"] === "string" ? String(meta.readiness["state"]) : "unknown";
+      const counts = [
+        `queued=${String(meta.readiness["queuedJobs"] ?? "—")}`,
+        `dirty=${String(meta.readiness["dirtySections"] ?? "—")}`,
+        `failed=${String(meta.readiness["terminalFailures"] ?? "—")}`,
+      ].join(" ");
+      metaParts.push(`<p class="p75-mounted-review__field"><span class="p75-mounted-review__label">Readiness:</span> <span data-p75-field="readiness">${escapeP71Html(`${stateText} ${counts}`)}</span></p>`);
+    }
+    if (meta.dirtySections.length > 0) {
+      metaParts.push(`<ul data-p75-field="dirty-sections">${meta.dirtySections.map((entry) => `<li data-p75-field="dirty-section">${escapeP71Html(entry)}</li>`).join("")}</ul>`);
+    }
+    const renderedItems = items
+      .map((item, index) => {
+        const isSelected = item.id === selectedId;
+        const labelId = `p75-live-label-${index + 1}`;
+        const itemId = `p75-live-item-${index + 1}`;
+        const focusAttrs = isSelected
+          ? ` tabindex="-1" data-selected="true" data-p75-focus="true" data-p75-focus-target="true" aria-current="true"`
+          : ` tabindex="0" data-selected="false"`;
+        const firstCitation = item.citations.find((entry) => entry.evidenceId.length > 0);
+        const evidenceId = firstCitation?.evidenceId ?? item.citations[0]?.evidenceId ?? item.id;
+        const openHref = item.citationHref.length > 0
+          ? item.citationHref
+          : firstCitation !== undefined
+            ? `/v1/evidence/${encodeURIComponent(firstCitation.evidenceId)}`
+            : `/ui/review?view=open_evidence&amp;selected=${encodeURIComponent(item.id)}`;
+        const citationLinks = item.citations
+          .filter((entry) => entry.evidenceId.length > 0)
+          .map((entry) => `<a href="/v1/evidence/${encodeURIComponent(entry.evidenceId)}${item.scope ? `?scope=${encodeURIComponent(item.scope)}` : ""}" data-p75-field="citation" data-p75-citation="${escapeP71Html(entry.evidenceId)}">${escapeP71Html(entry.sourceUri || entry.evidenceId)}</a>`)
+          .join(" ");
+        return `<article class="p75-mounted-review__live-item" id="${itemId}" aria-labelledby="${labelId}" data-item-id="${escapeP71Html(
+          item.id,
+        )}" data-item-kind="${escapeP71Html(item.kind)}" data-accessible="true"${focusAttrs}><h3 id="${labelId}">${escapeP71Html(
+          item.label,
+        )}</h3>${field("scopeField", "scope", item.scope)}${field(
+          "grantField",
+          "grant",
+          item.grant,
+        )}<p class="p75-mounted-review__field"><span class="p75-mounted-review__label">${escapeP71Html(
+          t("quoteField"),
+        )}:</span></p><blockquote data-p75-field="quote">${escapeP71Html(item.quote)}</blockquote>${field(
+          "revisionField",
+          "revision",
+          item.revision,
+        )}${field("reasonField", "changeReason", item.changeReason)}${field(
+          "sectionField",
+          "affectedSection",
+          item.affectedSection,
+        )}${field("jobStateField", "jobState", item.jobState)}${citationLinks.length > 0 ? `<p class="p75-mounted-review__citations">${citationLinks}</p>` : ""}<p><a href="${openHref}" data-p75-action="open_evidence" data-evidence-id="${escapeP71Html(
+          evidenceId,
+        )}" aria-current="${isSelected ? "true" : "false"}" tabindex="0">${escapeP71Html(
+          t("openEvidenceAction"),
+        )}</a></p></article>`;
+      })
+      .join("");
+    const statusParagraph = `<p id="p75-live-status" class="p75-mounted-review__live-status" role="status" aria-live="polite" aria-atomic="true" tabindex="-1" data-p75="status-reason"${focusOnStatus ? ` data-p75-focus-target="true"` : ""}>${escapeP71Html(statusText)}</p>`;
+    const dialog = `<dialog id="p75-quote-dialog" class="p75-mounted-review__quote-dialog" data-p75="quote-dialog" data-p75-quote-dialog aria-labelledby="p75-quote-title" tabindex="-1"><h3 id="p75-quote-title">${escapeP71Html(t("quoteDialogTitle"))}</h3><blockquote data-p75-quote-text tabindex="-1">${escapeP71Html(t("quoteEmpty"))}</blockquote><p><span class="p75-mounted-review__label">${escapeP71Html(t("revisionField"))}:</span> <span data-p75-quote-revision></span></p><p><span class="p75-mounted-review__label">${escapeP71Html(t("sectionField"))}:</span> <span data-p75-quote-section></span></p><p><a href="#" data-p75-quote-full>${escapeP71Html(t("openEvidenceAction"))}</a></p><form method="dialog"><button type="submit" data-p75-action="close-quote">${escapeP71Html(t("closeQuote"))}</button></form></dialog>`;
     return `<section class="p75-mounted-review__live" id="p75-live-section" role="region" aria-labelledby="p75-live-title" data-p75="live-section" data-p75-view="${view}" data-selected-id="${escapeP71Html(
       selectedId ?? "",
     )}" data-live-revoked="${snapshotRevoked ? "true" : "false"}"><h2 id="p75-live-title">${escapeP71Html(
@@ -606,7 +929,7 @@ export function createMountedAccessibleReviewRouter(initial: {
       t("scopeField"),
     )}:</span> <span data-p75-field="live-scope">${escapeP71Html(liveScope)}</span> <span class="p75-mounted-review__label">${escapeP71Html(
       t("grantField"),
-    )}:</span> <span data-p75-field="live-grant">${escapeP71Html(liveGrant)}</span></p>${actions}${statusText && items.length > 0 ? `<p class="p75-mounted-review__selection-status" role="status" aria-live="polite" data-p75="selection-status">${escapeP71Html(statusText)}</p>` : ""}${rendered}</section>`;
+    )}:</span> <span data-p75-field="live-grant">${escapeP71Html(liveGrant)}</span></p>${metaParts.join("")}${actions}${statusParagraph}${renderedItems}${dialog}</section>`;
   };
 
   const renderReviewPage = (locale: P75Locale, view: MountedReviewView = "review"): string => {
@@ -614,6 +937,7 @@ export function createMountedAccessibleReviewRouter(initial: {
     const content = renderSubjectKnowledgeView({
       locale,
       id: "p75-subject-view",
+      itemDataIds: false,
       subjectName: initial.subjectLabel,
       items: [
         {
@@ -639,6 +963,7 @@ export function createMountedAccessibleReviewRouter(initial: {
   const liveJson = (locale: P75Locale, view: MountedReviewView): string => {
     const selected = selectedId ? evidenceCache.get(selectedId) : undefined;
     const items = view === "open_evidence" ? (selected ? [selected] : []) : cachedItems;
+    const focusOnStatus = snapshotRevoked || items.length === 0 || (staleSelectionId !== null && selectedId === null);
     const payload = {
       schema: P75_MOUNTED_REVIEW_SCHEMA,
       view,
@@ -649,13 +974,15 @@ export function createMountedAccessibleReviewRouter(initial: {
       cacheCleared,
       selectedId,
       selectionPreserved: selectedId !== null && view === "refresh_preview",
-      statusReason: snapshotRevoked
-        ? p75Text(locale, "liveRevoked")
-        : items.length === 0
-          ? p75Text(locale, "liveEmpty")
-          : selected
-            ? p75Text(locale, "preservedStatus")
-            : "",
+      statusReason: statusFor(locale, view, selected, items),
+      questionSlug: meta.questionSlug,
+      questionTitle: meta.questionTitle,
+      revision: meta.snapshotRevision || meta.coveredRevision || meta.previewRevision,
+      coveredRevision: meta.coveredRevision,
+      previewRevision: meta.previewRevision,
+      readiness: meta.readiness,
+      dirtySections: meta.dirtySections,
+      citations: meta.citations,
       items: items.map((item) => ({
         id: item.id,
         kind: item.kind,
@@ -668,8 +995,15 @@ export function createMountedAccessibleReviewRouter(initial: {
         affectedSection: item.affectedSection,
         jobState: item.jobState,
         accessible: item.accessible,
+        citations: item.citations,
+        dirty: item.dirty,
+        citationHref: item.citationHref || (item.citations[0]?.evidenceId ? `/v1/evidence/${encodeURIComponent(item.citations[0].evidenceId)}` : ""),
       })),
-      focusId: selectedId ? `p75-live-item-${Math.max(0, cachedItems.findIndex((item) => item.id === selectedId)) + 1}` : null,
+      focusId: selectedId
+        ? `p75-live-item-${Math.max(0, cachedItems.findIndex((item) => item.id === selectedId)) + 1}`
+        : focusOnStatus
+          ? "p75-live-status"
+          : null,
     };
     return JSON.stringify(payload);
   };
@@ -731,18 +1065,28 @@ export function createMountedAccessibleReviewRouter(initial: {
     body: string,
     mutated: boolean,
     errorCode?: P75ErrorCode,
-  ): MountedReviewHttpResult => ({
-    status: statusCode,
-    contentType: P75_CONTENT_TYPE,
-    body,
-    mutated,
-    state: snapshot(),
-    selectedId,
-    cacheCleared,
-    ...(errorCode ? { errorCode } : {}),
-  });
+  ): MountedReviewHttpResult => {
+    if (mutated && typeof initial.persistConsent === "function") {
+      initial.persistConsent({
+        scopeId: state.scopeId,
+        captureConsent: state.captureConsent,
+        modelEgressConsent: state.modelEgressConsent,
+      });
+    }
+    return {
+      status: statusCode,
+      contentType: P75_CONTENT_TYPE,
+      body,
+      mutated,
+      state: snapshot(),
+      selectedId,
+      cacheCleared,
+      ...(errorCode ? { errorCode } : {}),
+    };
+  };
 
   const handle = (req: MountedReviewActionInput): MountedReviewHttpResult => {
+    if (typeof req.nonce === "string" && req.nonce.length > 0) currentNonce = req.nonce;
     const rawInput = String((req as { path?: unknown }).path ?? "");
     const [rawPathname, rawQuery = ""] = rawInput.split("?", 2);
     let rawPath = rawPathname ?? "";
@@ -981,6 +1325,7 @@ export function createMountedAccessibleReviewRouter(initial: {
         evidenceCache.clear();
         cachedItems = [];
         selectedId = null;
+        staleSelectionId = null;
         cacheCleared = true;
         return result(200, locale, renderConsentPage(locale), true);
       }
@@ -1028,6 +1373,7 @@ export function createMountedAccessibleReviewRouter(initial: {
       evidenceCache.clear();
       cachedItems = [];
       selectedId = null;
+      staleSelectionId = null;
       cacheCleared = true;
     } else {
       consentRevoked = false;

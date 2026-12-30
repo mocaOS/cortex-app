@@ -1119,6 +1119,7 @@ async function* fetchS3Delta(
   let continuationToken: string | undefined;
   let pages = 0;
 
+  let listingTruncated = false;
   do {
     if (signal.aborted) throw aborted();
     if (pages >= MAX_LIST_PAGES) {
@@ -1199,18 +1200,27 @@ async function* fetchS3Delta(
 
     continuationToken = page.isTruncated ? page.nextContinuationToken : undefined;
     if (page.isTruncated && continuationToken === undefined) {
-      throw new CortexError(
-        "connector_sync_failed",
-        "S3 reported a truncated listing without a continuation token.",
-      );
+      listingTruncated = true;
+      break;
     }
   } while (continuationToken !== undefined);
 
   if (signal.aborted) throw aborted();
 
+  if (listingTruncated) {
+    yield {
+      kind: "sweep",
+      sweepStatus: "partial",
+      truncated: true,
+      enumerationComplete: false,
+      partialSweep: true,
+      uncertaintyReason: "listing_failure",
+    };
+  }
   // Full-ID reconciliation sweep: a key that was tracked but is no longer in
   // the complete listing disappeared upstream, so its evidence is retracted.
   for (const key of Object.keys(cursor.itemHashes)) {
+    if (listingTruncated) break;
     if (signal.aborted) throw aborted();
     if (seenKeys.has(key)) continue;
     // Drop the entry before yielding so a direct generator consumer never sees

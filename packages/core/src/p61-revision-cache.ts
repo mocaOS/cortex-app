@@ -32,6 +32,7 @@
  * scope, including multi-scope entries and any late store under a stale key.
  */
 
+import { encodeUtf8 } from "./utf8-spans.ts";
 import { canonicalize, sha256Hex } from "./crypto.ts";
 import type { Standing } from "./types.ts";
 
@@ -296,13 +297,9 @@ interface RevisionSafeLruEntry<T> {
   scopeIds: readonly string[];
 }
 
-function utf8ByteLength(text: string): number {
-  return Buffer.byteLength(text, "utf8");
-}
-
 function estimateValueBytes(value: unknown): number {
   if (value === null || value === undefined) return 8;
-  if (typeof value === "string") return utf8ByteLength(value);
+  if (typeof value === "string") return encodeUtf8(value).length;
   if (
     typeof value === "number" ||
     typeof value === "boolean" ||
@@ -315,7 +312,7 @@ function estimateValueBytes(value: unknown): number {
   if (ArrayBuffer.isView(value)) return value.byteLength;
   try {
     const json = JSON.stringify(value);
-    return typeof json === "string" ? utf8ByteLength(json) : 8;
+    return typeof json === "string" ? encodeUtf8(json).length : 8;
   } catch {
     return 64;
   }
@@ -326,8 +323,8 @@ function defaultMeasureBytes<T>(
   value: T,
   scopeIds: readonly string[],
 ): number {
-  let total = utf8ByteLength(key) + estimateValueBytes(value);
-  for (const scopeId of scopeIds) total += utf8ByteLength(scopeId);
+  let total = encodeUtf8(key).length + estimateValueBytes(value);
+  for (const scopeId of scopeIds) total += encodeUtf8(scopeId).length;
   return total;
 }
 
@@ -565,6 +562,20 @@ export class RevisionSafeLruCache<T> {
     this.keysByScope.clear();
     this.totalBytes = 0;
     return this.recordInvalidations(removed, false);
+  }
+
+  /** Reset every cumulative counter (used by an explicit cache-clear boundary). */
+  resetStats(): void {
+    this.counters.hits = 0;
+    this.counters.misses = 0;
+    this.counters.evictions = 0;
+    this.counters.invalidations = 0;
+    this.counters.scopeInvalidations = 0;
+    this.counters.fullInvalidations = 0;
+    this.counters.sets = 0;
+    this.counters.replacements = 0;
+    this.counters.deletes = 0;
+    this.counters.rejects = 0;
   }
 
   /** Returns a content-free snapshot of counters and current gauges. */

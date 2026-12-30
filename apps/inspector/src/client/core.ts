@@ -28,6 +28,7 @@ export const CLIENT_CORE = `
     modelTier: null,
     capabilities: null,
     auditProof: null,
+    auditScope: '',
     auditRan: false,
     graphAsOf: null,
     clusterMode: false,
@@ -1082,6 +1083,7 @@ export const CLIENT_CORE = `
       panelNode.classList.toggle('is-active', active);
       if (active) panelNode.removeAttribute('hidden'); else panelNode.setAttribute('hidden', 'hidden');
     });
+    if (target !== 'questions' && typeof questionsStopPolling === 'function') questionsStopPolling();
     if (target === 'recall') {
       if (!state.recall && typeof runRecall === 'function') runRecall();
     } else if (target === 'curator') {
@@ -1089,6 +1091,8 @@ export const CLIENT_CORE = `
     } else if (target === 'audit') {
       if (!state.auditRan && typeof runAudit === 'function') runAudit();
       if (typeof governanceLoadWebhooks === 'function' && $('webhooks-list')) governanceLoadWebhooks();
+    } else if (target === 'questions') {
+      if (typeof loadQuestionsView === 'function') loadQuestionsView();
     }
   }
 
@@ -1100,6 +1104,7 @@ export const CLIENT_CORE = `
     state.pending = null;
     state.auditRan = false;
     state.auditProof = null;
+    state.auditScope = '';
   }
 
   /** Clear both graph caches after any mutation that can change graph contents. */
@@ -1144,6 +1149,9 @@ export const CLIENT_CORE = `
     if (typeof graphResetClientState === 'function') graphResetClientState();
     if (typeof workshopResetClientState === 'function') workshopResetClientState();
     if (typeof keysResetClientState === 'function') keysResetClientState();
+    if (typeof questionsResetClientState === 'function') questionsResetClientState();
+    if (typeof governanceResetClientState === 'function') governanceResetClientState();
+    if (typeof auditResetClientState === 'function') auditResetClientState();
   }
 
   function refreshIngestedGraph() {
@@ -1152,6 +1160,21 @@ export const CLIENT_CORE = `
   }
 
   // ---- scope + auth inputs ----------------------------------------------
+
+  function applyScopeSelection(scope) {
+    var input = $('scope-input');
+    if (input && scope !== undefined && scope !== null) input.value = String(scope);
+    state.scope = scopeValue();
+    resetClientSessionState();
+    loadScopes();
+    refreshScopeIndicator();
+    refreshTargetScopes();
+    setTargetScopes(state.scope);
+    if (typeof resetRecallScopeSubset === 'function') resetRecallScopeSubset();
+    activateView(state.view);
+    if (typeof refreshGraphStatsSummary === 'function') refreshGraphStatsSummary();
+    if (typeof stackResumeEnrichment === 'function') stackResumeEnrichment();
+  }
 
   function bindScope() {
     var input = $('scope-input');
@@ -1163,16 +1186,7 @@ export const CLIENT_CORE = `
       state.scope = scopeValue();
       refreshScopeIndicator();
       input.addEventListener('change', function () {
-        state.scope = scopeValue();
-        resetClientSessionState();
-        loadScopes();
-        refreshScopeIndicator();
-        refreshTargetScopes();
-        setTargetScopes(state.scope);
-        if (typeof resetRecallScopeSubset === 'function') resetRecallScopeSubset();
-        activateView(state.view);
-        if (typeof refreshGraphStatsSummary === 'function') refreshGraphStatsSummary();
-        if (typeof stackResumeEnrichment === 'function') stackResumeEnrichment();
+        applyScopeSelection(scopeValue());
       });
     }
     bindScopeTargets();
@@ -1195,14 +1209,7 @@ export const CLIENT_CORE = `
         return;
       }
       notify('ok', 'SCOPE CREATED · ' + id);
-      var input = $('scope-input');
-      if (input) input.value = id;
-      state.scope = scopeValue();
-      resetClientSessionState();
-      refreshScopeIndicator();
-      loadScopes();
-      refreshTargetScopes();
-      setTargetScopes(id);
+      applyScopeSelection(id);
     });
   }
 

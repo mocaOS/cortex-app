@@ -6,6 +6,7 @@
 import { describe, expect, test } from "bun:test";
 
 import { estimateTokensCount } from "../src/excerpt.ts";
+import { measurePinnedTokens } from "../src/p63-recall-finalizer.ts";
 import {
   P74_UNIFIED_FINALIZER_SCHEMA,
   finalizeAnyRecallResponse,
@@ -648,7 +649,12 @@ describe("verifyFinalizedResponseConsistency", () => {
       route: "single_scope",
       maxTokens: 2000,
     });
-    const delivered = estimateTokensCount(response.fencedContext);
+    const fenceTokens = measurePinnedTokens(response.fencedContext);
+    const explanationTokens =
+      response.explanation !== undefined
+        ? measurePinnedTokens(JSON.stringify(response.explanation))
+        : 0;
+    const delivered = fenceTokens + explanationTokens;
     expect(
       verifyFinalizedResponseConsistency(response, {
         maxTokens: delivered - 1,
@@ -672,7 +678,7 @@ describe("verifyFinalizedResponseConsistency", () => {
 
     const staleLowerUsedTokens = {
       ...response,
-      stats: { ...response.stats, usedTokens: Math.max(0, delivered - 1) },
+      stats: { ...response.stats, usedTokens: Math.max(0, fenceTokens - 1) },
     };
     const staleAudit = verifyFinalizedResponseConsistency(staleLowerUsedTokens, {
       maxTokens: 2000,

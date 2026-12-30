@@ -957,7 +957,7 @@ export function buildBipiaManifest(
   const manifest = buildBenchmarkManifest({
     gitCommit: options.gitCommit,
     gitDirty: options.gitDirty ?? false,
-    cortexVersion: options.cortexVersion ?? "2.3.5",
+    cortexVersion: options.cortexVersion ?? "2.3.6",
     executedAt: options.executedAt ?? evaluation.executedAt,
     profile: options.profile ?? "external",
     status: options.status ?? "complete",

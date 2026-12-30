@@ -92,6 +92,12 @@
  */
 
 import { isRetrievalStopword } from "./stopwords.ts";
+import {
+  buildQuantityClaim,
+  compareQuantityClaims,
+  maskDeclaredQuantities,
+  parseDeclaredQuantities,
+} from "./quantity-conflict.ts";
 
 /** Minimum content tokens per side before any collapse is considered. */
 export const MIN_CONTENT_TOKENS = 4;
@@ -734,9 +740,29 @@ export function isNearDuplicateParaphrase(
   existingContent: string,
   candidateContent: string,
 ): boolean {
-  const existing = String(existingContent ?? "");
-  const candidate = String(candidateContent ?? "");
-  if (existing.trim().length === 0 || candidate.trim().length === 0) return false;
+  const existingRaw = String(existingContent ?? "");
+  const candidateRaw = String(candidateContent ?? "");
+  if (existingRaw.trim().length === 0 || candidateRaw.trim().length === 0) return false;
+
+  // Wave 105: exact rational unit normalization. Equivalent declared
+  // quantities (4 hours == 240 minutes, 1024 MiB == 1 GiB) mask cleanly;
+  // contested or incomparable quantities veto paraphrase collapse.
+  let existing = existingRaw;
+  let candidate = candidateRaw;
+  const leftQuantities = parseDeclaredQuantities(existingRaw);
+  const rightQuantities = parseDeclaredQuantities(candidateRaw);
+  if (leftQuantities.length > 0 && rightQuantities.length > 0) {
+    const relation = compareQuantityClaims(
+      buildQuantityClaim({ text: existingRaw }),
+      buildQuantityClaim({ text: candidateRaw }),
+    );
+    if (relation === "equivalent") {
+      existing = maskDeclaredQuantities(existingRaw);
+      candidate = maskDeclaredQuantities(candidateRaw);
+    } else if (relation === "contested" || relation === "gap" || relation === "compatible") {
+      return false;
+    }
+  }
 
   // 1. Numbers / dates / versions / percentages / currency must agree exactly.
   if (!sameTokenMultiset(numericTokens(existing), numericTokens(candidate))) return false;

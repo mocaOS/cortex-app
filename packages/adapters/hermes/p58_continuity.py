@@ -74,6 +74,7 @@ except Exception:  # pragma: no cover - Hermes flat-module install path
         _spec.loader.exec_module(_client_module)
 
 __all__ = [
+    "validate_mutation_grant",
     "HermesContinuityConfig",
     "HttpContinuityTransport",
     "HermesContinuityManager",
@@ -271,6 +272,295 @@ def _canonical_json(value: Any) -> str:
 
 def _sha256_hex(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+_CANCELED_OUTCOMES = {
+    "cancelled",
+    "canceled",
+    "aborted",
+    "incomplete",
+    "error",
+    "failed",
+}
+
+
+def _handoff_canceled(extra: Mapping[str, Any]) -> bool:
+    if extra.get("aborted") is True or extra.get("cancelled") is True or extra.get("canceled") is True:
+        return True
+    signal = extra.get("signal")
+    if isinstance(signal, Mapping) and signal.get("aborted") is True:
+        return True
+    outcome = str(
+        extra.get("outcome") or extra.get("turn_outcome") or extra.get("turnOutcome") or ""
+    ).strip().lower()
+    return outcome in _CANCELED_OUTCOMES
+
+
+
+# ---------------------------------------------------------------------------
+# Explicit mutation grant validation (cortex/recipient-grant@1)
+# ---------------------------------------------------------------------------
+
+_MUTATION_GRANT_SCHEMA = "cortex/recipient-grant@1"
+_MUTATION_GRANT_MAX_TTL_MS = 24 * 60 * 60 * 1000
+_MUTATION_GRANT_KEYS = frozenset(
+    {
+        "schema",
+        "grantId",
+        "scopeId",
+        "senderPrincipalId",
+        "recipientPrincipalId",
+        "taskKey",
+        "issuedAt",
+        "expiresAt",
+        "ttlMs",
+        "approvalAuthorityTransferred",
+        "approvalAuthority",
+        "purpose",
+        "canApprove",
+        "revokedAt",
+    }
+)
+
+
+def _grant_safe_int(value: Any, *, positive: bool = False) -> bool:
+    if isinstance(value, bool) or not isinstance(value, int):
+        return False
+    if positive:
+        return 1 <= value <= 9_007_199_254_740_991
+    return 0 <= value <= 9_007_199_254_740_991
+
+
+def _grant_opaque_id(value: Any, max_len: int = 128) -> bool:
+    if not isinstance(value, str):
+        return False
+    text = value.strip()
+    if not text or text != value or len(text) > max_len:
+        return False
+    return not any(ch.isspace() or ord(ch) < 32 for ch in text)
+
+
+def _grant_body(grant: Mapping[str, Any]) -> Dict[str, Any]:
+    body: Dict[str, Any] = {
+        "schema": _MUTATION_GRANT_SCHEMA,
+        "scopeId": grant.get("scopeId"),
+        "senderPrincipalId": grant.get("senderPrincipalId"),
+        "recipientPrincipalId": grant.get("recipientPrincipalId"),
+        "issuedAt": grant.get("issuedAt"),
+        "expiresAt": grant.get("expiresAt"),
+        "ttlMs": grant.get("ttlMs"),
+        "approvalAuthorityTransferred": False,
+        "approvalAuthority": "sender_retained",
+        "purpose": "handoff_delivery_only",
+        "canApprove": False,
+    }
+    if grant.get("taskKey") is not None:
+        body["taskKey"] = grant.get("taskKey")
+    return body
+
+
+def _grant_reject(reason: str, message: str, field: Optional[str] = None) -> Dict[str, Any]:
+    return {
+        "ok": False,
+        "code": "insufficient_grant",
+        "reason": reason,
+        "message": message,
+        **({"field": field} if field else {}),
+    }
+
+
+def validate_mutation_grant(
+    grant: Any,
+    *,
+    now_ms: int,
+    scope_id: str,
+    recipient_principal_id: str,
+    task_key: str = "",
+    revoked: Any = None,
+    revoked_at: Any = None,
+    revoked_grant_ids: Any = None,
+    revoked_principal_ids: Any = None,
+) -> Dict[str, Any]:
+    """Strictly validate an explicit ``cortex/recipient-grant@1`` envelope."""
+    if grant is None:
+        return _grant_reject("missing_grant", "a valid explicit grant object is required", "grant")
+    if not _grant_safe_int(now_ms):
+        return _grant_reject("invalid_context", "grant verification requires a clock", "now_ms")
+    if not isinstance(grant, Mapping):
+        return _grant_reject("invalid_grant", "grant must be an object", "grant")
+    for key in grant.keys():
+        if key not in _MUTATION_GRANT_KEYS:
+            return _grant_reject("invalid_grant", f"unknown grant field: {key}", str(key))
+    if grant.get("schema") != _MUTATION_GRANT_SCHEMA:
+        return _grant_reject("invalid_grant", f"grant schema must be {_MUTATION_GRANT_SCHEMA}", "schema")
+    if not _grant_opaque_id(grant.get("grantId")):
+        return _grant_reject("invalid_grant", "grantId must be an opaque id", "grantId")
+    scope = grant.get("scopeId")
+    if not _grant_opaque_id(scope) or scope == "*" or "," in scope:
+        return _grant_reject("invalid_grant", "scopeId must name exactly one scope", "scopeId")
+    sender = grant.get("senderPrincipalId")
+    recipient = grant.get("recipientPrincipalId")
+    if not _grant_opaque_id(sender):
+        return _grant_reject("invalid_grant", "senderPrincipalId must be an opaque id", "senderPrincipalId")
+    if not _grant_opaque_id(recipient):
+        return _grant_reject("invalid_grant", "recipientPrincipalId must be an opaque id", "recipientPrincipalId")
+    if sender == recipient:
+        return _grant_reject("wrong_recipient", "sender and recipient principals must differ", "recipientPrincipalId")
+    if "taskKey" in grant and grant.get("taskKey") is not None:
+        tk = grant.get("taskKey")
+        if not isinstance(tk, str) or not tk or len(tk) > 256 or any(ch.isspace() for ch in tk):
+            return _grant_reject("invalid_grant", "taskKey must be an opaque key", "taskKey")
+    issued = grant.get("issuedAt")
+    expires = grant.get("expiresAt")
+    ttl = grant.get("ttlMs")
+    if (
+        not _grant_safe_int(issued)
+        or not _grant_safe_int(expires)
+        or not _grant_safe_int(ttl, positive=True)
+        or ttl > _MUTATION_GRANT_MAX_TTL_MS
+        or expires != issued + ttl
+    ):
+        return _grant_reject("invalid_grant", "grant TTL must be 1..86400000 and match issuedAt/expiresAt", "ttlMs")
+    if "revokedAt" in grant and grant.get("revokedAt") is not None and not _grant_safe_int(grant.get("revokedAt")):
+        return _grant_reject("invalid_grant", "revokedAt must be UTC milliseconds", "revokedAt")
+    if (
+        grant.get("approvalAuthorityTransferred") is not False
+        or grant.get("approvalAuthority") != "sender_retained"
+        or grant.get("purpose") != "handoff_delivery_only"
+        or grant.get("canApprove") is not False
+    ):
+        return _grant_reject(
+            "approval_authority_transferred",
+            "a recipient grant never transfers approval authority",
+            "approvalAuthorityTransferred",
+        )
+    body = _grant_body(grant)
+    canonical = json.dumps(body, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    expected_id = "rgrant_" + hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:32]
+    if grant.get("grantId") != expected_id:
+        return _grant_reject("invalid_grant", "grantId does not match the grant payload", "grantId")
+    expected_scope = str(scope_id or "").strip()
+    if expected_scope and expected_scope != scope:
+        return _grant_reject("scope_mismatch", "grant is scoped to a different scopeId", "scopeId")
+    if task_key and grant.get("taskKey") is not None and str(task_key).strip() != grant.get("taskKey"):
+        return _grant_reject("task_mismatch", "grant is bound to a different taskKey", "taskKey")
+    expected_recipient = str(recipient_principal_id or "").strip()
+    if not expected_recipient:
+        return _grant_reject("invalid_context", "expected recipient principal is required", "recipientPrincipalId")
+    if expected_recipient != recipient:
+        return _grant_reject("wrong_recipient", "caller is not the named recipient principal of this grant", "recipientPrincipalId")
+    revoked_grant_ids_list = [str(x) for x in (revoked_grant_ids or []) if isinstance(x, str)]
+    revoked_principal_ids_list = [str(x) for x in (revoked_principal_ids or []) if isinstance(x, str)]
+    context_revoked_at = revoked_at if _grant_safe_int(revoked_at) else None
+    grant_revoked_at = grant.get("revokedAt") if _grant_safe_int(grant.get("revokedAt")) else None
+    is_revoked = (
+        revoked is True
+        or grant.get("grantId") in revoked_grant_ids_list
+        or recipient in revoked_principal_ids_list
+        or sender in revoked_principal_ids_list
+        or (context_revoked_at is not None and context_revoked_at <= now_ms)
+        or (grant_revoked_at is not None and grant_revoked_at <= now_ms)
+    )
+    if is_revoked:
+        return _grant_reject("revoked", "recipient access was revoked for this grant", "recipientPrincipalId")
+    if now_ms < issued:
+        return _grant_reject("not_yet_valid", "grant is not valid yet at the supplied clock", "issuedAt")
+    if now_ms >= expires:
+        return _grant_reject("expired", "recipient grant has expired", "expiresAt")
+    return {"ok": True, "reason": "ok", "grantId": grant.get("grantId")}
+
+
+def _validate_handoff_grant(
+    config: Any,
+    scope_id: str,
+    task_key: str,
+    recipient: str,
+    extra: Mapping[str, Any],
+    now_ms: int,
+) -> Tuple[bool, str, Optional[str]]:
+    """Validate an explicitly supplied recipient grant; legacy calls omit it."""
+    has_grant_input = any(
+        key in extra
+        for key in (
+            "grant",
+            "recipient_grant",
+            "recipientGrant",
+            "grant_id",
+            "grantId",
+            "revoked",
+            "revoked_at",
+            "revokedAt",
+            "revoked_grant_ids",
+            "revokedGrantIds",
+            "revoked_principal_ids",
+            "revokedPrincipalIds",
+        )
+    )
+    if not has_grant_input:
+        return True, "", None
+    grant = extra.get("grant")
+    if grant is None:
+        grant = extra.get("recipient_grant", extra.get("recipientGrant"))
+    if not isinstance(grant, Mapping):
+        return False, "missing explicit continuity grant", None
+    required = (
+        "schema",
+        "grantId",
+        "scopeId",
+        "senderPrincipalId",
+        "recipientPrincipalId",
+        "issuedAt",
+        "expiresAt",
+        "ttlMs",
+    )
+    if any(key not in grant for key in required):
+        return False, "grant is missing required fields", None
+    if grant.get("schema") != "cortex/recipient-grant@1":
+        return False, "grant schema is invalid", None
+    if _clean(grant.get("scopeId")) != _clean(scope_id):
+        return False, "grant scope mismatch", None
+    if grant.get("taskKey") is not None and _clean(grant.get("taskKey")) != _clean(task_key):
+        return False, "grant task mismatch", None
+    if _clean(grant.get("recipientPrincipalId")) != _clean(recipient):
+        return False, "grant recipient mismatch", None
+    if _clean(grant.get("senderPrincipalId")) != _clean(getattr(config, "principal", "")):
+        return False, "grant sender mismatch", None
+    if grant.get("approvalAuthorityTransferred") is not False or grant.get("canApprove") is not False:
+        return False, "grant must not transfer approval authority", None
+    issued = grant.get("issuedAt")
+    expires = grant.get("expiresAt")
+    if not isinstance(issued, (int, float)) or not isinstance(expires, (int, float)):
+        return False, "grant validity fields invalid", None
+    if now_ms < int(issued):
+        return False, "grant is not yet valid", None
+    if now_ms >= int(expires):
+        return False, "grant is expired", None
+    revoked_flag = extra.get("revoked") is True
+    revoked_at = extra.get("revoked_at", extra.get("revokedAt"))
+    grant_revoked_at = grant.get("revokedAt")
+    revoked_ids = extra.get("revoked_grant_ids") or extra.get("revokedGrantIds") or []
+    if isinstance(revoked_ids, str):
+        revoked_ids = [revoked_ids]
+    revoked_principals = (
+        extra.get("revoked_principal_ids") or extra.get("revokedPrincipalIds") or []
+    )
+    if isinstance(revoked_principals, str):
+        revoked_principals = [revoked_principals]
+    if revoked_flag:
+        return False, "grant is revoked", None
+    if isinstance(grant_revoked_at, (int, float)) and now_ms >= int(grant_revoked_at):
+        return False, "grant is revoked", None
+    if isinstance(revoked_at, (int, float)) and now_ms >= int(revoked_at):
+        return False, "grant is revoked", None
+    if _clean(grant.get("grantId")) in {str(x) for x in revoked_ids}:
+        return False, "grant is revoked", None
+    if _clean(grant.get("recipientPrincipalId")) in {
+        str(x) for x in revoked_principals
+    } or _clean(grant.get("senderPrincipalId")) in {str(x) for x in revoked_principals}:
+        return False, "grant principal is revoked", None
+    grant_id = _clean(grant.get("grantId"))
+    if not grant_id:
+        return False, "grantId is required", None
+    return True, "", grant_id
 
 
 def _coerce_source_ref(
@@ -984,6 +1274,10 @@ class HermesContinuityManager:
                     data["seenWarnings"] = seen[-MAX_SEEN_WARNINGS:]
                 if isinstance(parsed.get("lastHandoffs"), Mapping):
                     data["lastHandoffs"] = dict(parsed["lastHandoffs"])
+                if isinstance(parsed.get("handoffState"), Mapping):
+                    hs = parsed["handoffState"]
+                    if hs.get("schema") == "cortex/cross-host-handoff-state@1":
+                        data["handoffState"] = copy.deepcopy(dict(hs))
                 if isinstance(parsed.get("counters"), Mapping):
                     for name in ("warningsShown", "warningsSuppressed", "handoffsAppended"):
                         value = parsed["counters"].get(name)
@@ -1455,6 +1749,17 @@ class HermesContinuityManager:
             self._set_head_sequence(
                 self._scope_id, self._stream_session_id, max_sequence
             )
+        hs = self._store.get("handoffState")
+        if isinstance(hs, Mapping) and hs.get("schema") == "cortex/cross-host-handoff-state@1":
+            updated_hs = copy.deepcopy(dict(hs))
+            cur = self._cursor_for(
+                self._scope_id, self._stream_session_id, self._recipient
+            )
+            if cur is not None:
+                updated_hs["cursor"] = copy.deepcopy(cur)
+            if max_sequence > 0:
+                updated_hs["sequence"] = max(updated_hs.get("sequence", 0), max_sequence)
+            self._store["handoffState"] = updated_hs
         # Persist any acknowledged cursor learned from the server or head
         # sequence inferred from visible checkpoints (refs only).
         self._persist_store()
@@ -1911,6 +2216,12 @@ class HermesContinuityManager:
                 self._degraded_reason = ""
                 self._last_error_code = ""
                 self._state = "acknowledged"
+                hs = self._store.get("handoffState")
+                if isinstance(hs, Mapping) and hs.get("schema") == "cortex/cross-host-handoff-state@1":
+                    updated_hs = copy.deepcopy(dict(hs))
+                    updated_hs["cursor"] = copy.deepcopy(cursor)
+                    updated_hs["updatedAt"] = int(request["now"])
+                    self._store["handoffState"] = updated_hs
                 self._persist_store()
             elif status == "unsupported":
                 self._mark_degraded(outcome)
@@ -2117,15 +2428,71 @@ class HermesContinuityManager:
                 self._last_append = copy.deepcopy(outcome)
                 self._record_last_outcome(outcome)
                 return copy.deepcopy(outcome)
+            now_check = (
+                int(now)
+                if isinstance(now, int) and not isinstance(now, bool)
+                else self._now_ms()
+            )
+            if _handoff_canceled(extra):
+                outcome = {
+                    "status": "rejected",
+                    "code": "continuity.invalid_request",
+                    "message": "canceled or incomplete turn output; zero checkpoint/handoff writes",
+                    "retryable": False,
+                }
+                self._last_append = copy.deepcopy(outcome)
+                self._record_last_outcome(outcome)
+                return copy.deepcopy(outcome)
+            grant_ok, grant_msg, grant_id = _validate_handoff_grant(
+                self.config,
+                self._scope_id,
+                self._task_key or self.config.task_key,
+                resolved_recipient,
+                extra,
+                now_check,
+            )
+            if not grant_ok:
+                outcome = {
+                    "status": "rejected",
+                    "code": "continuity.unauthorized",
+                    "message": f"continuity grant rejected: {grant_msg}",
+                    "retryable": False,
+                }
+                self._last_append = copy.deepcopy(outcome)
+                self._record_last_outcome(outcome)
+                return copy.deepcopy(outcome)
             stream_session_id = self._resolve_stream_for(session_id)
             refs = self._extract_refs(raw_refs, messages)
             settings = _normalize_settings(unresolved_settings)
+            local_head_sequence = self._head_sequence(
+                self._scope_id, stream_session_id
+            )
+            persisted_handoff_sequence = 0
+            hs_prior = self._store.get("handoffState")
+            if (
+                isinstance(hs_prior, Mapping)
+                and hs_prior.get("schema")
+                == "cortex/cross-host-handoff-state@1"
+                and _clean(hs_prior.get("scopeId")) == self._scope_id
+                and _clean(hs_prior.get("taskKey"))
+                in {
+                    stream_session_id,
+                    _clean(self._task_key or self.config.task_key),
+                }
+            ):
+                hs_sequence = hs_prior.get("sequence")
+                if (
+                    isinstance(hs_sequence, int)
+                    and not isinstance(hs_sequence, bool)
+                    and hs_sequence >= 0
+                ):
+                    persisted_handoff_sequence = hs_sequence
             effective_prior = (
                 int(prior_sequence)
                 if isinstance(prior_sequence, int)
                 and not isinstance(prior_sequence, bool)
                 and prior_sequence >= 0
-                else self._head_sequence(self._scope_id, stream_session_id)
+                else max(local_head_sequence, persisted_handoff_sequence)
             )
             effective_sequence = (
                 int(sequence)
@@ -2249,6 +2616,23 @@ class HermesContinuityManager:
                                 "ack": copy.deepcopy(ack),
                             }
                     self._increment_counter("handoffsAppended")
+                    cursor_for_handoff = self._cursor_for(
+                        self._scope_id, stream_session_id, resolved_recipient
+                    ) or self._persisted_cursor
+                    self._store["handoffState"] = {
+                        "schema": "cortex/cross-host-handoff-state@1",
+                        "scopeId": self._scope_id,
+                        "taskKey": self._task_key or self.config.task_key,
+                        "turnId": _clean(request_cp.get("turnId")),
+                        "recipient": resolved_recipient,
+                        "grantId": grant_id,
+                        "cursor": copy.deepcopy(cursor_for_handoff)
+                        if isinstance(cursor_for_handoff, Mapping)
+                        else None,
+                        "sequence": int(request_cp.get("sequence") or 0),
+                        "status": "appended",
+                        "updatedAt": now_check,
+                    }
                     self._persist_store()
                     self._degraded_reason = ""
                     self._last_error_code = ""

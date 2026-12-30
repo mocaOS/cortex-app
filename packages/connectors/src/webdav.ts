@@ -887,6 +887,7 @@ async function* fetchWebDavDelta(
   const listing = await listWebDavFiles(context, base, folders, auth, scrubSecrets, signal);
 
   let downloads = 0;
+  let downloadsTruncated = false;
   for (const [path, resource] of listing.files) {
     if (signal.aborted) throw aborted();
     if (!hasAllowedExtension(resource.name, extensions)) continue;
@@ -903,7 +904,10 @@ async function* fetchWebDavDelta(
       // later re-evaluates the file instead of skipping it forever.
       continue;
     }
-    if (downloads >= maxFiles) break;
+    if (downloads >= maxFiles) {
+      downloadsTruncated = true;
+      break;
+    }
     downloads += 1;
 
     const response = await webDavRequest(context, {
@@ -947,7 +951,17 @@ async function* fetchWebDavDelta(
 
   // Reconciliation: tracked files that are no longer on the server are
   // retracted. A partial directory listing is never treated as absence.
-  if (!listing.complete) return;
+  if (!listing.complete || downloadsTruncated) {
+    yield {
+      kind: "sweep",
+      sweepStatus: "partial",
+      truncated: true,
+      enumerationComplete: false,
+      partialSweep: true,
+      uncertaintyReason: downloadsTruncated ? "max_files" : "max_traversal_directories",
+    };
+    return;
+  }
   for (const path of Object.keys(cursor.itemHashes)) {
     if (signal.aborted) throw aborted();
     if (listing.files.has(path)) continue;

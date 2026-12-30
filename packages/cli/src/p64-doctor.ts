@@ -24,6 +24,7 @@
  */
 
 import { createHash, randomUUID } from "node:crypto";
+import { performance } from "node:perf_hooks";
 import { existsSync, mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
 import { createRequire } from "node:module";
 import { homedir, tmpdir } from "node:os";
@@ -41,8 +42,10 @@ import {
 import { normalizeDaemonUrl } from "./daemon-client.ts";
 import { smokeCheckHermesPlugin } from "./installer.ts";
 import {
+  observeLearningReadinessFromPath,
   readLearningReadinessFromPath,
   type LearningReadiness,
+  type LearningReadinessPathObservation,
 } from "./p97-learning-readiness.ts";
 import { createModelsFromEnv, type ModelStack } from "./model-config.ts";
 import {
@@ -60,6 +63,10 @@ import {
   type TargetDiagnostic,
 } from "./target-resolver.ts";
 import { CORTEX_VERSION } from "./version.ts";
+import {
+  scanHostInstalls,
+  type HostInstallReport,
+} from "./host-install/inspect.ts";
 
 // ---------------------------------------------------------------------------
 // public constants and types
@@ -75,7 +82,8 @@ export type DoctorCheckId =
   | "disposable-roundtrip"
   | "offline-zero-egress"
   | "service-backend"
-  | "harness-hermes";
+  | "harness-hermes"
+  | "host-install";
 
 export type DoctorHarnessFilter = "hermes" | "all";
 
@@ -203,11 +211,24 @@ export interface DoctorProbeStep {
   error?: string;
 }
 
+export interface DoctorQuoteRetrievalStep {
+  ok: boolean;
+  status: "verified" | "missing" | "unverified" | "error" | "skipped" | "not_run";
+  durationMs: number | null;
+  verifiedCitations: number;
+  error?: string;
+}
+
 export interface DoctorDisposableReport {
   attempted: boolean;
   ok: boolean;
   scopeIsolated: boolean;
   tempStoreCleaned: boolean;
+  quoteRetrieval?: DoctorQuoteRetrievalStep;
+  quote?: string;
+  verifiedQuote?: string;
+  quoteVerified?: boolean;
+  quoteStatus?: string;
   record: DoctorProbeStep;
   recall: DoctorProbeStep;
   correct: DoctorProbeStep;
@@ -292,8 +313,96 @@ export interface DoctorHarnessesReport {
   hermes?: DoctorHermesHarnessReport;
 }
 
+export const DOCTOR_CAPABILITIES_SCHEMA = "cortex/doctor-capabilities@1" as const;
+
+export type DoctorCapabilityId =
+  | "embedder"
+  | "reranker"
+  | "decision-model"
+  | "builder-llm"
+  | "local-store"
+  | "local-lifecycle"
+  | "learning-queue"
+  | "quote-retrieval"
+  | "hermes"
+  | "opencode"
+  | "pi";
+
+export interface DoctorConfiguredCapability {
+  id: DoctorCapabilityId;
+  configured: boolean;
+  state: "configured" | "default" | "disabled" | "not_configured" | "unavailable";
+  mode: string;
+  source: "env" | "default" | "target" | "none";
+  model: string | null;
+  reason?: string;
+}
+export interface DoctorLoadObservation {
+  id: DoctorCapabilityId;
+  status: "resolved" | "builtin" | "missing" | "not_attempted" | "disabled" | "unavailable" | "not_configured";
+  observed: boolean | null;
+  kind: "onnx-package" | "onnx-runtime" | "onnx-weights" | "builtin" | "sqlite-driver" | "sqlite-file" | "learning-queue" | "module" | "remote-endpoint" | "none";
+  path?: string;
+  assets?: { packagePath?: string; runtimePath?: string; weightsPath?: string };
+  reason?: string;
+}
+export interface DoctorUsableObservation {
+  id: DoctorCapabilityId;
+  status: "usable" | "degraded" | "failed" | "unverified" | "unknown" | "unavailable" | "disabled" | "skipped";
+  usable: boolean | null;
+  configured?: boolean;
+  loadObserved?: boolean;
+  durationMs: number | null;
+  reason?: string;
+  details?: Record<string, unknown>;
+}
+export interface DoctorCapabilityRecord {
+  id: string;
+  configured: boolean;
+  loadObserved: boolean;
+  usable: boolean;
+  status: string;
+  reason?: string;
+  durationMs?: number | null;
+}
+export interface DoctorCapabilitiesReport {
+  schema: typeof DOCTOR_CAPABILITIES_SCHEMA;
+  configured: DoctorConfiguredCapability[];
+  loadObserved: DoctorLoadObservation[];
+  usable: DoctorUsableObservation[];
+  offline: boolean;
+  disposable: boolean;
+  parity: DoctorCapabilityRecord;
+  embedder: DoctorCapabilityRecord;
+  reranker: DoctorCapabilityRecord;
+  decision_model: DoctorCapabilityRecord;
+  builder_llm: DoctorCapabilityRecord;
+  local_store: DoctorCapabilityRecord;
+  local_lifecycle: DoctorCapabilityRecord;
+  learning_queue: DoctorCapabilityRecord;
+  learning_worker: DoctorCapabilityRecord;
+  quote_retrieval: DoctorCapabilityRecord;
+  hermes: DoctorCapabilityRecord;
+  opencode: DoctorCapabilityRecord;
+  pi: DoctorCapabilityRecord;
+}
+
+export interface DoctorQueueReadinessReceipt {
+  source: "local-sqlite";
+  readOnly: true;
+  mutated: false;
+  writes: 0;
+  observedAtMs: number;
+  storeFingerprint: string;
+  scopeId: string;
+  readiness: LearningReadiness;
+}
+
 export interface DoctorReport {
   schema: typeof DOCTOR_REPORT_SCHEMA;
+  capabilities?: DoctorCapabilitiesReport;
+  queueReceipt?: DoctorQueueReadinessReceipt;
+  durationMs?: number;
   contentFree: true;
   ok: boolean;
   exitCode: 0 | 1;
@@ -303,6 +412,7 @@ export interface DoctorReport {
   target: DoctorTargetReport;
   checks: DoctorCheck[];
   recovery: string[];
+  hostInstall?: HostInstallReport;
   warnings: TargetDiagnostic[];
   configConsistency: DoctorConfigConsistencyReport;
   modelStack: DoctorModelStackReport;
@@ -1537,6 +1647,8 @@ function emptyDisposableReport(
     ok: false,
     scopeIsolated: true,
     tempStoreCleaned: false,
+    quoteRetrieval: { ok: false, status: "not_run", durationMs: null, verifiedCitations: 0 },
+    quoteStatus: "not_run",
     record,
     recall,
     correct,
@@ -1567,7 +1679,8 @@ async function runDisposableRoundtrip(platform: NodeJS.Platform): Promise<Doctor
   const correctedMarker = `cortex doctor probe corrected ${randomUUID()}`;
   const initialContent = `Initial disposable verification record. ${marker}`;
   const correctedContent = `Corrected disposable verification record. ${correctedMarker}`;
-  const probes = [marker, correctedMarker, initialContent, correctedContent];
+  const quoteClaim = "Disposable probe quote retrieval verification claim.";
+  const probes = [marker, correctedMarker, initialContent, correctedContent, quoteClaim];
 
   const record: DoctorProbeStep = probeStep(false, "not_run");
   const recall: DoctorProbeStep = probeStep(false, "not_run");
@@ -1576,6 +1689,15 @@ async function runDisposableRoundtrip(platform: NodeJS.Platform): Promise<Doctor
   const forget: DoctorProbeStep = probeStep(false, "not_run");
   const zeroLeak: DoctorProbeStep = probeStep(false, "not_run");
   const cleanup: DoctorProbeStep = probeStep(false, "not_run");
+  let quoteRetrieval: DoctorQuoteRetrievalStep = {
+    ok: false,
+    status: "not_run",
+    durationMs: null,
+    verifiedCitations: 0,
+  };
+  let verifiedQuote: string | undefined;
+  let quoteVerified = false;
+  let quoteStatus = "not_run";
 
   let engine: CortexEngine | undefined;
   let signer: PrincipalKeypair | undefined;
@@ -1717,6 +1839,76 @@ async function runDisposableRoundtrip(platform: NodeJS.Platform): Promise<Doctor
         freshness.error = "freshness skipped because correction produced no replacement";
       }
 
+      if (replacementId !== undefined && freshness.ok && signer !== undefined) {
+        const quoteStarted = performance.now();
+        try {
+          const quoteBelief = await engine.assertBelief(
+            {
+              scopeId,
+              kind: "fact",
+              claimKey: `doctor.quote.probe.${nonce}`,
+              content: quoteClaim,
+              derivedFrom: [replacementId],
+              quotes: [correctedMarker],
+            },
+            signer,
+          );
+          const quoteRecall = await engine.recall({
+            scopeId,
+            query: quoteClaim,
+            k: 5,
+          });
+          const elapsed = Math.round((performance.now() - quoteStarted) * 1000) / 1000;
+          const expectedDigest = createHash("sha256").update(correctedMarker).digest("hex");
+          const item = quoteRecall.items.find((entry) => entry.id === quoteBelief.id);
+          const citation = item?.citations?.find((entry) => entry.evidenceId === replacementId);
+          if (
+            citation !== undefined &&
+            citation.quoteStatus === "verified" &&
+            citation.quote === correctedMarker &&
+            citation.quoteDigest === expectedDigest
+          ) {
+            quoteRetrieval = {
+              ok: true,
+              status: "verified",
+              durationMs: elapsed,
+              verifiedCitations: 1,
+            };
+            verifiedQuote = quoteClaim;
+            quoteVerified = true;
+            quoteStatus = "verified";
+          } else if (item === undefined || citation === undefined) {
+            quoteRetrieval = {
+              ok: false,
+              status: "missing",
+              durationMs: elapsed,
+              verifiedCitations: 0,
+              error: "quote recall did not return the probe belief citation",
+            };
+            quoteStatus = "missing";
+          } else {
+            quoteRetrieval = {
+              ok: false,
+              status: "unverified",
+              durationMs: elapsed,
+              verifiedCitations: 0,
+              error: `quote status ${String(citation.quoteStatus)}`,
+            };
+            quoteStatus = "unverified";
+          }
+        } catch (error) {
+          const elapsed = Math.round((performance.now() - quoteStarted) * 1000) / 1000;
+          quoteRetrieval = {
+            ok: false,
+            status: "error",
+            durationMs: elapsed,
+            verifiedCitations: 0,
+            error: redactProbeText(failMessage(error), probes),
+          };
+          quoteStatus = "error";
+        }
+      }
+
       if (replacementId !== undefined) {
         try {
           const forgotten = engine.forget(
@@ -1856,6 +2048,9 @@ async function runDisposableRoundtrip(platform: NodeJS.Platform): Promise<Doctor
     ok,
     scopeIsolated: true,
     tempStoreCleaned,
+    quoteRetrieval,
+    ...(verifiedQuote !== undefined ? { quote: verifiedQuote, verifiedQuote, quoteVerified } : {}),
+    quoteStatus,
     record,
     recall,
     correct,
@@ -2156,8 +2351,10 @@ export function inspectHermesHarness(
   const hermesHome = resolveDoctorHermesHome(homeDir, env);
   const pluginDir = join(hermesHome, "plugins", "cortex");
   const sidecar = inspectHermesSidecar(join(hermesHome, "cortex.json"));
-  const installed = existsSync(pluginDir) && existsSync(join(pluginDir, "__init__.py"));
+  const entrypoint = join(pluginDir, "__init__.py");
+  const installed = existsSync(pluginDir) && existsSync(entrypoint);
   if (!installed) {
+    const detail = `unavailable: Hermes Cortex provider not found at ${entrypoint}`;
     return {
       installed: false,
       compiles: false,
@@ -2165,13 +2362,14 @@ export function inspectHermesHarness(
       version: null,
       pluginDir,
       sidecar,
-      detail: "plugin_not_installed",
-      error: `Hermes Cortex provider not found at ${pluginDir}`,
+      detail,
+      error: detail,
     };
   }
   const smoke = smokeCheckHermesPlugin(pluginDir);
   const compiles = smoke.compiled === true;
   const imports = smoke.imported === true;
+  const error = smoke.error ?? (smoke.ok ? undefined : smoke.detail);
   return {
     installed: true,
     compiles,
@@ -2180,12 +2378,443 @@ export function inspectHermesHarness(
     pluginDir,
     sidecar,
     detail: smoke.detail,
-    ...(smoke.error !== undefined ? { error: smoke.error } : {}),
+    ...(error !== undefined ? { error } : {}),
   };
 }
 
 function modelRecoveryCommand(): string {
   return "Run `cortex doctor --local --json` (or `cortex doctor --disposable --json`) to re-check target resolution and the effective model stack.";
+}
+
+function capabilityRecord(
+  id: string,
+  configured: boolean,
+  loadObserved: boolean,
+  usable: boolean,
+  status: string,
+  reason?: string,
+  durationMs?: number | null,
+): DoctorCapabilityRecord {
+  return {
+    id,
+    configured,
+    loadObserved,
+    usable,
+    status,
+    ...(reason !== undefined ? { reason } : {}),
+    ...(durationMs !== undefined ? { durationMs } : {}),
+  };
+}
+
+function readJsonIfPresent(path: string): Record<string, unknown> | undefined {
+  try {
+    if (!existsSync(path)) return undefined;
+    const parsed = JSON.parse(readFileSync(path, "utf8")) as unknown;
+    return isRecord(parsed) ? parsed : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function hostConfigPresent(homeDir: string, cwd: string, env: Record<string, string | undefined>): {
+  hermes: boolean;
+  opencode: boolean;
+  pi: boolean;
+} {
+  const hermesHome = resolveDoctorHermesHome(homeDir, env);
+  const hermes = existsSync(join(hermesHome, "plugins", "cortex")) || existsSync(join(hermesHome, "cortex.json"));
+  const opencodeDoc =
+    readJsonIfPresent(join(cwd, "opencode.json")) ??
+    readJsonIfPresent(join(homeDir, ".config", "opencode", "opencode.json"));
+  const opencode =
+    opencodeDoc !== undefined &&
+    ((isRecord(opencodeDoc["mcp"]) &&
+      isRecord((opencodeDoc["mcp"] as Record<string, unknown>)["servers"]) &&
+      "cortex" in ((opencodeDoc["mcp"] as Record<string, unknown>)["servers"] as Record<string, unknown>)) ||
+      (Array.isArray(opencodeDoc["plugins"]) &&
+        opencodeDoc["plugins"].some((entry) => typeof entry === "string" && entry.includes("cortex-opencode"))));
+  const piDoc =
+    readJsonIfPresent(join(cwd, ".pi", "settings.json")) ??
+    readJsonIfPresent(join(homeDir, ".pi", "settings.json"));
+  const pi =
+    piDoc !== undefined &&
+    Array.isArray(piDoc["extensions"]) &&
+    piDoc["extensions"].some((entry) => typeof entry === "string" && entry.includes("cortex-pi"));
+  return { hermes, opencode, pi };
+}
+
+function resolveOptionalModulePath(specifier: string, fromDir?: string): string | null {
+  try {
+    const base = fromDir !== undefined ? join(fromDir, "package.json") : import.meta.url;
+    const req = fromDir !== undefined ? createRequire(base) : createRequire(base);
+    const resolved = req.resolve(specifier);
+    return existsSync(resolved) ? resolved : null;
+  } catch {
+    return null;
+  }
+}
+
+function buildCapabilitiesReport(input: {
+  homeDir: string;
+  cwd: string;
+  env: Record<string, string | undefined>;
+  target: CortexTargetResolution;
+  modelStack: DoctorModelStackReport;
+  offline: boolean;
+  disposable: boolean;
+  disposableReport?: DoctorDisposableReport;
+  readinessObservation: LearningReadinessPathObservation;
+  disposableDurationMs: number;
+  hermesReport?: DoctorHermesHarnessReport;
+}): DoctorCapabilitiesReport {
+  const { modelStack, target, offline, disposable, readinessObservation } = input;
+  const configured: DoctorConfiguredCapability[] = [];
+  const loadObserved: DoctorLoadObservation[] = [];
+  const usable: DoctorUsableObservation[] = [];
+
+  const embedderConfigured = modelStack.embedder.configured || modelStack.embedder.source === "env";
+  const embedderMode = modelStack.embedder.mode || "unknown";
+  const embedderIsBuiltin = /hash|builtin|cpu/u.test(embedderMode) && !/onnx/u.test(embedderMode);
+  const rerankerDisabled = /off|disabled|none/u.test(modelStack.reranker.mode || "") || !modelStack.reranker.active;
+  const rerankerConfigured = modelStack.reranker.configured || modelStack.reranker.source === "env";
+  const rerankerMode = modelStack.reranker.mode || "unknown";
+  const rerankerBuiltin = /cpu|builtin|hash/u.test(rerankerMode) && !/onnx/u.test(rerankerMode);
+
+  configured.push(
+    {
+      id: "embedder",
+      configured: embedderConfigured,
+      state: embedderConfigured ? "configured" : "default",
+      mode: embedderMode,
+      source: embedderConfigured ? "env" : "default",
+      model: modelStack.embedder.model,
+    },
+    {
+      id: "reranker",
+      configured: rerankerConfigured,
+      state: rerankerDisabled ? "disabled" : rerankerConfigured ? "configured" : "default",
+      mode: rerankerMode,
+      source: rerankerConfigured ? "env" : "default",
+      model: modelStack.reranker.model,
+    },
+  );
+  const decisionModel = modelStack.summary?.decisionModel ?? null;
+  const builderModel = modelStack.summary?.builder ?? null;
+  configured.push(
+    {
+      id: "decision-model",
+      configured: decisionModel !== null,
+      state: decisionModel !== null ? "configured" : "not_configured",
+      mode: decisionModel !== null ? "remote" : "off",
+      source: decisionModel !== null ? "env" : "none",
+      model: decisionModel,
+    },
+    {
+      id: "builder-llm",
+      configured: builderModel !== null,
+      state: builderModel !== null ? "configured" : "not_configured",
+      mode: builderModel !== null ? "remote" : "off",
+      source: builderModel !== null ? "env" : "none",
+      model: builderModel,
+    },
+  );
+  const localDb = target.mode === "local" ? target.dbPath : undefined;
+  configured.push(
+    {
+      id: "local-store",
+      configured: target.mode === "local" && localDb !== undefined,
+      state: target.mode === "local" ? "configured" : "unavailable",
+      mode: "local",
+      source: "target",
+      model: null,
+      ...(target.mode === "daemon" ? { reason: "daemon target" } : {}),
+    },
+    {
+      id: "local-lifecycle",
+      configured: disposable,
+      state: disposable ? "configured" : "not_configured",
+      mode: disposable ? "disposable" : "off",
+      source: disposable ? "default" : "none",
+      model: null,
+    },
+    {
+      id: "learning-queue",
+      configured: false,
+      state: target.mode === "local" ? "default" : "unavailable",
+      mode: "local",
+      source: "default",
+      model: null,
+    },
+    {
+      id: "quote-retrieval",
+      configured: disposable,
+      state: disposable ? "configured" : "not_configured",
+      mode: disposable ? "disposable" : "off",
+      source: disposable ? "default" : "none",
+      model: null,
+    },
+  );
+
+  const onnxObserved = (model: string | null, kind: "embedder" | "reranker"): DoctorLoadObservation => {
+    if (model === null) {
+      return { id: kind, status: "not_configured", observed: null, kind: "none", reason: "no model configured" };
+    }
+    const path = resolveOptionalModulePath(model) ?? resolveOptionalModulePath("@huggingface/transformers");
+    return path !== null
+      ? { id: kind, status: "resolved", observed: true, kind: "onnx-package", path }
+      : { id: kind, status: "missing", observed: false, kind: "onnx-package", reason: "onnx package not installed offline" };
+  };
+  loadObserved.push(
+    embedderMode.includes("onnx")
+      ? onnxObserved(modelStack.embedder.model, "embedder")
+      : embedderIsBuiltin
+        ? { id: "embedder", status: "builtin", observed: true, kind: "builtin" }
+        : offline
+          ? { id: "embedder", status: "unavailable", observed: null, kind: "remote-endpoint", reason: "offline: remote endpoint not contacted" }
+          : { id: "embedder", status: "not_attempted", observed: null, kind: "remote-endpoint", reason: "remote endpoint resolution deferred" },
+    rerankerDisabled
+      ? { id: "reranker", status: "disabled", observed: null, kind: "none" }
+      : rerankerMode.includes("onnx")
+        ? onnxObserved(modelStack.reranker.model, "reranker")
+        : rerankerBuiltin
+          ? { id: "reranker", status: "builtin", observed: true, kind: "builtin" }
+          : offline
+            ? { id: "reranker", status: "unavailable", observed: null, kind: "remote-endpoint", reason: "offline: remote endpoint not contacted" }
+            : { id: "reranker", status: "not_attempted", observed: null, kind: "remote-endpoint", reason: "remote endpoint resolution deferred" },
+  );
+  const modelLoad = (id: DoctorCapabilityId, model: string | null): DoctorLoadObservation =>
+    model === null
+      ? { id, status: "not_configured", observed: null, kind: "none" }
+      : offline
+        ? { id, status: "unavailable", observed: null, kind: "remote-endpoint", reason: "offline: remote endpoint not contacted" }
+        : { id, status: "not_attempted", observed: null, kind: "remote-endpoint", reason: "remote endpoint resolution deferred" };
+  loadObserved.push(modelLoad("decision-model", decisionModel), modelLoad("builder-llm", builderModel));
+  const dbExists = localDb !== undefined && existsSync(localDb);
+  const sqliteDriver = (globalThis as { Bun?: unknown }).Bun !== undefined ? "bun:sqlite" : "node:sqlite";
+  loadObserved.push(
+    dbExists
+      ? { id: "local-store", status: "resolved", observed: true, kind: "sqlite-file", path: localDb }
+      : { id: "local-store", status: localDb === undefined ? "unavailable" : "missing", observed: false, kind: "sqlite-file", ...(localDb !== undefined ? { path: localDb } : {}), reason: localDb === undefined ? "no local store target" : "local store missing" },
+    { id: "learning-queue", status: readinessObservation.observed ? "resolved" : "missing", observed: readinessObservation.observed, kind: "learning-queue", ...(localDb !== undefined ? { path: localDb } : {}), reason: `sqlite driver ${sqliteDriver}` },
+  );
+  const coreModule = resolveOptionalModulePath("@mocaos/cortex-core");
+  loadObserved.push(
+    { id: "local-lifecycle", status: coreModule !== null ? "resolved" : "missing", observed: coreModule !== null, kind: "module", ...(coreModule !== null ? { path: coreModule } : {}), reason: disposable ? "disposable lifecycle" : "pass --disposable to observe" },
+    { id: "quote-retrieval", status: coreModule !== null ? "resolved" : "missing", observed: coreModule !== null, kind: "module", ...(coreModule !== null ? { path: coreModule } : {}), reason: disposable ? "disposable quote recall" : "pass --disposable to observe" },
+  );
+
+  const hosts = hostConfigPresent(input.homeDir, input.cwd, input.env);
+  configured.push(
+    {
+      id: "hermes",
+      configured: hosts.hermes,
+      state: hosts.hermes ? "configured" : "not_configured",
+      mode: "provider",
+      source: hosts.hermes ? "target" : "none",
+      model: null,
+    },
+    {
+      id: "opencode",
+      configured: hosts.opencode,
+      state: hosts.opencode ? "configured" : "not_configured",
+      mode: "plugin",
+      source: hosts.opencode ? "target" : "none",
+      model: null,
+    },
+    {
+      id: "pi",
+      configured: hosts.pi,
+      state: hosts.pi ? "configured" : "not_configured",
+      mode: "extension",
+      source: hosts.pi ? "target" : "none",
+      model: null,
+    },
+  );
+  const hermesReport = input.hermesReport ?? (hosts.hermes ? inspectHermesHarness(input.homeDir, input.env) : undefined);
+  const hermesHealthy = hermesReport?.installed === true && hermesReport.compiles && hermesReport.imports;
+  const hermesPluginEntry = join(resolveDoctorHermesHome(input.homeDir, input.env), "plugins", "cortex", "__init__.py");
+  loadObserved.push(
+    hermesHealthy
+      ? { id: "hermes", status: "resolved", observed: true, kind: "module", path: hermesReport?.pluginDir }
+      : hosts.hermes
+        ? { id: "hermes", status: "unavailable", observed: false, kind: "module", path: hermesReport?.pluginDir ?? hermesPluginEntry, reason: hermesReport?.error ?? `host asset unavailable: Hermes provider missing at ${hermesPluginEntry}` }
+        : { id: "hermes", status: "not_configured", observed: null, kind: "none" },
+  );
+  const opencodeEntry = resolveOptionalModulePath("@mocaos/cortex-opencode", input.cwd);
+  const piEntry = resolveOptionalModulePath("@mocaos/cortex-pi", input.cwd);
+  loadObserved.push(
+    hosts.opencode
+      ? opencodeEntry !== null
+        ? { id: "opencode", status: "resolved", observed: true, kind: "module", path: opencodeEntry }
+        : { id: "opencode", status: "unavailable", observed: false, kind: "module", reason: "host asset unavailable: opencode plugin missing under profile node_modules" }
+      : { id: "opencode", status: "not_configured", observed: null, kind: "none" },
+    hosts.pi
+      ? piEntry !== null
+        ? { id: "pi", status: "resolved", observed: true, kind: "module", path: piEntry }
+        : { id: "pi", status: "unavailable", observed: false, kind: "module", reason: "host asset unavailable: pi extension missing under profile node_modules" }
+      : { id: "pi", status: "not_configured", observed: null, kind: "none" },
+  );
+
+  const readiness = readinessObservation.readiness;
+  const readinessReady = readiness?.state === "ready";
+  const disposableQuoteOk = input.disposableReport?.quoteRetrieval?.status === "verified";
+  usable.push(
+    {
+      id: "local-store",
+      status: readinessObservation.observed ? "usable" : dbExists ? "failed" : "unavailable",
+      usable: readinessObservation.observed,
+      durationMs: readinessObservation.durationMs,
+      ...(readinessObservation.reason !== undefined ? { reason: readinessObservation.reason } : {}),
+    },
+    {
+      id: "learning-queue",
+      status: "disabled",
+      usable: false,
+      durationMs: readinessObservation.durationMs,
+      reason: "learning worker disabled",
+      details: readiness !== undefined
+        ? {
+            state: readiness.state,
+            queuedJobs: readiness.queuedJobs,
+            expiredClaims: readiness.expiredClaims,
+            dirtySections: readiness.dirtySections,
+            terminalFailures: readiness.terminalFailures,
+            oldestQueuedAgeMs: readiness.oldestQueuedAgeMs,
+            lastSuccessfulDrainMs: readiness.lastSuccessfulDrainMs,
+            timeToUsableMs: readiness.timeToUsableMs,
+            reasons: readiness.reasons,
+          }
+        : {},
+    },
+    {
+      id: "local-lifecycle",
+      status: !disposable ? "skipped" : input.disposableReport?.ok ? "usable" : "failed",
+      usable: !disposable ? null : input.disposableReport?.ok === true,
+      durationMs: disposable ? input.disposableDurationMs : null,
+      ...(!disposable ? { reason: "pass --disposable to run the real local lifecycle probe" } : {}),
+    },
+    {
+      id: "quote-retrieval",
+      status: !disposable ? "skipped" : disposableQuoteOk ? "usable" : input.disposableReport?.quoteRetrieval?.status === "not_run" ? "unknown" : "failed",
+      usable: !disposable ? null : disposableQuoteOk,
+      durationMs: disposable ? (input.disposableReport?.quoteRetrieval?.durationMs ?? input.disposableDurationMs) : null,
+      ...(!disposable ? { reason: "pass --disposable to run the verified quote recall probe" } : {}),
+    },
+    {
+      id: "embedder",
+      status: embedderIsBuiltin ? "unverified" : offline ? "unavailable" : "unverified",
+      usable: embedderIsBuiltin ? null : false,
+      durationMs: null,
+      ...(embedderIsBuiltin ? { reason: "functional model load deferred to keep doctor fast/offline" } : { reason: "remote endpoint not contacted" }),
+    },
+    {
+      id: "reranker",
+      status: rerankerDisabled ? "disabled" : rerankerBuiltin ? "unverified" : offline ? "unavailable" : "unverified",
+      usable: rerankerDisabled ? null : rerankerBuiltin ? null : false,
+      durationMs: null,
+      reason: rerankerDisabled ? "reranker disabled" : "functional model load deferred to keep doctor fast/offline",
+    },
+    { id: "decision-model", status: decisionModel === null ? "disabled" : "unverified", usable: decisionModel === null ? null : false, durationMs: null },
+    { id: "builder-llm", status: builderModel === null ? "disabled" : "unverified", usable: builderModel === null ? null : false, durationMs: null },
+    {
+      id: "hermes",
+      status: hermesHealthy ? "usable" : hosts.hermes ? "unavailable" : "disabled",
+      usable: hermesHealthy ? true : hosts.hermes ? false : null,
+      durationMs: null,
+      ...(hermesHealthy ? {} : { reason: hosts.hermes ? (hermesReport?.error ?? `Hermes provider missing at ${hermesPluginEntry}`) : "not configured" }),
+    },
+    {
+      id: "opencode",
+      status: hosts.opencode && opencodeEntry !== null ? "usable" : hosts.opencode ? "unavailable" : "disabled",
+      usable: hosts.opencode ? opencodeEntry !== null : null,
+      durationMs: null,
+      ...(hosts.opencode && opencodeEntry === null ? { reason: "host asset unavailable: opencode plugin missing" } : {}),
+    },
+    {
+      id: "pi",
+      status: hosts.pi && piEntry !== null ? "usable" : hosts.pi ? "unavailable" : "disabled",
+      usable: hosts.pi ? piEntry !== null : null,
+      durationMs: null,
+      ...(hosts.pi && piEntry === null ? { reason: "host asset unavailable: pi extension missing" } : {}),
+    },
+  );
+
+  const recordFor = (id: string): DoctorCapabilityRecord => {
+    const cfg = configured.find((entry) => entry.id === id);
+    const load = loadObserved.find((entry) => entry.id === id);
+    const use = usable.find((entry) => entry.id === id);
+    const configuredBool = cfg?.configured === true;
+    const loadBool = load?.observed === true;
+    const usableBool = use?.usable === true;
+    const status =
+      usableBool
+        ? "usable"
+        : use?.status === "disabled"
+          ? "disabled"
+          : cfg?.state === "not_configured"
+            ? hostsForCapability(id, hosts).present
+              ? "unavailable"
+              : "not_configured"
+            : loadBool
+              ? "unverified"
+              : use?.status ?? load?.status ?? "unavailable";
+    const reason = use?.reason ?? load?.reason ?? cfg?.reason;
+    return capabilityRecord(id, configuredBool, loadBool, usableBool, status, reason, use?.durationMs ?? null);
+  };
+  const hostsForCapability = (id: string, info: { hermes: boolean; opencode: boolean; pi: boolean }): { present: boolean } =>
+    id === "hermes" ? { present: info.hermes } : id === "opencode" ? { present: info.opencode } : id === "pi" ? { present: info.pi } : { present: false };
+
+  const records = {
+    embedder: recordFor("embedder"),
+    reranker: recordFor("reranker"),
+    decision_model: recordFor("decision-model"),
+    builder_llm: recordFor("builder-llm"),
+    local_store: recordFor("local-store"),
+    local_lifecycle: recordFor("local-lifecycle"),
+    learning_queue: recordFor("learning-queue"),
+    learning_worker: capabilityRecord("learning-worker", false, false, false, "disabled", "learning worker disabled"),
+    quote_retrieval: recordFor("quote-retrieval"),
+    hermes: recordFor("hermes"),
+    opencode: recordFor("opencode"),
+    pi: recordFor("pi"),
+    parity: capabilityRecord("parity", false, false, false, "not_configured"),
+  };
+  // Clean-install honest record: default local store is not env-configured but
+  // was actually opened read-only and usable.
+  records.local_store = {
+    ...records.local_store,
+    configured: false,
+    loadObserved: readinessObservation.observed,
+    usable: readinessObservation.observed,
+    status: readinessObservation.observed ? "usable" : "unavailable",
+    durationMs: readinessObservation.durationMs,
+  };
+  for (const entry of usable) {
+    const record = recordFor(String(entry.id));
+    entry.configured = record.configured;
+    entry.loadObserved = record.loadObserved;
+  }
+  return {
+    schema: DOCTOR_CAPABILITIES_SCHEMA,
+    configured,
+    loadObserved,
+    usable,
+    offline,
+    disposable,
+    parity: records.parity,
+    embedder: records.embedder,
+    reranker: records.reranker,
+    decision_model: records.decision_model,
+    builder_llm: records.builder_llm,
+    local_store: records.local_store,
+    local_lifecycle: records.local_lifecycle,
+    learning_queue: records.learning_queue,
+    learning_worker: records.learning_worker,
+    quote_retrieval: records.quote_retrieval,
+    hermes: records.hermes,
+    opencode: records.opencode,
+    pi: records.pi,
+  };
 }
 
 /**
@@ -2199,6 +2828,11 @@ function modelRecoveryCommand(): string {
 export async function runCortexDoctor(
   options: DoctorOptions = {},
 ): Promise<DoctorReport> {
+  const doctorStarted = performance.now();
+  const elapsedDoctorMs = (): number => {
+    const value = performance.now() - doctorStarted;
+    return Number.isFinite(value) && value > 0 ? Math.round(value * 1000) / 1000 : 0;
+  };
   const platform = options.platform ?? process.platform;
   const env = options.env ?? process.env;
   const homeDir = resolve(options.homeDir ?? env.HOME ?? env.USERPROFILE ?? homedir());
@@ -2347,8 +2981,11 @@ export async function runCortexDoctor(
 
     let disposable: DoctorDisposableReport | undefined;
     let disposableCheck: DoctorCheck;
+    let disposableDurationMs = 0;
     if (disposableRequested) {
+      const disposableStarted = performance.now();
       disposable = await runDisposableRoundtrip(platform);
+      disposableDurationMs = Math.round((performance.now() - disposableStarted) * 1000) / 1000;
       disposableCheck = {
         id: "disposable-roundtrip",
         required: true,
@@ -2450,11 +3087,11 @@ export async function runCortexDoctor(
       const hermesReport = inspectHermesHarness(homeDir, env);
       harnesses = { hermes: hermesReport };
       const sidecarOk = !hermesReport.sidecar.exists || hermesReport.sidecar.validJson;
-      const pythonUnavailable = hermesReport.detail === "python3_unavailable";
       const hermesOk =
         hermesReport.installed &&
         sidecarOk &&
-        ((hermesReport.compiles && hermesReport.imports) || pythonUnavailable);
+        hermesReport.compiles &&
+        hermesReport.imports;
       const hermesRecovery: string[] = [];
       if (!hermesReport.installed) {
         hermesRecovery.push("Run `cortex install hermes` to copy the Hermes Cortex provider files.");
@@ -2491,18 +3128,89 @@ export async function runCortexDoctor(
     }
 
     let learningReadiness: LearningReadiness | undefined;
+    let readinessObservation: LearningReadinessPathObservation = {
+      observed: false,
+      durationMs: 0,
+      reason: "read_only_driver_unavailable",
+    };
     if (target.dbPath !== undefined && existsSync(target.dbPath)) {
       try {
-        learningReadiness = readLearningReadinessFromPath({
+        readinessObservation = observeLearningReadinessFromPath({
           dbPath: target.dbPath,
           scopeIds: [target.scopeId],
           nowMs: Date.now(),
         });
+        learningReadiness = readinessObservation.readiness;
       } catch {
         learningReadiness = undefined;
       }
     }
+    const capabilities = buildCapabilitiesReport({
+      homeDir,
+      cwd,
+      env,
+      target,
+      modelStack,
+      offline: offlineRequested,
+      disposable: disposableRequested,
+      disposableReport: disposable,
+      readinessObservation,
+      disposableDurationMs,
+      ...(harnesses?.hermes !== undefined ? { hermesReport: harnesses.hermes } : {}),
+    });
+    const queueReceipt: DoctorQueueReadinessReceipt | undefined =
+      learningReadiness !== undefined && targetReport.storeFingerprint !== null
+        ? {
+            source: "local-sqlite",
+            readOnly: true,
+            mutated: false,
+            writes: 0,
+            observedAtMs: Date.now(),
+            storeFingerprint: targetReport.storeFingerprint,
+            scopeId: target.scopeId,
+            readiness: learningReadiness,
+          }
+        : undefined;
 
+    const hostInstall = scanHostInstalls({
+      homeDir,
+      cwd,
+      hermesHome,
+      env,
+    });
+    const hostInstallFindings = hostInstall.findings;
+    const hostInstallRequiredFail = hostInstallFindings.some((finding) => finding.required);
+    const hostInstallCheck: DoctorCheck = {
+      id: "host-install",
+      required: hostInstallRequiredFail,
+      ok: hostInstallFindings.length === 0,
+      status: hostInstallFindings.length === 0 ? "pass" : "fail",
+      summary:
+        hostInstallFindings.length === 0
+          ? "no legacy host install artifacts detected"
+          : hostInstallRequiredFail
+            ? `stale/corrupt host install detected (${hostInstallFindings.length} finding${hostInstallFindings.length === 1 ? "" : "s"})`
+            : `legacy pre-manifest Cortex host install detected (${hostInstallFindings.length} artifact${hostInstallFindings.length === 1 ? "" : "s"})`,
+      recovery: hostInstallFindings.length === 0 ? [] : hostInstall.remediation,
+      details: {
+        manifest: hostInstall.manifest,
+        findings: hostInstallFindings.map((finding) => ({
+          host: finding.host,
+          kind: finding.kind,
+          path: finding.path,
+          state: finding.state,
+          fragments: finding.fragments,
+          reason: finding.reason,
+          required: finding.required,
+        })),
+        legacyCount: hostInstall.legacy.length,
+        staleCount: hostInstall.stale.length,
+        partialCount: hostInstall.partial.length,
+        driftedCount: hostInstall.drifted.length,
+        corruptCount: hostInstall.corrupt.length,
+        remediation: hostInstall.remediation,
+      },
+    };
     const checks = [
       targetCheck,
       consistencyCheck,
@@ -2511,6 +3219,7 @@ export async function runCortexDoctor(
       offlineCheck,
       serviceCheck,
       ...(hermesCheck !== undefined ? [hermesCheck] : []),
+      hostInstallCheck,
     ];
     const ok = checks.filter((check) => check.required).every((check) => check.ok);
     const recovery = uniqueStrings(
@@ -2536,10 +3245,14 @@ export async function runCortexDoctor(
       target: targetReport,
       checks,
       recovery,
+      hostInstall,
       warnings,
       configConsistency: consistency,
       modelStack,
       service: serviceReport,
+      capabilities,
+      durationMs: elapsedDoctorMs(),
+      ...(queueReceipt !== undefined ? { queueReceipt } : {}),
       ...(harnesses !== undefined ? { harnesses } : {}),
       ...(disposable !== undefined ? { disposable } : {}),
       ...(offlineRequested ? { offline } : {}),

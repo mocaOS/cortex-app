@@ -534,7 +534,12 @@ describe("multimodal ingest — POST /v1/ingest/batch → GET /v1/evidence/:id/m
 
     const record = runtime.engine.getEvidence(evidenceId);
     expect(record?.content).toBeNull();
-    expect(record?.media).toBeUndefined();
+    // Descriptor-only media survives, payload bytes/URI/caption do not.
+    expect(record?.media?.mimeType).toBe("image/png");
+    expect(record?.media?.sha256).toMatch(/^[0-9a-f]{64}$/);
+    expect(record?.media?.dataBase64).toBeUndefined();
+    expect(record?.media?.uri).toBeUndefined();
+    expect(record?.media?.caption).toBeUndefined();
     const keyRows = runtime.engine.db
       .prepare("SELECT COUNT(*) AS count FROM encryption_keys WHERE evidence_id = ?")
       .get<{ count: number }>(evidenceId);

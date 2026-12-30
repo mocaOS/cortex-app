@@ -1875,3 +1875,201 @@ export function resolveEntityCandidatesWithAliasResolution(
 ): ConservativeAliasResolutionResult {
   return resolveConservativeAliasOrTypos(incoming, existing, options);
 }
+
+// ---------------------------------------------------------------------------
+// Wave 105 — scoped, time-valid, evidence-rooted alias bridges
+// ---------------------------------------------------------------------------
+
+export type AliasBridgeLifecycle = "active" | "withdrawn" | "retracted" | "reopened";
+
+export interface AliasBridgeEvidenceRef {
+  bridgeId: string;
+  bridgeScopeId: string;
+  evidenceId: string;
+  evidenceScopeId: string;
+  evidenceRevision?: string;
+}
+
+export interface AliasBridge {
+  id: string;
+  scopeId: string;
+  canonicalScopeId?: string;
+  alias: string;
+  canonicalId: string;
+  canonicalName?: string;
+  evidenceId: string;
+  evidenceScopeId?: string;
+  evidenceRevision?: string;
+  validFrom?: number;
+  validTo?: number;
+  lifecycle: AliasBridgeLifecycle;
+  reopenedAt?: number;
+  revision?: number | string;
+}
+
+export interface ScopedAliasResolutionCandidate {
+  canonicalId: string;
+  canonicalName?: string;
+  bridgeEvidence: AliasBridgeEvidenceRef[];
+}
+
+export interface ScopedAliasResolution {
+  outcome: "expanded" | "unresolved" | "clarify";
+  originalSpelling: string;
+  aliasSurface: string;
+  canonicalId?: string;
+  canonicalName?: string;
+  scopeId: string;
+  bridgeEvidence: AliasBridgeEvidenceRef[];
+  candidates: ScopedAliasResolutionCandidate[];
+  clarificationQuestion?: string;
+  failClosed: boolean;
+}
+
+export interface ScopedAliasBridgeInput {
+  surface: string;
+  scopeId: string;
+  bridges: readonly AliasBridge[];
+  clock?: number;
+  now?: number;
+  liveEvidenceIds?: ReadonlySet<string>;
+  liveEvidence?: ReadonlyMap<string, { scopeId?: string; revision?: string }>;
+}
+
+function bridgeEvidenceRef(bridge: AliasBridge): AliasBridgeEvidenceRef {
+  return {
+    bridgeId: bridge.id,
+    bridgeScopeId: bridge.scopeId,
+    evidenceId: bridge.evidenceId,
+    evidenceScopeId: bridge.evidenceScopeId ?? bridge.scopeId,
+    ...(bridge.evidenceRevision !== undefined
+      ? { evidenceRevision: String(bridge.evidenceRevision) }
+      : {}),
+  };
+}
+
+function bridgeUsable(
+  bridge: AliasBridge,
+  scopeId: string,
+  clock: number,
+  input: ScopedAliasBridgeInput,
+): boolean {
+  if (bridge.scopeId !== scopeId) return false;
+  if ((bridge.canonicalScopeId ?? bridge.scopeId) !== scopeId) return false;
+  if ((bridge.evidenceScopeId ?? bridge.scopeId) !== scopeId) return false;
+  if (bridge.lifecycle === "withdrawn" || bridge.lifecycle === "retracted") return false;
+  if (bridge.lifecycle === "reopened") {
+    const revisionNumber = typeof bridge.revision === "number" ? bridge.revision : Number(bridge.revision ?? 0);
+    if (!Number.isFinite(revisionNumber) || revisionNumber <= 0) return false;
+    if (bridge.reopenedAt === undefined || bridge.reopenedAt > clock) return false;
+  }
+  if (bridge.validFrom !== undefined && Number.isFinite(bridge.validFrom) && clock < bridge.validFrom) {
+    return false;
+  }
+  if (bridge.validTo !== undefined && Number.isFinite(bridge.validTo) && clock >= bridge.validTo) {
+    return false;
+  }
+  if (input.liveEvidence !== undefined) {
+    const live = input.liveEvidence.get(bridge.evidenceId);
+    if (live === undefined) return false;
+    if (live.scopeId !== undefined && live.scopeId !== scopeId) return false;
+  }
+  if (input.liveEvidenceIds !== undefined && !input.liveEvidenceIds.has(bridge.evidenceId)) {
+    return false;
+  }
+  return true;
+}
+
+export function resolveScopedAliasBridge(input: ScopedAliasBridgeInput): ScopedAliasResolution {
+  const originalSpelling = input.surface;
+  const normalized = normalizeValueText(stripPossessiveSuffix(input.surface.trim()));
+  const clock = input.clock ?? input.now ?? Number.POSITIVE_INFINITY;
+  const base: ScopedAliasResolution = {
+    outcome: "unresolved",
+    originalSpelling,
+    aliasSurface: originalSpelling,
+    scopeId: input.scopeId,
+    bridgeEvidence: [],
+    candidates: [],
+    failClosed: false,
+  };
+  if (normalized.length === 0) return base;
+  const inScopeMatched = input.bridges.filter(
+    (bridge) =>
+      bridge.scopeId === input.scopeId &&
+      (bridge.canonicalScopeId ?? bridge.scopeId) === input.scopeId &&
+      (bridge.evidenceScopeId ?? bridge.scopeId) === input.scopeId &&
+      normalizeValueText(stripPossessiveSuffix(bridge.alias.trim())) === normalized,
+  );
+  if (inScopeMatched.length === 0) return base;
+  const usable = inScopeMatched.filter((bridge) => bridgeUsable(bridge, input.scopeId, clock, input));
+  const rejected = inScopeMatched.length - usable.length;
+  if (usable.length === 0) {
+    return { ...base, failClosed: rejected > 0 };
+  }
+  const byCanonical = new Map<string, ScopedAliasResolutionCandidate>();
+  for (const bridge of usable) {
+    const existing = byCanonical.get(bridge.canonicalId);
+    const ref = bridgeEvidenceRef(bridge);
+    if (existing === undefined) {
+      byCanonical.set(bridge.canonicalId, {
+        canonicalId: bridge.canonicalId,
+        ...(bridge.canonicalName !== undefined ? { canonicalName: bridge.canonicalName } : {}),
+        bridgeEvidence: [ref],
+      });
+    } else {
+      existing.bridgeEvidence.push(ref);
+    }
+  }
+  const candidates = [...byCanonical.values()].sort((left, right) =>
+    left.canonicalId < right.canonicalId ? -1 : left.canonicalId > right.canonicalId ? 1 : 0,
+  );
+  if (candidates.length > 1) {
+    const labels = candidates
+      .map((candidate) => candidate.canonicalName ?? candidate.canonicalId)
+      .join(", ");
+    return {
+      ...base,
+      outcome: "clarify",
+      candidates,
+      clarificationQuestion: `Which "${originalSpelling}" do you mean: ${labels}?`,
+      failClosed: false,
+    };
+  }
+  const winner = candidates[0]!;
+  return {
+    ...base,
+    outcome: "expanded",
+    canonicalId: winner.canonicalId,
+    ...(winner.canonicalName !== undefined ? { canonicalName: winner.canonicalName } : {}),
+    bridgeEvidence: winner.bridgeEvidence,
+    candidates,
+    failClosed: rejected > 0 ? false : false,
+  };
+}
+
+export function hasWithdrawnBridgeForSurface(
+  bridges: readonly AliasBridge[],
+  surface: string,
+  scopeId: string,
+  clock: number = Number.POSITIVE_INFINITY,
+  liveEvidenceIds?: ReadonlySet<string>,
+): boolean {
+  const normalized = normalizeValueText(stripPossessiveSuffix(String(surface ?? "").trim()));
+  if (normalized.length === 0) return false;
+  for (const bridge of bridges) {
+    if (bridge.scopeId !== scopeId) continue;
+    if (normalizeValueText(stripPossessiveSuffix(bridge.alias.trim())) !== normalized) continue;
+    const input: ScopedAliasBridgeInput = {
+      surface,
+      scopeId,
+      bridges,
+      clock,
+      ...(liveEvidenceIds !== undefined ? { liveEvidenceIds } : {}),
+    };
+    if (!bridgeUsable(bridge, scopeId, clock, input)) {
+      return true;
+    }
+  }
+  return false;
+}

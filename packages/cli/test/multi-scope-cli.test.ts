@@ -623,6 +623,7 @@ describe("central wildcard choke point outside recall", () => {
     expect(sales.result.exitCode).toBe(0);
     const ops = await cliJson(["record", `${query} ops copy`, "--dir", dir, "--scope", "scope:repo-b", "--valid-at", validAt, "--metadata", JSON.stringify({ labels: { team: "ops" } })]);
     expect(ops.result.exitCode).toBe(0);
+    const recordedCutoff = Date.now() + 86_400_000;
     const { result, data } = await cliJson(
       ["recall", query, "--dir", dir, "--scopes", "scope:repo-a,scope:repo-b"],
       {
@@ -632,7 +633,7 @@ describe("central wildcard choke point outside recall", () => {
           referenceTime: t,
           timeZone: "America/New_York",
           eventInterval: { start: t - 1000, end: t + 1000 },
-          asOfRecorded: t + 86_400_000,
+          asOfRecorded: recordedCutoff,
           pageSlug: "ops",
           sourceContextTokens: 64,
         }),

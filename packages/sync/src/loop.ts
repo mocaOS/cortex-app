@@ -30,6 +30,7 @@ import {
   type DeletionReceipt,
   type ResidencyPolicy,
   type SyncDirection,
+  type SyncPullAck,
   type SyncRunResult,
   type SyncTransport,
 } from "./types.ts";
@@ -270,10 +271,15 @@ export class ReplicaSyncCoordinator {
     }
   }
 
-  private verifyAndRecordReceipts(transport: SyncTransport, receipts: readonly DeletionReceipt[]): void {
-    if (receipts.length === 0) return;
+  private verifyAndRecordReceipts(
+    transport: SyncTransport,
+    receipts: readonly DeletionReceipt[],
+  ): { verified: DeletionReceipt[]; failed: number } {
+    if (receipts.length === 0) return { verified: [], failed: 0 };
     const pinned = new Map<string, string>();
     for (const peer of this.peerPrincipals) pinned.set(peer.principalId, peer.publicKeyPem);
+    const verified: DeletionReceipt[] = [];
+    let failed = 0;
     for (const receipt of receipts) {
       const registered = this.engine.getPrincipal(receipt.signedBy)?.publicKeyPem;
       const candidates = [
@@ -281,19 +287,18 @@ export class ReplicaSyncCoordinator {
         ...(registered ? [registered] : []),
         ...pinned.values(),
       ];
-      const verified = candidates.some((pem) => {
+      const ok = candidates.some((pem) => {
         try {
           return verifyDeletionReceipt(receipt, pem);
         } catch {
           return false;
         }
       });
-      if (!verified) continue;
-      this.recordPeerState({
-        replicaId: receipt.replicaId,
-        lastSeq: receipt.seq,
-        lastSeenAt: receipt.appliedAt,
-      });
+      if (!ok) {
+        failed += 1;
+        continue;
+      }
+      verified.push(receipt);
       const hook = this.impactEngine().recordSyncReceipt;
       if (typeof hook === "function") {
         try {
@@ -302,6 +307,44 @@ export class ReplicaSyncCoordinator {
           /* additive state; a legacy engine keeps syncing */
         }
       }
+    }
+    return { verified, failed };
+  }
+
+  private recordVerifiedReceiptStates(receipts: readonly DeletionReceipt[]): void {
+    for (const receipt of receipts) {
+      this.recordPeerState({
+        replicaId: receipt.replicaId,
+        lastSeq: receipt.seq,
+        lastSeenAt: receipt.appliedAt,
+      });
+    }
+  }
+
+  private async reconcileAfterPull(
+    bundles: readonly SyncBundle[],
+  ): Promise<void> {
+    const engineAny = this.engine as unknown as {
+      reconcileAfterSyncImport?: (input: {
+        scopeId: string;
+        bundles: readonly SyncBundle[];
+      }) => void | Promise<void>;
+      invalidateAfterImpactWrite?: (scopeId: string) => void;
+      cascadeUnsupportedBeliefs?: (scopeId: string, now: number) => string[];
+      rebuildFromEvidence?: (scopeId?: string, signer?: PrincipalKeypair) => Promise<unknown>;
+    };
+    if (typeof engineAny.reconcileAfterSyncImport === "function") {
+      const outcome = engineAny.reconcileAfterSyncImport({
+        scopeId: this.scopeId,
+        bundles,
+      });
+      if (outcome !== undefined) await outcome;
+    }
+    if (typeof engineAny.cascadeUnsupportedBeliefs === "function") {
+      engineAny.cascadeUnsupportedBeliefs(this.scopeId, this.now());
+    }
+    if (typeof engineAny.invalidateAfterImpactWrite === "function") {
+      engineAny.invalidateAfterImpactWrite(this.scopeId);
     }
   }
 
@@ -349,21 +392,62 @@ export class ReplicaSyncCoordinator {
 
     if (pulls) {
       try {
-        const pulled = await transport.pull();
+        const pulled = await transport.pull({ staged: true });
         result.receiptsReceived = pulled.receipts.length;
-        result.watermark = Math.max(result.watermark, pulled.watermark);
-        for (const peer of pulled.bundles) {
+        const orderedBundles = pulled.bundles
+          .map((peer, index) => ({ peer, index }))
+          .sort((left, right) => {
+            const leftTombstone = left.peer.bundle.tombstones.length > 0 ? 0 : 1;
+            const rightTombstone = right.peer.bundle.tombstones.length > 0 ? 0 : 1;
+            if (leftTombstone !== rightTombstone) return leftTombstone - rightTombstone;
+            if (left.peer.peerReplicaId !== right.peer.peerReplicaId) {
+              return left.peer.peerReplicaId < right.peer.peerReplicaId ? -1 : 1;
+            }
+            if (left.peer.seq !== right.peer.seq) return left.peer.seq - right.peer.seq;
+            return left.index - right.index;
+          });
+        const errorsBeforePull = result.errors.length;
+        const pendingPeerStates: Array<{
+          replicaId: string;
+          lastSeq?: number;
+          lastSeenAt?: number;
+        }> = [];
+        for (const { peer } of orderedBundles) {
           const imported = await this.engine.importSyncBundle(peer.bundle, this.signer);
           result.pulled += countBundleRecords(peer.bundle);
           result.tombstonesApplied += imported.tombstonesImported;
-          this.recordPeerState({
+          await this.publishReceipts(transport, peer.bundle, result);
+          pendingPeerStates.push({
             replicaId: peer.peerReplicaId,
             lastSeq: peer.seq,
             lastSeenAt: this.now(),
           });
-          await this.publishReceipts(transport, peer.bundle, result);
         }
-        this.verifyAndRecordReceipts(transport, pulled.receipts);
+        await this.reconcileAfterPull(orderedBundles.map((entry) => entry.peer.bundle));
+        const receiptsCheck = this.verifyAndRecordReceipts(transport, pulled.receipts);
+        const pullErrors = result.errors.length - errorsBeforePull;
+        const pullSucceeded = pullErrors === 0 && receiptsCheck.failed === 0;
+        if (pullSucceeded) {
+          if (transport.acknowledgePull) {
+            const ack: SyncPullAck = {};
+            if (pulled.bundleAcks && pulled.bundleAcks.length > 0) {
+              ack.bundleAcks = [...pulled.bundleAcks];
+            }
+            if (pulled.receiptsAck !== undefined) {
+              ack.receiptsAck = pulled.receiptsAck;
+            }
+            await transport.acknowledgePull(ack);
+          }
+          result.watermark = Math.max(result.watermark, pulled.watermark);
+          for (const peerState of pendingPeerStates) {
+            this.recordPeerState(peerState);
+          }
+          this.recordVerifiedReceiptStates(receiptsCheck.verified);
+        } else if (receiptsCheck.failed > 0) {
+          result.errors.push(
+            `sync.receipt_required: ${receiptsCheck.failed} returned receipt(s) failed verification`,
+          );
+        }
       } catch (error) {
         result.errors.push(errorMessage(error));
       }

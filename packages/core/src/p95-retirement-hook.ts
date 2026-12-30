@@ -22,6 +22,8 @@ export interface ProcedureRetirementChangeInput {
   scopeId: string;
   sourceId?: string;
   procedureId?: string;
+  /** Explicit version binding (Wave 108); undefined keeps latest-version legacy selection. */
+  version?: number;
   reason: ProcedureRetirementChangeReason;
   triggeredAt: number;
 }
@@ -156,10 +158,18 @@ export function triggerProcedureRetirementOnChange(
   if (!kind) {
     throw new TypeError(`Unknown procedure retirement reason: ${String(input.reason)}`);
   }
+  if (
+    input.version !== undefined &&
+    (!Number.isInteger(input.version) || input.version < 1)
+  ) {
+    throw new TypeError(`Invalid procedure retirement version: ${String(input.version)}`);
+  }
   const rows = readScopeProcedures(engine, input.scopeId);
   const knownIds = distinctProcedureIds(rows);
   const activeIds = knownIds.filter(
-    (id) => engine.getProcedureRestartPersistence(id).activeAfterRestart,
+    (id) =>
+      engine.getProcedureRestartPersistence(id, undefined, input.scopeId)
+        .activeAfterRestart,
   );
   let targets: string[];
   if (input.procedureId !== undefined) {
@@ -173,32 +183,37 @@ export function triggerProcedureRetirementOnChange(
   const retiredIds: string[] = [];
   for (const procedureId of targets) {
     if (retiredIds.includes(procedureId)) continue;
-    const version = latestVersionFor(rows, procedureId) ?? 0;
+    const version = input.version ?? latestVersionFor(rows, procedureId) ?? 0;
     const event: RetirementTriggerEvent = {
       eventId: retirementEventId(input, procedureId, version),
       procedureId,
+      scopeId: input.scopeId,
       kind,
       recordedAtMs: input.triggeredAt,
+      ...(input.version !== undefined || version >= 1 ? { version } : {}),
       ...(input.sourceId !== undefined ? { sourceId: input.sourceId } : {}),
     };
-    engine.recordProcedureRetirementEvent(event, signer);
+    engine.recordProcedureRetirementEvent(event, signer, input.scopeId);
     retiredIds.push(procedureId);
   }
   if (targets.length === 0 && input.procedureId === undefined && input.sourceId !== undefined) {
     engine.recordProcedureRetirementEvent(
       {
         eventId: `p95-retirement:${input.scopeId}:scope:${input.reason}:src=${input.sourceId}`,
+        scopeId: input.scopeId,
         sourceId: input.sourceId,
         kind,
         recordedAtMs: input.triggeredAt,
       },
       signer,
+      input.scopeId,
     );
   }
   const retainedIds = knownIds.filter(
     (id) =>
       !retiredIds.includes(id) &&
-      engine.getProcedureRestartPersistence(id).activeAfterRestart,
+      engine.getProcedureRestartPersistence(id, undefined, input.scopeId)
+        .activeAfterRestart,
   );
   return { retiredIds, retainedIds };
 }

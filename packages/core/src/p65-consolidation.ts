@@ -26,6 +26,11 @@
  */
 
 import { isNearDuplicateParaphrase } from "./conflict-paraphrase.ts";
+import {
+  buildQuantityClaim,
+  compareQuantityClaims,
+  type QuantityRelation,
+} from "./quantity-conflict.ts";
 import { canonicalize, sha256Hex } from "./crypto.ts";
 import type { Standing } from "./types.ts";
 
@@ -321,6 +326,24 @@ function sameStringList(left: readonly string[], right: readonly string[]): bool
  * polarity/quantity tokens must agree exactly; then either the shared
  * paraphrase gate or a bounded content-token containment check decides.
  */
+function quantityRelationForValues(leftValue: string, rightValue: string): QuantityRelation {
+  return compareQuantityClaims(
+    buildQuantityClaim({ text: String(leftValue ?? "") }),
+    buildQuantityClaim({ text: String(rightValue ?? "") }),
+  );
+}
+
+function observationWindowsOverlap(
+  left: { validAt?: number; invalidAt?: number },
+  right: { validAt?: number; invalidAt?: number },
+): boolean {
+  const leftStart = left.validAt ?? Number.NEGATIVE_INFINITY;
+  const leftEnd = left.invalidAt ?? Number.POSITIVE_INFINITY;
+  const rightStart = right.validAt ?? Number.NEGATIVE_INFINITY;
+  const rightEnd = right.invalidAt ?? Number.POSITIVE_INFINITY;
+  return Math.max(leftStart, rightStart) < Math.min(leftEnd, rightEnd);
+}
+
 function isNearDuplicateObservationValue(
   leftValue: string,
   leftNormalized: string,
@@ -328,6 +351,10 @@ function isNearDuplicateObservationValue(
   rightNormalized: string,
 ): boolean {
   if (leftNormalized === rightNormalized) return true;
+
+  const quantityRelation = quantityRelationForValues(leftValue, rightValue);
+  if (quantityRelation === "equivalent" || quantityRelation === "compatible") return true;
+  if (quantityRelation === "contested" || quantityRelation === "gap") return false;
 
   const leftTokens = valueWordTokens(leftNormalized);
   const rightTokens = valueWordTokens(rightNormalized);
@@ -368,6 +395,11 @@ interface ConflictComparable {
 
 function valuesConflict(left: ConflictComparable, right: ConflictComparable): boolean {
   if (left.normalizedValue === right.normalizedValue) return false;
+  const quantityRelation = quantityRelationForValues(left.value, right.value);
+  if (quantityRelation === "gap" || quantityRelation === "equivalent" || quantityRelation === "compatible") {
+    return false;
+  }
+  if (quantityRelation === "contested") return true;
   return !isNearDuplicateObservationValue(
     left.value,
     left.normalizedValue,
@@ -1237,6 +1269,7 @@ export function consolidateObservationsDeterministic(
         const right = members[rightIndex];
         if (right === undefined) continue;
         if (!valuesConflict(left, right)) continue;
+        if (!observationWindowsOverlap(left, right)) continue;
 
         const sameAuthority = singleAuthorityEquals(left, right);
         const leftTime = validTimestamp(left);

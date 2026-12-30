@@ -208,9 +208,106 @@ export function resolveRuntimeBinary(execPath?: string): RuntimeBinaryResolution
 /**
  * Absolute path of the CLI entrypoint (`bin.ts`) that ships next to this file.
  * Resolved from `import.meta.url`, so the unit keeps working from any cwd.
+ * In a source checkout this is `src/bin.ts`; in a packed npm tarball the CLI
+ * bundle is emitted as `dist/cortex.js` (or `dist/bin.js` for an unbundled
+ * build), so probe the sibling candidates instead of assuming `bin.ts`.
  */
 export function defaultCliEntrypoint(): string {
+  const candidates = ["./bin.ts", "./bin.js", "./cortex.js"] as const;
+  for (const candidate of candidates) {
+    const path = fileURLToPath(new URL(candidate, import.meta.url));
+    if (existsSync(path)) return path;
+  }
   return fileURLToPath(new URL("./bin.ts", import.meta.url));
+}
+
+export interface CliEntrypointResolution {
+  cliEntrypoint: string;
+  valid: boolean;
+  reason?: string;
+}
+
+function probeCliEntrypointDir(dir: string): string | undefined {
+  for (const name of ["bin.ts", "bin.js", "cortex.js", "dist/cortex.js", "dist/bin.js"]) {
+    const candidate = resolve(dir, name);
+    try {
+      if (statSync(candidate).isFile()) return candidate;
+    } catch {
+      /* try next candidate */
+    }
+  }
+  return undefined;
+}
+
+/**
+ * Resolve and validate the CLI entrypoint that a service unit will execute.
+ * Accepts a directory, an explicit file path, or `{ baseDir, packageRoot }`.
+ * Fails closed with `invalid_request` when no existing regular file is found.
+ */
+export function resolveCliEntrypoint(
+  input?: string | { baseDir?: string; packageRoot?: string; cliEntrypoint?: string },
+): string {
+  if (typeof input === "string" && input.trim().length > 0) {
+    const raw = input.trim();
+    assertNoControlCharacters(raw, "cliEntrypoint");
+    const resolved = resolve(raw);
+    try {
+      const stats = statSync(resolved);
+      if (stats.isFile()) return resolved;
+      if (stats.isDirectory()) {
+        const probed = probeCliEntrypointDir(resolved);
+        if (probed !== undefined) return probed;
+      }
+    } catch {
+      /* probe directory/candidates below */
+    }
+    const sibling = probeCliEntrypointDir(dirname(resolved));
+    if (sibling !== undefined && /bin\.(?:ts|js)$|cortex\.js$/u.test(resolved)) {
+      return sibling;
+    }
+    throw new CortexError(
+      "invalid_request",
+      `cortex service install: CLI entrypoint ${resolved} does not exist or is not a regular file (expected the installed cortex CLI script)`,
+      { cliEntrypoint: resolved },
+    );
+  }
+  if (input !== undefined && typeof input === "object") {
+    const baseDir = input.baseDir?.trim();
+    const packageRoot = input.packageRoot?.trim();
+    const candidates: string[] = [];
+    if (baseDir) {
+      candidates.push(
+        resolve(baseDir, "bin.ts"),
+        resolve(baseDir, "bin.js"),
+        resolve(baseDir, "cortex.js"),
+      );
+    }
+    if (packageRoot) {
+      candidates.push(
+        resolve(packageRoot, "dist", "cortex.js"),
+        resolve(packageRoot, "dist", "bin.js"),
+        resolve(packageRoot, "dist", "bin.ts"),
+        resolve(packageRoot, "src", "bin.ts"),
+      );
+    }
+    if (input.cliEntrypoint) candidates.unshift(resolve(input.cliEntrypoint));
+    for (const candidate of candidates) {
+      try {
+        if (statSync(candidate).isFile()) return candidate;
+      } catch {
+        /* next */
+      }
+    }
+    const fallback = baseDir ?? packageRoot ?? defaultCliEntrypoint();
+    throw new CortexError(
+      "invalid_request",
+      `cortex service install: CLI entrypoint for ${fallback} does not exist (looked for bin.ts, bin.js, cortex.js)`,
+      { cliEntrypoint: fallback },
+    );
+  }
+  const fallback = defaultCliEntrypoint();
+  assertNoControlCharacters(fallback, "cliEntrypoint");
+  return resolveCliEntrypoint(fallback);
 }
 
 // ---------------------------------------------------------------------------
@@ -869,6 +966,7 @@ export async function installLaunchdService(
       { runtimePath: resolution.runtimePath },
     );
   }
+  const cliResolution = resolveCliEntrypoint(options.cliEntrypoint);
 
   const serviceName = normalizeLaunchdServiceName(options.serviceName);
   const label = launchdLabel(serviceName);
@@ -905,7 +1003,7 @@ export async function installLaunchdService(
 
   const renderOptions = {
     runtimePath: resolution.runtimePath,
-    cliEntrypoint: options.cliEntrypoint,
+    cliEntrypoint: cliResolution,
     dataDir,
     host: options.host,
     port: options.port,
@@ -1033,6 +1131,7 @@ export async function installUserService(
       { runtimePath: resolution.runtimePath },
     );
   }
+  const cliResolution = resolveCliEntrypoint(options.cliEntrypoint);
 
   const serviceName = normalizeServiceName(options.serviceName);
   const unitDir = resolveUnitDir(options.unitDir, "systemd");
@@ -1040,7 +1139,7 @@ export async function installUserService(
   const manualCommand = manualServiceCommand(serviceName);
   const unit = renderSystemdUserUnit({
     runtimePath: resolution.runtimePath,
-    cliEntrypoint: options.cliEntrypoint,
+    cliEntrypoint: cliResolution,
     dataDir: options.dataDir,
     host: options.host,
     port: options.port,

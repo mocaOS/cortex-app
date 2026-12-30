@@ -24,6 +24,7 @@ from cortex_memory import (  # noqa: E402
     validate_cortex_answer,
     validate_resolution,
 )
+from cortex_memory.fence import verify_canonical_fence  # noqa: E402
 from cortex_memory.integrations.openai_agents import build_context_block  # noqa: E402
 
 __all__ = [
@@ -111,6 +112,8 @@ def _observe_fence(wire: Any) -> dict[str, Any]:
     rendered = build_context_block(wire)
     if not isinstance(rendered, str):
         raise ValueError("fence renderer returned a non-string result")
+    if rendered != "" and not verify_canonical_fence(rendered)["ok"]:
+        return {"ok": False, "code": "fence_not_single"}
     return {"ok": True, "rendered": rendered}
 
 

@@ -7,6 +7,44 @@ All notable changes to Cortex are documented here, organized by date.
 
 ---
 
+## December 30, 2026 (v2.3.6)
+
+**Release [`v2.3.6`](https://github.com/mocaOS/cortex-app/releases/tag/v2.3.6)** — tightens live correctness, evidence-grounded answers, scale and memory accounting, host installation and packaging, with broad TypeScript and Python parity across the whole stack:
+
+### Live correctness, evidence integrity & recovery
+
+- **Byte-exact quotes and OCR provenance:** evidence citations now resolve to exact half-open UTF-8 byte spans across repeated text, overlapping occurrences, multiple parents and document page/row or media locators; extraction provenance is preserved when parsers fall back (including mixed PDF and standalone image OCR), and media erasure retains only the already-signed non-payload descriptor needed to verify the audit chain while removing bytes, captions, URIs, derived text and keys — verified after reopen, sync and restore without SQL repair.
+- **Calendar-aware time and request clocks:** local wall times round-trip through all candidate zone offsets, DST folds and nonexistent times require explicit offsets or clarification, calendar-day boundaries follow the first real local instant (including 23/25-hour days and midnight shifts), and occurrence windows `[start, end)` are evaluated against one bound request clock independent of validity and recording cutoffs.
+- **Durable progress and restore barriers:** sync transports, encrypted stores and the Git feeder advance cursors only through the last durably applied effect — unreadable files, partial listings and missing objects keep retryable gaps instead of skipping ahead. Backups restore into a private generation, validate manifests, signed history and active targets against the current scope and grant ledger before switching, and keep the last safe generation on refusal (including `force` restores and older archives).
+- **Belief, quantity and alias semantics:** supersession now accepts adjacent validity boundaries (`invalidAt === validAt`), exact-rational quantity comparisons cover declared prefixes, ranges, inequalities and polarity for the same subject/attribute/context, and alias bridges are same-scope, time-valid and evidence-rooted with deterministic tie handling.
+
+### Finalizer budgets, exact quantity parity & answer grounding
+
+- **One strict visible-token budget:** the recall finalizer now applies a single shared budget over fenced context, items, omission receipts and explanation metadata, withholding incomplete optional groups and reporting exact used-token accounting instead of allowing post-fit re-attachment to exceed the combined limit, with a prefix-safe fast path and no extra runtime work.
+- **Cross-language quantity and tokenizer parity:** TypeScript and the zero-dependency Python SDK share exact-rational quantity parsing/comparison across 91 conformance vectors (prefixes, inequalities, ranges, polarity) plus pinned UTF-8 token counting, canonical fence rendering and omission-receipt parity, exercised by both runtimes from the same frozen bytes.
+- **Grounded answer sessions and host continuity:** answer planning, source validation and grounding helpers are aligned between TypeScript and Python (`cortex/answer@1`) with targeted follow-ups, at most one optional composition, distinct proof-set tracking, deadline/cancellation propagation, and explicit stopping reasons; Pi and Hermes handle session continuity, pre-compress checkpoints and fail-closed handoff consistently.
+
+### Scale honesty, vector memory & distributed convergence
+
+- **Honest scale verification and real-reader churn audits:** scale verification now derives post-churn visibility from live independent reader queries (catching stale deleted or superseded hits), enforces strict `<= 1.25x` start and churn latency ratios without the previous small-baseline `+10 ms` allowance, separates preview-level `fastPreviewOk` from full-contract `fitClaim` (always `false` when the paced window is below contract), and stabilizes fast-mode measurements without relaxing any threshold.
+- **Accurate vector replay telemetry and slab accounting:** vector change-log replay now reports every fallback rebuild and full reload accurately (`fallbackRebuilds`, `fullReloads`, replay attempts and rejected rows), while `VectorSlabAccountant` reserves peak transient bytes before both doubled-capacity growth and large compaction copies, refusing fail-closed when a cap would be exceeded and releasing reservations cleanly.
+- **Encrypted sync convergence and atomic cursors:** pull processing imports tombstones before live records, verifies receipts and invalidates derived projections before committing cursors in one staged acknowledgment, so mid-pull transport/import failures leave cursors unadvanced and replaying older pre-tombstone segments after reopen never resurrects forgotten evidence or dependent beliefs.
+- **Multi-tenant hub isolation and audit attribution:** hub routes reject unauthorized scopes with a generic non-disclosing `scope_forbidden` error (no ID, count or existence leakage), scope replica registration/listing, API-key administration and erasure request IDs to their tenant, and attribute audit-chain entries precisely per scope and caller.
+
+### Host setup, explicit write grants, browser review & packaging
+
+- **Surgical multi-host installers and legacy cleanup:** Claude Code `PreToolUse` hook removal (when disabling the pre-action guard or uninstalling) now strips only Cortex hooks at the individual hook level inside mixed groups while preserving unrelated user hooks, matchers and settings; all host installers use atomic temp-file writes with two-phase validation, refuse malformed JSON/TOML configs without altering user bytes, and `cortex doctor` / `cortex uninstall` detect and clean legacy or partial installations across Claude Code, OpenCode, OpenClaw, Pi, Hermes and Codex.
+- **Opt-in explicit grants for Pi and Hermes:** added `requireGrant` / `require_grant` (default off) so mutating memory calls fail closed with a structured `insufficient_grant` error and zero writes when the grant is missing, expired, revoked or scoped incorrectly, while valid `RecipientGrant` calls succeed and existing default behavior remains unchanged.
+- **Browser review and cross-client interoperability:** the `/ui` Inspector fixes stale cross-scope state (conflict receipts, tombstones, verify summaries and health rendering), exposes review/forget actions with receipts, and is covered by live headless Chromium CDP positive and negative tests including origin/auth checks. REST `/v1/assert` accepts canonical `{evidence_id, quote}` citations, MCP forget invalidates scope projection caches like REST, and the Python local client treats `401/403` discovery responses as an auth-locked existing daemon instead of starting a competing one; an end-to-end CLI + MCP + Python shared-daemon interop suite covers record, verified quote recall, belief assertion, forget and zero stale reads.
+- **Installed packaging smoke and fail-closed qualification:** the release smoke gate now starts an installed CLI daemon, records and verifies a quote, stops and reopens the daemon, confirms the same verified quote and provenance, forgets the record, checks zero stale hits across a second reopen and validates the audit chain. Qualification verifiers fail closed on artifact SHA-256 drift, `.pyc`/cache leaks, empty/missing verdicts, strict product-freeze boundaries and deterministic canonical `qualify.json` output.
+
+### Internal modularity & honest scope limits
+
+- **Engine modularization with zero public API drift:** the core engine was reduced by additional internal seams (visibility, retrieval legs, page projection, withdrawal planning, work transitions, finalizer budget, vector hydration, sync bundles, alias bridges, belief conflicts, subject mentions and audit integrity) while keeping `@mocaos/cortex-core` public declarations byte-identical (`223/223` `.d.ts` files).
+- **Honest scope limits:** Rust (`native/cortexd`) remains uncompiled and source-reviewed only; container runtime evidence uses Podman CLI only (no Docker runtime claimed); external datasets, live LLM reader/judge, third-party host utility benchmarks, and dedicated 30-minute / 60k / 352k stress hardware remain unmeasured/unclaimed, and preview-level scale results are separated from full-contract `fitClaim` claims.
+
+---
+
 ## December 28, 2026 (v2.3.5)
 
 **Release [`v2.3.5`](https://github.com/mocaOS/cortex-app/releases/tag/v2.3.5)** — adds consent-gated continuous learning with recoverable work orders, maintained questions and living pages, uniform recall read restrictions across REST/CLI/MCP/TypeScript/Python, an opt-in live learning worker, and an app-only Coolify Compose variant:

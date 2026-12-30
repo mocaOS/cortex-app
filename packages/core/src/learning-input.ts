@@ -6,6 +6,7 @@
  * Non-final turns stay valid so callers can stop at a partial stream.
  */
 
+import { encodeUtf8 } from "./utf8-spans.ts";
 import { CortexError } from "./types.ts";
 
 export const LEARNING_MAX_BATCH_EVENTS = 32;
@@ -36,7 +37,6 @@ export interface LearningBatch {
   events: LearningTurn[];
 }
 
-const encoder = new TextEncoder();
 
 function invalid(field: string, message: string): CortexError {
   return new CortexError("learning.invalid_envelope", `${field}: ${message}`, {
@@ -124,7 +124,7 @@ export function validateLearningBatch(input: unknown): LearningBatch {
   let bytes = 0;
   for (let index = 0; index < rawEvents.length; index += 1) {
     const turn = normalizeTurn(rawEvents[index], index);
-    bytes += encoder.encode(turn.content).length;
+    bytes += encodeUtf8(turn.content).length;
     if (bytes > LEARNING_MAX_BATCH_BYTES) {
       throw invalid("events", `admitted content exceeds ${LEARNING_MAX_BATCH_BYTES} UTF-8 bytes`);
     }

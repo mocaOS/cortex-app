@@ -66,3 +66,101 @@ class Resolution(TypedDict, total=False):
     missing: List[str]
     conclusion: ResolutionConclusion
     instruction: bool
+
+
+# ---------------------------------------------------------------------------
+# Wave 105 cited answer session shapes (camelCase wire mirror)
+# ---------------------------------------------------------------------------
+
+from typing import Literal  # noqa: E402
+
+
+class AnswerSourceLocator(TypedDict, total=False):
+    unit: Literal["utf8_byte"]
+    start: int
+    end: int
+
+
+class AnswerSourceRef(TypedDict, total=False):
+    ref: str
+    scopeId: str
+    evidenceId: str
+    revision: str
+    quote: str
+    locator: AnswerSourceLocator
+    validAt: float
+    recordedAt: float
+    sourceUri: str
+    contentHash: str
+
+
+class AnswerClaim(TypedDict):
+    text: str
+    support: List[str]
+
+
+class AnswerCalls(TypedDict):
+    recall: int
+    composition: int
+
+
+AnswerOutcome = Literal["supported", "partial", "clarify", "contested", "unknown"]
+AnswerStopReason = Literal[
+    "covered",
+    "repeated_support",
+    "missing_authority",
+    "contested",
+    "no_gain",
+    "deadline",
+    "cancelled",
+    "budget_exhausted",
+    "unsupported_capability",
+    "invalid_generation",
+]
+
+
+class CortexAnswer(TypedDict, total=False):
+    schema: str
+    instruction: bool
+    outcome: AnswerOutcome
+    stop: AnswerStopReason
+    claims: List[AnswerClaim]
+    sources: List[AnswerSourceRef]
+    missing: List[str]
+    calls: AnswerCalls
+    clarification: str
+    alternatives: List[AnswerClaim]
+
+
+class AnswerPlanStep(TypedDict):
+    query: str
+    missingFact: str
+
+
+class AnswerPlannerState(TypedDict, total=False):
+    query: str
+    missing: List[str]
+    seenSupportIds: Any
+    prevSupportDigest: Optional[str]
+    currentSupportDigest: str
+    followUpsUsed: int
+    maxFollowUps: int
+    deadlineMs: float
+    nowMs: float
+    aborted: bool
+
+
+class AnswerReaderInput(TypedDict, total=False):
+    query: str
+    sources: List[AnswerSourceRef]
+    missing: List[str]
+    signal: Any
+
+
+class AnswerReaderResult(TypedDict, total=False):
+    claims: List[AnswerClaim]
+    outcome: AnswerOutcome
+    missing: List[str]
+    alternatives: List[AnswerClaim]
+    clarification: str
+    sources: List[AnswerSourceRef]

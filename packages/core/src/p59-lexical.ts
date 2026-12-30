@@ -113,27 +113,27 @@ const KNOWN_FILE_EXTENSIONS: ReadonlySet<string> = new Set([
 ]);
 
 const TRANSLIT_UMLAUTS: Readonly<Record<string, string>> = {
-  ä: "ae",
-  ö: "oe",
-  ü: "ue",
-  ß: "ss",
-  æ: "ae",
-  œ: "oe",
-  ø: "o",
-  đ: "d",
-  ł: "l",
+  "ä": "ae",
+  "ö": "oe",
+  "ü": "ue",
+  "ß": "ss",
+  "æ": "ae",
+  "œ": "oe",
+  "ø": "o",
+  "đ": "d",
+  "ł": "l",
 };
 
 const SIMPLE_UMLAUTS: Readonly<Record<string, string>> = {
-  ä: "a",
-  ö: "o",
-  ü: "u",
-  ß: "ss",
-  æ: "a",
-  œ: "o",
-  ø: "o",
-  đ: "d",
-  ł: "l",
+  "ä": "a",
+  "ö": "o",
+  "ü": "u",
+  "ß": "ss",
+  "æ": "a",
+  "œ": "o",
+  "ø": "o",
+  "đ": "d",
+  "ł": "l",
 };
 
 function transliterateGerman(text: string): string {

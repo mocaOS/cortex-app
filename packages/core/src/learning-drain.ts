@@ -11,6 +11,16 @@
  * model-free local embeddings.
  */
 import { canonicalize } from "./crypto.ts";
+import { ensureSchemaOnce, schemaObjectsPresent } from "./sqlite.ts";
+import {
+  MAX_RETRY_LINK_DEPTH,
+  boundedDrainLimit,
+  decideDrainFailureDisposition,
+  isSameClaimSnapshot,
+  isTransientLearningFailure,
+  normalizeFailureCode,
+  retryParentEligible,
+} from "./internal/work-transition-seam.ts";
 import type { CortexEngine } from "./engine.ts";
 import { requireLearningPurpose } from "./learning-admission.ts";
 import { buildLearningCandidate } from "./learning-group.ts";
@@ -46,36 +56,22 @@ const REFRESH_KIND = "learning.refresh_question";
 const CONSOLIDATE_KIND = "learning.consolidate";
 const DEFAULT_PRIVATE_SCOPE_ID = "scope:private";
 const DRAIN_LEASE_MS = 30_000;
-const MAX_RETRY_LINK_DEPTH = 32;
-const SAFE_CODE = /^[A-Za-z0-9._:-]{1,80}$/u;
 
 function errorCode(error: unknown): string {
   const raw =
     error instanceof CortexError
       ? error.code
       : (error as { code?: unknown } | null)?.code;
-  return typeof raw === "string" && SAFE_CODE.test(raw) ? raw : "learning.drain_failed";
+  return normalizeFailureCode(raw);
 }
 
 function isTransientFailure(error: unknown): boolean {
-  if (error !== null && typeof error === "object" && (error as { retryable?: unknown }).retryable === true) {
-    return true;
-  }
-  const code = errorCode(error);
-  if (
-    code === "work_order.stale_lease" ||
-    code === "question.stale_preview" ||
-    code === "SQLITE_BUSY" ||
-    code === "SQLITE_LOCKED" ||
-    code === "SQLITE_PROTOCOL" ||
-    code === "SQLITE_IOERR"
-  ) {
-    return true;
-  }
-  const message = error instanceof Error ? error.message : String(error);
-  return /SQLITE_(?:BUSY|LOCKED|PROTOCOL|IOERR)|database is (?:locked|busy)|busy_timeout|timed?\s*out|temporar(?:y|ily)|ECONNRESET|ETIMEDOUT/iu.test(
-    message,
-  );
+  return isTransientLearningFailure({
+    code: errorCode(error),
+    message: error instanceof Error ? error.message : String(error),
+    retryableFlag:
+      error !== null && typeof error === "object" && (error as { retryable?: unknown }).retryable === true,
+  });
 }
 
 function throwIfAborted(signal: AbortSignal | undefined): void {
@@ -115,28 +111,43 @@ function assertClaimCurrent(
   if (!current) {
     throw new CortexError("work_order.not_found", `work order ${claimed.id} not found`);
   }
-  if (current.scopeId !== scopeId || current.kind !== claimed.kind) {
+  const claimCheck = isSameClaimSnapshot({
+    claimed: {
+      scopeId,
+      kind: claimed.kind,
+      generation: claimed.generation,
+      attempt: claimed.attempt,
+      inputRevision: snapshot.inputRevision,
+      operationCanonical: snapshot.operation,
+    },
+    current: {
+      scopeId: current.scopeId,
+      kind: current.kind,
+      generation: current.generation,
+      attempt: current.attempt,
+      inputRevision: current.inputRevision,
+      operationCanonical: canonicalize(current.operation),
+    },
+  });
+  if (!claimCheck.fresh && claimCheck.reason === "scope_or_kind") {
     throw new CortexError("work_order.stale_lease", "work order changed during publication", {
       workOrderId: claimed.id,
     });
   }
   requireCurrentLease(current, signer.principalId, engine.now(), claimed.generation);
-  if (
-    (current.generation ?? 0) !== (claimed.generation ?? 0) ||
-    (current.attempt ?? 0) !== (claimed.attempt ?? 0)
-  ) {
+  if (!claimCheck.fresh && claimCheck.reason === "claim_changed") {
     throw new CortexError("work_order.stale_lease", "work order claim changed during publication", {
       workOrderId: claimed.id,
       generation: claimed.generation ?? 0,
       attempt: claimed.attempt ?? 0,
     });
   }
-  if ((current.inputRevision ?? null) !== snapshot.inputRevision) {
+  if (!claimCheck.fresh && claimCheck.reason === "input_revision") {
     throw new CortexError("work_order.stale_lease", "work order input revision changed during publication", {
       workOrderId: claimed.id,
     });
   }
-  if (canonicalize(current.operation) !== snapshot.operation) {
+  if (!claimCheck.fresh && claimCheck.reason === "operation") {
     throw new CortexError("work_order.stale_lease", "work order operation changed during publication", {
       workOrderId: claimed.id,
     });
@@ -320,18 +331,20 @@ function requireConsolidationRoot(
     }
     const parent = engine.getWorkOrder(retryOf);
     if (
-      !parent ||
-      parent.scopeId !== scopeId ||
-      parent.kind !== CONSOLIDATE_KIND ||
-      parent.status !== "failed" ||
-      parent.createdBy !== current.createdBy
+      !retryParentEligible({
+        present: parent !== undefined && parent !== null,
+        sameScope: parent?.scopeId === scopeId,
+        kindMatches: parent?.kind === CONSOLIDATE_KIND,
+        statusFailed: parent?.status === "failed",
+        sameCreator: parent?.createdBy === current.createdBy,
+      })
     ) {
       throw new CortexError("learning.promotion_mismatch", "linked retry parent is not a terminal intent", {
         workOrderId: current.id,
         retryOf,
       });
     }
-    current = parent;
+    current = parent!;
   }
   throw new CortexError("learning.promotion_mismatch", "retry linkage is too deep", {
     workOrderId: claimed.id,
@@ -446,20 +459,20 @@ function prepareQuestionPreview(
   return { revision: refreshed.revision, changed: refreshed.changed };
 }
 
+const LEARNING_DRAIN_STATE_TABLE = "learning_drain_state";
+const LEARNING_DRAIN_STATE_DDL = `CREATE TABLE IF NOT EXISTS learning_drain_state (
+  scope_id TEXT PRIMARY KEY,
+  last_successful_drain_ms INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL
+)`;
+
 function recordDrainProgress(engine: CortexEngine, scopeId: string, now: number): void {
-  const table = engine.writeGateway.get<{ name: string }>(
-    "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'learning_drain_state'",
-    [],
+  ensureSchemaOnce(
+    engine.db,
+    "learning-drain:state",
+    () => schemaObjectsPresent(engine.db, [LEARNING_DRAIN_STATE_TABLE]),
+    () => engine.writeGateway.run(LEARNING_DRAIN_STATE_DDL),
   );
-  if (!table) {
-    engine.writeGateway.run(
-      `CREATE TABLE IF NOT EXISTS learning_drain_state (
-         scope_id TEXT PRIMARY KEY,
-         last_successful_drain_ms INTEGER NOT NULL,
-         updated_at INTEGER NOT NULL
-       )`,
-    );
-  }
   engine.writeGateway.run(
     `INSERT INTO learning_drain_state (scope_id, last_successful_drain_ms, updated_at)
      VALUES (?, ?, ?)
@@ -493,12 +506,13 @@ export async function drainLearningIntents(
   if (stored.publicKeyPem !== signer.publicKeyPem) {
     throw new CortexError("principal.key_mismatch", "signer public key does not match registry");
   }
-  const bounded = Math.min(MAX_DRAIN, Math.trunc(limit));
+  const bounded = boundedDrainLimit(limit);
   const result: LearningDrainResult = {
     scopeId, limit: bounded, processed: 0, completed: [], skipped: 0,
     refreshed: [], proposed: 0, failed: [],
   };
   const candidates = listLearningWorkOrders(engine, scopeId, bounded);
+  if (candidates.length === 0) return result;
 
   for (const candidate of candidates) {
     if (signal?.aborted) break;
@@ -616,7 +630,11 @@ export async function drainLearningIntents(
       }
     } catch (error) {
       const code = errorCode(error);
-      if (signal?.aborted || code === "work_order.aborted") {
+      const disposition = decideDrainFailureDisposition({
+        aborted: Boolean(signal?.aborted),
+        code,
+      });
+      if (disposition === "release_skip") {
         try {
           engine.releaseWorkOrder(claimed.id, signer, claimed.generation);
         } catch {

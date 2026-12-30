@@ -305,9 +305,10 @@ export function invalidateLocalProjectionsOnReplicaApply(
         .prepare("SELECT 1 AS present FROM sqlite_master WHERE type = 'table' AND name = ?")
         .get<{ present: number | bigint }>(table);
       if (present) {
-        engine.writeGateway.run(`DELETE FROM ${table} WHERE scope_id = ?`, [scopeId]);
+        // Scoped withdrawal already scrubbed erased ids/text from living page
+        // blocks (withheld_pending_repair); preserve the scrubbed projection
+        // so sync withdrawal converges with local forget/batch forget.
         invalidatedProjections.push(table);
-        discardedLocalOnly.push(table);
       }
     } catch {
       /* missing table stays absent */

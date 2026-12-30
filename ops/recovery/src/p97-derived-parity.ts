@@ -23,6 +23,32 @@ export const LEARNING_PARITY_TABLES = [
   "p81_procedure_retirements",
 ] as const;
 
+export interface RestoreLedgerTombstone {
+  id?: string;
+  scopeId: string;
+  valueHash: string;
+  targetId?: string | null;
+  reason?: string;
+  signedBy?: string;
+  signature?: string;
+  createdAt?: number;
+  seq?: number;
+}
+
+export interface RestoredActiveRecord {
+  scopeId: string;
+  id: string;
+  /** Normalized scoped value identity (evidence content or claim+content). */
+  normalizedValueHash?: string;
+  /**
+   * Every normalized value identity this active record can be tombstoned
+   * under. Beliefs carry both their claim+content key and their plain content
+   * key so a value-only tombstone over the belief text still matches.
+   */
+  normalizedValueHashes?: readonly string[];
+  kind?: "evidence" | "belief" | string;
+}
+
 export interface DerivedRestoreParityOptions {
   /** Derived cache/projection tables whose counts may change across rebuild. */
   disposableTables?: readonly string[];
@@ -30,6 +56,10 @@ export interface DerivedRestoreParityOptions {
   laterTombstoneIds?: readonly string[];
   /** Record ids active in the restored snapshot. */
   restoredActiveIds?: readonly string[];
+  /** Structured current deletion ledger (scoped target ids + value hashes). */
+  currentTombstones?: readonly RestoreLedgerTombstone[];
+  /** Structured restored active records with normalized scoped identities. */
+  restoredActiveRecords?: readonly RestoredActiveRecord[];
 }
 
 export interface DerivedRestoreParityResult {
@@ -86,10 +116,39 @@ export function verifyDerivedRestoreParity(
       ),
     ),
   ].sort();
-  const activeTombstones = laterTombstones.filter((id) => activeIds.has(id));
+  const resurrectedSet = new Set(laterTombstones.filter((id) => activeIds.has(id)));
+  const structuredTombstones = options.currentTombstones ?? [];
+  const structuredActive = options.restoredActiveRecords ?? [];
+  if (structuredTombstones.length > 0 && structuredActive.length > 0) {
+    for (const tombstone of structuredTombstones) {
+      if (!tombstone || typeof tombstone.scopeId !== "string" || typeof tombstone.valueHash !== "string") {
+        continue;
+      }
+      const targetId = typeof tombstone.targetId === "string" && tombstone.targetId.length > 0
+        ? tombstone.targetId
+        : undefined;
+      for (const active of structuredActive) {
+        if (!active || active.scopeId !== tombstone.scopeId) continue;
+        const targetMatch = targetId !== undefined && active.id === targetId;
+        const activeHashes = [
+          ...(typeof active.normalizedValueHash === "string"
+            ? [active.normalizedValueHash]
+            : []),
+          ...(active.normalizedValueHashes ?? []),
+        ];
+        const valueMatch = activeHashes.some(
+          (hash) => hash.length > 0 && hash === tombstone.valueHash,
+        );
+        if (targetMatch || valueMatch) {
+          const key = tombstone.id ?? targetId ?? tombstone.valueHash;
+          resurrectedSet.add(key);
+        }
+      }
+    }
+  }
   // A later tombstone that is active after restore is a resurrection: the
   // exact sorted intersection of later tombstone ids and restored active ids.
-  const resurrectedTombstones = activeTombstones;
+  const resurrectedTombstones = [...resurrectedSet].sort();
 
   return {
     ok: mismatches.length === 0 && resurrectedTombstones.length === 0,

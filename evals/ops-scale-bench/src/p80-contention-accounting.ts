@@ -8,6 +8,46 @@
 
 export const P80_CONTENTION_SCHEMA = "cortex/p80-contention@1" as const;
 
+export const CONTENTION_TIMING_BUCKETS = [
+  "statement",
+  "lockWait",
+  "wal",
+  "build",
+  "search",
+  "queue",
+] as const;
+
+export interface ContentionTimingObservation {
+  statementMs: number;
+  lockWaitMs: number;
+  walMs: number;
+  buildMs: number;
+  searchMs: number;
+  queueMs: number;
+}
+
+export function emptyContentionTimings(): ContentionTimingObservation {
+  return { statementMs: 0, lockWaitMs: 0, walMs: 0, buildMs: 0, searchMs: 0, queueMs: 0 };
+}
+
+export function normalizeContentionTimings(
+  input: Partial<ContentionTimingObservation>,
+): { timings: ContentionTimingObservation; invalidBuckets: string[] } {
+  const timings = emptyContentionTimings();
+  const invalidBuckets: string[] = [];
+  for (const bucket of CONTENTION_TIMING_BUCKETS) {
+    const key = `${bucket}Ms` as keyof ContentionTimingObservation;
+    const raw = input[key];
+    if (raw === undefined) continue;
+    if (typeof raw === "number" && Number.isFinite(raw) && raw >= 0) {
+      timings[key] = Number(raw.toFixed(3));
+    } else {
+      invalidBuckets.push(bucket);
+    }
+  }
+  return { timings, invalidBuckets };
+}
+
 export interface ContentionLoadObservation {
   offeredArrivals: number;
   completedOk: number;
@@ -18,6 +58,7 @@ export interface ContentionLoadObservation {
   acceptedWrites: number;
   retainedIndependentFacts: number;
   runP95Ms: readonly number[];
+  timings?: Partial<ContentionTimingObservation>;
 }
 
 export interface ContentionAccountingReport {
@@ -29,6 +70,7 @@ export interface ContentionAccountingReport {
   runStabilityRatio: number;
   stabilityPassed: boolean;
   reasons: string[];
+  timings?: ContentionTimingObservation;
 }
 
 const MIN_STABLE_RUNS = 5;
@@ -75,12 +117,20 @@ export function summarizeContentionAccounting(
   if (obs.timedOut !== 0) reasons.push("timeouts_observed");
   if (obs.errored !== 0) reasons.push("errors_observed");
 
+  let timings: ContentionTimingObservation | undefined;
+  if (obs.timings !== undefined) {
+    const normalized = normalizeContentionTimings(obs.timings);
+    timings = normalized.timings;
+    if (normalized.invalidBuckets.length > 0) reasons.push("invalid_timings");
+  }
+
   const ok =
     lostArrivalsCount === 0 &&
     lostWritesCount === 0 &&
     stabilityPassed &&
     obs.timedOut === 0 &&
-    obs.errored === 0;
+    obs.errored === 0 &&
+    !reasons.includes("invalid_timings");
 
   return {
     schema: P80_CONTENTION_SCHEMA,
@@ -91,5 +141,6 @@ export function summarizeContentionAccounting(
     runStabilityRatio,
     stabilityPassed,
     reasons,
+    ...(timings !== undefined ? { timings } : {}),
   };
 }

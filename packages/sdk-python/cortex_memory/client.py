@@ -108,7 +108,7 @@ __all__ = [
 ]
 
 #: Bumped in lockstep with the daemon it was cut against.
-SDK_VERSION = "2.3.5"
+SDK_VERSION = "2.3.6"
 
 DEFAULT_BASE_URL = "http://127.0.0.1:8787"
 DEFAULT_SCOPE_ID = "scope:private"
@@ -748,11 +748,17 @@ _ANSWER_MAX_SAFE_INTEGER = 2**53 - 1
 
 
 def _answer_nonneg_int(value: Any) -> bool:
-    return (
-        isinstance(value, int)
-        and not isinstance(value, bool)
-        and 0 <= value <= _ANSWER_MAX_SAFE_INTEGER
-    )
+    if isinstance(value, bool):
+        return False
+    if isinstance(value, int):
+        return 0 <= value <= _ANSWER_MAX_SAFE_INTEGER
+    if isinstance(value, float):
+        return (
+            math.isfinite(value)
+            and value.is_integer()
+            and 0 <= value <= _ANSWER_MAX_SAFE_INTEGER
+        )
+    return False
 
 
 def _answer_number(value: Any) -> bool:
@@ -834,6 +840,13 @@ def _validate_answer_claim(
     return str(resolved_text) if resolved_text is not None else None
 
 
+def _call_answer_recall(recall: Any, query: str, opts: Dict[str, Any]) -> Any:
+    try:
+        return recall(query, opts)
+    except TypeError:
+        return recall(query)
+
+
 def validate_cortex_answer(answer: Any) -> Dict[str, Any]:
     """Runtime structural validation mirroring TS ``validateCortexAnswer``.
 
@@ -857,9 +870,11 @@ def validate_cortex_answer(answer: Any) -> Dict[str, Any]:
         errors.append("stop_invalid")
     source_refs: "set[str]" = set()
     sources = answer.get("sources")
+    source_count = 0
     if not isinstance(sources, list):
         errors.append("sources_not_array")
     else:
+        source_count = len(sources)
         for index, entry in enumerate(sources):
             ref = _validate_answer_source(entry, index, errors)
             if ref is None:
@@ -869,10 +884,12 @@ def validate_cortex_answer(answer: Any) -> Dict[str, Any]:
             source_refs.add(ref)
     used_refs: "set[str]" = set()
     claim_texts: "list[str]" = []
+    claim_count = 0
     claims = answer.get("claims")
     if not isinstance(claims, list):
         errors.append("claims_not_array")
     else:
+        claim_count = len(claims)
         for index, entry in enumerate(claims):
             text = _validate_answer_claim(
                 entry, f"claim_{index}", source_refs, used_refs, errors
@@ -880,6 +897,8 @@ def validate_cortex_answer(answer: Any) -> Dict[str, Any]:
             if text is not None:
                 claim_texts.append(text)
     alternative_count = 0
+    alternative_texts: "set[str]" = set()
+    alternative_support_refs: "set[str]" = set()
     if "alternatives" in answer:
         alternatives = answer.get("alternatives")
         if not isinstance(alternatives, list):
@@ -892,6 +911,11 @@ def validate_cortex_answer(answer: Any) -> Dict[str, Any]:
                 )
                 if text is not None:
                     claim_texts.append(text)
+                    alternative_texts.add(" ".join(text.split()).lower())
+                if isinstance(entry, Mapping) and isinstance(entry.get("support"), list):
+                    for ref in entry.get("support"):
+                        if isinstance(ref, str) and ref:
+                            alternative_support_refs.add(ref)
     for ref in source_refs:
         if ref not in used_refs:
             errors.append(f"source_ref_unreferenced:{ref}")
@@ -905,10 +929,22 @@ def validate_cortex_answer(answer: Any) -> Dict[str, Any]:
             errors.append("missing_entry_invalid")
     if outcome == "supported" and missing_count > 0:
         errors.append("supported_missing_not_empty")
+    if outcome == "supported" and claim_count == 0:
+        errors.append("supported_requires_claim")
+    if outcome == "supported" and source_count == 0:
+        errors.append("supported_requires_source")
     if outcome == "partial" and missing_count == 0:
         errors.append("partial_missing_required")
     if outcome == "contested" and alternative_count < 2:
         errors.append("contested_requires_two_alternatives")
+    if outcome == "contested" and alternative_count >= 2 and len(alternative_texts) < 2:
+        errors.append("contested_alternatives_not_distinct")
+    if (
+        outcome == "contested"
+        and alternative_count >= 2
+        and len(alternative_support_refs) < 2
+    ):
+        errors.append("contested_alternatives_need_distinct_support")
     if outcome != "contested" and alternative_count > 0:
         errors.append("alternatives_not_allowed")
     if missing_count > 0 and any(
@@ -2191,12 +2227,48 @@ class CortexClient:
             body["metadata"] = _dict(metadata)
         return self._request("POST", "/v1/record", body)
 
+    @staticmethod
+    def _normalize_assert_quotes(
+        quotes: Optional[Sequence[Any]],
+    ) -> List[Any]:
+        if quotes is None:
+            return []
+        if isinstance(quotes, str):
+            quotes = [quotes]
+        normalized: List[Any] = []
+        for item in quotes:
+            if isinstance(item, str):
+                normalized.append(item)
+                continue
+            if isinstance(item, Mapping):
+                quote = item.get("quote")
+                evidence_id = item.get("evidence_id", item.get("evidenceId"))
+                if not isinstance(quote, str) or not quote:
+                    raise CortexError(
+                        "canonical quote requires non-empty quote",
+                        code="invalid_request",
+                    )
+                if not isinstance(evidence_id, str) or not evidence_id.strip():
+                    raise CortexError(
+                        "canonical quote requires evidence_id",
+                        code="invalid_request",
+                    )
+                normalized.append(
+                    {"evidence_id": evidence_id.strip(), "quote": quote}
+                )
+                continue
+            raise CortexError(
+                "quotes must be strings or {evidence_id, quote} objects",
+                code="invalid_request",
+            )
+        return normalized
+
     def assert_belief(
         self,
         claim_key: str,
         content: str,
         derived_from: Optional[Sequence[str]] = None,
-        quotes: Optional[Sequence[str]] = None,
+        quotes: Optional[Sequence[Any]] = None,
         *,
         scope_id: Optional[str] = None,
         scope: Optional[str] = None,
@@ -2215,7 +2287,7 @@ class CortexClient:
             "claim_key": key,
             "content": text,
             "derived_from": [str(item) for item in (derived_from or [])],
-            "quotes": [str(item) for item in (quotes or [])],
+            "quotes": self._normalize_assert_quotes(quotes),
         }
         stamp = _timestamp(valid_at)
         if stamp is not None:
@@ -2223,6 +2295,49 @@ class CortexClient:
         if _clean_id(operation):
             body["operation"] = _clean_id(operation)
         return self._request("POST", "/v1/assert", body)
+
+    def answer_session(
+        self,
+        query: str,
+        *,
+        max_tokens: Optional[int] = None,
+        deadline_ms: Optional[float] = None,
+        signal: Any = None,
+        reader: Optional[Any] = None,
+        now: Optional[Any] = None,
+        recall: Optional[Any] = None,
+        **recall_options: Any,
+    ) -> Dict[str, Any]:
+        """Run the bounded cited answer session over this client's recall."""
+        from .answer_session import run_answer_session
+
+        def default_recall(recall_query: str, opts: Optional[Mapping[str, Any]] = None) -> Any:
+            options = dict(opts or {})
+            kwargs: Dict[str, Any] = dict(recall_options)
+            token_budget = options.get("maxTokens")
+            if token_budget is not None:
+                kwargs["max_tokens"] = token_budget
+            return self.recall(recall_query, **kwargs)
+
+        if recall is not None:
+            if not callable(recall):
+                raise CortexError("recall must be callable", code="invalid_options")
+
+            def custom_recall(recall_query: str, opts: Optional[Mapping[str, Any]] = None) -> Any:
+                return _call_answer_recall(recall, recall_query, dict(opts or {}))
+
+            callback = custom_recall
+        else:
+            callback = default_recall
+        return run_answer_session(
+            query,
+            callback,
+            max_tokens=max_tokens,
+            deadline_ms=deadline_ms,
+            signal=signal,
+            reader=reader,
+            now=now,
+        )
 
     def recall(
         self,

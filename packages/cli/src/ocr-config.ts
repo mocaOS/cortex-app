@@ -164,8 +164,18 @@ const SAFE_PDF_OCR_METADATA_KEYS = [
   "ocrSource",
   "ocrModel",
   "ocrProfile",
+  "ocrEndpointModel",
+  "ocrEndpointProfile",
   "ocrDpi",
   "ocrPages",
+  "ocrPageSources",
+  "ocrEngine",
+  "ocrEndpointPages",
+  "ocrLocalPages",
+  "ocrLocalEngine",
+  "ocrLocalModel",
+  "ocrFallbackReason",
+  "ocrProvenance",
   "nativeTextPages",
 ] as const;
 

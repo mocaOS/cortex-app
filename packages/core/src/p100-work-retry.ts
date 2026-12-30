@@ -17,6 +17,11 @@
 
 import { canonicalize, sha256Hex } from "./crypto.ts";
 import type { CortexEngine } from "./engine.ts";
+import {
+  decideRetryEligibility,
+  isRetrySuccessorMatch,
+  retrySuccessorOperation,
+} from "./internal/work-transition-seam.ts";
 import { CortexError } from "./types.ts";
 import type { PrincipalKeypair, WorkOrder } from "./types.ts";
 
@@ -55,12 +60,28 @@ function successorMatches(
   operation: Record<string, unknown>,
   creator: string,
 ): boolean {
-  if (existing.scopeId !== parent.scopeId) return false;
-  if (existing.kind !== parent.kind) return false;
-  if (existing.createdBy !== creator) return false;
-  if (existing.inputRevision !== parent.inputRevision) return false;
-  if (canonicalize(existing.operation) !== canonicalize(operation)) return false;
-  return existing.operation.retryOf === parent.id;
+  return isRetrySuccessorMatch({
+    existing: {
+      scopeId: existing.scopeId,
+      kind: existing.kind,
+      createdBy: existing.createdBy,
+      ...(existing.inputRevision !== undefined
+        ? { inputRevision: existing.inputRevision }
+        : {}),
+      operationCanonical: canonicalize(existing.operation),
+      retryOf: existing.operation.retryOf,
+    },
+    parent: {
+      id: parent.id,
+      scopeId: parent.scopeId,
+      kind: parent.kind,
+      ...(parent.inputRevision !== undefined
+        ? { inputRevision: parent.inputRevision }
+        : {}),
+    },
+    operationCanonical: canonicalize(operation),
+    creator,
+  });
 }
 
 export function retryWorkOrder(
@@ -82,14 +103,19 @@ export function retryWorkOrder(
 
   return engine.writeGateway.transaction(() => {
     const parent = requireOrder(engine, workOrderId);
-    if (parent.createdBy !== signer.principalId) {
+    const eligibility = decideRetryEligibility({
+      parentStatus: parent.status,
+      parentCreatedBy: parent.createdBy,
+      signerId: signer.principalId,
+    });
+    if (!eligibility.eligible && eligibility.code === "work_order.not_creator") {
       throw new CortexError(
         "work_order.not_creator",
         "only the original creator may retry a work order",
         { workOrderId, createdBy: parent.createdBy, signer: signer.principalId },
       );
     }
-    if (parent.status !== "failed") {
+    if (!eligibility.eligible && eligibility.code === "work_order.not_failed") {
       throw new CortexError(
         "work_order.not_failed",
         `work order ${workOrderId} is not terminal failed`,
@@ -97,11 +123,7 @@ export function retryWorkOrder(
       );
     }
 
-    const baseOperation =
-      parent.operation && typeof parent.operation === "object" && !Array.isArray(parent.operation)
-        ? parent.operation
-        : {};
-    const operation: Record<string, unknown> = { ...baseOperation, retryOf: parent.id };
+    const operation = retrySuccessorOperation(parent.operation, parent.id);
     const successorId = retrySuccessorId(parent.id);
 
     const existing = engine.getWorkOrder(successorId);

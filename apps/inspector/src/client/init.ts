@@ -8,6 +8,7 @@ export const CLIENT_INIT = `
     bindSignOut();
     bindGlobalJobBar();
     bindJobsHistory();
+    bindQuestions();
     bindTabs();
     bindDialog();
     bindDocuments();

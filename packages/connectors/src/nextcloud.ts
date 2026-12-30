@@ -715,7 +715,11 @@ async function propfindFolder(
 async function walkFolders(
   context: RequestContext,
   options: WalkOptions,
-): Promise<{ files: WalkedFile[]; truncated: boolean }> {
+): Promise<{
+  files: WalkedFile[];
+  truncated: boolean;
+  uncertaintyReason?: "max_files" | "max_folders" | "max_depth" | "folder_failure" | "request_timeout";
+}> {
   const files: WalkedFile[] = [];
   const queue: Array<{ path: string; depth: number }> = options.folders.map((path) => ({
     path,
@@ -723,6 +727,13 @@ async function walkFolders(
   }));
   const visited = new Set<string>();
   let truncated = false;
+  let uncertaintyReason:
+    | "max_files"
+    | "max_folders"
+    | "max_depth"
+    | "folder_failure"
+    | "request_timeout"
+    | undefined;
 
   while (queue.length > 0) {
     if (options.signal.aborted) throw aborted();
@@ -731,20 +742,40 @@ async function walkFolders(
     if (visited.has(next.path)) continue;
     if (visited.size >= MAX_WALK_FOLDERS) {
       truncated = true;
+      uncertaintyReason = "max_folders";
       break;
     }
     visited.add(next.path);
     if (next.depth > MAX_WALK_DEPTH) {
       truncated = true;
+      uncertaintyReason = uncertaintyReason ?? "max_depth";
       continue;
     }
 
-    const outcome = await propfindFolder(context, options, next.path, "1");
+    let outcome: HttpOutcome;
+    try {
+      outcome = await propfindFolder(context, options, next.path, "1");
+    } catch (error) {
+      if (options.signal.aborted) throw aborted();
+      const message = error instanceof Error ? error.message : String(error);
+      truncated = true;
+      uncertaintyReason =
+        uncertaintyReason ??
+        (/timeout|timed out|abort/i.test(message) ? "request_timeout" : "folder_failure");
+      continue;
+    }
     // A folder that vanished (or was never shared) simply contributes nothing;
     // any files tracked under it are then retracted by the sweep.
     if (outcome.status === 404) continue;
     if (outcome.status >= 400) {
-      throw failure(`Nextcloud WebDAV listing failed. ${statusMessage(outcome.status)}`);
+      // A partial folder failure degrades to an explicit partial enumeration
+      // instead of aborting the whole sync (except credential rejection).
+      if (outcome.status === 401 || outcome.status === 403) {
+        throw failure(`Nextcloud WebDAV listing failed. ${statusMessage(outcome.status)}`);
+      }
+      truncated = true;
+      uncertaintyReason = uncertaintyReason ?? "folder_failure";
+      continue;
     }
 
     for (const resource of parseMultiStatus(outcome.text, options.username)) {
@@ -758,6 +789,7 @@ async function walkFolders(
       if (!matchesExtensions(resource.relPath, options.extensions)) continue;
       if (files.length >= options.maxFiles) {
         truncated = true;
+        uncertaintyReason = uncertaintyReason ?? "max_files";
         break;
       }
       const file: WalkedFile = { relPath: resource.relPath, folder: folderOf(resource.relPath) };
@@ -771,7 +803,11 @@ async function walkFolders(
   }
 
   files.sort((left, right) => left.relPath.localeCompare(right.relPath));
-  return { files, truncated };
+  return {
+    files,
+    truncated,
+    ...(uncertaintyReason !== undefined ? { uncertaintyReason } : {}),
+  };
 }
 
 async function downloadFile(
@@ -880,8 +916,26 @@ async function* fetchNextcloudDelta(
 
   const prior = decodeCursorState(cursor.cursor);
   const nextState: NextcloudCursorState = { version: CURSOR_VERSION, fingerprints: {} };
-  const { files, truncated } = await walkFolders(context, walkOptions);
+  let walk: Awaited<ReturnType<typeof walkFolders>>;
+  try {
+    walk = await walkFolders(context, walkOptions);
+  } catch (error) {
+    if (signal.aborted) throw aborted();
+    const message = error instanceof Error ? error.message : String(error);
+    if (/\b40[13]\b|unauthorized|denied|invalid (?:api )?token|app password/i.test(message)) {
+      throw error;
+    }
+    walk = {
+      files: [],
+      truncated: true,
+      uncertaintyReason: /timeout|timed out|abort/i.test(message)
+        ? "request_timeout"
+        : "folder_failure",
+    };
+  }
+  const { files, truncated, uncertaintyReason } = walk;
   const seen = new Set<string>();
+  const emittedPaths = new Set<string>();
 
   for (const file of files) {
     if (signal.aborted) throw aborted();
@@ -957,6 +1011,7 @@ async function* fetchNextcloudDelta(
     if (validAt !== undefined) doc.validAt = validAt;
 
     nextState.fingerprints[file.relPath] = fingerprint ?? `sha:${contentHash}`;
+    emittedPaths.add(file.relPath);
     yield { kind: "upsert", doc };
   }
 
@@ -973,11 +1028,39 @@ async function* fetchNextcloudDelta(
         sourceUri: `nextcloud://${host}/${username}/${externalId}`,
       };
     }
+    const observedItems = [...seen]
+      .filter((relPath) => !emittedPaths.has(relPath))
+      .map((relPath) => ({
+        externalId: relPath,
+        sourceUri: `nextcloud://${host}/${username}/${relPath}`,
+        contentHash: cursor.itemHashes[relPath],
+      }))
+      .filter((item): item is { externalId: string; sourceUri: string; contentHash: string } =>
+        typeof item.contentHash === "string" && item.contentHash.length > 0,
+      );
+    yield {
+      kind: "sweep",
+      sweepStatus: "complete",
+      truncated: false,
+      enumerationComplete: true,
+      partialSweep: false,
+      ...(observedItems.length > 0 ? { observedItems } : {}),
+    };
   } else {
     // Incomplete walk: keep every known fingerprint so nothing is forgotten.
     for (const [relPath, fingerprint] of Object.entries(prior.fingerprints)) {
       if (nextState.fingerprints[relPath] === undefined) nextState.fingerprints[relPath] = fingerprint;
     }
+    // Explicitly signal partial enumeration so unseen prior items are never
+    // withdrawn and downstream freshness metadata says partial_sweep.
+    yield {
+      kind: "sweep",
+      sweepStatus: "partial",
+      truncated: true,
+      enumerationComplete: false,
+      partialSweep: true,
+      uncertaintyReason: uncertaintyReason ?? "truncated_walk",
+    };
   }
 
   cursor.cursor = encodeCursorState(nextState);

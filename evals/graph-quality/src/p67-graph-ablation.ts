@@ -35,7 +35,18 @@
  * scored under the same six arms.
  */
 
-import { packRecallItems } from "@mocaos/cortex-core";
+import {
+  packRecallItems,
+  traverseTypedActiveInScopeGraph,
+  type BoundedTraversalReport,
+  type TypedGraphEdge,
+} from "@mocaos/cortex-core";
+import {
+  SOURCE_BOUND_TRAVERSAL_SCHEMA,
+  verifySourceBoundTraversalTrace,
+  type SourceBoundTraversalTrace,
+  type TraversalTraceVerification,
+} from "./p78-engine-ablation.ts";
 
 import {
   mulberry32,
@@ -147,6 +158,10 @@ export interface GraphAblationTaskOutcome {
   ndcg10: number;
   completePackedSupport: number;
   latencyMs: number;
+  traversalTrace: SourceBoundTraversalTrace;
+  traversalVerified: boolean;
+  decisiveBridgeEdgeIds: readonly string[];
+  traversalReasons: readonly string[];
 }
 
 export interface GraphAblationFamilySummary {
@@ -461,6 +476,120 @@ function validateCorpus(corpus: GraphAblationCorpus): void {
 
 function undirectedEdgeKey(source: string, target: string): string {
   return source < target ? `${source}\u0000${target}` : `${target}\u0000${source}`;
+}
+
+/** Canonical source-bound edge id for a corpus edge. */
+export function sourceBoundEdgeId(edge: GraphAblationEdge): string {
+  return `${edge.source}->${edge.target}:${edge.predicate}`;
+}
+
+/**
+ * Derive the decisive bridge edge ids from the task's consecutive required
+ * support pairs and the corpus edges (source-bound, independent of the
+ * asserted `edge.bridge` flag).
+ */
+export function deriveDecisiveBridgeEdgeIds(
+  corpus: GraphAblationCorpus,
+  task: GraphAblationTask,
+): string[] {
+  const required = task.requiredSupportIds;
+  if (required.length < 2) return [];
+  const out: string[] = [];
+  for (let index = 0; index < required.length - 1; index += 1) {
+    const from = required[index]!;
+    const to = required[index + 1]!;
+    const edge = corpus.edges.find(
+      (candidate) =>
+        (candidate.source === from && candidate.target === to) ||
+        (candidate.source === to && candidate.target === from),
+    );
+    if (edge === undefined) continue;
+    const id = sourceBoundEdgeId(edge);
+    if (!out.includes(id)) out.push(id);
+  }
+  return out;
+}
+
+/**
+ * Produce a real source-bound traversal trace by calling the core bounded
+ * typed graph traversal over the arm's source-bound edges.
+ */
+export function buildSourceBoundTraversalTrace(
+  arm: GraphAblationArm,
+  task: GraphAblationTask,
+  corpus: GraphAblationCorpus,
+  armEdges: readonly GraphAblationEdge[],
+  anchors: readonly string[],
+  finalSupportIds: readonly string[],
+  decisiveBridgeEdgeIds: readonly string[],
+): SourceBoundTraversalTrace {
+  const sourceDocumentIds = corpus.documents.map((doc) => doc.id);
+  const decisiveSet = new Set(decisiveBridgeEdgeIds);
+  const typedEdges: TypedGraphEdge[] = [];
+  for (const edge of armEdges) {
+    const id = sourceBoundEdgeId(edge);
+    const common = {
+      id,
+      scopeId: corpus.id,
+      predicate: edge.predicate,
+      active: true,
+      evidenceId: edge.source,
+      ...(decisiveSet.has(id) ? { isBridge: true } : {}),
+    } satisfies Omit<TypedGraphEdge, "from" | "to">;
+    typedEdges.push({ ...common, from: edge.source, to: edge.target });
+    typedEdges.push({ ...common, from: edge.target, to: edge.source });
+  }
+  let report: BoundedTraversalReport;
+  try {
+    report = traverseTypedActiveInScopeGraph({
+      startNodes: anchors,
+      targetNodes:
+        task.requiredSupportIds.length > 1
+          ? [task.requiredSupportIds[task.requiredSupportIds.length - 1]!]
+          : [...task.requiredSupportIds],
+      scopeId: corpus.id,
+      edges: typedEdges,
+      caps: {
+        maxHops: MAX_GRAPH_HOPS,
+        maxFanout: 8,
+        maxPaths: 32,
+        deadlineMs: Number.MAX_SAFE_INTEGER,
+      },
+      nowMs: () => 0,
+    });
+  } catch {
+    report = {
+      schema: "cortex/p78-bounded-traversal@1",
+      paths: [],
+      deadlineHit: false,
+      visitedStates: 0,
+      rejectedOutOfScopeEdges: 0,
+      rejectedInactiveEdges: 0,
+      elapsedMs: 0,
+    };
+  }
+  const edges = armEdges.map((edge) => ({
+    edgeId: sourceBoundEdgeId(edge),
+    sourceId: edge.source,
+    targetId: edge.target,
+    predicate: edge.predicate,
+  }));
+  const paths = report.paths.map((path) => ({
+    nodes: [...path.nodes],
+    edgeIds: [...path.edgeIds],
+    predicates: [...path.predicates],
+  }));
+  return {
+    schema: SOURCE_BOUND_TRAVERSAL_SCHEMA,
+    engine: "cortex_bounded_traversal",
+    queryId: task.id,
+    arm,
+    sourceDocumentIds,
+    edges,
+    paths,
+    decisiveBridgeEdgeIds: [...decisiveBridgeEdgeIds],
+    finalSupportIds: [...finalSupportIds],
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -1039,6 +1168,7 @@ function buildArmGraphState(
   arm: GraphAblationArm,
   graphOnEdges: readonly GraphAblationEdge[],
   seed: number,
+  decisiveBridgeEdgeIdsForCorpus: ReadonlySet<string> = new Set(),
 ): ArmGraphState | undefined {
   if (arm === "lexical_only" || arm === "hybrid_graph_off") return undefined;
   if (arm === "graph_on") {
@@ -1049,7 +1179,10 @@ function buildArmGraphState(
     return { edges, adjacency: buildAdjacency(edges) };
   }
   if (arm === "removed_bridge_edges") {
-    const edges = graphOnEdges.filter((edge) => !edge.bridge);
+    const edges = graphOnEdges.filter(
+      (edge) =>
+        !decisiveBridgeEdgeIdsForCorpus.has(sourceBoundEdgeId(edge)),
+    );
     return { edges, adjacency: buildAdjacency(edges) };
   }
   return {
@@ -1084,12 +1217,11 @@ function scoreArmTask(
     return rankByScore(scores.hybrid, pool);
   }
   if (!graphState) return rankByScore(scores.hybrid);
-  const pool = buildCandidatePool(
-    prepared,
-    scores.hybrid,
-    anchors,
-    graphState.adjacency,
-  );
+  let pool = sharedTruePool?.get(task.id);
+  if (!pool) {
+    pool = buildCandidatePool(prepared, scores.hybrid, anchors, trueAdjacency);
+    sharedTruePool?.set(task.id, pool);
+  }
   const graphScores = chainGraphScores(
     prepared,
     scores.hybrid,
@@ -1331,6 +1463,7 @@ function buildComparison(
 
 function evaluateGate(
   comparisonsById: ReadonlyMap<string, GraphAblationComparison>,
+  outcomes: readonly GraphAblationTaskOutcome[] = [],
 ): GraphAblationGateResult {
   const checks: GraphAblationGateCheck[] = [];
   const addCheck = (check: GraphAblationGateCheck): void => {
@@ -1465,6 +1598,59 @@ function evaluateGate(
     });
   }
 
+  const multiHopGraphOn = outcomes.filter(
+    (outcome) => outcome.arm === "graph_on" && outcome.family === "multi_hop",
+  );
+  let verifiedMultiHop = 0;
+  for (const outcome of multiHopGraphOn) {
+    const trace = outcome.traversalTrace;
+    const traceValid =
+      trace !== undefined &&
+      trace.paths.length > 0 &&
+      trace.decisiveBridgeEdgeIds.length > 0 &&
+      trace.decisiveBridgeEdgeIds.every((edgeId) =>
+        trace.edges.some((edge) => edge.edgeId === edgeId),
+      );
+    const endpointsInFinal = trace?.edges
+      ? (() => {
+          const finalSupport = new Set(trace.finalSupportIds ?? []);
+          const paths = trace.paths ?? [];
+          return trace.decisiveBridgeEdgeIds.every((bridgeId) => {
+            const edge = trace.edges.find((entry) => entry.edgeId === bridgeId);
+            if (edge === undefined) return false;
+            const path = paths.find((entry) => entry.edgeIds.includes(bridgeId));
+            if (path === undefined) return false;
+            const nodes = new Set(path.nodes);
+            return (
+              nodes.has(edge.sourceId) &&
+              nodes.has(edge.targetId) &&
+              finalSupport.has(edge.sourceId) &&
+              finalSupport.has(edge.targetId)
+            );
+          });
+        })()
+      : false;
+    if (outcome.traversalVerified === true && traceValid && endpointsInFinal) {
+      verifiedMultiHop += 1;
+    }
+  }
+  const traversalPassed =
+    multiHopGraphOn.length > 0 && verifiedMultiHop === multiHopGraphOn.length;
+  const traversalObserved =
+    multiHopGraphOn.length === 0 ? 0 : verifiedMultiHop / multiHopGraphOn.length;
+  addCheck({
+    id: "graph_on_source_bound_traversal_verified",
+    description:
+      "unseen multi-hop AllSupport@5: graph_on rows carry a non-empty source-bound traversal trace crossing decisive bridges with both endpoints in path and final support",
+    passed: traversalPassed,
+    observed: traversalObserved,
+    threshold: 1,
+    ci95Delta: [traversalObserved, traversalObserved],
+    reason: traversalPassed
+      ? `${verifiedMultiHop}/${multiHopGraphOn.length} multi-hop graph_on rows verified source-bound traversal endpoints`
+      : `empty_or_missing_source_bound_bridge_trace (${verifiedMultiHop}/${multiHopGraphOn.length})`,
+  });
+
   const failedChecks = checks.filter((check) => !check.passed).map((check) => check.id);
   return {
     passed: failedChecks.length === 0,
@@ -1503,13 +1689,27 @@ export function evaluateGraphAblationCorpus(
   const quotesById = buildQuotesById(corpus, prepared);
   const graphOnEdges = [...corpus.edges];
   const trueAdjacency = buildAdjacency(graphOnEdges);
+  const decisiveByTask = new Map<string, readonly string[]>();
+  for (const task of corpus.tasks) {
+    decisiveByTask.set(task.id, deriveDecisiveBridgeEdgeIds(corpus, task));
+  }
+  const decisiveBridgeEdgeIdsForCorpus = new Set<string>();
+  for (const ids of decisiveByTask.values()) {
+    for (const id of ids) decisiveBridgeEdgeIdsForCorpus.add(id);
+  }
+  const sourceDocumentIds = new Set(corpus.documents.map((doc) => doc.id));
+  const sharedTruePool = new Map<string, Set<string>>();
 
   const armSummaries: GraphAblationArmSummary[] = [];
   const armsByArm = new Map<GraphAblationArm, GraphAblationArmSummary>();
+  const allOutcomes: GraphAblationTaskOutcome[] = [];
   for (const arm of GRAPH_ABLATION_ARMS) {
-    const graphState = buildArmGraphState(arm, graphOnEdges, edgeShuffleSeed);
-    const sharedTruePool =
-      arm === "same_pool_pointwise" ? new Map<string, Set<string>>() : undefined;
+    const graphState = buildArmGraphState(
+      arm,
+      graphOnEdges,
+      edgeShuffleSeed,
+      decisiveBridgeEdgeIdsForCorpus,
+    );
     const outcomes: GraphAblationTaskOutcome[] = [];
     for (const task of corpus.tasks) {
       const startedTask = performance.now();
@@ -1527,7 +1727,37 @@ export function evaluateGraphAblationCorpus(
       );
       const top5 = new Set(ranking.slice(0, 5));
       const required = task.requiredSupportIds;
-      const allSupport5 =
+      const decisiveBridgeEdgeIds = decisiveByTask.get(task.id) ?? [];
+      const armEdges = graphState?.edges ?? [];
+      const traversalTrace = buildSourceBoundTraversalTrace(
+        arm,
+        task,
+        corpus,
+        armEdges,
+        arm === "lexical_only" || arm === "hybrid_graph_off"
+          ? []
+          : anchors,
+        ranking.slice(0, 5),
+        decisiveBridgeEdgeIds,
+      );
+      const isGraphedArm =
+        arm === "graph_on" ||
+        arm === "shuffled_edges" ||
+        arm === "removed_bridge_edges";
+      const verification: TraversalTraceVerification = verifySourceBoundTraversalTrace(
+        traversalTrace,
+        {
+          queryId: task.id,
+          arm,
+          isSingleHop: task.family === "single_hop",
+          requiresDecisiveBridge:
+            isGraphedArm && task.family === "multi_hop" && decisiveBridgeEdgeIds.length > 0,
+          sourceDocumentIds,
+          decisiveBridgeEdgeIds,
+          finalSupportIds: ranking.slice(0, 5),
+        },
+      );
+      let allSupport5 =
         required.length > 0 && required.every((id) => top5.has(id)) ? 1 : 0;
       const uniqueHits = new Set(
         ranking.slice(0, 5).filter((id) => required.includes(id)),
@@ -1536,7 +1766,7 @@ export function evaluateGraphAblationCorpus(
         required.length > 0 ? uniqueHits.size / required.length : 0;
       const relevance = effectiveRelevance(task);
       const ndcg10 = ndcgAtK(ranking, relevance, 10);
-      const completePackedSupport = packedSupportComplete(
+      let completePackedSupport = packedSupportComplete(
         task,
         ranking,
         prepared,
@@ -1545,8 +1775,12 @@ export function evaluateGraphAblationCorpus(
       )
         ? 1
         : 0;
+      if (isGraphedArm && task.family === "multi_hop" && !verification.valid) {
+        allSupport5 = 0;
+        completePackedSupport = 0;
+      }
       const latencyMs = performance.now() - startedTask;
-      outcomes.push({
+      const outcome: GraphAblationTaskOutcome = {
         taskId: task.id,
         arm,
         family: task.family,
@@ -1558,7 +1792,13 @@ export function evaluateGraphAblationCorpus(
         ndcg10,
         completePackedSupport,
         latencyMs,
-      });
+        traversalTrace,
+        traversalVerified: verification.valid,
+        decisiveBridgeEdgeIds,
+        traversalReasons: verification.reasons,
+      };
+      outcomes.push(outcome);
+      allOutcomes.push(outcome);
     }
     const summary = summarizeArm(arm, outcomes);
     armSummaries.push(summary);
@@ -1572,7 +1812,7 @@ export function evaluateGraphAblationCorpus(
   const comparisonsById = new Map(
     comparisons.map((comparison) => [comparison.id, comparison]),
   );
-  const gate = evaluateGate(comparisonsById);
+  const gate = evaluateGate(comparisonsById, allOutcomes);
 
   const hopDepthCounts: Record<string, number> = {};
   for (const task of corpus.tasks) {

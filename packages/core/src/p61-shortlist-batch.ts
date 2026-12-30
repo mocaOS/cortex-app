@@ -25,6 +25,11 @@
 
 import { sha256Hex } from "./crypto.ts";
 import { popcount32, quantizeBinary } from "./embedder.ts";
+import type {
+  VectorSlabAccountant,
+  VectorSlabCategory,
+  VectorSlabReservationToken,
+} from "./vector-slab-accountant.ts";
 import type { Reranker, RerankResult } from "./reranker.ts";
 import { ALL_SCOPES_WILDCARD, CortexError } from "./types.ts";
 
@@ -54,6 +59,49 @@ export function scopedVectorSlabBytes(dim: number, expectedCount: number): numbe
   const words = Math.ceil(safeDim / 32);
   // Float32 vectors + Uint32 binary bits + Float64 norms + Uint8 item types.
   return scopedVectorSlabCapacity(expectedCount) * (safeDim * 4 + words * 4 + 8 + 1);
+}
+
+export interface ScopedVectorSlabLayout {
+  capacity: number;
+  vectorSlab: number;
+  binarySlab: number;
+  normSqs: number;
+  itemTypes: number;
+  totalBytes: number;
+}
+
+/** Exact per-array byte layout for one initial scoped flat slab. */
+export function scopedVectorSlabLayout(dim: number, expectedCount: number): ScopedVectorSlabLayout {
+  const safeDim = Number.isFinite(dim) ? Math.max(0, Math.trunc(dim)) : 0;
+  const words = Math.ceil(safeDim / 32);
+  const capacity = scopedVectorSlabCapacity(expectedCount);
+  const vectorSlab = capacity * safeDim * 4;
+  const binarySlab = capacity * words * 4;
+  const normSqs = capacity * 8;
+  const itemTypes = capacity * 1;
+  return {
+    capacity,
+    vectorSlab,
+    binarySlab,
+    normSqs,
+    itemTypes,
+    totalBytes: vectorSlab + binarySlab + normSqs + itemTypes,
+  };
+}
+
+export class VectorSlabRefusedError extends Error {
+  constructor(message = "vector slab allocation refused by accountant") {
+    super(message);
+    this.name = "VectorSlabRefusedError";
+  }
+}
+
+export interface ScopedVectorSlabBudget {
+  accountant: VectorSlabAccountant;
+  scopeId: string;
+  category?: VectorSlabCategory;
+  /** Pre-reserved layout tokens owned by the caller (engine snapshot cache). */
+  tokens?: VectorSlabReservationToken[];
 }
 
 // ---------------------------------------------------------------------------
@@ -194,8 +242,17 @@ export class ScopedVectorIndex {
   private readonly buckets = new Map<string, IndexedVectorRecord[]>();
   private readonly flatSlabs = new Map<string, FlatVectorSlab>();
   private total = 0;
+  private slabAccountant?: VectorSlabAccountant;
+  private reservationTokens: VectorSlabReservationToken[] = [];
 
-  constructor(records: Iterable<ScopedVectorRecord> = []) {
+  constructor(
+    records: Iterable<ScopedVectorRecord> = [],
+    budget?: ScopedVectorSlabBudget,
+  ) {
+    if (budget?.accountant) {
+      this.slabAccountant = budget.accountant;
+      if (budget.tokens) this.reservationTokens = [...budget.tokens];
+    }
     const list = Array.isArray(records) ? records : [...records];
     if (list.length === 0) return;
     // Fast contiguous flat-slab allocation per scope when all records share one dimension.
@@ -216,18 +273,112 @@ export class ScopedVectorIndex {
         countsByScope.set(record.scopeId, (countsByScope.get(record.scopeId) ?? 0) + 1);
       }
       const words = Math.ceil(firstDim / 32);
-      for (const [scopeId, cap] of countsByScope) {
-        this.flatSlabs.set(scopeId, {
-          scopeId,
-          dim: firstDim,
-          words,
-          count: 0,
-          ids: new Array<string>(cap),
-          itemTypes: new Uint8Array(cap),
-          normSqs: new Float64Array(cap),
-          vectorSlab: new Float32Array(cap * firstDim),
-          binarySlab: new Uint32Array(cap * words),
-        });
+      const accountant = budget?.accountant;
+      if (accountant) {
+        const remainingTokens = new Set<VectorSlabReservationToken>(budget?.tokens ?? []);
+        const acquired: VectorSlabReservationToken[] = [];
+        const slabTokens = new Map<
+          string,
+          { float: VectorSlabReservationToken; aux: VectorSlabReservationToken }
+        >();
+        const claim = (
+          scopeId: string,
+          category: VectorSlabCategory,
+          bytes: number,
+        ): VectorSlabReservationToken | undefined => {
+          for (const token of remainingTokens) {
+            if (token.released) continue;
+            if (
+              token.category === category &&
+              (token.scopeId === scopeId || token.scopeId === null) &&
+              token.bytes === bytes
+            ) {
+              remainingTokens.delete(token);
+              return token;
+            }
+          }
+          return undefined;
+        };
+        try {
+          for (const [scopeId, cap] of countsByScope) {
+            const floatBytes = cap * firstDim * 4;
+            const auxBytes = cap * (words * 4 + 8 + 1);
+            let floatTok = claim(scopeId, "floatSnapshots", floatBytes);
+            let auxTok = claim(scopeId, "auxiliaryTypedArrays", auxBytes);
+            if (!floatTok || !auxTok) {
+              const reqs: Array<{
+                category: VectorSlabCategory;
+                bytes: number;
+                scopeId: string;
+                label: string;
+              }> = [];
+              if (!floatTok) {
+                reqs.push({
+                  category: "floatSnapshots",
+                  bytes: floatBytes,
+                  scopeId,
+                  label: "scoped-vector-index-float",
+                });
+              }
+              if (!auxTok) {
+                reqs.push({
+                  category: "auxiliaryTypedArrays",
+                  bytes: auxBytes,
+                  scopeId,
+                  label: "scoped-vector-index-aux",
+                });
+              }
+              const made = accountant.reserveMany(reqs);
+              if (!made) {
+                if (floatTok) remainingTokens.add(floatTok);
+                if (auxTok) remainingTokens.add(auxTok);
+                throw new VectorSlabRefusedError("scoped vector index reservation refused by accountant cap");
+              }
+              let cursor = 0;
+              if (!floatTok) floatTok = made[cursor++]!;
+              if (!auxTok) auxTok = made[cursor++]!;
+            }
+            acquired.push(floatTok, auxTok);
+            slabTokens.set(scopeId, { float: floatTok, aux: auxTok });
+          }
+          for (const [scopeId, cap] of countsByScope) {
+            const tokens = slabTokens.get(scopeId)!;
+            const slab: FlatVectorSlab = {
+              scopeId,
+              dim: firstDim,
+              words,
+              count: 0,
+              ids: new Array<string>(cap),
+              itemTypes: new Uint8Array(cap),
+              normSqs: new Float64Array(cap),
+              vectorSlab: new Float32Array(cap * firstDim),
+              binarySlab: new Uint32Array(cap * words),
+            };
+            accountant.bindBuffer(tokens.float, slab.vectorSlab.buffer);
+            accountant.bindBuffer(tokens.aux, slab.binarySlab.buffer);
+            this.flatSlabs.set(scopeId, slab);
+          }
+          this.reservationTokens = [...acquired, ...remainingTokens];
+        } catch (error) {
+          accountant.releaseMany(acquired);
+          accountant.releaseMany([...remainingTokens]);
+          this.reservationTokens = [];
+          throw error;
+        }
+      } else {
+        for (const [scopeId, cap] of countsByScope) {
+          this.flatSlabs.set(scopeId, {
+            scopeId,
+            dim: firstDim,
+            words,
+            count: 0,
+            ids: new Array<string>(cap),
+            itemTypes: new Uint8Array(cap),
+            normSqs: new Float64Array(cap),
+            vectorSlab: new Float32Array(cap * firstDim),
+            binarySlab: new Uint32Array(cap * words),
+          });
+        }
       }
       for (const record of list) {
         const slab = this.flatSlabs.get(record.scopeId)!;
@@ -248,6 +399,11 @@ export class ScopedVectorIndex {
       }
       return;
     }
+    if (budget?.accountant) {
+      throw new VectorSlabRefusedError(
+        "legacy non-uniform vector records require flat slab reservation",
+      );
+    }
     for (const record of list) this.add(record);
   }
 
@@ -260,101 +416,318 @@ export class ScopedVectorIndex {
     rows: Iterable<RawScopedVectorBlobRow>,
     dim: number,
     expectedCount = 256,
+    budget?: ScopedVectorSlabBudget,
   ): ScopedVectorIndex {
-    const index = new ScopedVectorIndex();
+    const index = new ScopedVectorIndex([], budget);
     if (!Number.isInteger(dim) || dim <= 0) return index;
     const words = Math.ceil(dim / 32);
     const minFloatBytes = dim * 4;
     const minBinaryBytes = words * 4;
     const initialCap = scopedVectorSlabCapacity(expectedCount);
-
-    const getOrGrowSlab = (scopeId: string): FlatVectorSlab => {
-      let slab = index.flatSlabs.get(scopeId);
-      if (!slab) {
-        slab = {
+    const accountant = budget?.accountant;
+    const unclaimedCallerTokens = new Set<VectorSlabReservationToken>(
+      budget?.tokens ?? [],
+    );
+    const slabTokens = new Map<
+      string,
+      { float: VectorSlabReservationToken; aux: VectorSlabReservationToken }
+    >();
+    const rebuildReservationTokens = (): void => {
+      if (!accountant) return;
+      const next: VectorSlabReservationToken[] = [];
+      for (const tokens of slabTokens.values()) {
+        next.push(tokens.float, tokens.aux);
+      }
+      for (const token of unclaimedCallerTokens) {
+        if (!token.released) next.push(token);
+      }
+      index.reservationTokens = next;
+    };
+    const claimInitialToken = (
+      scopeId: string,
+      category: VectorSlabCategory,
+      bytes: number,
+    ): VectorSlabReservationToken | undefined => {
+      for (const token of unclaimedCallerTokens) {
+        if (token.released) continue;
+        if (
+          token.category === category &&
+          (token.scopeId === scopeId || token.scopeId === null) &&
+          token.bytes === bytes
+        ) {
+          unclaimedCallerTokens.delete(token);
+          return token;
+        }
+      }
+      return undefined;
+    };
+    const reserveInitialLayout = (
+      scopeId: string,
+      cap: number,
+    ): { float: VectorSlabReservationToken; aux: VectorSlabReservationToken } => {
+      const floatBytes = cap * dim * 4;
+      const auxBytes = cap * (words * 4 + 8 + 1);
+      let floatTok = claimInitialToken(scopeId, "floatSnapshots", floatBytes);
+      let auxTok = claimInitialToken(scopeId, "auxiliaryTypedArrays", auxBytes);
+      if (!floatTok || !auxTok) {
+        const reqs: Array<{
+          category: VectorSlabCategory;
+          bytes: number;
+          scopeId: string;
+          label: string;
+        }> = [];
+        if (!floatTok) {
+          reqs.push({
+            category: "floatSnapshots",
+            bytes: floatBytes,
+            scopeId,
+            label: "scoped-vector-slab-initial-float",
+          });
+        }
+        if (!auxTok) {
+          reqs.push({
+            category: "auxiliaryTypedArrays",
+            bytes: auxBytes,
+            scopeId,
+            label: "scoped-vector-slab-initial-aux",
+          });
+        }
+        const made = accountant!.reserveMany(reqs);
+        if (!made) {
+          if (floatTok) unclaimedCallerTokens.add(floatTok);
+          if (auxTok) unclaimedCallerTokens.add(auxTok);
+          throw new VectorSlabRefusedError(
+            "vector slab initial allocation refused by accountant cap",
+          );
+        }
+        let cursor = 0;
+        if (!floatTok) floatTok = made[cursor++]!;
+        if (!auxTok) auxTok = made[cursor++]!;
+      }
+      return { float: floatTok, aux: auxTok };
+    };
+    const reserveTransientCopies = (
+      scopeId: string,
+      cap: number,
+      kind: "grow" | "trim",
+    ): { float: VectorSlabReservationToken; aux: VectorSlabReservationToken } => {
+      const floatBytes = cap * dim * 4;
+      const auxBytes = cap * (words * 4 + 8 + 1);
+      const made = accountant!.reserveMany([
+        {
+          category: "compactionCopies",
+          bytes: floatBytes,
           scopeId,
-          dim,
-          words,
-          count: 0,
-          ids: [],
-          itemTypes: new Uint8Array(initialCap),
-          normSqs: new Float64Array(initialCap),
-          vectorSlab: new Float32Array(initialCap * dim),
-          binarySlab: new Uint32Array(initialCap * words),
-        };
-        index.flatSlabs.set(scopeId, slab);
-        return slab;
+          label: `scoped-vector-slab-${kind}-float`,
+        },
+        {
+          category: "compactionCopies",
+          bytes: auxBytes,
+          scopeId,
+          label: `scoped-vector-slab-${kind}-aux`,
+        },
+      ]);
+      if (!made) {
+        throw new VectorSlabRefusedError(
+          `vector slab ${kind} allocation refused by accountant cap`,
+        );
       }
-      if (slab.count >= slab.itemTypes.length) {
-        const nextCap = Math.max(slab.itemTypes.length * 2, slab.count + 64);
-        const nextTypes = new Uint8Array(nextCap);
-        nextTypes.set(slab.itemTypes);
-        slab.itemTypes = nextTypes;
-
-        const nextNorms = new Float64Array(nextCap);
-        nextNorms.set(slab.normSqs);
-        slab.normSqs = nextNorms;
-
-        const nextVec = new Float32Array(nextCap * dim);
-        nextVec.set(slab.vectorSlab);
-        slab.vectorSlab = nextVec;
-
-        const nextBin = new Uint32Array(nextCap * words);
-        nextBin.set(slab.binarySlab);
-        slab.binarySlab = nextBin;
-      }
-      return slab;
+      return { float: made[0]!, aux: made[1]! };
     };
 
-    for (const row of rows) {
-      if (typeof row.id !== "string" || row.id.length === 0) continue;
-      if (typeof row.scopeId !== "string" || row.scopeId.length === 0) continue;
-      if (!(row.floatBytes instanceof Uint8Array) || row.floatBytes.byteLength < minFloatBytes) {
-        continue;
-      }
-      const slab = getOrGrowSlab(row.scopeId);
-      const idx = slab.count;
-      slab.count = idx + 1;
-      slab.ids.push(row.id);
-      slab.itemTypes[idx] = encodeItemType(row.itemType);
-      const vOff = idx * dim;
-      const bOff = idx * words;
-      slab.normSqs[idx] = copyFloat32BytesInto(row.floatBytes, slab.vectorSlab, vOff, dim);
-      if (row.binaryBytes instanceof Uint8Array && row.binaryBytes.byteLength >= minBinaryBytes) {
-        copyUint32BytesInto(row.binaryBytes, slab.binarySlab, bOff, words);
-      } else {
-        quantizeIntoSlab(slab.vectorSlab, vOff, dim, slab.binarySlab, bOff, words);
-      }
-      index.total += 1;
-    }
+    try {
+      const getOrGrowSlab = (scopeId: string): FlatVectorSlab => {
+        let slab = index.flatSlabs.get(scopeId);
+        if (!slab) {
+          let tokens:
+            | { float: VectorSlabReservationToken; aux: VectorSlabReservationToken }
+            | undefined;
+          if (accountant) {
+            tokens = reserveInitialLayout(scopeId, initialCap);
+            slabTokens.set(scopeId, tokens);
+            rebuildReservationTokens();
+          }
+          const created: FlatVectorSlab = {
+            scopeId,
+            dim,
+            words,
+            count: 0,
+            ids: [],
+            itemTypes: new Uint8Array(initialCap),
+            normSqs: new Float64Array(initialCap),
+            vectorSlab: new Float32Array(initialCap * dim),
+            binarySlab: new Uint32Array(initialCap * words),
+          };
+          if (accountant && tokens) {
+            accountant.bindBuffer(tokens.float, created.vectorSlab.buffer);
+            accountant.bindBuffer(tokens.aux, created.binarySlab.buffer);
+          }
+          slab = created;
+          index.flatSlabs.set(scopeId, slab);
+          return slab;
+        }
+        if (slab.count >= slab.itemTypes.length) {
+          const nextCap = Math.max(slab.itemTypes.length * 2, slab.count + 64);
+          let replacement:
+            | { float: VectorSlabReservationToken; aux: VectorSlabReservationToken }
+            | undefined;
+          if (accountant) {
+            replacement = reserveTransientCopies(scopeId, nextCap, "grow");
+          }
+          let adopted = false;
+          try {
+            const nextTypes = new Uint8Array(nextCap);
+            nextTypes.set(slab.itemTypes);
+            const nextNorms = new Float64Array(nextCap);
+            nextNorms.set(slab.normSqs);
+            const nextVec = new Float32Array(nextCap * dim);
+            nextVec.set(slab.vectorSlab);
+            const nextBin = new Uint32Array(nextCap * words);
+            nextBin.set(slab.binarySlab);
+            if (accountant && replacement) {
+              accountant.reclassifyEach(
+                [replacement.float, replacement.aux],
+                ["floatSnapshots", "auxiliaryTypedArrays"],
+              );
+              accountant.bindBuffer(replacement.float, nextVec.buffer);
+              accountant.bindBuffer(replacement.aux, nextBin.buffer);
+            }
+            slab.itemTypes = nextTypes;
+            slab.normSqs = nextNorms;
+            slab.vectorSlab = nextVec;
+            slab.binarySlab = nextBin;
+            if (accountant && replacement) {
+              const previous = slabTokens.get(scopeId);
+              if (previous) {
+                accountant.release(previous.float);
+                accountant.release(previous.aux);
+              }
+              slabTokens.set(scopeId, replacement);
+              rebuildReservationTokens();
+              adopted = true;
+            }
+          } finally {
+            if (accountant && replacement && !adopted) {
+              accountant.releaseMany([replacement.float, replacement.aux]);
+            }
+          }
+        }
+        return slab;
+      };
 
-    // Trim over-allocated tails with zero-copy subarray views by default; only
-    // when a multi-MiB backing slab is mostly unused do we compact with
-    // `.slice()` so the dead tail is freed instead of pinned.
-    for (const slab of index.flatSlabs.values()) {
-      const capacity = slab.itemTypes.length;
-      if (slab.count < capacity) {
-        const compact =
-          slab.vectorSlab.byteLength > 4 * 1024 * 1024 && slab.count * 4 <= capacity;
-        slab.itemTypes = compact
-          ? slab.itemTypes.slice(0, slab.count)
-          : slab.itemTypes.subarray(0, slab.count);
-        slab.normSqs = compact
-          ? slab.normSqs.slice(0, slab.count)
-          : slab.normSqs.subarray(0, slab.count);
-        slab.vectorSlab = compact
-          ? slab.vectorSlab.slice(0, slab.count * dim)
-          : slab.vectorSlab.subarray(0, slab.count * dim);
-        slab.binarySlab = compact
-          ? slab.binarySlab.slice(0, slab.count * words)
-          : slab.binarySlab.subarray(0, slab.count * words);
+      for (const row of rows) {
+        if (typeof row.id !== "string" || row.id.length === 0) continue;
+        if (typeof row.scopeId !== "string" || row.scopeId.length === 0) continue;
+        if (!(row.floatBytes instanceof Uint8Array) || row.floatBytes.byteLength < minFloatBytes) {
+          continue;
+        }
+        const slab = getOrGrowSlab(row.scopeId);
+        const idx = slab.count;
+        slab.count = idx + 1;
+        slab.ids.push(row.id);
+        slab.itemTypes[idx] = encodeItemType(row.itemType);
+        const vOff = idx * dim;
+        const bOff = idx * words;
+        slab.normSqs[idx] = copyFloat32BytesInto(row.floatBytes, slab.vectorSlab, vOff, dim);
+        if (row.binaryBytes instanceof Uint8Array && row.binaryBytes.byteLength >= minBinaryBytes) {
+          copyUint32BytesInto(row.binaryBytes, slab.binarySlab, bOff, words);
+        } else {
+          quantizeIntoSlab(slab.vectorSlab, vOff, dim, slab.binarySlab, bOff, words);
+        }
+        index.total += 1;
       }
+
+      // Trim over-allocated tails with zero-copy subarray views by default; only
+      // when a multi-MiB backing slab is mostly unused do we compact.
+      for (const slab of index.flatSlabs.values()) {
+        const capacity = slab.itemTypes.length;
+        if (slab.count < capacity) {
+          const compact =
+            slab.vectorSlab.byteLength > 4 * 1024 * 1024 && slab.count * 4 <= capacity;
+          if (!compact) {
+            slab.itemTypes = slab.itemTypes.subarray(0, slab.count);
+            slab.normSqs = slab.normSqs.subarray(0, slab.count);
+            slab.vectorSlab = slab.vectorSlab.subarray(0, slab.count * dim);
+            slab.binarySlab = slab.binarySlab.subarray(0, slab.count * words);
+            continue;
+          }
+          if (accountant) {
+            const finalCap = scopedVectorSlabCapacity(slab.count);
+            const replacement = reserveTransientCopies(slab.scopeId, finalCap, "trim");
+            let adopted = false;
+            try {
+              const nextTypes = new Uint8Array(finalCap);
+              nextTypes.set(slab.itemTypes.subarray(0, slab.count));
+              const nextNorms = new Float64Array(finalCap);
+              nextNorms.set(slab.normSqs.subarray(0, slab.count));
+              const nextVec = new Float32Array(finalCap * dim);
+              nextVec.set(slab.vectorSlab.subarray(0, slab.count * dim));
+              const nextBin = new Uint32Array(finalCap * words);
+              nextBin.set(slab.binarySlab.subarray(0, slab.count * words));
+              accountant.reclassifyEach(
+                [replacement.float, replacement.aux],
+                ["floatSnapshots", "auxiliaryTypedArrays"],
+              );
+              accountant.bindBuffer(replacement.float, nextVec.buffer);
+              accountant.bindBuffer(replacement.aux, nextBin.buffer);
+              slab.itemTypes = nextTypes.subarray(0, slab.count);
+              slab.normSqs = nextNorms.subarray(0, slab.count);
+              slab.vectorSlab = nextVec.subarray(0, slab.count * dim);
+              slab.binarySlab = nextBin.subarray(0, slab.count * words);
+              const previous = slabTokens.get(slab.scopeId);
+              if (previous) {
+                accountant.release(previous.float);
+                accountant.release(previous.aux);
+              }
+              slabTokens.set(slab.scopeId, replacement);
+              rebuildReservationTokens();
+              adopted = true;
+            } finally {
+              if (!adopted) {
+                accountant.releaseMany([replacement.float, replacement.aux]);
+              }
+            }
+          } else {
+            slab.itemTypes = slab.itemTypes.slice(0, slab.count);
+            slab.normSqs = slab.normSqs.slice(0, slab.count);
+            slab.vectorSlab = slab.vectorSlab.slice(0, slab.count * dim);
+            slab.binarySlab = slab.binarySlab.slice(0, slab.count * words);
+          }
+        }
+      }
+      rebuildReservationTokens();
+      return index;
+    } catch (error) {
+      if (accountant) {
+        const toRelease = new Set<VectorSlabReservationToken>();
+        for (const token of index.reservationTokens) toRelease.add(token);
+        for (const tokens of slabTokens.values()) {
+          toRelease.add(tokens.float);
+          toRelease.add(tokens.aux);
+        }
+        for (const token of unclaimedCallerTokens) toRelease.add(token);
+        for (const token of budget?.tokens ?? []) toRelease.add(token);
+        accountant.releaseMany([...toRelease]);
+        index.reservationTokens = [];
+      }
+      throw error;
     }
-    return index;
   }
 
   get size(): number {
     return this.total;
+  }
+
+  /** Reservation tokens owned by this snapshot (released with the cache entry). */
+  reservationTokensSnapshot(): VectorSlabReservationToken[] {
+    return [...this.reservationTokens];
+  }
+
+  releaseSlabTokens(): void {
+    if (this.slabAccountant) {
+      this.slabAccountant.releaseMany(this.reservationTokens);
+    }
+    this.reservationTokens = [];
   }
 
   get scopeCount(): number {
@@ -389,13 +762,50 @@ export class ScopedVectorIndex {
     if (typeof record.scopeId !== "string" || record.scopeId.length === 0) {
       throw new Error("ScopedVectorIndex: record scopeId must be a non-empty string");
     }
-    const vector = new Float32Array(record.vector);
-    const dim = vector.length;
+    const dim = record.vector.length;
     const words = Math.ceil(dim / 32);
-    const binary =
-      record.binary !== undefined && record.binary.length === words
-        ? new Uint32Array(record.binary)
-        : quantizeBinary(vector);
+    let floatToken: VectorSlabReservationToken | undefined;
+    let auxToken: VectorSlabReservationToken | undefined;
+    if (this.slabAccountant) {
+      const made = this.slabAccountant.reserveMany([
+        {
+          category: "floatSnapshots",
+          bytes: dim * 4,
+          scopeId: record.scopeId,
+          label: "legacy-vector-float",
+        },
+        {
+          category: "auxiliaryTypedArrays",
+          bytes: words * 4,
+          scopeId: record.scopeId,
+          label: "legacy-vector-aux",
+        },
+      ]);
+      if (!made) {
+        throw new VectorSlabRefusedError("legacy vector record refused by accountant cap");
+      }
+      floatToken = made[0];
+      auxToken = made[1];
+    }
+    let vector: Float32Array;
+    let binary: Uint32Array;
+    try {
+      vector = new Float32Array(record.vector);
+      binary =
+        record.binary !== undefined && record.binary.length === words
+          ? new Uint32Array(record.binary)
+          : quantizeBinary(vector);
+      if (this.slabAccountant) {
+        this.slabAccountant.bindBuffer(floatToken, vector.buffer);
+        this.slabAccountant.bindBuffer(auxToken, binary.buffer);
+        if (floatToken) this.reservationTokens.push(floatToken);
+        if (auxToken) this.reservationTokens.push(auxToken);
+      }
+    } catch (error) {
+      this.slabAccountant?.release(floatToken);
+      this.slabAccountant?.release(auxToken);
+      throw error;
+    }
     const entry: IndexedVectorRecord = {
       id: record.id,
       scopeId: record.scopeId,
@@ -465,8 +875,9 @@ export function buildScopedVectorIndexFromRawBlobs(
   rows: Iterable<RawScopedVectorBlobRow>,
   dim: number,
   expectedCount?: number,
+  budget?: ScopedVectorSlabBudget,
 ): ScopedVectorIndex {
-  return ScopedVectorIndex.fromRawBlobs(rows, dim, expectedCount);
+  return ScopedVectorIndex.fromRawBlobs(rows, dim, expectedCount, budget);
 }
 
 export interface TwoStageScopedVectorSearchQuery {

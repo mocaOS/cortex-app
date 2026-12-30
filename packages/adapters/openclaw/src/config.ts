@@ -98,6 +98,12 @@ export interface OpenClawMcpOptions {
   toolFilter?: OpenClawToolFilter;
   /** Mark the server safe for concurrent tool calls. */
   supportsParallelToolCalls?: boolean;
+  /**
+   * Wave 108 unsupported pre-action opt-in surface. OpenClaw exposes no
+   * pre-action tool boundary, so requesting it is explicitly refused with zero
+   * hooks emitted (default `false`).
+   */
+  preActionGuard?: boolean;
 }
 
 export interface OpenClawSkillEnvOptions {
@@ -170,6 +176,15 @@ export interface OpenClawInstallCommands {
   automations: string[];
   /** Ordered, copy-pasteable install sequence. */
   sequence: string[];
+  /** Typed unsupported report, present only when pre-action was requested. */
+  preActionGuard?: {
+    requested: true;
+    supported: false;
+    boundary: "unsupported";
+    applied: false;
+    hooksEmitted: 0;
+    reason: string;
+  };
 }
 
 /** Minimal openclaw.json shape: everything beyond our patch is preserved. */
@@ -354,10 +369,18 @@ export function buildOpenClawSkillEnv(
 export function buildOpenClawConfig(
   options: OpenClawMcpOptions & OpenClawSkillEnvOptions = {},
 ): OpenClawConfig {
-  return mergeOpenClawConfig(
+  const merged = mergeOpenClawConfig(
     {},
     mergeOpenClawConfig(buildOpenClawMcpConfig(options), buildOpenClawSkillEnv(options)),
   );
+  if (options.preActionGuard === true) {
+    merged.preActionGuard = true;
+    merged.preActionGuardBoundary = "unsupported";
+    merged.preActionGuardApplied = false;
+    merged.preActionGuardReason =
+      "OpenClaw exposes skill/MCP/cron surfaces but no pre-action tool boundary; no hook emitted";
+  }
+  return merged;
 }
 
 /**
@@ -535,6 +558,17 @@ export function buildOpenClawInstallCommands(
   if (commands.configureTools !== undefined) sequence.push(commands.configureTools);
   sequence.push(commands.doctor, commands.updateSkills, ...commands.automations);
   commands.sequence = sequence;
+  if (options.preActionGuard === true) {
+    commands.preActionGuard = {
+      requested: true,
+      supported: false,
+      boundary: "unsupported",
+      applied: false,
+      hooksEmitted: 0,
+      reason:
+        "OpenClaw exposes skill/MCP/cron surfaces but no pre-action tool boundary; no hook emitted",
+    };
+  }
 
   return commands;
 }

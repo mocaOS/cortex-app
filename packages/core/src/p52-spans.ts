@@ -32,6 +32,31 @@
  */
 
 import { estimateTokensCount } from "./excerpt.ts";
+import { sha256Hex } from "./crypto.ts";
+import {
+  encodeUtf8,
+  findUtf8ByteSpans,
+  isUtf8CodePointBoundary,
+  measureUtf8Prefix,
+  verifyUtf8ByteSlice,
+  verifyUtf8ByteSpan,
+  type Utf8ByteLocator,
+  type Utf8SpanReason,
+} from "./utf8-spans.ts";
+export {
+  UTF8_BYTE_LOCATOR_UNIT,
+  measureUtf8Prefix,
+  readUtf8ByteSpan,
+  utf16OffsetToUtf8Byte,
+  utf8ByteToUtf16Offset,
+  verifyUtf8ByteSlice,
+  verifyUtf8ByteSpan,
+  type ReadUtf8ByteSpanResult,
+  type Utf8ByteLocator,
+  type Utf8PrefixOffsets,
+  type Utf8SpanReason,
+  type VerifiedUtf8ByteSpan,
+} from "./utf8-spans.ts";
 
 /** One decisive quote that must survive into the returned excerpts. */
 export interface RequiredQuote {
@@ -52,6 +77,17 @@ export interface RequiredQuote {
    * distinguishes an ungrounded quote from a quote lost during excerpt packing.
    */
   sourceContent?: string;
+  /** Alias for sourceContent. */
+  parentContent?: string;
+  /** Optional authorized parent revision identifier. */
+  revision?: string;
+  /** Optional current active revision identifier (stale when different). */
+  activeRevision?: string;
+  /** Optional declarative UTF-8 byte locator on the parent/excerpt. */
+  locator?: Utf8ByteLocator;
+  /** Optional declared parent UTF-8 byte range. */
+  byteStart?: number;
+  byteEnd?: number;
   /** Expected exact value stated by the quote (for example `"4"`). */
   value?: string;
   /** Expected unit stated by the quote (for example `"hours"`). */
@@ -70,6 +106,11 @@ export interface ReturnedExcerpt {
   beliefId?: string;
   /** Returned excerpt text visible to the reader. */
   content: string;
+  /** Optional parent revision identifier. */
+  revision?: string;
+  /** Optional parent-relative base offsets for this returned window. */
+  byteStart?: number;
+  byteEnd?: number;
   /** Measured reader tokens for this excerpt; defaults to the packer estimate. */
   tokens?: number;
 }
@@ -87,6 +128,9 @@ export interface QuoteSpan {
   /** UTF-8 byte offsets in the original text. */
   utf8ByteStart: number;
   utf8ByteEnd: number;
+  /** Byte-offset aliases equal to utf8ByteStart/utf8ByteEnd. */
+  byteStart: number;
+  byteEnd: number;
 }
 
 /** A located required quote together with the excerpt that carries it. */
@@ -96,6 +140,13 @@ export interface QuoteMatch extends QuoteSpan {
   scopeId?: string;
   evidenceId?: string;
   contentHash?: string;
+  /** Parent-relative verified byte window when sourceContent is present. */
+  parentUtf8ByteStart?: number;
+  parentUtf8ByteEnd?: number;
+  parentByteStart?: number;
+  parentByteEnd?: number;
+  sourceVerified?: boolean;
+  revision?: string;
 }
 
 /** Stable, content-free reasons a required quote did not survive. */
@@ -107,7 +158,16 @@ export type ExcerptCoverageReason =
   | "source_mismatch"
   | "quote_lost_after_packing"
   | "quote_not_in_excerpts"
-  | "over_budget";
+  | "over_budget"
+  | "parent_unavailable"
+  | "byte_range_mismatch"
+  | "revision_mismatch"
+  | "locator_invalid"
+  | "stale_revision"
+  | "invalid_locator"
+  | "locator_split_code_point"
+  | "locator_out_of_range"
+  | "locator_quote_mismatch";
 
 /** Per-requirement coverage outcome. */
 export interface RequirementCoverage {
@@ -122,6 +182,8 @@ export interface RequirementCoverage {
   groundedInSource?: boolean;
   /** Whether the quote itself entails the requested value and unit. */
   valueUnitMatched: boolean;
+  /** Optional UTF-8 span reason when a declared locator failed. */
+  spanReason?: Utf8SpanReason;
   /** True when the exact quote appears only in another source identity. */
   seenInOtherSource: boolean;
   /** True when the quote fragments span multiple matching excerpts. */
@@ -155,38 +217,10 @@ export interface ExcerptCoverageResult {
   reason?: ExcerptCoverageReason;
 }
 
-function measurePrefix(
-  text: string,
-  endUtf16: number,
-): { codePoints: number; utf8Bytes: number } {
-  let codePoints = 0;
-  let utf8Bytes = 0;
-  for (let index = 0; index < endUtf16; index += 1) {
-    const code = text.charCodeAt(index);
-    if (
-      code >= 0xd800 &&
-      code <= 0xdbff &&
-      index + 1 < endUtf16 &&
-      text.charCodeAt(index + 1) >= 0xdc00 &&
-      text.charCodeAt(index + 1) <= 0xdfff
-    ) {
-      codePoints += 1;
-      utf8Bytes += 4;
-      index += 1;
-      continue;
-    }
-    codePoints += 1;
-    if (code <= 0x7f) utf8Bytes += 1;
-    else if (code <= 0x7ff) utf8Bytes += 2;
-    else utf8Bytes += 3;
-  }
-  return { codePoints, utf8Bytes };
-}
-
 /**
  * All exact, case-sensitive occurrences of `quote` in `text`. Overlapping
- * occurrences are included in ascending offset order. An empty quote yields
- * no spans (callers treat it as an invalid requirement).
+ * occurrences are included in ascending offset order. Spans that would split
+ * a UTF-16 surrogate pair / UTF-8 code point are rejected.
  */
 export function findQuoteSpans(text: string, quote: string): QuoteSpan[] {
   if (
@@ -198,6 +232,8 @@ export function findQuoteSpans(text: string, quote: string): QuoteSpan[] {
   ) {
     return [];
   }
+  const textBytes = encodeUtf8(text);
+  const quoteBytes = encodeUtf8(quote);
   const spans: QuoteSpan[] = [];
   let from = 0;
   let occurrence = 0;
@@ -205,18 +241,33 @@ export function findQuoteSpans(text: string, quote: string): QuoteSpan[] {
     const start = text.indexOf(quote, from);
     if (start === -1) break;
     const end = start + quote.length;
-    const prefix = measurePrefix(text, start);
-    const suffix = measurePrefix(text, end);
-    spans.push({
-      occurrence,
-      utf16Start: start,
-      utf16End: end,
-      codePointStart: prefix.codePoints,
-      codePointEnd: suffix.codePoints,
-      utf8ByteStart: prefix.utf8Bytes,
-      utf8ByteEnd: suffix.utf8Bytes,
-    });
-    occurrence += 1;
+    const startOffsets = measureUtf8Prefix(text, start);
+    const endOffsets = measureUtf8Prefix(text, end);
+    if (startOffsets !== null && endOffsets !== null) {
+      const byteBoundaryOk =
+        isUtf8CodePointBoundary(textBytes, startOffsets.utf8ByteOffset) &&
+        isUtf8CodePointBoundary(textBytes, endOffsets.utf8ByteOffset);
+      if (
+        byteBoundaryOk &&
+        startOffsets.utf8ByteOffset <= endOffsets.utf8ByteOffset &&
+        endOffsets.utf8ByteOffset <= textBytes.length &&
+        endOffsets.utf8ByteOffset - startOffsets.utf8ByteOffset === quoteBytes.length &&
+        text.slice(start, end) === quote
+      ) {
+        spans.push({
+          occurrence,
+          utf16Start: start,
+          utf16End: end,
+          codePointStart: startOffsets.codePointOffset,
+          codePointEnd: endOffsets.codePointOffset,
+          utf8ByteStart: startOffsets.utf8ByteOffset,
+          utf8ByteEnd: endOffsets.utf8ByteOffset,
+          byteStart: startOffsets.utf8ByteOffset,
+          byteEnd: endOffsets.utf8ByteOffset,
+        });
+        occurrence += 1;
+      }
+    }
     from = start + 1;
   }
   return spans;
@@ -458,6 +509,13 @@ function matchesSourceIdentity(
   ) {
     return false;
   }
+  if (
+    requirement.revision !== undefined &&
+    excerpt.revision !== undefined &&
+    requirement.revision !== excerpt.revision
+  ) {
+    return false;
+  }
   if (requirement.beliefId !== undefined) {
     if (excerpt.beliefId !== undefined) {
       if (excerpt.beliefId !== requirement.beliefId) return false;
@@ -509,6 +567,12 @@ function toQuoteMatch(
   span: QuoteSpan,
   excerptIndex: number,
   excerpt: ReturnedExcerpt,
+  parent?: {
+    byteStart: number;
+    byteEnd: number;
+    verified: boolean;
+    revision?: string;
+  },
 ): QuoteMatch {
   const excerptId = excerptDisplayId(excerpt);
   const scopeId = excerpt.scopeId;
@@ -518,11 +582,25 @@ function toQuoteMatch(
     ...span,
     excerptIndex,
   };
+  if (parent !== undefined) {
+    match.parentUtf8ByteStart = parent.byteStart;
+    match.parentUtf8ByteEnd = parent.byteEnd;
+    match.parentByteStart = parent.byteStart;
+    match.parentByteEnd = parent.byteEnd;
+    match.byteStart = parent.byteStart;
+    match.byteEnd = parent.byteEnd;
+    match.sourceVerified = parent.verified;
+    if (parent.revision !== undefined) match.revision = parent.revision;
+  }
   if (excerptId !== undefined) match.excerptId = excerptId;
   if (scopeId !== undefined) match.scopeId = scopeId;
   if (evidenceId !== undefined) match.evidenceId = evidenceId;
   if (contentHash !== undefined) match.contentHash = contentHash;
   return match;
+}
+
+function isSha256Hex(value: unknown): value is string {
+  return typeof value === "string" && /^[0-9a-f]{64}$/i.test(value);
 }
 
 function evaluateRequirement(
@@ -534,20 +612,172 @@ function evaluateRequirement(
   const matches: QuoteMatch[] = [];
   let seenInOtherSource = false;
   const matchingContents: string[] = [];
+  const sourceContent = requirement.sourceContent ?? requirement.parentContent;
+  const staleRevision =
+    typeof requirement.revision === "string" &&
+    typeof requirement.activeRevision === "string" &&
+    requirement.revision !== requirement.activeRevision;
+  const locatorDeclared = requirement.locator !== undefined;
+  let locatorFailure:
+    | { reason: ExcerptCoverageReason; spanReason?: Utf8SpanReason }
+    | undefined;
+  if (locatorDeclared && sourceContent !== undefined) {
+    const verification = verifyUtf8ByteSpan(sourceContent, requirement.locator, quote);
+    if (!verification.ok) {
+      const mapped: ExcerptCoverageReason =
+        verification.reason === "out_of_range"
+          ? "locator_out_of_range"
+          : verification.reason === "split_code_point"
+            ? "locator_split_code_point"
+            : verification.reason === "quote_mismatch" ||
+                verification.reason === "invalid_utf8"
+              ? "locator_quote_mismatch"
+              : "invalid_locator";
+      locatorFailure = { reason: mapped, spanReason: verification.reason };
+    }
+  } else if (locatorDeclared && sourceContent === undefined) {
+    locatorFailure = { reason: "parent_unavailable" };
+  }
+  const hasDeclaredRange =
+    requirement.byteStart !== undefined || requirement.byteEnd !== undefined;
+  const declaredRangeValid =
+    !hasDeclaredRange ||
+    (typeof requirement.byteStart === "number" &&
+      typeof requirement.byteEnd === "number" &&
+      Number.isSafeInteger(requirement.byteStart) &&
+      Number.isSafeInteger(requirement.byteEnd) &&
+      requirement.byteStart >= 0 &&
+      requirement.byteEnd > requirement.byteStart);
+  const declaredRange =
+    declaredRangeValid && hasDeclaredRange
+      ? {
+          start: requirement.byteStart as number,
+          end: requirement.byteEnd as number,
+        }
+      : undefined;
+  const digestBound =
+    sourceContent !== undefined &&
+    isSha256Hex(requirement.contentHash) &&
+    sha256Hex(sourceContent).toLowerCase() === requirement.contentHash.toLowerCase();
+  const sourceSpans =
+    sourceContent !== undefined && typeof quote === "string" && quote.length > 0
+      ? findQuoteSpans(sourceContent, quote)
+      : [];
+  let byteRangeMismatch = false;
+  let parentUnavailable =
+    (hasDeclaredRange || requirement.revision !== undefined) &&
+    sourceContent === undefined;
+  if (sourceContent !== undefined && declaredRange !== undefined) {
+    const verified = verifyUtf8ByteSlice(
+      sourceContent,
+      quote,
+      declaredRange.start,
+      declaredRange.end,
+    );
+    if (!verified) {
+      byteRangeMismatch = true;
+    } else if (!sourceSpans.some(
+      (span) =>
+        span.utf8ByteStart === declaredRange.start &&
+        span.utf8ByteEnd === declaredRange.end,
+    )) {
+      byteRangeMismatch = true;
+    }
+  } else if (hasDeclaredRange && !declaredRangeValid) {
+    byteRangeMismatch = true;
+  }
 
+  let revisionMismatch = false;
   const excerptSpans = excerpts.map((excerpt) => {
     const content = typeof excerpt.content === "string" ? excerpt.content : "";
-    return { excerpt, content, spans: findQuoteSpans(content, quote) };
+    let matchesIdentity = matchesSourceIdentity(requirement, excerpt);
+    if (
+      matchesIdentity &&
+      requirement.revision !== undefined &&
+      excerpt.revision !== undefined &&
+      requirement.revision !== excerpt.revision
+    ) {
+      revisionMismatch = true;
+      matchesIdentity = false;
+    }
+    if (matchesIdentity && digestBound) {
+      if (isSha256Hex(excerpt.contentHash)) {
+        if (sha256Hex(content).toLowerCase() !== excerpt.contentHash.toLowerCase()) {
+          matchesIdentity = false;
+        }
+      } else if (excerpt.contentHash !== undefined) {
+        // A digest-bound requirement with a non-digest excerpt hash cannot
+        // prove content integrity; fail closed when content mutates.
+        if (sha256Hex(content).toLowerCase() !== sha256Hex(sourceContent as string).toLowerCase()) {
+          matchesIdentity = false;
+        }
+      }
+    }
+    return { excerpt, content, spans: findQuoteSpans(content, quote), matchesIdentity };
   });
 
   for (let index = 0; index < excerptSpans.length; index += 1) {
     const entry = excerptSpans[index];
     if (entry === undefined) continue;
-    const matchesIdentity = matchesSourceIdentity(requirement, entry.excerpt);
-    if (matchesIdentity) {
+    if (entry.matchesIdentity) {
       matchingContents.push(entry.content);
+      let base: number | undefined;
+      if (sourceContent !== undefined) {
+        if (
+          typeof entry.excerpt.byteStart === "number" &&
+          Number.isSafeInteger(entry.excerpt.byteStart) &&
+          entry.excerpt.byteStart >= 0
+        ) {
+          base = entry.excerpt.byteStart;
+        } else if (entry.content === sourceContent) {
+          base = 0;
+        } else {
+          const baseSpans = findUtf8ByteSpans(sourceContent, entry.content);
+          base = baseSpans.length > 0
+            ? baseSpans[0]!.start
+            : (entry.content.length === 0 ? 0 : undefined);
+        }
+      }
       for (const span of entry.spans) {
-        matches.push(toQuoteMatch(span, index, entry.excerpt));
+        let parent:
+          | { byteStart: number; byteEnd: number; verified: boolean; revision?: string }
+          | undefined;
+        if (sourceContent !== undefined) {
+          let parentStart: number;
+          let parentEnd: number;
+          if (base !== undefined) {
+            parentStart = base + span.utf8ByteStart;
+            parentEnd = base + span.utf8ByteEnd;
+          } else if (sourceSpans.length === 1) {
+            parentStart = sourceSpans[0]!.utf8ByteStart;
+            parentEnd = sourceSpans[0]!.utf8ByteEnd;
+          } else {
+            continue;
+          }
+          const verified = verifyUtf8ByteSlice(
+            sourceContent,
+            quote,
+            parentStart,
+            parentEnd,
+          );
+          if (!verified) continue;
+          if (
+            declaredRange !== undefined &&
+            (declaredRange.start !== parentStart || declaredRange.end !== parentEnd)
+          ) {
+            byteRangeMismatch = true;
+            continue;
+          }
+          parent = {
+            byteStart: parentStart,
+            byteEnd: parentEnd,
+            verified: true,
+            ...(requirement.revision !== undefined ? { revision: requirement.revision } : {}),
+          };
+        } else if (hasDeclaredRange) {
+          continue;
+        }
+        matches.push(toQuoteMatch(span, index, entry.excerpt, parent));
       }
     } else if (entry.spans.length > 0) {
       seenInOtherSource = true;
@@ -563,8 +793,9 @@ function evaluateRequirement(
     matches.length === 0 && detectSplitAcrossExcerpts(matchingContents, quote);
 
   let groundedInSource: boolean | undefined;
-  if (requirement.sourceContent !== undefined) {
-    groundedInSource = findQuoteSpans(requirement.sourceContent, quote).length > 0;
+  if (sourceContent !== undefined) {
+    if (parentUnavailable || byteRangeMismatch) groundedInSource = false;
+    else groundedInSource = sourceSpans.length > 0;
   }
 
   const base = {
@@ -578,6 +809,43 @@ function evaluateRequirement(
 
   if (quote.trim().length === 0) {
     return { ...base, covered: false, reason: "empty_quote" };
+  }
+  if (staleRevision) {
+    return { ...base, covered: false, reason: "stale_revision" };
+  }
+  if (locatorFailure !== undefined) {
+    return {
+      ...base,
+      ...(locatorFailure.spanReason !== undefined
+        ? { spanReason: locatorFailure.spanReason }
+        : {}),
+      covered: false,
+      reason: locatorFailure.reason,
+    };
+  }
+  if (parentUnavailable) {
+    return {
+      ...base,
+      groundedInSource,
+      covered: false,
+      reason: "parent_unavailable",
+    };
+  }
+  if (byteRangeMismatch) {
+    return {
+      ...base,
+      groundedInSource,
+      covered: false,
+      reason: "byte_range_mismatch",
+    };
+  }
+  if (revisionMismatch && matches.length === 0) {
+    return {
+      ...base,
+      groundedInSource,
+      covered: false,
+      reason: "stale_revision",
+    };
   }
   if (groundedInSource === false) {
     return {

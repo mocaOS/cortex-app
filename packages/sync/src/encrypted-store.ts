@@ -49,6 +49,8 @@ import {
   countBundleRecords,
   type DeletionReceipt,
   type PeerBundle,
+  type SyncPullAck,
+  type SyncPullOptions,
   type SyncPullOutcome,
   type SyncPushOutcome,
 } from "./types.ts";
@@ -151,6 +153,8 @@ export class EncryptedSegmentExchange {
   /** Highest verified `seq` per author, so a bucket rollback is detectable. */
   private readonly headSeqs = new Map<string, number>();
   private readonly seenReceipts = new Set<string>();
+  private readonly pendingAcks = new Map<string, () => void>();
+  private ackCounter = 0;
 
   constructor(options: EncryptedSegmentExchangeOptions) {
     if (!options.encryption.signer.privateKeyPem) {
@@ -207,26 +211,16 @@ export class EncryptedSegmentExchange {
       const seqFrom = seqs.reduce((min, seq) => Math.min(min, seq), seqTo);
       const contentHash = bundleContentHash(slice);
       if (existing?.tombstonesHash !== contentHash || existing?.tombstonesSeqTo !== seqTo) {
-        const envelope = sealSyncSegment({
-          scopeId: this.scopeId,
-          authorId: this.replicaId,
+        const sealed = await this.sealOrAdoptSegment({
           stream: "tombstones",
           seqFrom: Math.max(0, seqFrom - 1),
           seqTo,
           prevSegmentHash: existing?.tombstonesSegmentHash ?? null,
           payload: slice,
-          scopeKey: this.encryption.scopeKey,
-          keyId: this.encryption.keyId,
-          signer: this.encryption.signer,
-          sealedAt: this.sealedAt(),
+          contentHash,
         });
-        await this.store.write(
-          this.segmentKey("tombstones", this.authorHash, seqTo),
-          canonicalize(envelope),
-          { ifNoneMatch: true },
-        );
         head.tombstonesSeqTo = seqTo;
-        head.tombstonesSegmentHash = envelope.segmentHash;
+        head.tombstonesSegmentHash = sealed.segmentHash;
         head.tombstonesHash = contentHash;
         dirty = true;
       }
@@ -237,26 +231,16 @@ export class EncryptedSegmentExchange {
       const seqTo = watermark;
       const contentHash = bundleContentHash(bundle);
       if (existing?.recordsHash !== contentHash || existing?.recordsSeqTo !== seqTo) {
-        const envelope = sealSyncSegment({
-          scopeId: this.scopeId,
-          authorId: this.replicaId,
+        const sealed = await this.sealOrAdoptSegment({
           stream: "records",
           seqFrom: bundle.sinceSeq,
           seqTo,
           prevSegmentHash: existing?.recordsSegmentHash ?? null,
           payload: bundle,
-          scopeKey: this.encryption.scopeKey,
-          keyId: this.encryption.keyId,
-          signer: this.encryption.signer,
-          sealedAt: this.sealedAt(),
+          contentHash,
         });
-        await this.store.write(
-          this.segmentKey("records", this.authorHash, seqTo),
-          canonicalize(envelope),
-          { ifNoneMatch: true },
-        );
         head.recordsSeqTo = seqTo;
-        head.recordsSegmentHash = envelope.segmentHash;
+        head.recordsSegmentHash = sealed.segmentHash;
         head.recordsHash = contentHash;
         dirty = true;
       }
@@ -273,7 +257,118 @@ export class EncryptedSegmentExchange {
     return { seq: head.seq, hash: objectHash };
   }
 
-  async pull(): Promise<SyncPullOutcome> {
+  /**
+   * Seal a segment at `(authorHash, stream, seqTo)` while respecting immutable
+   * retry semantics. If an object already exists at that key it is decrypted
+   * and verified (signature/scope/author/range/prevSegmentHash/contentHash):
+   * identical logical payload -> adopt the existing envelope and resume head
+   * publication; different or corrupt content -> `equivocation` without
+   * overwriting. A fresh re-seal may be accepted by stores that logically
+   * de-duplicate; if the store rejects it as equivocation we adopt the
+   * verified existing object instead.
+   */
+  private async sealOrAdoptSegment(input: {
+    stream: SyncSegmentStream;
+    seqFrom: number;
+    seqTo: number;
+    prevSegmentHash: string | null;
+    payload: SyncBundle;
+    contentHash: string;
+  }): Promise<SyncSegmentEnvelope> {
+    const key = this.segmentKey(input.stream, this.authorHash, input.seqTo);
+    const existingRaw = await this.store.read(key);
+    if (existingRaw !== undefined) {
+      // Verify the immutable existing object before sealing a fresh retry.
+      // Logical mismatch/corruption fails closed as equivocation immediately.
+      this.verifyExistingSegment(key, existingRaw, input);
+    }
+    const sealed = sealSyncSegment({
+      scopeId: this.scopeId,
+      authorId: this.replicaId,
+      stream: input.stream,
+      seqFrom: input.seqFrom,
+      seqTo: input.seqTo,
+      prevSegmentHash: input.prevSegmentHash,
+      payload: input.payload,
+      scopeKey: this.encryption.scopeKey,
+      keyId: this.encryption.keyId,
+      signer: this.encryption.signer,
+      sealedAt: this.sealedAt(),
+    });
+    try {
+      await this.store.write(key, canonicalize(sealed), { ifNoneMatch: true });
+      return sealed;
+    } catch (error) {
+      const currentRaw = await this.store.read(key).catch(() => undefined);
+      if (currentRaw !== undefined) {
+        return this.verifyExistingSegment(key, currentRaw, input, error);
+      }
+      if (
+        error instanceof CortexError &&
+        (error.code === "equivocation" || error.code === "sync.equivocation")
+      ) {
+        throw new CortexError(
+          "equivocation",
+          `segment ${key} already exists with different content; refused to overwrite`,
+          { key },
+        );
+      }
+      throw error;
+    }
+  }
+
+  private verifyExistingSegment(
+    key: string,
+    raw: string,
+    expected: {
+      stream: SyncSegmentStream;
+      seqFrom: number;
+      seqTo: number;
+      prevSegmentHash: string | null;
+      contentHash: string;
+    },
+    cause?: unknown,
+  ): SyncSegmentEnvelope {
+    let envelope: SyncSegmentEnvelope;
+    try {
+      envelope = JSON.parse(raw) as SyncSegmentEnvelope;
+      const opened = openSyncSegment<SyncBundle>(
+        envelope,
+        this.encryption.scopeKey,
+        this.encryption.signer.publicKeyPem,
+        {
+          scopeId: this.scopeId,
+          authorId: this.replicaId,
+          authorHash: this.authorHash,
+          stream: expected.stream,
+        },
+      );
+      const bundle = coerceSyncBundle(opened.payload);
+      if (
+        envelope.stream !== expected.stream ||
+        envelope.authorHash !== this.authorHash ||
+        envelope.seqFrom !== expected.seqFrom ||
+        envelope.seqTo !== expected.seqTo ||
+        envelope.prevSegmentHash !== expected.prevSegmentHash ||
+        bundleContentHash(bundle) !== expected.contentHash
+      ) {
+        throw new Error("logical payload/range/prevSegmentHash mismatch");
+      }
+      return envelope;
+    } catch (error) {
+      const detail = error instanceof Error ? error.message : String(error);
+      throw new CortexError(
+        "equivocation",
+        `segment ${key} already exists with different or corrupt content: ${detail}`,
+        {
+          key,
+          ...(cause instanceof Error ? { cause: cause.message } : {}),
+        },
+      );
+    }
+  }
+
+  async pull(options?: SyncPullOptions): Promise<SyncPullOutcome> {
     const heads: Array<{ authorHash: string; head: EncryptedScopeHead }> = [];
     for (const key of await this.store.list("heads/")) {
       if (!key.endsWith(".json")) continue;
@@ -289,11 +384,11 @@ export class EncryptedSegmentExchange {
     let watermark = 0;
     for (const { head } of heads) watermark = Math.max(watermark, head.seq);
 
+    const staged = options?.staged === true;
     const bundles: PeerBundle[] = [];
-    // Candidate state updates are staged, never committed mid-pull: if Phase 2
-    // throws, Phase 1 tombstone streams must be re-delivered on the retry
-    // (silently marking them seen would be an unreceipted tombstone loss).
-    const staged = new Map<string, StreamState>();
+    // Candidate state updates are staged, never committed mid-pull: if any
+    // phase or receipt read throws, everything must be re-delivered on retry.
+    const pendingActions: Array<() => void> = [];
 
     // Phase 1 — every peer's tombstone stream, before any record segment.
     for (const { authorHash, head } of heads) {
@@ -306,10 +401,10 @@ export class EncryptedSegmentExchange {
         head.tombstonesSegmentHash,
         head.seq,
       );
+      const segmentHash = head.tombstonesSegmentHash;
       bundles.push({ peerReplicaId: authorHash, seq: head.seq, bundle });
-      staged.set(authorHash, {
-        ...(staged.get(authorHash) ?? {}),
-        tombstonesHash: head.tombstonesSegmentHash,
+      pendingActions.push(() => {
+        this.state(authorHash).tombstonesHash = segmentHash;
       });
     }
 
@@ -324,21 +419,52 @@ export class EncryptedSegmentExchange {
         head.recordsSegmentHash,
         head.seq,
       );
+      const segmentHash = head.recordsSegmentHash;
       bundles.push({ peerReplicaId: authorHash, seq: head.seq, bundle });
-      staged.set(authorHash, {
-        ...(staged.get(authorHash) ?? {}),
-        recordsHash: head.recordsSegmentHash,
+      pendingActions.push(() => {
+        this.state(authorHash).recordsHash = segmentHash;
       });
     }
 
-    const receipts = await this.readReceipts();
-    // Commit only now that the whole pull succeeded and is ready to return.
-    for (const [authorHash, update] of staged) {
-      const state = this.state(authorHash);
-      if (update.tombstonesHash !== undefined) state.tombstonesHash = update.tombstonesHash;
-      if (update.recordsHash !== undefined) state.recordsHash = update.recordsHash;
+    const pendingReceiptIds = new Set<string>();
+    const receipts = await this.readReceipts(pendingReceiptIds);
+    if (staged) {
+      const bundleAcks = pendingActions.map((action) => {
+        const token = `seg:${++this.ackCounter}`;
+        this.pendingAcks.set(token, action);
+        return token;
+      });
+      let receiptsAck: string | undefined;
+      if (pendingReceiptIds.size > 0) {
+        receiptsAck = `seg:${++this.ackCounter}`;
+        this.pendingAcks.set(receiptsAck, () => {
+          for (const id of pendingReceiptIds) this.seenReceipts.add(id);
+        });
+      }
+      return {
+        bundles,
+        receipts,
+        watermark,
+        ...(bundleAcks.length > 0 ? { bundleAcks } : {}),
+        ...(receiptsAck !== undefined ? { receiptsAck } : {}),
+      };
     }
+    // Commit only now that the whole pull succeeded and is ready to return.
+    for (const action of pendingActions) action();
+    for (const id of pendingReceiptIds) this.seenReceipts.add(id);
     return { bundles, receipts, watermark };
+  }
+
+  acknowledgePull(ack: SyncPullAck | string): void {
+    const tokens = typeof ack === "string"
+      ? [ack]
+      : [...(ack.bundleAcks ?? []), ...(ack.receiptsAck !== undefined ? [ack.receiptsAck] : [])];
+    for (const token of tokens) {
+      const action = this.pendingAcks.get(token);
+      if (!action) continue;
+      this.pendingAcks.delete(token);
+      action();
+    }
   }
 
   async publishReceipt(receipt: DeletionReceipt): Promise<boolean> {
@@ -492,7 +618,7 @@ export class EncryptedSegmentExchange {
     return head;
   }
 
-  private async readReceipts(): Promise<DeletionReceipt[]> {
+  private async readReceipts(pendingSeen: Set<string>): Promise<DeletionReceipt[]> {
     const out: DeletionReceipt[] = [];
     for (const key of await this.store.list("receipts/")) {
       if (!key.endsWith(".json")) continue;
@@ -516,8 +642,8 @@ export class EncryptedSegmentExchange {
       if (!receipt || typeof receipt.receiptId !== "string") continue;
       if (receipt.scopeId !== this.scopeId) continue;
       if (receipt.replicaId === this.replicaId) continue;
-      if (this.seenReceipts.has(receipt.receiptId)) continue;
-      this.seenReceipts.add(receipt.receiptId);
+      if (this.seenReceipts.has(receipt.receiptId) || pendingSeen.has(receipt.receiptId)) continue;
+      pendingSeen.add(receipt.receiptId);
       out.push(receipt);
     }
     return out;

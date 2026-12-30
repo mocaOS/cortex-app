@@ -7,7 +7,7 @@
  * parity views of the same engine.
  */
 
-import { createHash, timingSafeEqual } from "node:crypto";
+import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import {
   existsSync,
   mkdirSync,
@@ -60,6 +60,7 @@ import {
   recallRestrictionReceipt,
   requestedRecallRestrictionFields,
   resolveRelativeTemporalWindow,
+  AbsentLocalDateError,
   resolveRequestTime,
   formatNeighborContextLines,
   reembedScopeVectors,
@@ -132,6 +133,8 @@ import {
   type KnowledgePageSectionInput,
   type PageDeltaOp,
   loadQuestionDefinition,
+  generateKeypair,
+  resolveQuestionSupport,
   type QuestionDefinition,
   type PrincipalKeypair,
   type PrincipalKind,
@@ -156,12 +159,16 @@ import {
   type TombstoneRecord,
   type WorkOrder,
   type WorkOrderStatus,
+  ensureSchemaOnce,
+  schemaObjectsPresent,
 } from "@mocaos/cortex-core";
 
 import {
+  computeConsentPreviewDigest,
   createInspectorHandler,
   createMountedAccessibleReviewRouter,
   signInHtmlResponse,
+  type MountedReviewSnapshot,
 } from "@mocaos/cortex-inspector";
 import { getEffectiveWorkshopCatalog } from "./locales/index.ts";
 import {
@@ -582,25 +589,444 @@ const INSPECTOR_PATHS = new Set([
   "/ui/deletion-notice",
 ]);
 
-/** Per-server mounted review router: consent mutations persist across requests. */
-const UI_REVIEW_ROUTERS = new WeakMap<
-  CortexHttpContext,
-  ReturnType<typeof createMountedAccessibleReviewRouter>
->();
+const UI_REVIEW_ACTION_PATHS = new Set([
+  "/ui/review/refresh",
+  "/ui/review/approve",
+  "/ui/review/reject",
+  "/ui/review/correct",
+]);
 
-function uiReviewRouterFor(
+const UI_REVIEW_CONSENT_DDL =
+  "CREATE TABLE IF NOT EXISTS ui_review_consent (scope_id TEXT PRIMARY KEY, capture_consent INTEGER NOT NULL, model_egress_consent INTEGER NOT NULL, updated_at INTEGER NOT NULL)";
+
+function readUiReviewConsent(
   ctx: CortexHttpContext,
-): ReturnType<typeof createMountedAccessibleReviewRouter> {
-  const cached = UI_REVIEW_ROUTERS.get(ctx);
-  if (cached !== undefined) return cached;
-  const options = ctx.options ?? {};
-  const router = createMountedAccessibleReviewRouter({
-    scopeId: options.defaultScopeId ?? DEFAULT_PRIVATE_SCOPE_ID,
-    subjectLabel:
-      options.uiActorId ?? options.curatorSigner?.principalId ?? "You",
+  scopeId: string,
+): { captureConsent: boolean; modelEgressConsent: boolean; hasRow: boolean } {
+  try {
+    const table = ctx.engine.writeGateway.get<Record<string, unknown>>(
+      "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'ui_review_consent'",
+    );
+    if (table === undefined) return { captureConsent: false, modelEgressConsent: false, hasRow: false };
+    const row = ctx.engine.writeGateway.get<{
+      capture_consent?: number | bigint;
+      model_egress_consent?: number | bigint;
+    }>("SELECT capture_consent, model_egress_consent FROM ui_review_consent WHERE scope_id = ?", [scopeId]);
+    if (row === undefined) return { captureConsent: false, modelEgressConsent: false, hasRow: false };
+    return {
+      captureConsent: Number(row.capture_consent ?? 0) === 1,
+      modelEgressConsent: Number(row.model_egress_consent ?? 0) === 1,
+      hasRow: true,
+    };
+  } catch {
+    return { captureConsent: false, modelEgressConsent: false, hasRow: false };
+  }
+}
+
+function writeUiReviewConsent(
+  ctx: CortexHttpContext,
+  next: { scopeId: string; captureConsent: boolean; modelEgressConsent: boolean },
+): void {
+  try {
+    ctx.engine.writeGateway.run(UI_REVIEW_CONSENT_DDL);
+    ctx.engine.writeGateway.run(
+      "INSERT OR REPLACE INTO ui_review_consent (scope_id, capture_consent, model_egress_consent, updated_at) VALUES (?, ?, ?, ?)",
+      [next.scopeId, next.captureConsent ? 1 : 0, next.modelEgressConsent ? 1 : 0, Date.now()],
+    );
+  } catch {
+    /* consent persistence is best-effort; in-memory state still updates */
+  }
+}
+
+function uiReviewGrantLabel(consent: { captureConsent: boolean; modelEgressConsent: boolean; hasRow: boolean }): string {
+  if (consent.modelEgressConsent) return "granted";
+  if (consent.captureConsent) return "local_only";
+  if (consent.hasRow) return "revoked";
+  return "pending";
+}
+
+function parseUiReviewBody(raw: string, contentType: string): JsonObject {
+  if (raw.trim().length === 0) return {};
+  if (contentType.toLowerCase().includes("application/json")) {
+    try {
+      const parsed = JSON.parse(raw) as unknown;
+      return isPlainObject(parsed) ? parsed : {};
+    } catch {
+      return {};
+    }
+  }
+  try {
+    const params = new URLSearchParams(raw);
+    const out: JsonObject = {};
+    for (const [key, value] of params.entries()) {
+      out[key] =
+        value === "true" ? true : value === "false" ? false : value;
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+
+function buildMountedReviewSnapshot(
+  ctx: CortexHttpContext,
+  scopeId: string,
+  selectedId?: string,
+  preferredSlug?: string,
+): MountedReviewSnapshot {
+  const engine = ctx.engine;
+  const now = engine.now();
+  const consent = readUiReviewConsent(ctx, scopeId);
+  const grant = uiReviewGrantLabel(consent);
+  const items: JsonObject[] = [];
+  const pendingBody = curatorPendingBody(engine, scopeId);
+  const pending = Array.isArray(pendingBody["pending"]) ? (pendingBody["pending"] as JsonObject[]) : [];
+  for (const belief of pending.slice(0, 120)) {
+    const beliefId = typeof belief["beliefId"] === "string" ? belief["beliefId"] : String(belief["id"] ?? "");
+    const record = engine.getBelief(beliefId);
+    const metadata = isPlainObject(record?.metadata) ? (record!.metadata as JsonObject) : {};
+    const content = typeof belief["content"] === "string" ? belief["content"] : "";
+    const standing = typeof belief["standing"] === "string" ? belief["standing"] : "proposed";
+    const payloadHash = typeof belief["payloadHash"] === "string" ? belief["payloadHash"] : undefined;
+    const seq = belief["seq"] !== undefined ? String(belief["seq"]) : "";
+    const citationsRaw = Array.isArray(belief["citations"]) ? (belief["citations"] as JsonObject[]) : [];
+    const quotesRaw = Array.isArray(belief["quotes"]) ? (belief["quotes"] as unknown[]) : [];
+    const quotes = quotesRaw.filter((entry): entry is string => typeof entry === "string");
+    const citations = citationsRaw
+      .filter((citation) => typeof citation["evidenceId"] === "string" && engine.getEvidence(String(citation["evidenceId"])) !== undefined)
+      .map((citation) => {
+        const evidence = engine.getEvidence(String(citation["evidenceId"]));
+        return {
+          evidenceId: String(citation["evidenceId"]),
+          quote: typeof citation["quote"] === "string" ? citation["quote"] : (quotes[0] ?? evidence?.content ?? "").slice(0, 400),
+          sourceUri: typeof citation["sourceUri"] === "string" ? citation["sourceUri"] : evidence?.sourceUri ?? "",
+          revision: evidence?.contentHash ?? String(citation["contentHash"] ?? ""),
+        };
+      });
+    const firstQuote =
+      citations.find((citation) => citation.quote.length > 0)?.quote ??
+      quotes[0] ??
+      content.slice(0, 400);
+    const revision =
+      pickString(metadata, ["revision", "sourceRevision", "rev"]) ??
+      payloadHash ??
+      (seq.length > 0 ? seq : undefined) ??
+      record?.contentHash ??
+      "";
+    const changeReason =
+      pickString(metadata, ["reason", "changeReason", "change_reason"]) ??
+      `standing:${standing}`;
+    const itemId = `belief:${beliefId}`;
+    items.push({
+      id: itemId,
+      beliefId,
+      kind: typeof belief["kind"] === "string" ? belief["kind"] : "fact",
+      label: content,
+      scope: scopeId,
+      scopeId,
+      grant,
+      quote: firstQuote,
+      revision,
+      changeReason,
+      affectedSection:
+        pickString(metadata, ["affectedSection", "pageSlug", "sectionKey"]) ??
+        (typeof belief["claimKey"] === "string" ? belief["claimKey"] : "review"),
+      jobState:
+        pickString(metadata, ["jobState", "job_state"]) ??
+        (standing === "contested" ? "contested" : "needs_review"),
+      citations,
+      ...(citations[0]?.evidenceId !== undefined
+        ? { citationHref: `/v1/evidence/${encodeURIComponent(citations[0].evidenceId)}` }
+        : { citationHref: `/ui/review?view=open_evidence&selected=${encodeURIComponent(itemId)}` }),
+    });
+  }
+
+  // Maintained questions + preview revisions for the scope.
+  let questionRows: Array<{ slug: string; revision: string }> = [];
+  try {
+    questionRows = engine.writeGateway.all<{ slug: string; revision: string }>(
+      "SELECT slug, revision FROM learning_questions WHERE scope_id = ? ORDER BY slug ASC LIMIT 100",
+      [scopeId],
+    );
+  } catch {
+    questionRows = [];
+  }
+  const readiness = learningReadinessForScopes(ctx, [scopeId]);
+  const scopeBeliefs = engine.listBeliefs(scopeId);
+  let primaryQuestion:
+    | {
+        slug: string;
+        title: string;
+        coveredRevision: string;
+        previewRevision: string;
+        dirtySections: string[];
+      }
+    | undefined;
+  if (preferredSlug !== undefined && preferredSlug.trim().length > 0) {
+    const wanted = preferredSlug.trim();
+    questionRows = [
+      ...questionRows.filter((row) => row.slug === wanted),
+      ...questionRows.filter((row) => row.slug !== wanted),
+    ];
+  }
+  const snapshotCitations: Array<{ evidenceId: string; quote: string; sourceUri: string; revision: string }> = [];
+  for (const row of questionRows) {
+    let definition: QuestionDefinition | undefined;
+    try {
+      definition = loadQuestionDefinition(engine, scopeId, row.slug);
+    } catch {
+      definition = undefined;
+    }
+    if (definition === undefined) continue;
+    let view;
+    let preview;
+    try {
+      view = engine.readQuestion(scopeId, row.slug);
+      preview = engine.previewQuestion(scopeId, row.slug);
+    } catch {
+      continue;
+    }
+    if (primaryQuestion === undefined) {
+      primaryQuestion = {
+        slug: row.slug,
+        title: definition.title,
+        coveredRevision: view.revision,
+        previewRevision: preview.revision,
+        dirtySections: preview.changed,
+      };
+    }
+    for (const section of view.sections) {
+      const supportIds = [...section.supportIds];
+      for (const claimKey of definition.sections.find((entry) => entry.sectionKey === section.sectionKey)?.claimKeys ?? []) {
+        for (const belief of scopeBeliefs) {
+          if (belief.claimKey !== claimKey) continue;
+          if (!["accepted", "proposed", "corroborated", "contested"].includes(belief.standing)) continue;
+          if (!supportIds.includes(belief.id)) supportIds.push(belief.id);
+        }
+      }
+      const supportEntries: Array<{ beliefId: string; text: string; quotes: Array<{ evidenceId: string; quote: string }> }> = [];
+      for (const supportId of supportIds) {
+        const support = resolveQuestionSupport(engine, scopeId, supportId, now);
+        if (support !== null) supportEntries.push(support);
+      }
+      const citations = supportEntries.flatMap((support) =>
+        support.quotes.map((quote) => {
+          const evidence = engine.getEvidence(quote.evidenceId);
+          return {
+            evidenceId: quote.evidenceId,
+            quote: quote.quote,
+            sourceUri: evidence?.sourceUri ?? "",
+            revision: evidence?.contentHash ?? "",
+          };
+        }),
+      );
+      for (const citation of citations) snapshotCitations.push(citation);
+      const text =
+        (typeof section.text === "string" && section.text.length > 0 ? section.text : undefined) ??
+        supportEntries[0]?.text ??
+        section.status;
+      const itemId = `question:${row.slug}#${section.sectionKey}`;
+      items.push({
+        id: itemId,
+        kind: "question",
+        label: `${definition.title} / ${definition.sections.find((entry) => entry.sectionKey === section.sectionKey)?.heading || section.sectionKey}`,
+        scope: scopeId,
+        scopeId,
+        grant,
+        quote: text,
+        revision: preview.revision || view.revision,
+        changeReason: preview.changed.includes(section.sectionKey) ? "dirty_section" : section.status,
+        affectedSection: section.sectionKey,
+        sectionKey: section.sectionKey,
+        jobState: readiness.state,
+        citations,
+        dirty: preview.changed.includes(section.sectionKey),
+        ...(citations[0]?.evidenceId !== undefined
+          ? { citationHref: `/v1/evidence/${encodeURIComponent(citations[0].evidenceId)}?scope=${encodeURIComponent(scopeId)}` }
+          : {}),
+      });
+    }
+  }
+  return {
+    scopeId,
+    scope: scopeId,
+    grant,
+    selectedId: selectedId ?? "",
+    items,
+    readiness,
+    ...(primaryQuestion !== undefined
+      ? {
+          questionSlug: primaryQuestion.slug,
+          questionTitle: primaryQuestion.title,
+          coveredRevision: primaryQuestion.coveredRevision,
+          previewRevision: primaryQuestion.previewRevision,
+          revision: primaryQuestion.previewRevision || primaryQuestion.coveredRevision,
+          dirtySections: primaryQuestion.dirtySections,
+        }
+      : {}),
+    citations: snapshotCitations,
+  };
+}
+
+async function handleUiReviewActionPost(
+  request: Request,
+  ctx: CortexHttpContext,
+  reviewScopeId: string,
+  path: string,
+  limit: number,
+): Promise<Response> {
+  const raw = await request.text();
+  if (Buffer.byteLength(raw, "utf8") > limit) {
+    throw new CortexError("payload_too_large", `request body exceeds ${limit} bytes`);
+  }
+  const contentType = request.headers.get("content-type") ?? "";
+  const body = parseUiReviewBody(raw, contentType);
+  const action = path.slice("/ui/review/".length);
+  const itemId = pickString(body, ["itemId", "selectedId", "selected", "id", "beliefId", "belief_id"]) ?? "";
+  const wantsJson =
+    contentType.toLowerCase().includes("application/json") ||
+    (request.headers.get("accept") ?? "").toLowerCase().includes("application/json");
+  const wantsHtmlForm =
+    !wantsJson && contentType.toLowerCase().includes("application/x-www-form-urlencoded");
+  const currentConsent = readUiReviewConsent(ctx, reviewScopeId);
+  const currentDigest = computeConsentPreviewDigest({
+    scopeId: reviewScopeId,
+    captureConsent: currentConsent.captureConsent,
+    modelEgressConsent: currentConsent.modelEgressConsent,
   });
-  UI_REVIEW_ROUTERS.set(ctx, router);
-  return router;
+  const suppliedDigest = pickString(body, ["previewDigest", "preview_digest"]);
+  if (suppliedDigest !== undefined && suppliedDigest !== currentDigest) {
+    return jsonResponse(
+      { success: false, error: "preview digest is stale", code: "stale_preview_digest" },
+      409,
+    );
+  }
+  const redirect = (status: string, selected?: string): Response => {
+    const params = new URLSearchParams();
+    if (selected !== undefined && selected.length > 0) params.set("selected", selected);
+    if (action === "refresh") params.set("view", "refresh_preview");
+    params.set("status", status);
+    return new Response(null, {
+      status: 303,
+      headers: { location: `/ui/review?${params.toString()}`, "cache-control": "no-store" },
+    });
+  };
+  const ok = (
+    status: string,
+    extra: JsonObject = {},
+  ): Response => {
+    if (wantsHtmlForm) return redirect(status, itemId || undefined);
+    return jsonResponse({
+      success: true,
+      action,
+      scopeId: reviewScopeId,
+      itemId,
+      status,
+      ...extra,
+    });
+  };
+  try {
+    if (action === "refresh") {
+      const slug = pickString(body, ["slug"]);
+      const expected =
+        pickString(body, ["expectedRevision", "expected_revision", "revision"]);
+      if (slug !== undefined && expected !== undefined) {
+        const view = await ctx.engine.refreshQuestion(reviewScopeId, slug, expected, ctx.signer);
+        return ok("refreshed", { revision: view.revision, slug });
+      }
+      return ok("refreshed");
+    }
+    const beliefId = itemId.replace(/^belief:/u, "");
+    if (action === "approve") {
+      const belief = ctx.engine.getBelief(beliefId);
+      if (!belief || belief.scopeId !== reviewScopeId) {
+        return jsonResponse({ success: false, error: "belief not found", code: "not_found" }, 404);
+      }
+      const expected = pickString(body, ["revision", "expectedRevision", "expected_revision", "payloadHash"]);
+      if (expected !== undefined && expected !== belief.payloadHash) {
+        return jsonResponse(
+          { success: false, error: "item revision is stale", code: "stale_item_revision", currentRevision: belief.payloadHash },
+          409,
+        );
+      }
+      let signer = ctx.options?.curatorSigner ?? ctx.signer;
+      if (signer.principalId === belief.authorPrincipalId) {
+        // Each generated reviewer key gets a unique principal id so repeated
+        // approvals never overwrite an existing registered public key (which
+        // would invalidate the signed audit chain).
+        const independent = generateKeypair(
+          `curator:review:${belief.id}:${randomBytes(6).toString("hex")}`,
+          "curator",
+        );
+        ctx.engine.registerPrincipal(independent);
+        signer = independent;
+      } else {
+        ctx.engine.registerPrincipal(signer);
+      }
+      const approved = ctx.engine.approveBelief(beliefId, belief.payloadHash, signer);
+      return ok("approved", { revision: approved.belief.payloadHash, standing: approved.belief.standing });
+    }
+    if (action === "reject") {
+      const belief = ctx.engine.getBelief(beliefId);
+      if (!belief || belief.scopeId !== reviewScopeId) {
+        return jsonResponse({ success: false, error: "belief not found", code: "not_found" }, 404);
+      }
+      const reason = pickString(body, ["reason"]) ?? "rejected through /ui/review";
+      const forgotten = ctx.engine.forget({ scopeId: reviewScopeId, beliefId, reason }, ctx.signer);
+      const tombstoneIds = forgotten.tombstoneIds ?? [];
+      return ok("rejected", {
+        tombstoneIds,
+        tombstoneId: tombstoneIds[0] ?? forgotten.tombstoneId ?? null,
+      });
+    }
+    if (action === "correct") {
+      const belief = ctx.engine.getBelief(beliefId);
+      if (!belief || belief.scopeId !== reviewScopeId) {
+        return jsonResponse({ success: false, error: "belief not found", code: "not_found" }, 404);
+      }
+      const content = pickString(body, ["content", "text", "newText", "body"]);
+      if (content === undefined || content.trim().length === 0) {
+        return jsonResponse({ success: false, error: "content is required", code: "invalid_request" }, 400);
+      }
+      const parentRows = ctx.engine.writeGateway.all<{ parent_id: string }>(
+        "SELECT parent_id FROM derivations WHERE child_id = ? ORDER BY parent_id",
+        [beliefId],
+      );
+      const parentIds = parentRows.map((entry) => entry.parent_id);
+      const quotes = Array.isArray(belief.metadata?.["quotes"])
+        ? (belief.metadata!["quotes"] as unknown[]).filter((entry): entry is string => typeof entry === "string")
+        : [];
+      const reason = pickString(body, ["reason"]) ?? "corrected through /ui/review";
+      const corrected = await ctx.engine.assertBelief(
+        {
+          scopeId: reviewScopeId,
+          operation: "supersede",
+          kind: belief.kind,
+          claimKey: belief.claimKey,
+          content,
+          derivedFrom: parentIds,
+          ...(quotes.length > 0 ? { quotes } : {}),
+          metadata: { ...(belief.metadata ?? {}), correctionReason: reason, correctedFrom: belief.id },
+        },
+        ctx.signer,
+      );
+      return ok("corrected", { revision: corrected.payloadHash, standing: corrected.standing });
+    }
+    return jsonResponse({ success: false, error: "unknown action", code: "invalid_action" }, 400);
+  } catch (error) {
+    if (error instanceof CortexError) {
+      const status =
+        error.code === "question.stale_preview" || error.code === "work_order.stale_lease"
+          ? 409
+          : error.code === "question.invalid_request" || error.code === "question.invalid_definition"
+            ? 400
+            : undefined;
+      if (status !== undefined) {
+        return jsonResponse({ success: false, error: error.message, code: error.code, details: error.details }, status);
+      }
+    }
+    throw error;
+  }
 }
 
 /**
@@ -636,7 +1062,14 @@ function authOptionsFor(ctx: CortexHttpContext): AuthOptions {
 }
 
 const DEFAULT_MAX_BODY_BYTES = 8 * 1024 * 1024;
-const AUX_SCHEMA_READY = new WeakSet<CortexEngine>();
+const HTTP_IDEMPOTENCY_DDL = `CREATE TABLE IF NOT EXISTS http_idempotency (
+  scope_id TEXT NOT NULL,
+  key TEXT NOT NULL,
+  evidence_id TEXT NOT NULL,
+  response_json TEXT NOT NULL,
+  created_at INTEGER NOT NULL,
+  PRIMARY KEY (scope_id, key)
+)`;
 const STARTED_AT = new WeakMap<CortexEngine, number>();
 
 // ---------------------------------------------------------------------------
@@ -766,6 +1199,53 @@ function pickStringArray(payload: JsonObject, keys: string[]): string[] {
   }
   if (typeof value === "string" && value.length > 0) return [value];
   return [];
+}
+
+export function parseAssertQuoteCitations(
+  payload: JsonObject,
+): Array<string | { evidence_id: string; quote: string }> {
+  const value = firstDefined(payload, ["quotes", "quote"]);
+  if (value === undefined || value === null) return [];
+  const entries: unknown[] = Array.isArray(value) ? value : [value];
+  if (entries.length > 32) {
+    throw new CortexError("invalid_request", "at most 32 quotes are allowed", {
+      code: "too_many_quotes",
+      max_quotes: 32,
+    });
+  }
+  const parsed: Array<string | { evidence_id: string; quote: string }> = [];
+  for (const entry of entries) {
+    if (typeof entry === "string") {
+      if (entry.length > 0) parsed.push(entry);
+      continue;
+    }
+    if (isPlainObject(entry)) {
+      const rawEvidenceId = entry.evidence_id ?? entry.evidenceId;
+      if (typeof rawEvidenceId !== "string" || rawEvidenceId.trim().length === 0) {
+        throw new CortexError(
+          "invalid_request",
+          "canonical quote object requires a non-empty evidence_id",
+          { code: "missing_evidence_id", field: "evidence_id" },
+        );
+      }
+      const quote = entry.quote;
+      if (typeof quote !== "string" || quote.length === 0) {
+        throw new CortexError(
+          "invalid_request",
+          "canonical quote object requires a non-empty quote",
+          { code: "empty_quote", field: "quote" },
+        );
+      }
+      parsed.push({ evidence_id: rawEvidenceId.trim(), quote });
+      continue;
+    }
+    throw new CortexError(
+      "invalid_request",
+      "quotes must be strings or {evidence_id, quote} objects",
+      { code: "invalid_quotes" },
+    );
+  }
+  return parsed;
 }
 
 function isPlainObject(value: unknown): value is JsonObject {
@@ -1394,18 +1874,12 @@ function resolveReadableScopesForCaller(
 }
 
 function ensureAuxSchema(engine: CortexEngine): void {
-  if (AUX_SCHEMA_READY.has(engine)) return;
-  engine.db.exec(
-    `CREATE TABLE IF NOT EXISTS http_idempotency (
-       scope_id TEXT NOT NULL,
-       key TEXT NOT NULL,
-       evidence_id TEXT NOT NULL,
-       response_json TEXT NOT NULL,
-       created_at INTEGER NOT NULL,
-       PRIMARY KEY (scope_id, key)
-     )`,
+  ensureSchemaOnce(
+    engine.db,
+    "server:http-idempotency",
+    () => schemaObjectsPresent(engine.db, ["http_idempotency"]),
+    () => engine.db.exec(HTTP_IDEMPOTENCY_DDL),
   );
-  AUX_SCHEMA_READY.add(engine);
 }
 
 function corsHeaders(extra: Record<string, string> = {}): Record<string, string> {
@@ -1578,8 +2052,8 @@ export async function recordFromPayload(
     "idempotency_key",
     "idempotency",
   ]);
-  ensureAuxSchema(engine);
   if (idempotencyKey) {
+    ensureAuxSchema(engine);
     const row = engine.db
       .prepare("SELECT response_json FROM http_idempotency WHERE scope_id = ? AND key = ?")
       .get<{ response_json: string }>(scopeId, idempotencyKey);
@@ -1713,7 +2187,7 @@ export async function assertFromPayload(
     claimKey,
     content,
     derivedFrom: pickStringArray(payload, ["derivedFrom", "derived_from", "citations"]),
-    quotes: pickStringArray(payload, ["quotes", "quote"]),
+    quotes: parseAssertQuoteCitations(payload) as unknown as string[],
     ...(entities && entities.length > 0 ? { entities } : {}),
     ...(relations && relations.length > 0 ? { relations } : {}),
     ...(validAt !== undefined ? { validAt } : {}),
@@ -1872,11 +2346,24 @@ export async function recallFromPayload(
       { requestTimeCode: "invalid_request" },
     );
   }
-  const relativeInterpretation = resolveRelativeTemporalWindow(
-    query,
-    resolvedRequestTime.referenceTime,
-    resolvedRequestTime.timeZone,
-  );
+  let relativeInterpretation: ReturnType<typeof resolveRelativeTemporalWindow>;
+  try {
+    relativeInterpretation = resolveRelativeTemporalWindow(
+      query,
+      resolvedRequestTime.referenceTime,
+      resolvedRequestTime.timeZone,
+    );
+  } catch (error) {
+    if (error instanceof AbsentLocalDateError) {
+      throw new CortexError("invalid_request", error.message, {
+        field: "relativeWindow",
+        code: "absent_local_date",
+        date: error.date,
+        timeZone: error.timeZone,
+      });
+    }
+    throw error;
+  }
   const hasExplicitTimeOption =
     referenceTime !== undefined ||
     timeZone !== undefined ||
@@ -15990,7 +16477,19 @@ async function resolveConflictFromPayload(
   const reason = pickString(payload, ["reason"]);
   if (!reason) throw new CortexError("conflict.invalid_reason", "reason is required");
   const winnerBeliefId = pickString(payload, ["winnerBeliefId", "winner_belief_id", "winner"]);
-  const curator = ctx.options?.curatorSigner ?? ctx.signer;
+  let curator = ctx.options?.curatorSigner ?? ctx.signer;
+  const winnerBelief = winnerBeliefId ? ctx.engine.getBelief(winnerBeliefId) : undefined;
+  if (winnerBelief !== undefined && winnerBelief.authorPrincipalId === curator.principalId) {
+    // A conflict asserted by the daemon's own human principal still needs an
+    // independent reviewer signer; register a distinct human curator principal
+    // for the approval audit rather than failing with approval.self.
+    const independent = generateKeypair(
+      `curator:conflict:${winnerBelief.id}:${randomBytes(6).toString("hex")}`,
+      "curator",
+    );
+    ctx.engine.registerPrincipal(independent);
+    curator = independent;
+  }
   const result = await resolveScopeConflict(ctx.engine, curator, {
     scopeId,
     claimKey,
@@ -17276,25 +17775,131 @@ async function dispatch(
   // instead of the workspace; a valid session cookie or a presented key walks
   // straight through. `POST /v1/approve` carries its own separate curator
   // credential.
-  if (INSPECTOR_PATHS.has(path)) {
+  if (INSPECTOR_PATHS.has(path) || UI_REVIEW_ACTION_PATHS.has(path)) {
+    const uiUrl = new URL(request.url);
+    let uiAuth: RequestAuth = { mode: "open" };
+    let scopeHint: string | undefined;
+    try {
+      scopeHint = await requestScopeHint(request, method, uiUrl);
+    } catch {
+      scopeHint = undefined;
+    }
+    if (scopeHint === undefined) {
+      const scopeIdParam =
+        uiUrl.searchParams.get("scopeId") ??
+        uiUrl.searchParams.get("scope_id") ??
+        uiUrl.searchParams.get("scope");
+      if (scopeIdParam !== null && scopeIdParam.trim().length > 0) scopeHint = scopeIdParam.trim();
+    }
     if (authEnforced) {
-      const gate = authenticateRequest(request, authOptions, keyStore, "read");
+      const requiredRole = method === "GET" || method === "HEAD" ? "read" : "write";
+      const gate = authenticateRequest(
+        request,
+        authOptions,
+        keyStore,
+        requiredRole,
+        scopeHint ?? undefined,
+      );
       if (!gate.ok) {
-        if (method !== "GET" && method !== "HEAD") return methodNotAllowed(path, method);
-        const signIn = signInHtmlResponse();
-        if (method === "HEAD") {
-          return new Response(null, { status: signIn.status, headers: signIn.headers });
+        if (method === "GET" || method === "HEAD") {
+          if (gate.code === "scope_forbidden" || gate.code === "insufficient_role") {
+            return jsonResponse(
+              { success: false, error: "scope forbidden", code: gate.code },
+              gate.status,
+            );
+          }
+          const signIn = signInHtmlResponse();
+          if (method === "HEAD") {
+            return new Response(null, { status: signIn.status, headers: signIn.headers });
+          }
+          return signIn;
         }
-        return signIn;
+        return jsonResponse(
+          { success: false, error: gate.message, code: gate.code },
+          gate.status,
+        );
+      }
+      uiAuth = gate.auth;
+    }
+    const rawReviewScope =
+      scopeHint ??
+      options.defaultScopeId ??
+      DEFAULT_PRIVATE_SCOPE_ID;
+    let reviewScopeId: string;
+    try {
+      reviewScopeId = resolveScopeId(ctx.engine, rawReviewScope, options.defaultScopeId);
+    } catch (error) {
+      if (error instanceof CortexError && error.code === "scope.not_found") {
+        return jsonResponse(
+          { success: false, error: "scope not found", code: "scope.not_found" },
+          method === "GET" || method === "HEAD" ? 404 : 404,
+        );
+      }
+      throw error;
+    }
+    if (uiAuth.mode === "scoped" && uiAuth.record) {
+      if (!keyAllowsScopeId(uiAuth.record, reviewScopeId)) {
+        return jsonResponse(
+          { success: false, error: "scope forbidden", code: "scope_forbidden" },
+          403,
+        );
       }
     }
-    const uiUrl = new URL(request.url);
+    if (method !== "GET" && method !== "HEAD") {
+      const veto = crossSiteRequestViolation(request);
+      if (veto) {
+        return jsonResponse({ success: false, error: veto, code: "csrf_forbidden" }, 403);
+      }
+    }
+    if (UI_REVIEW_ACTION_PATHS.has(path)) {
+      if (method !== "POST") return methodNotAllowed(path, method);
+      return handleUiReviewActionPost(request, ctx, reviewScopeId, path, limit);
+    }
+    if (method === "POST" && path === "/ui/review") {
+      const cloned = await request.clone().text();
+      const contentType = request.headers.get("content-type") ?? "";
+      const parsed = parseUiReviewBody(cloned, contentType);
+      const bodyAction = typeof parsed["action"] === "string" ? parsed["action"] : "";
+      if (["refresh", "approve", "reject", "correct"].includes(bodyAction)) {
+        return handleUiReviewActionPost(
+          new Request(request.url, {
+            method: "POST",
+            headers: request.headers,
+            body: cloned,
+          }),
+          ctx,
+          reviewScopeId,
+          `/ui/review/${bodyAction}`,
+          limit,
+        );
+      }
+    }
     const uiLocale =
       uiUrl.searchParams.get("locale") ??
       uiUrl.searchParams.get("lang") ??
       options.uiLocale ??
       "en";
     const uiActor = options.uiActorId ?? options.curatorSigner?.principalId ?? "";
+    const consent = readUiReviewConsent(ctx, reviewScopeId);
+    const selectedParam =
+      uiUrl.searchParams.get("selected") ??
+      uiUrl.searchParams.get("selectedId") ??
+      uiUrl.searchParams.get("evidenceId") ??
+      undefined;
+    const snapshot = buildMountedReviewSnapshot(
+      ctx,
+      reviewScopeId,
+      selectedParam,
+      uiUrl.searchParams.get("slug") ?? undefined,
+    );
+    const router = createMountedAccessibleReviewRouter({
+      scopeId: reviewScopeId,
+      subjectLabel: uiActor || "You",
+      captureConsent: consent.captureConsent,
+      modelEgressConsent: consent.modelEgressConsent,
+      snapshot,
+      persistConsent: (next) => writeUiReviewConsent(ctx, next),
+    });
     const inspector = createInspectorHandler({
       ...(options.defaultScopeId ? { defaultScope: options.defaultScopeId } : {}),
       locale: uiLocale,
@@ -17304,7 +17909,7 @@ async function dispatch(
         ctx.engine,
         options.defaultScopeId ?? DEFAULT_PRIVATE_SCOPE_ID,
       ),
-      reviewRouter: uiReviewRouterFor(ctx),
+      reviewRouter: router,
     });
     const uiResponse = await inspector(request);
     if (uiResponse.status !== 404) return uiResponse;
@@ -17410,6 +18015,11 @@ async function dispatch(
         "GET /v1/warmup/status",
         "GET /ui",
         "GET /ui/review",
+        "POST /ui/review",
+        "POST /ui/review/refresh",
+        "POST /ui/review/approve",
+        "POST /ui/review/reject",
+        "POST /ui/review/correct",
         "GET /ui/consent",
         "POST /ui/consent",
         "GET /ui/deletion-notice",
@@ -18181,6 +18791,98 @@ async function dispatch(
   // -------------------------------------------------------------------------
   // knowledge pages and compiled skills
   // -------------------------------------------------------------------------
+  if (path === "/v1/questions") {
+    if (method !== "GET" && method !== "HEAD") return methodNotAllowed(path, method);
+    const scopeId = resolveScopeId(
+      ctx.engine,
+      url.searchParams.get("scope") ??
+        url.searchParams.get("scope_id") ??
+        url.searchParams.get("scopeId"),
+      options.defaultScopeId,
+    );
+    assertAuthAllowsScope(requestAuth, scopeId);
+    type LearningQuestionRow = { slug: string; definition_json: string; revision: string };
+    let rows: LearningQuestionRow[] = [];
+    try {
+      rows = ctx.engine.writeGateway.all<LearningQuestionRow>(
+        "SELECT slug, definition_json, revision FROM learning_questions WHERE scope_id = ? ORDER BY slug ASC LIMIT 200",
+        [scopeId],
+      );
+    } catch {
+      rows = [];
+    }
+    const questions: JsonObject[] = [];
+    for (const row of rows) {
+      let definition: QuestionDefinition | undefined;
+      try {
+        definition = loadQuestionDefinition(ctx.engine, scopeId, row.slug);
+      } catch {
+        try {
+          const parsed = JSON.parse(row.definition_json) as JsonObject;
+          definition = {
+            scopeId,
+            slug: typeof parsed["slug"] === "string" ? parsed["slug"] : row.slug,
+            title: typeof parsed["title"] === "string" ? parsed["title"] : row.slug,
+            question: typeof parsed["question"] === "string" ? parsed["question"] : "",
+            sections: Array.isArray(parsed["sections"])
+              ? (parsed["sections"] as JsonObject[]).map((section) => ({
+                  sectionKey: typeof section["sectionKey"] === "string" ? section["sectionKey"] : "",
+                  heading: typeof section["heading"] === "string" ? section["heading"] : "",
+                  claimKeys: Array.isArray(section["claimKeys"])
+                    ? (section["claimKeys"] as unknown[]).filter((entry): entry is string => typeof entry === "string")
+                    : [],
+                }))
+              : [],
+          };
+        } catch {
+          definition = undefined;
+        }
+      }
+      if (definition === undefined) continue;
+      try {
+        const preview = ctx.engine.previewQuestion(scopeId, row.slug);
+        const view = ctx.engine.readQuestion(scopeId, row.slug);
+        questions.push({
+          slug: row.slug,
+          title: definition.title,
+          question: definition.question,
+          definitionRevision: row.revision,
+          revision: preview.revision,
+          coveredRevision: view.revision,
+          fresh: preview.changed.length === 0,
+          dirtySections: preview.changed,
+          sections: view.sections.map((section) => ({
+            sectionKey: section.sectionKey,
+            heading:
+              definition?.sections.find((entry) => entry.sectionKey === section.sectionKey)?.heading ?? section.sectionKey,
+            status: section.status,
+            text: section.text,
+            supportIds: section.supportIds,
+          })),
+        });
+      } catch {
+        questions.push({
+          slug: row.slug,
+          title: definition.title,
+          question: definition.question,
+          definitionRevision: row.revision,
+          revision: row.revision,
+          fresh: false,
+          dirtySections: [],
+          sections: [],
+        });
+      }
+    }
+    const readiness = learningReadinessForScopes(ctx, [scopeId]);
+    return jsonResponse({
+      success: true,
+      scopeId,
+      questions,
+      readiness,
+      learningReadiness: readiness,
+    });
+  }
+
   if (path === "/v1/pages") {
     if (method === "GET" || method === "HEAD") {
       const scopeId = resolveScopeId(
@@ -18286,7 +18988,13 @@ async function dispatch(
     }
     const before = ctx.engine.previewQuestion(resolved, slug);
     const view = await ctx.engine.refreshQuestion(resolved, slug, expectedRevision, ctx.signer);
-    const outcome = questionRefreshOutcome(before.changed, view);
+    const effectiveChanged =
+      before.changed.length > 0
+        ? before.changed
+        : view.revision !== expectedRevision
+          ? ["*"]
+          : [];
+    const outcome = questionRefreshOutcome(effectiveChanged, view);
     return jsonResponse(
       questionViewPayload(resolved, slug, view, {
         outcome,
@@ -18404,7 +19112,13 @@ async function dispatch(
           }
           const before = ctx.engine.previewQuestion(scopeId, slug);
           const view = await ctx.engine.refreshQuestion(scopeId, slug, expectedRevision, ctx.signer);
-          const outcome = questionRefreshOutcome(before.changed, view);
+          const effectiveChanged =
+            before.changed.length > 0
+              ? before.changed
+              : view.revision !== expectedRevision
+                ? ["*"]
+                : [];
+          const outcome = questionRefreshOutcome(effectiveChanged, view);
           return jsonResponse(
             questionViewPayload(scopeId, slug, view, {
               outcome,

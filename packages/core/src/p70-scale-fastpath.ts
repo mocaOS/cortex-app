@@ -31,6 +31,13 @@
 import { readScopeEpochTuple } from "./scope-epochs.ts";
 import type { DatabaseHandle, Statement } from "./sqlite.ts";
 import type { Standing } from "./types.ts";
+import {
+  beliefRecallAdmitted,
+  evidenceRecallAdmitted,
+  standingMeetsMinimum,
+  temporalBeliefHydratedOk,
+  temporalEvidenceHydratedOk,
+} from "./internal/visibility-seam.ts";
 
 // ---------------------------------------------------------------------------
 // Constants
@@ -599,78 +606,6 @@ function inClauseStatement(
   return `${prefix} FROM ${spec} WHERE id IN (${placeholders})`;
 }
 
-function temporalEvidenceVisible(
-  row: HydratedEvidenceRow,
-  asOfValid: number | undefined,
-  asOfRecorded: number | undefined,
-): boolean {
-  const recordedAt = Number(row.recorded_at);
-  const expiredAt = row.expired_at === null || row.expired_at === undefined ? null : Number(row.expired_at);
-  if (asOfRecorded !== undefined) {
-    if (Number.isFinite(recordedAt) && recordedAt > asOfRecorded) return false;
-    if (expiredAt !== null && expiredAt <= asOfRecorded) return false;
-  }
-  if (asOfValid !== undefined) {
-    const validAt = row.valid_at === null || row.valid_at === undefined ? null : Number(row.valid_at);
-    if (validAt !== null && validAt > asOfValid) return false;
-    if (
-      validAt === null &&
-      asOfRecorded === undefined &&
-      Number.isFinite(recordedAt) &&
-      recordedAt > asOfValid
-    ) {
-      return false;
-    }
-  }
-  return true;
-}
-
-function temporalBeliefVisible(
-  row: HydratedEvidenceRow,
-  asOfValid: number | undefined,
-  asOfRecorded: number | undefined,
-): boolean {
-  const recordedAt = Number(row.recorded_at);
-  const expiredAt = row.expired_at === null || row.expired_at === undefined ? null : Number(row.expired_at);
-  if (asOfRecorded !== undefined) {
-    if (Number.isFinite(recordedAt) && recordedAt > asOfRecorded) return false;
-    if (expiredAt !== null && expiredAt <= asOfRecorded) return false;
-  }
-  if (asOfValid !== undefined) {
-    const validAt = row.valid_at === null || row.valid_at === undefined ? null : Number(row.valid_at);
-    const invalidAt = row.invalid_at === null || row.invalid_at === undefined ? null : Number(row.invalid_at);
-    if (validAt !== null && validAt > asOfValid) return false;
-    if (invalidAt !== null && invalidAt <= asOfValid) return false;
-    if (
-      validAt === null &&
-      asOfRecorded === undefined &&
-      Number.isFinite(recordedAt) &&
-      recordedAt > asOfValid
-    ) {
-      return false;
-    }
-  }
-  return true;
-}
-
-const STANDING_RANK: Record<Standing, number> = {
-  retracted: 0,
-  proposed: 1,
-  corroborated: 2,
-  contested: 2,
-  accepted: 3,
-  superseded: 0,
-};
-
-function standingAllowed(standing: unknown, minStanding: Standing | undefined): boolean {
-  if (minStanding === undefined) return true;
-  const rank =
-    typeof standing === "string"
-      ? (STANDING_RANK[standing as Standing] ?? 0)
-      : 0;
-  return rank >= (STANDING_RANK[minStanding] ?? 0);
-}
-
 function normalizeVisibilityMode(
   options: HydrateEvidenceBatchOptions,
 ): HydrationVisibilityMode | undefined {
@@ -698,25 +633,29 @@ function rowVisible(
   if (mode === undefined || mode === "all") return true;
   const includeHistory = mode === "history";
   if (spec === "evidence") {
-    if (!includeHistory) {
-      if (row.status === "archived") return false;
-      if (row.status !== "active") return false;
-      if (row.expired_at !== null && row.expired_at !== undefined) return false;
-    } else if (row.status === "archived") {
+    if (
+      !evidenceRecallAdmitted(
+        row.status,
+        row.expired_at as number | null | undefined,
+        includeHistory,
+      )
+    ) {
       return false;
     }
-    return temporalEvidenceVisible(row, options.asOfValid, options.asOfRecorded);
+    return temporalEvidenceHydratedOk(row, options.asOfValid, options.asOfRecorded);
   }
-  if (!includeHistory) {
-    if (row.standing === "retracted") return false;
-    if (row.standing === "superseded") {
-      if (options.asOfValid === undefined && options.asOfRecorded === undefined) return false;
-    } else if (row.expired_at !== null && row.expired_at !== undefined) {
-      return false;
-    }
+  if (
+    !beliefRecallAdmitted(
+      row.standing,
+      row.expired_at as number | null | undefined,
+      includeHistory,
+      options.asOfValid !== undefined || options.asOfRecorded !== undefined,
+    )
+  ) {
+    return false;
   }
-  if (!standingAllowed(row.standing, options.minStanding)) return false;
-  return temporalBeliefVisible(row, options.asOfValid, options.asOfRecorded);
+  if (!standingMeetsMinimum(row.standing, options.minStanding)) return false;
+  return temporalBeliefHydratedOk(row, options.asOfValid, options.asOfRecorded);
 }
 
 interface HydrateInternalResult {

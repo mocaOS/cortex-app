@@ -32,7 +32,7 @@
  * wrapper handles without `exec` work and no DDL runs on a GET path.
  */
 
-import { bindParams, type DatabaseHandle } from "./sqlite.ts";
+import { bindParams, ensureSchemaOnce, schemaObjectsPresent, type DatabaseHandle } from "./sqlite.ts";
 
 /** Tables the document / coverage projection depends on. */
 export const DOCUMENT_EPOCH_TABLES: readonly string[] = [
@@ -176,6 +176,14 @@ function coverageStateFor(db: DatabaseHandle, schemaVersion: number): HandleCove
   return state;
 }
 
+function triggerBodyCoversEpochs(sql: string | null | undefined): boolean {
+  if (typeof sql !== "string" || sql.length === 0) return false;
+  return (
+    /scope_change_epochs/iu.test(sql) &&
+    /epoch\s*=\s*epoch\s*\+\s*1/iu.test(sql)
+  );
+}
+
 function probeTableState(
   db: DatabaseHandle,
   table: string,
@@ -186,14 +194,12 @@ function probeTableState(
     .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?")
     .get<{ name: string }>(table);
   if (!tableRow) return "absent";
-  const triggerNames = new Set(
-    db
-      .prepare("SELECT name FROM sqlite_master WHERE type = 'trigger' AND tbl_name = ?")
-      .all<{ name: string }>(table)
-      .map((row) => row.name),
-  );
+  const triggers = db
+    .prepare("SELECT name, sql FROM sqlite_master WHERE type = 'trigger' AND tbl_name = ?")
+    .all<{ name: string; sql: string | null }>(table);
+  const triggerSql = new Map(triggers.map((row) => [row.name, row.sql]));
   const complete = requiredTriggerAlternatives(table).every((alternatives) =>
-    alternatives.some((name) => triggerNames.has(name)),
+    alternatives.some((name) => triggerBodyCoversEpochs(triggerSql.get(name))),
   );
   if (!complete) return "uncovered";
   covered.add(table);
@@ -270,6 +276,193 @@ export function readScopeEpochTuple(
   } catch {
     return null;
   }
+}
+
+// ---- Wave 106: evidence-based vector coverage markers/generations ----
+
+export const VECTOR_COVERAGE_SCHEMA_DDL = `
+CREATE TABLE IF NOT EXISTS vector_index_generations (
+  scope_id TEXT PRIMARY KEY,
+  generation INTEGER NOT NULL DEFAULT 0,
+  updated_at INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS vector_index_coverage_markers (
+  scope_id TEXT PRIMARY KEY,
+  generation TEXT NOT NULL,
+  vectors_epoch INTEGER NOT NULL,
+  evidence_epoch INTEGER NOT NULL,
+  beliefs_epoch INTEGER NOT NULL,
+  seq INTEGER NOT NULL DEFAULT 0,
+  updated_at INTEGER NOT NULL DEFAULT 0
+);
+`;
+
+export interface VectorCoverageMarker {
+  scopeId: string;
+  generation: string;
+  vectorsEpoch: number;
+  evidenceEpoch: number;
+  beliefsEpoch: number;
+  seq: number;
+  updatedAt: number;
+}
+
+export interface VectorCoverageSnapshot {
+  scopeId: string;
+  generation: string;
+  dataVersion: number;
+  schemaVersion: number;
+  epochsComplete: boolean;
+  epochs: { vectors: number; evidence: number; beliefs: number };
+  marker: VectorCoverageMarker | null;
+}
+
+export function ensureVectorCoverageSchema(db: DatabaseHandle): void {
+  ensureSchemaOnce(
+    db,
+    "scope-epochs:vector-coverage",
+    () =>
+      schemaObjectsPresent(db, [
+        "vector_index_generations",
+        "vector_index_coverage_markers",
+      ]),
+    () => db.exec(VECTOR_COVERAGE_SCHEMA_DDL),
+  );
+}
+
+export function readVectorIndexGeneration(db: DatabaseHandle, scopeId: string): string {
+  try {
+    const local = db
+      .prepare("SELECT generation FROM vector_index_generations WHERE scope_id = ?")
+      .get<{ generation: number | bigint }>(scopeId);
+    const global = db
+      .prepare("SELECT generation FROM vector_index_generations WHERE scope_id = '*'")
+      .get<{ generation: number | bigint }>();
+    return `${Number(global?.generation ?? 0)}:${Number(local?.generation ?? 0)}`;
+  } catch {
+    return "0:0";
+  }
+}
+
+export function bumpVectorIndexGeneration(
+  db: DatabaseHandle,
+  scopeId: string,
+  now: number,
+): string {
+  db.prepare(
+    `INSERT INTO vector_index_generations (scope_id, generation, updated_at)
+     VALUES (?, 1, ?)
+     ON CONFLICT(scope_id) DO UPDATE SET
+       generation = generation + 1,
+       updated_at = excluded.updated_at`,
+  ).run(scopeId, now);
+  try {
+    db.prepare("DELETE FROM vector_index_coverage_markers WHERE scope_id = ?").run(scopeId);
+  } catch {
+    // Marker table may not exist on a legacy read-only handle.
+  }
+  return readVectorIndexGeneration(db, scopeId);
+}
+
+export function readVectorCoverageMarker(
+  db: DatabaseHandle,
+  scopeId: string,
+): VectorCoverageMarker | null {
+  try {
+    const row = db
+      .prepare(
+        `SELECT scope_id, generation, vectors_epoch, evidence_epoch, beliefs_epoch, seq, updated_at
+           FROM vector_index_coverage_markers WHERE scope_id = ?`,
+      )
+      .get<Record<string, unknown>>(scopeId);
+    if (!row) return null;
+    return {
+      scopeId: String(row["scope_id"] ?? scopeId),
+      generation: String(row["generation"] ?? "0:0"),
+      vectorsEpoch: Number(row["vectors_epoch"] ?? 0),
+      evidenceEpoch: Number(row["evidence_epoch"] ?? 0),
+      beliefsEpoch: Number(row["beliefs_epoch"] ?? 0),
+      seq: Number(row["seq"] ?? 0),
+      updatedAt: Number(row["updated_at"] ?? 0),
+    };
+  } catch {
+    return null;
+  }
+}
+
+export function upsertVectorCoverageMarker(
+  db: DatabaseHandle,
+  marker: Omit<VectorCoverageMarker, "seq">,
+): void {
+  db.prepare(
+    `INSERT INTO vector_index_coverage_markers
+       (scope_id, generation, vectors_epoch, evidence_epoch, beliefs_epoch, seq, updated_at)
+     VALUES (?, ?, ?, ?, ?, 1, ?)
+     ON CONFLICT(scope_id) DO UPDATE SET
+       generation = excluded.generation,
+       vectors_epoch = excluded.vectors_epoch,
+       evidence_epoch = excluded.evidence_epoch,
+       beliefs_epoch = excluded.beliefs_epoch,
+       seq = vector_index_coverage_markers.seq + 1,
+       updated_at = excluded.updated_at`,
+  ).run(
+    marker.scopeId,
+    marker.generation,
+    marker.vectorsEpoch,
+    marker.evidenceEpoch,
+    marker.beliefsEpoch,
+    marker.updatedAt,
+  );
+}
+
+export function deleteVectorCoverageMarker(db: DatabaseHandle, scopeId?: string): void {
+  try {
+    if (scopeId === undefined) {
+      db.prepare("DELETE FROM vector_index_coverage_markers").run();
+    } else {
+      db.prepare("DELETE FROM vector_index_coverage_markers WHERE scope_id = ?").run(scopeId);
+    }
+  } catch {
+    // Marker table may be absent on legacy handles.
+  }
+}
+
+export function readVectorCoverageSnapshot(
+  db: DatabaseHandle,
+  scopeId: string,
+): VectorCoverageSnapshot {
+  const tuple = readScopeEpochTuple(
+    db,
+    scopeId,
+    ["vectors", "evidence", "beliefs"],
+    "vector-coverage",
+  );
+  const dataVersion = readPragmaInt(db, "data_version");
+  const schemaVersion = readPragmaInt(db, "schema_version");
+  const epochs = { vectors: 0, evidence: 0, beliefs: 0 };
+  try {
+    for (const row of db
+      .prepare(
+        `SELECT table_name, epoch FROM scope_change_epochs
+          WHERE scope_id = ? AND table_name IN ('vectors','evidence','beliefs')`,
+      )
+      .all<{ table_name: string; epoch: number | bigint }>(scopeId)) {
+      if (row.table_name === "vectors") epochs.vectors = Number(row.epoch ?? 0);
+      else if (row.table_name === "evidence") epochs.evidence = Number(row.epoch ?? 0);
+      else if (row.table_name === "beliefs") epochs.beliefs = Number(row.epoch ?? 0);
+    }
+  } catch {
+    // Absent epoch table is reported via epochsComplete=false below.
+  }
+  return {
+    scopeId,
+    generation: readVectorIndexGeneration(db, scopeId),
+    dataVersion,
+    schemaVersion,
+    epochsComplete: tuple !== null,
+    epochs,
+    marker: readVectorCoverageMarker(db, scopeId),
+  };
 }
 
 type ProjectionInvalidator = (scopeId?: string) => void;

@@ -347,7 +347,14 @@ describe("Cortex Chat API", () => {
     const shredded = await getJson(base, `/api/evidence/${record.evidence.id}`);
     expect(shredded.status).toBe(200);
     expect(shredded.body.status).toBe("retracted");
-    expect(shredded.body.media).toBeUndefined();
+    // Descriptor-only media survives for offline signature verification; the
+    // payload/caption/URI are erased.
+    expect(shredded.body.media).toBeDefined();
+    expect(shredded.body.media.mimeType).toBe("image/png");
+    expect(shredded.body.media.sha256).toMatch(/^[0-9a-f]{64}$/);
+    expect(shredded.body.media.uri).toBeUndefined();
+    expect(shredded.body.media.caption).toBeUndefined();
+    expect(shredded.body.media.dataBase64 ?? "").toBe("");
     expect(shredded.body.content).toBe("");
   });
 

@@ -5,11 +5,29 @@
  */
 
 import type { DatabaseHandle, SqlValue } from "./sqlite.ts";
+import {
+  ensureSchemaOnce,
+  ensureVectorChangeLogSchema,
+  extractSchemaObjectNames,
+  schemaObjectsPresent,
+} from "./sqlite.ts";
 import { canonicalize, normalizeValueKey, sha256Hex, signPayload } from "./crypto.ts";
 import type { AutoEntityMention } from "./auto-graph.ts";
 import { bytesToUint32 } from "./embedder.ts";
 import type { InMemoryVectorIndex, VectorIndexRow } from "./vector-index.ts";
-import { ensureScopeEpochTriggers } from "./scope-epochs.ts";
+import {
+  bumpVectorIndexGeneration,
+  deleteVectorCoverageMarker,
+  ensureScopeEpochTriggers,
+  ensureVectorCoverageSchema,
+  readVectorIndexGeneration,
+  upsertVectorCoverageMarker,
+} from "./scope-epochs.ts";
+import {
+  VECTOR_CHANGE_LOG_DEFAULT_MAX_ROWS,
+  type VectorChangeOp,
+  type VectorChangeTargetKind,
+} from "./p97-vector-delta.ts";
 import { ensureProjectedEdgeTables } from "./p60-edge-projection.ts";
 import { multilingualFtsContent } from "./p66-multilingual-tokenizer.ts";
 import {
@@ -48,6 +66,20 @@ export interface GatewayOptions {
    * eviction and clear performed through this gateway.
    */
   vectorIndex?: InMemoryVectorIndex;
+  /** Additive stable identity appended to reference-only vector log rows. */
+  writerId?: string;
+}
+
+let gatewayWriterCounter = 0;
+function defaultVectorWriterId(): string {
+  const pid =
+    typeof process !== "undefined" && typeof process.pid === "number" ? process.pid : "unknown";
+  gatewayWriterCounter += 1;
+  const random =
+    typeof globalThis.crypto !== "undefined" && typeof globalThis.crypto.randomUUID === "function"
+      ? globalThis.crypto.randomUUID()
+      : `${Math.random().toString(36).slice(2)}-${Date.now().toString(36)}`;
+  return `pid:${pid}:${gatewayWriterCounter}:${random}`;
 }
 
 export interface AuditInput {
@@ -157,7 +189,12 @@ CREATE INDEX IF NOT EXISTS idx_entities_scope_provenance
 /** Idempotently backfills the Wave D covering indexes on an open database. */
 export function ensureCoreOpsIndexes(db: DatabaseHandle): void {
   try {
-    db.exec(CORE_OPS_INDEXES_SQL);
+    ensureSchemaOnce(
+      db,
+      "gateway:core-ops-indexes",
+      () => schemaObjectsPresent(db, CORE_OPS_INDEX_NAMES),
+      () => db.exec(CORE_OPS_INDEXES_SQL),
+    );
   } catch {
     // Read-only or pre-enrichment handles keep the identical query semantics.
   }
@@ -913,6 +950,17 @@ AFTER DELETE ON entities BEGIN
 END;
 `;
 
+const CORE_SCHEMA_OBJECTS = extractSchemaObjectNames(SCHEMA);
+const CONTESTED_SURFACE_INDEX_NAMES = [
+  "idx_beliefs_scope_contested",
+  "idx_beliefs_scope_contradicts",
+] as const;
+const CORE_OPS_INDEX_NAMES = [
+  "idx_relations_scope_predicate_ci",
+  "idx_entities_scope_provenance",
+] as const;
+
+
 /**
  * Spec 27 §90 scope eligibility indexes for work-order claims and reclaims.
  * They reference columns that a pre-existing `work_orders` table only gains
@@ -1021,6 +1069,9 @@ export class WriteGateway {
   private ftsListener?: FtsMutationListener;
   private vectorTxEvents: VectorMutationEvent[] = [];
   private vectorListener?: VectorMutationListener;
+  private readonly vectorWriterId: string;
+  private readonly vectorCoveragePendingScopes = new Set<string>();
+  private vectorCoverageClearAll = false;
   /**
    * Zero-syscall `corrections_per_100_writes` (doc 08 §12.1, the single most
    * important instrumented number, and doc 11 §8.5's "no counter may be added
@@ -1038,6 +1089,10 @@ export class WriteGateway {
     this.db = options.db;
     this.nowFn = options.now ?? (() => Date.now());
     this.vectorIndex = options.vectorIndex;
+    this.vectorWriterId =
+      typeof options.writerId === "string" && options.writerId.length > 0
+        ? options.writerId
+        : defaultVectorWriterId();
   }
 
   now(): number {
@@ -1088,6 +1143,126 @@ export class WriteGateway {
     return res;
   }
 
+  private withVectorLogTx<T>(fn: () => T): T {
+    if (this.ftsTxDepth > 0) return fn();
+    return this.transaction(fn);
+  }
+
+  private vectorIndexGen(scopeId: string): number {
+    try {
+      const row = this.get<{ g: number | bigint | null }>(
+        "SELECT MAX(index_gen) AS g FROM vector_change_log WHERE scope_id = ?",
+        [scopeId],
+      );
+      const n = Number(row?.g ?? 1);
+      return Number.isFinite(n) && n >= 1 ? Math.trunc(n) : 1;
+    } catch {
+      return 1;
+    }
+  }
+
+  private appendVectorChangeLog(spec: {
+    scopeId: string;
+    embedderId: string;
+    dim: number;
+    op: VectorChangeOp;
+    targetId: string;
+    targetKind: VectorChangeTargetKind;
+    coverage: "row" | "scope" | "global";
+    newGeneration?: boolean;
+  }): void {
+    try {
+      let indexGen = spec.newGeneration
+        ? this.vectorIndexGen(spec.scopeId) + 1
+        : this.vectorIndexGen(spec.scopeId);
+      if (spec.newGeneration) {
+        try {
+          bumpVectorIndexGeneration(this.db, spec.scopeId, this.nowFn());
+        } catch {
+          // Generation table is additive; log row remains authoritative.
+        }
+      }
+      const seqRow = this.get<{ m: number | bigint | null }>(
+        "SELECT MAX(seq) AS m FROM vector_change_log WHERE scope_id = ? AND index_gen = ?",
+        [spec.scopeId, indexGen],
+      );
+      const seq = Number(seqRow?.m ?? 0) + 1;
+      if (spec.newGeneration && seq === 1) indexGen = indexGen;
+      this.run(
+        `INSERT INTO vector_change_log
+           (scope_id, index_gen, gen, seq, embedder_id, dim, writer_id, op,
+            target_id, owner_id, target_kind, coverage, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        [
+          spec.scopeId,
+          indexGen,
+          indexGen,
+          seq,
+          spec.embedderId,
+          Math.max(0, Math.trunc(spec.dim)),
+          this.vectorWriterId,
+          spec.op,
+          spec.targetId,
+          spec.targetId,
+          spec.targetKind,
+          spec.coverage,
+          this.nowFn(),
+        ],
+      );
+      // Bounded reference-only retention: keep the newest N rows per scope.
+      this.run(
+        `DELETE FROM vector_change_log
+          WHERE scope_id = ?
+            AND rowid NOT IN (
+              SELECT rowid FROM vector_change_log
+               WHERE scope_id = ?
+               ORDER BY index_gen DESC, seq DESC
+               LIMIT ?
+            )`,
+        [spec.scopeId, spec.scopeId, VECTOR_CHANGE_LOG_DEFAULT_MAX_ROWS],
+      );
+    } catch {
+      // A legacy/read-only handle without the additive log keeps prior behavior.
+    }
+  }
+
+  private flushVectorCoverageMarkers(): void {
+    if (this.vectorCoverageClearAll) {
+      try {
+        deleteVectorCoverageMarker(this.db);
+      } catch {
+        // ignore
+      }
+      this.vectorCoverageClearAll = false;
+    }
+    for (const scopeId of this.vectorCoveragePendingScopes) {
+      try {
+        const epochs = { vectors: 0, evidence: 0, beliefs: 0 };
+        for (const row of this.all<{ table_name: string; epoch: number | bigint }>(
+          `SELECT table_name, epoch FROM scope_change_epochs
+            WHERE scope_id = ? AND table_name IN ('vectors','evidence','beliefs')`,
+          [scopeId],
+        )) {
+          if (row.table_name === "vectors") epochs.vectors = Number(row.epoch ?? 0);
+          else if (row.table_name === "evidence") epochs.evidence = Number(row.epoch ?? 0);
+          else if (row.table_name === "beliefs") epochs.beliefs = Number(row.epoch ?? 0);
+        }
+        const generation = String(this.vectorIndexGen(scopeId));
+        upsertVectorCoverageMarker(this.db, {
+          scopeId,
+          generation,
+          vectorsEpoch: epochs.vectors,
+          evidenceEpoch: epochs.evidence,
+          beliefsEpoch: epochs.beliefs,
+          updatedAt: this.nowFn(),
+        });
+      } catch {
+        // Marker table may be absent on legacy read-only handles.
+      }
+    }
+    this.vectorCoveragePendingScopes.clear();
+  }
+
   private runWithFtsEvent(
     sql: string,
     params: unknown[],
@@ -1120,7 +1295,23 @@ export class WriteGateway {
 
   initSchema(): void {
     if (this.schemaReady) return;
-    this.db.exec(SCHEMA);
+    const schemaObjects = CORE_SCHEMA_OBJECTS;
+    ensureSchemaOnce(
+      this.db,
+      "gateway:core-schema",
+      () => schemaObjectsPresent(this.db, schemaObjects),
+      () => this.db.exec(SCHEMA),
+    );
+    try {
+      ensureVectorChangeLogSchema(this.db);
+    } catch {
+      // Read-only handles tolerate the additive log probe.
+    }
+    try {
+      ensureVectorCoverageSchema(this.db);
+    } catch {
+      // Read-only handles tolerate the additive coverage probe.
+    }
     // Wave P1: extend the transactional per-(scope, table) epochs to every
     // table this schema owns (including the scope-move-safe `_upd_old`
     // triggers for pre-existing `_upd` triggers).
@@ -1177,7 +1368,12 @@ export class WriteGateway {
    */
   private ensureContestedSurfaceIndexes(): void {
     try {
-      this.db.exec(CONTESTED_SURFACE_PARTIAL_INDEXES_SQL);
+      ensureSchemaOnce(
+        this.db,
+        "gateway:contested-indexes",
+        () => schemaObjectsPresent(this.db, CONTESTED_SURFACE_INDEX_NAMES),
+        () => this.db.exec(CONTESTED_SURFACE_PARTIAL_INDEXES_SQL),
+      );
     } catch {
       // Read-only or pre-beliefs handles can proceed without the partial index;
       // the query predicates remain semantically identical either way.
@@ -1279,8 +1475,18 @@ export class WriteGateway {
     const vectorMark = this.vectorTxEvents.length;
     this.ftsTxDepth += 1;
     let committed = false;
+    const pendingScopesSnapshot = outermost ? undefined : new Set(this.vectorCoveragePendingScopes);
+    const clearAllSnapshot = outermost ? undefined : this.vectorCoverageClearAll;
+    if (outermost) {
+      this.vectorCoveragePendingScopes.clear();
+      this.vectorCoverageClearAll = false;
+    }
     try {
-      const result = this.db.transaction(fn);
+      const result = this.db.transaction(() => {
+        const out = fn();
+        if (outermost) this.flushVectorCoverageMarkers();
+        return out;
+      });
       committed = true;
       return result;
     } finally {
@@ -1299,6 +1505,8 @@ export class WriteGateway {
           this.ftsListener?.onCommit(events);
           this.vectorListener?.onCommit(vectorEvents);
         } else {
+          this.vectorCoveragePendingScopes.clear();
+          this.vectorCoverageClearAll = false;
           this.ftsListener?.onRollback?.();
           this.vectorListener?.onRollback?.();
         }
@@ -1307,6 +1515,11 @@ export class WriteGateway {
         // leak into the outer transaction's commit.
         this.ftsTxEvents.length = ftsMark;
         this.vectorTxEvents.length = vectorMark;
+        if (pendingScopesSnapshot !== undefined) {
+          this.vectorCoveragePendingScopes.clear();
+          for (const id of pendingScopesSnapshot) this.vectorCoveragePendingScopes.add(id);
+          this.vectorCoverageClearAll = clearAllSnapshot === true;
+        }
       }
     }
   }
@@ -1323,14 +1536,25 @@ export class WriteGateway {
     const vectorMark = this.vectorTxEvents.length;
     this.ftsTxDepth += 1;
     let committed = false;
+    const pendingScopesSnapshot = outermost ? undefined : new Set(this.vectorCoveragePendingScopes);
+    const clearAllSnapshot = outermost ? undefined : this.vectorCoverageClearAll;
+    if (outermost) {
+      this.vectorCoveragePendingScopes.clear();
+      this.vectorCoverageClearAll = false;
+    }
+    const wrapped = async (): Promise<T> => {
+      const out = await fn();
+      if (outermost) this.flushVectorCoverageMarkers();
+      return out;
+    };
     try {
       const result =
         typeof this.db.transactionAsync === "function"
-          ? await this.db.transactionAsync(fn)
+          ? await this.db.transactionAsync(wrapped)
           : await (async () => {
               this.db.exec("BEGIN IMMEDIATE");
               try {
-                const out = await fn();
+                const out = await wrapped();
                 this.db.exec("COMMIT");
                 return out;
               } catch (error) {
@@ -1356,12 +1580,19 @@ export class WriteGateway {
           this.ftsListener?.onCommit(events);
           this.vectorListener?.onCommit(vectorEvents);
         } else {
+          this.vectorCoveragePendingScopes.clear();
+          this.vectorCoverageClearAll = false;
           this.ftsListener?.onRollback?.();
           this.vectorListener?.onRollback?.();
         }
       } else if (!committed) {
         this.ftsTxEvents.length = ftsMark;
         this.vectorTxEvents.length = vectorMark;
+        if (pendingScopesSnapshot !== undefined) {
+          this.vectorCoveragePendingScopes.clear();
+          for (const id of pendingScopesSnapshot) this.vectorCoveragePendingScopes.add(id);
+          this.vectorCoverageClearAll = clearAllSnapshot === true;
+        }
       }
     }
   }
@@ -1537,10 +1768,14 @@ export class WriteGateway {
   }
 
   appendAudit(signer: PrincipalKeypair, input: AuditInput): AuditEntry {
-    const previous = this.lastAudit();
-    const prevHash = previous?.entryHash ?? ZERO_HASH;
+    const previousGlobal = this.lastAudit();
+    const scopePrevious = this.get<{ entry_hash: string }>(
+      "SELECT entry_hash FROM audit_log WHERE scope_id = ? ORDER BY seq DESC LIMIT 1",
+      [input.scopeId],
+    );
+    const prevHash = scopePrevious?.entry_hash ?? ZERO_HASH;
     const createdAt = input.createdAt ?? this.now();
-    const nextSeq = (previous?.seq ?? 0) + 1;
+    const nextSeq = (previousGlobal?.seq ?? 0) + 1;
     const body = {
       seq: nextSeq,
       scopeId: input.scopeId,
@@ -1859,11 +2094,34 @@ export class WriteGateway {
   }
 
   setEvidenceRetracted(evidenceId: string, expiredAt: number): void {
-    this.runWithVectorEvent(
-      "UPDATE evidence SET status = 'retracted', expired_at = ? WHERE id = ?",
-      [expiredAt, evidenceId],
-      () => ({ kind: "remove", ownerId: evidenceId }),
-    );
+    this.withVectorLogTx(() => {
+      const meta =
+        this.get<{ scope_id: string; embedder_id: string; dim: number | bigint; owner_type: string }>(
+          "SELECT scope_id, embedder_id, dim, owner_type FROM vectors WHERE owner_id = ?",
+          [evidenceId],
+        ) ??
+        this.get<{ scope_id: string; embedder_id: string; dim: number | bigint }>(
+          "SELECT scope_id, embedder_id, dim FROM evidence WHERE id = ?",
+          [evidenceId],
+        );
+      const res = this.runWithVectorEvent(
+        "UPDATE evidence SET status = 'retracted', expired_at = ? WHERE id = ?",
+        [expiredAt, evidenceId],
+        () => ({ kind: "remove", ownerId: evidenceId }),
+      );
+      if (res.changes > 0 && meta?.scope_id) {
+        this.vectorCoveragePendingScopes.add(meta.scope_id);
+        this.appendVectorChangeLog({
+          scopeId: meta.scope_id,
+          embedderId: meta.embedder_id ?? "",
+          dim: Number(meta.dim ?? 0),
+          op: "retract",
+          targetId: evidenceId,
+          targetKind: "evidence",
+          coverage: "row",
+        });
+      }
+    });
   }
 
   /**
@@ -1873,11 +2131,34 @@ export class WriteGateway {
    * exact row without re-ingesting.
    */
   setEvidenceArchived(evidenceId: string): void {
-    this.runWithVectorEvent(
-      "UPDATE evidence SET status = 'archived' WHERE id = ?",
-      [evidenceId],
-      () => ({ kind: "remove", ownerId: evidenceId }),
-    );
+    this.withVectorLogTx(() => {
+      const meta =
+        this.get<{ scope_id: string; embedder_id: string; dim: number | bigint }>(
+          "SELECT scope_id, embedder_id, dim FROM vectors WHERE owner_id = ?",
+          [evidenceId],
+        ) ??
+        this.get<{ scope_id: string; embedder_id: string; dim: number | bigint }>(
+          "SELECT scope_id, embedder_id, dim FROM evidence WHERE id = ?",
+          [evidenceId],
+        );
+      const res = this.runWithVectorEvent(
+        "UPDATE evidence SET status = 'archived' WHERE id = ?",
+        [evidenceId],
+        () => ({ kind: "remove", ownerId: evidenceId }),
+      );
+      if (res.changes > 0 && meta?.scope_id) {
+        this.vectorCoveragePendingScopes.add(meta.scope_id);
+        this.appendVectorChangeLog({
+          scopeId: meta.scope_id,
+          embedderId: meta.embedder_id ?? "",
+          dim: Number(meta.dim ?? 0),
+          op: "retract",
+          targetId: evidenceId,
+          targetKind: "evidence",
+          coverage: "row",
+        });
+      }
+    });
   }
 
   /** Restores an archived row. A retracted row is never resurrected here. */
@@ -1888,10 +2169,59 @@ export class WriteGateway {
     );
   }
 
-  wipeEvidencePayload(evidenceId: string): void {
+  wipeEvidencePayload(
+    evidenceId: string,
+    descriptor?: { mimeType: string; sha256: string } | null,
+  ): void {
+    // Preserve ONLY the minimal already-signed non-payload media descriptor
+    // `{ mimeType, sha256 }` (the exact fields bound by `mediaSigningBody`),
+    // so verifyAuditChain() can still verify the original evidence signature
+    // after crypto-shredding without keeping any payload, caption or URI.
+    let preserved: { mimeType: string; sha256: string } | null | undefined = descriptor;
+    if (preserved === undefined) {
+      const row = this.get<{ media_json: string | null }>(
+        "SELECT media_json FROM evidence WHERE id = ?",
+        [evidenceId],
+      );
+      if (row?.media_json) {
+        try {
+          const parsed = JSON.parse(row.media_json) as {
+            mimeType?: unknown;
+            sha256?: unknown;
+            dataBase64?: unknown;
+            uri?: unknown;
+            caption?: unknown;
+          };
+          if (typeof parsed.mimeType === "string" && parsed.mimeType.length > 0) {
+            const digest =
+              typeof parsed.sha256 === "string" && parsed.sha256.length > 0
+                ? parsed.sha256
+                : sha256Hex(
+                    `${parsed.mimeType}:${
+                      typeof parsed.dataBase64 === "string"
+                        ? parsed.dataBase64
+                        : typeof parsed.uri === "string"
+                          ? parsed.uri
+                          : typeof parsed.caption === "string"
+                            ? parsed.caption
+                            : ""
+                    }`,
+                  );
+            preserved = { mimeType: parsed.mimeType, sha256: digest };
+          } else {
+            preserved = null;
+          }
+        } catch {
+          preserved = null;
+        }
+      } else {
+        preserved = null;
+      }
+    }
+    const mediaJson = preserved ? JSON.stringify(preserved) : null;
     this.runWithVectorEvent(
-      "UPDATE evidence SET content = NULL, media_json = NULL, expired_at = COALESCE(expired_at, ?) WHERE id = ?",
-      [this.now(), evidenceId],
+      "UPDATE evidence SET content = NULL, media_json = ?, metadata_json = NULL, expired_at = COALESCE(expired_at, ?) WHERE id = ?",
+      [mediaJson, this.now(), evidenceId],
     );
     this.run("DELETE FROM encryption_keys WHERE evidence_id = ?", [evidenceId]);
   }
@@ -2007,10 +2337,39 @@ export class WriteGateway {
       patch.standing === "retracted" ||
       patch.standing === "superseded" ||
       (patch.expiredAt !== undefined && patch.expiredAt !== null);
+    if (retireVector) {
+      this.withVectorLogTx(() => {
+        const meta =
+          this.get<{ scope_id: string; embedder_id: string; dim: number | bigint }>(
+            "SELECT scope_id, embedder_id, dim FROM vectors WHERE owner_id = ?",
+            [beliefId],
+          ) ??
+          this.get<{ scope_id: string }>("SELECT scope_id FROM beliefs WHERE id = ?", [beliefId]);
+        this.runWithVectorEvent(
+          `UPDATE beliefs SET ${sets.join(", ")} WHERE id = ?`,
+          params,
+          () => ({ kind: "remove", ownerId: beliefId }),
+        );
+        if (meta?.scope_id) {
+          this.vectorCoveragePendingScopes.add(meta.scope_id);
+          this.appendVectorChangeLog({
+            scopeId: meta.scope_id,
+            embedderId:
+              (meta as { embedder_id?: string }).embedder_id ?? "",
+            dim: Number((meta as { dim?: number | bigint }).dim ?? 0),
+            op: "retract",
+            targetId: beliefId,
+            targetKind: "belief",
+            coverage: "row",
+          });
+        }
+      });
+      return;
+    }
     this.runWithVectorEvent(
       `UPDATE beliefs SET ${sets.join(", ")} WHERE id = ?`,
       params,
-      retireVector ? () => ({ kind: "remove", ownerId: beliefId }) : undefined,
+      undefined,
     );
   }
 
@@ -2028,78 +2387,150 @@ export class WriteGateway {
   }
 
   insertVector(input: VectorInput): void {
-    this.runWithVectorEvent(
-      `INSERT OR REPLACE INTO vectors
-       (owner_id, owner_type, scope_id, embedder_id, dim, binary, int8, float)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-      [
-        input.ownerId,
-        input.ownerType,
-        input.scopeId,
-        input.embedderId,
-        input.dim,
-        input.binary,
-        input.int8,
-        input.float,
-      ],
-      () => ({
-        kind: "upsert",
-        row: {
-          ownerId: input.ownerId,
-          ownerType: input.ownerType,
-          scopeId: input.scopeId,
-          embedderId: input.embedderId,
-          dim: input.dim,
-          binary: bytesToUint32(input.binary),
-          int8: input.int8,
-        },
-      }),
-    );
+    this.withVectorLogTx(() => {
+      this.runWithVectorEvent(
+        `INSERT OR REPLACE INTO vectors
+         (owner_id, owner_type, scope_id, embedder_id, dim, binary, int8, float)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+        [
+          input.ownerId,
+          input.ownerType,
+          input.scopeId,
+          input.embedderId,
+          input.dim,
+          input.binary,
+          input.int8,
+          input.float,
+        ],
+        () => ({
+          kind: "upsert",
+          row: {
+            ownerId: input.ownerId,
+            ownerType: input.ownerType,
+            scopeId: input.scopeId,
+            embedderId: input.embedderId,
+            dim: input.dim,
+            binary: bytesToUint32(input.binary),
+            int8: input.int8,
+          },
+        }),
+      );
+      this.vectorCoveragePendingScopes.add(input.scopeId);
+      this.appendVectorChangeLog({
+        scopeId: input.scopeId,
+        embedderId: input.embedderId,
+        dim: input.dim,
+        op: "upsert",
+        targetId: input.ownerId,
+        targetKind: input.ownerType,
+        coverage: "row",
+      });
+    });
   }
 
   deleteVector(ownerId: string): void {
-    this.runWithVectorEvent(
-      "DELETE FROM vectors WHERE owner_id = ?",
-      [ownerId],
-      () => ({ kind: "remove", ownerId }),
-    );
+    this.withVectorLogTx(() => {
+      const meta = this.get<{
+        owner_type: string;
+        scope_id: string;
+        embedder_id: string;
+        dim: number | bigint;
+      }>(
+        "SELECT owner_type, scope_id, embedder_id, dim FROM vectors WHERE owner_id = ?",
+        [ownerId],
+      );
+      this.runWithVectorEvent(
+        "DELETE FROM vectors WHERE owner_id = ?",
+        [ownerId],
+        () => ({ kind: "remove", ownerId }),
+      );
+      if (meta) {
+        this.vectorCoveragePendingScopes.add(meta.scope_id);
+        this.appendVectorChangeLog({
+          scopeId: meta.scope_id,
+          embedderId: meta.embedder_id,
+          dim: Number(meta.dim ?? 0),
+          op: "delete",
+          targetId: ownerId,
+          targetKind: meta.owner_type === "belief" ? "belief" : "evidence",
+          coverage: "row",
+        });
+      }
+    });
   }
 
   clearIndexes(scopeId?: string): void {
-    if (scopeId) {
-      this.runWithFtsEvent("DELETE FROM evidence_fts WHERE scope_id = ?", [scopeId], () => ({
-        table: "evidence_fts",
-        kind: "clear",
-        scopeId,
-      }));
-      this.runWithFtsEvent("DELETE FROM belief_fts WHERE scope_id = ?", [scopeId], () => ({
-        table: "belief_fts",
-        kind: "clear",
-        scopeId,
-      }));
-      this.runWithVectorEvent(
-        "DELETE FROM vectors WHERE scope_id = ?",
-        [scopeId],
-        () => ({ kind: "clear", scopeId }),
-      );
-      // The degree cache is derived from `relations`; a rebuild drops it and
-      // the next `queryGraphCore` repopulates it lazily.
-      this.run("DELETE FROM entity_degrees WHERE scope_id = ?", [scopeId]);
-      this.deleteAutoEntityLinksForScope(scopeId);
-    } else {
-      this.runWithFtsEvent("DELETE FROM evidence_fts", [], () => ({
-        table: "evidence_fts",
-        kind: "clear",
-      }));
-      this.runWithFtsEvent("DELETE FROM belief_fts", [], () => ({
-        table: "belief_fts",
-        kind: "clear",
-      }));
-      this.runWithVectorEvent("DELETE FROM vectors", [], () => ({ kind: "clear" }));
-      this.run("DELETE FROM auto_entity_links");
-      this.run("DELETE FROM auto_entity_stats");
-      this.run("DELETE FROM entity_degrees");
-    }
+    this.withVectorLogTx(() => {
+      if (scopeId) {
+        const stamps = this.all<{
+          embedder_id: string;
+          dim: number | bigint;
+        }>(
+          "SELECT DISTINCT embedder_id, dim FROM vectors WHERE scope_id = ?",
+          [scopeId],
+        );
+        this.runWithFtsEvent("DELETE FROM evidence_fts WHERE scope_id = ?", [scopeId], () => ({
+          table: "evidence_fts",
+          kind: "clear",
+          scopeId,
+        }));
+        this.runWithFtsEvent("DELETE FROM belief_fts WHERE scope_id = ?", [scopeId], () => ({
+          table: "belief_fts",
+          kind: "clear",
+          scopeId,
+        }));
+        this.runWithVectorEvent(
+          "DELETE FROM vectors WHERE scope_id = ?",
+          [scopeId],
+          () => ({ kind: "clear", scopeId }),
+        );
+        // The degree cache is derived from `relations`; a rebuild drops it and
+        // the next `queryGraphCore` repopulates it lazily.
+        this.run("DELETE FROM entity_degrees WHERE scope_id = ?", [scopeId]);
+        this.deleteAutoEntityLinksForScope(scopeId);
+        const primary = stamps[0];
+        this.vectorCoveragePendingScopes.add(scopeId);
+        this.appendVectorChangeLog({
+          scopeId,
+          embedderId: primary?.embedder_id ?? "",
+          dim: Number(primary?.dim ?? 0),
+          op: "rebuild",
+          targetId: scopeId,
+          targetKind: "scope",
+          coverage: "scope",
+          newGeneration: true,
+        });
+      } else {
+        const scopes = this.all<{ scope_id: string }>(
+          "SELECT DISTINCT scope_id FROM vectors",
+        ).map((row) => row.scope_id);
+        this.runWithFtsEvent("DELETE FROM evidence_fts", [], () => ({
+          table: "evidence_fts",
+          kind: "clear",
+        }));
+        this.runWithFtsEvent("DELETE FROM belief_fts", [], () => ({
+          table: "belief_fts",
+          kind: "clear",
+        }));
+        this.runWithVectorEvent("DELETE FROM vectors", [], () => ({ kind: "clear" }));
+        this.run("DELETE FROM auto_entity_links");
+        this.run("DELETE FROM auto_entity_stats");
+        this.run("DELETE FROM entity_degrees");
+        this.vectorCoverageClearAll = true;
+        for (const touched of scopes) {
+          this.appendVectorChangeLog({
+            scopeId: touched,
+            embedderId: "",
+            dim: 0,
+            op: "rebuild",
+            targetId: touched,
+            targetKind: "scope",
+            coverage: "global",
+            newGeneration: true,
+          });
+        }
+      }
+    });
   }
 
   insertDerivation(edge: DerivationEdge): void {

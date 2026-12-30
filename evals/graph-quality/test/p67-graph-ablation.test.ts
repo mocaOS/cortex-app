@@ -449,6 +449,7 @@ describe("p67 graph ablation — six controlled arms and paired metrics", () => 
       "single_hop_no_regression_over_1pp",
       "multi_hop_removed_bridge_edges_hurt",
       "multi_hop_same_pool_pointwise_hurt",
+      "graph_on_source_bound_traversal_verified",
     ]);
     for (const check of report.gate.checks) {
       expect(check.passed, check.id).toBe(true);

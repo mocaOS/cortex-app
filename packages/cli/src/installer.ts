@@ -21,22 +21,57 @@
  */
 
 import { spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import {
   chmodSync,
   existsSync,
   mkdirSync,
+  mkdtempSync,
   readFileSync,
+  readdirSync,
+  realpathSync,
   rmSync,
+  statSync,
   writeFileSync,
 } from "node:fs";
-import { homedir } from "node:os";
-import { basename, dirname, join, resolve } from "node:path";
+import { createRequire } from "node:module";
+import { homedir, tmpdir } from "node:os";
+import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { DEFAULT_PRIVATE_SCOPE_ID } from "@mocaos/cortex-core";
 
 import { buildHarnessMcpTargetConfig } from "./target-resolver.ts";
+import {
+  atomicRemoveFile,
+  atomicWriteBackup,
+  atomicWriteFile,
+} from "./host-install/atomic-file.ts";
+import {
+  prepareTomlCortexText,
+  validateTomlText,
+  type TomlCortexBlock,
+} from "./host-install/toml-config.ts";
+import {
+  planAndApplyLegacyUninstall,
+  type LegacyFileAction,
+} from "./host-install/inspect.ts";
 import { CORTEX_VERSION } from "./version.ts";
+import {
+  buildProjectSetupOwnership,
+  buildProjectSetupPlan,
+  mergeProjectSetupOwnership,
+  P96_SETUP_MANIFEST_PATH,
+  P96_SETUP_OWNERSHIP_SCHEMA,
+  planProjectSetupUninstall,
+  safeOwnershipPath,
+  type P96OwnershipManifest,
+  type P96SetupPlan,
+  type P96SetupPlanInput,
+  type P96SetupUninstallPlan,
+} from "./p96-setup-plan.ts";
+
+const CORTEX_MANAGED_MARKER = "cortex/p96-setup@1";
 
 /** Harnesses the installer knows how to wire. */
 export const SUPPORTED_HARNESSES = [
@@ -48,6 +83,7 @@ export const SUPPORTED_HARNESSES = [
 ] as const;
 
 export type SupportedHarness = (typeof SUPPORTED_HARNESSES)[number];
+type RuntimeHarness = SupportedHarness | "codex";
 export type InstallTarget = SupportedHarness | "all";
 
 export const CORTEX_DEFAULT_BASE_URL = "http://127.0.0.1:8787";
@@ -103,6 +139,8 @@ export interface HarnessInstallOptions {
    * (`--stop-checkpoint`). Default false; existing Stop hooks stay untouched.
    */
   stopCheckpoint?: boolean;
+  /** Optional explicit Hermes sidecar requireGrant parity flag. */
+  requireGrant?: boolean;
 }
 
 export interface HarnessSmokeResult {
@@ -121,6 +159,17 @@ export interface HarnessSmokeResult {
 }
 
 export type HarnessFileAction = "create" | "update" | "unchanged" | "remove";
+
+export type HostAssetStatus = "available" | "unavailable";
+export type HostAssetKind = "plugin" | "extension" | "skill" | "provider" | "package" | "runtime";
+export interface HostAssetResolution {
+  id: string;
+  host: SupportedHarness | "system";
+  kind: HostAssetKind;
+  status: HostAssetStatus;
+  path?: string;
+  reason?: string;
+}
 
 export interface HarnessFilePlan {
   path: string;
@@ -143,10 +192,103 @@ export interface HarnessInstallReport {
   skippedReason?: string;
   /** Post-install smoke result (Hermes imports the copied provider cleanly). */
   smoke?: HarnessSmokeResult;
+  status?: HostAssetStatus;
+  reason?: string;
+  assets?: HostAssetResolution[];
+  drift?: string[];
 }
 
 type JsonObject = Record<string, unknown>;
 const UNSAFE_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+
+type PreparedHostOp =
+  | {
+      kind: "write";
+      path: string;
+      existed: boolean;
+      previous: string;
+      nextText: string;
+      mode?: number;
+      backupPath?: string;
+    }
+  | {
+      kind: "remove";
+      path: string;
+      previous: string;
+      backupPath?: string;
+    }
+  | {
+      kind: "chmod";
+      path: string;
+      mode: number;
+    };
+
+interface ActiveHostTransaction {
+  ops: PreparedHostOp[];
+}
+
+let activeTransaction: ActiveHostTransaction | null = null;
+
+function commitPreparedOperations(ops: PreparedHostOp[]): void {
+  const applied: PreparedHostOp[] = [];
+  try {
+    for (const op of ops) {
+      if (op.kind === "write") {
+        if (op.existed && op.backupPath !== undefined) {
+          atomicWriteBackup(op.backupPath, op.previous);
+        }
+        atomicWriteFile(op.path, op.nextText, op.mode !== undefined ? { mode: op.mode } : {});
+      } else if (op.kind === "remove") {
+        if (op.backupPath !== undefined) {
+          atomicWriteBackup(op.backupPath, op.previous);
+        }
+        atomicRemoveFile(op.path);
+      } else {
+        chmodSync(op.path, op.mode);
+      }
+      applied.push(op);
+    }
+  } catch (error) {
+    for (let index = applied.length - 1; index >= 0; index -= 1) {
+      const op = applied[index];
+      if (!op) continue;
+      try {
+        if (op.kind === "chmod") continue;
+        if (op.kind === "remove") {
+          atomicWriteFile(op.path, op.previous, { preserveExistingMode: false });
+        } else if (op.existed) {
+          atomicWriteFile(op.path, op.previous, {
+            ...(op.mode !== undefined ? { mode: op.mode } : {}),
+          });
+        } else {
+          atomicRemoveFile(op.path);
+        }
+      } catch {
+        /* best-effort rollback */
+      }
+    }
+    throw error;
+  }
+}
+
+function withHostTransaction<T>(fn: () => T): T {
+  if (activeTransaction !== null) return fn();
+  const transaction: ActiveHostTransaction = { ops: [] };
+  activeTransaction = transaction;
+  let result: T;
+  try {
+    result = fn();
+  } catch (error) {
+    activeTransaction = null;
+    throw error;
+  }
+  try {
+    commitPreparedOperations(transaction.ops);
+  } finally {
+    activeTransaction = null;
+  }
+  return result;
+}
 
 // ---------------------------------------------------------------------------
 // public API
@@ -165,44 +307,52 @@ export function installHarness(
   const config = resolveConfig(options);
 
   if (target !== "all") {
-    const harness = harnesses[0] as SupportedHarness;
-    const extras: { smoke?: HarnessSmokeResult } = {};
-    const files = installOne(harness, paths, config, extras);
+    const harness = harnesses[0] as RuntimeHarness;
+    const extras: InstallExtras = {};
+    const files = withHostTransaction(() => installOne(harness, paths, config, extras));
     return [
       {
-        harness,
+        harness: harness as SupportedHarness,
         detected: detectAtPaths(harness, paths),
-        installed: true,
+        installed: extras.installed !== false,
         files,
-        warnings: apiKeyWarnings(harness, paths, config),
+        warnings: apiKeyWarnings(harness as SupportedHarness, paths, config),
         ...(extras.smoke !== undefined ? { smoke: extras.smoke } : {}),
+        ...(extras.status !== undefined ? { status: extras.status } : {}),
+        ...(extras.reason !== undefined ? { reason: extras.reason } : {}),
+        ...(extras.assets !== undefined ? { assets: extras.assets } : {}),
       },
     ];
   }
 
-  return SUPPORTED_HARNESSES.map((harness) => {
-    const detected = detectAtPaths(harness, paths);
-    if (!detected) {
+  return withHostTransaction(() =>
+    SUPPORTED_HARNESSES.map((harness) => {
+      const detected = detectAtPaths(harness, paths);
+      if (!detected) {
+        return {
+          harness,
+          detected: false,
+          installed: false,
+          files: [],
+          warnings: [],
+          skippedReason: "not detected on this machine",
+        };
+      }
+      const extras: InstallExtras = {};
+      const files = installOne(harness, paths, config, extras);
       return {
         harness,
-        detected: false,
-        installed: false,
-        files: [],
-        warnings: [],
-        skippedReason: "not detected on this machine",
+        detected: true,
+        installed: extras.installed !== false,
+        files,
+        warnings: apiKeyWarnings(harness, paths, config),
+        ...(extras.smoke !== undefined ? { smoke: extras.smoke } : {}),
+        ...(extras.status !== undefined ? { status: extras.status } : {}),
+        ...(extras.reason !== undefined ? { reason: extras.reason } : {}),
+        ...(extras.assets !== undefined ? { assets: extras.assets } : {}),
       };
-    }
-    const extras: { smoke?: HarnessSmokeResult } = {};
-    const files = installOne(harness, paths, config, extras);
-    return {
-      harness,
-      detected: true,
-      installed: true,
-      files,
-      warnings: apiKeyWarnings(harness, paths, config),
-      ...(extras.smoke !== undefined ? { smoke: extras.smoke } : {}),
-    };
-  });
+    }),
+  );
 }
 
 /** Remove only Cortex-owned entries for one harness, or every detected one. */
@@ -215,38 +365,49 @@ export function uninstallHarness(
   const config = resolveConfig(options);
 
   if (target !== "all") {
-    const harness = harnesses[0] as SupportedHarness;
+    const harness = harnesses[0] as RuntimeHarness;
+    const uninstallExtras: { drift?: string[] } = {};
     return [
       {
-        harness,
+        harness: harness as SupportedHarness,
         detected: detectAtPaths(harness, paths),
         installed: true,
-        files: uninstallOne(harness, paths, config),
+        files: withHostTransaction(() => uninstallOne(harness, paths, config, uninstallExtras)),
         warnings: [],
+        ...(uninstallExtras.drift !== undefined && uninstallExtras.drift.length > 0
+          ? { drift: uninstallExtras.drift }
+          : {}),
       },
     ];
   }
 
-  return SUPPORTED_HARNESSES.map((harness) => {
-    const detected = detectAtPaths(harness, paths);
-    if (!detected) {
+  return withHostTransaction(() =>
+    SUPPORTED_HARNESSES.map((harness) => {
+      const detected = detectAtPaths(harness, paths);
+      if (!detected) {
+        return {
+          harness,
+          detected: false,
+          installed: false,
+          files: [],
+          warnings: [],
+          skippedReason: "not detected on this machine",
+        };
+      }
+      const uninstallExtras: { drift?: string[] } = {};
+      const files = uninstallOne(harness, paths, config, uninstallExtras);
       return {
         harness,
-        detected: false,
-        installed: false,
-        files: [],
+        detected: true,
+        installed: true,
+        files,
         warnings: [],
-        skippedReason: "not detected on this machine",
+        ...(uninstallExtras.drift !== undefined && uninstallExtras.drift.length > 0
+          ? { drift: uninstallExtras.drift }
+          : {}),
       };
-    }
-    return {
-      harness,
-      detected: true,
-      installed: true,
-      files: uninstallOne(harness, paths, config),
-      warnings: [],
-    };
-  });
+    }),
+  );
 }
 
 /** True when configuration for the harness exists under the resolved paths. */
@@ -275,6 +436,7 @@ interface HarnessPaths {
   hermesHome: string;
   hermesSidecar: string;
   hermesPluginDir: string;
+  codexConfig: string;
 }
 
 interface ResolvedConfig {
@@ -290,10 +452,12 @@ interface ResolvedConfig {
   continuityRecipient?: string;
   continuityCursorPath?: string;
   stopCheckpoint: boolean;
+  requireGrant?: boolean;
 }
 
-function resolveTargets(target: InstallTarget): SupportedHarness[] {
+function resolveTargets(target: InstallTarget | string): RuntimeHarness[] {
   if (target === "all") return [...SUPPORTED_HARNESSES];
+  if (target === "codex") return ["codex"];
   if (!isSupportedHarness(target)) {
     throw new Error(
       `unknown harness "${String(target)}" (expected one of ${SUPPORTED_HARNESSES.join(", ")}, or "all")`,
@@ -324,6 +488,7 @@ function resolvePaths(options: HarnessInstallOptions): HarnessPaths {
     hermesHome,
     hermesSidecar: join(hermesHome, "cortex.json"),
     hermesPluginDir: join(hermesHome, "plugins", "cortex"),
+    codexConfig: join(home, ".codex", "config.toml"),
   };
 }
 
@@ -390,10 +555,11 @@ function resolveConfig(options: HarnessInstallOptions): ResolvedConfig {
       ? { continuityCursorPath: options.continuityCursorPath.trim() }
       : {}),
     stopCheckpoint: options.stopCheckpoint === true,
+    ...(options.requireGrant !== undefined ? { requireGrant: options.requireGrant } : {}),
   };
 }
 
-function detectAtPaths(harness: SupportedHarness, paths: HarnessPaths): boolean {
+function detectAtPaths(harness: RuntimeHarness, paths: HarnessPaths): boolean {
   switch (harness) {
     case "claude-code":
       return (
@@ -418,6 +584,8 @@ function detectAtPaths(harness: SupportedHarness, paths: HarnessPaths): boolean 
       );
     case "hermes":
       return existsSync(paths.hermesHome);
+    case "codex":
+      return existsSync(join(paths.home, ".codex")) || existsSync(paths.codexConfig);
   }
 }
 
@@ -425,24 +593,186 @@ function detectAtPaths(harness: SupportedHarness, paths: HarnessPaths): boolean 
 // install
 // ---------------------------------------------------------------------------
 
+interface InstallExtras {
+  smoke?: HarnessSmokeResult;
+  installed?: boolean;
+  status?: HostAssetStatus;
+  reason?: string;
+  assets?: HostAssetResolution[];
+}
+
 function installOne(
-  harness: SupportedHarness,
+  harness: RuntimeHarness,
   paths: HarnessPaths,
   config: ResolvedConfig,
-  extras?: { smoke?: HarnessSmokeResult },
+  extras?: InstallExtras,
 ): HarnessFilePlan[] {
   switch (harness) {
     case "claude-code":
-      return installClaudeCode(paths, config);
+      return installClaudeCode(paths, config, extras);
     case "opencode":
-      return installOpenCode(paths, config);
+      return installOpenCode(paths, config, extras);
     case "openclaw":
-      return installOpenClaw(paths, config);
+      return installOpenClaw(paths, config, extras);
     case "pi":
-      return installPi(paths, config);
+      return installPi(paths, config, extras);
     case "hermes":
       return installHermes(paths, config, extras);
+    case "codex":
+      return installCodex(paths, config, extras);
   }
+}
+
+// ---------------------------------------------------------------------------
+// installed host asset resolution
+// ---------------------------------------------------------------------------
+
+function fileReadable(path: string): boolean {
+  try {
+    const stats = statSync(path);
+    if (!stats.isFile()) return false;
+    readFileSync(path);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** Walk up from `startDir` to the nearest `@mocaos/cortex` package root. */
+export function resolveInstalledPackageRoot(
+  startDir = dirname(fileURLToPath(import.meta.url)),
+): string {
+  let current = resolve(startDir);
+  for (;;) {
+    const manifest = join(current, "package.json");
+    if (existsSync(manifest)) {
+      try {
+        const parsed = JSON.parse(readFileSync(manifest, "utf8")) as { name?: unknown };
+        if (parsed.name === "@mocaos/cortex") return current;
+      } catch {
+        /* keep walking */
+      }
+      return current;
+    }
+    const parent = dirname(current);
+    if (parent === current) return resolve(startDir);
+    current = parent;
+  }
+}
+
+function resolvePackageFromRoot(specifier: string, packageRoot: string): string | undefined {
+  try {
+    const req = createRequire(join(packageRoot, "package.json"));
+    const entry = req.resolve(specifier);
+    if (fileReadable(entry)) return realpathSync(entry);
+    return undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+export function resolveHostAssets(
+  host: SupportedHarness,
+  packageRoot = resolveInstalledPackageRoot(),
+): HostAssetResolution[] {
+  const assets: HostAssetResolution[] = [];
+  const unavailable = (
+    id: string,
+    kind: HostAssetKind,
+    candidate: string,
+    detail: string,
+  ): HostAssetResolution => ({
+    id,
+    host,
+    kind,
+    status: "unavailable",
+    path: candidate,
+    reason: `host asset unavailable: ${id}: ${candidate} (${detail})`,
+  });
+  const available = (id: string, kind: HostAssetKind, path: string): HostAssetResolution => ({
+    id,
+    host,
+    kind,
+    status: "available",
+    path,
+  });
+  const rootSkills = join(packageRoot, "skills");
+  if (host === "claude-code") {
+    const cli = join(packageRoot, "dist", "cortex.js");
+    const src = join(packageRoot, "dist", "bin.js");
+    const srcTs = join(packageRoot, "src", "bin.ts");
+    const found = [cli, src, srcTs].find((candidate) => fileReadable(candidate));
+    assets.push(
+      found !== undefined
+        ? available("cli-executable", "runtime", found)
+        : unavailable("cli-executable", "runtime", cli, "CLI entrypoint missing"),
+    );
+  } else if (host === "opencode") {
+    const bundled = join(packageRoot, "adapters", "opencode", "dist", "index.js");
+    const resolved = fileReadable(bundled)
+      ? bundled
+      : resolvePackageFromRoot("@mocaos/cortex-opencode", packageRoot);
+    assets.push(
+      resolved !== undefined
+        ? available("opencode-plugin", "plugin", resolved)
+        : unavailable("opencode-plugin", "plugin", bundled, "opencode plugin entry missing"),
+    );
+    const skill = join(rootSkills, "cortex", "SKILL.md");
+    const fallbackSkill = join(packageRoot, "skills", "opencode", "SKILL.md");
+    if (fileReadable(skill) || fileReadable(fallbackSkill)) {
+      assets.push(available("opencode-skill", "skill", fileReadable(skill) ? rootSkills : join(packageRoot, "skills", "opencode")));
+    } else {
+      assets.push(unavailable("opencode-skill", "skill", skill, "opencode skill missing"));
+    }
+  } else if (host === "openclaw") {
+    const skill = join(rootSkills, "openclaw", "SKILL.md");
+    assets.push(
+      fileReadable(skill)
+        ? available("openclaw-skill", "skill", skill)
+        : unavailable("openclaw-skill", "skill", skill, "openclaw skill missing"),
+    );
+  } else if (host === "pi") {
+    const bundled = join(packageRoot, "adapters", "pi", "dist", "index.js");
+    let resolved: string | undefined = fileReadable(bundled) ? bundled : undefined;
+    if (resolved === undefined) {
+      const pkgEntry = resolvePackageFromRoot("@mocaos/cortex-pi", packageRoot);
+      if (pkgEntry !== undefined) {
+        try {
+          const pkgDir = resolveInstalledPackageRoot(dirname(pkgEntry));
+          const manifest = JSON.parse(readFileSync(join(pkgDir, "package.json"), "utf8")) as {
+            pi?: { extensions?: unknown };
+          };
+          const exts = Array.isArray(manifest.pi?.extensions)
+            ? manifest.pi.extensions.filter((entry): entry is string => typeof entry === "string")
+            : [];
+          for (const ext of exts) {
+            const candidate = resolve(pkgDir, ext);
+            if (fileReadable(candidate)) {
+              resolved = candidate;
+              break;
+            }
+          }
+        } catch {
+          /* fall through unavailable */
+        }
+      }
+    }
+    assets.push(
+      resolved !== undefined
+        ? available("pi-extension", "extension", resolved)
+        : unavailable("pi-extension", "extension", bundled, "pi extension entry missing"),
+    );
+  } else if (host === "hermes") {
+    const sourceDir = hermesProviderSourceDir(packageRoot);
+    const missing = HERMES_PROVIDER_FILES.filter((file) => !fileReadable(join(sourceDir, file)));
+    if (missing.length === 0) {
+      assets.push(available("hermes-provider", "provider", sourceDir));
+    } else {
+      const first = join(sourceDir, missing[0] as string);
+      assets.push(unavailable("hermes-provider", "provider", first, `missing files: ${missing.join(", ")}`));
+    }
+  }
+  return assets;
 }
 
 /**
@@ -479,7 +809,11 @@ function localMcpTarget(harness: "claude-code" | "opencode" | "openclaw" | "pi",
   return buildHarnessMcpTargetConfig(harness, options);
 }
 
-function installClaudeCode(paths: HarnessPaths, config: ResolvedConfig): HarnessFilePlan[] {
+function installClaudeCode(paths: HarnessPaths, config: ResolvedConfig, extras?: InstallExtras): HarnessFilePlan[] {
+  if (extras) {
+    extras.assets = resolveHostAssets("claude-code");
+    extras.status = extras.assets.every((asset) => asset.status === "available") ? "available" : "unavailable";
+  }
   const mcp = readJson(paths.claudeMcp);
   const mcpNext = mergeJson(mcp, {
     mcpServers: {
@@ -510,6 +844,7 @@ interface CortexHookCommand {
 
 interface CortexHookGroup {
   matcher?: string;
+  managedBy?: string;
   hooks: CortexHookCommand[];
 }
 
@@ -517,8 +852,26 @@ function mergeClaudeHooks(settings: JsonObject, config: ResolvedConfig): JsonObj
   const existing = isJsonObject(settings.hooks) ? cloneJson(settings.hooks) : {};
   for (const [event, group] of Object.entries(claudeHookGroups(config))) {
     const current = Array.isArray(existing[event]) ? (existing[event] as unknown[]) : [];
-    const userGroups = current.filter((entry) => !isCortexHookGroup(entry));
-    existing[event] = [...userGroups, group];
+    const next: unknown[] = [];
+    for (const entry of current) {
+      if (!isJsonObject(entry) || !Array.isArray(entry.hooks)) {
+        next.push(entry);
+        continue;
+      }
+      const hooks = entry.hooks as unknown[];
+      const matches = hooks.map((hook) => isCortexHookObject(hook));
+      if (!matches.some(Boolean)) {
+        next.push(entry);
+        continue;
+      }
+      const hasMarker =
+        entry["managedBy"] === CORTEX_MANAGED_MARKER || entry["cortexManaged"] === true;
+      if (hasMarker && matches.every(Boolean)) continue;
+      const remaining = hooks.filter((_, index) => !matches[index]);
+      if (remaining.length === 0) continue;
+      next.push({ ...entry, hooks: remaining });
+    }
+    existing[event] = [...next, group];
   }
   return existing;
 }
@@ -548,8 +901,9 @@ function portableExtractor(field: string): string {
 function claudeHookGroups(config: ResolvedConfig): Record<string, CortexHookGroup> {
   const scope = shellQuote(config.scopeId);
   const recallBrief =
+    `J=node; command -v node >/dev/null 2>&1 || J=bun; command -v $J >/dev/null 2>&1 || exit 0; ` +
     `cortex recall --json --query 'project standing brief' --scope ${scope}` +
-    ` --k 5 --max-tokens 1200 2>/dev/null | ${portableExtractor("fencedContext")}`;
+    ` --k 5 --max-tokens 1200 2>/dev/null || true`;
   const promptScript = [
     portableRuntimePrelude(0),
     "in=$(cat);",
@@ -605,35 +959,71 @@ function claudeHookGroups(config: ResolvedConfig): Record<string, CortexHookGrou
   const groups: Record<string, CortexHookGroup> = {
     SessionStart: {
       matcher: "startup|resume|clear|compact",
+      managedBy: CORTEX_MANAGED_MARKER,
       hooks: [{ type: "command", command: recallBrief, timeout: 20 }],
     },
     UserPromptSubmit: {
+      managedBy: CORTEX_MANAGED_MARKER,
       hooks: [{ type: "command", command: promptRecall, timeout: 10 }],
     },
     PreCompact: {
       matcher: "manual|auto",
+      managedBy: CORTEX_MANAGED_MARKER,
       hooks: [{ type: "command", command: preCompact, timeout: 120 }],
     },
   };
   if (config.stopCheckpoint) {
     groups.Stop = {
+      managedBy: CORTEX_MANAGED_MARKER,
       hooks: [{ type: "command", command: stopCheckpoint, timeout: 30 }],
     };
   }
   return groups;
 }
 
+const CORTEX_PREACTION_MARKER = "preaction check --envelope";
+
+function isCortexPreToolUseHook(value: unknown): boolean {
+  if (!isJsonObject(value)) return false;
+  if (value.type !== "command" || typeof value.command !== "string") return false;
+  return value.command.includes(CORTEX_PREACTION_MARKER);
+}
+
+function isCortexHookObject(value: unknown): boolean {
+  if (!isJsonObject(value) || value.type !== "command" || typeof value.command !== "string") {
+    return false;
+  }
+  const command = value.command;
+  if (isCortexPreToolUseHook(value)) return true;
+  if (command.includes("cannot") || command.includes("failed yesterday")) return false;
+  if (command.includes("cortex recall")) {
+    if (command.includes("project standing brief")) return true;
+    if (/--query\s+["']?(?:prompt|\$q|\$\{?prompt\b)/u.test(command)) return true;
+  }
+  if (command.includes("cortex record")) {
+    if (
+      command.includes("claude_code_compaction_checkpoint") ||
+      command.includes("claude_code_session_checkpoint") ||
+      command.includes("session_checkpoint")
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
 function isCortexHookGroup(value: unknown): boolean {
   if (!isJsonObject(value)) return false;
   const hooks = value.hooks;
   if (!Array.isArray(hooks) || hooks.length === 0) return false;
-  return hooks.every((hook) => {
-    if (!isJsonObject(hook) || typeof hook.command !== "string") return false;
-    return /\bcortex (?:recall|record)\b/u.test(hook.command);
-  });
+  return hooks.every(isCortexHookObject);
 }
 
-function installOpenCode(paths: HarnessPaths, config: ResolvedConfig): HarnessFilePlan[] {
+function installOpenCode(paths: HarnessPaths, config: ResolvedConfig, extras?: InstallExtras): HarnessFilePlan[] {
+  if (extras) {
+    extras.assets = resolveHostAssets("opencode");
+    extras.status = extras.assets.every((asset) => asset.status === "available") ? "available" : "unavailable";
+  }
   const existing = readJson(paths.opencodeProject);
   const merged = mergeJson(existing, {
     $schema: typeof existing.$schema === "string" ? existing.$schema : "https://opencode.ai/config.json",
@@ -668,7 +1058,11 @@ function installOpenCode(paths: HarnessPaths, config: ResolvedConfig): HarnessFi
   return [commitJson(paths.opencodeProject, merged, config.dryRun)];
 }
 
-function installOpenClaw(paths: HarnessPaths, config: ResolvedConfig): HarnessFilePlan[] {
+function installOpenClaw(paths: HarnessPaths, config: ResolvedConfig, extras?: InstallExtras): HarnessFilePlan[] {
+  if (extras) {
+    extras.assets = resolveHostAssets("openclaw");
+    extras.status = extras.assets.every((asset) => asset.status === "available") ? "available" : "unavailable";
+  }
   const existing = readJson(paths.openclaw);
   const patch: JsonObject = {
     mcp: {
@@ -700,7 +1094,11 @@ function installOpenClaw(paths: HarnessPaths, config: ResolvedConfig): HarnessFi
   return [commitJson(paths.openclaw, mergeJson(existing, patch), config.dryRun)];
 }
 
-function installPi(paths: HarnessPaths, config: ResolvedConfig): HarnessFilePlan[] {
+function installPi(paths: HarnessPaths, config: ResolvedConfig, extras?: InstallExtras): HarnessFilePlan[] {
+  if (extras) {
+    extras.assets = resolveHostAssets("pi");
+    extras.status = extras.assets.every((asset) => asset.status === "available") ? "available" : "unavailable";
+  }
   const settings = readJson(paths.piSettings);
   const settingsNext: JsonObject = {
     ...settings,
@@ -759,18 +1157,50 @@ function installPi(paths: HarnessPaths, config: ResolvedConfig): HarnessFilePlan
   return plans;
 }
 
-export function hermesProviderSourceDir(): string {
+function isWithinDir(parent: string, child: string): boolean {
+  const rel = relative(parent, child);
+  return rel.length > 0 && !rel.startsWith("..") && !isAbsolute(rel);
+}
+
+/**
+ * Recognized monorepo source-checkout Hermes adapter location:
+ * `<workspace>/packages/cli/src/...` -> `<workspace>/packages/adapters/hermes`.
+ * Returns undefined outside that exact layout so an installed package can never
+ * escape its own root into an unrelated sibling `adapters/` directory.
+ */
+function workspaceHermesProviderDir(moduleDir: string): string | undefined {
+  const cliDir = resolve(moduleDir, "..");
+  const packagesDir = resolve(moduleDir, "..", "..");
+  if (basename(cliDir) !== "cli" || basename(packagesDir) !== "packages") return undefined;
+  const candidate = resolve(packagesDir, "adapters", "hermes");
+  if (!isWithinDir(packagesDir, candidate)) return undefined;
+  return candidate;
+}
+
+export function hermesProviderSourceDir(packageRoot?: string): string {
   const here = dirname(fileURLToPath(import.meta.url));
-  const candidates = [
-    // Published npm tarball layout: `<pkg>/dist/cortex.js` -> `<pkg>/adapters/hermes`
-    resolve(here, "..", "adapters", "hermes"),
-    // Workspace monorepo layout: `packages/cli/src/installer.ts` -> `packages/adapters/hermes`
-    resolve(here, "..", "..", "adapters", "hermes"),
-  ];
+  const workspaceCandidate = workspaceHermesProviderDir(here);
+  const packageCandidates: string[] = [];
+  if (packageRoot !== undefined) {
+    packageCandidates.push(resolve(resolve(packageRoot), "adapters", "hermes"));
+  }
+  // Installed package root discovered from this module (or module-relative
+  // `<pkg>/adapters/hermes` layout) — always contained in the package root.
+  const installedRoot = resolveInstalledPackageRoot(here);
+  const installedCandidate = join(installedRoot, "adapters", "hermes");
+  if (isWithinDir(installedRoot, installedCandidate) && !packageCandidates.includes(installedCandidate)) {
+    packageCandidates.push(installedCandidate);
+  }
+  const candidates = workspaceCandidate !== undefined
+    ? [...packageCandidates, workspaceCandidate]
+    : packageCandidates;
   for (const candidate of candidates) {
     if (existsSync(join(candidate, "__init__.py"))) return candidate;
   }
-  return candidates[candidates.length - 1] as string;
+  // When running from a source checkout, diagnose the workspace adapter
+  // directory; otherwise report the installed package's adapter directory.
+  if (packageRoot === undefined && workspaceCandidate !== undefined) return workspaceCandidate;
+  return candidates[0] ?? join(installedRoot, "adapters", "hermes");
 }
 
 /**
@@ -783,18 +1213,10 @@ export function hermesProviderSourceDir(): string {
 export function smokeCheckHermesPlugin(
   pluginDir: string,
 ): HarnessSmokeResult {
-  const required = [
-    "__init__.py",
-    "client.py",
-    "p58_continuity.py",
-    "p75_proof.py",
-    "plugin.yaml",
-    "config_schema.py",
-    "cli.py",
-  ];
-  const missing = required.filter((file) => !existsSync(join(pluginDir, file)));
+  const missing = HERMES_PROVIDER_FILES.filter((file) => !existsSync(join(pluginDir, file)));
   if (missing.length > 0) {
-    const detail = `missing:${missing.join(",")}`;
+    const missingPaths = missing.map((file) => join(pluginDir, file));
+    const detail = `unavailable: missing plugin assets ${missingPaths.join(", ")}`;
     return { ok: false, detail, compiled: false, imported: false, error: detail };
   }
   const parent = dirname(pluginDir);
@@ -849,12 +1271,16 @@ export function smokeCheckHermesPlugin(
   });
   if (result.error !== undefined) {
     const code = (result.error as NodeJS.ErrnoException).code;
+    const detail =
+      code === "ENOENT"
+        ? "unavailable: python3_unavailable"
+        : `unavailable: spawn_failed:${result.error.message}`;
     return {
-      ok: code === "ENOENT",
-      detail: code === "ENOENT" ? "python3_unavailable" : `spawn_failed:${result.error.message}`,
+      ok: false,
+      detail,
       compiled: false,
       imported: false,
-      ...(code === "ENOENT" ? {} : { error: `spawn_failed:${result.error.message}` }),
+      error: detail,
     };
   }
   const stdoutLines = (result.stdout ?? "")
@@ -904,11 +1330,98 @@ export function smokeCheckHermesPlugin(
   };
 }
 
+function codexCortexBlocks(paths: HarnessPaths, config: ResolvedConfig): TomlCortexBlock[] {
+  const local = localMcpTarget("claude-code", paths, config) as {
+    command?: string;
+    args?: readonly string[];
+  };
+  const command = typeof local.command === "string" ? local.command : "npx";
+  const args = Array.isArray(local.args)
+    ? [...local.args]
+    : ["-y", "@mocaos/cortex-mcp", "--db", resolveInstallerLocalDbPath(paths), "--scope", config.scopeId];
+  return [
+    {
+      header: "mcp_servers.cortex",
+      lines: [
+        'type = "http"',
+        `url = ${JSON.stringify(config.mcpUrl)}`,
+        `headers = { X-API-Key = ${JSON.stringify(config.apiKey ?? "${CORTEX_API_KEY}")} }`,
+      ],
+    },
+    {
+      header: "mcp_servers.cortex-local",
+      lines: [
+        `command = ${JSON.stringify(command)}`,
+        `args = [${args.map((arg) => JSON.stringify(arg)).join(", ")}]`,
+      ],
+    },
+  ];
+}
+
+function installCodex(
+  paths: HarnessPaths,
+  config: ResolvedConfig,
+  extras?: InstallExtras,
+): HarnessFilePlan[] {
+  if (extras) {
+    extras.assets = resolveHostAssets("pi");
+  }
+  const read = readTextIfPresent(paths.codexConfig, "install");
+  const previous = read.text;
+  const { text } = prepareTomlCortexText(
+    paths.codexConfig,
+    previous,
+    codexCortexBlocks(paths, config),
+    "install",
+  );
+  return [commitText(paths.codexConfig, text, config.dryRun, "update" as HarnessFileAction)];
+}
+
+function uninstallCodex(paths: HarnessPaths, config: ResolvedConfig): HarnessFilePlan[] {
+  if (!existsSync(paths.codexConfig)) return [];
+  const read = readTextIfPresent(paths.codexConfig, "uninstall");
+  const previous = read.text;
+  if (previous.trim().length === 0) return [];
+  const { text } = prepareTomlCortexText(
+    paths.codexConfig,
+    previous,
+    codexCortexBlocks(paths, config),
+    "uninstall",
+  );
+  if (text === previous) return [{ path: paths.codexConfig, action: "unchanged", diff: [] }];
+  return [commitText(paths.codexConfig, text, config.dryRun)];
+}
+
+function smokeCheckHermesStaged(pluginDir: string, sourceDir: string): HarnessSmokeResult {
+  const root = mkdtempSync(join(tmpdir(), "cortex-hermes-smoke-"));
+  const staged = join(root, "cortex");
+  try {
+    mkdirSync(staged, { recursive: true });
+    if (existsSync(pluginDir)) {
+      for (const entry of readdirSync(pluginDir, { withFileTypes: true })) {
+        if (!entry.isFile()) continue;
+        const full = join(pluginDir, entry.name);
+        writeFileSync(join(staged, entry.name), readFileSync(full));
+      }
+    }
+    for (const filename of HERMES_PROVIDER_FILES) {
+      writeFileSync(join(staged, filename), readFileSync(join(sourceDir, filename)));
+    }
+    return smokeCheckHermesPlugin(staged);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+}
+
 function installHermes(
   paths: HarnessPaths,
   config: ResolvedConfig,
-  extras?: { smoke?: HarnessSmokeResult },
+  extras?: InstallExtras,
 ): HarnessFilePlan[] {
+  if (extras) {
+    extras.assets = resolveHostAssets("hermes");
+    extras.status = extras.assets.every((asset) => asset.status === "available") ? "available" : "unavailable";
+  }
   const sidecar = readJson(paths.hermesSidecar);
   // Hermes's `CortexConfig.resolve` treats ANY `scope` key in `cortex.json` as
   // an explicit operator pin. Only write `scope` when the operator actually
@@ -917,6 +1430,7 @@ function installHermes(
   // scope is never clobbered back to `private`.
   const sidecarPatch: JsonObject = { url: config.baseUrl };
   if (config.scopeExplicit) sidecarPatch.scope = config.scopeId;
+  if (config.requireGrant !== undefined) sidecarPatch.require_grant = config.requireGrant;
   const existingContinuityEnabled =
     typeof sidecar.continuity_enabled === "boolean"
       ? sidecar.continuity_enabled
@@ -953,26 +1467,47 @@ function installHermes(
 
   // Copy the Python provider files into $HERMES_HOME/plugins/cortex/.
   const sourceDir = hermesProviderSourceDir();
+  const missingSource = HERMES_PROVIDER_FILES.filter(
+    (filename) => !fileReadable(join(sourceDir, filename)),
+  );
   const copyPlans: HarnessFilePlan[] = [];
   const copiedFiles: string[] = [];
-  for (const filename of HERMES_PROVIDER_FILES) {
-    const sourcePath = join(sourceDir, filename);
-    if (!existsSync(sourcePath)) continue;
-    let content: string;
-    try {
-      content = readFileSync(sourcePath, "utf8");
-    } catch {
-      continue;
+  let smoke: HarnessSmokeResult;
+  let unavailableReason: string | undefined;
+  if (missingSource.length > 0) {
+    const missingPaths = missingSource.map((filename) => join(sourceDir, filename));
+    unavailableReason = `host asset unavailable: missing Hermes provider assets ${missingPaths.join(", ")}`;
+    smoke = {
+      ok: false,
+      detail: unavailableReason,
+      compiled: false,
+      imported: false,
+      error: unavailableReason,
+    };
+    if (extras !== undefined) {
+      extras.status = "unavailable";
+      extras.reason = unavailableReason;
+      extras.installed = false;
     }
-    copyPlans.push(
-      commitCopiedFile(join(paths.hermesPluginDir, filename), content, config.dryRun),
-    );
-    copiedFiles.push(filename);
+  } else {
+    for (const filename of HERMES_PROVIDER_FILES) {
+      const content = readFileSync(join(sourceDir, filename), "utf8");
+      copyPlans.push(
+        commitCopiedFile(join(paths.hermesPluginDir, filename), content, config.dryRun),
+      );
+      copiedFiles.push(filename);
+    }
+    smoke = config.dryRun
+      ? { ok: true, detail: "dry_run" }
+      : activeTransaction !== null
+        ? smokeCheckHermesStaged(paths.hermesPluginDir, sourceDir)
+        : smokeCheckHermesPlugin(paths.hermesPluginDir);
+    if (!smoke.ok && extras !== undefined) {
+      extras.status = "unavailable";
+      extras.reason = smoke.error ?? smoke.detail;
+      extras.installed = false;
+    }
   }
-
-  const smoke = config.dryRun
-    ? { ok: true, detail: "dry_run" }
-    : smokeCheckHermesPlugin(paths.hermesPluginDir);
   if (extras !== undefined) extras.smoke = smoke;
 
   const statusPath = join(paths.hermesPluginDir, "status.json");
@@ -983,6 +1518,8 @@ function installHermes(
     ...(config.scopeExplicit ? { scope: config.scopeId } : {}),
     entry: "__init__.py",
     continuity_enabled: continuityEnabled,
+    status: smoke.ok ? "available" : "unavailable",
+    ...(unavailableReason !== undefined ? { reason: unavailableReason } : {}),
     files: copiedFiles,
     install_smoke: { ok: smoke.ok, detail: smoke.detail },
   };
@@ -998,13 +1535,14 @@ function installHermes(
 // ---------------------------------------------------------------------------
 
 function uninstallOne(
-  harness: SupportedHarness,
+  harness: RuntimeHarness,
   paths: HarnessPaths,
   config: ResolvedConfig,
+  extras?: { drift?: string[] },
 ): HarnessFilePlan[] {
   switch (harness) {
     case "claude-code":
-      return uninstallClaudeCode(paths, config);
+      return uninstallClaudeCode(paths, config, extras);
     case "opencode":
       return uninstallOpenCode(paths, config);
     case "openclaw":
@@ -1013,25 +1551,109 @@ function uninstallOne(
       return uninstallPi(paths, config);
     case "hermes":
       return uninstallHermes(paths, config);
+    case "codex":
+      return uninstallCodex(paths, config);
   }
 }
 
-function uninstallClaudeCode(paths: HarnessPaths, config: ResolvedConfig): HarnessFilePlan[] {
+function uninstallClaudeCode(
+  paths: HarnessPaths,
+  config: ResolvedConfig,
+  extras?: { drift?: string[] },
+): HarnessFilePlan[] {
   const plans: HarnessFilePlan[] = [];
+  const expectedServers = {
+    cortex: {
+      type: "http",
+      url: config.mcpUrl,
+      headers: { "X-API-Key": config.apiKey ?? "${CORTEX_API_KEY}" },
+      timeout: 600_000,
+    },
+    "cortex-local": localMcpTarget("claude-code", paths, config),
+  };
+  const sameJson = (a: unknown, b: unknown): boolean =>
+    JSON.stringify(a) === JSON.stringify(b);
+  const drift = (message: string): void => {
+    if (extras !== undefined) {
+      if (extras.drift === undefined) extras.drift = [];
+      extras.drift.push(message);
+    }
+  };
 
   if (existsSync(paths.claudeMcp)) {
     const mcp = readJson(paths.claudeMcp);
-    stripCortexServers(mcp, "mcpServers");
+    const servers = isJsonObject(mcp.mcpServers) ? (mcp.mcpServers as JsonObject) : undefined;
+    if (servers !== undefined) {
+      for (const key of ["cortex", "cortex-local"] as const) {
+        if (!(key in servers)) continue;
+        if (sameJson(servers[key], expectedServers[key])) delete servers[key];
+        else drift(`drift detected: ${paths.claudeMcp} mcpServers.${key} changed since install; preserved`);
+      }
+      if (Object.keys(servers).length === 0) delete mcp.mcpServers;
+    }
     plans.push(commitJson(paths.claudeMcp, mcp, config.dryRun));
   }
 
   if (existsSync(paths.claudeSettings)) {
     const settings = readJson(paths.claudeSettings);
     const hooks = isJsonObject(settings.hooks) ? cloneJson(settings.hooks) : undefined;
+    const expectedGroups = claudeHookGroups(config);
+    const expectedWithStop = claudeHookGroups({ ...config, stopCheckpoint: true });
     if (hooks) {
       for (const event of Object.keys(hooks)) {
-        const current = Array.isArray(hooks[event]) ? (hooks[event] as unknown[]) : [];
-        const kept = current.filter((entry) => !isCortexHookGroup(entry));
+        if (!Array.isArray(hooks[event])) continue;
+        const current = hooks[event] as unknown[];
+        const expected = expectedGroups[event] ?? expectedWithStop[event];
+        const kept: unknown[] = [];
+        for (const entry of current) {
+          if (!isJsonObject(entry) || !Array.isArray(entry.hooks)) {
+            kept.push(entry);
+            continue;
+          }
+          const entryHooks = entry.hooks as unknown[];
+          const matches = entryHooks.map((hook) => isCortexHookObject(hook));
+          if (!matches.some(Boolean)) {
+            kept.push(entry);
+            continue;
+          }
+          if (event === "PreToolUse") {
+            const remaining = entryHooks.filter((hook) => !isCortexPreToolUseHook(hook));
+            if (remaining.length === 0) continue;
+            if (remaining.length !== entryHooks.length) {
+              kept.push({ ...entry, hooks: remaining });
+            } else {
+              kept.push(entry);
+            }
+            continue;
+          }
+          const hasMarker =
+            entry["managedBy"] === CORTEX_MANAGED_MARKER || entry["cortexManaged"] === true;
+          const allCortex = matches.every(Boolean);
+          if (allCortex) {
+            if (expected !== undefined && sameJson(entry, expected)) continue;
+            if (
+              event === "Stop" &&
+              entryHooks.every(
+                (hook) =>
+                  isJsonObject(hook) &&
+                  typeof hook["command"] === "string" &&
+                  hook["command"].includes("claude_code_session_checkpoint"),
+              ) &&
+              (hasMarker || entryHooks.every(isCortexPreToolUseHook))
+            ) {
+              continue;
+            }
+            if (!hasMarker) continue;
+            drift(
+              `drift detected: ${paths.claudeSettings} hook ${event} changed since install; preserved`,
+            );
+            kept.push(entry);
+            continue;
+          }
+          const remaining = entryHooks.filter((_, index) => !matches[index]);
+          if (remaining.length === 0) continue;
+          kept.push({ ...entry, hooks: remaining });
+        }
         if (kept.length === 0) delete hooks[event];
         else hooks[event] = kept;
       }
@@ -1093,7 +1715,20 @@ function uninstallPi(paths: HarnessPaths, config: ResolvedConfig): HarnessFilePl
     plans.push(commitJson(paths.piMcp, mcp, config.dryRun));
   }
   if (existsSync(paths.piContinuity)) {
-    plans.push(commitJson(paths.piContinuity, {}, config.dryRun));
+    const continuity = readJson(paths.piContinuity);
+    for (const key of [
+      "enabled",
+      "daemonUrl",
+      "scopeId",
+      "apiKey",
+      "scopedKey",
+      "taskKey",
+      "recipient",
+      "cursorPath",
+    ]) {
+      delete continuity[key];
+    }
+    plans.push(commitJson(paths.piContinuity, continuity, config.dryRun));
   }
   return plans;
 }
@@ -1104,6 +1739,8 @@ function uninstallHermes(paths: HarnessPaths, config: ResolvedConfig): HarnessFi
     const sidecar = readJson(paths.hermesSidecar);
     delete sidecar.url;
     delete sidecar.scope;
+    delete sidecar.require_grant;
+    delete sidecar.requireGrant;
     delete sidecar.continuity_enabled;
     delete sidecar.continuity_task_key;
     delete sidecar.continuity_recipient;
@@ -1215,6 +1852,65 @@ function assignOptionalArray(doc: JsonObject, key: string, value: string[] | und
   else doc[key] = value;
 }
 
+function commitText(
+  path: string,
+  nextText: string,
+  dryRun: boolean,
+  _hint?: HarnessFileAction,
+  mode?: number,
+): HarnessFilePlan {
+  const read = readTextIfPresent(path, "install");
+  const existed = read.existed;
+  const previous = read.text;
+  const backupPath = `${path}${CORTEX_BACKUP_SUFFIX}`;
+  if (existed && nextText.length === 0) {
+    const diff = ["- content"];
+    if (!dryRun) {
+      if (activeTransaction !== null) {
+        activeTransaction.ops.push({ kind: "remove", path, previous, backupPath });
+      } else {
+        atomicWriteBackup(backupPath, previous);
+        atomicRemoveFile(path);
+      }
+    }
+    return { path, action: "remove", backupPath, diff };
+  }
+  const action: HarnessFileAction = !existed
+    ? "create"
+    : previous === nextText
+      ? "unchanged"
+      : "update";
+  const diff = action === "unchanged" ? [] : existed ? ["~ content"] : ["+ content"];
+  if (action === "unchanged") {
+    if (!dryRun && mode !== undefined && existed) {
+      if (activeTransaction !== null) {
+        activeTransaction.ops.push({ kind: "chmod", path, mode });
+      } else {
+        chmodSync(path, mode);
+      }
+    }
+    return { path, action, diff };
+  }
+  if (dryRun) {
+    return existed ? { path, action, backupPath, diff } : { path, action, diff };
+  }
+  if (activeTransaction !== null) {
+    activeTransaction.ops.push({
+      kind: "write",
+      path,
+      existed,
+      previous,
+      nextText,
+      ...(mode !== undefined ? { mode } : {}),
+      ...(existed ? { backupPath } : {}),
+    });
+  } else {
+    if (existed) atomicWriteBackup(backupPath, previous);
+    atomicWriteFile(path, nextText, mode !== undefined ? { mode } : {});
+  }
+  return existed ? { path, action, backupPath, diff } : { path, action, diff };
+}
+
 function commitCopiedFile(
   path: string,
   content: string,
@@ -1233,15 +1929,29 @@ function commitCopiedFile(
   const diff = action === "unchanged" ? [] : existed ? ["~ content"] : ["+ content"];
   if (action === "unchanged" || dryRun) {
     if (action === "unchanged" && !dryRun && mode !== undefined && existed) {
-      chmodSync(path, mode);
+      if (activeTransaction !== null) {
+        activeTransaction.ops.push({ kind: "chmod", path, mode });
+      } else {
+        chmodSync(path, mode);
+      }
     }
     if (existed && action === "update") return { path, action, backupPath, diff };
     return { path, action, diff };
   }
-  mkdirSync(dirname(path), { recursive: true });
-  if (existed) writeBackup(backupPath, previous);
-  writeFileSync(path, content, mode !== undefined ? { mode } : undefined);
-  if (mode !== undefined) chmodSync(path, mode);
+  if (activeTransaction !== null) {
+    activeTransaction.ops.push({
+      kind: "write",
+      path,
+      existed,
+      previous,
+      nextText: content,
+      ...(mode !== undefined ? { mode } : {}),
+      ...(existed ? { backupPath } : {}),
+    });
+  } else {
+    if (existed) atomicWriteBackup(backupPath, previous);
+    atomicWriteFile(path, content, mode !== undefined ? { mode } : {});
+  }
   return existed ? { path, action, backupPath, diff } : { path, action, diff };
 }
 
@@ -1249,8 +1959,12 @@ function removeFilePlan(path: string): HarnessFilePlan | undefined {
   if (!existsSync(path)) return undefined;
   const previous = readFileSync(path, "utf8");
   const backupPath = `${path}${CORTEX_BACKUP_SUFFIX}`;
-  writeBackup(backupPath, previous);
-  rmSync(path, { force: true });
+  if (activeTransaction !== null) {
+    activeTransaction.ops.push({ kind: "remove", path, previous, backupPath });
+  } else {
+    atomicWriteBackup(backupPath, previous);
+    atomicRemoveFile(path);
+  }
   return { path, action: "remove", backupPath, diff: ["- content"] };
 }
 
@@ -1271,8 +1985,12 @@ function commitJson(
     const diff = diffJson(previous, next);
     const backupPath = `${path}${CORTEX_BACKUP_SUFFIX}`;
     if (!dryRun) {
-      writeBackup(backupPath, previous);
-      rmSync(path, { force: true });
+      if (activeTransaction !== null) {
+        activeTransaction.ops.push({ kind: "remove", path, previous, backupPath });
+      } else {
+        atomicWriteBackup(backupPath, previous);
+        atomicRemoveFile(path);
+      }
     }
     return { path, action: "remove", backupPath, diff };
   }
@@ -1287,17 +2005,31 @@ function commitJson(
   const backupPath = `${path}${CORTEX_BACKUP_SUFFIX}`;
   if (action === "unchanged" || dryRun) {
     if (action === "unchanged" && !dryRun && mode !== undefined && existed) {
-      chmodSync(path, mode);
+      if (activeTransaction !== null) {
+        activeTransaction.ops.push({ kind: "chmod", path, mode });
+      } else {
+        chmodSync(path, mode);
+      }
     }
     return existed && action === "update"
       ? { path, action, backupPath, diff }
       : { path, action, diff };
   }
 
-  mkdirSync(dirname(path), { recursive: true });
-  if (existed) writeBackup(backupPath, previous);
-  writeFileSync(path, nextText, mode !== undefined ? { mode } : undefined);
-  if (mode !== undefined) chmodSync(path, mode);
+  if (activeTransaction !== null) {
+    activeTransaction.ops.push({
+      kind: "write",
+      path,
+      existed,
+      previous,
+      nextText,
+      ...(mode !== undefined ? { mode } : {}),
+      ...(existed ? { backupPath } : {}),
+    });
+  } else {
+    if (existed) atomicWriteBackup(backupPath, previous);
+    atomicWriteFile(path, nextText, mode !== undefined ? { mode } : {});
+  }
   return existed ? { path, action, backupPath, diff } : { path, action, diff };
 }
 
@@ -1401,8 +2133,7 @@ function isEnoent(error: unknown): boolean {
 
 /** Write the first backup only: later runs must not overwrite the original. */
 function writeBackup(backupPath: string, previous: string): void {
-  if (existsSync(backupPath)) return;
-  writeFileSync(backupPath, previous, { mode: 0o600 });
+  atomicWriteBackup(backupPath, previous);
 }
 
 /** Warn when a literal key is written into a potentially committed project file. */
@@ -1436,3 +2167,284 @@ function apiKeyWarnings(
   ];
 }
 
+
+
+// ---------------------------------------------------------------------------
+// ownership-aware project setup / uninstall
+// ---------------------------------------------------------------------------
+
+function sha256Text(value: string | Buffer): string {
+  return createHash("sha256").update(value).digest("hex");
+}
+
+function readBytesOrNull(path: string): string | null {
+  try {
+    return readFileSync(path, "utf8");
+  } catch (error) {
+    if (isEnoent(error)) return null;
+    throw error;
+  }
+}
+
+export interface ProjectSetupApplyResult {
+  written: string[];
+  unchanged: string[];
+  createdPaths: string[];
+  manifestPath: string;
+  manifestAction: "create" | "update" | "unchanged";
+  manifest: P96OwnershipManifest;
+  writes: number;
+}
+
+export function readProjectSetupPlan(input: P96SetupPlanInput): P96SetupPlan {
+  // Paths depend only on hosts/options, so enumerate once, then substitute the
+  // exact bytes currently on disk (read-only; no mkdir/write/store/network).
+  const skeleton = buildProjectSetupPlan(input);
+  const existingFiles: Record<string, string> = {};
+  for (const diff of skeleton.previewDiffs) {
+    const raw = readBytesOrNull(diff.path);
+    if (raw !== null) existingFiles[diff.path] = raw;
+  }
+  return buildProjectSetupPlan({ ...input, existingFiles });
+}
+
+function readOwnershipManifest(rootDir: string): P96OwnershipManifest | null {
+  const manifestPath = join(rootDir, P96_SETUP_MANIFEST_PATH);
+  const raw = readBytesOrNull(manifestPath);
+  if (raw === null) return null;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    throw new Error(`cortex setup: existing ownership manifest ${manifestPath} is not valid JSON; refusing to overwrite`);
+  }
+  if (!isJsonObject(parsed) || parsed["schema"] !== P96_SETUP_OWNERSHIP_SCHEMA) {
+    throw new Error(`cortex setup: existing ownership manifest ${manifestPath} has an unknown schema; refusing to overwrite`);
+  }
+  return parsed as unknown as P96OwnershipManifest;
+}
+
+function manifestJson(manifest: P96OwnershipManifest): string {
+  return `${JSON.stringify(manifest, null, 2)}\n`;
+}
+
+export function applyProjectSetupPlan(
+  plan: P96SetupPlan,
+  rootDir: string,
+  options: { preview?: boolean } = {},
+): ProjectSetupApplyResult {
+  if (plan.conflicts.length > 0) {
+    throw new Error(
+      `cortex setup: refusing conflicting ownership/JSON at ${plan.conflicts.map((entry) => entry.path).join(", ")}; zero writes`,
+    );
+  }
+  // Validate every base digest before the first byte is written.
+  for (const diff of plan.previewDiffs) {
+    const current = readBytesOrNull(diff.path);
+    const currentDigest = current === null ? null : sha256Text(current);
+    if (currentDigest !== diff.baseDigest) {
+      throw new Error(`cortex setup: ${diff.path} changed since preview (drift); re-run cortex setup --preview; zero writes`);
+    }
+  }
+  const existingFiles: Record<string, string> = {};
+  for (const diff of plan.previewDiffs) {
+    const current = readBytesOrNull(diff.path);
+    if (current !== null) existingFiles[diff.path] = current;
+  }
+  const previous = readOwnershipManifest(rootDir);
+  const nextManifest = buildProjectSetupOwnership(plan, rootDir, existingFiles);
+  const merged = mergeProjectSetupOwnership(previous, nextManifest);
+  // Record parent directories that did not exist before this apply.
+  const createdDirs: string[] = [];
+  for (const diff of plan.previewDiffs) {
+    if (diff.action !== "create" && diff.action !== "merge") continue;
+    const parent = dirname(diff.path);
+    if (!existsSync(parent)) {
+      const rel = relative(rootDir, parent).split("\\").join("/");
+      if (rel.length > 0 && !rel.startsWith("..")) createdDirs.push(rel);
+    }
+  }
+  merged.manifest.createdDirs = [...new Set([...merged.manifest.createdDirs, ...createdDirs])].sort();
+
+  const written: string[] = [];
+  const unchanged: string[] = [];
+  const createdPaths: string[] = [];
+  if (options.preview !== true) {
+    for (const diff of plan.previewDiffs) {
+      if (diff.action === "create" || diff.action === "merge") {
+        mkdirSync(dirname(diff.path), { recursive: true });
+        writeFileSync(diff.path, diff.content, "utf8");
+        written.push(diff.path);
+        if (diff.action === "create") createdPaths.push(diff.path);
+      } else {
+        unchanged.push(diff.path);
+      }
+    }
+    const manifestPath = join(rootDir, P96_SETUP_MANIFEST_PATH);
+    const priorRaw = readBytesOrNull(manifestPath);
+    const nextRaw = manifestJson(merged.manifest);
+    let manifestAction: "create" | "update" | "unchanged";
+    if (priorRaw === null) {
+      mkdirSync(dirname(manifestPath), { recursive: true });
+      writeFileSync(manifestPath, nextRaw, "utf8");
+      manifestAction = "create";
+    } else if (priorRaw === nextRaw) {
+      manifestAction = "unchanged";
+    } else {
+      writeFileSync(manifestPath, nextRaw, "utf8");
+      manifestAction = "update";
+    }
+    return {
+      written,
+      unchanged,
+      createdPaths,
+      manifestPath,
+      manifestAction,
+      manifest: merged.manifest,
+      writes: written.length + (manifestAction === "unchanged" ? 0 : 1),
+    };
+  }
+  return {
+    written: [],
+    unchanged: plan.previewDiffs.map((diff) => diff.path),
+    createdPaths: [],
+    manifestPath: join(rootDir, P96_SETUP_MANIFEST_PATH),
+    manifestAction: previous === null ? "create" : merged.changed ? "update" : "unchanged",
+    manifest: merged.manifest,
+    writes: 0,
+  };
+}
+
+export interface ProjectSetupUninstallReport {
+  ok: boolean;
+  found: boolean;
+  preview: boolean;
+  files: Array<P96SetupUninstallPlan["files"][number] | LegacyFileAction>;
+  refused: Array<{ path: string; reason: string }>;
+  manifestPath: string;
+  writes: number;
+  manifestStatus?: "missing" | "valid" | "corrupt" | "stale";
+}
+
+export function uninstallProjectSetup(options: {
+  rootDir: string;
+  preview?: boolean;
+  homeDir?: string;
+  projectDir?: string;
+  hermesHome?: string;
+  env?: Record<string, string | undefined>;
+}): ProjectSetupUninstallReport {
+  const rootDir = resolve(options.rootDir);
+  const homeDir = resolve(options.homeDir ?? options.env?.HOME ?? options.env?.USERPROFILE ?? homedir());
+  const projectDir = resolve(options.projectDir ?? rootDir);
+  const hermesHome = resolve(
+    options.hermesHome ??
+      options.env?.HERMES_HOME ??
+      join(homeDir, ".hermes"),
+  );
+  const manifestPath = join(rootDir, P96_SETUP_MANIFEST_PATH);
+  const raw = readBytesOrNull(manifestPath);
+  const legacyCleanup = (manifestStatus: "missing" | "corrupt" | "stale"): ProjectSetupUninstallReport => {
+    const outcome = planAndApplyLegacyUninstall(
+      { homeDir, cwd: projectDir, hermesHome, ...(options.env !== undefined ? { env: options.env } : {}) },
+      { preview: options.preview === true },
+    );
+    return {
+      ok: outcome.ok,
+      found: outcome.found || manifestStatus !== "missing",
+      preview: options.preview === true,
+      files: outcome.files,
+      refused: outcome.refused,
+      manifestPath,
+      writes: outcome.writes,
+      manifestStatus,
+    };
+  };
+  if (raw === null) {
+    return legacyCleanup("missing");
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return legacyCleanup("corrupt");
+  }
+  if (!isJsonObject(parsed) || parsed["schema"] !== P96_SETUP_OWNERSHIP_SCHEMA || !Array.isArray(parsed["files"])) {
+    const maybeSchema = isJsonObject(parsed) && typeof parsed["schema"] === "string" ? parsed["schema"] : "";
+    if (maybeSchema.length > 0 && maybeSchema !== P96_SETUP_OWNERSHIP_SCHEMA) {
+      return {
+        ok: false,
+        found: true,
+        preview: options.preview === true,
+        files: [],
+        refused: [{ path: manifestPath, reason: "manifest-invalid" }],
+        manifestPath,
+        writes: 0,
+        manifestStatus: "stale",
+      };
+    }
+    return legacyCleanup("corrupt");
+  }
+  const manifest = parsed as unknown as P96OwnershipManifest;
+  const currentFiles: Record<string, string | null> = {};
+  for (const entry of manifest.files) {
+    let target: string;
+    try {
+      target = safeOwnershipPath(rootDir, entry.path);
+    } catch {
+      currentFiles[entry.path] = null;
+      continue;
+    }
+    currentFiles[entry.path] = readBytesOrNull(target);
+  }
+  const planned = planProjectSetupUninstall(manifest, rootDir, currentFiles);
+  const preview = options.preview === true;
+  if (preview || !planned.ok) {
+    return {
+      ok: planned.ok,
+      found: true,
+      preview,
+      files: planned.files,
+      refused: planned.refused,
+      manifestPath,
+      writes: 0,
+    };
+  }
+  let writes = 0;
+  for (const file of planned.files) {
+    if (file.action === "restore" && file.content !== undefined) {
+      atomicWriteFile(file.path, file.content);
+      writes += 1;
+    } else if (file.action === "remove") {
+      atomicRemoveFile(file.path);
+      writes += 1;
+    }
+  }
+  atomicRemoveFile(manifestPath);
+  writes += 1;
+  for (const rel of [...manifest.createdDirs].sort((a, b) => b.length - a.length)) {
+    try {
+      const dir = safeOwnershipPath(rootDir, rel);
+      const entries = readdirSync(dir);
+      if (entries.length === 0) rmSync(dir, { recursive: true, force: true });
+    } catch {
+      /* non-empty or already gone */
+    }
+  }
+  try {
+    const cortexDir = join(rootDir, ".cortex");
+    const entries = readdirSync(cortexDir);
+    if (entries.length === 0) rmSync(cortexDir, { recursive: true, force: true });
+  } catch {
+    /* non-empty or absent */
+  }
+  return {
+    ok: true,
+    found: true,
+    preview: false,
+    files: planned.files,
+    refused: [],
+    manifestPath,
+    writes,
+  };
+}

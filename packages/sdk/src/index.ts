@@ -28,13 +28,27 @@ export {
   validateCortexAnswer,
 } from "./answer-contract.ts";
 export {
+  canonicalFacetLabel,
+  decomposeQuestion,
+  evaluateFacetObligations,
   nextFollowUpStep,
+  normalizeFollowUpQuery,
+  planFacetFollowUp,
+  slotEvidenceMatches,
+  type AnswerFacet,
+  type AnswerFacetSlot,
   type AnswerPlanDecision,
   type AnswerPlanStep,
   type AnswerPlannerState,
+  type FacetObligation,
+  type FacetObligationStatus,
+  type FacetSignalInput,
+  type FacetSlotKind,
 } from "./answer-planner.ts";
 export {
   verifyAnswerGrounding,
+  verifyCompositionGrounding,
+  type CompositionGroundingOptions,
   type GroundingAnswer,
   type GroundingClaim,
   type ParentContent,
@@ -44,6 +58,7 @@ export {
   type AnswerReader,
   type FollowUpStep,
 } from "./answer-session.ts";
+export { hasExactTotalClaim } from "./answer-contract.ts";
 export {
   asCortexProfile,
   CortexProfileFacade,

@@ -20,6 +20,10 @@
  */
 
 import { canonicalize, sha256Hex } from "./crypto.ts";
+import {
+  isBeliefStandingLive,
+  isEvidenceStatusVisible,
+} from "./internal/visibility-seam.ts";
 import { estimateTokensCount } from "./excerpt.ts";
 import {
   DECISION_STATEMENT_SCHEMA,
@@ -77,7 +81,13 @@ import {
 } from "./p52-authority.ts";
 import { referenceKey, scopedIdentityKey, type ReferenceFamily } from "./p52-refs.ts";
 import { extractJoinKeys } from "./join-keys.ts";
-import { matchesSourceFilter, type SourceFilter } from "./source-filter.ts";
+import {
+  applyRecallVisibilityView,
+  buildRecallVisibilityView,
+  matchesSourceFilter,
+  type RecallVisibilityView,
+  type SourceFilter,
+} from "./source-filter.ts";
 import {
   sanitizeResolutionRequestOptions,
   stampResolutionResult,
@@ -1316,7 +1326,7 @@ function liveRefsOk(
     if (
       !ev ||
       ev.scopeId !== ref.scopeId ||
-      ev.status !== "active" ||
+      !isEvidenceStatusVisible(ev.status) ||
       typeof ev.content !== "string" ||
       sha256Hex(ev.content) !== ref.contentHash ||
       !ev.content.includes(ref.quote)
@@ -1328,8 +1338,7 @@ function liveRefsOk(
       if (
         !belief ||
         belief.scopeId !== ref.scopeId ||
-        belief.standing === "retracted" ||
-        belief.standing === "superseded"
+        !isBeliefStandingLive(belief.standing)
       ) {
         return false;
       }
@@ -1353,7 +1362,7 @@ function liveRefsOk(
     if (
       !ev ||
       ev.scopeId !== item.scopeId ||
-      ev.status !== "active" ||
+      !isEvidenceStatusVisible(ev.status) ||
       ev.contentHash !== item.contentHash
     ) {
       return false;
@@ -1428,7 +1437,7 @@ function computeAttempt(
     const active = host.listEvidence(scopeId, false, false);
     const list: EvidenceRecord[] = [];
     for (const ev of active) {
-      if (ev.status !== "active") continue;
+      if (!isEvidenceStatusVisible(ev.status)) continue;
       if (typeof ev.content !== "string") {
         forgottenEvidenceIds.add(ev.id);
         continue;
@@ -1455,11 +1464,11 @@ function computeAttempt(
   }> = [];
   for (const scopeId of allowedScopes) {
     for (const belief of host.listBeliefs(scopeId, false)) {
-      if (belief.standing === "retracted" || belief.standing === "superseded") continue;
+      if (!isBeliefStandingLive(belief.standing)) continue;
       liveBeliefs.push({ scopeId, belief });
     }
     for (const belief of host.listBeliefs(scopeId, true)) {
-      if (belief.standing === "retracted" || belief.standing === "superseded") {
+      if (!isBeliefStandingLive(belief.standing)) {
         forgottenBeliefIds.add(belief.id);
         const statement = parseStatement(belief.content);
         if (statement) {
@@ -2448,6 +2457,78 @@ export function resolutionUnsupported(
   };
 }
 
+function resolutionRequestNeedsVisibilityView(request: RecallRequest): boolean {
+  const raw = request as RecallRequest & Record<string, unknown>;
+  return (
+    request.labels !== undefined ||
+    request.asOfValid !== undefined ||
+    request.asOfRecorded !== undefined ||
+    request.eventInterval !== undefined ||
+    raw["pageSlug"] !== undefined ||
+    raw["source_filter"] !== undefined ||
+    request.sourceFilter !== undefined
+  );
+}
+
+function wrapResolutionHostWithVisibility(
+  base: ResolutionHost,
+  view: RecallVisibilityView,
+): ResolutionHost {
+  const cache = new Map<string, { evidence: EvidenceRecord[]; beliefs: BeliefRecord[]; evidenceById: Map<string, EvidenceRecord>; beliefById: Map<string, BeliefRecord> }>();
+  const scopeCache = (scopeId: string) => {
+    const cached = cache.get(scopeId);
+    if (cached !== undefined) return cached;
+    const evidenceMap = new Map<string, EvidenceRecord>();
+    for (const ev of base.listEvidence(scopeId, false, false)) {
+      if (isEvidenceStatusVisible(ev.status) && typeof ev.content === "string") evidenceMap.set(ev.id, ev);
+    }
+    const beliefMap = new Map<string, BeliefRecord>();
+    for (const belief of base.listBeliefs(scopeId, false)) {
+      if (isBeliefStandingLive(belief.standing)) {
+        beliefMap.set(belief.id, belief);
+      }
+    }
+    const applied = applyRecallVisibilityView(
+      scopeId,
+      evidenceMap,
+      beliefMap,
+      view,
+      (beliefId) => base.beliefParents(beliefId),
+    );
+    const built = {
+      evidence: [...applied.evidenceVisible.values()],
+      beliefs: [...applied.beliefsVisible.values()],
+      evidenceById: applied.evidenceVisible,
+      beliefById: applied.beliefsVisible,
+    };
+    cache.set(scopeId, built);
+    return built;
+  };
+  return {
+    ...base,
+    listEvidence: (scopeId, includeRetracted = false, includeArchived = false) => {
+      if (includeRetracted || includeArchived) return base.listEvidence(scopeId, includeRetracted, includeArchived);
+      cache.delete(scopeId);
+      return scopeCache(scopeId).evidence;
+    },
+    listBeliefs: (scopeId, includeRetracted = false) => {
+      if (includeRetracted) return base.listBeliefs(scopeId, true);
+      cache.delete(scopeId);
+      return scopeCache(scopeId).beliefs;
+    },
+    getEvidence: (id) => {
+      const record = base.getEvidence(id);
+      if (record === undefined) return undefined;
+      return scopeCache(record.scopeId).evidenceById.get(id);
+    },
+    getBelief: (id) => {
+      const record = base.getBelief(id);
+      if (record === undefined) return undefined;
+      return scopeCache(record.scopeId).beliefById.get(id);
+    },
+  };
+}
+
 export function resolveRecallWithResolution(
   host: ResolutionHost,
   request: RecallRequest,
@@ -2455,6 +2536,12 @@ export function resolveRecallWithResolution(
   const rawResolution = request.resolution;
   if (!isRecord(rawResolution)) {
     throw new CortexError("invalid_request", "resolution must be an object");
+  }
+  let effectiveHost = host;
+  let visibilityView: RecallVisibilityView | undefined;
+  if (resolutionRequestNeedsVisibilityView(request)) {
+    visibilityView = { ...buildRecallVisibilityView(request, host.now()), sourceFilter: undefined };
+    effectiveHost = wrapResolutionHostWithVisibility(host, visibilityView);
   }
   // Authoritative reads never trust caller-supplied policies/coverage/registers/
   // aliases; only an explicit simulation keeps them (and is stamped non-authoritative).
@@ -2481,21 +2568,25 @@ export function resolveRecallWithResolution(
 
   for (let attempt = 0; attempt < 2; attempt += 1) {
     let attemptOutput: AttemptOutput | undefined;
+    const attemptHost =
+      visibilityView !== undefined
+        ? wrapResolutionHostWithVisibility(host, visibilityView)
+        : effectiveHost;
     try {
-      attemptOutput = computeAttempt(host, request, resolutionRequest, options, attempt);
+      attemptOutput = computeAttempt(attemptHost, request, resolutionRequest, options, attempt);
     } catch (error) {
       if (error instanceof CortexError && error.code === "scope_forbidden") {
         if (attempt === 0) throw error;
-        return stamp(forbiddenFallbackResult(host, request, rawSubject));
+        return stamp(forbiddenFallbackResult(attemptHost, request, rawSubject));
       }
       throw error;
     }
     if (attemptOutput === undefined) {
-      return stamp(forbiddenFallbackResult(host, request, rawSubject));
+      return stamp(forbiddenFallbackResult(attemptHost, request, rawSubject));
     }
     hooks?.beforeRecheck?.(attempt);
-    const liveOk = liveRefsOk(host, attemptOutput.result, attemptOutput.beliefPayloads);
-    const endSignature = stateSignature(host, attemptOutput.allowedScopes);
+    const liveOk = liveRefsOk(attemptHost, attemptOutput.result, attemptOutput.beliefPayloads);
+    const endSignature = stateSignature(attemptHost, attemptOutput.allowedScopes);
     if (liveOk && attemptOutput.startSignature === endSignature) {
       return stamp(attemptOutput.result);
     }
@@ -2503,5 +2594,5 @@ export function resolveRecallWithResolution(
       break;
     }
   }
-  return stamp(forbiddenFallbackResult(host, request, rawSubject));
+  return stamp(forbiddenFallbackResult(effectiveHost, request, rawSubject));
 }

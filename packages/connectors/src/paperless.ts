@@ -617,6 +617,7 @@ async function* fetchPaperlessDelta(
   let highest: string | undefined = cursor.cursor;
   let url: string | undefined = buildDocumentQuery(base, pageSize, filters, cursor.cursor);
   let page = 1;
+  let listingTruncated = false;
 
   for (let guard = 0; guard < MAX_PAGES && url; guard += 1) {
     if (signal.aborted) throw aborted();
@@ -654,12 +655,28 @@ async function* fetchPaperlessDelta(
     }
     url = undefined;
   }
+  if (url !== undefined) listingTruncated = true;
 
-  if (highest !== undefined && highest !== cursor.cursor) cursor.cursor = highest;
+  // Only a completed listing may advance the persisted modified cursor.
+  if (!listingTruncated && highest !== undefined && highest !== cursor.cursor) {
+    cursor.cursor = highest;
+  }
 
   // Full-ID reconciliation: anything tracked but no longer matching upstream is
   // deleted (removed document) or untagged (no longer matches the filters).
-  const active = await fetchActiveDocumentIds(context, base, token, filters, signal);
+  const active = listingTruncated
+    ? undefined
+    : await fetchActiveDocumentIds(context, base, token, filters, signal);
+  if (!active) {
+    yield {
+      kind: "sweep",
+      sweepStatus: "partial",
+      truncated: true,
+      enumerationComplete: false,
+      partialSweep: true,
+      uncertaintyReason: listingTruncated ? "max_pages" : "sweep_failed",
+    };
+  }
   if (active) {
     const host = new URL(base).host;
     for (const externalId of Object.keys(cursor.itemHashes)) {

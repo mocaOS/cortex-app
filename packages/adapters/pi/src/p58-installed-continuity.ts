@@ -62,6 +62,8 @@ import {
   type ContinuityTransport,
   type ContinuityUnsupportedReason,
   type PrincipalKeypair,
+  type RecipientGrant,
+  validateRecipientGrant,
 } from "@mocaos/cortex-core";
 
 import {
@@ -1743,6 +1745,20 @@ export interface PiInstalledTaskHandoffInput {
   recipient?: string;
   turnId?: string;
   createdAt?: number;
+  now?: number;
+  grant?: RecipientGrant | null;
+  recipientGrant?: RecipientGrant | null;
+  grantId?: string | null;
+  revoked?: boolean;
+  revokedAt?: number;
+  revokedGrantIds?: readonly string[];
+  revokedPrincipalIds?: readonly string[];
+  aborted?: boolean;
+  cancelled?: boolean;
+  canceled?: boolean;
+  outcome?: string;
+  turnOutcome?: string;
+  signal?: { aborted?: boolean };
   unresolvedSettings?: readonly string[];
   sourceRefs?: readonly PiInstalledSourceRefInput[];
   refs?: readonly PiInstalledSourceRefInput[];
@@ -1768,6 +1784,20 @@ export interface PiInstalledCompactEvent {
   recipient?: string;
   turnId?: string;
   createdAt?: number;
+  now?: number;
+  grant?: RecipientGrant | null;
+  recipientGrant?: RecipientGrant | null;
+  grantId?: string | null;
+  revoked?: boolean;
+  revokedAt?: number;
+  revokedGrantIds?: readonly string[];
+  revokedPrincipalIds?: readonly string[];
+  aborted?: boolean;
+  cancelled?: boolean;
+  canceled?: boolean;
+  outcome?: string;
+  turnOutcome?: string;
+  signal?: { aborted?: boolean };
   unresolvedSettings?: readonly string[];
   sourceRefs?: readonly PiInstalledSourceRefInput[];
   refs?: readonly PiInstalledSourceRefInput[];
@@ -1823,6 +1853,19 @@ interface SeenWarningRecord {
   at: number;
 }
 
+export interface PiInstalledHandoffState {
+  schema: "cortex/cross-host-handoff-state@1";
+  scopeId: string;
+  taskKey: string;
+  turnId: string;
+  recipient: string;
+  grantId: string | null;
+  cursor: ContinuityCursor | null;
+  sequence: number;
+  status: "prepared" | "appended";
+  updatedAt: number;
+}
+
 interface PersistedLocalState {
   schema: typeof STATE_SCHEMA;
   scopeId: string;
@@ -1837,6 +1880,8 @@ interface PersistedLocalState {
   pendingWarnings: PiInstalledPendingWarning[];
   pendingAckRevisions: Record<string, number>;
   appendInputs: Record<string, PiContinuityCheckpointInput>;
+  /** Versioned cwd-free cross-host handoff state (turn/cursor/recipient/grant). */
+  handoff?: PiInstalledHandoffState;
   lastError?: {
     operation: string;
     code?: string;
@@ -2130,6 +2175,41 @@ function normalizeLocalState(
     pendingWarnings: pendingWarnings.slice(-MAX_SEEN_WARNINGS),
     pendingAckRevisions: normalizeNumberMap(raw.pendingAckRevisions),
     appendInputs,
+    ...(isRecord(raw.handoff) &&
+    raw.handoff.schema === "cortex/cross-host-handoff-state@1" &&
+    typeof raw.handoff.scopeId === "string" &&
+    typeof raw.handoff.taskKey === "string" &&
+    typeof raw.handoff.turnId === "string" &&
+    typeof raw.handoff.recipient === "string"
+      ? {
+          handoff: {
+            schema: "cortex/cross-host-handoff-state@1" as const,
+            scopeId: raw.handoff.scopeId,
+            taskKey: raw.handoff.taskKey,
+            turnId: raw.handoff.turnId,
+            recipient: raw.handoff.recipient,
+            grantId:
+              typeof raw.handoff.grantId === "string"
+                ? raw.handoff.grantId
+                : null,
+            cursor: isCursor(raw.handoff.cursor)
+              ? { ...raw.handoff.cursor }
+              : null,
+            sequence:
+              typeof raw.handoff.sequence === "number" &&
+              Number.isFinite(raw.handoff.sequence)
+                ? raw.handoff.sequence
+                : 0,
+            status:
+              raw.handoff.status === "appended" ? "appended" : "prepared",
+            updatedAt:
+              typeof raw.handoff.updatedAt === "number" &&
+              Number.isFinite(raw.handoff.updatedAt)
+                ? raw.handoff.updatedAt
+                : 0,
+          },
+        }
+      : {}),
     ...(isRecord(raw.lastError) &&
     typeof raw.lastError.operation === "string" &&
     typeof raw.lastError.message === "string"
@@ -3642,6 +3722,13 @@ export class PiInstalledContinuityController {
         this.localState.cursors[sessionId] = { ...cursor };
         this.localState.cursor = { ...cursor };
         this.localState.lastSessionId = sessionId;
+        if (this.localState.handoff !== undefined) {
+          this.localState.handoff = {
+            ...this.localState.handoff,
+            cursor: { ...cursor },
+            updatedAt: this.clock(),
+          };
+        }
         for (const pending of pendingList) {
           pending.acknowledged = true;
         }
@@ -3727,6 +3814,99 @@ export class PiInstalledContinuityController {
       this.activeSession ??
       nonEmptyString(this.profile.sessionId) ??
       `pi:${kind}:${this.clock()}`;
+    const canceled =
+      input.signal?.aborted === true ||
+      input.aborted === true ||
+      input.cancelled === true ||
+      input.canceled === true ||
+      ["cancelled", "canceled", "aborted", "incomplete", "error", "failed"].includes(
+        String(input.outcome ?? input.turnOutcome ?? "").toLowerCase(),
+      );
+    if (canceled) {
+      this.lastOutcomeKind = "rejected";
+      const rejected: PiInstalledAppendOutcome = {
+        status: "rejected",
+        code: "continuity.invalid_request",
+        message: "canceled or incomplete turn output; zero checkpoint/handoff writes",
+        retryable: false,
+        kind,
+        turnId,
+        appended: false,
+      };
+      this.lastSkipOutcome = rejected;
+      return rejected;
+    }
+    const hasGrantInput =
+      Object.prototype.hasOwnProperty.call(input, "grant") ||
+      Object.prototype.hasOwnProperty.call(input, "recipientGrant") ||
+      Object.prototype.hasOwnProperty.call(input, "grantId") ||
+      Object.prototype.hasOwnProperty.call(input, "revoked") ||
+      Object.prototype.hasOwnProperty.call(input, "revokedAt") ||
+      Object.prototype.hasOwnProperty.call(input, "revokedGrantIds") ||
+      Object.prototype.hasOwnProperty.call(input, "revokedPrincipalIds");
+    let grantId: string | null = null;
+    if (hasGrantInput) {
+      const grant =
+        input.grant !== undefined && input.grant !== null
+          ? input.grant
+          : input.recipientGrant !== undefined && input.recipientGrant !== null
+            ? input.recipientGrant
+            : null;
+      const recipientForGrant =
+        nonEmptyString(input.recipient) ?? this.profile.targetRecipient;
+      const senderMatches =
+        grant !== null &&
+        typeof (grant as { senderPrincipalId?: unknown }).senderPrincipalId === "string" &&
+        (grant as { senderPrincipalId?: string }).senderPrincipalId ===
+          (this.profile.principalId ?? "");
+      const validation =
+        grant !== null && !senderMatches
+          ? {
+              ok: false as const,
+              code: "invalid_grant",
+              reason: "sender_mismatch",
+              message: "grant sender does not match the Pi principal",
+            }
+          : grant === null
+            ? {
+                ok: false as const,
+                code: "invalid_grant",
+                reason: "invalid_grant",
+                message: "missing explicit continuity grant",
+              }
+            : validateRecipientGrant(grant, {
+              now: input.now ?? this.clock(),
+              scopeId: this.profile.scopeId,
+              taskKey: this.profile.taskKey,
+              expectedRecipientPrincipalId: recipientForGrant,
+              ...(input.revoked !== undefined ? { revoked: input.revoked } : {}),
+              ...(input.revokedAt !== undefined
+                ? { revokedAt: input.revokedAt }
+                : {}),
+              ...(input.revokedGrantIds !== undefined
+                ? { revokedGrantIds: input.revokedGrantIds }
+                : {}),
+              ...(input.revokedPrincipalIds !== undefined
+                ? { revokedPrincipalIds: input.revokedPrincipalIds }
+                : {}),
+            });
+      if (!validation.ok) {
+        this.lastOutcomeKind = "rejected";
+        const rejected: PiInstalledAppendOutcome = {
+          status: "rejected",
+          code: "continuity.unauthorized",
+          message: `continuity grant rejected (${validation.reason}): ${validation.message}`,
+          retryable: false,
+          details: { reason: validation.reason },
+          kind,
+          turnId,
+          appended: false,
+        };
+        this.lastSkipOutcome = rejected;
+        return rejected;
+      }
+      grantId = validation.grant.grantId;
+    }
     try {
       this.loadState();
       const adapter = this.bindSession(sessionId);
@@ -3734,7 +3914,18 @@ export class PiInstalledContinuityController {
         this.appendInputCache.get(turnId) ??
         this.localState.appendInputs[turnId];
       if (checkpointInput === undefined) {
-        const lastSequence = this.localState.lastSequenceBySession[sessionId] ?? 0;
+        const persistedHandoffSequence =
+          this.localState.handoff !== undefined &&
+          this.localState.handoff.scopeId === this.profile.scopeId &&
+          this.localState.handoff.taskKey === this.profile.taskKey &&
+          this.localState.handoff.recipient ===
+            (nonEmptyString(input.recipient) ?? this.profile.recipient)
+            ? this.localState.handoff.sequence
+            : 0;
+        const lastSequence = Math.max(
+          this.localState.lastSequenceBySession[sessionId] ?? 0,
+          persistedHandoffSequence,
+        );
         const sequence = lastSequence + 1;
         const resumeUnresolved =
           this.lastResumeValue?.status === "ok"
@@ -3757,6 +3948,20 @@ export class PiInstalledContinuityController {
         };
         this.appendInputCache.set(turnId, checkpointInput);
       }
+      this.localState.handoff = {
+        schema: "cortex/cross-host-handoff-state@1",
+        scopeId: this.profile.scopeId,
+        taskKey: this.profile.taskKey,
+        turnId,
+        recipient: checkpointInput.recipient,
+        grantId,
+        cursor: this.stateCursorFor(sessionId) !== null
+          ? { ...(this.stateCursorFor(sessionId) as ContinuityCursor) }
+          : null,
+        sequence: checkpointInput.sequence,
+        status: "prepared",
+        updatedAt: input.createdAt ?? this.clock(),
+      };
       const outcome = await adapter.appendCheckpoint(checkpointInput);
       if (outcome.status === "ok") {
         this.localState.lastSequenceBySession[sessionId] = Math.max(
@@ -3764,6 +3969,20 @@ export class PiInstalledContinuityController {
           outcome.result.ack.sequence,
         );
         this.localState.appendInputs[turnId] = checkpointInput;
+        this.localState.handoff = {
+          schema: "cortex/cross-host-handoff-state@1",
+          scopeId: this.profile.scopeId,
+          taskKey: this.profile.taskKey,
+          turnId,
+          recipient: checkpointInput.recipient,
+          grantId,
+          cursor: this.stateCursorFor(sessionId) !== null
+            ? { ...(this.stateCursorFor(sessionId) as ContinuityCursor) }
+            : null,
+          sequence: outcome.result.ack.sequence,
+          status: "appended",
+          updatedAt: this.clock(),
+        };
         const keys = Object.keys(this.localState.appendInputs);
         if (keys.length > MAX_APPEND_INPUTS) {
           for (const key of keys.slice(0, keys.length - MAX_APPEND_INPUTS)) {
@@ -3930,6 +4149,30 @@ export class PiInstalledContinuityController {
         ? { turnId: nonEmptyString(event.turnId) }
         : {}),
       ...(event.createdAt !== undefined ? { createdAt: event.createdAt } : {}),
+      ...(event.now !== undefined ? { now: event.now } : {}),
+      ...(Object.prototype.hasOwnProperty.call(event, "grant")
+        ? { grant: event.grant }
+        : {}),
+      ...(Object.prototype.hasOwnProperty.call(event, "recipientGrant")
+        ? { recipientGrant: event.recipientGrant }
+        : {}),
+      ...(event.grantId !== undefined ? { grantId: event.grantId } : {}),
+      ...(event.revoked !== undefined ? { revoked: event.revoked } : {}),
+      ...(event.revokedAt !== undefined ? { revokedAt: event.revokedAt } : {}),
+      ...(event.revokedGrantIds !== undefined
+        ? { revokedGrantIds: event.revokedGrantIds }
+        : {}),
+      ...(event.revokedPrincipalIds !== undefined
+        ? { revokedPrincipalIds: event.revokedPrincipalIds }
+        : {}),
+      ...(event.aborted !== undefined ? { aborted: event.aborted } : {}),
+      ...(event.cancelled !== undefined ? { cancelled: event.cancelled } : {}),
+      ...(event.canceled !== undefined ? { canceled: event.canceled } : {}),
+      ...(event.outcome !== undefined ? { outcome: event.outcome } : {}),
+      ...(event.turnOutcome !== undefined
+        ? { turnOutcome: event.turnOutcome }
+        : {}),
+      ...(event.signal !== undefined ? { signal: event.signal } : {}),
       ...(event.unresolvedSettings !== undefined
         ? { unresolvedSettings: event.unresolvedSettings }
         : {}),

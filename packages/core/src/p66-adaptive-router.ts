@@ -128,7 +128,7 @@ const LANGUAGE_ALIASES: Readonly<Record<string, string>> = Object.freeze({
   zh: "zh",
   ar: "ar",
   spanisch: "es",
-  französisch: "fr",
+  "französisch": "fr",
 });
 
 function normalizeScriptToken(token: string): string | undefined {

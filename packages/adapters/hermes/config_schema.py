@@ -38,6 +38,7 @@ __all__ = [
     "DEFAULT_TIMEOUT_S",
     "DEFAULT_READ_ONLY",
     "DEFAULT_SYNC_TURNS",
+    "DEFAULT_REQUIRE_GRANT",
     "resolve_hermes_home",
     "coerce_value",
     "config_path",
@@ -50,6 +51,7 @@ DEFAULT_SCOPE = "private"
 DEFAULT_TIMEOUT_S = 5
 DEFAULT_READ_ONLY = False
 DEFAULT_SYNC_TURNS = True
+DEFAULT_REQUIRE_GRANT = False
 DEFAULT_PROMPT_NOTE = ""
 DEFAULT_RECALL_TOOL_NOTE = ""
 PROMPT_NOTE_MAX_CHARS = 600
@@ -116,6 +118,16 @@ PANEL_SCHEMA: List[Dict[str, Any]] = [
         ),
         "type": "boolean",
         "default": DEFAULT_SYNC_TURNS,
+        "required": False,
+    },
+    {
+        "key": "require_grant",
+        "description": (
+            "Require an explicit cortex/recipient-grant@1 grant object for every "
+            "memory mutation (default false; alias requireGrant accepted on read)"
+        ),
+        "type": "boolean",
+        "default": DEFAULT_REQUIRE_GRANT,
         "required": False,
     },
     {
@@ -228,6 +240,7 @@ _FIELD_KINDS = {
     "timeout_s": KIND_NUMBER,
     "read_only": KIND_BOOL,
     "sync_turns": KIND_BOOL,
+    "require_grant": KIND_BOOL,
     "prompt_note": KIND_TEXT,
     "recall_tool_note": KIND_TEXT,
     "api_key": KIND_SECRET,
@@ -240,6 +253,7 @@ _FIELD_LABELS = {
     "timeout_s": "Timeout (seconds)",
     "read_only": "Read-only role",
     "sync_turns": "Sync turns",
+    "require_grant": "Require explicit grant",
     "prompt_note": "Operator prompt note",
     "recall_tool_note": "Recall tool note",
     "api_key": "API key",
@@ -350,6 +364,7 @@ _NOTE_FIELDS = {
 _PRESERVED_SIDECAR_KEYS = frozenset(
     {
         "tool_notes",
+        "requireGrant",
         "continuity_enabled",
         "continuity_task_key",
         "continuity_recipient",

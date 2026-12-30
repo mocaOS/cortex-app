@@ -43,6 +43,8 @@ export interface GitFeederState {
   scopeId: string;
   repoDir: string;
   lastCommit: string | null;
+  /** Last commit attempted when failures deferred the durable watermark. */
+  lastAttemptedCommit?: string | null;
   files: Record<string, GitFileState>;
   updatedAt: number;
 }
@@ -338,15 +340,16 @@ export class GitFeeder {
     path: string,
     commit: string,
     stats: GitSyncStats,
-  ): Promise<void> {
+  ): Promise<boolean> {
     const absolute = join(this.repoDir, path);
     let text: string;
     try {
       text = readFileSync(absolute, "utf8").replace(/^\uFEFF/, "");
     } catch {
-      // Path is tracked but not present in the working tree (e.g. sparse
-      // checkout): leave its previous state untouched for the next sync.
-      return;
+      // Path is tracked but not present/readable in the working tree (e.g.
+      // sparse checkout or interrupted rename): leave its previous state
+      // untouched and report failure so the commit watermark does not advance.
+      return false;
     }
     const previous = source.files[path];
     const language = detectCodeLanguage(path);
@@ -358,7 +361,7 @@ export class GitFeeder {
       stats.filesUnchanged += 1;
       stats.chunksRetained += Object.keys(previous.chunks).length;
       stats.changes.push({ path, action: "unchanged" });
-      return;
+      return true;
     }
     const sourceUri = `git://${this.repoName}/${path}`;
     const codeGraph = useCodeGraph ? this.codeGraphSource(text, path, language, commit) : undefined;
@@ -404,13 +407,14 @@ export class GitFeeder {
       stats.filesAdded += 1;
       stats.changes.push({ path, action: "added" });
     }
+    return true;
   }
 
   private async runSync(started: number): Promise<GitSyncStats> {
     const stats = emptyStats(this.repoDir, this.repoName);
     this.authorCache.clear();
     const source = this.loadState();
-    stats.previousCommit = source.lastCommit;
+    stats.previousCommit = source.lastAttemptedCommit ?? source.lastCommit;
     const commit = this.headCommit();
     stats.commit = commit;
     if (!commit) {
@@ -438,6 +442,10 @@ export class GitFeeder {
     }
 
     let dirty = false;
+    const failedPaths = new Set<string>();
+    // Prior-path entries whose rename destination could not be admitted yet:
+    // the safety net below must keep them tracked for the next retry.
+    const deferredRetractions = new Set<string>();
     if (incremental) {
       const previousCommit = source.lastCommit as string;
       for (const entry of this.diffEntries(previousCommit, commit)) {
@@ -453,7 +461,23 @@ export class GitFeeder {
           continue;
         }
         if (status === "R" || status === "C") {
-          if (status === "R" && entry.oldPath) {
+          let destinationAdmitted = true;
+          if (trackedSet.has(entry.path)) {
+            destinationAdmitted = await this.ingestPath(source, entry.path, commit, stats);
+            if (destinationAdmitted) {
+              dirty = true;
+            } else {
+              failedPaths.add(entry.path);
+              if (status === "R" && entry.oldPath) deferredRetractions.add(entry.oldPath);
+            }
+          } else if (status === "R" && entry.oldPath) {
+            // Destination filtered out of this scope: retract after admitting
+            // the absence decision, same as an ordinary delete.
+            destinationAdmitted = true;
+          }
+          // Admit the destination BEFORE retracting the old path so an
+          // interrupted rename never tombstones the prior version.
+          if (status === "R" && entry.oldPath && destinationAdmitted) {
             const before = source.files[entry.oldPath];
             this.forget(source, entry.oldPath, "source_file_renamed", stats);
             if (before) {
@@ -462,23 +486,27 @@ export class GitFeeder {
               dirty = true;
             }
           }
-          if (trackedSet.has(entry.path)) {
-            await this.ingestPath(source, entry.path, commit, stats);
-            dirty = true;
-          }
           continue;
         }
         // A, M, T and anything else git reports for an existing path.
         if (trackedSet.has(entry.path)) {
-          await this.ingestPath(source, entry.path, commit, stats);
-          dirty = true;
+          const admitted = await this.ingestPath(source, entry.path, commit, stats);
+          if (admitted) {
+            dirty = true;
+          } else {
+            failedPaths.add(entry.path);
+          }
         }
       }
     } else {
       stats.initialSync = true;
       for (const path of tracked) {
-        await this.ingestPath(source, path, commit, stats);
-        dirty = true;
+        const admitted = await this.ingestPath(source, path, commit, stats);
+        if (admitted) {
+          dirty = true;
+        } else {
+          failedPaths.add(path);
+        }
       }
     }
 
@@ -486,6 +514,7 @@ export class GitFeeder {
     // the diff endpoints, branch switches, or a stale watermark) are retracted.
     for (const path of Object.keys(source.files)) {
       if (trackedSet.has(path)) continue;
+      if (deferredRetractions.has(path)) continue;
       const before = source.files[path];
       this.forget(source, path, "source_file_deleted", stats);
       if (before) {
@@ -495,8 +524,19 @@ export class GitFeeder {
       }
     }
 
-    if (source.lastCommit !== commit) dirty = true;
-    source.lastCommit = commit;
+    // Defer the durable watermark advance whenever any tracked path could not
+    // be read/ingested so retrying at the identical commit retries it.
+    const advanceWatermark = failedPaths.size === 0;
+    if (advanceWatermark && source.lastCommit !== commit) dirty = true;
+    if (advanceWatermark) {
+      source.lastCommit = commit;
+      source.lastAttemptedCommit = null;
+    } else {
+      // Defer the durable watermark, but remember the attempted commit so the
+      // retry reports the interrupted transition while diffing from lastCommit.
+      source.lastAttemptedCommit = commit;
+      dirty = true;
+    }
     if (dirty) {
       source.updatedAt = Date.now();
       mkdirSync(dirname(this.statePath), { recursive: true });

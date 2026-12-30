@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -79,7 +79,7 @@ describe("manifest", () => {
 
   test("is a born-native ESM adapter package", () => {
     expect(manifest.name).toBe("@mocaos/cortex-claude-code");
-    expect(manifest.version).toBe("2.3.5");
+    expect(manifest.version).toBe("2.3.6");
     expect(manifest.type).toBe("module");
     expect(manifest.license).toBe("Apache-2.0");
     expect(manifest.exports).toEqual({ ".": "./src/index.ts" });
@@ -342,7 +342,7 @@ describe("buildClaudeHooksSettings — .claude/settings.json", () => {
     expect(byDefault.hooks.Stop).toBeUndefined();
 
     const optIn = buildClaudeHooksSettings({ stopCheckpoint: true });
-    expect(Object.keys(optIn.hooks).sort()).toEqual([...CLAUDE_HOOK_EVENTS].sort());
+    expect(Object.keys(optIn.hooks).sort()).toEqual([...CLAUDE_DEFAULT_HOOK_EVENTS, "Stop"].sort());
     const stop = hookCommand(optIn, "Stop");
     expect(stop.type).toBe("command");
     expect(stop.timeout).toBe(30);
@@ -384,7 +384,7 @@ describe("buildClaudeHooksSettings — .claude/settings.json", () => {
   test("matches Claude Code's hooks schema exactly", () => {
     const settings = buildClaudeHooksSettings({ stopCheckpoint: true });
     expect(Object.keys(settings.hooks).sort()).toEqual(
-      [...CLAUDE_HOOK_EVENTS].sort(),
+      [...CLAUDE_DEFAULT_HOOK_EVENTS, "Stop"].sort(),
     );
 
     for (const { command } of everyHook(settings)) {
@@ -589,6 +589,59 @@ describe("buildClaudeInstallCommands — exact CLI strings", () => {
     expect(commands.skillsAdd).toContain("https://cortexskills.org/cortex");
     expect(commands.skillsAdd).not.toContain("https://cortexskills.org/mcp");
     expect(commands.skillsAdd.endsWith(" -g")).toBe(true);
+  });
+
+  test("preActionGuard:false install merge removes Cortex PreToolUse while preserving user hooks", () => {
+    const dir = mkdtempSync(join(tmpdir(), "cortex-claude-revoke-"));
+    try {
+      mkdirSync(join(dir, ".claude"), { recursive: true });
+      writeFileSync(
+        join(dir, ".claude/settings.json"),
+        JSON.stringify({
+          hooks: {
+            PreToolUse: [
+              {
+                matcher: ".*",
+                hooks: [
+                  {
+                    type: "command",
+                    command:
+                      "sh -c 'node -e \"... preaction check --envelope .cortex/preaction-envelope.json --json ...\"'",
+                    timeout: 10,
+                  },
+                ],
+              },
+              {
+                matcher: "Bash",
+                hooks: [{ type: "command", command: "echo user-hook", timeout: 5 }],
+              },
+            ],
+            UserPromptSubmit: [
+              { hooks: [{ type: "command", command: "echo user-prompt", timeout: 5 }] },
+            ],
+          },
+          custom: { keep: true },
+        }),
+      );
+      const install = buildClaudeInstallCommands({ preActionGuard: false });
+      expect(install.hooksCommand).toBeDefined();
+      const result = Bun.spawnSync(["sh", "-c", install.hooksCommand!], { cwd: dir });
+      expect(result.exitCode).toBe(0);
+      const merged = JSON.parse(
+        readFileSync(join(dir, ".claude/settings.json"), "utf8"),
+      );
+      expect(merged.custom).toEqual({ keep: true });
+      expect(merged.hooks.PreToolUse).toHaveLength(1);
+      expect(merged.hooks.PreToolUse[0].hooks[0].command).toBe("echo user-hook");
+      expect(
+        merged.hooks.UserPromptSubmit.some(
+          (group: ClaudeHookMatcherGroup) =>
+            group.hooks[0]?.command === "echo user-prompt",
+        ),
+      ).toBe(true);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   test("rejects bad install options", () => {

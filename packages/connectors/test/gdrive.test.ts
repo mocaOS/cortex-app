@@ -113,6 +113,8 @@ interface MockState {
   lastAssertion: string;
   aboutStatus?: number;
   filesStatus?: number;
+  /** Emit a nextPageToken on every listing page to hit the pagination bound. */
+  endlessListing?: boolean;
   delayMs: number;
 }
 
@@ -322,7 +324,7 @@ function startMock(overrides: Partial<MockState> = {}): MockServer {
         const offset = offsetMatch ? Number(offsetMatch[1]) : 0;
         const slice = files.slice(offset, offset + pageSize);
         const body: Record<string, unknown> = { files: slice.map(apiFile) };
-        if (offset + pageSize < files.length) {
+        if (state.endlessListing === true || offset + pageSize < files.length) {
           body.nextPageToken = `offset-${offset + pageSize}`;
         }
         return json(body);
@@ -1122,6 +1124,61 @@ describe("Google Drive incremental sync", () => {
     expect(mock.state.requests.some((entry) => entry.includes("/files/outside-new"))).toBe(false);
     expect(mock.state.requests.some((entry) => entry.includes("/files/moved-out"))).toBe(false);
     expect(cursor.cursor).toBe("token-2");
+  });
+
+  test("a partial failed initial Google Drive listing does not advance cursor.cursor and retries the full listing on the next sync", async () => {
+    const mock = startMock({
+      startPageToken: "fresh-start-token",
+      files: [
+        driveFile({ id: "a", name: "a.txt", mimeType: "text/plain", media: "alpha marker" }),
+      ],
+    });
+    // First page yields file `a`, then every following page keeps claiming a
+    // next page so the initial listing fails at the pagination safety bound.
+    mock.state.endlessListing = true;
+    const harness = engineSetup(mock, { apiBaseUrl: mock.baseUrl });
+
+    const partial = await syncConnectorSource({
+      engine: harness.engine,
+      signer: harness.human,
+      store: harness.store,
+      registry: harness.registry,
+      sourceId: harness.source.id,
+    });
+    expect(partial.partialSweep).toBe(true);
+    expect(partial.enumerationComplete).toBe(false);
+    expect(partial.uncertaintyReason).toBe("listing_failure");
+    // The failed full walk must not persist the fresh startPageToken, or the
+    // next sync would poll changes and skip every pre-existing unseen file.
+    expect(harness.store.getCursor(harness.source.id).cursor).toBeUndefined();
+    const aUri = "gdrive://files/a";
+    expect(
+      harness.engine
+        .listEvidenceBySource(harness.scopeId, aUri, 50)
+        .filter((record) => record.status === "active").length,
+    ).toBeGreaterThan(0);
+
+    // Next sync retries the full listing, now seeing the pre-existing `b` too.
+    mock.state.endlessListing = false;
+    mock.state.files.push(
+      driveFile({ id: "b", name: "b.txt", mimeType: "text/plain", media: "beta marker" }),
+    );
+    const recovered = await syncConnectorSource({
+      engine: harness.engine,
+      signer: harness.human,
+      store: harness.store,
+      registry: harness.registry,
+      sourceId: harness.source.id,
+    });
+    expect(recovered.partialSweep).toBe(false);
+    expect(recovered.enumerationComplete).toBe(true);
+    expect(harness.store.getCursor(harness.source.id).cursor).toBe("fresh-start-token");
+    const bUri = "gdrive://files/b";
+    expect(
+      harness.engine
+        .listEvidenceBySource(harness.scopeId, bUri, 50)
+        .filter((record) => record.status === "active").length,
+    ).toBeGreaterThan(0);
   });
 
   test("recovers from an expired Changes token (HTTP 410) with a fresh listing and reconciliation", async () => {

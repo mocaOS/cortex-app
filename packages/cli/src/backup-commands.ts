@@ -79,6 +79,7 @@ Fail-closed restore of a cortex/backup@2 archive.
   --from <backupDir>    backup directory containing backup-manifest.json
   --target <restoreDir> destination data directory (must be empty unless --force)
   --force               overwrite a non-empty --target directory
+  --historical          restore as a non-serving historical inspection generation
   --verify              verify checksums and the audit chain before restoring
   --json                machine-readable output`;
 
@@ -120,7 +121,7 @@ interface ParsedBackupArgv {
 }
 
 const VALUE_FLAGS = new Set(["dir", "out", "from", "target"]);
-const BOOLEAN_FLAGS = new Set(["verify", "json", "force", "help"]);
+const BOOLEAN_FLAGS = new Set(["verify", "json", "force", "help", "historical"]);
 
 function normalizeFlagName(name: string): string {
   return name
@@ -490,7 +491,10 @@ export async function commandRestore(
   }
 
   const startedAt = performance.now();
-  const restored = await restoreBackup(fromDir, targetDir, { force });
+  const restored = await restoreBackup(fromDir, targetDir, {
+    force,
+    ...(parsed.booleans.has("historical") ? { mode: "historical" as const } : {}),
+  });
   const elapsedMs = Math.max(0, performance.now() - startedAt);
   const dbBytes = precheck.dbBytes;
   const speed = throughputMbPerSec(dbBytes, elapsedMs);
@@ -506,6 +510,7 @@ export async function commandRestore(
     success: true,
     from: fromDir,
     targetDir: restored.targetDir,
+    serving: restored.serving,
     elapsedMs: round(elapsedMs),
     dbBytes,
     throughputMbPerSec: speed,

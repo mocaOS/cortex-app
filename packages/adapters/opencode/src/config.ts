@@ -81,13 +81,19 @@ export interface OpenCodePermission {
   effect: "allow" | "ask" | "deny";
 }
 
+export interface OpenCodePluginOptionsEntry {
+  package: string;
+  options?: Record<string, unknown>;
+}
+export type OpenCodePluginEntry = string | OpenCodePluginOptionsEntry;
+
 export interface OpenCodeConfig {
   $schema: string;
   mcp: OpenCodeConfigMcp;
   skills?: string[];
   permissions?: OpenCodePermission[];
   /** OpenCode V2 plugin packages/paths (e.g. `@mocaos/cortex-opencode`). */
-  plugins?: string[];
+  plugins?: OpenCodePluginEntry[];
   [key: string]: unknown;
 }
 
@@ -101,7 +107,7 @@ export interface OpenCodeConfigPatch {
   mcp?: Record<string, unknown>;
   skills?: string[];
   permissions?: OpenCodePermission[];
-  plugins?: string[];
+  plugins?: OpenCodePluginEntry[];
   [key: string]: unknown;
 }
 
@@ -140,12 +146,18 @@ export interface OpenCodeConfigOptions {
   /** Permission rules, or `true` for the Cortex defaults; `false` omits the key. */
   permissions?: OpenCodePermission[] | boolean;
   /** OpenCode V2 `plugins` entries to include (for example `@mocaos/cortex-opencode`). */
-  plugins?: string[];
+  plugins?: OpenCodePluginEntry[];
   /**
    * Opt in to the Cortex lifecycle plugin (`@mocaos/cortex-opencode`).
    * Defaults to `false`, keeping tools-only installs tools-only.
    */
   enableLifecyclePlugin?: boolean;
+  /**
+   * Wave 108 opt-in pre-action guard. Defaults to `false` (tools-only default
+   * emits no plugin entry or hook). When `true`, the lifecycle plugin is loaded
+   * with `{ preActionGuard: true }`.
+   */
+  preActionGuard?: boolean;
 }
 
 export interface OpenCodeInstallCommandsOptions {
@@ -172,6 +184,8 @@ export interface OpenCodeInstallCommandsOptions {
    * Defaults to `false`, keeping tools-only installs tools-only.
    */
   enableLifecyclePlugin?: boolean;
+  /** Opt in to pre-action hooks (implies loading the lifecycle plugin). */
+  preActionGuard?: boolean;
 }
 
 export interface OpenCodeInstallCommands {
@@ -238,11 +252,26 @@ export function buildOpenCodeConfig(options: OpenCodeConfigOptions = {}): OpenCo
   if (permissions && permissions.length > 0) config.permissions = permissions;
 
   const requestedPlugins = options.plugins ?? [];
-  const plugins = normalizePlugins(
-    options.enableLifecyclePlugin
+  const preActionGuard = options.preActionGuard === true;
+  const lifecycleRequested =
+    options.enableLifecyclePlugin === true || preActionGuard;
+  let plugins = normalizePlugins(
+    lifecycleRequested
       ? [...requestedPlugins, OPENCODE_LIFECYCLE_PLUGIN]
       : requestedPlugins,
   );
+  if (preActionGuard) {
+    const base = (plugins ?? []).filter(
+      (entry) => pluginEntryPackage(entry) !== OPENCODE_LIFECYCLE_PLUGIN,
+    );
+    plugins = [
+      ...base,
+      {
+        package: OPENCODE_LIFECYCLE_PLUGIN,
+        options: { preActionGuard: true },
+      },
+    ];
+  }
   if (plugins && plugins.length > 0) config.plugins = plugins;
 
   return config;
@@ -324,6 +353,24 @@ export function mergeOpenCodeConfig(
     merged.$schema = OPENCODE_SCHEMA_URL;
   }
 
+  // Revoking the opt-in through a patch without the lifecycle plugin removes
+  // Cortex-owned plugin entries while preserving user plugins.
+  const patchPlugins = Array.isArray((patch as Record<string, unknown>).plugins)
+    ? ((patch as Record<string, unknown>).plugins as OpenCodePluginEntry[])
+    : undefined;
+  const patchRequestsLifecycle =
+    patchPlugins !== undefined &&
+    patchPlugins.some(
+      (entry) => pluginEntryPackage(entry) === OPENCODE_LIFECYCLE_PLUGIN,
+    );
+  if (!patchRequestsLifecycle && Array.isArray(merged.plugins)) {
+    const filtered = merged.plugins.filter(
+      (entry) => pluginEntryPackage(entry) !== OPENCODE_LIFECYCLE_PLUGIN,
+    );
+    if (filtered.length === 0) delete merged.plugins;
+    else merged.plugins = filtered;
+  }
+
   const mcp = merged.mcp;
   if (isPlainObject(mcp) && !isPlainObject(mcp.servers)) {
     const servers = (patch.mcp?.servers ?? mcp) as unknown;
@@ -380,7 +427,7 @@ export function buildOpenCodeInstallCommands(
     .join(" && ");
 
   const commands = [remoteAdd, localAdd, "opencode mcp list", skillsAdd];
-  if (options.enableLifecyclePlugin) {
+  if (options.enableLifecyclePlugin || options.preActionGuard === true) {
     commands.push(`opencode plugin add ${OPENCODE_LIFECYCLE_PLUGIN}`);
   }
   return { remoteAdd, localAdd, list: "opencode mcp list", skillsAdd, commands };
@@ -525,13 +572,48 @@ function normalizeSkills(value: string[] | false | undefined): string[] | undefi
   return dedupe(cleaned);
 }
 
-function normalizePlugins(value: string[] | undefined): string[] | undefined {
+function pluginEntryPackage(entry: unknown): string {
+  if (typeof entry === "string") return entry.trim();
+  if (isPlainObject(entry) && typeof entry.package === "string") {
+    return entry.package.trim();
+  }
+  return "";
+}
+
+function normalizePlugins(
+  value: OpenCodePluginEntry[] | undefined,
+): OpenCodePluginEntry[] | undefined {
   if (value === undefined) return undefined;
   if (!Array.isArray(value)) {
     throw new Error("buildOpenCodeConfig: plugins must be an array of package names or paths");
   }
-  const cleaned = value.map((entry) => String(entry).trim()).filter(Boolean);
-  return dedupe(cleaned);
+  const seen = new Set<string>();
+  const cleaned: OpenCodePluginEntry[] = [];
+  for (const entry of value) {
+    if (typeof entry === "string") {
+      const pkg = entry.trim();
+      if (!pkg || seen.has(pkg)) continue;
+      seen.add(pkg);
+      cleaned.push(pkg);
+      continue;
+    }
+    if (isPlainObject(entry) && typeof entry.package === "string") {
+      const pkg = entry.package.trim();
+      if (!pkg) {
+        throw new Error("buildOpenCodeConfig: plugin object requires a non-empty package");
+      }
+      if (seen.has(pkg)) continue;
+      seen.add(pkg);
+      cleaned.push(
+        entry.options !== undefined
+          ? { package: pkg, options: { ...entry.options } }
+          : { package: pkg },
+      );
+      continue;
+    }
+    throw new Error("buildOpenCodeConfig: plugins must be package names or { package } objects");
+  }
+  return cleaned.length > 0 ? cleaned : undefined;
 }
 
 function normalizePermissions(
@@ -633,7 +715,22 @@ function deepMerge(
       Array.isArray(existing) &&
       Array.isArray(value)
     ) {
-      merged[key] = dedupe([...existing, ...value].map(String));
+      if (key === "plugins") {
+        const seen = new Set<string>();
+        const combined: OpenCodePluginEntry[] = [];
+        for (const entry of [
+          ...(existing as OpenCodePluginEntry[]),
+          ...(value as OpenCodePluginEntry[]),
+        ]) {
+          const pkg = pluginEntryPackage(entry);
+          if (pkg && seen.has(pkg)) continue;
+          if (pkg) seen.add(pkg);
+          combined.push(cloneJson(entry));
+        }
+        merged[key] = combined;
+      } else {
+        merged[key] = dedupe([...existing, ...value].map(String));
+      }
       continue;
     }
     if (key === "permissions" && Array.isArray(existing) && Array.isArray(value)) {

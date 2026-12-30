@@ -150,7 +150,9 @@ export const CLIENT_GOVERNANCE = `
     var field = $('cert-tombstone-id');
     if (field) field.value = id;
     host.appendChild(loading('ISSUING SIGNED DELETION CERTIFICATE · ' + shortId(id)));
+    var certGen = typeof currentClientGeneration === 'function' ? currentClientGeneration() : 0;
     return settle('/v1/audit/deletion-certificate/' + enc(id)).then(function (result) {
+      if (certGen !== (typeof currentClientGeneration === 'function' ? currentClientGeneration() : 0)) return;
       clear(host);
       if (!result.ok) {
         host.appendChild(actionFailurePanel('CERTIFICATE UNAVAILABLE · ' + shortId(id), result.error));
@@ -221,7 +223,9 @@ export const CLIENT_GOVERNANCE = `
       return Promise.resolve();
     }
     host.appendChild(loading('VERIFYING OFFLINE · NO MODEL, NO NETWORK'));
+    var verifyGen = typeof currentClientGeneration === 'function' ? currentClientGeneration() : 0;
     return settle('/v1/audit/deletion-certificate/verify', { body: { certificate: certificate } }).then(function (result) {
+      if (verifyGen !== (typeof currentClientGeneration === 'function' ? currentClientGeneration() : 0)) return;
       clear(host);
       if (!result.ok) {
         host.appendChild(actionFailurePanel('OFFLINE VERIFY UNAVAILABLE', result.error));
@@ -265,28 +269,49 @@ export const CLIENT_GOVERNANCE = `
    * Tombstones named by a forget/audit result get a one-click certificate
    * shortcut: it fills the tombstone field and fetches the signed receipt.
    */
-  function governanceRememberTombstones(ids) {
+  function governanceTombstoneEntry(entry) {
+    if (entry && typeof entry === 'object') {
+      return { id: String(entry.id || entry.tombstoneId || ''), scopeId: String(entry.scopeId || entry.scope || '') };
+    }
+    return { id: String(entry || ''), scopeId: '' };
+  }
+
+  function governanceRememberTombstones(ids, scopeId) {
     var list = Array.isArray(ids) ? ids.filter(Boolean).map(String) : [];
+    var activeScope = String(scopeId || writeScopeValue() || '');
     if (list.length) {
+      if (!Array.isArray(state.certTombstones)) state.certTombstones = [];
       list.forEach(function (id) {
-        if (state.certTombstones.indexOf(id) === -1) state.certTombstones.unshift(id);
+        state.certTombstones = state.certTombstones.filter(function (entry) {
+          var parsed = governanceTombstoneEntry(entry);
+          return !(parsed.id === id && parsed.scopeId === activeScope);
+        });
+        state.certTombstones.unshift({ id: id, scopeId: activeScope });
       });
       state.certTombstones = state.certTombstones.slice(0, 6);
     }
     var host = $('cert-recent');
     if (!host) return;
     clear(host);
-    if (!state.certTombstones.length) {
+    var currentScope = writeScopeValue();
+    var visible = (Array.isArray(state.certTombstones) ? state.certTombstones : []).map(governanceTombstoneEntry).filter(function (entry) {
+      if (!entry.id) return false;
+      if (isAllScopes(currentScope)) return true;
+      return !entry.scopeId || entry.scopeId === currentScope;
+    });
+    if (!visible.length) {
       host.appendChild(el('p', 'small muted', 'Tombstones from forget results appear here with a one-click certificate.'));
       return;
     }
     host.appendChild(el('p', 'section-label', 'RECENT TOMBSTONES'));
-    state.certTombstones.forEach(function (id) {
+    visible.forEach(function (entry) {
+      var id = entry.id;
       var row = el('div', 'result-card');
       var top = el('div', 'result-card__top');
       top.appendChild(el('span', 'badge', 'TOMBSTONE'));
       top.appendChild(mono(shortId(id)));
       row.appendChild(top);
+      if (entry.scopeId) row.appendChild(el('p', 'result-card__meta', 'SCOPE ' + entry.scopeId));
       var actions = el('div', 'actions');
       actions.appendChild(button('CERTIFICATE', 'btn--small', function () {
         var field = $('cert-tombstone-id');
@@ -296,6 +321,18 @@ export const CLIENT_GOVERNANCE = `
       row.appendChild(actions);
       host.appendChild(row);
     });
+  }
+
+  function parseForgottenTombstones(data) {
+    var out = [];
+    if (!data || typeof data !== 'object') return out;
+    var raw = data.tombstoneIds || data.tombstone_ids || [];
+    if (!Array.isArray(raw) && data.tombstone_id) raw = [data.tombstone_id];
+    if (Array.isArray(raw)) raw.forEach(function (id) { if (id) out.push(String(id)); });
+    if (!out.length && data.tombstone && typeof data.tombstone === 'object' && data.tombstone.tombstoneId) {
+      out.push(String(data.tombstone.tombstoneId));
+    }
+    return out;
   }
 
   // ---- watch webhooks ----------------------------------------------------
@@ -594,6 +631,7 @@ export const CLIENT_GOVERNANCE = `
 
   function governancePruneSignature() {
     return JSON.stringify([
+      typeof currentClientGeneration === 'function' ? currentClientGeneration() : 0,
       writeScopeValue(),
       governancePruneNumber('prune-stale-days', 0),
       governancePruneNumber('prune-limit', 0),
@@ -605,6 +643,21 @@ export const CLIENT_GOVERNANCE = `
   function governancePruneReviewReady() {
     var review = state.pruneReview;
     return Boolean(review) && review.signature === governancePruneSignature();
+  }
+
+  function governanceResetClientState() {
+    state.pruneReview = null;
+    state.certTombstones = [];
+    governanceResetPrune();
+    var recent = $('cert-recent');
+    if (recent) {
+      clear(recent);
+      recent.appendChild(el('p', 'small muted', 'Tombstones from forget results appear here with a one-click certificate.'));
+    }
+    var download = $('cert-download-result');
+    if (download) clear(download);
+    var verify = $('cert-verify-result');
+    if (verify) clear(verify);
   }
 
   function governanceResetPrune() {

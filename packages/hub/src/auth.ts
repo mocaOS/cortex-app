@@ -169,8 +169,13 @@ export class HubAuthError extends Error {
 /** `*` matches everything, `dept:*` matches a namespace, otherwise exact. */
 export function scopeMatches(allowedScopes: readonly string[], scopeId: string): boolean {
   for (const allowed of allowedScopes) {
-    if (allowed === "*" || allowed === scopeId) return true;
-    if (allowed.endsWith("*") && scopeId.startsWith(allowed.slice(0, -1))) return true;
+    if (allowed === "*") return true;
+    if (allowed === scopeId) {
+      if (!allowed.endsWith(":*") || !scopeId.endsWith("*")) return true;
+    }
+    if (allowed.endsWith(":*") && !scopeId.endsWith("*") && scopeId.startsWith(allowed.slice(0, -1))) {
+      return true;
+    }
   }
   return false;
 }
@@ -200,10 +205,7 @@ export function requireCurator(auth: HubAuthContext): void {
 
 export function assertScopeAccess(auth: HubAuthContext, scopeId: string): void {
   if (!scopeMatches(auth.allowedScopes, scopeId)) {
-    throw new HubAuthError(403, "scope_violation", `key is not allowed on scope ${scopeId}`, {
-      scopeId,
-      allowedScopes: auth.allowedScopes,
-    });
+    throw new HubAuthError(403, "scope_violation", "scope is forbidden");
   }
 }
 
@@ -410,10 +412,14 @@ export function verifyJwt(token: string, options: JwtVerifierOptions): JwtVerifi
   }
 
   const kindClaim = claims.principal_kind ?? claims.actor_kind ?? claims.kind;
+  if (
+    kindClaim !== undefined &&
+    (typeof kindClaim !== "string" || !(KINDS as readonly string[]).includes(kindClaim))
+  ) {
+    throw new HubAuthError(401, "invalid_token", "JWT principal_kind is invalid");
+  }
   const kind: HubPrincipalKind =
-    typeof kindClaim === "string" && (KINDS as readonly string[]).includes(kindClaim)
-      ? (kindClaim as HubPrincipalKind)
-      : "human";
+    typeof kindClaim === "string" ? (kindClaim as HubPrincipalKind) : "human";
   const owner =
     typeof claims.owner_principal_id === "string" ? claims.owner_principal_id : undefined;
   if (kind !== "human" && !owner) {
@@ -425,9 +431,8 @@ export function verifyJwt(token: string, options: JwtVerifierOptions): JwtVerifi
   }
 
   const groups = normalizeGroups(claims.groups);
-  const explicitRoles = stringList(claims.roles);
   const mappedRoles: HubRole[] = [];
-  const mappedScopes: string[] = [...groups.scopes];
+  const mappedScopes: string[] = [];
   const groupScopes = options.groupScopes ?? {};
   const groupRoles = options.groupRoles ?? {};
   for (const group of groups.roles) {
@@ -436,10 +441,6 @@ export function verifyJwt(token: string, options: JwtVerifierOptions): JwtVerifi
     const scopes = groupScopes[group];
     if (scopes) mappedScopes.push(...scopes);
   }
-  for (const role of explicitRoles) {
-    if ((ROLES as readonly string[]).includes(role)) mappedRoles.push(role as HubRole);
-  }
-  mappedScopes.push(...stringList(claims.scopes));
 
   // No mapped role keeps the historical `reader` default; a mapped role takes
   // the highest rank actually granted (so an auditor-only token is an auditor,
@@ -660,6 +661,14 @@ export class HubAuth {
     );
     if (allowedScopes.length === 0) {
       throw new HubAuthError(400, "invalid_key", "allowedScopes must name at least one scope");
+    }
+    for (const scope of allowedScopes) {
+      if (/\s/u.test(scope) || scope !== scope.trim()) {
+        throw new HubAuthError(400, "invalid_key", "allowedScopes entries must not contain whitespace");
+      }
+      if (scope.includes("*") && scope !== "*" && !scope.endsWith(":*")) {
+        throw new HubAuthError(400, "invalid_key", "allowedScopes wildcard patterns must be '*' or end with ':*'");
+      }
     }
     const qpm = Math.trunc(input.qpm ?? DEFAULT_QPM);
     if (!Number.isFinite(qpm) || qpm < 0) {

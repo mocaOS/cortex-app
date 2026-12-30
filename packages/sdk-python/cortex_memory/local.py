@@ -1344,6 +1344,15 @@ class LocalCortexProcess:
                         self._bind_client()
                         return self
                     self._last_discovery_error = error
+                    if re.match(r"^HTTP (?:401|403)\b", str(error or "")):
+                        raise LocalCortexError(
+                            f"local Cortex daemon at {configured} requires authentication (daemon_auth_required)",
+                            code="daemon_auth_required",
+                            details={
+                                "base_url": configured,
+                                "probe_error": error,
+                            },
+                        )
                 else:
                     self._last_discovery_error = "non-loopback URL skipped in offline mode"
             else:

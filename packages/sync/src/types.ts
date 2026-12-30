@@ -93,12 +93,29 @@ export interface SyncPushOutcome {
   hash: string;
 }
 
+/** Optional pull metadata. `staged: true` defers all consumption state. */
+export interface SyncPullOptions {
+  staged?: boolean;
+}
+
+/** Opaque consumption acknowledgement returned by a staged pull. */
+export interface SyncPullAck {
+  /** One opaque token per delivered bundle, index-aligned with `bundles`. */
+  bundleAcks?: readonly string[];
+  /** One opaque token covering the returned receipts. */
+  receiptsAck?: string;
+}
+
 /** Result of a transport pull. */
 export interface SyncPullOutcome {
   bundles: PeerBundle[];
   receipts: DeletionReceipt[];
   /** Highest peer sequence observed in this pull. */
   watermark: number;
+  /** Staged-pull bundle acknowledgements (index-aligned with `bundles`). */
+  bundleAcks?: string[];
+  /** Staged-pull receipt acknowledgement token. */
+  receiptsAck?: string;
 }
 
 /** Optional push metadata (peer registration descriptor). */
@@ -121,7 +138,13 @@ export interface SyncTransport {
   readonly replicaId: string;
   readonly supportsReceipts: boolean;
   push(bundle: SyncBundle, options?: SyncPushOptions): Promise<SyncPushOutcome>;
-  pull(): Promise<SyncPullOutcome>;
+  pull(options?: SyncPullOptions): Promise<SyncPullOutcome>;
+  /**
+   * Commit the consumption state represented by a staged pull's opaque acks.
+   * Never called before the caller durably imported the bundle and published
+   * any required receipts.
+   */
+  acknowledgePull?(ack: SyncPullAck | string): void | Promise<void>;
   publishReceipt(receipt: DeletionReceipt): Promise<boolean>;
 }
 

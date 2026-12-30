@@ -1243,19 +1243,54 @@ async function* runInitialListing(
   cursor: ConnectorSyncCursor,
   signal: AbortSignal,
 ): AsyncGenerator<ConnectorDeltaEvent> {
+  const previousCursor = cursor.cursor;
   const startPageToken = await fetchStartPageToken(context, auth, config, signal);
-  cursor.cursor = startPageToken;
+  const restoreCursor = (): void => {
+    if (previousCursor === undefined) delete cursor.cursor;
+    else cursor.cursor = previousCursor;
+  };
   const active = new Set<string>();
-  for await (const file of listInitialDriveFiles(context, auth, config, signal)) {
+  try {
+    for await (const file of listInitialDriveFiles(context, auth, config, signal)) {
+      if (signal.aborted) throw aborted();
+      active.add(file.id);
+      yield* processDriveFile(context, auth, config, file, signal);
+    }
+  } catch (error) {
+    // A failed/partial full listing must never advance the persisted cursor:
+    // otherwise the next sync would poll changes from `startPageToken` and
+    // permanently skip every pre-existing file that the walk never reached.
+    restoreCursor();
     if (signal.aborted) throw aborted();
-    active.add(file.id);
-    yield* processDriveFile(context, auth, config, file, signal);
+    const message = error instanceof Error ? error.message : String(error);
+    if (/pagination safety bound|listing failed/i.test(message)) {
+      yield {
+        kind: "sweep",
+        sweepStatus: "partial",
+        truncated: true,
+        enumerationComplete: false,
+        partialSweep: true,
+        uncertaintyReason: "listing_failure",
+      };
+      return;
+    }
+    throw error;
   }
   for (const externalId of Object.keys(cursor.itemHashes)) {
     if (signal.aborted) throw aborted();
     if (active.has(externalId)) continue;
     yield { kind: "delete", externalId, sourceUri: `gdrive://files/${externalId}` };
   }
+  yield {
+    kind: "sweep",
+    sweepStatus: "complete",
+    truncated: false,
+    enumerationComplete: true,
+    partialSweep: false,
+  };
+  // Only a completed full listing may advance the watermark. The token was
+  // taken before the walk, so changes made during the walk surface next pass.
+  cursor.cursor = startPageToken;
 }
 
 async function* fetchGoogleDriveDelta(

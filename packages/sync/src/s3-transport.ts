@@ -45,6 +45,8 @@ import {
   type PeerBundle,
   type SyncPushOptions,
   type SyncPushOutcome,
+  type SyncPullAck,
+  type SyncPullOptions,
   type SyncPullOutcome,
   type SyncTransport,
 } from "./types.ts";
@@ -269,6 +271,8 @@ export class S3ObjectSyncTransport implements SyncTransport {
   private readonly exchange?: EncryptedSegmentExchange;
   private readonly peerState = new Map<string, { seq: number; hash: string }>();
   private readonly seenReceipts = new Set<string>();
+  private readonly pendingAcks = new Map<string, () => void>();
+  private ackCounter = 0;
 
   constructor(options: S3ObjectSyncTransportOptions) {
     if (!options.bucket) throw new Error("S3ObjectSyncTransport: bucket is required");
@@ -390,10 +394,12 @@ export class S3ObjectSyncTransport implements SyncTransport {
     return { seq, hash: objectHash };
   }
 
-  async pull(): Promise<SyncPullOutcome> {
-    if (this.exchange) return this.exchange.pull();
+  async pull(options?: SyncPullOptions): Promise<SyncPullOutcome> {
+    if (this.exchange) return this.exchange.pull(options);
+    const staged = options?.staged === true;
     const keys = await this.listKeys(`${this.scopePrefix}/`);
     const bundles: PeerBundle[] = [];
+    const pendingPeers: Array<{ replicaId: string; seq: number; hash: string }> = [];
     let watermark = 0;
     for (const key of keys) {
       if (!key.endsWith("/latest.json")) continue;
@@ -426,21 +432,65 @@ export class S3ObjectSyncTransport implements SyncTransport {
         );
       }
       bundles.push({ peerReplicaId: pointer.replicaId, seq: pointer.seq, bundle });
-      this.peerState.set(pointer.replicaId, { seq: pointer.seq, hash: pointer.hash });
+      pendingPeers.push({ replicaId: pointer.replicaId, seq: pointer.seq, hash: pointer.hash });
     }
 
     const receipts: DeletionReceipt[] = [];
+    const pendingReceiptIds = new Set<string>();
     for (const key of keys) {
       if (!key.includes("/receipts/") || !key.endsWith(".json")) continue;
       const receipt = await this.getJson<DeletionReceipt>(key);
       if (!receipt || typeof receipt.receiptId !== "string") continue;
       if (receipt.scopeId !== this.scopeId) continue;
       if (receipt.replicaId === this.replicaId) continue;
-      if (this.seenReceipts.has(receipt.receiptId)) continue;
-      this.seenReceipts.add(receipt.receiptId);
+      if (this.seenReceipts.has(receipt.receiptId) || pendingReceiptIds.has(receipt.receiptId)) continue;
+      pendingReceiptIds.add(receipt.receiptId);
       receipts.push(receipt);
     }
+    if (staged) {
+      const bundleAcks = pendingPeers.map((item) => {
+        const token = `s3:${++this.ackCounter}`;
+        this.pendingAcks.set(token, () => {
+          this.peerState.set(item.replicaId, { seq: item.seq, hash: item.hash });
+        });
+        return token;
+      });
+      let receiptsAck: string | undefined;
+      if (pendingReceiptIds.size > 0) {
+        receiptsAck = `s3:${++this.ackCounter}`;
+        this.pendingAcks.set(receiptsAck, () => {
+          for (const id of pendingReceiptIds) this.seenReceipts.add(id);
+        });
+      }
+      return {
+        bundles,
+        receipts,
+        watermark,
+        ...(bundleAcks.length > 0 ? { bundleAcks } : {}),
+        ...(receiptsAck !== undefined ? { receiptsAck } : {}),
+      };
+    }
+    for (const item of pendingPeers) {
+      this.peerState.set(item.replicaId, { seq: item.seq, hash: item.hash });
+    }
+    for (const id of pendingReceiptIds) this.seenReceipts.add(id);
     return { bundles, receipts, watermark };
+  }
+
+  acknowledgePull(ack: SyncPullAck | string): void {
+    if (this.exchange) {
+      this.exchange.acknowledgePull(ack);
+      return;
+    }
+    const tokens = typeof ack === "string"
+      ? [ack]
+      : [...(ack.bundleAcks ?? []), ...(ack.receiptsAck !== undefined ? [ack.receiptsAck] : [])];
+    for (const token of tokens) {
+      const action = this.pendingAcks.get(token);
+      if (!action) continue;
+      this.pendingAcks.delete(token);
+      action();
+    }
   }
 
   async publishReceipt(receipt: DeletionReceipt): Promise<boolean> {

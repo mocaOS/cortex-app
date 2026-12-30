@@ -16,6 +16,7 @@ export type AnswerStopReason =
 export interface AnswerSourceRef {
   ref: string; scopeId: string; evidenceId: string; revision: string; quote: string;
   locator: { unit: "utf8_byte"; start: number; end: number }; validAt?: number; recordedAt?: number;
+  contentHash?: string;
 }
 export interface AnswerClaim { text: string; support: string[] }
 export interface CortexAnswer {
@@ -38,6 +39,9 @@ const EXACT_TOTAL_PATTERNS: readonly RegExp[] = [
   new RegExp(`\\bonly\\s+${COUNT}\\b|\\bthere\\s+(?:is|are)\\s+(?:exactly\\s+)?${COUNT}\\b`, "iu"),
   new RegExp(`\\b(?:all|count\\s+of)\\s+${COUNT}\\b`, "iu"),
 ];
+export function hasExactTotalClaim(text: string): boolean {
+  return EXACT_TOTAL_PATTERNS.some((pattern) => pattern.test(String(text ?? "")));
+}
 const hasOwn = (record: object, key: string): boolean =>
   Object.prototype.hasOwnProperty.call(record, key);
 const isRecord = (value: unknown): value is Record<string, unknown> =>
@@ -130,8 +134,10 @@ export function validateCortexAnswer(answer: unknown): { ok: boolean; errors: st
   }
   const sourceRefs = new Set<string>();
   const sources = ownValue(answer, "sources");
+  let sourceCount = 0;
   if (!Array.isArray(sources)) errors.push("sources_not_array");
   else {
+    sourceCount = sources.length;
     for (let index = 0; index < sources.length; index += 1) {
       const ref = validateSourceRef(sources[index], index, errors);
       if (ref === undefined) continue;
@@ -141,9 +147,11 @@ export function validateCortexAnswer(answer: unknown): { ok: boolean; errors: st
   }
   const usedRefs = new Set<string>();
   const claimTexts: string[] = [];
+  let claimCount = 0;
   const claims = ownValue(answer, "claims");
   if (!Array.isArray(claims)) errors.push("claims_not_array");
   else {
+    claimCount = claims.length;
     for (let index = 0; index < claims.length; index += 1) {
       const text = validateClaim(claims[index], `claim_${index}`, sourceRefs, usedRefs, errors);
       if (text !== undefined) claimTexts.push(text);
@@ -156,13 +164,24 @@ export function validateCortexAnswer(answer: unknown): { ok: boolean; errors: st
     alternatives = undefined;
   }
   let alternativeCount = 0;
+  const alternativeTexts = new Set<string>();
+  const alternativeSupportRefs = new Set<string>();
   if (alternatives !== undefined) {
     if (!Array.isArray(alternatives)) errors.push("alternatives_not_array");
     else {
       alternativeCount = alternatives.length;
       for (let index = 0; index < alternatives.length; index += 1) {
         const text = validateClaim(alternatives[index], `alternative_${index}`, sourceRefs, usedRefs, errors);
-        if (text !== undefined) claimTexts.push(text);
+        if (text !== undefined) {
+          claimTexts.push(text);
+          alternativeTexts.add(text.trim().replace(/\s+/gu, " ").toLowerCase());
+        }
+        const entry = alternatives[index];
+        if (isRecord(entry) && Array.isArray(entry["support"])) {
+          for (const ref of entry["support"]) {
+            if (typeof ref === "string" && ref.length > 0) alternativeSupportRefs.add(ref);
+          }
+        }
       }
     }
   }
@@ -177,10 +196,18 @@ export function validateCortexAnswer(answer: unknown): { ok: boolean; errors: st
     }
   }
   if (outcome === "supported" && missingCount > 0) errors.push("supported_missing_not_empty");
+  if (outcome === "supported" && claimCount === 0) errors.push("supported_requires_claim");
+  if (outcome === "supported" && sourceCount === 0) errors.push("supported_requires_source");
   if (outcome === "partial" && missingCount === 0) errors.push("partial_missing_required");
   if (outcome === "contested" && alternativeCount < 2) errors.push("contested_requires_two_alternatives");
+  if (outcome === "contested" && alternativeCount >= 2 && alternativeTexts.size < 2) {
+    errors.push("contested_alternatives_not_distinct");
+  }
+  if (outcome === "contested" && alternativeCount >= 2 && alternativeSupportRefs.size < 2) {
+    errors.push("contested_alternatives_need_distinct_support");
+  }
   if (outcome !== "contested" && alternativeCount > 0) errors.push("alternatives_not_allowed");
-  if (missingCount > 0 && claimTexts.some((text) => EXACT_TOTAL_PATTERNS.some((p) => p.test(text)))) {
+  if (missingCount > 0 && claimTexts.some((text) => hasExactTotalClaim(text))) {
     errors.push("exact_total_on_incomplete_register");
   }
   let clarification: unknown;

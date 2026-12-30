@@ -11,6 +11,7 @@ import {
 } from "@mocaos/cortex-core";
 
 export const CROSS_HOST_HANDOFF_SCHEMA = "cortex/cross-host-handoff@1" as const;
+export const CROSS_HOST_HANDOFF_STATE_SCHEMA = "cortex/cross-host-handoff-state@1" as const;
 export type CrossHost = "pi" | "hermes";
 export type CrossHostHandoffDirection = "pi->hermes" | "hermes->pi";
 export interface CrossHostPrincipalRef { host: CrossHost; principalId: string; }

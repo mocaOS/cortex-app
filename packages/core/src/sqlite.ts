@@ -76,6 +76,145 @@ export interface DatabaseHandle {
   close(): void;
   /** Zero-syscall statement/busy counters; see {@link BusyMetrics}. */
   busyMetrics?(): BusyMetrics;
+  /** Zero-syscall separated timing counters; see {@link TimingMetrics}. */
+  timingMetrics?(): TimingMetrics;
+  /** Add external (search/build/queue) or internal timing attribution (ms). */
+  recordTiming?(bucket: TimingBucket, ms: number): void;
+}
+
+export type TimingBucket = "statement" | "lockWait" | "wal" | "build" | "search" | "queue";
+
+export interface TimingMetrics {
+  statementMs: number;
+  lockWaitMs: number;
+  walMs: number;
+  buildMs: number;
+  searchMs: number;
+  queueMs: number;
+}
+
+export const ZERO_TIMING_METRICS: Readonly<TimingMetrics> = Object.freeze({
+  statementMs: 0,
+  lockWaitMs: 0,
+  walMs: 0,
+  buildMs: 0,
+  searchMs: 0,
+  queueMs: 0,
+});
+
+const SCHEMA_INIT_REGISTRY = new WeakMap<
+  DatabaseHandle,
+  { schemaVersion: number; keys: Set<string> }
+>();
+
+function probeSchemaVersion(db: DatabaseHandle): number {
+  try {
+    const row = db
+      .prepare("PRAGMA schema_version")
+      .get<{ schema_version?: number | bigint }>();
+    return Number(row?.schema_version ?? 0);
+  } catch {
+    return 0;
+  }
+}
+
+/** True when every named table/index/trigger/view already exists in sqlite_master. */
+export function schemaObjectsPresent(
+  db: DatabaseHandle,
+  names: readonly string[],
+): boolean {
+  const unique = [...new Set(names.filter((name) => name.length > 0))];
+  if (unique.length === 0) return true;
+  try {
+    const placeholders = unique.map(() => "?").join(", ");
+    const rows = db
+      .prepare(`SELECT name FROM sqlite_master WHERE name IN (${placeholders})`)
+      .all<{ name: string }>(...unique);
+    return rows.length === unique.length;
+  } catch {
+    return false;
+  }
+}
+
+/** Runs an idempotent schema upgrade at most once per (handle, key), probe-first. */
+export function ensureSchemaOnce(
+  db: DatabaseHandle,
+  key: string,
+  isReady: () => boolean,
+  apply: () => void,
+): void {
+  let entry = SCHEMA_INIT_REGISTRY.get(db);
+  const schemaVersion = probeSchemaVersion(db);
+  if (!entry) {
+    entry = { schemaVersion, keys: new Set<string>() };
+    SCHEMA_INIT_REGISTRY.set(db, entry);
+  } else if (entry.schemaVersion !== schemaVersion) {
+    // DDL happened on this handle (drop/recreate/upgrade): re-probe honestly.
+    entry.schemaVersion = schemaVersion;
+    entry.keys.clear();
+  }
+  if (entry.keys.has(key)) return;
+  if (isReady()) {
+    entry.schemaVersion = probeSchemaVersion(db);
+    entry.keys.add(key);
+    return;
+  }
+  apply();
+  entry.schemaVersion = probeSchemaVersion(db);
+  entry.keys.add(key);
+}
+
+/** Extracts object names from CREATE ... IF NOT EXISTS SQL statements. */
+export function extractSchemaObjectNames(sql: string): string[] {
+  const names = new Set<string>();
+  const re =
+    /CREATE\s+(?:UNIQUE\s+)?(?:TABLE|INDEX|TRIGGER|VIEW)\s+IF\s+NOT\s+EXISTS\s+([A-Za-z_][A-Za-z0-9_]*)/giu;
+  for (const match of sql.matchAll(re)) {
+    if (match[1]) names.add(match[1]);
+  }
+  return [...names];
+}
+
+export const VECTOR_CHANGE_LOG_DDL = `
+CREATE TABLE IF NOT EXISTS vector_change_log (
+  scope_id TEXT NOT NULL,
+  index_gen INTEGER NOT NULL,
+  gen INTEGER NOT NULL,
+  seq INTEGER NOT NULL,
+  embedder_id TEXT NOT NULL,
+  dim INTEGER NOT NULL,
+  writer_id TEXT NOT NULL,
+  op TEXT NOT NULL CHECK (op IN ('upsert','delete','retract','rebuild')),
+  target_id TEXT NOT NULL,
+  owner_id TEXT NOT NULL,
+  target_kind TEXT NOT NULL,
+  coverage TEXT NOT NULL,
+  created_at INTEGER NOT NULL,
+  PRIMARY KEY (scope_id, index_gen, seq)
+);
+CREATE INDEX IF NOT EXISTS idx_vector_change_log_scope_seq
+  ON vector_change_log(scope_id, index_gen, seq);
+CREATE INDEX IF NOT EXISTS idx_vector_change_log_scope_retention
+  ON vector_change_log(scope_id, index_gen DESC, seq DESC);
+CREATE INDEX IF NOT EXISTS idx_vector_change_log_scope_latest
+  ON vector_change_log(scope_id, index_gen DESC, seq DESC, rowid DESC);
+`;
+
+const VECTOR_CHANGE_LOG_OBJECTS = [
+  "vector_change_log",
+  "idx_vector_change_log_scope_seq",
+  "idx_vector_change_log_scope_retention",
+  "idx_vector_change_log_scope_latest",
+] as const;
+
+/** Additive migration: creates the reference-only vector change log once per handle. */
+export function ensureVectorChangeLogSchema(db: DatabaseHandle): void {
+  ensureSchemaOnce(
+    db,
+    "sqlite:vector-change-log",
+    () => schemaObjectsPresent(db, VECTOR_CHANGE_LOG_OBJECTS),
+    () => db.exec(VECTOR_CHANGE_LOG_DDL),
+  );
 }
 
 type DatabaseCtor = new (path: string) => {
@@ -262,6 +401,14 @@ class UniversalDatabase implements DatabaseHandle {
   private totalStatements = 0;
   private totalWrites = 0;
   private busyErrors = 0;
+  private readonly timing: TimingMetrics = {
+    statementMs: 0,
+    lockWaitMs: 0,
+    walMs: 0,
+    buildMs: 0,
+    searchMs: 0,
+    queueMs: 0,
+  };
 
   constructor(path: string) {
     const { ctor, driver } = loadDatabaseCtor();
@@ -292,10 +439,12 @@ class UniversalDatabase implements DatabaseHandle {
     }
     if (String(currentModeRow?.journal_mode ?? "").toLowerCase() !== "wal") {
       for (let attempt = 0; attempt < 5; attempt += 1) {
+        const walStart = performance.now();
         try {
           this.exec("PRAGMA journal_mode = WAL");
           break;
         } catch (err) {
+          this.noteTiming("lockWait", performance.now() - walStart);
           const msg = err instanceof Error ? err.message : String(err);
           if (attempt < 4 && /SQLITE_BUSY|database is locked/iu.test(msg)) continue;
           throw err;
@@ -321,12 +470,46 @@ class UniversalDatabase implements DatabaseHandle {
   exec(sql: string): void {
     this.totalStatements += 1;
     if (isWriteStatement(sql)) this.totalWrites += 1;
+    const startedAt = performance.now();
     try {
       this.db.exec(sql);
     } catch (err) {
       this.noteStatementError(err);
       throw err;
+    } finally {
+      const elapsed = Math.max(0, performance.now() - startedAt);
+      this.noteTiming("statement", elapsed);
+      const code = stripSqlLead(sql);
+      const keyword = /^([A-Za-z]+)/u.exec(code)?.[1]?.toUpperCase() ?? "";
+      if (keyword === "CREATE" || keyword === "ALTER" || keyword === "DROP" ||
+          keyword === "REINDEX" || keyword === "ANALYZE") {
+        this.noteTiming("build", elapsed);
+      } else if (keyword === "COMMIT" || keyword === "END") {
+        this.noteTiming("wal", elapsed);
+      } else if (keyword === "PRAGMA" && /wal_(?:checkpoint|autocheckpoint)|journal_mode/iu.test(code)) {
+        this.noteTiming("wal", elapsed);
+      }
     }
+  }
+
+  private noteTiming(bucket: TimingBucket, ms: number): void {
+    if (!Number.isFinite(ms) || ms <= 0) return;
+    this.timing[`${bucket}Ms`] += ms;
+  }
+
+  recordTiming(bucket: TimingBucket, ms: number): void {
+    this.noteTiming(bucket, ms);
+  }
+
+  timingMetrics(): TimingMetrics {
+    return {
+      statementMs: Number(this.timing.statementMs.toFixed(6)),
+      lockWaitMs: Number(this.timing.lockWaitMs.toFixed(6)),
+      walMs: Number(this.timing.walMs.toFixed(6)),
+      buildMs: Number(this.timing.buildMs.toFixed(6)),
+      searchMs: Number(this.timing.searchMs.toFixed(6)),
+      queueMs: Number(this.timing.queueMs.toFixed(6)),
+    };
   }
 
   /**
@@ -360,6 +543,7 @@ class UniversalDatabase implements DatabaseHandle {
       run: (...params: SqlValue[]) => {
         this.totalStatements += 1;
         this.totalWrites += 1;
+        const startedAt = performance.now();
         try {
           const result = raw.run(...params);
           let changes = Number(result.changes);
@@ -373,28 +557,37 @@ class UniversalDatabase implements DatabaseHandle {
         } catch (err) {
           this.noteStatementError(err);
           throw err;
+        } finally {
+          this.noteTiming("statement", performance.now() - startedAt);
         }
       },
       get: <T = Record<string, unknown>>(...params: SqlValue[]) => {
         this.totalStatements += 1;
+        const startedAt = performance.now();
         try {
           return raw.get(...params) as T | undefined;
         } catch (err) {
           this.noteStatementError(err);
           throw err;
+        } finally {
+          this.noteTiming("statement", performance.now() - startedAt);
         }
       },
       all: <T = Record<string, unknown>>(...params: SqlValue[]) => {
         this.totalStatements += 1;
+        const startedAt = performance.now();
         try {
           return raw.all(...params) as T[];
         } catch (err) {
           this.noteStatementError(err);
           throw err;
+        } finally {
+          this.noteTiming("statement", performance.now() - startedAt);
         }
       },
       iterate: <T = Record<string, unknown>>(...params: SqlValue[]): Iterable<T> => {
         this.totalStatements += 1;
+        const startedAt = performance.now();
         try {
           if (typeof raw.iterate === "function") {
             return raw.iterate(...params) as Iterable<T>;
@@ -403,6 +596,8 @@ class UniversalDatabase implements DatabaseHandle {
         } catch (err) {
           this.noteStatementError(err);
           throw err;
+        } finally {
+          this.noteTiming("statement", performance.now() - startedAt);
         }
       },
       finalize: () => {
@@ -430,7 +625,13 @@ class UniversalDatabase implements DatabaseHandle {
         this.depth -= 1;
       }
     }
-    this.exec("BEGIN IMMEDIATE");
+    const lockStart = performance.now();
+    try {
+      this.exec("BEGIN IMMEDIATE");
+    } finally {
+      const lockElapsed = performance.now() - lockStart;
+      if (lockElapsed >= 0.5) this.noteTiming("lockWait", lockElapsed);
+    }
     this.depth = 1;
     try {
       const result = fn();
@@ -465,7 +666,13 @@ class UniversalDatabase implements DatabaseHandle {
         this.depth -= 1;
       }
     }
-    this.exec("BEGIN IMMEDIATE");
+    const lockStart = performance.now();
+    try {
+      this.exec("BEGIN IMMEDIATE");
+    } finally {
+      const lockElapsed = performance.now() - lockStart;
+      if (lockElapsed >= 0.5) this.noteTiming("lockWait", lockElapsed);
+    }
     this.depth = 1;
     try {
       const result = await fn();
@@ -514,6 +721,12 @@ export function openDatabase(path = ":memory:"): DatabaseHandle {
   } catch {
     // Missing evidence table is created by WriteGateway.initSchema() later;
     // ensureProjectedEdgeTables() will then install the additive triggers.
+  }
+  try {
+    ensureVectorChangeLogSchema(db);
+  } catch {
+    // Read-only or legacy handles may not accept DDL; WriteGateway.initSchema()
+    // retries the additive migration on the write path.
   }
   return db;
 }

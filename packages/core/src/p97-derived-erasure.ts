@@ -4,6 +4,10 @@
  * inspection never repairs, enqueues or mutates the store.
  */
 import type { CortexEngine } from "./engine.ts";
+import {
+  isBeliefRecordLive,
+  isEvidenceStatusVisible,
+} from "./internal/visibility-seam.ts";
 
 export interface DerivedErasureLeak {
   surface: string;
@@ -95,7 +99,7 @@ export function verifyDerivedErasureClosure(
     if (decoded.length > 0) texts.push(decoded);
     const hasForbidden = needle.length > 0 && texts.some((t) => textHasNeedle(t, needle));
     if (hasForbidden) evidenceLeaks += 1;
-    const active = row["status"] === "active";
+    const active = isEvidenceStatusVisible(row["status"]);
     if (id === forgottenEvidenceId && active) forgottenActive = true;
     if (id !== forgottenEvidenceId && active) survivingSiblingCount += 1;
     if (active && hasForbidden) rebuildLeaks += 1;
@@ -105,8 +109,7 @@ export function verifyDerivedErasureClosure(
   }
 
   const beliefRows = readScopeRows(engine, "beliefs", scopeId).filter((row) => {
-    const standing = row["standing"];
-    return standing !== "retracted" && standing !== "superseded" && row["expired_at"] === null;
+    return isBeliefRecordLive(row["standing"], row["expired_at"] as number | null | undefined);
   });
   const beliefLeaks = countMatches(beliefRows, needle);
   if (beliefLeaks > 0) {

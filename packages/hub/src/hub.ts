@@ -730,8 +730,11 @@ function hubAuthorizedResolutionScopes(
   engine: CortexEngine,
   setting: string,
   asOfRecorded: number,
+  allowedScopes: readonly string[],
 ): Set<string> {
-  const scopes = engine.listScopes();
+  const scopes = engine
+    .listScopes()
+    .filter((scope) => scopeMatches(allowedScopes, scope.id));
   const policies = scopes.flatMap((scope) => scope.resolutionPolicies ?? []);
   const effective = effectiveAuthorityPolicy(policies, asOfRecorded);
   if (!effective) return new Set();
@@ -749,8 +752,11 @@ function hubEmptyResolutionBody(
   resolution: ResolutionRequest,
   asOfValid: number,
   asOfRecorded: number,
+  allowedScopes?: readonly string[],
 ): JsonObject {
-  const scopes = engine.listScopes();
+  const scopes = allowedScopes
+    ? engine.listScopes().filter((scope) => scopeMatches(allowedScopes, scope.id))
+    : engine.listScopes();
   const policies = scopes.flatMap((scope) => scope.resolutionPolicies ?? []);
   const effective = effectiveAuthorityPolicy(policies, asOfRecorded);
   return {
@@ -850,7 +856,12 @@ function hubResolutionScopes(
     if (trimmed === "*") wildcard = true;
   }
   if (wildcard || (singular === undefined && pluralList === undefined)) {
-    const authorized = hubAuthorizedResolutionScopes(engine, setting, asOfRecorded);
+    const authorized = hubAuthorizedResolutionScopes(
+      engine,
+      setting,
+      asOfRecorded,
+      auth.allowedScopes,
+    );
     const clipped = engine
       .listScopes()
       .map((scope) => scope.id)
@@ -996,13 +1007,83 @@ export function createTeamHub(options: TeamHubOptions): TeamHub {
     requireRole(authCtx, "writer");
   }
 
+  function failClosedScope(): HubAuthError {
+    return new HubAuthError(403, "scope_violation", "scope is forbidden");
+  }
+
+  function callerHasWildcard(authCtx: HubAuthContext): boolean {
+    return authCtx.allowedScopes.includes("*");
+  }
+
+  function replicaVisibleTo(authCtx: HubAuthContext, replica: RegisteredReplica): boolean {
+    if (callerHasWildcard(authCtx)) return true;
+    if (replica.scopeIds.includes("*")) return false;
+    return (
+      replica.scopeIds.length > 0 &&
+      replica.scopeIds.every((scopeId) => scopeMatches(authCtx.allowedScopes, scopeId))
+    );
+  }
+
+  function keyVisibleTo(authCtx: HubAuthContext | undefined, record: { allowedScopes: string[] }): boolean {
+    if (!authCtx) return false;
+    if (callerHasWildcard(authCtx)) return true;
+    return (
+      record.allowedScopes.length > 0 &&
+      record.allowedScopes.every(
+        (scopeId) => !scopeId.includes("*") && scopeMatches(authCtx.allowedScopes, scopeId),
+      )
+    );
+  }
+
+  function hubAudit(
+    authCtx: HubAuthContext | undefined,
+    scopeId: string,
+    entryType: string,
+    targetId: string | undefined,
+    extra: Record<string, unknown> = {},
+  ): void {
+    if (!authCtx) return;
+    try {
+      const metadata: Record<string, unknown> = {
+        actorPrincipalId: authCtx.principalId,
+        credentialSource: authCtx.source,
+        role: authCtx.role,
+        principalKind: authCtx.kind,
+        ...(authCtx.keyId ? { keyId: authCtx.keyId } : {}),
+        ...(authCtx.ownerPrincipalId
+          ? { ownerPrincipalId: authCtx.ownerPrincipalId }
+          : {}),
+        ...(authCtx.replicaId ? { replicaId: authCtx.replicaId } : {}),
+        ...extra,
+      };
+      const payloadHash = sha256Hex(
+        canonicalize({
+          entryType,
+          scopeId,
+          targetId: targetId ?? null,
+          metadata,
+        }),
+      );
+      engine.writeGateway.appendAudit(signer, {
+        scopeId,
+        entryType: entryType as never,
+        ...(targetId ? { targetId } : {}),
+        payloadHash,
+        metadata,
+      });
+    } catch {
+      // Attribution audit is additive; never mask the committed operation.
+    }
+  }
+
   function scopeOfDirect(
     authCtx: HubAuthContext,
     scopeId: string | undefined,
-    label: string,
+    _label: string,
   ): string {
-    if (!scopeId) throw new CortexError("invalid_request", `${label} is required`);
-    assertScopeAccess(authCtx, scopeId);
+    if (!scopeId || !scopeMatches(authCtx.allowedScopes, scopeId)) {
+      throw failClosedScope();
+    }
     return scopeId;
   }
 
@@ -1076,16 +1157,11 @@ export function createTeamHub(options: TeamHubOptions): TeamHub {
       return;
     }
     const belief = engine.getBelief(target.beliefId);
-    if (belief) {
-      assertScopeAccess(authCtx, belief.scopeId);
-      enforceReplicaAccess(callerReplica, belief.scopeId);
-      return;
+    if (!belief || !scopeMatches(authCtx.allowedScopes, belief.scopeId)) {
+      throw failClosedScope();
     }
-    // Unknown belief id: fail closed when the replica is non-compliant on any
-    // scope it can reach, otherwise let the handler answer not_found.
-    for (const scopeId of authorizedScopeIds) {
-      enforceReplicaAccess(callerReplica, scopeId);
-    }
+    assertScopeAccess(authCtx, belief.scopeId);
+    enforceReplicaAccess(callerReplica, belief.scopeId);
   }
 
   /** `curator` or `admin` — the hub-governance credential class. */
@@ -1273,7 +1349,17 @@ export function createTeamHub(options: TeamHubOptions): TeamHub {
     if (!verifyDeletionReceipt(normalized, principal.publicKeyPem)) {
       throw new CortexError("erasure.invalid_receipt", `receipt signature invalid for ${normalized.signedBy}`);
     }
-    assertReceiptProvenance(normalized.replicaId, normalized.signedBy);
+    const registeredReplica = assertReceiptProvenance(normalized.replicaId, normalized.signedBy);
+    if (
+      registeredReplica &&
+      !registeredReplica.scopeIds.includes("*") &&
+      !registeredReplica.scopeIds.includes(scopeId)
+    ) {
+      throw new CortexError(
+        "erasure.invalid_receipt",
+        "receipt replica is not registered for this scope",
+      );
+    }
     return {
       receipt: normalized,
       entry: {
@@ -1353,7 +1439,17 @@ export function createTeamHub(options: TeamHubOptions): TeamHub {
         `negative receipt signature invalid for ${receipt.signedBy}`,
       );
     }
-    assertReceiptProvenance(receipt.replicaId, receipt.signedBy);
+    const registeredReplica = assertReceiptProvenance(receipt.replicaId, receipt.signedBy);
+    if (
+      registeredReplica &&
+      !registeredReplica.scopeIds.includes("*") &&
+      !registeredReplica.scopeIds.includes(scopeId)
+    ) {
+      throw new CortexError(
+        "erasure.invalid_receipt",
+        "negative receipt replica is not registered for this scope",
+      );
+    }
     return {
       receipt,
       entry: {
@@ -1391,10 +1487,8 @@ export function createTeamHub(options: TeamHubOptions): TeamHub {
           success: true,
           status: "ok",
           service: "cortex-hub",
-          version: "2.3.5",
+          version: "2.3.6",
           mode: "hub",
-          scopes: engine.listScopes().length,
-          principals: engine.listPrincipals().length,
           capabilities: {
             resolution: resolutionCapability(true),
           },
@@ -1409,12 +1503,22 @@ export function createTeamHub(options: TeamHubOptions): TeamHub {
 
       authCtx = auth.authenticate(request);
       auth.checkRate(authCtx);
+      const earlyReplica = replicaFor(request, authCtx);
+      if (earlyReplica) {
+        const scopesToCheck = engine
+          .listScopes()
+          .map((scope) => scope.id)
+          .filter((scopeId) => scopeMatches(authCtx!.allowedScopes, scopeId));
+        for (const scopeId of scopesToCheck) {
+          enforceReplicaAccess(earlyReplica, scopeId);
+        }
+      }
 
       if (path === "/") {
         status = 200;
         return json({
           name: "cortex-hub",
-          version: "2.3.5",
+          version: "2.3.6",
           mode: "hub",
           principalId: authCtx.principalId,
           role: authCtx.role,
@@ -1449,7 +1553,18 @@ export function createTeamHub(options: TeamHubOptions): TeamHub {
       if (path === "/metrics") {
         if (method !== "GET" && method !== "HEAD") return methodNotAllowed(path, method);
         requireRole(authCtx, "admin");
-        const body = metrics.render(engine, { syncReceipts: receipts.size });
+        const scopedReceiptCount = callerHasWildcard(authCtx)
+          ? receipts.size
+          : engine
+              .listScopes()
+              .map((scope) => scope.id)
+              .filter((scopeId) => scopeMatches(authCtx!.allowedScopes, scopeId))
+              .reduce((total, scopeId) => total + receipts.list(scopeId).length, 0);
+        const body = metrics.render(engine, {
+          syncReceipts: scopedReceiptCount,
+          allowedScopes: authCtx.allowedScopes,
+          scopeMatches,
+        });
         status = 200;
         return new Response(method === "HEAD" ? null : body, {
           status,
@@ -1463,8 +1578,9 @@ export function createTeamHub(options: TeamHubOptions): TeamHub {
       if (path === "/v1/admin/keys") {
         requireRole(authCtx, "admin");
         if (method === "GET" || method === "HEAD") {
+          const visibleKeys = auth.listKeys().filter((record) => keyVisibleTo(authCtx, record));
           status = 200;
-          return json({ success: true, keys: auth.listKeys(), count: auth.listKeys().length });
+          return json({ success: true, keys: visibleKeys, count: visibleKeys.length });
         }
         if (method === "POST") {
           const payload = await readJson(request, limit);
@@ -1480,11 +1596,40 @@ export function createTeamHub(options: TeamHubOptions): TeamHub {
           );
           const principalInput = str(payload, ["principalId", "principal_id"]);
           const replicaInput = str(payload, ["replicaId", "replica_id"]);
+          const allowedScopesInput = strArray(payload, ["allowedScopes", "allowed_scopes", "scopes"]);
+          if (!callerHasWildcard(authCtx)) {
+            if (allowedScopesInput.length === 0) {
+              throw new CortexError("invalid_key", "allowedScopes must name at least one scope");
+            }
+            for (const scopeId of allowedScopesInput) {
+              if (
+                scopeId === "*" ||
+                scopeId.includes("*") ||
+                !scopeMatches(authCtx.allowedScopes, scopeId)
+              ) {
+                throw failClosedScope();
+              }
+            }
+            if (principalInput) {
+              const foreignPrincipals = new Set<string>();
+              for (const existingKey of auth.listKeys()) {
+                if (!keyVisibleTo(authCtx, existingKey)) foreignPrincipals.add(existingKey.principalId);
+              }
+              for (const replica of compliance.listReplicas()) {
+                if (!replicaVisibleTo(authCtx, replica)) foreignPrincipals.add(replica.principalId);
+              }
+              if (foreignPrincipals.has(principalInput)) throw failClosedScope();
+            }
+            if (replicaInput) {
+              const replica = compliance.getReplica(replicaInput);
+              if (!replica || !replicaVisibleTo(authCtx, replica)) throw failClosedScope();
+            }
+          }
           const minted: MintedKey = auth.mintKey(
             {
               name: str(payload, ["name"]) ?? "unnamed",
               role: (roleInput ?? "reader") as HubRole,
-              allowedScopes: strArray(payload, ["allowedScopes", "allowed_scopes", "scopes"]),
+              allowedScopes: allowedScopesInput,
               qpm: Math.trunc(num(payload, ["qpm", "rateLimit", "rate_limit"]) ?? DEFAULT_QPM),
               ...(principalInput ? { principalId: principalInput } : {}),
               ...(kindInput ? { kind: kindInput } : {}),
@@ -1493,6 +1638,11 @@ export function createTeamHub(options: TeamHubOptions): TeamHub {
             },
             authCtx.principalId,
           );
+          hubAudit(authCtx, minted.record.allowedScopes[0] ?? "*", "hub.key_mint", minted.keyId, {
+            route: "/v1/admin/keys",
+            method: "POST",
+            outcome: "allow",
+          });
           status = 201;
           return json(
             {
@@ -1512,10 +1662,22 @@ export function createTeamHub(options: TeamHubOptions): TeamHub {
         requireRole(authCtx, "admin");
         if (method !== "DELETE") return methodNotAllowed(path, method);
         const keyId = decodeURIComponent(path.slice("/v1/admin/keys/".length));
+        const keyRecord = auth.getKey(keyId);
+        if (!callerHasWildcard(authCtx) && (!keyRecord || !keyVisibleTo(authCtx, keyRecord))) {
+          status = 404;
+          return json({ success: false, error: "key not found", code: "key_not_found" }, 404);
+        }
         const revoked = auth.revokeKey(keyId);
         if (!revoked) {
           status = 404;
-          return json({ success: false, error: `key ${keyId} not found or already revoked`, code: "key_not_found" }, 404);
+          return json({ success: false, error: "key not found", code: "key_not_found" }, 404);
+        }
+        if (keyRecord) {
+          hubAudit(authCtx, keyRecord.allowedScopes[0] ?? "*", "hub.key_revoke", keyId, {
+            route: "/v1/admin/keys/:keyId",
+            method: "DELETE",
+            outcome: "allow",
+          });
         }
         status = 200;
         return json({ success: true, revoked: true, keyId });
@@ -1556,7 +1718,9 @@ export function createTeamHub(options: TeamHubOptions): TeamHub {
         const beliefId = str(payload, ["beliefId", "belief_id", "id"]);
         if (!beliefId) throw new CortexError("invalid_request", "beliefId is required");
         const belief = engine.getBelief(beliefId);
-        if (!belief) throw new CortexError("belief.not_found", `belief ${beliefId} does not exist`);
+        if (!belief || !scopeMatches(authCtx.allowedScopes, belief.scopeId)) {
+          throw failClosedScope();
+        }
         assertScopeAccess(authCtx, belief.scopeId);
         const payloadHash = str(payload, ["payloadHash", "payload_hash"]);
         if (!payloadHash) {
@@ -1578,6 +1742,12 @@ export function createTeamHub(options: TeamHubOptions): TeamHub {
           );
         }
         const result = engine.approveBelief(beliefId, payloadHash, curator);
+        hubAudit(authCtx, belief.scopeId, "hub.approve", beliefId, {
+          route: "/v1/approve",
+          method: "POST",
+          outcome: "allow",
+          approvingCurator: curator.principalId,
+        });
         status = 200;
         return json({
           success: true,
@@ -1603,8 +1773,26 @@ export function createTeamHub(options: TeamHubOptions): TeamHub {
             "one of evidenceId, beliefId or value is required",
           );
         }
-        if (evidenceId) scopeOfDirect(authCtx, engine.getEvidence(evidenceId)?.scopeId, "evidenceId");
-        if (beliefId) scopeOfDirect(authCtx, engine.getBelief(beliefId)?.scopeId, "beliefId");
+        if (evidenceId) {
+          const evidence = engine.getEvidence(evidenceId);
+          if (
+            !evidence ||
+            !scopeMatches(authCtx.allowedScopes, evidence.scopeId) ||
+            evidence.scopeId !== scopeId
+          ) {
+            throw failClosedScope();
+          }
+        }
+        if (beliefId) {
+          const belief = engine.getBelief(beliefId);
+          if (
+            !belief ||
+            !scopeMatches(authCtx.allowedScopes, belief.scopeId) ||
+            belief.scopeId !== scopeId
+          ) {
+            throw failClosedScope();
+          }
+        }
         const reason = str(payload, ["reason"]) ?? "hub.gdpr.erasure";
         const subject =
           str(payload, ["subject", "dataSubject", "data_subject"]) ??
@@ -1626,6 +1814,17 @@ export function createTeamHub(options: TeamHubOptions): TeamHub {
           );
         }
 
+        const requestedErasureId = str(payload, ["requestId", "request_id"]);
+        if (requestedErasureId) {
+          const existingRequest = compliance.getErasureRequest(requestedErasureId);
+          if (existingRequest && existingRequest.scopeId !== scopeId) {
+            throw new HubAuthError(
+              409,
+              "erasure.request_id_conflict",
+              "requestId already exists for another scope",
+            );
+          }
+        }
         const input: ForgetInput = {
           scopeId,
           reason,
@@ -1645,7 +1844,7 @@ export function createTeamHub(options: TeamHubOptions): TeamHub {
             erasure.tombstoneIds.includes(tombstone.id) ||
             (tombstone.targetId !== undefined && erasedTargets.includes(tombstone.targetId)),
         );
-        const tombstones = certifiedTombstones.length > 0 ? certifiedTombstones : allTombstones;
+        const tombstones = certifiedTombstones;
         if (tombstones.length === 0) {
           throw new CortexError("erasure.no_tombstone", "forget produced no tombstone to certify");
         }
@@ -1700,9 +1899,7 @@ export function createTeamHub(options: TeamHubOptions): TeamHub {
         // `POST /v1/sync/receipts` before this certificate call) count too.
         const holders = compliance.replicasForScope(scopeId);
         const erasureRequest = compliance.createErasureRequest({
-          ...(str(payload, ["requestId", "request_id"])
-            ? { requestId: str(payload, ["requestId", "request_id"]) as string }
-            : {}),
+          ...(requestedErasureId ? { requestId: requestedErasureId } : {}),
           scopeId,
           tombstoneId: tombstones[0]!.id,
           subject,
@@ -1801,6 +1998,12 @@ export function createTeamHub(options: TeamHubOptions): TeamHub {
         for (const receipt of replicaReceipts) receipts.add(receipt);
         receipts.add(hubReceipt);
         metrics.setSyncReceipts(receipts.size);
+        hubAudit(authCtx, scopeId, "hub.erasure_certificate", tombstones[0]!.id, {
+          route: "/v1/hub/erasure-certificate",
+          method: "POST",
+          outcome: "allow",
+          requestId: erasureRequest.requestId,
+        });
 
         status = 201;
         return json(
@@ -1850,9 +2053,13 @@ export function createTeamHub(options: TeamHubOptions): TeamHub {
           let replicas: RegisteredReplica[];
           if (requested) {
             assertScopeAccess(authCtx, requested);
-            replicas = compliance.replicasForScope(requested);
+            replicas = compliance
+              .replicasForScope(requested)
+              .filter((replica) => replicaVisibleTo(authCtx!, replica));
           } else {
-            replicas = compliance.listReplicas();
+            replicas = compliance
+              .listReplicas()
+              .filter((replica) => replicaVisibleTo(authCtx!, replica));
           }
           status = 200;
           return json({ success: true, replicas, count: replicas.length });
@@ -1874,11 +2081,32 @@ export function createTeamHub(options: TeamHubOptions): TeamHub {
           throw new CortexError("replica.invalid", "scopeIds must name at least one scope");
         }
         for (const scopeId of scopeIds) {
-          if (scopeId !== "*") assertScopeAccess(authCtx, scopeId);
+          if (!scopeMatches(authCtx.allowedScopes, scopeId)) {
+            throw failClosedScope();
+          }
+        }
+        const existingReplica = compliance.getReplica(replicaId);
+        if (existingReplica && !replicaVisibleTo(authCtx, existingReplica)) {
+          throw failClosedScope();
+        }
+        if (
+          existingReplica &&
+          existingReplica.principalId !== principalId &&
+          !callerHasWildcard(authCtx)
+        ) {
+          throw failClosedScope();
         }
         const region = str(payload, ["region"]);
         if (!region) throw new CortexError("replica.invalid", "region is required");
         const replica = compliance.registerReplica({ replicaId, principalId, scopeIds, region });
+        for (const scopeId of scopeIds) {
+          if (scopeId === "*") continue;
+          hubAudit(authCtx, scopeId, "hub.replica_register", replicaId, {
+            route: "/v1/hub/replicas",
+            method: "POST",
+            outcome: "allow",
+          });
+        }
         status = 201;
         return json({ success: true, replica, replicas: [replica] }, 201);
       }
@@ -1924,6 +2152,12 @@ export function createTeamHub(options: TeamHubOptions): TeamHub {
           );
         }
         const normalized = compliance.declareResidency(scopeId, regions, authCtx.principalId);
+        hubAudit(authCtx, scopeId, "hub.residency_declare", scopeId, {
+          route: "/v1/hub/residency",
+          method: "POST",
+          outcome: "allow",
+          regions: normalized,
+        });
         status = 200;
         return json({
           success: true,
@@ -2071,6 +2305,11 @@ export function createTeamHub(options: TeamHubOptions): TeamHub {
           ...(integrity ? { integrity } : {}),
         };
         const record = await engine.recordEvidence(input, signer);
+        hubAudit(authCtx, requested, "hub.record", record.id, {
+          route: "/v1/record",
+          method: "POST",
+          outcome: "allow",
+        });
         status = 201;
         return json(
           {
@@ -2117,6 +2356,7 @@ export function createTeamHub(options: TeamHubOptions): TeamHub {
                 resolution,
                 resolutionAsOfValid,
                 resolutionAsOfRecorded,
+                authCtx!.allowedScopes,
               ),
             );
           }
@@ -2219,6 +2459,11 @@ export function createTeamHub(options: TeamHubOptions): TeamHub {
           ...(standing ? { standing } : {}),
         };
         const belief = await engine.assertBelief(input, signer);
+        hubAudit(authCtx, requested, "hub.assert", belief.id, {
+          route: "/v1/assert",
+          method: "POST",
+          outcome: "allow",
+        });
         status = 201;
         return json(
           {
@@ -2247,14 +2492,34 @@ export function createTeamHub(options: TeamHubOptions): TeamHub {
         if (!evidenceId && !beliefId && !value) {
           throw new CortexError("forget.no_target", "one of evidence, belief or value is required");
         }
-        if (evidenceId) scopeOfDirect(authCtx, engine.getEvidence(evidenceId)?.scopeId, "evidenceId");
-        if (beliefId) scopeOfDirect(authCtx, engine.getBelief(beliefId)?.scopeId, "beliefId");
-        const requested = scopeFrom(payload, authCtx, options);
-        if (evidenceId && engine.getEvidence(evidenceId)?.scopeId !== requested) {
-          throw new CortexError("forget.scope_mismatch", "evidence belongs to another scope");
+        const explicitScope = firstString(payload, ["scope", "scopeId", "scope_id"]);
+        let requested: string;
+        const evidenceRow = evidenceId ? engine.getEvidence(evidenceId) : undefined;
+        const beliefRow = beliefId ? engine.getBelief(beliefId) : undefined;
+        if (evidenceId) {
+          if (
+            !evidenceRow ||
+            !scopeMatches(authCtx.allowedScopes, evidenceRow.scopeId) ||
+            (explicitScope !== undefined && explicitScope !== evidenceRow.scopeId)
+          ) {
+            throw failClosedScope();
+          }
         }
-        if (beliefId && engine.getBelief(beliefId)?.scopeId !== requested) {
-          throw new CortexError("forget.scope_mismatch", "belief belongs to another scope");
+        if (beliefId) {
+          if (
+            !beliefRow ||
+            !scopeMatches(authCtx.allowedScopes, beliefRow.scopeId) ||
+            (explicitScope !== undefined && explicitScope !== beliefRow.scopeId)
+          ) {
+            throw failClosedScope();
+          }
+        }
+        if (evidenceRow) {
+          requested = evidenceRow.scopeId;
+        } else if (beliefRow) {
+          requested = beliefRow.scopeId;
+        } else {
+          requested = scopeFrom(payload, authCtx, options);
         }
         const reason = str(payload, ["reason"]);
         if (!reason) throw new CortexError("invalid_request", "reason is required");
@@ -2270,6 +2535,11 @@ export function createTeamHub(options: TeamHubOptions): TeamHub {
           },
           signer,
         );
+        hubAudit(authCtx, requested, "hub.forget", evidenceId ?? beliefId, {
+          route: "/v1/forget",
+          method: "POST",
+          outcome: "allow",
+        });
         status = 200;
         return json({
           success: true,
@@ -2294,11 +2564,11 @@ export function createTeamHub(options: TeamHubOptions): TeamHub {
         const beliefId = str(payload, ["beliefId", "belief_id", "why"]);
         if (beliefId) {
           const belief = engine.getBelief(beliefId);
-          if (!belief) throw new CortexError("belief.not_found", `belief ${beliefId} does not exist`);
+          if (!belief || !scopeMatches(authCtx.allowedScopes, belief.scopeId)) {
+            throw failClosedScope();
+          }
           if (belief.scopeId !== requested) {
-            throw new HubAuthError(403, "scope_violation", "belief belongs to another scope", {
-              scopeId: belief.scopeId,
-            });
+            throw failClosedScope();
           }
         }
         const entity = str(payload, ["entity", "query", "q"]);
@@ -2349,8 +2619,11 @@ export function createTeamHub(options: TeamHubOptions): TeamHub {
         const workOrderId = str(payload, ["workOrderId", "work_order_id", "id"]);
         if (!workOrderId) throw new CortexError("invalid_request", "workOrderId is required");
         const ownedScope = workOrderScope(workOrderId);
+        if (!ownedScope || !scopeMatches(authCtx.allowedScopes, ownedScope) || ownedScope !== requested) {
+          throw failClosedScope();
+        }
         scopeOfDirect(authCtx, ownedScope, "workOrderId");
-        if (ownedScope) enforceReplicaAccess(replicaFor(request, authCtx), ownedScope);
+        enforceReplicaAccess(replicaFor(request, authCtx), ownedScope);
         if (action === "claim") {
           const ttl = num(payload, ["ttlMs", "ttl_ms", "ttl"]);
           const workOrder = engine.claimWorkOrder(
@@ -2486,6 +2759,14 @@ export function createTeamHub(options: TeamHubOptions): TeamHub {
           if (id) assertScopeAccess(authCtx, id);
           const kind = oneOf(str(payload, ["kind"]), SCOPE_KINDS, "kind") ?? "private";
           const scope = engine.createScope({ name, kind, ...(id ? { id } : {}) }, signer);
+          if (!scopeMatches(authCtx.allowedScopes, scope.id)) {
+            throw failClosedScope();
+          }
+          hubAudit(authCtx, scope.id, "hub.scope_create", scope.id, {
+            route: "/v1/scopes",
+            method: "POST",
+            outcome: "allow",
+          });
           status = 201;
           return json({ success: true, scope }, 201);
         }
@@ -2524,6 +2805,29 @@ export function createTeamHub(options: TeamHubOptions): TeamHub {
         const bundle = coerceSyncBundle(raw);
         assertScopeAccess(authCtx, bundle.scopeId);
         enforceReplicaAccess(replicaFor(request, authCtx), bundle.scopeId, { residency: true });
+        for (const collection of [
+          bundle.evidence,
+          bundle.beliefs,
+          bundle.tombstones,
+          bundle.entities,
+          bundle.derivations,
+          bundle.relations,
+          bundle.entityLinks,
+        ]) {
+          for (const entry of collection as unknown as Array<Record<string, unknown>>) {
+            if (
+              entry &&
+              typeof entry === "object" &&
+              typeof entry["scopeId"] === "string" &&
+              entry["scopeId"] !== bundle.scopeId
+            ) {
+              throw new CortexError(
+                "sync.scope_mismatch",
+                "bundle contains nested records from another scope",
+              );
+            }
+          }
+        }
         const exporter = obj(payload, ["exporter"]);
         let peerRegistered = false;
         if (exporter) {
@@ -2540,6 +2844,18 @@ export function createTeamHub(options: TeamHubOptions): TeamHub {
             (!bundle.exportedBy || bundle.exportedBy === principalId) &&
             !engine.getPrincipal(principalId)
           ) {
+            const authorizedExporter =
+              principalId === authCtx.principalId ||
+              (authCtx.ownerPrincipalId !== undefined &&
+                principalId === authCtx.ownerPrincipalId) ||
+              principalId === signer.principalId;
+            if (!authorizedExporter) {
+              throw new HubAuthError(
+                403,
+                "sync.exporter_unauthorized",
+                "exporter principal is not authorized",
+              );
+            }
             const { signature, ...body } = bundle;
             if (!verifySignature(canonicalize(body), signature, publicKeyPem)) {
               throw new CortexError("sync.invalid_signature", "bundle signature does not verify");
@@ -2552,9 +2868,27 @@ export function createTeamHub(options: TeamHubOptions): TeamHub {
               keyId,
             });
             peerRegistered = true;
+          } else if (principalId && !engine.getPrincipal(principalId)) {
+            const authorizedExporter =
+              principalId === authCtx.principalId ||
+              (authCtx.ownerPrincipalId !== undefined &&
+                principalId === authCtx.ownerPrincipalId) ||
+              principalId === signer.principalId;
+            if (!authorizedExporter) {
+              throw new HubAuthError(
+                403,
+                "sync.exporter_unauthorized",
+                "exporter principal is not authorized",
+              );
+            }
           }
         }
         const result = await engine.importSyncBundle(bundle, signer);
+        hubAudit(authCtx, bundle.scopeId, "hub.sync_import", bundle.scopeId, {
+          route: "/v1/sync/import",
+          method: "POST",
+          outcome: "allow",
+        });
         status = 200;
         return json({ success: true, ...result, peerRegistered });
       }
@@ -2625,6 +2959,23 @@ export function createTeamHub(options: TeamHubOptions): TeamHub {
               },
             );
           }
+          if (
+            !registered.scopeIds.includes("*") &&
+            !registered.scopeIds.includes(receipt.scopeId)
+          ) {
+            throw new HubAuthError(
+              403,
+              "sync.receipt_scope_forbidden",
+              "replica is not registered for this scope",
+            );
+          }
+          const scopedTombstones = engine.writeGateway.listTombstones(receipt.scopeId);
+          if (!scopedTombstones.some((tombstone) => tombstone.id === receipt.tombstoneId)) {
+            throw new CortexError(
+              "sync.invalid_receipt",
+              "receipt names a tombstone outside its scope",
+            );
+          }
           receipts.add(receipt);
           metrics.setSyncReceipts(receipts.size);
           // `hub.erasure_receipt`: a verified receipt from a registered replica
@@ -2636,6 +2987,13 @@ export function createTeamHub(options: TeamHubOptions): TeamHub {
             replicaId: receipt.replicaId,
             receiptId: receipt.receiptId,
             kind: "positive",
+          });
+          hubAudit(authCtx, receipt.scopeId, "hub.receipt_submit", receipt.tombstoneId, {
+            route: "/v1/sync/receipts",
+            method: "POST",
+            outcome: "allow",
+            receiptId: receipt.receiptId,
+            replicaId: receipt.replicaId,
           });
           status = 201;
           return json(
@@ -2691,7 +3049,10 @@ export function createTeamHub(options: TeamHubOptions): TeamHub {
         } catch {
           cloneOk = false;
         }
-        if (cloneOk) {
+        if (!cloneOk) {
+          throw new CortexError("invalid_json", "request body is not valid JSON");
+        }
+        {
           const messages = Array.isArray(message) ? message : [message];
           for (const entry of messages) {
             if (typeof entry !== "object" || entry === null) continue;
@@ -2746,25 +3107,35 @@ export function createTeamHub(options: TeamHubOptions): TeamHub {
             // `cortex_watch` watch ids must be authorized and enforced on the
             // real scope, never the declared one.
             const declaredScope = str(args ?? {}, ["scope_id", "scopeId", "scope"]);
-            for (const target of mcpByIdTargets(name, args)) {
-              assertScopeAccess(authCtx, target.scopeId);
+            const byIdTargets = mcpByIdTargets(name, args);
+            for (const target of byIdTargets) {
+              if (!scopeMatches(authCtx.allowedScopes, target.scopeId)) {
+                throw failClosedScope();
+              }
               enforceReplicaAccess(callerReplica, target.scopeId);
               if (
                 declaredScope !== undefined &&
                 declaredScope !== "*" &&
                 declaredScope !== target.scopeId
               ) {
-                throw new HubAuthError(
-                  403,
-                  "scope_violation",
-                  `scope_id ${declaredScope} does not match ${target.field} scope ${target.scopeId}`,
-                  {
-                    scopeId: declaredScope,
-                    realScopeId: target.scopeId,
-                    idField: target.field,
-                    id: target.id,
-                  },
-                );
+                throw failClosedScope();
+              }
+            }
+            const byIdFields: Array<[string, string[]]> =
+              name === "cortex_work"
+                ? [["work_order_id", ["id", "work_order_id", "workOrderId"]]]
+                : name === "cortex_graph" || name === "cortex_forget"
+                  ? [
+                      ["belief_id", ["belief_id", "beliefId"]],
+                      ["evidence_id", ["evidence_id", "evidenceId"]],
+                    ]
+                  : name === "cortex_watch"
+                    ? [["watch_id", ["watch_id", "watchId", "id"]]]
+                    : [];
+            for (const [field, keys] of byIdFields) {
+              const supplied = str(args ?? {}, keys);
+              if (supplied !== undefined && !byIdTargets.some((target) => target.field === field)) {
+                throw failClosedScope();
               }
             }
           }

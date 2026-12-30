@@ -61,6 +61,10 @@ import {
   type PiInstalledBeforeAgentStartResult,
 } from "./p58-installed-continuity.ts";
 import { formatPiRecallProofPayload } from "./p75-pi-proof.ts";
+import {
+  extractMutationGrantRequest,
+  validateMutationGrant,
+} from "./require-grant.ts";
 
 import type {
   AgentToolResult,
@@ -200,6 +204,14 @@ export interface CortexPiExtensionOptions {
   identityPath?: string;
   /** Record each completed turn as signed evidence. Defaults to `true`. */
   autoCapture?: boolean;
+  /**
+   * Opt-in explicit-grant policy for memory mutations. Defaults to `false`
+   * (100% backward compatible). When `true`, every mutating call
+   * (`cortex_record`, `cortex_assert`, `cortex_forget`, `cortex_watch`
+   * action=create) must present a valid `cortex/recipient-grant@1` grant bound
+   * to the target scope and bound principal.
+   */
+  requireGrant?: boolean;
   /** Recall injected before a run. Defaults to `8` items / `1200` tokens. */
   recallK?: number;
   recallMaxTokens?: number;
@@ -348,6 +360,7 @@ interface BoundOptions {
   principalId: string;
   identityPath: string;
   autoCapture: boolean;
+  requireGrant: boolean;
   recallK: number;
   recallMaxTokens: number;
   minStanding: Standing;
@@ -498,7 +511,7 @@ async function onSessionStart(
     // `session_start` path, so a cold repository never delays a run.
     startBackgroundAutoSeed(state, config, { engine, principal, writeScopeId });
 
-    if (config.sessionTelemetry) {
+    if (config.sessionTelemetry && !config.requireGrant) {
       const digest = sha256Hex(
         `pi-session-start:${state.sessionKey}:${event.reason}:${engine.now()}`,
       );
@@ -542,6 +555,7 @@ function startBackgroundAutoSeed(
   bound: BoundCortex,
 ): void {
   if (!config.autoSeedRepo) return;
+  if (config.requireGrant) return;
   if (state.autoSeedPromise !== undefined) return;
 
   state.autoSeedPromise = new Promise<void>((resolve) => {
@@ -689,6 +703,7 @@ async function startInstalledContinuity(
           seenWarnings?: unknown[];
           pendingWarnings?: unknown[];
           pendingAckRevisions?: Record<string, unknown>;
+          handoff?: unknown;
         };
         const hasAppend =
           parsed.appendInputs !== undefined &&
@@ -705,8 +720,18 @@ async function startInstalledContinuity(
         const hasPendingAck =
           parsed.pendingAckRevisions !== undefined &&
           Object.keys(parsed.pendingAckRevisions).length > 0;
+        const hasHandoff =
+          parsed.handoff !== null &&
+          parsed.handoff !== undefined &&
+          typeof parsed.handoff === "object" &&
+          typeof (parsed.handoff as { turnId?: unknown }).turnId === "string";
         preexistingEmptyState =
-          !hasAppend && !hasSequence && !hasCursor && !hasWarnings && !hasPendingAck;
+          !hasAppend &&
+          !hasSequence &&
+          !hasCursor &&
+          !hasWarnings &&
+          !hasPendingAck &&
+          !hasHandoff;
       } catch {
         preexistingEmptyState = false;
       }
@@ -961,6 +986,20 @@ async function onBeforeAgentStart(
 
 function onTurnEnd(state: ExtensionState, config: BoundOptions, event: TurnEndEvent): void {
   if (!config.autoCapture) return;
+  if (config.requireGrant) return;
+  const rawOutcome = String(
+    (event as TurnEndEvent & { outcome?: unknown; turnOutcome?: unknown }).outcome ??
+      (event as TurnEndEvent & { turnOutcome?: unknown }).turnOutcome ??
+      "",
+  ).toLowerCase();
+  if (
+    ["aborted", "cancelled", "canceled", "incomplete", "error", "failed"].includes(
+      rawOutcome,
+    ) ||
+    (event as TurnEndEvent & { signal?: { aborted?: boolean } }).signal?.aborted === true
+  ) {
+    return;
+  }
 
   let bound: BoundCortex;
   try {
@@ -1081,6 +1120,32 @@ async function onSessionBeforeCompact(
   config: BoundOptions,
   event: SessionBeforeCompactEvent,
 ): Promise<SessionBeforeCompactResult | undefined> {
+  // Canceled/incomplete turn output creates zero local checkpoint or handoff writes.
+  const cancelEvent = event as SessionBeforeCompactEvent & {
+    aborted?: boolean;
+    cancelled?: boolean;
+    canceled?: boolean;
+    outcome?: unknown;
+    turnOutcome?: unknown;
+    signal?: { aborted?: boolean };
+  };
+  const cancelOutcome = String(
+    cancelEvent.outcome ?? cancelEvent.turnOutcome ?? "",
+  ).toLowerCase();
+  if (
+    cancelEvent.signal?.aborted === true ||
+    cancelEvent.aborted === true ||
+    cancelEvent.cancelled === true ||
+    cancelEvent.canceled === true ||
+    ["cancelled", "canceled", "aborted", "incomplete", "error", "failed"].includes(
+      cancelOutcome,
+    )
+  ) {
+    return undefined;
+  }
+  if (config.requireGrant) {
+    return config.failClosedOnCheckpoint ? { cancel: true } : undefined;
+  }
   // Commit queued (possibly debounced) turn writes before Pi rewrites the branch.
   await flushBufferedTurns(state, config);
   await flushPending(state);
@@ -1153,6 +1218,33 @@ async function onSessionBeforeCompact(
           lastResume?.status === "ok"
             ? lastResume.result.unresolvedSettings
             : [];
+        const rawEvent = event as SessionBeforeCompactEvent & Record<string, unknown>;
+        const passKeys = [
+          "turnId",
+          "recipient",
+          "taskKey",
+          "createdAt",
+          "grant",
+          "recipientGrant",
+          "grantId",
+          "revoked",
+          "revokedAt",
+          "revokedGrantIds",
+          "revokedPrincipalIds",
+          "aborted",
+          "cancelled",
+          "canceled",
+          "outcome",
+          "turnOutcome",
+          "signal",
+          "now",
+        ] as const;
+        const passthrough: Record<string, unknown> = {};
+        for (const key of passKeys) {
+          if (Object.prototype.hasOwnProperty.call(event, key)) {
+            passthrough[key] = rawEvent[key];
+          }
+        }
         const outcome = await controller.onSessionBeforeCompact({
           sessionId:
             state.installedContinuityProfile?.taskKey ??
@@ -1161,6 +1253,7 @@ async function onSessionBeforeCompact(
           reason: event.reason,
           willRetry: event.willRetry,
           branchEntries: event.branchEntries,
+          ...passthrough,
           sourceRefs: [
             {
               scopeId: evidence.scopeId,
@@ -1281,6 +1374,67 @@ function resolvePiDbPath(options: CortexPiExtensionOptions, cwd: string): {
   return { dbPath, dataDir };
 }
 
+function normalizeRequireGrant(value: unknown): boolean {
+  if (value === undefined) return false;
+  if (typeof value !== "boolean") {
+    throw new CortexError("pi.invalid_options", "requireGrant must be a boolean");
+  }
+  return value;
+}
+
+function grantParameterProperties(config: BoundOptions): Record<string, JsonSchema> {
+  if (!config.requireGrant) return {};
+  return {
+    grant: {
+      type: "object",
+      description:
+        "Explicit cortex/recipient-grant@1 object bound to the target write scope and bound principal (requireGrant=true).",
+      additionalProperties: true,
+    },
+    revoked: { type: "boolean", description: "Revocation context flag" },
+    revokedAt: { type: "integer", description: "Revocation instant (UTC ms)" },
+    revokedGrantIds: {
+      type: "array",
+      items: { type: "string" },
+      description: "Revoked grant ids",
+    },
+    revokedPrincipalIds: {
+      type: "array",
+      items: { type: "string" },
+      description: "Revoked principal ids",
+    },
+  };
+}
+
+function requireMutationGrant(
+  config: BoundOptions,
+  bound: BoundCortex,
+  scopeId: string,
+  params: Record<string, unknown>,
+): void {
+  if (!config.requireGrant) return;
+  const request = extractMutationGrantRequest(params);
+  const decision = validateMutationGrant(
+    request.grant,
+    {
+      now: bound.engine.now(),
+      scopeId,
+      recipientPrincipalId: bound.principal.principalId,
+    },
+    request,
+  );
+  if (!decision.ok) {
+    throw new CortexError(
+      "insufficient_grant",
+      `insufficient grant: ${decision.reason} (${decision.message})`,
+      {
+        reason: decision.reason,
+        ...(decision.field !== undefined ? { field: decision.field } : {}),
+      },
+    );
+  }
+}
+
 function normalizeOptions(options: CortexPiExtensionOptions): BoundOptions {
   const cwd = resolve(options.cwd ?? process.cwd());
   // `scopeId` / `CORTEX_SCOPE_ID` / `CORTEX_SCOPE` may pin one concrete scope or
@@ -1316,6 +1470,7 @@ function normalizeOptions(options: CortexPiExtensionOptions): BoundOptions {
       options.identityPath ?? resolve(cwd, ".cortex/principals/pi-ed25519.json"),
     ),
     autoCapture: options.autoCapture ?? true,
+    requireGrant: normalizeRequireGrant(options.requireGrant),
     recallK: options.recallK ?? DEFAULT_RECALL_K,
     recallMaxTokens: options.recallMaxTokens ?? DEFAULT_RECALL_MAX_TOKENS,
     minStanding: options.minStanding ?? "proposed",
@@ -2277,6 +2432,7 @@ function recordTool(
       properties: {
         content: { type: "string", description: "Evidence text" },
         ...writeScopeParameterProperties(),
+        ...grantParameterProperties(config),
         source_class: {
           type: "string",
           description: "Provenance class",
@@ -2303,6 +2459,7 @@ function recordTool(
         const sourceUri = optionalString(params, "source_uri");
         const cryptoShred = optionalBoolean(params, "crypto_shred") ?? config.cryptoShred;
         const scopeId = resolveSingleScope(config, bound.engine, params);
+        requireMutationGrant(config, bound, scopeId, params);
 
         const evidence = await bound.engine.recordEvidence(
           {
@@ -2355,6 +2512,7 @@ function assertTool(
       properties: {
         content: { type: "string", description: "The claim" },
         ...writeScopeParameterProperties(),
+        ...grantParameterProperties(config),
         kind: {
           type: "string",
           enum: [
@@ -2413,6 +2571,7 @@ function assertTool(
         const quotes = optionalStringArray(params, "quotes");
         const validAt = optionalIntegerOrUndefined(params, "valid_at");
         const scopeId = resolveSingleScope(config, bound.engine, params);
+        requireMutationGrant(config, bound, scopeId, params);
 
         const belief = await bound.engine.assertBelief(
           {
@@ -2464,6 +2623,7 @@ function forgetTool(
       type: "object",
       properties: {
         ...writeScopeParameterProperties(),
+        ...grantParameterProperties(config),
         evidence_id: { type: "string" },
         belief_id: { type: "string" },
         value: { type: "string", description: "Value-keyed tombstone target" },
@@ -2497,6 +2657,7 @@ function forgetTool(
         }
         const cryptoShred = optionalBoolean(params, "crypto_shred") ?? true;
         const scopeId = resolveSingleScope(config, bound.engine, params);
+        requireMutationGrant(config, bound, scopeId, params);
 
         const result = bound.engine.forget(
           {
@@ -2775,6 +2936,7 @@ function watchTool(
           default: "list",
         },
         ...writeScopeParameterProperties(),
+        ...grantParameterProperties(config),
         query: { type: "string", description: "Subject to watch or recall" },
         since_seq: {
           type: "integer",
@@ -2798,6 +2960,7 @@ function watchTool(
 
         if (action === "create") {
           if (!query) throw new ToolInputError("query is required for action='create'");
+          requireMutationGrant(config, bound, scopeId, params);
           const watch = bound.engine.createWatch({ scopeId, query }, bound.principal);
           return textResult(
             `Watching ${watch.query} in ${watch.scopeId} (${watch.id}).`,
@@ -2861,9 +3024,13 @@ function errorResult(error: unknown): AgentToolResult<Record<string, unknown>> {
         ? error.code
         : "pi.tool_error";
   const message = error instanceof Error ? error.message : String(error);
+  const reason =
+    error instanceof CortexError && typeof error.details?.reason === "string"
+      ? error.details.reason
+      : undefined;
   return {
     content: [{ type: "text", text: `cortex: ${message}` }],
-    details: { error: message, code },
+    details: { error: message, code, ...(reason !== undefined ? { reason } : {}) },
     isError: true,
   };
 }

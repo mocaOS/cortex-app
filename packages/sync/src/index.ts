@@ -25,6 +25,8 @@ export {
   type ResidencyPolicy,
   type SyncDirection,
   type SyncExporterDescriptor,
+  type SyncPullAck,
+  type SyncPullOptions,
   type SyncPullOutcome,
   type SyncPushOptions,
   type SyncPushOutcome,

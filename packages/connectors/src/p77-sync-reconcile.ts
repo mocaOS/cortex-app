@@ -48,6 +48,8 @@ export interface SyncReconcileAction {
 export interface SyncReconcilePlan {
   schema: typeof P77_SYNC_RECONCILE_SCHEMA;
   completeSweep: boolean;
+  enumerationComplete: boolean;
+  truncated: boolean;
   inferredDeletionBlocked: boolean;
   actions: SyncReconcileAction[];
   counts: {
@@ -233,6 +235,8 @@ export function reconcileConnectorSweepConservative(input: {
   return {
     schema: P77_SYNC_RECONCILE_SCHEMA,
     completeSweep,
+    enumerationComplete: completeSweep,
+    truncated,
     inferredDeletionBlocked: deferred > 0,
     actions,
     counts: {

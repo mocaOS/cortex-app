@@ -39,6 +39,12 @@ import {
   type Standing,
   type WhyNode,
 } from "./types.ts";
+import {
+  isBeliefRecordLive,
+  isBeliefStandingLive,
+  isEvidenceRecordAlive,
+  isExpiredAt,
+} from "./internal/visibility-seam.ts";
 
 // ---------------------------------------------------------------------------
 // Public constants
@@ -1235,7 +1241,7 @@ export function collectLivingPageObservations(
 
   if (options.includeBeliefs !== false) {
     for (const belief of engine.listBeliefs(scopeId)) {
-      if (belief.expiredAt !== undefined) continue;
+      if (isExpiredAt(belief.expiredAt)) continue;
       if (!standings.has(belief.standing)) continue;
       if (asOfRecorded !== undefined && belief.recordedAt > asOfRecorded) continue;
       if (asOfSeq !== undefined && belief.seq > asOfSeq) continue;
@@ -1279,8 +1285,7 @@ export function collectLivingPageObservations(
 
   if (options.includeEvidence === true) {
     for (const evidence of engine.listEvidence(scopeId, false, true)) {
-      if (!isEvidenceStatusAlive(evidence.status) || evidence.content === null) continue;
-      if (evidence.expiredAt !== undefined) continue;
+      if (evidence.content === null || !isEvidenceRecordAlive(evidence.status, evidence.expiredAt)) continue;
       if (asOfRecorded !== undefined && evidence.recordedAt > asOfRecorded) continue;
       if (asOfSeq !== undefined && evidence.seq > asOfSeq) continue;
       observations.push({
@@ -1397,7 +1402,7 @@ function engineInvalidationsForIds(
   for (const id of supportIds) {
     const evidence = engine.getEvidence(id);
     if (evidence !== undefined && (scopeId === undefined || evidence.scopeId === scopeId)) {
-      if (!isEvidenceStatusAlive(evidence.status) || evidence.expiredAt !== undefined) {
+      if (!isEvidenceRecordAlive(evidence.status, evidence.expiredAt)) {
         const tombstone = engineTombstoneFor(engine, scopeId, id);
         const kind = tombstone !== undefined || evidence.content === null ? "tombstoned" : "withdrawn";
         const revision =
@@ -1416,8 +1421,7 @@ function engineInvalidationsForIds(
     }
     const belief = engine.getBelief(id);
     if (belief !== undefined && (scopeId === undefined || belief.scopeId === scopeId)) {
-      const dead = belief.standing === "retracted" || belief.standing === "superseded";
-      if (dead || belief.expiredAt !== undefined) {
+      if (!isBeliefRecordLive(belief.standing, belief.expiredAt)) {
         const superseded = belief.standing === "superseded" || belief.supersededBy !== undefined;
         const kind = superseded ? "superseded" : "withdrawn";
         const revision = superseded

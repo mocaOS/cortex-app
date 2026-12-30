@@ -117,6 +117,11 @@ import {
 } from "./identity.ts";
 import { assertSafeBind, bindAuthEnforced } from "./bind-guard.ts";
 import {
+  PREACTION_CHECK_SCHEMA,
+  checkLoadedPreActionEnvelope,
+  loadPreActionEnvelope,
+} from "./preaction-guard.ts";
+import {
   DAEMON_URL_ENV,
   proxyDaemonJson,
   resolveRemoteDaemonUrl,
@@ -171,13 +176,17 @@ import {
 } from "./server.ts";
 import {
   SUPPORTED_HARNESSES,
+  applyProjectSetupPlan,
   installHarness,
+  readProjectSetupPlan,
   uninstallHarness,
+  uninstallProjectSetup,
   type HarnessFilePlan,
   type HarnessInstallOptions,
   type HarnessInstallReport,
   type InstallTarget,
 } from "./installer.ts";
+import type { P96SetupHost } from "./p96-setup-plan.ts";
 import {
   DEFAULT_ENV_FILE,
   defaultCliEntrypoint,
@@ -300,6 +309,11 @@ const BOOLEAN_FLAGS = new Set([
   "disposable",
   "offline",
   "markdown",
+  "preview",
+  "hooks",
+  "seed",
+  "lifecycle-hooks",
+  "repo-seed",
 ]);
 
 const SHORT_FLAGS: Record<string, string> = {
@@ -349,7 +363,16 @@ export function parseArgv(argv: string[]): ParsedInvocation {
       const body = token.slice(2);
       const eq = body.indexOf("=");
       if (eq >= 0) {
-        addFlag(body.slice(0, eq), body.slice(eq + 1));
+        const rawName = normalizeFlagName(body.slice(0, eq));
+        const rawValue = body.slice(eq + 1);
+        if (BOOLEAN_FLAGS.has(rawName)) {
+          const normalized = rawValue.trim().toLowerCase();
+          if (["true", "1", "yes", "on"].includes(normalized)) booleans.add(rawName);
+          else if (["false", "0", "no", "off"].includes(normalized)) booleans.delete(rawName);
+          else addFlag(rawName, rawValue);
+        } else {
+          addFlag(rawName, rawValue);
+        }
         continue;
       }
       const name = normalizeFlagName(body);
@@ -894,8 +917,9 @@ Commands:
   calibrate [--gold <jsonl>]  Calibrate abstention threshold per (scope, embedder)
   compile-skill               Compile a scope into a traceable SKILL.md
   sync --peer <url>           Live bidirectional HTTP sync with a peer daemon
+  setup [hosts...]            Preview or apply tools-only project setup (--preview|--apply)
   install [agent|all]         Wire Cortex into local agent harnesses (idempotent)
-  uninstall [agent|all]       Remove only Cortex-owned harness entries
+  uninstall [agent|all]       Restore exact pre-setup bytes or remove Cortex-owned entries
   showcase [--workshop]       Seed a rich demo swarm and launch the Inspector
                               (or run the disposable --workshop W53 walkthrough)
 
@@ -7678,7 +7702,7 @@ function harnessOptions(args: ParsedInvocation): HarnessInstallOptions {
     continuityRecipient: flag(args, "continuity-recipient"),
     continuityCursorPath: flag(args, "continuity-cursor-path"),
     stopCheckpoint: bool(args, "stop-checkpoint", "claude-stop-checkpoint"),
-    dryRun: bool(args, "dry-run"),
+    dryRun: bool(args, "dry-run", "preview"),
   };
 }
 
@@ -7710,6 +7734,143 @@ function formatHarnessReport(
 
 function backupSuffix(file: HarnessFilePlan): string {
   return file.backupPath !== undefined ? ` (backup ${file.backupPath})` : "";
+}
+
+const P96_SETUP_HOSTS: readonly P96SetupHost[] = ["claude-code", "opencode", "pi", "hermes"];
+
+function setupRootDir(args: ParsedInvocation): string {
+  return resolve(flag(args, "project", "project-dir", "root") ?? process.cwd());
+}
+
+function setupHostsFromArgs(args: ParsedInvocation): P96SetupHost[] {
+  const raw: string[] = [];
+  for (const positional of args.positionals) raw.push(positional);
+  const hostsFlag = flag(args, "hosts", "host");
+  if (hostsFlag !== undefined) raw.push(...hostsFlag.split(","));
+  if (raw.length === 0) return [...P96_SETUP_HOSTS];
+  const hosts: P96SetupHost[] = [];
+  for (const entry of raw) {
+    const normalized = entry.trim().toLowerCase();
+    if (normalized.length === 0) continue;
+    if (!(P96_SETUP_HOSTS as readonly string[]).includes(normalized)) {
+      throw new UsageError(`setup host must be one of ${P96_SETUP_HOSTS.join(", ")}`);
+    }
+    if (!hosts.includes(normalized as P96SetupHost)) hosts.push(normalized as P96SetupHost);
+  }
+  return hosts.length > 0 ? hosts : [...P96_SETUP_HOSTS];
+}
+
+/** `cortex setup [hosts...] [--preview|--apply] [--hooks] [--seed]`. */
+function commandSetup(args: ParsedInvocation): CommandOutcome {
+  const apply = bool(args, "apply");
+  const preview = bool(args, "preview");
+  if (apply && preview) {
+    throw new UsageError("--preview and --apply cannot be combined");
+  }
+  const mode: "preview" | "apply" = apply ? "apply" : "preview";
+  const rootDir = setupRootDir(args);
+  const hosts = setupHostsFromArgs(args);
+  const hooks = bool(args, "hooks", "lifecycle-hooks");
+  const seed = bool(args, "seed", "repo-seed");
+  const plan = readProjectSetupPlan({
+    rootDir,
+    hosts,
+    enableLifecycleHooks: hooks,
+    enableRepoSeed: seed,
+  });
+  if (mode === "preview") {
+    const lines = [
+      `setup preview (${hosts.join(", ")}) — tools-only=${!hooks && !seed} hooks=${hooks} seed=${seed} writes=0`,
+      ...plan.previewDiffs.map((diff) => {
+        const frags = diff.fragments
+          .map((fragment) => `${fragment.action}:${fragment.path}${fragment.owned ? " (owned)" : ""}`)
+          .join(", ");
+        return `  ${diff.action.padEnd(9)} ${diff.path}${frags.length > 0 ? ` [${frags}]` : ""}`;
+      }),
+      ...(plan.conflicts.length > 0
+        ? [`  conflict  ${plan.conflicts.map((entry) => `${entry.path} (${entry.reason})`).join(", ")}`]
+        : []),
+    ];
+    return {
+      data: {
+        command: "setup",
+        mode: "preview",
+        rootDir,
+        hosts,
+        ...plan,
+        writes: 0,
+        changed: plan.previewDiffs.some((diff) => diff.action === "create" || diff.action === "merge"),
+        written: [],
+      },
+      text: lines.join("\n"),
+    };
+  }
+  const applied = applyProjectSetupPlan(plan, rootDir);
+  const lines = [
+    `setup apply (${hosts.join(", ")}) — written=${applied.written.length} unchanged=${applied.unchanged.length} manifest=${applied.manifestAction}`,
+    ...plan.previewDiffs.map((diff) => `  ${diff.action.padEnd(9)} ${diff.path}`),
+  ];
+  return {
+    data: {
+      command: "setup",
+      mode: "apply",
+      rootDir,
+      hosts,
+      ...plan,
+      previewDiffs: plan.previewDiffs,
+      applied,
+      written: applied.written,
+      unchanged: applied.unchanged,
+      changed: applied.written.length > 0,
+      writes: applied.writes,
+      manifestPath: applied.manifestPath,
+      manifestAction: applied.manifestAction,
+      manifestSha256: createHash("sha256").update(JSON.stringify(applied.manifest)).digest("hex"),
+    },
+    text: lines.join("\n"),
+  };
+}
+
+/** `cortex uninstall` — exact inverse of the setup ownership manifest. */
+function commandSetupUninstall(
+  args: ParsedInvocation,
+  env: Record<string, string | undefined> = process.env,
+): CommandOutcome {
+  const preview = bool(args, "preview", "dry-run");
+  const rootDir = setupRootDir(args);
+  const report = uninstallProjectSetup({
+    rootDir,
+    preview,
+    ...(flag(args, "home", "home-dir") !== undefined
+      ? { homeDir: flag(args, "home", "home-dir") }
+      : {}),
+    ...(flag(args, "project", "project-dir") !== undefined
+      ? { projectDir: flag(args, "project", "project-dir") }
+      : {}),
+    ...(flag(args, "hermes-home") !== undefined
+      ? { hermesHome: flag(args, "hermes-home") }
+      : {}),
+    env,
+  });
+  const lines = [
+    `uninstall ${preview ? "preview" : "apply"} — found=${report.found} ok=${report.ok} writes=${report.writes}`,
+    ...report.files.map((file) => {
+      const target = file.path;
+      return `  ${file.action.padEnd(9)} ${target}${file.reason ? ` (${file.reason})` : ""}`;
+    }),
+    ...report.refused.map((entry) => `  refused   ${entry.path} (${entry.reason})`),
+  ];
+  return {
+    data: {
+      command: "uninstall",
+      mode: preview ? "preview" : "apply",
+      ...report,
+      preview,
+      rootDir,
+    },
+    text: lines.join("\n"),
+    ...(report.ok ? {} : { exitCode: 1 }),
+  };
 }
 
 /** `cortex install <agent|all>` / `cortex uninstall <agent|all>`. */
@@ -7985,9 +8146,10 @@ async function commandDoctor(
     ...(timeoutRaw !== undefined ? { timeoutMs: Math.max(1, timeoutRaw) } : {}),
     env,
   });
+  const reportText = formatDoctorReportText(report);
   return {
-    data: { command: "doctor", ...report },
-    text: formatDoctorReportText(report),
+    data: { command: "doctor", ...report, text: reportText },
+    text: reportText,
     exitCode: report.exitCode,
   };
 }
@@ -8919,6 +9081,58 @@ async function commandService(
  * Run the CLI. Returns captured output instead of printing so callers (and
  * tests) can assert on it; `bin.ts` forwards the capture to stdio.
  */
+function commandPreActionCheck(
+  ctx: CliContext,
+  envelopePath: string,
+): CommandOutcome {
+  const envelope = loadPreActionEnvelope(envelopePath);
+  if (envelope === undefined) {
+    return {
+      data: {
+        command: "preaction",
+        mode: "check",
+        schema: PREACTION_CHECK_SCHEMA,
+        checked: false,
+        reason: "no_envelope",
+        action: "proceed",
+        canActImmediately: true,
+        envelopePath,
+        wroteToStorage: false,
+      },
+      text: "",
+      exitCode: 0,
+    };
+  }
+  const result = checkLoadedPreActionEnvelope(
+    ctx.engine,
+    ctx.identity.principalId,
+    envelope,
+  );
+  const lines = [
+    `action: ${result.action}`,
+    `handoffId: ${result.handoffId}`,
+    ...(result.staleDecisionIds.length > 0
+      ? [`stale: ${result.staleDecisionIds.join(", ")}`]
+      : []),
+    ...(result.deniedDecisionIds.length > 0
+      ? [`denied: ${result.deniedDecisionIds.join(", ")}`]
+      : []),
+  ];
+  const { schema: _revalidationSchema, ...rest } = result;
+  return {
+    data: {
+      command: "preaction",
+      mode: "check",
+      schema: PREACTION_CHECK_SCHEMA,
+      checked: true,
+      envelopePath,
+      ...rest,
+    },
+    text: lines.join("\n"),
+    exitCode: result.action === "proceed" ? 0 : 2,
+  };
+}
+
 export async function runCli(argv: string[], io: CliRunIO = {}): Promise<CliRunResult> {
   let stdout = "";
   let stderr = "";
@@ -9042,6 +9256,34 @@ export async function runCli(argv: string[], io: CliRunIO = {}): Promise<CliRunR
         if (target) return output(await commandRecordOverDaemon(args, target, stdin, env));
         ctx = openCliContext(contextOptions);
         return output(await commandRecord(args, ctx, stdin));
+      }
+      case "preaction": {
+        if (args.positionals[0] !== "check") {
+          throw new UsageError("preaction requires the check subcommand");
+        }
+        const envelopePath = flag(args, "envelope", "envelope-file");
+        if (!envelopePath || envelopePath.trim().length === 0) {
+          throw new UsageError("preaction check requires --envelope <path>");
+        }
+        if (!existsSync(envelopePath)) {
+          return output({
+            data: {
+              command: "preaction",
+              mode: "check",
+              schema: PREACTION_CHECK_SCHEMA,
+              checked: false,
+              reason: "no_envelope",
+              action: "proceed",
+              canActImmediately: true,
+              envelopePath,
+              wroteToStorage: false,
+            },
+            text: "",
+            exitCode: 0,
+          });
+        }
+        ctx = openCliContext(contextOptions);
+        return output(commandPreActionCheck(ctx, envelopePath));
       }
       case "recall": {
         const restrictions = normalizeRecallRestrictions(args, stdin);
@@ -9258,10 +9500,17 @@ export async function runCli(argv: string[], io: CliRunIO = {}): Promise<CliRunR
       case "doctor": {
         return output(await commandDoctor(args, env));
       }
+      case "setup":
+        return output(commandSetup(args));
       case "install":
         return output(commandHarnessInstall(args, "install", writeErr));
-      case "uninstall":
+      case "uninstall": {
+        const explicitTarget = args.positionals[0];
+        if (explicitTarget === undefined || explicitTarget.trim().length === 0) {
+          return output(commandSetupUninstall(args, env));
+        }
         return output(commandHarnessInstall(args, "uninstall", writeErr));
+      }
       case "health": {
         ctx = openCliContext(contextOptions);
         const body = healthBody(httpContext(ctx));

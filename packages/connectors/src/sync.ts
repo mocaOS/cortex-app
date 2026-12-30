@@ -112,6 +112,10 @@ export interface SyncConnectorSourceOptions {
    * A truncated sweep never withdraws or forgets anything.
    */
   truncated?: boolean;
+  /** Optional explicit enumeration/uncertainty metadata from the caller. */
+  enumerationComplete?: boolean;
+  partialSweep?: boolean;
+  uncertaintyReason?: string;
 }
 
 /**
@@ -155,6 +159,8 @@ function isConservativeSweepStatus(value: unknown): value is ConservativeSweepSt
 function readEventSweepSignals(event: ConnectorDeltaEvent): {
   sweepStatus?: ConservativeSweepStatus;
   truncated?: boolean;
+  explicit: boolean;
+  uncertaintyReason?: string;
 } {
   const record = event as unknown as Record<string, unknown>;
   const metadata =
@@ -163,9 +169,41 @@ function readEventSweepSignals(event: ConnectorDeltaEvent): {
       : undefined;
   const rawStatus = record.sweep_status ?? record.sweepStatus ?? metadata?.sweep_status ?? metadata?.sweepStatus;
   const rawTruncated = record.truncated ?? metadata?.truncated;
+  const rawComplete =
+    record.enumerationComplete ?? record.enumeration_complete ??
+    metadata?.enumerationComplete ?? metadata?.enumeration_complete;
+  const rawPartial =
+    record.partialSweep ?? record.partial_sweep ??
+    metadata?.partialSweep ?? metadata?.partial_sweep;
+  const rawReason =
+    record.uncertaintyReason ?? record.uncertainty_reason ??
+    metadata?.uncertaintyReason ?? metadata?.uncertainty_reason;
+  const explicit =
+    rawStatus !== undefined ||
+    rawTruncated !== undefined ||
+    rawComplete !== undefined ||
+    rawPartial !== undefined;
+  const incomplete =
+    rawTruncated === true ||
+    rawComplete === false ||
+    rawPartial === true ||
+    (isConservativeSweepStatus(rawStatus) && rawStatus !== "complete");
+  let sweepStatus = isConservativeSweepStatus(rawStatus) ? rawStatus : undefined;
+  if (incomplete && sweepStatus === undefined) sweepStatus = "partial";
+  if (rawComplete === true && rawStatus === undefined && !incomplete) sweepStatus = "complete";
   return {
-    ...(isConservativeSweepStatus(rawStatus) ? { sweepStatus: rawStatus } : {}),
-    ...(typeof rawTruncated === "boolean" ? { truncated: rawTruncated } : {}),
+    ...(sweepStatus !== undefined ? { sweepStatus } : {}),
+    ...(typeof rawTruncated === "boolean"
+      ? { truncated: rawTruncated }
+      : incomplete
+        ? { truncated: true }
+        : {}),
+    explicit,
+    ...(typeof rawReason === "string" && rawReason.length > 0
+      ? { uncertaintyReason: rawReason }
+      : incomplete
+        ? { uncertaintyReason: "truncated_walk" }
+        : {}),
   };
 }
 
@@ -200,6 +238,10 @@ function emptyResult(
     itemsBlocked: 0,
     evidenceCount: 0,
     elapsedMs,
+    sweepStatus: "complete",
+    enumerationComplete: true,
+    partialSweep: false,
+    truncated: false,
     changedSourceUris: [],
   };
 }
@@ -810,13 +852,24 @@ export async function syncConnectorSource(
     const changedSourceUris = new Set<string>();
 
     let activeSweepStatus: ConservativeSweepStatus = options.sweepStatus ?? "complete";
-    let activeTruncated = options.truncated === true;
+    const callerTruncated =
+      options.truncated === true ||
+      options.enumerationComplete === false ||
+      options.partialSweep === true;
+    let activeTruncated = callerTruncated;
+    if (options.enumerationComplete === false || options.partialSweep === true) {
+      if (activeSweepStatus === "complete") activeSweepStatus = "partial";
+    }
+    let uncertaintyReason: string | undefined = options.uncertaintyReason;
     // Freshness receipt recording is independent from full-inventory sweep
     // semantics: a supplied ledger NEVER implies that the caller observed the
     // whole upstream corpus. Only an explicit sweep status/truncation signal
     // (from options or a plugin event) turns on absence reconciliation.
     let explicitSweepSignal =
-      options.sweepStatus !== undefined || options.truncated === true;
+      options.sweepStatus !== undefined ||
+      options.truncated === true ||
+      options.enumerationComplete !== undefined ||
+      options.partialSweep !== undefined;
     const observedByExternalId = new Map<string, SyncObservedItem>();
     const deleteEvents: Array<{
       externalId: string;
@@ -852,6 +905,7 @@ export async function syncConnectorSource(
       if (controller.signal.aborted) break;
 
       const eventSweep = readEventSweepSignals(event);
+      if (eventSweep.explicit) explicitSweepSignal = true;
       if (eventSweep.sweepStatus !== undefined) {
         activeSweepStatus = eventSweep.sweepStatus;
         explicitSweepSignal = true;
@@ -859,6 +913,41 @@ export async function syncConnectorSource(
       if (eventSweep.truncated === true) {
         activeTruncated = true;
         explicitSweepSignal = true;
+      }
+      if (eventSweep.truncated === false && eventSweep.sweepStatus === "complete" && !activeTruncated) {
+        // Explicit complete, untruncated enumeration.
+        activeTruncated = false;
+      }
+      if (eventSweep.uncertaintyReason !== undefined) uncertaintyReason = eventSweep.uncertaintyReason;
+      if (event.kind === "sweep") {
+        const sweepObserved = (event as unknown as { observedItems?: unknown }).observedItems;
+        if (Array.isArray(sweepObserved)) {
+          for (const raw of sweepObserved) {
+            if (raw === null || typeof raw !== "object") continue;
+            const item = raw as Record<string, unknown>;
+            if (
+              typeof item["externalId"] !== "string" ||
+              item["externalId"].length === 0 ||
+              typeof item["sourceUri"] !== "string" ||
+              typeof item["contentHash"] !== "string"
+            ) {
+              continue;
+            }
+            if (deletedExternalIds.has(item["externalId"])) continue;
+            observedByExternalId.set(item["externalId"], {
+              externalId: item["externalId"],
+              sourceUri: item["sourceUri"],
+              contentHash: item["contentHash"],
+              ...(typeof item["revision"] === "string"
+                ? { revision: item["revision"] }
+                : {}),
+            });
+          }
+        }
+        if (eventSweep.sweepStatus === "partial" || activeTruncated) {
+          if (activeSweepStatus === "complete") activeSweepStatus = "partial";
+        }
+        continue;
       }
 
       if (event.kind === "upsert") {
@@ -1037,6 +1126,35 @@ export async function syncConnectorSource(
         continue;
       }
     }
+    // Explicit delete events emitted by a connector (e.g. an authoritative
+    // 404/410 retraction) are deferred by the conservative plan on a partial
+    // sweep, but still prove absence and should be applied — unless the caller
+    // explicitly marked this pass as truncated/incomplete.
+    if (!callerTruncated) {
+      for (const entry of deleteEvents) {
+        if (!(entry.externalId in working.itemHashes)) continue;
+        const sourceUri =
+          working.itemSourceUris?.[entry.externalId] ??
+          priorSourceUris[entry.externalId] ??
+          entry.sourceUri ??
+          inferPriorSourceUri(entry.externalId) ??
+          "";
+        if (sourceUri.length > 0) {
+          forgetExactSourceUri(
+            engine,
+            signer,
+            source.scopeId,
+            sourceUri,
+            "removed from connector source",
+          );
+        }
+        delete working.itemHashes[entry.externalId];
+        if (working.itemSourceUris !== undefined) {
+          delete working.itemSourceUris[entry.externalId];
+        }
+        result.itemsDeleted += 1;
+      }
+    }
     // A delete event naming an item never recorded in the cursor still counts
     // as processed on a complete sweep (legacy delete-event compatibility).
     if (plan.completeSweep) {
@@ -1051,6 +1169,18 @@ export async function syncConnectorSource(
       }
     }
 
+    // Delta-only passes (no explicit sweep status from caller or plugin
+    // events) never prove full-inventory enumeration, so report incomplete.
+    const enumerationComplete =
+      explicitSweepSignal && activeSweepStatus === "complete" && !activeTruncated;
+    result.sweepStatus = activeSweepStatus;
+    result.truncated = activeTruncated;
+    result.enumerationComplete = enumerationComplete;
+    result.partialSweep = !enumerationComplete;
+    if (!enumerationComplete) {
+      result.uncertaintyReason =
+        uncertaintyReason ?? (explicitSweepSignal ? "truncated_walk" : "unknown");
+    }
     if (options.freshnessLedger !== undefined) {
       const receipt = options.freshnessLedger.recordSync({
         sourceId,

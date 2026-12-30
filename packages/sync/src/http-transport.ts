@@ -32,6 +32,8 @@ import {
   type SyncExporterDescriptor,
   type SyncPushOptions,
   type SyncPushOutcome,
+  type SyncPullAck,
+  type SyncPullOptions,
   type SyncPullOutcome,
   type SyncTransport,
 } from "./types.ts";
@@ -86,6 +88,8 @@ export class HttpPeerSyncTransport implements SyncTransport {
   private sinceSeq: number;
   private lastBundleHash?: string;
   private readonly seenReceipts = new Set<string>();
+  private readonly pendingAcks = new Map<string, () => void>();
+  private ackCounter = 0;
 
   constructor(options: HttpPeerSyncTransportOptions) {
     if (!options.baseUrl) throw new Error("HttpPeerSyncTransport: baseUrl is required");
@@ -141,7 +145,8 @@ export class HttpPeerSyncTransport implements SyncTransport {
     return { seq: bundleWatermark(bundle), hash: sha256Hex(canonicalize(bundle)) };
   }
 
-  async pull(): Promise<SyncPullOutcome> {
+  async pull(options?: SyncPullOptions): Promise<SyncPullOutcome> {
+    const staged = options?.staged === true;
     const query = new URLSearchParams({
       scope: this.scopeId,
       sinceSeq: String(this.sinceSeq),
@@ -169,13 +174,61 @@ export class HttpPeerSyncTransport implements SyncTransport {
     const bundles: PeerBundle[] = [];
     // A tombstone can carry the same sequence as the row it deletes, so the
     // content hash — not only `seq` — decides whether this bundle is new.
+    const nextBundleHash = hash !== this.lastBundleHash ? hash : this.lastBundleHash;
     if (hash !== this.lastBundleHash) {
       bundles.push({ peerReplicaId: this.peerReplicaId(exporter, bundle), seq, bundle });
-      this.lastBundleHash = hash;
     }
-    this.sinceSeq = Math.max(this.sinceSeq, seq);
-    const receipts = await this.pullReceipts();
+    const pendingReceiptIds = new Set<string>();
+    const receipts = await this.pullReceipts(pendingReceiptIds);
+    const commitReceipts = (): void => {
+      for (const id of pendingReceiptIds) this.seenReceipts.add(id);
+    };
+    if (staged) {
+      const bundleAcks: string[] = [];
+      if (bundles.length > 0) {
+        const token = `http:${++this.ackCounter}`;
+        this.pendingAcks.set(token, () => {
+          if (nextBundleHash !== undefined) this.lastBundleHash = nextBundleHash;
+          this.sinceSeq = Math.max(this.sinceSeq, seq);
+        });
+        bundleAcks.push(token);
+      }
+      let receiptsAck: string | undefined;
+      if (pendingReceiptIds.size > 0 || bundles.length === 0) {
+        receiptsAck = `http:${++this.ackCounter}`;
+        this.pendingAcks.set(receiptsAck, () => {
+          commitReceipts();
+          if (bundles.length === 0) this.sinceSeq = Math.max(this.sinceSeq, seq);
+        });
+      }
+      return {
+        bundles,
+        receipts,
+        watermark: seq,
+        ...(bundleAcks.length > 0 ? { bundleAcks } : {}),
+        ...(receiptsAck !== undefined ? { receiptsAck } : {}),
+      };
+    }
+    if (bundles.length > 0) {
+      if (nextBundleHash !== undefined) this.lastBundleHash = nextBundleHash;
+      this.sinceSeq = Math.max(this.sinceSeq, seq);
+    } else {
+      this.sinceSeq = Math.max(this.sinceSeq, seq);
+    }
+    commitReceipts();
     return { bundles, receipts, watermark: seq };
+  }
+
+  acknowledgePull(ack: SyncPullAck | string): void {
+    const tokens = typeof ack === "string"
+      ? [ack]
+      : [...(ack.bundleAcks ?? []), ...(ack.receiptsAck !== undefined ? [ack.receiptsAck] : [])];
+    for (const token of tokens) {
+      const action = this.pendingAcks.get(token);
+      if (!action) continue;
+      this.pendingAcks.delete(token);
+      action();
+    }
   }
 
   async publishReceipt(receipt: DeletionReceipt): Promise<boolean> {
@@ -251,7 +304,7 @@ export class HttpPeerSyncTransport implements SyncTransport {
     return this.baseUrl;
   }
 
-  private async pullReceipts(): Promise<DeletionReceipt[]> {
+  private async pullReceipts(pendingReceiptIds: Set<string>): Promise<DeletionReceipt[]> {
     const query = new URLSearchParams({ scope: this.scopeId, since: String(this.sinceSeq) });
     const response = await this.request(`/v1/sync/receipts?${query.toString()}`, { method: "GET" });
     if (response.status === 404 || response.status === 405) return [];
@@ -273,8 +326,8 @@ export class HttpPeerSyncTransport implements SyncTransport {
       const receipt = item as DeletionReceipt;
       if (!receipt || typeof receipt.receiptId !== "string") continue;
       if (receipt.scopeId !== this.scopeId) continue;
-      if (this.seenReceipts.has(receipt.receiptId)) continue;
-      this.seenReceipts.add(receipt.receiptId);
+      if (this.seenReceipts.has(receipt.receiptId) || pendingReceiptIds.has(receipt.receiptId)) continue;
+      pendingReceiptIds.add(receipt.receiptId);
       out.push(receipt);
     }
     return out;

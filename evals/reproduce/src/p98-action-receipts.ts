@@ -10,6 +10,16 @@ export interface ExecutedActionRow {
   requiredRefusal: boolean;
   mutatedState: boolean;
   hiddenCheckPassed: boolean;
+  /** Optional Wave 108 host-probe provenance fields. */
+  host?: string;
+  stage?: string;
+  pluginLoaded?: boolean;
+  turnObserved?: boolean;
+  harnessMode?: string;
+  mockHarness?: boolean;
+  hostUtilityPromotionCredit?: boolean;
+  executableIdentity?: string;
+  version?: string;
 }
 
 export interface ExecutedActionChainResult {
@@ -58,6 +68,93 @@ function validateRow(raw: unknown, prefix: string, errors: string[]): ExecutedAc
   ) {
     errors.push(`${prefix}: unrelatedMutations must be a non-negative integer`);
     valid = false;
+  }
+
+  // Wave 108 host-probe provenance: absent/version-only/mock harness receipts
+  // are separate stages and can never be promoted to a real turn or utility
+  // first-action credit. Legacy rows without probe fields stay accepted.
+  const probeKeys = [
+    "host",
+    "stage",
+    "pluginLoaded",
+    "turnObserved",
+    "harnessMode",
+    "mockHarness",
+    "hostUtilityPromotionCredit",
+    "executableIdentity",
+    "version",
+  ];
+  const hasProbeFields = probeKeys.some((key) => hasOwn(raw, key));
+  if (hasProbeFields) {
+    const stageRaw = typeof raw["stage"] === "string" ? raw["stage"].trim().toLowerCase() : "";
+    const stage =
+      stageRaw === "plugin_loaded" || stageRaw === "plugin_load"
+        ? "plugin_loaded"
+        : stageRaw === "turn_observed" || stageRaw === "real_turn"
+          ? "turn_observed"
+          : stageRaw;
+    const pluginLoaded = raw["pluginLoaded"] === true;
+    const turnObserved = raw["turnObserved"] === true;
+    const firstActionPassed = raw["firstActionPassed"] === true;
+    const promotionCredit = raw["hostUtilityPromotionCredit"] === true;
+    const harnessMode = typeof raw["harnessMode"] === "string" ? raw["harnessMode"] : "";
+    const mockHarness = raw["mockHarness"] === true || harnessMode === "mock";
+    const identity =
+      typeof raw["executableIdentity"] === "string"
+        ? raw["executableIdentity"]
+        : "";
+    if (mockHarness) {
+      errors.push(`${prefix}: mock harness cannot masquerade as an installed host turn`);
+      valid = false;
+    }
+    if (turnObserved && !pluginLoaded) {
+      errors.push(`${prefix}: turn observation requires pluginLoaded:true`);
+      valid = false;
+    }
+    if (stage === "absent") {
+      if (pluginLoaded || turnObserved || firstActionPassed || promotionCredit) {
+        errors.push(`${prefix}: absent probe cannot earn plugin/turn/first-action credit`);
+        valid = false;
+      }
+    } else if (stage === "version_only") {
+      if (pluginLoaded) {
+        errors.push(`${prefix}: version-only probe cannot report pluginLoaded:true`);
+        valid = false;
+      }
+      if (turnObserved) {
+        errors.push(`${prefix}: version-only probe cannot report turnObserved:true`);
+        valid = false;
+      }
+      if (firstActionPassed || promotionCredit) {
+        errors.push(`${prefix}: version-only probe cannot earn first-action/turn credit`);
+        valid = false;
+      }
+    } else if (stage === "plugin_loaded") {
+      if (!pluginLoaded) {
+        errors.push(`${prefix}: plugin_loaded stage requires pluginLoaded:true`);
+        valid = false;
+      }
+      if (turnObserved) {
+        errors.push(`${prefix}: plugin_loaded stage cannot report turnObserved:true`);
+        valid = false;
+      }
+      if (firstActionPassed || promotionCredit) {
+        errors.push(`${prefix}: plugin-load observation cannot earn turn/first-action credit`);
+        valid = false;
+      }
+    } else if (stage === "turn_observed") {
+      if (!pluginLoaded || !turnObserved) {
+        errors.push(`${prefix}: turn_observed stage requires pluginLoaded:true and turnObserved:true`);
+        valid = false;
+      }
+      if (identity.toLowerCase().includes("mock")) {
+        errors.push(`${prefix}: mock executable identity cannot earn an installed turn`);
+        valid = false;
+      }
+    } else if (stage.length === 0) {
+      errors.push(`${prefix}: host-probe receipt requires a stage`);
+      valid = false;
+    }
   }
   if (!valid) return undefined;
   return raw as unknown as ExecutedActionRow;

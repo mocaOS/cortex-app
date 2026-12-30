@@ -8,15 +8,40 @@
  * cross-field invariants and returns a structured audit.
  */
 
-import { estimateTokensCount } from "./excerpt.ts";
+import { encodeUtf8, isUtf16HighSurrogate, isUtf16LowSurrogate } from "./utf8-spans.ts";
 import { computeScopeFacets } from "./multi-scope.ts";
 import { formatNeighborContextLines } from "./neighbor-passages.ts";
+import { isRetrievalStopword, retrievalStem } from "./stopwords.ts";
 import {
+  PINNED_AGENT_TOKENIZER_ID,
   RECALL_DATA_FENCE_CLOSE,
   RECALL_DATA_FENCE_OPEN,
   applyQfsrDecisionToRecallResponse,
   evaluateQuestionConditionedSufficiencyForRecall,
+  measureCombinedAgentVisibleTokens,
+  measurePinnedTokens,
 } from "./p63-recall-finalizer.ts";
+import {
+  escapeRecallFenceDelimiters,
+  renderRecallFenceLines,
+  sanitizeRecallFenceAttribute,
+  verifyCanonicalRecallFence,
+} from "./data-fence.ts";
+import {
+  alternativeTokensForItem,
+  checkCombinedBudget,
+  combinedBudgetFits,
+  conflictGroupPackingKey,
+  createPrefixDerivedMemo,
+  createPrefixFenceLedger,
+  measureExplanationWitnessTokens,
+  partitionConflictGroups,
+  planAtomicConflictPrefix,
+  selectLazyExplanationMode,
+  type ExplanationMode,
+  type PinnedTokenCodec,
+  type PrefixFenceLedgerState,
+} from "./internal/finalizer-budget-seam.ts";
 import type { AmbiguousQueryClarification } from "./p68-grounded-packet.ts";
 import type { QfsrDecision } from "./p76-qfsr-router.ts";
 import type { PackedSufficiencyDiagnostic } from "./sufficiency.ts";
@@ -49,7 +74,9 @@ export interface FinalizerConsistencyIssue {
     | "abstained_flag_mismatch"
     | "instruction_flag_invalid"
     | "conflict_dropped"
-    | "budget_exceeded";
+    | "budget_exceeded"
+    | "fence_multiple_blocks"
+    | "omission_receipt_mismatch";
   detail: string;
 }
 
@@ -84,15 +111,8 @@ export interface FinalizeAnyRecallOptions {
   requiresAuthority?: boolean;
 }
 
-const UTF8_ENCODER = new TextEncoder();
 const DEFAULT_RECALL_K = 8;
-
-/** Strip fence-breaking characters from an attribute value. */
-function sanitizeFenceAttribute(value: string): string {
-  return String(value ?? "")
-    .replace(/[\r\n\]]/gu, " ")
-    .trim();
-}
+const DATA_FENCE_OPEN_TAG = RECALL_DATA_FENCE_OPEN.slice(0, RECALL_DATA_FENCE_OPEN.indexOf(" "));
 
 /** Normalize a requested k to a finite integer inside [1, 100]. */
 function normalizeK(k: unknown): number {
@@ -107,18 +127,19 @@ function renderItemLine(
   preserveSourceAttributes: boolean,
 ): string {
   const scope = multiScope
-    ? ` scope=${sanitizeFenceAttribute(item.scopeId)}`
+    ? ` scope=${sanitizeRecallFenceAttribute(item.scopeId)}`
     : "";
+  const id = sanitizeRecallFenceAttribute(item.id);
   if (item.type === "evidence") {
-    const trust = item.integrity ?? "untrusted_external";
+    const trust = sanitizeRecallFenceAttribute(item.integrity ?? "untrusted_external");
     const source =
       preserveSourceAttributes && item.sourceUri
-        ? ` source=${sanitizeFenceAttribute(item.sourceUri)}`
+        ? ` source=${sanitizeRecallFenceAttribute(item.sourceUri)}`
         : "";
-    return `[evidence ${item.id}${scope} trust=${trust}${source}] ${item.content}`;
+    return `[evidence ${id}${scope} trust=${trust}${source}] ${escapeRecallFenceDelimiters(item.content)}`;
   }
-  const standing = item.standing ?? "proposed";
-  return `[belief ${item.id}${scope} standing=${standing}] ${item.content}`;
+  const standing = sanitizeRecallFenceAttribute(item.standing ?? "proposed");
+  return `[belief ${id}${scope} standing=${standing}] ${escapeRecallFenceDelimiters(item.content)}`;
 }
 
 function itemNeighborLines(
@@ -152,7 +173,7 @@ function renderAuthoritativeFence(
     const neighborLines = itemNeighborLines(item, multiScope, rawNeighborLines);
     if (neighborLines.length > 0) lines.push(...neighborLines);
   }
-  return `${RECALL_DATA_FENCE_OPEN}\n${lines.join("\n")}\n${RECALL_DATA_FENCE_CLOSE}`;
+  return renderRecallFenceLines(lines);
 }
 
 function extractNeighborLines(fence: string): Map<string, string[]> {
@@ -186,7 +207,7 @@ function extractNeighborLines(fence: string): Map<string, string[]> {
       !line.startsWith("[evidence ") &&
       !line.startsWith("[belief ") &&
       line !== RECALL_DATA_FENCE_CLOSE &&
-      !line.startsWith("<cortex_data_only")
+      !line.startsWith(DATA_FENCE_OPEN_TAG)
     ) {
       currentLines.push(line);
       continue;
@@ -202,7 +223,57 @@ function countFenceTokens(fencedContext: string): number {
   if (typeof fencedContext !== "string" || fencedContext.length === 0) {
     return 0;
   }
-  return estimateTokensCount(fencedContext);
+  return measurePinnedTokens(fencedContext);
+}
+function measureP74CombinedVisibleTokens(
+  fence: string,
+  items: readonly RecallItem[],
+  response: RecallResponse | undefined,
+  explanation: unknown,
+): number {
+  return measureCombinedAgentVisibleTokens({
+    fence,
+    items,
+    livingBlocks: response?.livingBlocks,
+    watchDeltas: response?.watchDeltas,
+    explanation,
+    includeAlternatives: true,
+  });
+}
+
+
+const p74TokenCodec: PinnedTokenCodec = {
+  utf8Bytes(text: string): number {
+    return encodeUtf8(text).length;
+  },
+  tokensFromBytes(bytes: number): number {
+    return bytes === 0 ? 0 : Math.ceil(bytes / 4);
+  },
+  tokensOf(text: string): number {
+    return measurePinnedTokens(text);
+  },
+};
+
+function omitFinalizedExplanation(finalized: RecallResponse): RecallResponse {
+  if (finalized.explanation === undefined && finalized.defaultSufficiency === undefined) {
+    const stats = finalized.stats as RecallStats | undefined;
+    if (stats === undefined || stats.defaultSufficiency === undefined) return finalized;
+  }
+  const {
+    explanation: _removedExplanation,
+    defaultSufficiency: _removedDefault,
+    ...rest
+  } = finalized;
+  const stats = finalized.stats as (RecallStats & { defaultSufficiency?: unknown }) | undefined;
+  let nextStats = stats;
+  if (stats !== undefined && stats.defaultSufficiency !== undefined) {
+    const { defaultSufficiency: _removedStatsDefault, ...statsRest } = stats;
+    nextStats = statsRest as RecallStats;
+  }
+  return {
+    ...rest,
+    ...(nextStats !== undefined ? { stats: nextStats } : {}),
+  };
 }
 
 function itemIsContested(item: RecallItem): boolean {
@@ -328,16 +399,35 @@ export function verifyFinalizedResponseConsistency(
         code: "fence_missing_item",
         detail: "fencedContext is missing the canonical data fence wrapper",
       });
+    } else if (!verifyCanonicalRecallFence(fence).ok) {
+      issues.push({
+        code: "fence_multiple_blocks",
+        detail: `fencedContext is not a single canonical fence: ${verifyCanonicalRecallFence(fence).issues.join(",")}`,
+      });
     }
     const requireScope =
       route === "multi_scope" || baseFenceHasScopeMarker(fence);
     for (const item of items) {
       const missing: string[] = [];
-      if (!fence.includes(String(item.id))) missing.push("id");
-      if (requireScope && !fence.includes(`scope=${item.scopeId}`)) {
+      if (
+        !fence.includes(String(item.id)) &&
+        !fence.includes(sanitizeRecallFenceAttribute(String(item.id)))
+      ) {
+        missing.push("id");
+      }
+      if (
+        requireScope &&
+        !fence.includes(`scope=${item.scopeId}`) &&
+        !fence.includes(`scope=${sanitizeRecallFenceAttribute(String(item.scopeId))}`)
+      ) {
         missing.push("scope");
       }
-      if (!fence.includes(String(item.content))) missing.push("content");
+      if (
+        !fence.includes(String(item.content)) &&
+        !fence.includes(escapeRecallFenceDelimiters(String(item.content)))
+      ) {
+        missing.push("content");
+      }
       if (Array.isArray(item.neighbors)) {
         for (const neighbor of item.neighbors) {
           const neighborId = String(neighbor?.id ?? "");
@@ -409,6 +499,24 @@ export function verifyFinalizedResponseConsistency(
     });
   }
 
+  if (
+    typeof options?.maxTokens === "number" &&
+    Number.isFinite(options.maxTokens) &&
+    options.maxTokens >= 0
+  ) {
+    const combined = measureP74CombinedVisibleTokens(
+      fence,
+      items,
+      response,
+      explanation,
+    );
+    if (combined > options.maxTokens) {
+      issues.push({
+        code: "budget_exceeded",
+        detail: `combined agent-visible tokens ${combined} exceed maxTokens ${options.maxTokens}`,
+      });
+    }
+  }
   // 5. stats.abstained agreement.
   const expectedAbstained = itemCount === 0;
   if (stats?.abstained !== expectedAbstained) {
@@ -578,7 +686,7 @@ export function verifyFinalizedResponseConsistency(
     }
   }
 
-  const fencedBytes = UTF8_ENCODER.encode(fence).length;
+  const fencedBytes = encodeUtf8(fence).length;
   return {
     schema: P74_UNIFIED_FINALIZER_SCHEMA,
     route,
@@ -640,29 +748,23 @@ function verifiedCitationSpans(
   return merged;
 }
 
-function isHighSurrogate(code: number): boolean {
-  return code >= 0xd800 && code <= 0xdbff;
-}
-function isLowSurrogate(code: number): boolean {
-  return code >= 0xdc00 && code <= 0xdfff;
-}
 function splitsSurrogatePair(content: string, index: number): boolean {
   return (
     index > 0 &&
     index < content.length &&
-    isHighSurrogate(content.charCodeAt(index - 1)) &&
-    isLowSurrogate(content.charCodeAt(index))
+    isUtf16HighSurrogate(content.charCodeAt(index - 1)) &&
+    isUtf16LowSurrogate(content.charCodeAt(index))
   );
 }
 function hasLoneSurrogate(text: string): boolean {
   for (let index = 0; index < text.length; index += 1) {
     const code = text.charCodeAt(index);
-    if (isHighSurrogate(code)) {
-      if (index + 1 >= text.length || !isLowSurrogate(text.charCodeAt(index + 1))) {
+    if (isUtf16HighSurrogate(code)) {
+      if (index + 1 >= text.length || !isUtf16LowSurrogate(text.charCodeAt(index + 1))) {
         return true;
       }
       index += 1;
-    } else if (isLowSurrogate(code)) {
+    } else if (isUtf16LowSurrogate(code)) {
       return true;
     }
   }
@@ -777,87 +879,976 @@ export function finalizeAnyRecallResponse(
       ? response.fencedContext
       : "",
   );
+  const rawStatus = String(
+    (response as { status?: unknown } | undefined)?.status ?? "",
+  );
+  const deriveFinalFields = (kept: readonly RecallItem[]) => {
+    const partialSupport = kept.length > 0 && rawStatus === "nothing_known";
+    const finalStatus = (
+      kept.length === 0
+        ? "nothing_known"
+        : partialSupport
+          ? "nothing_known"
+          : "ok"
+    ) as RecallResponse["status"];
 
-  const kept: RecallItem[] = [];
+    const baseExplanation = (response?.explanation ?? {}) as RecallExplanation;
+    const existingSufficiency =
+      baseExplanation.sufficiency ?? baseStats.sufficiency;
+    const query =
+      typeof baseStats.query === "string" ? baseStats.query.trim() : "";
+    const conflictVisible = kept.some(itemIsContested);
+    const statsWithAbstain = baseStats as RecallStats & {
+      abstainReason?: unknown;
+    };
+    const existingAbstentionReason =
+      typeof response?.abstentionReason === "string" &&
+      response.abstentionReason.length > 0
+        ? response.abstentionReason
+        : typeof statsWithAbstain.abstainReason === "string" &&
+            statsWithAbstain.abstainReason.length > 0
+          ? statsWithAbstain.abstainReason
+          : undefined;
+    const knownCarriedReason =
+      existingAbstentionReason !== undefined &&
+      [
+        "empty_query",
+        "empty_evidence",
+        "missing_entity_anchor",
+        "near_homonym_mismatch",
+        "insufficient_premise_support",
+        "ambiguous_query",
+        "conflict_underpacked",
+        "requested_property",
+      ].includes(existingAbstentionReason)
+        ? (existingAbstentionReason as PackedSufficiencyDiagnostic["reason"])
+        : undefined;
+
+    let applied = true;
+    let outcome: PackedSufficiencyDiagnostic["outcome"] = "sufficient";
+    let reason: PackedSufficiencyDiagnostic["reason"] | undefined;
+    if (query.length === 0) {
+      applied = false;
+      outcome = "skipped";
+      reason = "empty_query";
+    } else if (kept.length === 0) {
+      applied = existingSufficiency?.applied !== false;
+      if (existingSufficiency?.reason !== undefined) {
+        outcome = existingSufficiency.outcome ?? "insufficient";
+        reason = existingSufficiency.reason;
+      } else if (knownCarriedReason !== undefined) {
+        outcome =
+          knownCarriedReason === "conflict_underpacked"
+            ? "abstained"
+            : "insufficient";
+        reason = knownCarriedReason;
+      } else {
+        outcome = "insufficient";
+        reason = "empty_evidence";
+      }
+    } else if (partialSupport) {
+      applied = true;
+      outcome = "insufficient";
+      reason =
+        existingSufficiency?.reason ??
+        (response?.abstentionReason as
+          | PackedSufficiencyDiagnostic["reason"]
+          | undefined) ??
+        "insufficient_premise_support";
+    } else if (
+      (existingSufficiency?.outcome === "insufficient" ||
+        existingSufficiency?.outcome === "abstained") &&
+      finalStatus !== "ok"
+    ) {
+      applied = existingSufficiency.applied === true;
+      outcome = "insufficient";
+      reason = existingSufficiency.reason ?? "insufficient_premise_support";
+    } else {
+      applied = true;
+      outcome = "sufficient";
+      reason = undefined;
+    }
+
+    const sufficiency: PackedSufficiencyDiagnostic = {
+      ...(existingSufficiency ?? {}),
+      rule: "packed_sufficiency",
+      applied,
+      outcome,
+      ...(reason !== undefined ? { reason } : {}),
+      crossLingual: existingSufficiency?.crossLingual === true,
+      conflictVisible,
+      anchorsFound:
+        typeof existingSufficiency?.anchorsFound === "number"
+          ? existingSufficiency.anchorsFound
+          : 0,
+      anchorsMatched:
+        typeof existingSufficiency?.anchorsMatched === "number"
+          ? existingSufficiency.anchorsMatched
+          : 0,
+      propertyTerms:
+        typeof existingSufficiency?.propertyTerms === "number"
+          ? existingSufficiency.propertyTerms
+          : 0,
+      propertyTermsMatched:
+        typeof existingSufficiency?.propertyTermsMatched === "number"
+          ? existingSufficiency.propertyTermsMatched
+          : 0,
+      itemCount: kept.length,
+    };
+    if (reason === undefined) delete sufficiency.reason;
+
+    const baseDefaultSufficiency =
+      response?.defaultSufficiency ??
+      baseExplanation.defaultSufficiency ??
+      baseStats.defaultSufficiency;
+    const defaultSufficiency =
+      baseDefaultSufficiency !== undefined
+        ? {
+            ...baseDefaultSufficiency,
+            itemCount: kept.length,
+            conflictVisible,
+          }
+        : undefined;
+
+    const existingQfsrDecision = baseExplanation.qfsrDecision;
+    let qfsrDecision: QfsrDecision | undefined = existingQfsrDecision;
+    let qfsrClarification: AmbiguousQueryClarification | undefined;
+    if (qfsrDecision === undefined && response?.explanation !== undefined) {
+      const defaultRecord = baseDefaultSufficiency as
+        | { outcome?: unknown; reasonCode?: unknown }
+        | undefined;
+      const defaultAbstainReason =
+        defaultRecord?.outcome === "abstain" &&
+        typeof defaultRecord.reasonCode === "string"
+          ? defaultRecord.reasonCode
+          : undefined;
+      const existingClarification =
+        response?.clarificationNeeded ?? baseExplanation.clarificationNeeded;
+      const evaluation = evaluateQuestionConditionedSufficiencyForRecall({
+        query,
+        items: kept,
+        candidatePool: sourceItems,
+        conflictVisible:
+          kept.some(itemIsContested) &&
+          baseExplanation.sufficiency?.conflictVisible !== false,
+        abstained: finalStatus === "nothing_known",
+        ...(finalStatus === "nothing_known" &&
+        (existingAbstentionReason ?? sufficiency.reason) !== undefined
+          ? {
+              alreadyAbstainedReason:
+                existingAbstentionReason ?? sufficiency.reason,
+            }
+          : {}),
+        ...(sufficiency.reason !== undefined
+          ? { packedInsufficientReason: sufficiency.reason }
+          : {}),
+        ...(finalStatus === "nothing_known" && defaultAbstainReason !== undefined
+          ? { defaultInsufficientReason: defaultAbstainReason }
+          : {}),
+        ...(existingClarification !== undefined
+          ? { clarificationNeeded: existingClarification }
+          : {}),
+        ...(options.hiddenSubjects !== undefined
+          ? { hiddenSubjects: options.hiddenSubjects }
+          : {}),
+        ...(options.requiredFacets !== undefined
+          ? { requiredFacets: options.requiredFacets }
+          : {}),
+        ...(options.asOfValidMs !== undefined
+          ? { asOfValidMs: options.asOfValidMs }
+          : {}),
+        ...(options.asOfRecordedMs !== undefined
+          ? { asOfRecordedMs: options.asOfRecordedMs }
+          : {}),
+        ...(options.requestedSubject !== undefined
+          ? { requestedSubject: options.requestedSubject }
+          : {}),
+        ...(options.requiresAuthority !== undefined
+          ? { requiresAuthority: options.requiresAuthority }
+          : {}),
+        entityClarificationsOnly: true,
+        maxTokens: effectiveBudget,
+      });
+      qfsrDecision = evaluation.decision;
+      qfsrClarification = evaluation.clarificationNeeded;
+    }
+
+    const { defaultSufficiency: _explanationDefault, ...explanationRest } =
+      baseExplanation;
+    const explanation: RecallExplanation = {
+      ...explanationRest,
+      sufficiency,
+      ...(qfsrDecision !== undefined ? { qfsrDecision } : {}),
+      ...(defaultSufficiency !== undefined
+        ? { defaultSufficiency }
+        : {}),
+    };
+    const minimalExplanation: RecallExplanation = {
+      ...explanationRest,
+      sufficiency,
+    };
+    delete minimalExplanation.qfsrDecision;
+    delete minimalExplanation.defaultSufficiency;
+    delete (minimalExplanation as RecallExplanation & { stageTrace?: unknown })
+      .stageTrace;
+
+    return {
+      finalStatus,
+      sufficiency,
+      defaultSufficiency,
+      explanation,
+      minimalExplanation,
+      qfsrDecision,
+      qfsrClarification,
+      existingQfsrDecision,
+      existingAbstentionReason,
+    };
+  };
+
+  const revisionCache = new WeakMap<object, string>();
+  const revisionOf = (item: RecallItem): string => {
+    const key = item as unknown as object;
+    const cached = revisionCache.get(key);
+    if (cached !== undefined) return cached;
+    const revision = JSON.stringify(item);
+    revisionCache.set(key, revision);
+    return revision;
+  };
+  const derivedMemo = createPrefixDerivedMemo<
+    RecallItem,
+    ReturnType<typeof deriveFinalFields>
+  >(revisionOf);
+  const cachedDeriveFinalFields = (
+    kept: readonly RecallItem[],
+  ): ReturnType<typeof deriveFinalFields> =>
+    derivedMemo.deriveFor(kept, (items) => deriveFinalFields(items)).derived;
+
+  const normalizedSourceItems: RecallItem[] = [];
   const seenIdentities = new Set<string>();
   for (const sourceItem of sourceItems) {
     if (sourceItem === null || typeof sourceItem !== "object") continue;
     const identity = `${String(sourceItem.type)}:${String(sourceItem.id)}`;
     if (seenIdentities.has(identity)) continue;
-    if (kept.length >= normalizedK) break;
-    const normalized: RecallItem = {
-      ...sourceItem,
+    seenIdentities.add(identity);
+    normalizedSourceItems.push({ ...sourceItem, instruction: false });
+  }
+  const sourceGroups = partitionConflictGroups(
+    normalizedSourceItems,
+    conflictGroupPackingKey,
+  );
+
+  type PackingOmission = {
+    kind: string;
+    ids: string[];
+    reason: string;
+    missingFacet?: string;
+  };
+
+  const resolveCandidateShape = (
+    keptCandidate: readonly RecallItem[],
+    mode: ExplanationMode,
+    fence: string,
+  ): {
+    items: RecallItem[];
+    fence: string;
+    rawExplanation: RecallExplanation | undefined;
+    explanation: RecallExplanation | undefined;
+  } => {
+    const derived = cachedDeriveFinalFields(keptCandidate);
+    const rawExplanation =
+      mode === "full"
+        ? derived.explanation
+        : mode === "minimal"
+          ? derived.minimalExplanation
+          : undefined;
+    const needsQfsrApply =
+      derived.qfsrDecision !== undefined &&
+      (derived.existingQfsrDecision === undefined ||
+        rawExplanation?.qfsrDecision === undefined);
+    if (!needsQfsrApply) {
+      return {
+        items: [...keptCandidate],
+        fence,
+        rawExplanation,
+        explanation: mode === "none" ? undefined : rawExplanation,
+      };
+    }
+    const shell: RecallResponse = {
+      status: derived.finalStatus,
+      items: [...keptCandidate],
+      watchDeltas: Array.isArray(response?.watchDeltas)
+        ? response.watchDeltas
+        : [],
+      fencedContext: fence,
+      stats: baseStats,
       instruction: false,
+      ...(rawExplanation !== undefined ? { explanation: rawExplanation } : {}),
+      ...(mode === "full" && derived.defaultSufficiency !== undefined
+        ? { defaultSufficiency: derived.defaultSufficiency }
+        : {}),
     };
-    let candidate = [...kept, normalized];
-    let candidateFence = renderAuthoritativeFence(
-      candidate,
+    const applied = applyQfsrDecisionToRecallResponse(
+      shell,
+      derived.qfsrDecision!,
+      derived.qfsrClarification,
+    );
+    return {
+      items: applied.items,
+      fence: applied.fencedContext,
+      rawExplanation,
+      explanation: mode === "none" ? undefined : applied.explanation,
+    };
+  };
+  const resolveFitShape = (
+    keptCandidate: readonly RecallItem[],
+    mode: ExplanationMode,
+    fence: string,
+  ): {
+    items: RecallItem[];
+    fence: string;
+    rawExplanation: RecallExplanation | undefined;
+    explanation: RecallExplanation | undefined;
+  } => {
+    if (mode === "none") {
+      return {
+        items: [...keptCandidate],
+        fence,
+        rawExplanation: undefined,
+        explanation: undefined,
+      };
+    }
+    return resolveCandidateShape(keptCandidate, mode, fence);
+  };
+  const measureCandidateShape = (shape: {
+    items: RecallItem[];
+    fence: string;
+    explanation: RecallExplanation | undefined;
+  }): number =>
+    measureP74CombinedVisibleTokens(
+      shape.fence,
+      shape.items,
+      response,
+      shape.explanation,
+    );
+
+  const lowerWitnessBooleans = (value: unknown): unknown => {
+    if (Array.isArray(value)) return value.map(lowerWitnessBooleans);
+    if (value !== null && typeof value === "object") {
+      const out: Record<string, unknown> = {};
+      for (const [key, entry] of Object.entries(value as Record<string, unknown>)) {
+        out[key] = lowerWitnessBooleans(entry);
+      }
+      return out;
+    }
+    if (typeof value === "boolean") return false;
+    return value;
+  };
+  const isRecordUnknown = (value: unknown): value is Record<string, unknown> =>
+    value !== null && typeof value === "object" && !Array.isArray(value);
+  const clarificationPossibleForQuery = (query: string): boolean => {
+    const raw = String(query ?? "");
+    const trimmed = raw.replace(/\s+/gu, " ").trim();
+    if (trimmed.length === 0) return false;
+    if (/\d/u.test(trimmed)) return false;
+    if (/[_/.-]/u.test(trimmed)) return false;
+    if (/\p{Lu}{2,}\d/u.test(trimmed)) return false;
+    const normalized = trimmed.normalize("NFKC").toLowerCase();
+    const words = normalized.match(/[\p{L}\p{N}]+/gu) ?? [];
+    const stems = new Set<string>();
+    for (const word of words) {
+      if (word.length < 2 && !/\d/u.test(word)) continue;
+      if (isRetrievalStopword(word)) continue;
+      const stem = retrievalStem(word);
+      stems.add(stem.length > 0 ? stem : word);
+    }
+    return stems.size <= 4;
+  };
+  const baseSufficiencyWitness = (
+    existingSufficiency: PackedSufficiencyDiagnostic | undefined,
+  ): Record<string, unknown> => {
+    const reasonWitness =
+      typeof existingSufficiency?.reason === "string" &&
+      existingSufficiency.reason.length > "insufficient_premise_support".length
+        ? existingSufficiency.reason
+        : "insufficient_premise_support";
+    return {
+      ...(lowerWitnessBooleans(existingSufficiency ?? {}) as Record<string, unknown>),
+      rule: "packed_sufficiency",
+      applied: false,
+      outcome: "insufficient",
+      reason: reasonWitness,
+      crossLingual: false,
+      conflictVisible: false,
+      anchorsFound:
+        typeof existingSufficiency?.anchorsFound === "number"
+          ? existingSufficiency.anchorsFound
+          : 0,
+      anchorsMatched:
+        typeof existingSufficiency?.anchorsMatched === "number"
+          ? existingSufficiency.anchorsMatched
+          : 0,
+      propertyTerms:
+        typeof existingSufficiency?.propertyTerms === "number"
+          ? existingSufficiency.propertyTerms
+          : 0,
+      propertyTermsMatched:
+        typeof existingSufficiency?.propertyTermsMatched === "number"
+          ? existingSufficiency.propertyTermsMatched
+          : 0,
+      itemCount: normalizedK,
+    };
+  };
+  const explanationCapCache = new Map<ExplanationMode, number>();
+  const explanationCapForConstant = (mode: ExplanationMode): number => {
+    const cached = explanationCapCache.get(mode);
+    if (cached !== undefined) return cached;
+    let cap = 0;
+    if (mode !== "none") {
+      const baseExplanation = response?.explanation as
+        | RecallExplanation
+        | undefined;
+      const existingSufficiency =
+        baseExplanation?.sufficiency ??
+        (baseStats.sufficiency as PackedSufficiencyDiagnostic | undefined);
+      const baseDefault =
+        response?.defaultSufficiency ??
+        baseExplanation?.defaultSufficiency ??
+        baseStats.defaultSufficiency;
+      const defaultWitness =
+        baseDefault !== undefined
+          ? {
+              ...(lowerWitnessBooleans(baseDefault) as Record<string, unknown>),
+              itemCount: normalizedK,
+              conflictVisible: false,
+            }
+          : undefined;
+      if (baseExplanation === undefined) {
+        const witness: Record<string, unknown> = {
+          sufficiency: baseSufficiencyWitness(existingSufficiency),
+        };
+        if (mode === "full" && defaultWitness !== undefined) {
+          witness["defaultSufficiency"] = defaultWitness;
+        }
+        cap = measureExplanationWitnessTokens(witness, p74TokenCodec) + 16;
+      } else if (baseExplanation.qfsrDecision !== undefined) {
+        const witness = lowerWitnessBooleans(
+          baseExplanation,
+        ) as Record<string, unknown>;
+        delete witness["defaultSufficiency"];
+        witness["sufficiency"] = baseSufficiencyWitness(existingSufficiency);
+        if (defaultWitness !== undefined) {
+          witness["defaultSufficiency"] = defaultWitness;
+        }
+        cap = measureExplanationWitnessTokens(witness, p74TokenCodec) + 16;
+      } else {
+        cap = Number.POSITIVE_INFINITY;
+      }
+    }
+    explanationCapCache.set(mode, cap);
+    return cap;
+  };
+  const prefixCapCache = new Map<string, number>();
+  const explanationCapForPrefix = (
+    mode: ExplanationMode,
+    prefixItems: readonly RecallItem[],
+  ): number => {
+    if (mode === "none") return 0;
+    const baseExplanation = response?.explanation as
+      | RecallExplanation
+      | undefined;
+    if (
+      baseExplanation === undefined ||
+      baseExplanation.qfsrDecision !== undefined
+    ) {
+      return explanationCapForConstant(mode);
+    }
+    const hasExistingClarification =
+      (Array.isArray(response?.clarificationNeeded?.candidateInterpretations) &&
+        response.clarificationNeeded.candidateInterpretations.length >= 2) ||
+      (Array.isArray(baseExplanation.clarificationNeeded?.candidateInterpretations) &&
+        baseExplanation.clarificationNeeded.candidateInterpretations.length >= 2);
+    if (
+      hasExistingClarification ||
+      clarificationPossibleForQuery(
+        typeof baseStats.query === "string" ? baseStats.query : "",
+      )
+    ) {
+      return Number.POSITIVE_INFINITY;
+    }
+    const queryText = String(baseStats.query ?? "");
+    const cacheKey =
+      mode +
+      "\u0001" +
+      prefixItems
+        .map(
+          (item) =>
+            `${item.id}\u0002${item.content}\u0002${item.claimKey ?? ""}`,
+        )
+        .join("\u0001");
+    const cached = prefixCapCache.get(cacheKey);
+    if (cached !== undefined) return cached;
+
+    const existingSufficiency =
+      baseExplanation.sufficiency ??
+      (baseStats.sufficiency as PackedSufficiencyDiagnostic | undefined);
+    const baseDefault =
+      response?.defaultSufficiency ??
+      baseExplanation.defaultSufficiency ??
+      baseStats.defaultSufficiency;
+    const ids = prefixItems.map((item) => String(item.id));
+    const memberKeys = prefixItems.map((item) =>
+      typeof item.claimKey === "string" && item.claimKey.trim().length > 0
+        ? item.claimKey
+        : String(item.id),
+    );
+    const contents = prefixItems.map((item) => String(item.content ?? ""));
+    const idList = ids.length > 0 ? ids : ["p"];
+    const contentList = contents.length > 0 ? contents : ["p"];
+    const bitemporalSpans = prefixItems.map((item) => ({
+      id: String(item.id),
+      text: "",
+      validFromMs: -9007199254740991,
+      validUntilMs: null,
+      recordedAtMs: 9007199254740991,
+    }));
+    const reasonWitness =
+      typeof existingSufficiency?.reason === "string" &&
+      existingSufficiency.reason.length > "insufficient_premise_support".length
+        ? existingSufficiency.reason
+        : "insufficient_premise_support";
+    const qfsrWitness: Record<string, unknown> = {
+      schema: "cortex/p76-qfsr-router@1",
+      route: "conflict",
+      recallStatus: "nothing_known",
+      abstentionReason: reasonWitness,
+      strictEmpty: false,
+      clarificationQuestion: null,
+      clarificationOptions: [],
+      conflictPreserved: false,
+      conflictUnderpacked: false,
+      missingFacets: [
+        "conflict_counter_side",
+        reasonWitness,
+        ...(options.requiredFacets ?? []).map((facet) => `missing_facet:${facet}`),
+      ],
+      proofTokenCost: 999999999999999,
+      facetDiagnostics: {
+        subjectBinding: {
+          schema: "cortex/p76-subject-binding@1",
+          bound: false,
+          matchedCandidateIds: idList,
+          rejectedNearNameIds: ["p"],
+          rejectedOutOfScopeIds: ["p"],
+          reason: "near_name_mismatch",
+        },
+        requestedFact: {
+          spec: {
+            attribute: queryText,
+            requiredTerms: [queryText],
+            polarity: "negative",
+            answerType: "string",
+          },
+          coverage: {
+            schema: "cortex/p76-requested-fact@1",
+            satisfied: false,
+            matchedSpanIds: idList,
+            explicitNegativeMatched: false,
+            missingTerms: [queryText],
+            reason: "missing_requested_property",
+          },
+        },
+        countCompleteness: {
+          schema: "cortex/p76-count-completeness@1",
+          complete: false,
+          uniqueMemberCount: 999999,
+          uniqueMembers: memberKeys.length > 0 ? memberKeys : ["p"],
+          distinctSessionCount: 999999,
+          rawSpanCount: 999999,
+          expectedDenominator: null,
+          missingCount: 999999,
+          reason: "incomplete_set_coverage",
+        },
+        bitemporal: {
+          schema: "cortex/p76-bitemporal-sufficiency@1",
+          applicable: bitemporalSpans,
+          rejectedFutureValidIds: [],
+          rejectedExpiredIds: [],
+          rejectedUnrecordedIds: [],
+          reason: "expired_or_unrecorded",
+        },
+        authority: {
+          schema: "cortex/p76-authority-sufficiency@1",
+          status: "conflicting_authority",
+          authoritativeIds: idList,
+          conflictingValues: contentList,
+          topicalOnlyIds: ["p"],
+          reason: "conflicting_authority",
+        },
+        clarification: {
+          schema: "cortex/p76-clarification-policy@1",
+          route: "abstain",
+          question: null,
+          options: [],
+          leakedHiddenSubject: false,
+          reason: "no_evidence_abstain",
+        },
+        flags: {
+          subjectBound: false,
+          factSatisfied: false,
+          countComplete: false,
+          bitemporalApplicable: false,
+          authorityStatus: "conflicting_authority",
+        },
+      },
+    };
+    const witness = lowerWitnessBooleans(
+      baseExplanation,
+    ) as Record<string, unknown>;
+    delete witness["defaultSufficiency"];
+    witness["sufficiency"] = baseSufficiencyWitness(existingSufficiency);
+    if (baseDefault !== undefined) {
+      witness["defaultSufficiency"] = {
+        ...(lowerWitnessBooleans(baseDefault) as Record<string, unknown>),
+        itemCount: normalizedK,
+        conflictVisible: false,
+      };
+    } else if (mode === "full") {
+      // absent defaultSufficiency is covered as well
+    }
+    witness["qfsrDecision"] = qfsrWitness;
+    const cap = measureExplanationWitnessTokens(witness, p74TokenCodec) + 16;
+    prefixCapCache.set(cacheKey, cap);
+    return cap;
+  };
+
+  const p74Layout = {
+    emptyFenceTokens: 0,
+    nonEmptyWrapperBytes:
+      encodeUtf8(RECALL_DATA_FENCE_OPEN).length +
+      encodeUtf8(RECALL_DATA_FENCE_CLOSE).length +
+      2,
+    separatorBytes: 1,
+    escapedEntriesForItem: (item: RecallItem): readonly string[] => {
+      const entries: string[] = [
+        escapeRecallFenceDelimiters(
+          renderItemLine(item, multiScope, preserveSourceAttributes),
+        ),
+      ];
+      const neighborLines = itemNeighborLines(
+        item,
+        multiScope,
+        rawNeighborLines,
+      );
+      for (const line of neighborLines) {
+        entries.push(escapeRecallFenceDelimiters(line));
+      }
+      return entries;
+    },
+  };
+  const p74Ledger = createPrefixFenceLedger(p74Layout, p74TokenCodec);
+  const constantSurcharge = measureP74CombinedVisibleTokens(
+    "",
+    [],
+    response,
+    undefined,
+  );
+
+  const runFit = (
+    mode: ExplanationMode,
+    allowTrim: boolean = options.trimItemContentToBudget === true,
+  ): {
+    kept: RecallItem[];
+    packingOmissions: PackingOmission[];
+    trimmedIds: Set<string>;
+  } => {
+    const keptLocal: RecallItem[] = [];
+    const omissions: PackingOmission[] = [];
+    const trimmedIds = new Set<string>();
+    let ledgerState: PrefixFenceLedgerState = p74Ledger.empty();
+    let alternativeUpper = 0;
+    const recomputeBounds = (items: readonly RecallItem[]): void => {
+      ledgerState = p74Ledger.append(p74Ledger.empty(), items);
+      alternativeUpper = 0;
+      for (const item of items) {
+        alternativeUpper += alternativeTokensForItem(item, p74TokenCodec);
+      }
+    };
+
+    for (const group of sourceGroups) {
+      if (keptLocal.length >= normalizedK) break;
+      if (keptLocal.length + group.items.length > normalizedK) {
+        omissions.push({
+          kind: group.key !== undefined ? "conflict_group" : "decisive_group",
+          ids: group.items.map((item) => item.id),
+          reason: "k_limit_omitted",
+          missingFacet:
+            group.key !== undefined ? "conflict_counter_side" : "k_limit",
+        });
+        break;
+      }
+      const nextLedger = p74Ledger.append(ledgerState, group.items);
+      let groupAlternativeUpper = 0;
+      for (const item of group.items) {
+        groupAlternativeUpper += alternativeTokensForItem(item, p74TokenCodec);
+      }
+      const nextAlternativeUpper = alternativeUpper + groupAlternativeUpper;
+      const candidateItemsForCap = [...keptLocal, ...group.items];
+      const explanationCap = explanationCapForPrefix(
+        mode,
+        candidateItemsForCap,
+      );
+      const upperBound = Number.isFinite(explanationCap)
+        ? p74Ledger.tokens(nextLedger) +
+          nextAlternativeUpper +
+          constantSurcharge +
+          explanationCap
+        : Number.POSITIVE_INFINITY;
+      if (combinedBudgetFits(upperBound, effectiveBudget)) {
+        keptLocal.push(...group.items);
+        ledgerState = nextLedger;
+        alternativeUpper = nextAlternativeUpper;
+        continue;
+      }
+      let candidate = [...keptLocal, ...group.items];
+      let candidateFence = renderAuthoritativeFence(
+        candidate,
+        multiScope,
+        preserveSourceAttributes,
+        rawNeighborLines,
+      );
+      let candidateShape = resolveFitShape(candidate, mode, candidateFence);
+      let candidateCombined = measureCandidateShape(candidateShape);
+      const shapeExceedsBudget = (): boolean =>
+        candidateCombined > effectiveBudget ||
+        (candidateShape.items.length === 0 &&
+          candidate.length > 0 &&
+          countFenceTokens(candidateFence) > effectiveBudget);
+      if (shapeExceedsBudget() && allowTrim) {
+        let guarded = 0;
+        while (shapeExceedsBudget() && guarded < 512) {
+          guarded += 1;
+          let longestIndex = -1;
+          let longestLength = 0;
+          for (let index = 0; index < candidate.length; index += 1) {
+            const item = candidate[index]!;
+            const content = String(item.content ?? "");
+            const spans = verifiedCitationSpans(item, content);
+            if (spans.length === 0 && options.requiredFacets !== undefined) continue;
+            const minimumLength =
+              spans.length > 0
+                ? spans[spans.length - 1]!.end - spans[0]!.start
+                : 0;
+            if (content.length > minimumLength && content.length > longestLength) {
+              longestLength = content.length;
+              longestIndex = index;
+            }
+          }
+          if (longestIndex < 0) break;
+          const current = candidate[longestIndex]!;
+          const overTokens = candidateCombined - effectiveBudget;
+          const contentBytes = encodeUtf8(current.content).length;
+          const bytesPerChar = Math.max(
+            1,
+            contentBytes / Math.max(1, current.content.length),
+          );
+          const neededCutChars = Math.ceil((overTokens * 4) / bytesPerChar);
+          const cutChars = Math.min(
+            Math.max(1, neededCutChars),
+            Math.max(1, Math.ceil(current.content.length / 2)),
+          );
+          const nextContent = trimContentPreservingQuotes(
+            current,
+            current.content,
+            current.content.length - cutChars,
+          );
+          if (
+            nextContent === null ||
+            nextContent === current.content ||
+            nextContent.length === 0
+          ) {
+            break;
+          }
+          const nextCandidate = [...candidate];
+          nextCandidate[longestIndex] = { ...current, content: nextContent };
+          candidate = nextCandidate;
+          trimmedIds.add(current.id);
+          candidateFence = renderAuthoritativeFence(
+            candidate,
+            multiScope,
+            preserveSourceAttributes,
+            rawNeighborLines,
+          );
+          candidateShape = resolveFitShape(candidate, mode, candidateFence);
+          candidateCombined = measureCandidateShape(candidateShape);
+        }
+        if (shapeExceedsBudget()) {
+          omissions.push({
+            kind: group.key !== undefined ? "conflict_group" : "decisive_group",
+            ids: group.items.map((item) => item.id),
+            reason: "budget_insufficient_omitted",
+            missingFacet: group.key !== undefined
+              ? "conflict_counter_side"
+              : options.requiredFacets?.[0] !== undefined
+                ? `missing_facet:${options.requiredFacets[0]}`
+                : "budget_insufficient",
+          });
+          break;
+        }
+        keptLocal.splice(0, keptLocal.length, ...candidate);
+        recomputeBounds(keptLocal);
+        continue;
+      }
+      if (shapeExceedsBudget()) {
+        omissions.push({
+          kind: group.key !== undefined ? "conflict_group" : "decisive_group",
+          ids: group.items.map((item) => item.id),
+          reason: "budget_insufficient_omitted",
+          missingFacet: group.key !== undefined
+            ? "conflict_counter_side"
+            : options.requiredFacets?.[0] !== undefined
+              ? `missing_facet:${options.requiredFacets[0]}`
+              : "budget_insufficient",
+        });
+        break;
+      }
+      keptLocal.push(...group.items);
+      ledgerState = nextLedger;
+      alternativeUpper = nextAlternativeUpper;
+    }
+    return { kept: keptLocal, packingOmissions: omissions, trimmedIds };
+  };
+
+  type ModeCandidate = {
+    mode: ExplanationMode;
+    kept: RecallItem[];
+    packingOmissions: PackingOmission[];
+    fields: ReturnType<typeof deriveFinalFields>;
+    rawExplanation: RecallExplanation | undefined;
+    shape: {
+      items: RecallItem[];
+      fence: string;
+      rawExplanation: RecallExplanation | undefined;
+      explanation: RecallExplanation | undefined;
+    };
+    explanation: RecallExplanation | undefined;
+    combined: number;
+    trimmedIds: Set<string>;
+  };
+  const buildCandidate = (mode: ExplanationMode): ModeCandidate => {
+    const fit = runFit(mode);
+    const fields = cachedDeriveFinalFields(fit.kept);
+    const rawExplanation =
+      mode === "full"
+        ? fields.explanation
+        : mode === "minimal"
+          ? fields.minimalExplanation
+          : undefined;
+    const fence = renderAuthoritativeFence(
+      fit.kept,
       multiScope,
       preserveSourceAttributes,
       rawNeighborLines,
     );
-    if (
-      countFenceTokens(candidateFence) > effectiveBudget &&
-      options.trimItemContentToBudget === true
-    ) {
-      // Trim longest content tails first so the exact fence fits and earlier
-      // items survive intact as far as possible.
-      let guarded = 0;
-      while (
-        countFenceTokens(candidateFence) > effectiveBudget &&
-        guarded < 64
-      ) {
-        guarded += 1;
-        let longestIndex = -1;
-        let longestLength = 0;
-        for (let index = 0; index < candidate.length; index += 1) {
-          const item = candidate[index]!;
-          const content = String(item.content ?? "");
-          const spans = verifiedCitationSpans(item, content);
-          const minimumLength =
-            spans.length > 0
-              ? spans[spans.length - 1]!.end - spans[0]!.start
-              : 0;
-          // Only choose a span whose content can still shrink without cutting
-          // a verified citation quote.
-          if (content.length > minimumLength && content.length > longestLength) {
-            longestLength = content.length;
-            longestIndex = index;
+    const shape = resolveCandidateShape(fit.kept, mode, fence);
+    const combined = measureCandidateShape(shape);
+    return {
+      mode,
+      kept: fit.kept,
+      packingOmissions: fit.packingOmissions,
+      fields,
+      rawExplanation,
+      shape,
+      explanation: shape.explanation,
+      combined,
+      trimmedIds: fit.trimmedIds,
+    };
+  };
+  const baseDefaultForMode = response?.defaultSufficiency ??
+    (response?.explanation as RecallExplanation | undefined)?.defaultSufficiency ??
+    baseStats.defaultSufficiency;
+  const noneShortcutMode: ExplanationMode = "none";
+  let shortcutCandidate: ModeCandidate | undefined;
+  if (
+    options.trimItemContentToBudget === true &&
+    options.requiredFacets === undefined &&
+    baseDefaultForMode === undefined
+  ) {
+    const allowedCount = planAtomicConflictPrefix(
+      sourceGroups,
+      normalizedK,
+    ).withinK.length;
+    const noneUntrimmed = runFit("none", false);
+    const noneCoversAll =
+      noneUntrimmed.kept.length === allowedCount &&
+      !noneUntrimmed.packingOmissions.some(
+        (entry) => entry.reason === "budget_insufficient_omitted",
+      );
+    if (noneCoversAll && allowedCount > 0) {
+      const fullUntrimmed = runFit("full", false);
+      const fullBudgetFailure = fullUntrimmed.packingOmissions.some(
+        (entry) => entry.reason === "budget_insufficient_omitted",
+      );
+      if (fullBudgetFailure) {
+        const keptIds = new Set(fullUntrimmed.kept.map((item) => item.id));
+        const nextGroup = sourceGroups.find((group) =>
+          group.items.some((item) => !keptIds.has(item.id)),
+        );
+        const trimmable =
+          nextGroup?.items.some((item) => {
+            const content = String(item.content ?? "");
+            const spans = verifiedCitationSpans(item, content);
+            const minimumLength =
+              spans.length > 0
+                ? spans[spans.length - 1]!.end - spans[0]!.start
+                : 0;
+            return content.length > minimumLength;
+          }) ?? false;
+        if (trimmable) {
+          const candidate = buildCandidate(noneShortcutMode);
+          if (
+            candidate.kept.length === allowedCount &&
+            candidate.shape.items.length === candidate.kept.length &&
+            candidate.combined <= effectiveBudget
+          ) {
+            shortcutCandidate = candidate;
           }
         }
-        if (longestIndex < 0) break;
-        const current = candidate[longestIndex]!;
-        const overTokens =
-          countFenceTokens(candidateFence) - effectiveBudget;
-        const cutChars = Math.min(
-          current.content.length,
-          Math.max(1, overTokens * 4),
-        );
-        const nextContent = trimContentPreservingQuotes(
-          current,
-          current.content,
-          current.content.length - cutChars,
-        );
-        if (nextContent === null || nextContent === current.content) break;
-        candidate = candidate.map((item, index) =>
-          index === longestIndex ? { ...item, content: nextContent } : item,
-        );
-        candidateFence = renderAuthoritativeFence(
-          candidate,
-          multiScope,
-          preserveSourceAttributes,
-          rawNeighborLines,
-        );
       }
-      if (countFenceTokens(candidateFence) > effectiveBudget) break;
-      kept.splice(0, kept.length, ...candidate);
-      seenIdentities.add(identity);
-      continue;
     }
-    if (countFenceTokens(candidateFence) > effectiveBudget) break;
-    seenIdentities.add(identity);
-    kept.push(normalized);
   }
+  const chosen = shortcutCandidate ??
+    selectLazyExplanationMode(
+    (mode) => buildCandidate(mode),
+    {
+      maxTokens: effectiveBudget,
+      view: (candidate) => ({
+        combinedTokens: candidate.combined,
+        keptCount: candidate.kept.length,
+        trimmedCount: candidate.trimmedIds.size,
+      }),
+      trigger: (fullView) => {
+        if (fullView.combinedTokens > effectiveBudget) return "over_budget";
+        if (
+          fullView.keptCount === 0 &&
+          (response?.explanation === undefined ||
+            options.requiredFacets === undefined)
+        ) {
+          return "empty";
+        }
+        if (
+          options.requiredFacets === undefined &&
+          fullView.keptCount > 0 &&
+          fullView.trimmedCount > 0
+        ) {
+          return "trimmed";
+        }
+        return undefined;
+      },
+      allEmptyPrefersMinimal: false,
+    },
+  );
+  const kept: RecallItem[] = chosen.kept;
+  const packingOmissions = chosen.packingOmissions;
 
   const fencedContext = renderAuthoritativeFence(
     kept,
@@ -866,209 +1857,18 @@ export function finalizeAnyRecallResponse(
     rawNeighborLines,
   );
   const usedTokens = countFenceTokens(fencedContext);
-  const rawStatus = String(
-    (response as { status?: unknown } | undefined)?.status ?? "",
-  );
-  const partialSupport = kept.length > 0 && rawStatus === "nothing_known";
-  const finalStatus = (
-    kept.length === 0
-      ? "nothing_known"
-      : partialSupport
-        ? "nothing_known"
-        : "ok"
-  ) as RecallResponse["status"];
-
-  const baseExplanation = (response?.explanation ?? {}) as RecallExplanation;
-  const existingSufficiency =
-    baseExplanation.sufficiency ?? baseStats.sufficiency;
-  const query =
-    typeof baseStats.query === "string" ? baseStats.query.trim() : "";
-  const conflictVisible = kept.some(itemIsContested);
-  const statsWithAbstain = baseStats as RecallStats & {
-    abstainReason?: unknown;
-  };
-  const existingAbstentionReason =
-    typeof response?.abstentionReason === "string" &&
-    response.abstentionReason.length > 0
-      ? response.abstentionReason
-      : typeof statsWithAbstain.abstainReason === "string" &&
-          statsWithAbstain.abstainReason.length > 0
-        ? statsWithAbstain.abstainReason
-        : undefined;
-  const knownCarriedReason =
-    existingAbstentionReason !== undefined &&
-    [
-      "empty_query",
-      "empty_evidence",
-      "missing_entity_anchor",
-      "near_homonym_mismatch",
-      "insufficient_premise_support",
-      "ambiguous_query",
-      "conflict_underpacked",
-      "requested_property",
-    ].includes(existingAbstentionReason)
-      ? (existingAbstentionReason as PackedSufficiencyDiagnostic["reason"])
-      : undefined;
-
-  let applied = true;
-  let outcome: PackedSufficiencyDiagnostic["outcome"] = "sufficient";
-  let reason: PackedSufficiencyDiagnostic["reason"] | undefined;
-  if (query.length === 0) {
-    applied = false;
-    outcome = "skipped";
-    reason = "empty_query";
-  } else if (kept.length === 0) {
-    applied = existingSufficiency?.applied !== false;
-    if (existingSufficiency?.reason !== undefined) {
-      outcome = existingSufficiency.outcome ?? "insufficient";
-      reason = existingSufficiency.reason;
-    } else if (knownCarriedReason !== undefined) {
-      outcome =
-        knownCarriedReason === "conflict_underpacked"
-          ? "abstained"
-          : "insufficient";
-      reason = knownCarriedReason;
-    } else {
-      outcome = "insufficient";
-      reason = "empty_evidence";
-    }
-  } else if (partialSupport) {
-    applied = true;
-    outcome = "insufficient";
-    reason =
-      existingSufficiency?.reason ??
-      (response?.abstentionReason as
-        | PackedSufficiencyDiagnostic["reason"]
-        | undefined) ??
-      "insufficient_premise_support";
-  } else if (
-    (existingSufficiency?.outcome === "insufficient" ||
-      existingSufficiency?.outcome === "abstained") &&
-    finalStatus !== "ok"
-  ) {
-    applied = existingSufficiency.applied === true;
-    outcome = "insufficient";
-    reason = existingSufficiency.reason ?? "insufficient_premise_support";
-  } else {
-    applied = true;
-    outcome = "sufficient";
-    reason = undefined;
-  }
-
-  const sufficiency: PackedSufficiencyDiagnostic = {
-    ...(existingSufficiency ?? {}),
-    rule: "packed_sufficiency",
-    applied,
-    outcome,
-    ...(reason !== undefined ? { reason } : {}),
-    crossLingual: existingSufficiency?.crossLingual === true,
-    conflictVisible,
-    anchorsFound:
-      typeof existingSufficiency?.anchorsFound === "number"
-        ? existingSufficiency.anchorsFound
-        : 0,
-    anchorsMatched:
-      typeof existingSufficiency?.anchorsMatched === "number"
-        ? existingSufficiency.anchorsMatched
-        : 0,
-    propertyTerms:
-      typeof existingSufficiency?.propertyTerms === "number"
-        ? existingSufficiency.propertyTerms
-        : 0,
-    propertyTermsMatched:
-      typeof existingSufficiency?.propertyTermsMatched === "number"
-        ? existingSufficiency.propertyTermsMatched
-        : 0,
-    itemCount: kept.length,
-  };
-  if (reason === undefined) delete sufficiency.reason;
-
-  const baseDefaultSufficiency =
-    response?.defaultSufficiency ??
-    baseExplanation.defaultSufficiency ??
-    baseStats.defaultSufficiency;
-  const defaultSufficiency =
-    baseDefaultSufficiency !== undefined
-      ? {
-          ...baseDefaultSufficiency,
-          itemCount: kept.length,
-          conflictVisible,
-        }
-      : undefined;
-
-  const existingQfsrDecision = baseExplanation.qfsrDecision;
-  let qfsrDecision: QfsrDecision | undefined = existingQfsrDecision;
-  let qfsrClarification: AmbiguousQueryClarification | undefined;
-  if (qfsrDecision === undefined && response?.explanation !== undefined) {
-    const defaultRecord = baseDefaultSufficiency as
-      | { outcome?: unknown; reasonCode?: unknown }
-      | undefined;
-    const defaultAbstainReason =
-      defaultRecord?.outcome === "abstain" &&
-      typeof defaultRecord.reasonCode === "string"
-        ? defaultRecord.reasonCode
-        : undefined;
-    const existingClarification =
-      response?.clarificationNeeded ?? baseExplanation.clarificationNeeded;
-    const evaluation = evaluateQuestionConditionedSufficiencyForRecall({
-      query,
-      items: kept,
-      candidatePool: sourceItems,
-      conflictVisible:
-        kept.some(itemIsContested) &&
-        baseExplanation.sufficiency?.conflictVisible !== false,
-      abstained: finalStatus === "nothing_known",
-      ...(finalStatus === "nothing_known" &&
-      (existingAbstentionReason ?? sufficiency.reason) !== undefined
-        ? {
-            alreadyAbstainedReason:
-              existingAbstentionReason ?? sufficiency.reason,
-          }
-        : {}),
-      ...(sufficiency.reason !== undefined
-        ? { packedInsufficientReason: sufficiency.reason }
-        : {}),
-      ...(finalStatus === "nothing_known" && defaultAbstainReason !== undefined
-        ? { defaultInsufficientReason: defaultAbstainReason }
-        : {}),
-      ...(existingClarification !== undefined
-        ? { clarificationNeeded: existingClarification }
-        : {}),
-      ...(options.hiddenSubjects !== undefined
-        ? { hiddenSubjects: options.hiddenSubjects }
-        : {}),
-      ...(options.requiredFacets !== undefined
-        ? { requiredFacets: options.requiredFacets }
-        : {}),
-      ...(options.asOfValidMs !== undefined
-        ? { asOfValidMs: options.asOfValidMs }
-        : {}),
-      ...(options.asOfRecordedMs !== undefined
-        ? { asOfRecordedMs: options.asOfRecordedMs }
-        : {}),
-      ...(options.requestedSubject !== undefined
-        ? { requestedSubject: options.requestedSubject }
-        : {}),
-      ...(options.requiresAuthority !== undefined
-        ? { requiresAuthority: options.requiresAuthority }
-        : {}),
-      entityClarificationsOnly: true,
-      maxTokens: effectiveBudget,
-    });
-    qfsrDecision = evaluation.decision;
-    qfsrClarification = evaluation.clarificationNeeded;
-  }
-
-  const { defaultSufficiency: _explanationDefault, ...explanationRest } =
-    baseExplanation;
-  const explanation: RecallExplanation = {
-    ...explanationRest,
+  const {
+    finalStatus,
     sufficiency,
-    ...(qfsrDecision !== undefined ? { qfsrDecision } : {}),
-    ...(defaultSufficiency !== undefined
-      ? { defaultSufficiency }
-      : {}),
-  };
+    defaultSufficiency,
+    qfsrDecision,
+    qfsrClarification,
+    existingQfsrDecision,
+    existingAbstentionReason,
+  } = chosen.fields;
+  const emittedDefaultSufficiency =
+    chosen.mode === "full" ? defaultSufficiency : undefined;
+  const explanation = chosen.rawExplanation;
 
   const {
     sufficiency: _statsSufficiency,
@@ -1078,14 +1878,26 @@ export function finalizeAnyRecallResponse(
     sufficiency?: PackedSufficiencyDiagnostic;
     defaultSufficiency?: RecallStats["defaultSufficiency"];
   };
+  const excerptedItems =
+    chosen.trimmedIds.size > 0
+      ? Math.max(
+          typeof baseStats.excerptedItems === "number"
+            ? baseStats.excerptedItems
+            : 0,
+          chosen.trimmedIds.size,
+        )
+      : baseStats.excerptedItems;
   const stats: RecallStats = {
     ...statsRest,
     k: normalizedK,
     returned: kept.length,
     abstained: kept.length === 0,
     usedTokens,
+    ...(excerptedItems !== undefined ? { excerptedItems } : {}),
     sufficiency,
-    ...(defaultSufficiency !== undefined ? { defaultSufficiency } : {}),
+    ...(emittedDefaultSufficiency !== undefined
+      ? { defaultSufficiency: emittedDefaultSufficiency }
+      : {}),
   };
 
   let abstentionReason: string | undefined;
@@ -1101,11 +1913,21 @@ export function finalizeAnyRecallResponse(
     options.route === "multi_scope" ||
     response?.scopeFacets !== undefined;
 
+  const responseWithPacking = response as RecallResponse & {
+    packing?: unknown;
+  };
+  const originalExplanation = response?.explanation as
+    | RecallExplanation
+    | undefined;
   const {
     abstentionReason: _responseAbstentionReason,
     scopeFacets: _responseScopeFacets,
+    explanation: _responseExplanation,
+    defaultSufficiency: _responseDefaultSufficiency,
+    stats: _responseStats,
+    packing: responsePacking,
     ...responseRest
-  } = response ?? {};
+  } = responseWithPacking ?? { ...(response as RecallResponse), packing: undefined };
 
   const finalizedBase: RecallResponse = {
     ...responseRest,
@@ -1119,21 +1941,101 @@ export function finalizeAnyRecallResponse(
     ...(includeScopeFacets
       ? { scopeFacets: computeScopeFacets(kept) }
       : {}),
-    explanation,
-    ...(defaultSufficiency !== undefined
-      ? { defaultSufficiency }
+    ...(explanation !== undefined ? { explanation } : {}),
+    ...(emittedDefaultSufficiency !== undefined
+      ? { defaultSufficiency: emittedDefaultSufficiency }
       : {}),
     stats,
     instruction: false,
   };
-  const finalized =
-    qfsrDecision !== undefined && existingQfsrDecision === undefined
+  let finalized =
+    qfsrDecision !== undefined &&
+    (existingQfsrDecision === undefined ||
+      (finalizedBase.explanation as RecallExplanation | undefined)
+        ?.qfsrDecision === undefined)
       ? applyQfsrDecisionToRecallResponse(
           finalizedBase,
           qfsrDecision,
           qfsrClarification,
         )
       : finalizedBase;
+  if (chosen.mode === "none" || chosen.rawExplanation === undefined) {
+    finalized = omitFinalizedExplanation(finalized);
+    if (
+      originalExplanation !== undefined &&
+      originalExplanation.qfsrDecision === undefined &&
+      finalized.items.length > 0
+    ) {
+      const {
+        defaultSufficiency: _retainedDefault,
+        ...retainedRest
+      } = originalExplanation;
+      const retainedExplanation = retainedRest as RecallExplanation;
+      const withRetained: RecallResponse = {
+        ...finalized,
+        explanation: retainedExplanation,
+      };
+      if (
+        measureP74CombinedVisibleTokens(
+          withRetained.fencedContext,
+          withRetained.items,
+          withRetained,
+          retainedExplanation,
+        ) <= effectiveBudget
+      ) {
+        finalized = withRetained;
+      }
+    }
+  }
+  const attachPacking = (candidate: RecallResponse): RecallResponse => {
+    if (packingOmissions.length === 0) {
+      if (responsePacking !== undefined) {
+        return { ...candidate, packing: responsePacking } as RecallResponse;
+      }
+      return candidate;
+    }
+    const fenceTokens = countFenceTokens(candidate.fencedContext);
+    const combinedTokens = measureP74CombinedVisibleTokens(
+      candidate.fencedContext,
+      candidate.items,
+      candidate,
+      candidate.explanation,
+    );
+    return {
+      ...candidate,
+      packing: {
+        schema: "cortex/recall-packing@1" as const,
+        tokenizer: PINNED_AGENT_TOKENIZER_ID,
+        budgetTokens: effectiveBudget,
+        usedTokens: combinedTokens,
+        fenceTokens,
+        omissions: packingOmissions.map((entry) => ({
+          kind: entry.kind,
+          ids: entry.ids,
+          reason: entry.reason,
+          ...(entry.missingFacet !== undefined
+            ? { missingFacet: entry.missingFacet }
+            : {}),
+        })),
+      },
+    } as RecallResponse;
+  };
+  finalized = attachPacking(finalized);
+  let guardedCombined = measureP74CombinedVisibleTokens(
+    finalized.fencedContext,
+    finalized.items,
+    finalized,
+    finalized.explanation,
+  );
+  if (guardedCombined > effectiveBudget && finalized.explanation !== undefined) {
+    finalized = attachPacking(omitFinalizedExplanation(finalized));
+    guardedCombined = measureP74CombinedVisibleTokens(
+      finalized.fencedContext,
+      finalized.items,
+      finalized,
+      finalized.explanation,
+    );
+  }
 
   const verifyRoute =
     options.route === "multi_scope" && !multiScope

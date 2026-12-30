@@ -16,7 +16,12 @@
  */
 
 import { CortexError, type RecallItem, type RecallRequest } from "./types.ts";
-import { normalizeRecallLabels } from "./label-filter.ts";
+import { normalizeRecallLabels, matchesLabels, type LabelFilter } from "./label-filter.ts";
+import { occursInInterval, resolveRequestTime, type EventInterval } from "./request-time.ts";
+import {
+  temporalBeliefEligibleAt,
+  temporalEvidenceEligibleAt,
+} from "./internal/visibility-seam.ts";
 
 export {
   MAX_LABEL_PREDICATES,
@@ -330,6 +335,246 @@ export function normalizeRecallRestrictions(
   }
   return out;
 }
+
+
+/** Shared normalized recall visibility view consumed by recall and resolution. */
+export interface RecallVisibilityView {
+  labels?: LabelFilter;
+  referenceTime: number;
+  timeZone: string;
+  eventInterval?: EventInterval;
+  relativeWindow?: { start: number; end: number };
+  pageSlug?: string;
+  sourceContextTokens?: number;
+  asOfRecorded?: number;
+  asOfValid?: number;
+  includeHistory: boolean;
+  minStanding?: RecallRequest["minStanding"];
+  sourceFilter?: SourceFilter;
+  restrictionFields: RecallRestrictionField[];
+  eligibleEvidenceIds?: Set<string>;
+  eligibleBeliefIds?: Set<string>;
+}
+
+export interface VisibilityEvidenceLike {
+  id?: string;
+  scopeId?: string;
+  recordedAt?: number;
+  recorded_at?: number;
+  expiredAt?: number | null;
+  expired_at?: number | null;
+  validAt?: number;
+  valid_at?: number | null;
+  invalidAt?: number;
+  invalid_at?: number | null;
+  metadata?: unknown;
+  sourceUri?: string;
+  citations?: Array<{ sourceUri?: string }>;
+  type?: string;
+}
+
+export interface VisibilityBeliefLike extends VisibilityEvidenceLike {
+  standing?: string;
+}
+
+export interface VisibilityDerivationEdge {
+  parentType: string;
+  parentId: string;
+  scopeId: string;
+}
+
+export function buildRecallVisibilityView(request: RecallRequest, now: number): RecallVisibilityView {
+  const raw = request as unknown as Record<string, unknown> & Partial<Record<RecallRestrictionField, unknown>>;
+  const normalized = normalizeRecallRestrictions(raw);
+  const fields = requestedRecallRestrictionFields(raw);
+  let asOfValid: number | undefined;
+  if (raw["asOfValid"] !== undefined) {
+    asOfValid = parseRestrictionTimestamp(raw["asOfValid"], "asOfValid");
+  }
+  let requestTime;
+  try {
+    requestTime = resolveRequestTime({ ...(request as RecallRequest), ...normalized } as RecallRequest, now);
+  } catch (error) {
+    if (error instanceof RangeError) {
+      throw new CortexError("invalid_request", error.message, { field: "requestTime" });
+    }
+    throw error;
+  }
+  const labelFilter =
+    normalized.labels !== undefined ? normalizeRecallLabels(normalized.labels) : undefined;
+  const sourceFilterRaw = raw["sourceFilter"] as SourceFilter | undefined;
+  const sourceFilter =
+    sourceFilterRaw !== undefined &&
+    typeof sourceFilterRaw === "object" &&
+    Array.isArray(sourceFilterRaw.include) &&
+    Array.isArray(sourceFilterRaw.exclude)
+      ? sourceFilterRaw
+      : undefined;
+  return {
+    ...(labelFilter !== undefined ? { labels: labelFilter } : {}),
+    referenceTime: requestTime.referenceTime,
+    timeZone: requestTime.timeZone,
+    ...(requestTime.eventInterval !== undefined
+      ? { eventInterval: requestTime.eventInterval }
+      : {}),
+    ...(typeof normalized.pageSlug === "string" ? { pageSlug: normalized.pageSlug } : {}),
+    ...(typeof normalized.sourceContextTokens === "number"
+      ? { sourceContextTokens: normalized.sourceContextTokens }
+      : {}),
+    ...(typeof normalized.asOfRecorded === "number"
+      ? { asOfRecorded: normalized.asOfRecorded }
+      : {}),
+    ...(asOfValid !== undefined ? { asOfValid } : {}),
+    includeHistory: raw["includeHistory"] === true,
+    ...(request.minStanding !== undefined ? { minStanding: request.minStanding } : {}),
+    ...(sourceFilter !== undefined ? { sourceFilter } : {}),
+    restrictionFields: fields,
+  };
+}
+
+function visibilityValidAt(record: VisibilityEvidenceLike): number | undefined {
+  if (typeof record.validAt === "number") return record.validAt;
+  return typeof record.valid_at === "number" ? record.valid_at : undefined;
+}
+
+export function temporalEvidenceEligible(record: VisibilityEvidenceLike, view: RecallVisibilityView): boolean {
+  return temporalEvidenceEligibleAt(record, view.asOfValid, view.asOfRecorded);
+}
+
+export function temporalBeliefEligible(record: VisibilityBeliefLike, view: RecallVisibilityView): boolean {
+  return temporalBeliefEligibleAt(record, view.asOfValid, view.asOfRecorded);
+}
+
+export function eventIntervalEligible(record: VisibilityEvidenceLike, view: RecallVisibilityView): boolean {
+  if (view.eventInterval === undefined) return true;
+  return occursInInterval(visibilityValidAt(record), view.eventInterval);
+}
+
+export function pageEligible(metadata: unknown, view: RecallVisibilityView): boolean {
+  if (view.pageSlug === undefined) return true;
+  if (metadata === null || typeof metadata !== "object" || Array.isArray(metadata)) return true;
+  const tagged = (metadata as Record<string, unknown>)["pageSlug"];
+  if (typeof tagged !== "string" || tagged.trim().length === 0) return true;
+  return tagged.trim() === view.pageSlug;
+}
+
+export function labelsEligible(
+  scopeId: string,
+  evidenceOrMetadata: VisibilityEvidenceLike | unknown,
+  eligibleEvidenceIds: ReadonlySet<string>,
+  eligibleBeliefs: ReadonlyMap<string, VisibilityBeliefLike>,
+  derivationsByChild: ReadonlyMap<string, VisibilityDerivationEdge[]>,
+  view: RecallVisibilityView,
+): boolean {
+  const metadata =
+    evidenceOrMetadata !== null &&
+    typeof evidenceOrMetadata === "object" &&
+    !Array.isArray(evidenceOrMetadata) &&
+    ("metadata" in (evidenceOrMetadata as Record<string, unknown>) ||
+      "id" in (evidenceOrMetadata as Record<string, unknown>))
+      ? (evidenceOrMetadata as VisibilityEvidenceLike).metadata
+      : evidenceOrMetadata;
+  if (view.labels === undefined) return true;
+  if (!matchesLabels((metadata as Record<string, unknown>) ?? {}, view.labels)) return false;
+  const record = evidenceOrMetadata as VisibilityBeliefLike;
+  if (typeof record?.id === "string" && eligibleBeliefs.has(record.id)) {
+    const edges = derivationsByChild.get(record.id) ?? [];
+    for (const edge of edges) {
+      if (edge.scopeId !== scopeId) return false;
+      if (edge.parentType === "evidence") {
+        if (!eligibleEvidenceIds.has(edge.parentId)) return false;
+      } else if (!eligibleBeliefs.has(edge.parentId)) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
+export function applyRecallVisibilityView<TEvidence extends VisibilityEvidenceLike, TBelief extends VisibilityBeliefLike>(
+  scopeId: string,
+  evidenceMap: ReadonlyMap<string, TEvidence>,
+  beliefMap: ReadonlyMap<string, TBelief>,
+  view: RecallVisibilityView,
+  derivationsProvider?: (beliefId: string) => readonly VisibilityDerivationEdge[],
+): {
+  evidenceVisible: Map<string, TEvidence>;
+  beliefsVisible: Map<string, TBelief>;
+  derivationsByChild: Map<string, VisibilityDerivationEdge[]>;
+} {
+  const derivationsByChild = new Map<string, VisibilityDerivationEdge[]>();
+  for (const id of beliefMap.keys()) {
+    derivationsByChild.set(id, [...(derivationsProvider?.(id) ?? [])]);
+  }
+  const evidenceVisible = new Map<string, TEvidence>();
+  for (const [id, record] of evidenceMap) {
+    if (!temporalEvidenceEligible(record, view)) continue;
+    if (!eventIntervalEligible(record, view)) continue;
+    if (!pageEligible(record.metadata, view)) continue;
+    if (view.labels !== undefined && !matchesLabels((record.metadata as Record<string, unknown>) ?? {}, view.labels)) {
+      continue;
+    }
+    if (
+      view.sourceFilter !== undefined &&
+      (view.sourceFilter.include.length > 0 || view.sourceFilter.exclude.length > 0) &&
+      !recallItemMatchesSourceFilter(
+        {
+          type: "evidence",
+          sourceUri: record.sourceUri,
+          citations: record.citations as RecallItem["citations"],
+        },
+        view.sourceFilter,
+      )
+    ) {
+      continue;
+    }
+    evidenceVisible.set(id, record);
+  }
+  const eligibleEvidenceIds = new Set(evidenceVisible.keys());
+  const beliefsVisible = new Map<string, TBelief>();
+  const memo = new Map<string, boolean>();
+  const beliefEligible = (id: string, visiting: Set<string>): boolean => {
+    const cached = memo.get(id);
+    if (cached !== undefined) return cached;
+    if (visiting.has(id)) return false;
+    visiting.add(id);
+    const record = beliefMap.get(id);
+    let eligible =
+      record !== undefined &&
+      temporalBeliefEligible(record, view) &&
+      eventIntervalEligible(record, view) &&
+      pageEligible(record.metadata, view) &&
+      (view.labels === undefined ||
+        matchesLabels((record.metadata as Record<string, unknown>) ?? {}, view.labels));
+    if (eligible) {
+      for (const edge of derivationsByChild.get(id) ?? []) {
+        if (edge.scopeId !== scopeId) {
+          eligible = false;
+          break;
+        }
+        if (edge.parentType === "evidence") {
+          if (!eligibleEvidenceIds.has(edge.parentId)) {
+            eligible = false;
+            break;
+          }
+        } else if (!beliefEligible(edge.parentId, visiting)) {
+          eligible = false;
+          break;
+        }
+      }
+    }
+    visiting.delete(id);
+    memo.set(id, eligible);
+    return eligible;
+  };
+  for (const [id, record] of beliefMap) {
+    if (beliefEligible(id, new Set())) beliefsVisible.set(id, record);
+  }
+  view.eligibleEvidenceIds = eligibleEvidenceIds;
+  view.eligibleBeliefIds = new Set(beliefsVisible.keys());
+  return { evidenceVisible, beliefsVisible, derivationsByChild };
+}
+
 
 export interface SourceFilter {
   include: string[];

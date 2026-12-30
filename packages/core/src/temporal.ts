@@ -91,9 +91,9 @@ const MONTHS: Record<string, number> = {
   october: 9, oct: 9,
   november: 10, nov: 10,
   december: 11, dec: 11,
-  januar: 0, jänner: 0, jaenner: 0,
+  januar: 0, "jänner": 0, jaenner: 0,
   februar: 1, feber: 1,
-  märz: 2, maerz: 2,
+  "märz": 2, maerz: 2,
   mai: 4,
   juni: 5,
   juli: 6,
@@ -453,31 +453,451 @@ function localOffsetAt(timeZone: string, instant: number): number {
   return wallAsUtc + millis - instant;
 }
 
+// ---------------------------------------------------------------------------
+// Civil wall-clock resolution (folds, gaps, non-hour offsets)
+// ---------------------------------------------------------------------------
+
+export interface CivilWallTime {
+  year: number;
+  monthIndex: number;
+  day: number;
+  hour: number;
+  minute: number;
+  second: number;
+  millisecond: number;
+}
+
+export interface CivilTimeCandidate {
+  instantMs: number;
+  offsetMinutes: number;
+  offset: string;
+}
+
+export interface LocalCivilTimeClarification {
+  code: "ambiguous_local_time" | "nonexistent_local_time";
+  wall: CivilWallTime;
+  local: string;
+  timeZone: string;
+  candidates: CivilTimeCandidate[];
+  candidateOffsets: string[];
+  explicitOffset?: string;
+}
+
+export type LocalCivilTimeResolution =
+  | {
+      ok: true;
+      status: "resolved";
+      timeZone: string;
+      wall: CivilWallTime;
+      instantMs: number;
+      offsetMinutes: number;
+      offset: string;
+      selectedBy: "unique" | "explicit_offset";
+    }
+  | {
+      ok: false;
+      status: "ambiguous_local_time";
+      code: "ambiguous_local_time";
+      timeZone: string;
+      wall: CivilWallTime;
+      candidates: [CivilTimeCandidate, CivilTimeCandidate];
+      clarificationNeeded: LocalCivilTimeClarification;
+    }
+  | {
+      ok: false;
+      status: "nonexistent_local_time";
+      code: "nonexistent_local_time";
+      timeZone: string;
+      wall: CivilWallTime;
+      candidates: CivilTimeCandidate[];
+      explicitOffsetMinutes?: number;
+      explicitOffset?: string;
+      clarificationNeeded: LocalCivilTimeClarification;
+    };
+
+/** Parse an explicit UTC offset string into signed minutes. */
+export function parseUtcOffsetMinutes(value: string): number | undefined {
+  if (typeof value !== "string") return undefined;
+  const text = value.trim();
+  if (/^[Zz]$/.test(text)) return 0;
+  const match = /^([+-])(\d{1,2})(?::?(\d{2}))?(?::?(\d{2}))?$/.exec(text);
+  if (!match) return undefined;
+  const sign = match[1] === "-" ? -1 : 1;
+  const hours = Number(match[2]);
+  const minutes = Number(match[3] ?? "0");
+  const seconds = Number(match[4] ?? "0");
+  if (!Number.isInteger(hours) || !Number.isInteger(minutes) || !Number.isInteger(seconds)) {
+    return undefined;
+  }
+  if (minutes > 59 || seconds > 59) return undefined;
+  const totalMinutes = hours * 60 + minutes + seconds / 60;
+  if (!Number.isFinite(totalMinutes) || totalMinutes > 18 * 60) return undefined;
+  return sign * totalMinutes;
+}
+
+/** Format signed offset seconds as +HH:MM (or +HH:MM:SS when seconds != 0). */
+export function formatUtcOffset(offsetSeconds: number): string {
+  const sign = offsetSeconds < 0 ? "-" : "+";
+  const absolute = Math.abs(Math.trunc(offsetSeconds));
+  const hours = Math.floor(absolute / 3600);
+  const minutes = Math.floor((absolute % 3600) / 60);
+  const seconds = absolute % 60;
+  const base = `${sign}${String(hours).padStart(2, "0")}:${String(minutes).padStart(2, "0")}`;
+  return seconds === 0 ? base : `${base}:${String(seconds).padStart(2, "0")}`;
+}
+
+function civilWallAsUtcMs(wall: CivilWallTime): number {
+  return Date.UTC(
+    wall.year,
+    wall.monthIndex,
+    wall.day,
+    wall.hour,
+    wall.minute,
+    wall.second,
+    wall.millisecond,
+  );
+}
+
+function formatCivilWall(wall: CivilWallTime): string {
+  const date = `${String(wall.year).padStart(4, "0")}-${String(wall.monthIndex + 1).padStart(2, "0")}-${String(wall.day).padStart(2, "0")}`;
+  const time = `${String(wall.hour).padStart(2, "0")}:${String(wall.minute).padStart(2, "0")}:${String(wall.second).padStart(2, "0")}`;
+  return wall.millisecond === 0 ? `${date}T${time}` : `${date}T${time}.${String(wall.millisecond).padStart(3, "0")}`;
+}
+
+/** Parse an ISO local wall time, rejecting rollover and malformed fields. */
+export function parseCivilWallTime(
+  text: string,
+): { wall: CivilWallTime; explicitOffsetMinutes?: number } | undefined {
+  if (typeof text !== "string") return undefined;
+  const match = /^(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2})(?::(\d{2})(?:\.(\d{1,3}))?)?(Z|z|[+-]\d{2}(?::?\d{2})?(?::?\d{2})?)?$/.exec(
+    text.trim(),
+  );
+  if (!match) return undefined;
+  const year = Number(match[1]);
+  const monthIndex = Number(match[2]) - 1;
+  const day = Number(match[3]);
+  const hour = Number(match[4]);
+  const minute = Number(match[5]);
+  const second = Number(match[6] ?? "0");
+  const millisecond = Number((match[7] ?? "0").padEnd(3, "0"));
+  if (
+    !Number.isInteger(year) || year < 1 || year > 9999 ||
+    !Number.isInteger(monthIndex) || monthIndex < 0 || monthIndex > 11 ||
+    !Number.isInteger(day) || day < 1 || day > 31 ||
+    !Number.isInteger(hour) || hour < 0 || hour > 23 ||
+    !Number.isInteger(minute) || minute < 0 || minute > 59 ||
+    !Number.isInteger(second) || second < 0 || second > 59 ||
+    !Number.isInteger(millisecond) || millisecond < 0 || millisecond > 999
+  ) {
+    return undefined;
+  }
+  const check = new Date(Date.UTC(year, monthIndex, day, hour, minute, second, millisecond));
+  if (
+    check.getUTCFullYear() !== year ||
+    check.getUTCMonth() !== monthIndex ||
+    check.getUTCDate() !== day ||
+    check.getUTCHours() !== hour ||
+    check.getUTCMinutes() !== minute ||
+    check.getUTCSeconds() !== second ||
+    check.getUTCMilliseconds() !== millisecond
+  ) {
+    return undefined;
+  }
+  let explicitOffsetMinutes: number | undefined;
+  if (match[8] !== undefined) {
+    const parsed = parseUtcOffsetMinutes(match[8]);
+    if (parsed === undefined) return undefined;
+    explicitOffsetMinutes = parsed;
+  }
+  const wall: CivilWallTime = { year, monthIndex, day, hour, minute, second, millisecond };
+  return explicitOffsetMinutes === undefined
+    ? { wall }
+    : { wall, explicitOffsetMinutes };
+}
+
+function sameCivilWall(
+  timeZone: string,
+  instant: number,
+  wall: CivilWallTime,
+): boolean {
+  const parts = localCalendarParts(timeZone, instant);
+  if (
+    parts.year !== wall.year ||
+    parts.monthIndex !== wall.monthIndex ||
+    parts.day !== wall.day ||
+    parts.hour !== wall.hour ||
+    parts.minute !== wall.minute ||
+    parts.second !== wall.second
+  ) {
+    return false;
+  }
+  return ((instant % 1000) + 1000) % 1000 === wall.millisecond;
+}
+
 /**
- * UTC epoch instant of local midnight for `(year, monthIndex, day)` in
- * `timeZone`. Closed-form two-step offset resolution handles fixed offsets and
- * DST transitions; with `timeZone === "UTC"` it equals `Date.UTC(...)`.
+ * Resolve a local civil wall-clock tuple in an IANA time zone by enumerating
+ * candidate offsets and accepting only round-trip-verified instants. Fall-back
+ * folds are ambiguous unless an explicit offset selects one occurrence;
+ * spring-forward gaps are typed nonexistent instead of guessed.
  */
-function localMidnightUtc(
+export function resolveLocalCivilTime(
+  wallOrText: CivilWallTime | string,
+  timeZone: string,
+  explicitOffsetMinutes?: number,
+): LocalCivilTimeResolution {
+  if (relativeZoneFormatter(timeZone) === undefined) {
+    throw new RangeError(`Invalid timeZone: ${timeZone}`);
+  }
+  let wall: CivilWallTime;
+  let embeddedOffset: number | undefined;
+  if (typeof wallOrText === "string") {
+    const parsed = parseCivilWallTime(wallOrText);
+    if (parsed === undefined) throw new RangeError("localTime must be an ISO local wall time");
+    wall = parsed.wall;
+    embeddedOffset = parsed.explicitOffsetMinutes;
+  } else {
+    wall = { ...wallOrText };
+  }
+  if (explicitOffsetMinutes !== undefined) {
+    if (!Number.isFinite(explicitOffsetMinutes) || !Number.isInteger(explicitOffsetMinutes)) {
+      throw new RangeError("explicitOffsetMinutes must be a finite integer");
+    }
+  }
+  if (
+    embeddedOffset !== undefined &&
+    explicitOffsetMinutes !== undefined &&
+    embeddedOffset !== explicitOffsetMinutes
+  ) {
+    throw new RangeError("conflicting explicit UTC offsets");
+  }
+  const explicit = explicitOffsetMinutes ?? embeddedOffset;
+  const wallAsUtc = civilWallAsUtcMs(wall);
+  const offsets = new Set<number>();
+  const HOUR_MS = 3_600_000;
+  for (const deltaHours of [-48, -24, -6, 0, 6, 24, 48]) {
+    offsets.add(localOffsetAt(timeZone, wallAsUtc + deltaHours * HOUR_MS));
+  }
+  for (let pass = 0; pass < 2; pass += 1) {
+    for (const offset of [...offsets]) {
+      const candidate = wallAsUtc - offset;
+      offsets.add(localOffsetAt(timeZone, candidate));
+    }
+  }
+  const candidates: CivilTimeCandidate[] = [];
+  const seenInstants = new Set<number>();
+  for (const offset of offsets) {
+    const instantMs = wallAsUtc - offset;
+    if (!(instantMs >= -8_640_000_000_000_000 && instantMs <= 8_640_000_000_000_000)) continue;
+    if (seenInstants.has(instantMs)) continue;
+    if (!sameCivilWall(timeZone, instantMs, wall)) continue;
+    const actualOffsetMs = localOffsetAt(timeZone, instantMs);
+    if (actualOffsetMs !== offset) continue;
+    seenInstants.add(instantMs);
+    candidates.push({
+      instantMs,
+      offsetMinutes: actualOffsetMs / 60_000,
+      offset: formatUtcOffset(actualOffsetMs / 1000),
+    });
+  }
+  candidates.sort((a, b) => a.instantMs - b.instantMs);
+  const canonicalLocal = formatCivilWall(wall);
+  const candidateOffsets = candidates.map((candidate) => candidate.offset);
+
+  if (explicit !== undefined) {
+    const match = candidates.find(
+      (candidate) => candidate.offsetMinutes * 60 === explicit * 60,
+    );
+    if (match !== undefined) {
+      return {
+        ok: true,
+        status: "resolved",
+        timeZone,
+        wall,
+        instantMs: match.instantMs,
+        offsetMinutes: match.offsetMinutes,
+        offset: match.offset,
+        selectedBy: "explicit_offset",
+      };
+    }
+    const clarification: LocalCivilTimeClarification = {
+      code: "nonexistent_local_time",
+      wall,
+      local: canonicalLocal,
+      timeZone,
+      candidates,
+      candidateOffsets,
+      explicitOffset: formatUtcOffset(explicit * 60),
+    };
+    return {
+      ok: false,
+      status: "nonexistent_local_time",
+      code: "nonexistent_local_time",
+      timeZone,
+      wall,
+      candidates,
+      explicitOffsetMinutes: explicit,
+      explicitOffset: formatUtcOffset(explicit * 60),
+      clarificationNeeded: clarification,
+    };
+  }
+
+  if (candidates.length === 1) {
+    const only = candidates[0]!;
+    return {
+      ok: true,
+      status: "resolved",
+      timeZone,
+      wall,
+      instantMs: only.instantMs,
+      offsetMinutes: only.offsetMinutes,
+      offset: only.offset,
+      selectedBy: "unique",
+    };
+  }
+  if (candidates.length >= 2) {
+    const pair: [CivilTimeCandidate, CivilTimeCandidate] = [candidates[0]!, candidates[1]!];
+    const clarification: LocalCivilTimeClarification = {
+      code: "ambiguous_local_time",
+      wall,
+      local: canonicalLocal,
+      timeZone,
+      candidates: pair,
+      candidateOffsets: pair.map((candidate) => candidate.offset),
+    };
+    return {
+      ok: false,
+      status: "ambiguous_local_time",
+      code: "ambiguous_local_time",
+      timeZone,
+      wall,
+      candidates: pair,
+      clarificationNeeded: clarification,
+    };
+  }
+  const clarification: LocalCivilTimeClarification = {
+    code: "nonexistent_local_time",
+    wall,
+    local: canonicalLocal,
+    timeZone,
+    candidates: [],
+    candidateOffsets: [],
+  };
+  return {
+    ok: false,
+    status: "nonexistent_local_time",
+    code: "nonexistent_local_time",
+    timeZone,
+    wall,
+    candidates: [],
+    clarificationNeeded: clarification,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Calendar-day boundaries (real local dates, including skipped midnights)
+// ---------------------------------------------------------------------------
+
+/** Thrown when a local calendar date does not exist in a zone (skipped day). */
+export class AbsentLocalDateError extends RangeError {
+  readonly date: string;
+  readonly timeZone: string;
+  constructor(date: string, timeZone: string) {
+    super(
+      `Local calendar date ${date} does not exist in time zone ${timeZone} (absent date; skipped by a calendar transition)`,
+    );
+    this.name = "AbsentLocalDateError";
+    this.date = date;
+    this.timeZone = timeZone;
+  }
+}
+
+const LOCAL_DAY_SEARCH_RADIUS_MS = 3 * DAY_MS_RELATIVE;
+
+function localDateKey(timeZone: string, instant: number): number {
+  const parts = localCalendarParts(timeZone, instant);
+  return Date.UTC(parts.year, parts.monthIndex, parts.day);
+}
+
+function formatCivilDateKey(key: number): string {
+  const date = new Date(key);
+  return `${String(date.getUTCFullYear()).padStart(4, "0")}-${String(date.getUTCMonth() + 1).padStart(2, "0")}-${String(date.getUTCDate()).padStart(2, "0")}`;
+}
+
+/** First real UTC instant whose local civil date equals (year, monthIndex, day). */
+function firstInstantOfLocalDate(
   timeZone: string,
   year: number,
   monthIndex: number,
   day: number,
-): number {
+): number | undefined {
   const normalized = new Date(Date.UTC(year, monthIndex, day));
   const y = normalized.getUTCFullYear();
   const m = normalized.getUTCMonth();
   const d = normalized.getUTCDate();
-  const wall = Date.UTC(y, m, d, 0, 0, 0, 0);
-  if (timeZone === "UTC") return wall;
-  let guess = wall;
-  for (let attempt = 0; attempt < 4; attempt += 1) {
-    const next = wall - localOffsetAt(timeZone, guess);
-    if (next === guess) return next;
-    guess = next;
+  const targetKey = Date.UTC(y, m, d);
+  if (timeZone === "UTC") return targetKey;
+  let lo = targetKey - LOCAL_DAY_SEARCH_RADIUS_MS;
+  let hi = targetKey + LOCAL_DAY_SEARCH_RADIUS_MS;
+  while (localDateKey(timeZone, lo) >= targetKey) lo -= LOCAL_DAY_SEARCH_RADIUS_MS;
+  while (localDateKey(timeZone, hi) < targetKey) hi += LOCAL_DAY_SEARCH_RADIUS_MS;
+  while (hi - lo > 1) {
+    const mid = Math.floor((lo + hi) / 2);
+    if (localDateKey(timeZone, mid) >= targetKey) hi = mid;
+    else lo = mid;
   }
-  return guess;
+  const parts = localCalendarParts(timeZone, hi);
+  if (parts.year !== y || parts.monthIndex !== m || parts.day !== d) return undefined;
+  const before = localCalendarParts(timeZone, hi - 1);
+  if (Date.UTC(before.year, before.monthIndex, before.day) >= targetKey) return undefined;
+  return hi;
 }
+
+/** Inclusive epoch-ms bounds of local civil date D. */
+function localDayBoundsUtc(
+  timeZone: string,
+  year: number,
+  monthIndex: number,
+  day: number,
+): { startMs: number; endMs: number } {
+  const normalizedKey = Date.UTC(year, monthIndex, day);
+  const startMs = firstInstantOfLocalDate(timeZone, year, monthIndex, day);
+  if (startMs === undefined) {
+    throw new AbsentLocalDateError(formatCivilDateKey(normalizedKey), timeZone);
+  }
+  if (timeZone === "UTC") {
+    return { startMs, endMs: startMs + DAY_MS_RELATIVE - 1 };
+  }
+  let lo = startMs;
+  let hi = startMs + LOCAL_DAY_SEARCH_RADIUS_MS;
+  while (localDateKey(timeZone, hi) <= normalizedKey) hi += LOCAL_DAY_SEARCH_RADIUS_MS;
+  while (hi - lo > 1) {
+    const mid = Math.floor((lo + hi) / 2);
+    if (localDateKey(timeZone, mid) > normalizedKey) hi = mid;
+    else lo = mid;
+  }
+  return { startMs, endMs: hi - 1 };
+}
+
+/**
+ * Resolve one local calendar date to its first real UTC instant and inclusive
+ * end boundary. Throws {@link AbsentLocalDateError} for absent dates.
+ */
+export function resolveLocalCalendarDay(
+  year: number,
+  monthIndex: number,
+  day: number,
+  timeZone: string,
+): { startMs: number; endMs: number } {
+  const normalized = new Date(Date.UTC(year, monthIndex, day));
+  return localDayBoundsUtc(
+    timeZone,
+    normalized.getUTCFullYear(),
+    normalized.getUTCMonth(),
+    normalized.getUTCDate(),
+  );
+}
+
+export { firstInstantOfLocalDate };
 
 /**
  * Resolve a relative calendar phrase ("10 days ago", "past two months",
@@ -500,26 +920,37 @@ export function resolveRelativeTemporalWindow(
       ? timeZone
       : "UTC";
   const parts = localCalendarParts(zone, reference);
-  const localDayStart = (offsetDays: number): number =>
-    localMidnightUtc(zone, parts.year, parts.monthIndex, parts.day + offsetDays);
-  const dayStart = localDayStart(0);
-  const dayEnd = localDayStart(1) - 1;
+  const boundsCache = new Map<number, { startMs: number; endMs: number }>();
+  const dayBounds = (offsetDays: number): { startMs: number; endMs: number } => {
+    const key = Date.UTC(parts.year, parts.monthIndex, parts.day + offsetDays);
+    const cached = boundsCache.get(key);
+    if (cached !== undefined) return cached;
+    const resolved = localDayBoundsUtc(zone, parts.year, parts.monthIndex, parts.day + offsetDays);
+    boundsCache.set(key, resolved);
+    return resolved;
+  };
 
   const pastOrLast = /\b(?:in|during|over)?\s*(?:the\s+)?(?:past|last)\s+([a-z]+|\d+)\s+(day|week|month|year)s?\b/u.exec(text);
   if (pastOrLast) {
     const count = relativeCount(pastOrLast[1] as string);
     const unitDays = RELATIVE_UNIT_DAYS[pastOrLast[2] as string];
     if (count !== undefined && count > 0 && unitDays !== undefined) {
-      const startMs = localDayStart(-(count * unitDays - 1));
-      return { startMs, endMs: dayEnd, referenceMs: reference };
+      return {
+        startMs: dayBounds(-(count * unitDays - 1)).startMs,
+        endMs: dayBounds(0).endMs,
+        referenceMs: reference,
+      };
     }
   }
   const singularPast = /\b(?:in|during|over)?\s*(?:the\s+)?(?:past|last)\s+(day|week|month|year)\b/u.exec(text);
   if (singularPast) {
     const unitDays = RELATIVE_UNIT_DAYS[singularPast[1] as string];
     if (unitDays !== undefined) {
-      const startMs = localDayStart(-(unitDays - 1));
-      return { startMs, endMs: dayEnd, referenceMs: reference };
+      return {
+        startMs: dayBounds(-(unitDays - 1)).startMs,
+        endMs: dayBounds(0).endMs,
+        referenceMs: reference,
+      };
     }
   }
   const ago = /\b([a-z]+|\d+)\s+(day|week|month|year)s?\s+ago\b/u.exec(text);
@@ -527,34 +958,36 @@ export function resolveRelativeTemporalWindow(
     const count = relativeCount(ago[1] as string);
     const unitDays = RELATIVE_UNIT_DAYS[ago[2] as string];
     if (count !== undefined && count > 0 && unitDays !== undefined) {
-      const targetDay = localDayStart(-count * unitDays);
-      const targetDayEnd = localDayStart(-count * unitDays + 1) - 1;
+      const targetBounds = dayBounds(-count * unitDays);
       const tolerance = unitDays >= 30 ? 3 * DAY_MS_RELATIVE : DAY_MS_RELATIVE;
       return {
-        startMs: targetDay - tolerance,
-        endMs: targetDayEnd + tolerance,
+        startMs: targetBounds.startMs - tolerance,
+        endMs: targetBounds.endMs + tolerance,
         referenceMs: reference,
       };
     }
   }
   if (/\byesterday\b/u.test(text)) {
+    const yesterday = dayBounds(-1);
     return {
-      startMs: localDayStart(-1),
-      endMs: dayStart - 1,
+      startMs: yesterday.startMs,
+      endMs: yesterday.endMs,
       referenceMs: reference,
     };
   }
   if (/\btoday\b/u.test(text)) {
-    return { startMs: dayStart, endMs: dayEnd, referenceMs: reference };
+    const today = dayBounds(0);
+    return { startMs: today.startMs, endMs: today.endMs, referenceMs: reference };
   }
   const weekday = /\b(?:on|last)\s+(sunday|monday|tuesday|wednesday|thursday|friday|saturday)\b/u.exec(text);
   if (weekday) {
     const targetDayOfWeek = RELATIVE_WEEKDAYS[weekday[1] as string];
     if (targetDayOfWeek !== undefined) {
       const delta = (parts.weekday - targetDayOfWeek + 7) % 7;
+      const targetBounds = dayBounds(-delta);
       return {
-        startMs: localDayStart(-delta),
-        endMs: localDayStart(-delta + 1) - 1,
+        startMs: targetBounds.startMs,
+        endMs: targetBounds.endMs,
         referenceMs: reference,
       };
     }

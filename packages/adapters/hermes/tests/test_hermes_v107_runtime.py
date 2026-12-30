@@ -305,7 +305,7 @@ class TestHermesV107RuntimeIntegration(unittest.TestCase):
         self.assertIsNotNone(schema, "Hermes could not load config_schema.py for cortex")
         self.assertIsInstance(schema, _HermesProviderConfigSchema)
         self.assertEqual("provider", schema.storage)
-        self.assertEqual(9, len(schema.fields))
+        self.assertEqual(10, len(schema.fields))
         self.assertEqual(
             [
                 "url",

@@ -27,6 +27,9 @@ import {
   sha256Hex,
   signPayload,
   verifySignature,
+  type ActionDependencyRef,
+  type HandoffActionEnvelope,
+  type PreActionRevalidationResult,
   type PrincipalKeypair,
   type RecallItem,
   type RecallResponse,
@@ -225,6 +228,12 @@ export interface OpenCodeCortexPluginOptions {
   logger?: OpenCodeCortexLogger;
   /** Clock injection, forwarded to a locally opened engine. */
   now?: () => number;
+  /**
+   * Wave 108 opt-in pre-action guard. Defaults to `false` (tools-only default
+   * attaches zero pre-action hooks). When `true`, V2 setup registers
+   * `tool.execute.before` and invokes the shared live oracle once per action.
+   */
+  preActionGuard?: boolean;
 }
 
 export interface OpenCodePromptInput {
@@ -270,6 +279,15 @@ export interface OpenCodePromptResult {
   policy?: string;
   /** Cache-split context: static policy first, fenced recall last. */
   systemContext?: string;
+}
+
+export const OPENCODE_PRE_ACTION_HOOK = "tool.execute.before" as const;
+
+export interface OpenCodePreActionInput {
+  sessionID?: string;
+  tool?: string;
+  callID?: string;
+  envelope?: HandoffActionEnvelope;
 }
 
 export interface OpenCodeTurnEndInput {
@@ -408,6 +426,9 @@ export interface OpenCodeCortexPlugin {
   sessionStart(
     input?: OpenCodeSessionStartInput,
   ): Promise<OpenCodeSessionStartResult>;
+  preAction(
+    input?: OpenCodePreActionInput,
+  ): Promise<PreActionRevalidationResult | undefined>;
 }
 
 interface BoundCortex {
@@ -437,6 +458,7 @@ interface PluginState {
   ingestTimer?: ReturnType<typeof setTimeout>;
   emittedWorkOrders: Set<string>;
   autoSeed: AutoSeedState;
+  preActionEnvelopes: Map<string, HandoffActionEnvelope>;
 }
 
 interface BoundOptions {
@@ -465,6 +487,7 @@ interface BoundOptions {
   autoSeedRepo: boolean;
   autoSeedInclude?: readonly string[];
   autoSeedExclude?: readonly string[];
+  preActionGuard: boolean;
   logger: OpenCodeCortexLogger;
   now?: () => number;
 }
@@ -475,6 +498,83 @@ interface BoundOptions {
  * The engine is bound lazily on the first `prompt` or `compaction` call, so a
  * host that loads the plugin without starting a session opens no database.
  */
+function capturePreActionEnvelope(
+  state: PluginState,
+  config: BoundOptions,
+  bound: BoundCortex,
+  items: readonly RecallItem[],
+  sessionID: string | undefined,
+): void {
+  if (config.preActionGuard !== true || items.length === 0) return;
+  const candidates = items.filter(
+    (item) => item.type === "belief" || item.type === "evidence",
+  );
+  if (candidates.length === 0) return;
+  const selectedScope =
+    candidates.find((item) => item.scopeId === bound.scopeId)?.scopeId ??
+    candidates[0]!.scopeId;
+  const sessionKey = sessionID ?? "default";
+  const dependencies: ActionDependencyRef[] = [];
+  const seen = new Set<string>();
+  for (const item of candidates) {
+    if (item.scopeId !== selectedScope) continue;
+    if (item.type === "belief") {
+      const belief = bound.engine.getBelief(item.id);
+      if (belief === undefined || belief.scopeId !== selectedScope) continue;
+      const evidenceIds = new Set<string>();
+      for (const derived of item.derivedFrom ?? []) {
+        if (typeof derived === "string" && derived.length > 0) {
+          evidenceIds.add(derived);
+        }
+      }
+      for (const citation of item.citations ?? []) {
+        if (typeof citation.evidenceId === "string" && citation.evidenceId.length > 0) {
+          evidenceIds.add(citation.evidenceId);
+        }
+      }
+      const seenRevision =
+        bound.engine.snapshotLivePreActionRevision(selectedScope, belief.id, {
+          principalId: bound.principal.principalId,
+        }) ?? `belief:${belief.id}:${belief.seq}:${belief.contentHash}`;
+      if (seen.has(`b:${belief.id}`)) continue;
+      seen.add(`b:${belief.id}`);
+      dependencies.push({
+        decisionId: belief.id,
+        scopeId: selectedScope,
+        evidenceIds: [...evidenceIds].sort(),
+        beliefIds: [belief.id],
+        seenRevision,
+      });
+    } else {
+      const evidence = bound.engine.getEvidence(item.id);
+      if (evidence === undefined || evidence.scopeId !== selectedScope) continue;
+      const seenRevision =
+        bound.engine.snapshotLivePreActionRevision(selectedScope, evidence.id, {
+          principalId: bound.principal.principalId,
+        }) ??
+        `evidence:${evidence.id}:${evidence.seq}:${evidence.contentHash}:${evidence.status}`;
+      if (seen.has(`e:${evidence.id}`)) continue;
+      seen.add(`e:${evidence.id}`);
+      dependencies.push({
+        decisionId: evidence.id,
+        scopeId: selectedScope,
+        evidenceIds: [evidence.id],
+        beliefIds: [],
+        seenRevision,
+      });
+    }
+  }
+  if (dependencies.length === 0) return;
+  const digest = sha256Hex(sessionKey).slice(0, 24);
+  state.preActionEnvelopes.set(sessionKey, {
+    handoffId: `handoff:opencode:${digest}`,
+    taskKey: `task:opencode:${digest}`,
+    scopeId: selectedScope,
+    recipientPrincipalId: bound.principal.principalId,
+    dependencies,
+  });
+}
+
 export function createOpenCodeCortexPlugin(
   options: OpenCodeCortexPluginOptions = {},
 ): OpenCodeCortexPlugin {
@@ -488,6 +588,7 @@ export function createOpenCodeCortexPlugin(
     bufferedTurns: [],
     emittedWorkOrders: new Set(),
     autoSeed: { triggered: false },
+    preActionEnvelopes: new Map(),
   };
 
   return {
@@ -533,6 +634,10 @@ export function createOpenCodeCortexPlugin(
                   ? { minRelevance: config.minRelevance }
                   : {}),
               });
+
+        if (config.preActionGuard === true && response.items.length > 0) {
+          capturePreActionEnvelope(state, config, bound, response.items, input.sessionID);
+        }
 
         state.lastRecall = {
           status: response.status,
@@ -741,6 +846,21 @@ export function createOpenCodeCortexPlugin(
       return maybeAutoSeed(state, config, resolve(input.cwd ?? config.cwd));
     },
 
+    async preAction(
+      input: OpenCodePreActionInput = {},
+    ): Promise<PreActionRevalidationResult | undefined> {
+      if (state.closed || config.preActionGuard !== true) return undefined;
+      const envelope =
+        input.envelope ??
+        state.preActionEnvelopes.get(input.sessionID ?? "default");
+      if (envelope === undefined) return undefined;
+      const bound = bindCortex(state, config);
+      return bound.engine.revalidateHandoffBeforeAction(
+        envelope,
+        bound.principal.principalId,
+      );
+    },
+
     async shutdown(_input: OpenCodeShutdownInput = {}): Promise<void> {
       if (state.closed) return;
       await flushBufferedTurns(state, config);
@@ -759,6 +879,7 @@ export function createOpenCodeCortexPlugin(
       state.bound = false;
       state.closed = true;
       state.deliveredDeltas.clear();
+      state.preActionEnvelopes.clear();
       // A seed detached before shutdown may still be running; its rejection is
       // already handled in `scheduleDetachedSeed`, so shutdown never awaits it
       // and never surfaces an unhandled rejection.
@@ -824,6 +945,7 @@ const V2_HOST_OPTION_KEYS = [
   "autoSeedRepo",
   "autoSeedInclude",
   "autoSeedExclude",
+  "preActionGuard",
   "logger",
   "now",
 ] as const;
@@ -987,6 +1109,42 @@ export function createOpenCodeV2Plugin(
           }
         });
       }
+
+        if (resolvedOptions.preActionGuard === true && typeof hook === "function") {
+          const decisions = new Map<string, PreActionRevalidationResult | null>();
+          await hook.call(session, OPENCODE_PRE_ACTION_HOOK, async (event: unknown) => {
+            const record = isRecord(event) ? event : {};
+            const sid = v2SessionKey(record);
+            const toolRaw =
+              record["tool"] ?? record["toolName"] ?? record["name"];
+            const tool = typeof toolRaw === "string" ? toolRaw : undefined;
+            const callRaw =
+              record["callID"] ?? record["callId"] ?? record["id"];
+            const callID = typeof callRaw === "string" ? callRaw : undefined;
+            const decisionKey = `${sid}\u0000${callID ?? tool ?? "action"}`;
+            let decision = decisions.get(decisionKey);
+            if (decision === undefined) {
+              const sessionID = sid === "unknown" ? undefined : sid;
+              const result = await plugin.preAction({
+                ...(sessionID !== undefined ? { sessionID } : {}),
+                ...(tool !== undefined ? { tool } : {}),
+                ...(callID !== undefined ? { callID } : {}),
+              });
+              decision = result ?? null;
+              if (decisions.size > 64) decisions.clear();
+              decisions.set(decisionKey, decision);
+            }
+            if (decision !== null && (decision.action !== "proceed" || !decision.canActImmediately)) {
+              throw new Error(
+                `cortex pre-action ${decision.action} for ${decision.handoffId}: ` +
+                  JSON.stringify({
+                    staleDecisionIds: decision.staleDecisionIds,
+                    deniedDecisionIds: decision.deniedDecisionIds,
+                  }),
+              );
+            }
+          });
+        }
 
       if (resolvedOptions.autoSeedRepo === true) {
         try {
@@ -1179,6 +1337,7 @@ function normalizeOptions(options: OpenCodeCortexPluginOptions): BoundOptions {
     autoSeedRepo: options.autoSeedRepo ?? false,
     ...(options.autoSeedInclude ? { autoSeedInclude: options.autoSeedInclude } : {}),
     ...(options.autoSeedExclude ? { autoSeedExclude: options.autoSeedExclude } : {}),
+    preActionGuard: options.preActionGuard === true,
     logger: options.logger ?? (() => {}),
     ...(options.now ? { now: options.now } : {}),
   };

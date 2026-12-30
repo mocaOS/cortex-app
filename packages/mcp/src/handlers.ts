@@ -22,6 +22,7 @@ import {
   authoritySetting,
   effectiveAuthorityPolicy,
   extractEvidenceLocator,
+  invalidateScopeProjectionCaches,
   formatEvidenceLocator,
   formatNeighborContextLines,
   normalizeValueKey,
@@ -31,6 +32,7 @@ import {
   recallRestrictionReceipt,
   requestedRecallRestrictionFields,
   resolveRelativeTemporalWindow,
+  AbsentLocalDateError,
   resolveRequestTime,
   sanitizeResolutionRequestOptions,
   sha256Hex,
@@ -1091,11 +1093,27 @@ async function recall(ctx: ToolContext, args: Args): Promise<ToolOutcome> {
       { details: { field: "requestTime", cortex_code: "invalid_request" } },
     );
   }
-  const relativeInterpretation = resolveRelativeTemporalWindow(
-    recallQuery,
-    resolvedRequestTime.referenceTime,
-    resolvedRequestTime.timeZone,
-  );
+  let relativeInterpretation: ReturnType<typeof resolveRelativeTemporalWindow>;
+  try {
+    relativeInterpretation = resolveRelativeTemporalWindow(
+      recallQuery,
+      resolvedRequestTime.referenceTime,
+      resolvedRequestTime.timeZone,
+    );
+  } catch (error) {
+    if (error instanceof AbsentLocalDateError) {
+      throw new ToolError("invalid_argument", error.message, {
+        details: {
+          field: "relativeWindow",
+          cortex_code: "invalid_request",
+          code: "absent_local_date",
+          date: error.date,
+          timeZone: error.timeZone,
+        },
+      });
+    }
+    throw error;
+  }
   const hasExplicitTimeOption =
     referenceTime !== undefined ||
     timeZone !== undefined ||
@@ -2428,6 +2446,9 @@ function forget(ctx: ToolContext, args: Args): ToolOutcome {
     throw toToolError(error);
   }
 
+  if (!dryRun) {
+    invalidateScopeProjectionCaches(ctx.engine.db, result.scopeId || scopeId);
+  }
   const structuredContent = {
     tombstone_id: result.tombstoneId ?? result.tombstoneIds[0] ?? "",
     normalized_key:

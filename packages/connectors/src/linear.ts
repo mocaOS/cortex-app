@@ -844,7 +844,7 @@ async function* fetchLinearDelta(
 
     const next = connection.pageInfo;
     if (!next.hasNextPage || next.endCursor === undefined) break;
-    if (stopped) {
+    if (stopped || page === MAX_PAGES - 1) {
       // The cap stopped a paginated read: keep the old cursor so the next run
       // re-reads the same window (already-ingested issues are hash-skipped).
       truncated = true;
@@ -854,6 +854,17 @@ async function* fetchLinearDelta(
   }
 
   if (!truncated && highest !== undefined && highest !== cursor.cursor) cursor.cursor = highest;
+
+  if (truncated) {
+    yield {
+      kind: "sweep",
+      sweepStatus: "partial",
+      truncated: true,
+      enumerationComplete: false,
+      partialSweep: true,
+      uncertaintyReason: "max_issues",
+    };
+  }
 
   // Full-ID reconciliation: every tracked issue that is no longer live upstream
   // (deleted, trashed, archived, or moved out of the configured teams) is
@@ -866,12 +877,22 @@ async function* fetchLinearDelta(
     includeArchived,
     signal,
   );
-  if (active) {
+  if (active && !truncated) {
     for (const externalId of Object.keys(cursor.itemHashes)) {
       if (signal.aborted) throw aborted();
       if (active.has(externalId)) continue;
       yield { kind: "delete", externalId, sourceUri: `linear://issues/${externalId}` };
     }
+  }
+  if (!truncated && !active) {
+    yield {
+      kind: "sweep",
+      sweepStatus: "partial",
+      truncated: true,
+      enumerationComplete: false,
+      partialSweep: true,
+      uncertaintyReason: "sweep_failed",
+    };
   }
 }
 

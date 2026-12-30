@@ -1,5 +1,6 @@
 /** Content-free learning readiness telemetry for scoped jobs/doctor surfaces. */
 
+import { performance } from "node:perf_hooks";
 import { createRequire } from "node:module";
 
 import type { DatabaseHandle, SqlValue } from "@mocaos/cortex-core";
@@ -942,17 +943,38 @@ function openReadOnlyReadinessDatabase(dbPath: string): DatabaseHandle | undefin
  * Readiness for an existing local store without creating or mutating it.
  * Returns undefined when the store cannot be opened read-only.
  */
-export function readLearningReadinessFromPath(input: {
+export interface LearningReadinessPathObservation {
+  readiness?: LearningReadiness;
+  observed: boolean;
+  durationMs: number;
+  reason?: "read_only_driver_unavailable" | "read_only_open_failed";
+}
+
+export interface LearningReadinessPathObservationInput {
   dbPath: string;
   scopeIds: readonly string[];
   nowMs?: number;
   staleThresholdMs?: number;
-}): LearningReadiness | undefined {
+}
+
+function roundedElapsedMs(startMs: number): number {
+  const elapsed = performance.now() - startMs;
+  if (!Number.isFinite(elapsed) || elapsed < 0) return 0;
+  return Math.round(elapsed * 1000) / 1000;
+}
+
+/** Observe readiness read-only from an existing store with a measured duration. */
+export function observeLearningReadinessFromPath(
+  input: LearningReadinessPathObservationInput,
+): LearningReadinessPathObservation {
+  const started = performance.now();
   let db: DatabaseHandle | undefined;
   try {
     db = openReadOnlyReadinessDatabase(input.dbPath);
-    if (db === undefined) return undefined;
-    return readLearningReadiness({
+    if (db === undefined) {
+      return { observed: false, durationMs: roundedElapsedMs(started), reason: "read_only_driver_unavailable" };
+    }
+    const readiness = readLearningReadiness({
       db,
       scopeIds: input.scopeIds,
       nowMs: input.nowMs ?? Date.now(),
@@ -960,8 +982,9 @@ export function readLearningReadinessFromPath(input: {
         ? { staleThresholdMs: input.staleThresholdMs }
         : {}),
     });
+    return { readiness, observed: true, durationMs: roundedElapsedMs(started) };
   } catch {
-    return undefined;
+    return { observed: false, durationMs: roundedElapsedMs(started), reason: "read_only_open_failed" };
   } finally {
     try {
       db?.close();
@@ -969,4 +992,13 @@ export function readLearningReadinessFromPath(input: {
       /* best effort close */
     }
   }
+}
+
+export function readLearningReadinessFromPath(input: {
+  dbPath: string;
+  scopeIds: readonly string[];
+  nowMs?: number;
+  staleThresholdMs?: number;
+}): LearningReadiness | undefined {
+  return observeLearningReadinessFromPath(input).readiness;
 }

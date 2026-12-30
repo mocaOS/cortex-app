@@ -1,3 +1,21 @@
+# Run checkpoint — Release v2.3.6 (2026-12-30)
+
+- **Status:** VERIFIED (release commit on `main`; tag `v2.3.6` cut from this commit) — ships the cumulative local delta since `v2.3.5`: live correctness and evidence recovery (UTF-8 byte spans, media descriptor erasure, calendar-aware clocks, durable sync/restore barriers), unified recall finalizer budget with exact-rational TypeScript/Python quantity and tokenizer parity, grounded answer sessions, scale honesty with strict ratio and honest `fitClaim`/`fastPreviewOk` separation, accurate vector replay telemetry and slab peak reservations, encrypted-sync tombstone cursor convergence, multi-tenant hub `scope_forbidden` isolation and per-scope audit attribution, surgical multi-host installers and legacy cleanup, opt-in Pi/Hermes `requireGrant`, headless Chromium CDP `/ui` coverage, CLI+MCP+Python shared-daemon interop, live stop/reopen verified-quote packaging smoke, internal engine seam modularization with byte-identical public declarations, and fail-closed deterministic qualification.
+- **Release commit contents:** public `v2.3.6` entry in `apps/docs/pages/changelog.mdx`; tag release highlights in `.github/workflows/release-packages.yml`; version parity bumped to `2.3.6` across root/workspace manifests, runtime version constants, Python SDK, all five Hermes versioned files, Rust crate/lockfile, OpenAPI, docs/skill templates, eval/test fixtures and runbooks; skills manifest regenerated and byte-for-byte synced; source delta includes the previously verified cumulative local work on top of `v2.3.5` (`8f62c6fb`) plus version bump.
+- **Verification gates (all PASS on the release working tree with pinned Bun 1.4.4, Node 22.22.3, Python 3.13.5):**
+  - `bun install --frozen-lockfile --offline`: no changes · `bun.lock` unchanged · `NODE_OPTIONS=--max-old-space-size=4096 bun run typecheck`: `0` errors
+  - `bun run test:ts`: **`11,315` pass / `17` skip / `0` fail** (`1,158` files, `290,116` expect calls)
+  - `bun run test:py`: **`991` tests, `0` fail / `6` skipped** (`83` evals, `94` ops/execution, `407` Hermes with `6` skipped, `407` sdk-python)
+  - `bun run test:conformance`: **`56/56`** · `bun run test:e2e`: **`179/179`** · `bun run test:agent-self-setup`: **`45/45`** · `bun run test:hermes-onboarding`: **`71/71` OK**
+  - `validate-docs`: **`1,087/1,087`** (`36` pages) · `validate-docs.test.mjs`: **`37/37`** · `check-receipt-parity --strict`: **`395/395`** (`0` errors, `0` warnings) · `build-manifest.mjs --check`: synced (`16` active, `0` archived, `17` files hashed)
+  - `apps/docs` Zudoku build: **PASS** · `apps/skills-portal` build: **PASS**
+  - `bun test scripts/release/test`: **`46/46` pass** (incl. 5-tarball pack-and-smoke) · standalone `pack-and-smoke.ts`: **PASS** (`5` `2.3.6` tarballs, incl. live stop/reopen verified-quote lifecycle) · `quickstart-smoke.ts --require`: **PASS** · `p71-license-audit.ts`: **`0` errors / `0` warnings**
+  - Python wheel gate: `mocaos_cortex-2.3.6-py3-none-any.whl` built in clean build venv, installed `--no-deps` into clean verify venv, six integration imports OK, `407` SDK tests OK
+  - Docs image: `docker build --format docker -f deploy/coolify/Dockerfile.docs -t cortex-docs:release-check .` **PASS**; container smoke `/healthz` `200 text/plain`, `/llms.txt` `200 text/plain`, `/sitemap.xml` `200 text/xml`
+- **Unchanged caveats:** native Rust (`native/cortexd`) remains uncompiled and source-reviewed only; container runtime evidence is Podman CLI Docker shim only (no Docker daemon or Coolify deployment claimed beyond the local image build/smoke); external datasets, live LLM reader/judge, third-party host utility benchmarks and dedicated 30-minute / 60k / 352k stress hardware remain unmeasured/unclaimed; `fastPreviewOk` remains distinct from contract `fitClaim`.
+
+---
+
 # Run checkpoint — Release v2.3.5 (2026-12-28)
 
 - **Status:** VERIFIED (release commit on `main`; tag `v2.3.5` cut from this commit) — merges `feat/continuous-learning-2.3.5` (`6bde852d`, plus `6121ffd7` checkpoint) onto `main` at `838be724` and additively ships consent-gated continuous learning, recoverable work orders, maintained questions/living pages, the opt-in live learning worker, uniform recall read restrictions across REST/CLI/MCP/TypeScript/Python, app-only Coolify Compose, and the post-seal compact-MCP/SDK page-error gate fixes.

@@ -37,6 +37,44 @@ export * from "./auto-graph.ts";
 export * from "./decompose.ts";
 export * from "./communities.ts";
 export * from "./temporal.ts";
+export * from "./utf8-spans.ts";
+export {
+  DATA_FENCE_CLOSE,
+  DATA_FENCE_OPEN,
+  OMISSION_RECEIPT_SCHEMA,
+  compareCodePoints,
+  countRecallFenceDelimiters,
+  createOmissionReceiptFromLegacy,
+  deriveOmissionReceipt,
+  escapeRecallFenceDelimiters,
+  isSingleCanonicalRecallFence,
+  mergeOmissionReceipts,
+  normalizeOmissionReceipt,
+  renderOmissionReceiptLine,
+  renderRecallFenceLines,
+  sanitizeFencedRecallContext,
+  sanitizeRecallFenceAttribute,
+  sanitizeRecallLocatorLabel,
+  stripOuterRecallFence,
+  verifyCanonicalRecallFence,
+  type RecallFenceVerification,
+  type RecallOmissionEntry,
+  type RecallOmissionKind,
+  type RecallOmissionReceipt,
+} from "./data-fence.ts";
+export {
+  checkExcerptCoverage,
+  findQuoteSpans,
+  quoteEntailsValueUnit,
+  type ExcerptCoverageInput,
+  type ExcerptCoverageReason,
+  type ExcerptCoverageResult,
+  type QuoteMatch,
+  type QuoteSpan as RecallQuoteSpan,
+  type RequiredQuote,
+  type RequirementCoverage,
+  type ReturnedExcerpt,
+} from "./p52-spans.ts";
 export * from "./conversation.ts";
 export * from "./engine.ts";
 export { enqueueWorkIntent } from "./p90-work-intent.ts";
@@ -219,6 +257,7 @@ export * from "./entity-resolution.ts";
 export * from "./deletion-cert.ts";
 export * from "./conflicts-timeline.ts";
 export * from "./conflict-paraphrase.ts";
+export * from "./quantity-conflict.ts";
 export * from "./ttl-prune.ts";
 export * from "./importers-ecosystem.ts";
 

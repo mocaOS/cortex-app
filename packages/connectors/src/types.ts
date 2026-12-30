@@ -70,10 +70,49 @@ export interface ConnectorSyncCursor {
  * declares a complete full-inventory sweep; any non-complete status or
  * `truncated: true` defers all inferred withdrawals.
  */
+export type ConnectorSweepStatus =
+  | "complete"
+  | "partial"
+  | "aborted"
+  | "auth_revoked"
+  | "error";
+
+export type ConnectorUncertaintyReason =
+  | "truncated_walk"
+  | "max_files"
+  | "max_folders"
+  | "max_depth"
+  | "max_pages"
+  | "max_messages"
+  | "max_issues"
+  | "max_traversal_directories"
+  | "incomplete_crawl"
+  | "channel_discovery_incomplete"
+  | "folder_failure"
+  | "request_timeout"
+  | "listing_failure"
+  | "sweep_failed"
+  | "page_limit"
+  | "unknown";
+
 export interface ConnectorSweepEventMetadata {
-  sweep_status?: "complete" | "partial" | "aborted" | "auth_revoked" | "error";
-  sweepStatus?: "complete" | "partial" | "aborted" | "auth_revoked" | "error";
+  sweep_status?: ConnectorSweepStatus;
+  sweepStatus?: ConnectorSweepStatus;
   truncated?: boolean;
+  /** Explicit enumeration result; false means unseen prior items are preserved. */
+  enumerationComplete?: boolean;
+  enumeration_complete?: boolean;
+  partialSweep?: boolean;
+  partial_sweep?: boolean;
+  uncertaintyReason?: ConnectorUncertaintyReason | string;
+  uncertainty_reason?: ConnectorUncertaintyReason | string;
+  /** Items confirmed present during a sweep (e.g. skipped unchanged files). */
+  observedItems?: ReadonlyArray<{
+    externalId: string;
+    sourceUri: string;
+    contentHash: string;
+    revision?: string;
+  }>;
   metadata?: Record<string, unknown>;
 }
 
@@ -85,6 +124,14 @@ export type ConnectorDeltaEvent =
       externalId: string;
       sourceUri: string;
       contentHash?: string;
+    } & ConnectorSweepEventMetadata)
+  | ({
+      kind: "sweep";
+      sweepStatus?: ConnectorSweepStatus;
+      truncated?: boolean;
+      enumerationComplete?: boolean;
+      partialSweep?: boolean;
+      uncertaintyReason?: ConnectorUncertaintyReason | string;
     } & ConnectorSweepEventMetadata);
 
 /** Result of a "Test connection" call from the operator UI. */
@@ -187,4 +234,10 @@ export interface ConnectorSyncResult {
   itemsBlocked: number;
   evidenceCount: number;
   elapsedMs: number;
+  /** Explicit sweep/enumeration outcome of this sync (additive, optional). */
+  sweepStatus?: ConnectorSweepStatus;
+  enumerationComplete?: boolean;
+  partialSweep?: boolean;
+  truncated?: boolean;
+  uncertaintyReason?: ConnectorUncertaintyReason | string;
 }

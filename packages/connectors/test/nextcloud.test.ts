@@ -315,7 +315,7 @@ function applyEvents(cursor: ConnectorSyncCursor, events: ConnectorDeltaEvent[])
       cursor.itemHashes[event.doc.externalId] = event.doc.contentHash;
       continue;
     }
-    delete cursor.itemHashes[event.externalId];
+    if (event.kind === "delete") delete cursor.itemHashes[event.externalId];
   }
 }
 

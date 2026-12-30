@@ -23,7 +23,7 @@ interface WireCase {
 
 const CORPUS_URL = new URL("../../conformance/fixtures/p99-wire.json", import.meta.url);
 const cases: readonly WireCase[] = loadWireCases(readFileSync(CORPUS_URL, "utf8"));
-const KNOWN_DIAGNOSTICS: ReadonlySet<string> = new Set(["answer-empty-support"]);
+const KNOWN_DIAGNOSTICS: ReadonlySet<string> = new Set();
 
 function assertExpectedShape(entry: WireCase): void {
   if (typeof entry.id !== "string" || entry.id.trim().length === 0) {
@@ -103,6 +103,8 @@ describe("p99 full frozen wire observation adapter (TS)", () => {
     expect(counts.get("resolution")).toBe(19);
     expect(counts.get("restrictions")).toBe(24);
     expect(matched.length + diagnostics.length).toBe(84);
+    expect(diagnostics).toEqual([]);
+    expect(matched).toHaveLength(84);
     for (const row of diagnostics) {
       expect(KNOWN_DIAGNOSTICS.has(row.id)).toBe(true);
     }

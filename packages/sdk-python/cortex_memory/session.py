@@ -102,11 +102,24 @@ def _strip_outer_fence(text: str) -> str:
     return body.strip()
 
 
+def _item_has_raw_fence_marker(item: Any) -> bool:
+    for name in ("id", "content", "integrity", "locator_label", "locatorLabel", "locator"):
+        value = _recall_field(item, name)
+        if isinstance(value, str) and re.search(
+            r"<\s*/?\s*cortex_data_only\b", value, re.IGNORECASE
+        ):
+            return True
+    return False
+
+
 def _single_fenced_context(recall: Any) -> str:
     block = build_context_block(recall).strip()
     if not block:
         return ""
-    if _is_single_fenced_context(block):
+    items_field = _recall_field(recall, "items")
+    raw_items = list(items_field) if isinstance(items_field, (list, tuple)) else []
+    item_has_marker = any(_item_has_raw_fence_marker(item) for item in raw_items)
+    if not item_has_marker and _is_single_fenced_context(block):
         return block
     status = _recall_field(recall, "status") or ""
     items = _recall_field(recall, "items")
