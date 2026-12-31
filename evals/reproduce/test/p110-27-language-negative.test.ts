@@ -174,12 +174,12 @@ function makeFixture(): Fixture {
   const root = mkdtempSync(join(tmpdir(), 'cortex-p110-27-language-neg-'));
   const bunConsumerRoot = join(root, 'bun-consumer');
   const pythonConsumerRoot = join(root, 'python-consumer');
-  const tarball = writeFixtureFile(bunConsumerRoot, 'artifacts/mocaos-cortex-client-2.3.6.tgz', 'fixture-bun-tarball');
+  const tarball = writeFixtureFile(bunConsumerRoot, 'artifacts/mocaos-cortex-client-2.3.7.tgz', 'fixture-bun-tarball');
   const client = writeFixtureFile(bunConsumerRoot, 'node_modules/@mocaos/cortex-client/src/index.ts', 'export const installed = true;\n');
   const core = writeFixtureFile(bunConsumerRoot, 'node_modules/@mocaos/cortex-core/src/index.ts', 'export const core = true;\n');
-  const wheel = writeFixtureFile(pythonConsumerRoot, 'artifacts/mocaos_cortex-2.3.6-py3-none-any.whl', 'fixture-python-wheel');
+  const wheel = writeFixtureFile(pythonConsumerRoot, 'artifacts/mocaos_cortex-2.3.7-py3-none-any.whl', 'fixture-python-wheel');
   const pyInit = writeFixtureFile(pythonConsumerRoot, 'site/cortex_memory/__init__.py', 'INSTALLED = True\n');
-  writeFixtureFile(pythonConsumerRoot, 'site/mocaos_cortex-2.3.6.dist-info/METADATA', 'Metadata-Version: 2.1\nName: mocaos-cortex\nVersion: 2.3.6\n');
+  writeFixtureFile(pythonConsumerRoot, 'site/mocaos_cortex-2.3.7.dist-info/METADATA', 'Metadata-Version: 2.1\nName: mocaos-cortex\nVersion: 2.3.7\n');
   const clientReal = realpathSync(client);
   const coreReal = realpathSync(core);
   const pyReal = realpathSync(pyInit);
@@ -192,7 +192,7 @@ function makeFixture(): Fixture {
     modulePath: client,
     moduleRealpath: clientReal,
     packageName: '@mocaos/cortex-client',
-    packageVersion: '2.3.6',
+    packageVersion: '2.3.7',
     loadedModules: [
       { name: '@mocaos/cortex-client', path: client, realpath: clientReal },
       { name: '@mocaos/cortex-core', path: core, realpath: coreReal },
@@ -208,7 +208,7 @@ function makeFixture(): Fixture {
     modulePath: pyInit,
     moduleRealpath: pyReal,
     packageName: 'mocaos-cortex',
-    packageVersion: '2.3.6',
+    packageVersion: '2.3.7',
     loadedModules: [{ name: 'cortex_memory', path: pyInit, realpath: pyReal }],
     workspacePathsRejected: [join(REPO_ROOT, 'packages/sdk-python')],
   };

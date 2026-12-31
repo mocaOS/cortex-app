@@ -9,18 +9,18 @@ import {
 const INSTALLED_ROOT = '/tmp/p110-31-consumer/node_modules/@mocaos';
 
 const FIVE_TARBALLS = [
-  { package: '@mocaos/cortex-core', filename: 'mocaos-cortex-core-2.3.6.tgz', sha256: 'a'.repeat(64) },
-  { package: '@mocaos/cortex-mcp', filename: 'mocaos-cortex-mcp-2.3.6.tgz', sha256: 'b'.repeat(64) },
-  { package: '@mocaos/cortex-client', filename: 'mocaos-cortex-client-2.3.6.tgz', sha256: 'c'.repeat(64) },
-  { package: '@mocaos/cortex', filename: 'mocaos-cortex-2.3.6.tgz', sha256: 'd'.repeat(64) },
-  { package: '@mocaos/cortex-pi', filename: 'mocaos-cortex-pi-2.3.6.tgz', sha256: 'e'.repeat(64) },
+  { package: '@mocaos/cortex-core', filename: 'mocaos-cortex-core-2.3.7.tgz', sha256: 'a'.repeat(64) },
+  { package: '@mocaos/cortex-mcp', filename: 'mocaos-cortex-mcp-2.3.7.tgz', sha256: 'b'.repeat(64) },
+  { package: '@mocaos/cortex-client', filename: 'mocaos-cortex-client-2.3.7.tgz', sha256: 'c'.repeat(64) },
+  { package: '@mocaos/cortex', filename: 'mocaos-cortex-2.3.7.tgz', sha256: 'd'.repeat(64) },
+  { package: '@mocaos/cortex-pi', filename: 'mocaos-cortex-pi-2.3.7.tgz', sha256: 'e'.repeat(64) },
 ];
 
 function cleanEvidence(): P110DistributionEvidence {
   return {
     tarballs: FIVE_TARBALLS.map((entry) => ({ ...entry })),
     pythonSdk: {
-      wheelFilename: 'mocaos_cortex-2.3.6-py3-none-any.whl',
+      wheelFilename: 'mocaos_cortex-2.3.7-py3-none-any.whl',
       wheelSha256: 'f'.repeat(64),
       wheelSmokePassed: true,
     },

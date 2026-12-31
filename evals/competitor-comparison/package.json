@@ -1,6 +1,6 @@
 {
   "name": "@mocaos/cortex-accountability-compare",
-  "version": "2.3.6",
+  "version": "2.3.7",
   "private": true,
   "type": "module",
   "description": "Open, judge-free, reproducible 20-probe institutional memory accountability benchmark with pluggable adapters.",

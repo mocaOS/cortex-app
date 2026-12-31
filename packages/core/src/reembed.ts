@@ -93,6 +93,11 @@ const DEFAULT_MAX_CHARS_PER_ITEM = 24_000;
 const FALLBACK_MAX_CHARS_PER_ITEM = 8_000;
 const DEFAULT_RETRY_DELAY_MS = 250;
 const MAX_RETRY_DELAY_MS = 60_000;
+/**
+ * Bounded keyset scan window: keeps at most one window of raw evidence/belief
+ * text in memory at a time so re-embedding a 40k–250k scope stays flat in RSS.
+ */
+const REEMBED_SCAN_WINDOW = 1024;
 
 type OwnerType = "evidence" | "belief";
 
@@ -103,12 +108,14 @@ interface ReembedItem {
 }
 
 interface EvidenceScanRow {
+  seq: number;
   id: string;
   content: string | null;
   crypto_shred: number;
 }
 
 interface BeliefScanRow {
+  seq: number;
   id: string;
   content: string;
 }
@@ -147,74 +154,53 @@ export async function reembedScopeVectors(request: ReembedRequest): Promise<Reem
 
   ensureBeliefStampColumns(gateway);
 
-  const evidenceRows = gateway.all<EvidenceScanRow>(
-    `SELECT id, content, crypto_shred FROM evidence
-      WHERE scope_id = ? AND status = 'active' AND expired_at IS NULL
-      ORDER BY seq`,
-    [scopeId],
-  );
-  const beliefRows = gateway.all<BeliefScanRow>(
-    `SELECT id, content FROM beliefs
-      WHERE scope_id = ? AND standing NOT IN ('retracted','superseded') AND expired_at IS NULL
-        AND kind != 'task'
-      ORDER BY seq`,
-    [scopeId],
-  );
-  const total = evidenceRows.length + beliefRows.length;
-
-  // One query for the whole scope: resume is a map lookup, not a per-row read.
-  const existing = new Map<string, { embedderId: string; dim: number }>();
-  if (!force) {
-    for (const row of gateway.all<{ owner_id: string; embedder_id: string; dim: number }>(
-      "SELECT owner_id, embedder_id, dim FROM vectors WHERE scope_id = ?",
+  const evidenceTotal =
+    gateway.get<{ n: number }>(
+      `SELECT COUNT(*) AS n FROM evidence
+        WHERE scope_id = ? AND status = 'active' AND expired_at IS NULL`,
       [scopeId],
-    )) {
-      existing.set(row.owner_id, { embedderId: row.embedder_id, dim: row.dim });
+    )?.n ?? 0;
+  const beliefTotal =
+    gateway.get<{ n: number }>(
+      `SELECT COUNT(*) AS n FROM beliefs
+        WHERE scope_id = ? AND standing NOT IN ('retracted','superseded') AND expired_at IS NULL
+          AND kind != 'task'`,
+      [scopeId],
+    )?.n ?? 0;
+  const total = Number(evidenceTotal) + Number(beliefTotal);
+
+  const loadExistingForWindow = (
+    ownerIds: readonly string[],
+  ): Map<string, { embedderId: string; dim: number }> => {
+    const map = new Map<string, { embedderId: string; dim: number }>();
+    if (force || ownerIds.length === 0) return map;
+    for (let offset = 0; offset < ownerIds.length; offset += 400) {
+      const slice = ownerIds.slice(offset, offset + 400);
+      const placeholders = slice.map(() => "?").join(", ");
+      const rows = gateway.all<{ owner_id: string; embedder_id: string; dim: number }>(
+        `SELECT owner_id, embedder_id, dim FROM vectors
+          WHERE scope_id = ? AND owner_id IN (${placeholders})`,
+        [scopeId, ...slice],
+      );
+      for (const row of rows) {
+        map.set(row.owner_id, { embedderId: row.embedder_id, dim: row.dim });
+      }
     }
-  }
+    return map;
+  };
 
-  const queue: ReembedItem[] = [];
   let skipped = 0;
-
-  const isAlreadyEmbedded = (ownerId: string): boolean => {
+  const isAlreadyEmbedded = (
+    existing: Map<string, { embedderId: string; dim: number }>,
+    ownerId: string,
+  ): boolean => {
+    if (force) return false;
     const prior = existing.get(ownerId);
     if (!prior) return false;
-    if (force) return false;
     if (prior.embedderId !== embedder.id) return false;
     // A stamped id with a different width is a stale space; re-embed it.
     return embedder.dim <= 0 || prior.dim === embedder.dim;
   };
-
-  for (const row of evidenceRows) {
-    if (isAlreadyEmbedded(row.id)) {
-      skipped += 1;
-      continue;
-    }
-    let text: string | null = row.content;
-    if (text === null && request.resolveEvidenceContent) {
-      try {
-        text = request.resolveEvidenceContent(row.id, row.content);
-      } catch {
-        text = null;
-      }
-    }
-    if (text === null || text.length === 0) {
-      skipped += 1;
-      continue;
-    }
-    queue.push({ ownerType: "evidence", ownerId: row.id, text });
-  }
-  for (const row of beliefRows) {
-    if (isAlreadyEmbedded(row.id)) {
-      skipped += 1;
-      continue;
-    }
-    if (row.content === null || row.content.length === 0) {
-      skipped += 1;
-      continue;
-    }
-    queue.push({ ownerType: "belief", ownerId: row.id, text: row.content });
-  }
 
   let processed = 0;
   let embedded = 0;
@@ -393,26 +379,97 @@ export async function reembedScopeVectors(request: ReembedRequest): Promise<Reem
     await runBatch(batch.slice(mid));
   };
 
-  const batches: ReembedItem[][] = [];
-  for (let i = 0; i < queue.length; i += batchSize) {
-    batches.push(queue.slice(i, i + batchSize));
-  }
-
-  let cursor = 0;
-  const worker = async (): Promise<void> => {
-    for (;;) {
-      if (signal?.aborted) return;
-      const index = cursor;
-      cursor += 1;
-      const batch = batches[index];
-      if (!batch) return;
-      await runBatch(batch);
+  const drainWindow = async (items: ReembedItem[]): Promise<void> => {
+    if (items.length === 0) return;
+    const batches: Array<ReembedItem[] | undefined> = [];
+    for (let i = 0; i < items.length; i += batchSize) {
+      batches.push(items.slice(i, i + batchSize));
     }
+    let cursor = 0;
+    const worker = async (): Promise<void> => {
+      for (;;) {
+        if (signal?.aborted) return;
+        const index = cursor;
+        cursor += 1;
+        const batch = batches[index];
+        if (!batch) return;
+        batches[index] = undefined;
+        await runBatch(batch);
+      }
+    };
+    await Promise.all(
+      Array.from({ length: Math.min(concurrency, Math.max(1, batches.length)) }, () => worker()),
+    );
   };
 
-  await Promise.all(
-    Array.from({ length: Math.min(concurrency, Math.max(1, batches.length)) }, () => worker()),
-  );
+  // Stream evidence in bounded keyset windows so peak memory stays O(window), not O(scope).
+  let lastEvidenceSeq = -1;
+  for (;;) {
+    if (signal?.aborted) break;
+    const page = gateway.all<EvidenceScanRow>(
+      `SELECT seq, id, content, crypto_shred FROM evidence
+        WHERE scope_id = ? AND status = 'active' AND expired_at IS NULL AND seq > ?
+        ORDER BY seq ASC
+        LIMIT ?`,
+      [scopeId, lastEvidenceSeq, REEMBED_SCAN_WINDOW],
+    );
+    if (page.length === 0) break;
+    lastEvidenceSeq = page[page.length - 1]!.seq;
+    const existing = loadExistingForWindow(page.map((row) => row.id));
+    const windowItems: ReembedItem[] = [];
+    for (const row of page) {
+      if (isAlreadyEmbedded(existing, row.id)) {
+        skipped += 1;
+        continue;
+      }
+      let text: string | null = row.content;
+      if (text === null && request.resolveEvidenceContent) {
+        try {
+          text = request.resolveEvidenceContent(row.id, row.content);
+        } catch {
+          text = null;
+        }
+      }
+      if (text === null || text.length === 0) {
+        skipped += 1;
+        continue;
+      }
+      windowItems.push({ ownerType: "evidence", ownerId: row.id, text });
+    }
+    await drainWindow(windowItems);
+    if (page.length < REEMBED_SCAN_WINDOW) break;
+  }
+
+  // Stream beliefs in bounded keyset windows.
+  let lastBeliefSeq = -1;
+  for (;;) {
+    if (signal?.aborted) break;
+    const page = gateway.all<BeliefScanRow>(
+      `SELECT seq, id, content FROM beliefs
+        WHERE scope_id = ? AND standing NOT IN ('retracted','superseded') AND expired_at IS NULL
+          AND kind != 'task' AND seq > ?
+        ORDER BY seq ASC
+        LIMIT ?`,
+      [scopeId, lastBeliefSeq, REEMBED_SCAN_WINDOW],
+    );
+    if (page.length === 0) break;
+    lastBeliefSeq = page[page.length - 1]!.seq;
+    const existing = loadExistingForWindow(page.map((row) => row.id));
+    const windowItems: ReembedItem[] = [];
+    for (const row of page) {
+      if (isAlreadyEmbedded(existing, row.id)) {
+        skipped += 1;
+        continue;
+      }
+      if (row.content === null || row.content.length === 0) {
+        skipped += 1;
+        continue;
+      }
+      windowItems.push({ ownerType: "belief", ownerId: row.id, text: row.content });
+    }
+    await drainWindow(windowItems);
+    if (page.length < REEMBED_SCAN_WINDOW) break;
+  }
 
   const final = snapshot();
   emit(true);

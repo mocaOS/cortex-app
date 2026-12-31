@@ -276,7 +276,10 @@ function createSupportExpander(
       const belief = engine.getBelief(id);
       if (belief !== undefined && belief.scopeId === scopeId) {
         try {
-          const why = engine.graphInspect(scopeId, { beliefId: id }).why;
+          const why =
+            typeof engine.explainBelief === "function"
+              ? engine.explainBelief(scopeId, id)
+              : engine.graphInspect(scopeId, { beliefId: id }).why;
           for (const parentId of collectWhyParentIds(why)) {
             if (parentId !== id) parents.add(parentId);
           }
@@ -1247,7 +1250,10 @@ export function collectLivingPageObservations(
       if (asOfSeq !== undefined && belief.seq > asOfSeq) continue;
       let why: WhyNode | undefined;
       try {
-        why = engine.graphInspect(scopeId, { beliefId: belief.id }).why;
+        why =
+          typeof engine.explainBelief === "function"
+            ? engine.explainBelief(scopeId, belief.id)
+            : engine.graphInspect(scopeId, { beliefId: belief.id }).why;
       } catch {
         why = undefined;
       }

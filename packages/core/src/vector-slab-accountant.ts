@@ -84,6 +84,16 @@ export class VectorSlabAccountant {
   private readonly buffers = new Map<ArrayBufferLike, number>();
   private readonly pins = new Map<string, number>();
   private evictScopeHandler: ((scopeId: string) => void) | undefined;
+  private refusalHandler:
+    | ((info: {
+        requestedBytes: number;
+        reservedBytes: number;
+        capBytes: number;
+        refusals: number;
+        label?: string;
+        scopeId?: string | null;
+      }) => void)
+    | undefined;
   private allocations = 0;
   private releases = 0;
   private evictions = 0;
@@ -114,6 +124,21 @@ export class VectorSlabAccountant {
 
   setEvictScopeHandler(fn: ((scopeId: string) => void) | undefined): void {
     this.evictScopeHandler = fn;
+  }
+
+  setRefusalHandler(
+    fn:
+      | ((info: {
+          requestedBytes: number;
+          reservedBytes: number;
+          capBytes: number;
+          refusals: number;
+          label?: string;
+          scopeId?: string | null;
+        }) => void)
+      | undefined,
+  ): void {
+    this.refusalHandler = fn;
   }
 
   private sumBytes(reqs: readonly VectorSlabReserveRequest[]): number {
@@ -208,6 +233,19 @@ export class VectorSlabAccountant {
       this.refusals += 1;
       this.refusedBytes += total;
       this.extraFallbacks += 1;
+      try {
+        const first = normalized[0]?.req;
+        this.refusalHandler?.({
+          requestedBytes: total,
+          reservedBytes: this.reserved,
+          capBytes: this.limitBytes,
+          refusals: this.refusals,
+          ...(first?.label !== undefined ? { label: first.label } : {}),
+          ...(first?.scopeId !== undefined ? { scopeId: first.scopeId } : {}),
+        });
+      } catch {
+        /* refusal telemetry hook must never break accounting */
+      }
       return undefined;
     }
     const entries: LedgerEntry[] = [];

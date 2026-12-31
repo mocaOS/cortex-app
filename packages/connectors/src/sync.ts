@@ -1015,10 +1015,8 @@ export async function syncConnectorSource(
           if (superseded > 0) changedSourceUris.add(doc.sourceUri);
         }
         working.itemHashes[doc.externalId] = doc.contentHash;
-        working.itemSourceUris = {
-          ...(working.itemSourceUris ?? {}),
-          [doc.externalId]: doc.sourceUri,
-        };
+        if (!working.itemSourceUris) working.itemSourceUris = {};
+        working.itemSourceUris[doc.externalId] = doc.sourceUri;
         result.itemsUpserted += 1;
         continue;
       }

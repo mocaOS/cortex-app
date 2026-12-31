@@ -170,6 +170,19 @@ import {
   signInHtmlResponse,
   type MountedReviewSnapshot,
 } from "@mocaos/cortex-inspector";
+import {
+  buildDetailedMemoryTelemetry,
+  buildHealthMemoryTelemetry,
+  createDaemonConcurrencyPools,
+  createMemoryPressureGuard,
+  createSlabRefusalLogger,
+  resolveDaemonMemoryBudget,
+  type ConcurrencySummary,
+  type DaemonConcurrencyPools,
+  type DaemonMemoryBudget,
+  type InFlightConcurrencyTelemetry,
+  type MemoryPressureGuard,
+} from "./memory-budget.ts";
 import { getEffectiveWorkshopCatalog } from "./locales/index.ts";
 import {
   readLearningReadiness,
@@ -545,6 +558,12 @@ export interface CortexHttpOptions {
   ocrFetchImpl?: typeof fetch;
   /** Injected PDF page renderer for external OCR (hermetic tests). */
   ocrPageRenderer?: PdfPageRenderer;
+  /** Resolved daemon memory budget (vector-slab cap + soft RSS guard threshold). */
+  memoryBudget?: DaemonMemoryBudget;
+  /** Disable the background soft RSS cache-shedding timer (tests). */
+  disableMemoryPressureGuard?: boolean;
+  /** Optional structured log sink for memory pressure sheds and slab refusals. */
+  onMemoryLog?: (line: string) => void;
 }
 
 export interface CortexHttpContext {
@@ -7948,6 +7967,50 @@ function operationalHealthTelemetry(
   };
 }
 
+interface ServerMemoryRuntime {
+  budget: DaemonMemoryBudget;
+  guard?: MemoryPressureGuard;
+  pools: DaemonConcurrencyPools;
+}
+
+const SERVER_MEMORY_RUNTIME = new WeakMap<CortexHttpContext, ServerMemoryRuntime>();
+
+function serverMemoryRuntime(ctx: CortexHttpContext): ServerMemoryRuntime {
+  const cached = SERVER_MEMORY_RUNTIME.get(ctx);
+  if (cached !== undefined) return cached;
+  const budget =
+    ctx.options?.memoryBudget ??
+    resolveDaemonMemoryBudget({ ...(ctx.options?.env ? { env: ctx.options.env } : {}) });
+  const summary = concurrencySummaryFor(ctx);
+  const pools = createDaemonConcurrencyPools({
+    ingest: summary.ingest,
+    enrich: summary.ingest,
+    vision: summary.vision,
+  });
+  const runtime: ServerMemoryRuntime = { budget, pools };
+  SERVER_MEMORY_RUNTIME.set(ctx, runtime);
+  return runtime;
+}
+
+function inFlightTelemetryFor(ctx: CortexHttpContext): InFlightConcurrencyTelemetry {
+  const memRt = serverMemoryRuntime(ctx);
+  const ocrActive = OCR_RUNTIMES.get(ctx.engine)?.client?.activeRequests ?? 0;
+  return memRt.pools.inFlightSnapshot(ctx.engine, ocrActive);
+}
+
+function concurrencySummaryFor(ctx: CortexHttpContext): ConcurrencySummary {
+  const caps = deriveCapabilities(ctx);
+  const ocrRt = ocrRuntime(ctx);
+  const visionRt = visionRuntime(ctx);
+  return {
+    embed: caps.embeddings.concurrency,
+    ingest: caps.llmIngestion.concurrency,
+    vision: visionRt.config?.concurrency ?? 1,
+    ocr: ocrRt.config?.concurrency ?? 1,
+    autoEnrich: caps.llmIngestion.autoEnrich,
+  };
+}
+
 export function healthBody(ctx: CortexHttpContext, auth?: RequestAuth): JsonObject {
   const engine = ctx.engine;
   const counts = healthCounts(engine);
@@ -8022,6 +8085,13 @@ export function healthBody(ctx: CortexHttpContext, auth?: RequestAuth): JsonObje
     // a warm `/health` still runs no table walk; the block is documented in
     // `apps/docs/apis/openapi.yaml` under `components.schemas.Health.operational`.
     operational: operationalHealthTelemetry(engine, counts),
+    // Compact zero-SQL process and vector-slab memory telemetry (keeps /health < 4 KiB).
+    memory: buildHealthMemoryTelemetry(
+      engine,
+      serverMemoryRuntime(ctx).budget,
+      serverMemoryRuntime(ctx).guard,
+      inFlightTelemetryFor(ctx),
+    ) as unknown as JsonObject,
     // Wave D4b: the durable job ledger's O(1) view — this daemon's live
     // `ingest`/`enrich`/`reembed`/`forget` work, clipped to a scoped key's
     // allowlist. Served from the in-process liveness map plus the startup
@@ -12447,6 +12517,8 @@ async function runIngestJob(
   });
   daemonHeartbeatJob(ctx, job.id, job.kind);
   const pending: PreparedIngestEvidence[] = [];
+  let pendingBytes = 0;
+  const MAX_PENDING_INGEST_BYTES = 32 * 1024 * 1024;
   const mediaQueue: PendingIngestMedia[] = [];
   const registeredImages = new Set<string>();
   /**
@@ -12506,6 +12578,7 @@ async function runIngestJob(
       );
     }
     const flush = async (): Promise<void> => {
+      pendingBytes = 0;
       while (pending.length > 0) {
         const slice = pending.splice(0, INGEST_BATCH_SIZE);
         const result = await ctx.engine.recordEvidenceBatch(
@@ -12873,7 +12946,11 @@ async function runIngestJob(
         return;
       }
       // Normal insert: new document, new chunks.
-      for (const entry of inputs) entry.receipt = receipt;
+      for (const entry of inputs) {
+        entry.receipt = receipt;
+        pendingBytes += entry.input.content.length;
+      }
+      pendingBytes += bytes.byteLength + parsedMarkdown.length;
       pending.push(...inputs);
       insertTombstoneChecks.set(receipt, {
         name,
@@ -12950,15 +13027,23 @@ async function runIngestJob(
     };
 
     if (spec.files) {
-      for (let index = 0; index < spec.files.length; index += 1) {
+      const mutableFiles = spec.files as Array<IngestUploadFile | undefined>;
+      for (let index = 0; index < mutableFiles.length; index += 1) {
         if (signal.aborted) {
           cancelled = true;
           break;
         }
-        const file = spec.files[index] as IngestUploadFile;
+        const file = mutableFiles[index];
+        if (file === undefined) continue;
         await processFile(file.name, file.bytes, index, file.mimeType);
+        // Release each file's raw upload bytes as soon as it is parsed/queued so
+        // large multi-file batches do not pin all raw payloads for the whole job.
+        mutableFiles[index] = undefined;
         if (cancelled) break;
-        if (pending.length >= INGEST_BATCH_SIZE * 4) await flush();
+        if (pending.length >= INGEST_BATCH_SIZE * 4 || pendingBytes >= MAX_PENDING_INGEST_BYTES) {
+          await flush();
+          SERVER_MEMORY_RUNTIME.get(ctx)?.guard?.checkNow();
+        }
       }
     }
     if (!cancelled && spec.entries) {
@@ -12978,7 +13063,10 @@ async function runIngestJob(
         }
         await processFile(entry.name, bytes, index);
         if (cancelled) break;
-        if (pending.length >= INGEST_BATCH_SIZE * 4) await flush();
+        if (pending.length >= INGEST_BATCH_SIZE * 4 || pendingBytes >= MAX_PENDING_INGEST_BYTES) {
+          await flush();
+          SERVER_MEMORY_RUNTIME.get(ctx)?.guard?.checkNow();
+        }
       }
     }
     await flush();
@@ -13152,7 +13240,7 @@ function startIngestJob(ctx: CortexHttpContext, spec: IngestJobSpec): IngestJob 
     startedAt: job.createdAt,
     heartbeatAt: job.createdAt,
   });
-  void runIngestJob(job, spec, ctx);
+  void serverMemoryRuntime(ctx).pools.ingest.run(() => runIngestJob(job, spec, ctx));
   return job;
 }
 
@@ -14256,10 +14344,11 @@ function startEnrichment(
     heartbeatAt: job.startedAt,
   });
 
+  const gatedLlm = serverMemoryRuntime(ctx).pools.wrapLlmClient(llm);
   const worker = new GraphEnrichmentWorker({
     engine: ctx.engine,
     signer: ctx.signer,
-    llm,
+    llm: gatedLlm,
     scopeId,
     concurrency,
     signal: job.controller.signal,
@@ -14966,14 +15055,16 @@ function visionCapability(ctx: CortexHttpContext): VisionCapabilityStatus {
 }
 
 function visionClientFor(ctx: CortexHttpContext, config: VisionRoleConfig): VisionLlmClient {
-  if (ctx.options?.visionClient) return ctx.options.visionClient;
-  return new OpenAICompatibleVisionClient({
-    baseUrl: config.baseUrl,
-    model: config.model,
-    ...(config.apiKey ? { apiKey: config.apiKey } : {}),
-    endpointLabel: config.endpointLabel,
-    ...(ctx.options?.visionFetchImpl ? { fetch: ctx.options.visionFetchImpl } : {}),
-  });
+  const raw =
+    ctx.options?.visionClient ??
+    new OpenAICompatibleVisionClient({
+      baseUrl: config.baseUrl,
+      model: config.model,
+      ...(config.apiKey ? { apiKey: config.apiKey } : {}),
+      endpointLabel: config.endpointLabel,
+      ...(ctx.options?.visionFetchImpl ? { fetch: ctx.options.visionFetchImpl } : {}),
+    });
+  return serverMemoryRuntime(ctx).pools.wrapVisionClient(raw);
 }
 
 function resolveVisionRole(ctx: CortexHttpContext): VisionRoleConfig {
@@ -16018,11 +16109,22 @@ function maybeQueueLazyEnrich(
       state.lazyEnqueued += 1;
       batch.push(uri);
     }
-    // Drop expired dedupe entries so the map never grows without bound.
+    // Drop expired dedupe entries and enforce a hard ceiling so the map never grows without bound.
     for (const [key, at] of state.lastQueuedAt) {
       if (now - at >= LAZY_ENRICH_DEDUPE_TTL_MS) state.lastQueuedAt.delete(key);
     }
+    while (state.lastQueuedAt.size > 4096) {
+      const oldest = state.lastQueuedAt.keys().next().value;
+      if (oldest === undefined) break;
+      state.lastQueuedAt.delete(oldest);
+    }
     if (batch.length === 0) return;
+    let queuedDocs = 0;
+    for (const existingBatch of state.queue) queuedDocs += existingBatch.length;
+    if (queuedDocs >= 256) {
+      state.lazySkipped += batch.length;
+      return;
+    }
     state.queue.push(batch);
     // Deferred hand-off: the recall answer leaves the socket first, and a slow
     // or failing model can never block it.
@@ -16070,10 +16172,11 @@ async function pumpLazyEnrichQueue(ctx: CortexHttpContext, scopeId: string): Pro
         lazy: true,
       };
       rememberBackgroundJob(ENRICH_JOBS, job);
+      const gatedLlm = serverMemoryRuntime(ctx).pools.wrapLlmClient(llm);
       const worker = new GraphEnrichmentWorker({
         engine: ctx.engine,
         signer: ctx.signer,
-        llm,
+        llm: gatedLlm,
         scopeId,
         concurrency: LAZY_ENRICH_CONCURRENCY,
         signal: job.controller.signal,
@@ -18034,6 +18137,7 @@ async function dispatch(
         "POST /v1/archive/by-source",
         "POST /v1/unarchive",
         "GET /v1/stats",
+        "GET /v1/memory",
         "GET /v1/watch",
         "POST /v1/watch",
         "GET /v1/graph",
@@ -19209,6 +19313,22 @@ async function dispatch(
     return jsonResponse(await unarchiveFromPayload(await readJsonBody(request, limit), ctx, requestAuth));
   }
 
+  // Read-only process memory, vector-slab accounting, pressure & concurrency telemetry.
+  if (path === "/v1/memory") {
+    if (method !== "GET" && method !== "HEAD") return methodNotAllowed(path, method);
+    const memRt = serverMemoryRuntime(ctx);
+    return jsonResponse({
+      success: true,
+      ...buildDetailedMemoryTelemetry(
+        ctx.engine,
+        memRt.budget,
+        memRt.guard,
+        concurrencySummaryFor(ctx),
+        inFlightTelemetryFor(ctx),
+      ),
+    });
+  }
+
   // Wave D4b — read-only store statistics (multi-scope read, R1–R3 clipped).
   if (path === "/v1/stats") {
     if (method !== "GET" && method !== "HEAD") return methodNotAllowed(path, method);
@@ -20053,6 +20173,13 @@ export async function handleHttpRequest(
       /* logging must never break a request */
     }
   }
+  // Cooperative pressure check on request completion so continuous traffic
+  // never starves the soft RSS shed guard even when timers are delayed.
+  try {
+    SERVER_MEMORY_RUNTIME.get(ctx)?.guard?.checkNow();
+  } catch {
+    /* pressure check must never break a response */
+  }
   return response;
 }
 
@@ -20276,6 +20403,29 @@ export function createCortexHttpServer(
   const ctx: CortexHttpContext = { engine, signer, options };
   if (options.repairPaused !== undefined) engine.setRepairPaused(options.repairPaused);
   STARTED_AT.set(engine, STARTED_AT.get(engine) ?? Date.now());
+  const memoryBudget =
+    options.memoryBudget ??
+    resolveDaemonMemoryBudget({ ...(options.env ? { env: options.env } : {}) });
+  const summary = concurrencySummaryFor(ctx);
+  const pools = createDaemonConcurrencyPools({
+    ingest: summary.ingest,
+    enrich: summary.ingest,
+    vision: summary.vision,
+  });
+  const memoryGuard =
+    options.disableMemoryPressureGuard === true
+      ? undefined
+      : createMemoryPressureGuard(engine, memoryBudget, {
+          ...(options.onMemoryLog !== undefined ? { onLog: options.onMemoryLog } : {}),
+        });
+  if (options.onMemoryLog !== undefined) {
+    engine.setVectorSlabRefusalHandler(createSlabRefusalLogger(options.onMemoryLog));
+  }
+  SERVER_MEMORY_RUNTIME.set(ctx, {
+    budget: memoryBudget,
+    pools,
+    ...(memoryGuard !== undefined ? { guard: memoryGuard } : {}),
+  });
   // Wave D4b — the durable job ledger exists from the first request: its table
   // is created, the previous boot's unfinished rows become `interrupted`, and
   // `/health`'s `jobs` block has an honest snapshot to serve. One construction
@@ -20472,6 +20622,7 @@ export function createCortexHttpServer(
         const actualPort =
           typeof address === "object" && address !== null ? address.port : port;
         learningSupervisor?.start();
+        memoryGuard?.start();
         resolvePromise({ url: `http://${host}:${actualPort}`, host, port: actualPort });
       };
       server.once("error", onError);
@@ -20481,6 +20632,10 @@ export function createCortexHttpServer(
 
   const close = async (): Promise<void> => {
     clearInterval(autoSyncTimer);
+    memoryGuard?.stop();
+    if (options.onMemoryLog !== undefined) {
+      engine.setVectorSlabRefusalHandler(undefined);
+    }
     const learningSupervisorClosed = learningSupervisor?.close();
     warmupController?.abort();
     // Wave P4: terminate the read-only cold-reader worker with the server so a

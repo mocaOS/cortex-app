@@ -26,4 +26,6 @@ RUN mkdir -p /data /data/imports
 EXPOSE 8787
 ENV CORTEX_HOST=0.0.0.0 CORTEX_PORT=8787
 ENV CORTEX_INGEST_DIR=/data/imports
-ENTRYPOINT ["bun", "run", "/app/cortex.js", "serve", "--dir", "/data", "--host", "0.0.0.0", "--port", "8787"]
+HEALTHCHECK --interval=10s --timeout=5s --start-period=20s --retries=10 \
+  CMD sh -c 'KEY="${CORTEX_HEALTH_KEY:-${CORTEX_API_KEY:-}}"; if [ -n "$KEY" ]; then curl -fsS -H "X-API-Key: $KEY" http://127.0.0.1:8787/health >/dev/null || exit 1; else CODE="$(curl -sS -o /dev/null -w "%{http_code}" http://127.0.0.1:8787/health || echo 000)"; if [ "$CODE" = "200" ]; then exit 0; fi; if [ "$CODE" = "401" ]; then curl -fsS http://127.0.0.1:8787/ >/dev/null || exit 1; exit 0; fi; exit 1; fi'
+ENTRYPOINT ["bun", "--smol", "run", "/app/cortex.js", "serve", "--dir", "/data", "--host", "0.0.0.0", "--port", "8787"]

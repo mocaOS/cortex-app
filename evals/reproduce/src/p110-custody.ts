@@ -25,7 +25,7 @@ export const P110_SHA256_HEX = /^[0-9a-f]{64}$/;
 export const P110_CORE_DECLARATION_COUNT = 223 as const;
 export const P110_CORE_DECLARATION_DIR = "packages/core/src" as const;
 export const P110_CORE_DECLARATION_DIGEST =
-  "f4e86373d0b32d55c337e072ddefa23e9e168a277ec810db37df067e8758fde1";
+  "e265aeec80f894ad296b69c29a4a662b1f0cd711a095e3e0207a4b299bbb367b";
 export const P110_PYTHON_LEAK_SEGMENTS = ["__pycache__"] as const;
 export const P110_PYTHON_LEAK_SUFFIXES = [".pyc", ".pyo"] as const;
 

@@ -16,7 +16,7 @@ import * as distributionModule from '../src/p110-distribution.ts';
 
 type R = Record<string, any>;
 const mod = distributionModule as unknown as R;
-const VER = String((JSON.parse(readFileSync(new URL('../../../package.json', import.meta.url), 'utf8')) as R).version ?? '2.3.6');
+const VER = String((JSON.parse(readFileSync(new URL('../../../package.json', import.meta.url), 'utf8')) as R).version ?? '2.3.7');
 const PKGS = ['@mocaos/cortex-core', '@mocaos/cortex-mcp', '@mocaos/cortex-client', '@mocaos/cortex', '@mocaos/cortex-pi'];
 const CHECK_IDS = ['npm_tarball_set', 'npm_offline_install', 'npm_consumer_imports', 'npm_mcp_stdio_discover', 'python_wheel_build', 'python_wheel_clean_install', 'python_sdk_imports', 'daemon_service_dry_run', 'daemon_service_launch', 'installed_cli_record', 'daemon_quote_first_read', 'daemon_quote_reopen_byte_verified', 'workspace_import_closure', 'plugin_manifest_closure', 'service_path_packaged', 'p98_distribution_evidence'];
 const BRIDGES = ['openai_agents', 'langgraph', 'litellm', 'crewai', 'pydantic_ai'];

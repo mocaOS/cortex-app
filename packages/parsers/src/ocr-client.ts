@@ -53,6 +53,7 @@ export interface NormalizedOcrOutput {
 /** Minimal OCR client contract. */
 export interface OcrClient {
   readonly config: OcrRoleConfig;
+  readonly activeRequests?: number;
   ocrImage(request: OcrPageRequest): Promise<OcrPageResult>;
 }
 
@@ -696,6 +697,10 @@ export class OpenAICompatibleOcrClient implements OcrClient {
       options.maxRetryDelayMs ?? DEFAULT_MAX_RETRY_DELAY_MS,
     );
     this.normalizedBaseUrl = options.config.baseUrl.replace(/\/+$/u, "");
+  }
+
+  get activeRequests(): number {
+    return this.limiter.active;
   }
 
   async ocrImage(request: OcrPageRequest): Promise<OcrPageResult> {

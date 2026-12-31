@@ -626,8 +626,12 @@ export class SourceFreshnessLedger {
       ...(receipt.signerKeyId !== undefined ? { signerKeyId: receipt.signerKeyId } : {}),
       ...(receipt.signature !== undefined ? { signature: receipt.signature } : {}),
     };
-    const next = history ? [...history, normalized] : [normalized];
-    this.receipts.set(fields.sourceId, next);
+    const list = history ?? [];
+    list.push(normalized);
+    if (list.length > 256) {
+      list.splice(0, list.length - 256);
+    }
+    this.receipts.set(fields.sourceId, list);
     return normalized;
   }
 

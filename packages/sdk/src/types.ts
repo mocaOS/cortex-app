@@ -396,7 +396,7 @@ export type RecallResponse = CoreRecallResponse & {
 };
 
 /** Version reported by `health()` on both clients. */
-export const SDK_VERSION = "2.3.6";
+export const SDK_VERSION = "2.3.7";
 
 /**
  * Options for the zero-server, in-process client.
@@ -1592,6 +1592,75 @@ export interface StatsResult {
   jobs?: StatsJobsSummary;
   byScope: StatsScopeCounts[];
   bySourcePrefix?: StatsSourcePrefixCount[];
+}
+
+/** Compact zero-SQL memory block returned by `GET /health`. */
+export interface HealthMemorySummary {
+  rssBytes: number;
+  heapUsedBytes: number;
+  cgroupLimitBytes: number | null;
+  cgroupCurrentBytes: number | null;
+  effectiveBudgetBytes: number;
+  slabCapBytes: number | null;
+  slabReservedBytes: number;
+  slabPeakBytes: number;
+  slabRefusals: number;
+  replayFallbacks: number;
+  replayFullReloads: number;
+  shedCount: number;
+  inFlight: {
+    embed: number;
+    ingest: number;
+    enrich: number;
+    vision: number;
+    ocr: number;
+  };
+}
+
+/** Detailed zero-SQL memory & concurrency breakdown returned by `GET /v1/memory`. */
+export interface MemoryTelemetryResult {
+  success: boolean;
+  process: {
+    rssBytes: number;
+    heapTotalBytes: number;
+    heapUsedBytes: number;
+    externalBytes: number;
+    arrayBuffersBytes: number;
+    cgroupCurrentBytes: number | null;
+  };
+  budget: {
+    cgroupLimitBytes: number | null;
+    cgroupSource: "cgroup-v2" | "cgroup-v1" | "none";
+    hostMemoryBytes: number;
+    effectiveLimitBytes: number;
+    maxVectorSlabBytes: number;
+    slabCapSource: "cli" | "env" | "cgroup" | "host";
+    softRssThresholdBytes: number;
+  };
+  vectorSlab: Record<string, unknown>;
+  vectorReplay: Record<string, unknown>;
+  pressure: {
+    shedCount: number;
+    lastShedAt: number | null;
+    lastShedRssBeforeBytes: number | null;
+    lastShedRssAfterBytes: number | null;
+    lastShedSlabBytesFreed: number;
+  };
+  coldReader: Record<string, unknown>;
+  concurrency: {
+    embed: number;
+    ingest: number;
+    vision: number;
+    ocr: number;
+    autoEnrich: boolean;
+  };
+  inFlight: {
+    embed: number;
+    ingest: number;
+    enrich: number;
+    vision: number;
+    ocr: number;
+  };
 }
 
 /**

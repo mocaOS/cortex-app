@@ -115,6 +115,7 @@ import {
   resolveDbPath,
   type CortexIdentity,
 } from "./identity.ts";
+import { resolveDaemonMemoryBudget } from "./memory-budget.ts";
 import { assertSafeBind, bindAuthEnforced } from "./bind-guard.ts";
 import {
   PREACTION_CHECK_SCHEMA,
@@ -625,6 +626,11 @@ export interface CliContextOptions extends CliEnvironment {
    * generic `scope_forbidden` instead of `scope.not_found`).
    */
   deferScopeCheck?: boolean;
+  /**
+   * Explicit aggregate vector-slab ceiling passed into `CortexEngine`. Daemon
+   * mode (`cortex serve`) always resolves a cgroup-aware default when omitted.
+   */
+  maxVectorSlabBytes?: number;
 }
 
 export interface CliContext {
@@ -660,6 +666,9 @@ export function openCliContext(options: CliContextOptions = {}): CliContext {
     ...(models.recognitionFilter ? { recognitionFilter: models.recognitionFilter } : {}),
     ...(models.queryDecomposer ? { queryDecomposer: models.queryDecomposer } : {}),
     embedConcurrency: models.summary.capabilities.embeddings.concurrency,
+    ...(options.maxVectorSlabBytes !== undefined
+      ? { maxVectorSlabBytes: options.maxVectorSlabBytes }
+      : {}),
   });
   engine.registerPrincipal(identity);
   /**
@@ -1012,6 +1021,7 @@ Serve options:
   --warmup                    Warm recall caches asynchronously after listen
   --warmup-scopes <csv>       Restrict warm-up to these scope ids
   --warmup-max-scopes <n>     Cap scopes warmed at startup (default 16)
+  --max-vector-slab-bytes <n> Cap in-memory vector slabs (e.g. 256m; default 15% of container/host RAM, 64–512 MiB)
   --learning-worker           Opt in to bounded background learning-intent drains
   Defaults come from the existing daemon host/port env vars, then
   127.0.0.1:8787; explicit flags always win.
@@ -8109,6 +8119,26 @@ function formatDoctorReportText(report: DoctorReport): string {
       `${report.target.storeFingerprint !== null ? ` fingerprint=${report.target.storeFingerprint}` : ""}`,
     `service: platform=${report.platform} backend=${report.serviceBackend}`,
   ];
+  if (report.memory !== undefined) {
+    const mib = (bytes: number): string => `${Math.round(bytes / (1024 * 1024))}MiB`;
+    const cgroupLabel =
+      report.memory.budget.cgroupLimitBytes !== null
+        ? `${mib(report.memory.budget.cgroupLimitBytes)} (${report.memory.budget.cgroupSource})`
+        : "uncapped";
+    lines.push(
+      `memory: rss=${mib(report.memory.process.rssBytes)} cgroup=${cgroupLabel} ` +
+        `slabCap=${mib(report.memory.budget.maxVectorSlabBytes)} (${report.memory.budget.slabCapSource}) ` +
+        `softGuard=${mib(report.memory.budget.softRssThresholdBytes)}`,
+    );
+    lines.push(
+      `concurrency: ingest=${report.memory.concurrency.ingest} embed=${report.memory.concurrency.embed} ` +
+        `vision=${report.memory.concurrency.vision} ocr=${report.memory.concurrency.ocr} ` +
+        `autoEnrich=${report.memory.concurrency.autoEnrich ? "on" : "off"}`,
+    );
+    for (const advisory of report.memory.advisories) {
+      lines.push(`advisory (memory): ${advisory}`);
+    }
+  }
   for (const check of report.checks) {
     const marker = check.status === "pass" ? "ok" : check.status === "fail" ? "fail" : "skip";
     lines.push(`${marker} ${check.id}: ${check.summary}`);
@@ -8728,7 +8758,22 @@ async function commandServe(
   // Daemon mode: default to the built-in CPU reranker (`rerank:cpu-local`) so
   // `cortex serve` boots green in Basic mode unless `CORTEX_RERANK=off`.
   const models = createModelsFromEnv(env, { defaultCpuReranker: true });
-  const ctx = openCliContext({ ...contextOptionsFromArgs(args, env), env, models });
+  const slabFlag = flag(args, "max-vector-slab-bytes", "maxVectorSlabBytes");
+  let memoryBudget: ReturnType<typeof resolveDaemonMemoryBudget>;
+  try {
+    memoryBudget = resolveDaemonMemoryBudget({
+      ...(slabFlag !== undefined ? { cliMaxVectorSlabBytes: slabFlag } : {}),
+      env,
+    });
+  } catch (error) {
+    throw new UsageError(error instanceof Error ? error.message : String(error));
+  }
+  const ctx = openCliContext({
+    ...contextOptionsFromArgs(args, env),
+    env,
+    models,
+    maxVectorSlabBytes: memoryBudget.maxVectorSlabBytes,
+  });
   // Bind precedence: `--host`/`--port` > the already-shipped daemon host/port
   // env vars > 127.0.0.1:8787. The resolver lives in `service.ts` so
   // `cortex service install` renders the exact address this command would use.
@@ -8807,6 +8852,10 @@ async function commandServe(
       ? { decisionClient: models.decisionModel }
       : {}),
     defaultRerank: Boolean(models.reranker),
+    memoryBudget,
+    onMemoryLog: (line) => {
+      io.stderr?.(`${line}\n`);
+    },
     ...(learningWorker ? { learningWorker: true } : {}),
     ...(warmup ? { warmup: true } : {}),
     ...(warmupScopes && warmupScopes.length > 0 ? { warmupScopes } : {}),

@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: Cortex Local REST API
-  version: 2.3.6
+  version: 2.3.7
   summary: Accountable institutional knowledge graph for agent swarms.
   description: |
     One local daemon, one engine, two parity views. Every `/v1/*` route is also
@@ -179,7 +179,7 @@ paths:
                 $ref: "#/components/schemas/Health"
               example:
                 status: ok
-                version: 2.3.6
+                version: 2.3.7
                 engine: sqlite
                 driver: better-sqlite3
                 scopes: 2
@@ -266,7 +266,7 @@ paths:
                 $ref: "#/components/schemas/RootDescriptor"
               example:
                 name: cortex
-                version: 2.3.6
+                version: 2.3.7
                 engine: sqlite
                 driver: better-sqlite3
                 routes:
@@ -3586,6 +3586,27 @@ paths:
                 success: false
                 error: scope scope:d4b-missing does not exist
                 code: scope.not_found
+  /v1/memory:
+    get:
+      tags: [Health]
+      summary: Read-only process memory, vector-slab and concurrency telemetry
+      description: |
+        Returns zero-SQL process RSS/heap figures, cgroup and vector-slab
+        budget resolution, vector-slab accounting counters, incremental vector
+        replay counters, soft RSS cache-shedding stats, cold-reader status, and
+        effective ingest/embed/vision/OCR concurrency settings.
+      operationId: memoryTelemetry
+      responses:
+        "200":
+          description: Process memory and concurrency breakdown.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MemoryTelemetryResult"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
   /v1/keys:
     get:
       tags: [Keys]
@@ -12364,8 +12385,136 @@ components:
           type: number
           minimum: 0
           description: Milliseconds since this engine instance started.
+        memory:
+          $ref: "#/components/schemas/HealthMemory"
         warmup:
           $ref: "#/components/schemas/HealthWarmup"
+      additionalProperties: false
+    HealthMemory:
+      type: object
+      description: |
+        Compact zero-SQL process and vector-slab memory telemetry emitted on
+        `GET /health`. Full budget, per-category slab and concurrency breakdowns
+        live on `GET /v1/memory`.
+      required: [rssBytes, heapUsedBytes, cgroupLimitBytes, cgroupCurrentBytes, effectiveBudgetBytes, slabCapBytes, slabReservedBytes, slabPeakBytes, slabRefusals, replayFallbacks, replayFullReloads, shedCount, inFlight]
+      properties:
+        rssBytes:
+          type: integer
+          minimum: 0
+        heapUsedBytes:
+          type: integer
+          minimum: 0
+        cgroupLimitBytes:
+          type: [integer, "null"]
+          minimum: 0
+        cgroupCurrentBytes:
+          type: [integer, "null"]
+          minimum: 0
+        effectiveBudgetBytes:
+          type: integer
+          minimum: 0
+        slabCapBytes:
+          type: [integer, "null"]
+          minimum: 0
+        slabReservedBytes:
+          type: integer
+          minimum: 0
+        slabPeakBytes:
+          type: integer
+          minimum: 0
+        slabRefusals:
+          type: integer
+          minimum: 0
+        replayFallbacks:
+          type: integer
+          minimum: 0
+        replayFullReloads:
+          type: integer
+          minimum: 0
+        shedCount:
+          type: integer
+          minimum: 0
+        inFlight:
+          type: object
+          required: [embed, ingest, enrich, vision, ocr]
+          properties:
+            embed: { type: integer, minimum: 0 }
+            ingest: { type: integer, minimum: 0 }
+            enrich: { type: integer, minimum: 0 }
+            vision: { type: integer, minimum: 0 }
+            ocr: { type: integer, minimum: 0 }
+          additionalProperties: false
+      additionalProperties: false
+    MemoryTelemetryResult:
+      type: object
+      description: Full zero-SQL process memory, vector-slab accounting, cache-shedding and concurrency breakdown served by `GET /v1/memory`.
+      required: [success, process, budget, vectorSlab, vectorReplay, pressure, coldReader, concurrency, inFlight]
+      properties:
+        success:
+          type: boolean
+          const: true
+        process:
+          type: object
+          required: [rssBytes, heapTotalBytes, heapUsedBytes, externalBytes, arrayBuffersBytes, cgroupCurrentBytes]
+          properties:
+            rssBytes: { type: integer, minimum: 0 }
+            heapTotalBytes: { type: integer, minimum: 0 }
+            heapUsedBytes: { type: integer, minimum: 0 }
+            externalBytes: { type: integer, minimum: 0 }
+            arrayBuffersBytes: { type: integer, minimum: 0 }
+            cgroupCurrentBytes: { type: [integer, "null"], minimum: 0 }
+          additionalProperties: false
+        budget:
+          type: object
+          required: [cgroupLimitBytes, cgroupSource, hostMemoryBytes, effectiveLimitBytes, maxVectorSlabBytes, slabCapSource, softRssThresholdBytes]
+          properties:
+            cgroupLimitBytes: { type: [integer, "null"], minimum: 0 }
+            cgroupSource: { type: string, enum: [cgroup-v2, cgroup-v1, none] }
+            hostMemoryBytes: { type: integer, minimum: 0 }
+            effectiveLimitBytes: { type: integer, minimum: 0 }
+            maxVectorSlabBytes: { type: integer, minimum: 0 }
+            slabCapSource: { type: string, enum: [cli, env, cgroup, host] }
+            softRssThresholdBytes: { type: integer, minimum: 0 }
+          additionalProperties: false
+        vectorSlab:
+          type: object
+          additionalProperties: true
+        vectorReplay:
+          type: object
+          additionalProperties: true
+        pressure:
+          type: object
+          required: [shedCount, lastShedAt, lastShedRssBeforeBytes, lastShedRssAfterBytes, lastShedSlabBytesFreed]
+          properties:
+            shedCount: { type: integer, minimum: 0 }
+            lastShedAt: { type: [integer, "null"] }
+            lastShedRssBeforeBytes: { type: [integer, "null"] }
+            lastShedRssAfterBytes: { type: [integer, "null"] }
+            lastShedSlabBytesFreed: { type: integer, minimum: 0 }
+          additionalProperties: false
+        coldReader:
+          type: object
+          additionalProperties: true
+        concurrency:
+          type: object
+          required: [embed, ingest, vision, ocr, autoEnrich]
+          properties:
+            embed: { type: integer, minimum: 1 }
+            ingest: { type: integer, minimum: 1 }
+            vision: { type: integer, minimum: 1 }
+            ocr: { type: integer, minimum: 1 }
+            autoEnrich: { type: boolean }
+          additionalProperties: false
+        inFlight:
+          type: object
+          required: [embed, ingest, enrich, vision, ocr]
+          properties:
+            embed: { type: integer, minimum: 0 }
+            ingest: { type: integer, minimum: 0 }
+            enrich: { type: integer, minimum: 0 }
+            vision: { type: integer, minimum: 0 }
+            ocr: { type: integer, minimum: 0 }
+          additionalProperties: false
       additionalProperties: false
     HealthWarmup:
       type: object

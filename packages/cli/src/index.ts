@@ -10,6 +10,7 @@ export * from "./model-config.ts";
 export * from "./bind-guard.ts";
 export * from "./daemon-lock.ts";
 export * from "./daemon-client.ts";
+export * from "./memory-budget.ts";
 export * from "./server.ts";
 export * from "./showcase.ts";
 export * from "./vision-config.ts";
