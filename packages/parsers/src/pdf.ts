@@ -1096,7 +1096,52 @@ function isAborted(signal?: AbortSignal): boolean {
  * aborted ingest job stops immediately instead of silently degrading to the
  * pure-JS extractor; a timeout degrades to a warning.
  */
-export async function doclingConvert(
+export const MAX_DOCLING_RESPONSE_BYTES = 64 * 1024 * 1024;
+
+async function readBoundedResponseText(
+  response: Response,
+  maxBytes: number,
+): Promise<{ text: string; truncated: boolean }> {
+  const declared = Number(response.headers.get("content-length") ?? "");
+  if (Number.isFinite(declared) && declared > maxBytes) {
+    try {
+      await response.body?.cancel();
+    } catch {
+      /* best effort */
+    }
+    throw new Error(`response exceeded ${maxBytes} byte ceiling (Content-Length: ${declared})`);
+  }
+  const reader = response.body?.getReader();
+  if (!reader) {
+    const text = await response.text();
+    if (Buffer.byteLength(text, "utf8") > maxBytes) {
+      throw new Error(`response exceeded ${maxBytes} byte ceiling`);
+    }
+    return { text, truncated: false };
+  }
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    for (;;) {
+      const step = await reader.read();
+      if (step.done) break;
+      const chunk = step.value;
+      if (chunk.byteLength === 0) continue;
+      total += chunk.byteLength;
+      if (total > maxBytes) {
+        await reader.cancel().catch(() => undefined);
+        throw new Error(`response exceeded ${maxBytes} byte ceiling`);
+      }
+      chunks.push(chunk);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  const combined = Buffer.concat(chunks);
+  return { text: combined.toString("utf8"), truncated: false };
+}
+
+async function doclingConvert(
   bytes: Uint8Array,
   filename: string,
   options: PdfParseOptions,
@@ -1126,11 +1171,11 @@ export async function doclingConvert(
       };
     }
     const contentType = response.headers.get("content-type") ?? "";
+    const { text: rawBody } = await readBoundedResponseText(response, MAX_DOCLING_RESPONSE_BYTES);
     if (!contentType.includes("json")) {
-      const text = await response.text();
-      return { markdown: text.trim(), title: "", warnings: [] };
+      return { markdown: rawBody.trim(), title: "", warnings: [] };
     }
-    const payload = (await response.json()) as Record<string, unknown>;
+    const payload = JSON.parse(rawBody) as Record<string, unknown>;
     const document = payload.document;
     const officialDocument =
       typeof document === "object" && document !== null ? (document as Record<string, unknown>) : undefined;

@@ -261,13 +261,25 @@ function findCrateRoot(fromFile: string): string {
   return dirnamePosix(fromFile);
 }
 
+const normalizedKnownFilesCache = new WeakMap<readonly string[], ReadonlySet<string>>();
+const EMPTY_KNOWN_FILES = new Set<string>();
+
+function normalizedKnownFilesSet(knownFiles: readonly string[] | undefined): ReadonlySet<string> {
+  if (!knownFiles || knownFiles.length === 0) return EMPTY_KNOWN_FILES;
+  const cached = normalizedKnownFilesCache.get(knownFiles);
+  if (cached !== undefined) return cached;
+  const built = new Set(knownFiles.map(normalizePosix));
+  normalizedKnownFilesCache.set(knownFiles, built);
+  return built;
+}
+
 function resolveLocalModulePath(
   fromFile: string,
   specifier: string,
   language: CodeLanguage,
   knownFiles: readonly string[] | undefined,
 ): string {
-  const known = new Set((knownFiles ?? []).map(normalizePosix));
+  const known = normalizedKnownFilesSet(knownFiles);
   const file = normalizePosix(fromFile);
   const dir = dirnamePosix(file);
 

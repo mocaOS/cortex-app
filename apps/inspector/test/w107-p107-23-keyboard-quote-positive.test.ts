@@ -24,7 +24,7 @@
  */
 
 import { afterEach, describe, expect, test } from "bun:test";
-import { existsSync, mkdtempSync, readdirSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -536,6 +536,7 @@ async function launchChromium(
       "--headless=new",
       "--no-sandbox",
       "--disable-gpu",
+      "--disable-dbus",
       "--disable-dev-shm-usage",
       "--no-proxy-server",
       "--no-first-run",
@@ -562,6 +563,20 @@ async function launchChromium(
   const decoder = new TextDecoder();
   let tail = "";
   let timer: ReturnType<typeof setTimeout> | undefined;
+  let portPoller: ReturnType<typeof setInterval> | undefined;
+  const resolveFromPortFile = (): string | undefined => {
+    try {
+      const portFile = join(profileDir, "DevToolsActivePort");
+      if (!existsSync(portFile)) return undefined;
+      const lines = readFileSync(portFile, "utf8").split("\n").map((line) => line.trim());
+      const port = Number(lines[0]);
+      const path = lines[1] ?? "";
+      if (Number.isFinite(port) && port > 0 && path) return `ws://127.0.0.1:${port}${path}`;
+    } catch {
+      /* retry on next tick */
+    }
+    return undefined;
+  };
   const endpoint = Promise.race<string>([
     (async () => {
       for (;;) {
@@ -574,14 +589,20 @@ async function launchChromium(
         if (match?.[1]) return match[1];
       }
     })(),
-    new Promise<string>((_, reject) => {
+    new Promise<string>((resolve, reject) => {
+      portPoller = setInterval(() => {
+        const ws = resolveFromPortFile();
+        if (ws) resolve(ws);
+      }, 100);
+      portPoller.unref?.();
       timer = setTimeout(
         () => reject(new Error(`Chromium DevTools endpoint timeout: ${tail.slice(-1200)}`)),
-        20_000,
+        45_000,
       );
     }),
   ]).finally(() => {
     if (timer !== undefined) clearTimeout(timer);
+    if (portPoller !== undefined) clearInterval(portPoller);
   });
 
   return {

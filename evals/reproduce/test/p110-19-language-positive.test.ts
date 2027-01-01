@@ -3,7 +3,7 @@
  * across installed Bun and Python runtimes plus explicit Rust boundary.
  *
  * Builds a real offline tarball consumer for @mocaos/cortex-core and
- * @mocaos/cortex-client and an isolated mocaos-cortex 2.3.6 wheel outside the
+ * @mocaos/cortex-client and an isolated mocaos-cortex 2.3.7 wheel outside the
  * repository, then drives evals/reproduce/src/p110-language.ts over all 84
  * frozen evals/conformance/fixtures/p99-wire.json vectors.
  */
@@ -146,7 +146,7 @@ for path in sorted(src.rglob("*")):
 metadata = (
     "Metadata-Version: 2.1\n"
     "Name: mocaos-cortex\n"
-    "Version: 2.3.6\n"
+    "Version: 2.3.7\n"
     "Summary: Cortex v2 Python SDK\n"
     "Requires-Python: >=3.10\n"
 ).encode("utf-8")
@@ -157,8 +157,8 @@ wheel = (
     "Tag: py3-none-any\n"
 ).encode("utf-8")
 extras = {
-    "mocaos_cortex-2.3.6.dist-info/METADATA": metadata,
-    "mocaos_cortex-2.3.6.dist-info/WHEEL": wheel,
+    "mocaos_cortex-2.3.7.dist-info/METADATA": metadata,
+    "mocaos_cortex-2.3.7.dist-info/WHEEL": wheel,
 }
 def record_line(arc, data):
     digest = "sha256=" + base64.urlsafe_b64encode(hashlib.sha256(data).digest()).rstrip(b"=").decode("ascii")
@@ -171,7 +171,7 @@ with zipfile.ZipFile(out, "w", compression=zipfile.ZIP_DEFLATED) as zf:
     for arc, data in sorted(extras.items()):
         zf.writestr(arc, data, compress_type=zipfile.ZIP_DEFLATED)
         records.append(record_line(arc, data))
-    record_arc = "mocaos_cortex-2.3.6.dist-info/RECORD"
+    record_arc = "mocaos_cortex-2.3.7.dist-info/RECORD"
     records.append(record_arc + ",,")
     zf.writestr(record_arc, ("\n".join(records) + "\n").encode("utf-8"), compress_type=zipfile.ZIP_DEFLATED)
 `;
@@ -213,7 +213,7 @@ function assertRuntimeMatrix(
   expect(matrix.provenance.artifactKind).toBe(
     runtime === "bun" ? "tarball" : "wheel",
   );
-  expect(matrix.provenance.packageVersion).toBe("2.3.6");
+  expect(matrix.provenance.packageVersion).toBe("2.3.7");
   expect(matrix.provenance.packageName).toMatch(
     runtime === "python" ? /mocaos[-_]cortex/iu : /@mocaos\/cortex/iu,
   );
@@ -355,7 +355,7 @@ describe("w110 p110-19 language positive controls", () => {
         "cortex-core",
         "package.json",
       ),
-      `${JSON.stringify({ name: "@mocaos/cortex-core", version: "2.3.6" })}\n`,
+      `${JSON.stringify({ name: "@mocaos/cortex-core", version: "2.3.7" })}\n`,
       "utf8",
     );
     const syntheticTarball = join(ARTIFACT_ROOT, "synthetic-core.tgz");
@@ -369,7 +369,7 @@ describe("w110 p110-19 language positive controls", () => {
       modulePath: syntheticBunModule,
       moduleRealpath: syntheticBunModule,
       packageName: "@mocaos/cortex-core",
-      packageVersion: "2.3.6",
+      packageVersion: "2.3.7",
       loadedModules: [
         {
           name: "@mocaos/cortex-core",
@@ -419,12 +419,12 @@ describe("w110 p110-19 language positive controls", () => {
     expect(counts).toEqual(P110_WIRE_FAMILY_COUNTS);
     expect(new Set(corpusCases.map((entry) => entry.id)).size).toBe(84);
 
-    const coreTar = join(ARTIFACT_ROOT, "mocaos-cortex-core-2.3.6.tgz");
+    const coreTar = join(ARTIFACT_ROOT, "mocaos-cortex-core-2.3.7.tgz");
     stagePackageTar(
       join(REPO_ROOT, "packages", "core"),
       {
         name: "@mocaos/cortex-core",
-        version: "2.3.6",
+        version: "2.3.7",
         type: "module",
         description: "Cortex v2 core engine",
         license: "Apache-2.0",
@@ -433,24 +433,24 @@ describe("w110 p110-19 language positive controls", () => {
       },
       coreTar,
     );
-    const sdkTar = join(ARTIFACT_ROOT, "mocaos-cortex-client-2.3.6.tgz");
+    const sdkTar = join(ARTIFACT_ROOT, "mocaos-cortex-client-2.3.7.tgz");
     stagePackageTar(
       join(REPO_ROOT, "packages", "sdk"),
       {
         name: "@mocaos/cortex-client",
-        version: "2.3.6",
+        version: "2.3.7",
         type: "module",
         description: "Cortex v2 TypeScript SDK",
         license: "Apache-2.0",
         exports: { ".": "./src/index.ts" },
         files: ["src"],
-        dependencies: { "@mocaos/cortex-core": "2.3.6" },
+        dependencies: { "@mocaos/cortex-core": "2.3.7" },
       },
       sdkTar,
     );
     const wheelPath = join(
       ARTIFACT_ROOT,
-      "mocaos_cortex-2.3.6-py3-none-any.whl",
+      "mocaos_cortex-2.3.7-py3-none-any.whl",
     );
     buildWheel(wheelPath);
 

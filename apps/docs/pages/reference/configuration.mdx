@@ -411,6 +411,33 @@ mirrors whether an ingest role is configured), `gainEdges`, `evidenceLinks`,
 reported, never implied; the same values appear per request in `stats.routing`,
 `stats.traversal`, `stats.gain` and `stats.abstention`.
 
+## Daemon memory budget and small-host concurrency
+
+`cortex serve` always sets a concrete aggregate vector-slab ceiling instead of leaving in-memory
+vector slabs uncapped. Precedence is `--max-vector-slab-bytes` (CLI flag) →
+`CORTEX_MAX_VECTOR_SLAB_BYTES` (environment) → automatic cgroup-aware default (`15 %` of the Linux
+cgroup v2/v1 memory limit, or host RAM when no cgroup limit is configured, clamped to `64 MiB`–`512 MiB`).
+A background soft RSS guard watches process RSS and sheds regenerable engine caches at `80 %` of the
+effective memory limit (with a 10-second cooldown).
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `CORTEX_MAX_VECTOR_SLAB_BYTES` | auto (`15 %` of cgroup/host RAM, `64m`–`512m`) | Aggregate byte ceiling for in-memory vector slabs and exact-vector cache (supports integer bytes or `64m`, `256MiB`, `1g`); overrides the automatic daemon budget. `--max-vector-slab-bytes` wins when both are set |
+
+Recommended concurrency ceiling on 4–8 GiB hosts (particularly with high-dimensional remote embeddings):
+
+- `CORTEX_INGEST_CONCURRENCY=2`
+- `CORTEX_EMBED_CONCURRENCY=2`
+- `CORTEX_ENRICH_CONCURRENCY=1` (when set separately from `CORTEX_INGEST_CONCURRENCY`)
+- `CORTEX_OCR_CONCURRENCY=1`
+- `CORTEX_VISION_CONCURRENCY=1`
+- `CORTEX_AUTO_ENRICH=off`
+
+Live memory figures (`rssBytes`, `heapUsedBytes`, `cgroupLimitBytes`, `slabCapBytes`,
+`slabReservedBytes`, `slabPeakBytes`, `slabRefusals`, `replayFallbacks`, `replayFullReloads`,
+`shedCount`) appear on `GET /health` under `memory`, with the full breakdown on `GET /v1/memory` and
+in `cortex doctor`.
+
 ## Spec-only variables
 
 Documented in `docs/v2/09` and `docs/v2/07` but not read by the current binary:

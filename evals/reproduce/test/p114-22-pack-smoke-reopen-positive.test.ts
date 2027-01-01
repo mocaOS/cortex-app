@@ -359,7 +359,7 @@ beforeAll(async () => {
     `${JSON.stringify(
       {
         name: "@mocaos/cortex",
-        version: (await loadReleaseModule(LIB_PATH))["VERSION"] ?? "2.3.6",
+        version: (await loadReleaseModule(LIB_PATH))["VERSION"] ?? "2.3.7",
         type: "module",
         bin: { cortex: "./dist/cortex.js" },
       },

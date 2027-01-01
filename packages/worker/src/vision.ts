@@ -2817,7 +2817,9 @@ export class VisionBackfillWorker {
           await this.store.markSkippedLowSignal(image.id, "low_signal");
         } catch (error) {
           // A status write that fails never aborts the batch.
-          report.errors.push({ imageId: image.id, message: errorMessage(error).slice(0, 500) });
+          if (report.errors.length < 1000) {
+            report.errors.push({ imageId: image.id, message: errorMessage(error).slice(0, 500) });
+          }
         }
         report.imagesSkippedLowSignal += 1;
         context.progress("skipped_low_signal", fromCache);
@@ -3134,7 +3136,9 @@ export class VisionBackfillWorker {
       // A store that cannot record the failure must not abort the batch.
     }
     context.report.imagesFailed += 1;
-    context.report.errors.push({ imageId: image.id, message, ...(code ? { code } : {}) });
+    if (context.report.errors.length < 1000) {
+      context.report.errors.push({ imageId: image.id, message, ...(code ? { code } : {}) });
+    }
     try {
       context.progress("failed", false);
     } catch {

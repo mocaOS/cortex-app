@@ -511,10 +511,22 @@ interface MorphWordInfo {
   roots: ReadonlySet<string>;
   partsJoin: string;
 }
+const P59_MORPH_WORD_CACHE_LIMIT = 32_768;
+const P59_SYNONYM_PEERS_CACHE_LIMIT = 16_384;
 const morphWordInfoCache = new Map<string, MorphWordInfo>();
 const morphStemToWords = new Map<string, string[]>();
 const morphRootToWords = new Map<string, string[]>();
 const morphPartsToWords = new Map<string, string[]>();
+
+export function clearP59MorphCaches(): void {
+  morphWordInfoCache.clear();
+  morphStemToWords.clear();
+  morphRootToWords.clear();
+  morphPartsToWords.clear();
+  p59SynonymPeersCache.clear();
+  p59CognatePairCache.clear();
+  p59ContentModelCache.clear();
+}
 
 function appendMorphWord(index: Map<string, string[]>, key: string, word: string): void {
   let list = index.get(key);
@@ -529,6 +541,12 @@ function appendMorphWord(index: Map<string, string[]>, key: string, word: string
 function registerMorphWord(word: string): void {
   const canonWord = canonicalToken(word);
   if (morphWordInfoCache.has(canonWord)) return;
+  if (morphWordInfoCache.size >= P59_MORPH_WORD_CACHE_LIMIT) {
+    morphWordInfoCache.clear();
+    morphStemToWords.clear();
+    morphRootToWords.clear();
+    morphPartsToWords.clear();
+  }
   const normalized = normalizeWordToken(canonWord);
   const stem = retrievalStem(normalized);
   const roots = tokenMorphologicalRoots(canonWord);
@@ -1197,6 +1215,9 @@ function synonymPeers(token: string): readonly string[] {
   const found = PROPERTY_SYNONYM_GROUPS.find((group) =>
     group.some((word) => canonicalToken(word) === canon),
   ) ?? [];
+  if (p59SynonymPeersCache.size >= P59_SYNONYM_PEERS_CACHE_LIMIT) {
+    p59SynonymPeersCache.clear();
+  }
   p59SynonymPeersCache.set(canon, found);
   return found;
 }

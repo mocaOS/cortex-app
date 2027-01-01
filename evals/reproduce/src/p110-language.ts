@@ -205,7 +205,7 @@ export interface P110LanguageOptions {
 }
 
 const SHA256_HEX = /^[0-9a-f]{64}$/;
-const VERSION = "2.3.6";
+const VERSION = "2.3.7";
 
 function sha256Hex(data: string | Uint8Array): string {
   return createHash("sha256").update(data).digest("hex");
@@ -1463,7 +1463,7 @@ const output = {
     modulePath: clientPath,
     moduleRealpath: clientReal,
     packageName: clientManifest.name || "@mocaos/cortex-client",
-    packageVersion: clientManifest.version || "2.3.6",
+    packageVersion: clientManifest.version || "2.3.7",
     loadedModules: [
       { name: "@mocaos/cortex-client", path: clientPath, realpath: clientReal },
       { name: "@mocaos/cortex-core", path: corePath, realpath: coreReal },
@@ -1628,7 +1628,7 @@ class TestP110Language(unittest.TestCase):
                     loaded.append({"name": name, "path": path, "realpath": real})
         if not loaded:
             loaded = [{"name": "cortex_memory", "path": module_file, "realpath": module_file}]
-        version = getattr(cortex_memory, "__version__", "2.3.6")
+        version = getattr(cortex_memory, "__version__", "2.3.7")
         corpus = json.loads(Path(CORPUS_PATH).read_text(encoding="utf-8"))
         vectors = []
         family_counts = {}
@@ -1711,7 +1711,7 @@ with zipfile.ZipFile(wheel) as zf:
             name = line[6:].strip()
         elif line.startswith("Version: "):
             version = line[9:].strip()
-    if name != "mocaos-cortex" or version != "2.3.6":
+    if name != "mocaos-cortex" or version != "2.3.7":
         raise SystemExit(f"wheel metadata mismatch: {name} {version}")
     if not any(item.startswith("cortex_memory/") for item in names):
         raise SystemExit("wheel missing cortex_memory")

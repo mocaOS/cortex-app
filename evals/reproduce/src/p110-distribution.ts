@@ -200,7 +200,7 @@ export const DISTRIBUTION_SMOKE_REGISTRY: readonly DistributionCheckSpec[] = [
   },
   {
     id: "python_wheel_build", category: "python_sdk", failClosed: true,
-    description: "Python SDK wheel built in a clean build venv with mocaos-cortex 2.3.6",
+    description: "Python SDK wheel built in a clean build venv with mocaos-cortex 2.3.7",
     run(ctx) {
       const ok = typeof ctx.pythonWheelPath === "string" && ctx.pythonWheelPath.endsWith(".whl") && existsSync(ctx.pythonWheelPath);
       return checkObservation(ok, ok ? "python wheel built" : "python wheel missing", ["python_wheel_build"]);

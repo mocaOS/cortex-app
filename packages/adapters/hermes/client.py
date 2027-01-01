@@ -139,7 +139,7 @@ __all__ = [
     "negotiate_continuity_capabilities",
 ]
 
-CLIENT_VERSION = "2.3.6"
+CLIENT_VERSION = "2.3.7"
 DEFAULT_URL = "http://127.0.0.1:8787"
 DEFAULT_SCOPE = "private"
 #: Read-side wildcard: search every scope the caller is authorized to read.

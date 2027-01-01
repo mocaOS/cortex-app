@@ -2093,9 +2093,21 @@ export class GraphEnrichmentWorker {
    * when `recomputeOnOntologyChange` is set.
    */
   private extractionPromptHashCache?: string;
-  /** Wave 61 — scheduler plan/execution receipts of the current run. */
+  /** Wave 61 — content-free scheduler plan/execution counters of the current run. */
   private p61Plan?: P61PlanningResult;
-  private p61Executions: P61BatchExecutionResult[] = [];
+  private p61Executions: Array<
+    Pick<
+      P61BatchExecutionResult,
+      | "failed"
+      | "retries"
+      | "failedCalls"
+      | "aborted"
+      | "bisections"
+      | "verifiedQuotesProduced"
+      | "verifiedQuotesPreserved"
+      | "droppedVerifiedQuotes"
+    >
+  > = [];
   private p61Active = false;
 
   /** Wave D2: ids of every belief this run wrote (claim, value-claim, community). */
@@ -2413,6 +2425,17 @@ export class GraphEnrichmentWorker {
 
   private finish(phase: GraphEnrichmentPhase): GraphEnrichmentResult {
     this.sentenceSpanCache.clear();
+    this.p61Executions = [];
+    this.p61Plan = undefined;
+    this.communityBeliefCache = undefined;
+    this.wireSurface = undefined;
+    this.corefScope = {
+      entities: [],
+      aliases: new Map(),
+      byId: new Map(),
+      kinds: new Map(),
+    };
+    this.writtenBeliefIds.clear();
     this.emit(phase);
     return { ...this.progress };
   }
@@ -3082,7 +3105,17 @@ export class GraphEnrichmentWorker {
         };
       },
     });
-    this.p61Executions.push(result);
+    // Retain only content-free numeric counters, never full per-chunk LLM outputs.
+    this.p61Executions.push({
+      failed: result.failed,
+      retries: result.retries,
+      failedCalls: result.failedCalls,
+      aborted: result.aborted,
+      bisections: result.bisections,
+      verifiedQuotesProduced: result.verifiedQuotesProduced,
+      verifiedQuotesPreserved: result.verifiedQuotesPreserved,
+      droppedVerifiedQuotes: result.droppedVerifiedQuotes,
+    });
   }
 
   /** Wave 61 — reconcile plan + execution into content-free honest accounting. */
@@ -4806,6 +4839,10 @@ export class GraphEnrichmentWorker {
           continue;
         }
         if (list[list.length - 1] === row.evidence_id) continue;
+        // Hub gate skips any entity with > MAX_PROVENANCE_BRIDGE_ENTITY_DF rows;
+        // keep at most one sentinel past the ceiling so hub detection is exact
+        // without retaining tens of thousands of evidence ids for hub entities.
+        if (list.length > MAX_PROVENANCE_BRIDGE_ENTITY_DF) continue;
         list.push(row.evidence_id);
       }
     }
@@ -6847,36 +6884,47 @@ export class GraphEnrichmentWorker {
   }
 
   private async vectorizeEvidenceContexts(embedder: Embedder): Promise<void> {
-    const rows = this.engine.db
-      .prepare(
-        `SELECT evidence_id, context_text, model_id FROM evidence_context
-         WHERE scope_id = ? AND (embedder_id IS NULL OR embedder_id <> ? OR float IS NULL)`,
-      )
-      .all<EvidenceContextSourceRow>(this.scopeId, embedder.id);
-    if (rows.length === 0) return;
-    const vectors = await embedTextsInParallel(
-      embedder,
-      rows.map((row) => row.context_text),
-      { batchSize: 32, concurrency: this.embedConcurrency, signal: this.signal },
-    );
     const store = this.engine.enrichmentStore;
-    this.engine.db.transaction(() => {
-      for (let index = 0; index < rows.length; index += 1) {
-        const row = rows[index];
-        const vector = vectors[index];
-        if (!row || !vector || vector.length === 0) continue;
-        store.upsertEvidenceContext({
-          evidenceId: row.evidence_id,
-          scopeId: this.scopeId,
-          contextText: row.context_text,
-          modelId: row.model_id.length > 0 ? row.model_id : this.llm.model,
-          embedderId: embedder.id,
-          dim: vector.length,
-          binary: uint32ToBytes(quantizeBinary(vector)),
-          float: float32ToBytes(vector),
-        });
-      }
-    });
+    const PAGE_SIZE = 512;
+    let lastEvidenceId = "";
+    for (;;) {
+      if (this.cancelled()) return;
+      const rows = this.engine.db
+        .prepare(
+          `SELECT evidence_id, context_text, model_id FROM evidence_context
+           WHERE scope_id = ?
+             AND (embedder_id IS NULL OR embedder_id <> ? OR float IS NULL)
+             AND evidence_id > ?
+           ORDER BY evidence_id ASC
+           LIMIT ?`,
+        )
+        .all<EvidenceContextSourceRow>(this.scopeId, embedder.id, lastEvidenceId, PAGE_SIZE);
+      if (rows.length === 0) break;
+      lastEvidenceId = rows[rows.length - 1]!.evidence_id;
+      const vectors = await embedTextsInParallel(
+        embedder,
+        rows.map((row) => row.context_text),
+        { batchSize: 32, concurrency: this.embedConcurrency, signal: this.signal },
+      );
+      this.engine.db.transaction(() => {
+        for (let index = 0; index < rows.length; index += 1) {
+          const row = rows[index];
+          const vector = vectors[index];
+          if (!row || !vector || vector.length === 0) continue;
+          store.upsertEvidenceContext({
+            evidenceId: row.evidence_id,
+            scopeId: this.scopeId,
+            contextText: row.context_text,
+            modelId: row.model_id.length > 0 ? row.model_id : this.llm.model,
+            embedderId: embedder.id,
+            dim: vector.length,
+            binary: uint32ToBytes(quantizeBinary(vector)),
+            float: float32ToBytes(vector),
+          });
+        }
+      });
+      if (rows.length < PAGE_SIZE) break;
+    }
   }
 
   private async vectorizeEntities(

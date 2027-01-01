@@ -93,7 +93,7 @@ function baseMeta(): {
   return {
     gitCommit: "0123456789abcdef0123456789abcdef01234567",
     gitDirty: false,
-    cortexVersion: "2.3.6",
+    cortexVersion: "2.3.7",
     executedAt: "2026-12-17T12:00:00.000Z",
     models: MODELS,
     environment: ENVIRONMENT,

@@ -361,8 +361,8 @@ describe("p110-22 public claims positive control", () => {
     expect(result.manifest.versionAgreement).toBe(true);
     expect(result.manifest.mismatches).toEqual([]);
     expect(result.manifest.manifestVersion).toBe(2);
-    expect(result.manifest.rootVersion).toBe("2.3.6");
-    expect(result.manifest.cortexVersion).toBe("2.3.6");
+    expect(result.manifest.rootVersion).toBe("2.3.7");
+    expect(result.manifest.cortexVersion).toBe("2.3.7");
     expect(result.manifest.checkedFiles).toBeGreaterThan(0);
 
     const report = formatPublicClaimsReport(result);

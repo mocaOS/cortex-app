@@ -24,6 +24,7 @@ cortex serve --dir /srv/cortex --host 127.0.0.1 --port 8787
 | `--api-key` | unset | Require `X-API-Key` on every `/v1/*` route |
 | `--curator-token` | unset | Separate credential for `POST /v1/approve` |
 | `--curator-id` | `human:curator` | Principal recorded as the approver |
+| `--max-vector-slab-bytes` | auto (`15 %` of cgroup/host RAM, `64m`–`512m`) | Aggregate in-memory vector-slab ceiling (wins over `CORTEX_MAX_VECTOR_SLAB_BYTES`) |
 
 Flags win over `CORTEX_HOST` and `CORTEX_PORT` when both are present. Setting the
 two variables once in `~/.config/cortex/cortex.env` keeps a service unit and a
@@ -307,6 +308,39 @@ you set a model. Both compose files also pass all nine `CORTEX_OCR_*` values
 `CORTEX_OCR_MAX_PAGES`, `CORTEX_OCR_TIMEOUT_MS`, `CORTEX_OCR_PROMPT`) empty by
 default, so external OCR opens zero sockets until `CORTEX_OCR_MODEL` and
 `CORTEX_OCR_BASE_URL` are set.
+
+## Memory limits, swap sizing and small-host guardrails
+
+In daemon mode (`cortex serve`), the engine automatically computes a cgroup-aware
+`maxVectorSlabBytes` budget (`15 %` of the cgroup v2/v1 limit or host RAM, clamped to
+`64 MiB`–`512 MiB`) and runs a soft RSS cache-shedding guard at `80 %` of that limit. Override the
+slab budget with `--max-vector-slab-bytes` or `CORTEX_MAX_VECTOR_SLAB_BYTES` (e.g. `256m`), and
+inspect live RSS, slab reservations, refusals and effective concurrency via `GET /health`
+(`memory`), `GET /v1/memory` or `cortex doctor`.
+
+On a 4–8 GiB VPS, size the runtime and host together:
+
+- **Host swap safety net:** configure `4–6 GiB` of host swap alongside the process memory limit so
+  transient spikes stay recoverable instead of stalling SSH or tripping a host-wide OOM kill.
+- **Process / Coolify memory limits:** the shipped Coolify templates default both `cortex` and
+  `docling` to `3g` RAM (`CORTEX_MEM_LIMIT` / `DOCLING_MEM_LIMIT`), `4g` RAM+swap
+  (`CORTEX_MEMSWAP_LIMIT` / `DOCLING_MEMSWAP_LIMIT`) and swappiness `10`. For a single-app Coolify
+  deployment that does not use Compose, set the same memory (`3072M`), swap (`4096M`) and swappiness
+  (`10`) ceilings in Coolify's **Resource Limits** panel so `cortex serve` detects the cgroup limit
+  on startup.
+- **Small-host concurrency guardrails:** avoid high parallel ingest/embed fan-out on small hosts
+  (especially with 2048-d remote embeddings). Start with:
+  `CORTEX_INGEST_CONCURRENCY=2`, `CORTEX_EMBED_CONCURRENCY=2`, `CORTEX_ENRICH_CONCURRENCY=1`,
+  `CORTEX_OCR_CONCURRENCY=1`, `CORTEX_VISION_CONCURRENCY=1`, and `CORTEX_AUTO_ENRICH=off`.
+- **Authenticated `/health` probes (both auth modes):** once `CORTEX_REQUIRE_API_KEY=on` (or an
+  active scoped key is minted), `GET /health` returns HTTP `401` when `X-API-Key` is missing. Set
+  `CORTEX_HEALTH_KEY` to an active read key (`cortex_ro_…`) so probes send
+  `X-API-Key: $CORTEX_HEALTH_KEY` and return HTTP `200`. If neither `CORTEX_HEALTH_KEY` nor
+  `CORTEX_API_KEY` is set during an upgrade, the shipped probe falls back to `GET /` (HTTP `200`)
+  when `/health` returns `401` so the container never enters a `401` healthcheck restart loop.
+- **Zero schema breakage:** upgrading between `v2.3.6` and `v2.3.7` keeps the SQLite schema and
+  on-disk `/data` layout unchanged (rolling back with the same `/data` volume remains compatible;
+  still snapshot `/data` before upgrading).
 
 ## Replication between replicas
 

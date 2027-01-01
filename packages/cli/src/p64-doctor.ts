@@ -49,6 +49,14 @@ import {
 } from "./p97-learning-readiness.ts";
 import { createModelsFromEnv, type ModelStack } from "./model-config.ts";
 import {
+  resolveDaemonMemoryBudget,
+  smallHostMemoryWarnings,
+  type ConcurrencySummary,
+  type DaemonMemoryBudget,
+} from "./memory-budget.ts";
+import { resolveOcrConfig } from "./ocr-config.ts";
+import { resolveVisionConfig } from "./vision-config.ts";
+import {
   defaultCliEntrypoint,
   normalizeServiceName,
   renderLaunchdPlist,
@@ -82,6 +90,7 @@ export type DoctorCheckId =
   | "disposable-roundtrip"
   | "offline-zero-egress"
   | "service-backend"
+  | "memory-budget"
   | "harness-hermes"
   | "host-install";
 
@@ -398,6 +407,16 @@ export interface DoctorQueueReadinessReceipt {
   readiness: LearningReadiness;
 }
 
+export interface DoctorMemoryReport {
+  process: {
+    rssBytes: number;
+    heapUsedBytes: number;
+  };
+  budget: DaemonMemoryBudget;
+  concurrency: ConcurrencySummary;
+  advisories: string[];
+}
+
 export interface DoctorReport {
   schema: typeof DOCTOR_REPORT_SCHEMA;
   capabilities?: DoctorCapabilitiesReport;
@@ -423,6 +442,8 @@ export interface DoctorReport {
   /** Scope-clipped, content-free learning readiness when a local store is readable. */
   learningReadiness?: LearningReadiness;
   readiness?: LearningReadiness;
+  /** Cgroup-aware daemon memory budget, process RSS, effective concurrency & advisories. */
+  memory?: DoctorMemoryReport;
 }
 
 // ---------------------------------------------------------------------------
@@ -3211,6 +3232,68 @@ export async function runCortexDoctor(
         remediation: hostInstall.remediation,
       },
     };
+    const memoryBudget = (() => {
+      try {
+        return resolveDaemonMemoryBudget({ env });
+      } catch {
+        return resolveDaemonMemoryBudget({ env: {} });
+      }
+    })();
+    const memoryConcurrency: ConcurrencySummary = (() => {
+      let embed = 4;
+      let ingest = 4;
+      let autoEnrich = false;
+      try {
+        const caps = createModelsFromEnv(env).summary.capabilities;
+        embed = caps.embeddings.concurrency;
+        ingest = caps.llmIngestion.concurrency;
+        autoEnrich = caps.llmIngestion.autoEnrich;
+      } catch {
+        /* invalid model config is already reported by modelCheck */
+      }
+      let vision = 1;
+      try {
+        vision = resolveVisionConfig(env)?.concurrency ?? 1;
+      } catch {
+        vision = 1;
+      }
+      let ocr = 1;
+      try {
+        ocr = resolveOcrConfig(env)?.concurrency ?? 1;
+      } catch {
+        ocr = 1;
+      }
+      return { embed, ingest, vision, ocr, autoEnrich };
+    })();
+    const memoryAdvisories = smallHostMemoryWarnings(memoryBudget, memoryConcurrency);
+    const procMem = process.memoryUsage();
+    const memoryReport: DoctorMemoryReport = {
+      process: {
+        rssBytes: procMem.rss,
+        heapUsedBytes: procMem.heapUsed,
+      },
+      budget: memoryBudget,
+      concurrency: memoryConcurrency,
+      advisories: memoryAdvisories,
+    };
+    const mibLabel = (bytes: number): string => `${Math.round(bytes / (1024 * 1024))}MiB`;
+    const memoryCheck: DoctorCheck = {
+      id: "memory-budget",
+      required: false,
+      ok: true,
+      status: "pass",
+      summary:
+        `slabCap=${mibLabel(memoryBudget.maxVectorSlabBytes)} (${memoryBudget.slabCapSource}) ` +
+        `cgroup=${memoryBudget.cgroupLimitBytes !== null ? mibLabel(memoryBudget.cgroupLimitBytes) : "uncapped"} ` +
+        `ingest=${memoryConcurrency.ingest} embed=${memoryConcurrency.embed}` +
+        (memoryAdvisories.length > 0 ? ` (${memoryAdvisories.length} advisory)` : ""),
+      recovery: memoryAdvisories,
+      details: {
+        budget: memoryBudget,
+        concurrency: memoryConcurrency,
+        advisories: memoryAdvisories,
+      },
+    };
     const checks = [
       targetCheck,
       consistencyCheck,
@@ -3218,6 +3301,7 @@ export async function runCortexDoctor(
       disposableCheck,
       offlineCheck,
       serviceCheck,
+      memoryCheck,
       ...(hermesCheck !== undefined ? [hermesCheck] : []),
       hostInstallCheck,
     ];
@@ -3251,6 +3335,7 @@ export async function runCortexDoctor(
       modelStack,
       service: serviceReport,
       capabilities,
+      memory: memoryReport,
       durationMs: elapsedDoctorMs(),
       ...(queueReceipt !== undefined ? { queueReceipt } : {}),
       ...(harnesses !== undefined ? { harnesses } : {}),

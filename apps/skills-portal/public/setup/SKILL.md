@@ -1,7 +1,7 @@
 ---
 name: setup
-version: "2.3.6"
-description: Install and operate Cortex v2.3.6 locally — npx init, health/verify and incremental audit, scoped recall, Linux systemd and macOS launchd services, harness wiring, sources, the four-rung ladder with three tier lights and optional Vision, Vision triage, durable jobs, backup/restore, hub mode and troubleshooting.
+version: "2.3.7"
+description: Install and operate Cortex v2.3.7 locally — npx init, health/verify and incremental audit, scoped recall, Linux systemd and macOS launchd services, harness wiring, sources, the four-rung ladder with three tier lights and optional Vision, Vision triage, durable jobs, backup/restore, hub mode and troubleshooting.
 category: core
 status: active
 license: Apache-2.0

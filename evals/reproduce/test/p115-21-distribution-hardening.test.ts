@@ -105,13 +105,13 @@ function cleanEvidence() {
   const nm = `${root}/@mocaos`;
   return {
     tarballs: [
-      { package: "@mocaos/cortex-core", filename: "mocaos-cortex-core-2.3.6.tgz", sha256: "a".repeat(64) },
-      { package: "@mocaos/cortex-mcp", filename: "mocaos-cortex-mcp-2.3.6.tgz", sha256: "b".repeat(64) },
-      { package: "@mocaos/cortex-client", filename: "mocaos-cortex-client-2.3.6.tgz", sha256: "c".repeat(64) },
-      { package: "@mocaos/cortex", filename: "mocaos-cortex-2.3.6.tgz", sha256: "d".repeat(64) },
-      { package: "@mocaos/cortex-pi", filename: "mocaos-cortex-pi-2.3.6.tgz", sha256: "e".repeat(64) },
+      { package: "@mocaos/cortex-core", filename: "mocaos-cortex-core-2.3.7.tgz", sha256: "a".repeat(64) },
+      { package: "@mocaos/cortex-mcp", filename: "mocaos-cortex-mcp-2.3.7.tgz", sha256: "b".repeat(64) },
+      { package: "@mocaos/cortex-client", filename: "mocaos-cortex-client-2.3.7.tgz", sha256: "c".repeat(64) },
+      { package: "@mocaos/cortex", filename: "mocaos-cortex-2.3.7.tgz", sha256: "d".repeat(64) },
+      { package: "@mocaos/cortex-pi", filename: "mocaos-cortex-pi-2.3.7.tgz", sha256: "e".repeat(64) },
     ],
-    pythonSdk: { wheelFilename: "mocaos_cortex-2.3.6-py3-none-any.whl", wheelSha256: "f".repeat(64), wheelSmokePassed: true },
+    pythonSdk: { wheelFilename: "mocaos_cortex-2.3.7-py3-none-any.whl", wheelSha256: "f".repeat(64), wheelSmokePassed: true },
     consumer: {
       nodeModulesRoot: root,
       packages: [
@@ -183,16 +183,16 @@ describe("p115-21 distribution Wave 114 six-gate host/packaging receipt binding"
       schema: P110_DISTRIBUTION_SCHEMA,
       ok: true,
       runId: "p115-21-smoke",
-      version: "2.3.6",
+      version: "2.3.7",
       checks: [{ id: P110_DISTRIBUTION_P114_CHECK_ID, category: "audit", passed: true, failClosed: true, evidence: {}, reasonCodes: [] }],
       qualifiedHosts: ["node"],
       unmeasuredHosts: [],
       npmTarballs: [
-        { name: "@mocaos/cortex-core", version: "2.3.6", path: "/tmp/a.tgz", sha256: "a".repeat(64) },
-        { name: "@mocaos/cortex-mcp", version: "2.3.6", path: "/tmp/b.tgz", sha256: "b".repeat(64) },
-        { name: "@mocaos/cortex-client", version: "2.3.6", path: "/tmp/c.tgz", sha256: "c".repeat(64) },
-        { name: "@mocaos/cortex", version: "2.3.6", path: "/tmp/d.tgz", sha256: "d".repeat(64) },
-        { name: "@mocaos/cortex-pi", version: "2.3.6", path: "/tmp/e.tgz", sha256: "e".repeat(64) },
+        { name: "@mocaos/cortex-core", version: "2.3.7", path: "/tmp/a.tgz", sha256: "a".repeat(64) },
+        { name: "@mocaos/cortex-mcp", version: "2.3.7", path: "/tmp/b.tgz", sha256: "b".repeat(64) },
+        { name: "@mocaos/cortex-client", version: "2.3.7", path: "/tmp/c.tgz", sha256: "c".repeat(64) },
+        { name: "@mocaos/cortex", version: "2.3.7", path: "/tmp/d.tgz", sha256: "d".repeat(64) },
+        { name: "@mocaos/cortex-pi", version: "2.3.7", path: "/tmp/e.tgz", sha256: "e".repeat(64) },
       ],
       npmInstalled: true,
       pythonWheelInstalled: true,

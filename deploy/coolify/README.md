@@ -70,8 +70,63 @@ Both build `deploy/coolify/Dockerfile.cortex` from the repository root. The defa
 `../..` relative to its own directory. Keep the repository checkout available during the build.
 For the existing Tailscale file, use the repository root as the Compose project directory
 (`docker compose --project-directory . -f deploy/coolify/docker-compose.tailscale.yml config`).
-The separate repository-root `docker-compose.coolify.yml` is a legacy option with an unauthenticated
-health probe. Use a variant above for the `CORTEX_HEALTH_KEY` probe.
+The repository-root `docker-compose.coolify.yml` and both files above now share the same
+`CORTEX_HEALTH_KEY`-aware `/health` probe and default `mem_limit` / `memswap_limit` bounds.
+
+### Memory bounds, swap sizing and small-host concurrency
+
+`Dockerfile.cortex` starts the daemon with `bun --smol`, sets a container `HEALTHCHECK` against
+`http://127.0.0.1:8787/health` (sending `X-API-Key: $CORTEX_HEALTH_KEY` whenever `CORTEX_HEALTH_KEY`
+is non-empty), and `cortex serve` automatically derives a cgroup-aware `maxVectorSlabBytes` cap
+(15 % of the cgroup memory limit — or host RAM when uncapped — clamped to `64 MiB`–`512 MiB`) plus a
+soft RSS cache-shedding guard at 80 % of the effective limit. Override the slab ceiling explicitly
+with `CORTEX_MAX_VECTOR_SLAB_BYTES` (e.g. `256m`) or `--max-vector-slab-bytes`.
+
+All three Compose files (`docker-compose.coolify.yml`, `deploy/coolify/docker-compose.yml` and
+`deploy/coolify/docker-compose.tailscale.yml`) apply overridable memory and swap caps to both
+`cortex` and `docling`:
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `CORTEX_MEM_LIMIT` | `3g` | Hard RAM ceiling for the `cortex` service (`mem_limit`) |
+| `CORTEX_MEMSWAP_LIMIT` | `4g` | Combined RAM + swap ceiling for `cortex` (`memswap_limit`; 1 GiB swap headroom above `3g`) |
+| `CORTEX_MEM_SWAPPINESS` | `10` | Low swap preference for `cortex` (`mem_swappiness`) |
+| `DOCLING_MEM_LIMIT` | `3g` | Hard RAM ceiling for `docling` (`mem_limit`) |
+| `DOCLING_MEMSWAP_LIMIT` | `4g` | Combined RAM + swap ceiling for `docling` (`memswap_limit`) |
+| `DOCLING_MEM_SWAPPINESS` | `10` | Low swap preference for `docling` (`mem_swappiness`) |
+| `CORTEX_MAX_VECTOR_SLAB_BYTES` | auto (15 %, `64m`–`512m`) | Explicit override for the in-memory vector slab budget |
+
+Operator checklist for 4–8 GiB hosts:
+
+- **Provision 4–6 GiB of host swap** as a safety net alongside the container `mem_limit` so transient
+  bursts degrade gently instead of locking up SSH or triggering host-wide OOM kills.
+- **Coolify standalone Dockerfile apps:** Compose `mem_limit` applies only to Docker Compose apps.
+  For a single-app Dockerfile deployment in Coolify, set the container memory limit (`3072M`),
+  swap limit (`4096M`) and swappiness (`10`) in **Resource Limits** inside Coolify so the cgroup
+  limit is visible to `cortex serve`.
+- **Small-host concurrency guardrails:** on a 4–8 GiB VPS (especially with 2048-d remote embeddings
+  or remote LLM enrichment), keep concurrency conservative:
+
+  ```bash
+  CORTEX_INGEST_CONCURRENCY=2
+  CORTEX_EMBED_CONCURRENCY=2
+  CORTEX_ENRICH_CONCURRENCY=1
+  CORTEX_OCR_CONCURRENCY=1
+  CORTEX_VISION_CONCURRENCY=1
+  CORTEX_AUTO_ENRICH=off
+  ```
+
+- **Authenticated `/health` probes (both auth modes):** when `CORTEX_REQUIRE_API_KEY=on` (or an active
+  scoped key exists), `GET /health` returns HTTP `401` without `X-API-Key`. Set `CORTEX_HEALTH_KEY`
+  to an active read key (`cortex_ro_…`) so both the Dockerfile `HEALTHCHECK` and Compose healthcheck
+  send `X-API-Key: $CORTEX_HEALTH_KEY` and verify full `200 /health`. If neither `CORTEX_HEALTH_KEY`
+  nor `CORTEX_API_KEY` is configured yet during an upgrade, the shipped probe falls back to `GET /`
+  (HTTP `200`) when `/health` returns `401`, avoiding a restart loop while still failing if the
+  daemon is down. Inspect live RSS, cgroup cap, slab reservation, `inFlight` counts and concurrency
+  via `GET /health` (`memory` block), `GET /v1/memory`, or `cortex doctor`.
+- **Safe in-place upgrade & rollback (`v2.3.6` ↔ `v2.3.7`):** `v2.3.7` introduces zero SQLite schema
+  or on-disk data-format changes; existing `/data` volumes upgrade in place and can roll back to
+  `v2.3.6` cleanly (still back up the volume before upgrading).
 
 | Mount | Why |
 |---|---|

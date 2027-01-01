@@ -225,8 +225,10 @@ class ImageIngestor {
   private readonly settings: PipelineSettings;
   private readonly signal: AbortSignal | undefined;
   private readonly seen = new Set<string>();
+  private totalExtractedBytes = 0;
   private truncationNoted = false;
   private abortNoted = false;
+  private totalBytesNoted = false;
 
   constructor(settings: PipelineSettings, signal?: AbortSignal) {
     this.settings = settings;
@@ -239,7 +241,11 @@ class ImageIngestor {
 
   /** True when no further candidate should be read from the container. */
   get stopped(): boolean {
-    return this.aborted || this.images.length >= this.settings.maxImages;
+    return (
+      this.aborted ||
+      this.images.length >= this.settings.maxImages ||
+      this.totalExtractedBytes >= this.settings.maxTotalMediaBytes
+    );
   }
 
   /** Record *why* the loop stopped — only called when a candidate was left over. */
@@ -339,9 +345,20 @@ class ImageIngestor {
     }
     this.seen.add(parsed.sha256);
 
-    // 7. Cap unique images per document.
+    // 7. Cap unique images and cumulative extracted media bytes per document.
     if (this.images.length >= this.settings.maxImages) return;
+    if (this.totalExtractedBytes + parsed.cleanBytes.byteLength > this.settings.maxTotalMediaBytes) {
+      if (!this.totalBytesNoted) {
+        this.totalBytesNoted = true;
+        this.warnings.push(
+          `Stopped extracting embedded images after reaching ${this.settings.maxTotalMediaBytes} byte cumulative media ceiling`,
+        );
+      }
+      this.skippedUnsupported += 1;
+      return;
+    }
 
+    this.totalExtractedBytes += parsed.cleanBytes.byteLength;
     this.images.push({
       cleanBytes: parsed.cleanBytes,
       mimeType: parsed.mimeType,

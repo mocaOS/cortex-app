@@ -531,7 +531,7 @@ export async function runLocalPdfOcrPages(
 
   const dpi = options.dpi ?? DEFAULT_OCR_DPI;
   const maxPages = Math.max(1, options.maxPages ?? DEFAULT_OCR_ENDPOINT_MAX_PAGES);
-  const batchSize = Math.max(1, options.batchSize ?? DEFAULT_OCR_BATCH_SIZE);
+  const batchSize = Math.min(20, Math.max(1, options.batchSize ?? DEFAULT_OCR_BATCH_SIZE));
   const deadline = started + (options.timeoutMs ?? DEFAULT_LOCAL_PDF_TIMEOUT_MS);
   const remainingMs = (): number => Math.max(1, deadline - Date.now());
   const childOptions = (): { timeoutMs: number; signal?: AbortSignal } => ({
@@ -694,7 +694,7 @@ export async function runExternalPdfOcr(
   const signal = options.signal;
   if (isAborted(signal)) throw abortError();
 
-  const batchSize = Math.max(1, options.batchSize ?? DEFAULT_OCR_BATCH_SIZE);
+  const batchSize = Math.min(20, Math.max(1, options.batchSize ?? DEFAULT_OCR_BATCH_SIZE));
   const dpi = options.dpi ?? DEFAULT_OCR_DPI;
   const maxPages = Math.max(1, options.maxPages ?? DEFAULT_OCR_ENDPOINT_MAX_PAGES);
   const effectiveTimeoutMs = options.timeoutMs ?? DEFAULT_LOCAL_PDF_TIMEOUT_MS;

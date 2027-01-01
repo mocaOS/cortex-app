@@ -1473,7 +1473,8 @@ describe("wave34 cortex_evidence", () => {
       k: 5,
       include_beliefs: false,
       as_of_valid: new Date(Date.UTC(2026, 0, 1)).toISOString(),
-      as_of_recorded: new Date(Date.UTC(2027, 0, 1)).toISOString(),
+      // Relative future boundary so the test stays valid across calendar dates.
+      as_of_recorded: new Date(Date.now() + 86_400_000).toISOString(),
       use_decomposer: false,
     });
     expect(noBeliefs.isError).toBe(false);

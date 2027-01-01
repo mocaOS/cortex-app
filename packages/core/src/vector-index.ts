@@ -243,12 +243,20 @@ class ScopePartition {
       },
     ]);
     if (this.accountant && tokens === undefined) return false;
-    const nextBits = new Uint32Array(capacity * this.wordsPerVec);
-    nextBits.set(this.bits);
+    let nextBits: Uint32Array;
     let nextInt8: Int8Array | null = null;
-    if (this.int8) {
-      nextInt8 = new Int8Array(capacity * this.dim);
-      nextInt8.set(this.int8);
+    try {
+      nextBits = new Uint32Array(capacity * this.wordsPerVec);
+      nextBits.set(this.bits);
+      if (this.int8) {
+        nextInt8 = new Int8Array(capacity * this.dim);
+        nextInt8.set(this.int8);
+      }
+    } catch (error) {
+      if (this.accountant && tokens) {
+        for (const token of tokens) this.accountant.release(token);
+      }
+      throw error;
     }
     if (this.accountant) {
       this.accountant.release(this.bitsToken);

@@ -482,6 +482,7 @@ async function launchChromium(
   binary: string,
   profileDir: string,
 ): Promise<{ proc: ReturnType<typeof Bun.spawn>; endpoint: Promise<string> }> {
+  mkdirSync(profileDir, { recursive: true });
   const childEnv = { ...process.env };
   delete childEnv.DBUS_SESSION_BUS_ADDRESS;
   const proc = Bun.spawn({
@@ -490,6 +491,7 @@ async function launchChromium(
       "--headless=new",
       "--no-sandbox",
       "--disable-gpu",
+      "--disable-dbus",
       "--disable-dev-shm-usage",
       "--no-proxy-server",
       "--no-first-run",
@@ -518,37 +520,50 @@ async function launchChromium(
   let tail = "";
   let settled = false;
   const endpoint = new Promise<string>((resolveEndpoint, rejectEndpoint) => {
-    const timer = setTimeout(() => {
+    const finish = (err: Error | null, ws?: string): void => {
       if (settled) return;
       settled = true;
-      rejectEndpoint(new Error(`Chromium DevTools endpoint timeout: ${tail.slice(-1200)}`));
-    }, 20_000);
+      clearTimeout(timer);
+      clearInterval(portPoller);
+      if (err) rejectEndpoint(err);
+      else resolveEndpoint(ws as string);
+    };
+    const timer = setTimeout(() => {
+      finish(new Error(`Chromium DevTools endpoint timeout: ${tail.slice(-1200)}`));
+    }, 45_000);
+    const portFile = join(profileDir, "DevToolsActivePort");
+    const portPoller = setInterval(() => {
+      if (settled) return;
+      try {
+        if (existsSync(portFile)) {
+          const lines = readFileSync(portFile, "utf8").split("\n").map((line) => line.trim());
+          const port = Number(lines[0]);
+          const path = lines[1] ?? "";
+          if (Number.isFinite(port) && port > 0 && path) {
+            finish(null, `ws://127.0.0.1:${port}${path}`);
+          }
+        }
+      } catch {
+        /* retry on next tick */
+      }
+    }, 100);
+    portPoller.unref?.();
     void (async () => {
       try {
         for (;;) {
           const chunk = await reader.read();
           if (chunk.done) {
-            if (!settled) {
-              settled = true;
-              clearTimeout(timer);
-              rejectEndpoint(new Error(`Chromium exited before DevTools endpoint: ${tail.slice(-1200)}`));
-            }
+            finish(new Error(`Chromium exited before DevTools endpoint: ${tail.slice(-1200)}`));
             return;
           }
           tail = (tail + decoder.decode(chunk.value, { stream: true })).slice(-6000);
           const match = /DevTools listening on (wss?:\/\/[^\s]+)/u.exec(tail);
-          if (match?.[1] && !settled) {
-            settled = true;
-            clearTimeout(timer);
-            resolveEndpoint(match[1]);
+          if (match?.[1]) {
+            finish(null, match[1]);
           }
         }
       } catch (error) {
-        if (!settled) {
-          settled = true;
-          clearTimeout(timer);
-          rejectEndpoint(error instanceof Error ? error : new Error(String(error)));
-        }
+        finish(error instanceof Error ? error : new Error(String(error)));
       }
     })();
   });
@@ -877,7 +892,19 @@ describe("p114-20 live /ui real Chromium CDP positive control", () => {
         const launched = await launchChromium(browserBinary, profileDir);
         chromiumProc = launched.proc;
         cleanups.push(() => stopOwnedProcess(chromiumProc));
-        const wsUrl = await launched.endpoint;
+        let wsUrl: string;
+        try {
+          wsUrl = await launched.endpoint;
+        } catch {
+          // Slow CI runners can occasionally stall first Chromium launch; retry once with a fresh profile.
+          await stopOwnedProcess(chromiumProc, 3000);
+          chromiumProc = null;
+          const retryDir = join(profileDir, "retry");
+          const relaunched = await launchChromium(browserBinary, retryDir);
+          chromiumProc = relaunched.proc;
+          cleanups.push(() => stopOwnedProcess(chromiumProc));
+          wsUrl = await relaunched.endpoint;
+        }
         const connection = new CdpClient(wsUrl);
         cdp = connection;
         await connection.open(15_000);

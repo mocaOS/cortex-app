@@ -972,19 +972,24 @@ function packBins(
   }
 
   // Consolidation: merge the emptiest bin that fits into the best-fit target.
+  // Compacts emptied bins each pass and bounds passes so 3k+ bins never spin O(B^3).
+  const MAX_CONSOLIDATION_PASSES = 6;
+  let activeBins = bins;
   let merged = true;
-  while (merged) {
+  let passes = 0;
+  while (merged && passes < MAX_CONSOLIDATION_PASSES) {
     merged = false;
-    const order = bins
+    passes += 1;
+    const order = activeBins
       .map((bin, index) => ({ bin, index }))
       .sort((left, right) => left.bin.tokens - right.bin.tokens || right.bin.chunks.length - left.bin.chunks.length || left.index - right.index);
     for (const source of order) {
       if (source.bin.chunks.length === 0) continue;
       let target: WorkingBin | undefined;
       let targetIndex = -1;
-      for (let index = 0; index < bins.length; index += 1) {
+      for (let index = 0; index < activeBins.length; index += 1) {
         if (index === source.index) continue;
-        const candidate = bins[index];
+        const candidate = activeBins[index];
         if (candidate === undefined || candidate.chunks.length === 0) continue;
         if (candidate.chunks.length + source.bin.chunks.length > maxChunks) continue;
         if (candidate.tokens + source.bin.tokens > maxTokens) continue;
@@ -1008,8 +1013,11 @@ function packBins(
         merged = true;
       }
     }
+    if (merged) {
+      activeBins = activeBins.filter((bin) => bin.chunks.length > 0);
+    }
   }
-  return bins.filter((bin) => bin.chunks.length > 0);
+  return activeBins.filter((bin) => bin.chunks.length > 0);
 }
 
 /**
