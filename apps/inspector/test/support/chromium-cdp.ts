@@ -304,7 +304,7 @@ export async function launchChromiumCdp(
   options: ChromiumCdpOptions = {},
 ): Promise<ChromiumCdpSession> {
   const binary = findChromiumBinary(options.chromiumPath);
-  const timeoutMs = options.timeoutMs ?? 15_000;
+  const timeoutMs = options.timeoutMs ?? 45_000;
   const baseTemp = options.tempRoot ?? (existsSync("/tmp/opencode") ? "/tmp/opencode" : tmpdir());
   const profileDir = mkdtempSync(join(baseTemp, "cortex-chromium-"));
   const viewport = options.viewport ?? { width: 1280, height: 800 };
@@ -320,6 +320,7 @@ export async function launchChromiumCdp(
       "--headless=new",
       "--no-sandbox",
       "--disable-gpu",
+      "--disable-dbus",
       "--disable-dev-shm-usage",
       "--no-proxy-server",
       "--no-first-run",

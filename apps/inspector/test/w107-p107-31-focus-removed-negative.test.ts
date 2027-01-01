@@ -9,7 +9,7 @@
  */
 
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { existsSync, mkdtempSync, readdirSync, rmSync, statSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { basename, join } from "node:path";
 
@@ -265,6 +265,7 @@ class ChromiumPage {
         ...(isHeadlessShell ? [] : ["--headless=new"]),
         "--no-sandbox",
         "--disable-gpu",
+        "--disable-dbus",
         "--disable-dev-shm-usage",
         "--no-proxy-server",
         "--no-first-run",
@@ -287,7 +288,7 @@ class ChromiumPage {
       detached: true,
       env: childEnv,
     });
-    const endpoint = await ChromiumPage.readEndpoint(proc, 15_000);
+    const endpoint = await ChromiumPage.readEndpoint(proc, 45_000, profileDir);
     const connection = await CdpConnection.connect(endpoint);
     const target = await connection.send<{ targetId: string }>("Target.createTarget", { url: "about:blank" });
     const attached = await connection.send<{ sessionId: string }>("Target.attachToTarget", {
@@ -300,7 +301,11 @@ class ChromiumPage {
     return page;
   }
 
-  private static async readEndpoint(proc: ReturnType<typeof Bun.spawn>, timeoutMs: number): Promise<string> {
+  private static async readEndpoint(
+    proc: ReturnType<typeof Bun.spawn>,
+    timeoutMs: number,
+    profileDir?: string,
+  ): Promise<string> {
     const stderr = proc.stderr as ReadableStream<Uint8Array> | null;
     if (!stderr) throw new Error("Chromium stderr pipe unavailable");
     const reader = stderr.getReader();
@@ -308,12 +313,37 @@ class ChromiumPage {
     let tail = "";
     let done = false;
     const endpoint = new Promise<string>((resolve, reject) => {
+      const poller =
+        profileDir === undefined
+          ? undefined
+          : setInterval(() => {
+              if (done) return;
+              try {
+                const portFile = join(profileDir, "DevToolsActivePort");
+                if (!existsSync(portFile)) return;
+                const lines = readFileSync(portFile, "utf8").split("\n").map((line) => line.trim());
+                const port = Number(lines[0]);
+                const path = lines[1] ?? "";
+                if (Number.isFinite(port) && port > 0 && path) {
+                  done = true;
+                  if (poller) clearInterval(poller);
+                  resolve(`ws://127.0.0.1:${port}${path}`);
+                }
+              } catch {
+                /* retry */
+              }
+            }, 100);
+      poller?.unref?.();
       void (async () => {
         try {
           for (;;) {
             const chunk = await reader.read();
             if (chunk.done) {
-              if (!done) reject(new Error(`Chromium exited before DevTools endpoint: ${tail.slice(-1200)}`));
+              if (!done) {
+                done = true;
+                if (poller) clearInterval(poller);
+                reject(new Error(`Chromium exited before DevTools endpoint: ${tail.slice(-1200)}`));
+              }
               return;
             }
             tail = (tail + decoder.decode(chunk.value, { stream: true })).slice(-6000);
@@ -321,12 +351,17 @@ class ChromiumPage {
               const match = /DevTools listening on (wss?:\/\/[^\s]+)/u.exec(tail);
               if (match?.[1]) {
                 done = true;
+                if (poller) clearInterval(poller);
                 resolve(match[1]);
               }
             }
           }
         } catch (error) {
-          if (!done) reject(error instanceof Error ? error : new Error(String(error)));
+          if (!done) {
+            done = true;
+            if (poller) clearInterval(poller);
+            reject(error instanceof Error ? error : new Error(String(error)));
+          }
         }
       })();
     });
